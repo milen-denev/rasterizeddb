@@ -9380,6 +9380,28 @@ fn write_reads_first(query: &QueryPurpose) -> bool {
     }
 }
 
+/// Whether a lone `MIN` or `MAX` reads only the row that answers it. On
+/// unless `RDB_EXTREMUM_ROWS=0` at start (for A/B) or a test turns it off.
+static EXTREMUM_ROWS_ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+
+fn extremum_rows_switch() -> &'static std::sync::atomic::AtomicBool {
+    EXTREMUM_ROWS_ON.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var("RDB_EXTREMUM_ROWS").map_or(true, |v| v != "0"))
+    })
+}
+
+fn extremum_rows_on() -> bool {
+    extremum_rows_switch().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turns the one-row `MIN`/`MAX` read on or off for the whole process.
+pub fn set_extremum_rows(on: bool) {
+    extremum_rows_switch().store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Statements answered from the one row. For tests and diagnostics.
+pub static EXTREMUM_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// One attempt of a statement in a retry loop: [`execute_with_context`],
 /// inside a write scope of its own when it is a write that reads first
 /// and no enclosing write scope (a CTE-fed write's) already holds the
@@ -26211,6 +26233,59 @@ async fn execute_query_rows_body(
                     return result;
                 }
             }
+        }
+
+        // `SELECT MIN(c)` or `SELECT MAX(c)` and nothing else: the answer is
+        // in the first row by `c`, or the last, so only that row is read
+        // (`ORDER BY c [DESC] LIMIT 1`, which an index over `c` answers from
+        // its end, `index::ordered`) and folded as every row would have
+        // been. Read in full, the least key of a table cost a scan of it.
+        //
+        // Only for a column that cannot be NULL and whose sort order is its
+        // order as a number (`ordered::orders_as_sorted`): a NULL sorts
+        // above every value, so the last row by a nullable column may hold
+        // one, which `MAX` must not answer with.
+        if let Some((field, greatest)) = crate::core::rql::aggregate::extremum_only(&plan)
+            && extremum_rows_on()
+            && !crate::core::rql::aggregate::cluster_fold_pending()
+            && schema.json_columns.is_empty()
+            && crate::core::index::ordered::orders_as_sorted(&field.db_type)
+            && crate::core::rql::nullable::flag_field(&field.name, &schema.fields).is_none()
+            && schema.fields.iter().any(|f| !f.is_deleted && f.write_order == field.write_order && f.name == field.name)
+        {
+            let fetch = crate::core::rql::join::fetch_for(std::slice::from_ref(field), &schema.fields);
+            let order = if greatest { format!("{} DESC", field.name) } else { field.name.clone() };
+            return match source
+                .query_rows(
+                    &query_row.where_clause,
+                    &schema.fields.to_vec(),
+                    query_row.query_row_fetch,
+                    fetch,
+                    Some(1),
+                    Some(order),
+                    tx,
+                )
+                .await
+            {
+                Ok(rows) => match crate::core::rql::aggregate::fold(&plan, &rows) {
+                    Ok(folded) => {
+                        EXTREMUM_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let mut result = vec![2u8];
+                        for row in &folded {
+                            row.extend_serialized(&mut result);
+                        }
+                        result
+                    }
+                    Err(e) => {
+                        error!("Aggregate failed: {}", e);
+                        ddl_error(&e)
+                    }
+                },
+                Err(e) => {
+                    error!("Failed to execute query: {}", e);
+                    ddl_error(&e.to_string())
+                }
+            };
         }
 
         // The fold has to see the `__null_` companions of every column
