@@ -3876,9 +3876,14 @@ struct PreparedLearned {
     classes: Vec<u8>,
     fields: Option<LearnedFields>,
     scales: Option<LearnedScales>,
-    /// Watched executions that could not teach anything (repeated values, a
-    /// literal seen twice). Past a few, the statement stops being watched.
-    misses: u8,
+    /// Per value, whether it is pinned: it held the same literal on both
+    /// verifying executions (a constant of the statement, `AND status <>
+    /// 'gone'`, which a text template reads as a value like any other), so
+    /// nothing showed where another literal would go. The parse answers
+    /// only executions that bring that same literal (`literals`) there; one
+    /// that brings another is watched, and unpins the value if the template
+    /// places it right. Empty when no value is pinned.
+    pinned: Vec<bool>,
     /// A run with exactly these literals made exactly this parse again: the
     /// same statement text, so its parse is the same function of the same
     /// schema, as a statement with no values at all is cached on. A
@@ -7894,6 +7899,14 @@ fn watch_step(
     match &*prepared {
         PreparedSelect::Ineligible => WatchStep::Text,
         PreparedSelect::Ready(l) => match (literals, classes) {
+            // A pinned value that comes as another literal: watched, to
+            // learn whether the template places it (`learn_into`).
+            (Some(lits), Some(cls))
+                if *cls == l.classes
+                    && l.pinned.iter().zip(lits.iter().zip(&l.literals)).any(|(pin, (now, first))| *pin && now != first) =>
+            {
+                WatchStep::Watch
+            }
             (Some(lits), Some(cls)) if *cls == l.classes => {
                 let mut query_row = l.query_row.clone();
                 query_row.where_clause = l.template.render(lits);
@@ -8194,7 +8207,7 @@ fn learn_into(
                 classes,
                 fields: fields.map(Into::into),
                 scales: scales.map(Into::into),
-                misses: 0,
+                pinned: Vec::new(),
                 exact: false,
                 route: None,
                 index: LearnedIndex::None,
@@ -8236,16 +8249,7 @@ fn learn_into(
             }
         }
         PreparedSelect::Candidate(mut l) => {
-            if literals.iter().zip(&l.literals).any(|(a, b)| a == b) {
-                // A value the same as last time checks nothing about where it
-                // goes. Give up watching after a few.
-                l.misses += 1;
-                if l.misses > 8 {
-                    PreparedSelect::Ineligible
-                } else {
-                    PreparedSelect::Candidate(l)
-                }
-            } else if l.table_name == table_name
+            if l.table_name == table_name
                 && l.shape_epoch == shape_epoch
                 && l.shape == shape
                 && l.fields.as_deref() == fields.as_deref()
@@ -8253,6 +8257,15 @@ fn learn_into(
                 && l.classes == classes
                 && l.template.render(&literals) == query_row.where_clause
             {
+                // A value the same as last time shows nothing about where
+                // another would go, so it is pinned: the parse answers only
+                // that literal there, which is the text both executions
+                // made. (Such a statement used to be watched nine times and
+                // then run as text for good, and a filter with any constant
+                // in it, `id = 7 AND status <> 'gone'`, is one: its
+                // template reads the constant as a value.)
+                let same: Vec<bool> = literals.iter().zip(&l.literals).map(|(a, b)| a == b).collect();
+                l.pinned = if same.iter().any(|s| *s) { same } else { Vec::new() };
                 l.route = learn_route(database, &l, &columns, &literals);
                 l.index = match &l.route {
                     Some(_) => LearnedIndex::None,
@@ -8265,6 +8278,28 @@ fn learn_into(
             } else {
                 // The text path made something the template would not have:
                 // a value rewritten by what it holds. Text path for good.
+                PreparedSelect::Ineligible
+            }
+        }
+        // Watched again because a pinned value came as another literal
+        // (`watch_step`): the template placed it right, so it is a value
+        // like the rest from here on; or it did not, and the text answers.
+        PreparedSelect::Ready(mut l) => {
+            if l.table_name == table_name
+                && l.shape_epoch == shape_epoch
+                && l.shape == shape
+                && l.fields.as_deref() == fields.as_deref()
+                && l.scales.as_deref() == scales.as_deref()
+                && l.classes == classes
+                && l.template.render(&literals) == query_row.where_clause
+            {
+                for (pin, (now, first)) in l.pinned.iter_mut().zip(literals.iter().zip(&l.literals)) {
+                    if *pin && now != first {
+                        *pin = false;
+                    }
+                }
+                PreparedSelect::Ready(l)
+            } else {
                 PreparedSelect::Ineligible
             }
         }
