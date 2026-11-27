@@ -1009,3 +1009,64 @@ async fn an_unordered_limit_reads_its_lowest_candidates_first() {
     assert!(LIMIT_WINDOWS.load(Ordering::Relaxed) > before, "the probe was not answered from its first candidates");
     set_text_shapes(true);
 }
+
+/// A join's page ordered by its first relation's unique key reads that
+/// relation a page at a time, and answers as the whole join does: with the
+/// join dropping rows (so the page needs more of them), with an outer join,
+/// an OFFSET, either direction, more keys, and for the statements that must
+/// read the whole join.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joins_page_reads_its_first_relation_a_page_at_a_time() {
+    use rasterizeddb_core::core::rql::executor::{JOIN_PAGES, set_join_pages};
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    set_text_shapes(false);
+    run(&mut conn, "CREATE TABLE jo (id BIGINT PRIMARY KEY, item BIGINT NOT NULL, amount BIGINT NOT NULL, tag TEXT)").await;
+    run(&mut conn, "CREATE TABLE ji (id BIGINT PRIMARY KEY, name TEXT NOT NULL, kind BIGINT NOT NULL)").await;
+    // A key declared for the table, not on its column.
+    run(&mut conn, "CREATE TABLE jt (id BIGINT NOT NULL, item BIGINT NOT NULL, PRIMARY KEY (id))").await;
+    run(&mut conn, "INSERT INTO jt SELECT id, item FROM jo WHERE id <= 900").await;
+    // 3000 orders; items 1..=200, of which only every tenth is of kind 7.
+    for chunk in (1..=3000).collect::<Vec<i64>>().chunks(500) {
+        let values: Vec<String> = chunk.iter().map(|i| format!("({i}, {}, {}, 't{}')", (i * 37) % 260 + 1, i % 13, i % 4)).collect();
+        run(&mut conn, &format!("INSERT INTO jo VALUES {}", values.join(", "))).await;
+    }
+    let values: Vec<String> = (1..=200).map(|i| format!("({i}, 'item {i}', {})", if i % 10 == 0 { 7 } else { i % 5 })).collect();
+    run(&mut conn, &format!("INSERT INTO ji VALUES {}", values.join(", "))).await;
+
+    for (sql, paged) in [
+        ("SELECT o.id, i.name FROM jo o JOIN ji i ON i.id = o.item WHERE o.id > 100 ORDER BY o.id LIMIT 10", true),
+        ("SELECT o.id, i.name FROM jo o JOIN ji i ON i.id = o.item ORDER BY o.id DESC LIMIT 7", true),
+        ("SELECT o.id, i.name FROM jo o JOIN ji i ON i.id = o.item ORDER BY o.id LIMIT 5 OFFSET 12", true),
+        // The join keeps one row in thirty: the page needs many of them.
+        ("SELECT o.id, i.kind FROM jo o JOIN ji i ON i.id = o.item WHERE i.kind = 7 ORDER BY o.id LIMIT 10", true),
+        ("SELECT o.id, i.kind FROM jo o JOIN ji i ON i.id = o.item WHERE i.kind = 7 AND o.amount = 3 ORDER BY o.id DESC LIMIT 4", true),
+        // Fewer rows in all than the page asks for.
+        ("SELECT o.id, i.name FROM jo o JOIN ji i ON i.id = o.item WHERE o.id > 2990 ORDER BY o.id LIMIT 50", true),
+        ("SELECT o.id, i.name FROM jo o JOIN ji i ON i.id = o.item WHERE i.kind = 99 ORDER BY o.id LIMIT 5", true),
+        // An outer join keeps every first-relation row; more keys after the first.
+        ("SELECT o.id, i.name FROM jo o LEFT JOIN ji i ON i.id = o.item WHERE o.id >= 40 ORDER BY o.id LIMIT 9", true),
+        ("SELECT o.id, i.name, o.amount FROM jo o JOIN ji i ON i.id = o.item ORDER BY o.id, i.name LIMIT 6", true),
+        ("SELECT t.id, i.name FROM jt t JOIN ji i ON i.id = t.item WHERE t.id > 5 ORDER BY t.id LIMIT 8", true),
+        // The whole join: ordered by the other relation, by a column that
+        // repeats, no limit, an aggregate, DISTINCT, the first relation on
+        // the side an outer join pads.
+        ("SELECT o.id, i.name FROM jo o JOIN ji i ON i.id = o.item ORDER BY i.id, o.id LIMIT 5", false),
+        ("SELECT o.id, o.amount FROM jo o JOIN ji i ON i.id = o.item ORDER BY o.amount, o.id LIMIT 5", false),
+        ("SELECT o.id FROM jo o JOIN ji i ON i.id = o.item WHERE o.id < 20 ORDER BY o.id", false),
+        ("SELECT COUNT(*) FROM jo o JOIN ji i ON i.id = o.item WHERE o.id < 500", false),
+        ("SELECT DISTINCT o.amount FROM jo o JOIN ji i ON i.id = o.item ORDER BY o.amount LIMIT 3", false),
+        ("SELECT o.id, i.id FROM jo o RIGHT JOIN ji i ON i.id = o.item ORDER BY o.id LIMIT 5", false),
+    ] {
+        set_join_pages(false);
+        let want = simple(&mut conn, sql).await;
+        set_join_pages(true);
+        let before = JOIN_PAGES.load(Ordering::Relaxed);
+        let got = simple(&mut conn, sql).await;
+        assert_eq!(got, want, "{sql}");
+        assert!(want.is_ok(), "{sql}: {want:?}");
+        assert_eq!(JOIN_PAGES.load(Ordering::Relaxed) > before, paged, "{sql}");
+    }
+    set_text_shapes(true);
+}
