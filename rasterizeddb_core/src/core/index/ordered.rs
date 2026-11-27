@@ -101,6 +101,17 @@ pub fn orders_as_sorted(ty: &DbType) -> bool {
     )
 }
 
+/// Whether an index over a column of this type, at this place in its key,
+/// can be walked in the column's sort order: the numbers of
+/// [`orders_as_sorted`] anywhere, and text where it ends the key. Text sorts
+/// by its bytes (`compare_bytes_as_type`), which is how a key's last column
+/// holds it; ahead of other columns it is escaped and terminated, the same
+/// order, but then one value's keys are not found by a fixed width, so it is
+/// left to the ordinary plan there.
+fn walkable(ty: &DbType, ends_the_key: bool) -> bool {
+    orders_as_sorted(ty) || (*ty == DbType::STRING && ends_the_key)
+}
+
 /// The bytes a column of one of [`orders_as_sorted`]'s types takes in a key.
 fn ordered_width(ty: &DbType) -> usize {
     match ty {
@@ -118,8 +129,10 @@ pub struct OrderedPlan {
     hi: Option<(Vec<u8>, bool)>,
     /// How many leading bytes of a key hold the columns fixed in front of
     /// the ordered one and the ordered one itself: two keys that agree on
-    /// them hold the same value of the ordered column.
-    ordered_len: usize,
+    /// them hold the same value of the ordered column. `None` when the
+    /// ordered column ends the key and has no fixed width (text): the whole
+    /// key is then its value, and every key another.
+    ordered_len: Option<usize>,
     /// Whether the range is all the index-readable part of the `WHERE`:
     /// every predicate the clause yielded fixed a column in front of the
     /// ordered one or bounded the ordered one. When false, another index may
@@ -169,7 +182,7 @@ impl TableIndexes {
             // A disjunction fixes nothing every row shares.
             Some(MaskExpr::Or(_)) => other_terms = true,
         }
-        let order_type = self.type_of(fields, order_column).filter(orders_as_sorted)?;
+        let order_type = self.type_of(fields, order_column)?;
         let eq_of = |wo: u32| preds.iter().find(|p| p.write_order == wo && p.op == SargOp::Eq);
 
         let mut best: Option<(usize, OrderedPlan)> = None;
@@ -183,7 +196,7 @@ impl TableIndexes {
             }
             let n = index.columns.len();
             let Some(k) = index.columns.iter().position(|(wo, _)| *wo == order_column) else { continue };
-            if index.columns[k].1 != order_type {
+            if index.columns[k].1 != order_type || !walkable(&order_type, k + 1 == n) {
                 continue;
             }
             let mut prefix = Vec::new();
@@ -211,7 +224,7 @@ impl TableIndexes {
                     unread = true;
                 }
             }
-            let ordered_len = range.prefix.len() + ordered_width(&order_type);
+            let ordered_len = orders_as_sorted(&order_type).then(|| range.prefix.len() + ordered_width(&order_type));
             best = Some((
                 k,
                 OrderedPlan { index: index.clone(), lo: range.lo, hi: range.hi, ordered_len, whole_clause: !unread },
@@ -262,7 +275,10 @@ impl OrderedPlan {
         macro_rules! walk {
             ($entries:expr) => {
                 for (key, listed) in $entries {
-                    let value = key.get(..ordered_len);
+                    let value = match ordered_len {
+                        Some(len) => key.get(..len),
+                        None => Some(key.as_slice()),
+                    };
                     if slots.len() >= want && value.is_some() && value != last {
                         exhausted = false;
                         break;
@@ -366,6 +382,36 @@ mod tests {
         assert!(!w.exhausted);
         let w = plan.window(true, 6).unwrap();
         assert!(w.exhausted && w.slots.len() == 6);
+    }
+
+    /// Text that ends a key is walked a key at a time; text ahead of another
+    /// column is not walked.
+    #[test]
+    fn text_is_walked_only_where_it_ends_the_key() {
+        let fields = vec![field("a", 0, DbType::I64), field("s", 1, DbType::STRING)];
+        let decl = |name: &str, columns: Vec<u32>| IndexDecl { name: name.into(), method: Method::BTree, unique: false, columns, is_deleted: false };
+        let last = LiveIndex::new(decl("as", vec![0, 1]), vec![(0, DbType::I64), (1, DbType::STRING)], false);
+        let first = LiveIndex::new(decl("sa", vec![1, 0]), vec![(1, DbType::STRING), (0, DbType::I64)], false);
+        let ticket = test_mint();
+        for (a, text, slot) in [(1i64, "b", 3u64), (1, "a", 4), (1, "ab", 5), (1, "", 6), (2, "a", 7), (1, "a", 8)] {
+            let mut key = Vec::new();
+            key::encode_ordered(&DbType::I64, &a.to_le_bytes(), false, &mut key).unwrap();
+            key::encode_ordered(&DbType::STRING, text.as_bytes(), true, &mut key).unwrap();
+            last.insert(Proof::from(&ticket), slot, Some(KeyBuf::from_vec(key)));
+        }
+        let indexes = TableIndexes::new(vec![Arc::new(last), Arc::new(first)]);
+        // Ordered by `s` with nothing fixed: only `sa` leads with it, and there it does not end the key.
+        assert!(indexes.ordered_plan(None, &fields, 1).is_none());
+        let plan = indexes.ordered_plan(Some(&eq(0, 1)), &fields, 1).expect("a plan");
+        // "" < "a" (two rows) < "ab" < "b".
+        assert_eq!(plan.window(false, 1).unwrap().slots, vec![6]);
+        let mut w = plan.window(false, 2).unwrap();
+        w.slots.sort_unstable();
+        assert_eq!(w.slots, vec![4, 6, 8]);
+        assert_eq!(plan.window(true, 1).unwrap().slots, vec![3]);
+        let w = plan.window(true, 2).unwrap();
+        assert_eq!(w.slots, vec![3, 5]);
+        assert!(!w.exhausted);
     }
 
     #[test]

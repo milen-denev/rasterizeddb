@@ -727,6 +727,17 @@ unsafe impl<S: StorageIO> Sync for Table<S> {}
 /// instance number this counter also hands out, appended to the cache scope
 /// ([`instance_scope`]): two instances never share a scope, whatever their
 /// generations.
+/// What [`Table::ordered_window_rows`] made of an ordered, limited read.
+enum Ordered {
+    /// Its rows, read from an index in order.
+    Rows(Vec<Row>),
+    /// Not read so; the ordinary plan answers.
+    Declined,
+    /// Not read so, and these are the clause's candidates
+    /// (`Table::candidates_for`'s answer), worked out on the way.
+    Candidates(Option<Arc<CandidateBitmap>>),
+}
+
 /// Whether a `DELETE` naming its row by a unique key runs under the shared
 /// write lock and its key's stripe (`Table::delete_rows_locked`). On unless
 /// `RDB_POINT_DELETES=0` at start (for A/B) or a test turns it off.
@@ -4664,8 +4675,9 @@ impl<S: StorageIO> Table<S> {
 
     /// `ORDER BY … LIMIT` answered by reading an index in the order asked
     /// for (`index::ordered`), or `Ok(None)` when the ordinary plan must
-    /// answer: no limit or order, a first key that is nullable or of a type
-    /// whose index order is not its sort order, no in-memory B-tree keyed by
+    /// answer: no limit or order, a first key that is nullable and read
+    /// descending or of a type whose index order is not its sort order (the
+    /// whole numbers, and text where it ends a key), no in-memory B-tree keyed by
     /// columns the clause fixes and then by that key, or an answer the
     /// windows did not reach within the candidate cap.
     ///
@@ -4690,44 +4702,60 @@ impl<S: StorageIO> Table<S> {
         limit: Option<u64>,
         order_by: &Option<String>,
         visibility: &Visibility,
-    ) -> Result<Option<Vec<Row>>> {
+    ) -> Result<Ordered> {
         use crate::core::index::ordered;
-        let Some(wanted) = limit.filter(|l| *l > 0) else { return Ok(None) };
-        let Some(spec) = order_by.as_deref() else { return Ok(None) };
-        if !ordered::enabled() || self.gate.loads().loading() {
-            return Ok(None);
+        // The clause's own candidates, once they were worked out here: a
+        // caller this declines to has no need to work them out again.
+        let mut known: Option<Option<Arc<CandidateBitmap>>> = None;
+        fn declined(known: Option<Option<Arc<CandidateBitmap>>>) -> Ordered {
+            match known {
+                Some(candidates) => Ordered::Candidates(candidates),
+                None => Ordered::Declined,
+            }
         }
-        let Some(indexes) = d.indexes.as_ref().filter(|i| i.is_ready()) else { return Ok(None) };
+        let Some(wanted) = limit.filter(|l| *l > 0) else { return Ok(declined(known)) };
+        let Some(spec) = order_by.as_deref() else { return Ok(declined(known)) };
+        if !ordered::enabled() || self.gate.loads().loading() {
+            return Ok(declined(known));
+        }
+        let Some(indexes) = d.indexes.as_ref().filter(|i| i.is_ready()) else { return Ok(declined(known)) };
         let fields = &self.schema.fields;
         // The first key decides which rows a window may leave out; the keys
         // after it only order rows that tie on it, which a window never
         // splits.
         let Some((name, descending)) = crate::core::rql::order_by::parse_spec(spec).into_iter().next() else {
-            return Ok(None);
+            return Ok(declined(known));
         };
         let Some(field) = fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&name)) else {
-            return Ok(None);
+            return Ok(declined(known));
         };
-        // A nullable key's NULLs sort above every value and are keyed as
-        // whatever their stored bytes read as: not an order to walk.
-        if crate::core::rql::nullable::flag_field(&name, fields).is_some() || !ordered::orders_as_sorted(&field.db_type) {
-            return Ok(None);
+        // A nullable key's NULLs sort above every value, and the index keys
+        // them as whatever their stored bytes read as. Ascending, that
+        // costs nothing but a check: a page whose last row holds a value
+        // holds only values, and every row outside the window holds a
+        // greater one or a NULL, both after it. Descending, the NULLs come
+        // first and the index does not say where they are.
+        let null_flag = crate::core::rql::nullable::flag_field(&name, fields).map(|f| f.write_order);
+        if (null_flag.is_some() && descending)
+            || !(ordered::orders_as_sorted(&field.db_type) || field.db_type == DbType::STRING)
+        {
+            return Ok(declined(known));
         }
         let n_slots = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
         if n_slots == 0 {
-            return Ok(None);
+            return Ok(declined(known));
         }
         let expr = if query.trim().is_empty() {
             None
         } else {
             let Ok(tokens) = crate::core::tokenizer::query_tokenizer::try_tokenize(query, fields) else {
-                return Ok(None);
+                return Ok(declined(known));
             };
             if tokens.is_empty() {
                 None
             } else {
                 if sarg::clause_tokens_are_constant_false(query, &tokens) {
-                    return Ok(None);
+                    return Ok(declined(known));
                 }
                 let scales = self.decimal_scales();
                 let resolve = |document: u32, steps: &[crate::core::jsonb::Step]| indexes.path_column(document, steps);
@@ -4735,14 +4763,16 @@ impl<S: StorageIO> Table<S> {
             }
         };
         let Some(plan) = indexes.ordered_plan(expr.as_ref(), fields, field.write_order as u32) else {
-            return Ok(None);
+            return Ok(declined(known));
         };
         let mut cap = crate::core::index::candidate_cap(n_slots);
         if !plan.whole_clause {
             // Another index may name the rows outright (`tag = 5 ORDER BY id`):
             // then its few candidates beat any walk of this one.
-            match self.candidates_for(d, query, limit).await {
-                Some(found) if found.count() <= ordered::NARROW_ENOUGH => return Ok(None),
+            let found = self.candidates_for(d, query, limit).await;
+            known = Some(found.clone());
+            match found {
+                Some(found) if found.count() <= ordered::NARROW_ENOUGH => return Ok(declined(known)),
                 Some(found) => cap = cap.min(found.count() as usize),
                 None => {}
             }
@@ -4750,14 +4780,14 @@ impl<S: StorageIO> Table<S> {
         let mut want = (wanted as usize).saturating_mul(2).max(ordered::FIRST_WINDOW);
         loop {
             if want > cap {
-                return Ok(None);
+                return Ok(declined(known));
             }
-            let Some(window) = plan.window(descending, want) else { return Ok(None) };
+            let Some(window) = plan.window(descending, want) else { return Ok(declined(known)) };
             // One value of the ordered column held by a large part of the
             // table (`ORDER BY status`): a window cannot end inside it, so
             // this is no shorter than the ordinary read.
             if window.slots.len() > cap {
-                return Ok(None);
+                return Ok(declined(known));
             }
             let exhausted = window.exhausted;
             let mut slots = window.slots;
@@ -4783,9 +4813,28 @@ impl<S: StorageIO> Table<S> {
                     visibility.clone(),
                 )
                 .await?;
-            if exhausted || rows.len() as u64 >= wanted {
+            // Whether the page is full of rows that hold a value: for a
+            // nullable key, read off the last row's NULL flag (the sort
+            // read it from the same column). A row that does not carry the
+            // flag cannot say, and the ordinary plan answers.
+            let full = rows.len() as u64 >= wanted
+                && match null_flag {
+                    None => true,
+                    Some(flag) => {
+                        let Some(holds_null) = rows.last().and_then(|row| {
+                            row.columns
+                                .iter()
+                                .find(|c| c.schema_id as u64 == flag)
+                                .map(|c| c.data.into_slice().first().is_some_and(|byte| *byte != 0))
+                        }) else {
+                            return Ok(declined(known));
+                        };
+                        !holds_null
+                    }
+                };
+            if exhausted || full {
                 ordered::ANSWERED.fetch_add(1, AtomicOrdering::Relaxed);
-                return Ok(Some(rows));
+                return Ok(Ordered::Rows(rows));
             }
             want = want.saturating_mul(ordered::WINDOW_GROWTH);
         }
@@ -5680,9 +5729,9 @@ impl<S: StorageIO> Table<S> {
         // Read from an index in the statement's order when one holds it
         // (`ordered_window_rows`). Boxed: taken by few statements, and held
         // inline it would be part of every read's future.
-        if order_by.is_some()
-            && limit.is_some()
-            && let Some(rows) = Box::pin(self.ordered_window_rows(
+        let mut known = None;
+        if order_by.is_some() && limit.is_some() {
+            match Box::pin(self.ordered_window_rows(
                 d,
                 query,
                 schema_fields,
@@ -5693,12 +5742,17 @@ impl<S: StorageIO> Table<S> {
                 &visibility,
             ))
             .await?
-        {
-            return Ok(rows);
+            {
+                Ordered::Rows(rows) => return Ok(rows),
+                Ordered::Candidates(candidates) => known = Some(candidates),
+                Ordered::Declined => {}
+            }
         }
 
-        let base_candidates =
-            self.candidates_unless_cached(d, query, limit, cache_generation, order_by.is_some()).await;
+        let base_candidates = match known {
+            Some(candidates) => candidates,
+            None => self.candidates_unless_cached(d, query, limit, cache_generation, order_by.is_some()).await,
+        };
         let n_slots = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
 
         // `ORDER BY` on a column that already ascends with slot position does
@@ -5960,9 +6014,9 @@ impl<S: StorageIO> Table<S> {
         // As the row-mode read: `ORDER BY … LIMIT` from an index in order.
         // An ordered read is row mode's either way (`process_into_bytes`),
         // serialized at the end, and may hold more than the requested columns.
-        if order_by.is_some()
-            && limit.is_some()
-            && let Some(rows) = Box::pin(self.ordered_window_rows(
+        let mut known = None;
+        if order_by.is_some() && limit.is_some() {
+            match Box::pin(self.ordered_window_rows(
                 d,
                 query,
                 schema_fields,
@@ -5973,16 +6027,20 @@ impl<S: StorageIO> Table<S> {
                 &visibility,
             ))
             .await?
-        {
-            return Ok((crate::core::row::row::rows_into_vec(rows), true));
+            {
+                Ordered::Rows(rows) => return Ok((crate::core::row::row::rows_into_vec(rows), true)),
+                Ordered::Candidates(candidates) => known = Some(candidates),
+                Ordered::Declined => {}
+            }
         }
 
         let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone())
             .await
             .unwrap();
-        iterator.set_candidates(
-            self.candidates_unless_cached(d, query, limit, cache_generation, order_by.is_some()).await,
-        );
+        iterator.set_candidates(match known {
+            Some(candidates) => candidates,
+            None => self.candidates_unless_cached(d, query, limit, cache_generation, order_by.is_some()).await,
+        });
 
         let (bytes, overfetched) = self
             .concurrent_processor
