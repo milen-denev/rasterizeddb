@@ -5206,6 +5206,10 @@ mod value_free_shape_tests {
             "SELECT a FROM t WHERE s = 'no $1 here' AND id = $1",
             "SELECT a FROM t -- $1 in a comment\nWHERE id = $1",
             "SELECT a FROM t WHERE id = $1 FOR UPDATE",
+            // Grouping parentheses in the filter, as a query builder writes.
+            "SELECT a FROM t WHERE (s = $1) AND (id = $2) LIMIT 1",
+            "SELECT a FROM t WHERE ((s = $1) AND (id = $2)) AND (v > $3)",
+            "SELECT a FROM t WHERE NOT (s = $1) OR ( id = $2 )",
         ] {
             assert_eq!(value_free_shape(sql), Some(ValueFreeShape::SameShape), "{sql}");
         }
@@ -5225,6 +5229,15 @@ mod value_free_shape_tests {
             "WITH c AS (SELECT 1) SELECT * FROM c WHERE x = $1",
             "SELECT a FROM t WHERE b = $tag$x$tag$ AND id = $1",
             "SELECT a FROM t WHERE s = E'\\' , (' AND id = $1",
+            // Parentheses that are not the filter's grouping.
+            "SELECT a FROM t WHERE (id = $1) AND x IN (SELECT y FROM u)",
+            "SELECT a FROM t WHERE (id IN ($1, $2))",
+            "SELECT a FROM t WHERE (id = abs($1))",
+            "SELECT a FROM t WHERE id = ($1)",
+            "SELECT a FROM t JOIN u ON (u.x = $1) WHERE t.k = 1",
+            "SELECT a FROM t WHERE k = 1 GROUP BY a HAVING (count(*) > $1)",
+            "SELECT a FROM t WHERE k = 1 ORDER BY a LIMIT ($1)",
+            "SELECT (a = $1) FROM t WHERE k = 1",
         ] {
             assert_eq!(value_free_shape(sql), None, "{sql}");
         }
@@ -5289,8 +5302,23 @@ fn value_free_shape(sql: &str) -> Option<ValueFreeShape> {
     let mut placeholders_ok = true;
     let mut set_op = false;
     let mut returning = false;
+    // Grouping parentheses of the top-level filter (`WHERE (a = $1) AND
+    // (b = $2)`, as a query builder writes every conjunct): a placeholder in
+    // one stands in the filter as surely as one outside, and reaches no
+    // column. One entry per open parenthesis: whether it is such a group,
+    // which is one opened in the filter directly after `WHERE`, `AND`, `OR`,
+    // `NOT` or another group's opening. Anything else in parentheses (an
+    // `IN` list, a call's arguments, a subquery) is not, as before.
+    let mut groups: smallvec::SmallVec<[bool; 8]> = smallvec::SmallVec::new();
+    let mut seen_where = false;
+    let mut before = BeforeParen::Other;
+    let mut grouped_placeholder = false;
+    let mut nested_select = false;
     while i < bytes.len() {
         let c = bytes[i];
+        if !c.is_ascii_whitespace() && !matches!(c, b'(' | b'_') && !c.is_ascii_alphabetic() {
+            before = BeforeParen::Other;
+        }
         match c {
             b'\'' | b'"' => {
                 i += 1;
@@ -5314,19 +5342,25 @@ fn value_free_shape(sql: &str) -> Option<ValueFreeShape> {
             // A dollar-quoted body is not read; nor is anything after one.
             b'$' if bytes.get(i + 1).is_some_and(|d| !d.is_ascii_digit()) => return None,
             b'$' => {
-                if depth != 0 || !seen_from {
+                let grouped = depth != 0 && groups.last() == Some(&true);
+                if (depth != 0 && !grouped) || !seen_from {
                     placeholders_ok = false;
                 }
+                grouped_placeholder |= grouped;
                 i += 1;
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
             }
             b'(' => {
+                let within = depth == 0 || groups.last() == Some(&true);
+                groups.push(seen_where && within && matches!(before, BeforeParen::Connective | BeforeParen::Open));
+                before = BeforeParen::Open;
                 depth += 1;
                 i += 1;
             }
             b')' => {
+                groups.pop();
                 depth -= 1;
                 i += 1;
             }
@@ -5336,8 +5370,16 @@ fn value_free_shape(sql: &str) -> Option<ValueFreeShape> {
                     i += 1;
                 }
                 let word = &sql[start..i];
+                before = if ["WHERE", "AND", "OR", "NOT"].iter().any(|k| word.eq_ignore_ascii_case(k)) {
+                    BeforeParen::Connective
+                } else {
+                    BeforeParen::Other
+                };
                 if word.eq_ignore_ascii_case("RETURNING") {
                     returning = true;
+                }
+                if depth != 0 && ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|k| word.eq_ignore_ascii_case(k)) {
+                    nested_select = true;
                 }
                 if depth == 0 {
                     if first.is_none() {
@@ -5348,6 +5390,16 @@ fn value_free_shape(sql: &str) -> Option<ValueFreeShape> {
                         seen_from = true;
                     } else if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|k| word.eq_ignore_ascii_case(k)) {
                         set_op = true;
+                    } else if seen_from {
+                        // The filter runs from `WHERE` to the next clause.
+                        if word.eq_ignore_ascii_case("WHERE") {
+                            seen_where = true;
+                        } else if ["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]
+                            .iter()
+                            .any(|k| word.eq_ignore_ascii_case(k))
+                        {
+                            seen_where = false;
+                        }
                     }
                 }
             }
@@ -5358,8 +5410,24 @@ fn value_free_shape(sql: &str) -> Option<ValueFreeShape> {
     if ["INSERT", "UPDATE", "DELETE"].iter().any(|k| first.eq_ignore_ascii_case(k)) {
         return (!returning).then_some(ValueFreeShape::NoRows);
     }
+    // A grouped placeholder beside a subquery anywhere in parentheses: not
+    // told apart here, so not vouched for.
+    if grouped_placeholder && nested_select {
+        return None;
+    }
     (first.eq_ignore_ascii_case("SELECT") && seen_from && placeholders_ok && !set_op && !returning && depth == 0)
         .then_some(ValueFreeShape::SameShape)
+}
+
+/// What stood before an opening parenthesis, for telling a grouping one
+/// (`WHERE (a = 1) AND ((b = 2) OR (c = 3))`) from a list's or a call's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BeforeParen {
+    /// `WHERE`, `AND`, `OR` or `NOT`.
+    Connective,
+    /// Another opening parenthesis.
+    Open,
+    Other,
 }
 
 fn has_placeholder(sql: &str) -> bool {
@@ -7631,18 +7699,33 @@ fn text_template(stmt: &str) -> Option<(String, Vec<String>)> {
     let mut depth = 0i32;
     // Inside the top-level `WHERE` clause.
     let mut in_where = false;
+    // The filter's grouping parentheses, as `value_free_shape` reads them: a
+    // literal inside one is a value of the filter like one outside.
+    let mut groups: smallvec::SmallVec<[bool; 8]> = smallvec::SmallVec::new();
+    let mut before = BeforeParen::Other;
+    let mut grouped_literal = false;
+    let mut nested_select = false;
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     while i < b.len() {
+        if !b[i].is_ascii_whitespace() && b[i] != b'(' && !(b[i].is_ascii_alphabetic() || b[i] == b'_') {
+            before = BeforeParen::Other;
+        }
+        // Whether a literal here is one of the filter's values.
+        let in_filter = in_where && (depth == 0 || groups.last() == Some(&true));
         match b[i] {
             // Comments: an engine reading the text strips them, and a quote
             // in one must not start a string here.
             b'-' if b.get(i + 1) == Some(&b'-') => return None,
             b'/' if b.get(i + 1) == Some(&b'*') => return None,
             b'(' => {
+                let within = depth == 0 || groups.last() == Some(&true);
+                groups.push(in_where && within && matches!(before, BeforeParen::Connective | BeforeParen::Open));
+                before = BeforeParen::Open;
                 depth += 1;
                 i += 1;
             }
             b')' => {
+                groups.pop();
                 depth -= 1;
                 i += 1;
             }
@@ -7677,7 +7760,8 @@ fn text_template(stmt: &str) -> Option<(String, Vec<String>)> {
                 }
                 // A prefix letter (`E'…'`, `B'…'`) makes it another literal.
                 let prefixed = start > 0 && ident(b[start - 1]);
-                if in_where && depth == 0 && plain && !prefixed {
+                if in_filter && plain && !prefixed {
+                    grouped_literal |= depth != 0;
                     out.push_str(&text[copied..start]);
                     literals.push(text[start..i].to_string());
                     out.push('$');
@@ -7701,7 +7785,8 @@ fn text_template(stmt: &str) -> Option<(String, Vec<String>)> {
                 // A signed number is rewritten by the text path (`k = -1`
                 // becomes `k = - 1`), so it is no value a template can carry.
                 let signed = text[..start].trim_end().ends_with(['-', '+']);
-                if in_where && depth == 0 && !signed && crate::core::rql::prepared::literal_class(literal) == Some(0) {
+                if in_filter && !signed && crate::core::rql::prepared::literal_class(literal) == Some(0) {
+                    grouped_literal |= depth != 0;
                     out.push_str(&text[copied..start]);
                     literals.push(literal.to_string());
                     out.push('$');
@@ -7713,6 +7798,17 @@ fn text_template(stmt: &str) -> Option<(String, Vec<String>)> {
                 let start = i;
                 while i < b.len() && ident(b[i]) {
                     i += 1;
+                }
+                {
+                    let word = &text[start..i];
+                    before = if ["WHERE", "AND", "OR", "NOT"].iter().any(|k| word.eq_ignore_ascii_case(k)) {
+                        BeforeParen::Connective
+                    } else {
+                        BeforeParen::Other
+                    };
+                    if depth != 0 && ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|k| word.eq_ignore_ascii_case(k)) {
+                        nested_select = true;
+                    }
                 }
                 if depth == 0 {
                     let word = &text[start..i];
@@ -7739,7 +7835,7 @@ fn text_template(stmt: &str) -> Option<(String, Vec<String>)> {
             _ => i += 1,
         }
     }
-    if literals.is_empty() {
+    if literals.is_empty() || (grouped_literal && nested_select) {
         return None;
     }
     out.push_str(&text[copied..]);
@@ -18873,6 +18969,35 @@ mod text_template_tests {
             t("SELECT 7, 'k' FROM t WHERE a = 1 ORDER BY a LIMIT 10"),
             Some(("SELECT 7, 'k' FROM t WHERE a = $1 ORDER BY a LIMIT 10".into(), vec!["1".into()]))
         );
+    }
+
+    #[test]
+    fn the_filters_grouping_parentheses_hold_values_too() {
+        // What a query builder writes: every conjunct in parentheses.
+        assert_eq!(
+            t("SELECT a FROM t WHERE (s = 'x') AND (id = 7) LIMIT 1"),
+            Some(("SELECT a FROM t WHERE (s = $1) AND (id = $2) LIMIT 1".into(), vec!["'x'".into(), "7".into()]))
+        );
+        assert_eq!(
+            t("SELECT a FROM t WHERE ((s = 'x') AND (id = 7)) AND NOT (v > 3) OR ( w = 4 )").map(|(s, _)| s).as_deref(),
+            Some("SELECT a FROM t WHERE ((s = $1) AND (id = $2)) AND NOT (v > $3) OR ( w = $4 )")
+        );
+        for (sql, template) in [
+            // A list, a call and an operand in parentheses are not groups,
+            // inside a group or out of one.
+            ("SELECT a FROM t WHERE (id IN (1, 2)) AND (b = 3)", "SELECT a FROM t WHERE (id IN (1, 2)) AND (b = $1)"),
+            ("SELECT a FROM t WHERE (id = abs(1)) AND (b = 3)", "SELECT a FROM t WHERE (id = abs(1)) AND (b = $1)"),
+            ("SELECT a FROM t WHERE (id = (1)) AND (b = 3)", "SELECT a FROM t WHERE (id = (1)) AND (b = $1)"),
+            // Nor are a join condition's, a HAVING's or a LIMIT's.
+            ("SELECT a FROM t JOIN u ON (u.x = 1) WHERE (b = 3)", "SELECT a FROM t JOIN u ON (u.x = 1) WHERE (b = $1)"),
+            ("SELECT a FROM t WHERE (b = 3) GROUP BY a HAVING (count(*) > 1)", "SELECT a FROM t WHERE (b = $1) GROUP BY a HAVING (count(*) > 1)"),
+            ("SELECT a FROM t WHERE (b = 3) LIMIT (5)", "SELECT a FROM t WHERE (b = $1) LIMIT (5)"),
+        ] {
+            assert_eq!(t(sql).map(|(s, _)| s).as_deref(), Some(template), "{sql}");
+        }
+        // A grouped value beside a subquery in parentheses: read as text.
+        assert_eq!(t("SELECT a FROM t WHERE (b = 3) AND (c = (SELECT 1))"), None);
+        assert_eq!(t("SELECT a FROM t WHERE (b = 3) AND x IN (SELECT y FROM u)"), None);
     }
 
     #[test]
