@@ -2000,7 +2000,39 @@ pub async fn substitute_in_subqueries(
             continue;
         }
 
-        let replacement = subquery::exists_to_in(&clause, &outer)?;
+        // The statement may pin the outer column the EXISTS compares
+        // (`WHERE b.id = 7 AND EXISTS (… o.bench_id = b.id)`): then only
+        // inner rows equal to the pin can answer it, and the subquery asks
+        // for one of those (`subquery::exists_to_in_pinned`). Left out, the
+        // subquery listed every value of the inner column, the whole
+        // table's, for a statement that reads one row: 6.3G instructions
+        // against 200k inner rows. Only where the inner column compares with
+        // the literal as it compares with the outer column: a whole number
+        // with an integer column, a plain string with a text or UUID one.
+        let pin = |outer_ref: &str, relation_text: &str, inner_column: &str| -> Option<String> {
+            use crate::core::db_type::DbType;
+            if !exists_pins_on() {
+                return None;
+            }
+            let literal = subquery::pinned_outer_literal(&current, &clause, outer_ref)?;
+            let table = relation_text.split_whitespace().next()?.trim_matches('"');
+            let view = database.schema_view(table)?;
+            let column = inner_column.trim_matches('"');
+            let ty = view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?.db_type.clone();
+            let fits = if literal.starts_with('\'') {
+                matches!(ty, DbType::STRING | DbType::UUID)
+            } else {
+                matches!(
+                    ty,
+                    DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64
+                )
+            };
+            fits.then(|| {
+                EXISTS_PINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                literal
+            })
+        };
+        let replacement = subquery::exists_to_in_pinned(&clause, &outer, &pin)?;
         current = format!(
             "{}{}{}",
             &current[..clause.start],
@@ -9379,6 +9411,29 @@ fn write_reads_first(query: &QueryPurpose) -> bool {
         _ => false,
     }
 }
+
+/// Whether a correlated `EXISTS` takes the pin of its outer column into its
+/// subquery. On unless `RDB_EXISTS_PINS=0` at start (for A/B) or a test turns
+/// it off.
+static EXISTS_PINS_ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+
+fn exists_pins_switch() -> &'static std::sync::atomic::AtomicBool {
+    EXISTS_PINS_ON.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var("RDB_EXISTS_PINS").map_or(true, |v| v != "0"))
+    })
+}
+
+fn exists_pins_on() -> bool {
+    exists_pins_switch().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turns the pinned `EXISTS` subquery on or off for the whole process.
+pub fn set_exists_pins(on: bool) {
+    exists_pins_switch().store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `EXISTS` clauses answered with a pinned subquery. For tests and diagnostics.
+pub static EXISTS_PINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether a lone `MIN` or `MAX` reads only the row that answers it. On
 /// unless `RDB_EXTREMUM_ROWS=0` at start (for A/B) or a test turns it off.
