@@ -80,6 +80,7 @@ async fn ordered_setup(conn: &mut PgConnection, rng: &mut Rng, rows: i64) {
     run(conn, "CREATE INDEX ev_grp_ts ON ev (grp, ts)").await;
     run(conn, "CREATE INDEX ev_small ON ev (small)").await;
     run(conn, "CREATE INDEX ev_opt ON ev (opt)").await;
+    run(conn, "CREATE INDEX ev_grp_st ON ev (grp, st)").await;
     for chunk in (1..=rows).collect::<Vec<_>>().chunks(500) {
         let values: Vec<String> = chunk
             .iter()
@@ -117,7 +118,7 @@ fn ordered_statement(rng: &mut Rng, rows: i64) -> String {
         });
     }
     let filter = if conds.is_empty() { String::new() } else { format!(" WHERE {}", conds.join(" AND ")) };
-    let first = rng.pick(&["id", "ts", "small", "grp", "opt", "st"]);
+    let first = rng.pick(&["id", "ts", "small", "grp", "opt", "st", "st", "opt"]);
     let mut keys = vec![format!("{first}{}", rng.pick(&["", " ASC", " DESC"]))];
     // Ending on the unique key makes the page one answer.
     if first != "id" {
@@ -210,12 +211,21 @@ async fn which_statements_a_window_answers() {
         ("SELECT id FROM ev WHERE id <= 700 ORDER BY id DESC LIMIT 20 OFFSET 3", true),
         // A column fixed in front of the ordered one, in a composite index.
         ("SELECT id, ts FROM ev WHERE grp = 3 ORDER BY ts DESC, id LIMIT 10", true),
-        ("SELECT id, ts FROM ev WHERE grp = 3 AND st = 'a' ORDER BY ts, id LIMIT 10", true),
+        // `(grp, st)` names the few rows of this one outright: the full plan.
+        ("SELECT id, ts FROM ev WHERE grp = 3 AND st = 'a' ORDER BY ts, id LIMIT 10", false),
+        ("SELECT id, ts FROM ev WHERE grp = 3 AND st <> 'a' ORDER BY ts, id LIMIT 10", true),
         // A filter no index reads leaves fewer rows than a first window
         // holds: answered from a larger one.
         ("SELECT id FROM ev WHERE st = 'c' ORDER BY id LIMIT 40", true),
-        // A nullable key, a text key, a key no index leads with: the full plan.
-        ("SELECT id, opt FROM ev ORDER BY opt, id LIMIT 5", false),
+        // A nullable key read upwards: its NULLs come last, after the page.
+        ("SELECT id, opt FROM ev ORDER BY opt, id LIMIT 5", true),
+        ("SELECT id, opt FROM ev WHERE opt > 10 ORDER BY opt, id LIMIT 30", true),
+        // Text that ends an index, under what the clause fixes in front of it.
+        ("SELECT id, st FROM ev WHERE grp = 4 ORDER BY st, id LIMIT 5", true),
+        ("SELECT id, st FROM ev WHERE grp = 4 ORDER BY st DESC, id LIMIT 5", true),
+        // A nullable key read downwards (its NULLs come first), text no
+        // index ends with, a key no index leads with: the full plan.
+        ("SELECT id, opt FROM ev ORDER BY opt DESC, id LIMIT 5", false),
         ("SELECT id FROM ev ORDER BY st, id LIMIT 5", false),
         ("SELECT id FROM ev ORDER BY ts, id LIMIT 5", false),
         // No limit; and another index naming the few rows outright.
@@ -757,4 +767,73 @@ async fn a_plain_in_list_is_learned() {
         let got: Vec<i64> = sqlx::query_scalar("SELECT k FROM il WHERE k IN ($1, 5) ORDER BY k").bind(2i64).fetch_all(&mut conn).await.expect("mixed");
         assert_eq!(got, [2, 5]);
     }
+}
+
+/// `WHERE b.id = 7 AND EXISTS (… o.bench_id = b.id)`: the pin of the outer
+/// column goes into the subquery, and the statement answers as it does when
+/// the subquery lists every value: for a row with matches, with none, a
+/// missing row, `NOT EXISTS`, more conditions inside, text keys, and NULLs
+/// in the inner column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pinned_exists_asks_for_one_row() {
+    use rasterizeddb_core::core::rql::executor::{EXISTS_PINS, set_exists_pins};
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    set_text_shapes(false);
+    run(&mut conn, "CREATE TABLE par (id BIGINT PRIMARY KEY, code TEXT NOT NULL, q BIGINT NOT NULL)").await;
+    run(&mut conn, "CREATE TABLE chi (id BIGINT PRIMARY KEY, par_id BIGINT, par_code TEXT, amount BIGINT NOT NULL)").await;
+    let values: Vec<String> = (1..=60).map(|i| format!("({i}, 'c{i}', {})", i % 5)).collect();
+    run(&mut conn, &format!("INSERT INTO par VALUES {}", values.join(", "))).await;
+    // Parents 1..=40 have children (several each for the low ones); some
+    // children have no parent at all.
+    let values: Vec<String> = (1..=300)
+        .map(|i| {
+            let p = i % 41;
+            if p == 0 { format!("({i}, NULL, NULL, {i})") } else { format!("({i}, {p}, 'c{p}', {})", i % 7) }
+        })
+        .collect();
+    run(&mut conn, &format!("INSERT INTO chi VALUES {}", values.join(", "))).await;
+
+    let mut cases: Vec<(String, bool)> = Vec::new();
+    for id in [1, 7, 40, 41, 55, 60, 61, 999] {
+        for (shape, pinned) in [
+            ("SELECT p.id, p.code FROM par p WHERE p.id = $ AND EXISTS (SELECT 1 FROM chi c WHERE c.par_id = p.id)", true),
+            ("SELECT p.id FROM par p WHERE p.id = $ AND NOT EXISTS (SELECT 1 FROM chi c WHERE c.par_id = p.id)", true),
+            ("SELECT p.id FROM par p WHERE EXISTS (SELECT 1 FROM chi c WHERE c.par_id = p.id AND c.amount > 4) AND p.id = $", true),
+            ("SELECT p.id FROM par p WHERE (p.id = $) AND p.q >= 0 AND EXISTS (SELECT 1 FROM chi c WHERE p.id = c.par_id AND c.amount = 0)", true),
+            ("SELECT p.id FROM par p WHERE p.code = 'c$' AND EXISTS (SELECT 1 FROM chi c WHERE c.par_code = p.code)", true),
+            ("SELECT p.id FROM par p WHERE p.code = 'c$' AND NOT EXISTS (SELECT 1 FROM chi c WHERE c.par_code = p.code AND c.amount < 3)", true),
+            // Not pinned: no equality, an OR, another column.
+            ("SELECT p.id FROM par p WHERE p.id >= $ AND p.id < 45 AND EXISTS (SELECT 1 FROM chi c WHERE c.par_id = p.id) ORDER BY p.id", false),
+            ("SELECT p.id FROM par p WHERE (p.id = $ OR p.id = 3) AND EXISTS (SELECT 1 FROM chi c WHERE c.par_id = p.id) ORDER BY p.id", false),
+            ("SELECT p.id FROM par p WHERE p.q = 2 AND p.id < $ AND EXISTS (SELECT 1 FROM chi c WHERE c.par_id = p.id) ORDER BY p.id", false),
+        ] {
+            cases.push((shape.replace('$', &id.to_string()), pinned));
+        }
+    }
+    for (sql, pinned) in &cases {
+        set_exists_pins(false);
+        let want = simple(&mut conn, sql).await;
+        set_exists_pins(true);
+        let before = EXISTS_PINS.load(Ordering::Relaxed);
+        let got = simple(&mut conn, sql).await;
+        assert_eq!(&got, &want, "{sql}");
+        assert!(want.is_ok(), "{sql}: {want:?}");
+        assert_eq!(EXISTS_PINS.load(Ordering::Relaxed) > before, *pinned, "{sql}");
+    }
+    // In an UPDATE and a DELETE too.
+    for sql in [
+        "UPDATE par SET q = q + 10 WHERE id = 5 AND EXISTS (SELECT 1 FROM chi c WHERE c.par_id = par.id)",
+        "UPDATE par SET q = q + 10 WHERE id = 50 AND EXISTS (SELECT 1 FROM chi c WHERE c.par_id = par.id)",
+        "DELETE FROM par WHERE id = 51 AND NOT EXISTS (SELECT 1 FROM chi c WHERE c.par_id = par.id)",
+        "DELETE FROM par WHERE id = 6 AND NOT EXISTS (SELECT 1 FROM chi c WHERE c.par_id = par.id)",
+    ] {
+        run(&mut conn, sql).await;
+    }
+    assert_eq!(
+        simple(&mut conn, "SELECT id, q FROM par WHERE id IN (5, 6, 50, 51) ORDER BY id").await.unwrap(),
+        ["Some(5)|Some(10)", "Some(6)|Some(1)", "Some(50)|Some(0)"]
+    );
+    set_text_shapes(true);
 }
