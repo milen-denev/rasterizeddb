@@ -837,3 +837,67 @@ async fn a_pinned_exists_asks_for_one_row() {
     );
     set_text_shapes(true);
 }
+
+/// Constants a nullable column is compared with (`AND paid = 0`), two of
+/// one value in a statement, a plain `BETWEEN`: each learned, each answering
+/// as the text path does; and a page filtered on a nullable column is read
+/// from the index in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zeros_on_nullable_columns_and_between_are_learned() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    run(&mut conn, "CREATE TABLE z (k BIGINT PRIMARY KEY, grp BIGINT NOT NULL, ts BIGINT NOT NULL, paid BIGINT, closed BIGINT, note TEXT)").await;
+    run(&mut conn, "CREATE INDEX z_grp_ts ON z (grp, ts)").await;
+    let values: Vec<String> = (1..=400)
+        .map(|i| {
+            let paid = match i % 5 { 0 => "NULL".to_string(), 1 | 2 => "0".to_string(), _ => (i * 3).to_string() };
+            let closed = if i % 7 == 0 { "NULL" } else if i % 2 == 0 { "0" } else { "1" };
+            format!("({i}, {}, {}, {paid}, {closed}, 'n{i}')", i % 4, 1000 - i)
+        })
+        .collect();
+    run(&mut conn, &format!("INSERT INTO z VALUES {}", values.join(", "))).await;
+
+    let shapes: [(&str, [[&str; 2]; 5]); 6] = [
+        ("SELECT k, paid FROM z WHERE k = $1 AND paid = 0", [["1", ""], ["2", ""], ["3", ""], ["5", ""], ["401", ""]]),
+        ("SELECT k FROM z WHERE k = $1 AND paid >= 0 AND closed = 0", [["2", ""], ["4", ""], ["6", ""], ["14", ""], ["7", ""]]),
+        ("SELECT k FROM z WHERE k > $1 AND paid = 0 AND closed = 0 ORDER BY k LIMIT 4", [["0", ""], ["100", ""], ["390", ""], ["7", ""], ["400", ""]]),
+        ("SELECT k FROM z WHERE k BETWEEN $1 AND $2 ORDER BY k", [["1", "4"], ["10", "12"], ["7", "7"], ["9", "3"], ["398", "500"]]),
+        ("SELECT k FROM z WHERE (k BETWEEN $1 AND $2) AND paid = 0 ORDER BY k", [["1", "9"], ["10", "30"], ["50", "50"], ["90", "30"], ["396", "500"]]),
+        ("SELECT k FROM z WHERE k NOT BETWEEN $1 AND $2 AND k < 12 ORDER BY k", [["1", "4"], ["3", "7"], ["0", "20"], ["5", "5"], ["11", "30"]]),
+    ];
+    for (i, (shape, sets)) in shapes.iter().enumerate() {
+        let statement = |values: &[&str; 2]| shape.replace("$2", values[1]).replace("$1", values[0]);
+        set_text_shapes(false);
+        let mut want = Vec::new();
+        for values in sets {
+            want.push(simple(&mut conn, &statement(values)).await);
+        }
+        set_text_shapes(true);
+        let before = TEXT_RUNS.load(Ordering::Relaxed);
+        for _round in 0..3 {
+            for (values, want) in sets.iter().zip(&want) {
+                let sql = statement(values);
+                assert_eq!(&simple(&mut conn, &sql).await, want, "{sql}");
+            }
+        }
+        // All but the negated range run from a learned parse.
+        assert_eq!(TEXT_RUNS.load(Ordering::Relaxed) > before, i != 5, "{shape}");
+    }
+
+    // A page under a filter on a nullable column: from the index, in order.
+    set_text_shapes(false);
+    for sql in [
+        "SELECT k, ts FROM z WHERE grp = 1 AND paid = 0 ORDER BY ts LIMIT 5",
+        "SELECT k, ts FROM z WHERE grp = 2 AND paid = 0 AND closed = 0 ORDER BY ts DESC LIMIT 5",
+        "SELECT k, ts FROM z WHERE grp = 3 AND paid IS NULL ORDER BY ts LIMIT 3",
+    ] {
+        ordered::set_enabled(false);
+        let want = simple(&mut conn, sql).await;
+        ordered::set_enabled(true);
+        let before = ordered::ANSWERED.load(Ordering::Relaxed);
+        assert_eq!(simple(&mut conn, sql).await, want, "{sql}");
+        assert!(ordered::ANSWERED.load(Ordering::Relaxed) > before, "{sql}");
+    }
+    set_text_shapes(true);
+}
