@@ -4771,8 +4771,17 @@ impl<S: StorageIO> Table<S> {
             // then its few candidates beat any walk of this one.
             let found = self.candidates_for(d, query, limit).await;
             known = Some(found.clone());
+            let first_window = (wanted as usize).saturating_mul(2).max(ordered::FIRST_WINDOW) as u64;
             match found {
-                Some(found) if found.count() <= ordered::NARROW_ENOUGH => return Ok(declined(known)),
+                // A walk the clause narrows (a column fixed in front, a
+                // bound on the ordered one) reads rows the clause is about:
+                // it is tried unless the other index already names no more
+                // rows than its first window would, and never past what
+                // that index names. A walk of a whole index is tried only
+                // against a broad answer.
+                Some(found) if found.count() <= if plan.narrowed { first_window } else { ordered::NARROW_ENOUGH } => {
+                    return Ok(declined(known));
+                }
                 Some(found) => cap = cap.min(found.count() as usize),
                 None => {}
             }

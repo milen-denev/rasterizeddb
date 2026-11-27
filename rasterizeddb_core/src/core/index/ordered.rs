@@ -138,6 +138,11 @@ pub struct OrderedPlan {
     /// ordered one or bounded the ordered one. When false, another index may
     /// name far fewer rows than a walk of this range reads.
     pub whole_clause: bool,
+    /// Whether the clause narrows the walk at all: a column fixed in front
+    /// of the ordered one, or a bound on the ordered one. A walk of a whole
+    /// index under a clause that names other columns reads rows the clause
+    /// says nothing about.
+    pub narrowed: bool,
 }
 
 /// The slots under the first keys of a plan's range.
@@ -182,13 +187,23 @@ impl TableIndexes {
                         conjuncts(c, preds, other_terms);
                     }
                 }
-                // A disjunction fixes nothing every row shares.
+                // A disjunction fixes nothing every row shares; what it
+                // bounds is read below (`bounds_of_disjunctions`).
                 MaskExpr::Or(_) => *other_terms = true,
             }
         }
         if let Some(expr) = expr {
             conjuncts(expr, &mut preds, &mut other_terms);
         }
+        // Bounds every branch of a disjunction puts on the ordered column,
+        // as one bound: a keyset written as a row comparison, `(ts, id) >
+        // (7, 3)`, is `ts > 7 OR (ts = 7 AND id > 3)`, and every row it
+        // admits has `ts >= 7`. Kept apart from `preds`, which borrow.
+        let implied: Vec<SargPredicate> = match (expr, self.type_of(fields, order_column)) {
+            (Some(expr), Some(ty)) => bounds_of_disjunctions(expr, order_column, &ty),
+            _ => Vec::new(),
+        };
+        preds.extend(implied.iter());
         let order_type = self.type_of(fields, order_column)?;
         let eq_of = |wo: u32| preds.iter().find(|p| p.write_order == wo && p.op == SargOp::Eq);
 
@@ -234,11 +249,80 @@ impl TableIndexes {
             let ordered_len = orders_as_sorted(&order_type).then(|| range.prefix.len() + ordered_width(&order_type));
             best = Some((
                 k,
-                OrderedPlan { index: index.clone(), lo: range.lo, hi: range.hi, ordered_len, whole_clause: !unread },
+                OrderedPlan {
+                    narrowed: k > 0 || range.lo.is_some() || range.hi.is_some(),
+                    index: index.clone(),
+                    lo: range.lo,
+                    hi: range.hi,
+                    ordered_len,
+                    whole_clause: !unread,
+                },
             ));
         }
         best.map(|(_, plan)| plan)
     }
+}
+
+/// For each disjunction among `expr`'s conjuncts, the bounds all of its
+/// branches put on `column`: `>=` the least of the branches' lower bounds
+/// when every branch has one, `<=` the greatest of their upper bounds
+/// likewise. A row the disjunction admits satisfies one branch, so it
+/// satisfies that branch's bound, and so the weakest of them. Always the
+/// inclusive form, which a strict bound implies.
+fn bounds_of_disjunctions(expr: &MaskExpr, column: u32, ty: &DbType) -> Vec<SargPredicate> {
+    fn disjunctions<'e>(expr: &'e MaskExpr, out: &mut Vec<&'e [MaskExpr]>) {
+        match expr {
+            MaskExpr::Or(branches) => out.push(branches),
+            MaskExpr::And(children) => children.iter().for_each(|c| disjunctions(c, out)),
+            _ => {}
+        }
+    }
+    // A branch's own predicates on the column: itself, or its conjuncts.
+    fn own<'e>(branch: &'e MaskExpr, column: u32, out: &mut Vec<&'e SargPredicate>) {
+        match branch {
+            MaskExpr::Pred(p) if p.write_order == column => out.push(p),
+            MaskExpr::And(children) => children.iter().for_each(|c| own(c, column, out)),
+            _ => {}
+        }
+    }
+    let encoded = |value: &[u8]| {
+        let mut out = Vec::new();
+        key::encode_ordered(ty, value, true, &mut out).map(|()| out)
+    };
+    let mut found = Vec::new();
+    let mut all = Vec::new();
+    disjunctions(expr, &mut all);
+    for branches in all {
+        // Per branch, its tightest lower and upper bound as (key, value).
+        let mut lows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut highs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for branch in branches {
+            let mut preds = Vec::new();
+            own(branch, column, &mut preds);
+            let bound = |ops: &[SargOp], greatest: bool| {
+                let keyed = preds.iter().filter(|p| ops.contains(&p.op)).filter_map(|p| Some((encoded(&p.value)?, p.value.clone())));
+                if greatest { keyed.max() } else { keyed.min() }
+            };
+            // The tightest lower bound is the greatest; the tightest upper, the least.
+            if let Some(low) = bound(&[SargOp::Gt, SargOp::Ge, SargOp::Eq], true) {
+                lows.push(low);
+            }
+            if let Some(high) = bound(&[SargOp::Lt, SargOp::Le, SargOp::Eq], false) {
+                highs.push(high);
+            }
+        }
+        if lows.len() == branches.len()
+            && let Some((_, value)) = lows.into_iter().min()
+        {
+            found.push(SargPredicate { write_order: column, op: SargOp::Ge, value });
+        }
+        if highs.len() == branches.len()
+            && let Some((_, value)) = highs.into_iter().max()
+        {
+            found.push(SargPredicate { write_order: column, op: SargOp::Le, value });
+        }
+    }
+    found
 }
 
 impl OrderedPlan {
@@ -463,6 +547,27 @@ mod tests {
         let w = plan.window(false, 10).unwrap();
         assert_eq!(w.slots, vec![4]);
         assert!(w.exhausted);
+    }
+
+    /// A keyset as the text path writes a row comparison: every branch
+    /// bounds the ordered column, and the walk starts at the weakest bound.
+    #[test]
+    fn a_disjunction_bounds_the_walk_by_its_weakest_branch() {
+        let (indexes, fields) = two_column_index(&[(1, 10, 3), (1, 20, 4), (1, 30, 7), (1, 40, 8), (2, 5, 1)]);
+        // a = 1 AND (b > 20 OR (b = 20 AND <something else>))
+        let keyset = MaskExpr::And(vec![eq(0, 1), MaskExpr::Or(vec![cmp(1, SargOp::Gt, 20), MaskExpr::And(vec![eq(1, 20)])])]);
+        let plan = indexes.ordered_plan(Some(&keyset), &fields, 1).expect("a plan");
+        assert!(!plan.whole_clause && plan.narrowed);
+        let w = plan.window(false, 10).unwrap();
+        assert_eq!(w.slots, vec![4, 7, 8]);
+        // Downwards: b < 30 OR b = 30.
+        let before = MaskExpr::And(vec![eq(0, 1), MaskExpr::Or(vec![cmp(1, SargOp::Lt, 30), eq(1, 30)])]);
+        let plan = indexes.ordered_plan(Some(&before), &fields, 1).expect("a plan");
+        assert_eq!(plan.window(true, 10).unwrap().slots, vec![7, 4, 3]);
+        // A branch that does not bound the column bounds nothing.
+        let open = MaskExpr::And(vec![eq(0, 1), MaskExpr::Or(vec![cmp(1, SargOp::Gt, 20), eq(0, 1)])]);
+        let plan = indexes.ordered_plan(Some(&open), &fields, 1).expect("a plan");
+        assert_eq!(plan.window(false, 10).unwrap().slots.len(), 4);
     }
 
     #[test]
