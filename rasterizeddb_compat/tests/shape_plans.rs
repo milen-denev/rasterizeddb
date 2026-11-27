@@ -538,3 +538,143 @@ async fn concurrent_point_deletes_leave_what_they_did_not_name() {
     let odd = simple(&mut conn, "SELECT COUNT(*) FROM d WHERE id = 801").await.unwrap();
     assert_eq!(odd, ["Some(1)"]);
 }
+
+/// A filter holding a constant (`AND v >= 0`, `AND st <> 'gone'`) is learned
+/// with the constant pinned, runs from its parse while the constant is the
+/// one it was learned with, and answers as the text path does when another
+/// comes in its place, the first time and every time after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_constant_in_a_filter_is_pinned_not_fatal() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    run(&mut conn, "CREATE TABLE g (k BIGINT PRIMARY KEY, v BIGINT NOT NULL, st TEXT NOT NULL)").await;
+    let values: Vec<String> = (1..=300).map(|i| format!("({i}, {}, '{}')", i % 20, ["new", "done", "gone"][(i % 3) as usize])).collect();
+    run(&mut conn, &format!("INSERT INTO g VALUES {}", values.join(", "))).await;
+
+    // (shape, the values of $1, the constants $2 takes in turn)
+    let shapes: [(&str, [&str; 5], [&str; 3]); 4] = [
+        ("SELECT k, v, st FROM g WHERE k = $1 AND v >= $2", ["5", "17", "250", "300", "999"], ["0", "10", "0"]),
+        ("SELECT k, v FROM g WHERE k = $1 AND st <> $2", ["6", "18", "251", "299", "1"], ["'gone'", "'done'", "'gone'"]),
+        ("SELECT k FROM g WHERE k >= $1 AND k < 290 AND v < $2 ORDER BY k LIMIT 5", ["5", "17", "250", "100", "280"], ["10", "3", "10"]),
+        ("SELECT k FROM g WHERE (k = $1) AND (st = $2) LIMIT 1", ["3", "4", "6", "300", "150"], ["'new'", "'gone'", "'new'"]),
+    ];
+    for (shape, keys, constants) in &shapes {
+        let statement = |key: &str, constant: &str| shape.replace("$2", constant).replace("$1", key);
+        // The text path's answers for every pair.
+        set_text_shapes(false);
+        let mut want = Vec::new();
+        for constant in constants {
+            for key in keys {
+                want.push(simple(&mut conn, &statement(key, constant)).await);
+            }
+        }
+        set_text_shapes(true);
+        let before = TEXT_RUNS.load(Ordering::Relaxed);
+        for _round in 0..2 {
+            let mut at = 0;
+            for constant in constants {
+                for key in keys {
+                    let sql = statement(key, constant);
+                    assert_eq!(simple(&mut conn, &sql).await, want[at], "{sql}");
+                    at += 1;
+                }
+            }
+        }
+        let learned = TEXT_RUNS.load(Ordering::Relaxed) - before;
+        // 30 executions; the first two teach, and each change of the constant
+        // is watched once at most.
+        assert!(learned >= 20, "{shape}: only {learned} of 30 ran from the learned parse");
+    }
+}
+
+/// A lone `MIN` or `MAX` reads the one row that answers it, and answers as
+/// the fold over every row does: over a whole table, under a filter, over
+/// nothing, and never for a column that can be NULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lone_extremum_reads_one_row() {
+    use rasterizeddb_core::core::rql::executor::{EXTREMUM_ROWS, set_extremum_rows};
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    set_text_shapes(false);
+    let mut rng = Rng(4242);
+    ordered_setup(&mut conn, &mut rng, 1500).await;
+    run(&mut conn, "CREATE TABLE none (id BIGINT PRIMARY KEY, v INT NOT NULL)").await;
+    run(&mut conn, "DELETE FROM ev WHERE id IN (1, 2, 3, 1500, 1499)").await;
+    run(&mut conn, "UPDATE ev SET ts = 77 WHERE id = 700").await;
+
+    for (sql, one_row) in [
+        ("SELECT MIN(id) FROM ev", true),
+        ("SELECT MAX(id) FROM ev", true),
+        ("SELECT MAX(ts) FROM ev", true),
+        ("SELECT MIN(ts) FROM ev WHERE grp = 2", true),
+        ("SELECT MAX(ts) FROM ev WHERE grp = 2 AND st = 'b'", true),
+        ("SELECT MAX(id) FROM ev WHERE id < 40", true),
+        ("SELECT MIN(id) FROM ev WHERE id > 40 AND small = 1", true),
+        ("SELECT MAX(small) AS top FROM ev WHERE st = 'zz'", true),
+        ("SELECT MIN(id) FROM none", true),
+        ("SELECT MAX(v) FROM none WHERE id > 5", true),
+        // A column that can be NULL, a text column, two items, a group.
+        ("SELECT MAX(opt) FROM ev", false),
+        ("SELECT MIN(opt) FROM ev WHERE grp = 1", false),
+        ("SELECT MIN(st) FROM ev", false),
+        ("SELECT MIN(id), MAX(id) FROM ev", false),
+        ("SELECT MAX(id), COUNT(*) FROM ev", false),
+        ("SELECT grp, MAX(id) FROM ev GROUP BY grp ORDER BY grp", false),
+        ("SELECT MAX(id) + 1 FROM ev", false),
+        ("SELECT MAX(DISTINCT id) FROM ev", false),
+    ] {
+        set_extremum_rows(false);
+        let want = simple(&mut conn, sql).await;
+        set_extremum_rows(true);
+        let before = EXTREMUM_ROWS.load(Ordering::Relaxed);
+        let got = simple(&mut conn, sql).await;
+        assert_eq!(got, want, "{sql}");
+        assert_eq!(EXTREMUM_ROWS.load(Ordering::Relaxed) > before, one_row, "{sql}");
+    }
+    // The description is the fold's too: a prepared read of the value.
+    let top: Option<i64> = sqlx::query_scalar("SELECT MAX(id) FROM ev WHERE id < $1").bind(40i64).fetch_one(&mut conn).await.expect("max");
+    assert_eq!(top, Some(39));
+    let none: Option<i64> = sqlx::query_scalar("SELECT MIN(id) FROM none").fetch_one(&mut conn).await.expect("min");
+    assert_eq!(none, None);
+    set_text_shapes(true);
+}
+
+/// A statement calling a function of its arguments alone (`upper`,
+/// `COALESCE`) is learned, and answers as the text path does; a value may
+/// still not be such a function's argument.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pure_function_does_not_keep_the_text_path() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    run(&mut conn, "CREATE TABLE fx (k BIGINT PRIMARY KEY, s TEXT NOT NULL, n BIGINT, f DOUBLE PRECISION)").await;
+    let values: Vec<String> =
+        (1..=120).map(|i| format!("({i}, 'Name {i}', {}, {})", if i % 4 == 0 { "NULL".into() } else { (i - 60).to_string() }, i as f64 / 8.0)).collect();
+    run(&mut conn, &format!("INSERT INTO fx VALUES {}", values.join(", "))).await;
+    for (shape, learned) in [
+        ("SELECT k, upper(s), lower(s), length(s) FROM fx WHERE k = $1", true),
+        ("SELECT k, COALESCE(n, 0), abs(COALESCE(n, 0)) FROM fx WHERE k = $1", true),
+        ("SELECT k, n * 2 + 1, round(f) FROM fx WHERE k = $1", true),
+        ("SELECT k FROM fx WHERE k = abs($1)", false),
+        ("SELECT k FROM fx WHERE upper(s) = $1", false),
+    ] {
+        let keys = ["3", "8", "60", "120", "121", "4"];
+        let statement = |key: &str| shape.replace("$1", if shape.contains("upper(s) =") { "'NAME 7'" } else { key });
+        set_text_shapes(false);
+        let mut want = Vec::new();
+        for key in keys {
+            want.push(simple(&mut conn, &statement(key)).await);
+        }
+        set_text_shapes(true);
+        let before = TEXT_RUNS.load(Ordering::Relaxed);
+        for _round in 0..2 {
+            for (key, want) in keys.iter().zip(&want) {
+                let sql = statement(key);
+                assert_eq!(&simple(&mut conn, &sql).await, want, "{sql}");
+            }
+        }
+        assert_eq!(TEXT_RUNS.load(Ordering::Relaxed) > before, learned, "{shape}");
+    }
+}
