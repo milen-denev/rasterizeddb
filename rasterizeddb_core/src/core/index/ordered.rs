@@ -167,20 +167,27 @@ impl TableIndexes {
     ) -> Option<OrderedPlan> {
         let mut preds: Vec<&SargPredicate> = Vec::new();
         let mut other_terms = false;
-        match expr {
-            None | Some(MaskExpr::All) => {}
-            Some(MaskExpr::Pred(p)) => preds.push(p),
-            Some(MaskExpr::And(children)) => {
-                for c in children {
-                    match c {
-                        MaskExpr::Pred(p) => preds.push(p),
-                        MaskExpr::All => {}
-                        _ => other_terms = true,
+        // Every predicate of the conjunction, through any nesting of it: a
+        // comparison of a nullable column arrives as a group of its own
+        // (`(__null_c = 0 AND c = 5)`), a conjunction inside the
+        // conjunction. Read one level deep, such a group counted as a term
+        // the range does not hold, and a page filtered on a nullable column
+        // was left to the ordinary plan.
+        fn conjuncts<'e>(expr: &'e MaskExpr, preds: &mut Vec<&'e SargPredicate>, other_terms: &mut bool) {
+            match expr {
+                MaskExpr::All => {}
+                MaskExpr::Pred(p) => preds.push(p),
+                MaskExpr::And(children) => {
+                    for c in children {
+                        conjuncts(c, preds, other_terms);
                     }
                 }
+                // A disjunction fixes nothing every row shares.
+                MaskExpr::Or(_) => *other_terms = true,
             }
-            // A disjunction fixes nothing every row shares.
-            Some(MaskExpr::Or(_)) => other_terms = true,
+        }
+        if let Some(expr) = expr {
+            conjuncts(expr, &mut preds, &mut other_terms);
         }
         let order_type = self.type_of(fields, order_column)?;
         let eq_of = |wo: u32| preds.iter().find(|p| p.write_order == wo && p.op == SargOp::Eq);
@@ -445,6 +452,17 @@ mod tests {
         let either = MaskExpr::Or(vec![eq(0, 1), eq(0, 2)]);
         let plan = indexes.ordered_plan(Some(&either), &fields, 0).expect("a plan");
         assert!(!plan.whole_clause);
+    }
+
+    #[test]
+    fn a_conjunction_inside_the_conjunction_is_read_through() {
+        let (indexes, fields) = two_column_index(&[(1, 10, 3), (1, 20, 4), (2, 5, 1)]);
+        let nested = MaskExpr::And(vec![MaskExpr::And(vec![eq(0, 1), MaskExpr::All]), MaskExpr::And(vec![cmp(1, SargOp::Ge, 20)])]);
+        let plan = indexes.ordered_plan(Some(&nested), &fields, 1).expect("a plan");
+        assert!(plan.whole_clause);
+        let w = plan.window(false, 10).unwrap();
+        assert_eq!(w.slots, vec![4]);
+        assert!(w.exhausted);
     }
 
     #[test]
