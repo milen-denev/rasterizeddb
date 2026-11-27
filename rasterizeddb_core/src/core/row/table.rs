@@ -727,6 +727,31 @@ unsafe impl<S: StorageIO> Sync for Table<S> {}
 /// instance number this counter also hands out, appended to the cache scope
 /// ([`instance_scope`]): two instances never share a scope, whatever their
 /// generations.
+/// Candidate slots a `LIMIT` with no order is first handed, at least: a few
+/// rows' worth costs the same to read as one.
+const LIMIT_WINDOW: usize = 64;
+
+/// Whether a `LIMIT` with no order reads its lowest candidate slots first.
+/// On unless `RDB_LIMIT_WINDOWS=0` at start (for A/B) or a test turns it off.
+static LIMIT_WINDOWS_ON: std::sync::OnceLock<AtomicBool> = std::sync::OnceLock::new();
+
+fn limit_windows_switch() -> &'static AtomicBool {
+    LIMIT_WINDOWS_ON
+        .get_or_init(|| AtomicBool::new(std::env::var("RDB_LIMIT_WINDOWS").map_or(true, |v| v != "0")))
+}
+
+fn limit_windows_on() -> bool {
+    limit_windows_switch().load(AtomicOrdering::Relaxed)
+}
+
+/// Turns the lowest-slots-first read of an unordered `LIMIT` on or off.
+pub fn set_limit_windows(on: bool) {
+    limit_windows_switch().store(on, AtomicOrdering::Relaxed);
+}
+
+/// Unordered `LIMIT`s answered from a first part of their candidates.
+pub static LIMIT_WINDOWS: AtomicU64 = AtomicU64::new(0);
+
 /// What [`Table::ordered_window_rows`] made of an ordered, limited read.
 enum Ordered {
     /// Its rows, read from an index in order.
@@ -6043,13 +6068,61 @@ impl<S: StorageIO> Table<S> {
             }
         }
 
+        let candidates = match known {
+            Some(candidates) => candidates,
+            None => self.candidates_unless_cached(d, query, limit, cache_generation, order_by.is_some()).await,
+        };
+
+        // `LIMIT n` with no order asks for any `n` rows the clause admits.
+        // Handed every candidate an index names (a store's thousand rows
+        // for `WHERE store = $1 LIMIT 1`), the scan's workers each read a
+        // batch of them before any sees the limit reached: 600k server
+        // instructions to return one row. The candidates are a list in slot
+        // order, so the scan is handed its lowest slots first, enough for a
+        // few times the limit, and the rest only when those did not hold
+        // `n` rows. What it finds there is what a scan in slot order finds
+        // first. Slots appended since the list was made are candidates of
+        // every round, as of any scan. Not through the query cache: a
+        // round's rows are a prefix only once it holds `n` of them.
+        if order_by.is_none()
+            && limit_windows_on()
+            && let Some(wanted) = limit.filter(|l| *l > 0)
+            && let Some(listed) = candidates.as_ref()
+            && let Some(slots) = listed.sparse_slots()
+        {
+            let n_slots = listed.n_slots();
+            let mut take = (wanted as usize).saturating_mul(4).max(LIMIT_WINDOW);
+            while take < slots.len() {
+                let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone()).await.unwrap();
+                iterator.set_candidates(Some(Arc::new(CandidateBitmap::sparse(slots[..take].to_vec(), n_slots))));
+                let (bytes, overfetched) = self
+                    .concurrent_processor
+                    .process_into_bytes(
+                        &self.cache_scope,
+                        query,
+                        query_row_fetch.clone(),
+                        requested_row_fetch.clone(),
+                        schema_fields,
+                        d.io_rows.clone(),
+                        &mut iterator,
+                        limit,
+                        None,
+                        None,
+                        visibility.clone(),
+                    )
+                    .await?;
+                if crate::core::row::row::count_serialized_rows(&bytes) >= wanted {
+                    LIMIT_WINDOWS.fetch_add(1, AtomicOrdering::Relaxed);
+                    return Ok((bytes, overfetched));
+                }
+                take = take.saturating_mul(8);
+            }
+        }
+
         let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone())
             .await
             .unwrap();
-        iterator.set_candidates(match known {
-            Some(candidates) => candidates,
-            None => self.candidates_unless_cached(d, query, limit, cache_generation, order_by.is_some()).await,
-        });
+        iterator.set_candidates(candidates);
 
         let (bytes, overfetched) = self
             .concurrent_processor
