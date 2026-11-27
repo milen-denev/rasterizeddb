@@ -1,0 +1,540 @@
+//! Plans written for one statement shape each, and the rule they share: a
+//! shape plan may only ever be faster. Every answer here is compared with the
+//! ordinary plan's (the shape plan switched off), and each test also reads the
+//! engine's count of how often the shape plan ran, since one that never runs
+//! passes any comparison.
+//!
+//! - `ORDER BY … LIMIT` read from an index in the order asked for
+//!   (`index::ordered`).
+//! - A filter written with grouping parentheses, `WHERE (a = 1) AND (b = 2)`,
+//!   learned as one without them is (`pgwire::text_template`).
+//! - `DELETE` by a unique key under the shared write lock and its key's
+//!   stripe (`Table::delete_rows_locked`).
+
+use rasterizeddb_compat::TestServer;
+use rasterizeddb_core::core::index::ordered;
+use rasterizeddb_core::core::row::table::{POINT_DELETES, set_point_deletes};
+use rasterizeddb_core::pgwire::{TEXT_RUNS, set_text_shapes};
+use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Row};
+use std::sync::atomic::Ordering;
+
+/// The switches and the counts are process-wide: one test at a time.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn render(row: &sqlx::postgres::PgRow) -> String {
+    (0..row.len())
+        .map(|i| {
+            if let Ok(v) = row.try_get::<Option<i64>, _>(i) {
+                return format!("{v:?}");
+            }
+            if let Ok(v) = row.try_get::<Option<i32>, _>(i) {
+                return format!("{v:?}");
+            }
+            if let Ok(v) = row.try_get::<Option<String>, _>(i) {
+                return format!("{v:?}");
+            }
+            "?".to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// The statement's rows as a simple query, or its error.
+async fn simple(conn: &mut PgConnection, sql: &str) -> Result<Vec<String>, String> {
+    sqlx::raw_sql(AssertSqlSafe(sql.to_string()))
+        .fetch_all(&mut *conn)
+        .await
+        .map(|rows| rows.iter().map(render).collect())
+        .map_err(|e| e.to_string())
+}
+
+async fn run(conn: &mut PgConnection, sql: &str) {
+    conn.execute(AssertSqlSafe(sql.to_string())).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> i64 {
+        (self.next() % n) as i64
+    }
+    fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+        of[(self.next() % of.len() as u64) as usize]
+    }
+}
+
+/// `ev`: an id, a group and a time that repeat a lot (ties), a nullable
+/// column, and two indexes besides the key's: `(grp, ts)` and `(small)`.
+async fn ordered_setup(conn: &mut PgConnection, rng: &mut Rng, rows: i64) {
+    run(
+        conn,
+        "CREATE TABLE ev (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, ts BIGINT NOT NULL, small INT NOT NULL, \
+         opt BIGINT, st TEXT NOT NULL)",
+    )
+    .await;
+    run(conn, "CREATE INDEX ev_grp_ts ON ev (grp, ts)").await;
+    run(conn, "CREATE INDEX ev_small ON ev (small)").await;
+    run(conn, "CREATE INDEX ev_opt ON ev (opt)").await;
+    for chunk in (1..=rows).collect::<Vec<_>>().chunks(500) {
+        let values: Vec<String> = chunk
+            .iter()
+            .map(|i| {
+                let id = if i % 11 == 0 { -i } else { *i };
+                let opt = if rng.below(5) == 0 { "NULL".to_string() } else { (rng.below(100) - 50).to_string() };
+                format!(
+                    "({id}, {}, {}, {}, {opt}, '{}')",
+                    rng.below(6),
+                    rng.below(40) - 20,
+                    rng.below(7) - 3,
+                    rng.pick(&["a", "b", "c"])
+                )
+            })
+            .collect();
+        run(conn, &format!("INSERT INTO ev VALUES {}", values.join(", "))).await;
+    }
+}
+
+fn ordered_statement(rng: &mut Rng, rows: i64) -> String {
+    let mut conds: Vec<String> = Vec::new();
+    for _ in 0..rng.below(4) {
+        conds.push(match rng.below(11) {
+            0 => format!("grp = {}", rng.below(7)),
+            1 => format!("id > {}", rng.below(rows as u64 + 60) - 30),
+            2 => format!("id <= {}", rng.below(rows as u64 + 60) - 30),
+            3 => format!("ts > {}", rng.below(44) - 22),
+            4 => format!("ts <= {}", rng.below(44) - 22),
+            5 => format!("small = {}", rng.below(7) - 3),
+            6 => format!("st = '{}'", rng.pick(&["a", "b", "c", "z"])),
+            7 => rng.pick(&["opt IS NULL", "opt IS NOT NULL", "opt > 0"]).to_string(),
+            8 => format!("(grp = {} OR small = {})", rng.below(6), rng.below(7) - 3),
+            9 => format!("(grp = {})", rng.below(6)),
+            _ => format!("ts = {}", rng.below(44) - 22),
+        });
+    }
+    let filter = if conds.is_empty() { String::new() } else { format!(" WHERE {}", conds.join(" AND ")) };
+    let first = rng.pick(&["id", "ts", "small", "grp", "opt", "st"]);
+    let mut keys = vec![format!("{first}{}", rng.pick(&["", " ASC", " DESC"]))];
+    // Ending on the unique key makes the page one answer.
+    if first != "id" {
+        if rng.below(3) == 0 {
+            keys.push(format!("{}{}", rng.pick(&["small", "ts", "grp"]), rng.pick(&["", " DESC"])));
+        }
+        keys.push(format!("id{}", rng.pick(&["", " DESC"])));
+    }
+    let limit = [1, 2, 3, 5, 10, 20, 64, 300, 5000][rng.below(9) as usize];
+    let offset = if rng.below(4) == 0 { format!(" OFFSET {}", rng.below(25)) } else { String::new() };
+    let columns = rng.pick(&["id, grp, ts, small, opt, st", "id", "*", "ts, id", "st, id, small"]);
+    format!("SELECT {columns} FROM ev{filter} ORDER BY {} LIMIT {limit}{offset}", keys.join(", "))
+}
+
+/// Random ordered, limited reads over a table that is churned between
+/// batches (keys moved by updates, rows deleted and added): each answered
+/// with ordered windows off, then on, and the two answers equal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ordered_window_answers_as_the_full_plan_does() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    // The learned parse is not what is under test, and a statement text is
+    // never repeated here anyway.
+    set_text_shapes(false);
+    let mut rng = Rng(0x5EED_0F_0DE2);
+    let rows = 3000;
+    ordered_setup(&mut conn, &mut rng, rows).await;
+
+    let answered_before = ordered::ANSWERED.load(Ordering::Relaxed);
+    let mut next_id = rows + 1;
+    for round in 0..12 {
+        // Churn: move keys, delete, add.
+        for _ in 0..4 {
+            let sql = match rng.below(7) {
+                0 => format!("UPDATE ev SET ts = {} WHERE small = {} AND grp = {}", rng.below(40) - 20, rng.below(7) - 3, rng.below(6)),
+                1 => format!("UPDATE ev SET grp = {} WHERE ts = {}", rng.below(6), rng.below(40) - 20),
+                2 => format!("UPDATE ev SET small = {} WHERE ts = {}", rng.below(7) - 3, rng.below(40) - 20),
+                3 => format!("DELETE FROM ev WHERE ts = {} AND small = {}", rng.below(40) - 20, rng.below(7) - 3),
+                4 => {
+                    let id = rng.below(rows as u64) + 1;
+                    next_id += 1;
+                    format!("UPDATE ev SET id = {} WHERE id = {id}", next_id + 100_000)
+                }
+                5 => format!("UPDATE ev SET opt = NULL WHERE small = {}", rng.below(7) - 3),
+                _ => {
+                    let values: Vec<String> = (0..40)
+                        .map(|_| {
+                            next_id += 1;
+                            format!("({next_id}, {}, {}, {}, {}, 'a')", rng.below(6), rng.below(40) - 20, rng.below(7) - 3, rng.below(9))
+                        })
+                        .collect();
+                    format!("INSERT INTO ev VALUES {}", values.join(", "))
+                }
+            };
+            run(&mut conn, &sql).await;
+        }
+        for _ in 0..50 {
+            let sql = ordered_statement(&mut rng, rows);
+            ordered::set_enabled(false);
+            let want = simple(&mut conn, &sql).await;
+            ordered::set_enabled(true);
+            let got = simple(&mut conn, &sql).await;
+            assert_eq!(got, want, "round {round}: {sql}");
+        }
+    }
+    let answered = ordered::ANSWERED.load(Ordering::Relaxed) - answered_before;
+    assert!(answered > 100, "only {answered} statements were answered from a window");
+    set_text_shapes(true);
+}
+
+/// The shapes a window must answer, each checked to have been answered from
+/// one, and the ones it must leave to the full plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn which_statements_a_window_answers() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    set_text_shapes(false);
+    ordered::set_enabled(true);
+    let mut rng = Rng(77);
+    ordered_setup(&mut conn, &mut rng, 2000).await;
+
+    let answered = || ordered::ANSWERED.load(Ordering::Relaxed);
+    for (sql, from_a_window) in [
+        // The key in order, either way, with and without a bound on it.
+        ("SELECT id FROM ev ORDER BY id LIMIT 5", true),
+        ("SELECT id FROM ev ORDER BY id DESC LIMIT 5", true),
+        ("SELECT id, st FROM ev WHERE id > 700 ORDER BY id LIMIT 20", true),
+        ("SELECT id FROM ev WHERE id <= 700 ORDER BY id DESC LIMIT 20 OFFSET 3", true),
+        // A column fixed in front of the ordered one, in a composite index.
+        ("SELECT id, ts FROM ev WHERE grp = 3 ORDER BY ts DESC, id LIMIT 10", true),
+        ("SELECT id, ts FROM ev WHERE grp = 3 AND st = 'a' ORDER BY ts, id LIMIT 10", true),
+        // A filter no index reads leaves fewer rows than a first window
+        // holds: answered from a larger one.
+        ("SELECT id FROM ev WHERE st = 'c' ORDER BY id LIMIT 40", true),
+        // A nullable key, a text key, a key no index leads with: the full plan.
+        ("SELECT id, opt FROM ev ORDER BY opt, id LIMIT 5", false),
+        ("SELECT id FROM ev ORDER BY st, id LIMIT 5", false),
+        ("SELECT id FROM ev ORDER BY ts, id LIMIT 5", false),
+        // No limit; and another index naming the few rows outright.
+        ("SELECT id FROM ev WHERE id > 1990 ORDER BY id", false),
+        ("SELECT id FROM ev WHERE small = 2 AND grp = 1 AND ts = 3 ORDER BY id LIMIT 5", false),
+    ] {
+        ordered::set_enabled(false);
+        let want = simple(&mut conn, sql).await;
+        ordered::set_enabled(true);
+        let before = answered();
+        let got = simple(&mut conn, sql).await;
+        assert_eq!(got, want, "{sql}");
+        assert_eq!(answered() > before, from_a_window, "{sql}");
+    }
+    set_text_shapes(true);
+}
+
+/// A window is read under the statement's snapshot: a row another
+/// transaction has not committed is no part of the page, and the page is
+/// still whole (the rows after it move up).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_reads_the_statements_snapshot() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    let mut other = PgConnection::connect(&server.url()).await.expect("connect");
+    set_text_shapes(false);
+    ordered::set_enabled(true);
+    run(&mut conn, "CREATE TABLE q (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)").await;
+    let values: Vec<String> = (1..=200).map(|i| format!("({}, {i})", i * 10)).collect();
+    run(&mut conn, &format!("INSERT INTO q VALUES {}", values.join(", "))).await;
+
+    run(&mut other, "BEGIN").await;
+    // Uncommitted: three rows in front of the page, two of the page's deleted,
+    // one moved out of it.
+    run(&mut other, "INSERT INTO q VALUES (1, 0), (2, 0), (3, 0)").await;
+    run(&mut other, "DELETE FROM q WHERE id IN (10, 30)").await;
+    run(&mut other, "UPDATE q SET id = 5000 WHERE id = 20").await;
+
+    let page = "SELECT id FROM q ORDER BY id LIMIT 5";
+    let last = "SELECT id FROM q ORDER BY id DESC LIMIT 3";
+    let was = simple(&mut conn, page).await.unwrap();
+    assert_eq!(was, ["Some(10)", "Some(20)", "Some(30)", "Some(40)", "Some(50)"]);
+    assert_eq!(simple(&mut conn, last).await.unwrap(), ["Some(2000)", "Some(1990)", "Some(1980)"]);
+    // Its own transaction sees its own writes.
+    assert_eq!(simple(&mut other, page).await.unwrap(), ["Some(1)", "Some(2)", "Some(3)", "Some(40)", "Some(50)"]);
+    assert_eq!(simple(&mut other, last).await.unwrap(), ["Some(5000)", "Some(2000)", "Some(1990)"]);
+
+    run(&mut other, "COMMIT").await;
+    assert_eq!(simple(&mut conn, page).await.unwrap(), ["Some(1)", "Some(2)", "Some(3)", "Some(40)", "Some(50)"]);
+    assert_eq!(simple(&mut conn, last).await.unwrap(), ["Some(5000)", "Some(2000)", "Some(1990)"]);
+    set_text_shapes(true);
+}
+
+/// A filter whose conjuncts are each in parentheses, as a query builder
+/// writes them, runs from a learned parse like the same filter without them,
+/// and answers as the text path does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parenthesised_filter_is_learned() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    run(&mut conn, "CREATE TABLE kt (store TEXT NOT NULL, id TEXT NOT NULL, n BIGINT NOT NULL, note TEXT, PRIMARY KEY (store, id))").await;
+    let values: Vec<String> =
+        (0..400).map(|i| format!("('s{}', 'r{i:05}', {i}, {})", i % 4, if i % 3 == 0 { "NULL".into() } else { format!("'n{i}'") })).collect();
+    run(&mut conn, &format!("INSERT INTO kt VALUES {}", values.join(", "))).await;
+
+    let shapes: [(&str, Vec<[&str; 2]>); 4] = [
+        (
+            "SELECT store, id, n, note FROM kt WHERE (store = $1) AND (id = $2) LIMIT 1",
+            vec![["'s1'", "'r00001'"], ["'s3'", "'r00399'"], ["'s0'", "'r00008'"], ["'s2'", "'r00001'"], ["'s9'", "'r00001'"]],
+        ),
+        (
+            "SELECT n FROM kt WHERE ((store = $1) AND (id = $2))",
+            vec![["'s1'", "'r00005'"], ["'s2'", "'r00006'"], ["'s3'", "'r00007'"], ["'s3'", "'r00008'"]],
+        ),
+        (
+            "SELECT id, n FROM kt WHERE (store = $1) AND NOT (n > $2) ORDER BY n LIMIT 4",
+            vec![["'s1'", "40"], ["'s2'", "90"], ["'s0'", "7"], ["'s3'", "0"]],
+        ),
+        (
+            "SELECT id FROM kt WHERE ( store = $1 ) AND ( n >= $2 ) ORDER BY n LIMIT 3",
+            vec![["'s1'", "100"], ["'s2'", "390"], ["'s0'", "396"], ["'s3'", "1000"]],
+        ),
+    ];
+    let statement = |shape: &str, values: &[&str; 2]| shape.replace("$2", values[1]).replace("$1", values[0]);
+    for (shape, value_sets) in &shapes {
+        set_text_shapes(false);
+        let mut want = Vec::new();
+        for values in value_sets {
+            want.push(simple(&mut conn, &statement(shape, values)).await);
+        }
+        set_text_shapes(true);
+        let before = TEXT_RUNS.load(Ordering::Relaxed);
+        for _round in 0..3 {
+            for (values, want) in value_sets.iter().zip(&want) {
+                let sql = statement(shape, values);
+                assert_eq!(&simple(&mut conn, &sql).await, want, "{sql}");
+            }
+        }
+        assert!(TEXT_RUNS.load(Ordering::Relaxed) > before, "never ran from a learned parse: {shape}");
+    }
+
+    // As a prepared statement, values bound.
+    let prepared = "SELECT n FROM kt WHERE (store = $1) AND (id = $2) LIMIT 1";
+    for (store, id, n) in [("s1", "r00001", Some(1i64)), ("s2", "r00002", Some(2)), ("s3", "r00003", Some(3)), ("s3", "r00002", None), ("s0", "r00396", Some(396))] {
+        let got: Option<i64> = sqlx::query_scalar(prepared).bind(store).bind(id).fetch_optional(&mut conn).await.expect("prepared");
+        assert_eq!(got, n, "{store} {id}");
+    }
+}
+
+/// What is in parentheses and is not the filter's grouping stays as it was:
+/// run as text, answered as the text path answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn other_parentheses_keep_the_text_path() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    run(&mut conn, "CREATE TABLE p (k BIGINT PRIMARY KEY, v BIGINT NOT NULL)").await;
+    let values: Vec<String> = (1..=100).map(|i| format!("({i}, {})", i % 10)).collect();
+    run(&mut conn, &format!("INSERT INTO p VALUES {}", values.join(", "))).await;
+    for shape in [
+        "SELECT k FROM p WHERE (k IN ($1, $2)) ORDER BY k",
+        "SELECT k FROM p WHERE (v = $1) AND k IN (SELECT k FROM p WHERE k < $2) ORDER BY k",
+        "SELECT k FROM p WHERE (k = abs($1)) AND (v < $2)",
+    ] {
+        let sets = [["3", "50"], ["7", "20"], ["9", "100"], ["2", "10"]];
+        let statement = |values: &[&str; 2]| shape.replace("$2", values[1]).replace("$1", values[0]);
+        set_text_shapes(false);
+        let mut want = Vec::new();
+        for values in &sets {
+            want.push(simple(&mut conn, &statement(values)).await);
+        }
+        set_text_shapes(true);
+        for _round in 0..3 {
+            for (values, want) in sets.iter().zip(&want) {
+                let sql = statement(values);
+                assert_eq!(&simple(&mut conn, &sql).await, want, "{sql}");
+            }
+        }
+    }
+}
+
+/// A delete by a unique key takes the point path and removes what the
+/// ordinary delete removes: by the primary key, by another unique key, by a
+/// composite key, with `RETURNING`, a key that matches nothing, in a block
+/// that rolls back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_by_key_takes_the_point_path() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    let statements = [
+        ("DELETE FROM u WHERE id = 5", true),
+        ("DELETE FROM u WHERE email = 'e7'", true),
+        ("DELETE FROM u WHERE id = 9 AND v > 100", true),
+        ("DELETE FROM u WHERE id = 11 RETURNING id, email, v", true),
+        ("DELETE FROM u WHERE id = 5", true),
+        ("DELETE FROM u WHERE id = 999", true),
+        ("DELETE FROM c WHERE a = 2 AND b = 3", true),
+        ("DELETE FROM c WHERE (a = 4) AND (b = 1) RETURNING n", true),
+        // Not a point: part of a key, a range, no unique key named.
+        ("DELETE FROM c WHERE a = 1", false),
+        ("DELETE FROM u WHERE id > 38", false),
+        ("DELETE FROM u WHERE v = 20", false),
+    ];
+    let mut answers: Vec<Vec<Result<Vec<String>, String>>> = Vec::new();
+    for point in [false, true] {
+        set_point_deletes(point);
+        run(&mut conn, "DROP TABLE IF EXISTS u").await;
+        run(&mut conn, "DROP TABLE IF EXISTS c").await;
+        run(&mut conn, "CREATE TABLE u (id BIGINT PRIMARY KEY, email TEXT NOT NULL UNIQUE, v BIGINT NOT NULL)").await;
+        run(&mut conn, "CREATE TABLE c (a BIGINT NOT NULL, b BIGINT NOT NULL, n BIGINT, PRIMARY KEY (a, b))").await;
+        let values: Vec<String> = (1..=40).map(|i| format!("({i}, 'e{i}', {})", i * 10)).collect();
+        run(&mut conn, &format!("INSERT INTO u VALUES {}", values.join(", "))).await;
+        let values: Vec<String> = (0..30).map(|i| format!("({}, {}, {i})", i / 5, i % 5)).collect();
+        run(&mut conn, &format!("INSERT INTO c VALUES {}", values.join(", "))).await;
+
+        let mut seen = Vec::new();
+        for (sql, is_point) in statements {
+            let before = POINT_DELETES.load(Ordering::Relaxed);
+            seen.push(simple(&mut conn, sql).await);
+            let ran = POINT_DELETES.load(Ordering::Relaxed) > before;
+            assert_eq!(ran, point && is_point, "{sql} (point deletes {point})");
+        }
+        // A block that deletes by key and rolls back deletes nothing.
+        run(&mut conn, "BEGIN").await;
+        seen.push(simple(&mut conn, "DELETE FROM u WHERE id = 20").await);
+        seen.push(simple(&mut conn, "SELECT COUNT(*) FROM u WHERE id = 20").await);
+        run(&mut conn, "ROLLBACK").await;
+        seen.push(simple(&mut conn, "SELECT id, email, v FROM u ORDER BY id").await);
+        seen.push(simple(&mut conn, "SELECT a, b, n FROM c ORDER BY a, b").await);
+        // The freed keys are free: both unique keys of a deleted row.
+        seen.push(simple(&mut conn, "INSERT INTO u VALUES (5, 'e7', 1)").await);
+        seen.push(simple(&mut conn, "SELECT id, email, v FROM u WHERE id = 5").await);
+        answers.push(seen);
+    }
+    set_point_deletes(true);
+    assert_eq!(answers[1], answers[0], "point deletes answered differently");
+}
+
+/// Deletes and updates of the same rows by two different keys, at once: each
+/// row ends deleted or not, exactly as the statements reported, never both
+/// and never twice. The rule a point statement rests on (every writer of a
+/// row it can match needs a stripe it holds) is what this would break.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn point_deletes_and_updates_of_one_row_do_not_fork_it() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    set_point_deletes(true);
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    run(&mut conn, "CREATE TABLE f (id BIGINT PRIMARY KEY, email TEXT NOT NULL UNIQUE, v BIGINT NOT NULL)").await;
+    let rows = 600i64;
+    let values: Vec<String> = (1..=rows).map(|i| format!("({i}, 'e{i}', 0)")).collect();
+    run(&mut conn, &format!("INSERT INTO f VALUES {}", values.join(", "))).await;
+
+    let before = POINT_DELETES.load(Ordering::Relaxed);
+    let url = server.url();
+    let mut tasks = Vec::new();
+    for worker in 0..8i64 {
+        let url = url.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut conn = PgConnection::connect(&url).await.expect("connect");
+            // (deleted, updated) as the statements reported them.
+            let (mut deleted, mut updated) = (Vec::new(), 0u64);
+            for i in 1..=rows {
+                // Each row is deleted by two workers, one through each key,
+                // and updated by two more, one through each key.
+                let sql = match (i + worker) % 4 {
+                    0 => format!("DELETE FROM f WHERE id = {i}"),
+                    1 => format!("DELETE FROM f WHERE email = 'e{i}'"),
+                    2 => format!("UPDATE f SET v = v + 1 WHERE id = {i}"),
+                    _ => format!("UPDATE f SET v = v + 1 WHERE email = 'e{i}'"),
+                };
+                // A statement that lost a race for its row is replayed by
+                // the server; one that still reports the conflict is sent
+                // again, as an application would.
+                let mut tries = 0;
+                let done = loop {
+                    match conn.execute(AssertSqlSafe(sql.clone())).await {
+                        Ok(done) => break done,
+                        Err(e) if tries < 50 && (e.to_string().contains("40001") || e.to_string().contains("serialize")) => {
+                            tries += 1;
+                        }
+                        Err(e) => panic!("{sql}: {e}"),
+                    }
+                };
+                if sql.starts_with("DELETE") {
+                    if done.rows_affected() == 1 {
+                        deleted.push(i);
+                    }
+                    assert!(done.rows_affected() <= 1, "{sql} deleted {}", done.rows_affected());
+                } else {
+                    updated += done.rows_affected();
+                }
+            }
+            (deleted, updated)
+        }));
+    }
+    let mut deleted = Vec::new();
+    let mut updated = 0u64;
+    let all = tokio::time::timeout(std::time::Duration::from_secs(240), futures_all(tasks)).await.expect("the workers stalled");
+    for (d, u) in all {
+        deleted.extend(d);
+        updated += u;
+    }
+    deleted.sort_unstable();
+    let once = deleted.len();
+    deleted.dedup();
+    assert_eq!(deleted.len(), once, "a row was reported deleted twice");
+    assert_eq!(deleted.len() as i64, rows, "every row has two deletes aimed at it, so each goes exactly once");
+
+    let left = simple(&mut conn, "SELECT COUNT(*) FROM f").await.unwrap();
+    assert_eq!(left, ["Some(0)"], "rows left behind after every one was reported deleted");
+    // Read past the indexes too: no version of any row survives.
+    let left = simple(&mut conn, "SELECT COUNT(*) FROM f WHERE v >= 0").await.unwrap();
+    assert_eq!(left, ["Some(0)"]);
+    assert!(updated <= (rows * 4) as u64);
+    assert!(POINT_DELETES.load(Ordering::Relaxed) > before, "no delete took the point path");
+}
+
+async fn futures_all<T: Send + 'static>(tasks: Vec<tokio::task::JoinHandle<T>>) -> Vec<T> {
+    let mut out = Vec::new();
+    for t in tasks {
+        out.push(t.await.expect("a worker panicked"));
+    }
+    out
+}
+
+/// Deletes of different keys from many connections at once, each on the
+/// point path: every named row goes and no other does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_point_deletes_leave_what_they_did_not_name() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    set_point_deletes(true);
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    run(&mut conn, "CREATE TABLE d (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)").await;
+    let values: Vec<String> = (1..=1600).map(|i| format!("({i}, {i})")).collect();
+    run(&mut conn, &format!("INSERT INTO d VALUES {}", values.join(", "))).await;
+    let url = server.url();
+    let mut tasks = Vec::new();
+    for worker in 0..8i64 {
+        let url = url.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut conn = PgConnection::connect(&url).await.expect("connect");
+            let mut n = 0u64;
+            // Even ids of this worker's hundred-row slices.
+            for i in (1..=1600i64).filter(|i| i % 8 == worker && i % 2 == 0) {
+                n += conn.execute(AssertSqlSafe(format!("DELETE FROM d WHERE id = {i}"))).await.expect("delete").rows_affected();
+            }
+            n
+        }));
+    }
+    let deleted: u64 = futures_all(tasks).await.into_iter().sum();
+    assert_eq!(deleted, 800);
+    let left = simple(&mut conn, "SELECT COUNT(*), MIN(id), MAX(id) FROM d").await.unwrap();
+    // The odd ids are left: 800 of them, 1 to 1599.
+    assert_eq!(left, ["Some(800)|Some(1)|Some(1599)"]);
+    let odd = simple(&mut conn, "SELECT COUNT(*) FROM d WHERE id = 801").await.unwrap();
+    assert_eq!(odd, ["Some(1)"]);
+}
