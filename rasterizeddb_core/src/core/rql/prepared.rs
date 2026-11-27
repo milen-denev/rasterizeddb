@@ -478,6 +478,15 @@ pub fn compared_columns(sql: &str) -> Option<Vec<String>> {
                         "COUNT", "SUM", "AVG", "MIN", "MAX",
                         // Keywords a parenthesis follows, not calls.
                         "IN", "ANY", "ALL", "SOME", "AND", "OR", "NOT", "ON", "USING", "WHERE", "FROM",
+                        // Functions of their arguments alone: the same
+                        // answer for the same row whenever and by whomever
+                        // they are asked, so nothing of one execution can
+                        // stay in the parse. A value may still not be an
+                        // argument of one (`abs($1)`): the placeholder's own
+                        // rules below refuse that.
+                        "UPPER", "LOWER", "LENGTH", "CHAR_LENGTH", "ABS", "COALESCE", "NULLIF", "ROUND", "FLOOR",
+                        "CEIL", "CEILING", "TRIM", "LTRIM", "RTRIM", "CONCAT", "SUBSTRING", "SUBSTR", "GREATEST",
+                        "LEAST", "CAST",
                     ]
                     .iter()
                     .any(|w| word.eq_ignore_ascii_case(w))
