@@ -3884,6 +3884,18 @@ struct PreparedLearned {
     /// that brings another is watched, and unpins the value if the template
     /// places it right. Empty when no value is pinned.
     pinned: Vec<bool>,
+    /// Per value, whether it shares its literal with another value of the
+    /// statement (`WhereTemplate::derive_tied`): which of them stands where
+    /// is not known, so the parse answers only executions that bring each
+    /// such value the literal it was derived with (`literals`); any other
+    /// runs as text. Two constants of one value, `q >= 0 AND t > 0`, are
+    /// the case. Empty when no value is tied.
+    tied: Vec<bool>,
+    /// How many times the statement had been watched without a template
+    /// when this one was derived: carried on when its tied values come
+    /// apart, so a statement whose values merely repeat by chance (`IN (7,
+    /// 7, 8)`, other values every time) stops being watched after a few.
+    tries: u8,
     /// Per value, whether it is an item of a plain `IN` list
     /// (`prepared::listed_params`); empty when the statement has none. An
     /// item is only ever a whole number or a plain string: a list with a
@@ -7995,6 +8007,14 @@ fn watch_step(
             // compares that list at another type.
             WatchStep::Text
         }
+        PreparedSelect::Ready(l)
+            if literals.as_ref().is_some_and(|lits| {
+                l.tied.iter().zip(lits.iter().zip(&l.literals)).any(|(tied, (now, first))| *tied && now != first)
+            }) =>
+        {
+            // A tied value with another literal: its place is not known.
+            WatchStep::Text
+        }
         PreparedSelect::Ready(l) => match (literals, classes) {
             // A pinned value that comes as another literal: watched, to
             // learn whether the template places it (`learn_into`).
@@ -8315,8 +8335,12 @@ fn learn_into(
     }
     let shape = pr::shape_of(&query_row);
     *prepared = match std::mem::take(prepared) {
-        state @ (PreparedSelect::Unknown | PreparedSelect::Retry(_)) => match pr::WhereTemplate::derive(&query_row.where_clause, &literals) {
-            Some(template) => PreparedSelect::Candidate(Box::new(PreparedLearned {
+        state @ (PreparedSelect::Unknown | PreparedSelect::Retry(_)) => match pr::WhereTemplate::derive_tied(&query_row.where_clause, &literals) {
+            Some((template, tied)) => PreparedSelect::Candidate(Box::new(PreparedLearned {
+                tries: match state {
+                    PreparedSelect::Retry(n) => n,
+                    _ => 0,
+                },
                 generation,
                 table_name,
                 query_row,
@@ -8327,6 +8351,7 @@ fn learn_into(
                 fields: fields.map(Into::into),
                 scales: scales.map(Into::into),
                 pinned: Vec::new(),
+                tied: if tied.iter().any(|t| *t) { tied } else { Vec::new() },
                 listed: pr::listed_params(sql),
                 exact: false,
                 route: None,
@@ -8367,6 +8392,13 @@ fn learn_into(
             } else {
                 PreparedSelect::Ineligible
             }
+        }
+        // The values tied in the first execution came apart in this one:
+        // which stood where was never known. Watched again from the start.
+        PreparedSelect::Candidate(l)
+            if l.tied.iter().zip(literals.iter().zip(&l.literals)).any(|(tied, (now, first))| *tied && now != first) =>
+        {
+            if l.tries >= DERIVE_TRIES { PreparedSelect::Ineligible } else { PreparedSelect::Retry(l.tries + 1) }
         }
         PreparedSelect::Candidate(mut l) => {
             if l.table_name == table_name
@@ -8413,8 +8445,8 @@ fn learn_into(
                 && l.classes == classes
                 && l.template.render(&literals) == query_row.where_clause
             {
-                for (pin, (now, first)) in l.pinned.iter_mut().zip(literals.iter().zip(&l.literals)) {
-                    if *pin && now != first {
+                for (i, (pin, (now, first))) in l.pinned.iter_mut().zip(literals.iter().zip(&l.literals)).enumerate() {
+                    if *pin && now != first && !l.tied.get(i).copied().unwrap_or(false) {
                         *pin = false;
                     }
                 }
