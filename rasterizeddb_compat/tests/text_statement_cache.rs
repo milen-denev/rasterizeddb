@@ -106,6 +106,8 @@ async fn learned_answers_match_the_text_path() {
         &[
             ("SELECT k, s, f, n FROM items WHERE k = $1", vec![vec!["5"], vec!["77"], vec!["200"], vec!["999"]]),
             ("SELECT k, s FROM items WHERE k >= $1 AND k < $2 ORDER BY k", vec![vec!["10", "20"], vec!["190", "300"], vec!["5", "5"]]),
+            ("SELECT k FROM items WHERE k IN ($1, $2) ORDER BY k", vec![vec!["1", "2"], vec!["3", "4"], vec!["7", "7"], vec!["200", "201"], vec!["9", "8"]]),
+            ("SELECT k FROM items WHERE s IN ($1, $2, $3) AND k < $4 ORDER BY k", vec![vec!["'name 001'", "'name 002'", "'x'", "60"], vec!["'name 049'", "'name 000'", "'name 049'", "200"]]),
             ("SELECT k FROM items WHERE s = $1 ORDER BY k", vec![vec!["'name 007'"], vec!["'name 049'"], vec!["'none'"]]),
             ("SELECT COUNT(*), SUM(n) FROM items WHERE n > $1", vec![vec!["3"], vec!["11"], vec!["40"]]),
             ("SELECT k, f FROM items WHERE f > $1 AND k <= $2 ORDER BY k LIMIT 5", vec![vec!["10.5", "100"], vec!["0.25", "3"]]),
@@ -129,7 +131,10 @@ async fn what_a_rewrite_reads_keeps_the_text_path() {
             ("SELECT k FROM items WHERE s LIKE $1 ORDER BY k", vec![vec!["'name 00%'"], vec!["'name 007'"], vec!["'%9'"]]),
             ("SELECT k FROM items WHERE k = $1", vec![vec!["NULL"], vec!["-5"]]),
             ("SELECT k FROM items WHERE s = $1", vec![vec!["'it''s'"], vec!["'o''k'"]]),
-            ("SELECT k FROM items WHERE k IN ($1, $2) ORDER BY k", vec![vec!["1", "2"], vec!["3", "4"]]),
+            // Not a plain list of values: a fraction among whole numbers,
+            // a NULL, a negation.
+            ("SELECT k FROM items WHERE k IN ($1, NULL) ORDER BY k", vec![vec!["1"], vec!["3"]]),
+            ("SELECT k FROM items WHERE k NOT IN ($1, $2) AND k < 6 ORDER BY k", vec![vec!["1", "2"], vec!["3", "4"]]),
             ("SELECT k FROM items WHERE k BETWEEN $1 AND $2 ORDER BY k", vec![vec!["1", "4"], vec!["10", "12"]]),
             ("SELECT k FROM items WHERE k = $1 + 1", vec![vec!["4"], vec!["9"]]),
         ],

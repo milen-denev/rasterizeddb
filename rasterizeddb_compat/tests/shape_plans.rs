@@ -678,3 +678,83 @@ async fn a_pure_function_does_not_keep_the_text_path() {
         assert_eq!(TEXT_RUNS.load(Ordering::Relaxed) > before, learned, "{shape}");
     }
 }
+
+/// `column IN ($1, $2, …)`, a plain list of values, runs from a learned
+/// parse and answers as the list means: whatever order the values come in,
+/// repeated, consecutive, some of them matching nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plain_in_list_is_learned() {
+    use rasterizeddb_core::pgwire::PREPARED_RUNS;
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    run(&mut conn, "CREATE TABLE il (k BIGINT PRIMARY KEY, v BIGINT NOT NULL, s TEXT NOT NULL)").await;
+    let values: Vec<String> = (1..=100).map(|i| format!("({i}, {}, 'n{}')", i % 10, i % 25)).collect();
+    run(&mut conn, &format!("INSERT INTO il VALUES {}", values.join(", "))).await;
+    run(&mut conn, "CREATE TABLE ic (a TEXT NOT NULL, b BIGINT NOT NULL, n BIGINT, PRIMARY KEY (a, b))").await;
+    let values: Vec<String> = (0..60).map(|i| format!("('t{}', {i}, {})", i % 3, i * 2)).collect();
+    run(&mut conn, &format!("INSERT INTO ic VALUES {}", values.join(", "))).await;
+
+    let before = PREPARED_RUNS.load(Ordering::Relaxed);
+    // By the key: what comes back is the values that are keys, each once, in order.
+    let sets: [[i64; 3]; 9] =
+        [[1, 2, 3], [10, 20, 30], [4, 5, 6], [5, 5, 7], [99, 100, 101], [3, 1, 2], [0, 500, 77], [50, 50, 50], [8, 9, 10]];
+    for _round in 0..2 {
+        for set in sets {
+            let got: Vec<i64> = sqlx::query_scalar("SELECT k FROM il WHERE k IN ($1, $2, $3) ORDER BY k")
+                .bind(set[0])
+                .bind(set[1])
+                .bind(set[2])
+                .fetch_all(&mut conn)
+                .await
+                .expect("in list");
+            let mut want: Vec<i64> = set.iter().copied().filter(|k| (1..=100).contains(k)).collect();
+            want.sort_unstable();
+            want.dedup();
+            assert_eq!(got, want, "{set:?}");
+        }
+    }
+    // Beside another condition, and over a column that is no key.
+    for (v, a, b) in [(3i64, 13i64, 24i64), (7, 7, 17), (0, 10, 11), (5, 4, 6), (9, 99, 9), (1, 1, 1)] {
+        let got: Vec<i64> = sqlx::query_scalar("SELECT k FROM il WHERE v = $1 AND k IN ($2, $3) ORDER BY k")
+            .bind(v)
+            .bind(a)
+            .bind(b)
+            .fetch_all(&mut conn)
+            .await
+            .expect("in list");
+        let mut want: Vec<i64> = [a, b].into_iter().filter(|k| (1..=100).contains(k) && k % 10 == v).collect();
+        want.sort_unstable();
+        want.dedup();
+        assert_eq!(got, want, "v={v} in ({a}, {b})");
+    }
+    // Strings, and a composite key's last column.
+    for (x, y) in [("n1", "n2"), ("n24", "n0"), ("zz", "n3"), ("n3", "n3"), ("n7", "N7"), ("n10", "n11")] {
+        let got: Vec<i64> = sqlx::query_scalar("SELECT k FROM il WHERE s IN ($1, $2) ORDER BY k").bind(x).bind(y).fetch_all(&mut conn).await.expect("strings");
+        let want: Vec<i64> = (1..=100i64).filter(|i| [x, y].contains(&format!("n{}", i % 25).as_str())).collect();
+        assert_eq!(got, want, "{x} {y}");
+    }
+    for (a, b1, b2, b3) in [("t0", 0i64, 3i64, 4i64), ("t1", 1, 4, 5), ("t2", 2, 59, 60), ("t0", 9, 9, 12), ("t9", 0, 1, 2), ("t1", 7, 10, 13)] {
+        let got: Vec<i64> = sqlx::query_scalar("SELECT n FROM ic WHERE a = $1 AND b IN ($2, $3, $4) ORDER BY b")
+            .bind(a)
+            .bind(b1)
+            .bind(b2)
+            .bind(b3)
+            .fetch_all(&mut conn)
+            .await
+            .expect("composite");
+        let mut keys: Vec<i64> = [b1, b2, b3].into_iter().filter(|b| (0..60).contains(b) && format!("t{}", b % 3) == a).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(got, keys.iter().map(|b| b * 2).collect::<Vec<_>>(), "{a} in ({b1}, {b2}, {b3})");
+    }
+    assert!(PREPARED_RUNS.load(Ordering::Relaxed) > before + 20, "the lists did not run from a learned parse");
+
+    // What is not a plain list answers as it always did.
+    let got: Vec<i64> = sqlx::query_scalar("SELECT k FROM il WHERE k < 6 AND k NOT IN ($1, $2) ORDER BY k").bind(2i64).bind(4i64).fetch_all(&mut conn).await.expect("not in");
+    assert_eq!(got, [1, 3, 5]);
+    for _ in 0..3 {
+        let got: Vec<i64> = sqlx::query_scalar("SELECT k FROM il WHERE k IN ($1, 5) ORDER BY k").bind(2i64).fetch_all(&mut conn).await.expect("mixed");
+        assert_eq!(got, [2, 5]);
+    }
+}

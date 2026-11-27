@@ -384,11 +384,135 @@ pub fn literal_class(literal: &str) -> Option<u8> {
     seen_digit.then_some(0)
 }
 
+/// A plain `IN` list at `word` (the bytes of the keyword `IN`): `column IN
+/// ($a, $b, …)`, a bare column, no `NOT` before it, and nothing in the
+/// parentheses but placeholders and commas. Its opening and closing
+/// parentheses and its column.
+///
+/// The text path writes such a list out as `(column = $a OR column = $b …)`,
+/// one comparison per item, in the order written (`predicate_rewrite`): each
+/// value lands in one place whatever it holds. A `NOT IN` is another
+/// statement (a NULL in it makes the whole term false), and a list holding
+/// anything but values (a column, an expression, a subquery) is read by what
+/// it holds.
+fn plain_in_list(sql: &str, word: std::ops::Range<usize>) -> Option<(usize, usize, String)> {
+    let b = sql.as_bytes();
+    let mut k = word.start;
+    while k > 0 && b[k - 1].is_ascii_whitespace() {
+        k -= 1;
+    }
+    let name_end = k;
+    while k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_' || b[k - 1] == b'.') {
+        k -= 1;
+    }
+    let name = &sql[k..name_end];
+    let column = name.rsplit('.').next().unwrap_or(name);
+    if column.is_empty() || column.as_bytes()[0].is_ascii_digit() || column.eq_ignore_ascii_case("NOT") {
+        return None;
+    }
+    let mut f = word.end;
+    while f < b.len() && b[f].is_ascii_whitespace() {
+        f += 1;
+    }
+    if b.get(f) != Some(&b'(') {
+        return None;
+    }
+    let open = f;
+    f += 1;
+    loop {
+        while f < b.len() && b[f].is_ascii_whitespace() {
+            f += 1;
+        }
+        if b.get(f) != Some(&b'$') {
+            return None;
+        }
+        f += 1;
+        let digits = f;
+        while f < b.len() && b[f].is_ascii_digit() {
+            f += 1;
+        }
+        if f == digits {
+            return None;
+        }
+        while f < b.len() && b[f].is_ascii_whitespace() {
+            f += 1;
+        }
+        match b.get(f) {
+            Some(b',') => f += 1,
+            Some(b')') => return Some((open, f, column.to_string())),
+            _ => return None,
+        }
+    }
+}
+
+/// The plain `IN` lists of `sql` ([`plain_in_list`]), or `None` when it
+/// holds an `IN` that is not one.
+fn plain_in_lists(sql: &str) -> Option<Vec<(usize, usize, String)>> {
+    let b = sql.as_bytes();
+    let mut lists = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'\'' | b'"' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += 1;
+                }
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                if sql[start..i].eq_ignore_ascii_case("IN") {
+                    lists.push(plain_in_list(sql, start..i)?);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Some(lists)
+}
+
+/// Per placeholder of `sql` (parameter number - 1), whether it is an item of
+/// a plain `IN` list. Empty when the statement has no such list.
+pub fn listed_params(sql: &str) -> Vec<bool> {
+    let b = sql.as_bytes();
+    let mut listed: Vec<bool> = Vec::new();
+    for (open, close, _) in plain_in_lists(sql).unwrap_or_default() {
+        let mut i = open;
+        while i < close {
+            if b[i] == b'$' {
+                let mut j = i + 1;
+                while j < close && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if let Ok(n) = sql[i + 1..j].parse::<usize>()
+                    && n > 0
+                    && n <= 64
+                {
+                    if listed.len() < n {
+                        listed.resize(n, false);
+                    }
+                    listed[n - 1] = true;
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    listed
+}
+
 /// The column each placeholder is compared with, when every placeholder in
-/// `sql` stands as `column <op> $n` with `op` one of `= <> != < <= > >=`, each
-/// placeholder occurs once, and nothing in the statement rewrites a value by
-/// what it holds (`LIKE` turns `'ab%'` into a prefix test and `'ab'` into an
-/// equality, `IN` and `BETWEEN` expand). Indexed by parameter number - 1.
+/// `sql` stands as `column <op> $n` with `op` one of `= <> != < <= > >=`, or
+/// as an item of a plain `IN` list ([`plain_in_list`]), each placeholder
+/// occurs once, and nothing in the statement rewrites a value by what it
+/// holds (`LIKE` turns `'ab%'` into a prefix test and `'ab'` into an
+/// equality, `BETWEEN` expands). Indexed by parameter number - 1.
 ///
 /// Deliberately narrow. Two executions verifying a template cannot rule out a
 /// rewrite that only some values trigger; this leaves no rewrite to trigger.
@@ -439,10 +563,14 @@ pub fn compared_columns(sql: &str) -> Option<Vec<String>> {
                 }
                 let word = &sql[start..i];
                 if has_params
-                    && ["LIKE", "ILIKE", "SIMILAR", "IN", "BETWEEN", "ANY", "ALL", "ESCAPE", "SOME"]
+                    && ["LIKE", "ILIKE", "SIMILAR", "BETWEEN", "ANY", "ALL", "ESCAPE", "SOME"]
                         .iter()
                         .any(|w| word.eq_ignore_ascii_case(w))
                 {
+                    return None;
+                }
+                // An `IN` is admitted only as a plain list of placeholders.
+                if has_params && word.eq_ignore_ascii_case("IN") && plain_in_list(sql, start..i).is_none() {
                     return None;
                 }
                 // A value read from the clock or the session: the parse would
@@ -497,6 +625,7 @@ pub fn compared_columns(sql: &str) -> Option<Vec<String>> {
             _ => i += 1,
         }
     }
+    let lists = if has_params { plain_in_lists(sql)? } else { Vec::new() };
     let mut columns: Vec<Option<String>> = Vec::new();
     let mut i = 0usize;
     while i < b.len() {
@@ -521,6 +650,19 @@ pub fn compared_columns(sql: &str) -> Option<Vec<String>> {
                 let n: usize = sql[i + 1..j].parse().ok()?;
                 if n == 0 || n > 64 {
                     return None;
+                }
+                // An item of a plain list is compared with the list's
+                // column, by the equality the list is written out as.
+                if let Some((_, _, column)) = lists.iter().find(|(open, close, _)| *open < i && i < *close) {
+                    if columns.len() < n {
+                        columns.resize(n, None);
+                    }
+                    if columns[n - 1].is_some() {
+                        return None;
+                    }
+                    columns[n - 1] = Some(column.clone());
+                    i = j;
+                    continue;
                 }
                 // Forwards: nothing may combine with the value (`$1 + 1`,
                 // `$1::date`, `$1 || 'x'`); only the clause going on.
@@ -850,6 +992,27 @@ mod tests {
     #[test]
     fn only_plain_comparisons_qualify() {
         assert_eq!(compared_columns("SELECT v FROM kv WHERE k = $1"), Some(vec!["k".to_string()]));
+        // A plain list of placeholders: each compared with the list's column.
+        assert_eq!(
+            compared_columns("SELECT v FROM kv WHERE t = $1 AND kv.k IN ($2, $3 ,$4)"),
+            Some(vec!["t".to_string(), "k".to_string(), "k".to_string(), "k".to_string()])
+        );
+        assert_eq!(listed_params("SELECT v FROM kv WHERE t = $1 AND kv.k IN ($2, $3 ,$4)"), [false, true, true, true]);
+        assert!(listed_params("SELECT v FROM kv WHERE k = $1").is_empty());
+        // Anything else in or around a list keeps the text path.
+        for sql in [
+            "SELECT v FROM kv WHERE k NOT IN ($1, $2)",
+            "SELECT v FROM kv WHERE k IN ($1, 5)",
+            "SELECT v FROM kv WHERE k IN ($1, v)",
+            "SELECT v FROM kv WHERE k IN ($1 + 1)",
+            "SELECT v FROM kv WHERE k IN (SELECT k FROM kv WHERE v = $1)",
+            "SELECT v FROM kv WHERE (k, v) IN ($1, $2)",
+            "SELECT v FROM kv WHERE k IN ($1, $1)",
+            "SELECT v FROM kv WHERE k IN ()  AND v = $1",
+            "SELECT v FROM kv WHERE abs(k) IN ($1)",
+        ] {
+            assert_eq!(compared_columns(sql), None, "{sql}");
+        }
         assert_eq!(compared_columns("SELECT count(*), max(v) FROM kv WHERE k = $1"), Some(vec!["k".to_string()]));
         assert_eq!(compared_columns("SELECT id FROM docs WHERE doc @> $1"), Some(vec!["doc".to_string()]));
         // No placeholders: the same text every time, LIKE and IN included.
@@ -864,7 +1027,7 @@ mod tests {
         );
         for sql in [
             "SELECT * FROM t WHERE name LIKE $1",
-            "SELECT * FROM t WHERE a IN ($1, $2)",
+            "SELECT * FROM t WHERE a NOT IN ($1, $2)",
             "SELECT * FROM t WHERE a BETWEEN $1 AND $2",
             "SELECT * FROM t WHERE a = ANY($1)",
             "SELECT * FROM t WHERE (a = 1 OR b LIKE 'x%') AND c = $1",

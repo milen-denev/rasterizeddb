@@ -3884,6 +3884,12 @@ struct PreparedLearned {
     /// that brings another is watched, and unpins the value if the template
     /// places it right. Empty when no value is pinned.
     pinned: Vec<bool>,
+    /// Per value, whether it is an item of a plain `IN` list
+    /// (`prepared::listed_params`); empty when the statement has none. An
+    /// item is only ever a whole number or a plain string: a list with a
+    /// fraction in it is compared item by item at the wider type, which the
+    /// text path decides from the values.
+    listed: Vec<bool>,
     /// A run with exactly these literals made exactly this parse again: the
     /// same statement text, so its parse is the same function of the same
     /// schema, as a statement with no values at all is cached on. A
@@ -5215,6 +5221,10 @@ mod value_free_shape_tests {
             "SELECT a FROM t WHERE (s = $1) AND (id = $2) LIMIT 1",
             "SELECT a FROM t WHERE ((s = $1) AND (id = $2)) AND (v > $3)",
             "SELECT a FROM t WHERE NOT (s = $1) OR ( id = $2 )",
+            // A plain list of the filter's values, in a group or out of one.
+            "SELECT a FROM t WHERE id IN ($1, $2)",
+            "SELECT a FROM t WHERE (id IN ($1, $2))",
+            "SELECT a FROM t WHERE s = $1 AND id IN ($2,$3 , $4) ORDER BY id",
         ] {
             assert_eq!(value_free_shape(sql), Some(ValueFreeShape::SameShape), "{sql}");
         }
@@ -5229,14 +5239,18 @@ mod value_free_shape_tests {
             "SELECT x FROM (SELECT $1 AS x) s",
             "SELECT (SELECT max(x) FROM u WHERE y = $1) FROM t",
             "SELECT a FROM t WHERE id = $1 UNION SELECT $2",
-            "SELECT a FROM t WHERE id IN ($1, $2)",
+            "SELECT a FROM t WHERE id NOT IN ($1, $2)",
+            "SELECT a FROM t WHERE id IN ($1, abs($2))",
+            "SELECT a FROM t WHERE id IN ($1, x)",
+            "SELECT a FROM t WHERE id IN (($1), $2)",
+            "SELECT a FROM t WHERE id IN ($1 + 1, $2)",
+            "SELECT a FROM t WHERE id IN (SELECT $1)",
             "SELECT * FROM generate_series(1, $1)",
             "WITH c AS (SELECT 1) SELECT * FROM c WHERE x = $1",
             "SELECT a FROM t WHERE b = $tag$x$tag$ AND id = $1",
             "SELECT a FROM t WHERE s = E'\\' , (' AND id = $1",
             // Parentheses that are not the filter's grouping.
             "SELECT a FROM t WHERE (id = $1) AND x IN (SELECT y FROM u)",
-            "SELECT a FROM t WHERE (id IN ($1, $2))",
             "SELECT a FROM t WHERE (id = abs($1))",
             "SELECT a FROM t WHERE id = ($1)",
             "SELECT a FROM t JOIN u ON (u.x = $1) WHERE t.k = 1",
@@ -5319,10 +5333,19 @@ fn value_free_shape(sql: &str) -> Option<ValueFreeShape> {
     let mut before = BeforeParen::Other;
     let mut grouped_placeholder = false;
     let mut nested_select = false;
+    // Inside a list's parentheses; and whether the word before this one was
+    // `NOT` (`NOT IN` is no list of values: a NULL in it decides the term).
+    let mut in_list = false;
+    let mut word_was_not = false;
     while i < bytes.len() {
         let c = bytes[i];
         if !c.is_ascii_whitespace() && !matches!(c, b'(' | b'_') && !c.is_ascii_alphabetic() {
             before = BeforeParen::Other;
+            word_was_not = false;
+            // Only values and the commas between them belong in a list.
+            if in_list && !matches!(c, b'$' | b',' | b')') {
+                placeholders_ok = false;
+            }
         }
         match c {
             b'\'' | b'"' => {
@@ -5359,13 +5382,26 @@ fn value_free_shape(sql: &str) -> Option<ValueFreeShape> {
             }
             b'(' => {
                 let within = depth == 0 || groups.last() == Some(&true);
-                groups.push(seen_where && within && matches!(before, BeforeParen::Connective | BeforeParen::Open));
+                // A list's own parentheses hold values and nothing else
+                // (`compared_columns` reads what is in them), so nothing
+                // opened inside one is a group.
+                groups.push(
+                    seen_where
+                        && within
+                        && !in_list
+                        && matches!(before, BeforeParen::Connective | BeforeParen::Open | BeforeParen::List),
+                );
+                if in_list {
+                    placeholders_ok = false;
+                }
+                in_list = seen_where && within && before == BeforeParen::List;
                 before = BeforeParen::Open;
                 depth += 1;
                 i += 1;
             }
             b')' => {
                 groups.pop();
+                in_list = false;
                 depth -= 1;
                 i += 1;
             }
@@ -5375,8 +5411,16 @@ fn value_free_shape(sql: &str) -> Option<ValueFreeShape> {
                     i += 1;
                 }
                 let word = &sql[start..i];
+                if in_list {
+                    // A name or a keyword in a list: not a list of values.
+                    placeholders_ok = false;
+                }
+                let after_not = word_was_not;
+                word_was_not = word.eq_ignore_ascii_case("NOT");
                 before = if ["WHERE", "AND", "OR", "NOT"].iter().any(|k| word.eq_ignore_ascii_case(k)) {
                     BeforeParen::Connective
+                } else if word.eq_ignore_ascii_case("IN") && !after_not {
+                    BeforeParen::List
                 } else {
                     BeforeParen::Other
                 };
@@ -5430,6 +5474,8 @@ fn value_free_shape(sql: &str) -> Option<ValueFreeShape> {
 enum BeforeParen {
     /// `WHERE`, `AND`, `OR` or `NOT`.
     Connective,
+    /// `IN`, not after `NOT`: a list of the filter's values.
+    List,
     /// Another opening parenthesis.
     Open,
     Other,
@@ -7706,25 +7752,45 @@ fn text_template(stmt: &str) -> Option<(String, Vec<String>)> {
     let mut in_where = false;
     // The filter's grouping parentheses, as `value_free_shape` reads them: a
     // literal inside one is a value of the filter like one outside.
-    let mut groups: smallvec::SmallVec<[bool; 8]> = smallvec::SmallVec::new();
+    // Per open parenthesis: 1 for such a group, 2 for a plain list of the
+    // filter's values (`column IN (1, 2, 3)`, not after `NOT`), 0 otherwise.
+    // A list's literals are values too, and it must hold nothing else
+    // (`dirty_list`): a list with a name, an expression or a signed number
+    // in it is read by what it holds, and its statement runs as text.
+    let mut groups: smallvec::SmallVec<[u8; 8]> = smallvec::SmallVec::new();
     let mut before = BeforeParen::Other;
     let mut grouped_literal = false;
     let mut nested_select = false;
+    let mut word_was_not = false;
+    let mut dirty_list = false;
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     while i < b.len() {
+        let in_list = groups.last() == Some(&2);
         if !b[i].is_ascii_whitespace() && b[i] != b'(' && !(b[i].is_ascii_alphabetic() || b[i] == b'_') {
             before = BeforeParen::Other;
+            word_was_not = false;
+            // Between a list's values: commas only.
+            if in_list && !matches!(b[i], b',' | b')' | b'\'') && !b[i].is_ascii_digit() {
+                dirty_list = true;
+            }
         }
         // Whether a literal here is one of the filter's values.
-        let in_filter = in_where && (depth == 0 || groups.last() == Some(&true));
+        let in_filter = in_where && (depth == 0 || matches!(groups.last(), Some(1 | 2)));
         match b[i] {
             // Comments: an engine reading the text strips them, and a quote
             // in one must not start a string here.
             b'-' if b.get(i + 1) == Some(&b'-') => return None,
             b'/' if b.get(i + 1) == Some(&b'*') => return None,
             b'(' => {
-                let within = depth == 0 || groups.last() == Some(&true);
-                groups.push(in_where && within && matches!(before, BeforeParen::Connective | BeforeParen::Open));
+                let within = depth == 0 || groups.last() == Some(&1);
+                if in_list {
+                    dirty_list = true;
+                }
+                groups.push(match before {
+                    BeforeParen::Connective | BeforeParen::Open if in_where && within => 1,
+                    BeforeParen::List if in_where && within => 2,
+                    _ => 0,
+                });
                 before = BeforeParen::Open;
                 depth += 1;
                 i += 1;
@@ -7765,6 +7831,9 @@ fn text_template(stmt: &str) -> Option<(String, Vec<String>)> {
                 }
                 // A prefix letter (`E'…'`, `B'…'`) makes it another literal.
                 let prefixed = start > 0 && ident(b[start - 1]);
+                if in_list && !(plain && !prefixed) {
+                    dirty_list = true;
+                }
                 if in_filter && plain && !prefixed {
                     grouped_literal |= depth != 0;
                     out.push_str(&text[copied..start]);
@@ -7784,12 +7853,18 @@ fn text_template(stmt: &str) -> Option<(String, Vec<String>)> {
                     while i < b.len() && ident(b[i]) {
                         i += 1;
                     }
+                    if in_list {
+                        dirty_list = true;
+                    }
                     continue;
                 }
                 let literal = &text[start..i];
                 // A signed number is rewritten by the text path (`k = -1`
                 // becomes `k = - 1`), so it is no value a template can carry.
                 let signed = text[..start].trim_end().ends_with(['-', '+']);
+                if in_list && (signed || crate::core::rql::prepared::literal_class(literal) != Some(0)) {
+                    dirty_list = true;
+                }
                 if in_filter && !signed && crate::core::rql::prepared::literal_class(literal) == Some(0) {
                     grouped_literal |= depth != 0;
                     out.push_str(&text[copied..start]);
@@ -7806,8 +7881,15 @@ fn text_template(stmt: &str) -> Option<(String, Vec<String>)> {
                 }
                 {
                     let word = &text[start..i];
+                    if in_list {
+                        dirty_list = true;
+                    }
+                    let after_not = word_was_not;
+                    word_was_not = word.eq_ignore_ascii_case("NOT");
                     before = if ["WHERE", "AND", "OR", "NOT"].iter().any(|k| word.eq_ignore_ascii_case(k)) {
                         BeforeParen::Connective
+                    } else if word.eq_ignore_ascii_case("IN") && !after_not {
+                        BeforeParen::List
                     } else {
                         BeforeParen::Other
                     };
@@ -7840,7 +7922,7 @@ fn text_template(stmt: &str) -> Option<(String, Vec<String>)> {
             _ => i += 1,
         }
     }
-    if literals.is_empty() || (grouped_literal && nested_select) {
+    if literals.is_empty() || (grouped_literal && nested_select) || dirty_list {
         return None;
     }
     out.push_str(&text[copied..]);
@@ -7868,6 +7950,12 @@ where
         }
         None => execute_recorded(database, state, stream, stmt, &[], false, None).await,
     }
+}
+
+/// Whether a value's literal is a number with a fraction (`5.5`, `1.`): a
+/// quoted string holding a point is not one.
+fn is_fraction(literal: &str) -> bool {
+    !literal.starts_with('\'') && literal.contains('.')
 }
 
 /// What a watched statement does this time.
@@ -7898,6 +7986,15 @@ fn watch_step(
     }
     match &*prepared {
         PreparedSelect::Ineligible => WatchStep::Text,
+        PreparedSelect::Ready(l) | PreparedSelect::Candidate(l)
+            if literals.as_ref().is_some_and(|lits| {
+                l.listed.iter().zip(lits).any(|(listed, lit)| *listed && is_fraction(lit))
+            }) =>
+        {
+            // A fraction as an item of a learned list: the text path
+            // compares that list at another type.
+            WatchStep::Text
+        }
         PreparedSelect::Ready(l) => match (literals, classes) {
             // A pinned value that comes as another literal: watched, to
             // learn whether the template places it (`learn_into`).
@@ -8194,6 +8291,28 @@ fn learn_into(
         // next ones may.
         return;
     }
+    // A list is learned only over a column whose items are compared as they
+    // are written: an integer column's whole numbers, a text column's
+    // strings. A float or NUMERIC column's list is compared at a type the
+    // items decide together.
+    let listed = pr::listed_params(sql);
+    for (i, c) in columns.iter().enumerate() {
+        if !listed.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let ty = table.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(c)).map(|f| f.db_type.clone());
+        let whole = matches!(
+            ty,
+            Some(DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64)
+        );
+        if !(whole || ty == Some(DbType::STRING)) {
+            *prepared = PreparedSelect::Ineligible;
+            return;
+        }
+        if literals.get(i).is_some_and(|l| is_fraction(l)) {
+            return;
+        }
+    }
     let shape = pr::shape_of(&query_row);
     *prepared = match std::mem::take(prepared) {
         state @ (PreparedSelect::Unknown | PreparedSelect::Retry(_)) => match pr::WhereTemplate::derive(&query_row.where_clause, &literals) {
@@ -8208,6 +8327,7 @@ fn learn_into(
                 fields: fields.map(Into::into),
                 scales: scales.map(Into::into),
                 pinned: Vec::new(),
+                listed: pr::listed_params(sql),
                 exact: false,
                 route: None,
                 index: LearnedIndex::None,
@@ -19020,7 +19140,7 @@ mod text_template_tests {
         for (sql, template) in [
             // A list, a call and an operand in parentheses are not groups,
             // inside a group or out of one.
-            ("SELECT a FROM t WHERE (id IN (1, 2)) AND (b = 3)", "SELECT a FROM t WHERE (id IN (1, 2)) AND (b = $1)"),
+            ("SELECT a FROM t WHERE (id IN (1, 2)) AND (b = 3)", "SELECT a FROM t WHERE (id IN ($1, $2)) AND (b = $3)"),
             ("SELECT a FROM t WHERE (id = abs(1)) AND (b = 3)", "SELECT a FROM t WHERE (id = abs(1)) AND (b = $1)"),
             ("SELECT a FROM t WHERE (id = (1)) AND (b = 3)", "SELECT a FROM t WHERE (id = (1)) AND (b = $1)"),
             // Nor are a join condition's, a HAVING's or a LIMIT's.
@@ -19029,6 +19149,19 @@ mod text_template_tests {
             ("SELECT a FROM t WHERE (b = 3) LIMIT (5)", "SELECT a FROM t WHERE (b = $1) LIMIT (5)"),
         ] {
             assert_eq!(t(sql).map(|(s, _)| s).as_deref(), Some(template), "{sql}");
+        }
+        // A list holding anything but plain values: read as text.
+        for sql in [
+            "SELECT a FROM t WHERE id IN (1, x) AND b = 3",
+            "SELECT a FROM t WHERE id IN (1, -2) AND b = 3",
+            "SELECT a FROM t WHERE id IN (1, 2 + 1) AND b = 3",
+            "SELECT a FROM t WHERE id IN (1, abs(2)) AND b = 3",
+            "SELECT a FROM t WHERE id IN (1, NULL) AND b = 3",
+            "SELECT a FROM t WHERE s IN ('a', 'it''s') AND b = 3",
+            "SELECT a FROM t WHERE id IN (1, 1e3) AND b = 3",
+            "SELECT a FROM t WHERE id IN (1, 2::bigint) AND b = 3",
+        ] {
+            assert_eq!(t(sql), None, "{sql}");
         }
         // A grouped value beside a subquery in parentheses: read as text.
         assert_eq!(t("SELECT a FROM t WHERE (b = 3) AND (c = (SELECT 1))"), None);
@@ -19045,8 +19178,12 @@ mod text_template_tests {
             ("SELECT * FROM t WHERE a = 'it''s' AND b = 1", "SELECT * FROM t WHERE a = 'it''s' AND b = $1"),
             ("SELECT * FROM t WHERE a = 'c:\\x' AND b = 1", "SELECT * FROM t WHERE a = 'c:\\x' AND b = $1"),
             // Inside parentheses: a subquery's, a function's, an IN list's.
-            ("SELECT * FROM t WHERE a IN (1, 2) AND b = 3", "SELECT * FROM t WHERE a IN (1, 2) AND b = $1"),
+            ("SELECT * FROM t WHERE a = abs(1) AND b = 3", "SELECT * FROM t WHERE a = abs(1) AND b = $1"),
             ("SELECT * FROM t WHERE a = (SELECT 1) AND b = 3", "SELECT * FROM t WHERE a = (SELECT 1) AND b = $1"),
+            // A plain list's values are values; after NOT it is no such list.
+            ("SELECT * FROM t WHERE a IN (1, 2) AND b = 3", "SELECT * FROM t WHERE a IN ($1, $2) AND b = $3"),
+            ("SELECT * FROM t WHERE s IN ('x','y') AND b = 3", "SELECT * FROM t WHERE s IN ($1,$2) AND b = $3"),
+            ("SELECT * FROM t WHERE a NOT IN (1, 2) AND b = 3", "SELECT * FROM t WHERE a NOT IN (1, 2) AND b = $1"),
             // Names holding digits, quoted names, a qualified name.
             ("SELECT * FROM t2 WHERE \"c 1\" = 4 AND x.col9 = 5", "SELECT * FROM t2 WHERE \"c 1\" = $1 AND x.col9 = $2"),
         ] {
