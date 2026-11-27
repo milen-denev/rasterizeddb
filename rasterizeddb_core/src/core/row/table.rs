@@ -4640,6 +4640,135 @@ impl<S: StorageIO> Table<S> {
         Some(wanted)
     }
 
+    /// `ORDER BY … LIMIT` answered by reading an index in the order asked
+    /// for (`index::ordered`), or `Ok(None)` when the ordinary plan must
+    /// answer: no limit or order, a first key that is nullable or of a type
+    /// whose index order is not its sort order, no in-memory B-tree keyed by
+    /// columns the clause fixes and then by that key, or an answer the
+    /// windows did not reach within the candidate cap.
+    ///
+    /// The caller took `visibility` before calling, as every reader of an
+    /// index must (`index_candidates`): a version that snapshot can see was
+    /// listed under its key before it could commit, or sits at or past the
+    /// table length sampled here, which the candidate list counts as a
+    /// candidate. Each window is read by the ordinary scan, which tests
+    /// visibility and the whole clause on every row and applies the whole
+    /// `ORDER BY` and the limit; so the rows are the ordinary plan's
+    /// whenever the window held enough of them, and a window that did not is
+    /// read again larger. The query cache is neither read nor filled: a
+    /// window's matches are not the clause's.
+    #[allow(clippy::too_many_arguments)]
+    async fn ordered_window_rows(
+        &self,
+        d: &TableData<S>,
+        query: &str,
+        schema_fields: &[SchemaField],
+        query_row_fetch: &RowFetch,
+        requested_row_fetch: &RowFetch,
+        limit: Option<u64>,
+        order_by: &Option<String>,
+        visibility: &Visibility,
+    ) -> Result<Option<Vec<Row>>> {
+        use crate::core::index::ordered;
+        let Some(wanted) = limit.filter(|l| *l > 0) else { return Ok(None) };
+        let Some(spec) = order_by.as_deref() else { return Ok(None) };
+        if !ordered::enabled() || self.gate.loads().loading() {
+            return Ok(None);
+        }
+        let Some(indexes) = d.indexes.as_ref().filter(|i| i.is_ready()) else { return Ok(None) };
+        let fields = &self.schema.fields;
+        // The first key decides which rows a window may leave out; the keys
+        // after it only order rows that tie on it, which a window never
+        // splits.
+        let Some((name, descending)) = crate::core::rql::order_by::parse_spec(spec).into_iter().next() else {
+            return Ok(None);
+        };
+        let Some(field) = fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&name)) else {
+            return Ok(None);
+        };
+        // A nullable key's NULLs sort above every value and are keyed as
+        // whatever their stored bytes read as: not an order to walk.
+        if crate::core::rql::nullable::flag_field(&name, fields).is_some() || !ordered::orders_as_sorted(&field.db_type) {
+            return Ok(None);
+        }
+        let n_slots = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+        if n_slots == 0 {
+            return Ok(None);
+        }
+        let expr = if query.trim().is_empty() {
+            None
+        } else {
+            let Ok(tokens) = crate::core::tokenizer::query_tokenizer::try_tokenize(query, fields) else {
+                return Ok(None);
+            };
+            if tokens.is_empty() {
+                None
+            } else {
+                if sarg::clause_tokens_are_constant_false(query, &tokens) {
+                    return Ok(None);
+                }
+                let scales = self.decimal_scales();
+                let resolve = |document: u32, steps: &[crate::core::jsonb::Step]| indexes.path_column(document, steps);
+                sarg::extract_gated_with_paths(&tokens, &|wo| indexes.covers(wo), &scales, &resolve).map(|p| p.root)
+            }
+        };
+        let Some(plan) = indexes.ordered_plan(expr.as_ref(), fields, field.write_order as u32) else {
+            return Ok(None);
+        };
+        let mut cap = crate::core::index::candidate_cap(n_slots);
+        if !plan.whole_clause {
+            // Another index may name the rows outright (`tag = 5 ORDER BY id`):
+            // then its few candidates beat any walk of this one.
+            match self.candidates_for(d, query, limit).await {
+                Some(found) if found.count() <= ordered::NARROW_ENOUGH => return Ok(None),
+                Some(found) => cap = cap.min(found.count() as usize),
+                None => {}
+            }
+        }
+        let mut want = (wanted as usize).saturating_mul(2).max(ordered::FIRST_WINDOW);
+        loop {
+            if want > cap {
+                return Ok(None);
+            }
+            let Some(window) = plan.window(descending, want) else { return Ok(None) };
+            // One value of the ordered column held by a large part of the
+            // table (`ORDER BY status`): a window cannot end inside it, so
+            // this is no shorter than the ordinary read.
+            if window.slots.len() > cap {
+                return Ok(None);
+            }
+            let exhausted = window.exhausted;
+            let mut slots = window.slots;
+            slots.sort_unstable();
+            slots.dedup();
+            slots.retain(|s| *s < n_slots);
+            let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone()).await.unwrap();
+            iterator.set_candidates(Some(Arc::new(CandidateBitmap::sparse(slots, n_slots))));
+            ordered::WINDOWS_READ.fetch_add(1, AtomicOrdering::Relaxed);
+            let rows = self
+                .concurrent_processor
+                .process(
+                    &self.cache_scope,
+                    query,
+                    query_row_fetch.clone(),
+                    requested_row_fetch.clone(),
+                    schema_fields,
+                    d.io_rows.clone(),
+                    &mut iterator,
+                    limit,
+                    order_by.clone(),
+                    None,
+                    visibility.clone(),
+                )
+                .await?;
+            if exhausted || rows.len() as u64 >= wanted {
+                ordered::ANSWERED.fetch_add(1, AtomicOrdering::Relaxed);
+                return Ok(Some(rows));
+            }
+            want = want.saturating_mul(ordered::WINDOW_GROWTH);
+        }
+    }
+
     /// Each `NUMERIC(p, s)` column's scale, where it is not the engine
     /// default, so a literal is bounded where the column stores it.
     fn decimal_scales(&self) -> smallvec::SmallVec<[(u32, u32); 4]> {
@@ -5526,6 +5655,26 @@ impl<S: StorageIO> Table<S> {
         let generation = self.cache_generation();
         let cache_generation = (cache && self.caches_queries()).then(|| cache_generation_for(&visibility, generation)).flatten();
 
+        // Read from an index in the statement's order when one holds it
+        // (`ordered_window_rows`). Boxed: taken by few statements, and held
+        // inline it would be part of every read's future.
+        if order_by.is_some()
+            && limit.is_some()
+            && let Some(rows) = Box::pin(self.ordered_window_rows(
+                d,
+                query,
+                schema_fields,
+                &query_row_fetch,
+                &requested_row_fetch,
+                limit,
+                &order_by,
+                &visibility,
+            ))
+            .await?
+        {
+            return Ok(rows);
+        }
+
         let base_candidates =
             self.candidates_unless_cached(d, query, limit, cache_generation, order_by.is_some()).await;
         let n_slots = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
@@ -5785,6 +5934,26 @@ impl<S: StorageIO> Table<S> {
         let visibility = visibility.unwrap_or_else(|| self.read_visibility_for(reader));
         let generation = self.cache_generation();
         let cache_generation = cache_generation_for(&visibility, generation).filter(|_| cache && self.caches_queries());
+
+        // As the row-mode read: `ORDER BY … LIMIT` from an index in order.
+        // An ordered read is row mode's either way (`process_into_bytes`),
+        // serialized at the end, and may hold more than the requested columns.
+        if order_by.is_some()
+            && limit.is_some()
+            && let Some(rows) = Box::pin(self.ordered_window_rows(
+                d,
+                query,
+                schema_fields,
+                &query_row_fetch,
+                &requested_row_fetch,
+                limit,
+                &order_by,
+                &visibility,
+            ))
+            .await?
+        {
+            return Ok((crate::core::row::row::rows_into_vec(rows), true));
+        }
 
         let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone())
             .await

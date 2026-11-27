@@ -1,0 +1,422 @@
+//! Reading a B-tree in key order, for `ORDER BY … LIMIT`.
+//!
+//! `SELECT … WHERE store = 's' ORDER BY created_at DESC LIMIT 20` wants twenty
+//! rows, and the ordinary plan finds them by reading every row the `WHERE`
+//! admits and keeping the best twenty. An index over `(store, created_at)`
+//! already holds those rows in the order asked for, so the first twenty are
+//! at one end of a key range.
+//!
+//! What this gives the scan is still only *candidates*: a **window**, the
+//! slots under the first keys of the range in the statement's order. The scan
+//! reads them as it reads any candidates (visibility, the whole `WHERE`, the
+//! sort, the limit), so nothing about a row's answer comes from here. What a
+//! window adds is one claim the caller relies on:
+//!
+//! > every slot the index lists under a key of the range that is not in the
+//! > window lies under a key *past* the window's last key, in the walk's
+//! > direction.
+//!
+//! So when the scan finds `LIMIT` rows among the window's slots, no row
+//! outside it can sort before any of them, and the answer is the same the full
+//! plan gives. When it finds fewer, the caller asks for a larger window, or
+//! reads the table the ordinary way. A window always ends where the ordered
+//! column's value changes, never inside a run of one value: rows that tie on
+//! it are ordered by the statement's later keys, which the index says nothing
+//! about, so they are all inside or all outside. (An index's key may go on
+//! past the ordered column, `ORDER BY grp` read from `(grp, ts)`: its keys
+//! then differ within one `grp`, and a window cut at any key left rows of
+//! the same `grp` outside that sorted ahead of rows inside.)
+//!
+//! The claim needs the index to list every row version a reader can see under
+//! the key the row holds, which is the module's standing rule (a superset,
+//! never a subset), and it needs that no version is listed *without* a key: a
+//! window is refused while the index holds an unkeyed slot.
+
+use std::ops::Bound;
+use std::sync::Arc;
+
+use super::{Data, LeadingRange, LiveIndex, Method, TableIndexes, key};
+use crate::core::db_type::DbType;
+use crate::core::filter::SargOp;
+use crate::core::filter::sarg::{MaskExpr, SargPredicate};
+use crate::core::row::schema::SchemaField;
+
+/// A first window holds at least this many slots, however small the limit:
+/// a point's worth of rows costs the same to read as a handful.
+pub const FIRST_WINDOW: usize = 32;
+
+/// Each window that came up short is followed by one this many times larger,
+/// so the windows read before the one that answers cost a seventh of it.
+pub const WINDOW_GROWTH: usize = 8;
+
+/// When the range is not the whole index-readable clause, the ordinary plan
+/// keeps the statement if its candidates are no more than this: another
+/// index already names about as few rows as a window would read.
+pub const NARROW_ENOUGH: u64 = 4096;
+
+static ENABLED: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+
+fn switch() -> &'static std::sync::atomic::AtomicBool {
+    ENABLED.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var("RDB_ORDERED_WINDOWS").map_or(true, |v| v != "0"))
+    })
+}
+
+/// Whether `ORDER BY … LIMIT` may be read from an index in order. On unless
+/// `RDB_ORDERED_WINDOWS=0` at start (for A/B) or a test turns it off, as the
+/// tests whose oracle is the ordinary plan do.
+pub fn enabled() -> bool {
+    switch().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turns ordered windows on or off for the whole process.
+pub fn set_enabled(on: bool) {
+    switch().store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Statements answered from a window, and windows read for them. For tests
+/// and diagnostics: a plan that never runs is invisible in query results.
+pub static ANSWERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WINDOWS_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether an index over a column of this type holds its keys in the order
+/// `ORDER BY` sorts the column by. Only the fixed-width integers and the
+/// timestamp stored as one: their key is the value big-endian with the sign
+/// flipped (`key::encode_ordered`), and the sort compares them as numbers
+/// (`PreparedSort::integer_keys` lists the same types). Every other type
+/// keeps the ordinary plan: text sorts under a collation, a float has NaN
+/// and two zeroes, and a NUMERIC's order depends on where its scale is kept.
+pub fn orders_as_sorted(ty: &DbType) -> bool {
+    matches!(
+        ty,
+        DbType::I8
+            | DbType::I16
+            | DbType::I32
+            | DbType::I64
+            | DbType::DATETIME
+            | DbType::U8
+            | DbType::U16
+            | DbType::U32
+            | DbType::U64
+    )
+}
+
+/// The bytes a column of one of [`orders_as_sorted`]'s types takes in a key.
+fn ordered_width(ty: &DbType) -> usize {
+    match ty {
+        DbType::I8 | DbType::U8 => 1,
+        DbType::I16 | DbType::U16 => 2,
+        DbType::I32 | DbType::U32 => 4,
+        _ => 8,
+    }
+}
+
+/// A key range of one in-memory B-tree, read in the ordered column's order.
+pub struct OrderedPlan {
+    index: Arc<LiveIndex>,
+    lo: Option<(Vec<u8>, bool)>,
+    hi: Option<(Vec<u8>, bool)>,
+    /// How many leading bytes of a key hold the columns fixed in front of
+    /// the ordered one and the ordered one itself: two keys that agree on
+    /// them hold the same value of the ordered column.
+    ordered_len: usize,
+    /// Whether the range is all the index-readable part of the `WHERE`:
+    /// every predicate the clause yielded fixed a column in front of the
+    /// ordered one or bounded the ordered one. When false, another index may
+    /// name far fewer rows than a walk of this range reads.
+    pub whole_clause: bool,
+}
+
+/// The slots under the first keys of a plan's range.
+pub struct Window {
+    pub slots: Vec<u64>,
+    /// The walk reached the end of the range: the window holds every slot
+    /// the index lists in it.
+    pub exhausted: bool,
+}
+
+impl TableIndexes {
+    /// The index to read `ORDER BY order_column` from, under a `WHERE` whose
+    /// index-readable part is `expr` (`None` for no such part): an in-memory
+    /// B-tree keyed by columns the clause fixes by equality and then by the
+    /// ordered column. Of several, the one with the most columns fixed.
+    ///
+    /// Only the top-level conjunction's own predicates are read: each is
+    /// something every matching row satisfies, so the range they make holds
+    /// every match. Anything else in the clause (an `OR`, a predicate on a
+    /// column the index does not lead with) is left to the scan, which tests
+    /// the whole clause on every row anyway.
+    pub fn ordered_plan(
+        &self,
+        expr: Option<&MaskExpr>,
+        fields: &[SchemaField],
+        order_column: u32,
+    ) -> Option<OrderedPlan> {
+        let mut preds: Vec<&SargPredicate> = Vec::new();
+        let mut other_terms = false;
+        match expr {
+            None | Some(MaskExpr::All) => {}
+            Some(MaskExpr::Pred(p)) => preds.push(p),
+            Some(MaskExpr::And(children)) => {
+                for c in children {
+                    match c {
+                        MaskExpr::Pred(p) => preds.push(p),
+                        MaskExpr::All => {}
+                        _ => other_terms = true,
+                    }
+                }
+            }
+            // A disjunction fixes nothing every row shares.
+            Some(MaskExpr::Or(_)) => other_terms = true,
+        }
+        let order_type = self.type_of(fields, order_column).filter(orders_as_sorted)?;
+        let eq_of = |wo: u32| preds.iter().find(|p| p.write_order == wo && p.op == SargOp::Eq);
+
+        let mut best: Option<(usize, OrderedPlan)> = None;
+        'index: for index in self.list.iter() {
+            if index.method() != Method::BTree
+                || !matches!(index.data, Data::BTree(_))
+                || index.path.is_some()
+                || index.decl.is_deleted
+            {
+                continue;
+            }
+            let n = index.columns.len();
+            let Some(k) = index.columns.iter().position(|(wo, _)| *wo == order_column) else { continue };
+            if index.columns[k].1 != order_type {
+                continue;
+            }
+            let mut prefix = Vec::new();
+            for (wo, _) in &index.columns[..k] {
+                let Some(p) = eq_of(*wo) else { continue 'index };
+                let Some(ty) = self.type_of(fields, *wo) else { continue 'index };
+                if key::encode_ordered(&ty, &p.value, false, &mut prefix).is_none() {
+                    continue 'index;
+                }
+            }
+            if best.as_ref().is_some_and(|(fixed, _)| *fixed >= k) {
+                continue;
+            }
+            let whole_key = k + 1 == n;
+            let mut range = LeadingRange::within(prefix);
+            let mut unread = other_terms;
+            for p in &preds {
+                if p.write_order == order_column {
+                    // A bound the encoding cannot express narrows nothing,
+                    // which is a wider range and still holds every match.
+                    if range.narrow(&order_type, p, whole_key).is_none() {
+                        unread = true;
+                    }
+                } else if !(p.op == SargOp::Eq && index.columns[..k].iter().any(|(wo, _)| *wo == p.write_order)) {
+                    unread = true;
+                }
+            }
+            let ordered_len = range.prefix.len() + ordered_width(&order_type);
+            best = Some((
+                k,
+                OrderedPlan { index: index.clone(), lo: range.lo, hi: range.hi, ordered_len, whole_clause: !unread },
+            ));
+        }
+        best.map(|(_, plan)| plan)
+    }
+}
+
+impl OrderedPlan {
+    /// The slots under the first keys of the range, ascending or descending,
+    /// one value of the ordered column at a time until at least `want` slots
+    /// are held or the range ends. `None` when the index cannot vouch for
+    /// the window: it lists a slot under no key, which may hold any value.
+    pub fn window(&self, descending: bool, want: usize) -> Option<Window> {
+        let Data::BTree(map) = &self.index.data else { return None };
+        // Held across the walk, so no key is added to the range midway
+        // through it; and the unkeyed list is read under it, so a version
+        // that could not be keyed is seen here or was appended after.
+        let map = map.read();
+        if !self.index.unkeyed.read().is_empty() {
+            return None;
+        }
+        fn bound(b: &Option<(Vec<u8>, bool)>) -> Bound<&[u8]> {
+            match b {
+                None => Bound::Unbounded,
+                Some((v, true)) => Bound::Included(v.as_slice()),
+                Some((v, false)) => Bound::Excluded(v.as_slice()),
+            }
+        }
+        let (lo, hi) = (bound(&self.lo), bound(&self.hi));
+        // An inverted or empty range holds nothing; `BTreeMap::range` panics
+        // on one.
+        if let (Bound::Included(l) | Bound::Excluded(l), Bound::Included(h) | Bound::Excluded(h)) = (lo, hi)
+            && (l > h || (l == h && (matches!(lo, Bound::Excluded(_)) || matches!(hi, Bound::Excluded(_)))))
+        {
+            return Some(Window { slots: Vec::new(), exhausted: true });
+        }
+        let mut slots = Vec::with_capacity(want.min(1 << 16) + 8);
+        let mut exhausted = true;
+        // The ordered column's value, with what is fixed in front of it, of
+        // the last key taken: the walk stops only at a key that differs
+        // there. A key shorter than that (never built for these types) ends
+        // nothing.
+        let ordered_len = self.ordered_len;
+        let mut last: Option<&[u8]> = None;
+        // Two loops, as the two walks are two iterator types.
+        macro_rules! walk {
+            ($entries:expr) => {
+                for (key, listed) in $entries {
+                    let value = key.get(..ordered_len);
+                    if slots.len() >= want && value.is_some() && value != last {
+                        exhausted = false;
+                        break;
+                    }
+                    slots.extend_from_slice(listed);
+                    last = value;
+                }
+            };
+        }
+        if descending {
+            walk!(map.range_rev(lo, hi));
+        } else {
+            walk!(map.range(lo, hi));
+        }
+        Some(Window { slots, exhausted })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::index::{IndexDecl, KeyBuf};
+    use crate::core::index_store::gate::{Proof, test_mint};
+
+    fn field(name: &str, write_order: u64, db_type: DbType) -> SchemaField {
+        SchemaField::new(name.to_string(), db_type, 8, 0, write_order, false)
+    }
+
+    fn i64_key(parts: &[i64]) -> KeyBuf {
+        let mut out = Vec::new();
+        for (i, p) in parts.iter().enumerate() {
+            key::encode_ordered(&DbType::I64, &p.to_le_bytes(), i + 1 == parts.len(), &mut out).unwrap();
+        }
+        KeyBuf::from_vec(out)
+    }
+
+    /// An index over `(a, b)` holding `(a, b) -> slot` for each triple.
+    fn two_column_index(rows: &[(i64, i64, u64)]) -> (TableIndexes, Vec<SchemaField>) {
+        let fields = vec![field("a", 0, DbType::I64), field("b", 1, DbType::I64)];
+        let decl =
+            IndexDecl { name: "ab".into(), method: Method::BTree, unique: false, columns: vec![0, 1], is_deleted: false };
+        let index = LiveIndex::new(decl, vec![(0, DbType::I64), (1, DbType::I64)], false);
+        let ticket = test_mint();
+        for (a, b, slot) in rows {
+            index.insert(Proof::from(&ticket), *slot, Some(i64_key(&[*a, *b])));
+        }
+        (TableIndexes::new(vec![Arc::new(index)]), fields)
+    }
+
+    fn eq(write_order: u32, v: i64) -> MaskExpr {
+        MaskExpr::Pred(SargPredicate { write_order, op: SargOp::Eq, value: v.to_le_bytes().to_vec() })
+    }
+
+    fn cmp(write_order: u32, op: SargOp, v: i64) -> MaskExpr {
+        MaskExpr::Pred(SargPredicate { write_order, op, value: v.to_le_bytes().to_vec() })
+    }
+
+    #[test]
+    fn a_window_is_the_first_keys_of_the_prefix_in_either_direction() {
+        // a = 1 holds b = 10, 20, 30 (b = 20 twice); a = 2 holds b = 5.
+        let (indexes, fields) =
+            two_column_index(&[(1, 30, 7), (1, 10, 3), (1, 20, 9), (1, 20, 4), (2, 5, 1), (0, 99, 2)]);
+        let plan = indexes.ordered_plan(Some(&eq(0, 1)), &fields, 1).expect("a plan");
+        assert!(plan.whole_clause);
+
+        let first = plan.window(false, 1).unwrap();
+        assert_eq!(first.slots, vec![3]);
+        assert!(!first.exhausted);
+        // A key's slots are never split: asking for two takes both of b = 20.
+        let mut two = plan.window(false, 2).unwrap();
+        two.slots.sort_unstable();
+        assert_eq!(two.slots, vec![3, 4, 9]);
+        assert!(!two.exhausted);
+        let all = plan.window(false, 100).unwrap();
+        assert_eq!(all.slots.len(), 4);
+        assert!(all.exhausted);
+
+        let last = plan.window(true, 1).unwrap();
+        assert_eq!(last.slots, vec![7]);
+        assert!(!last.exhausted);
+    }
+
+    /// Ordered by the index's leading column, whose keys go on past it: a
+    /// window ends where that column's value changes, not at any key.
+    #[test]
+    fn a_window_never_ends_inside_one_value_of_the_ordered_column() {
+        let (indexes, fields) =
+            two_column_index(&[(1, 10, 3), (1, 20, 4), (1, 30, 7), (2, 5, 1), (2, 6, 8), (3, 1, 9)]);
+        let plan = indexes.ordered_plan(None, &fields, 0).expect("a plan");
+        let mut w = plan.window(false, 1).unwrap();
+        w.slots.sort_unstable();
+        assert_eq!(w.slots, vec![3, 4, 7]);
+        assert!(!w.exhausted);
+        let mut w = plan.window(false, 4).unwrap();
+        w.slots.sort_unstable();
+        assert_eq!(w.slots, vec![1, 3, 4, 7, 8]);
+        assert!(!w.exhausted);
+        let mut w = plan.window(true, 2).unwrap();
+        w.slots.sort_unstable();
+        assert_eq!(w.slots, vec![1, 8, 9]);
+        assert!(!w.exhausted);
+        let w = plan.window(true, 6).unwrap();
+        assert!(w.exhausted && w.slots.len() == 6);
+    }
+
+    #[test]
+    fn bounds_on_the_ordered_column_start_the_walk_there() {
+        let (indexes, fields) = two_column_index(&[(1, 10, 3), (1, 20, 4), (1, 30, 7), (1, 40, 8)]);
+        let expr = MaskExpr::And(vec![eq(0, 1), cmp(1, SargOp::Gt, 10), cmp(1, SargOp::Le, 30)]);
+        let plan = indexes.ordered_plan(Some(&expr), &fields, 1).expect("a plan");
+        assert!(plan.whole_clause);
+        let w = plan.window(false, 100).unwrap();
+        assert_eq!(w.slots, vec![4, 7]);
+        assert!(w.exhausted);
+        let w = plan.window(true, 1).unwrap();
+        assert_eq!(w.slots, vec![7]);
+    }
+
+    #[test]
+    fn a_leading_column_left_open_gives_no_plan_for_the_second() {
+        let (indexes, fields) = two_column_index(&[(1, 10, 3)]);
+        assert!(indexes.ordered_plan(None, &fields, 1).is_none());
+        // The leading column itself is read in order with nothing fixed.
+        let plan = indexes.ordered_plan(None, &fields, 0).expect("a plan");
+        assert!(plan.whole_clause);
+    }
+
+    #[test]
+    fn a_predicate_the_range_does_not_hold_is_reported() {
+        let (indexes, fields) = two_column_index(&[(1, 10, 3)]);
+        // `b = 10` while ordering by `a`: the walk of `a` does not narrow by it.
+        let plan = indexes.ordered_plan(Some(&eq(1, 10)), &fields, 0).expect("a plan");
+        assert!(!plan.whole_clause);
+        let either = MaskExpr::Or(vec![eq(0, 1), eq(0, 2)]);
+        let plan = indexes.ordered_plan(Some(&either), &fields, 0).expect("a plan");
+        assert!(!plan.whole_clause);
+    }
+
+    #[test]
+    fn an_unkeyed_slot_refuses_the_window() {
+        let (indexes, fields) = two_column_index(&[(1, 10, 3)]);
+        let plan = indexes.ordered_plan(Some(&eq(0, 1)), &fields, 1).expect("a plan");
+        assert!(plan.window(false, 10).is_some());
+        let ticket = test_mint();
+        indexes.list[0].insert(Proof::from(&ticket), 5, None);
+        assert!(plan.window(false, 10).is_none());
+    }
+
+    #[test]
+    fn an_empty_range_is_an_exhausted_window() {
+        let (indexes, fields) = two_column_index(&[(1, 10, 3)]);
+        let expr = MaskExpr::And(vec![eq(0, 1), cmp(1, SargOp::Gt, 50), cmp(1, SargOp::Lt, 20)]);
+        let plan = indexes.ordered_plan(Some(&expr), &fields, 1).expect("a plan");
+        let w = plan.window(false, 10).unwrap();
+        assert!(w.slots.is_empty() && w.exhausted);
+    }
+}

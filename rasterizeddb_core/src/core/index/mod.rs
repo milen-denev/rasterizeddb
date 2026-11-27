@@ -51,6 +51,7 @@ pub mod ddl;
 pub mod gin;
 pub mod decl;
 pub mod key;
+pub mod ordered;
 pub mod paged;
 pub mod sorted;
 
@@ -1074,6 +1075,19 @@ impl Ranged {
             Bound::Unbounded => self.maps.len() - 1,
         };
         self.maps[first..=last.max(first)].iter().flat_map(move |m| m.range::<[u8], _>((lo, hi)))
+    }
+
+    /// [`Self::range`] from its high end down.
+    fn range_rev<'a>(&'a self, lo: Bound<&'a [u8]>, hi: Bound<&'a [u8]>) -> impl Iterator<Item = (&'a KeyBuf, &'a Slots)> + 'a {
+        let first = match lo {
+            Bound::Included(k) | Bound::Excluded(k) => self.at(k),
+            Bound::Unbounded => 0,
+        };
+        let last = match hi {
+            Bound::Included(k) | Bound::Excluded(k) => self.at(k),
+            Bound::Unbounded => self.maps.len() - 1,
+        };
+        self.maps[first..=last.max(first)].iter().rev().flat_map(move |m| m.range::<[u8], _>((lo, hi)).rev())
     }
 }
 
