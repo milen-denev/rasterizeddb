@@ -4824,6 +4824,46 @@ impl<S: StorageIO> Table<S> {
             .collect())
     }
 
+    /// Whether `where_clause` pins every column of `levels` (a key: per
+    /// column its write order, type and the stored bytes it is bound to) by
+    /// an equality with exactly those bytes, each a conjunct of the clause's
+    /// top level: `a = 's' AND b = 7 AND …`. Then every row the clause
+    /// matches holds that key, and looking the key up
+    /// ([`Self::candidates_for_key`]) loses none of them, whatever the table
+    /// holds.
+    ///
+    /// Read from the clause itself, the way the planner reads it
+    /// (`sarg::extract_gated`), never from what the table answers: a learned
+    /// statement used to keep a key lookup when the lookup and the clause
+    /// named the same candidate rows on its two verifying executions, and two
+    /// executions that match nothing agree on that for any operator. `WHERE
+    /// id > 0` polled twice over an empty table was then answered by looking
+    /// up `id = 0`, for good: no row, however many were inserted.
+    pub(crate) fn pins_key_by_equality(&self, where_clause: &str, levels: &[(u32, DbType, &[u8])]) -> bool {
+        use crate::core::filter::sarg::MaskExpr;
+        use crate::core::filter::zonemap::SargOp;
+        if self.data().is_err() || levels.is_empty() {
+            return false;
+        }
+        let Ok(tokens) = crate::core::tokenizer::query_tokenizer::try_tokenize(where_clause, &self.schema.fields) else {
+            return false;
+        };
+        let keyed = |wo: u32| levels.iter().any(|(k, _, _)| *k == wo);
+        let Some(program) = sarg::extract_gated(&tokens, &keyed, &self.decimal_scales()) else {
+            return false;
+        };
+        let conjuncts: &[MaskExpr] = match &program.root {
+            MaskExpr::And(children) => children,
+            single @ MaskExpr::Pred(_) => std::slice::from_ref(single),
+            _ => return false,
+        };
+        levels.iter().all(|(wo, _, bytes)| {
+            conjuncts.iter().any(|c| {
+                matches!(c, MaskExpr::Pred(p) if p.op == SargOp::Eq && p.write_order == *wo && p.value.as_slice() == *bytes)
+            })
+        })
+    }
+
     /// [`Self::candidates_for_key`]'s body.
     async fn key_candidates(
         &self,

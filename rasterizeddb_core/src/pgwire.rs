@@ -8282,10 +8282,14 @@ fn pending_index(prepared: &PreparedSelect) -> Option<IndexCheck> {
     })
 }
 
-/// Whether `check`'s derivation finds, for each verifying execution's
-/// values, exactly the candidate rows the text path finds for its rendered
-/// `WHERE`. Both must answer: a table with no candidates by index either way
-/// (an index not ready, loading) keeps nothing.
+/// Whether `check`'s derivation may stand in for the rendered `WHERE`'s own
+/// candidates: for each verifying execution's values, the clause pins every
+/// key column by a top-level equality with the bound value, and the key
+/// finds exactly the candidate rows the text path finds. The first is what
+/// makes the key a superset of the matches on any data; the second is kept
+/// as a check of the binding. Both lookups must answer: a table with no
+/// candidates by index either way (an index not ready, loading) keeps
+/// nothing.
 async fn check_index(database: &Arc<Database>, check: &IndexCheck) -> bool {
     let Some(crate::core::database::Relation::Plain(table)) = database.relation(&check.table_name) else {
         return false;
@@ -8300,6 +8304,14 @@ async fn check_index(database: &Arc<Database>, check: &IndexCheck) -> bool {
         };
         let levels: Vec<(u32, DbType, &[u8])> = key.levels.iter().map(|(w, t, b)| (*w, t.clone(), &b[..])).collect();
         let names: Vec<&str> = key.names.iter().map(|n| &**n).collect();
+        // The clause itself must pin the key, column by column, by equality
+        // (`Table::pins_key_by_equality`). The comparison of candidates
+        // below cannot say so: `id > 0` and `id = 0` name the same candidate
+        // rows, none, on a table holding no row past 0, and the same one row
+        // for `id >= $1` asked at the highest key.
+        if !table.pins_key_by_equality(&where_clause, &levels) {
+            return false;
+        }
         // Both outside any key scope: the text candidates are the ones the
         // rendered `WHERE` alone gives. Rows appended between the two reads
         // count on one side only, which costs the plan and nothing else.
