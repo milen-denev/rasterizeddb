@@ -727,6 +727,28 @@ unsafe impl<S: StorageIO> Sync for Table<S> {}
 /// instance number this counter also hands out, appended to the cache scope
 /// ([`instance_scope`]): two instances never share a scope, whatever their
 /// generations.
+/// Whether a `DELETE` naming its row by a unique key runs under the shared
+/// write lock and its key's stripe (`Table::delete_rows_locked`). On unless
+/// `RDB_POINT_DELETES=0` at start (for A/B) or a test turns it off.
+static POINT_DELETES_ON: std::sync::OnceLock<AtomicBool> = std::sync::OnceLock::new();
+
+fn point_deletes_switch() -> &'static AtomicBool {
+    POINT_DELETES_ON
+        .get_or_init(|| AtomicBool::new(std::env::var("RDB_POINT_DELETES").map_or(true, |v| v != "0")))
+}
+
+fn point_deletes_on() -> bool {
+    point_deletes_switch().load(AtomicOrdering::Relaxed)
+}
+
+/// Turns point deletes on or off for the whole process.
+pub fn set_point_deletes(on: bool) {
+    point_deletes_switch().store(on, AtomicOrdering::Relaxed);
+}
+
+/// Deletes that ran on the point path. For tests and diagnostics.
+pub static POINT_DELETES: AtomicU64 = AtomicU64::new(0);
+
 fn next_cache_generation() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, AtomicOrdering::Relaxed)
@@ -6318,6 +6340,65 @@ impl<S: StorageIO> Table<S> {
         visibility: Option<Visibility>,
         mut collect: Option<&mut Vec<Row>>,
     ) -> Result<u64> {
+        self.data()?;
+        // A statement naming its row by a unique key tries the point path
+        // first, as an UPDATE does (`update_rows_body`): the write lock
+        // shared and its key's stripe, so deletes of different keys run side
+        // by side and their commits share a sync. Held exclusively, the write
+        // lock was kept across the statement's sync, and deletes by key ran
+        // one at a time however many connections sent them. It falls back
+        // here, having stamped nothing, only when another key of the row it
+        // found is on a stripe it could not take in order.
+        if point_deletes_on()
+            && let Some(stripe) = self.point_update_stripe(where_clause, &[], &[])
+        {
+            if let Some(n) = self
+                .delete_rows_locked(
+                    where_clause,
+                    query_row_fetch.clone(),
+                    limit,
+                    deleted_by,
+                    visibility.clone(),
+                    Some(stripe),
+                    collect.as_deref_mut(),
+                )
+                .await?
+            {
+                POINT_DELETES.fetch_add(1, AtomicOrdering::Relaxed);
+                return Ok(n);
+            }
+            // The point path stamped nothing; neither may it have reported any.
+            if let Some(collect) = collect.as_deref_mut() {
+                collect.clear();
+            }
+        }
+        self.delete_rows_locked(where_clause, query_row_fetch, limit, deleted_by, visibility, None, collect)
+            .await
+            .map(|n| n.unwrap_or_default())
+    }
+
+    /// The body of [`Self::delete_rows_as_of`], under the locks `point`
+    /// chooses, exactly as [`Self::update_rows_locked`] takes them: with
+    /// `Some(stripe)`, the write lock shared and that key's stripe, then the
+    /// stripes of the found row's other keys; with `None`, the write lock
+    /// exclusively. `Ok(None)` when a point delete gave up before stamping.
+    ///
+    /// A delete does to a row's version what an update does to the version
+    /// it replaces (it stamps it), and nothing else, so the rule that makes a
+    /// point update's scan valid makes this one's: from the scan to the
+    /// stamp, every other writer of a row it can match needs a stripe it
+    /// holds, or the write lock exclusively.
+    #[allow(clippy::too_many_arguments)]
+    async fn delete_rows_locked(
+        &self,
+        where_clause: &str,
+        query_row_fetch: RowFetch,
+        limit: Option<u64>,
+        deleted_by: TxId,
+        visibility: Option<Visibility>,
+        point: Option<usize>,
+        mut collect: Option<&mut Vec<Row>>,
+    ) -> Result<Option<u64>> {
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
         info!("Deleting rows");
@@ -6348,7 +6429,16 @@ impl<S: StorageIO> Table<S> {
         // already serialized for their rewrites; this extends it over the scan,
         // which is the expensive half. `SELECT` and `INSERT` are unaffected —
         // neither rewrites an existing record, and neither takes this lock.
-        let _write = self.write_lock.write().await;
+        // A point delete takes its key's stripe instead, which every writer
+        // of a row it could match takes too (see `write_lock`).
+        let (_write_exclusive, _write_shared) = match point {
+            Some(_) => (None, Some(self.write_lock.read().await)),
+            None => (Some(self.write_lock.write().await), None),
+        };
+        let point_keys = match point {
+            Some(stripe) => Some(self.unique_lock.lock(&[stripe]).await),
+            None => None,
+        };
 
         // The snapshot is taken BEFORE the candidates are built, as every read
         // path takes it. A writer appends its version, then indexes it, then
@@ -6380,6 +6470,32 @@ impl<S: StorageIO> Table<S> {
                 visibility,
             )
             .await?;
+
+        // A point delete needs the stripes of the found row's other keys
+        // too, for the reason a point update does (`update_rows_locked`): a
+        // point statement through another key of the same row holds only
+        // that key's stripe, and both would stamp the one version.
+        let _point_keys = match point_keys {
+            None => None,
+            Some(mut keys) => {
+                let constraints = self.schema.fields.iter().filter(|f| f.is_unique && !f.is_deleted).count()
+                    + self.schema.unique_keys.len();
+                if constraints > 1 {
+                    let full_fetch = Self::build_full_row_fetch(&self.schema.fields);
+                    let mut more: SmallVec<[usize; 8]> = SmallVec::new();
+                    let mut row = Row::default();
+                    for pwo in matches.iter().filter(|m| !m.pointer.deleted) {
+                        if pwo.pointer.fetch_row_reuse_async(&*d.io_rows, &full_fetch, &mut row).await.is_ok() {
+                            more.extend(self.unique_stripes(&self.row_write_of(&row)));
+                        }
+                    }
+                    if !self.unique_lock.lock_more(&mut keys, &more).await {
+                        return Ok(None);
+                    }
+                }
+                Some(keys)
+            }
+        };
 
         // Each row is marked as being written before it is stamped, so a
         // `FOR UPDATE` that locks it afterwards waits for this statement's
@@ -6548,7 +6664,7 @@ impl<S: StorageIO> Table<S> {
             self.invalidate_query_caches();
         }
 
-        Ok(deleted_count)
+        Ok(Some(deleted_count))
     }
 
     /// Updates outside any transaction. See [`Table::delete_rows`] for when
