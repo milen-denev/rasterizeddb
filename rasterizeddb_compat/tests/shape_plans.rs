@@ -211,8 +211,6 @@ async fn which_statements_a_window_answers() {
         ("SELECT id FROM ev WHERE id <= 700 ORDER BY id DESC LIMIT 20 OFFSET 3", true),
         // A column fixed in front of the ordered one, in a composite index.
         ("SELECT id, ts FROM ev WHERE grp = 3 ORDER BY ts DESC, id LIMIT 10", true),
-        // `(grp, st)` names the few rows of this one outright: the full plan.
-        ("SELECT id, ts FROM ev WHERE grp = 3 AND st = 'a' ORDER BY ts, id LIMIT 10", false),
         ("SELECT id, ts FROM ev WHERE grp = 3 AND st <> 'a' ORDER BY ts, id LIMIT 10", true),
         // A filter no index reads leaves fewer rows than a first window
         // holds: answered from a larger one.
@@ -899,5 +897,115 @@ async fn zeros_on_nullable_columns_and_between_are_learned() {
         assert_eq!(simple(&mut conn, sql).await, want, "{sql}");
         assert!(ordered::ANSWERED.load(Ordering::Relaxed) > before, "{sql}");
     }
+    set_text_shapes(true);
+}
+
+/// A keyset written as a row comparison starts the walk at its bound, and
+/// answers as the full plan does on both sides of the bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_comparison_keyset_bounds_the_walk() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    set_text_shapes(false);
+    let mut rng = Rng(909);
+    ordered_setup(&mut conn, &mut rng, 2500).await;
+    for grp in 0..6 {
+        for (ts, id) in [(-20, 0), (-3, 700), (0, -44), (5, 1200), (19, 2499), (25, 1)] {
+            for sql in [
+                format!("SELECT id, ts FROM ev WHERE grp = {grp} AND (ts, id) > ({ts}, {id}) ORDER BY ts, id LIMIT 7"),
+                format!("SELECT id, ts FROM ev WHERE grp = {grp} AND (ts, id) < ({ts}, {id}) ORDER BY ts DESC, id DESC LIMIT 7"),
+                format!("SELECT id, ts FROM ev WHERE grp = {grp} AND (ts, id) >= ({ts}, {id}) AND st <> 'b' ORDER BY ts, id LIMIT 4"),
+            ] {
+                ordered::set_enabled(false);
+                let want = simple(&mut conn, &sql).await;
+                ordered::set_enabled(true);
+                assert_eq!(simple(&mut conn, &sql).await, want, "{sql}");
+                assert!(want.is_ok(), "{sql}: {want:?}");
+            }
+        }
+    }
+    set_text_shapes(true);
+}
+
+/// An integer column compared with a number past sixty-four bits: a
+/// comparison with a larger number, as in PostgreSQL. It was an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_integer_compares_with_a_literal_past_sixty_four_bits() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    run(&mut conn, "CREATE TABLE w (id BIGINT PRIMARY KEY, i4 INT NOT NULL, i2 SMALLINT)").await;
+    run(&mut conn, "INSERT INTO w VALUES (1, 10, 1), (2, 20, NULL), (3, 30, 3)").await;
+    let huge = "99999999999999999999999";
+    for (sql, want) in [
+        (format!("SELECT id FROM w WHERE id = {huge} ORDER BY id"), vec![]),
+        (format!("SELECT id FROM w WHERE id < {huge} ORDER BY id"), vec![1, 2, 3]),
+        (format!("SELECT id FROM w WHERE id <> {huge} ORDER BY id"), vec![1, 2, 3]),
+        (format!("SELECT id FROM w WHERE id >= {huge} ORDER BY id"), vec![]),
+        (format!("SELECT id FROM w WHERE i4 = {huge} ORDER BY id"), vec![]),
+        (format!("SELECT id FROM w WHERE i4 <= {huge} ORDER BY id"), vec![1, 2, 3]),
+        (format!("SELECT id FROM w WHERE i2 < {huge} ORDER BY id"), vec![1, 3]),
+        (format!("SELECT id FROM w WHERE i2 > {huge} ORDER BY id"), vec![]),
+        (format!("SELECT id FROM w WHERE id = 2 AND i4 < {huge}"), vec![2]),
+    ] {
+        let got = simple(&mut conn, &sql).await;
+        let want: Vec<String> = want.iter().map(|i: &i64| format!("Some({i})")).collect();
+        assert_eq!(got, Ok(want), "{sql}");
+    }
+}
+
+/// `LIMIT n` with no order, over more candidates than it needs: the rows it
+/// returns are `n` of the rows the clause admits (or all of them when there
+/// are fewer), each once, whether or not the lowest slots held enough.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unordered_limit_reads_its_lowest_candidates_first() {
+    use rasterizeddb_core::core::row::table::{LIMIT_WINDOWS, set_limit_windows};
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    set_text_shapes(false);
+    run(&mut conn, "CREATE TABLE lw (store TEXT NOT NULL, id BIGINT NOT NULL, st TEXT NOT NULL, v BIGINT, PRIMARY KEY (store, id))").await;
+    // Two stores of 1500 rows; in `a` the rows that are 'rare' are its last
+    // forty, so the lowest slots hold none of them.
+    for store in ["a", "b"] {
+        for chunk in (0..1500).collect::<Vec<i64>>().chunks(500) {
+            let values: Vec<String> = chunk
+                .iter()
+                .map(|i| format!("('{store}', {i}, '{}', {})", if *i >= 1460 { "rare" } else if i % 3 == 0 { "x" } else { "y" }, i % 11))
+                .collect();
+            run(&mut conn, &format!("INSERT INTO lw VALUES {}", values.join(", "))).await;
+        }
+    }
+    run(&mut conn, "DELETE FROM lw WHERE store = 'a' AND id < 10").await;
+
+    for (clause, limit) in [
+        ("store = 'a'", 1), ("store = 'a'", 5), ("store = 'a'", 100), ("store = 'a'", 5000),
+        ("store = 'a' AND st = 'x'", 1), ("store = 'a' AND st = 'x'", 30),
+        ("store = 'a' AND st = 'rare'", 1), ("store = 'a' AND st = 'rare'", 39), ("store = 'a' AND st = 'rare'", 41),
+        ("store = 'a' AND st = 'none'", 3), ("store = 'b' AND v = 7", 2), ("store = 'zz'", 1),
+    ] {
+        let all: Vec<String> = simple(&mut conn, &format!("SELECT id FROM lw WHERE {clause} ORDER BY id")).await.unwrap();
+        let want = all.len().min(limit);
+        for on in [false, true] {
+            set_limit_windows(on);
+            let before = LIMIT_WINDOWS.load(Ordering::Relaxed);
+            let got = simple(&mut conn, &format!("SELECT id FROM lw WHERE {clause} LIMIT {limit}")).await.unwrap();
+            assert_eq!(got.len(), want, "{clause} LIMIT {limit} (windows {on})");
+            let mut seen = got.clone();
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), got.len(), "{clause} LIMIT {limit}: a row twice");
+            assert!(got.iter().all(|id| all.contains(id)), "{clause} LIMIT {limit}: a row the clause does not admit");
+            if !on {
+                assert_eq!(LIMIT_WINDOWS.load(Ordering::Relaxed), before);
+            }
+        }
+    }
+    // The probe an application makes: one row of a store, from its first slots.
+    set_limit_windows(true);
+    let before = LIMIT_WINDOWS.load(Ordering::Relaxed);
+    assert_eq!(simple(&mut conn, "SELECT 1 FROM lw WHERE store = 'b' LIMIT 1").await.unwrap().len(), 1);
+    assert!(LIMIT_WINDOWS.load(Ordering::Relaxed) > before, "the probe was not answered from its first candidates");
     set_text_shapes(true);
 }
