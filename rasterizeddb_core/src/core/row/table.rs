@@ -5294,6 +5294,19 @@ impl<S: StorageIO> Table<S> {
             if found.count() <= mask_cost {
                 return from_index;
             }
+            // Bounds on one column that an index has first: the index
+            // answered them as a run of its keys, and the mask, which knows
+            // that column only by its zones, takes nothing out of that. A
+            // thousand rows of a key's range paid a pass over every zone of
+            // the table for it. Not for an answer that is a large part of
+            // the table, which an index answers so only when it could not
+            // use the bounds.
+            if let Some(column) = program.root.conjunction_on_one_column()
+                && d.indexes.as_ref().is_some_and(|i| i.leads(column))
+                && found.count() <= found.n_slots() / 4
+            {
+                return from_index;
+            }
             let Some(mask) = filters.evaluate(&program, found.n_slots().max(1)) else {
                 return from_index;
             };

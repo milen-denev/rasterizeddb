@@ -414,6 +414,22 @@ fn select_rows_indirect(
 /// shorter than the hand-off is worth.
 pub(crate) const SORT_OFF_RUNTIME_ROWS: usize = 20_000;
 
+/// The worker's writer for `fetch`, made on first use and again when a row
+/// is written with another fetch of the scan (the fetches live as long as
+/// the scan, so one is known by where it is).
+#[inline(always)]
+fn row_writer<'a>(
+    slot: &'a mut Option<(usize, crate::core::row::row_pointer::RowWriter)>,
+    fetch: &RowFetch,
+    shape: Option<&crate::core::row::shaped::RowShape>,
+) -> &'a crate::core::row::row_pointer::RowWriter {
+    let key = fetch as *const RowFetch as usize;
+    if slot.as_ref().is_none_or(|(held, _)| *held != key) {
+        *slot = Some((key, crate::core::row::row_pointer::RowWriter::new(fetch, shape)));
+    }
+    &slot.as_ref().unwrap().1
+}
+
 /// The row serialized last into `out` (from `mark` on), written again as
 /// `shape` leaves it: for a row a worker could not write shaped from the
 /// file's bytes and serialized from its buffer instead.
@@ -1314,6 +1330,9 @@ impl ConcurrentProcessor {
                 let mut top_sort: Option<PreparedSort> = None;
                 let mut top_bounded = false;
 
+                // How this scan's rows are written from the file's bytes,
+                // made for the fetch a row is first written with.
+                let mut writer: Option<(usize, crate::core::row::row_pointer::RowWriter)> = None;
                 while let Ok(pointers) = work_rx.recv().await {
                     // Fresh for each batch: what they hold is a reading
                     // taken moments ago, never one from an earlier batch.
@@ -1431,7 +1450,7 @@ impl ConcurrentProcessor {
                             let row_mark = acc_bytes.len();
                             let direct = bytes_mode
                                 && direct_rows
-                                && pointer.try_serialize_shaped(io_rows_ref, scan_fetch, shape_ref.as_deref(), &mut acc_bytes);
+                                && row_writer(&mut writer, scan_fetch, shape_ref.as_deref()).try_write(pointer, io_rows_ref, &mut acc_bytes);
                             if !direct
                                 && unlikely(
                                     pointer
@@ -1696,7 +1715,7 @@ impl ConcurrentProcessor {
                                 let direct = bytes_mode
                                     && direct_rows
                                     && matched_fetch.is_some_and(|fetch| {
-                                        pointer.try_serialize_shaped(io_rows_ref, fetch, shape_ref.as_deref(), &mut acc_bytes)
+                                        row_writer(&mut writer, fetch, shape_ref.as_deref()).try_write(pointer, io_rows_ref, &mut acc_bytes)
                                     });
                                 if let Some(matched_fetch) = matched_fetch.filter(|_| !direct) {
                                     if let Err(e) = pointer
