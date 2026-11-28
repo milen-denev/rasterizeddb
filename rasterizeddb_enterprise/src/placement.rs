@@ -135,6 +135,12 @@ impl PlacementPolicy for LabelPlacement {
         if on == had {
             return Ok(());
         }
+        // A locked shard hosts no new database; one already hosted (another
+        // of its roles) keeps being hostable.
+        let hosted_already = self.pinned_roles.iter().chain(list.iter()).any(|(d, _)| d == database);
+        if on && !hosted_already && !crate::admission::current().admits(database) {
+            return Err(crate::admission::refusal(database));
+        }
         let mut next = list.clone();
         if on {
             next.push((database.to_string(), role.to_string()));
@@ -155,6 +161,20 @@ mod hosted_tests {
 
     fn cfg(file: &std::path::Path) -> EnterpriseConfig {
         EnterpriseConfig::parse(&format!("pinned_role acme fixed\npinned_roles_file {}\n", file.display())).unwrap()
+    }
+
+    #[test]
+    fn a_locked_shard_hosts_no_new_database() {
+        use crate::admission::{State, set_for_this_test};
+        let dir = tempfile::tempdir().unwrap();
+        let p = LabelPlacement::open(&cfg(&dir.path().join("hosted"))).unwrap();
+        p.host_role("acme", "*", true).unwrap();
+        set_for_this_test(Some(State::parse(&["locked", "beta"]).unwrap()));
+        assert!(p.host_role("globex", "*", true).unwrap_err().contains("locked"));
+        assert!(p.host_role("acme", "reader", true).is_ok(), "a database already hosted keeps being hostable");
+        assert!(p.host_role("beta", "*", true).is_ok(), "one the lock names");
+        assert!(p.host_role("acme", "*", false).is_ok(), "unhosting is never refused");
+        set_for_this_test(None);
     }
 
     #[test]

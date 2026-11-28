@@ -58,6 +58,12 @@ pub struct EnterpriseConfig {
     /// The features on for a database that sets none itself
     /// (`feature NAME on|off`; all on unless switched off).
     pub features: u32,
+    /// Whether the shard takes new databases (`admission open` /
+    /// `admission locked [db …]`; open unless set).
+    pub admission: crate::admission::State,
+    /// Where a run-time change of it is kept (`admission_file PATH`;
+    /// beside the tenants file unless named).
+    pub admission_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +130,8 @@ impl EnterpriseConfig {
                 }
                 ["pinned_role", db, role] => c.pinned_roles.push((db.to_string(), role.to_string())),
                 ["tenants_file", path] => c.tenants_file = Some(path.into()),
+                ["admission", rest @ ..] => c.admission = crate::admission::State::parse(rest).map_err(|e| bad(&e))?,
+                ["admission_file", path] => c.admission_file = Some(path.into()),
                 ["pinned_roles_file", path] => c.pinned_roles_file = Some(path.into()),
                 ["outbound_hosts", hosts @ ..] => {
                     c.outbound_hosts.get_or_insert_with(Vec::new).extend(hosts.iter().map(|h| h.to_ascii_lowercase()));

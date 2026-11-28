@@ -139,7 +139,35 @@ impl Directory {
     pub fn is_tenant_statement(sql: &str) -> bool {
         let up = sql.trim_start().to_ascii_uppercase();
         let w: Vec<&str> = up.split_whitespace().take(2).collect();
-        matches!(w.as_slice(), ["CREATE" | "ALTER" | "DROP" | "MOVE" | "RESTORE", "TENANT"] | ["SHOW", "TENANTS" | "TENANTS;"])
+        if matches!(w.as_slice(), ["CREATE" | "ALTER" | "DROP" | "MOVE" | "RESTORE", "TENANT"] | ["SHOW", "TENANTS" | "TENANTS;"]) {
+            return true;
+        }
+        // The shard's admission: whole words, as `SHOW SHARD LOAD` and the
+        // like are the engine's.
+        let w4: Vec<&str> = up.split_whitespace().take(4).map(|w| w.trim_end_matches(';')).collect();
+        matches!(w4.as_slice(), ["ALTER", "SHARD", "SET", "ADMISSION"] | ["SHOW", "SHARD", "ADMISSION", ..])
+    }
+
+    /// What the tenants' limits reserve, leaving `except` out (the one being
+    /// changed).
+    fn reserved(tenants: &BTreeMap<String, Tenant>, except: Option<&str>) -> crate::admission::Reserved {
+        let mut r = crate::admission::Reserved::default();
+        for (name, t) in tenants.iter().filter(|(n, _)| Some(n.as_str()) != except) {
+            let _ = name;
+            r.databases += 1;
+            r.storage_bytes = r.storage_bytes.saturating_add(t.limits.max_bytes.unwrap_or(0));
+            r.connections = r.connections.saturating_add(t.limits.max_connections.map(u64::from).unwrap_or(0));
+        }
+        r
+    }
+
+    /// Whether `limits` fit the shard's capacity (a new database, or a
+    /// change of `name`'s): `Err` with why not.
+    fn fits(tenants: &BTreeMap<String, Tenant>, name: &str, limits: &TenantLimits, new_database: bool) -> Result<(), String> {
+        let state = crate::admission::current();
+        let Some(cap) = state.capacity.filter(|_| !state.locked) else { return Ok(()) };
+        cap.fits(Self::reserved(tenants, Some(name)), limits.max_bytes, limits.max_connections.map(u64::from), new_database)
+            .map_err(|why| format!("42501: this shared shard has no room for {name}: {why}. Place it on another shard, or on a dedicated one."))
     }
 
     /// The statements for `sql`, when it is a tenant statement. It changes
@@ -155,6 +183,8 @@ impl Directory {
             ["ALTER", "TENANT", _, "SET", "FEATURES", ..] => Some(self.alter_features(t, &words)),
             ["DROP", "TENANT", ..] => Some(self.drop(&words, &upw)),
             ["RESTORE", "TENANT", ..] => Some(self.restore(t, &words, &upw)),
+            ["ALTER", "SHARD", "SET", "ADMISSION", ..] => Some(set_admission(t).map(|()| vec![self.show_admission()])),
+            ["SHOW", "SHARD", "ADMISSION"] => Some(Ok(vec![self.show_admission()])),
             ["SHOW", "TENANTS"] => Some(Ok(vec![self.show()])),
             ["MOVE", "TENANT", ..] => Some(Err(
                 "MOVE TENANT needs a whole database's copy between shards, which is not built yet".to_string(),
@@ -185,10 +215,14 @@ impl Directory {
             }
             rest = after.trim();
         }
+        if !crate::admission::current().admits(&name) {
+            return Err(crate::admission::refusal(&name));
+        }
         let mut tenants = self.tenants.write().unwrap();
         if tenants.contains_key(&name) {
             return Err(format!("tenant \"{name}\" already exists"));
         }
+        Self::fits(&tenants, &name, &limits, true)?;
         tenants.insert(name.clone(), Tenant { owner: owner.clone(), limits, features });
         if let Err(e) = self.save(&tenants) {
             tenants.remove(&name);
@@ -210,9 +244,12 @@ impl Directory {
         let at = keyword_after_name(t, words, "LIMITS")? + 6;
         let limits = parse_limits(&t[at..])?;
         let mut tenants = self.tenants.write().unwrap();
-        let Some(entry) = tenants.get_mut(&name) else {
+        if !tenants.contains_key(&name) {
             return Err(format!("tenant \"{name}\" does not exist"));
-        };
+        }
+        // Raising a database's limits must fit too: what it reserves grows.
+        Self::fits(&tenants, &name, &limits, false)?;
+        let entry = tenants.get_mut(&name).expect("checked above");
         let before = entry.limits.clone();
         entry.limits = limits;
         if let Err(e) = self.save(&tenants) {
@@ -289,6 +326,9 @@ impl Directory {
             }
             _ => return Err(usage.to_string()),
         };
+        if !crate::admission::current().admits(&dst) {
+            return Err(crate::admission::refusal(&dst));
+        }
         let mut tenants = self.tenants.write().unwrap();
         let Some(from) = tenants.get(&src).cloned() else {
             return Err(format!("tenant \"{src}\" does not exist"));
@@ -305,6 +345,8 @@ impl Directory {
         if tenants.contains_key(&dst) {
             return Err(format!("tenant \"{dst}\" already exists"));
         }
+        // A copy reserves what the original does.
+        Self::fits(&tenants, &dst, &from.limits, true)?;
         tenants.insert(dst.clone(), from);
         if let Err(e) = self.save(&tenants) {
             tenants.remove(&dst);
@@ -324,6 +366,29 @@ impl Directory {
         self.save(&tenants)?;
         self.note_overrides(&tenants);
         Ok(true)
+    }
+
+    /// `SHOW SHARD ADMISSION`: `admission` (open / locked), the databases
+    /// a locked shard takes, an open one's capacity (empty: none), and what
+    /// its tenants' limits reserve.
+    fn show_admission(&self) -> String {
+        let s = crate::admission::current();
+        let r = Self::reserved(&self.tenants.read().unwrap(), None);
+        let list: Vec<&str> = s.databases.iter().map(String::as_str).collect();
+        let n = |v: Option<u64>| v.map_or("CAST(NULL AS BIGINT)".to_string(), |v| v.to_string());
+        let c = s.capacity.unwrap_or_default();
+        format!(
+            "SELECT '{}' AS admission, '{}' AS databases, {} AS capacity_storage_bytes, {} AS capacity_connections, {} AS capacity_databases, \
+             {} AS reserved_storage_bytes, {} AS reserved_connections, {} AS tenants",
+            if s.locked { "locked" } else { "open" },
+            list.join(",").replace('\'', "''"),
+            n(c.storage_bytes),
+            n(c.connections),
+            n(c.databases),
+            r.storage_bytes,
+            r.connections,
+            r.databases
+        )
     }
 
     fn show(&self) -> String {
@@ -355,6 +420,56 @@ impl Directory {
 }
 
 /// A plain or double-quoted identifier, as a bare name.
+/// `ALTER SHARD SET ADMISSION OPEN [CAPACITY (storage = '2TB', connections
+/// = 2000, databases = 200)]` / `… LOCKED [(a, b)]`.
+fn set_admission(t: &str) -> Result<(), String> {
+    let next = parse_admission(t)?;
+    let a = crate::admission::get().ok_or("this shard's admission was not installed")?;
+    a.set(next)
+}
+
+/// The setting an `ALTER SHARD SET ADMISSION` names.
+fn parse_admission(t: &str) -> Result<crate::admission::State, String> {
+    let usage = "the statement is `ALTER SHARD SET ADMISSION OPEN [CAPACITY (storage = '2TB', connections = N, databases = N)]` or `ALTER SHARD SET ADMISSION LOCKED [(database, …)]`";
+    let rest: String = t.split_whitespace().skip(4).collect::<Vec<_>>().join(" ");
+    let rest = rest.trim();
+    let (kind, list) = match rest.split_once(char::is_whitespace) {
+        Some((k, l)) => (k, l.trim()),
+        None => (rest, ""),
+    };
+    let group = |list: &str| -> Result<String, String> {
+        if list.is_empty() {
+            return Ok(String::new());
+        }
+        list.strip_prefix('(').and_then(|l| l.strip_suffix(')')).map(str::to_string).ok_or_else(|| usage.to_string())
+    };
+    let next = match kind.to_ascii_uppercase().as_str() {
+        "OPEN" if list.is_empty() => crate::admission::State::default(),
+        "OPEN" => {
+            let (word, inner) = list.split_once(char::is_whitespace).ok_or(usage)?;
+            if !word.eq_ignore_ascii_case("CAPACITY") {
+                return Err(usage.to_string());
+            }
+            let inner = group(inner.trim())?;
+            let mut items = vec!["open".to_string(), "capacity".to_string()];
+            for part in inner.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let (k, v) = part.split_once('=').ok_or(usage)?;
+                items.push(format!("{}={}", k.trim().to_ascii_lowercase(), v.trim().trim_matches('\'')));
+            }
+            crate::admission::State::parse(&items.iter().map(String::as_str).collect::<Vec<_>>())?
+        }
+        "LOCKED" => {
+            let inner = group(list)?;
+            let names: Vec<String> = inner.split(',').map(str::trim).filter(|n| !n.is_empty()).map(ident).collect::<Result<_, _>>()?;
+            let mut words: Vec<&str> = vec!["locked"];
+            words.extend(names.iter().map(String::as_str));
+            crate::admission::State::parse(&words)?
+        }
+        _ => return Err(usage.to_string()),
+    };
+    Ok(next)
+}
+
 fn ident(w: &str) -> Result<String, String> {
     let name = if w.starts_with('"') && w.ends_with('"') && w.len() > 1 {
         w[1..w.len() - 1].replace("\"\"", "\"")
@@ -449,7 +564,7 @@ fn parse_limits(s: &str) -> Result<TenantLimits, String> {
     Ok(l)
 }
 
-fn size(v: &str) -> Result<u64, String> {
+pub(crate) fn size(v: &str) -> Result<u64, String> {
     let up = v.to_ascii_uppercase();
     let (num, mul) = [("TB", 1u64 << 40), ("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10), ("B", 1)]
         .iter()
@@ -565,6 +680,52 @@ mod tests {
         for s in ["CREATE TABLE tenant (id INT)", "SELECT * FROM tenants", "DROP TABLE tenant", "RESTORE DATABASE FROM S3 TO '/x'"] {
             assert!(!Directory::is_tenant_statement(s), "{s}");
         }
+    }
+
+    #[test]
+    fn admission_lock_and_capacity_hold_tenants() {
+        use crate::admission::{State, set_for_this_test};
+        let (_t, d) = dir();
+        set_for_this_test(Some(State::parse(&["locked", "acme", "acme_copy"]).unwrap()));
+        assert!(d.rewrite("CREATE TENANT acme OWNER o PASSWORD 'p'").unwrap().is_ok(), "the client the shard is for");
+        let e = d.rewrite("CREATE TENANT globex OWNER o PASSWORD 'p'").unwrap().unwrap_err();
+        assert!(e.contains("locked") && e.contains("globex"), "{e}");
+        assert!(d.limits("globex").is_none(), "a refused tenant leaves no record");
+        assert!(d.rewrite("RESTORE TENANT acme AS acme_copy").unwrap().is_ok());
+        assert!(d.rewrite("RESTORE TENANT acme AS elsewhere").unwrap().is_err(), "a copy is a new database too");
+        assert!(d.rewrite("ALTER TENANT acme SET LIMITS (connections = 9)").unwrap().is_ok(), "existing databases keep working");
+
+        // A shared shard: room for what its tenants' limits reserve.
+        let (_t2, d) = dir();
+        set_for_this_test(Some(State::parse(&["open", "capacity", "storage=10GB", "connections=100", "databases=3"]).unwrap()));
+        assert!(d.rewrite("CREATE TENANT a OWNER o PASSWORD 'p' LIMITS (connections = 50, storage = '6GB')").unwrap().is_ok());
+        let e = d.rewrite("CREATE TENANT b OWNER o PASSWORD 'p' LIMITS (connections = 10, storage = '5GB')").unwrap().unwrap_err();
+        assert!(e.contains("no room for b") && e.contains("storage"), "{e}");
+        let e = d.rewrite("CREATE TENANT u OWNER o PASSWORD 'p'").unwrap().unwrap_err();
+        assert!(e.contains("needs a storage limit"), "an unlimited tenant belongs on a dedicated shard: {e}");
+        assert!(d.rewrite("CREATE TENANT b OWNER o PASSWORD 'p' LIMITS (connections = 10, storage = '4GB')").unwrap().is_ok(), "exactly full");
+        let e = d.rewrite("ALTER TENANT a SET LIMITS (connections = 50, storage = '7GB')").unwrap().unwrap_err();
+        assert!(e.contains("no room for a"), "raising limits past the room is refused: {e}");
+        assert!(d.rewrite("ALTER TENANT a SET LIMITS (connections = 40, storage = '5GB')").unwrap().is_ok(), "lowering fits");
+        assert!(d.rewrite("CREATE TENANT c OWNER o PASSWORD 'p' LIMITS (connections = 1, storage = '1GB')").unwrap().is_ok());
+        assert!(d.rewrite("CREATE TENANT x OWNER o PASSWORD 'p' LIMITS (connections = 1, storage = '1MB')").unwrap().unwrap_err().contains("3 of 3 databases"));
+        let shown = d.rewrite("SHOW SHARD ADMISSION").unwrap().unwrap()[0].clone();
+        assert!(shown.contains("'open' AS admission") && shown.contains("100 AS capacity_connections") && shown.contains("3 AS tenants"), "{shown}");
+        set_for_this_test(None);
+
+        // The statement that changes it.
+        assert_eq!(parse_admission("ALTER SHARD SET ADMISSION OPEN").unwrap(), State::default());
+        assert_eq!(parse_admission("ALTER SHARD SET ADMISSION LOCKED (acme, \"Beta\")").unwrap(), State::parse(&["locked", "acme", "Beta"]).unwrap());
+        assert_eq!(parse_admission("ALTER SHARD SET ADMISSION LOCKED").unwrap(), State::parse(&["locked"]).unwrap());
+        assert_eq!(
+            parse_admission("alter shard set admission open capacity (storage = '2TB', connections = 2000, databases = 200)").unwrap(),
+            State::parse(&["open", "capacity", "storage=2TB", "connections=2000", "databases=200"]).unwrap()
+        );
+        for bad in ["ALTER SHARD SET ADMISSION SEALED", "ALTER SHARD SET ADMISSION OPEN (a)", "ALTER SHARD SET ADMISSION LOCKED a, b", "ALTER SHARD SET ADMISSION OPEN CAPACITY (cpu = 4)"] {
+            assert!(parse_admission(bad).is_err(), "{bad}");
+        }
+        assert!(Directory::is_tenant_statement("ALTER SHARD SET ADMISSION OPEN") && Directory::is_tenant_statement("show shard admission"));
+        assert!(!Directory::is_tenant_statement("SHOW SHARD LOAD"), "the engine's own SHARD statements are left alone");
     }
 
     #[test]

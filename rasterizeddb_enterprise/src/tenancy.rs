@@ -131,7 +131,8 @@ impl TenancyPolicy for StrictTenancy {
     }
 
     fn checks_statements(&self) -> bool {
-        !self.deny.is_empty() || self.features != crate::gate::ALL || self.directory.has_feature_overrides()
+        crate::admission::current().locked
+            || !self.deny.is_empty() || self.features != crate::gate::ALL || self.directory.has_feature_overrides()
     }
 
     /// The deny-list, then the features this database has (its tenant's
@@ -147,6 +148,13 @@ impl TenancyPolicy for StrictTenancy {
     }
 
     fn check_statement(&self, ctx: &SessionContext<'_>, stmt: &str) -> Result<(), String> {
+        // A locked shard takes no database outside its list, whoever asks:
+        // the operator too (a shard deployed for one client).
+        if let Some(db) = crate::admission::database_made_by(stmt)
+            && !crate::admission::current().admits(&db)
+        {
+            return Err(crate::admission::refusal(&db));
+        }
         if self.is_process_admin(ctx) {
             return Ok(());
         }
@@ -252,6 +260,25 @@ mod tests {
         assert!(p.backs_up("ha_only"), "a standby follows its archived log");
         let e = p.rewrite_statement(&op, "RESTORE TENANT ha_only AS h AT '2026-11-28T10:00:00Z'").unwrap().unwrap_err();
         assert!(e.contains("backup add-on"), "{e}");
+    }
+
+    #[test]
+    fn admission_lock_holds_the_operator_too() {
+        use crate::admission::{State, set_for_this_test};
+        let p = strict("tenant_mode strict\noperator_database postgres");
+        let op = SessionContext { role: "rasterized", database: "postgres", protocol: "pgwire", superuser: true };
+        assert!(!p.checks_statements(), "open, no deny-list: off the statement path");
+        set_for_this_test(Some(State::parse(&["locked", "acme"]).unwrap()));
+        assert!(p.checks_statements(), "a lock puts the check on the path");
+        for s in ["CREATE DATABASE globex", "create branch dev FROM acme", "STANDBY FOLLOW DATABASE globex FROM S3 PREFIX 'shard1/'"] {
+            let e = p.check_statement(&op, s).unwrap_err();
+            assert!(e.starts_with("42501: ") && e.contains("locked"), "{s}: {e}");
+        }
+        assert!(p.check_statement(&op, "CREATE DATABASE acme").is_ok(), "the database the shard is for");
+        assert!(p.check_statement(&op, "STANDBY FOLLOW DATABASE acme FROM S3 PREFIX 'shard1/'").is_ok(), "its client's own standby");
+        assert!(p.check_statement(&op, "SELECT 1").is_ok());
+        set_for_this_test(None);
+        assert!(p.check_statement(&op, "CREATE DATABASE globex").is_ok(), "open again");
     }
 
     #[test]
