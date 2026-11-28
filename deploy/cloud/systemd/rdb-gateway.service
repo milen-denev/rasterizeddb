@@ -1,0 +1,48 @@
+# install.sh puts this in /etc/systemd/system. Its settings are in
+# /etc/rasterizeddb/gateway.env and /etc/rasterizeddb/gateway.conf.
+[Unit]
+Description=RasterizedDB Cloud gateway (customer logins, configuration API)
+Documentation=file:///etc/rasterizeddb
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=rasterizeddb
+Group=rasterizeddb
+EnvironmentFile=/etc/rasterizeddb/gateway.env
+ExecStart=/usr/local/lib/rasterizeddb-cloud/gateway.sh
+Restart=on-failure
+RestartSec=2
+# A stop lets sessions finish and the log reach its last checkpoint.
+KillSignal=SIGTERM
+TimeoutStopSec=40
+LimitNOFILE=1048576
+UMask=0077
+
+# The service writes its data directory and nothing else.
+ReadWritePaths=/var/lib/rdb-gateway
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
