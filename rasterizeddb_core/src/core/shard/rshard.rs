@@ -160,6 +160,9 @@ pub struct Conn {
     catalog: Arc<DatabaseCatalog>,
     hello: std::sync::Mutex<Hello>,
     sessions: std::sync::Mutex<HashMap<u64, StdArc<Mutex<VSession>>>>,
+    /// Native sessions a gateway opened for its native clients
+    /// (`NativeOpen`), by the same session ids.
+    natives: std::sync::Mutex<HashMap<u64, StdArc<NativeVSession>>>,
     /// The zstd level and threshold this connection's replies are
     /// compressed with, once it asked (`Request::Compression`).
     compress: std::sync::Mutex<Option<(i32, u32)>>,
@@ -195,6 +198,15 @@ struct VSession {
     /// tenant's): no cluster range is its, so the map's epoch, ownership
     /// and fan-out coordination are not its business. A map edit, or
     /// another tenant's, never refuses its statements.
+    whole: bool,
+}
+
+/// A gateway client's native connection on this shard.
+struct NativeVSession {
+    context: crate::core::database::NativeContext,
+    connection: StdArc<crate::core::database::NativeConnection>,
+    /// A pinned session of a database this shard holds whole: as
+    /// [`VSession::whole`], no map epoch refuses it.
     whole: bool,
 }
 
@@ -236,6 +248,7 @@ pub async fn serve(catalog: Arc<DatabaseCatalog>, config: RshardConfig) -> std::
                 catalog: catalog.clone(),
                 hello: std::sync::Mutex::new(Hello::None),
                 sessions: std::sync::Mutex::new(HashMap::new()),
+                natives: std::sync::Mutex::new(HashMap::new()),
                 compress: std::sync::Mutex::new(None),
             },
             |_catalog, _principal, conn: StdArc<Conn>, data: Vec<u8>| async move {
@@ -338,6 +351,11 @@ async fn handle(conn: &Conn, data: &[u8]) -> Response {
         Request::Continue { session } => continue_reply(conn, session).await,
         Request::ResetSession { session } => reset_session(conn, session).await,
         Request::CloseSession { session } => {
+            // A native one ends with its last reference: its open block, if
+            // any, rolls back as a dropped direct connection's does.
+            if conn.natives.lock().unwrap().remove(&session).is_some() {
+                return Response::Closed { session };
+            }
             let gone = conn.sessions.lock().unwrap().remove(&session);
             if let Some(s) = gone
                 && let Ok(s) = StdArc::try_unwrap(s)
@@ -360,7 +378,29 @@ async fn handle(conn: &Conn, data: &[u8]) -> Response {
             crate::core::cancel::cancel_request((backend_key >> 32) as i32, backend_key as u32 as i32);
             Response::Done
         }
-        Request::Native { .. } => refuse(*b"0A000", true, "native requests through the gateway are not in rshard version 1"),
+        Request::NativeOpen { session, database, role, pinned, multiplexed } => {
+            if pinned && !crate::core::policy_hooks::placement().hosts_pinned_role(&database, &role) {
+                return refuse(
+                    MOVED,
+                    true,
+                    format!("role \"{role}\" of \"{database}\" is not placed on this shard: refresh the user's route"),
+                );
+            }
+            let whole = pinned && crate::core::policy_hooks::placement().hosts_pinned_role(&database, "*");
+            open_native(conn, session, &database, &role, multiplexed, whole).await
+        }
+        Request::Native { session, map_epoch, bytes } => {
+            let Some(n) = conn.natives.lock().unwrap().get(&session).cloned() else {
+                return refuse(SESSION_GONE, true, format!("native session {session} is gone"));
+            };
+            if !n.whole
+                && let Some(r) = epoch_refusal(map_epoch, served.map.epoch())
+            {
+                return r;
+            }
+            let (bytes, in_block) = crate::core::database::serve_gateway_native(n.context.clone(), n.connection.clone(), bytes).await;
+            Response::NativeReply { map_epoch: epoch(), in_block, bytes }
+        }
         Request::Decide { gid, commit } => {
             // A consistent fan-out is starting its snapshots (B6.1): a commit
             // decision waits for it, never longer than its hold.
@@ -674,6 +714,29 @@ async fn auth_fetch(conn: &Conn, database: &str, role: &str) -> Response {
         stored_key: stored,
         server_key: server,
     })
+}
+
+/// Opens a gateway client's native session (`NativeOpen`): the role must
+/// exist here and may log in, as for [`open_session`]; its attributes are
+/// this shard's.
+async fn open_native(conn: &Conn, session: u64, database: &str, role: &str, multiplexed: bool, whole: bool) -> Response {
+    let Some(guard) = conn.catalog.connect(database) else {
+        return refuse(*b"3D000", true, format!("database \"{database}\" does not exist"));
+    };
+    let Some(r) = crate::auth::lookup_role(guard.database(), role).await else {
+        return refuse(*b"28000", true, format!("role \"{role}\" does not exist"));
+    };
+    if !r.can_login {
+        return refuse(*b"28000", true, format!("role \"{role}\" is not permitted to log in"));
+    }
+    let (context, connection) =
+        crate::core::database::gateway_native_connection(&conn.catalog, guard.database().clone(), &r.name, r.is_superuser, multiplexed);
+    drop(guard);
+    let previous = conn.natives.lock().unwrap().insert(session, StdArc::new(NativeVSession { context, connection, whole }));
+    if previous.is_some() {
+        return refuse(PROTOCOL, false, format!("native session {session} was already open on this connection; it was replaced"));
+    }
+    Response::Done
 }
 
 async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, params: Vec<(String, String)>, whole: bool) -> Response {

@@ -11,7 +11,7 @@ through the enterprise gateway's configuration API, using the per-shard
 tenant, hosting and route calls below.
 
 ```
- customers ──► gateway :6432 (PostgreSQL protocol)          ┐ public network
+ customers ──► gateway :6432 (PostgreSQL) :61170 (native)   ┐ public network
                  │  SCRAM + TLS, route: database → shard   │
                  │  config API :9102, metrics :9101 (loopback only)
                  ▼  mTLS (rshard)                           ┘
@@ -52,6 +52,15 @@ secrets, so the next `up` makes a new cluster.
   rebalancing, client statistics). It also refuses fan-out and route-key
   overrides. A login with no route, the operator included, is refused at
   the gateway.
+- **Both protocols.** PostgreSQL clients on 6432, native clients
+  (`rasterizeddb_client`, Studio) on 61170. Native logins are the native
+  protocol's own SCRAM exchange, bound to the TLS connection, checked
+  against the same roles, and routed and locked to the shard the same way.
+  A native connection is one native session on its shard, so transactions,
+  temporary tables and sequences work as they do on a direct connection.
+  A route edit ends it once no transaction is open, then closes the
+  client's connection, and the client's reconnect lands wherever the route
+  now points.
 - **The deny-list** (`config/shard.conf`, `deny_statement`). These are
   statements no customer may run, matched on their leading words past
   comments, `EXPLAIN` and `PREPARE … AS`; `*` stands for any run of words
@@ -96,6 +105,16 @@ Everything is under `/v1/shards`:
 | `PUT /v1/shards/{id}/routes/{db}/{role}` | `{"state": "open" \| "paused", "drain_secs"?: N}`: where the gateway sends that login |
 | `DELETE /v1/shards/{id}/routes/{db}/{role}` | removes the route |
 
+Statistics and admin views, all read as the shards' operator:
+
+| call | does |
+|---|---|
+| `GET /v1/overview` | every shard's status (reachable, round trip, epochs) and backup status, and the gateway's counters |
+| `GET /v1/shards/{id}/status` | reachable, round trip in ms, map and schema epoch |
+| `GET /v1/shards/{id}/{view}` | `stats` and `tables` (`?database=`), `tables/{t}`, `storage`, `load`, `backup`, `backups`, `replication`, `queries`, `query-stats`, `config`, `prepared`: the shard's own `SHOW` as rows |
+| `POST /v1/shards/{id}/backup` | `{"kind": "database" \| "wal" \| "prune"}` |
+| `GET /v1/shards/{id}/tenants/{name}/stats` | one customer: limits, features, database statistics, routes with sessions, clients' latency and errors, latest statements |
+
 **Editing one thing slows nothing else.**
 - *A map edit* (adding a shard, changing an address) is installed on
   every shard and then on the gateway, one epoch up. Editors take turns,
@@ -132,16 +151,13 @@ docker run --rm -it --network rdb-cloud_shards -e PGPASSWORD="$pw" postgres:17 \
 | env | default | |
 |---|---|---|
 | `RDB_CLOUD_BIND` | `127.0.0.1` | where the gateway's client ports are published (`0.0.0.0` to offer them) |
-| `RDB_CLOUD_PG_PORT` | `6432` | |
+| `RDB_CLOUD_PG_PORT`, `RDB_CLOUD_NATIVE_PORT` | `6432`, `61170` | |
 | `RDB_CLOUD_API_PORT`, `RDB_CLOUD_METRICS_PORT` | `9102`, `9101` | always on loopback |
 | `RDB_CLOUD_LOG` | `warn` | log level of every service |
 | `PROFILE`, `JOBS` (build.sh) | `dev_opt3`, `6` | `PROFILE=release` for what ships |
 
 ## Not here yet
 
-- **Native protocol through the gateway.** The gateway's native front end
-  takes only `auth = trust` with one fixed role (there is no native SCRAM
-  yet), so customers connect with the PostgreSQL protocol only.
 
 - **Secrets share one volume.** Every container mounts `state`, so a shard
   could read the gateway's key and the API token. In production each

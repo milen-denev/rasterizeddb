@@ -946,7 +946,7 @@ impl TcpServer {
     /// accepted socket to a served request.
     async fn serve_connections<M, H, Fut>(&self, open: M) -> Result<(), RastcpError>
     where
-        M: Fn(Arc<Principal>, &ConnectionInfo) -> H + Send + Sync + Clone + 'static,
+        M: Fn(Arc<Principal>, &ConnectionInfo, &ConnectionCloser) -> H + Send + Sync + Clone + 'static,
         H: Fn(Vec<u8>) -> Fut + Send + Sync + Clone + 'static,
         Fut: Future<Output = Vec<u8>> + Send + 'static,
     {
@@ -998,7 +998,7 @@ impl TcpServer {
         H: Fn(Arc<Principal>, Vec<u8>) -> Fut + Send + Sync + Clone + 'static,
         Fut: Future<Output = Vec<u8>> + Send + 'static,
     {
-        self.serve_connections(move |principal, _connection| {
+        self.serve_connections(move |principal, _connection, _closer| {
             let handler = handler.clone();
             move |data| handler(principal.clone(), data)
         })
@@ -1092,8 +1092,33 @@ impl TcpServer {
         F: Fn(A, Arc<Principal>, Arc<S>, Vec<u8>) -> Fut + Send + Sync + Clone + 'static,
         Fut: Future<Output = Vec<u8>> + Send + 'static,
     {
-        self.serve_connections(move |principal, connection| {
+        self.serve_connections(move |principal, connection, _closer| {
             let session = Arc::new(open(&context, &principal, connection));
+            let context = context.clone();
+            let handler = handler.clone();
+            move |data| handler(context.clone(), principal.clone(), session.clone(), data)
+        })
+        .await
+    }
+
+    /// [`TcpServer::run_with_session`], with the session also handed the
+    /// connection's [`ConnectionCloser`]: what a session that must end its
+    /// own connection (a gateway whose client's account moved, say) keeps.
+    pub async fn run_with_closable_session<A, S, O, F, Fut>(
+        &self,
+        context: A,
+        open: O,
+        handler: F,
+    ) -> Result<(), RastcpError>
+    where
+        A: Clone + Send + Sync + 'static,
+        S: Send + Sync + 'static,
+        O: Fn(&A, &Arc<Principal>, &ConnectionInfo, ConnectionCloser) -> S + Send + Sync + Clone + 'static,
+        F: Fn(A, Arc<Principal>, Arc<S>, Vec<u8>) -> Fut + Send + Sync + Clone + 'static,
+        Fut: Future<Output = Vec<u8>> + Send + 'static,
+    {
+        self.serve_connections(move |principal, connection, closer| {
+            let session = Arc::new(open(&context, &principal, connection, closer.clone()));
             let context = context.clone();
             let handler = handler.clone();
             move |data| handler(context.clone(), principal.clone(), session.clone(), data)
@@ -1766,7 +1791,7 @@ impl TcpServer {
         open: M,
     ) -> Result<(), RastcpError>
     where
-        M: Fn(Arc<Principal>, &ConnectionInfo) -> H,
+        M: Fn(Arc<Principal>, &ConnectionInfo, &ConnectionCloser) -> H,
         H: Fn(Vec<u8>) -> Fut + Send + Sync + Clone + 'static,
         Fut: Future<Output = Vec<u8>> + Send + 'static,
     {
@@ -1809,11 +1834,13 @@ impl TcpServer {
             peer: peer_addr,
             multiplexed: version == Version::Multiplexed,
         };
-        let handler = open(principal, &connection);
+        let own = crate::interrupt::StopSignal::new();
+        let closer = ConnectionCloser(own.clone());
+        let handler = open(principal, &connection, &closer);
 
         // One stop listener and one timer for the life of the connection, in
         // place of a timer per read, per handler call and per write.
-        let mut guard = Guard::new(shutdown, request_timeout);
+        let mut guard = Guard::new(shutdown, request_timeout).with_own(own.listen());
 
         if version == Version::Multiplexed {
             Self::serve_multiplexed(
@@ -1853,6 +1880,28 @@ impl TcpServer {
 
         debug!("Connection handler completed for {}", peer_addr);
         Ok(())
+    }
+}
+
+/// Ends one connection as a server shutdown ends them all: no request is
+/// read after it, the ones already running finish and are answered, then
+/// the connection closes ([`TcpServer::run_with_closable_session`]).
+#[derive(Clone)]
+pub struct ConnectionCloser(Arc<crate::interrupt::StopSignal>);
+
+impl ConnectionCloser {
+    pub fn close(&self) {
+        self.0.stop();
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.0.is_stopping()
+    }
+}
+
+impl std::fmt::Debug for ConnectionCloser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionCloser").field("closing", &self.is_closing()).finish()
     }
 }
 

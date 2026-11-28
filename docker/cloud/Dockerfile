@@ -42,8 +42,8 @@ COPY --chmod=0755 scripts/gateway.sh /usr/local/bin/rdb-cloud-gateway
 USER rasterizeddb
 WORKDIR /var/lib/rdb-gateway
 VOLUME /var/lib/rdb-gateway
-# 6432: PostgreSQL clients. 9101: metrics. 9102: the configuration API
-# (bearer token; publish it to the operator only).
-EXPOSE 6432 9101 9102
+# 6432: PostgreSQL clients. 61170: native clients. 9101: metrics. 9102: the
+# configuration API (bearer token; publish it to the operator only).
+EXPOSE 6432 61170 9101 9102
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["rdb-cloud-gateway"]

@@ -64,6 +64,7 @@ services:
     volumes: [state:/state:ro, gateway:/var/lib/rdb-gateway, ./config:/etc/rdb-cloud:ro]
     ports:
       - "${RDB_CLOUD_BIND:-127.0.0.1}:${RDB_CLOUD_PG_PORT:-6432}:6432"
+      - "${RDB_CLOUD_BIND:-127.0.0.1}:${RDB_CLOUD_NATIVE_PORT:-61170}:61170"
       # The operator's: never on a public address.
       - "127.0.0.1:${RDB_CLOUD_METRICS_PORT:-9101}:9101"
       - "127.0.0.1:${RDB_CLOUD_API_PORT:-9102}:9102"

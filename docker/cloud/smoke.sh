@@ -157,6 +157,44 @@ check "  ...globex's transaction finished where it began" bash -c "grep -qx g1 $
 check "  ...then its session was ended (57P01), not its next statement run" bash -c "! grep -qx g3 $T.globex && grep -qE 'editing database|closed the connection|terminating connection' $T.globex"
 check "  ...a login during the pause waited, then got in" bash -c "read out secs < $T.late; [ \"\$out\" = late ] && [ \"\$secs\" -ge 1 ]"
 
+# --- statistics and admin views ----------------------------------------------------
+check "stats: the overview has every shard up, with its backup status" bash -c \
+  "./api.sh GET /v1/overview | jq -e '.shards_down == 0 and (.shards | length) == 3 and all(.shards[]; .reachable and (.backup | type) == \"array\")'"
+check "stats: a shard's status, round trip and epochs" bash -c "./api.sh GET /v1/shards/1/status | jq -e '.reachable and .map_current and .round_trip_ms > 0'"
+check "stats: acme's database statistics, read in it" bash -c "./api.sh GET '/v1/shards/1/stats?database=acme' | jq -e '.rows | map(select(.metric == \"name\" and .value == \"acme\")) | length == 1'"
+check "stats: the shard's config and query statistics" bash -c "./api.sh GET /v1/shards/1/config | jq -e '.rows | length > 10' && ./api.sh GET /v1/shards/1/query-stats | jq -e '.rows | length > 0'"
+check "stats: an unknown view is 404" bash -c "! ./api.sh GET /v1/shards/1/secrets"
+check "stats: acme at a glance (tenant, database, route, its own statements only)" bash -c \
+  "./api.sh GET /v1/shards/1/tenants/acme/stats | jq -e '.tenant.database == \"acme\" and (.database | length) > 0 and .routes[0].state == \"open\" and (.recent_queries | length) > 0 and all(.recent_queries[]; .database == \"acme\")'"
+
+# --- the native protocol, through the gateway --------------------------------------
+nport=${RDB_CLOUD_NATIVE_PORT:-61170}
+native() { # role password database statements...
+  local u=$1 p=$2 d=$3; shift 3
+  RDB_ADDR=127.0.0.1:$nport RDB_USER=$u RDB_PASSWORD=$p RDB_DATABASE=$d timeout 90 bin/native_probe "$@"
+}
+check "native: acme logs in (SCRAM bound to TLS) and reads its row" bash -c "$(declare -f native); nport=$nport; native $A $APW acme \"SELECT body FROM notes WHERE id = 1\" | grep -q hi"
+check "native: a wrong password is refused" bash -c "$(declare -f native); nport=$nport; native $A wrong-password-1 acme 'SELECT 1' | grep -q 'CONNECT ERR'"
+check "native: acme's owner cannot log in to globex" bash -c "$(declare -f native); nport=$nport; native $A $APW globex 'SELECT 1' | grep -q 'CONNECT ERR'"
+check "native: the deny-list holds" bash -c "$(declare -f native); nport=$nport; native $A $APW acme 'CREATE DATABASE other' | grep -q 'ERR.*not allowed'"
+check "native: a transaction through the gateway commits" bash -c \
+  "$(declare -f native); nport=$nport; native $A $APW acme 'CREATE TABLE natx (id INT PRIMARY KEY)' 'TX:INSERT INTO natx VALUES (1) ;; INSERT INTO natx VALUES (2) ;; SELECT count(*) FROM natx' 'SELECT count(*) FROM natx' > $T.ntx; grep -q COMMIT $T.ntx && [ \"\$(grep -c 2 $T.ntx)\" -ge 2 ]"
+check "native: and one rolled back by its error leaves nothing" bash -c \
+  "$(declare -f native); nport=$nport; native $A $APW acme 'TX:INSERT INTO natx VALUES (3) ;; INSERT INTO natx VALUES (1)' 'SELECT count(*) FROM natx' | tail -1 | grep -q 2"
+# globex: a native transaction open when its route is paused.
+check "native: globex makes a table" bash -c "$(declare -f native); nport=$nport; native $G $GPW globex 'CREATE TABLE gn (id INT PRIMARY KEY)' | grep -q OK"
+( native $G $GPW globex "TX:INSERT INTO gn VALUES (1) ;; sleep=3000 ;; SELECT count(*) FROM gn" "SELECT 'after'" > $T.ngl 2>&1 ) &
+sleep 1
+( ./api.sh PUT "/v1/shards/2/routes/globex/*" '{"state": "paused", "drain_secs": 20}' > $T.npause 2>&1 ) &
+while ! grep -q drained $T.npause 2>/dev/null; do sleep 0.2; done
+check "native pause: drained once globex's native transaction ended" jq -e '.drained == true' $T.npause
+check "  ...acme's native session is not touched" bash -c "$(declare -f native); nport=$nport; native $A $APW acme 'SELECT count(*) FROM natx' | grep -q 2"
+sleep 1
+check "  ...reopened" api PUT "/v1/shards/2/routes/globex/*" '{"state": "open"}'
+wait
+check "  ...the transaction committed where it began" bash -c "grep -q COMMIT $T.ngl"
+check "  ...and the client's next statement reconnected, once the route opened" bash -c "grep -q after $T.ngl"
+
 # --- removal -------------------------------------------------------------------
 check "API: globex paused and drained" bash -c "./api.sh PUT '/v1/shards/2/routes/globex/*' '{\"state\": \"paused\", \"drain_secs\": 10}' | jq -e '.drained'"
 check "  ...its tenant dropped" api DELETE /v1/shards/2/tenants/globex

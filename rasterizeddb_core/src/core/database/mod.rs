@@ -6750,6 +6750,54 @@ impl NativeConnection {
     }
 }
 
+impl NativeConnection {
+    /// Whether the connection's session holds an open transaction block.
+    pub(crate) fn in_block(&self) -> bool {
+        self.session.get().is_some_and(|s| s.in_block())
+    }
+}
+
+/// A native connection a gateway opens on a shard for one of its clients
+/// (rshard `NativeOpen`): `role` in `database`, which the gateway's own
+/// login proved, counted among the database's sessions as a direct
+/// connection is. `multiplexed`: the client's connection is `rastcp/2`.
+#[cfg(feature = "sharding")]
+pub(crate) fn gateway_native_connection(
+    catalog: &Arc<catalog::DatabaseCatalog>,
+    database: Arc<Database>,
+    role: &str,
+    superuser: bool,
+    multiplexed: bool,
+) -> (NativeContext, StdArc<NativeConnection>) {
+    let context = NativeContext {
+        database: database.clone(),
+        authentication_required: true,
+        catalog: Some(catalog.clone()),
+        statement_timeout: None,
+    };
+    let principal = StdArc::new(rastcp::session::Principal::new(role, superuser).in_database(database.name.clone()));
+    let connection = StdArc::new(NativeConnection {
+        context: context.clone(),
+        principal,
+        trust_principal: std::sync::OnceLock::new(),
+        multiplexed,
+        session: std::sync::OnceLock::new(),
+        notices: std::sync::atomic::AtomicBool::new(false),
+        admission: tokio::sync::OnceCell::new(),
+    });
+    (context, connection)
+}
+
+/// One request of a gateway's native connection, and whether a block is
+/// open after it.
+#[cfg(feature = "sharding")]
+pub(crate) async fn serve_gateway_native(context: NativeContext, connection: StdArc<NativeConnection>, request: Vec<u8>) -> (Vec<u8>, bool) {
+    let principal = connection.principal.clone();
+    let answer = serve_native_request(context, principal, connection.clone(), request).await;
+    let in_block = connection.in_block();
+    (answer, in_block)
+}
+
 /// A native connection, opened once its caller has authenticated: its
 /// session is made by its first request ([`NativeConnection`]).
 fn open_native_session(

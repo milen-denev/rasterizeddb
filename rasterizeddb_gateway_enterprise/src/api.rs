@@ -11,6 +11,7 @@
 //! | GET | `/v1/shards/{id}/routes` | the routes to this shard: state, sessions, sessions in a transaction |
 //! | PUT | `/v1/shards/{id}/routes/{database}/{role}` | `{"state": "open" \| "paused", "drain_secs"?: N}`: the route to this shard (from wherever it was) |
 //! | DELETE | `/v1/shards/{id}/routes/{database}/{role}` | removes it |
+//! | GET | `/v1/shards/{id}/tenants/{name}/stats` | one customer at a glance: its limits and features, its database's statistics (`SHOW DATABASE STATS`, size included), its route (state, sessions, sessions in a transaction, pooled shard sessions), its clients' latency, errors and traffic (`client_stats`), and its latest statements (the shard's `SHOW QUERIES`, this database's, newest first, at most 50) |
 //! | GET | `/v1/clients` | `SHOW CLIENT STATS` as JSON (feature `client_stats`) |
 //!
 //! **Editing a route touches that route only.** Its open sessions end once
@@ -66,6 +67,18 @@ fn pin_json(p: &Pin) -> Value {
         Pin::Refuse(_) => json!({ "state": "refused" }),
         Pin::None => Value::Null,
     }
+}
+
+#[cfg(feature = "client_stats")]
+fn client_json(k: &crate::stats::Key, a: &crate::stats::Agg) -> Value {
+    json!({
+        "database": k.database, "role": k.role, "client": k.client, "application": k.application,
+        "sessions_open": a.open, "sessions": a.sessions, "statements": a.statements, "errors": a.errors,
+        "p50_us": a.quantile_us(0.5), "p95_us": a.quantile_us(0.95), "p99_us": a.quantile_us(0.99), "max_us": a.latency_max_us,
+        "client_bytes_in": a.client_in, "client_bytes_out": a.client_out, "shard_calls": a.shard_calls,
+        "shard_bytes_out": a.shard_out_plain, "shard_bytes_out_wire": a.shard_out_wire,
+        "shard_bytes_in": a.shard_in_plain, "shard_bytes_in_wire": a.shard_in_wire, "last_seen": a.last_seen,
+    })
 }
 
 /// A route's stored target: `N`, `paused:N` or `refuse`.
@@ -322,6 +335,61 @@ impl ApiExtension for EnterpriseApi {
                     }
                 })
             }
+            ("GET", ["v1", "shards", id, "tenants", name, "stats"]) => {
+                let (id, name) = (id.to_string(), name.to_string());
+                Box::pin(async move {
+                    let shard = match Self::shard_of(ctx, &id) {
+                        Ok(s) => s,
+                        Err(r) => return r,
+                    };
+                    if !plain_name(&name) {
+                        return (400, json!({ "error": format!("{name:?} is not a tenant name") }));
+                    }
+                    let tenant = match self.show_tenant(ctx, shard, &name).await {
+                        Ok(Some(t)) => t,
+                        Ok(None) => return (404, json!({ "error": format!("shard {shard} has no tenant {name}") })),
+                        Err(e) => return (502, json!({ "error": e })),
+                    };
+                    // The database's own view, read inside it.
+                    let database = match rasterizeddb_gateway::api::shard_query(&ctx.shared, shard, &name, &self.shard_role, &["SHOW DATABASE STATS".to_string()]).await {
+                        Ok(rows) => Value::from(rasterizeddb_gateway::api::rows_json(&rows)),
+                        Err(e) => json!({ "error": e }),
+                    };
+                    let mut routes = Vec::new();
+                    for ((d, r), p) in self.routes.entries().into_iter().filter(|((d, _), _)| *d == name) {
+                        let mut v = json!({ "role": r });
+                        if let (Value::Object(m), Value::Object(p)) = (&mut v, pin_json(&p)) {
+                            m.extend(p);
+                        }
+                        if let (Value::Object(m), Some(w)) = (&mut v, self.routes.watch_of(&d, &r)) {
+                            m.insert("sessions".into(), w.sessions().into());
+                            m.insert("in_transaction".into(), w.in_transaction().into());
+                            m.insert("pooled".into(), w.pooled().into());
+                        }
+                        routes.push(v);
+                    }
+                    #[cfg(feature = "client_stats")]
+                    let clients: Value = match &self.stats {
+                        Some(st) => Value::from(st.snapshot().iter().filter(|(k, _)| k.database == name).map(|(k, a)| client_json(k, a)).collect::<Vec<_>>()),
+                        None => Value::Null,
+                    };
+                    #[cfg(not(feature = "client_stats"))]
+                    let clients = Value::Null;
+                    // Its recent statements: the shard's ring holds every
+                    // database's; this one's are kept.
+                    let recent = match rasterizeddb_gateway::api::shard_query(&ctx.shared, shard, &self.operator_database, &self.shard_role, &["SHOW QUERIES 500".to_string()]).await {
+                        Ok(rows) => Value::from(
+                            rasterizeddb_gateway::api::rows_json(&rows)
+                                .into_iter()
+                                .filter(|r| r.get("database").and_then(Value::as_str) == Some(name.as_str()))
+                                .take(50)
+                                .collect::<Vec<_>>(),
+                        ),
+                        Err(e) => json!({ "error": e }),
+                    };
+                    (200, json!({ "tenant": tenant, "database": database, "routes": routes, "clients": clients, "recent_queries": recent }))
+                })
+            }
             ("GET", ["v1", "shards", id, "tenants", name]) => {
                 let (id, name) = (id.to_string(), name.to_string());
                 Box::pin(async move {
@@ -505,20 +573,7 @@ impl ApiExtension for EnterpriseApi {
                 let Some(stats) = &self.stats else {
                     return (404, json!({ "error": "client statistics are off (--client-stats off)" }));
                 };
-                let list: Vec<Value> = stats
-                    .snapshot()
-                    .iter()
-                    .map(|(k, a)| {
-                        json!({
-                            "database": k.database, "role": k.role, "client": k.client, "application": k.application,
-                            "sessions_open": a.open, "sessions": a.sessions, "statements": a.statements, "errors": a.errors,
-                            "p50_us": a.quantile_us(0.5), "p95_us": a.quantile_us(0.95), "p99_us": a.quantile_us(0.99), "max_us": a.latency_max_us,
-                            "client_bytes_in": a.client_in, "client_bytes_out": a.client_out, "shard_calls": a.shard_calls,
-                            "shard_bytes_out": a.shard_out_plain, "shard_bytes_out_wire": a.shard_out_wire,
-                            "shard_bytes_in": a.shard_in_plain, "shard_bytes_in_wire": a.shard_in_wire, "last_seen": a.last_seen,
-                        })
-                    })
-                    .collect();
+                let list: Vec<Value> = stats.snapshot().iter().map(|(k, a)| client_json(k, a)).collect();
                 (200, json!({ "clients": list }))
             }),
             _ => return None,

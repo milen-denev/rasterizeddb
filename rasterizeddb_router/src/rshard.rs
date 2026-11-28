@@ -47,7 +47,8 @@
 //! | 0x17 | ResetSession | session u64: the session is put back as it was when opened (`RESET ROLE`, `DISCARD ALL`), for another client of the same database, role and parameters. Answered Done; Refused when the session is mid-statement, in a transaction, or did not reset cleanly (the gateway then closes it) |
 //! | 0x14 | Compression | codec u8 (1 zstd), level i32, min_bytes u32: frames from now on may be [`compressed_frame`]s |
 //! | 0x13 | Coordinate | session u64, map_epoch u64, partials list(bytes), bytes (one simple Query) |
-//! | 0x0B | Native | database str, role str, map_epoch u64, bytes (one native-protocol request) |
+//! | 0x0B | Native | session u64, map_epoch u64, bytes (one native-protocol request, in the native session opened as `session`) |
+//! | 0x18 | NativeOpen | session u64, database str, role str, pinned u8, multiplexed u8 |
 //!
 //! | kind | response | body |
 //! |---|---|---|
@@ -60,7 +61,7 @@
 //! | 0x87 | Template | schema_epoch u64, [`RouteTemplate`] |
 //! | 0x88 | PartReply | session u64, map_epoch u64, more u8, status u8, head bytes, rows list(sort_key bytes, row bytes), tail bytes |
 //! | 0x89 | Done | none |
-//! | 0x8A | NativeReply | map_epoch u64, bytes (the native-protocol response) |
+//! | 0x8A | NativeReply | map_epoch u64, in_block u8 (the session holds an open transaction block), bytes (the native-protocol response) |
 //! | 0xFF | Refused | sqlstate [5], before_effect u8, map_epoch u64, message str |
 //!
 //! # Semantics
@@ -120,10 +121,14 @@
 //!   is the RowDescription (and anything before the first row), `tail` the
 //!   CommandComplete and ReadyForQuery.
 //! - **Cancel** cancels whatever the session with that key is running.
-//! - **Native** runs one native-protocol request (a `\x01SIMPLE:` request or
-//!   a bare statement) as `role` in `database`, in autocommit, and returns
-//!   the native response bytes. Native transactions through the gateway are
-//!   not part of version 1.
+//! - **NativeOpen** opens a native session as `role` in `database`: what a
+//!   client's native connection to the gateway is on this shard, with its
+//!   transaction blocks, temporary tables and sequence state (`multiplexed`:
+//!   the client's connection is `rastcp/2`, which holds no block). `pinned`
+//!   is OpenSession's. Answered Done; closed by CloseSession.
+//! - **Native** runs one native-protocol request in that session and
+//!   returns the native response bytes, and whether a block is open after
+//!   it (what a gateway waits for before it lets the session go).
 //! - A request naming a session the shard does not have (its mux
 //!   connection was lost and the shard closed it) is refused with
 //!   [`SESSION_GONE`], before effect: the gateway opens a new one.
@@ -239,7 +244,8 @@ pub enum Request {
     Classify { database: String, schema_epoch: u64, source: Source, text: String },
     ExecPart { session: u64, map_epoch: u64, merge: Merge, bytes: Vec<u8> },
     Cancel { backend_key: u64 },
-    Native { database: String, role: String, map_epoch: u64, bytes: Vec<u8> },
+    Native { session: u64, map_epoch: u64, bytes: Vec<u8> },
+    NativeOpen { session: u64, database: String, role: String, pinned: bool, multiplexed: bool },
     /// Two-phase commit's decision for global transaction `gid`, recorded
     /// durably on the anchor (home) shard before any COMMIT PREPARED is sent
     /// (sharding-plan.md B5). `commit = false` records an abort.
@@ -329,7 +335,7 @@ pub enum Response {
     Template { schema_epoch: u64, template: RouteTemplate },
     PartReply(PartReply),
     Done,
-    NativeReply { map_epoch: u64, bytes: Vec<u8> },
+    NativeReply { map_epoch: u64, in_block: bool, bytes: Vec<u8> },
     Refused(Refusal),
     /// Answers `Decision`: `None` when nothing is recorded (presumed abort
     /// once the transaction is old enough), else whether it commits.
@@ -641,6 +647,7 @@ impl Request {
             Request::ExecPart { .. } => 0x09,
             Request::Cancel { .. } => 0x0A,
             Request::Native { .. } => 0x0B,
+            Request::NativeOpen { .. } => 0x18,
             Request::Decide { .. } => 0x0C,
             Request::Decision { .. } => 0x0D,
             Request::Forget { .. } => 0x16,
@@ -689,8 +696,11 @@ impl Request {
             Request::Cancel { backend_key } => {
                 w.u64(*backend_key);
             }
-            Request::Native { database, role, map_epoch, bytes } => {
-                w.str(database).str(role).u64(*map_epoch).bytes(bytes);
+            Request::Native { session, map_epoch, bytes } => {
+                w.u64(*session).u64(*map_epoch).bytes(bytes);
+            }
+            Request::NativeOpen { session, database, role, pinned, multiplexed } => {
+                w.u64(*session).str(database).str(role).u8(*pinned as u8).u8(*multiplexed as u8);
             }
             Request::Decide { gid, commit } => {
                 w.str(gid).u8(*commit as u8);
@@ -804,7 +814,8 @@ impl Request {
                 bytes: r.bytes()?.to_vec(),
             },
             0x0A => Request::Cancel { backend_key: r.u64()? },
-            0x0B => Request::Native { database: r.str()?, role: r.str()?, map_epoch: r.u64()?, bytes: r.bytes()?.to_vec() },
+            0x0B => Request::Native { session: r.u64()?, map_epoch: r.u64()?, bytes: r.bytes()?.to_vec() },
+            0x18 => Request::NativeOpen { session: r.u64()?, database: r.str()?, role: r.str()?, pinned: r.bool()?, multiplexed: r.bool()? },
             0x0C => Request::Decide { gid: r.str()?, commit: r.bool()? },
             0x16 => Request::Forget { gid: r.str()? },
             0x0D => Request::Decision { gid: r.str()? },
@@ -911,8 +922,8 @@ impl Response {
                     Some(false) => 2,
                 });
             }
-            Response::NativeReply { map_epoch, bytes } => {
-                w.u64(*map_epoch).bytes(bytes);
+            Response::NativeReply { map_epoch, in_block, bytes } => {
+                w.u64(*map_epoch).u8(*in_block as u8).bytes(bytes);
             }
             Response::Waits { edges } => {
                 w.u32(edges.len() as u32);
@@ -989,7 +1000,7 @@ impl Response {
                 Response::PartReply(PartReply { session, map_epoch, more, status, head, rows, tail: r.bytes()?.to_vec() })
             }
             0x89 => Response::Done,
-            0x8A => Response::NativeReply { map_epoch: r.u64()?, bytes: r.bytes()?.to_vec() },
+            0x8A => Response::NativeReply { map_epoch: r.u64()?, in_block: r.bool()?, bytes: r.bytes()?.to_vec() },
             0x8B => Response::Decided {
                 commit: match r.u8()? {
                     0 => None,
@@ -1105,6 +1116,20 @@ mod compression_tests {
         let mut plain = Vec::new();
         Request::encode_pg(&mut plain, 1, 2, b"");
         assert_eq!(Request::decode(&plain).unwrap(), Request::Pg { session: 1, map_epoch: 2, bytes: Vec::new(), routed: false });
+    }
+
+    #[test]
+    fn native_session_requests_round_trip() {
+        for r in [
+            Request::NativeOpen { session: 9, database: "acme".into(), role: "app".into(), pinned: true, multiplexed: false },
+            Request::Native { session: 9, map_epoch: 4, bytes: b"\x01SIMPLE;SELECT 1".to_vec() },
+        ] {
+            assert_eq!(Request::decode(&r.encode()).unwrap(), r);
+        }
+        for in_block in [false, true] {
+            let r = Response::NativeReply { map_epoch: 4, in_block, bytes: vec![2, 1] };
+            assert_eq!(Response::decode(&r.encode()).unwrap(), r);
+        }
     }
 
     #[test]

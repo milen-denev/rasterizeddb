@@ -443,8 +443,10 @@ impl Config {
         if self.native_listen.is_some() {
             return Err("native_listen: this gateway was built without the native feature".into());
         }
-        if self.native_listen.is_some() && (self.auth != AuthMode::Trust || self.native_role.is_empty()) {
-            return Err("native_listen needs auth = trust and a native_role in this version (native SCRAM is not in the gateway yet)".into());
+        // Under SCRAM each native login proves its own role; under trust
+        // every request runs as the one configured.
+        if self.native_listen.is_some() && self.auth == AuthMode::Trust && self.native_role.is_empty() {
+            return Err("native_listen with auth = trust runs every request as native_role: name one (or use auth = scram)".into());
         }
         if self.max_message_bytes < 1024 || self.max_batch_bytes < self.max_message_bytes.min(1 << 20) {
             return Err("max_message_bytes must be at least 1024 and max_batch_bytes at least 1 MiB".into());

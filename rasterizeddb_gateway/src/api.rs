@@ -17,6 +17,13 @@
 //! | POST | `/v1/shards` | `{"id", "address", "standbys"?}`: a shard added, owning nothing yet |
 //! | PATCH | `/v1/shards/{id}` | `{"address"?, "standbys"?}`: where a shard is reached |
 //! | DELETE | `/v1/shards/{id}` | a shard that owns no range (and, with the enterprise gateway, holds no routed tenant) leaves the map |
+//! | GET | `/v1/overview` | every shard's status (reachable, round trip, epochs) and backup status, and the gateway's counters: one call for a dashboard |
+//! | GET | `/v1/shards/{id}/status` | reachable, round trip in ms, map and schema epoch |
+//! | GET | `/v1/shards/{id}/{view}` | the shard's own view as rows ([`SHARD_VIEWS`]); `?database=` for the per-database ones |
+//! | POST | `/v1/shards/{id}/backup` | `{"kind": "database" \| "wal" \| "prune"}`: `BACKUP DATABASE`, `BACKUP WAL` (a point-in-time barrier), `BACKUP PRUNE` |
+//!
+//! A view's rows come back as objects keyed by column, numbers and booleans
+//! as such; each call is one statement on the shard, as its operator.
 //! | GET | `/v1/settings` | the settings stored here |
 //! | PUT | `/v1/settings/{key}` | `{"value": "…"}`: checked as a config line, stored; applied at the next start |
 //! | DELETE | `/v1/settings/{key}` | forgets a stored setting |
@@ -318,6 +325,30 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
             }
             edit_map(ctx, |m| m.without_shard(id), None).await
         }
+        ("GET", ["v1", "overview"]) => overview(ctx).await,
+        ("GET", ["v1", "shards", id, "status"]) => match shard_addr(ctx, id) {
+            Ok((id, addr)) => (200, shard_status(ctx, id, &addr).await),
+            Err(r) => r,
+        },
+        ("GET", ["v1", "shards", id, "tables", table]) => {
+            if !plain_name(table) {
+                return (400, json!({ "error": format!("{table:?} is not a table name") }));
+            }
+            shard_view(ctx, id, &req.query, &format!("SHOW TABLE STATS {table}")).await
+        }
+        ("GET", ["v1", "shards", id, view]) if SHARD_VIEWS.iter().any(|(v, _, _)| v == view) => {
+            let (_, sql, _) = SHARD_VIEWS.iter().find(|(v, _, _)| v == view).expect("matched above");
+            shard_view(ctx, id, &req.query, sql).await
+        }
+        ("POST", ["v1", "shards", id, "backup"]) => {
+            let sql = match body.get("kind").and_then(Value::as_str).unwrap_or("database") {
+                "database" => "BACKUP DATABASE",
+                "wal" => "BACKUP WAL",
+                "prune" => "BACKUP PRUNE",
+                other => return (400, json!({ "error": format!("kind {other:?}: database, wal or prune") })),
+            };
+            shard_view(ctx, id, "", sql).await
+        }
         ("GET", ["v1", "settings"]) => match stored_settings(&ctx.store).await {
             Ok(s) => (200, json!({ "settings": s.into_iter().map(|(k, v)| json!({ "name": k, "value": v })).collect::<Vec<_>>(), "applied": "at the next start" })),
             Err(e) => (500, json!({ "error": e })),
@@ -614,4 +645,156 @@ async fn edit_map(ctx: &ApiContext, edit: impl Fn(&ShardMap) -> Result<ShardMap,
         return (500, json!({ "error": e }));
     }
     (200, map_json(&next))
+}
+
+/// The shard views `GET /v1/shards/{id}/{view}` answers: the path, the
+/// statement run on the shard as its operator, and whether it reads one
+/// database (`?database=`, the operator's by default) or the whole shard.
+pub const SHARD_VIEWS: &[(&str, &str, bool)] = &[
+    ("stats", "SHOW DATABASE STATS", true),
+    ("tables", "SHOW TABLES", true),
+    ("storage", "SHOW STORAGE STATS", false),
+    ("load", "SHOW SHARD LOAD", true),
+    ("backup", "SHOW BACKUP STATUS", false),
+    ("backups", "SHOW BACKUPS", false),
+    ("replication", "SHOW REPLICATION STATUS", false),
+    ("queries", "SHOW QUERIES 100", false),
+    ("query-stats", "SHOW QUERY STATS", false),
+    ("config", "SHOW CONFIG", false),
+    ("prepared", "SHOW PREPARED TRANSACTIONS", true),
+];
+
+fn plain_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 63 && s.as_bytes()[0].is_ascii_alphabetic() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// `name` of a query string (`a=1&b=2`).
+pub fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query.split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| v))
+}
+
+/// Rows as objects keyed by column; a cell that reads as a number or a
+/// boolean is one.
+pub fn rows_json(rows: &Rows) -> Vec<Value> {
+    rows.1
+        .iter()
+        .map(|r| {
+            let mut o = serde_json::Map::new();
+            for (name, cell) in rows.0.iter().zip(r) {
+                let v = match cell.as_deref() {
+                    None => Value::Null,
+                    Some("t" | "true") => Value::Bool(true),
+                    Some("f" | "false") => Value::Bool(false),
+                    Some(c) => match (c.parse::<i64>(), c.parse::<f64>()) {
+                        (Ok(i), _) => Value::from(i),
+                        (_, Ok(f)) if f.is_finite() && !c.contains(|ch: char| ch.is_ascii_alphabetic()) => Value::from(f),
+                        _ => Value::from(c),
+                    },
+                };
+                o.insert(name.clone(), v);
+            }
+            Value::Object(o)
+        })
+        .collect()
+}
+
+fn shard_addr(ctx: &ApiContext, id: &str) -> Result<(u32, String), Reply> {
+    let Ok(id) = id.parse::<u32>() else { return Err((400, json!({ "error": format!("{id:?} is not a shard id") }))) };
+    match ctx.shared.map.get().shard(id) {
+        Some(s) => Ok((id, s.addr.clone())),
+        None => Err((404, json!({ "error": format!("shard {id} is not in the map") }))),
+    }
+}
+
+/// One statement on shard `id` as its operator, in `?database=` or the
+/// operator's database, its rows as JSON.
+async fn shard_view(ctx: &ApiContext, id: &str, query: &str, sql: &str) -> Reply {
+    let (id, addr) = match shard_addr(ctx, id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let cfg = &ctx.shared.cfg;
+    let database = match query_param(query, "database") {
+        Some(d) if plain_name(d) => d.to_string(),
+        Some(d) => return (400, json!({ "error": format!("{d:?} is not a database name") })),
+        None => cfg.api_shard_database.clone(),
+    };
+    match shard_query_at(&ctx.shared, id, &addr, &database, &cfg.api_shard_role, &[sql.to_string()]).await {
+        Ok(rows) => (200, json!({ "shard": id, "database": database, "rows": rows_json(&rows) })),
+        Err(e) if e.contains("3D000") => (404, json!({ "error": e })),
+        Err(e) => (502, json!({ "error": e })),
+    }
+}
+
+/// Whether shard `id` answers, how fast, and at which epochs.
+pub async fn shard_status(ctx: &ApiContext, id: u32, addr: &str) -> Value {
+    use rasterizeddb_router::rshard::{Request, Response};
+    let shared = &ctx.shared;
+    let map = shared.map.get();
+    let started = std::time::Instant::now();
+    let answer = async {
+        let client = crate::core::build_client(shared, addr)?;
+        client.connect().await.map_err(|e| e.to_string())?;
+        let hello = Request::Hello { cluster_id: map.cluster_id(), gateway: format!("{} api", shared.cfg.gateway_name), map_epoch: map.epoch(), map_digest: map.digest() };
+        let bytes = client.send(&hello.encode()).await.map_err(|e| e.to_string())?;
+        Response::decode(&bytes)
+    };
+    let timeout = std::time::Duration::from_secs(5);
+    match tokio::time::timeout(timeout, answer).await {
+        Ok(Ok(Response::HelloOk { map_epoch, schema_epoch, .. })) => json!({
+            "shard": id, "address": addr, "reachable": true,
+            "round_trip_ms": started.elapsed().as_secs_f64() * 1000.0,
+            "map_epoch": map_epoch, "gateway_map_epoch": map.epoch(), "schema_epoch": schema_epoch,
+            "map_current": map_epoch == map.epoch(),
+        }),
+        Ok(Ok(Response::Refused(r))) => json!({ "shard": id, "address": addr, "reachable": true, "error": r.message }),
+        Ok(Ok(other)) => json!({ "shard": id, "address": addr, "reachable": true, "error": format!("answered Hello with kind {:#04x}", other.kind()) }),
+        Ok(Err(e)) => json!({ "shard": id, "address": addr, "reachable": false, "error": e }),
+        Err(_) => json!({ "shard": id, "address": addr, "reachable": false, "error": "no answer within 5 s" }),
+    }
+}
+
+/// Every shard's status and backup status (asked of all at once), and the
+/// gateway's own counters.
+async fn overview(ctx: &ApiContext) -> Reply {
+    let map = ctx.shared.map.get();
+    let cfg = &ctx.shared.cfg;
+    let asks = map.shards().iter().map(|s| {
+        let (id, addr) = (s.id, s.addr.clone());
+        async move {
+            let mut status = shard_status(ctx, id, &addr).await;
+            if status.get("reachable") == Some(&Value::Bool(true)) {
+                let backup = match shard_query_at(&ctx.shared, id, &addr, &cfg.api_shard_database, &cfg.api_shard_role, &["SHOW BACKUP STATUS".to_string()]).await {
+                    Ok(rows) => Value::from(rows_json(&rows)),
+                    Err(e) => json!({ "error": e }),
+                };
+                status["backup"] = backup;
+            }
+            status
+        }
+    });
+    let shards: Vec<Value> = join_all(asks.collect()).await;
+    let gateway: serde_json::Map<String, Value> = crate::admin::show_gateway(&ctx.shared).into_iter().map(|(k, v)| (k, Value::String(v))).collect();
+    let down = shards.iter().filter(|s| s.get("reachable") != Some(&Value::Bool(true))).count();
+    (200, json!({ "epoch": map.epoch(), "shards": shards, "shards_down": down, "gateway": gateway }))
+}
+
+/// Runs every future at once and keeps their outputs in order.
+pub async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let mut futures: Vec<Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
+    let mut out: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (f, slot) in futures.iter_mut().zip(out.iter_mut()) {
+            if slot.is_none() {
+                match f.as_mut().poll(cx) {
+                    std::task::Poll::Ready(v) => *slot = Some(v),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
+    })
+    .await;
+    out.into_iter().map(|v| v.expect("every future finished")).collect()
 }
