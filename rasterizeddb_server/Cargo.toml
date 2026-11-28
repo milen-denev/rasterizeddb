@@ -37,7 +37,7 @@ rclite = "0.4.2"
 tempfile = "3"
 
 [features]
-default = ["enterprise", "memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt"]
+default = ["enterprise", "memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt"]
 enterprise = ["dep:rasterizeddb_enterprise", "sharding"]
 memory_pool_reuse = ["rasterizeddb_core/memory_pool_reuse"]
 replication_compression = ["rasterizeddb_core/replication_compression"]
@@ -53,6 +53,7 @@ mysql_wire = ["rasterizeddb_core/mysql_wire"]
 mssql_wire = ["rasterizeddb_core/mssql_wire"]
 db_branching = ["rasterizeddb_core/db_branching"]
 storage_compression = ["rasterizeddb_core/storage_compression"]
+tde = ["rasterizeddb_core/tde"]
 sharding = ["rasterizeddb_core/sharding"]
 sharding_raft = ["rasterizeddb_core/sharding_raft", "dep:rasterizeddb_raft"]
 sharding_2pc = ["rasterizeddb_core/sharding_2pc"]

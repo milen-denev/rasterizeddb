@@ -26,6 +26,7 @@ use crate::EnterpriseConfig;
 pub struct StrictTenancy {
     outbound_hosts: Option<Vec<String>>,
     operator_database: String,
+    operator_role: String,
     limits: BTreeMap<String, TenantLimits>,
     directory: crate::tenants::Directory,
     deny: Vec<crate::gate::DenyRule>,
@@ -38,6 +39,7 @@ impl StrictTenancy {
         Ok(StrictTenancy {
             outbound_hosts: cfg.outbound_hosts.clone(),
             operator_database: cfg.operator_database.clone(),
+            operator_role: if cfg.operator_role.is_empty() { "rasterized".to_string() } else { cfg.operator_role.clone() },
             limits: cfg.limits.clone(),
             directory: crate::tenants::Directory::open(cfg.tenants_file.clone())?.with_defaults(cfg.features),
             deny: cfg.deny_statements.clone(),
@@ -74,6 +76,59 @@ impl TenancyPolicy for StrictTenancy {
     fn admit(&self, ctx: &SessionContext<'_>) -> Result<(), String> {
         if ctx.protocol == "redis" && ctx.database != self.operator_database {
             return Err("the Redis protocol is not offered to tenants in strict tenant mode".to_string());
+        }
+        // The lock-out (crate::privacy): no operator session in a
+        // customer-controlled database, whatever let it authenticate (a
+        // role left behind, a trust login, the gateway's shard role). A
+        // superuser there is the operator's by construction: the tenant's
+        // owner never is one.
+        if ctx.database != self.operator_database
+            && (ctx.superuser || ctx.role == self.operator_role)
+            && self.is_customer_controlled(ctx.database)
+        {
+            return Err(format!(
+                "database \"{}\" is customer-controlled: the operator has no access to it",
+                ctx.database
+            ));
+        }
+        Ok(())
+    }
+
+    fn may_change_encryption(&self, ctx: &SessionContext<'_>, database: &str, change: &str, customer: bool) -> Result<(), String> {
+        if !self.is_process_admin(ctx) {
+            return Err("42501: a database's encryption is the operator's to set".to_string());
+        }
+        // Handing the data back to the operator, or to a key of its choosing,
+        // only as an approved ALTER TENANT armed it.
+        if (customer || self.directory.privacy(database).is_customer()) && (change == "none" || change.starts_with("key ")) {
+            let permit = crate::privacy::Permit::Encryption { database: database.to_string(), change: change.to_string() };
+            let newly = !customer && change.starts_with("key ");
+            if !newly && !self.directory.permits.spend(&permit) {
+                return Err(format!(
+                    "42501: database \"{database}\" is customer-controlled: this change needs the customer's approval, \
+                     given through ALTER TENANT … SET MODE … APPROVAL '…'"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn may_set_password(&self, ctx: &SessionContext<'_>, database: &str, role: &str, password: &str, customer: bool) -> Result<(), String> {
+        if !self.is_process_admin(ctx) {
+            return Err("42501: this path is the operator's".to_string());
+        }
+        if customer || self.directory.privacy(database).is_customer() {
+            let permit = crate::privacy::Permit::Password {
+                database: database.to_string(),
+                role: role.to_string(),
+                password: password.to_string(),
+            };
+            if !self.directory.permits.spend(&permit) {
+                return Err(format!(
+                    "42501: database \"{database}\" is customer-controlled: a password is set in it only through \
+                     ALTER TENANT … RESET PASSWORD with the customer's approval"
+                ));
+            }
         }
         Ok(())
     }
@@ -164,6 +219,27 @@ impl TenancyPolicy for StrictTenancy {
 }
 
 impl StrictTenancy {
+    /// Whether `database` is customer-controlled: by its tenant record, or
+    /// by the database itself (a key record in the served catalogue). Either
+    /// one is enough: the lock-out fails closed.
+    pub fn is_customer_controlled(&self, database: &str) -> bool {
+        if self.directory.privacy(database).is_customer() {
+            return true;
+        }
+        #[cfg(feature = "customer_keys")]
+        if let Some(catalog) = rasterizeddb_core::core::database::catalog::served() {
+            return catalog.is_customer_controlled(database);
+        }
+        false
+    }
+
+    /// The tenant directory (tests).
+    pub fn directory(&self) -> &crate::tenants::Directory {
+        &self.directory
+    }
+}
+
+impl StrictTenancy {
     /// The features on for `database` (`SHOW TENANTS`, the API).
     pub fn features_of(&self, database: &str) -> u32 {
         self.directory.features(database).apply(self.features)
@@ -179,6 +255,7 @@ mod tests {
         StrictTenancy {
             outbound_hosts: cfg.outbound_hosts.clone(),
             operator_database: cfg.operator_database.clone(),
+            operator_role: cfg.operator_role.clone(),
             limits: cfg.limits.clone(),
             directory: crate::tenants::Directory::open(None).unwrap(),
             deny: cfg.deny_statements.clone(),
@@ -284,5 +361,158 @@ mod tests {
     #[test]
     fn t8_strict_mode_never_adopts_a_directory() {
         assert!(!strict("tenant_mode strict").may_adopt_directory());
+    }
+
+    // ---- customer-controlled tenants (crate::privacy) ----------------------
+
+    #[cfg(feature = "customer_keys")]
+    mod customer {
+        use super::*;
+        use rasterizeddb_core::core::tde::approval;
+
+        const SEED: [u8; 32] = [42; 32];
+        const VERIFIER: &str = "SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy";
+
+        fn policy() -> (tempfile::TempDir, StrictTenancy) {
+            let t = tempfile::tempdir().unwrap();
+            let cfg = crate::EnterpriseConfig::parse("tenant_mode strict").unwrap();
+            let p = StrictTenancy {
+                outbound_hosts: None,
+                operator_database: cfg.operator_database.clone(),
+                operator_role: cfg.operator_role.clone(),
+                limits: Default::default(),
+                directory: crate::tenants::Directory::open(Some(t.path().join("tenants"))).unwrap(),
+                deny: Vec::new(),
+                features: cfg.features,
+            };
+            (t, p)
+        }
+
+        fn operator<'a>(database: &'a str) -> SessionContext<'a> {
+            SessionContext { role: "rasterized", database, protocol: "pgwire", superuser: true }
+        }
+
+        fn rewrite(p: &StrictTenancy, sql: &str) -> Result<Vec<String>, String> {
+            p.rewrite_statement(&operator("rasterizeddb"), sql).expect("a tenant statement")
+        }
+
+        fn create_customer(p: &StrictTenancy) {
+            let approver = approval::approver_of(&SEED).unwrap();
+            let made = rewrite(
+                p,
+                &format!(
+                    "CREATE TENANT acme OWNER acme_admin PASSWORD 'longenough-pass' MODE customer \
+                     KEY 'kms+https://kms.example/v1?key=k1&token-file=/run/t' APPROVER '{approver}'"
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                made[1],
+                "CREATE DATABASE \"acme\" OWNER \"acme_admin\" ENCRYPTION KEY 'kms+https://kms.example/v1?key=k1&token-file=/run/t'"
+            );
+        }
+
+        #[test]
+        fn customer_mode_is_recorded_shown_and_survives_a_reopen() {
+            let (t, p) = policy();
+            create_customer(&p);
+            rewrite(&p, "CREATE TENANT plain OWNER plain_admin PASSWORD 'longenough-pass'").unwrap();
+            let shown = rewrite(&p, "SHOW TENANTS").unwrap().join(" ");
+            assert!(shown.contains("'customer' AS mode") && shown.contains("'kms+https://kms.example/v1' AS key_provider"), "{shown}");
+            assert!(!shown.contains("token-file"), "the provider's query is not shown");
+            let file = std::fs::read_to_string(t.path().join("tenants")).unwrap();
+            let plain_line = file.lines().find(|l| l.starts_with("plain ")).unwrap();
+            assert_eq!(plain_line.split_whitespace().count(), 6, "a managed tenant's line stays as older builds wrote it");
+            let again = crate::tenants::Directory::open(Some(t.path().join("tenants"))).unwrap();
+            assert!(again.privacy("acme").is_customer());
+            assert!(!again.privacy("plain").is_customer());
+            // A key URI with a secret in it is refused before anything is kept.
+            let bad = rewrite(&p, "CREATE TENANT b OWNER b_admin PASSWORD 'longenough-pass' MODE customer KEY 'kms+https://k/v1?key=a&token=s3cret'");
+            assert!(bad.unwrap_err().contains("secret"));
+        }
+
+        #[test]
+        fn the_operator_is_locked_out_of_a_customer_database_and_only_there() {
+            let (_t, p) = policy();
+            create_customer(&p);
+            rewrite(&p, "CREATE TENANT plain OWNER plain_admin PASSWORD 'longenough-pass'").unwrap();
+            let refused = p.admit(&operator("acme")).unwrap_err();
+            assert!(refused.contains("customer-controlled"), "{refused}");
+            // The operator role by name, even if it were not a superuser there.
+            let by_name = SessionContext { role: "rasterized", database: "acme", protocol: "rshard", superuser: false };
+            assert!(p.admit(&by_name).is_err());
+            // Any superuser inside it is the operator's.
+            let other_super = SessionContext { role: "root2", database: "acme", protocol: "native", superuser: true };
+            assert!(p.admit(&other_super).is_err());
+            // Its owner gets in; the operator gets into a managed tenant and its own database.
+            let owner = SessionContext { role: "acme_admin", database: "acme", protocol: "pgwire", superuser: false };
+            assert!(p.admit(&owner).is_ok());
+            assert!(p.admit(&operator("plain")).is_ok());
+            assert!(p.admit(&operator("rasterizeddb")).is_ok());
+        }
+
+        #[test]
+        fn the_owner_password_reset_takes_the_narrow_path_with_the_customers_approval() {
+            let (_t, p) = policy();
+            create_customer(&p);
+            let admin = operator("rasterizeddb");
+            // A plaintext password, or no approval: refused, nothing armed.
+            assert!(rewrite(&p, "ALTER TENANT acme RESET PASSWORD 'a-plaintext-password'").unwrap_err().contains("verifier"));
+            assert!(rewrite(&p, &format!("ALTER TENANT acme RESET PASSWORD '{VERIFIER}'")).unwrap_err().contains("APPROVAL"));
+            // The core's narrow statement on its own: refused.
+            assert!(p.may_set_password(&admin, "acme", "acme_admin", VERIFIER, true).is_err());
+            // Approved: one statement, inside the database, through the server.
+            let token = approval::sign(&SEED, "acme", "reset-password", VERIFIER, crate::privacy::now_unix() + 300).unwrap();
+            let sql = rewrite(&p, &format!("ALTER TENANT acme RESET PASSWORD '{VERIFIER}' APPROVAL '{token}'")).unwrap();
+            assert_eq!(sql, vec![format!("ALTER DATABASE \"acme\" ALTER ROLE \"acme_admin\" PASSWORD '{VERIFIER}'")]);
+            assert!(p.may_set_password(&admin, "acme", "other_role", VERIFIER, true).is_err(), "the permit names its role");
+            assert!(p.may_set_password(&admin, "acme", "acme_admin", "SCRAM-SHA-256$other", true).is_err(), "and its verifier");
+            assert!(p.may_set_password(&admin, "acme", "acme_admin", VERIFIER, true).is_ok());
+            assert!(p.may_set_password(&admin, "acme", "acme_admin", VERIFIER, true).is_err(), "spent once");
+            // The same token again: its nonce is spent, durably.
+            let again = rewrite(&p, &format!("ALTER TENANT acme RESET PASSWORD '{VERIFIER}' APPROVAL '{token}'"));
+            assert!(again.unwrap_err().contains("already used"));
+            // Another tenant's token, a token for another verifier.
+            let wrong = approval::sign(&SEED, "acme", "reset-password", "SCRAM-SHA-256$x", crate::privacy::now_unix() + 300).unwrap();
+            assert!(rewrite(&p, &format!("ALTER TENANT acme RESET PASSWORD '{VERIFIER}' APPROVAL '{wrong}'")).is_err());
+            // A managed tenant: the narrow path without an approval.
+            rewrite(&p, "CREATE TENANT plain OWNER plain_admin PASSWORD 'longenough-pass'").unwrap();
+            let sql = rewrite(&p, "ALTER TENANT plain RESET PASSWORD 'another-long-pass'").unwrap();
+            assert!(sql[0].starts_with("ALTER DATABASE \"plain\" ALTER ROLE \"plain_admin\""));
+            assert!(p.may_set_password(&admin, "plain", "plain_admin", "another-long-pass", false).is_ok());
+        }
+
+        #[test]
+        fn leaving_customer_control_needs_an_approval_and_entering_it_does_not() {
+            let (_t, p) = policy();
+            create_customer(&p);
+            let admin = operator("rasterizeddb");
+            assert!(rewrite(&p, "ALTER TENANT acme SET MODE managed").unwrap_err().contains("APPROVAL"));
+            assert!(p.may_change_encryption(&admin, "acme", "none", true).is_err(), "the core statement alone is refused");
+            assert!(p.may_change_encryption(&admin, "acme", "key file:/mine", true).is_err(), "so is a key of the operator's");
+            assert!(p.may_change_encryption(&admin, "acme", "rotate", true).is_ok(), "a fresh data key under the customer's KEK is not");
+            let token = approval::sign(&SEED, "acme", "mode-managed", "", crate::privacy::now_unix() + 300).unwrap();
+            let sql = rewrite(&p, &format!("ALTER TENANT acme SET MODE managed APPROVAL '{token}'")).unwrap();
+            assert_eq!(sql, vec!["ALTER DATABASE \"acme\" ENCRYPTION NONE".to_string()]);
+            assert!(p.may_change_encryption(&admin, "acme", "none", true).is_ok());
+            assert!(p.may_change_encryption(&admin, "acme", "none", true).is_err(), "spent");
+            assert!(!p.directory().privacy("acme").is_customer());
+            // Back to customer-controlled: the operator gives its access up, no approval asked.
+            let sql = rewrite(&p, "ALTER TENANT acme SET MODE customer KEY 'file:/keys/acme.kek'").unwrap();
+            assert_eq!(sql, vec!["ALTER DATABASE \"acme\" ENCRYPTION KEY 'file:/keys/acme.kek'".to_string()]);
+            assert!(p.may_change_encryption(&admin, "acme", "key file:/keys/acme.kek", false).is_ok());
+            // No approver registered now: nothing can approve leaving it.
+            assert!(rewrite(&p, "ALTER TENANT acme SET MODE managed APPROVAL 'x'").unwrap_err().contains("no approver"));
+            // A tenant's own session cannot run any of it.
+            let tenant = SessionContext { role: "acme_admin", database: "acme", protocol: "pgwire", superuser: false };
+            assert!(p.rewrite_statement(&tenant, "ALTER TENANT acme SET MODE managed").unwrap().is_err());
+        }
+
+        #[test]
+        fn a_customer_tenant_is_not_restored_as_a_plaintext_branch() {
+            let (_t, p) = policy();
+            create_customer(&p);
+            assert!(rewrite(&p, "RESTORE TENANT acme AS acme2").unwrap_err().contains("customer-controlled"));
+        }
     }
 }

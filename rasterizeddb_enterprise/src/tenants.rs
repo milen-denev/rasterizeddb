@@ -7,6 +7,8 @@
 //!        [FEATURES (kv = off, branching = on)];
 //! ALTER TENANT acme SET LIMITS (…);
 //! ALTER TENANT acme SET FEATURES (kv = on, branching = default);
+//! ALTER TENANT acme SET MODE managed | customer KEY '…' …;   -- crate::privacy
+//! ALTER TENANT acme RESET PASSWORD '…' [APPROVAL '…'];
 //! DROP TENANT acme;
 //! SHOW TENANTS;
 //! ```
@@ -17,9 +19,9 @@
 //! RD1), and the role then dropped from the operator's database, so the
 //! tenant's administrator can log in to its own database alone. The
 //! directory (one `name owner connections max_bytes statement_timeout_ms
-//! [features]` line per tenant; a file without the features column reads as
-//! none set) is rewritten atomically on every change, and its limits
-//! take effect at once.
+//! [features [mode]]` line per tenant; a file without the features column
+//! reads as none set, one without the mode as managed) is rewritten
+//! atomically on every change, and its limits take effect at once.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -27,6 +29,7 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::gate::Overrides;
+use crate::privacy::{Permit, Permits, Privacy, Spent};
 
 use rasterizeddb_core::core::policy_hooks::TenantLimits;
 
@@ -36,6 +39,8 @@ pub struct Tenant {
     pub limits: TenantLimits,
     /// The tenant's own feature settings over the shard's defaults.
     pub features: Overrides,
+    /// Managed, or customer-controlled (`crate::privacy`).
+    pub privacy: Privacy,
 }
 
 pub struct Directory {
@@ -46,6 +51,11 @@ pub struct Directory {
     overrides: AtomicBool,
     /// The shard's feature defaults, for `SHOW TENANTS`.
     defaults: std::sync::atomic::AtomicU32,
+    /// What a checked approval permits, until the statement it rewrote to
+    /// spends it.
+    pub(crate) permits: Permits,
+    /// Approvals already used.
+    spent: Spent,
 }
 
 fn opt(v: Option<u64>) -> String {
@@ -64,9 +74,19 @@ impl Directory {
                 Ok(text) => {
                     for line in text.lines().filter(|l| !l.trim().is_empty()) {
                         let w: Vec<&str> = line.split_whitespace().collect();
-                        let (name, owner, conns, bytes, timeout, features) = match w.as_slice() {
-                            [n, o, c, b, t] => (n, o, c, b, t, Overrides::default()),
-                            [n, o, c, b, t, f] => (n, o, c, b, t, Overrides::from_text(f).map_err(|e| format!("{}: {e}", p.display()))?),
+                        let features_of = |f: &str| Overrides::from_text(f).map_err(|e| format!("{}: {e}", p.display()));
+                        let (name, owner, conns, bytes, timeout, features, privacy) = match w.as_slice() {
+                            [n, o, c, b, t] => (n, o, c, b, t, Overrides::default(), Privacy::Managed),
+                            [n, o, c, b, t, f] => (n, o, c, b, t, features_of(f)?, Privacy::Managed),
+                            [n, o, c, b, t, f, m] => (
+                                n,
+                                o,
+                                c,
+                                b,
+                                t,
+                                features_of(f)?,
+                                Privacy::from_text(m).map_err(|e| format!("{}: {e}", p.display()))?,
+                            ),
                             _ => return Err(format!("{}: a malformed line {line:?}", p.display())),
                         };
                         let limits = TenantLimits {
@@ -74,7 +94,7 @@ impl Directory {
                             max_bytes: parse_opt(bytes)?,
                             statement_timeout_ms: parse_opt(timeout)?,
                         };
-                        tenants.insert(name.to_string(), Tenant { owner: owner.to_string(), limits, features });
+                        tenants.insert(name.to_string(), Tenant { owner: owner.to_string(), limits, features, privacy });
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -82,7 +102,15 @@ impl Directory {
             }
         }
         let overrides = AtomicBool::new(tenants.values().any(|t| !t.features.is_empty()));
-        Ok(Directory { path, tenants: RwLock::new(tenants), overrides, defaults: std::sync::atomic::AtomicU32::new(crate::gate::ALL) })
+        let spent = Spent::open(path.as_ref().map(|p| p.with_extension("approvals")))?;
+        Ok(Directory {
+            path,
+            tenants: RwLock::new(tenants),
+            overrides,
+            defaults: std::sync::atomic::AtomicU32::new(crate::gate::ALL),
+            permits: Permits::default(),
+            spent,
+        })
     }
 
     /// The shard's feature defaults, shown by `SHOW TENANTS`.
@@ -108,6 +136,12 @@ impl Directory {
         self.overrides.store(tenants.values().any(|t| !t.features.is_empty()), Ordering::Relaxed);
     }
 
+    /// `database`'s privacy mode as its record has it (managed for a
+    /// database that is not a tenant).
+    pub fn privacy(&self, database: &str) -> Privacy {
+        self.tenants.read().unwrap().get(database).map(|t| t.privacy.clone()).unwrap_or_default()
+    }
+
     pub fn limits(&self, database: &str) -> Option<TenantLimits> {
         self.tenants.read().unwrap().get(database).map(|t| t.limits.clone())
     }
@@ -119,13 +153,20 @@ impl Directory {
         let mut text = String::new();
         for (name, t) in tenants {
             text.push_str(&format!(
-                "{name} {} {} {} {} {}\n",
+                "{name} {} {} {} {} {}",
                 t.owner,
                 opt(t.limits.max_connections.map(u64::from)),
                 opt(t.limits.max_bytes),
                 opt(t.limits.statement_timeout_ms),
                 t.features.to_text()
             ));
+            // The mode column only when it is not the default, so a file of
+            // managed tenants stays readable by a build before modes.
+            if t.privacy.is_customer() {
+                text.push(' ');
+                text.push_str(&t.privacy.to_text());
+            }
+            text.push('\n');
         }
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
@@ -181,6 +222,8 @@ impl Directory {
             ["CREATE", "TENANT", ..] => Some(self.create(t, &words, &upw)),
             ["ALTER", "TENANT", _, "SET", "LIMITS", ..] => Some(self.alter(t, &words)),
             ["ALTER", "TENANT", _, "SET", "FEATURES", ..] => Some(self.alter_features(t, &words)),
+            ["ALTER", "TENANT", _, "SET", "MODE", ..] => Some(self.alter_mode(t, &words, &upw)),
+            ["ALTER", "TENANT", _, "RESET", "PASSWORD", ..] => Some(self.reset_password(t, &words)),
             ["DROP", "TENANT", ..] => Some(self.drop(&words, &upw)),
             ["RESTORE", "TENANT", ..] => Some(self.restore(t, &words, &upw)),
             ["ADOPT", "TENANT", ..] => Some(self.adopt(t, &words, &upw)),
@@ -195,7 +238,8 @@ impl Directory {
     }
 
     fn create(&self, t: &str, words: &[&str], up: &[&str]) -> Result<Vec<String>, String> {
-        let usage = "the statement is `CREATE TENANT name OWNER role PASSWORD '…' [LIMITS (…)] [FEATURES (…)]`";
+        let usage = "the statement is `CREATE TENANT name OWNER role PASSWORD '…' [LIMITS (…)] [FEATURES (…)] \
+                     [MODE managed | MODE customer KEY 'provider-uri' [APPROVER 'ed25519:…']]`";
         if up.get(3) != Some(&"OWNER") || up.get(5) != Some(&"PASSWORD") {
             return Err(usage.to_string());
         }
@@ -204,7 +248,8 @@ impl Directory {
         let at = t.find('\'').ok_or(usage)?;
         let end = literal_end(t, at).ok_or(usage)?;
         let password = &t[at..end];
-        let (limits, features) = limits_and_features(&t[end..], usage)?;
+        let (rest, privacy) = mode_clause(&t[end..], usage)?;
+        let (limits, features) = limits_and_features(rest, usage)?;
         if !crate::admission::current().admits(&name) {
             return Err(crate::admission::refusal(&name));
         }
@@ -213,7 +258,14 @@ impl Directory {
             return Err(format!("tenant \"{name}\" already exists"));
         }
         Self::fits(&tenants, &name, &limits, true)?;
-        tenants.insert(name.clone(), Tenant { owner: owner.clone(), limits, features });
+        // A customer-controlled database is made encrypted under its key,
+        // with its owner as its only role (core: `CREATE DATABASE …
+        // ENCRYPTION KEY`).
+        let encryption = match &privacy {
+            Privacy::Managed => String::new(),
+            Privacy::Customer { provider, .. } => format!(" ENCRYPTION KEY {}", crate::privacy::quote(provider)),
+        };
+        tenants.insert(name.clone(), Tenant { owner: owner.clone(), limits, features, privacy });
         if let Err(e) = self.save(&tenants) {
             tenants.remove(&name);
             return Err(e);
@@ -224,7 +276,7 @@ impl Directory {
             // (roles are per database), never a superuser (R2), and the
             // operator's deny-list holds on top.
             format!("CREATE ROLE \"{owner}\" LOGIN CREATEROLE PASSWORD {password}"),
-            format!("CREATE DATABASE \"{name}\" OWNER \"{owner}\""),
+            format!("CREATE DATABASE \"{name}\" OWNER \"{owner}\"{encryption}"),
             format!("DROP ROLE \"{owner}\""),
         ])
     }
@@ -257,7 +309,7 @@ impl Directory {
             return Err(format!("tenant \"{name}\" already exists"));
         }
         Self::fits(&tenants, &name, &limits, true)?;
-        tenants.insert(name.clone(), Tenant { owner, limits, features });
+        tenants.insert(name.clone(), Tenant { owner, limits, features, privacy: Privacy::Managed });
         if let Err(e) = self.save(&tenants) {
             tenants.remove(&name);
             return Err(e);
@@ -307,6 +359,109 @@ impl Directory {
         }
         self.note_overrides(&tenants);
         Ok(vec![format!("SELECT 'tenant {name}''s features are set' AS result")])
+    }
+
+    /// `ALTER TENANT name SET MODE managed [APPROVAL '…']` or
+    /// `… SET MODE customer KEY 'uri' [APPROVER '…'] [APPROVAL '…']`
+    /// (`crate::privacy`): rewritten to the core's mode switch, a fresh copy
+    /// of the database. Leaving customer-controlled, or for one that is,
+    /// another key provider or approver, needs the customer's approval.
+    fn alter_mode(&self, t: &str, words: &[&str], up: &[&str]) -> Result<Vec<String>, String> {
+        let name = ident(words[2])?;
+        let at = keyword_after_name(t, words, "MODE")? + "MODE".len();
+        let approval = crate::privacy::literal_after(t, "APPROVAL").transpose()?;
+        let without_approval = match t.to_ascii_uppercase().rfind(" APPROVAL ") {
+            Some(i) if i > at => &t[..i],
+            _ => t,
+        };
+        let clause_text = format!(" MODE {}", &without_approval[at..]);
+        let (rest, next) = mode_clause(&clause_text, "ALTER TENANT name SET MODE managed | customer KEY '…'")?;
+        if !rest.trim().is_empty() {
+            return Err(format!("unexpected {:?} after SET MODE", rest.trim()));
+        }
+        let _ = up;
+        let mut tenants = self.tenants.write().unwrap();
+        let Some(entry) = tenants.get_mut(&name) else {
+            return Err(format!("tenant \"{name}\" does not exist"));
+        };
+        let before = entry.privacy.clone();
+        let (statement, permit) = match (&before, &next) {
+            (Privacy::Managed, Privacy::Managed) => {
+                return Ok(vec![format!("SELECT 'tenant {name} is managed' AS result")]);
+            }
+            // Giving the operator's access up needs nobody's approval.
+            (Privacy::Managed, Privacy::Customer { provider, .. }) => {
+                (format!("ALTER DATABASE \"{name}\" ENCRYPTION KEY {}", crate::privacy::quote(provider)), None)
+            }
+            (Privacy::Customer { approver, .. }, Privacy::Managed) => {
+                crate::privacy::approve(&self.spent, approver.as_deref(), approval.as_deref(), &name, "mode-managed", "")?;
+                (
+                    format!("ALTER DATABASE \"{name}\" ENCRYPTION NONE"),
+                    Some(Permit::Encryption { database: name.clone(), change: "none".to_string() }),
+                )
+            }
+            (Privacy::Customer { approver, provider: old }, Privacy::Customer { provider, approver: new_approver }) => {
+                if old == provider && approver == new_approver {
+                    return Ok(vec![format!("SELECT 'tenant {name} is customer-controlled' AS result")]);
+                }
+                let argument = format!("{provider}\n{}", new_approver.as_deref().unwrap_or(""));
+                crate::privacy::approve(&self.spent, approver.as_deref(), approval.as_deref(), &name, "rekey", &argument)?;
+                if old == provider {
+                    // Only the approver changes: nothing for the database to do.
+                    (format!("SELECT 'tenant {name}''s approver is replaced' AS result"), None)
+                } else {
+                    (
+                        format!("ALTER DATABASE \"{name}\" ENCRYPTION KEY {}", crate::privacy::quote(provider)),
+                        Some(Permit::Encryption { database: name.clone(), change: format!("key {provider}") }),
+                    )
+                }
+            }
+        };
+        entry.privacy = next;
+        if let Err(e) = self.save(&tenants) {
+            tenants.get_mut(&name).unwrap().privacy = before;
+            return Err(e);
+        }
+        if let Some(permit) = permit {
+            self.permits.arm(permit);
+        }
+        Ok(vec![statement])
+    }
+
+    /// `ALTER TENANT name RESET PASSWORD '…' [APPROVAL '…']`: the owner's
+    /// password, set by the narrow path (`ALTER DATABASE … ALTER ROLE …
+    /// PASSWORD`), never by the operator's session inside the database. For
+    /// a customer-controlled tenant the password must be a SCRAM verifier
+    /// the customer computed, approved by its token.
+    fn reset_password(&self, t: &str, words: &[&str]) -> Result<Vec<String>, String> {
+        let name = ident(words[2])?;
+        let password = crate::privacy::literal_after(t, "PASSWORD")
+            .ok_or("ALTER TENANT name RESET PASSWORD '…' [APPROVAL '…']")??;
+        let approval = crate::privacy::literal_after(t, "APPROVAL").transpose()?;
+        let tenant = self
+            .tenants
+            .read()
+            .unwrap()
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| format!("tenant \"{name}\" does not exist"))?;
+        if let Privacy::Customer { approver, .. } = &tenant.privacy {
+            if !password.starts_with("SCRAM-SHA-256$") {
+                return Err(format!(
+                    "42501: tenant \"{name}\" is customer-controlled: its password is reset with a SCRAM-SHA-256 \
+                     verifier the customer computed, so the operator never holds the password"
+                ));
+            }
+            crate::privacy::approve(&self.spent, approver.as_deref(), approval.as_deref(), &name, "reset-password", &password)?;
+            self.permits.arm(Permit::Password { database: name.clone(), role: tenant.owner.clone(), password: password.clone() });
+        } else if password.len() < 12 && !password.starts_with("SCRAM-SHA-256$") {
+            return Err("a password of at least 12 characters".to_string());
+        }
+        Ok(vec![format!(
+            "ALTER DATABASE \"{name}\" ALTER ROLE \"{}\" PASSWORD {}",
+            tenant.owner,
+            crate::privacy::quote(&password)
+        )])
     }
 
     fn drop(&self, words: &[&str], up: &[&str]) -> Result<Vec<String>, String> {
@@ -360,6 +515,14 @@ impl Directory {
         let Some(from) = tenants.get(&src).cloned() else {
             return Err(format!("tenant \"{src}\" does not exist"));
         };
+        // A restore is a branch, a plaintext copy: refused for a
+        // customer-controlled tenant before anything is recorded.
+        if from.privacy.is_customer() {
+            return Err(format!(
+                "tenant \"{src}\" is customer-controlled: RESTORE TENANT copies it outside its key; restore its \
+                 backup with the key instead (docs/customer-keys.md)"
+            ));
+        }
         // A past point comes out of the backup, which holds this database
         // only with its add-on on. A copy of now needs no backup.
         let defaults = self.defaults.load(Ordering::Relaxed);
@@ -423,7 +586,7 @@ impl Directory {
         if tenants.is_empty() {
             return "SELECT CAST(NULL AS TEXT) AS tenant, CAST(NULL AS TEXT) AS owner, CAST(NULL AS BIGINT) AS connections, \
                     CAST(NULL AS BIGINT) AS max_bytes, CAST(NULL AS BIGINT) AS statement_timeout_ms, \
-                    CAST(NULL AS TEXT) AS features WHERE 1 = 0"
+                    CAST(NULL AS TEXT) AS features, CAST(NULL AS TEXT) AS mode, CAST(NULL AS TEXT) AS key_provider WHERE 1 = 0"
                 .to_string();
         }
         let n = |v: Option<u64>| v.map_or("CAST(NULL AS BIGINT)".to_string(), |v| v.to_string());
@@ -432,13 +595,16 @@ impl Directory {
             .iter()
             .map(|(name, t)| {
                 format!(
-                    "SELECT '{}' AS tenant, '{}' AS owner, {} AS connections, {} AS max_bytes, {} AS statement_timeout_ms, '{}' AS features",
+                    "SELECT '{}' AS tenant, '{}' AS owner, {} AS connections, {} AS max_bytes, {} AS statement_timeout_ms, '{}' AS features, \
+                     '{}' AS mode, '{}' AS key_provider",
                     name.replace('\'', "''"),
                     t.owner.replace('\'', "''"),
                     n(t.limits.max_connections.map(u64::from)),
                     n(t.limits.max_bytes),
                     n(t.limits.statement_timeout_ms),
-                    crate::gate::names(t.features.apply(defaults))
+                    crate::gate::names(t.features.apply(defaults)),
+                    t.privacy.name(),
+                    t.privacy.shown_provider().replace('\'', "''")
                 )
             })
             .collect::<Vec<_>>()
@@ -495,6 +661,42 @@ fn parse_admission(t: &str) -> Result<crate::admission::State, String> {
         _ => return Err(usage.to_string()),
     };
     Ok(next)
+}
+
+/// A trailing `MODE managed` or `MODE customer KEY 'uri' [APPROVER '…']`:
+/// what precedes it, and the mode (managed when absent).
+fn mode_clause<'a>(rest: &'a str, usage: &str) -> Result<(&'a str, Privacy), String> {
+    let up = rest.to_ascii_uppercase();
+    // The clause's MODE: a whole word outside the literals and groups before.
+    let Some(at) = up.match_indices(" MODE ").map(|(i, _)| i).find(|i| !up[..*i].contains('\'') || up[..*i].matches('\'').count() % 2 == 0)
+    else {
+        return Ok((rest, Privacy::Managed));
+    };
+    let clause = &rest[at + " MODE ".len()..];
+    let mut words = clause.split_whitespace();
+    let privacy = match words.next().map(str::to_ascii_uppercase).as_deref() {
+        Some("MANAGED") => {
+            if words.next().is_some() {
+                return Err(usage.to_string());
+            }
+            Privacy::Managed
+        }
+        Some("CUSTOMER") => {
+            let provider = crate::privacy::literal_after(clause, "KEY").ok_or_else(|| usage.to_string())??;
+            let approver = crate::privacy::literal_after(clause, "APPROVER").transpose()?;
+            if let Some(approver) = &approver {
+                crate::privacy::check_approver(approver)?;
+            }
+            #[cfg(feature = "customer_keys")]
+            rasterizeddb_core::core::tde::kek::check_uri(&provider)?;
+            #[cfg(not(feature = "customer_keys"))]
+            return Err("customer-held keys are not built into this server (feature customer_keys)".to_string());
+            #[allow(unreachable_code)]
+            Privacy::Customer { provider, approver }
+        }
+        _ => return Err(usage.to_string()),
+    };
+    Ok((&rest[..at], privacy))
 }
 
 /// `[LIMITS (…)] [FEATURES (…)]`, in either order.

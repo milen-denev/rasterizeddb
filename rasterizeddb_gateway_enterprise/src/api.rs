@@ -185,6 +185,33 @@ fn features_clause(v: &Value) -> Result<String, String> {
     Ok(format!("({})", parts.join(", ")))
 }
 
+/// A tenant's privacy mode from a request body (docs/customer-keys.md):
+/// `"mode": "managed" | "customer"`, with `"key"` (the key provider URI) and
+/// `"approver"` (`ed25519:<base64>`) for `customer`. The `MODE …` clause, or
+/// `None` when the body names no mode.
+fn mode_clause(body: &Value) -> Result<Option<String>, String> {
+    let Some(mode) = body.get("mode") else { return Ok(None) };
+    let text = |k: &str| body.get(k).and_then(Value::as_str);
+    match mode.as_str() {
+        Some("managed") => Ok(Some("MODE managed".to_string())),
+        Some("customer") => {
+            let key = text("key").ok_or("\"mode\": \"customer\" needs \"key\": the customer's key provider URI")?;
+            let mut clause = format!("MODE customer KEY {}", sql_text(key));
+            if let Some(approver) = text("approver") {
+                clause.push_str(&format!(" APPROVER {}", sql_text(approver)));
+            }
+            Ok(Some(clause))
+        }
+        _ => Err("\"mode\" is \"managed\" or \"customer\"".to_string()),
+    }
+}
+
+/// ` APPROVAL '…'` from a body's `"approval"` (the customer's token), or
+/// nothing.
+fn approval_clause(body: &Value) -> String {
+    body.get("approval").and_then(Value::as_str).map(|a| format!(" APPROVAL {}", sql_text(a))).unwrap_or_default()
+}
+
 /// `SHOW TENANTS` rows as objects, with their shard.
 fn tenants_json(shard: u32, rows: &rasterizeddb_gateway::api::Rows) -> Vec<Value> {
     rows.1
@@ -247,6 +274,11 @@ impl EnterpriseApi {
                     Err(e) => return (400, json!({ "error": e })),
                 }
             }
+        }
+        match mode_clause(body) {
+            Ok(Some(c)) => create.push_str(&format!(" {c}")),
+            Ok(None) => {}
+            Err(e) => return (400, json!({ "error": e })),
         }
         if let Err(e) = self.tenant_statements(ctx, shard, &[create]).await {
             return (409, json!({ "error": e }));
@@ -576,6 +608,12 @@ impl EnterpriseApi {
     }
 
     async fn set_password(&self, ctx: &ApiContext, shard: u32, database: &str, body: &Value) -> Reply {
+        // The owner's password goes through the tenant directory's narrow
+        // path, never through a session of the operator's in the tenant's
+        // database: a customer-controlled tenant admits none.
+        if let Some(reply) = self.reset_owner_password(ctx, shard, database, body).await {
+            return reply;
+        }
         let Some(password) = body.get("password").and_then(Value::as_str) else {
             return (400, json!({ "error": "the body is {\"password\", \"role\"?}" }));
         };
@@ -604,6 +642,52 @@ impl EnterpriseApi {
             Err(e) if e.contains("does not exist") => (404, json!({ "error": e })),
             Err(e) => (409, json!({ "error": e })),
         }
+    }
+
+    /// `set_password` for the tenant's owner (no `role`, or the owner's):
+    /// `ALTER TENANT … RESET PASSWORD`, run in the operator's database. A
+    /// customer-controlled tenant's body is `{"verifier": "SCRAM-SHA-256$…",
+    /// "approval": "rdbapprove1.…"}`: a verifier the customer computed and its
+    /// signed approval of it. `None` for a reset of another role, which keeps
+    /// the old path (and which a customer-controlled tenant refuses).
+    async fn reset_owner_password(&self, ctx: &ApiContext, shard: u32, database: &str, body: &Value) -> Option<Reply> {
+        if !plain_name(database) {
+            return Some((400, json!({ "error": "a tenant name is letters, digits and _, starting with a letter, at most 63 bytes" })));
+        }
+        let tenant = match self.show_tenant(ctx, shard, database).await {
+            Ok(Some(t)) => t,
+            Ok(None) => return Some((404, json!({ "error": format!("shard {shard} has no tenant {database}") }))),
+            Err(e) => return Some((502, json!({ "error": e }))),
+        };
+        let owner = tenant.get("owner").and_then(Value::as_str).unwrap_or_default().to_string();
+        let customer = tenant.get("mode").and_then(Value::as_str) == Some("customer");
+        let role = body.get("role").and_then(Value::as_str);
+        if role.is_some_and(|r| r != owner) {
+            if customer {
+                return Some((403, json!({ "error": "a customer-controlled tenant's other roles are its own to manage" })));
+            }
+            return None;
+        }
+        let secret = match (body.get("verifier").and_then(Value::as_str), body.get("password").and_then(Value::as_str)) {
+            (Some(v), _) => v.to_string(),
+            (None, Some(p)) if !customer => {
+                if p.len() < 12 {
+                    return Some((400, json!({ "error": "the password must be at least 12 characters" })));
+                }
+                p.to_string()
+            }
+            _ if customer => {
+                return Some((400, json!({ "error": "a customer-controlled tenant's body is {\"verifier\": \"SCRAM-SHA-256$…\", \"approval\": \"rdbapprove1.…\"}" })));
+            }
+            _ => return Some((400, json!({ "error": "the body is {\"password\", \"role\"?}" }))),
+        };
+        let sql = format!("ALTER TENANT {database} RESET PASSWORD {}{}", sql_text(&secret), approval_clause(body));
+        Some(match self.tenant_statements(ctx, shard, &[sql]).await {
+            Ok(_) => (200, json!({ "database": database, "role": owner, "changed": true })),
+            Err(e) if e.contains("42501") || e.contains("approval") => (403, json!({ "error": e })),
+            Err(e) if e.contains("does not exist") => (404, json!({ "error": e })),
+            Err(e) => (409, json!({ "error": e })),
+        })
     }
 
     async fn put_route(&self, ctx: &ApiContext, database: &str, role: &str, pin: Pin) -> Result<(), String> {
@@ -853,8 +937,13 @@ impl ApiExtension for EnterpriseApi {
                             Err(e) => return (400, json!({ "error": e })),
                         }
                     }
+                    match mode_clause(body) {
+                        Ok(Some(c)) => statements.push(format!("ALTER TENANT {name} SET {c}{}", approval_clause(body))),
+                        Ok(None) => {}
+                        Err(e) => return (400, json!({ "error": e })),
+                    }
                     if statements.is_empty() {
-                        return (400, json!({ "error": "the body is {\"features\"?: {…}, \"limits\"?: {…}}" }));
+                        return (400, json!({ "error": "the body is {\"features\"?: {…}, \"limits\"?: {…}, \"mode\"?: \"managed\" | \"customer\", \"key\"?, \"approver\"?, \"approval\"?}" }));
                     }
                     if let Err(e) = self.tenant_statements(ctx, shard, &statements).await {
                         return (409, json!({ "error": e }));

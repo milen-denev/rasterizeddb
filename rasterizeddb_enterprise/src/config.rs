@@ -35,6 +35,10 @@ use rasterizeddb_core::core::policy_hooks::TenantLimits;
 pub struct EnterpriseConfig {
     pub tenant_mode_strict: bool,
     pub operator_database: String,
+    /// The operator's role, refused in customer-controlled databases
+    /// (`operator_role`, default `rasterized`: the bootstrap role and the
+    /// gateway's shard role).
+    pub operator_role: String,
     pub limits: BTreeMap<String, TenantLimits>,
     pub shard_labels: BTreeMap<u32, Vec<String>>,
     pub policies: Vec<Policy>,
@@ -86,7 +90,12 @@ fn block(s: &str) -> Result<u64, String> {
 
 impl EnterpriseConfig {
     pub fn parse(text: &str) -> Result<EnterpriseConfig, String> {
-        let mut c = EnterpriseConfig { operator_database: "rasterizeddb".to_string(), features: crate::gate::ALL, ..Default::default() };
+        let mut c = EnterpriseConfig {
+            operator_database: "rasterizeddb".to_string(),
+            operator_role: "rasterized".to_string(),
+            features: crate::gate::ALL,
+            ..Default::default()
+        };
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -98,6 +107,7 @@ impl EnterpriseConfig {
                 ["tenant_mode", "strict"] => c.tenant_mode_strict = true,
                 ["tenant_mode", "off"] => c.tenant_mode_strict = false,
                 ["operator_database", db] => c.operator_database = db.to_string(),
+                ["operator_role", role] => c.operator_role = role.to_string(),
                 ["limit", db, key, value] => {
                     let v: u64 = value.parse().map_err(|_| bad("not a number"))?;
                     let l = c.limits.entry(db.to_string()).or_default();

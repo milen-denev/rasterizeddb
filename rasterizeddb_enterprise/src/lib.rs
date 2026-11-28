@@ -16,6 +16,7 @@ pub mod placement;
 pub mod tenancy;
 #[cfg(feature = "tenant_isolation")]
 pub mod tenants;
+pub mod privacy;
 pub mod gate;
 
 #[cfg(feature = "ledger")]

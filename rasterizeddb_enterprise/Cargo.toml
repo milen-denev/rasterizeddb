@@ -24,7 +24,7 @@ zeroize = { version = "1", optional = true }
 libc = { version = "0.2", optional = true }
 # Random bytes off Linux (Linux reads getrandom(2) through libc).
 getrandom = { version = "0.3", optional = true }
-base64 = { version = "0.23", optional = true }
+base64 = "0.23"
 # Hardware key providers through PKCS#11 (HSMs, cloud HSMs, TPM 2.0 via
 # tpm2-pkcs11). The module is loaded at run time: no C library at link time.
 cryptoki = { version = "0.10", optional = true }
@@ -47,7 +47,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time"], op
 windows-sys = { version = "0.61", optional = true, features = ["Win32_System_Memory", "Win32_System_SystemInformation"] }
 
 [features]
-default = ["tenant_isolation", "segregation_policies", "ledger", "ledger_s3", "encryption", "pkcs11", "vault", "pqc"]
+default = ["tenant_isolation", "segregation_policies", "ledger", "ledger_s3", "encryption", "pkcs11", "vault", "pqc", "customer_keys"]
 # Strict tenant mode, T1-T10 (docs/sharding-plan.md §4.10).
 tenant_isolation = []
 # Placement policies over shard labels (§4.10, "Enterprise segregation").
@@ -61,7 +61,11 @@ ledger = ["dep:sha2", "dep:fastrand"]
 ledger_s3 = ["ledger", "rasterizeddb_core/s3_backup", "dep:tokio"]
 # Envelope encryption: AES-256-GCM data keys wrapped by a key-encryption
 # key from a provider (plan §4.4); secure memory for keys and secrets.
-encryption = ["dep:aes-gcm", "dep:zeroize", "dep:libc", "dep:base64", "dep:getrandom", "dep:windows-sys"]
+encryption = ["dep:aes-gcm", "dep:zeroize", "dep:libc", "dep:getrandom", "dep:windows-sys"]
+# Customer-controlled tenants (docs/customer-keys.md): `MODE customer KEY
+# '…'`, the operator's lock-out and the approved narrow path; the core's
+# `tde` does the encryption.
+customer_keys = ["rasterizeddb_core/tde"]
 # The PKCS#11 key provider: HSMs, cloud HSMs, TPM 2.0 (tpm2-pkcs11).
 pkcs11 = ["encryption", "dep:cryptoki"]
 # FIPS 140-3 mode: the ledger's hashes and the vault's AES-256-GCM and
