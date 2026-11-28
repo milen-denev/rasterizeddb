@@ -544,6 +544,19 @@ pub struct BackupService {
     /// pool file stopped parsing cannot be named, and its log kept staging
     /// past the ceiling that exists to protect the disk.
     attached: std::sync::Mutex<Vec<std::sync::Weak<crate::core::wal::Wal>>>,
+    /// The streams of databases the policy leaves out of backups
+    /// ([`crate::core::policy_hooks::backs_up`]), which this service
+    /// detached or never attached for that reason, and so re-attaches when
+    /// the policy takes them in again. Any other detached log stays detached:
+    /// `verify_log_is_archived` is what must notice it.
+    held_out: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// A snapshot asked for because a database came into the backup, not
+    /// yet taken: it has no restore point until one is.
+    snapshot_wanted: AtomicBool,
+    /// The databases (directories created with `CREATE DATABASE`) the
+    /// policy took in at the last cut: one that joins asks for a snapshot,
+    /// whether or not its log is open yet. `None` until the first cut.
+    included: std::sync::Mutex<Option<std::collections::BTreeSet<String>>>,
     /// The last attempt of each operation and the next scheduled one, for
     /// `SHOW BACKUP STATUS`; see [`activity`].
     activity: activity::ActivityLog,
@@ -658,6 +671,9 @@ impl BackupService {
             shutting_down: AtomicBool::new(false).into(),
             archiving_suspended: AtomicBool::new(false).into(),
             attached: std::sync::Mutex::new(Vec::new()),
+            held_out: Default::default(),
+            snapshot_wanted: AtomicBool::new(false),
+            included: Default::default(),
             activity: Default::default(),
             catalogue: std::sync::Mutex::new(state.clone()),
         });
@@ -920,6 +936,9 @@ impl BackupService {
             ));
         }
         streams.retain(|(key, _)| !clashing.contains(key));
+        // A database left out of backups is in no snapshot, no cut and no
+        // archive: as if it had no log here.
+        streams.retain(|(key, _)| stream_backed_up(key));
         (streams, problems)
     }
 
@@ -955,7 +974,9 @@ impl BackupService {
                     {
                         continue;
                     }
-                    if entry.path().join(crate::core::storage::POOL_FILE).is_file() {
+                    if entry.path().join(crate::core::storage::POOL_FILE).is_file()
+                        && crate::core::policy_hooks::backs_up(&name)
+                    {
                         databases.push(entry.path());
                     }
                 }
@@ -1088,6 +1109,11 @@ impl BackupService {
                 }
             }
         };
+        if !stream_backed_up(&key) {
+            // Left out of backups: archived once the policy takes it in.
+            self.held_out.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+            return;
+        }
         if self.archiving_suspended.load(Ordering::Acquire) {
             // Staging is over its ceiling and nothing is being staged; the
             // resume path attaches every stream, this one included.
@@ -1717,6 +1743,11 @@ impl BackupService {
                     if EXCLUDED.contains(&name.as_str()) {
                         continue;
                     }
+                    // A database left out of backups (sold per database):
+                    // its directory is not copied.
+                    if prefix.is_empty() && !crate::core::policy_hooks::backs_up(&name) {
+                        continue;
+                    }
                     let nested = format!("{}{}/", prefix, name);
                     walk(&entry.path(), &nested, files)?;
                     continue;
@@ -2169,7 +2200,81 @@ impl BackupService {
     /// commits never uploaded. A restore from it came back without them (CI,
     /// 2026-11-22: 10 rows of 20, the 10 committed just before `BACKUP WAL`,
     /// while an automatic checkpoint that began before them was running).
+    /// Follows the policy's choice of databases: detaches the log of one
+    /// it now leaves out, and attaches again one it now takes in, asking for
+    /// a snapshot so that database has a restore point (it was in none).
+    /// Runs before every cut, so a change is in force within one log
+    /// interval.
+    fn apply_inclusion(self: &Arc<Self>) {
+        let root = crate::core::wal::dir_key(&self.location);
+        let suspended = self.archiving_suspended.load(Ordering::Acquire);
+        let mut came_in = Vec::new();
+        {
+            let mut held = self.held_out.lock().unwrap_or_else(|e| e.into_inner());
+            for (dir, wal) in crate::core::wal::registered() {
+                let Some(key) = stream_key(&root, &dir) else { continue };
+                if key.is_empty() {
+                    continue;
+                }
+                if !stream_backed_up(&key) {
+                    if wal.is_archiving() {
+                        if let Err(e) = wal.set_archive_dir(None) {
+                            error!("Could not stop archiving the log of database {key}: {e}");
+                            continue;
+                        }
+                        info!("Database {key} is left out of backups from now on");
+                    }
+                    held.insert(key);
+                } else if held.contains(&key) && !suspended {
+                    match self.archive_log(&key, &wal) {
+                        Ok(()) => {
+                            held.remove(&key);
+                            came_in.push(key);
+                        }
+                        Err(e) => error!("Could not archive the log of database {key}: {e}"),
+                    }
+                }
+            }
+        }
+        // By directory, not by log: a database not opened since the start
+        // has no log registered, and its files are still what the snapshot
+        // copies. The first pass only records the set: the scheduler's
+        // snapshot at start covers what was in then.
+        let now_in: std::collections::BTreeSet<String> = std::fs::read_dir(&self.location)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.path().join(crate::core::storage::POOL_FILE).is_file())
+                    .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                    .filter(|name| !EXCLUDED.contains(&name.as_str()) && crate::core::policy_hooks::backs_up(name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        {
+            let mut last = self.included.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(before) = last.as_ref() {
+                for name in now_in.difference(before) {
+                    if !came_in.contains(name) {
+                        came_in.push(name.clone());
+                    }
+                }
+            }
+            *last = Some(now_in);
+        }
+        if !came_in.is_empty() && !self.snapshot_wanted.swap(true, Ordering::AcqRel) {
+            info!("Database(s) {} taken into backups: a snapshot is due now", came_in.join(", "));
+            let service = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = service.snapshot_now().await {
+                    error!("The snapshot for databases taken into backups failed: {e}");
+                }
+                service.snapshot_wanted.store(false, Ordering::Release);
+            });
+        }
+    }
+
     async fn cut_all_logs(self: &Arc<Self>, insist: Option<Duration>) -> io::Result<()> {
+        self.apply_inclusion();
         let (streams, mut failed) = self.log_streams_checked();
         self.attach_unattached(&streams);
         for (key, wal) in streams {
@@ -3209,6 +3314,20 @@ pub(crate) mod upload_hooks {
 /// inside it, and `None` for a directory that is not under it — including the
 /// sibling trap, where `/var/lib/rasterizeddb2` starts with the same characters
 /// as `/var/lib/rasterizeddb` but is a different installation.
+/// Whether the stream `key` names belongs to a database the policy takes
+/// into backups: the one at the location itself and storage locations
+/// (each held by a database, filtered where it is read) always are; a
+/// database created with `CREATE DATABASE` is when
+/// [`crate::core::policy_hooks::backs_up`] says so of its name, the key's
+/// first segment.
+fn stream_backed_up(key: &str) -> bool {
+    if key.is_empty() || key.starts_with(LOCATION_KEY_PREFIX) {
+        return true;
+    }
+    let database = key.split('/').next().unwrap_or(key);
+    crate::core::policy_hooks::backs_up(database)
+}
+
 fn stream_key(root: &str, dir: &str) -> Option<String> {
     let dir = crate::core::wal::dir_key(dir);
     if dir == root {
@@ -4040,6 +4159,9 @@ mod tests {
             shutting_down: CacheGuard::new(AtomicBool::new(false)),
             archiving_suspended: CacheGuard::new(AtomicBool::new(false)),
             attached: std::sync::Mutex::new(Vec::new()),
+            held_out: Default::default(),
+            snapshot_wanted: AtomicBool::new(false),
+            included: Default::default(),
             activity: Default::default(),
             catalogue: std::sync::Mutex::new(CatalogueState::Loaded),
         });
@@ -4109,6 +4231,9 @@ mod tests {
             shutting_down: CacheGuard::new(AtomicBool::new(false)),
             archiving_suspended: CacheGuard::new(AtomicBool::new(false)),
             attached: std::sync::Mutex::new(Vec::new()),
+            held_out: Default::default(),
+            snapshot_wanted: AtomicBool::new(false),
+            included: Default::default(),
             activity: Default::default(),
             catalogue: std::sync::Mutex::new(CatalogueState::Loaded),
         })

@@ -133,7 +133,17 @@ impl Directory {
         std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// The statements for `sql`, when it is a tenant statement.
+    /// Whether `sql` is a tenant statement, without acting on it: the
+    /// caller is checked on this before [`Directory::rewrite`] changes
+    /// anything.
+    pub fn is_tenant_statement(sql: &str) -> bool {
+        let up = sql.trim_start().to_ascii_uppercase();
+        let w: Vec<&str> = up.split_whitespace().take(2).collect();
+        matches!(w.as_slice(), ["CREATE" | "ALTER" | "DROP" | "MOVE" | "RESTORE", "TENANT"] | ["SHOW", "TENANTS" | "TENANTS;"])
+    }
+
+    /// The statements for `sql`, when it is a tenant statement. It changes
+    /// the directory: call it for the operator alone.
     pub fn rewrite(&self, sql: &str) -> Option<Result<Vec<String>, String>> {
         let t = sql.trim().trim_end_matches(';').trim();
         let up = t.to_ascii_uppercase();
@@ -144,6 +154,7 @@ impl Directory {
             ["ALTER", "TENANT", _, "SET", "LIMITS", ..] => Some(self.alter(t, &words)),
             ["ALTER", "TENANT", _, "SET", "FEATURES", ..] => Some(self.alter_features(t, &words)),
             ["DROP", "TENANT", ..] => Some(self.drop(&words, &upw)),
+            ["RESTORE", "TENANT", ..] => Some(self.restore(t, &words, &upw)),
             ["SHOW", "TENANTS"] => Some(Ok(vec![self.show()])),
             ["MOVE", "TENANT", ..] => Some(Err(
                 "MOVE TENANT needs a whole database's copy between shards, which is not built yet".to_string(),
@@ -248,6 +259,71 @@ impl Directory {
         self.save(&tenants)?;
         self.note_overrides(&tenants);
         Ok(vec![format!("DROP DATABASE \"{name}\"")])
+    }
+
+    /// `RESTORE TENANT src AS dst [AT '2026-11-28T10:00:00Z' | AT LSN n | AT SNAPSHOT '…']`:
+    /// a new tenant `dst` holding `src` as it was at that point (now, when
+    /// none is named), a branch without a merge base on this shard. It
+    /// takes `src`'s owner, limits and features; its roles and passwords are
+    /// those `src` had then. A past point comes out of this shard's backup.
+    fn restore(&self, t: &str, words: &[&str], up: &[&str]) -> Result<Vec<String>, String> {
+        let usage = "the statement is `RESTORE TENANT src AS dst [AT '<RFC 3339 time>' | AT LSN n | AT SNAPSHOT '<id>']`";
+        if up.get(3) != Some(&"AS") {
+            return Err(usage.to_string());
+        }
+        let src = ident(words.get(2).ok_or(usage)?)?;
+        let dst = ident(words.get(4).ok_or(usage)?)?;
+        let point = match up.get(5..).unwrap_or(&[]) {
+            [] => String::new(),
+            ["AT", "LSN", n] if n.bytes().all(|b| b.is_ascii_digit()) => format!(" AS OF LSN {n}"),
+            // A time is the bare literal: `TIME '…'` is SQL's typed literal,
+            // which the engine turns into a cast before this sees it.
+            ["AT", first, ..] if first.starts_with('\'') || matches!(*first, "TIME" | "TIMESTAMP" | "SNAPSHOT") => {
+                let at = t.find('\'').ok_or(usage)?;
+                let end = literal_end(t, at).ok_or(usage)?;
+                if !t[end..].trim().is_empty() {
+                    return Err(usage.to_string());
+                }
+                let kind = if *first == "SNAPSHOT" { "SNAPSHOT" } else { "TIMESTAMP" };
+                format!(" AS OF {kind} {}", &t[at..end])
+            }
+            _ => return Err(usage.to_string()),
+        };
+        let mut tenants = self.tenants.write().unwrap();
+        let Some(from) = tenants.get(&src).cloned() else {
+            return Err(format!("tenant \"{src}\" does not exist"));
+        };
+        // A past point comes out of the backup, which holds this database
+        // only with its add-on on. A copy of now needs no backup.
+        let defaults = self.defaults.load(Ordering::Relaxed);
+        if !point.is_empty() && from.features.apply(defaults) & crate::gate::BACKUP == 0 {
+            return Err(format!(
+                "tenant \"{src}\" has no backup add-on (feature backup), so the shard's backup holds none of it: \
+                 only a copy of now (RESTORE TENANT {src} AS {dst}) can be made"
+            ));
+        }
+        if tenants.contains_key(&dst) {
+            return Err(format!("tenant \"{dst}\" already exists"));
+        }
+        tenants.insert(dst.clone(), from);
+        if let Err(e) = self.save(&tenants) {
+            tenants.remove(&dst);
+            return Err(e);
+        }
+        self.note_overrides(&tenants);
+        Ok(vec![format!("CREATE BRANCH \"{dst}\" FROM \"{src}\"{point} WITHOUT BASE")])
+    }
+
+    /// Takes `name` out of the directory alone, its database left: what a
+    /// caller undoes a tenant statement whose database work failed with.
+    pub fn forget(&self, name: &str) -> Result<bool, String> {
+        let mut tenants = self.tenants.write().unwrap();
+        if tenants.remove(name).is_none() {
+            return Ok(false);
+        }
+        self.save(&tenants)?;
+        self.note_overrides(&tenants);
+        Ok(true)
     }
 
     fn show(&self) -> String {
@@ -447,6 +523,48 @@ mod tests {
         let d = Directory::open(Some(p)).unwrap();
         assert_eq!(d.limits("acme").unwrap().max_connections, Some(50));
         assert_eq!(d.features("acme"), Overrides::default());
+    }
+
+    #[test]
+    fn gate_restore_tenant_copies_the_record_and_branches() {
+        let (t, d) = dir();
+        d.rewrite("CREATE TENANT acme OWNER acme_admin PASSWORD 'p' LIMITS (connections = 5) FEATURES (kv = off)").unwrap().unwrap();
+        let out = d.rewrite("RESTORE TENANT acme AS acme_r AT '2026-11-28T10:00:00Z'").unwrap().unwrap();
+        assert_eq!(out, vec!["CREATE BRANCH \"acme_r\" FROM \"acme\" AS OF TIMESTAMP '2026-11-28T10:00:00Z' WITHOUT BASE".to_string()]);
+        assert_eq!(d.limits("acme_r").unwrap().max_connections, Some(5));
+        assert_eq!(d.features("acme_r").apply(ALL), ALL & !KV);
+        let out = d.rewrite("RESTORE TENANT acme AS now_copy").unwrap().unwrap();
+        assert_eq!(out[0], "CREATE BRANCH \"now_copy\" FROM \"acme\" WITHOUT BASE");
+        assert_eq!(d.rewrite("RESTORE TENANT acme AS l AT LSN 42").unwrap().unwrap()[0], "CREATE BRANCH \"l\" FROM \"acme\" AS OF LSN 42 WITHOUT BASE");
+        assert_eq!(
+            d.rewrite("RESTORE TENANT acme AS s AT SNAPSHOT 'snap-1'").unwrap().unwrap()[0],
+            "CREATE BRANCH \"s\" FROM \"acme\" AS OF SNAPSHOT 'snap-1' WITHOUT BASE"
+        );
+        assert!(d.rewrite("RESTORE TENANT acme AS tt AT TIME '2026-11-28T10:00:00Z'").unwrap().is_ok(), "the typed spelling, when it arrives as written");
+        for bad in [
+            "RESTORE TENANT acme AS acme_r",           // taken
+            "RESTORE TENANT nobody AS x",              // no source
+            "RESTORE TENANT acme INTO x",              // no AS
+            "RESTORE TENANT acme AS y AT LSN 4; DROP", // not a number
+            "RESTORE TENANT acme AS y AT 'x' AND MORE",
+            "RESTORE TENANT acme AS y AT NOON",
+        ] {
+            assert!(d.rewrite(bad).unwrap().is_err(), "{bad}");
+        }
+        assert!(d.forget("now_copy").unwrap());
+        assert!(!d.forget("now_copy").unwrap());
+        let again = Directory::open(Some(t.path().join("tenants"))).unwrap();
+        assert!(again.limits("acme_r").is_some() && again.limits("now_copy").is_none(), "kept across a reopen");
+    }
+
+    #[test]
+    fn gate_tenant_statements_are_known_before_they_act() {
+        for s in ["CREATE TENANT a OWNER o PASSWORD 'p'", "drop tenant a", "  ALTER TENANT a SET LIMITS (connections = 1)", "SHOW TENANTS", "RESTORE TENANT a AS b", "MOVE TENANT a TO 1"] {
+            assert!(Directory::is_tenant_statement(s), "{s}");
+        }
+        for s in ["CREATE TABLE tenant (id INT)", "SELECT * FROM tenants", "DROP TABLE tenant", "RESTORE DATABASE FROM S3 TO '/x'"] {
+            assert!(!Directory::is_tenant_statement(s), "{s}");
+        }
     }
 
     #[test]

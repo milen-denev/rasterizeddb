@@ -111,14 +111,19 @@ impl TenancyPolicy for StrictTenancy {
     }
 
     fn rewrite_statement(&self, ctx: &SessionContext<'_>, sql: &str) -> Option<Result<Vec<String>, String>> {
-        let r = self.directory.rewrite(sql)?;
+        // Who is asking, before the directory is touched: a tenant's
+        // `DROP TENANT other` must not take other's record out on its way
+        // to the refusal.
+        if !crate::tenants::Directory::is_tenant_statement(sql) {
+            return None;
+        }
         if !self.is_process_admin(ctx) {
             return Some(Err(format!(
                 "42501: tenant statements are the operator's (a superuser of \"{}\")",
                 self.operator_database
             )));
         }
-        Some(r)
+        self.directory.rewrite(sql)
     }
 
     fn is_process_admin(&self, ctx: &SessionContext<'_>) -> bool {
@@ -132,6 +137,13 @@ impl TenancyPolicy for StrictTenancy {
     /// The deny-list, then the features this database has (its tenant's
     /// own settings over the shard's defaults). The operator is held to
     /// neither.
+    /// A database is backed up when its `backup` feature is on (the
+    /// tenant's own setting over the shard's default); the operator's is
+    /// always.
+    fn backs_up(&self, database: &str) -> bool {
+        database == self.operator_database || self.features_of(database) & crate::gate::BACKUP != 0
+    }
+
     fn check_statement(&self, ctx: &SessionContext<'_>, stmt: &str) -> Result<(), String> {
         if self.is_process_admin(ctx) {
             return Ok(());
@@ -192,6 +204,46 @@ mod tests {
         assert!(p.check_statement(&ctx("acme", false), "KV GET a").unwrap_err().starts_with("0A000: "));
         assert!(p.check_statement(&ctx("acme", false), "SELECT 1").is_ok());
         assert!(!strict("tenant_mode strict").checks_statements(), "nothing to check: off the statement path");
+    }
+
+    #[test]
+    fn gate_a_tenant_statement_from_a_customer_changes_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let mut p = strict("tenant_mode strict\noperator_database postgres");
+        p.directory = crate::tenants::Directory::open(Some(t.path().join("tenants"))).unwrap();
+        let op = SessionContext { role: "rasterized", database: "postgres", protocol: "pgwire", superuser: true };
+        let customer = SessionContext { role: "acme_admin", database: "acme", protocol: "pgwire", superuser: false };
+        p.rewrite_statement(&op, "CREATE TENANT acme OWNER acme_admin PASSWORD 'p' LIMITS (connections = 3)").unwrap().unwrap();
+        for s in ["DROP TENANT acme", "CREATE TENANT evil OWNER e PASSWORD 'p'", "ALTER TENANT acme SET LIMITS (connections = 9999)", "RESTORE TENANT acme AS stolen"] {
+            let e = p.rewrite_statement(&customer, s).unwrap().unwrap_err();
+            assert!(e.starts_with("42501: "), "{s}: {e}");
+        }
+        assert_eq!(p.limits("acme").max_connections, Some(3), "the record is as the operator left it");
+        assert!(p.rewrite_statement(&op, "DROP TENANT IF EXISTS evil").unwrap().unwrap()[0].contains("does not exist"));
+        assert!(p.rewrite_statement(&op, "SELECT 1").is_none(), "not a tenant statement: left to the engine");
+    }
+
+    #[test]
+    fn gate_backup_is_sold_per_database() {
+        let t = tempfile::tempdir().unwrap();
+        let mut p = strict("tenant_mode strict\noperator_database postgres\nfeature backup off");
+        p.directory = crate::tenants::Directory::open(Some(t.path().join("tenants"))).unwrap().with_defaults(p.features);
+        let op = SessionContext { role: "rasterized", database: "postgres", protocol: "pgwire", superuser: true };
+        p.rewrite_statement(&op, "CREATE TENANT plain OWNER o PASSWORD 'p'").unwrap().unwrap();
+        p.rewrite_statement(&op, "CREATE TENANT paid OWNER o PASSWORD 'p' FEATURES (backup = on)").unwrap().unwrap();
+        assert!(p.backs_up("postgres"), "the operator's database always");
+        assert!(p.backs_up("paid") && !p.backs_up("plain"));
+        assert!(!p.backs_up("nobody"), "a database no tenant holds follows the shard's default");
+        p.rewrite_statement(&op, "ALTER TENANT plain SET FEATURES (backup = on)").unwrap().unwrap();
+        assert!(p.backs_up("plain"), "switched on: in from the next cut");
+        assert!(p.check_statement(&SessionContext { role: "o", database: "plain", protocol: "pgwire", superuser: false }, "SELECT 1").is_ok(), "no statement is gated by it");
+        // A past point needs the add-on; a copy of now does not.
+        let e = p.rewrite_statement(&op, "RESTORE TENANT paid AS x AT '2026-11-28T10:00:00Z'").unwrap();
+        assert!(e.is_ok(), "{e:?}");
+        p.rewrite_statement(&op, "CREATE TENANT cheap OWNER o PASSWORD 'p'").unwrap().unwrap();
+        let e = p.rewrite_statement(&op, "RESTORE TENANT cheap AS y AT '2026-11-28T10:00:00Z'").unwrap().unwrap_err();
+        assert!(e.contains("backup"), "{e}");
+        assert!(p.rewrite_statement(&op, "RESTORE TENANT cheap AS z").unwrap().is_ok());
     }
 
     #[test]

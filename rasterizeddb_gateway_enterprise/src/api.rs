@@ -12,6 +12,8 @@
 //! | PUT | `/v1/shards/{id}/routes/{database}/{role}` | `{"state": "open" \| "paused", "drain_secs"?: N}`: the route to this shard (from wherever it was) |
 //! | DELETE | `/v1/shards/{id}/routes/{database}/{role}` | removes it |
 //! | GET | `/v1/shards/{id}/tenants/{name}/stats` | one customer at a glance: its limits and features, its database's statistics (`SHOW DATABASE STATS`, size included), its route (state, sessions, sessions in a transaction, pooled shard sessions), its clients' latency, errors and traffic (`client_stats`), and its latest statements (the shard's `SHOW QUERIES`, this database's, newest first, at most 50) |
+//! | POST | `/v1/shards/{id}/tenants/{name}/restore` | `{"name", "at"?: "2026-11-28T10:00:00Z" \| "lsn"?: N \| "snapshot"?: "snap-…"}`: `RESTORE TENANT` — a new tenant `name` on the same shard holding this one as it was then (now, when no point is named; a past point comes out of the shard's backup), with its owner, limits, features, roles and passwords. Not yet routed: host it and put its route as for a new tenant |
+//! | POST | `/v1/shards/{id}/tenants/{name}/password` | `{"password", "role"?}`: a new password for the tenant's owner (or `role`, a role of that database); its sessions stay, its next login needs the new one |
 //! | GET | `/v1/clients` | `SHOW CLIENT STATS` as JSON (feature `client_stats`) |
 //!
 //! **Editing a route touches that route only.** Its open sessions end once
@@ -235,6 +237,76 @@ impl EnterpriseApi {
         }
     }
 
+    async fn restore_tenant(&self, ctx: &ApiContext, shard: u32, src: &str, body: &Value) -> Reply {
+        let usage = "the body is {\"name\", \"at\"?: \"2026-11-28T10:00:00Z\" | \"lsn\"?: N | \"snapshot\"?: \"snap-…\"}";
+        let Some(name) = body.get("name").and_then(Value::as_str) else {
+            return (400, json!({ "error": usage }));
+        };
+        if !plain_name(src) || !plain_name(name) {
+            return (400, json!({ "error": "a tenant name is letters, digits and _, starting with a letter, at most 63 bytes" }));
+        }
+        if name == self.operator_database {
+            return (400, json!({ "error": "that is the shards' operator database" }));
+        }
+        // A point is plain text the shard parses again: digits, letters and
+        // the punctuation a timestamp or snapshot id has, nothing to quote.
+        let plain_point = |v: &str| !v.is_empty() && v.len() <= 64 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-:._+".contains(&b));
+        let point = match (body.get("at"), body.get("lsn"), body.get("snapshot")) {
+            (None, None, None) => String::new(),
+            (Some(Value::String(t)), None, None) if plain_point(t) => format!(" AT '{t}'"),
+            (None, Some(n), None) if n.as_u64().is_some() => format!(" AT LSN {}", n.as_u64().unwrap()),
+            (None, None, Some(Value::String(s))) if plain_point(s) => format!(" AT SNAPSHOT '{s}'"),
+            _ => return (400, json!({ "error": format!("{usage}: one point at most, a timestamp, a whole LSN or a snapshot id") })),
+        };
+        let restore = format!("RESTORE TENANT {src} AS {name}{point}");
+        if let Err(e) = self.tenant_statements(ctx, shard, &[restore]).await {
+            // The directory took the record before the branch ran: take it
+            // out again (and whatever part of the database was made), so the
+            // name can be used. A record that was never made answers "does
+            // not exist", which is what is wanted.
+            if !e.contains("already exists") {
+                let _ = self.tenant_statements(ctx, shard, &[format!("DROP TENANT IF EXISTS {name}")]).await;
+            }
+            let status = if e.contains("does not exist") && !e.contains(name) { 404 } else { 409 };
+            return (status, json!({ "error": e }));
+        }
+        match self.show_tenant(ctx, shard, name).await {
+            Ok(Some(t)) => (201, t),
+            _ => (201, json!({ "database": name, "shard": shard, "restored_from": src })),
+        }
+    }
+
+    async fn set_password(&self, ctx: &ApiContext, shard: u32, database: &str, body: &Value) -> Reply {
+        let Some(password) = body.get("password").and_then(Value::as_str) else {
+            return (400, json!({ "error": "the body is {\"password\", \"role\"?}" }));
+        };
+        if password.len() < 12 {
+            return (400, json!({ "error": "the password must be at least 12 characters" }));
+        }
+        let role = match body.get("role").and_then(Value::as_str) {
+            Some(r) => r.to_string(),
+            None => match self.show_tenant(ctx, shard, database).await {
+                Ok(Some(t)) => match t.get("owner").and_then(Value::as_str) {
+                    Some(o) => o.to_string(),
+                    None => return (502, json!({ "error": "the tenant record names no owner" })),
+                },
+                Ok(None) => return (404, json!({ "error": format!("shard {shard} has no tenant {database}") })),
+                Err(e) => return (502, json!({ "error": e })),
+            },
+        };
+        if !plain_name(database) || !plain_name(&role) {
+            return (400, json!({ "error": "a tenant or role name is letters, digits and _, starting with a letter, at most 63 bytes" }));
+        }
+        // Roles are per database: the change is made in the tenant's own, as
+        // the operator (whom CREATE DATABASE copied into it).
+        let sql = format!("ALTER ROLE \"{role}\" PASSWORD {}", sql_text(password));
+        match rasterizeddb_gateway::api::shard_query(&ctx.shared, shard, database, &self.shard_role, &[sql]).await {
+            Ok(_) => (200, json!({ "database": database, "role": role, "changed": true })),
+            Err(e) if e.contains("does not exist") => (404, json!({ "error": e })),
+            Err(e) => (409, json!({ "error": e })),
+        }
+    }
+
     async fn put_route(&self, ctx: &ApiContext, database: &str, role: &str, pin: Pin) -> Result<(), String> {
         let sql = format!(
             "INSERT INTO user_routes (route, database, role, target) VALUES ({}, {}, {}, {}) ON CONFLICT (route) DO UPDATE SET target = EXCLUDED.target",
@@ -402,6 +474,16 @@ impl ApiExtension for EnterpriseApi {
                         Ok(None) => (404, json!({ "error": format!("shard {shard} has no tenant {name}") })),
                         Err(e) => (502, json!({ "error": e })),
                     }
+                })
+            }
+            ("POST", ["v1", "shards", id, "tenants", name, action @ ("restore" | "password")]) => {
+                let (id, name, action) = (id.to_string(), name.to_string(), action.to_string());
+                Box::pin(async move {
+                    let shard = match Self::shard_of(ctx, &id) {
+                        Ok(s) => s,
+                        Err(r) => return r,
+                    };
+                    if action == "restore" { self.restore_tenant(ctx, shard, &name, body).await } else { self.set_password(ctx, shard, &name, body).await }
                 })
             }
             ("POST", ["v1", "shards", id, "tenants"]) => {

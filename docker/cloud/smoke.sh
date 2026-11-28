@@ -34,7 +34,7 @@ refused() {
 }
 # The operator on a shard directly (the internal network), as `rasterized`.
 on_shard() {
-  docker run --rm --network rdb-cloud_shards -e PGPASSWORD="$OPERATOR_PW" postgres:17 \
+  docker run --rm --network "${COMPOSE_PROJECT_NAME:-rdb-cloud}_shards" -e PGPASSWORD="$OPERATOR_PW" postgres:17 \
     psql "host=shard$1 port=5432 user=rasterized dbname=$2 connect_timeout=10" -X -At -v ON_ERROR_STOP=1 -c "$3"
 }
 api() { ./api.sh "$@"; }

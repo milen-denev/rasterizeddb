@@ -2103,6 +2103,13 @@ pub(super) fn parse(trimmed: &str, upper: &str) -> Option<Result<DatabaseStateme
             };
             Some(Ok(DatabaseStatement::DiffBranch { name, into }))
         }
+        // A database the shard holds whole (a per-user shard's tenant) has
+        // no ranges to cut: a branch of it is the whole database, so a
+        // CREATE BRANCH naming it with FROM goes ahead (a point-in-time
+        // restore into a new database is one). The rest still refuse.
+        ("CREATE", "BRANCH") if on_a_shard() && create_source(&words, &name_at).is_some_and(|db| held_whole_here(&db)) => {
+            Some(parse_create(&words, &tokens, &name_at))
+        }
         ("CREATE", "BRANCH") | ("RESET", "BRANCH") | ("PROMOTE", "BRANCH") | ("MERGE", "BRANCH")
             if on_a_shard() && !(words[0] == "MERGE" && words.contains(&"USING")) =>
         {
@@ -2160,6 +2167,17 @@ pub(super) fn parse(trimmed: &str, upper: &str) -> Option<Result<DatabaseStateme
 }
 
 /// True when this node runs as a shard (sharding-plan.md B1a.11).
+/// The database a `CREATE BRANCH` copies when it names one with `FROM`.
+fn create_source(words: &[&str], name_at: &dyn Fn(usize) -> Option<String>) -> Option<String> {
+    let at = words.iter().skip(3).position(|w| *w == "FROM")? + 3;
+    name_at(at + 1)
+}
+
+/// Whether this shard holds `database` whole (`SHARD HOST ROLE 'db' '*'`).
+fn held_whole_here(database: &str) -> bool {
+    crate::core::policy_hooks::placement().hosts_pinned_role(database, "*")
+}
+
 fn on_a_shard() -> bool {
     #[cfg(feature = "sharding")]
     {

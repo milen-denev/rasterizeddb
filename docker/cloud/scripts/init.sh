@@ -5,11 +5,27 @@
 #                                for the gateway (server and client auth)
 #   secrets/operator_password    the shards' bootstrap role `rasterized`
 #   secrets/api.token            the gateway configuration API's bearer token
+#   secrets/s3_access_key,       the backup store's credentials (the store and
+#   secrets/s3_secret_key        every shard read them)
 # SHARDS (3) is how many shards the map lists.
 set -euo pipefail
 S=/state
 shards=${SHARDS:-3}
+
+# The backup store's keys: made on their own, so a state made before backups
+# existed gains them without anything else changing.
+s3_keys() {
+  [ -f "$S/secrets/s3_secret_key" ] && return 0
+  (umask 077
+   printf 'rdb%s' "$(openssl rand -hex 8)" > "$S/secrets/s3_access_key"
+   openssl rand -base64 30 | tr -d '\n/+=' > "$S/secrets/s3_secret_key")
+  chown 10001:10001 "$S"/secrets/s3_*
+  chmod 600 "$S"/secrets/s3_*
+  echo "rdb-cloud-init: backup store keys made"
+}
+
 if [ -f "$S/.ready" ]; then
+  s3_keys
   echo "rdb-cloud-init: $S already made (cluster $(cat "$S/cluster.id")), left as it is"
   exit 0
 fi
@@ -47,6 +63,7 @@ openssl rand -hex 16 > "$S/cluster.id"
 
 openssl rand -base64 33 | tr -d '\n/+=' > "$S/secrets/operator_password"
 openssl rand -hex 32 > "$S/secrets/api.token"
+s3_keys
 
 chown -R 10001:10001 "$S"
 chmod 700 "$S" "$S/tls" "$S/secrets"

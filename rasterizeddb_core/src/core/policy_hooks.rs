@@ -123,6 +123,22 @@ pub trait TenancyPolicy: Send + Sync + 'static {
     fn checks_statements(&self) -> bool {
         false
     }
+
+    /// Whether the backup service takes `database` (a database created with
+    /// `CREATE DATABASE`, by name) into its snapshots and archives its log:
+    /// a hosted service sells backups per database. Every database by
+    /// default; the one at the location itself is always taken.
+    fn backs_up(&self, _database: &str) -> bool {
+        true
+    }
+}
+
+/// [`TenancyPolicy::backs_up`]: every database when no policy is installed.
+pub fn backs_up(database: &str) -> bool {
+    match TENANCY.get() {
+        Some(p) => p.backs_up(database),
+        None => true,
+    }
 }
 
 /// The statement-gate check ([`TenancyPolicy::check_statement`]); free when

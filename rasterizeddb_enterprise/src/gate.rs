@@ -40,6 +40,9 @@ pub const BROKER: u32 = 1 << 4;
 pub const IMPORT: u32 = 1 << 5;
 pub const LISTEN_NOTIFY: u32 = 1 << 6;
 pub const ROLES: u32 = 1 << 7;
+/// Not a statement gate: whether the shard's backup takes the database in
+/// (`TenancyPolicy::backs_up`), sold per database.
+pub const BACKUP: u32 = 1 << 8;
 
 /// Every feature a plan can switch.
 pub const FEATURES: &[Feature] = &[
@@ -51,9 +54,10 @@ pub const FEATURES: &[Feature] = &[
     Feature { name: "import", bit: IMPORT, covers: "IMPORT … FROM another server" },
     Feature { name: "listen_notify", bit: LISTEN_NOTIFY, covers: "LISTEN, UNLISTEN, NOTIFY, pg_notify()" },
     Feature { name: "roles", bit: ROLES, covers: "CREATE/ALTER/DROP ROLE or USER inside the tenant's database" },
+    Feature { name: "backup", bit: BACKUP, covers: "no statement: the shard's snapshots and archived log take this database in, so it can be restored to a point in time" },
 ];
 
-pub const ALL: u32 = (1 << 8) - 1;
+pub const ALL: u32 = (1 << 9) - 1;
 
 /// The feature named `name`.
 pub fn feature(name: &str) -> Option<&'static Feature> {

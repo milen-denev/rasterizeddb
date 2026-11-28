@@ -13,11 +13,19 @@ x-shard: &shard
   image: rdb-cloud-shard:local
   depends_on:
     init: { condition: service_completed_successfully }
+    s3-bucket: { condition: service_completed_successfully }
   networks: [shards]
   stop_grace_period: 60s
   restart: unless-stopped
   environment: &shard-env
     LOG_LEVEL: ${RDB_CLOUD_LOG:-warn}
+    # Backups (scripts/shard.sh): RDB_CLOUD_S3_BUCKET="" turns them off.
+    S3_BUCKET: ${RDB_CLOUD_S3_BUCKET-rdb-backups}
+    S3_ENDPOINT: http://s3:9000
+    S3_PATH_STYLE: "1"
+    S3_SNAPSHOT_SECS: ${RDB_CLOUD_SNAPSHOT_SECS:-21600}
+    S3_WAL_FLUSH_SECS: ${RDB_CLOUD_WAL_FLUSH_SECS:-60}
+    S3_RETAIN: ${RDB_CLOUD_RETAIN_SNAPSHOTS:-14}
   healthcheck:
     test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/5432"]
     interval: 2s
@@ -33,6 +41,43 @@ services:
     volumes:
       - state:/state
     networks: [shards]
+
+  # The backup store: S3 on the shards' network only. Its console (9001)
+  # is published to loopback for the operator.
+  s3:
+    image: rustfs/rustfs:${RDB_CLOUD_RUSTFS_TAG:-latest}
+    hostname: s3
+    depends_on:
+      init: { condition: service_completed_successfully }
+    networks: [shards, public]
+    environment:
+      RUSTFS_ACCESS_KEY_FILE: /state/secrets/s3_access_key
+      RUSTFS_SECRET_KEY_FILE: /state/secrets/s3_secret_key
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+    volumes: [state:/state:ro, backups:/data]
+    ports:
+      - "127.0.0.1:${RDB_CLOUD_S3_CONSOLE_PORT:-9103}:9001"
+    restart: unless-stopped
+    healthcheck:
+      # Any HTTP answer on 9000 is a store that is up.
+      test: ["CMD", "sh", "-c", "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9000/ | grep -q '^[234]'"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  # Makes the backup bucket once (a second run finds it there).
+  s3-bucket:
+    image: rustfs/rustfs:${RDB_CLOUD_RUSTFS_TAG:-latest}
+    depends_on:
+      s3: { condition: service_healthy }
+    networks: [shards]
+    volumes: [state:/state:ro, ./scripts/s3-bucket.sh:/usr/local/bin/s3-bucket.sh:ro]
+    environment:
+      BUCKET: ${RDB_CLOUD_S3_BUCKET-rdb-backups}
+    entrypoint: ["sh", "/usr/local/bin/s3-bucket.sh"]
 
   shard0:
     <<: *shard
@@ -83,6 +128,7 @@ networks:
 
 volumes:
   state:
+  backups:
   shard0:
   shard1:
   shard2:

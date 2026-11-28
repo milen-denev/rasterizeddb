@@ -1911,6 +1911,10 @@ pub fn typed_literals_as_casts(sql: &str) -> Option<String> {
             }
             Some((quote, close, *cast))
         });
+        // `AS OF TIMESTAMP '…'` names a point (`CREATE BRANCH … AS OF
+        // TIMESTAMP`, a temporal `FOR SYSTEM_TIME AS OF`), not a value: its
+        // reader takes the prefix form, and a cast there is a syntax error.
+        let found = found.filter(|_| !after_as_of(&sql[..i]));
         match found {
             Some((quote, close, cast)) => {
                 let o = out.get_or_insert_with(|| String::with_capacity(sql.len() + 16));
@@ -1928,6 +1932,12 @@ pub fn typed_literals_as_casts(sql: &str) -> Option<String> {
         o.push_str(&sql[copied..]);
         o
     })
+}
+
+/// Whether `before` ends with the words `AS OF` (any case, any spacing).
+fn after_as_of(before: &str) -> bool {
+    let mut words = before.split_ascii_whitespace().rev();
+    matches!((words.next(), words.next()), (Some(of), Some(r#as)) if of.eq_ignore_ascii_case("OF") && r#as.eq_ignore_ascii_case("AS"))
 }
 
 /// `x = ANY (SELECT …)` and `x = SOME (SELECT …)` as `x IN (SELECT …)`,
@@ -4103,6 +4113,18 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn typed_literals_after_as_of_are_points() {
+        let s = "CREATE BRANCH \"b\" FROM \"a\" AS OF TIMESTAMP '2026-11-28T14:06:31Z' WITHOUT BASE";
+        assert_eq!(typed_literals_as_casts(s), None, "a branch's point stays as written");
+        assert_eq!(typed_literals_as_casts("create branch b as  of\ttimestamp '2026-11-28T14:06:31Z'"), None);
+        // Elsewhere in the same statement a typed literal is still a cast.
+        assert_eq!(
+            typed_literals_as_casts("SELECT DATE '2024-01-02' AS of_day").as_deref(),
+            Some("SELECT '2024-01-02'::date AS of_day")
+        );
+    }
 
     #[test]
     fn typed_literals_become_casts() {

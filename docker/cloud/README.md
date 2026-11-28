@@ -146,6 +146,51 @@ docker run --rm -it --network rdb-cloud_shards -e PGPASSWORD="$pw" postgres:17 \
   psql -h shard1 -U rasterized -d postgres -c 'SHOW TENANTS'
 ```
 
+## Backups and restore
+
+`s3` is the backup store (RustFS, S3-compatible), on the shards' network;
+`s3-bucket` makes the bucket once. Every shard backs up its whole data
+directory, every customer database on it, to its own prefix
+(`s3://rdb-backups/shard<N>/`):
+
+- a **snapshot** at start and every `RDB_CLOUD_SNAPSHOT_SECS` (6 h);
+- the **log** every `RDB_CLOUD_WAL_FLUSH_SECS` (60 s), so a restore loses
+  at most that much;
+- the newest `RDB_CLOUD_RETAIN_SNAPSHOTS` (14) snapshots kept, with the
+  log they need.
+
+A shard starts even when the store does not answer and holds its log until
+it does. The store's keys are made by `init` (`secrets/s3_*`); its console
+is on `127.0.0.1:9103`.
+
+**Restoring one customer database** never touches the original: it is
+copied into a new database on the same shard, as it was at a point in time
+(or now), with the roles and passwords it had then and today's limits and
+features.
+
+```sh
+./api.sh POST /v1/shards/1/tenants/acme/restore '{"name": "acme_before", "at": "2026-11-28T13:20:00Z"}'
+./api.sh PUT  '/v1/shards/1/hosted/acme_before/*'
+./api.sh PUT  '/v1/shards/1/routes/acme_before/*' '{"state": "open"}'
+```
+
+A time is as fine as the log interval: the restore lands on the last log
+shipment at or before it (`RDB_CLOUD_WAL_FLUSH_SECS`, 60 s), since log
+records carry no timestamp. `"lsn": N` is exact.
+
+That is `RESTORE TENANT acme AS acme_before AT '…'` on the shard, a
+branch of `acme` without a merge base (`CREATE BRANCH … AS OF TIMESTAMP …
+WITHOUT BASE`). A past point downloads the shard's snapshot and replays
+the log up to it. The customer-management service does the three calls in
+one (`restore`), and undoes the first two if the last fails.
+
+`POST /v1/shards/{id}/backup` `{"kind": "database" | "wal" | "prune"}` runs
+a snapshot, ships the log, or applies retention now. `GET
+/v1/shards/{id}/backup` and `/backups` are the status and the list.
+
+`POST /v1/shards/{id}/tenants/{name}/password` `{"password"}` gives the
+owner a new password (sessions already open stay).
+
 ## Knobs
 
 | env | default | |
@@ -154,6 +199,10 @@ docker run --rm -it --network rdb-cloud_shards -e PGPASSWORD="$pw" postgres:17 \
 | `RDB_CLOUD_PG_PORT`, `RDB_CLOUD_NATIVE_PORT` | `6432`, `61170` | |
 | `RDB_CLOUD_API_PORT`, `RDB_CLOUD_METRICS_PORT` | `9102`, `9101` | always on loopback |
 | `RDB_CLOUD_LOG` | `warn` | log level of every service |
+| `RDB_CLOUD_S3_BUCKET` | `rdb-backups` | the backup bucket; empty turns backups off |
+| `RDB_CLOUD_SNAPSHOT_SECS`, `RDB_CLOUD_WAL_FLUSH_SECS` | `21600`, `60` | snapshot interval; log shipping interval (the most a restore loses) |
+| `RDB_CLOUD_RETAIN_SNAPSHOTS` | `14` | snapshots kept |
+| `RDB_CLOUD_S3_CONSOLE_PORT`, `RDB_CLOUD_RUSTFS_TAG` | `9103`, `latest` | the store's console (loopback); its image tag |
 | `PROFILE`, `JOBS` (build.sh) | `dev_opt3`, `6` | `PROFILE=release` for what ships |
 
 ## Not here yet
@@ -162,8 +211,12 @@ docker run --rm -it --network rdb-cloud_shards -e PGPASSWORD="$pw" postgres:17 \
 - **Secrets share one volume.** Every container mounts `state`, so a shard
   could read the gateway's key and the API token. In production each
   service gets only its own files (Docker secrets or a vault).
-- **One replica per shard.** There is no Raft group or standby, so a shard
-  that goes down takes its customers with it.
+- **One replica per shard.** There is no standby, so a shard that goes
+  down takes its customers offline until it is back or rebuilt from its
+  backup (which loses at most the log interval).
+- **The backup store is one container** on the same host. In production
+  it is a separate S3 service (or region) the shards reach, not a volume
+  beside them.
 - **Adding a shard** means a new map. `init` makes the map once;
   `rdb-shard split` is the online path (docs/sharding-plan.md).
 - **Moving a customer's data.** Pausing a route, draining it and opening
