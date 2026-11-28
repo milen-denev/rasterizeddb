@@ -299,7 +299,14 @@ impl DatabaseCatalog {
             }
 
             branch::forget_directory(&final_dir);
+            // The swap under the relocation gate, as a promotion's rename is
+            // (`adopt_directory`): a snapshot copying the root meanwhile
+            // would list the old directory's files and find them gone, or
+            // name the new one's with no bytes. Released before any attach,
+            // whose open must not queue behind a waiting snapshot holding it.
+            let gate = crate::core::backup::relocation_permit().await;
             if let Err(e) = crate::core::sync_path::rename_when_released(&final_dir, &sw.retiring) {
+                drop(gate);
                 let e = abandon(format!("could not set \"{name}\" aside: {e}"));
                 let _ = self.attach(name).await;
                 return Err(e);
@@ -322,6 +329,7 @@ impl DatabaseCatalog {
             };
             if let Err(e) = commit {
                 let _ = std::fs::rename(&sw.retiring, &final_dir);
+                drop(gate);
                 let e = abandon(format!("the mode switch of \"{name}\" did not commit: {e}"));
                 let _ = self.attach(name).await;
                 return Err(e);
@@ -335,6 +343,7 @@ impl DatabaseCatalog {
                 )
             })?;
             let _ = crate::core::wal::sync_parent_dir(&final_dir);
+            drop(gate);
             self.attach(name).await?;
             if let Err(e) = tde::switch::finish(&r, name) {
                 warn!("the mode switch of \"{name}\" is done but its intent could not be removed: {e}");

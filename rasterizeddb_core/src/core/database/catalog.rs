@@ -554,9 +554,26 @@ impl DatabaseCatalog {
         // `Replaced` generation, so no replay of the name's earlier log is
         // ever taken for theirs.
         super::generation::forget(staged);
-        std::fs::rename(staged, &final_dir)
-            .map_err(|e| format!("could not move {} into place: {e}", staged.display()))?;
-        let _ = crate::core::wal::sync_parent_dir(&final_dir);
+        // Under the relocation gate, as a table's rename is. A snapshot of
+        // the root lists its files before its copy and again after it, and
+        // holds the gate across both: a directory renamed in between was in
+        // neither its copy nor its first list, so the snapshot named every one
+        // of its files with no bytes, gave it a window opening at 0 and the
+        // generation this open is about to start. A restore or a standby
+        // seeded from it rebuilt the database from empty files and the log
+        // since the move — which describes none of what the move brought.
+        // Only the rename: once the files are in place before a copy lists
+        // them, the open is like any other database's, its new log covered by
+        // the snapshot's window from 0. Held across the open, anything in it
+        // taking the gate again would queue behind a waiting snapshot and
+        // never be granted.
+        {
+            #[cfg(feature = "s3_backup")]
+            let _gate = crate::core::backup::relocation_permit().await;
+            std::fs::rename(staged, &final_dir)
+                .map_err(|e| format!("could not move {} into place: {e}", staged.display()))?;
+            let _ = crate::core::wal::sync_parent_dir(&final_dir);
+        }
 
         match Database::try_new_named(&final_dir.to_string_lossy(), false, name).await {
             Ok(database) => {
@@ -571,6 +588,10 @@ impl DatabaseCatalog {
                 let key = final_dir.to_string_lossy();
                 let _ = crate::core::wal::remove_for(&key);
                 crate::core::storage_providers::file_sync::forget_directory_failure(&key);
+                // Out again under the gate too: a snapshot that listed it
+                // would find its files gone and fail.
+                #[cfg(feature = "s3_backup")]
+                let _gate = crate::core::backup::relocation_permit().await;
                 if let Err(back) = std::fs::rename(&final_dir, staged) {
                     warn!(
                         "{} would not open and could not be moved back to {}: {}",

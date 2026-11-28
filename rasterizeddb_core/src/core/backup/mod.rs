@@ -585,9 +585,14 @@ pub struct BackupService {
     /// the policy takes them in again. Any other detached log stays detached:
     /// `verify_log_is_archived` is what must notice it.
     held_out: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// A snapshot asked for because a database came into the backup, not
-    /// yet taken: it has no restore point until one is.
+    /// A snapshot asked for (a database came into the backup, or a fence
+    /// needs one past it), not yet taken: there is no restore point for it
+    /// until one is.
     snapshot_wanted: AtomicBool,
+    /// A snapshot was asked for while one asked for earlier was due or
+    /// running ([`Self::snapshot_soon`]): that one may have begun its copy
+    /// before the reason for this one, so another follows it.
+    snapshot_again: AtomicBool,
     /// The databases (directories created with `CREATE DATABASE`) the
     /// policy took in at the last cut: one that joins asks for a snapshot,
     /// whether or not its log is open yet. `None` until the first cut.
@@ -708,6 +713,7 @@ impl BackupService {
             attached: std::sync::Mutex::new(Vec::new()),
             held_out: Default::default(),
             snapshot_wanted: AtomicBool::new(false),
+            snapshot_again: AtomicBool::new(false),
             included: Default::default(),
             activity: Default::default(),
             catalogue: std::sync::Mutex::new(state.clone()),
@@ -2433,56 +2439,89 @@ impl BackupService {
             }
             *last = Some(now_in);
         }
-        if !came_in.is_empty() && !self.snapshot_wanted.swap(true, Ordering::AcqRel) {
-            info!("Database(s) {} taken into backups: a snapshot is due now", came_in.join(", "));
-            let service = self.clone();
-            tokio::spawn(async move {
-                if let Err(e) = service.snapshot_now().await {
-                    error!("The snapshot for databases taken into backups failed: {e}");
+        if !came_in.is_empty() {
+            self.snapshot_soon(
+                0,
+                &format!("Database(s) {} taken into backups: a snapshot is due now", came_in.join(", ")),
+            );
+        }
+    }
+
+    /// A snapshot shortly, `delay_ms` from now, retried a few times if it
+    /// fails. One at a time: asked for again while one is due, the one due
+    /// covers it — unless it has already begun its copy, which then may not
+    /// hold what this request is for (a database promoted, created or
+    /// fenced after its first listing), so one more is taken after it. That
+    /// follow-up used to be dropped: the request was folded into a snapshot
+    /// whose copy predated it, and nothing past it was snapshotted until the
+    /// schedule came round.
+    fn snapshot_soon(self: &Arc<Self>, delay_ms: u64, why: &str) {
+        if self.snapshot_wanted.swap(true, Ordering::AcqRel) {
+            self.snapshot_again.store(true, Ordering::Release);
+            return;
+        }
+        info!("{why}");
+        let service = self.clone();
+        tokio::spawn(async move {
+            loop {
+                // Cleared before the wait, so a request from here on — the
+                // copy has not begun — is one this snapshot covers or one
+                // that asks for the next.
+                service.snapshot_again.store(false, Ordering::Release);
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                let mut wait = Duration::from_secs(5);
+                for attempt in 1..=5 {
+                    match service.snapshot_now().await {
+                        Ok(_) => break,
+                        Err(e) => {
+                            error!("A snapshot that was due failed (attempt {attempt}): {e}");
+                            tokio::time::sleep(wait).await;
+                            wait *= 2;
+                        }
+                    }
+                }
+                if service.snapshot_again.load(Ordering::Acquire) {
+                    info!("Asked for again while it was being taken: another snapshot is due now");
+                    continue;
                 }
                 service.snapshot_wanted.store(false, Ordering::Release);
-            });
-        }
+                // A request between the load and the store found the flag
+                // still set and only marked itself: taken here, unless it
+                // was the one to start the next loop.
+                if !service.snapshot_again.load(Ordering::Acquire)
+                    || service.snapshot_wanted.swap(true, Ordering::AcqRel)
+                {
+                    break;
+                }
+            }
+        });
     }
 
     /// Takes a snapshot shortly, after a `Replaced` fence in `stream`: until
     /// one is taken, a restore to any point past the fence is refused
-    /// (`Manifest::blocking_fence`) and a standby waits for it. One at a time;
-    /// fences meanwhile are covered by the one that is coming.
+    /// (`Manifest::blocking_fence`) and a standby waits for it. One at a time,
+    /// and one more after a copy a fence came too late for
+    /// ([`Self::snapshot_soon`]).
     fn snapshot_after_fence(self: &Arc<Self>, stream: &str, generation: &str) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        if tokio::runtime::Handle::try_current().is_err() {
             warn!(
                 "generation {generation} of {stream:?} needs a snapshot and none could be scheduled \
                  here; the next scheduled one covers it"
             );
             return;
-        };
-        if self.snapshot_wanted.swap(true, Ordering::AcqRel) {
-            return;
         }
-        info!(
-            "A change the log does not describe started generation {generation} of {}: a snapshot \
-             is due now",
-            if stream.is_empty() { "the default database" } else { stream }
+        // A moment for the statement that fenced to finish, so the snapshot
+        // holds what it did, not the middle of it.
+        self.snapshot_soon(
+            FENCE_SNAPSHOT_DELAY_MS.load(Ordering::Relaxed),
+            &format!(
+                "A change the log does not describe started generation {generation} of {}: a snapshot \
+                 is due now",
+                if stream.is_empty() { "the default database" } else { stream }
+            ),
         );
-        let service = self.clone();
-        runtime.spawn(async move {
-            // A moment for the statement that fenced to finish, so the
-            // snapshot holds what it did, not the middle of it.
-            tokio::time::sleep(Duration::from_millis(FENCE_SNAPSHOT_DELAY_MS.load(Ordering::Relaxed))).await;
-            let mut wait = Duration::from_secs(5);
-            for attempt in 1..=5 {
-                match service.snapshot_now().await {
-                    Ok(_) => break,
-                    Err(e) => {
-                        error!("The snapshot after a generation fence failed (attempt {attempt}): {e}");
-                        tokio::time::sleep(wait).await;
-                        wait *= 2;
-                    }
-                }
-            }
-            service.snapshot_wanted.store(false, Ordering::Release);
-        });
     }
 
     async fn cut_all_logs(self: &Arc<Self>, insist: Option<Duration>) -> io::Result<()> {
@@ -4438,6 +4477,7 @@ mod tests {
             attached: std::sync::Mutex::new(Vec::new()),
             held_out: Default::default(),
             snapshot_wanted: AtomicBool::new(false),
+            snapshot_again: AtomicBool::new(false),
             included: Default::default(),
             activity: Default::default(),
             catalogue: std::sync::Mutex::new(CatalogueState::Loaded),
@@ -4510,6 +4550,7 @@ mod tests {
             attached: std::sync::Mutex::new(Vec::new()),
             held_out: Default::default(),
             snapshot_wanted: AtomicBool::new(false),
+            snapshot_again: AtomicBool::new(false),
             included: Default::default(),
             activity: Default::default(),
             catalogue: std::sync::Mutex::new(CatalogueState::Loaded),

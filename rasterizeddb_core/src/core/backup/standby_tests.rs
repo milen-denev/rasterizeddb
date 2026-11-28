@@ -964,3 +964,243 @@ async fn a_follower_killed_mid_reseed_resumes_and_ends_equal() {
     drop(restarted);
     pair.close();
 }
+
+// ---- a database that arrives while a snapshot copies -------------------------
+
+/// Parks the next snapshot `service` takes of `location` once it has listed
+/// its files, and returns it running.
+async fn parked_snapshot(
+    service: &std::sync::Arc<BackupService>,
+    location: &str,
+) -> (
+    tokio::task::JoinHandle<std::io::Result<super::SnapshotReport>>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (reached, release) = super::upload_hooks::park_next(location);
+    let snapshot = tokio::spawn({
+        let service = service.clone();
+        async move { service.snapshot_now().await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(60), reached)
+        .await
+        .expect("the snapshot never reached its copy")
+        .expect("the snapshot dropped its park");
+    (snapshot, release)
+}
+
+/// A third server, standing by for what the follower serves after its
+/// promotion: the history of the cloud smoke's second standby (promoted on
+/// one shard, then followed from it on another).
+struct Third {
+    root: PathBuf,
+    catalog: Option<Arc<DatabaseCatalog>>,
+    standby: std::sync::Arc<StandbyService>,
+}
+
+impl Third {
+    async fn new(pair: &Pair, test: &str) -> Self {
+        let root = pair.base.path().join("third");
+        std::fs::create_dir_all(&root).unwrap();
+        let catalog = DatabaseCatalog::open(Some(&path_str(&root)), "master").await.expect("third catalogue");
+        let standby = StandbyService::open(
+            config(&format!("{}/third/{test}", pair.follower_config.prefix)),
+            &root,
+            Some(catalog.clone()),
+            StandbyConfig {
+                round_secs: 0,
+                ..StandbyConfig::default()
+            },
+        )
+        .await
+        .expect("third standby service");
+        Self {
+            root,
+            catalog: Some(catalog),
+            standby,
+        }
+    }
+
+    fn close(mut self) {
+        drop(self.standby);
+        self.catalog = None;
+        crate::core::wal::remove_for(&path_str(&self.root.join("shop")));
+        crate::core::wal::remove_for(&path_str(&self.root));
+    }
+}
+
+/// A promotion moves a finished copy into the follower's root by a rename,
+/// with no log behind the files it brings. When the follower's own backup
+/// was copying at that moment, the database was missing from the snapshot's
+/// first listing and present at its second: the snapshot named every file of
+/// it with no bytes, gave it a window opening at 0, and recorded the
+/// generation the promotion had just started. A standby seeded from it made
+/// every file empty, and failed on the empty `db_storage.cfg` ("no version
+/// line") — the cloud smoke's intermittent 409. A full restore from it would
+/// have rebuilt the database from empty files and the log since the
+/// promotion only.
+///
+/// The promotion now waits for the copy (the relocation gate a rename of a
+/// table already takes): the parked snapshot does not hold `shop` at all, and
+/// the next one holds all of it. Mutation: without the gate in
+/// `adopt_directory`, the parked snapshot names `shop`'s files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_during_a_snapshot_is_never_half_in_it() {
+    let mut pair = Pair::new("promote-mid-snapshot").await;
+    pair.write(5).await;
+    pair.ship().await;
+    let standby = pair.standby().await;
+    standby.follow("shop", &pair.primary_prefix).await.expect("follow");
+    let own = BackupService::connect(pair.follower_config.clone(), &path_str(&pair.follower_root))
+        .await
+        .expect("the follower's own backup");
+    own.snapshot_now().await.expect("the follower's first snapshot");
+
+    let (snapshot, release) = parked_snapshot(&own, &path_str(&pair.follower_root)).await;
+    let promoting = tokio::spawn({
+        let standby = standby.clone();
+        async move { standby.promote("shop").await }
+    });
+    // Long enough for an ungated promotion to finish under the parked copy.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let _ = release.send(());
+    let parked = tokio::time::timeout(std::time::Duration::from_secs(60), snapshot)
+        .await
+        .expect("the snapshot never finished")
+        .unwrap()
+        .expect("the parked snapshot");
+    tokio::time::timeout(std::time::Duration::from_secs(60), promoting)
+        .await
+        .expect("the promotion never finished")
+        .unwrap()
+        .expect("promote");
+
+    let manifest = own.manifest_snapshot().await;
+    let entry = manifest
+        .snapshots
+        .iter()
+        .find(|s| s.id == parked.id)
+        .expect("the parked snapshot is catalogued")
+        .clone();
+    let named: Vec<&String> = entry.files.iter().filter(|f| f.starts_with("shop/")).collect();
+    assert!(
+        named.is_empty() && entry.windows.iter().all(|w| w.database != "shop"),
+        "a snapshot whose copy began before the promotion holds shop: files {named:?}, windows {:?}",
+        entry.windows
+    );
+
+    // The next snapshot has it whole, and a standby seeded from it is the
+    // promoted database.
+    let promoted = pair.follower().get("shop").expect("promoted");
+    ok(&promoted, "INSERT INTO t (id, note) VALUES (7777, 'on the new primary')").await;
+    own.snapshot_now().await.expect("a snapshot after the promotion");
+    own.archive_wal_now().await.expect("ship");
+    let third = Third::new(&pair, "promote-mid-snapshot").await;
+    let seeded = third.standby.follow("shop", &pair.follower_config.prefix).await.expect("follow the promoted copy");
+    assert_eq!(seeded.state, "following", "{seeded:?}");
+    let expected = answer(&promoted).await;
+    third.standby.promote("shop").await.expect("promote on the third");
+    let again = third.catalog.as_ref().unwrap().get("shop").expect("served on the third");
+    assert_eq!(answer(&again).await, expected, "the third copy is not the promoted database");
+    drop(again);
+    drop(promoted);
+    third.close();
+    drop(own);
+    drop(standby);
+    pair.close();
+}
+
+/// A database created while a snapshot copies is named in it with no bytes:
+/// the log since its creation fills it on a restore. Its `db_storage.cfg` is
+/// not in that log, and a seed made every named file empty, so the copy had
+/// an unparseable pool file and the follow failed on it. The seed now refuses
+/// a snapshot that does not hold the database's own files as copied — saying
+/// "no snapshot" holds a complete copy, which a caller answers with a new
+/// `BACKUP DATABASE` — and seeds from the next one. Mutation: without the
+/// check the follow fails with "cannot be parsed (no version line)".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_database_created_during_a_snapshot_is_not_seeded_from_it() {
+    let pair = Pair::new("create-mid-snapshot").await;
+    let live = pair.base.path().join("live");
+    let (snapshot, release) = parked_snapshot(&pair.backup, &path_str(&live)).await;
+    // The snapshot a database taken into backups asks for (its log flush
+    // sees `late` come in) is held too, so the follow below meets the
+    // parked one as the newest.
+    let (_next_reached, next_release) = super::upload_hooks::park_next(&path_str(&live));
+    let late = pair.primary.create("late").await.expect("create late");
+    ok(&late, "CREATE TABLE t (id INT, note STRING)").await;
+    ok(&late, "CREATE TABLE stamps (id INT, at TIMESTAMP)").await;
+    ok(&late, "INSERT INTO t (id, note) VALUES (1, 'one')").await;
+    let _ = release.send(());
+    let parked = tokio::time::timeout(std::time::Duration::from_secs(60), snapshot)
+        .await
+        .expect("the snapshot never finished")
+        .unwrap()
+        .expect("the parked snapshot");
+    let manifest = pair.backup.manifest_snapshot().await;
+    let entry = manifest.snapshots.iter().find(|s| s.id == parked.id).unwrap();
+    assert!(
+        entry.files.iter().any(|f| f == "late/db_data_schema.db"),
+        "the scenario needs late named in the parked snapshot: {:?}",
+        entry.files
+    );
+
+    let standby = pair.standby().await;
+    let err = standby.follow("late", &pair.primary_prefix).await.expect_err("seeded from a snapshot without late's files");
+    assert!(
+        err.contains("no snapshot") && err.contains("late") && !err.contains("cannot be parsed"),
+        "{err}"
+    );
+    assert!(
+        !Layout::new(&pair.follower_root, "late").copy().exists(),
+        "the refused seed left its copy behind"
+    );
+
+    let _ = next_release.send(());
+    pair.backup.snapshot_now().await.expect("a snapshot after the create");
+    ok(&late, "INSERT INTO t (id, note) VALUES (2, 'two')").await;
+    pair.ship().await;
+    let seeded = standby.follow("late", &pair.primary_prefix).await.expect("follow from the complete snapshot");
+    assert_eq!(seeded.state, "following", "{seeded:?}");
+    let expected = answer(&late).await;
+    standby.promote("late").await.expect("promote late");
+    let promoted = pair.follower().get("late").expect("served");
+    assert_eq!(answer(&promoted).await, expected);
+    drop(promoted);
+    drop(standby);
+    drop(late);
+    crate::core::wal::remove_for(&path_str(&live.join("late")));
+    crate::core::wal::remove_for(&path_str(&pair.follower_root.join("late")));
+    pair.close();
+}
+
+/// A fence asks for a snapshot after it. One asked for while another is
+/// already being copied was folded into that one, whose copy began before
+/// the fence — so nothing past the fence was snapshotted until the schedule
+/// came round (six hours in the cloud), and a standby of a just-promoted
+/// database found no snapshot of it. Mutation: the coalescing flag alone
+/// (no follow-up) takes one snapshot here, not two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fence_during_a_snapshot_gets_a_snapshot_of_its_own() {
+    let pair = Pair::new("fence-mid-snapshot").await;
+    let live = path_str(&pair.base.path().join("live"));
+    let before = pair.backup.manifest_snapshot().await.snapshots.len();
+    let (reached, release) = super::upload_hooks::park_next(&live);
+    pair.backup.snapshot_after_fence("shop", "g1");
+    tokio::time::timeout(std::time::Duration::from_secs(60), reached)
+        .await
+        .expect("the fence's snapshot never started")
+        .expect("park dropped");
+    // A second fence while that copy runs.
+    pair.backup.snapshot_after_fence("shop", "g2");
+    let _ = release.send(());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let taken = pair.backup.manifest_snapshot().await.snapshots.len() - before;
+        if taken >= 2 && !pair.backup.snapshot_wanted.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the second fence got no snapshot ({taken} taken)");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    pair.close();
+}

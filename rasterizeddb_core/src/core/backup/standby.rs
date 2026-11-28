@@ -1560,6 +1560,32 @@ impl StandbyService {
                     .map_err(|e| RoundError::Retry(format!("could not fetch {}: {e}", object.key)))?;
             }
         }
+        // The database's own files must be ones the snapshot copied. A
+        // database that appeared while it copied (created then, or moved into
+        // place by a promotion, a branch or a mode switch) is named in it
+        // with no bytes, and the loop below would make every one of its files
+        // empty: its storage pool file, which no log carries, then fails to
+        // parse, and its tables would be whatever the log since then rebuilt
+        // on empty files. Refused as "no snapshot", which a caller answers by
+        // taking one (`BACKUP DATABASE`), and retried rather than failed: the
+        // next snapshot holds the database whole.
+        let mut uncopied: Vec<&str> = vec!["db_data_schema.db"];
+        if snapshot.files.iter().any(|f| f.strip_prefix(&within) == Some(crate::core::storage::POOL_FILE)) {
+            uncopied.push(crate::core::storage::POOL_FILE);
+        }
+        uncopied.retain(|file| !copy.join(file).is_file());
+        if !uncopied.is_empty() {
+            layout.remove_all();
+            return Err(RoundError::Retry(format!(
+                "no snapshot at s3://{}/{} holds a complete copy of \"{name}\" yet: the newest, {}, names \
+                 {} without the bytes, as a snapshot does for a database that appeared while it was being \
+                 copied; take a new snapshot on the primary (BACKUP DATABASE)",
+                config.bucket,
+                config.normalized_prefix(),
+                snapshot.id,
+                uncopied.join(" and ")
+            )));
+        }
         // A file created while the copy ran is named with no entry; replay
         // needs it to exist before it writes into it.
         for file in &snapshot.files {
