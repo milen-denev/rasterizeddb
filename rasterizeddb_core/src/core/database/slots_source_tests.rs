@@ -98,7 +98,10 @@ const FORMER_ESCAPES: &[(&str, &str, &str)] = &[
     (EXEC, "execute_drop_index", "table_for"),
     (EXEC, "execute_drop_unique_index", "table_for"),
     (EXEC, "execute_drop_path_index", "table_for"),
-    (EXEC, "execute_join", "relation_for"),
+    // A join is attempted a page of its first relation at a time
+    // (`execute_join`), and each attempt, which takes the statement's locks
+    // and reads its relations, is this fn.
+    (EXEC, "execute_join_with", "relation_for"),
     (EXEC, "execute_prepared_rows", "relation_for"),
     (EXEC, "execute_with_need_inner", "table_for"),
     // B8b: the INSERT arm resolves its target once, under ROW EXCLUSIVE, and

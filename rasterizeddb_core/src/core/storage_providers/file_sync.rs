@@ -2560,6 +2560,23 @@ impl StorageIO for LocalStorageProvider {
         }))
     }
 
+    #[inline]
+    fn try_with_resident(&self, read: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        let main_len = self.load_file_len();
+        // As `try_read_vectored_sync`: staged data may hold what is asked for.
+        if self.temp_has_data.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.inplace.read(|| {
+            self.with_cached_mmap(|mmap| {
+                let bytes: &[u8] = &mmap[..];
+                // Only bytes of the mapping that are inside the file's length.
+                let limit = (bytes.len() as u64).min(main_len) as usize;
+                read(&bytes[..limit])
+            })
+        })
+    }
+
     fn try_read_cells_sync(&self, rows: &[(u64, u64)], cells: &[(u32, u32)], out: &mut [&mut Vec<u8>]) -> bool {
         if cells.len() != out.len() {
             return false;

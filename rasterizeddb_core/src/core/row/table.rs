@@ -727,6 +727,87 @@ unsafe impl<S: StorageIO> Sync for Table<S> {}
 /// instance number this counter also hands out, appended to the cache scope
 /// ([`instance_scope`]): two instances never share a scope, whatever their
 /// generations.
+/// Candidate slots a `LIMIT` with no order is first handed, at least: a few
+/// rows' worth costs the same to read as one.
+const LIMIT_WINDOW: usize = 64;
+
+/// Whether a `LIMIT` with no order reads its lowest candidate slots first.
+/// On unless `RDB_LIMIT_WINDOWS=0` at start (for A/B) or a test turns it off.
+static LIMIT_WINDOWS_ON: std::sync::OnceLock<AtomicBool> = std::sync::OnceLock::new();
+
+fn limit_windows_switch() -> &'static AtomicBool {
+    LIMIT_WINDOWS_ON
+        .get_or_init(|| AtomicBool::new(std::env::var("RDB_LIMIT_WINDOWS").map_or(true, |v| v != "0")))
+}
+
+fn limit_windows_on() -> bool {
+    limit_windows_switch().load(AtomicOrdering::Relaxed)
+}
+
+/// Turns the lowest-slots-first read of an unordered `LIMIT` on or off.
+pub fn set_limit_windows(on: bool) {
+    limit_windows_switch().store(on, AtomicOrdering::Relaxed);
+}
+
+/// Unordered `LIMIT`s answered from a first part of their candidates.
+pub static LIMIT_WINDOWS: AtomicU64 = AtomicU64::new(0);
+
+/// On unless `RDB_POINT_ROWS=0` at start (for A/B) or a test turns it off.
+static POINT_ROWS_ON: std::sync::OnceLock<AtomicBool> = std::sync::OnceLock::new();
+
+fn point_rows_switch() -> &'static AtomicBool {
+    POINT_ROWS_ON.get_or_init(|| AtomicBool::new(std::env::var("RDB_POINT_ROWS").map_or(true, |v| v != "0")))
+}
+
+fn point_rows_on() -> bool {
+    point_rows_switch().load(AtomicOrdering::Relaxed)
+}
+
+/// Turns the scan-less read of an exact key's rows (`Table::point_rows`) on
+/// or off.
+pub fn set_point_rows(on: bool) {
+    point_rows_switch().store(on, AtomicOrdering::Relaxed);
+}
+
+/// Reads answered by `Table::point_rows`.
+pub static POINT_ROWS: AtomicU64 = AtomicU64::new(0);
+
+/// The most candidates `Table::point_rows` reads itself.
+const POINT_ROWS_MAX: usize = 8;
+
+/// What [`Table::ordered_window_rows`] made of an ordered, limited read.
+enum Ordered {
+    /// Its rows, read from an index in order.
+    Rows(Vec<Row>),
+    /// Not read so; the ordinary plan answers.
+    Declined,
+    /// Not read so, and these are the clause's candidates
+    /// (`Table::candidates_for`'s answer), worked out on the way.
+    Candidates(Option<Arc<CandidateBitmap>>),
+}
+
+/// Whether a `DELETE` naming its row by a unique key runs under the shared
+/// write lock and its key's stripe (`Table::delete_rows_locked`). On unless
+/// `RDB_POINT_DELETES=0` at start (for A/B) or a test turns it off.
+static POINT_DELETES_ON: std::sync::OnceLock<AtomicBool> = std::sync::OnceLock::new();
+
+fn point_deletes_switch() -> &'static AtomicBool {
+    POINT_DELETES_ON
+        .get_or_init(|| AtomicBool::new(std::env::var("RDB_POINT_DELETES").map_or(true, |v| v != "0")))
+}
+
+fn point_deletes_on() -> bool {
+    point_deletes_switch().load(AtomicOrdering::Relaxed)
+}
+
+/// Turns point deletes on or off for the whole process.
+pub fn set_point_deletes(on: bool) {
+    point_deletes_switch().store(on, AtomicOrdering::Relaxed);
+}
+
+/// Deletes that ran on the point path. For tests and diagnostics.
+pub static POINT_DELETES: AtomicU64 = AtomicU64::new(0);
+
 fn next_cache_generation() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, AtomicOrdering::Relaxed)
@@ -4640,6 +4721,219 @@ impl<S: StorageIO> Table<S> {
         Some(wanted)
     }
 
+    /// `ORDER BY … LIMIT` answered by reading an index in the order asked
+    /// for (`index::ordered`), or `Ok(None)` when the ordinary plan must
+    /// answer: no limit or order, a first key that is nullable and read
+    /// descending or of a type whose index order is not its sort order (the
+    /// whole numbers, and text where it ends a key), no in-memory B-tree keyed by
+    /// columns the clause fixes and then by that key, or an answer the
+    /// windows did not reach within the candidate cap.
+    ///
+    /// The caller took `visibility` before calling, as every reader of an
+    /// index must (`index_candidates`): a version that snapshot can see was
+    /// listed under its key before it could commit, or sits at or past the
+    /// table length sampled here, which the candidate list counts as a
+    /// candidate. Each window is read by the ordinary scan, which tests
+    /// visibility and the whole clause on every row and applies the whole
+    /// `ORDER BY` and the limit; so the rows are the ordinary plan's
+    /// whenever the window held enough of them, and a window that did not is
+    /// read again larger. The query cache is neither read nor filled: a
+    /// window's matches are not the clause's.
+    #[allow(clippy::too_many_arguments)]
+    async fn ordered_window_rows(
+        &self,
+        d: &TableData<S>,
+        query: &str,
+        schema_fields: &[SchemaField],
+        query_row_fetch: &RowFetch,
+        requested_row_fetch: &RowFetch,
+        limit: Option<u64>,
+        order_by: &Option<String>,
+        visibility: &Visibility,
+    ) -> Result<Ordered> {
+        use crate::core::index::ordered;
+        // The clause's own candidates, once they were worked out here: a
+        // caller this declines to has no need to work them out again.
+        let mut known: Option<Option<Arc<CandidateBitmap>>> = None;
+        fn declined(known: Option<Option<Arc<CandidateBitmap>>>) -> Ordered {
+            match known {
+                Some(candidates) => Ordered::Candidates(candidates),
+                None => Ordered::Declined,
+            }
+        }
+        let Some(wanted) = limit.filter(|l| *l > 0) else { return Ok(declined(known)) };
+        let Some(spec) = order_by.as_deref() else { return Ok(declined(known)) };
+        if !ordered::enabled() || self.gate.loads().loading() {
+            return Ok(declined(known));
+        }
+        let Some(indexes) = d.indexes.as_ref().filter(|i| i.is_ready()) else { return Ok(declined(known)) };
+        let fields = &self.schema.fields;
+        // The first key decides which rows a window may leave out; the keys
+        // after it only order rows that tie on it, which a window never
+        // splits.
+        let Some((name, descending)) = crate::core::rql::order_by::parse_spec(spec).into_iter().next() else {
+            return Ok(declined(known));
+        };
+        let Some(field) = fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&name)) else {
+            return Ok(declined(known));
+        };
+        // A nullable key's NULLs sort above every value, and the index keys
+        // them as whatever their stored bytes read as. Ascending, that
+        // costs nothing but a check: a page whose last row holds a value
+        // holds only values, and every row outside the window holds a
+        // greater one or a NULL, both after it. Descending, the NULLs come
+        // first and the index does not say where they are.
+        let null_flag = crate::core::rql::nullable::flag_field(&name, fields).map(|f| f.write_order);
+        if (null_flag.is_some() && descending)
+            || !(ordered::orders_as_sorted(&field.db_type) || field.db_type == DbType::STRING)
+        {
+            return Ok(declined(known));
+        }
+        let n_slots = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+        if n_slots == 0 {
+            return Ok(declined(known));
+        }
+        let expr = if query.trim().is_empty() {
+            None
+        } else {
+            let Ok(tokens) = crate::core::tokenizer::query_tokenizer::try_tokenize(query, fields) else {
+                return Ok(declined(known));
+            };
+            if tokens.is_empty() {
+                None
+            } else {
+                if sarg::clause_tokens_are_constant_false(query, &tokens) {
+                    return Ok(declined(known));
+                }
+                let scales = self.decimal_scales();
+                let resolve = |document: u32, steps: &[crate::core::jsonb::Step]| indexes.path_column(document, steps);
+                sarg::extract_gated_with_paths(&tokens, &|wo| indexes.covers(wo), &scales, &resolve).map(|p| p.root)
+            }
+        };
+        let Some(plan) = indexes.ordered_plan(expr.as_ref(), fields, field.write_order as u32) else {
+            return Ok(declined(known));
+        };
+        let mut cap = crate::core::index::candidate_cap(n_slots);
+        let mut want = (wanted as usize).saturating_mul(2).max(ordered::FIRST_WINDOW);
+        // The rest of the clause is over columns another index holds, and
+        // both can say how many rows they name: the walk is chosen by
+        // comparing what each plan would read. Were the rows the rest of
+        // the clause admits (`rest` of the table's `n_slots`) spread evenly
+        // through the walk, the `wanted`-th of them is `wanted * n_slots /
+        // rest` rows in; the ordinary plan fetches the shorter of the two
+        // lists and sorts it.
+        //
+        // A window is read whole, so the walk's first is its expected
+        // length and a margin, not more: evenly spread is the hope, and
+        // how far short of it a walk falls shrinks with the rows wanted
+        // (one row wanted is found within three times the expected length
+        // nineteen times in twenty; a hundred within a fifth more). The
+        // walk is tried when half as much again is still less than the
+        // ordinary plan reads. Where the hope fails (every row the rest
+        // admits at the far end of the walk) the windows stop growing at
+        // half of what that plan reads, so the walks given up on cost it
+        // about a sixth more.
+        let estimated = match (plan.whole_clause, plan.estimate()) {
+            (false, Some(range)) => indexes.estimate_residual(expr.as_ref(), fields, &plan).map(|rest| (range, rest)),
+            _ => None,
+        };
+        if let Some((range, rest)) = estimated {
+            let sorted = rest.min(range);
+            let walked = match rest {
+                0 => u64::MAX,
+                rest => ((wanted as u128 * n_slots as u128 / rest as u128).min(range as u128)) as u64,
+            };
+            let margin = 1.0 + 2.0 / (wanted as f64).sqrt();
+            let first = if walked == u64::MAX { u64::MAX } else { (walked as f64 * margin).ceil() as u64 };
+            if first.saturating_add(first / 2) > sorted {
+                ordered::ESTIMATE_DECLINED.fetch_add(1, AtomicOrdering::Relaxed);
+                return Ok(declined(known));
+            }
+            ordered::ESTIMATE_WALKED.fetch_add(1, AtomicOrdering::Relaxed);
+            want = want.max(first as usize);
+            cap = cap.min(((sorted / 2) as usize).max(want));
+        } else if !plan.whole_clause {
+            // Another index may name the rows outright (`tag = 5 ORDER BY id`):
+            // then its few candidates beat any walk of this one.
+            let found = self.candidates_for(d, query, limit).await;
+            known = Some(found.clone());
+            let first_window = (wanted as usize).saturating_mul(2).max(ordered::FIRST_WINDOW) as u64;
+            match found {
+                // A walk the clause narrows (a column fixed in front, a
+                // bound on the ordered one) reads rows the clause is about:
+                // it is tried unless the other index already names no more
+                // rows than its first window would, and never past what
+                // that index names. A walk of a whole index is tried only
+                // against a broad answer.
+                Some(found) if found.count() <= if plan.narrowed { first_window } else { ordered::NARROW_ENOUGH } => {
+                    return Ok(declined(known));
+                }
+                Some(found) => cap = cap.min(found.count() as usize),
+                None => {}
+            }
+        }
+        loop {
+            if want > cap {
+                return Ok(declined(known));
+            }
+            let Some(window) = plan.window(descending, want) else { return Ok(declined(known)) };
+            // One value of the ordered column held by a large part of the
+            // table (`ORDER BY status`): a window cannot end inside it, so
+            // this is no shorter than the ordinary read.
+            if window.slots.len() > cap {
+                return Ok(declined(known));
+            }
+            let exhausted = window.exhausted;
+            let mut slots = window.slots;
+            slots.sort_unstable();
+            slots.dedup();
+            slots.retain(|s| *s < n_slots);
+            let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone()).await.unwrap();
+            iterator.set_candidates(Some(Arc::new(CandidateBitmap::sparse(slots, n_slots))));
+            ordered::WINDOWS_READ.fetch_add(1, AtomicOrdering::Relaxed);
+            let rows = self
+                .concurrent_processor
+                .process(
+                    &self.cache_scope,
+                    query,
+                    query_row_fetch.clone(),
+                    requested_row_fetch.clone(),
+                    schema_fields,
+                    d.io_rows.clone(),
+                    &mut iterator,
+                    limit,
+                    order_by.clone(),
+                    None,
+                    visibility.clone(),
+                )
+                .await?;
+            // Whether the page is full of rows that hold a value: for a
+            // nullable key, read off the last row's NULL flag (the sort
+            // read it from the same column). A row that does not carry the
+            // flag cannot say, and the ordinary plan answers.
+            let full = rows.len() as u64 >= wanted
+                && match null_flag {
+                    None => true,
+                    Some(flag) => {
+                        let Some(holds_null) = rows.last().and_then(|row| {
+                            row.columns
+                                .iter()
+                                .find(|c| c.schema_id as u64 == flag)
+                                .map(|c| c.data.into_slice().first().is_some_and(|byte| *byte != 0))
+                        }) else {
+                            return Ok(declined(known));
+                        };
+                        !holds_null
+                    }
+                };
+            if exhausted || full {
+                ordered::ANSWERED.fetch_add(1, AtomicOrdering::Relaxed);
+                return Ok(Ordered::Rows(rows));
+            }
+            want = want.saturating_mul(ordered::WINDOW_GROWTH);
+        }
+    }
+
     /// Each `NUMERIC(p, s)` column's scale, where it is not the engine
     /// default, so a literal is bounded where the column stores it.
     fn decimal_scales(&self) -> smallvec::SmallVec<[(u32, u32); 4]> {
@@ -4824,6 +5118,46 @@ impl<S: StorageIO> Table<S> {
             .collect())
     }
 
+    /// Whether `where_clause` pins every column of `levels` (a key: per
+    /// column its write order, type and the stored bytes it is bound to) by
+    /// an equality with exactly those bytes, each a conjunct of the clause's
+    /// top level: `a = 's' AND b = 7 AND …`. Then every row the clause
+    /// matches holds that key, and looking the key up
+    /// ([`Self::candidates_for_key`]) loses none of them, whatever the table
+    /// holds.
+    ///
+    /// Read from the clause itself, the way the planner reads it
+    /// (`sarg::extract_gated`), never from what the table answers: a learned
+    /// statement used to keep a key lookup when the lookup and the clause
+    /// named the same candidate rows on its two verifying executions, and two
+    /// executions that match nothing agree on that for any operator. `WHERE
+    /// id > 0` polled twice over an empty table was then answered by looking
+    /// up `id = 0`, for good: no row, however many were inserted.
+    pub(crate) fn pins_key_by_equality(&self, where_clause: &str, levels: &[(u32, DbType, &[u8])]) -> bool {
+        if self.data().is_err() || levels.is_empty() {
+            return false;
+        }
+        use crate::core::filter::sarg::MaskExpr;
+        use crate::core::filter::zonemap::SargOp;
+        let Ok(tokens) = crate::core::tokenizer::query_tokenizer::try_tokenize(where_clause, &self.schema.fields) else {
+            return false;
+        };
+        let keyed = |wo: u32| levels.iter().any(|(k, _, _)| *k == wo);
+        let Some(program) = sarg::extract_gated(&tokens, &keyed, &self.decimal_scales()) else {
+            return false;
+        };
+        let conjuncts: &[MaskExpr] = match &program.root {
+            MaskExpr::And(children) => children,
+            single @ MaskExpr::Pred(_) => std::slice::from_ref(single),
+            _ => return false,
+        };
+        levels.iter().all(|(wo, _, bytes)| {
+            conjuncts.iter().any(|c| {
+                matches!(c, MaskExpr::Pred(p) if p.op == SargOp::Eq && p.write_order == *wo && p.value.as_slice() == *bytes)
+            })
+        })
+    }
+
     /// [`Self::candidates_for_key`]'s body.
     async fn key_candidates(
         &self,
@@ -4941,10 +5275,39 @@ impl<S: StorageIO> Table<S> {
         // Both are supersets of the matches, so their intersection is too.
         let from_index = self.index_candidates(d, &tokens).await;
         if let Some(found) = &from_index {
-            if found.count() <= INDEX_ANSWER_TAKEN_AS_IS || d.filters.is_none() {
+            let Some(filters) = d.filters.as_ref() else {
+                return from_index;
+            };
+            if found.count() <= INDEX_ANSWER_TAKEN_AS_IS {
                 return from_index;
             }
-            let Some((mask, _)) = self.filter_mask(d, &tokens).await else {
+            // The mask is evaluated over the whole table, predicate by
+            // predicate, to save fetches among `found`: a forty-value list
+            // over 200,000 slots costs what fetching three thousand rows
+            // does, and where the index answered that same list it takes
+            // nothing out. So the answer is also taken as it is when it is
+            // short beside what the mask would cost.
+            let Some(program) = sarg::extract_with_scales(&tokens, filters, &self.decimal_scales()) else {
+                return from_index;
+            };
+            let mask_cost = (program.root.leaves() as u64).saturating_mul(found.n_slots()) / MASK_SLOTS_PER_FETCH;
+            if found.count() <= mask_cost {
+                return from_index;
+            }
+            // Bounds on one column that an index has first: the index
+            // answered them as a run of its keys, and the mask, which knows
+            // that column only by its zones, takes nothing out of that. A
+            // thousand rows of a key's range paid a pass over every zone of
+            // the table for it. Not for an answer that is a large part of
+            // the table, which an index answers so only when it could not
+            // use the bounds.
+            if let Some(column) = program.root.conjunction_on_one_column()
+                && d.indexes.as_ref().is_some_and(|i| i.leads(column))
+                && found.count() <= found.n_slots() / 4
+            {
+                return from_index;
+            }
+            let Some(mask) = filters.evaluate(&program, found.n_slots().max(1)) else {
                 return from_index;
             };
             // Two bitmaps intersect word by word, and a slot past the
@@ -5486,8 +5849,33 @@ impl<S: StorageIO> Table<S> {
         let generation = self.cache_generation();
         let cache_generation = (cache && self.caches_queries()).then(|| cache_generation_for(&visibility, generation)).flatten();
 
-        let base_candidates =
-            self.candidates_unless_cached(d, query, limit, cache_generation, order_by.is_some()).await;
+        // Read from an index in the statement's order when one holds it
+        // (`ordered_window_rows`). Boxed: taken by few statements, and held
+        // inline it would be part of every read's future.
+        let mut known = None;
+        if order_by.is_some() && limit.is_some() {
+            match Box::pin(self.ordered_window_rows(
+                d,
+                query,
+                schema_fields,
+                &query_row_fetch,
+                &requested_row_fetch,
+                limit,
+                &order_by,
+                &visibility,
+            ))
+            .await?
+            {
+                Ordered::Rows(rows) => return Ok(rows),
+                Ordered::Candidates(candidates) => known = Some(candidates),
+                Ordered::Declined => {}
+            }
+        }
+
+        let base_candidates = match known {
+            Some(candidates) => candidates,
+            None => self.candidates_unless_cached(d, query, limit, cache_generation, order_by.is_some()).await,
+        };
         let n_slots = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
 
         // `ORDER BY` on a column that already ascends with slot position does
@@ -5676,6 +6064,122 @@ impl<S: StorageIO> Table<S> {
         .map(|(bytes, _)| bytes)
     }
 
+    /// The rows matching `query` among those whose `key_column` holds one of
+    /// `keys`, read through an index over that column: for a join, whose
+    /// scanned relation names the only keys this one's rows can pair on.
+    /// `Ok(None)` when no index lists those rows in few enough to be worth
+    /// it, and the caller scans by `query` alone.
+    ///
+    /// `visibility` is the caller's, taken before this is called, as every
+    /// reader of an index must take it (`index_candidates`). The keys only
+    /// choose which rows are read: each is tested against `query` as any
+    /// scanned row is, and a row whose key is not among `keys` is one the
+    /// join would have dropped. The query cache is neither read nor filled.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn query_row_bytes_among_keys(
+        &self,
+        query: &str,
+        schema_fields: &[SchemaField],
+        query_row_fetch: RowFetch,
+        requested_row_fetch: RowFetch,
+        key_column: &str,
+        keys: &[i128],
+        visibility: Visibility,
+    ) -> Result<Option<Vec<u8>>> {
+        let d = self.data()?;
+        let _gate = self.compaction_gate.read().await;
+        let _read = d.read_guard();
+        let Some(by_keys) = self.join_key_candidates(d, key_column, keys).await else {
+            return Ok(None);
+        };
+        // A long list is narrowed by the clause's own candidates, where an
+        // index or the filter gives any; a shorter one is read as it is:
+        // working those out (a tenth of an index read and sorted, for
+        // `kind = 3`) costs more than the fetches it saves.
+        let candidates = if by_keys.count() <= KEY_LIST_TAKEN_AS_IS || query.trim().is_empty() {
+            by_keys
+        } else {
+            match self.candidates_for(d, query, None).await {
+                Some(own) if own.n_slots() >= by_keys.n_slots() => {
+                    let mut both = (*by_keys).clone();
+                    both.intersect(&own);
+                    Arc::new(both)
+                }
+                _ => by_keys,
+            }
+        };
+        let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone()).await.unwrap();
+        iterator.set_candidates(Some(candidates));
+        let (bytes, _) = self
+            .concurrent_processor
+            .process_into_bytes(
+                &self.cache_scope,
+                query,
+                query_row_fetch,
+                requested_row_fetch,
+                schema_fields,
+                d.io_rows.clone(),
+                &mut iterator,
+                None,
+                None,
+                None,
+                visibility,
+            )
+            .await?;
+        Ok(Some(bytes))
+    }
+
+    /// The slots an index lists under any of `keys` in `key_column`, or
+    /// `None` when no index over the column answers, or the keys are too
+    /// many beside the table for a list of slots to beat a scan.
+    async fn join_key_candidates(&self, d: &TableData<S>, key_column: &str, keys: &[i128]) -> Option<Arc<CandidateBitmap>> {
+        let indexes = d.indexes.as_ref().filter(|i| i.is_ready())?;
+        let field = self.schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(key_column))?;
+        let column = field.write_order as u32;
+        if !indexes.covers(column) {
+            return None;
+        }
+        // Sampled before the index is asked, as in `index_candidates`.
+        let n_slots = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+        let cap = crate::core::index::candidate_cap(n_slots);
+        if keys.len() > cap {
+            return None;
+        }
+        // Each key as the column stores it. One the column's type cannot
+        // hold is in no row.
+        let stored = |key: i128| -> Option<Vec<u8>> {
+            Some(match field.db_type {
+                DbType::I8 => i8::try_from(key).ok()?.to_le_bytes().to_vec(),
+                DbType::I16 => i16::try_from(key).ok()?.to_le_bytes().to_vec(),
+                DbType::I32 => i32::try_from(key).ok()?.to_le_bytes().to_vec(),
+                DbType::I64 => i64::try_from(key).ok()?.to_le_bytes().to_vec(),
+                DbType::U8 => u8::try_from(key).ok()?.to_le_bytes().to_vec(),
+                DbType::U16 => u16::try_from(key).ok()?.to_le_bytes().to_vec(),
+                DbType::U32 => u32::try_from(key).ok()?.to_le_bytes().to_vec(),
+                DbType::U64 => u64::try_from(key).ok()?.to_le_bytes().to_vec(),
+                _ => return None,
+            })
+        };
+        let integer = matches!(
+            field.db_type,
+            DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64
+        );
+        if !integer {
+            return None;
+        }
+        let any: Vec<sarg::MaskExpr> = keys
+            .iter()
+            .filter_map(|key| stored(*key))
+            .map(|value| sarg::MaskExpr::Pred(sarg::SargPredicate { write_order: column, op: crate::core::filter::SargOp::Eq, value }))
+            .collect();
+        let mut slots = match any.len() {
+            0 => Vec::new(),
+            _ => indexes.plan(&sarg::MaskExpr::Or(any), &self.schema.fields, cap)?,
+        };
+        slots.retain(|s| *s < n_slots);
+        Some(Arc::new(CandidateBitmap::sparse(slots, n_slots)))
+    }
+
     /// [`Self::query_row_bytes_with_visibility`], also reporting over-fetch
     /// as [`Self::query_row_bytes_reporting_in_txn`] does.
     #[allow(clippy::too_many_arguments)]
@@ -5705,10 +6209,59 @@ impl<S: StorageIO> Table<S> {
         .await
     }
 
+    /// [`Self::query_row_bytes_unshaped`], and the rows as the statement's
+    /// shape leaves them when one is in scope for this read (`row::shaped`):
+    /// written so by the scan where it writes rows from the file's bytes,
+    /// and by one pass here for every other way the rows were read.
+    #[allow(clippy::too_many_arguments)]
+    async fn query_row_bytes_reporting(
+        &self,
+        query: &str,
+        schema_fields: &[SchemaField],
+        query_row_fetch: RowFetch,
+        requested_row_fetch: RowFetch,
+        limit: Option<u64>,
+        order_by: Option<String>,
+        reader: TxId,
+        visibility: Option<Visibility>,
+        cache: bool,
+    ) -> Result<(Vec<u8>, bool)> {
+        self.data()?;
+        let shape = crate::core::row::shaped::current_for(
+            &self.schema.name,
+            query,
+            requested_row_fetch.columns_fetching_data.len(),
+        );
+        let Some(shape) = shape else {
+            return self
+                .query_row_bytes_unshaped(query, schema_fields, query_row_fetch, requested_row_fetch, limit, order_by, reader, visibility, cache)
+                .await;
+        };
+        shape.scan_starts();
+        shape.arm(true);
+        let read = self
+            .query_row_bytes_unshaped(query, schema_fields, query_row_fetch, requested_row_fetch, limit, order_by, reader, visibility, cache)
+            .await;
+        shape.arm(false);
+        let (bytes, _) = read?;
+        let bytes = if shape.shaped_by_scan() {
+            bytes
+        } else {
+            let mut out = Vec::with_capacity(bytes.len());
+            for row in crate::core::row::row::serialized_rows(&bytes) {
+                crate::core::row::row::extend_retyped(row?, &shape.null_flags, shape.visible, shape.always_trim, &mut out)?;
+            }
+            out
+        };
+        shape.set_applied();
+        crate::core::row::shaped::SHAPED.fetch_add(1, AtomicOrdering::Relaxed);
+        Ok((bytes, false))
+    }
+
     /// The one bytes-mode read: as `reader`, whose snapshot is taken once the
     /// read holds its guards, or under `visibility` when the caller took one.
     #[allow(clippy::too_many_arguments)]
-    async fn query_row_bytes_reporting(
+    async fn query_row_bytes_unshaped(
         &self,
         query: &str,
         schema_fields: &[SchemaField],
@@ -5746,12 +6299,116 @@ impl<S: StorageIO> Table<S> {
         let generation = self.cache_generation();
         let cache_generation = cache_generation_for(&visibility, generation).filter(|_| cache && self.caches_queries());
 
+        // As the row-mode read: `ORDER BY … LIMIT` from an index in order.
+        // An ordered read is row mode's either way (`process_into_bytes`),
+        // serialized at the end, and may hold more than the requested columns.
+        let mut known = None;
+        if order_by.is_some() && limit.is_some() {
+            match Box::pin(self.ordered_window_rows(
+                d,
+                query,
+                schema_fields,
+                &query_row_fetch,
+                &requested_row_fetch,
+                limit,
+                &order_by,
+                &visibility,
+            ))
+            .await?
+            {
+                Ordered::Rows(rows) => return Ok((crate::core::row::row::rows_into_vec(rows), true)),
+                Ordered::Candidates(candidates) => known = Some(candidates),
+                Ordered::Declined => {}
+            }
+        }
+
+        // A learned point read whose clause is its key's equalities and
+        // nothing else: the few rows the key finds are checked by their key
+        // cells and written out here, with no scan set up for them
+        // (`point_rows`). Anything it declines is read as before, from the
+        // candidates it already has.
+        if known.is_none()
+            && order_by.is_none()
+            && limit != Some(0)
+            && point_rows_on()
+            && let Some(key) = crate::core::row::point_key::current()
+            && key.exact
+            && *key.table == *self.schema.name
+            && *key.where_clause == *query
+        {
+            let levels: SmallVec<[(u32, DbType, &[u8]); 3]> =
+                key.levels.iter().map(|(wo, t, bytes)| (*wo, t.clone(), bytes.as_slice())).collect();
+            let names: SmallVec<[&str; 3]> = key.names.iter().map(|n| &**n).collect();
+            if let Some(found) = self.key_candidates(d, &levels, &names).await {
+                crate::core::row::point_key::HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                #[cfg(test)]
+                snapshot_order_tests::candidates_built(&self.schema.name).await;
+                if let Some(bytes) = self
+                    .point_rows(d, &levels, &names, &found, &query_row_fetch, &requested_row_fetch, limit, &visibility)
+                    .await?
+                {
+                    POINT_ROWS.fetch_add(1, AtomicOrdering::Relaxed);
+                    return Ok((bytes, false));
+                }
+                known = Some(Some(found));
+            }
+        }
+
+        let candidates = match known {
+            Some(candidates) => candidates,
+            None => self.candidates_unless_cached(d, query, limit, cache_generation, order_by.is_some()).await,
+        };
+
+        // `LIMIT n` with no order asks for any `n` rows the clause admits.
+        // Handed every candidate an index names (a store's thousand rows
+        // for `WHERE store = $1 LIMIT 1`), the scan's workers each read a
+        // batch of them before any sees the limit reached: 600k server
+        // instructions to return one row. The candidates are a list in slot
+        // order, so the scan is handed its lowest slots first, enough for a
+        // few times the limit, and the rest only when those did not hold
+        // `n` rows. What it finds there is what a scan in slot order finds
+        // first. Slots appended since the list was made are candidates of
+        // every round, as of any scan. Not through the query cache: a
+        // round's rows are a prefix only once it holds `n` of them.
+        if order_by.is_none()
+            && limit_windows_on()
+            && let Some(wanted) = limit.filter(|l| *l > 0)
+            && let Some(listed) = candidates.as_ref()
+            && let Some(slots) = listed.sparse_slots()
+        {
+            let n_slots = listed.n_slots();
+            let mut take = (wanted as usize).saturating_mul(4).max(LIMIT_WINDOW);
+            while take < slots.len() {
+                let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone()).await.unwrap();
+                iterator.set_candidates(Some(Arc::new(CandidateBitmap::sparse(slots[..take].to_vec(), n_slots))));
+                let (bytes, overfetched) = self
+                    .concurrent_processor
+                    .process_into_bytes(
+                        &self.cache_scope,
+                        query,
+                        query_row_fetch.clone(),
+                        requested_row_fetch.clone(),
+                        schema_fields,
+                        d.io_rows.clone(),
+                        &mut iterator,
+                        limit,
+                        None,
+                        None,
+                        visibility.clone(),
+                    )
+                    .await?;
+                if crate::core::row::row::count_serialized_rows(&bytes) >= wanted {
+                    LIMIT_WINDOWS.fetch_add(1, AtomicOrdering::Relaxed);
+                    return Ok((bytes, overfetched));
+                }
+                take = take.saturating_mul(8);
+            }
+        }
+
         let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone())
             .await
             .unwrap();
-        iterator.set_candidates(
-            self.candidates_unless_cached(d, query, limit, cache_generation, order_by.is_some()).await,
-        );
+        iterator.set_candidates(candidates);
 
         let (bytes, overfetched) = self
             .concurrent_processor
@@ -5776,6 +6433,106 @@ impl<S: StorageIO> Table<S> {
             limit
         );
         Ok((bytes, overfetched))
+    }
+
+    /// The rows a full-key equality finds, serialized as `requested` asks,
+    /// for a clause that is that equality and nothing else
+    /// (`PointKey::exact`): what the scan answers for it, without the scan.
+    ///
+    /// Each candidate is taken as the scan takes it: a deleted slot and a
+    /// version `visibility` does not admit are passed over before anything
+    /// of theirs is read, and a row is kept only if its key cells hold the
+    /// key's bytes, which for these columns is what the clause says (the
+    /// candidates are a superset: an index entry can outlive the value it
+    /// was made for). The rows are read through the same iterator a scan
+    /// uses, so slots appended since the candidates were listed are looked
+    /// at as a scan looks at them.
+    ///
+    /// `None` when it cannot say so for certain, and the scan answers: more
+    /// than a few candidates, a key column the `WHERE` fetch does not hold,
+    /// or one that can be NULL (its cell's bytes are then not its value).
+    #[allow(clippy::too_many_arguments)]
+    async fn point_rows(
+        &self,
+        d: &TableData<S>,
+        levels: &[(u32, DbType, &[u8])],
+        names: &[&str],
+        found: &Arc<CandidateBitmap>,
+        key_fetch: &RowFetch,
+        requested: &RowFetch,
+        limit: Option<u64>,
+        visibility: &Visibility,
+    ) -> Result<Option<Vec<u8>>> {
+        if found.sparse_slots().is_none_or(|slots| slots.len() > POINT_ROWS_MAX) {
+            return Ok(None);
+        }
+        let fields = &self.schema.fields;
+        for ((wo, _, _), name) in levels.iter().zip(names) {
+            if !key_fetch.columns_fetching_data.iter().any(|c| c.schema_id == u64::from(*wo))
+                || crate::core::rql::nullable::flag_field(name, fields).is_some()
+            {
+                return Ok(None);
+            }
+        }
+        let shape = crate::core::row::shaped::armed(requested.columns_fetching_data.len());
+        let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone()).await.unwrap();
+        iterator.set_candidates(Some(found.clone()));
+        iterator.reset();
+        let io_rows: &S = &d.io_rows;
+        let mut out: Vec<u8> = Vec::new();
+        let mut key_row = Row::default();
+        let mut row = Row::default();
+        let mut emitted = 0u64;
+        let mut looked = 0usize;
+        while let Some(pointer) = iterator.next_row_pointer().await? {
+            if limit.is_some_and(|l| emitted >= l) {
+                break;
+            }
+            // The slots appended since the candidates were listed: a few on
+            // a table being written, and past that a scan's batches are the
+            // better way to read them. Nothing was returned yet.
+            looked += 1;
+            if branches::unlikely(looked > POINT_ROWS_MAX * 8) {
+                return Ok(None);
+            }
+            if pointer.deleted || !visibility.visible(pointer.deleted, pointer.xmin, pointer.xmax) {
+                continue;
+            }
+            // Compared where the cells lie; fetched only when that cannot
+            // be done (a compressed value, bytes not resident).
+            let holds_key = match pointer.try_holds_key(io_rows, key_fetch, levels) {
+                Some(holds) => holds,
+                None => {
+                    if let Err(e) = pointer.fetch_row_reuse_async(io_rows, key_fetch, &mut key_row).await {
+                        error!("Failed to fetch query row for pointer {:?}: {}", pointer, e);
+                        continue;
+                    }
+                    levels.iter().all(|(wo, _, bytes)| {
+                        key_row.columns.iter().any(|c| c.schema_id == *wo && c.data.into_slice() == *bytes)
+                    })
+                }
+            };
+            if branches::unlikely(!holds_key) {
+                continue;
+            }
+            if branches::unlikely(!pointer.try_serialize_shaped(io_rows, requested, shape.as_deref(), &mut out)) {
+                if let Err(e) = pointer.fetch_row_reuse_async(io_rows, requested, &mut row).await {
+                    error!("Failed to fetch requested row for pointer {:?}: kind={:?} err={}", pointer, e.kind(), e);
+                    continue;
+                }
+                let mark = out.len();
+                row.extend_serialized(&mut out);
+                if let Some(shape) = shape.as_deref() {
+                    let whole = out.split_off(mark);
+                    crate::core::row::row::extend_retyped(&whole, &shape.null_flags, shape.visible, shape.always_trim, &mut out)?;
+                }
+            }
+            emitted += 1;
+        }
+        if let Some(shape) = shape.as_deref() {
+            shape.scan_shaped();
+        }
+        Ok(Some(out))
     }
 
     /// The cells of the rows matching `query` as `reader` sees them, laid out
@@ -6109,6 +6866,65 @@ impl<S: StorageIO> Table<S> {
         visibility: Option<Visibility>,
         mut collect: Option<&mut Vec<Row>>,
     ) -> Result<u64> {
+        self.data()?;
+        // A statement naming its row by a unique key tries the point path
+        // first, as an UPDATE does (`update_rows_body`): the write lock
+        // shared and its key's stripe, so deletes of different keys run side
+        // by side and their commits share a sync. Held exclusively, the write
+        // lock was kept across the statement's sync, and deletes by key ran
+        // one at a time however many connections sent them. It falls back
+        // here, having stamped nothing, only when another key of the row it
+        // found is on a stripe it could not take in order.
+        if point_deletes_on()
+            && let Some(stripe) = self.point_update_stripe(where_clause, &[], &[])
+        {
+            if let Some(n) = self
+                .delete_rows_locked(
+                    where_clause,
+                    query_row_fetch.clone(),
+                    limit,
+                    deleted_by,
+                    visibility.clone(),
+                    Some(stripe),
+                    collect.as_deref_mut(),
+                )
+                .await?
+            {
+                POINT_DELETES.fetch_add(1, AtomicOrdering::Relaxed);
+                return Ok(n);
+            }
+            // The point path stamped nothing; neither may it have reported any.
+            if let Some(collect) = collect.as_deref_mut() {
+                collect.clear();
+            }
+        }
+        self.delete_rows_locked(where_clause, query_row_fetch, limit, deleted_by, visibility, None, collect)
+            .await
+            .map(|n| n.unwrap_or_default())
+    }
+
+    /// The body of [`Self::delete_rows_as_of`], under the locks `point`
+    /// chooses, exactly as [`Self::update_rows_locked`] takes them: with
+    /// `Some(stripe)`, the write lock shared and that key's stripe, then the
+    /// stripes of the found row's other keys; with `None`, the write lock
+    /// exclusively. `Ok(None)` when a point delete gave up before stamping.
+    ///
+    /// A delete does to a row's version what an update does to the version
+    /// it replaces (it stamps it), and nothing else, so the rule that makes a
+    /// point update's scan valid makes this one's: from the scan to the
+    /// stamp, every other writer of a row it can match needs a stripe it
+    /// holds, or the write lock exclusively.
+    #[allow(clippy::too_many_arguments)]
+    async fn delete_rows_locked(
+        &self,
+        where_clause: &str,
+        query_row_fetch: RowFetch,
+        limit: Option<u64>,
+        deleted_by: TxId,
+        visibility: Option<Visibility>,
+        point: Option<usize>,
+        mut collect: Option<&mut Vec<Row>>,
+    ) -> Result<Option<u64>> {
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
         info!("Deleting rows");
@@ -6139,7 +6955,16 @@ impl<S: StorageIO> Table<S> {
         // already serialized for their rewrites; this extends it over the scan,
         // which is the expensive half. `SELECT` and `INSERT` are unaffected —
         // neither rewrites an existing record, and neither takes this lock.
-        let _write = self.write_lock.write().await;
+        // A point delete takes its key's stripe instead, which every writer
+        // of a row it could match takes too (see `write_lock`).
+        let (_write_exclusive, _write_shared) = match point {
+            Some(_) => (None, Some(self.write_lock.read().await)),
+            None => (Some(self.write_lock.write().await), None),
+        };
+        let point_keys = match point {
+            Some(stripe) => Some(self.unique_lock.lock(&[stripe]).await),
+            None => None,
+        };
 
         // The snapshot is taken BEFORE the candidates are built, as every read
         // path takes it. A writer appends its version, then indexes it, then
@@ -6171,6 +6996,32 @@ impl<S: StorageIO> Table<S> {
                 visibility,
             )
             .await?;
+
+        // A point delete needs the stripes of the found row's other keys
+        // too, for the reason a point update does (`update_rows_locked`): a
+        // point statement through another key of the same row holds only
+        // that key's stripe, and both would stamp the one version.
+        let _point_keys = match point_keys {
+            None => None,
+            Some(mut keys) => {
+                let constraints = self.schema.fields.iter().filter(|f| f.is_unique && !f.is_deleted).count()
+                    + self.schema.unique_keys.len();
+                if constraints > 1 {
+                    let full_fetch = Self::build_full_row_fetch(&self.schema.fields);
+                    let mut more: SmallVec<[usize; 8]> = SmallVec::new();
+                    let mut row = Row::default();
+                    for pwo in matches.iter().filter(|m| !m.pointer.deleted) {
+                        if pwo.pointer.fetch_row_reuse_async(&*d.io_rows, &full_fetch, &mut row).await.is_ok() {
+                            more.extend(self.unique_stripes(&self.row_write_of(&row)));
+                        }
+                    }
+                    if !self.unique_lock.lock_more(&mut keys, &more).await {
+                        return Ok(None);
+                    }
+                }
+                Some(keys)
+            }
+        };
 
         // Each row is marked as being written before it is stamped, so a
         // `FOR UPDATE` that locks it afterwards waits for this statement's
@@ -6339,7 +7190,7 @@ impl<S: StorageIO> Table<S> {
             self.invalidate_query_caches();
         }
 
-        Ok(deleted_count)
+        Ok(Some(deleted_count))
     }
 
     /// Updates outside any transaction. See [`Table::delete_rows`] for when
@@ -7344,6 +8195,15 @@ impl Drop for IdsInFlight<'_> {
         self.0.fetch_sub(1, AtomicOrdering::AcqRel);
     }
 }
+
+/// The rows a join's key list names are read as they are up to this many;
+/// past it the relation's own clause is asked for candidates to narrow them.
+const KEY_LIST_TAKEN_AS_IS: u64 = 4096;
+
+/// A filter predicate evaluated over this many slots costs about what one
+/// row fetched and checked does (measured: half an instruction a slot for
+/// each predicate, some thousand a row).
+const MASK_SLOTS_PER_FETCH: u64 = 2048;
 
 /// An index answer at most this long is scanned as it is; a longer one is
 /// intersected with the filter's mask first. Below it, evaluating the mask

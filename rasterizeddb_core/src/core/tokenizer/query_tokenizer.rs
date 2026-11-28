@@ -1239,6 +1239,17 @@ fn parse_by_db_type(value_str: &str, db_type: &DbType) -> Result<NumericValue, S
     {
         return parse_default(value_str);
     }
+    // Nor is one past sixty-four bits an error: PostgreSQL reads it as a
+    // numeric, and `id = 99999999999999999999999` is simply false. It keeps
+    // the widest integer the engine has, and the planner meets the two there.
+    if integer
+        && !matches!(db_type, DbType::I128 | DbType::U128)
+        && !fits_integer_type(value_str, db_type)
+        && value_str.parse::<i64>().is_err()
+        && let Ok(wide) = value_str.parse::<i128>()
+    {
+        return Ok(NumericValue::I128(wide));
+    }
     Ok(match db_type {
         DbType::I8 => NumericValue::I8(parse(value_str, db_type)?),
         DbType::I16 => NumericValue::I16(parse(value_str, db_type)?),
@@ -1535,7 +1546,11 @@ mod tests {
         assert!(toks.contains(&Token::Number(NumericValue::I32(-1))), "{toks:?}");
         let toks = tokenize_inner("age > 200", &schema).expect("200 fits a U8");
         assert!(toks.contains(&Token::Number(NumericValue::U8(200))), "{toks:?}");
-        assert!(tokenize_inner("age > 99999999999999999999", &schema).is_err());
+        // Past sixty-four bits it is still a number, the widest the engine
+        // has (PostgreSQL reads it as a numeric); only past that is it refused.
+        let toks = tokenize_inner("age > 99999999999999999999", &schema).expect("twenty digits are a number");
+        assert!(toks.contains(&Token::Number(NumericValue::I128(99_999_999_999_999_999_999))), "{toks:?}");
+        assert!(tokenize_inner("age > 999999999999999999999999999999999999999999", &schema).is_err());
     }
 
     fn create_schema_2() -> SmallVec<[SchemaField; 20]> {

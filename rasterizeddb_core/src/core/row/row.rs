@@ -436,6 +436,113 @@ pub fn serialized_rows(bytes: &[u8]) -> SerializedRows<'_> {
     SerializedRows { bytes, position: 0 }
 }
 
+/// Appends one serialized row to `out` holding only its leading cells, each
+/// typed `NULL` where the companion cell named for it says so: what decoding
+/// the row, retyping its columns from their flags, truncating it and
+/// serializing it again writes, without the row in between.
+///
+/// `null_flags[i]` is the position of the cell holding column `i`'s NULL
+/// flag. With `always_trim` the row is cut to `visible` cells; without it
+/// only a row longer than a non-zero `visible` is.
+pub fn extend_retyped(
+    row: &[u8],
+    null_flags: &[Option<usize>],
+    visible: usize,
+    always_trim: bool,
+    out: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let end = row_end(row)?;
+    // One walk over the cell headers: where each cell's type byte is, and
+    // whether its first data byte is set (what a NULL flag cell says).
+    let mut cells: SmallVec<[(usize, bool); 16]> = SmallVec::new();
+    let mut p = ROW_LEN_HEADER;
+    while p < end {
+        let (data_at, size) = cell_extent(row, p, end)?;
+        cells.push((data_at + size, size != 0 && row[data_at] != 0));
+        p = data_at + size + 1;
+    }
+    let kept = if always_trim || (cells.len() > visible && visible > 0) {
+        visible.min(cells.len())
+    } else {
+        cells.len()
+    };
+    // The kept cells are the row's first, so they are one run of its bytes.
+    let kept_end = if kept == 0 { ROW_LEN_HEADER } else { cells[kept - 1].0 + 1 };
+    let payload = kept_end - ROW_LEN_HEADER;
+    out.reserve(ROW_LEN_HEADER + payload);
+    #[cfg(feature = "enable_long_row")]
+    out.extend_from_slice(&(payload as u64).to_le_bytes());
+    #[cfg(not(feature = "enable_long_row"))]
+    out.extend_from_slice(&(payload as u32).to_le_bytes());
+    let base = out.len();
+    out.extend_from_slice(&row[ROW_LEN_HEADER..kept_end]);
+    for (i, flag) in null_flags.iter().enumerate().take(kept) {
+        if let Some(flag) = flag
+            && cells.get(*flag).is_some_and(|cell| cell.1)
+        {
+            out[base + cells[i].0 - ROW_LEN_HEADER] = DbType::NULL.to_byte();
+        }
+    }
+    Ok(())
+}
+
+/// Where the serialized row at the front of `bytes` ends, its length header
+/// checked against the buffer as [`serialized_cells`] checks it.
+#[inline(always)]
+fn row_end(bytes: &[u8]) -> std::io::Result<usize> {
+    let header = bytes.get(..ROW_LEN_HEADER).ok_or_else(truncated_row)?;
+    #[cfg(feature = "enable_long_row")]
+    let length = u64::from_le_bytes(header.try_into().unwrap());
+    #[cfg(not(feature = "enable_long_row"))]
+    let length = u32::from_le_bytes(header.try_into().unwrap());
+    usize::try_from(length)
+        .ok()
+        .and_then(|l| l.checked_add(ROW_LEN_HEADER))
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(truncated_row)
+}
+
+/// The cell at `p` of a row ending at `end`: where its data starts and how
+/// long it is, with the checks [`SerializedCells`] makes of a cell (room for
+/// its header, a column id that fits, a size inside the row). Its type byte
+/// follows the data.
+#[inline(always)]
+fn cell_extent(row: &[u8], p: usize, end: usize) -> std::io::Result<(usize, usize)> {
+    if end - p < COLUMN_OVERHEAD {
+        return Err(truncated_row());
+    }
+    let size = u64::from_le_bytes(row[p..p + 8].try_into().unwrap());
+    let schema_id = u64::from_le_bytes(row[p + 8..p + 16].try_into().unwrap());
+    if schema_id > u64::from(u32::MAX) {
+        return Err(truncated_row());
+    }
+    match usize::try_from(size).ok().filter(|s| *s <= end - p - COLUMN_OVERHEAD) {
+        Some(size) => Ok((p + 16, size)),
+        None => Err(truncated_row()),
+    }
+}
+
+/// Whether any cell of the serialized `rows` has a type byte `wanted` says
+/// yes to, read off the cell headers alone; `None` when the rows cannot be
+/// read. For a reader that asks only what types an answer holds.
+pub fn any_cell_type(rows: &[u8], mut wanted: impl FnMut(u8) -> bool) -> Option<bool> {
+    let mut at = 0usize;
+    while at < rows.len() {
+        let row = &rows[at..];
+        let end = row_end(row).ok()?;
+        let mut p = ROW_LEN_HEADER;
+        while p < end {
+            let (data_at, size) = cell_extent(row, p, end).ok()?;
+            if wanted(row[data_at + size]) {
+                return Some(true);
+            }
+            p = data_at + size + 1;
+        }
+        at += end;
+    }
+    Some(false)
+}
+
 /// What a serialized row is deduplicated by when some of its columns hold
 /// documents: each cell's id, type and bytes, as comparing the rows' bytes
 /// would see them, except that a document cell — one typed `jsonb`, or one
