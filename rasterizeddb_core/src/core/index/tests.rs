@@ -7,6 +7,7 @@
 //! module exists to prevent.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use super::*;
 use crate::core::filter::SargOp;
@@ -429,6 +430,125 @@ fn a_broad_whole_key_loses_to_a_narrow_range() {
     let key = by_s.key_of(|_| Some(&b"paid"[..])).unwrap();
     assert!(!by_s.lookup_eq(&key, &mut out, 100));
     assert!(out.is_empty(), "{} slots copied before the cap was checked", out.len());
+}
+
+/// Two integer columns, each with its own B-tree, over `rows` slots:
+/// column 0 is `slot % groups`, column 3 is the slot (see `two_fields`).
+fn two_ranged(rows: u64, groups: u64) -> (TableIndexes, Vec<SchemaField>, Arc<LiveIndex>, Arc<LiveIndex>) {
+    let two_fields = vec![
+        SchemaField::new("g".into(), DbType::I64, 8, 0, 0, false),
+        SchemaField::new("t".into(), DbType::I64, 8, 8, 3, false),
+    ];
+    let make = |name: &str, column: u32| {
+        Arc::new(LiveIndex::new(
+            IndexDecl { name: name.into(), method: Method::BTree, unique: false, columns: vec![column], is_deleted: false },
+            vec![(column, DbType::I64)],
+            false,
+        ))
+    };
+    let (by_g, by_t) = (make("g", 0), make("t", 3));
+    let ticket = test_mint();
+    let proof = Proof::from(&ticket);
+    for slot in 0..rows {
+        let g = ((slot % groups) as i64).to_le_bytes();
+        let t = (slot as i64).to_le_bytes();
+        by_g.insert(proof, slot, by_g.key_of(|_| Some(&g[..])));
+        by_t.insert(proof, slot, by_t.key_of(|_| Some(&t[..])));
+    }
+    (TableIndexes::new(vec![by_g.clone(), by_t.clone()]), two_fields, by_g, by_t)
+}
+
+fn int_pred(wo: u32, op: SargOp, v: i64) -> MaskExpr {
+    MaskExpr::Pred(SargPredicate { write_order: wo, op, value: v.to_le_bytes().to_vec() })
+}
+
+/// `g < 50 AND t < 2000` over 40,000 rows of 1,000 groups: the `g` range
+/// lists 2,000 slots and the `t` range 2,000, and a hundred are in both.
+/// Each range leaves most of its index out, so the one not read as the
+/// answer narrows it: the candidates are the hundred, not two thousand.
+#[test]
+fn a_second_range_narrows_the_first() {
+    let _switch = estimate::SWITCH_IN_TEST.lock();
+    let (indexes, fields, ..) = two_ranged(40_000, 1_000);
+    let clause = MaskExpr::And(vec![int_pred(0, SargOp::Lt, 50), int_pred(3, SargOp::Lt, 2_000)]);
+    let want: Vec<u64> = (0..2_000u64).filter(|s| s % 1_000 < 50).collect();
+    let before = estimate::INTERSECTED.load(Ordering::Relaxed);
+    assert_eq!(indexes.plan(&clause, &fields, 5_000), Some(want.clone()));
+    assert!(estimate::INTERSECTED.load(Ordering::Relaxed) > before, "the second range was not used");
+    // A slot one index could not key may hold anything under it: kept, when
+    // the other index lists it.
+    let ticket = test_mint();
+    indexes.list[0].insert(Proof::from(&ticket), 1_999, None);
+    let mut with_unkeyed = want.clone();
+    with_unkeyed.push(1_999);
+    with_unkeyed.sort_unstable();
+    assert_eq!(indexes.plan(&clause, &fields, 5_000), Some(with_unkeyed));
+    // A range over most of its index is not read to narrow anything: the
+    // answer is the short range as it is.
+    let broad = MaskExpr::And(vec![int_pred(0, SargOp::Lt, 50), int_pred(3, SargOp::Lt, 30_000)]);
+    let got = indexes.plan(&broad, &fields, 5_000).unwrap();
+    assert_eq!(got.len(), 2_001, "the 2,000 under g < 50 and the unkeyed slot");
+}
+
+/// The same choice with estimates off and on: the lists differ only by
+/// what the second range took out, and both hold every match.
+#[test]
+fn estimates_change_the_cost_not_the_matches() {
+    let _switch = estimate::SWITCH_IN_TEST.lock();
+    let (indexes, fields, ..) = two_ranged(30_000, 300);
+    let mut r = Rng(0x5eed_1234);
+    for round in 0..400 {
+        let (g_lo, t_lo) = (r.below(300) as i64, r.below(30_000) as i64);
+        let (g_len, t_len) = (1 + r.below(if round % 2 == 0 { 20 } else { 300 }) as i64, 1 + r.below(if round % 3 == 0 { 500 } else { 30_000 }) as i64);
+        let clause = MaskExpr::And(vec![
+            int_pred(0, SargOp::Ge, g_lo),
+            int_pred(0, SargOp::Lt, g_lo + g_len),
+            int_pred(3, SargOp::Ge, t_lo),
+            int_pred(3, SargOp::Lt, t_lo + t_len),
+        ]);
+        let matches: Vec<u64> = (0..30_000u64)
+            .filter(|s| {
+                let (g, t) = ((s % 300) as i64, *s as i64);
+                g >= g_lo && g < g_lo + g_len && t >= t_lo && t < t_lo + t_len
+            })
+            .collect();
+        for on in [true, false] {
+            estimate::set_enabled(on);
+            let got = indexes.plan(&clause, &fields, 30_000 / 8);
+            estimate::set_enabled(true);
+            if let Some(got) = got {
+                assert!(matches.iter().all(|m| got.binary_search(m).is_ok()), "round {round}, estimates {on}: a match is missing");
+            }
+        }
+    }
+}
+
+/// Of two ranges, the one estimated shorter is read, and the other is not
+/// read at all when it is far longer: the index order no longer decides
+/// what the first read costs.
+#[test]
+fn the_longer_range_is_not_read() {
+    let _switch = estimate::SWITCH_IN_TEST.lock();
+    let (indexes, fields, ..) = two_ranged(40_000, 1_000);
+    // `g` listed first: 36,000 slots under g < 900; three under t < 3.
+    let clause = MaskExpr::And(vec![int_pred(0, SargOp::Lt, 900), int_pred(3, SargOp::Lt, 3)]);
+    let before = estimate::SKIPPED.load(Ordering::Relaxed);
+    assert_eq!(indexes.plan(&clause, &fields, 5_000), Some(vec![0, 1, 2]));
+    assert!(estimate::SKIPPED.load(Ordering::Relaxed) > before, "the long range was read");
+    // What the indexes would give, without reading them.
+    let preds: Vec<SargPredicate> = [(0u32, SargOp::Lt, 900i64), (3, SargOp::Lt, 3)]
+        .iter()
+        .map(|(wo, op, v)| SargPredicate { write_order: *wo, op: *op, value: v.to_le_bytes().to_vec() })
+        .collect();
+    let refs: Vec<&SargPredicate> = preds.iter().collect();
+    assert_eq!(indexes.estimate_conjunction(&refs, &fields), Some(3));
+    let only_g: Vec<&SargPredicate> = preds.iter().take(1).collect();
+    let estimate = indexes.estimate_conjunction(&only_g, &fields).unwrap();
+    // Within two buckets, of eight keys of forty slots each.
+    assert!(estimate.abs_diff(36_000) <= 640, "{estimate}");
+    // A whole key is counted, not estimated.
+    let key = SargPredicate { write_order: 0, op: SargOp::Eq, value: 7i64.to_le_bytes().to_vec() };
+    assert_eq!(indexes.estimate_conjunction(&[&key], &fields), Some(40));
 }
 
 /// A posting list stays sorted and distinct whatever order slots arrive in,

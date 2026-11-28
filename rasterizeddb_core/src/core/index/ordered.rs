@@ -143,7 +143,15 @@ pub struct OrderedPlan {
     /// index under a clause that names other columns reads rows the clause
     /// says nothing about.
     pub narrowed: bool,
+    /// The columns whose predicates the range was made of: those fixed in
+    /// front of the ordered one, and the ordered one.
+    consumed: Vec<u32>,
 }
+
+/// Walks chosen, and declined, by comparing estimates (`estimate`) where a
+/// fixed threshold used to decide. For tests and diagnostics.
+pub static ESTIMATE_WALKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ESTIMATE_DECLINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The slots under the first keys of a plan's range.
 pub struct Window {
@@ -256,10 +264,35 @@ impl TableIndexes {
                     hi: range.hi,
                     ordered_len,
                     whole_clause: !unread,
+                    consumed: index.columns[..=k].iter().map(|(wo, _)| *wo).collect(),
                 },
             ));
         }
         best.map(|(_, plan)| plan)
+    }
+
+    /// About how many rows the rest of the clause admits over the whole
+    /// table: the predicates of its conjunction that `plan`'s range was not
+    /// made of, as the indexes over their columns estimate them
+    /// ([`TableIndexes::estimate_conjunction`]). `None` when no index is
+    /// over any of them, or none can say.
+    ///
+    /// With the size of the walk's range, this is what says whether the
+    /// first `n` matches are better found by walking in order (they are
+    /// about `n` times the table over this many rows into the walk, were
+    /// they spread evenly) or by fetching these rows and sorting them.
+    pub fn estimate_residual(&self, expr: Option<&MaskExpr>, fields: &[SchemaField], plan: &OrderedPlan) -> Option<u64> {
+        fn conjuncts<'e>(expr: &'e MaskExpr, preds: &mut Vec<&'e SargPredicate>) {
+            match expr {
+                MaskExpr::Pred(p) => preds.push(p),
+                MaskExpr::And(children) => children.iter().for_each(|c| conjuncts(c, preds)),
+                MaskExpr::All | MaskExpr::Or(_) => {}
+            }
+        }
+        let mut preds = Vec::new();
+        conjuncts(expr?, &mut preds);
+        preds.retain(|p| !plan.consumed.contains(&p.write_order));
+        self.estimate_conjunction(&preds, fields)
     }
 }
 
@@ -326,6 +359,19 @@ fn bounds_of_disjunctions(expr: &MaskExpr, column: u32, ty: &DbType) -> Vec<Sarg
 }
 
 impl OrderedPlan {
+    /// About how many slots the range lists in all, or `None` when the index
+    /// cannot say ([`LiveIndex::estimate_range`]).
+    pub fn estimate(&self) -> Option<u64> {
+        fn bound(b: &Option<(Vec<u8>, bool)>) -> Bound<&[u8]> {
+            match b {
+                None => Bound::Unbounded,
+                Some((v, true)) => Bound::Included(v.as_slice()),
+                Some((v, false)) => Bound::Excluded(v.as_slice()),
+            }
+        }
+        self.index.estimate_range(bound(&self.lo), bound(&self.hi))
+    }
+
     /// The slots under the first keys of the range, ascending or descending,
     /// one value of the ordered column at a time until at least `want` slots
     /// are held or the range ends. `None` when the index cannot vouch for

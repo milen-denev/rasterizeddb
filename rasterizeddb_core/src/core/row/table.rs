@@ -4791,7 +4791,45 @@ impl<S: StorageIO> Table<S> {
             return Ok(declined(known));
         };
         let mut cap = crate::core::index::candidate_cap(n_slots);
-        if !plan.whole_clause {
+        let mut want = (wanted as usize).saturating_mul(2).max(ordered::FIRST_WINDOW);
+        // The rest of the clause is over columns another index holds, and
+        // both can say how many rows they name: the walk is chosen by
+        // comparing what each plan would read. Were the rows the rest of
+        // the clause admits (`rest` of the table's `n_slots`) spread evenly
+        // through the walk, the `wanted`-th of them is `wanted * n_slots /
+        // rest` rows in; the ordinary plan fetches the shorter of the two
+        // lists and sorts it.
+        //
+        // A window is read whole, so the walk's first is its expected
+        // length and a margin, not more: evenly spread is the hope, and
+        // how far short of it a walk falls shrinks with the rows wanted
+        // (one row wanted is found within three times the expected length
+        // nineteen times in twenty; a hundred within a fifth more). The
+        // walk is tried when half as much again is still less than the
+        // ordinary plan reads. Where the hope fails (every row the rest
+        // admits at the far end of the walk) the windows stop growing at
+        // half of what that plan reads, so the walks given up on cost it
+        // about a sixth more.
+        let estimated = match (plan.whole_clause, plan.estimate()) {
+            (false, Some(range)) => indexes.estimate_residual(expr.as_ref(), fields, &plan).map(|rest| (range, rest)),
+            _ => None,
+        };
+        if let Some((range, rest)) = estimated {
+            let sorted = rest.min(range);
+            let walked = match rest {
+                0 => u64::MAX,
+                rest => ((wanted as u128 * n_slots as u128 / rest as u128).min(range as u128)) as u64,
+            };
+            let margin = 1.0 + 2.0 / (wanted as f64).sqrt();
+            let first = if walked == u64::MAX { u64::MAX } else { (walked as f64 * margin).ceil() as u64 };
+            if first.saturating_add(first / 2) > sorted {
+                ordered::ESTIMATE_DECLINED.fetch_add(1, AtomicOrdering::Relaxed);
+                return Ok(declined(known));
+            }
+            ordered::ESTIMATE_WALKED.fetch_add(1, AtomicOrdering::Relaxed);
+            want = want.max(first as usize);
+            cap = cap.min(((sorted / 2) as usize).max(want));
+        } else if !plan.whole_clause {
             // Another index may name the rows outright (`tag = 5 ORDER BY id`):
             // then its few candidates beat any walk of this one.
             let found = self.candidates_for(d, query, limit).await;
@@ -4811,7 +4849,6 @@ impl<S: StorageIO> Table<S> {
                 None => {}
             }
         }
-        let mut want = (wanted as usize).saturating_mul(2).max(ordered::FIRST_WINDOW);
         loop {
             if want > cap {
                 return Ok(declined(known));
