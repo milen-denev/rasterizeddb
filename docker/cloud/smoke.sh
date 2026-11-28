@@ -195,6 +195,65 @@ wait
 check "  ...the transaction committed where it began" bash -c "grep -q COMMIT $T.ngl"
 check "  ...and the client's next statement reconnected, once the route opened" bash -c "grep -q after $T.ngl"
 
+# --- backups, sold per database ------------------------------------------------
+# Until something holds, at most $2 seconds: a check that waits on real state.
+until_ok() { local t=$1; shift; local i; for ((i = 0; i < t * 2; i++)); do "$@" >/dev/null 2>&1 && return 0; sleep 0.5; done; "$@"; }
+snapshots() { ./api.sh GET /v1/shards/$1/backups | jq '[.rows[] | select(.kind == "snapshot")] | length'; }
+ship_log() { ./api.sh POST /v1/shards/$1/backup '{"kind": "wal"}' >/dev/null; }
+check "backup: shard 1 backs up to the store" bash -c "./api.sh GET /v1/shards/1/backup | jq -e '[.rows[] | select(.metric == \"configured\")][0].value == true'"
+before=$(snapshots 1)
+check "backup: acme has no backup add-on, so a past point is refused" bash -c \
+  "./api.sh POST /v1/shards/1/tenants/acme/restore '{\"name\": \"acme_x\", \"at\": \"2026-01-01T00:00:00Z\"}' 2>&1 | grep -q 'backup add-on'"
+check "backup: a copy of now needs no add-on" bash -c "./api.sh POST /v1/shards/1/tenants/acme/restore '{\"name\": \"acme_now\"}' | jq -e '.database == \"acme_now\"' && ./api.sh DELETE /v1/shards/1/tenants/acme_now >/dev/null"
+check "backup: the add-on switched on for acme" api PATCH /v1/shards/1/tenants/acme '{"features": {"backup": true, "ha": true}}'
+ship_log 1
+check "  ...a snapshot follows at once (its first restore point)" until_ok 90 bash -c "[ \"\$($(declare -f snapshots); snapshots 1)\" -gt $before ]"
+
+# --- point-in-time restore of one database ----------------------------------
+check "pitr: row 1, then the log shipped" bash -c "$(declare -f as); port=$port; as $A $APW acme 'CREATE TABLE pit (id INT PRIMARY KEY)' >/dev/null; as $A $APW acme 'INSERT INTO pit VALUES (1)' && $(declare -f ship_log); ship_log 1"
+sleep 2
+T=$(date -u +%FT%TZ)
+sleep 2
+check "pitr: row 2 after the point, shipped too" bash -c "$(declare -f as); port=$port; as $A $APW acme 'INSERT INTO pit VALUES (2)' && $(declare -f ship_log); ship_log 1"
+check "pitr: acme restored as it was at the point, into acme_t" bash -c "./api.sh POST /v1/shards/1/tenants/acme/restore '{\"name\": \"acme_t\", \"at\": \"$T\"}' | jq -e '.database == \"acme_t\"'"
+check "  ...hosted and routed like a new database" bash -c "./api.sh PUT '/v1/shards/1/hosted/acme_t/*' >/dev/null && ./api.sh PUT '/v1/shards/1/routes/acme_t/*' '{\"state\": \"open\"}' >/dev/null"
+check "  ...its owner logs in with the password it had then, and sees row 1 only" bash -c "$(declare -f as); port=$port; [ \"\$(as $A $APW acme_t 'SELECT count(*) FROM pit')\" = 1 ]"
+check "  ...acme itself is untouched" bash -c "$(declare -f as); port=$port; [ \"\$(as $A $APW acme 'SELECT count(*) FROM pit')\" = 2 ]"
+
+# --- a standby on another shard, then a failover --------------------------------
+standby_state() { on_shard 0 postgres "SHOW STANDBY STATUS" | awk -F'|' '$1 == "acme" { print $3 }'; }
+standby_caught_up() { on_shard 0 postgres "SHOW STANDBY STATUS" | awk -F'|' '$1 == "acme" && $3 == "following" && $4 == $5 { ok = 1 } END { exit !ok }'; }
+check "standby: shard 0 follows acme from shard 1's log" bash -c "$(declare -f on_shard); OPERATOR_PW='$OPERATOR_PW' on_shard 0 postgres \"STANDBY FOLLOW DATABASE acme FROM S3 PREFIX 'shard1/'\""
+check "  ...seeded and following" until_ok 90 bash -c "$(declare -f on_shard standby_state); OPERATOR_PW='$OPERATOR_PW'; [ \"\$(standby_state)\" = following ]"
+check "standby: a table made, written and renamed on the primary" bash -c \
+  "$(declare -f as); port=$port; as $A $APW acme 'CREATE TABLE ren (id INT PRIMARY KEY, v TEXT)' && as $A $APW acme \"INSERT INTO ren VALUES (1, 'kept')\" && as $A $APW acme 'ALTER TABLE ren RENAME TO renamed' && $(declare -f ship_log); ship_log 1"
+check "  ...the standby catches up" until_ok 90 bash -c "$(declare -f on_shard standby_caught_up); OPERATOR_PW='$OPERATOR_PW' standby_caught_up"
+check "failover: acme's route on shard 1 paused and drained" bash -c "./api.sh PUT '/v1/shards/1/routes/acme/*' '{\"state\": \"paused\", \"drain_secs\": 20}' | jq -e '.drained'"
+check "  ...the standby promoted on shard 0" bash -c "$(declare -f on_shard); OPERATOR_PW='$OPERATOR_PW' on_shard 0 postgres 'STANDBY PROMOTE DATABASE acme' | grep -q promoted"
+check "  ...its record adopted from shard 1 (limits and features follow)" bash -c \
+  "./api.sh POST /v1/shards/0/tenants/acme/adopt '{\"from\": 1}' | jq -e '.connections == 20 and (.features | index(\"backup\")) and (.features | index(\"kv\"))'"
+check "  ...hosted and routed on shard 0, unhosted on shard 1" bash -c \
+  "./api.sh PUT '/v1/shards/0/hosted/acme/*' >/dev/null && ./api.sh PUT '/v1/shards/0/routes/acme/*' '{\"state\": \"open\"}' >/dev/null && ./api.sh DELETE '/v1/shards/1/hosted/acme/*' >/dev/null"
+check "  ...acme logs in as before and has every row, the renamed table too" bash -c \
+  "$(declare -f as); port=$port; [ \"\$(as $A $APW acme 'SELECT count(*) FROM pit')\" = 2 ] && [ \"\$(as $A $APW acme 'SELECT v FROM renamed')\" = kept ] && ! as $A $APW acme 'SELECT 1 FROM ren' 2>/dev/null"
+check "  ...and writes land on shard 0" bash -c \
+  "$(declare -f as on_shard); port=$port; OPERATOR_PW='$OPERATOR_PW'; as $A $APW acme 'INSERT INTO pit VALUES (3)' && [ \"\$(on_shard 0 acme 'SELECT count(*) FROM pit')\" = 3 ]"
+check "  ...the old copy on shard 1 dropped" api DELETE /v1/shards/1/tenants/acme
+
+# --- admission: dedicated and shared shards ------------------------------------
+check "admission: shard 0 locked to acme (a dedicated shard)" bash -c "$(declare -f on_shard); OPERATOR_PW='$OPERATOR_PW' on_shard 0 postgres 'ALTER SHARD SET ADMISSION LOCKED (acme)' | grep -q locked"
+check "  ...another customer is refused there" bash -c \
+  "./api.sh POST /v1/shards/0/tenants '{\"name\": \"intruder\", \"owner\": \"intruder_admin\", \"password\": \"intruder-pass-123\"}' 2>&1 | grep -q locked"
+check "  ...acme keeps working" bash -c "$(declare -f as); port=$port; [ \"\$(as $A $APW acme 'SELECT count(*) FROM pit')\" = 3 ]"
+check "admission: shard 2 shared, room for 1 GB of reserved storage" bash -c "$(declare -f on_shard); OPERATOR_PW='$OPERATOR_PW' on_shard 2 postgres \"ALTER SHARD SET ADMISSION OPEN CAPACITY (storage = '1GB', connections = 100)\" | grep -q open"
+check "  ...a database asking for 2 GB is refused" bash -c \
+  "./api.sh POST /v1/shards/2/tenants '{\"name\": \"big\", \"owner\": \"big_admin\", \"password\": \"big-password-123\", \"limits\": {\"connections\": 5, \"storage\": \"2GB\"}}' 2>&1 | grep -q 'no room'"
+check "  ...one asking for no storage limit is refused (it reserves nothing)" bash -c \
+  "./api.sh POST /v1/shards/2/tenants '{\"name\": \"nolimit\", \"owner\": \"nl_admin\", \"password\": \"nolimit-pass-123\"}' 2>&1 | grep -q 'needs a storage limit'"
+check "  ...one that fits is taken" bash -c \
+  "./api.sh POST /v1/shards/2/tenants '{\"name\": \"small\", \"owner\": \"small_admin\", \"password\": \"small-password-1\", \"limits\": {\"connections\": 5, \"storage\": \"512MB\"}}' | jq -e '.database == \"small\"' && ./api.sh DELETE /v1/shards/2/tenants/small >/dev/null"
+check "admission: both shards opened again" bash -c "$(declare -f on_shard); OPERATOR_PW='$OPERATOR_PW'; on_shard 0 postgres 'ALTER SHARD SET ADMISSION OPEN' >/dev/null && on_shard 2 postgres 'ALTER SHARD SET ADMISSION OPEN' >/dev/null"
+
 # --- removal -------------------------------------------------------------------
 check "API: globex paused and drained" bash -c "./api.sh PUT '/v1/shards/2/routes/globex/*' '{\"state\": \"paused\", \"drain_secs\": 10}' | jq -e '.drained'"
 check "  ...its tenant dropped" api DELETE /v1/shards/2/tenants/globex
