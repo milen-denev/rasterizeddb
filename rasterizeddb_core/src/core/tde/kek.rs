@@ -356,13 +356,13 @@ impl HttpKek {
         Ok(Arc::new(config))
     }
 
-    /// One POST, answered by a JSON object.
-    fn call(&self, op: &str, body: &serde_json::Value) -> Result<serde_json::Value, KekError> {
+    /// One POST of `payload` (a JSON object, wiped after), answered by the
+    /// JSON body it returns (wiped when the caller drops it).
+    fn call(&self, op: &str, payload: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>, KekError> {
         crate::core::policy_hooks::tenancy()
             .may_connect(&self.host, self.port)
             .map_err(KekError::Invalid)?;
         let token = self.token()?;
-        let payload = Zeroizing::new(serde_json::to_vec(body).expect("JSON"));
         let mut request = Zeroizing::new(Vec::with_capacity(512 + payload.len()));
         let authority = if (self.tls && self.port == 443) || (!self.tls && self.port == 80) {
             self.host.clone()
@@ -410,8 +410,7 @@ impl HttpKek {
         let response = Zeroizing::new(response);
         let (status, body) = parse_response(&response).map_err(KekError::Unavailable)?;
         match status {
-            200 => serde_json::from_slice(&body)
-                .map_err(|e| KekError::Unavailable(format!("the key service answered no JSON: {e}"))),
+            200 => Ok(body),
             401 | 403 | 404 => Err(KekError::Denied(format!("the key service answered {status} to {op}"))),
             _ => Err(KekError::Unavailable(format!("the key service answered {status} to {op}"))),
         }
@@ -493,6 +492,11 @@ fn parse_response(raw: &[u8]) -> Result<(u16, Zeroizing<Vec<u8>>), String> {
     Ok((status, Zeroizing::new(body)))
 }
 
+/// `text` as a JSON string literal (an id or a context: nothing secret).
+fn json_string(text: &str) -> String {
+    serde_json::to_string(text).expect("a string serializes")
+}
+
 fn b64() -> base64::engine::GeneralPurpose {
     base64::engine::general_purpose::STANDARD
 }
@@ -512,13 +516,25 @@ impl Kek for HttpKek {
     fn wrap(&self, key: &[u8; 32], context: &str) -> Result<Vec<u8>, KekError> {
         use base64::Engine;
         let plaintext = Zeroizing::new(b64().encode(key));
-        let answer = self.call(
-            "wrap",
-            &serde_json::json!({ "key_id": self.key_id, "context": context, "plaintext": plaintext.as_str() }),
-        )?;
-        let text = answer
-            .get("ciphertext")
-            .and_then(|v| v.as_str())
+        // Written by hand into a buffer that is wiped: a `serde_json::Value`
+        // would keep a copy of the key it never wipes.
+        let mut payload = Zeroizing::new(Vec::with_capacity(160));
+        payload.extend_from_slice(b"{\"key_id\":");
+        payload.extend_from_slice(json_string(&self.key_id).as_bytes());
+        payload.extend_from_slice(b",\"context\":");
+        payload.extend_from_slice(json_string(context).as_bytes());
+        payload.extend_from_slice(b",\"plaintext\":\"");
+        payload.extend_from_slice(plaintext.as_bytes());
+        payload.extend_from_slice(b"\"}");
+        let answer = self.call("wrap", payload)?;
+        #[derive(serde::Deserialize)]
+        struct Wrapped {
+            ciphertext: Option<String>,
+        }
+        let parsed: Wrapped = serde_json::from_slice(&answer)
+            .map_err(|e| KekError::Unavailable(format!("the key service answered no JSON: {e}")))?;
+        let text = parsed
+            .ciphertext
             .ok_or_else(|| KekError::Unavailable("the key service's wrap answer has no ciphertext".into()))?;
         let wrapped = b64()
             .decode(text)
@@ -531,16 +547,27 @@ impl Kek for HttpKek {
 
     fn unwrap(&self, wrapped: &[u8], context: &str) -> Result<DataKey, KekError> {
         use base64::Engine;
-        let answer = self.call(
-            "unwrap",
-            &serde_json::json!({ "key_id": self.key_id, "context": context, "ciphertext": b64().encode(wrapped) }),
-        )?;
+        let payload = Zeroizing::new(
+            format!(
+                "{{\"key_id\":{},\"context\":{},\"ciphertext\":\"{}\"}}",
+                json_string(&self.key_id),
+                json_string(context),
+                b64().encode(wrapped)
+            )
+            .into_bytes(),
+        );
+        let answer = self.call("unwrap", payload)?;
+        // Into a field wiped as soon as it is read: no `Value` keeps a copy.
+        #[derive(serde::Deserialize)]
+        struct Unwrapped {
+            plaintext: Option<String>,
+        }
+        let parsed: Unwrapped = serde_json::from_slice(&answer)
+            .map_err(|e| KekError::Unavailable(format!("the key service answered no JSON: {e}")))?;
         let text = Zeroizing::new(
-            answer
-                .get("plaintext")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| KekError::Unavailable("the key service's unwrap answer has no plaintext".into()))?
-                .to_string(),
+            parsed
+                .plaintext
+                .ok_or_else(|| KekError::Unavailable("the key service's unwrap answer has no plaintext".into()))?,
         );
         let plain = Zeroizing::new(
             b64()

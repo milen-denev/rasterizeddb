@@ -418,3 +418,92 @@ async fn tde_fscrypt_a_backup_is_sealed_and_restores_only_with_the_key() {
     drop(service);
     close(catalog, &root).await;
 }
+
+/// A power cut anywhere in a write of a customer-controlled database, through
+/// the repo's recorder (`core::power_loss`): every image, of every cut, of
+/// every seed (each keeping or dropping the unsynced 4 KiB pages and
+/// directory operations differently), opens and holds the write whole or not
+/// at all. The recorder reads the files through the encrypted directory, as
+/// the kernel serves them; fscrypt encrypts whole 4 KiB blocks, the same
+/// granularity the recorder tears at, so this is the crash model an
+/// encrypted disk has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tde_fscrypt_a_power_cut_mid_write_leaves_the_write_whole_or_absent() {
+    use crate::core::power_loss::failpoint;
+    use crate::core::power_loss::image::{CrashPoint, Recorder};
+    use parking_lot::Mutex;
+    use std::sync::Arc as StdArc;
+
+    let Some(base) = fscrypt_root() else { return };
+    init_globals();
+    let _ = crate::core::processor::concurrent_processor::ENABLE_CACHE.set(false);
+    let keys = tempfile::tempdir().unwrap();
+    let (uri, _) = kek(keys.path());
+    let rec_dir = base.path().join("rec");
+    std::fs::create_dir(&rec_dir).unwrap();
+    let dir = super::create_database_dir(&rec_dir, "db", &uri).unwrap();
+    assert!(matches!(super::fscrypt::policy(&dir).unwrap(), super::fscrypt::Policy::V2(_)));
+    let dir_s = dir.to_string_lossy().into_owned();
+    let exec = |db: Arc<Database>, sql: String| async move {
+        let purpose = recognize_query_purpose(&sql).unwrap();
+        let out = crate::core::rql::executor::execute_with_sync(purpose, db, true).await;
+        assert_ne!(out.first(), Some(&3u8), "{sql}: {}", String::from_utf8_lossy(&out));
+        out
+    };
+    {
+        let db = Arc::new(Database::try_new_named(&dir_s, false, "db").await.unwrap());
+        exec(db.clone(), "CREATE TABLE t (id INT, note STRING)".into()).await;
+        for i in 0..10 {
+            exec(db.clone(), format!("INSERT INTO t (id, note) VALUES ({i}, '{SECRET}')")).await;
+        }
+        db.sync_durable().unwrap();
+        drop(db);
+        crate::core::wal::remove_for(&dir_s);
+    }
+    let db = Arc::new(Database::try_new_named(&dir_s, false, "db").await.unwrap());
+    let rec = Recorder::start(&rec_dir);
+    let sink: StdArc<Mutex<Vec<Result<CrashPoint, String>>>> = StdArc::new(Mutex::new(Vec::new()));
+    let mut guards = Vec::new();
+    for (site, n) in [("sync:wal.log", 3u64), ("sync:file.data", 2), ("sync:dir", 1)] {
+        for nth in 1..=n {
+            let label = format!("{site} #{nth}");
+            guards.push(failpoint::arm(site, &rec_dir, nth, rec.cut_action(label, sink.clone())));
+        }
+    }
+    exec(db.clone(), "INSERT INTO t (id, note) VALUES (100, 'the cut write'), (101, 'the cut write')".into()).await;
+    let fired: u64 = guards.iter().map(|g| g.fired()).sum();
+    drop(guards);
+    sink.lock().push(rec.cut_quiescent("after the INSERT returned"));
+    drop(db);
+    crate::core::wal::remove_for(&dir_s);
+    drop(rec);
+    assert!(fired > 0, "no cut fell inside the write");
+
+    let points: Vec<CrashPoint> = sink.lock().drain(..).filter_map(|p| p.ok()).collect();
+    assert!(points.len() >= 2, "too few cuts: {}", points.len());
+    let img_dir = base.path().join("image");
+    let img = img_dir.join("db");
+    let img_s = img.to_string_lossy().into_owned();
+    let (mut before, mut after) = (0, 0);
+    for point in &points {
+        for seed in 0..3 {
+            point.write_image(seed, &img_dir);
+            let opened = Database::try_new_named(&img_s, false, "db").await;
+            let db = Arc::new(opened.unwrap_or_else(|e| panic!("{} seed {seed}: the image does not open: {e}", point.label)));
+            let n = count(&db, "SELECT * FROM t").await;
+            drop(db);
+            crate::core::wal::remove_for(&img_s);
+            match n {
+                10 => before += 1,
+                12 => after += 1,
+                other => panic!("{} seed {seed}: {other} rows, the write was torn", point.label),
+            }
+            if point.label.starts_with("after the INSERT") {
+                assert_eq!(n, 12, "a returned write is durable");
+            }
+        }
+    }
+    assert!(after > 0);
+    eprintln!("power cut images: {before} without the write, {after} with it");
+    super::forget(&rec_dir, "db");
+}
