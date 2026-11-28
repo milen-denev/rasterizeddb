@@ -7100,12 +7100,14 @@ async fn process_native_request_plain(
     // needs a superuser, as on pgwire (`pgwire::privileged_statement`). Only
     // the role statements above were gated here, so any authenticated user
     // could restore over the database or reconfigure the process.
-    if let Some(verb) = crate::pgwire::privileged_statement(&query)
+    // Asked once: it reads the statement's leading words.
+    let privileged = crate::pgwire::privileged_statement(&query);
+    if let Some(verb) = privileged
         && !native_admin(&context, &principal, session).await
     {
         return error_response(&format!("permission denied: {verb} requires superuser ({principal} is not one)"));
     }
-    if let Some(verb) = crate::pgwire::privileged_statement(&query) {
+    if let Some(verb) = privileged {
         let ctx = crate::core::policy_hooks::SessionContext {
             role: &principal.user,
             database: &context.database.name,

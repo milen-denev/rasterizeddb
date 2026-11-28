@@ -414,6 +414,25 @@ fn select_rows_indirect(
 /// shorter than the hand-off is worth.
 pub(crate) const SORT_OFF_RUNTIME_ROWS: usize = 20_000;
 
+static DIRECT_ROWS_ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+
+fn direct_rows_switch() -> &'static std::sync::atomic::AtomicBool {
+    DIRECT_ROWS_ON.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var("RDB_DIRECT_ROWS").map_or(true, |v| v != "0"))
+    })
+}
+
+#[inline]
+fn direct_rows_on() -> bool {
+    direct_rows_switch().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turns writing a scan's rows straight from the file's bytes
+/// (`RowPointer::try_serialize_into`) on or off for the whole process.
+pub fn set_direct_rows(on: bool) {
+    direct_rows_switch().store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Turns the per-batch yield and the off-worker sort off, so the latency
 /// benchmark can measure what they buy. Test builds only.
 #[cfg(test)]
@@ -1165,6 +1184,7 @@ impl ConcurrentProcessor {
             let tx_rows_clone = tx_rows.as_ref().map(|s| s.clone());
             let tx_bytes_clone = tx_bytes.as_ref().map(|s| s.clone());
             let bytes_mode = tx_bytes_clone.is_some();
+            let direct_rows = direct_rows_on();
             let tx_rp_clone = tx_rp.as_ref().map(|s| s.clone());
             let schema_ref = Arc::clone(&schema_arc);
             let compiled_plan_ref = compiled_plan.as_ref().map(Arc::clone);
@@ -1356,12 +1376,21 @@ impl ConcurrentProcessor {
                                 continue;
                             }
 
-                            if unlikely(
-                                pointer
-                                    .fetch_row_reuse_async(io_rows_ref, scan_fetch, &mut buffer.row)
-                                    .await
-                                    .is_err(),
-                            ) {
+                            // Written to the result straight from the
+                            // file's bytes where that is possible; a row
+                            // the limit turns away is taken back out.
+                            let row_mark = acc_bytes.len();
+                            let direct = bytes_mode
+                                && direct_rows
+                                && pointer.try_serialize_into(io_rows_ref, scan_fetch, &mut acc_bytes);
+                            if !direct
+                                && unlikely(
+                                    pointer
+                                        .fetch_row_reuse_async(io_rows_ref, scan_fetch, &mut buffer.row)
+                                        .await
+                                        .is_err(),
+                                )
+                            {
                                 continue;
                             }
 
@@ -1379,12 +1408,14 @@ impl ConcurrentProcessor {
                                     // papers over this with a final truncate;
                                     // the bytes-mode path cannot).
                                     if unlikely(prev >= limit_val) {
+                                        acc_bytes.truncate(row_mark);
                                         break;
                                     }
                                 }
                             }
 
-                            if likely(bytes_mode) {
+                            if direct {
+                            } else if likely(bytes_mode) {
                                 buffer.row.extend_serialized(&mut acc_bytes);
                             } else if let (Some(_), Some(top)) = (deferred_ref.as_ref(), top_n_ref.as_ref()) {
                                 Self::keep_for_top_n(
@@ -1625,7 +1656,13 @@ impl ConcurrentProcessor {
                                     // extra columns and all, so that is the
                                     // read it is owed.
                                     .or(decided.then_some(query_row_fetch));
-                                if let Some(matched_fetch) = matched_fetch {
+                                let row_mark = acc_bytes.len();
+                                let direct = bytes_mode
+                                    && direct_rows
+                                    && matched_fetch.is_some_and(|fetch| {
+                                        pointer.try_serialize_into(io_rows_ref, fetch, &mut acc_bytes)
+                                    });
+                                if let Some(matched_fetch) = matched_fetch.filter(|_| !direct) {
                                     if let Err(e) = pointer
                                         .fetch_row_reuse_async(
                                             io_rows_ref,
@@ -1653,12 +1690,14 @@ impl ConcurrentProcessor {
                                                 .store(true, std::sync::atomic::Ordering::Relaxed);
                                         }
                                         if unlikely(prev >= limit_val) {
+                                            acc_bytes.truncate(row_mark);
                                             break;
                                         }
                                     }
                                 }
 
-                                if likely(bytes_mode) {
+                                if direct {
+                                } else if likely(bytes_mode) {
                                     buffer.row.extend_serialized(&mut acc_bytes);
                                 } else if let (Some(_), Some(top)) =
                                     (deferred_ref.as_ref(), top_n_ref.as_ref())

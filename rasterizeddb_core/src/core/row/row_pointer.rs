@@ -835,6 +835,12 @@ fn stored_length_word(header: &[u8]) -> u32 {
     u32::from_le_bytes(header[8..12].try_into().unwrap())
 }
 
+/// The length header of a serialized row (`Row::extend_serialized`).
+#[cfg(feature = "enable_long_row")]
+const ROW_LEN_HEADER: usize = 8;
+#[cfg(not(feature = "enable_long_row"))]
+const ROW_LEN_HEADER: usize = 4;
+
 /// A string column's cell in a row: where its bytes start, as an offset from
 /// the row's start (eight bytes), and how many there are (four).
 pub(crate) const STRING_HEADER_BYTES: usize = 12;
@@ -2603,6 +2609,132 @@ impl RowPointer {
         row_reuse.length = self.length;
 
         Ok(())
+    }
+
+    /// Whether this row's cells hold `key`: per column of `key` (a write
+    /// order and the stored bytes it must equal), the cell `row_fetch` names
+    /// for that write order, compared where it lies in the storage's
+    /// resident bytes. Nothing is copied and no buffer is taken.
+    ///
+    /// `None` when that cannot be said this way (bytes not resident, a value
+    /// stored compressed or in the row's tail frame, a column `row_fetch`
+    /// does not name, anything that would be refused): the caller fetches
+    /// the row and compares it.
+    pub fn try_holds_key<S: StorageIO>(&self, io: &S, row_fetch: &RowFetch, key: &[(u32, DbType, &[u8])]) -> Option<bool> {
+        if unlikely(self.deleted) || unlikely(self.check_column_range().is_err()) {
+            return None;
+        }
+        let position = self.position;
+        let row_length = self.length as u64;
+        let mut holds = false;
+        let read = io.try_with_resident(&mut |bytes: &[u8]| {
+            let cell = |at: u64, len: usize| -> Option<&[u8]> {
+                if len == 0 {
+                    return Some(&[]);
+                }
+                let at = usize::try_from(at).ok()?;
+                bytes.get(at..at.checked_add(len)?)
+            };
+            holds = true;
+            for (write_order, _, value) in key {
+                let Some(column) = row_fetch.columns_fetching_data.iter().find(|c| c.schema_id == u64::from(*write_order)) else {
+                    return false;
+                };
+                let at = position + column.column_offset as u64;
+                let data = if column.column_type == DbType::STRING {
+                    let Some(header) = cell(at, STRING_HEADER_BYTES) else { return false };
+                    match string_cell(position, row_length, header) {
+                        Ok(StringCell::Bytes { at, len, frame: false }) => {
+                            let Some(data) = cell(at, len) else { return false };
+                            data
+                        }
+                        _ => return false,
+                    }
+                } else {
+                    let Some(data) = cell(at, column.size as usize) else { return false };
+                    data
+                };
+                holds &= data == *value;
+            }
+            true
+        });
+        read.then_some(holds)
+    }
+
+    /// Appends this row's `row_fetch` columns to `out` in the serialized form
+    /// (`Row::extend_serialized`), read straight from the storage's resident
+    /// bytes: what [`Self::fetch_row_reuse_async`] into a `Row` and then
+    /// serializing that row writes, each value copied once and no buffer
+    /// taken per column.
+    ///
+    /// `false`, with `out` as long as it was, when the row cannot be written
+    /// this way: its bytes are not all resident, a value is stored compressed
+    /// or in the row's tail frame, or anything about it would be refused. The
+    /// caller then fetches it the other way, which also decides the error.
+    pub fn try_serialize_into<S: StorageIO>(&self, io: &S, row_fetch: &RowFetch, out: &mut Vec<u8>) -> bool {
+        if unlikely(self.deleted) || unlikely(self.check_column_range().is_err()) {
+            return false;
+        }
+        let start = out.len();
+        let position = self.position;
+        let row_length = self.length as u64;
+        let written = io.try_with_resident(&mut |bytes: &[u8]| {
+            // A pass repeated after an in-place write starts over.
+            out.truncate(start);
+            // Room for the whole row at once: every value lies inside it.
+            out.reserve(ROW_LEN_HEADER + row_fetch.columns_fetching_data.len() * 17 + row_length as usize);
+            out.extend_from_slice(&[0u8; ROW_LEN_HEADER]);
+            let cell = |at: u64, len: usize| -> Option<&[u8]> {
+                if len == 0 {
+                    return Some(&[]);
+                }
+                let at = usize::try_from(at).ok()?;
+                bytes.get(at..at.checked_add(len)?)
+            };
+            for column in row_fetch.columns_fetching_data.iter() {
+                let at = position + column.column_offset as u64;
+                let (data, type_byte) = if column.column_type == DbType::STRING {
+                    let Some(header) = cell(at, STRING_HEADER_BYTES) else { return false };
+                    match string_cell(position, row_length, header) {
+                        Ok(StringCell::Bytes { at, len, frame: false }) => {
+                            let Some(data) = cell(at, len) else { return false };
+                            (data, DbType::STRING.to_byte())
+                        }
+                        _ => return false,
+                    }
+                } else {
+                    let Some(data) = cell(at, column.size as usize) else { return false };
+                    (data, column.column_type.to_byte())
+                };
+                out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                out.extend_from_slice(&u64::from(crate::core::row::row::schema_id_of(column.schema_id)).to_le_bytes());
+                // The usual widths as a load and a store, not a call.
+                match data.len() {
+                    8 => out.extend_from_slice(&<[u8; 8]>::try_from(data).unwrap()),
+                    1 => out.push(data[0]),
+                    4 => out.extend_from_slice(&<[u8; 4]>::try_from(data).unwrap()),
+                    _ => out.extend_from_slice(data),
+                }
+                out.push(type_byte);
+            }
+            true
+        });
+        if unlikely(!written) {
+            out.truncate(start);
+            return false;
+        }
+        let payload = out.len() - start - ROW_LEN_HEADER;
+        #[cfg(feature = "enable_long_row")]
+        out[start..start + ROW_LEN_HEADER].copy_from_slice(&(payload as u64).to_le_bytes());
+        #[cfg(not(feature = "enable_long_row"))]
+        {
+            let Ok(payload) = u32::try_from(payload) else {
+                out.truncate(start);
+                return false;
+            };
+            out[start..start + ROW_LEN_HEADER].copy_from_slice(&payload.to_le_bytes());
+        }
+        true
     }
 
     /// Writes a row to storage using the given RowWrite payload

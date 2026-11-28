@@ -1345,3 +1345,168 @@ async fn a_join_reads_its_other_side_by_a_long_key_list() {
     }
 }
 
+
+/// A point read whose clause is its key's equalities is answered without a
+/// scan (`Table::point_rows`), and as the scan answers it: for keys that
+/// exist, that do not, that were updated (several versions under one key),
+/// deleted and inserted again, a text key, a two-column key in either order,
+/// a nullable column that is NULL, and a LIMIT. A clause that says more than
+/// the key is not answered so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exact_key_read_answers_as_the_scan_does() {
+    use rasterizeddb_core::core::row::table::{POINT_ROWS, set_point_rows};
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    run(&mut conn, "CREATE TABLE pr (id BIGINT NOT NULL, code TEXT NOT NULL UNIQUE, name TEXT, qty BIGINT, PRIMARY KEY (id))").await;
+    run(&mut conn, "CREATE TABLE pc (a BIGINT NOT NULL, b BIGINT NOT NULL, v BIGINT, PRIMARY KEY (a, b))").await;
+    let values: Vec<String> = (1..=400)
+        .map(|i| format!("({i}, 'c{i:04}', {}, {})", if i % 7 == 0 { "NULL".to_string() } else { format!("'n{i}'") }, if i % 5 == 0 { "NULL".to_string() } else { (i % 13).to_string() }))
+        .collect();
+    run(&mut conn, &format!("INSERT INTO pr VALUES {}", values.join(", "))).await;
+    let values: Vec<String> = (0..300).map(|i| format!("({}, {}, {})", i / 10, i % 10, i)).collect();
+    run(&mut conn, &format!("INSERT INTO pc VALUES {}", values.join(", "))).await;
+    // Versions under one key, a key gone, a key gone and back, a key moved.
+    for round in 0..3 {
+        run(&mut conn, &format!("UPDATE pr SET qty = qty + {round} WHERE id < 40")).await;
+    }
+    run(&mut conn, "DELETE FROM pr WHERE id >= 100 AND id < 120").await;
+    run(&mut conn, "INSERT INTO pr VALUES (105, 'c0105', 'back', 1)").await;
+    run(&mut conn, "UPDATE pr SET id = 1000 + id WHERE id >= 200 AND id < 210").await;
+    run(&mut conn, "UPDATE pc SET v = v + 1 WHERE a = 3").await;
+
+    let mut rng = Rng(0x51ED_270B_19C3_A7D5);
+    let mut answered = 0u64;
+    for round in 0..260 {
+        let id = match round % 6 {
+            0 => 1 + rng.below(40),
+            1 => 100 + rng.below(20),
+            2 => 200 + rng.below(12),
+            3 => 1200 + rng.below(12),
+            4 => 5000 + rng.below(10),
+            _ => 1 + rng.below(400),
+        };
+        let (a, b) = (rng.below(32), rng.below(11));
+        let statements: [(String, bool); 9] = [
+            (format!("SELECT id, code, name, qty FROM pr WHERE id = {id}"), true),
+            (format!("SELECT name FROM pr WHERE id = {id}"), true),
+            (format!("SELECT id FROM pr WHERE id = {id}"), true),
+            (format!("SELECT qty, id FROM pr WHERE code = 'c{:04}'", id % 420), true),
+            (format!("SELECT id, name FROM pr WHERE id = {id} LIMIT 1"), true),
+            (format!("SELECT a, b, v FROM pc WHERE a = {a} AND b = {b}"), true),
+            (format!("SELECT v FROM pc WHERE b = {b} AND a = {a}"), true),
+            // More than the key: the clause is evaluated.
+            (format!("SELECT id, qty FROM pr WHERE id = {id} AND qty > 3"), false),
+            (format!("SELECT v FROM pc WHERE a = {a} AND b = {b} AND v > 100"), false),
+        ];
+        for (sql, exact) in &statements {
+            set_point_rows(false);
+            let scan = simple(&mut conn, sql).await;
+            set_point_rows(true);
+            let before = POINT_ROWS.load(Ordering::Relaxed);
+            let point = simple(&mut conn, sql).await;
+            let took = POINT_ROWS.load(Ordering::Relaxed) - before;
+            assert_eq!(point, scan, "{sql}");
+            if *exact {
+                answered += took;
+            } else {
+                assert_eq!(took, 0, "{sql}: answered without its clause");
+            }
+        }
+    }
+    assert!(answered > 600, "exact key reads answered without a scan: {answered}");
+
+    // The same through a prepared statement, the path a driver takes.
+    for id in [1i64, 7, 35, 105, 110, 203, 1203, 399, 9999] {
+        let mut answers = Vec::new();
+        for on in [false, true] {
+            set_point_rows(on);
+            let rows = sqlx::query("SELECT id, code, name, qty FROM pr WHERE id = $1").bind(id).fetch_all(&mut conn).await.unwrap();
+            answers.push(rows.iter().map(render).collect::<Vec<_>>());
+        }
+        assert_eq!(answers[0], answers[1], "prepared id = {id}");
+    }
+    set_point_rows(true);
+}
+
+/// A result's rows are written straight from the file's bytes
+/// (`RowPointer::try_serialize_into`) and retyped for their NULLs cell by
+/// cell (`row::extend_retyped`), and are the rows the decoding paths give:
+/// with NULLs in every nullable column, empty strings, a sort key that is
+/// not selected, a predicate on a column that is not selected, OFFSET and
+/// LIMIT, and with the statements that still decode their rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_written_from_cells_are_the_decoded_rows() {
+    use rasterizeddb_core::core::processor::concurrent_processor::set_direct_rows;
+    use rasterizeddb_core::core::rql::executor::{ROW_RETRIMS, set_row_retrim};
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    run(&mut conn, "CREATE TABLE rc (id BIGINT NOT NULL, name TEXT, tag TEXT NOT NULL, qty BIGINT, small INTEGER, PRIMARY KEY (id))").await;
+    for chunk in (1..=3000).collect::<Vec<i64>>().chunks(500) {
+        let values: Vec<String> = chunk
+            .iter()
+            .map(|i| {
+                let name = match i % 9 {
+                    0 => "NULL".to_string(),
+                    1 => "''".to_string(),
+                    2 => format!("'{}'", "long ".repeat((i % 40) as usize + 30)),
+                    _ => format!("'name-{i}'"),
+                };
+                let qty = if i % 4 == 0 { "NULL".to_string() } else { (i % 17).to_string() };
+                let small = if i % 6 == 0 { "NULL".to_string() } else { (i % 5).to_string() };
+                format!("({i}, {name}, 't{}', {qty}, {small})", i % 3)
+            })
+            .collect();
+        run(&mut conn, &format!("INSERT INTO rc VALUES {}", values.join(", "))).await;
+    }
+    run(&mut conn, "CREATE INDEX rc_small ON rc (small)").await;
+    run(&mut conn, "UPDATE rc SET name = NULL, qty = 0 WHERE id % 50 = 3").await;
+    run(&mut conn, "DELETE FROM rc WHERE id % 71 = 0").await;
+
+    let mut rng = Rng(0xA5A5_1234_9E37_79B9);
+    let before = ROW_RETRIMS.load(Ordering::Relaxed);
+    for _ in 0..120 {
+        let lo = 1 + rng.below(2900);
+        let hi = lo + 1 + rng.below(300);
+        let columns = rng.pick(&["id, name, tag, qty, small", "name", "qty, id", "small, name, qty", "id", "tag, name", "*"]);
+        let clause = match rng.below(6) {
+            0 => format!("id >= {lo} AND id < {hi}"),
+            1 => format!("id >= {lo} AND id < {hi} AND qty IS NULL"),
+            2 => format!("small = {} AND id < {hi}", rng.below(5)),
+            3 => format!("id >= {lo} AND id < {hi} AND name IS NOT NULL AND qty > 3"),
+            4 => format!("qty = {} AND id >= {lo}", rng.below(17)),
+            _ => format!("id >= {lo} AND id < {hi} AND tag = 't1'"),
+        };
+        let tail = match rng.below(7) {
+            0 => " ORDER BY id".to_string(),
+            1 => format!(" ORDER BY id LIMIT {}", 1 + rng.below(40)),
+            2 => format!(" ORDER BY id LIMIT {} OFFSET {}", 1 + rng.below(40), rng.below(30)),
+            3 => format!(" ORDER BY qty, id OFFSET {}", rng.below(20)),
+            4 => " ORDER BY id DESC".to_string(),
+            _ => String::new(),
+        };
+        let distinct = if rng.below(9) == 0 { "DISTINCT " } else { "" };
+        let sql = format!("SELECT {distinct}{columns} FROM rc WHERE {clause}{tail}");
+        let mut answers = Vec::new();
+        for (direct, retrim) in [(false, false), (true, true), (true, false), (false, true)] {
+            set_direct_rows(direct);
+            set_row_retrim(retrim);
+            let mut got = simple(&mut conn, &sql).await;
+            // Without an order the rows are a set.
+            if !tail.contains("ORDER BY") && let Ok(rows) = got.as_mut() {
+                rows.sort();
+            }
+            answers.push(got);
+        }
+        for other in &answers[1..] {
+            assert_eq!(*other, answers[0], "{sql}");
+        }
+    }
+    set_direct_rows(true);
+    set_row_retrim(true);
+    assert!(ROW_RETRIMS.load(Ordering::Relaxed) > before + 100, "results retyped from their cells");
+    // A NULL is a NULL and an empty string is not, on the cell paths alone.
+    let rows = simple(&mut conn, "SELECT id, name, qty FROM rc WHERE id >= 9 AND id < 13 ORDER BY id").await.unwrap();
+    assert_eq!(rows, vec!["Some(9)|None|Some(9)", "Some(10)|Some(\"\")|Some(10)", "Some(11)|Some(\"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long \")|Some(11)", "Some(12)|Some(\"name-12\")|None"]);
+}
