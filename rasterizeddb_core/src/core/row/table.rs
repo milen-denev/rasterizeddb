@@ -5111,11 +5111,11 @@ impl<S: StorageIO> Table<S> {
     /// id > 0` polled twice over an empty table was then answered by looking
     /// up `id = 0`, for good: no row, however many were inserted.
     pub(crate) fn pins_key_by_equality(&self, where_clause: &str, levels: &[(u32, DbType, &[u8])]) -> bool {
-        use crate::core::filter::sarg::MaskExpr;
-        use crate::core::filter::zonemap::SargOp;
         if self.data().is_err() || levels.is_empty() {
             return false;
         }
+        use crate::core::filter::sarg::MaskExpr;
+        use crate::core::filter::zonemap::SargOp;
         let Ok(tokens) = crate::core::tokenizer::query_tokenizer::try_tokenize(where_clause, &self.schema.fields) else {
             return false;
         };
@@ -6026,6 +6026,122 @@ impl<S: StorageIO> Table<S> {
         )
         .await
         .map(|(bytes, _)| bytes)
+    }
+
+    /// The rows matching `query` among those whose `key_column` holds one of
+    /// `keys`, read through an index over that column: for a join, whose
+    /// scanned relation names the only keys this one's rows can pair on.
+    /// `Ok(None)` when no index lists those rows in few enough to be worth
+    /// it, and the caller scans by `query` alone.
+    ///
+    /// `visibility` is the caller's, taken before this is called, as every
+    /// reader of an index must take it (`index_candidates`). The keys only
+    /// choose which rows are read: each is tested against `query` as any
+    /// scanned row is, and a row whose key is not among `keys` is one the
+    /// join would have dropped. The query cache is neither read nor filled.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn query_row_bytes_among_keys(
+        &self,
+        query: &str,
+        schema_fields: &[SchemaField],
+        query_row_fetch: RowFetch,
+        requested_row_fetch: RowFetch,
+        key_column: &str,
+        keys: &[i128],
+        visibility: Visibility,
+    ) -> Result<Option<Vec<u8>>> {
+        let d = self.data()?;
+        let _gate = self.compaction_gate.read().await;
+        let _read = d.read_guard();
+        let Some(by_keys) = self.join_key_candidates(d, key_column, keys).await else {
+            return Ok(None);
+        };
+        // A long list is narrowed by the clause's own candidates, where an
+        // index or the filter gives any; a shorter one is read as it is:
+        // working those out (a tenth of an index read and sorted, for
+        // `kind = 3`) costs more than the fetches it saves.
+        let candidates = if by_keys.count() <= KEY_LIST_TAKEN_AS_IS || query.trim().is_empty() {
+            by_keys
+        } else {
+            match self.candidates_for(d, query, None).await {
+                Some(own) if own.n_slots() >= by_keys.n_slots() => {
+                    let mut both = (*by_keys).clone();
+                    both.intersect(&own);
+                    Arc::new(both)
+                }
+                _ => by_keys,
+            }
+        };
+        let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone()).await.unwrap();
+        iterator.set_candidates(Some(candidates));
+        let (bytes, _) = self
+            .concurrent_processor
+            .process_into_bytes(
+                &self.cache_scope,
+                query,
+                query_row_fetch,
+                requested_row_fetch,
+                schema_fields,
+                d.io_rows.clone(),
+                &mut iterator,
+                None,
+                None,
+                None,
+                visibility,
+            )
+            .await?;
+        Ok(Some(bytes))
+    }
+
+    /// The slots an index lists under any of `keys` in `key_column`, or
+    /// `None` when no index over the column answers, or the keys are too
+    /// many beside the table for a list of slots to beat a scan.
+    async fn join_key_candidates(&self, d: &TableData<S>, key_column: &str, keys: &[i128]) -> Option<Arc<CandidateBitmap>> {
+        let indexes = d.indexes.as_ref().filter(|i| i.is_ready())?;
+        let field = self.schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(key_column))?;
+        let column = field.write_order as u32;
+        if !indexes.covers(column) {
+            return None;
+        }
+        // Sampled before the index is asked, as in `index_candidates`.
+        let n_slots = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+        let cap = crate::core::index::candidate_cap(n_slots);
+        if keys.len() > cap {
+            return None;
+        }
+        // Each key as the column stores it. One the column's type cannot
+        // hold is in no row.
+        let stored = |key: i128| -> Option<Vec<u8>> {
+            Some(match field.db_type {
+                DbType::I8 => i8::try_from(key).ok()?.to_le_bytes().to_vec(),
+                DbType::I16 => i16::try_from(key).ok()?.to_le_bytes().to_vec(),
+                DbType::I32 => i32::try_from(key).ok()?.to_le_bytes().to_vec(),
+                DbType::I64 => i64::try_from(key).ok()?.to_le_bytes().to_vec(),
+                DbType::U8 => u8::try_from(key).ok()?.to_le_bytes().to_vec(),
+                DbType::U16 => u16::try_from(key).ok()?.to_le_bytes().to_vec(),
+                DbType::U32 => u32::try_from(key).ok()?.to_le_bytes().to_vec(),
+                DbType::U64 => u64::try_from(key).ok()?.to_le_bytes().to_vec(),
+                _ => return None,
+            })
+        };
+        let integer = matches!(
+            field.db_type,
+            DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64
+        );
+        if !integer {
+            return None;
+        }
+        let any: Vec<sarg::MaskExpr> = keys
+            .iter()
+            .filter_map(|key| stored(*key))
+            .map(|value| sarg::MaskExpr::Pred(sarg::SargPredicate { write_order: column, op: crate::core::filter::SargOp::Eq, value }))
+            .collect();
+        let mut slots = match any.len() {
+            0 => Vec::new(),
+            _ => indexes.plan(&sarg::MaskExpr::Or(any), &self.schema.fields, cap)?,
+        };
+        slots.retain(|s| *s < n_slots);
+        Some(Arc::new(CandidateBitmap::sparse(slots, n_slots)))
     }
 
     /// [`Self::query_row_bytes_with_visibility`], also reporting over-fetch
@@ -7862,6 +7978,10 @@ impl Drop for IdsInFlight<'_> {
         self.0.fetch_sub(1, AtomicOrdering::AcqRel);
     }
 }
+
+/// The rows a join's key list names are read as they are up to this many;
+/// past it the relation's own clause is asked for candidates to narrow them.
+const KEY_LIST_TAKEN_AS_IS: u64 = 4096;
 
 /// A filter predicate evaluated over this many slots costs about what one
 /// row fetched and checked does (measured: half an instruction a slot for
