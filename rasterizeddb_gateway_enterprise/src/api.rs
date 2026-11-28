@@ -14,6 +14,8 @@
 //! | GET | `/v1/shards/{id}/tenants/{name}/stats` | one customer at a glance: its limits and features, its database's statistics (`SHOW DATABASE STATS`, size included), its route (state, sessions, sessions in a transaction, pooled shard sessions), its clients' latency, errors and traffic (`client_stats`), and its latest statements (the shard's `SHOW QUERIES`, this database's, newest first, at most 50) |
 //! | POST | `/v1/shards/{id}/tenants/{name}/restore` | `{"name", "at"?: "2026-11-28T10:00:00Z" \| "lsn"?: N \| "snapshot"?: "snap-…"}`: `RESTORE TENANT` — a new tenant `name` on the same shard holding this one as it was then (now, when no point is named; a past point comes out of the shard's backup), with its owner, limits, features, roles and passwords. Not yet routed: host it and put its route as for a new tenant |
 //! | POST | `/v1/shards/{id}/tenants/{name}/password` | `{"password", "role"?}`: a new password for the tenant's owner (or `role`, a role of that database); its sessions stay, its next login needs the new one |
+//! | POST | `/v1/shards/{id}/tenants/{name}/adopt` | `{"from": N}` (the record shard N has for it) or `{"owner", "limits"?, "features"?}`: `ADOPT TENANT` — records a database this shard already holds (a promoted standby, after a failover) as a tenant, making nothing; refused unless the shard holds it |
+//! | GET | `/v1/shards/{id}/databases` | the databases the shard holds (`SHOW DATABASES`), tenant or not |
 //! | GET | `/v1/clients` | `SHOW CLIENT STATS` as JSON (feature `client_stats`) |
 //!
 //! **Editing a route touches that route only.** Its open sessions end once
@@ -146,6 +148,12 @@ fn limits_clause(v: &Value) -> Result<String, String> {
     Ok(format!("({})", parts.join(", ")))
 }
 
+/// Every feature a shard's gate knows (rasterizeddb_enterprise::gate::
+/// FEATURES; this crate does not depend on it, so the list is kept here
+/// and the shard refuses a name it does not know). Adopting a tenant pins
+/// each, so the new shard's defaults change none of them.
+const FEATURE_NAMES: &[&str] = &["branching", "kv", "ledger", "vault", "broker", "import", "listen_notify", "roles", "backup", "ha"];
+
 /// `{"kv": false, "branching": true, "roles": null}` as `(kv = off, …)`.
 fn features_clause(v: &Value) -> Result<String, String> {
     let Value::Object(m) = v else { return Err("features is an object".to_string()) };
@@ -273,6 +281,76 @@ impl EnterpriseApi {
         match self.show_tenant(ctx, shard, name).await {
             Ok(Some(t)) => (201, t),
             _ => (201, json!({ "database": name, "shard": shard, "restored_from": src })),
+        }
+    }
+
+    /// The databases shard `shard` holds, by name.
+    async fn databases_on(&self, ctx: &ApiContext, shard: u32) -> Result<Vec<String>, String> {
+        let rows = self.tenant_statements(ctx, shard, &["SHOW DATABASES".to_string()]).await?;
+        Ok(rows.1.iter().filter_map(|r| r.first().cloned().flatten()).collect())
+    }
+
+    async fn adopt_tenant(&self, ctx: &ApiContext, shard: u32, name: &str, body: &Value) -> Reply {
+        let usage = "the body is {\"from\": N} or {\"owner\", \"limits\"?, \"features\"?}";
+        if !plain_name(name) || name == self.operator_database {
+            return (400, json!({ "error": "a tenant name is letters, digits and _, starting with a letter, at most 63 bytes" }));
+        }
+        // The record: shard `from`'s, as it stands, or the one given.
+        let (owner, limits, features) = match body.get("from").and_then(Value::as_u64) {
+            Some(from) => {
+                let Ok(from) = u32::try_from(from) else { return (400, json!({ "error": usage })) };
+                match self.show_tenant(ctx, from, name).await {
+                    Ok(Some(t)) => {
+                        let owner = t.get("owner").and_then(Value::as_str).unwrap_or("").to_string();
+                        let n = |k: &str| t.get(k).and_then(Value::as_u64);
+                        let mut l = serde_json::Map::new();
+                        if let Some(c) = n("connections") {
+                            l.insert("connections".into(), c.into());
+                        }
+                        if let Some(b) = n("max_bytes") {
+                            l.insert("storage".into(), format!("{b}B").into());
+                        }
+                        if let Some(ms) = n("statement_timeout_ms") {
+                            l.insert("statement_timeout".into(), format!("{ms}ms").into());
+                        }
+                        // The features in force there, every one pinned, so
+                        // this shard's defaults change nothing of them.
+                        let on: Vec<String> = t.get("features").and_then(Value::as_array).map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                        let f: serde_json::Map<String, Value> = FEATURE_NAMES.iter().map(|x| (x.to_string(), Value::Bool(on.iter().any(|o| o == x)))).collect();
+                        (owner, Value::Object(l), Value::Object(f))
+                    }
+                    Ok(None) => return (404, json!({ "error": format!("shard {from} has no tenant {name} to copy the record from") })),
+                    Err(e) => return (502, json!({ "error": format!("shard {from} did not answer ({e}): give the record instead, {{\"owner\", \"limits\", \"features\"}}") })),
+                }
+            }
+            None => match body.get("owner").and_then(Value::as_str) {
+                Some(o) => (o.to_string(), body.get("limits").cloned().unwrap_or(json!({})), body.get("features").cloned().unwrap_or(json!({}))),
+                None => return (400, json!({ "error": usage })),
+            },
+        };
+        if !plain_name(&owner) {
+            return (400, json!({ "error": "the record names no usable owner" }));
+        }
+        match self.databases_on(ctx, shard).await {
+            Ok(dbs) if dbs.iter().any(|d| d == name) => {}
+            Ok(_) => return (404, json!({ "error": format!("shard {shard} does not hold a database {name}: nothing to adopt") })),
+            Err(e) => return (502, json!({ "error": e })),
+        }
+        let mut adopt = format!("ADOPT TENANT {name} OWNER {owner}");
+        for (key, v, clause) in [("LIMITS", &limits, limits_clause as fn(&Value) -> Result<String, String>), ("FEATURES", &features, features_clause)] {
+            if v.as_object().is_some_and(|m| !m.is_empty()) {
+                match clause(v) {
+                    Ok(c) => adopt.push_str(&format!(" {key} {c}")),
+                    Err(e) => return (400, json!({ "error": e })),
+                }
+            }
+        }
+        if let Err(e) = self.tenant_statements(ctx, shard, &[adopt]).await {
+            return (409, json!({ "error": e }));
+        }
+        match self.show_tenant(ctx, shard, name).await {
+            Ok(Some(t)) => (201, t),
+            _ => (201, json!({ "database": name, "shard": shard, "adopted": true })),
         }
     }
 
@@ -473,6 +551,28 @@ impl ApiExtension for EnterpriseApi {
                         Ok(Some(t)) => (200, t),
                         Ok(None) => (404, json!({ "error": format!("shard {shard} has no tenant {name}") })),
                         Err(e) => (502, json!({ "error": e })),
+                    }
+                })
+            }
+            ("GET", ["v1", "shards", id, "databases"]) => {
+                let id = id.to_string();
+                Box::pin(async move {
+                    let shard = match Self::shard_of(ctx, &id) {
+                        Ok(s) => s,
+                        Err(r) => return r,
+                    };
+                    match self.databases_on(ctx, shard).await {
+                        Ok(dbs) => (200, json!({ "shard": shard, "databases": dbs })),
+                        Err(e) => (502, json!({ "error": e })),
+                    }
+                })
+            }
+            ("POST", ["v1", "shards", id, "tenants", name, "adopt"]) => {
+                let (id, name) = (id.to_string(), name.to_string());
+                Box::pin(async move {
+                    match Self::shard_of(ctx, &id) {
+                        Ok(shard) => self.adopt_tenant(ctx, shard, &name, body).await,
+                        Err(r) => r,
                     }
                 })
             }

@@ -139,7 +139,7 @@ impl Directory {
     pub fn is_tenant_statement(sql: &str) -> bool {
         let up = sql.trim_start().to_ascii_uppercase();
         let w: Vec<&str> = up.split_whitespace().take(2).collect();
-        if matches!(w.as_slice(), ["CREATE" | "ALTER" | "DROP" | "MOVE" | "RESTORE", "TENANT"] | ["SHOW", "TENANTS" | "TENANTS;"]) {
+        if matches!(w.as_slice(), ["CREATE" | "ALTER" | "DROP" | "MOVE" | "RESTORE" | "ADOPT", "TENANT"] | ["SHOW", "TENANTS" | "TENANTS;"]) {
             return true;
         }
         // The shard's admission: whole words, as `SHOW SHARD LOAD` and the
@@ -183,6 +183,7 @@ impl Directory {
             ["ALTER", "TENANT", _, "SET", "FEATURES", ..] => Some(self.alter_features(t, &words)),
             ["DROP", "TENANT", ..] => Some(self.drop(&words, &upw)),
             ["RESTORE", "TENANT", ..] => Some(self.restore(t, &words, &upw)),
+            ["ADOPT", "TENANT", ..] => Some(self.adopt(t, &words, &upw)),
             ["ALTER", "SHARD", "SET", "ADMISSION", ..] => Some(set_admission(t).map(|()| vec![self.show_admission()])),
             ["SHOW", "SHARD", "ADMISSION"] => Some(Ok(vec![self.show_admission()])),
             ["SHOW", "TENANTS"] => Some(Ok(vec![self.show()])),
@@ -203,18 +204,7 @@ impl Directory {
         let at = t.find('\'').ok_or(usage)?;
         let end = literal_end(t, at).ok_or(usage)?;
         let password = &t[at..end];
-        let mut rest = t[end..].trim();
-        let mut limits = TenantLimits::default();
-        let mut features = Overrides::default();
-        while !rest.is_empty() {
-            let (clause, group, after) = clause(rest).ok_or(usage)?;
-            match clause.to_ascii_uppercase().as_str() {
-                "LIMITS" => limits = parse_limits(group)?,
-                "FEATURES" => parse_features(group, &mut features)?,
-                _ => return Err(usage.to_string()),
-            }
-            rest = after.trim();
-        }
+        let (limits, features) = limits_and_features(&t[end..], usage)?;
         if !crate::admission::current().admits(&name) {
             return Err(crate::admission::refusal(&name));
         }
@@ -237,6 +227,43 @@ impl Directory {
             format!("CREATE DATABASE \"{name}\" OWNER \"{owner}\""),
             format!("DROP ROLE \"{owner}\""),
         ])
+    }
+
+    /// `ADOPT TENANT name OWNER role [LIMITS (…)] [FEATURES (…)]`: records
+    /// a database that is already here (a promoted standby, a database
+    /// moved in) as a tenant, with the record its old shard had, and makes
+    /// nothing: no role, no database. The owner and its password are the
+    /// database's own, which came with it. The shard's admission holds as
+    /// for a new tenant.
+    fn adopt(&self, t: &str, words: &[&str], up: &[&str]) -> Result<Vec<String>, String> {
+        let usage = "the statement is `ADOPT TENANT name OWNER role [LIMITS (…)] [FEATURES (…)]`";
+        if up.get(3) != Some(&"OWNER") {
+            return Err(usage.to_string());
+        }
+        let name = ident(words.get(2).ok_or(usage)?)?;
+        let owner = ident(words.get(4).ok_or(usage)?)?;
+        // What follows the owner's name.
+        let after_owner = {
+            let at = keyword_after_name(t, words, "OWNER")? + "OWNER".len();
+            let rest = t[at..].trim_start();
+            rest[rest.find(char::is_whitespace).unwrap_or(rest.len())..].to_string()
+        };
+        let (limits, features) = limits_and_features(&after_owner, usage)?;
+        if !crate::admission::current().admits(&name) {
+            return Err(crate::admission::refusal(&name));
+        }
+        let mut tenants = self.tenants.write().unwrap();
+        if tenants.contains_key(&name) {
+            return Err(format!("tenant \"{name}\" already exists"));
+        }
+        Self::fits(&tenants, &name, &limits, true)?;
+        tenants.insert(name.clone(), Tenant { owner, limits, features });
+        if let Err(e) = self.save(&tenants) {
+            tenants.remove(&name);
+            return Err(e);
+        }
+        self.note_overrides(&tenants);
+        Ok(vec![format!("SELECT 'tenant {name} adopted' AS result")])
     }
 
     fn alter(&self, t: &str, words: &[&str]) -> Result<Vec<String>, String> {
@@ -468,6 +495,23 @@ fn parse_admission(t: &str) -> Result<crate::admission::State, String> {
         _ => return Err(usage.to_string()),
     };
     Ok(next)
+}
+
+/// `[LIMITS (…)] [FEATURES (…)]`, in either order.
+fn limits_and_features(rest: &str, usage: &str) -> Result<(TenantLimits, Overrides), String> {
+    let mut rest = rest.trim();
+    let mut limits = TenantLimits::default();
+    let mut features = Overrides::default();
+    while !rest.is_empty() {
+        let (clause, group, after) = clause(rest).ok_or(usage)?;
+        match clause.to_ascii_uppercase().as_str() {
+            "LIMITS" => limits = parse_limits(group)?,
+            "FEATURES" => parse_features(group, &mut features)?,
+            _ => return Err(usage.to_string()),
+        }
+        rest = after.trim();
+    }
+    Ok((limits, features))
 }
 
 fn ident(w: &str) -> Result<String, String> {
@@ -726,6 +770,22 @@ mod tests {
         }
         assert!(Directory::is_tenant_statement("ALTER SHARD SET ADMISSION OPEN") && Directory::is_tenant_statement("show shard admission"));
         assert!(!Directory::is_tenant_statement("SHOW SHARD LOAD"), "the engine's own SHARD statements are left alone");
+    }
+
+    #[test]
+    fn adopt_tenant_records_without_making() {
+        let (_t, d) = dir();
+        let out = d.rewrite("ADOPT TENANT acme OWNER acme_admin LIMITS (connections = 5) FEATURES (kv = off, ha = on)").unwrap().unwrap();
+        assert!(out[0].starts_with("SELECT") && out.len() == 1, "nothing made: {out:?}");
+        assert_eq!(d.limits("acme").unwrap().max_connections, Some(5));
+        assert_eq!(d.features("acme").apply(crate::gate::ALL & !crate::gate::HA), (crate::gate::ALL & !KV));
+        assert!(d.rewrite("ADOPT TENANT acme OWNER o").unwrap().is_err(), "already a tenant");
+        assert!(d.rewrite("ADOPT TENANT plain OWNER o").unwrap().is_ok(), "no limits, no features");
+        assert!(d.rewrite("ADOPT TENANT x PASSWORD 'p'").unwrap().is_err());
+        crate::admission::set_for_this_test(Some(crate::admission::State::parse(&["locked", "mine"]).unwrap()));
+        assert!(d.rewrite("ADOPT TENANT theirs OWNER o").unwrap().unwrap_err().contains("locked"), "admission holds");
+        crate::admission::set_for_this_test(None);
+        assert!(Directory::is_tenant_statement("ADOPT TENANT a OWNER b"));
     }
 
     #[test]
