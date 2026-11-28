@@ -9,7 +9,9 @@
 #
 # A shard's address is what the gateways dial: its public IPv6 address (the
 # links are mutual TLS with this CA, and the shard's firewall admits only
-# the gateways), a DNS name, or an IPv4 address.
+# the gateways), a DNS name, or an IPv4 address, on port 7700 unless one
+# is named: --shard 3=[2001:db8::7]:7703 (several shards behind one
+# address, each on its own port).
 #
 # Writes:
 #   cluster/ca/ca.pem, ca.key        the internal CA (keep ca.key offline;
@@ -55,6 +57,27 @@ if [ ! -f "$ca/ca.key" ]; then
 fi
 [ -f "$out/cluster.id" ] || openssl rand -hex 16 > "$out/cluster.id"
 
+# A shard's address, host[:port]: [2001:db8::7]:7703, 2001:db8::7, 10.0.0.7:7703,
+# db2.example. The port is 7700 unless named (several shards behind one
+# address, each on its own port).
+host_of() {
+  case "$1" in
+    \[*\]:*) local h=${1#[}; echo "${h%%]:*}" ;;
+    \[*\]) local h=${1#[}; echo "${h%]}" ;;
+    *:*:*) echo "$1" ;;
+    *:*) echo "${1%:*}" ;;
+    *) echo "$1" ;;
+  esac
+}
+port_of() {
+  case "$1" in
+    \[*\]:*) echo "${1##*]:}" ;;
+    *:*:*|\[*\]) echo 7700 ;;
+    *:*) echo "${1##*:}" ;;
+    *) echo 7700 ;;
+  esac
+}
+
 # A SAN for a host: an IP address or a DNS name.
 san_of() {
   if [[ $1 =~ ^[0-9.]+$ || $1 == *:* ]]; then echo "IP:$1"; else echo "DNS:$1"; fi
@@ -83,8 +106,8 @@ map="$out/cluster.map"
   echo "epoch 1"
   echo "route_v 1"
   for s in "${shards[@]}"; do
-    h=${s#*=}
-    case "$h" in *:*) echo "shard ${s%%=*} [$h]:7700" ;; *) echo "shard ${s%%=*} $h:7700" ;; esac
+    h=$(host_of "${s#*=}") p=$(port_of "${s#*=}")
+    case "$h" in *:*) echo "shard ${s%%=*} [$h]:$p" ;; *) echo "shard ${s%%=*} $h:$p" ;; esac
   done
   n=${#shards[@]}; blocks=$((1 << 48)); i=0
   for s in "${shards[@]}"; do printf 'range 0x%x %d\n' $((blocks * i / n)) "${s%%=*}"; i=$((i + 1)); done
@@ -96,7 +119,7 @@ else
 fi
 
 for s in "${shards[@]}"; do
-  id=${s%%=*} host=${s#*=}
+  id=${s%%=*} host=$(host_of "${s#*=}") port=$(port_of "${s#*=}")
   d="$out/shard$id"
   mkdir -p "$d/secrets"
   cert "$d" "shard$id" "$host"
@@ -104,7 +127,8 @@ for s in "${shards[@]}"; do
   # The shard's own bootstrap operator (role `rasterized`), local to it.
   [ -f "$d/secrets/operator_password" ] || openssl rand -base64 33 | tr -d '\n/+=' > "$d/secrets/operator_password"
   echo "$host" > "$d/host"
-  echo "pki.sh: shard $id ($host) -> $d"
+  echo "$port" > "$d/port"
+  echo "pki.sh: shard $id ($host port $port) -> $d"
 done
 
 for host in "${gateways[@]}"; do

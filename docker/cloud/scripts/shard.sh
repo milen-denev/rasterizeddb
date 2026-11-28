@@ -15,7 +15,9 @@ local_addr=${SHARD_LOCAL_ADDR:-0.0.0.0}
 # host:port, an IPv6 address in brackets ([2001:db8::7]:7700): the
 # gateways reach shards over public IPv6 (no IPv4 to pay for).
 with_port() { case "$1" in *:*) case "$1" in \[*) echo "$1:$2" ;; *) echo "[$1]:$2" ;; esac ;; *) echo "$1:$2" ;; esac; }
-listen=$(with_port "${SHARD_LISTEN_ADDR:-0.0.0.0}" 7700)
+# SHARD_PORT, SHARD_PG_PORT, SHARD_NATIVE_PORT: other ports, for several
+# shards on one machine.
+listen=$(with_port "${SHARD_LISTEN_ADDR:-0.0.0.0}" "${SHARD_PORT:-7700}")
 # The map is the shard's own from its first start on: a later SHARD MAP
 # INSTALL writes it here, not into the shared state.
 [ -f "$D/cluster.map" ] || cp "$S/cluster.map" "$D/cluster.map"
@@ -44,7 +46,7 @@ fi
 exec rasterizeddb_core_enterprise \
   --enterprise-config "${ENTERPRISE_CONFIG:-/etc/rdb-cloud/shard.conf}" \
   --location "$D/data" \
-  --protocol both --pg-addr "$local_addr" --pg-port 5432 --rdb-addr "$local_addr" --rdb-port 61170 \
+  --protocol both --pg-addr "$local_addr" --pg-port "${SHARD_PG_PORT:-5432}" --rdb-addr "$local_addr" --rdb-port "${SHARD_NATIVE_PORT:-61170}" \
   --role shard --cluster-map "$D/cluster.map" --shard-id "$SHARD_ID" --cluster-id "$(cat "$S/cluster.id")" \
   --shard-listen "$listen" \
   --shard-cert "$S/tls/shard$SHARD_ID.pem" --shard-key "$S/tls/shard$SHARD_ID.key" \
