@@ -1676,3 +1676,82 @@ async fn a_cancelable_request_runs_as_its_statement_and_stops_on_cancel() {
     assert!(said.errors.is_empty(), "{said:?}");
     assert_eq!(send(&context, &session, b"\x01CANCELABLE:t-1;SELECT id FROM stop_t").await, alone);
 }
+
+/// A statement sent as EXEC whose template runs from its learned parse
+/// skips the checks of its text made when it was learned
+/// (`NativeSession::text_ready`), and answers as it does with every check
+/// made. What its words do not decide is still asked each time: inside an
+/// open block it is the block's statement and sees the block's writes, and a
+/// temporary table made under the name it reads is what it then reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_learned_exec_statement_skips_only_what_its_text_decides() {
+    use std::sync::atomic::Ordering;
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    ok(&context, "CREATE TABLE ln (k BIGINT PRIMARY KEY, s TEXT, n BIGINT)").await;
+    for k in 1..=40 {
+        ok(&context, &format!("INSERT INTO ln (k, s, n) VALUES ({k}, 'n{k}', {})", k % 4)).await;
+    }
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, false);
+    let principal = std::sync::Arc::new(rastcp::session::Principal::new("svc", true));
+    let point = "SELECT k, s, n FROM ln WHERE k = $1";
+    let range = "SELECT k, s FROM ln WHERE n = $1 AND k > $2 ORDER BY k";
+    let exec = |sql: &'static str, set: &'static [&'static str]| {
+        process_native_request(context.clone(), principal.clone(), Some(&session), exec_request(sql, set))
+    };
+    let plain = |text: String| process_native_request(context.clone(), principal.clone(), None, text.into_bytes());
+
+    // Learned, then taken, and the same answer with the lane off.
+    let taken = NATIVE_LEARNED_LANE.load(Ordering::Relaxed);
+    for _round in 0..4 {
+        for set in [&["5"][..], &["17"], &["999"], &["40"]] {
+            let set: &'static [&'static str] = Box::leak(set.to_vec().into_boxed_slice());
+            let want = plain(rendered(point, set)).await;
+            for lane in [true, false, true] {
+                set_native_learned_lane(lane);
+                assert_eq!(exec(point, set).await, want, "{point} {set:?} (lane {lane})");
+            }
+        }
+        for set in [&["1", "3"][..], &["2", "10"], &["0", "30"]] {
+            let set: &'static [&'static str] = Box::leak(set.to_vec().into_boxed_slice());
+            let want = plain(rendered(range, set)).await;
+            for lane in [true, false, true] {
+                set_native_learned_lane(lane);
+                assert_eq!(exec(range, set).await, want, "{range} {set:?} (lane {lane})");
+            }
+        }
+    }
+    set_native_learned_lane(true);
+    assert!(NATIVE_LEARNED_LANE.load(Ordering::Relaxed) > taken + 10, "no learned EXEC statement took the lane");
+
+    // A value that is not a plain literal is not the statement that was
+    // learned: it goes the whole way, and is answered as its text is. (The
+    // lane's count is the process's, and other tests send EXEC requests,
+    // so what is checked from here on is what the statement answers.)
+    let odd = exec(point, &["5 OR k = 6"]).await;
+    assert_eq!(odd, plain(rendered(point, &["5 OR k = 6"])).await);
+    // Nor is a second statement behind the value: refused, as its text is.
+    let two = exec(point, &["5; DELETE FROM ln"]).await;
+    assert_eq!(two.first(), Some(&3), "{}", text(&two));
+    assert_eq!(count(&context, "ln").await, 40);
+
+    // In an open block the statement is the block's: it sees what the block
+    // wrote, and the lane is not taken.
+    let said = simple(&context, Some(&session), "BEGIN; UPDATE ln SET s = 'inblock' WHERE k = 7").await;
+    assert!(said.errors.is_empty(), "{:?}", said.errors);
+    let inside = exec(point, &["7"]).await;
+    assert!(text(&inside).contains("inblock"), "the block's write is not seen: {}", text(&inside));
+    let said = simple(&context, Some(&session), "ROLLBACK").await;
+    assert!(said.errors.is_empty(), "{:?}", said.errors);
+    let after = exec(point, &["7"]).await;
+    assert!(text(&after).contains("n7") && !text(&after).contains("inblock"), "{}", text(&after));
+
+    // A temporary table of this connection under the name: the statement
+    // reads it, not the table its parse was learned on.
+    for sql in ["CREATE TEMP TABLE ln (k BIGINT, s TEXT, n BIGINT)", "INSERT INTO ln VALUES (5, 'temporary', 0)"] {
+        let said = simple(&context, Some(&session), sql).await;
+        assert!(said.errors.is_empty(), "{sql}: {:?}", said.errors);
+    }
+    let shadowed = exec(point, &["5"]).await;
+    assert!(text(&shadowed).contains("temporary"), "the temporary table is not what was read: {}", text(&shadowed));
+}

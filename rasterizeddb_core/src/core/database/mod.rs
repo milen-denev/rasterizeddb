@@ -7018,6 +7018,32 @@ async fn process_native_request_plain(
         Ok(text) => std::borrow::Cow::Borrowed(text),
         Err(_) => String::from_utf8_lossy(&request_vec),
     };
+    // An EXEC request whose template this connection runs from a learned
+    // parse (`NativeSession::text_ready`, which says why): the checks below
+    // that read only the statement's words were made of it when it was
+    // learned and are not made again. What can change between two
+    // executions is asked here, every time: an open block, a policy that
+    // reads statements, and what `learned_needs_session_path` lists.
+    let mut exec_template = exec_template;
+    let mut ready: Option<crate::pgwire::NativeTextStep> = None;
+    if let Some(session) = session
+        && exec_template.is_some()
+        && native_learned_lane_on()
+        && session.idle()
+        && !crate::core::policy_hooks::installed()
+        && !session.learned_needs_session_path(&query).await
+        && let Some(template) = exec_template.take()
+    {
+        match session.text_ready(template) {
+            Ok(step) => {
+                NATIVE_LEARNED_LANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ready = Some(step);
+            }
+            Err(template) => exec_template = Some(template),
+        }
+    }
+
+    if ready.is_none() {
     // What no data statement can be (`pgwire::native_begins_with_data_verb`):
     // a role statement. Asked once, for the checks below.
     let data_verb = crate::pgwire::native_begins_with_data_verb(&query);
@@ -7193,6 +7219,7 @@ async fn process_native_request_plain(
         let run = Box::pin(session.run_alone(&query));
         return if notices { crate::pgwire::native_with_notices(run).await } else { run.await };
     }
+    }
 
     let statement_timeout = context.statement_timeout;
     // Who reads, for a database with encrypted columns: the executor
@@ -7209,7 +7236,7 @@ async fn process_native_request_plain(
 
     #[cfg(not(feature = "query_stats"))]
     {
-        as_reader(reader, run_native_query_in(&query, context.database, session, exec_template, statement_timeout, notices)).await
+        as_reader(reader, run_native_query_in(&query, context.database, session, exec_template, ready, statement_timeout, notices)).await
     }
 
     // Recorded for `SHOW QUERIES` the same way a statement arriving over the
@@ -7220,7 +7247,7 @@ async fn process_native_request_plain(
         let Some(recording) = crate::core::query_stats::begin() else {
             return as_reader(
                 reader,
-                run_native_query_in(&query, context.database, session, exec_template, statement_timeout, notices),
+                run_native_query_in(&query, context.database, session, exec_template, ready, statement_timeout, notices),
             )
             .await;
         };
@@ -7228,7 +7255,7 @@ async fn process_native_request_plain(
         let response = crate::core::query_stats::observe(recording.probe(), async {
             let response = as_reader(
                 reader,
-                run_native_query_in(&query, context.database, session, exec_template, statement_timeout, notices),
+                run_native_query_in(&query, context.database, session, exec_template, ready, statement_timeout, notices),
             )
             .await;
             // Counted inside the scope: outside it the statement's counters are
@@ -7251,6 +7278,27 @@ async fn process_native_request_plain(
         response
     }
 }
+
+static NATIVE_LEARNED_LANE_ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+
+fn native_learned_lane_switch() -> &'static std::sync::atomic::AtomicBool {
+    NATIVE_LEARNED_LANE_ON.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var("RDB_NATIVE_LEARNED_LANE").map_or(true, |v| v != "0"))
+    })
+}
+
+fn native_learned_lane_on() -> bool {
+    native_learned_lane_switch().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turns the learned EXEC lane (a statement that runs from its learned
+/// parse skips the checks of its text made when it was learned) on or off.
+pub fn set_native_learned_lane(on: bool) {
+    native_learned_lane_switch().store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Statements that took the learned EXEC lane. For tests and diagnostics.
+pub static NATIVE_LEARNED_LANE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `f` under the ledger session `reader` names (`ledger_hooks::session`),
 /// or as it is without one.
@@ -7364,6 +7412,7 @@ async fn run_native_query_in(
     database: Arc<Database>,
     session: Option<&crate::pgwire::NativeSession>,
     template: Option<crate::pgwire::NativeTemplate>,
+    ready: Option<crate::pgwire::NativeTextStep>,
     statement_timeout: Option<std::time::Duration>,
     notices: bool,
 ) -> Vec<u8> {
@@ -7382,7 +7431,7 @@ async fn run_native_query_in(
                 session.sequence_scope(),
                 crate::core::cancel::STATEMENT_CANCEL.scope(
                     signal.clone(),
-                    Box::pin(run_native_query_learning(query, database.clone(), session, template)),
+                    Box::pin(run_native_query_learning(query, database.clone(), session, template, ready)),
                 ),
             )
             .await;
@@ -7409,9 +7458,15 @@ async fn run_native_query_learning(
     database: Arc<Database>,
     session: &crate::pgwire::NativeSession,
     template: Option<crate::pgwire::NativeTemplate>,
+    // The step already taken for this statement (`NativeSession::text_ready`).
+    ready: Option<crate::pgwire::NativeTextStep>,
 ) -> Vec<u8> {
     use crate::pgwire::NativeTextStep;
-    match session.text_step(query, template) {
+    let step = match ready {
+        Some(step) => step,
+        None => session.text_step(query, template),
+    };
+    match step {
         NativeTextStep::Plain => run_native_query(query, database).await,
         NativeTextStep::Run {
             template,
