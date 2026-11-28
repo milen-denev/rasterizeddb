@@ -9639,6 +9639,27 @@ pub fn set_extremum_rows(on: bool) {
     extremum_rows_switch().store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static ROW_RETRIM_ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+
+fn row_retrim_switch() -> &'static std::sync::atomic::AtomicBool {
+    ROW_RETRIM_ON.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var("RDB_ROW_RETRIM").map_or(true, |v| v != "0"))
+    })
+}
+
+fn row_retrim_on() -> bool {
+    row_retrim_switch().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turns the cell-by-cell rewrite of a result's rows (NULL retyping and
+/// trimming without decoding a row) on or off for the whole process.
+pub fn set_row_retrim(on: bool) {
+    row_retrim_switch().store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Results whose rows were rewritten from their cells. For tests and diagnostics.
+pub static ROW_RETRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Statements answered from the one row. For tests and diagnostics.
 pub static EXTREMUM_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -26802,8 +26823,35 @@ async fn execute_query_rows_body(
         .map(|f| f.write_order)
         .collect();
 
+    // Only NULL retyping and trimming to do to a plain table's rows: the
+    // scan is told, and writes them so (`row::shaped`). Every other step
+    // below reads or changes a row's columns and has the rows as scanned.
+    let scan_shape: Option<std::sync::Arc<crate::core::row::shaped::RowShape>> = (crate::core::row::shaped::enabled()
+        && row_retrim_on()
+        && source.is_single()
+        && (trim_sort_key || has_nullable || predicate_needs_extra_columns)
+        && !distinct
+        && !has_distinct_on
+        && !has_literals
+        && !has_json
+        && row_lock.is_none()
+        && lock_fetch.is_none()
+        && !has_windows
+        && !has_order_exprs)
+        .then(|| {
+            std::sync::Arc::new(crate::core::row::shaped::RowShape::new(
+                schema.name.as_str().into(),
+                query_row.where_clause.as_str().into(),
+                query_row.requested_row_fetch.columns_fetching_data.len(),
+                null_flags.iter().copied().collect(),
+                visible_columns,
+                trim_sort_key || has_nullable,
+            ))
+        });
+    let shaped_by_scan = scan_shape.clone();
+
     {
-        match source
+        match crate::core::row::shaped::scope(scan_shape, source
             .query_bytes_reporting(
                 &query_row.where_clause,
                 slot_schema,
@@ -26821,7 +26869,7 @@ async fn execute_query_rows_body(
                 if skip_locked || has_windows { None } else { query_row.limit },
                 query_row.order_by,
                 tx,
-            )
+            ))
             .await
         {
             Ok((rows_bytes, scan_overfetched)) => {
@@ -26842,7 +26890,10 @@ async fn execute_query_rows_body(
                 // is deliberately not in it: on its own it only drops
                 // rows from the front, which the length headers can do
                 // without decoding anything (below).
-                let needs_rows = trim_sort_key
+                // The table says every row is shaped already: nothing
+                // of what `scan_shape` was made for is left to do.
+                let shaped = shaped_by_scan.as_ref().is_some_and(|shape| shape.applied());
+                let needs_rows = !shaped && (trim_sort_key
                     || distinct
                     || has_distinct_on
                     || has_nullable
@@ -26851,7 +26902,7 @@ async fn execute_query_rows_body(
                     || may_overfetch
                     || row_lock.is_some()
                     || has_windows
-                    || has_order_exprs;
+                    || has_order_exprs);
 
                 // How many rows of an expression sort's output the
                 // steps below can use, when that is fewer than all of
@@ -26923,6 +26974,53 @@ async fn execute_query_rows_body(
                         }
                     }
                 } else if needs_rows || offset > 0 {
+                    // Only NULL retyping, trimming and OFFSET to do: each row
+                    // is written again from its cells, never decoded into a
+                    // `Row` (an allocation per cell) and serialized back.
+                    // Every other step below reads or changes a row's
+                    // columns, so any of them takes the decoding loop.
+                    let by_cells = row_retrim_on()
+                        && !distinct
+                        && !has_distinct_on
+                        && !has_literals
+                        && !has_json
+                        && row_lock.is_none()
+                        && lock_fetch.is_none()
+                        && !has_windows
+                        && !has_order_exprs;
+                    if by_cells {
+                        ROW_RETRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let always_trim = trim_sort_key || has_nullable;
+                        let mut out: Vec<u8> = Vec::with_capacity(rows_bytes.len());
+                        let mut to_skip = offset;
+                        let mut processed = 0usize;
+                        for span in crate::core::row::row::serialized_rows(&rows_bytes) {
+                            // As the decoding loop: one yield per 1024 rows.
+                            processed += 1;
+                            if processed % 1024 == 0
+                                && crate::core::processor::concurrent_processor::latency_guards_on()
+                            {
+                                tokio::task::yield_now().await;
+                            }
+                            let written = span.and_then(|row| {
+                                if to_skip > 0 {
+                                    // Read as the decoding loop reads a row
+                                    // it then skips: damage is still refused.
+                                    to_skip -= 1;
+                                    return crate::core::row::row::serialized_cells(row)
+                                        .and_then(|cells| cells.into_iter().try_for_each(|c| c.map(|_| ())));
+                                }
+                                crate::core::row::row::extend_retyped(row, &null_flags, visible_columns, always_trim, &mut out)
+                            });
+                            if let Err(e) = written {
+                                error!("Failed to trim the result set: {}", e);
+                                let mut result = vec![3u8];
+                                result.extend_from_slice(e.to_string().as_bytes());
+                                return result;
+                            }
+                        }
+                        out
+                    } else {
                     let decoded: Result<PageRows<'_>, String> =
                         if has_order_exprs {
                             // A key reaching into a *shredded* JSON
@@ -27651,6 +27749,7 @@ async fn execute_query_rows_body(
                             result.extend_from_slice(e.as_bytes());
                             return result;
                         }
+                    }
                     }
                 } else {
                     rows_bytes

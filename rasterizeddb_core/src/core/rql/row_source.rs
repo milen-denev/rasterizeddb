@@ -391,6 +391,11 @@ impl RowSource {
     /// `Table::query_row_bytes_reporting_in_txn`: the serialized rows, and
     /// whether any may carry columns beyond `requested_row_fetch` (true when
     /// any partition's may, and after a merge sort, which decodes rows).
+    /// Whether this is one plain table, read in one call.
+    pub(crate) fn is_single(&self) -> bool {
+        matches!(self, RowSource::Single(_))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn query_bytes_reporting(
         &self,

@@ -2635,10 +2635,26 @@ impl Principal {
 /// forgotten. The `SHOW` forms are deliberately absent: reading the state is
 /// not administering it.
 pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
-    let upper = stmt.trim().to_ascii_uppercase();
-    let mut words = upper.split_whitespace();
-    let first = words.next()?;
-    let second = words.next().unwrap_or("");
+    // Only the leading words decide, so only they are upper-cased, each into
+    // a buffer on the stack: the whole text was copied to the heap for this
+    // on every statement of every protocol. A word too long for the buffer
+    // is no keyword below, and reads as none.
+    fn upper<'a>(word: Option<&str>, buf: &'a mut [u8; 16]) -> &'a str {
+        match word {
+            Some(w) if w.len() <= buf.len() && w.is_ascii() => {
+                let out = &mut buf[..w.len()];
+                out.copy_from_slice(w.as_bytes());
+                out.make_ascii_uppercase();
+                std::str::from_utf8(out).unwrap_or("")
+            }
+            _ => "",
+        }
+    }
+    let trimmed = stmt.trim();
+    let mut words = trimmed.split_whitespace();
+    let (mut b1, mut b2, mut b3) = ([0u8; 16], [0u8; 16], [0u8; 16]);
+    let first = upper(Some(words.next()?), &mut b1);
+    let second = upper(words.next(), &mut b2);
     match (first, second) {
         ("CREATE", "ROLE") | ("CREATE", "USER") => Some("CREATE ROLE"),
         ("ALTER", "ROLE") | ("ALTER", "USER") => Some("ALTER ROLE"),
@@ -2652,7 +2668,7 @@ pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
         ("RESET", "BRANCH") => Some("RESET BRANCH"),
         ("PROMOTE", "BRANCH") => Some("PROMOTE BRANCH"),
         // Not T-SQL's `MERGE branch USING …`, a table's MERGE.
-        ("MERGE", "BRANCH") if !upper.split_whitespace().any(|w| w == "USING") => Some("MERGE BRANCH"),
+        ("MERGE", "BRANCH") if !trimmed.split_whitespace().any(|w| w.eq_ignore_ascii_case("USING")) => Some("MERGE BRANCH"),
         // Not a read of state like the other `SHOW` forms: a diff reads the
         // rows of the branch, its base and its parent — databases whose
         // accounts this session may not hold — and names their keys.
@@ -2682,7 +2698,7 @@ pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
         // Reading the settings (`KV CONFIG GET`) is not administering them.
         ("KV", "FLUSHALL") => Some("KV FLUSHALL"),
         ("KV", "SAVE") | ("KV", "BGSAVE") => Some("KV SAVE"),
-        ("KV", "CONFIG") => match words.next().unwrap_or("") {
+        ("KV", "CONFIG") => match upper(words.next(), &mut b3) {
             "GET" => None,
             _ => Some("KV CONFIG"),
         },
@@ -8531,7 +8547,11 @@ fn derive_index(
         .unwrap_or_default()
         .iter()
         .find_map(|key| crate::core::rql::prepared::IndexPlan::derive(name.clone(), key, columns))
-        .map_or(LearnedIndex::None, |plan| LearnedIndex::Pending { plan, second: literals.to_vec() })
+        .map_or(LearnedIndex::None, |mut plan| {
+            let pins: Vec<(usize, &str)> = plan.slots.iter().zip(&plan.names).map(|(slot, name)| (slot.param, &**name)).collect();
+            plan.exact = l.template.pins_exactly(&pins);
+            LearnedIndex::Pending { plan, second: literals.to_vec() }
+        })
 }
 
 /// What [`check_index`] needs from a statement whose index derivation is
@@ -11184,13 +11204,17 @@ fn answer_retag(answer: &[u8]) -> Retag {
         return Retag::No;
     }
     let mut text = false;
-    let found = any_cell(&answer[1..], |_, stored| match stored {
-        DbType::DECIMAL | DbType::DATETIME | DbType::JSONB => true,
-        DbType::STRING => {
-            text = true;
-            false
+    // By type byte, off the cell headers: this runs over every row of every
+    // native answer, and decoding each cell to ask its type was a tenth of a
+    // thousand-row read.
+    let (decimal, datetime, jsonb, string) =
+        (DbType::DECIMAL.to_byte(), DbType::DATETIME.to_byte(), DbType::JSONB.to_byte(), DbType::STRING.to_byte());
+    let found = crate::core::row::row::any_cell_type(&answer[1..], |stored| {
+        if stored == decimal || stored == datetime || stored == jsonb {
+            return true;
         }
-        _ => false,
+        text |= stored == string;
+        false
     });
     match found {
         // Unreadable rows are passed on as they are, as `native_retag` does.
@@ -15090,11 +15114,19 @@ fn parse_regclass_call(stmt: &str, function: &str) -> Option<Result<String, Stri
         return None;
     }
     let s = s.trim_end().trim_end_matches(';').trim_end();
-    let head = format!("select {function}(");
-    if !s.get(..head.len()).is_some_and(|h| h.eq_ignore_ascii_case(&head)) || !s.ends_with(')') {
+    // `select <function>(`, compared piece by piece: built as one string it
+    // was an allocation for every `SELECT` a client sent.
+    let head_len = "select ".len() + function.len() + 1;
+    let is_call = s.get(..head_len).is_some_and(|h| {
+        let h = h.as_bytes();
+        h[.."select ".len()].eq_ignore_ascii_case(b"select ")
+            && h["select ".len()..head_len - 1].eq_ignore_ascii_case(function.as_bytes())
+            && h[head_len - 1] == b'('
+    });
+    if !is_call || !s.ends_with(')') {
         return None;
     }
-    let arg = s[head.len()..s.len() - 1].trim();
+    let arg = s[head_len..s.len() - 1].trim();
     let arg = match arg.len().checked_sub("::regclass".len()) {
         Some(at) if arg.is_char_boundary(at) && arg[at..].eq_ignore_ascii_case("::regclass") => arg[..at].trim_end(),
         _ => arg,

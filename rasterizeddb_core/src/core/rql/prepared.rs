@@ -198,6 +198,10 @@ pub struct IndexPlan {
     pub slots: smallvec::SmallVec<[RouteSlot; 3]>,
     /// Each slot's column name.
     pub names: smallvec::SmallVec<[std::sync::Arc<str>; 3]>,
+    /// The statement's `WHERE` is these columns' equalities with their
+    /// parameters and nothing else ([`WhereTemplate::pins_exactly`]); set by
+    /// whoever holds the template.
+    pub exact: bool,
 }
 
 impl IndexPlan {
@@ -207,7 +211,7 @@ impl IndexPlan {
     pub fn derive(table: std::sync::Arc<str>, key: &[(u32, DbType, std::sync::Arc<str>)], columns: &[String]) -> Option<Self> {
         let named: Vec<(u32, DbType, &str)> = key.iter().map(|(w, t, n)| (*w, t.clone(), &**n)).collect();
         let slots = key_slots(&named, columns)?;
-        Some(Self { table, slots, names: key.iter().map(|(_, _, n)| n.clone()).collect() })
+        Some(Self { table, slots, names: key.iter().map(|(_, _, n)| n.clone()).collect(), exact: false })
     }
 
     /// This execution's key for its rendered `where_clause`, or `None`
@@ -222,6 +226,7 @@ impl IndexPlan {
             where_clause,
             levels: bind_slots(&self.slots, literals)?,
             names: self.names.clone(),
+            exact: self.exact,
         })
     }
 }
@@ -866,6 +871,66 @@ impl WhereTemplate {
         }
         pieces.push(Piece::Text(where_clause[copied..].to_string()));
         Some((Self { pieces }, tied))
+    }
+
+    /// Whether the clause is exactly `name = $param` for each of `pins`,
+    /// joined by `AND`, each once and nothing else: no other conjunct, no
+    /// parenthesis, cast, qualifier or quoted name. Read from the pieces as
+    /// written, so anything not spelled this plainly is `false`, which only
+    /// means the clause is evaluated as it always was.
+    pub fn pins_exactly(&self, pins: &[(usize, &str)]) -> bool {
+        #[derive(PartialEq)]
+        enum T<'a> {
+            Word(&'a str),
+            Eq,
+            Param(usize),
+        }
+        let mut tokens: Vec<T<'_>> = Vec::new();
+        for piece in &self.pieces {
+            match piece {
+                Piece::Param(i) => tokens.push(T::Param(*i)),
+                Piece::Text(text) => {
+                    let bytes = text.as_bytes();
+                    let mut at = 0;
+                    while at < bytes.len() {
+                        let c = bytes[at];
+                        if c == b' ' {
+                            at += 1;
+                        } else if c == b'=' {
+                            tokens.push(T::Eq);
+                            at += 1;
+                        } else if c.is_ascii_alphanumeric() || c == b'_' {
+                            let start = at;
+                            while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+                                at += 1;
+                            }
+                            tokens.push(T::Word(&text[start..at]));
+                        } else {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        if pins.is_empty() || tokens.len() != pins.len() * 4 - 1 {
+            return false;
+        }
+        let mut seen = vec![false; pins.len()];
+        for (n, term) in tokens.chunks(4).enumerate() {
+            let (T::Word(name), T::Eq, T::Param(param)) = (&term[0], &term[1], &term[2]) else {
+                return false;
+            };
+            if n + 1 < pins.len() && !matches!(term.get(3), Some(T::Word(w)) if w.eq_ignore_ascii_case("AND")) {
+                return false;
+            }
+            let Some(at) = pins.iter().position(|(p, pinned)| p == param && pinned.eq_ignore_ascii_case(name)) else {
+                return false;
+            };
+            if std::mem::replace(&mut seen[at], true) {
+                return false;
+            }
+        }
+        seen.iter().all(|s| *s)
     }
 
     pub fn render(&self, literals: &[String]) -> String {

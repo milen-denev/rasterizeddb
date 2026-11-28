@@ -256,6 +256,18 @@ impl StorageIO for DbStorageProvider {
     }
 
     #[inline(always)]
+    fn try_with_resident(&self, read: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        match self {
+            Self::File(p) => p.try_with_resident(read),
+            Self::Memory(p) => p.try_with_resident(read),
+            #[cfg(feature = "kv_storage")]
+            Self::KeyValue(p) => p.try_with_resident(read),
+            #[cfg(feature = "storage_pools")]
+            Self::Mirror(p) => p.try_with_resident(read),
+        }
+    }
+
+    #[inline(always)]
     fn try_read_cells_sync(&self, rows: &[(u64, u64)], cells: &[(u32, u32)], out: &mut [&mut Vec<u8>]) -> bool {
         match self {
             Self::File(p) => p.try_read_cells_sync(rows, cells, out),

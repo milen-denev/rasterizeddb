@@ -752,6 +752,29 @@ pub fn set_limit_windows(on: bool) {
 /// Unordered `LIMIT`s answered from a first part of their candidates.
 pub static LIMIT_WINDOWS: AtomicU64 = AtomicU64::new(0);
 
+/// On unless `RDB_POINT_ROWS=0` at start (for A/B) or a test turns it off.
+static POINT_ROWS_ON: std::sync::OnceLock<AtomicBool> = std::sync::OnceLock::new();
+
+fn point_rows_switch() -> &'static AtomicBool {
+    POINT_ROWS_ON.get_or_init(|| AtomicBool::new(std::env::var("RDB_POINT_ROWS").map_or(true, |v| v != "0")))
+}
+
+fn point_rows_on() -> bool {
+    point_rows_switch().load(AtomicOrdering::Relaxed)
+}
+
+/// Turns the scan-less read of an exact key's rows (`Table::point_rows`) on
+/// or off.
+pub fn set_point_rows(on: bool) {
+    point_rows_switch().store(on, AtomicOrdering::Relaxed);
+}
+
+/// Reads answered by `Table::point_rows`.
+pub static POINT_ROWS: AtomicU64 = AtomicU64::new(0);
+
+/// The most candidates `Table::point_rows` reads itself.
+const POINT_ROWS_MAX: usize = 8;
+
 /// What [`Table::ordered_window_rows`] made of an ordered, limited read.
 enum Ordered {
     /// Its rows, read from an index in order.
@@ -5271,6 +5294,19 @@ impl<S: StorageIO> Table<S> {
             if found.count() <= mask_cost {
                 return from_index;
             }
+            // Bounds on one column that an index has first: the index
+            // answered them as a run of its keys, and the mask, which knows
+            // that column only by its zones, takes nothing out of that. A
+            // thousand rows of a key's range paid a pass over every zone of
+            // the table for it. Not for an answer that is a large part of
+            // the table, which an index answers so only when it could not
+            // use the bounds.
+            if let Some(column) = program.root.conjunction_on_one_column()
+                && d.indexes.as_ref().is_some_and(|i| i.leads(column))
+                && found.count() <= found.n_slots() / 4
+            {
+                return from_index;
+            }
             let Some(mask) = filters.evaluate(&program, found.n_slots().max(1)) else {
                 return from_index;
             };
@@ -6173,10 +6209,59 @@ impl<S: StorageIO> Table<S> {
         .await
     }
 
+    /// [`Self::query_row_bytes_unshaped`], and the rows as the statement's
+    /// shape leaves them when one is in scope for this read (`row::shaped`):
+    /// written so by the scan where it writes rows from the file's bytes,
+    /// and by one pass here for every other way the rows were read.
+    #[allow(clippy::too_many_arguments)]
+    async fn query_row_bytes_reporting(
+        &self,
+        query: &str,
+        schema_fields: &[SchemaField],
+        query_row_fetch: RowFetch,
+        requested_row_fetch: RowFetch,
+        limit: Option<u64>,
+        order_by: Option<String>,
+        reader: TxId,
+        visibility: Option<Visibility>,
+        cache: bool,
+    ) -> Result<(Vec<u8>, bool)> {
+        self.data()?;
+        let shape = crate::core::row::shaped::current_for(
+            &self.schema.name,
+            query,
+            requested_row_fetch.columns_fetching_data.len(),
+        );
+        let Some(shape) = shape else {
+            return self
+                .query_row_bytes_unshaped(query, schema_fields, query_row_fetch, requested_row_fetch, limit, order_by, reader, visibility, cache)
+                .await;
+        };
+        shape.scan_starts();
+        shape.arm(true);
+        let read = self
+            .query_row_bytes_unshaped(query, schema_fields, query_row_fetch, requested_row_fetch, limit, order_by, reader, visibility, cache)
+            .await;
+        shape.arm(false);
+        let (bytes, _) = read?;
+        let bytes = if shape.shaped_by_scan() {
+            bytes
+        } else {
+            let mut out = Vec::with_capacity(bytes.len());
+            for row in crate::core::row::row::serialized_rows(&bytes) {
+                crate::core::row::row::extend_retyped(row?, &shape.null_flags, shape.visible, shape.always_trim, &mut out)?;
+            }
+            out
+        };
+        shape.set_applied();
+        crate::core::row::shaped::SHAPED.fetch_add(1, AtomicOrdering::Relaxed);
+        Ok((bytes, false))
+    }
+
     /// The one bytes-mode read: as `reader`, whose snapshot is taken once the
     /// read holds its guards, or under `visibility` when the caller took one.
     #[allow(clippy::too_many_arguments)]
-    async fn query_row_bytes_reporting(
+    async fn query_row_bytes_unshaped(
         &self,
         query: &str,
         schema_fields: &[SchemaField],
@@ -6234,6 +6319,38 @@ impl<S: StorageIO> Table<S> {
                 Ordered::Rows(rows) => return Ok((crate::core::row::row::rows_into_vec(rows), true)),
                 Ordered::Candidates(candidates) => known = Some(candidates),
                 Ordered::Declined => {}
+            }
+        }
+
+        // A learned point read whose clause is its key's equalities and
+        // nothing else: the few rows the key finds are checked by their key
+        // cells and written out here, with no scan set up for them
+        // (`point_rows`). Anything it declines is read as before, from the
+        // candidates it already has.
+        if known.is_none()
+            && order_by.is_none()
+            && limit != Some(0)
+            && point_rows_on()
+            && let Some(key) = crate::core::row::point_key::current()
+            && key.exact
+            && *key.table == *self.schema.name
+            && *key.where_clause == *query
+        {
+            let levels: SmallVec<[(u32, DbType, &[u8]); 3]> =
+                key.levels.iter().map(|(wo, t, bytes)| (*wo, t.clone(), bytes.as_slice())).collect();
+            let names: SmallVec<[&str; 3]> = key.names.iter().map(|n| &**n).collect();
+            if let Some(found) = self.key_candidates(d, &levels, &names).await {
+                crate::core::row::point_key::HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                #[cfg(test)]
+                snapshot_order_tests::candidates_built(&self.schema.name).await;
+                if let Some(bytes) = self
+                    .point_rows(d, &levels, &names, &found, &query_row_fetch, &requested_row_fetch, limit, &visibility)
+                    .await?
+                {
+                    POINT_ROWS.fetch_add(1, AtomicOrdering::Relaxed);
+                    return Ok((bytes, false));
+                }
+                known = Some(Some(found));
             }
         }
 
@@ -6316,6 +6433,106 @@ impl<S: StorageIO> Table<S> {
             limit
         );
         Ok((bytes, overfetched))
+    }
+
+    /// The rows a full-key equality finds, serialized as `requested` asks,
+    /// for a clause that is that equality and nothing else
+    /// (`PointKey::exact`): what the scan answers for it, without the scan.
+    ///
+    /// Each candidate is taken as the scan takes it: a deleted slot and a
+    /// version `visibility` does not admit are passed over before anything
+    /// of theirs is read, and a row is kept only if its key cells hold the
+    /// key's bytes, which for these columns is what the clause says (the
+    /// candidates are a superset: an index entry can outlive the value it
+    /// was made for). The rows are read through the same iterator a scan
+    /// uses, so slots appended since the candidates were listed are looked
+    /// at as a scan looks at them.
+    ///
+    /// `None` when it cannot say so for certain, and the scan answers: more
+    /// than a few candidates, a key column the `WHERE` fetch does not hold,
+    /// or one that can be NULL (its cell's bytes are then not its value).
+    #[allow(clippy::too_many_arguments)]
+    async fn point_rows(
+        &self,
+        d: &TableData<S>,
+        levels: &[(u32, DbType, &[u8])],
+        names: &[&str],
+        found: &Arc<CandidateBitmap>,
+        key_fetch: &RowFetch,
+        requested: &RowFetch,
+        limit: Option<u64>,
+        visibility: &Visibility,
+    ) -> Result<Option<Vec<u8>>> {
+        if found.sparse_slots().is_none_or(|slots| slots.len() > POINT_ROWS_MAX) {
+            return Ok(None);
+        }
+        let fields = &self.schema.fields;
+        for ((wo, _, _), name) in levels.iter().zip(names) {
+            if !key_fetch.columns_fetching_data.iter().any(|c| c.schema_id == u64::from(*wo))
+                || crate::core::rql::nullable::flag_field(name, fields).is_some()
+            {
+                return Ok(None);
+            }
+        }
+        let shape = crate::core::row::shaped::armed(requested.columns_fetching_data.len());
+        let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone()).await.unwrap();
+        iterator.set_candidates(Some(found.clone()));
+        iterator.reset();
+        let io_rows: &S = &d.io_rows;
+        let mut out: Vec<u8> = Vec::new();
+        let mut key_row = Row::default();
+        let mut row = Row::default();
+        let mut emitted = 0u64;
+        let mut looked = 0usize;
+        while let Some(pointer) = iterator.next_row_pointer().await? {
+            if limit.is_some_and(|l| emitted >= l) {
+                break;
+            }
+            // The slots appended since the candidates were listed: a few on
+            // a table being written, and past that a scan's batches are the
+            // better way to read them. Nothing was returned yet.
+            looked += 1;
+            if branches::unlikely(looked > POINT_ROWS_MAX * 8) {
+                return Ok(None);
+            }
+            if pointer.deleted || !visibility.visible(pointer.deleted, pointer.xmin, pointer.xmax) {
+                continue;
+            }
+            // Compared where the cells lie; fetched only when that cannot
+            // be done (a compressed value, bytes not resident).
+            let holds_key = match pointer.try_holds_key(io_rows, key_fetch, levels) {
+                Some(holds) => holds,
+                None => {
+                    if let Err(e) = pointer.fetch_row_reuse_async(io_rows, key_fetch, &mut key_row).await {
+                        error!("Failed to fetch query row for pointer {:?}: {}", pointer, e);
+                        continue;
+                    }
+                    levels.iter().all(|(wo, _, bytes)| {
+                        key_row.columns.iter().any(|c| c.schema_id == *wo && c.data.into_slice() == *bytes)
+                    })
+                }
+            };
+            if branches::unlikely(!holds_key) {
+                continue;
+            }
+            if branches::unlikely(!pointer.try_serialize_shaped(io_rows, requested, shape.as_deref(), &mut out)) {
+                if let Err(e) = pointer.fetch_row_reuse_async(io_rows, requested, &mut row).await {
+                    error!("Failed to fetch requested row for pointer {:?}: kind={:?} err={}", pointer, e.kind(), e);
+                    continue;
+                }
+                let mark = out.len();
+                row.extend_serialized(&mut out);
+                if let Some(shape) = shape.as_deref() {
+                    let whole = out.split_off(mark);
+                    crate::core::row::row::extend_retyped(&whole, &shape.null_flags, shape.visible, shape.always_trim, &mut out)?;
+                }
+            }
+            emitted += 1;
+        }
+        if let Some(shape) = shape.as_deref() {
+            shape.scan_shaped();
+        }
+        Ok(Some(out))
     }
 
     /// The cells of the rows matching `query` as `reader` sees them, laid out

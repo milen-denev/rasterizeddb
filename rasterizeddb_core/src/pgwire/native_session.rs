@@ -647,6 +647,86 @@ impl NativeSession {
         }
     }
 
+    /// [`Self::text_step`] for an EXEC request, answering only when the
+    /// learned parse runs (`Ok`, always [`NativeTextStep::Run`]); otherwise
+    /// the template is handed back, nothing made or changed for it, and the
+    /// caller goes the whole way.
+    ///
+    /// What it is for: a template that runs from its learned parse was run
+    /// as text on this connection before, twice or with these very values,
+    /// through every check the native path makes of a statement's text, and
+    /// a learned run's values are plain literals of the classes learned
+    /// (`watch_step`), so this statement differs from those only inside its
+    /// literals. The checks that read nothing but the statement's words
+    /// (one statement, not a role statement, not privileged, not transaction
+    /// control, no catalogue named, no session value, …) answer for it as
+    /// they answered then, and the caller does not make them again. What
+    /// depends on anything else is still asked for every statement
+    /// ([`Self::learned_needs_session_path`]).
+    pub(crate) fn text_ready(&self, given: NativeTemplate) -> Result<NativeTextStep, NativeTemplate> {
+        use crate::core::rql::prepared as pr;
+        if !super::text_shapes_on().load(Ordering::Relaxed) {
+            return Err(given);
+        }
+        let NativeTemplate { sql: template, literals } = given;
+        let generation = self.database.schema_generation.load(Ordering::Acquire);
+        let classes: Option<Vec<u8>> =
+            literals.iter().map(|x| if x.is_empty() { None } else { pr::literal_class(x) }).collect();
+        let literals = Some(literals);
+        let mut shapes = self.text_shapes.lock().unwrap_or_else(|e| e.into_inner());
+        let step = match shapes.get_mut(template.as_str()) {
+            Some(shape) if std::ptr::eq(shape.generations.as_ptr(), StdArc::as_ptr(&self.database.schema_generation)) => {
+                super::watch_step(&mut shape.prepared, &template, generation, &literals, &classes)
+            }
+            _ => super::WatchStep::Text,
+        };
+        drop(shapes);
+        match step {
+            super::WatchStep::Run(run) => Ok(NativeTextStep::Run {
+                template,
+                rows: run.rows,
+                fields: run.fields,
+                scales: run.scales,
+                #[cfg(feature = "query_stats")]
+                stats: run.stats,
+            }),
+            _ => Err(NativeTemplate { sql: template, literals: literals.unwrap_or_default() }),
+        }
+    }
+
+    /// No block is open and the session refuses nothing: an autocommit
+    /// statement is the native path's to run ([`Self::takes`], without the
+    /// look at the statement).
+    pub(crate) fn idle(&self) -> bool {
+        !self.in_block.load(Ordering::Acquire) && !self.poisoned.load(Ordering::Acquire)
+    }
+
+    /// [`Self::needs_session_path`] for a `SELECT` that runs from its learned
+    /// parse ([`Self::text_ready`]): the parts of it that depend on something
+    /// besides the statement's words, each of which can change between two
+    /// executions of one template. An encrypted column on its table, a
+    /// temporary table of this session under a name it reads, a view or a
+    /// routine it may name, and a role that is checked for privileges.
+    pub(crate) async fn learned_needs_session_path(&self, query: &str) -> bool {
+        let database = &self.database;
+        let stmt = query.trim();
+        if crate::core::column_crypto::touches(database, stmt) {
+            return true;
+        }
+        {
+            let temps = self.temp_tables.lock().unwrap_or_else(|e| e.into_inner());
+            if super::temp_tables::rewrite(&temps, stmt).is_some() {
+                return true;
+            }
+        }
+        if crate::core::rql::views::may_name_a_view(database, stmt).await
+            || crate::core::rql::functions::may_call_a_routine(database, stmt).await
+        {
+            return true;
+        }
+        !self.resolve_admin().await
+    }
+
     /// What a watched statement's plain run teaches its template. The
     /// native path types its rows from the statement's description only
     /// when a cell needs it, so the description is worked out here, once

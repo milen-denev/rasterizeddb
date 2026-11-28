@@ -1624,6 +1624,12 @@ impl TableIndexes {
         })
     }
 
+    /// Whether some index over stored columns has this column first, so a
+    /// range of it is a run of that index's keys.
+    pub fn leads(&self, write_order: u32) -> bool {
+        self.list.iter().any(|i| i.path.is_none() && i.columns.first().is_some_and(|(wo, _)| *wo == write_order))
+    }
+
     /// Whether any index can answer a predicate on this column.
     pub fn covers(&self, write_order: u32) -> bool {
         self.list.iter().any(|i| i.columns.iter().any(|(wo, _)| *wo == write_order))

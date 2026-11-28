@@ -209,6 +209,7 @@ async fn a_text_key_answers_as_its_clause_across_a_rebuilt_index() {
         where_clause: "code = 'c-0001'".into(),
         levels: smallvec::smallvec![(wo, DbType::STRING, smallvec::SmallVec::from_slice(b"c-0001"))],
         names: smallvec::smallvec!["code".into()],
+        exact: false,
     };
     let with = point_key::scope(key, exec(&db, sql)).await;
     assert_eq!(with, without, "in scope the twin is lost");
@@ -291,6 +292,7 @@ async fn in_scope_only_its_own_scan_takes_the_key() {
         where_clause: clause.into(),
         levels: smallvec::smallvec![(id.0, id.1.clone(), smallvec::SmallVec::from_slice(&v.to_le_bytes()))],
         names: smallvec::smallvec![id.2.clone()],
+        exact: false,
     };
 
     // `build_candidates` itself, in scope.
