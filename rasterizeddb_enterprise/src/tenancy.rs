@@ -141,20 +141,19 @@ impl TenancyPolicy for StrictTenancy {
         if self.is_process_admin(ctx) {
             return Ok(());
         }
+        // Said to a tenant: what it may not do, never where the operator's
+        // own database is.
         let what = match surface {
-            ProcessSurface::SetConfig => "process-wide settings",
-            ProcessSurface::StoragePaths => "server storage paths",
-            ProcessSurface::Import => "importing from another server",
-            ProcessSurface::CopyFile => "server files and programs",
-            ProcessSurface::QueryStats => "other databases' statements and statistics",
-            ProcessSurface::Cancel => "other sessions",
-            ProcessSurface::Show => "process-wide state",
-            ProcessSurface::Databases => "other databases",
+            ProcessSurface::SetConfig => "this server's settings are",
+            ProcessSurface::StoragePaths => "this server's storage paths are",
+            ProcessSurface::Import => "importing from another server is",
+            ProcessSurface::CopyFile => "this server's files and programs are",
+            ProcessSurface::QueryStats => "other databases' statements and statistics are",
+            ProcessSurface::Cancel => "other sessions are",
+            ProcessSurface::Show => "server-wide state (settings, storage, replication, shards) is",
+            ProcessSurface::Databases => "other databases are",
         };
-        Err(format!(
-            "42501: {what} are reserved to the operator in strict tenant mode (database \"{}\")",
-            self.operator_database
-        ))
+        Err(format!("42501: {what} the operator's: this login reaches its own database only"))
     }
 
     fn limits(&self, database: &str) -> TenantLimits {
@@ -173,10 +172,7 @@ impl TenancyPolicy for StrictTenancy {
             return None;
         }
         if !self.is_process_admin(ctx) {
-            return Some(Err(format!(
-                "42501: tenant statements are the operator's (a superuser of \"{}\")",
-                self.operator_database
-            )));
+            return Some(Err("42501: tenant statements are the operator's: this login reaches its own database only".to_string()));
         }
         self.directory.rewrite(sql)
     }

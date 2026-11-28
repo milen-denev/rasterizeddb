@@ -252,7 +252,7 @@ pub struct Session {
 }
 
 /// What the gateway does with a simple query itself.
-enum Local {
+pub(crate) enum Local {
     ShowGateway,
     ShowRouteKey,
     ShowSetting(&'static str),
@@ -298,7 +298,7 @@ pub(crate) fn begins_with_word(text: &str, words: &[&str]) -> bool {
 const LOCAL_HEADS: &[&str] =
     &["show", "begin", "start", "commit", "end", "rollback", "abort", "discard", "reset", "listen", "unlisten", "set"];
 
-fn local_of(text: &str) -> Local {
+pub(crate) fn local_of(text: &str) -> Local {
     if !begins_with_word(text, LOCAL_HEADS) {
         return Local::Routed;
     }

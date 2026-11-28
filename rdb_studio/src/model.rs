@@ -958,6 +958,7 @@ mod tests {
             locations,
             stores: Vec::new(),
             placements: Vec::new(),
+            restricted: false,
         }
     }
 
@@ -1532,6 +1533,10 @@ pub struct ShardsSnapshot {
     /// Whether the server understood `SHOW SHARDS` (an older build answers
     /// it as a runtime parameter, a PostgreSQL server refuses it).
     pub supported: bool,
+    /// The server refused it to this login (42501): a cloud database's, or
+    /// any login in strict tenant mode, which reaches its own database only.
+    pub restricted: bool,
+
     pub shards: Vec<ShardInfo>,
     pub map_epoch: Option<u64>,
     pub cluster_id: String,
@@ -1597,7 +1602,7 @@ impl ShardsSnapshot {
 }
 
 /// Everything the replication page reads, in one round trip.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ReplicationSnapshot {
     pub stats: Vec<Stat>,
     /// Whether the server understood `SHOW REPLICATION STATS`. Same trap as the
@@ -1606,6 +1611,9 @@ pub struct ReplicationSnapshot {
     /// from a "no".
     pub supported: bool,
     pub peers: Vec<PeerStatus>,
+    /// The server refused it to this login (42501): a cloud database's, or
+    /// any login in strict tenant mode, which reaches its own database only.
+    pub restricted: bool,
 }
 
 impl ReplicationSnapshot {
@@ -1779,7 +1787,7 @@ impl KvStore {
 }
 
 /// Everything the storage page reads, in one round trip.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct StorageSnapshot {
     pub stats: Vec<Stat>,
     /// Whether the server understood `SHOW STORAGE STATS`.
@@ -1797,6 +1805,9 @@ pub struct StorageSnapshot {
     /// PostgreSQL and against a server built without `kv_storage`.
     pub stores: Vec<KvStore>,
     pub placements: Vec<TablePlacement>,
+    /// The server refused it to this login (42501): a cloud database's, or
+    /// any login in strict tenant mode, which reaches its own database only.
+    pub restricted: bool,
 }
 
 impl StorageSnapshot {

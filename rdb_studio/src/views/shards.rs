@@ -36,6 +36,9 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
             container(text("Loading…").size(13).color(theme::TEXT_FAINT)).center_x(Fill).center_y(Fill).into(),
         );
     };
+    if snapshot.restricted {
+        return framed("SHARDS", None, crate::views::restricted());
+    }
     if !snapshot.supported && !snapshot.through_gateway() {
         return framed("SHARDS", reload(), message(UNSUPPORTED_TITLE, unsupported_body(studio.flavor())));
     }

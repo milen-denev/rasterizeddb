@@ -64,6 +64,20 @@ fn route_of(req: &[u8], shared: &Shared) -> Result<Option<u32>, String> {
     Ok(None)
 }
 
+/// A request's statement text: after the `\x01SIMPLE[:options];` prefix, or
+/// the whole request when it has none; None for a binary request.
+fn statement_text(req: &[u8]) -> Option<&str> {
+    let text = match req.strip_prefix(b"\x01SIMPLE") {
+        Some(rest) => {
+            let end = rest.iter().position(|&b| b == b';')?;
+            &rest[end + 1..]
+        }
+        None if req.first().is_some_and(|&b| b < 0x09) => return None,
+        None => req,
+    };
+    std::str::from_utf8(text).ok()
+}
+
 /// The front end's links to the shards, one mux connection each.
 #[derive(Clone, Default)]
 struct Links(Arc<Mutex<HashMap<u32, MuxClient>>>);
@@ -448,6 +462,12 @@ impl Inner {
                 Phase::New => unreachable!("opened above"),
                 Phase::Open { pinned, sessions } => (*pinned, sessions),
             };
+            // A login locked to its shard does not read the gateway, as on
+            // the PostgreSQL front end (the shard would take it for a
+            // setting).
+            if pinned.is_some() && statement_text(&req).is_some_and(|t| matches!(crate::session::local_of(t), crate::session::Local::ShowGateway)) {
+                return error("42501: SHOW GATEWAY is the operator's: this role is locked to its shard");
+            }
             let shard = match pinned {
                 Some(s) => s,
                 None => match route_of(&req, &self.shared) {
@@ -572,6 +592,16 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_requests_statement_text() {
+        assert_eq!(statement_text(b"\x01SIMPLE;SHOW GATEWAY"), Some("SHOW GATEWAY"));
+        assert_eq!(statement_text(b"\x01SIMPLE:route=i42;show gateway;"), Some("show gateway;"));
+        assert_eq!(statement_text(b"SELECT 1"), Some("SELECT 1"));
+        assert_eq!(statement_text(b"\x02binary"), None);
+        assert_eq!(statement_text(b"\x01SIMPLE"), None, "no statement after the options");
+        assert!(matches!(crate::session::local_of("show gateway;"), crate::session::Local::ShowGateway));
+    }
 
     #[test]
     fn native_hello_versions() {
