@@ -35,7 +35,140 @@ use crate::core::{
 /// chained data-modifying CTE — which materialises its rows inside the
 /// statement's transaction and then joins them — returned zero rows and
 /// reported success.
+/// Whether a join's page ordered by its first relation's unique key reads
+/// that relation a page at a time ([`driving_relation`]). On unless
+/// `RDB_JOIN_PAGES=0` at start (for A/B) or a test turns it off.
+static JOIN_PAGES_ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+
+fn join_pages_switch() -> &'static std::sync::atomic::AtomicBool {
+    JOIN_PAGES_ON.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var("RDB_JOIN_PAGES").map_or(true, |v| v != "0"))
+    })
+}
+
+/// Turns the paged read of a join's first relation on or off.
+pub fn set_join_pages(on: bool) {
+    join_pages_switch().store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Joins answered from a first part of their first relation. For tests and
+/// diagnostics.
+pub static JOIN_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How one attempt of a paged join went: how many rows of the first relation
+/// it asked for and got, and the statement's `LIMIT`.
+struct JoinPage {
+    take: u64,
+    scanned: u64,
+    limit: u64,
+}
+
+/// The first relation's rows a paged join asks for, at most; past it the
+/// join reads every relation whole, as it always did.
+const JOIN_PAGE_CAP: u64 = 100_000;
+
+/// When a join's `LIMIT` can be answered from the first rows of its first
+/// relation: the `ORDER BY` spec that relation's scan takes, and how many
+/// output rows the statement needs (`LIMIT` plus `OFFSET`).
+///
+/// `SELECT … FROM orders o JOIN bench b ON b.id = o.bench_id WHERE o.id > 7
+/// ORDER BY o.id LIMIT 10` read all of both relations, joined them, sorted
+/// the result and kept ten rows. Its ten rows come from the first rows of
+/// `orders` by `id`: every output row carries one row of the first relation,
+/// and an output row from a later one of them sorts after every output row
+/// from an earlier one. That needs:
+///
+/// - the first `ORDER BY` key to be a column of the first relation that no
+///   two of its rows share and none holds NULL in (a single-column unique
+///   key), so later keys only order output rows of one such row;
+/// - every other relation joined INNER, LEFT or CROSS, so no output row is
+///   without a row of the first relation (a RIGHT or FULL join makes some);
+/// - no aggregate, no DISTINCT and no ordering by an expression, each of
+///   which reads the whole join.
+///
+/// How many of the first relation's rows make a page is not known ahead:
+/// the join may drop some. The caller asks for a few times the page and
+/// widens while the page is short and the relation has more.
+fn driving_relation(plan: &crate::core::rql::join::JoinPlan, database: &Database) -> Option<(String, u64)> {
+    use crate::core::rql::join::JoinKind;
+    let limit = plan.limit.filter(|l| *l > 0)?;
+    if plan.aggregate.is_some() || plan.distinct || !plan.order_exprs.is_empty() {
+        return None;
+    }
+    let (rel, field, descending) = plan.order_by.first()?;
+    if *rel != 0 {
+        return None;
+    }
+    if plan.relations.iter().skip(1).any(|r| {
+        !matches!(r.join.as_ref().map(|j| &j.kind), Some(JoinKind::Inner | JoinKind::Left | JoinKind::Cross))
+    }) {
+        return None;
+    }
+    let first = plan.relations.first()?;
+    if database.partitioned_table(&first.table).is_some() {
+        return None;
+    }
+    let view = database.schema_view(&first.table)?;
+    let fields = &view.schema().fields;
+    let key = fields.iter().find(|f| !f.is_deleted && f.name == field.name)?;
+    // Unique by itself: declared so on the column, or the one column of a
+    // table-level key (`PRIMARY KEY (id)`) that has no predicate.
+    let unique = key.is_unique
+        || view.schema().unique_keys.iter().any(|k| {
+            !k.is_deleted && k.predicate.is_none() && k.columns.len() == 1 && k.columns[0].eq_ignore_ascii_case(&key.name)
+        });
+    if !unique || crate::core::rql::nullable::flag_field(&key.name, fields).is_some() {
+        return None;
+    }
+    let spec = if *descending { format!("{} DESC", key.name) } else { key.name.clone() };
+    Some((spec, limit.saturating_add(plan.offset.unwrap_or(0))))
+}
+
+/// A join statement: read a page of its first relation at a time when its
+/// page allows ([`driving_relation`]), whole otherwise.
 async fn execute_join(sql: &str, database: Arc<Database>, tx: TxId) -> Vec<u8> {
+    if join_pages_switch().load(std::sync::atomic::Ordering::Relaxed) {
+        // The first relation's rows asked for, as a multiple of the rows the
+        // statement needs.
+        let mut factor = 4u64;
+        loop {
+            let mut page = None;
+            let answer = Box::pin(execute_join_with(sql, database.clone(), tx, Some(factor), &mut page)).await;
+            // Not a statement to page (the answer is then the whole join's),
+            // or one that failed: either way this is its answer.
+            let Some(page) = page else { return answer };
+            if answer.first() != Some(&2) {
+                return answer;
+            }
+            let rows = crate::core::row::row::count_serialized_rows(&answer[1..]);
+            // A full page, or every row the first relation has: no row it
+            // did not read can be on the page.
+            if rows >= page.limit || page.scanned < page.take {
+                JOIN_PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return answer;
+            }
+            if page.take >= JOIN_PAGE_CAP {
+                break;
+            }
+            factor = factor.saturating_mul(8);
+        }
+    }
+    let mut page = None;
+    Box::pin(execute_join_with(sql, database, tx, None, &mut page)).await
+}
+
+/// [`execute_join`]'s one attempt. With `factor`, and a statement
+/// [`driving_relation`] admits, the first relation is scanned first, in the
+/// statement's order, for `factor` times the rows the statement needs, and
+/// `page` says how that went; otherwise every relation is read whole and
+/// `page` is left `None`.
+async fn execute_join_with(
+    sql: &str,
+    database: Arc<Database>,
+    tx: TxId,
+    factor: Option<u64>,
+    page: &mut Option<JoinPage>,
+) -> Vec<u8> {
     fn error(message: &str) -> Vec<u8> {
         let mut result = vec![3u8];
         result.extend_from_slice(message.as_bytes());
@@ -89,7 +222,25 @@ async fn execute_join(sql: &str, database: Arc<Database>, tx: TxId) -> Vec<u8> {
     // to half of itself. All versioned tables share one transaction manager,
     // so the first one's snapshot is valid for the rest.
     let mut statement_snapshot: Option<crate::core::mvcc::Visibility> = None;
-    while let Some((index, key_term)) = crate::core::rql::join::next_to_scan(&plan, &sets) {
+    // The first relation's page, when the statement is answered from one:
+    // its scan's order, how many rows it is asked for, the statement's LIMIT.
+    let driving: Option<(String, u64, u64)> = factor.and_then(|factor| {
+        driving_relation(&plan, &database).map(|(spec, needed)| {
+            (spec, needed.saturating_mul(factor).clamp(64, JOIN_PAGE_CAP), plan.limit.unwrap_or(0))
+        })
+    });
+    loop {
+        // A paged first relation is scanned first: it comes back small, and
+        // hands its join keys to the scans of the relations joined to it.
+        let next = match &driving {
+            Some(_) if sets[0].is_none() => Some((0usize, None)),
+            _ => crate::core::rql::join::next_to_scan(&plan, &sets),
+        };
+        let Some((index, key_term)) = next else { break };
+        let (scan_limit, scan_order) = match &driving {
+            Some((spec, take, _)) if index == 0 => (Some(*take), Some(spec.clone())),
+            _ => (None, None),
+        };
         let relation = &plan.relations[index];
         // No row of this relation can pair with anything: its neighbour came
         // back without a single key.
@@ -166,8 +317,8 @@ async fn execute_join(sql: &str, database: Arc<Database>, tx: TxId) -> Vec<u8> {
                             &schema,
                             query_fetch,
                             requested,
-                            None,
-                            None,
+                            scan_limit,
+                            scan_order,
                             visibility,
                         )
                         .await
@@ -180,8 +331,8 @@ async fn execute_join(sql: &str, database: Arc<Database>, tx: TxId) -> Vec<u8> {
                             &schema,
                             query_fetch,
                             requested,
-                            None,
-                            None,
+                            scan_limit,
+                            scan_order,
                             visibility,
                             cache,
                         )
@@ -220,7 +371,12 @@ async fn execute_join(sql: &str, database: Arc<Database>, tx: TxId) -> Vec<u8> {
             }
         };
         match set {
-            Ok(set) => sets[index] = Some(set),
+            Ok(set) => {
+                if let (Some((_, take, limit)), 0) = (&driving, index) {
+                    *page = Some(JoinPage { take: *take, scanned: set.len() as u64, limit: *limit });
+                }
+                sets[index] = Some(set)
+            }
             Err(e) => {
                 error!("Failed to scan '{}' for join: {}", relation.table, e);
                 return error(&e);
@@ -2000,7 +2156,39 @@ pub async fn substitute_in_subqueries(
             continue;
         }
 
-        let replacement = subquery::exists_to_in(&clause, &outer)?;
+        // The statement may pin the outer column the EXISTS compares
+        // (`WHERE b.id = 7 AND EXISTS (… o.bench_id = b.id)`): then only
+        // inner rows equal to the pin can answer it, and the subquery asks
+        // for one of those (`subquery::exists_to_in_pinned`). Left out, the
+        // subquery listed every value of the inner column, the whole
+        // table's, for a statement that reads one row: 6.3G instructions
+        // against 200k inner rows. Only where the inner column compares with
+        // the literal as it compares with the outer column: a whole number
+        // with an integer column, a plain string with a text or UUID one.
+        let pin = |outer_ref: &str, relation_text: &str, inner_column: &str| -> Option<String> {
+            use crate::core::db_type::DbType;
+            if !exists_pins_on() {
+                return None;
+            }
+            let literal = subquery::pinned_outer_literal(&current, &clause, outer_ref)?;
+            let table = relation_text.split_whitespace().next()?.trim_matches('"');
+            let view = database.schema_view(table)?;
+            let column = inner_column.trim_matches('"');
+            let ty = view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?.db_type.clone();
+            let fits = if literal.starts_with('\'') {
+                matches!(ty, DbType::STRING | DbType::UUID)
+            } else {
+                matches!(
+                    ty,
+                    DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64
+                )
+            };
+            fits.then(|| {
+                EXISTS_PINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                literal
+            })
+        };
+        let replacement = subquery::exists_to_in_pinned(&clause, &outer, &pin)?;
         current = format!(
             "{}{}{}",
             &current[..clause.start],
@@ -9379,6 +9567,51 @@ fn write_reads_first(query: &QueryPurpose) -> bool {
         _ => false,
     }
 }
+
+/// Whether a correlated `EXISTS` takes the pin of its outer column into its
+/// subquery. On unless `RDB_EXISTS_PINS=0` at start (for A/B) or a test turns
+/// it off.
+static EXISTS_PINS_ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+
+fn exists_pins_switch() -> &'static std::sync::atomic::AtomicBool {
+    EXISTS_PINS_ON.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var("RDB_EXISTS_PINS").map_or(true, |v| v != "0"))
+    })
+}
+
+fn exists_pins_on() -> bool {
+    exists_pins_switch().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turns the pinned `EXISTS` subquery on or off for the whole process.
+pub fn set_exists_pins(on: bool) {
+    exists_pins_switch().store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `EXISTS` clauses answered with a pinned subquery. For tests and diagnostics.
+pub static EXISTS_PINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a lone `MIN` or `MAX` reads only the row that answers it. On
+/// unless `RDB_EXTREMUM_ROWS=0` at start (for A/B) or a test turns it off.
+static EXTREMUM_ROWS_ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+
+fn extremum_rows_switch() -> &'static std::sync::atomic::AtomicBool {
+    EXTREMUM_ROWS_ON.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var("RDB_EXTREMUM_ROWS").map_or(true, |v| v != "0"))
+    })
+}
+
+fn extremum_rows_on() -> bool {
+    extremum_rows_switch().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turns the one-row `MIN`/`MAX` read on or off for the whole process.
+pub fn set_extremum_rows(on: bool) {
+    extremum_rows_switch().store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Statements answered from the one row. For tests and diagnostics.
+pub static EXTREMUM_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// One attempt of a statement in a retry loop: [`execute_with_context`],
 /// inside a write scope of its own when it is a write that reads first
@@ -26211,6 +26444,59 @@ async fn execute_query_rows_body(
                     return result;
                 }
             }
+        }
+
+        // `SELECT MIN(c)` or `SELECT MAX(c)` and nothing else: the answer is
+        // in the first row by `c`, or the last, so only that row is read
+        // (`ORDER BY c [DESC] LIMIT 1`, which an index over `c` answers from
+        // its end, `index::ordered`) and folded as every row would have
+        // been. Read in full, the least key of a table cost a scan of it.
+        //
+        // Only for a column that cannot be NULL and whose sort order is its
+        // order as a number (`ordered::orders_as_sorted`): a NULL sorts
+        // above every value, so the last row by a nullable column may hold
+        // one, which `MAX` must not answer with.
+        if let Some((field, greatest)) = crate::core::rql::aggregate::extremum_only(&plan)
+            && extremum_rows_on()
+            && !crate::core::rql::aggregate::cluster_fold_pending()
+            && schema.json_columns.is_empty()
+            && crate::core::index::ordered::orders_as_sorted(&field.db_type)
+            && crate::core::rql::nullable::flag_field(&field.name, &schema.fields).is_none()
+            && schema.fields.iter().any(|f| !f.is_deleted && f.write_order == field.write_order && f.name == field.name)
+        {
+            let fetch = crate::core::rql::join::fetch_for(std::slice::from_ref(field), &schema.fields);
+            let order = if greatest { format!("{} DESC", field.name) } else { field.name.clone() };
+            return match source
+                .query_rows(
+                    &query_row.where_clause,
+                    &schema.fields.to_vec(),
+                    query_row.query_row_fetch,
+                    fetch,
+                    Some(1),
+                    Some(order),
+                    tx,
+                )
+                .await
+            {
+                Ok(rows) => match crate::core::rql::aggregate::fold(&plan, &rows) {
+                    Ok(folded) => {
+                        EXTREMUM_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let mut result = vec![2u8];
+                        for row in &folded {
+                            row.extend_serialized(&mut result);
+                        }
+                        result
+                    }
+                    Err(e) => {
+                        error!("Aggregate failed: {}", e);
+                        ddl_error(&e)
+                    }
+                },
+                Err(e) => {
+                    error!("Failed to execute query: {}", e);
+                    ddl_error(&e.to_string())
+                }
+            };
         }
 
         // The fold has to see the `__null_` companions of every column

@@ -1097,6 +1097,33 @@ pub fn row_count_result(plan: &AggregatePlan, count: u64) -> Vec<Row> {
     }]
 }
 
+/// The column a plan takes the least or greatest value of and nothing else
+/// (`SELECT MIN(c) FROM t WHERE …`, `SELECT MAX(c) …`), and whether it is the
+/// greatest: one item, a bare `MIN` or `MAX` of a column, no grouping, no
+/// `HAVING`, no `FILTER`, no `DISTINCT`, no computed argument.
+///
+/// Such a statement's answer is in one row: the first by that column, or the
+/// last. The caller reads only that row, by the column's order, and folds it
+/// as it would fold them all, so the answer and its type are the fold's.
+pub fn extremum_only(plan: &AggregatePlan) -> Option<(&SchemaField, bool)> {
+    if !(plan.group_by.is_empty()
+        && plan.computed_keys.is_empty()
+        && plan.having.is_none()
+        && plan.limit.is_none()
+        && plan.offset.is_none())
+    {
+        return None;
+    }
+    match plan.items.as_slice() {
+        [SelectItem::Aggregate { func, arg: Some(field), filter: None, arg_expr: None, distinct: false, call: None, .. }]
+            if matches!(func, AggFunc::Min | AggFunc::Max) =>
+        {
+            Some((field, *func == AggFunc::Max))
+        }
+        _ => None,
+    }
+}
+
 /// True when the plan's whole answer is "how many rows matched".
 ///
 /// Such a plan needs no column value from any row, so the scan can count

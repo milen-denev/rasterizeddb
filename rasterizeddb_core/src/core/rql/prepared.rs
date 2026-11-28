@@ -384,11 +384,195 @@ pub fn literal_class(literal: &str) -> Option<u8> {
     seen_digit.then_some(0)
 }
 
+/// A plain `IN` list at `word` (the bytes of the keyword `IN`): `column IN
+/// ($a, $b, …)`, a bare column, no `NOT` before it, and nothing in the
+/// parentheses but placeholders and commas. Its opening and closing
+/// parentheses and its column.
+///
+/// The text path writes such a list out as `(column = $a OR column = $b …)`,
+/// one comparison per item, in the order written (`predicate_rewrite`): each
+/// value lands in one place whatever it holds. A `NOT IN` is another
+/// statement (a NULL in it makes the whole term false), and a list holding
+/// anything but values (a column, an expression, a subquery) is read by what
+/// it holds.
+fn plain_in_list(sql: &str, word: std::ops::Range<usize>) -> Option<(usize, usize, String)> {
+    let b = sql.as_bytes();
+    let mut k = word.start;
+    while k > 0 && b[k - 1].is_ascii_whitespace() {
+        k -= 1;
+    }
+    let name_end = k;
+    while k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_' || b[k - 1] == b'.') {
+        k -= 1;
+    }
+    let name = &sql[k..name_end];
+    let column = name.rsplit('.').next().unwrap_or(name);
+    if column.is_empty() || column.as_bytes()[0].is_ascii_digit() || column.eq_ignore_ascii_case("NOT") {
+        return None;
+    }
+    let mut f = word.end;
+    while f < b.len() && b[f].is_ascii_whitespace() {
+        f += 1;
+    }
+    if b.get(f) != Some(&b'(') {
+        return None;
+    }
+    let open = f;
+    f += 1;
+    loop {
+        while f < b.len() && b[f].is_ascii_whitespace() {
+            f += 1;
+        }
+        if b.get(f) != Some(&b'$') {
+            return None;
+        }
+        f += 1;
+        let digits = f;
+        while f < b.len() && b[f].is_ascii_digit() {
+            f += 1;
+        }
+        if f == digits {
+            return None;
+        }
+        while f < b.len() && b[f].is_ascii_whitespace() {
+            f += 1;
+        }
+        match b.get(f) {
+            Some(b',') => f += 1,
+            Some(b')') => return Some((open, f, column.to_string())),
+            _ => return None,
+        }
+    }
+}
+
+/// A plain `BETWEEN` at `word` (the bytes of the keyword): `column BETWEEN
+/// $a AND $b`, a bare column, no `NOT` before it, both bounds placeholders.
+/// From the first placeholder's `$` to the end of the second, and the column.
+///
+/// The text path writes it out as `column >= $a AND column <= $b`, each bound
+/// in one place whatever it holds. `NOT BETWEEN` is a disjunction, and a
+/// bound that is an expression is read by what it holds.
+fn plain_between(sql: &str, word: std::ops::Range<usize>) -> Option<(usize, usize, String)> {
+    let b = sql.as_bytes();
+    let mut k = word.start;
+    while k > 0 && b[k - 1].is_ascii_whitespace() {
+        k -= 1;
+    }
+    let name_end = k;
+    while k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_' || b[k - 1] == b'.') {
+        k -= 1;
+    }
+    let name = &sql[k..name_end];
+    let column = name.rsplit('.').next().unwrap_or(name);
+    if column.is_empty() || column.as_bytes()[0].is_ascii_digit() || column.eq_ignore_ascii_case("NOT") {
+        return None;
+    }
+    let placeholder = |mut f: usize| -> Option<(usize, usize)> {
+        while f < b.len() && b[f].is_ascii_whitespace() {
+            f += 1;
+        }
+        if b.get(f) != Some(&b'$') {
+            return None;
+        }
+        let start = f;
+        f += 1;
+        let digits = f;
+        while f < b.len() && b[f].is_ascii_digit() {
+            f += 1;
+        }
+        (f > digits).then_some((start, f))
+    };
+    let (first, mut f) = placeholder(word.end)?;
+    while f < b.len() && b[f].is_ascii_whitespace() {
+        f += 1;
+    }
+    if !sql.get(f..f + 3).is_some_and(|w| w.eq_ignore_ascii_case("AND")) || b.get(f + 3).is_some_and(|c| !c.is_ascii_whitespace()) {
+        return None;
+    }
+    let (_, end) = placeholder(f + 3)?;
+    // Nothing may go on combining with the upper bound.
+    let mut after = end;
+    while after < b.len() && b[after].is_ascii_whitespace() {
+        after += 1;
+    }
+    if after < b.len() && !(b[after].is_ascii_alphabetic() || matches!(b[after], b')' | b';')) {
+        return None;
+    }
+    Some((first.saturating_sub(1), end, column.to_string()))
+}
+
+/// The plain `IN` lists of `sql` ([`plain_in_list`]) and its plain
+/// `BETWEEN`s ([`plain_between`]), each as the span its placeholders stand in
+/// and its column; or `None` when it holds an `IN` or a `BETWEEN` that is not
+/// one.
+fn plain_in_lists(sql: &str) -> Option<Vec<(usize, usize, String)>> {
+    let b = sql.as_bytes();
+    let mut lists = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'\'' | b'"' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += 1;
+                }
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                if sql[start..i].eq_ignore_ascii_case("IN") {
+                    lists.push(plain_in_list(sql, start..i)?);
+                } else if sql[start..i].eq_ignore_ascii_case("BETWEEN") {
+                    lists.push(plain_between(sql, start..i)?);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Some(lists)
+}
+
+/// Per placeholder of `sql` (parameter number - 1), whether it is an item of
+/// a plain `IN` list. Empty when the statement has no such list.
+pub fn listed_params(sql: &str) -> Vec<bool> {
+    let b = sql.as_bytes();
+    let mut listed: Vec<bool> = Vec::new();
+    for (open, close, _) in plain_in_lists(sql).unwrap_or_default() {
+        let mut i = open;
+        while i < close {
+            if b[i] == b'$' {
+                let mut j = i + 1;
+                while j < close && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if let Ok(n) = sql[i + 1..j].parse::<usize>()
+                    && n > 0
+                    && n <= 64
+                {
+                    if listed.len() < n {
+                        listed.resize(n, false);
+                    }
+                    listed[n - 1] = true;
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    listed
+}
+
 /// The column each placeholder is compared with, when every placeholder in
-/// `sql` stands as `column <op> $n` with `op` one of `= <> != < <= > >=`, each
-/// placeholder occurs once, and nothing in the statement rewrites a value by
-/// what it holds (`LIKE` turns `'ab%'` into a prefix test and `'ab'` into an
-/// equality, `IN` and `BETWEEN` expand). Indexed by parameter number - 1.
+/// `sql` stands as `column <op> $n` with `op` one of `= <> != < <= > >=`, or
+/// as an item of a plain `IN` list ([`plain_in_list`]), each placeholder
+/// occurs once, and nothing in the statement rewrites a value by what it
+/// holds (`LIKE` turns `'ab%'` into a prefix test and `'ab'` into an
+/// equality, `BETWEEN` expands). Indexed by parameter number - 1.
 ///
 /// Deliberately narrow. Two executions verifying a template cannot rule out a
 /// rewrite that only some values trigger; this leaves no rewrite to trigger.
@@ -439,10 +623,18 @@ pub fn compared_columns(sql: &str) -> Option<Vec<String>> {
                 }
                 let word = &sql[start..i];
                 if has_params
-                    && ["LIKE", "ILIKE", "SIMILAR", "IN", "BETWEEN", "ANY", "ALL", "ESCAPE", "SOME"]
+                    && ["LIKE", "ILIKE", "SIMILAR", "ANY", "ALL", "ESCAPE", "SOME"]
                         .iter()
                         .any(|w| word.eq_ignore_ascii_case(w))
                 {
+                    return None;
+                }
+                // An `IN` is admitted only as a plain list of placeholders,
+                // a `BETWEEN` only over two.
+                if has_params && word.eq_ignore_ascii_case("IN") && plain_in_list(sql, start..i).is_none() {
+                    return None;
+                }
+                if has_params && word.eq_ignore_ascii_case("BETWEEN") && plain_between(sql, start..i).is_none() {
                     return None;
                 }
                 // A value read from the clock or the session: the parse would
@@ -478,6 +670,15 @@ pub fn compared_columns(sql: &str) -> Option<Vec<String>> {
                         "COUNT", "SUM", "AVG", "MIN", "MAX",
                         // Keywords a parenthesis follows, not calls.
                         "IN", "ANY", "ALL", "SOME", "AND", "OR", "NOT", "ON", "USING", "WHERE", "FROM",
+                        // Functions of their arguments alone: the same
+                        // answer for the same row whenever and by whomever
+                        // they are asked, so nothing of one execution can
+                        // stay in the parse. A value may still not be an
+                        // argument of one (`abs($1)`): the placeholder's own
+                        // rules below refuse that.
+                        "UPPER", "LOWER", "LENGTH", "CHAR_LENGTH", "ABS", "COALESCE", "NULLIF", "ROUND", "FLOOR",
+                        "CEIL", "CEILING", "TRIM", "LTRIM", "RTRIM", "CONCAT", "SUBSTRING", "SUBSTR", "GREATEST",
+                        "LEAST", "CAST",
                     ]
                     .iter()
                     .any(|w| word.eq_ignore_ascii_case(w))
@@ -488,6 +689,7 @@ pub fn compared_columns(sql: &str) -> Option<Vec<String>> {
             _ => i += 1,
         }
     }
+    let lists = if has_params { plain_in_lists(sql)? } else { Vec::new() };
     let mut columns: Vec<Option<String>> = Vec::new();
     let mut i = 0usize;
     while i < b.len() {
@@ -512,6 +714,19 @@ pub fn compared_columns(sql: &str) -> Option<Vec<String>> {
                 let n: usize = sql[i + 1..j].parse().ok()?;
                 if n == 0 || n > 64 {
                     return None;
+                }
+                // An item of a plain list is compared with the list's
+                // column, by the equality the list is written out as.
+                if let Some((_, _, column)) = lists.iter().find(|(open, close, _)| *open < i && i < *close) {
+                    if columns.len() < n {
+                        columns.resize(n, None);
+                    }
+                    if columns[n - 1].is_some() {
+                        return None;
+                    }
+                    columns[n - 1] = Some(column.clone());
+                    i = j;
+                    continue;
                 }
                 // Forwards: nothing may combine with the value (`$1 + 1`,
                 // `$1::date`, `$1 || 'x'`); only the clause going on.
@@ -606,17 +821,36 @@ impl WhereTemplate {
     /// month = 5`) never had a template, and was watched on every execution
     /// for nothing.
     pub fn derive(where_clause: &str, literals: &[String]) -> Option<Self> {
+        let (template, tied) = Self::derive_tied(where_clause, literals)?;
+        (!tied.iter().any(|t| *t)).then_some(template)
+    }
+
+    /// [`Self::derive`], also for values that share a literal: `q >= 0 AND
+    /// t > 0` holds `0` twice, and two values of it. As many occurrences as
+    /// values is then required, and they are matched in order; which value
+    /// is which occurrence is not known, and does not matter while they hold
+    /// the same literal, since the clause reads the same either way. So such
+    /// values are *tied* (the flags returned, per value): the template may
+    /// be rendered only with each tied value holding the literal it was
+    /// derived with.
+    pub fn derive_tied(where_clause: &str, literals: &[String]) -> Option<(Self, Vec<bool>)> {
         let tokens = literal_tokens(where_clause)?;
         let mut spots: Vec<(usize, usize)> = Vec::with_capacity(literals.len());
+        let mut tied = vec![false; literals.len()];
         for (i, lit) in literals.iter().enumerate() {
             if lit.is_empty() {
                 return None;
             }
+            // The values holding this literal, and its occurrences: as many
+            // of one as of the other, the n-th value at the n-th occurrence.
+            let sharing = literals.iter().filter(|other| *other == lit).count();
+            let nth = literals[..i].iter().filter(|other| *other == lit).count();
             let mut found = tokens.iter().filter(|(start, end)| &where_clause[*start..*end] == lit.as_str());
-            let (at, _) = found.next()?;
-            if found.next().is_some() {
+            let (at, _) = found.clone().nth(nth)?;
+            if found.by_ref().count() != sharing {
                 return None;
             }
+            tied[i] = sharing > 1;
             spots.push((*at, i));
         }
         spots.sort_unstable();
@@ -631,7 +865,7 @@ impl WhereTemplate {
             copied = at + literals[i].len();
         }
         pieces.push(Piece::Text(where_clause[copied..].to_string()));
-        Some(Self { pieces })
+        Some((Self { pieces }, tied))
     }
 
     pub fn render(&self, literals: &[String]) -> String {
@@ -697,7 +931,22 @@ fn literal_tokens(clause: &str) -> Option<Vec<(usize, usize)>> {
                     i += 1;
                 }
                 let touching = i < b.len() && word(b[i]);
-                if !touched && !touching && points <= 1 && b[i - 1] != b'.' {
+                // `__null_c = 0`: the text path's own test that a nullable
+                // column holds a value, written in front of every comparison
+                // of one (`predicate_rewrite::guard_null`). Its `0` is no
+                // value of the statement, and counted as a place for one it
+                // made every `c = 0` and `c >= 0` on a nullable column a
+                // literal seen twice: a statement with no template.
+                let null_test = clause[..start].trim_end().strip_suffix('=').is_some_and(|before| {
+                    let before = before.trim_end();
+                    let from = before.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(0, |p| p + 1);
+                    let name = &before[from..];
+                    name.len() > crate::core::rql::nullable::NULL_FLAG_PREFIX.len()
+                        && name
+                            .get(..crate::core::rql::nullable::NULL_FLAG_PREFIX.len())
+                            .is_some_and(|p| p.eq_ignore_ascii_case(crate::core::rql::nullable::NULL_FLAG_PREFIX))
+                });
+                if !touched && !touching && points <= 1 && b[i - 1] != b'.' && !null_test {
                     out.push((start, i));
                 }
                 // A number inside a name (`t1`) or an exponent (`1e5`):
@@ -803,6 +1052,33 @@ mod tests {
     }
 
     #[test]
+    fn the_null_test_of_a_nullable_column_is_no_place() {
+        // What the text path makes of `k = 7 AND q >= 0` when `q` may be NULL.
+        let clause = "k = 7 AND (__null_q = 0 AND q >= 0)";
+        let t = WhereTemplate::derive(clause, &lits(&["7", "0"])).unwrap();
+        assert_eq!(t.render(&lits(&["9", "5"])), "k = 9 AND (__null_q = 0 AND q >= 5)");
+        let t = WhereTemplate::derive("(__null_q = 0 AND q = 0)", &lits(&["0"])).unwrap();
+        assert_eq!(t.render(&lits(&["3"])), "(__null_q = 0 AND q = 3)");
+        // Only that test: a comparison that merely looks alike keeps its place.
+        assert!(WhereTemplate::derive("null_q = 0 AND q = 0", &lits(&["0"])).is_none());
+        assert!(WhereTemplate::derive("__null_q >= 0 AND q = 0", &lits(&["0"])).is_none());
+    }
+
+    #[test]
+    fn values_sharing_a_literal_are_tied() {
+        let (t, tied) = WhereTemplate::derive_tied("k = 7 AND q >= 0 AND t > 0", &lits(&["7", "0", "0"])).unwrap();
+        assert_eq!(tied, [false, true, true]);
+        assert_eq!(t.render(&lits(&["9", "0", "0"])), "k = 9 AND q >= 0 AND t > 0");
+        // The plain derivation still refuses them.
+        assert!(WhereTemplate::derive("k = 7 AND q >= 0 AND t > 0", &lits(&["7", "0", "0"])).is_none());
+        // One value, two occurrences; two values, one occurrence: no place.
+        assert!(WhereTemplate::derive_tied("k = 5 AND j = 5", &lits(&["5"])).is_none());
+        assert!(WhereTemplate::derive_tied("k = 3", &lits(&["3", "3"])).is_none());
+        let (_, tied) = WhereTemplate::derive_tied("k = 42 AND s = 'abc'", &lits(&["42", "'abc'"])).unwrap();
+        assert_eq!(tied, [false, false]);
+    }
+
+    #[test]
     fn an_uncertain_place_is_refused() {
         // Twice, so which one is the value is a guess.
         assert!(WhereTemplate::derive("k = 5 AND j = 5", &lits(&["5"])).is_none());
@@ -841,6 +1117,33 @@ mod tests {
     #[test]
     fn only_plain_comparisons_qualify() {
         assert_eq!(compared_columns("SELECT v FROM kv WHERE k = $1"), Some(vec!["k".to_string()]));
+        // A plain list of placeholders: each compared with the list's column.
+        assert_eq!(
+            compared_columns("SELECT v FROM kv WHERE t = $1 AND kv.k IN ($2, $3 ,$4)"),
+            Some(vec!["t".to_string(), "k".to_string(), "k".to_string(), "k".to_string()])
+        );
+        assert_eq!(listed_params("SELECT v FROM kv WHERE t = $1 AND kv.k IN ($2, $3 ,$4)"), [false, true, true, true]);
+        assert!(listed_params("SELECT v FROM kv WHERE k = $1").is_empty());
+        // A plain BETWEEN: both bounds compared with its column.
+        assert_eq!(
+            compared_columns("SELECT v FROM kv WHERE t = $1 AND kv.k BETWEEN $2 AND $3 AND v < $4 ORDER BY k"),
+            Some(vec!["t".to_string(), "k".to_string(), "k".to_string(), "v".to_string()])
+        );
+        assert_eq!(listed_params("SELECT v FROM kv WHERE t = $1 AND (k BETWEEN $2 AND $3)"), [false, true, true]);
+        // Anything else in or around a list keeps the text path.
+        for sql in [
+            "SELECT v FROM kv WHERE k NOT IN ($1, $2)",
+            "SELECT v FROM kv WHERE k IN ($1, 5)",
+            "SELECT v FROM kv WHERE k IN ($1, v)",
+            "SELECT v FROM kv WHERE k IN ($1 + 1)",
+            "SELECT v FROM kv WHERE k IN (SELECT k FROM kv WHERE v = $1)",
+            "SELECT v FROM kv WHERE (k, v) IN ($1, $2)",
+            "SELECT v FROM kv WHERE k IN ($1, $1)",
+            "SELECT v FROM kv WHERE k IN ()  AND v = $1",
+            "SELECT v FROM kv WHERE abs(k) IN ($1)",
+        ] {
+            assert_eq!(compared_columns(sql), None, "{sql}");
+        }
         assert_eq!(compared_columns("SELECT count(*), max(v) FROM kv WHERE k = $1"), Some(vec!["k".to_string()]));
         assert_eq!(compared_columns("SELECT id FROM docs WHERE doc @> $1"), Some(vec!["doc".to_string()]));
         // No placeholders: the same text every time, LIKE and IN included.
@@ -855,8 +1158,12 @@ mod tests {
         );
         for sql in [
             "SELECT * FROM t WHERE name LIKE $1",
-            "SELECT * FROM t WHERE a IN ($1, $2)",
-            "SELECT * FROM t WHERE a BETWEEN $1 AND $2",
+            "SELECT * FROM t WHERE a NOT IN ($1, $2)",
+            "SELECT * FROM t WHERE a NOT BETWEEN $1 AND $2",
+            "SELECT * FROM t WHERE a BETWEEN $1 AND $2 + 1",
+            "SELECT * FROM t WHERE a BETWEEN $1 AND 5",
+            "SELECT * FROM t WHERE a BETWEEN 1 AND $1",
+            "SELECT * FROM t WHERE abs(a) BETWEEN $1 AND $2",
             "SELECT * FROM t WHERE a = ANY($1)",
             "SELECT * FROM t WHERE (a = 1 OR b LIKE 'x%') AND c = $1",
             "SELECT * FROM t WHERE a = $1 + 1",
