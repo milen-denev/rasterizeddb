@@ -436,7 +436,7 @@ async fn build(
     // A file that was created while the snapshot was being copied is named in
     // the catalogue but has no archive entry. Replay needs it to exist before
     // it can write into it.
-    for name in &snapshot.files {
+    for name in &manifest::open_names(&snapshot.files, target_dir, true)? {
         let path = target_dir.join(name);
         if !path.exists() {
             // A name may carry a directory: every database created with
@@ -569,11 +569,20 @@ async fn build(
             target_dir.join(&database)
         };
         // A database whose every file was created while the copy ran is named
-        // in the catalogue but has nothing on disk yet.
+        // in the catalogue but has nothing on disk yet. A customer-controlled
+        // one's directory is encrypted under its key before anything lands.
+        #[cfg(feature = "tde")]
+        if !database.is_empty() && crate::core::tde::is_customer_controlled(target_dir, &database) && !into.exists() {
+            let record = crate::core::tde::Record::read(target_dir, &database)?
+                .ok_or_else(|| io::Error::other(format!("\"{database}\" lost its key record")))?;
+            crate::core::tde::backup_key_of(&record, Some(target_dir))
+                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("restoring \"{database}\" needs its key: {e}")))?;
+            crate::core::tde::encrypt_dir_with(&into, &record.identifier)?;
+        }
         std::fs::create_dir_all(&into)?;
 
         let (count, replay_path, named) =
-            download_segments(client, &manifest, snapshot, &database, &into).await?;
+            download_segments(client, &manifest, snapshot, &database, &into, target_dir).await?;
         segments_replayed += count;
 
         let window = snapshot.window_for(&database);
@@ -1103,6 +1112,7 @@ async fn download_segments(
     snapshot: &SnapshotEntry,
     database: &str,
     target_dir: &Path,
+    records_root: &Path,
 ) -> io::Result<(u32, PathBuf, Vec<String>)> {
     let needed: Vec<&manifest::SegmentEntry> = manifest
         .segments_for(database)
@@ -1117,7 +1127,10 @@ async fn download_segments(
     let replay_path = target_dir.join("restore_replay.wal");
     // The files the replayed bundles write to, by name: a file made after the
     // snapshot is in none of what it holds, and is created from these.
-    let mut named: Vec<String> = needed.iter().flat_map(|s| s.files.iter().cloned()).collect();
+    let mut named: Vec<String> = Vec::new();
+    for segment in &needed {
+        named.extend(manifest::open_names(&segment.files, records_root, false)?);
+    }
     named.sort();
     named.dedup();
     if needed.is_empty() {
@@ -1130,7 +1143,7 @@ async fn download_segments(
     // and a restore is bounded by decompression and disk rather than by
     // round-trip latency.
     for segment in &needed {
-        out.write_all(&fetch_segment(client, &segment.key).await?)?;
+        out.write_all(&fetch_bundle(client, segment, records_root).await?)?;
     }
 
     out.flush()?;
@@ -1139,6 +1152,39 @@ async fn download_segments(
         .sync_data()?;
 
     Ok((needed.len() as u32, replay_path, named))
+}
+
+/// One bundle's log records: [`fetch_segment`], or for a customer-controlled
+/// database (its key record is in `records_root`, which the snapshot being
+/// restored filled), the sealed object opened under its key first. Such a
+/// database's bundle that is not sealed is refused, not replayed: it is not
+/// one this database's backup wrote.
+pub(super) async fn fetch_bundle(
+    client: &S3Client,
+    segment: &manifest::SegmentEntry,
+    #[allow(unused_variables)] records_root: &Path,
+) -> io::Result<Vec<u8>> {
+    #[cfg(feature = "tde")]
+    if !segment.database.is_empty() && crate::core::tde::is_customer_controlled(records_root, &segment.database) {
+        use crate::core::tde::envelope;
+        let key = crate::core::tde::backup_key_for(records_root, &segment.database)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+        let sealed = client.get_object(&segment.key).await?;
+        if !envelope::is_sealed(&sealed) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bundle {} of customer-controlled \"{}\" is not sealed", segment.key, segment.database),
+            ));
+        }
+        let context = super::bundle_context(&segment.database, segment.sequence, segment.first_lsn);
+        return tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+            let compressed = envelope::open(&key, envelope::Kind::LogBundle, &context, &sealed)?;
+            zstd::stream::decode_all(&compressed[..])
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("segment decompressor panicked: {e}")))?;
+    }
+    fetch_segment(client, &segment.key).await
 }
 
 /// One segment bundle's log records, decompressed.

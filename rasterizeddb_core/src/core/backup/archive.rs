@@ -116,6 +116,135 @@ impl<W: Write> ArchiveWriter<W> {
         self.sink.flush()?;
         Ok(self.sink)
     }
+
+    /// Copies one file of a customer-controlled database in, sealed under
+    /// its backup key (docs/customer-keys.md §4): the entry is named
+    /// `sealed_name` (`<db>/~sealed-<n>`, from [`sealed_entry_name`]), and
+    /// its bytes are an envelope of the file's real name and its contents,
+    /// bound to that entry name. Neither the name nor a byte of the file is
+    /// in the archive in the clear. Returns the file's own length.
+    #[cfg(feature = "tde")]
+    pub fn add_sealed_file(&mut self, sealed_name: &str, real_name: &str, file: File, backup_key: &[u8; 32]) -> io::Result<u64> {
+        let len = file.metadata()?.len();
+        self.add_sealed_reader(sealed_name, real_name, len, BufReader::with_capacity(256 * 1024, file), backup_key)
+    }
+
+    /// [`Self::add_sealed_file`] from a reader of exactly `len` bytes.
+    #[cfg(feature = "tde")]
+    pub fn add_sealed_reader(
+        &mut self,
+        sealed_name: &str,
+        real_name: &str,
+        len: u64,
+        source: impl Read,
+        backup_key: &[u8; 32],
+    ) -> io::Result<u64> {
+        use crate::core::tde::envelope;
+        let name = real_name.as_bytes();
+        let mut prefix = Vec::with_capacity(2 + name.len());
+        prefix.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        prefix.extend_from_slice(name);
+        let plain_len = prefix.len() as u64 + len;
+        let source = io::Cursor::new(prefix).chain(source.take(len));
+        let mut sealed = envelope::SealReader::new(source, plain_len, backup_key, envelope::Kind::SnapshotEntry, sealed_name)?;
+        self.add_reader(sealed_name, envelope::sealed_len(plain_len), &mut sealed)?;
+        Ok(len)
+    }
+}
+
+/// The second part of a sealed entry's name: `<db>/~sealed-<n>`.
+pub const SEALED_PREFIX: &str = "~sealed-";
+
+/// The name the `index`th sealed file of `database` travels under.
+pub fn sealed_entry_name(database: &str, index: usize) -> String {
+    format!("{database}/{SEALED_PREFIX}{index:06}")
+}
+
+/// The database a sealed entry belongs to, or `None` for any other entry.
+pub fn sealed_database(name: &str) -> Option<&str> {
+    let (database, rest) = name.split_once('/')?;
+    (rest.starts_with(SEALED_PREFIX) && !rest.contains('/')).then_some(database)
+}
+
+/// Where a sealed entry's plaintext goes as it authenticates: its real
+/// name first (u16 length, then the name), then the file's bytes.
+#[cfg(feature = "tde")]
+struct SealedSink<'a> {
+    target_dir: &'a Path,
+    database: String,
+    select: &'a mut dyn FnMut(&str) -> Option<String>,
+    prefix: Vec<u8>,
+    name_len: Option<usize>,
+    out: Option<io::BufWriter<File>>,
+    kept: Option<String>,
+    landing: &'a Path,
+    written: u64,
+}
+
+#[cfg(feature = "tde")]
+impl SealedSink<'_> {
+    fn take(&mut self, mut data: &[u8]) -> io::Result<()> {
+        if self.kept.is_none() {
+            if self.name_len.is_none() {
+                let need = 2 - self.prefix.len();
+                let take = need.min(data.len());
+                self.prefix.extend_from_slice(&data[..take]);
+                data = &data[take..];
+                if self.prefix.len() < 2 {
+                    return Ok(());
+                }
+                let n = u16::from_le_bytes([self.prefix[0], self.prefix[1]]) as usize;
+                if n == 0 || n > MAX_NAME_LEN {
+                    return Err(io::Error::other("a sealed snapshot entry has a malformed name"));
+                }
+                self.name_len = Some(n);
+                self.prefix.clear();
+            }
+            let n = self.name_len.expect("set above");
+            let take = (n - self.prefix.len()).min(data.len());
+            self.prefix.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.prefix.len() < n {
+                return Ok(());
+            }
+            let real = String::from_utf8(std::mem::take(&mut self.prefix))
+                .map_err(|_| io::Error::other("a sealed snapshot entry's name is not UTF-8"))?;
+            // Authenticated, but checked as any entry is: and it must be the
+            // sealed database's own file, so one database's key cannot
+            // carry a file into another's directory.
+            if !is_safe_name(&real) || real.split_once('/').map(|(d, _)| d) != Some(self.database.as_str()) {
+                return Err(io::Error::other(format!("a sealed entry of \"{}\" names '{real}'", self.database)));
+            }
+            let kept = (self.select)(&real).filter(|n| is_safe_name(n)).unwrap_or_default();
+            if !kept.is_empty() {
+                let path = self.target_dir.join(&kept);
+                if !path.starts_with(self.landing) {
+                    return Err(io::Error::other(format!("a sealed entry would land outside {}", self.landing.display())));
+                }
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                self.out = Some(io::BufWriter::with_capacity(256 * 1024, File::create(&path)?));
+            }
+            self.kept = Some(kept);
+        }
+        if let Some(out) = self.out.as_mut() {
+            out.write_all(data)?;
+            self.written += data.len() as u64;
+        }
+        Ok(())
+    }
+}
+
+/// What unpacking a snapshot needs to open its sealed entries: the key
+/// records the archive carries (they sort before any database's files), and
+/// per database, its backup key and the directory its files land in, made
+/// encrypted under its key before the first one is written.
+#[cfg(feature = "tde")]
+#[derive(Default)]
+struct Sealed {
+    records: std::collections::HashMap<String, crate::core::tde::Record>,
+    keys: std::collections::HashMap<String, (std::sync::Arc<zeroize::Zeroizing<[u8; 32]>>, std::path::PathBuf)>,
 }
 
 /// One entry's identity, as reported while unpacking.
@@ -165,6 +294,8 @@ pub fn unpack_selected(
 
     std::fs::create_dir_all(target_dir)?;
     let mut entries = Vec::with_capacity(entry_count as usize);
+    #[cfg(feature = "tde")]
+    let mut sealed = Sealed::default();
 
     for index in 0..entry_count {
         let mut name_len = [0u8; 2];
@@ -192,6 +323,32 @@ pub fn unpack_selected(
         source.read_exact(&mut len)?;
         let len = u64::from_le_bytes(len);
 
+        if let Some(database) = sealed_database(&name) {
+            #[cfg(not(feature = "tde"))]
+            {
+                let _ = database;
+                return Err(io::Error::other(
+                    "the snapshot holds files of a customer-controlled database, which this build cannot \
+                     open (feature tde)",
+                ));
+            }
+            #[cfg(feature = "tde")]
+            {
+                if let Some(entry) = unpack_sealed(source, target_dir, &mut select, &mut sealed, database, &name, len)? {
+                    entries.push(entry);
+                }
+                continue;
+            }
+        }
+        #[cfg(feature = "tde")]
+        let record_of = name
+            .strip_prefix(&format!("{}/", crate::core::tde::TDE_DIR))
+            .and_then(|f| f.strip_suffix(".key"))
+            .filter(|_| len <= 64 * 1024)
+            .map(str::to_string);
+        #[cfg(feature = "tde")]
+        let mut record_bytes = Vec::new();
+
         // A name `select` gives is checked as an entry's is: it becomes a
         // path under the target just the same.
         let kept = select(&name).filter(|n| is_safe_name(n));
@@ -216,7 +373,20 @@ pub fn unpack_selected(
             if let Some(out) = out.as_mut() {
                 out.write_all(&chunk[..want])?;
             }
+            #[cfg(feature = "tde")]
+            if record_of.is_some() {
+                record_bytes.extend_from_slice(&chunk[..want]);
+            }
             remaining -= want as u64;
+        }
+        #[cfg(feature = "tde")]
+        if let Some(database) = &record_of
+            && let Ok(record) = std::str::from_utf8(&record_bytes)
+                .map_err(|e| e.to_string())
+                .and_then(crate::core::tde::parse_record)
+            && record.database == *database
+        {
+            sealed.records.insert(database.clone(), record);
         }
         if let Some(mut out) = out {
             out.flush()?;
@@ -270,6 +440,103 @@ pub fn unpack_selected(
     }
 
     Ok(entries)
+}
+
+/// One sealed entry: its envelope is read, checked against the archive's
+/// CRC, and opened under its database's backup key, the plaintext going to
+/// the file its authenticated name says (when `select` keeps it).
+#[cfg(feature = "tde")]
+fn unpack_sealed(
+    source: &mut impl Read,
+    target_dir: &Path,
+    select: &mut impl FnMut(&str) -> Option<String>,
+    sealed: &mut Sealed,
+    database: &str,
+    name: &str,
+    len: u64,
+) -> io::Result<Option<Entry>> {
+    use crate::core::tde::envelope;
+    // Kept here at all? Asked with a stand-in file of the database: where it
+    // lands is where every file of the database lands.
+    let probe = select(&format!("{database}/~probe")).filter(|n| is_safe_name(n));
+    let mut digest = CRC.digest();
+    let mut remaining = len;
+    let mut chunk = vec![0u8; 1024 * 1024];
+    let mut kept_entry = None;
+    match probe {
+        None => {
+            // Not kept: only the archive's checksum is checked, as for any
+            // entry nobody asked for.
+            while remaining > 0 {
+                let want = chunk.len().min(remaining as usize);
+                source.read_exact(&mut chunk[..want])?;
+                digest.update(&chunk[..want]);
+                remaining -= want as u64;
+            }
+        }
+        Some(probe) => {
+            if !sealed.keys.contains_key(database) {
+                let record = sealed.records.get(database).ok_or_else(|| {
+                    io::Error::other(format!(
+                        "the snapshot holds sealed files of \"{database}\" but not its key record"
+                    ))
+                })?;
+                let landing = target_dir
+                    .join(&probe)
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| target_dir.to_path_buf());
+                if let Some(parent) = landing.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let key = crate::core::tde::backup_key_of(record, Some(target_dir)).map_err(|e| {
+                    io::Error::new(io::ErrorKind::PermissionDenied, format!("restoring \"{database}\" needs its key: {e}"))
+                })?;
+                crate::core::tde::encrypt_dir_with(&landing, &record.identifier).map_err(|e| {
+                    io::Error::other(format!("could not encrypt {} for \"{database}\": {e}", landing.display()))
+                })?;
+                sealed.keys.insert(database.to_string(), (key, landing));
+            }
+            let (key, landing) = sealed.keys.get(database).expect("inserted above").clone();
+            let mut select_dyn = |n: &str| select(n);
+            let mut sink = SealedSink {
+                target_dir,
+                database: database.to_string(),
+                select: &mut select_dyn,
+                prefix: Vec::new(),
+                name_len: None,
+                out: None,
+                kept: None,
+                landing: &landing,
+                written: 0,
+            };
+            {
+                let mut opener = envelope::OpenWriter::new(|b: &[u8]| sink.take(b), &key, envelope::Kind::SnapshotEntry, name);
+                while remaining > 0 {
+                    let want = chunk.len().min(remaining as usize);
+                    source.read_exact(&mut chunk[..want])?;
+                    digest.update(&chunk[..want]);
+                    opener.push(&chunk[..want])?;
+                    remaining -= want as u64;
+                }
+                opener.finish()?;
+            }
+            if sink.kept.is_none() {
+                return Err(io::Error::other(format!("a sealed entry of \"{database}\" holds no name")));
+            }
+            if let Some(mut out) = sink.out.take() {
+                out.flush()?;
+                out.into_inner().map_err(|e| io::Error::other(e.to_string()))?.sync_data()?;
+            }
+            kept_entry = sink.kept.clone().filter(|k| !k.is_empty()).map(|name| Entry { name, len: sink.written });
+        }
+    }
+    let mut expected = [0u8; 4];
+    source.read_exact(&mut expected)?;
+    if digest.finalize() != u32::from_le_bytes(expected) {
+        return Err(io::Error::other(format!("snapshot entry '{name}' failed its checksum; the backup is corrupt")));
+    }
+    Ok(kept_entry)
 }
 
 /// A name that names a file in one directory and nothing else.

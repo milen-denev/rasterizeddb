@@ -59,6 +59,12 @@ use crate::core::database::Database;
 #[path = "branch.rs"]
 pub mod branch;
 
+/// Customer-controlled databases: their keys at open, create and drop, the
+/// mode switch, revocation (docs/customer-keys.md).
+#[cfg(feature = "tde")]
+#[path = "customer_keys.rs"]
+pub mod customer_keys;
+
 /// The file every database has, used to tell a database directory apart from
 /// whatever else an operator has left in the root.
 const DATABASE_MARKER_FILE: &str = "db_data_schema.db";
@@ -236,6 +242,14 @@ impl DatabaseCatalog {
         // even replay the first one's log.
         let lock = root.map(LocationLock::take).transpose()?;
 
+        // Customer-controlled databases' keys, before anything looks in the
+        // root: their directories (names included) read only with them. One
+        // whose key cannot be had stays closed; the rest open.
+        #[cfg(feature = "tde")]
+        if let Some(root) = root {
+            customer_keys::prepare(root).await?;
+        }
+
         // Refusals come back as errors, so the server can say which database
         // would not open and exit, rather than unwinding out of here.
         let default = Database::try_new_named(location, in_memory, default_name).await?;
@@ -243,6 +257,16 @@ impl DatabaseCatalog {
 
         if let Some(root) = root {
             for name in discover_databases(root, default_name).await {
+                // A customer-controlled database whose key is not held stays
+                // closed, even where its directory still answers (a key whose
+                // removal waits for files another catalogue of this process
+                // still holds).
+                #[cfg(feature = "tde")]
+                if crate::core::tde::is_customer_controlled(std::path::Path::new(root), &name)
+                    && crate::core::tde::unlocked(std::path::Path::new(root), &name).is_none()
+                {
+                    continue;
+                }
                 let path = std::path::Path::new(root).join(&name);
                 let database = Database::try_new_named(&path.to_string_lossy(), false, &name).await?;
                 databases.insert(name, Entry::new(Arc::new(database)));
@@ -265,6 +289,8 @@ impl DatabaseCatalog {
         if let Some(root) = root {
             sweep_dropped(std::path::Path::new(root));
         }
+        #[cfg(feature = "tde")]
+        catalogue.watch_keys();
         #[cfg(feature = "db_branching")]
         catalogue.sweep_branch_leftovers();
 
@@ -421,6 +447,25 @@ impl DatabaseCatalog {
         name: &str,
         roles: Option<(Arc<Database>, Vec<String>)>,
     ) -> Result<Arc<Database>, String> {
+        self.create_with_options(name, roles, None).await
+    }
+
+    /// [`Self::create_with_roles`], customer-controlled under the key
+    /// provider `encryption` when it is given (docs/customer-keys.md): its
+    /// directory is made encrypted under a fresh data key before anything is
+    /// written in it.
+    pub async fn create_with_options(
+        &self,
+        name: &str,
+        roles: Option<(Arc<Database>, Vec<String>)>,
+        encryption: Option<&str>,
+    ) -> Result<Arc<Database>, String> {
+        #[cfg(not(feature = "tde"))]
+        if encryption.is_some() {
+            return Err("customer-held keys are not built into this server (feature tde)".to_string());
+        }
+        #[cfg(feature = "tde")]
+        self.check_create_encryption(name, encryption)?;
         // While the default database replicates, the CREATE is owed to the
         // peers from before the database exists until its record is durable:
         // a marker in its directory says so, written first. A crash anywhere
@@ -441,11 +486,19 @@ impl DatabaseCatalog {
                 .map_err(|e| format!("could not create database \"{}\": {}", name, e))?;
             write_marker(&dir.join(PENDING_CREATE)).map_err(|e| format!("could not create database \"{}\": {}", name, e))?;
         }
+        #[cfg(feature = "tde")]
+        if let Some(provider) = encryption {
+            self.make_encrypted_dir(name, provider).await?;
+        }
         let database = match self.create_unrecorded_with(name, roles).await {
             Ok(database) => database,
             Err(e) => {
                 if announced {
                     let _ = std::fs::remove_file(self.dir_of(name).expect("a root").join(PENDING_CREATE));
+                }
+                #[cfg(feature = "tde")]
+                if encryption.is_some() {
+                    self.unmake_encrypted_dir(name);
                 }
                 return Err(e);
             }
@@ -802,6 +855,12 @@ impl DatabaseCatalog {
         }
 
         let Some(entry) = self.databases.get(name) else {
+            // A customer-controlled database whose key is gone is not served
+            // but can still be dropped: removing files needs no key.
+            #[cfg(feature = "tde")]
+            if let Some(done) = self.drop_locked(name) {
+                return done;
+            }
             return Err(format!("database \"{}\" does not exist", name));
         };
 
@@ -896,6 +955,11 @@ impl DatabaseCatalog {
             // that cannot be removed yet is a disk-space matter, not a failed
             // statement: it is set aside and removed once it can be.
             remove_eventually(&path);
+            // Its key goes after its directory: a record without a directory
+            // is swept at the next start, a directory without its record
+            // could never be read or told apart.
+            #[cfg(feature = "tde")]
+            crate::core::tde::forget(std::path::Path::new(root), name);
         }
 
         // A branch's merge bases go with it.
@@ -916,6 +980,11 @@ static SERVED: std::sync::OnceLock<Arc<DatabaseCatalog>> = std::sync::OnceLock::
 /// Registers the catalogue this process serves. The first call wins.
 pub fn register_served(catalog: Arc<DatabaseCatalog>) {
     let _ = SERVED.set(catalog);
+}
+
+/// The catalogue this process serves, once `main` registered it.
+pub fn served() -> Option<Arc<DatabaseCatalog>> {
+    SERVED.get().cloned()
 }
 
 /// The served catalogue, when `database` is its default database.
@@ -1251,7 +1320,21 @@ pub enum DatabaseStatement {
         /// the creating role, the only one it starts with
         /// (`roles.create_database_roles = owner`, RD1).
         owner: Option<String>,
+        /// `ENCRYPTION KEY 'provider-uri'`: customer-controlled, encrypted at
+        /// rest under its own data key, wrapped by that provider
+        /// (docs/customer-keys.md).
+        encryption: Option<String>,
     },
+    /// `ALTER DATABASE name ENCRYPTION KEY 'uri' | NONE | ROTATE`
+    /// (docs/customer-keys.md §5).
+    AlterEncryption { name: String, to: EncryptionChange },
+    /// `SHOW DATABASE ENCRYPTION`: each database's mode.
+    ListEncryption,
+    /// `ALTER DATABASE name ALTER ROLE role PASSWORD '…'`: the one statement
+    /// the operator may run inside a database it is locked out of
+    /// (docs/customer-keys.md §3), run by the server on its behalf and only
+    /// as the tenancy policy permits.
+    AlterRolePassword { name: String, role: String, password: String },
     Drop {
         name: String,
         if_exists: bool,
@@ -1289,6 +1372,72 @@ pub enum DatabaseStatement {
         policy: branch::ConflictPolicy,
         allow_drop: bool,
     },
+}
+
+/// What `ALTER DATABASE … ENCRYPTION` asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncryptionChange {
+    /// Customer-controlled under this provider: a switch from managed (a
+    /// fresh, encrypted copy), or for one that is already, its data key
+    /// wrapped under this provider instead (no copy).
+    Key(String),
+    /// Back to managed: a fresh unencrypted copy.
+    None,
+    /// A fresh data key under the same provider: a fresh encrypted copy.
+    Rotate,
+    /// A closed customer-controlled database whose key the customer granted
+    /// again: unlocked and served again.
+    Reopen,
+}
+
+/// A single-quoted SQL literal at the start of `text`, unescaped, and the
+/// rest of the text after it.
+fn quoted_literal(text: &str) -> Option<(String, &str)> {
+    let body = text.trim_start().strip_prefix('\'')?;
+    let mut out = String::new();
+    let mut chars = body.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\'' {
+            if body[i + 1..].starts_with('\'') {
+                out.push('\'');
+                chars.next();
+                continue;
+            }
+            return Some((out, &body[i + 1..]));
+        }
+        out.push(c);
+    }
+    None
+}
+
+/// `… ENCRYPTION KEY 'uri'` at the end of a statement: the URI, and the
+/// text before the clause. `Some(Err)` for a malformed clause.
+fn encryption_clause(trimmed: &str) -> Option<Result<(String, String), String>> {
+    let upper = trimmed.to_ascii_uppercase();
+    const CLAUSE: &str = " ENCRYPTION KEY";
+    let at = upper
+        .match_indices(CLAUSE)
+        .map(|(i, _)| i)
+        .find(|i| matches!(upper.as_bytes().get(i + CLAUSE.len()), Some(b' ' | b'\'')))?;
+    let rest = &trimmed[at + CLAUSE.len()..];
+    let Some((uri, tail)) = quoted_literal(rest) else {
+        return Some(Err("ENCRYPTION KEY takes the provider URI as a quoted string".to_string()));
+    };
+    if !tail.trim().is_empty() {
+        return Some(Err(format!("unexpected {:?} after ENCRYPTION KEY", tail.trim())));
+    }
+    Some(Ok((uri, trimmed[..at].to_string())))
+}
+
+/// One row of `SHOW DATABASE ENCRYPTION`.
+pub struct EncryptionListing {
+    pub database: String,
+    /// `managed`, `customer`, or `closed` (customer-controlled, key not held).
+    pub mode: &'static str,
+    /// The key provider, without its query.
+    pub provider: String,
+    /// The fscrypt key identifier, or why the database is closed.
+    pub detail: String,
 }
 
 /// One database, as `SHOW DATABASES` reports it.
@@ -1337,6 +1486,9 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
     // spelling a client can send over the wire.
     if verb == "SHOW" && (noun == "DATABASES" || noun == "DATABASE") {
         if noun == "DATABASE" {
+            if words.next() == Some("ENCRYPTION") && words.next().is_none() {
+                return Some(Ok(DatabaseStatement::ListEncryption));
+            }
             // `SHOW DATABASE STATS` belongs to the introspection surface.
             return None;
         }
@@ -1363,6 +1515,15 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
 
     match verb {
         "CREATE" => {
+            let (encryption, trimmed, upper) = match encryption_clause(trimmed) {
+                Some(Err(e)) => return Some(Err(e)),
+                Some(Ok((uri, before))) => {
+                    let upper = before.to_ascii_uppercase();
+                    (Some(uri), before, upper)
+                }
+                None => (None, trimmed.to_string(), upper),
+            };
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
             let if_not_exists = upper.contains("IF NOT EXISTS");
             let index = if if_not_exists { 5 } else { 2 };
             let Some(name) = tokens.get(index).map(|t| fold(t)) else {
@@ -1401,7 +1562,11 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
                             name,
                             if_not_exists,
                             owner,
+                            encryption,
                         }),
+                        Ok(Some(_)) if encryption.is_some() => {
+                            Err("CREATE DATABASE … TEMPLATE … ENCRYPTION is not supported".to_string())
+                        }
                         Ok(Some(_)) if owner.is_some() => {
                             Err("CREATE DATABASE … OWNER … TEMPLATE is not supported; use CREATE BRANCH".to_string())
                         }
@@ -1430,7 +1595,41 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
                 name,
                 if_not_exists,
                 owner,
+                encryption,
             }))
+        }
+        "ALTER" => {
+            // `ALTER DATABASE name ENCRYPTION …`; every other ALTER DATABASE
+            // is the executor's.
+            let words: Vec<&str> = upper.split_whitespace().collect();
+            if words.get(3) == Some(&"ALTER") && words.get(4) == Some(&"ROLE") && words.get(6) == Some(&"PASSWORD") {
+                let name = fold(tokens.get(2)?);
+                let role = fold(tokens.get(5)?);
+                let at = trimmed.find('\'')?;
+                let Some((password, rest)) = quoted_literal(&trimmed[at..]) else {
+                    return Some(Err("ALTER DATABASE … ALTER ROLE … PASSWORD takes a quoted password".to_string()));
+                };
+                if !rest.trim().is_empty() {
+                    return Some(Err("ALTER DATABASE … ALTER ROLE … PASSWORD '…' takes nothing after it".to_string()));
+                }
+                return Some(Ok(DatabaseStatement::AlterRolePassword { name, role, password }));
+            }
+            if words.get(3) != Some(&"ENCRYPTION") {
+                return None;
+            }
+            let name = fold(tokens.get(2)?);
+            let to = match words.get(4..) {
+                Some(["NONE"]) => EncryptionChange::None,
+                Some(["ROTATE"]) => EncryptionChange::Rotate,
+                Some(["REOPEN"]) => EncryptionChange::Reopen,
+                Some(["KEY", ..]) => match encryption_clause(trimmed) {
+                    Some(Ok((uri, _))) => EncryptionChange::Key(uri),
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => return Some(Err("ENCRYPTION KEY takes the provider URI".to_string())),
+                },
+                _ => return Some(Err("ALTER DATABASE … ENCRYPTION takes KEY 'provider-uri', NONE, ROTATE or REOPEN".to_string())),
+            };
+            Some(Ok(DatabaseStatement::AlterEncryption { name, to }))
         }
         "DROP" => {
             let if_exists = upper.contains("IF EXISTS");
@@ -1484,7 +1683,8 @@ mod tests {
             DatabaseStatement::Create {
                 name: "analytics".to_string(),
                 if_not_exists: false,
-                owner: None
+                owner: None,
+                encryption: None
             }
         );
         assert_eq!(
@@ -1494,7 +1694,8 @@ mod tests {
             DatabaseStatement::Create {
                 name: "Analytics".to_string(),
                 if_not_exists: false,
-                owner: None
+                owner: None,
+                encryption: None
             }
         );
     }
@@ -1517,7 +1718,8 @@ mod tests {
             DatabaseStatement::Create {
                 name: "staging".to_string(),
                 if_not_exists: true,
-                owner: None
+                owner: None,
+                encryption: None
             }
         );
     }
@@ -1530,6 +1732,47 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn encryption_statements_parse_and_everything_else_is_left_alone() {
+        let p = |sql: &str| parse_database_statement(sql).expect("claimed").expect("parses");
+        assert_eq!(
+            p("CREATE DATABASE shop OWNER shop_admin ENCRYPTION KEY 'kms+https://k/v1?key=a&token-env=T'"),
+            DatabaseStatement::Create {
+                name: "shop".into(),
+                if_not_exists: false,
+                owner: Some("shop_admin".into()),
+                encryption: Some("kms+https://k/v1?key=a&token-env=T".into()),
+            }
+        );
+        assert_eq!(
+            p("CREATE DATABASE \"Shop\" ENCRYPTION KEY 'file:/it''s'"),
+            DatabaseStatement::Create { name: "Shop".into(), if_not_exists: false, owner: None, encryption: Some("file:/it's".into()) }
+        );
+        assert_eq!(
+            p("ALTER DATABASE shop ENCRYPTION KEY 'file:/k'"),
+            DatabaseStatement::AlterEncryption { name: "shop".into(), to: EncryptionChange::Key("file:/k".into()) }
+        );
+        assert_eq!(p("alter database shop encryption none;"), DatabaseStatement::AlterEncryption { name: "shop".into(), to: EncryptionChange::None });
+        assert_eq!(p("ALTER DATABASE shop ENCRYPTION ROTATE"), DatabaseStatement::AlterEncryption { name: "shop".into(), to: EncryptionChange::Rotate });
+        assert_eq!(p("ALTER DATABASE shop ENCRYPTION REOPEN"), DatabaseStatement::AlterEncryption { name: "shop".into(), to: EncryptionChange::Reopen });
+        assert_eq!(p("SHOW DATABASE ENCRYPTION"), DatabaseStatement::ListEncryption);
+        assert_eq!(
+            p("ALTER DATABASE shop ALTER ROLE shop_admin PASSWORD 'SCRAM-SHA-256$x'"),
+            DatabaseStatement::AlterRolePassword { name: "shop".into(), role: "shop_admin".into(), password: "SCRAM-SHA-256$x".into() }
+        );
+        assert!(parse_database_statement("ALTER DATABASE shop ENCRYPTION KEY file").unwrap().is_err());
+        assert!(parse_database_statement("ALTER DATABASE shop ENCRYPTION SIDEWAYS").unwrap().is_err());
+        assert!(parse_database_statement("CREATE DATABASE shop ENCRYPTION KEY 'x' junk").unwrap().is_err());
+        // A database named for the clause's words is still a plain create.
+        assert_eq!(
+            p("CREATE DATABASE encryption"),
+            DatabaseStatement::Create { name: "encryption".into(), if_not_exists: false, owner: None, encryption: None }
+        );
+        // Every other ALTER DATABASE, and SHOW DATABASE STATS, are not ours.
+        assert!(parse_database_statement("ALTER DATABASE shop SET search_path = public").is_none());
+        assert!(parse_database_statement("SHOW DATABASE STATS").is_none());
     }
 
     #[test]

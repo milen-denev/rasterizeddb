@@ -120,7 +120,8 @@ fn parses_branch_statements() {
         DatabaseStatement::Create {
             name: "dev".into(),
             if_not_exists: false,
-            owner: None
+            owner: None,
+            encryption: None
         }
     );
     // Not ours.

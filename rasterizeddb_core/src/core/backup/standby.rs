@@ -1505,6 +1505,17 @@ impl StandbyService {
                 table.table
             )));
         }
+        // A customer-controlled database (docs/customer-keys.md §6): its
+        // copy replays plaintext, so a follower needs its key, and its carry
+        // and replay files beside the copy would hold its rows outside any
+        // encrypted directory. Refused, never followed in the clear.
+        let sealed = format!("{}{name}/", manifest::SEALED_NAMES_PREFIX);
+        if snapshot.files.iter().any(|f| f.starts_with(&sealed)) {
+            return Err(refused(format!(
+                "{name} is customer-controlled: following it needs its key on this node and an encrypted \
+                 layout for the standby's files, which this build does not have yet"
+            )));
+        }
         // The restore's refusal, for one database: a window the archive does
         // not reach yet leaves a copy that is not consistent.
         if window.end_lsn > window.start_lsn {

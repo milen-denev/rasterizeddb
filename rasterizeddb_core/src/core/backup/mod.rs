@@ -145,6 +145,23 @@ const FLOORS_FILE: &str = "rasterized.wal.floors";
 /// restored, and a stale copy of it in the target directory would be replayed a
 /// second time on first open. `temp.db` is compaction scratch, and the instance
 /// id belongs to the database that made the backup, not the one restoring it.
+/// A customer-controlled database's backup key (docs/customer-keys.md §4).
+#[cfg(feature = "tde")]
+type SealKey = std::sync::Arc<zeroize::Zeroizing<[u8; 32]>>;
+#[cfg(not(feature = "tde"))]
+type SealKey = std::convert::Infallible;
+
+/// The database a snapshot entry's name belongs to: its first component, or
+/// `""` for the location's own files.
+fn database_of(name: &str) -> &str {
+    name.split_once('/').map(|(d, _)| d).unwrap_or("")
+}
+
+/// The prefix of the directories a mode switch stages and retires
+/// (`tde::switch`), never backed up: a copy in progress, of a database whose
+/// own directory is.
+const SWITCH_DIR_PREFIX: &str = ".tde-";
+
 const EXCLUDED: &[&str] = &[
     crate::core::wal::DEFAULT_WAL_NAME,
     // The durable floors name the source's files by inode; a restore's are
@@ -419,6 +436,12 @@ impl CopyGates {
     pub(crate) fn release_deletion(&mut self) {
         self.deletion = None;
     }
+}
+
+/// What a sealed log bundle is bound to: its database and its place in the
+/// stream, not its object key, whose prefix a standby reads under another.
+pub fn bundle_context(database: &str, sequence: u64, first_lsn: u64) -> String {
+    format!("{database}|bundle|{sequence:016x}|{first_lsn:016x}")
 }
 
 /// Whether a file is left out of a copy of a database's files: everything a
@@ -1059,6 +1082,16 @@ impl BackupService {
     /// Points `wal`'s checkpoints at `key`'s staging directory, and remembers
     /// it for suspension.
     fn archive_log(&self, key: &str, wal: &Arc<crate::core::wal::Wal>) -> io::Result<()> {
+        // A customer-controlled database's cut segments are its rows: they
+        // wait in a directory encrypted under its key, or not at all.
+        #[cfg(feature = "tde")]
+        if !key.is_empty() && !key.starts_with(LOCATION_KEY_PREFIX) {
+            let dir = self.staging_dir_for(key);
+            std::fs::create_dir_all(self.staging_dir())?;
+            crate::core::tde::encrypt_dir(Path::new(&self.location), key, &dir).map_err(|e| {
+                io::Error::new(e.kind(), format!("the log of customer-controlled database \"{key}\" is not archived: {e}"))
+            })?;
+        }
         wal.set_archive_dir(Some(self.staging_dir_for(key)))?;
         let mut attached = self.attached.lock().unwrap_or_else(|e| e.into_inner());
         attached.retain(|w| w.strong_count() > 0);
@@ -1194,6 +1227,52 @@ impl BackupService {
 
     pub fn staging_dir(&self) -> PathBuf {
         Path::new(&self.location).join(STAGING_DIR)
+    }
+
+    /// The backup key of `database` (a stream key: a top-level directory)
+    /// when it is customer-controlled, `None` for every other. `Err` when it
+    /// is one whose key this process does not hold: nothing of it may leave
+    /// in the clear, so the caller leaves it out.
+    fn customer_key(&self, database: &str) -> io::Result<Option<SealKey>> {
+        #[cfg(feature = "tde")]
+        {
+            if database.is_empty() || database.starts_with(LOCATION_KEY_PREFIX) {
+                return Ok(None);
+            }
+            let root = Path::new(&self.location);
+            if !crate::core::tde::is_customer_controlled(root, database) {
+                return Ok(None);
+            }
+            crate::core::tde::backup_key_for(root, database)
+                .map(Some)
+                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))
+        }
+        #[cfg(not(feature = "tde"))]
+        {
+            let _ = database;
+            Ok(None)
+        }
+    }
+
+    /// `names` as the catalogue records them: a customer-controlled
+    /// database's become one sealed list ([`manifest::SEALED_NAMES_PREFIX`]).
+    fn seal_names(&self, names: Vec<String>) -> io::Result<Vec<String>> {
+        let mut out = Vec::with_capacity(names.len());
+        let mut sealed: std::collections::BTreeMap<String, (SealKey, Vec<String>)> = Default::default();
+        for name in names {
+            let database = database_of(&name).to_string();
+            match self.customer_key(&database)? {
+                Some(key) => sealed.entry(database).or_insert_with(|| (key, Vec::new())).1.push(name),
+                None => out.push(name),
+            }
+        }
+        #[cfg(feature = "tde")]
+        for (database, (key, names)) in sealed {
+            out.push(manifest::seal_names(&database, &names, &key)?);
+        }
+        #[cfg(not(feature = "tde"))]
+        let _ = sealed;
+        Ok(out)
     }
 
     /// Where one log's cut segments wait.
@@ -1465,6 +1544,8 @@ impl BackupService {
                 })
             })
             .collect();
+        let file_count = names.len() as u32;
+        let names = self.seal_names(names)?;
         let entry = SnapshotEntry {
             id: id.clone(),
             sequence: self.manifest.lock().await.next_snapshot_sequence(),
@@ -1477,7 +1558,7 @@ impl BackupService {
             windows,
             compressed_bytes: compressed,
             uncompressed_bytes: uncompressed,
-            file_count: names.len() as u32,
+            file_count,
             compression_level: self.config.snapshot_level,
             files: names,
             objects,
@@ -1793,6 +1874,20 @@ impl BackupService {
                     if prefix.is_empty() && !crate::core::policy_hooks::backs_up(&name) {
                         continue;
                     }
+                    // A mode switch's copy in progress.
+                    if prefix.is_empty() && name.starts_with(SWITCH_DIR_PREFIX) {
+                        continue;
+                    }
+                    // A customer-controlled database whose key is not held
+                    // cannot be read, and is not sealed: left out, and said.
+                    #[cfg(feature = "tde")]
+                    if prefix.is_empty()
+                        && crate::core::tde::is_customer_controlled(dir, &name)
+                        && let Err(e) = crate::core::tde::backup_key_for(dir, &name)
+                    {
+                        warn!("Snapshot leaves out customer-controlled database \"{name}\": {e}");
+                        continue;
+                    }
                     let nested = format!("{}{}/", prefix, name);
                     walk(&entry.path(), &nested, files)?;
                     continue;
@@ -1859,7 +1954,23 @@ impl BackupService {
         let level = self.config.snapshot_level;
         let threads = self.compression_threads();
         let long_range = self.config.long_range;
-        let owned: Vec<(String, PathBuf)> = files.to_vec();
+        // Each file of a customer-controlled database is sealed under its
+        // key, as `<db>/~sealed-<n>` (archive::add_sealed_file).
+        let mut sealed_count: HashMap<String, usize> = HashMap::new();
+        let mut owned: Vec<(String, PathBuf, Option<(String, SealKey)>)> = Vec::with_capacity(files.len());
+        for (name, path) in files {
+            let database = database_of(name);
+            let seal = match self.customer_key(database)? {
+                Some(key) => {
+                    let n = sealed_count.entry(database.to_string()).or_insert(0);
+                    let sealed_name = archive::sealed_entry_name(database, *n);
+                    *n += 1;
+                    Some((sealed_name, key))
+                }
+                None => None,
+            };
+            owned.push((name.clone(), path.clone(), seal));
+        }
         let dropped = dropped.clone();
 
         let producer = tokio::task::spawn_blocking(move || -> io::Result<u64> {
@@ -1868,7 +1979,20 @@ impl BackupService {
 
             let mut writer = archive::ArchiveWriter::new(&mut encoder, owned.len() as u32)?;
             let mut total = 0u64;
-            for (name, path) in &owned {
+            for (name, path, seal) in &owned {
+                #[cfg(feature = "tde")]
+                if let Some((sealed_name, key)) = seal {
+                    match std::fs::File::open(path) {
+                        Ok(file) => total += writer.add_sealed_file(sealed_name, name, file, key)?,
+                        Err(e) => {
+                            dropped.leave_out(path, e)?;
+                            writer.add_sealed_reader(sealed_name, name, 0, io::empty(), key)?;
+                        }
+                    }
+                    continue;
+                }
+                #[cfg(not(feature = "tde"))]
+                let _ = seal;
                 match std::fs::File::open(path) {
                     Ok(file) => total += writer.add_open_file(name, file)?,
                     Err(e) => {
@@ -1932,7 +2056,10 @@ impl BackupService {
                     continue;
                 }
             };
-            if len < self.config.incremental_min_bytes {
+            // A customer-controlled database's files go into the archive,
+            // sealed: an object of its own would name it in the catalogue and
+            // record a hash of its plaintext.
+            if len < self.config.incremental_min_bytes || self.customer_key(database_of(name))?.is_some() {
                 archived.push((name.clone(), path.clone()));
                 continue;
             }
@@ -2485,6 +2612,15 @@ impl BackupService {
         // a crash before the next flush loses them from every restore.
         let uploaded: io::Result<()> = async {
             for (database, paths) in staged {
+                // A customer-controlled database's bundles go up sealed, or
+                // stay staged until its key is held again.
+                let seal = match self.customer_key(&database) {
+                    Ok(seal) => seal,
+                    Err(e) => {
+                        warn!("The staged log of \"{database}\" stays staged: {e}");
+                        continue;
+                    }
+                };
                 for group in group_by_size(&paths, self.config.wal_bundle_bytes)? {
                     // Opened first and sized from the handles, so the body is
                     // allocated once at its final size rather than regrown per
@@ -2525,6 +2661,21 @@ impl BackupService {
                     .await
                     .map_err(|e| io::Error::other(format!("segment compressor panicked: {e}")))??;
 
+                    #[cfg(feature = "tde")]
+                    let (compressed, files) = match &seal {
+                        Some(seal_key) => (
+                            crate::core::tde::envelope::seal(
+                                seal_key,
+                                crate::core::tde::envelope::Kind::LogBundle,
+                                &bundle_context(&database, sequence, first_lsn),
+                                &compressed,
+                            )?,
+                            vec![manifest::seal_names(&database, &files, seal_key)?],
+                        ),
+                        None => (compressed, files),
+                    };
+                    #[cfg(not(feature = "tde"))]
+                    let _ = &seal;
                     let compressed_bytes = compressed.len() as u64;
                     self.client.put_object(&key, &compressed).await?;
 

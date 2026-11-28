@@ -2644,6 +2644,13 @@ impl Database {
                 if catalog.branch_meta(&name).is_some() {
                     continue;
                 }
+                // A customer-controlled database is not replicated: its rows
+                // would reach the peers outside its key (docs/customer-keys.md).
+                #[cfg(feature = "tde")]
+                if catalog.is_customer_controlled(&name) {
+                    log::warn!("Database \"{name}\" is customer-controlled and is not replicated");
+                    continue;
+                }
                 Self::start_routed_replication(other, &name, &config)?;
             }
             // Catalogue changes a crash left unrecorded, recorded now.

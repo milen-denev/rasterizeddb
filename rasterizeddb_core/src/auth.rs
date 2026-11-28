@@ -845,6 +845,18 @@ pub async fn trust_login(
         }
         return Ok(role.is_superuser);
     }
+    // The operator's bootstrap role is never let into a customer-controlled
+    // database it is not a role of (docs/customer-keys.md §3).
+    #[cfg(feature = "tde")]
+    let customer = database
+        .storage
+        .root()
+        .is_some_and(|dir| crate::core::tde::is_customer_controlled_dir(std::path::Path::new(dir)));
+    #[cfg(not(feature = "tde"))]
+    let customer = false;
+    if customer {
+        return Err(format!("role \"{user}\" does not exist"));
+    }
     if all_roles(database).await.is_empty() {
         return Ok(true);
     }
@@ -852,6 +864,23 @@ pub async fn trust_login(
         return Ok(true);
     }
     Err(format!("role \"{user}\" does not exist"))
+}
+
+/// Takes `names` out of `database` (the operator's roles, when it becomes
+/// customer-controlled): each dropped as `DROP ROLE IF EXISTS` would, its
+/// privileges with it. A name it does not hold is skipped.
+pub async fn remove_roles(
+    database: &rclite::Arc<crate::core::database::Database>,
+    names: &[&str],
+    method: AuthMethod,
+) -> Result<(), String> {
+    for name in names {
+        if lookup_role(database, name).await.is_none() {
+            continue;
+        }
+        execute_role_statement(database, RoleStatement::Drop { name: name.to_string(), if_exists: true }, method).await?;
+    }
+    Ok(())
 }
 
 /// Gives `database`'s relations without an owner its owner

@@ -131,6 +131,52 @@ pub trait TenancyPolicy: Send + Sync + 'static {
     fn backs_up(&self, _database: &str) -> bool {
         true
     }
+
+    /// Whether `ctx` (already the server's administrator) may make
+    /// `database` customer-controlled or change how it is: `change` is
+    /// `create <uri>`, `key <uri>`, `none`, `rotate` or `reopen`
+    /// (docs/customer-keys.md §5). A change that would give the operator
+    /// the data (back to managed, a key-encryption key of the operator's
+    /// choosing) is what a policy holds back for the customer's approval.
+    ///
+    /// `customer` says whether `database` is customer-controlled now. Without
+    /// a policy that can ask the customer, a change that would hand the
+    /// operator the data of a customer-controlled database is refused.
+    fn may_change_encryption(&self, _ctx: &SessionContext<'_>, _database: &str, change: &str, customer: bool) -> Result<(), String> {
+        if customer && (change == "none" || change.starts_with("key ")) {
+            return Err(
+                "this change would give the operator a customer-controlled database's data, and needs the customer's \
+                 approval, which only a tenancy policy can check"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// `ALTER DATABASE database ALTER ROLE role PASSWORD …`: whether `ctx`
+    /// (already the server's administrator) may set `role`'s password inside
+    /// `database`. `password` is what would be stored: a policy may require
+    /// a verifier (`SCRAM-SHA-256$…`) the customer computed, so the operator
+    /// never holds the password. Refused for a customer-controlled database
+    /// without a policy that can check the customer's approval: a password
+    /// the operator sets is the operator's way in.
+    fn may_set_password(
+        &self,
+        _ctx: &SessionContext<'_>,
+        _database: &str,
+        _role: &str,
+        _password: &str,
+        customer: bool,
+    ) -> Result<(), String> {
+        if customer {
+            return Err(
+                "the operator cannot set a password in a customer-controlled database without the customer's \
+                 approval, which only a tenancy policy can check"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// [`TenancyPolicy::backs_up`]: every database when no policy is installed.

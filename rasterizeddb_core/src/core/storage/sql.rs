@@ -275,6 +275,19 @@ pub async fn execute(sql: &str, database: &Arc<Database>) -> Result<Vec<String>,
     if keyword(0) == "SHOW" {
         return show(&tokens, database);
     }
+    // A customer-controlled database keeps every byte in its own encrypted
+    // directory: another location or a key/value store would hold its rows
+    // outside its key (docs/customer-keys.md).
+    #[cfg(feature = "tde")]
+    if let Some(root) = database.storage.root()
+        && crate::core::tde::is_customer_controlled_dir(std::path::Path::new(&root))
+    {
+        return Err(
+            "a customer-controlled database keeps its tables in its own encrypted directory: STORAGE \
+             statements other than SHOW are refused"
+                .to_string(),
+        );
+    }
 
     // `STORE` and `LOCATION` share the ADD/ALTER/DROP verbs, and the noun is
     // what tells them apart. Read before the location forms because

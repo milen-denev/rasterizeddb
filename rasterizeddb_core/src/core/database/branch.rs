@@ -185,7 +185,7 @@ pub struct BranchListing {
 
 /// What a copy did, for the branch's metadata and the operator.
 #[derive(Debug, Default, Clone)]
-struct CopyStats {
+pub(super) struct CopyStats {
     files: u64,
     bytes: u64,
     cloned: u64,
@@ -354,7 +354,7 @@ fn location_dir_name(path: &str) -> String {
 /// Copies the live database at `source` into `staging`, which will be
 /// published as `final_dir`, consistent as of the parent's commit sequence
 /// it returns.
-async fn copy_live(
+pub(super) async fn copy_live(
     source: &Path,
     staging: &Path,
     final_dir: &Path,
@@ -910,7 +910,7 @@ fn remove_quietly(path: &Path) {
 
 /// Forgets every process-wide record keyed by a database directory, before
 /// the directory goes or is replaced: what `DROP DATABASE` does.
-fn forget_directory(path: &Path) {
+pub(super) fn forget_directory(path: &Path) {
     let key = path.to_string_lossy();
     let _ = crate::core::wal::remove_for(&key);
     crate::core::storage_providers::file_sync::forget_directory_failure(&key);
@@ -1193,6 +1193,13 @@ impl DatabaseCatalog {
         if !self.databases.contains_key(source) {
             return Err(format!("database \"{}\" does not exist", source));
         }
+        // A branch is a plaintext copy in the root (and its base another):
+        // of a customer-controlled database, it would be its rows outside its
+        // key (docs/customer-keys.md).
+        #[cfg(feature = "tde")]
+        if crate::core::tde::is_customer_controlled(&root, source) {
+            return Err(format!("cannot branch \"{source}\": it is customer-controlled, and a branch would copy it outside its key"));
+        }
         let final_dir = root.join(name);
         if final_dir.exists() {
             return Err(format!(
@@ -1423,7 +1430,7 @@ impl DatabaseCatalog {
 
     /// Takes `name` out of the catalogue for a swap: refused while anyone is
     /// attached, or when it is the default database or the caller's.
-    fn detach(&self, name: &str, current: &str, verb: &str) -> Result<Arc<Database>, String> {
+    pub(super) fn detach(&self, name: &str, current: &str, verb: &str) -> Result<Arc<Database>, String> {
         if name == self.default_name {
             return Err(format!(
                 "cannot {verb} the default database \"{name}\"; it is the catalogue root"
@@ -1453,7 +1460,7 @@ impl DatabaseCatalog {
     }
 
     /// Opens the database at `name`'s directory and serves it again.
-    async fn attach(&self, name: &str) -> Result<Arc<Database>, String> {
+    pub(super) async fn attach(&self, name: &str) -> Result<Arc<Database>, String> {
         let dir = self
             .directory_of(name)
             .ok_or_else(|| "the catalogue is in memory".to_string())?;

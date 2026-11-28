@@ -48,7 +48,95 @@ use serde::{Deserialize, Serialize};
 /// a database's files changed in a way no record describes. A version-4
 /// reader would replay across one and restore a database that is quietly
 /// wrong; a catalogue with any is written as version 5, which it refuses.
-pub const MANIFEST_VERSION: u32 = 5;
+///
+/// 6: a customer-controlled database's file names are sealed
+/// ([`SEALED_NAMES_PREFIX`]) and its bundles and snapshot entries are
+/// envelopes under its key (docs/customer-keys.md §4). A version-5 reader
+/// would create files named after the sealed lists and replay ciphertext.
+pub const MANIFEST_VERSION: u32 = 6;
+
+/// A `files` entry of a snapshot or a bundle that stands for a customer-
+/// controlled database's file names: `~sealed-names/<db>/<base64>`, the
+/// base64 an envelope of the names (newline-separated) under the database's
+/// backup key. The names are table names, which are the customer's too.
+pub const SEALED_NAMES_PREFIX: &str = "~sealed-names/";
+
+/// The `files` entry that stands for `names` of `database`, sealed.
+#[cfg(feature = "tde")]
+pub fn seal_names(database: &str, names: &[String], key: &[u8; 32]) -> std::io::Result<String> {
+    use base64::Engine;
+    let joined = names.join("\n");
+    let sealed = crate::core::tde::envelope::seal(
+        key,
+        crate::core::tde::envelope::Kind::SnapshotEntry,
+        &format!("{database}|names"),
+        joined.as_bytes(),
+    )?;
+    Ok(format!(
+        "{SEALED_NAMES_PREFIX}{database}/{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sealed)
+    ))
+}
+
+/// `files` with every sealed list opened, under the key records kept in
+/// `records_root` (a restore's staging, which the snapshot filled; a
+/// standby's root). An entry that is not sealed is passed through.
+///
+/// A snapshot's names carry their database's directory (`<db>/<file>`), a
+/// bundle's are within its database's directory: `prefixed` says which, and
+/// each opened name is checked to be one of that database's.
+pub fn open_names(
+    files: &[String],
+    #[allow(unused_variables)] records_root: &std::path::Path,
+    #[allow(unused_variables)] prefixed: bool,
+) -> std::io::Result<Vec<String>> {
+    let mut out = Vec::with_capacity(files.len());
+    for entry in files {
+        let Some(rest) = entry.strip_prefix(SEALED_NAMES_PREFIX) else {
+            out.push(entry.clone());
+            continue;
+        };
+        #[cfg(not(feature = "tde"))]
+        {
+            let _ = rest;
+            return Err(std::io::Error::other(
+                "the backup names files of a customer-controlled database, which this build cannot open (feature tde)",
+            ));
+        }
+        #[cfg(feature = "tde")]
+        {
+            use base64::Engine;
+            let (database, b64) = rest
+                .split_once('/')
+                .ok_or_else(|| std::io::Error::other("a malformed sealed name list"))?;
+            let sealed = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(b64)
+                .map_err(|_| std::io::Error::other("a malformed sealed name list"))?;
+            let key = crate::core::tde::backup_key_for(records_root, database)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+            let plain = crate::core::tde::envelope::open(
+                &key,
+                crate::core::tde::envelope::Kind::SnapshotEntry,
+                &format!("{database}|names"),
+                &sealed,
+            )?;
+            let text = String::from_utf8(plain).map_err(|_| std::io::Error::other("a sealed name list is not text"))?;
+            for name in text.split('\n').filter(|n| !n.is_empty()) {
+                // Each must be the sealed database's own.
+                let own = if prefixed {
+                    name.split_once('/').map(|(d, _)| d) == Some(database)
+                } else {
+                    super::archive::is_safe_name(name)
+                };
+                if !own {
+                    return Err(std::io::Error::other(format!("a sealed name list of \"{database}\" names '{name}'")));
+                }
+                out.push(name.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
 
 /// Key of the catalogue within the configured prefix.
 pub const MANIFEST_KEY: &str = "MANIFEST.json";
@@ -191,7 +279,10 @@ impl Manifest {
     /// never takes an incremental snapshot keeps writing catalogues an older
     /// build can still restore from.
     pub fn required_version(&self) -> u32 {
-        if !self.fences.is_empty() {
+        let sealed = |files: &[String]| files.iter().any(|f| f.starts_with(SEALED_NAMES_PREFIX));
+        if self.snapshots.iter().any(|s| sealed(&s.files)) || self.segments.iter().any(|s| sealed(&s.files)) {
+            6
+        } else if !self.fences.is_empty() {
             5
         } else if self.snapshots.iter().any(|s| !s.cold_tables.is_empty()) {
             4
