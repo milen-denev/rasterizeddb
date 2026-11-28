@@ -18,7 +18,7 @@
 //! | PATCH | `/v1/shards/{id}` | `{"address"?, "standbys"?}`: where a shard is reached |
 //! | DELETE | `/v1/shards/{id}` | a shard that owns no range (and, with the enterprise gateway, holds no routed tenant) leaves the map |
 //! | GET | `/v1/overview` | every shard's status (reachable, round trip, epochs) and backup status, and the gateway's counters: one call for a dashboard |
-//! | GET | `/v1/shards/{id}/status` | reachable, round trip in ms, map and schema epoch |
+//! | GET | `/v1/shards/{id}/status` | reachable, `round_trip_ms` (a Hello on an open connection), `connect_ms` (the poll's own dial: TCP, TLS, handshake), map and schema epoch |
 //! | GET | `/v1/shards/{id}/{view}` | the shard's own view as rows ([`SHARD_VIEWS`]); `?database=` for the per-database ones |
 //! | POST | `/v1/shards/{id}/backup` | `{"kind": "database" \| "wal" \| "prune"}`: `BACKUP DATABASE`, `BACKUP WAL` (a point-in-time barrier), `BACKUP PRUNE` |
 //!
@@ -731,47 +731,57 @@ pub async fn shard_status(ctx: &ApiContext, id: u32, addr: &str) -> Value {
     use rasterizeddb_router::rshard::{Request, Response};
     let shared = &ctx.shared;
     let map = shared.map.get();
-    let started = std::time::Instant::now();
+    // The poll dials its own connection: `connect_ms` is that dial (TCP,
+    // TLS, the transport's handshake), `round_trip_ms` the Hello alone on
+    // the open connection, which is what a session's statement pays.
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
     let answer = async {
+        let dialing = std::time::Instant::now();
         let client = crate::core::build_client(shared, addr)?;
         client.connect().await.map_err(|e| e.to_string())?;
+        let connect = dialing.elapsed();
         let hello = Request::Hello { cluster_id: map.cluster_id(), gateway: format!("{} api", shared.cfg.gateway_name), map_epoch: map.epoch(), map_digest: map.digest() };
+        let sent = std::time::Instant::now();
         let bytes = client.send(&hello.encode()).await.map_err(|e| e.to_string())?;
-        Response::decode(&bytes)
+        let round_trip = sent.elapsed();
+        Response::decode(&bytes).map(|r| (r, connect, round_trip))
     };
     let timeout = std::time::Duration::from_secs(5);
     match tokio::time::timeout(timeout, answer).await {
-        Ok(Ok(Response::HelloOk { map_epoch, schema_epoch, .. })) => json!({
+        Ok(Ok((Response::HelloOk { map_epoch, schema_epoch, .. }, connect, round_trip))) => json!({
             "shard": id, "address": addr, "reachable": true,
-            "round_trip_ms": started.elapsed().as_secs_f64() * 1000.0,
+            "round_trip_ms": ms(round_trip), "connect_ms": ms(connect),
             "map_epoch": map_epoch, "gateway_map_epoch": map.epoch(), "schema_epoch": schema_epoch,
             "map_current": map_epoch == map.epoch(),
         }),
-        Ok(Ok(Response::Refused(r))) => json!({ "shard": id, "address": addr, "reachable": true, "error": r.message }),
-        Ok(Ok(other)) => json!({ "shard": id, "address": addr, "reachable": true, "error": format!("answered Hello with kind {:#04x}", other.kind()) }),
+        Ok(Ok((Response::Refused(r), ..))) => json!({ "shard": id, "address": addr, "reachable": true, "error": r.message }),
+        Ok(Ok((other, ..))) => json!({ "shard": id, "address": addr, "reachable": true, "error": format!("answered Hello with kind {:#04x}", other.kind()) }),
         Ok(Err(e)) => json!({ "shard": id, "address": addr, "reachable": false, "error": e }),
         Err(_) => json!({ "shard": id, "address": addr, "reachable": false, "error": "no answer within 5 s" }),
     }
 }
 
-/// Every shard's status and backup status (asked of all at once), and the
-/// gateway's own counters.
+/// Every shard's status (one after another), its backup status (asked of
+/// all at once), and the gateway's own counters.
 async fn overview(ctx: &ApiContext) -> Reply {
     let map = ctx.shared.map.get();
     let cfg = &ctx.shared.cfg;
-    let asks = map.shards().iter().map(|s| {
-        let (id, addr) = (s.id, s.addr.clone());
-        async move {
-            let mut status = shard_status(ctx, id, &addr).await;
-            if status.get("reachable") == Some(&Value::Bool(true)) {
-                let backup = match shard_query_at(&ctx.shared, id, &addr, &cfg.api_shard_database, &cfg.api_shard_role, &["SHOW BACKUP STATUS".to_string()]).await {
-                    Ok(rows) => Value::from(rows_json(&rows)),
-                    Err(e) => json!({ "error": e }),
-                };
-                status["backup"] = backup;
-            }
-            status
+    // One at a time: the polls share one task, so another shard's TLS
+    // handshake run while this one waits for its Hello reply would be
+    // counted in this one's round trip. A dial is a couple of ms a shard.
+    let mut statuses = Vec::with_capacity(map.shards().len());
+    for s in map.shards() {
+        statuses.push((s.id, s.addr.clone(), shard_status(ctx, s.id, &s.addr).await));
+    }
+    let asks = statuses.into_iter().map(|(id, addr, mut status)| async move {
+        if status.get("reachable") == Some(&Value::Bool(true)) {
+            let backup = match shard_query_at(&ctx.shared, id, &addr, &cfg.api_shard_database, &cfg.api_shard_role, &["SHOW BACKUP STATUS".to_string()]).await {
+                Ok(rows) => Value::from(rows_json(&rows)),
+                Err(e) => json!({ "error": e }),
+            };
+            status["backup"] = backup;
         }
+        status
     });
     let shards: Vec<Value> = join_all(asks.collect()).await;
     let gateway: serde_json::Map<String, Value> = crate::admin::show_gateway(&ctx.shared).into_iter().map(|(k, v)| (k, Value::String(v))).collect();
