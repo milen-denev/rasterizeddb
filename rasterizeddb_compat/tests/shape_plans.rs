@@ -1151,9 +1151,30 @@ async fn index_choice_by_estimate_changes_no_answer() {
         ["Some(19000)", "Some(19001)", "Some(19002)"]
     );
 
+    // An `OR` beside a long predicate: each branch is answered with the
+    // predicate, from the index that is shortest for the two together.
+    let before = counted(&estimate::DISTRIBUTED);
+    let rows = three_ways(&mut conn, "SELECT id FROM ev WHERE kind = 3 AND (account = 3 OR account = 13) ORDER BY id").await;
+    assert!(!rows.is_empty());
+    assert!(counted(&estimate::DISTRIBUTED) > before, "the OR was not distributed");
+    let before = counted(&estimate::DISTRIBUTED);
+    let rows = three_ways(&mut conn, "SELECT id FROM ev WHERE kind IN (1, 4, 7) AND ts >= 100 AND ts < 700 ORDER BY id").await;
+    assert!(!rows.is_empty());
+    assert!(counted(&estimate::DISTRIBUTED) > before, "the IN list was not distributed over the range");
+    // A list too long to distribute, and far shorter than the predicate
+    // beside it: the list answers alone.
+    let before = counted(&estimate::NESTED);
+    let rows = three_ways(
+        &mut conn,
+        "SELECT id FROM ev WHERE kind = 3 AND account IN (3, 13, 23, 33, 43, 53, 63, 73, 83, 93, 103, 113, 123, 133, 143, 153, 163) ORDER BY id",
+    )
+    .await;
+    assert!(!rows.is_empty());
+    assert!(counted(&estimate::NESTED) > before, "the long list did not answer in place of the predicate");
+
     // And at random.
     let mut rng = Rng(0x00e5_71a7_e5u64);
-    for _ in 0..120 {
+    for _ in 0..200 {
         let mut terms: Vec<String> = Vec::new();
         if rng.below(3) != 0 {
             let lo = rng.below(400);
@@ -1178,6 +1199,23 @@ async fn index_choice_by_estimate_changes_no_answer() {
         }
         if rng.below(5) == 0 {
             terms.push(format!("amount < {}", rng.below(97)));
+        }
+        // An `OR`, or a list, beside whatever else there is.
+        match rng.below(8) {
+            0 => terms.push(format!("(account = {} OR account = {})", rng.below(400), rng.below(400))),
+            1 => terms.push(format!("kind IN ({}, {})", rng.below(10), rng.below(10))),
+            2 => terms.push(format!("(ts < {} OR account = {})", rng.below(3_000), rng.below(400))),
+            3 => {
+                let n = 3 + rng.below(22);
+                let list: Vec<String> = (0..n).map(|_| rng.below(420).to_string()).collect();
+                terms.push(format!("account IN ({})", list.join(", ")));
+            }
+            4 => {
+                let (a, b, c) = (rng.below(400), rng.below(20_011), rng.below(10));
+                terms.push(format!("(account = {a} AND ts < {b} OR kind = {c} AND ts >= {b} AND ts < {})", b + 1 + rng.below(900)));
+            }
+            5 => terms.push(format!("(amount = {} OR account = {} OR ts = {})", rng.below(97), rng.below(400), rng.below(20_011))),
+            _ => {}
         }
         if terms.is_empty() {
             terms.push(format!("id >= {}", rng.below(ROWS as u64)));

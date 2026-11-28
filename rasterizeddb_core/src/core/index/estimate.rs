@@ -85,6 +85,10 @@ pub(crate) static SWITCH_IN_TEST: parking_lot::Mutex<()> = parking_lot::Mutex::n
 pub static SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static INTERSECTED: AtomicU64 = AtomicU64::new(0);
 pub static BUILT: AtomicU64 = AtomicU64::new(0);
+/// Conjunctions answered by distributing them over an `OR` beside them, and
+/// ones answered by that `OR` alone.
+pub static DISTRIBUTED: AtomicU64 = AtomicU64::new(0);
+pub static NESTED: AtomicU64 = AtomicU64::new(0);
 
 /// Every `step`-th key of an index as it was when built, and the slots
 /// listed under the keys before each.

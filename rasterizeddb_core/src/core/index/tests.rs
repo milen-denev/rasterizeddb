@@ -1470,8 +1470,16 @@ fn a_loaded_index_answers_as_the_one_captured() {
                 }
             }
         }
-        for (e, cap) in &queries {
-            assert_eq!(loaded.plan(e, &schema, *cap), indexes.plan(e, &schema, *cap), "{e:?}: answered differently after a load");
+        // With estimates off: a loaded index's histogram is built from what
+        // it holds now, the captured one's from what it held when built, so
+        // with them on the two may read different lists (both supersets,
+        // checked above for the loaded one).
+        {
+            let _switch = estimate::SWITCH_IN_TEST.lock();
+            estimate::set_enabled(false);
+            let same = queries.iter().find(|(e, cap)| loaded.plan(e, &schema, *cap) != indexes.plan(e, &schema, *cap));
+            estimate::set_enabled(true);
+            assert!(same.is_none(), "{:?}: answered differently after a load", same.map(|q| &q.0));
         }
         assert!(used > 100, "the planner answered too few queries to test ({used})");
         for slot in 0..rows.len() as u64 + 64 {
@@ -1942,6 +1950,105 @@ fn a_load_from_many_runs_installs_what_one_run_installs() {
         for v in -3700..3700i64 {
             let k = key(&source, v).unwrap();
             assert_eq!(loaded.slots_for_key(&k), source.slots_for_key(&k), "{method:?}: key {v} after writes");
+        }
+    }
+}
+
+/// `g = 3 AND (t = 13 OR t = 2003 OR t = 7)` over 40,000 rows of ten
+/// groups: the `g` key lists 4,000 slots, each `t` one. The `OR` is
+/// distributed over `g = 3`, so the candidates are the `t` keys, not the
+/// four thousand.
+#[test]
+fn an_or_beside_a_long_predicate_is_distributed() {
+    let _switch = estimate::SWITCH_IN_TEST.lock();
+    let (indexes, fields, ..) = two_ranged(40_000, 10);
+    let either = MaskExpr::Or(vec![int_pred(3, SargOp::Eq, 13), int_pred(3, SargOp::Eq, 2_003), int_pred(3, SargOp::Eq, 7)]);
+    let clause = MaskExpr::And(vec![int_pred(0, SargOp::Eq, 3), either.clone()]);
+    let before = estimate::DISTRIBUTED.load(Ordering::Relaxed);
+    let got = indexes.plan(&clause, &fields, 5_000).unwrap();
+    assert!(estimate::DISTRIBUTED.load(Ordering::Relaxed) > before, "the OR was not distributed");
+    assert!(got.len() <= 3 && got.contains(&13) && got.contains(&2_003), "{got:?}");
+    // Estimates off: the old answer, the `g` key, which holds them too.
+    estimate::set_enabled(false);
+    let plain = indexes.plan(&clause, &fields, 5_000);
+    estimate::set_enabled(true);
+    let plain = plain.unwrap();
+    assert!(plain.len() >= 2 && plain.contains(&13) && plain.contains(&2_003));
+    // Beside a predicate that is already a handful of rows, nothing is
+    // distributed: `t < 5` is five slots.
+    let short = MaskExpr::And(vec![int_pred(3, SargOp::Lt, 5), MaskExpr::Or(vec![int_pred(0, SargOp::Eq, 1), int_pred(0, SargOp::Eq, 2)])]);
+    let before = estimate::DISTRIBUTED.load(Ordering::Relaxed);
+    assert_eq!(indexes.plan(&short, &fields, 5_000), Some(vec![0, 1, 2, 3, 4]));
+    assert_eq!(estimate::DISTRIBUTED.load(Ordering::Relaxed), before);
+}
+
+/// Conjunctions with an `OR` among them, at random, with estimates on and
+/// off: whatever list comes back holds every match.
+#[test]
+fn an_or_beside_predicates_loses_no_match() {
+    let _switch = estimate::SWITCH_IN_TEST.lock();
+    const ROWS: u64 = 30_000;
+    const GROUPS: u64 = 60;
+    let (indexes, fields, ..) = two_ranged(ROWS, GROUPS);
+    let mut r = Rng(0x0dd5_0f02);
+    // A term and the test it stands for.
+    type Test = Box<dyn Fn(i64, i64) -> bool>;
+    fn leaf(r: &mut Rng) -> (MaskExpr, Test) {
+        match r.below(4) {
+            0 => {
+                let v = r.below(GROUPS) as i64;
+                (int_pred(0, SargOp::Eq, v), Box::new(move |g, _| g == v))
+            }
+            1 => {
+                let v = r.below(ROWS) as i64;
+                (int_pred(3, SargOp::Eq, v), Box::new(move |_, t| t == v))
+            }
+            2 => {
+                let lo = r.below(ROWS) as i64;
+                let span = if r.below(2) == 0 { 200 } else { 20_000 };
+                let hi = lo + 1 + r.below(span) as i64;
+                (
+                    MaskExpr::And(vec![int_pred(3, SargOp::Ge, lo), int_pred(3, SargOp::Lt, hi)]),
+                    Box::new(move |_, t| t >= lo && t < hi),
+                )
+            }
+            _ => {
+                let lo = r.below(GROUPS) as i64;
+                let hi = lo + 1 + r.below(8) as i64;
+                (
+                    MaskExpr::And(vec![int_pred(0, SargOp::Ge, lo), int_pred(0, SargOp::Lt, hi)]),
+                    Box::new(move |g, _| g >= lo && g < hi),
+                )
+            }
+        }
+    }
+    for round in 0..300 {
+        let mut children: Vec<MaskExpr> = Vec::new();
+        let mut tests: Vec<Test> = Vec::new();
+        // Plain predicates beside the `OR`s: none, one or two terms.
+        for _ in 0..r.below(3) {
+            let (expr, test) = leaf(&mut r);
+            match expr {
+                MaskExpr::And(inner) => children.extend(inner),
+                other => children.push(other),
+            }
+            tests.push(test);
+        }
+        for _ in 0..1 + r.below(2) {
+            let n = if r.below(4) == 0 { 17 + r.below(8) } else { 2 + r.below(4) };
+            let (branches, any): (Vec<MaskExpr>, Vec<Test>) = (0..n).map(|_| leaf(&mut r)).unzip();
+            children.push(MaskExpr::Or(branches));
+            tests.push(Box::new(move |g, t| any.iter().any(|f| f(g, t))));
+        }
+        let clause = MaskExpr::And(children);
+        let matches: Vec<u64> = (0..ROWS).filter(|s| tests.iter().all(|f| f((s % GROUPS) as i64, *s as i64))).collect();
+        for on in [true, false] {
+            estimate::set_enabled(on);
+            let got = indexes.plan(&clause, &fields, (ROWS / 8) as usize);
+            estimate::set_enabled(true);
+            if let Some(got) = got {
+                assert!(matches.iter().all(|m| got.binary_search(m).is_ok()), "round {round}, estimates {on}: a match is missing");
+            }
         }
     }
 }
