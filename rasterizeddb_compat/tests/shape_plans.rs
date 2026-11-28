@@ -10,6 +10,9 @@
 //!   learned as one without them is (`pgwire::text_template`).
 //! - `DELETE` by a unique key under the shared write lock and its key's
 //!   stripe (`Table::delete_rows_locked`).
+//! - Index choice by estimated rows (`index::estimate`): which range is
+//!   read, a second range narrowing the first, and an ordered walk chosen
+//!   against fetching and sorting.
 
 use rasterizeddb_compat::TestServer;
 use rasterizeddb_core::core::index::ordered;
@@ -1067,6 +1070,124 @@ async fn a_joins_page_reads_its_first_relation_a_page_at_a_time() {
         assert_eq!(got, want, "{sql}");
         assert!(want.is_ok(), "{sql}: {want:?}");
         assert_eq!(JOIN_PAGES.load(Ordering::Relaxed) > before, paged, "{sql}");
+    }
+    set_text_shapes(true);
+}
+
+/// Several indexes over one table, and statements each of which more than
+/// one of them could answer. With estimates on, which index is read, whether
+/// a second narrows the first and whether an `ORDER BY … LIMIT` walks an
+/// index in order are all decided by estimated rows; the rows returned are
+/// those returned with estimates off, and with ordered walks off as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn index_choice_by_estimate_changes_no_answer() {
+    use rasterizeddb_core::core::index::estimate;
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    set_text_shapes(false);
+    run(&mut conn, "CREATE TABLE ev (id BIGINT NOT NULL, account BIGINT NOT NULL, kind BIGINT NOT NULL, ts BIGINT NOT NULL, late BIGINT NOT NULL, amount BIGINT, PRIMARY KEY (id))").await;
+    const ROWS: i64 = 20_000;
+    for chunk in (0..ROWS).collect::<Vec<i64>>().chunks(2_000) {
+        let values: Vec<String> = chunk
+            .iter()
+            .map(|i| format!("({i}, {}, {}, {}, {}, {})", i % 400, i % 10, (i * 7) % 20_011, i64::from(*i >= 19_000), i % 97))
+            .collect();
+        run(&mut conn, &format!("INSERT INTO ev VALUES {}", values.join(", "))).await;
+    }
+    for ddl in [
+        "CREATE INDEX ev_account ON ev (account)",
+        "CREATE INDEX ev_ts ON ev (ts)",
+        "CREATE INDEX ev_kind_ts ON ev (kind, ts)",
+        "CREATE INDEX ev_late ON ev (late)",
+    ] {
+        run(&mut conn, ddl).await;
+    }
+    // Versions the indexes still list and no reader sees, and rows moved.
+    run(&mut conn, "DELETE FROM ev WHERE id % 53 = 0").await;
+    run(&mut conn, "UPDATE ev SET account = account + 1 WHERE id % 41 = 0").await;
+    run(&mut conn, "UPDATE ev SET amount = amount + 1 WHERE id % 17 = 0").await;
+
+    // Each statement under the three plans.
+    async fn three_ways(conn: &mut PgConnection, sql: &str) -> Vec<String> {
+        estimate::set_enabled(false);
+        ordered::set_enabled(false);
+        let plain = simple(conn, sql).await.unwrap();
+        ordered::set_enabled(true);
+        let unestimated = simple(conn, sql).await.unwrap();
+        estimate::set_enabled(true);
+        let estimated = simple(conn, sql).await.unwrap();
+        assert_eq!(unestimated, plain, "{sql}: ordered walks change the answer");
+        assert_eq!(estimated, plain, "{sql}: estimates change the answer");
+        estimated
+    }
+
+    // What each decision is for, and that it is made.
+    let counted = |counter: &'static std::sync::atomic::AtomicU64| counter.load(Ordering::Relaxed);
+    // Two ranges, each a tenth of its index or less: one narrows the other.
+    let before = counted(&estimate::INTERSECTED);
+    let rows = three_ways(&mut conn, "SELECT id FROM ev WHERE account >= 10 AND account < 30 AND ts < 2000 ORDER BY id").await;
+    assert!(!rows.is_empty());
+    assert!(counted(&estimate::INTERSECTED) > before, "the second range did not narrow the first");
+    // A long range beside a short one: the long one is not read.
+    let before = counted(&estimate::SKIPPED);
+    assert_eq!(three_ways(&mut conn, "SELECT id FROM ev WHERE account < 380 AND ts < 5 ORDER BY id").await.len(), 4);
+    assert!(counted(&estimate::SKIPPED) > before, "the long range was read");
+    // A tenth of the table by `kind`, wanted in `id` order, two rows: the
+    // walk of the key finds them in its first rows.
+    let before = (counted(&ordered::ESTIMATE_WALKED), counted(&ordered::ANSWERED));
+    assert_eq!(three_ways(&mut conn, "SELECT id FROM ev WHERE kind = 3 ORDER BY id LIMIT 2").await, ["Some(3)", "Some(13)"]);
+    assert!(counted(&ordered::ESTIMATE_WALKED) > before.0, "the walk was not chosen by estimate");
+    assert!(counted(&ordered::ANSWERED) > before.1, "the walk did not answer");
+    // Fifty rows by `account`, wanted in `id` order: fetching fifty beats
+    // walking the key four hundred rows in.
+    let before = counted(&ordered::ESTIMATE_DECLINED);
+    assert_eq!(three_ways(&mut conn, "SELECT id FROM ev WHERE account = 7 ORDER BY id LIMIT 1").await, ["Some(7)"]);
+    assert!(counted(&ordered::ESTIMATE_DECLINED) > before, "the walk was not declined by estimate");
+    // The estimate's hope fails: every `late` row is at the far end of the
+    // key. The walk comes up short and the ordinary plan answers.
+    assert_eq!(
+        three_ways(&mut conn, "SELECT id FROM ev WHERE late = 1 ORDER BY id LIMIT 3").await,
+        ["Some(19000)", "Some(19001)", "Some(19002)"]
+    );
+
+    // And at random.
+    let mut rng = Rng(0x00e5_71a7_e5u64);
+    for _ in 0..120 {
+        let mut terms: Vec<String> = Vec::new();
+        if rng.below(3) != 0 {
+            let lo = rng.below(400);
+            match rng.below(3) {
+                0 => terms.push(format!("account = {lo}")),
+                _ => {
+                    let span = if rng.below(2) == 0 { 30 } else { 400 };
+                    terms.push(format!("account >= {lo} AND account < {}", lo + 1 + rng.below(span)));
+                }
+            }
+        }
+        if rng.below(3) != 0 {
+            let lo = rng.below(20_011);
+            let span = if rng.below(2) == 0 { 600 } else { 20_000 };
+            terms.push(format!("ts >= {lo} AND ts < {}", lo + 1 + rng.below(span)));
+        }
+        if rng.below(3) == 0 {
+            terms.push(format!("kind = {}", rng.below(10)));
+        }
+        if rng.below(6) == 0 {
+            terms.push(format!("late = {}", rng.below(2)));
+        }
+        if rng.below(5) == 0 {
+            terms.push(format!("amount < {}", rng.below(97)));
+        }
+        if terms.is_empty() {
+            terms.push(format!("id >= {}", rng.below(ROWS as u64)));
+        }
+        let order = ["id", "id DESC", "ts, id", "ts DESC, id", "account, id", "kind, ts, id"][rng.below(6) as usize];
+        let limit = [1, 2, 5, 20, 200][rng.below(5) as usize];
+        let sql = format!("SELECT id, account, ts FROM ev WHERE {} ORDER BY {order} LIMIT {limit}", terms.join(" AND "));
+        three_ways(&mut conn, &sql).await;
+        // The same rows, all of them, in key order.
+        three_ways(&mut conn, &format!("SELECT id FROM ev WHERE {} ORDER BY id", terms.join(" AND "))).await;
     }
     set_text_shapes(true);
 }
