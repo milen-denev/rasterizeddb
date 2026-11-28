@@ -459,18 +459,20 @@ async fn copy_live(
         if let Some(free) = free_bytes(staging)
             && free < needed
         {
+            // The disk's free space is the operator's, not the database's: a
+            // hosted database is sold a size, and the disk under it (the OS's
+            // share included) is never shown to it. The log has the figure.
+            log::warn!("branch refused: the copy needs {} and the filesystem has {} free", human(needed), human(free));
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 format!(
-                    "not enough space to branch: this filesystem cannot share blocks, so the copy{} \
-                     needs {} and {} is free",
+                    "not enough space to branch: the copy{} needs {}, more than this server has free",
                     if space_factor > 1 {
                         " and its merge base"
                     } else {
                         ""
                     },
-                    human(needed),
-                    human(free)
+                    human(needed)
                 ),
             ));
         }
