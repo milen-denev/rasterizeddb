@@ -43,7 +43,12 @@ use serde::{Deserialize, Serialize};
 /// ([`SnapshotEntry::cold_tables`]). A version-3 reader would unpack their
 /// files but leave their placements naming the store, so a restore in place
 /// would answer from the live store rather than the copy, and say nothing.
-pub const MANIFEST_VERSION: u32 = 4;
+///
+/// 5: the archived logs carry generation fences ([`Manifest::fences`]), where
+/// a database's files changed in a way no record describes. A version-4
+/// reader would replay across one and restore a database that is quietly
+/// wrong; a catalogue with any is written as version 5, which it refuses.
+pub const MANIFEST_VERSION: u32 = 5;
 
 /// Key of the catalogue within the configured prefix.
 pub const MANIFEST_KEY: &str = "MANIFEST.json";
@@ -95,6 +100,46 @@ pub struct Manifest {
     /// [`LogCut`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cuts: Vec<LogCut>,
+    /// Every generation fence the archived bundles hold, in the order they
+    /// were archived. See [`ArchivedFence`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fences: Vec<ArchivedFence>,
+}
+
+/// A generation fence in an archived bundle
+/// (`crate::core::database::generation`): from here the database's files are
+/// of another generation.
+///
+/// A `created` one starts the database empty and replays like any record. A
+/// `replaced` one does not replay: the records before it describe files that
+/// are not there after it, so a restore or a standby past it has to start
+/// from a snapshot taken after it ([`Manifest::blocking_fence`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchivedFence {
+    /// As in [`SegmentEntry::database`].
+    pub database: String,
+    /// The bundle it is in.
+    pub segment_sequence: u64,
+    pub archived_at: u64,
+    /// `created` or `replaced`.
+    pub kind: String,
+    /// The generation it starts.
+    pub generation: String,
+    /// The commit sequence of the marker that committed it.
+    pub lsn: u64,
+}
+
+impl ArchivedFence {
+    pub fn replaced(&self) -> bool {
+        self.kind != "created"
+    }
+}
+
+/// One database's generation as a snapshot copied it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DbGeneration {
+    pub database: String,
+    pub generation: String,
 }
 
 impl Manifest {
@@ -109,6 +154,7 @@ impl Manifest {
             snapshots: Vec::new(),
             segments: Vec::new(),
             cuts: Vec::new(),
+            fences: Vec::new(),
         }
     }
 
@@ -145,7 +191,9 @@ impl Manifest {
     /// never takes an incremental snapshot keeps writing catalogues an older
     /// build can still restore from.
     pub fn required_version(&self) -> u32 {
-        if self.snapshots.iter().any(|s| !s.cold_tables.is_empty()) {
+        if !self.fences.is_empty() {
+            5
+        } else if self.snapshots.iter().any(|s| !s.cold_tables.is_empty()) {
             4
         } else if self.snapshots.iter().any(|s| !s.locations.is_empty()) || !self.cuts.is_empty() {
             3
@@ -375,6 +423,10 @@ pub struct SnapshotEntry {
     /// of them back, so a snapshot with any is not a complete backup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncovered: Vec<UncoveredTable>,
+    /// The generation of each database the snapshot copied, when it had one.
+    /// Empty for a snapshot taken before generations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generations: Vec<DbGeneration>,
 }
 
 /// A table on a key/value store, copied into a snapshot.
@@ -554,6 +606,14 @@ pub struct SegmentEntry {
 }
 
 impl SnapshotEntry {
+    /// The generation the snapshot copied of `database`, if it recorded one.
+    pub fn generation_of(&self, database: &str) -> Option<&str> {
+        self.generations
+            .iter()
+            .find(|g| g.database == database)
+            .map(|g| g.generation.as_str())
+    }
+
     /// This snapshot's copy window for one log.
     ///
     /// The root's window falls back to `start_lsn`/`end_lsn`, which is where a
@@ -570,6 +630,102 @@ impl SnapshotEntry {
             });
         }
         None
+    }
+}
+
+impl Manifest {
+    /// `database`'s fences a replay from `snapshot` reaches, in log order:
+    /// those in the bundles it replays, past the one that started the
+    /// generation it copied.
+    pub fn fences_after(&self, snapshot: &SnapshotEntry, database: &str) -> Vec<&ArchivedFence> {
+        let needed: std::collections::HashSet<u64> = self
+            .segments_for(database)
+            .into_iter()
+            .filter(|s| segment_needed_by(snapshot, s))
+            .map(|s| s.sequence)
+            .collect();
+        let mut fences: Vec<&ArchivedFence> = self
+            .fences
+            .iter()
+            .filter(|f| f.database == database && needed.contains(&f.segment_sequence))
+            .collect();
+        fences.sort_by_key(|f| (f.segment_sequence, f.lsn));
+        match snapshot
+            .generation_of(database)
+            .and_then(|g| fences.iter().position(|f| f.generation == g))
+        {
+            Some(own) => fences.split_off(own + 1),
+            None => fences,
+        }
+    }
+
+    /// The first fence no replay from `snapshot` can cross before reaching
+    /// the target, for any database: `ceiling_for` is where each database's
+    /// replay stops (`None`: everything archived).
+    pub fn blocking_fence(
+        &self,
+        snapshot: &SnapshotEntry,
+        databases: &[String],
+        ceiling_for: impl Fn(&str) -> Option<u64>,
+    ) -> Option<&ArchivedFence> {
+        databases
+            .iter()
+            .filter_map(|database| {
+                let ceiling = ceiling_for(database);
+                self.fences_after(snapshot, database)
+                    .into_iter()
+                    .find(|f| f.replaced() && ceiling.is_none_or(|c| f.lsn <= c))
+            })
+            .min_by_key(|f| (f.archived_at, f.segment_sequence))
+    }
+
+    /// The first snapshot taken after `fence`: one that copied the
+    /// generation the fence started, or a later one of that database.
+    pub fn first_snapshot_after(&self, fence: &ArchivedFence) -> Option<&SnapshotEntry> {
+        let later: std::collections::HashSet<&str> = self
+            .fences
+            .iter()
+            .filter(|f| f.database == fence.database && (f.segment_sequence, f.lsn) >= (fence.segment_sequence, fence.lsn))
+            .map(|f| f.generation.as_str())
+            .collect();
+        self.snapshots_newest_first()
+            .into_iter()
+            .rev()
+            .find(|s| s.generation_of(&fence.database).is_some_and(|g| later.contains(g)))
+    }
+
+    /// Why a target past `fence` cannot be restored from `snapshot`, naming
+    /// the nearest points that can.
+    pub fn describe_fence(&self, snapshot: &SnapshotEntry, fence: &ArchivedFence) -> String {
+        let database = if fence.database.is_empty() { "the default database".to_string() } else { format!("database {}", fence.database) };
+        let before = fence.archived_at.saturating_sub(1);
+        let earlier = if before >= snapshot.finished_at {
+            format!(
+                "restore to AT TIME '{}' or earlier (from snapshot {})",
+                super::timeutil::format_rfc3339(before),
+                snapshot.id
+            )
+        } else {
+            format!("restore to snapshot {} itself or to an earlier point", snapshot.id)
+        };
+        let later = match self.first_snapshot_after(fence) {
+            Some(after) => format!(
+                "or to AT TIME '{}' or later, which starts from snapshot {} taken after it",
+                super::timeutil::format_rfc3339(after.finished_at),
+                after.id
+            ),
+            None => "no snapshot has been taken since it yet (the backup takes one after such a change); a point after it becomes restorable once one has".to_string(),
+        };
+        format!(
+            "{database}'s files changed at LSN {} (archived {}) in a way its log does not describe \
+             (generation {}), and snapshot {} is from before it, so no replay from it reaches the \
+             target. Restoring across it would produce a database that is quietly wrong. Instead, \
+             {earlier}; {later}",
+            fence.lsn,
+            super::timeutil::format_rfc3339(fence.archived_at),
+            fence.generation,
+            snapshot.id
+        )
     }
 }
 
@@ -861,6 +1017,7 @@ mod tests {
             cold_tables: Vec::new(),
             cold_copied_at: None,
             uncovered: Vec::new(),
+            generations: Vec::new(),
         }
     }
 

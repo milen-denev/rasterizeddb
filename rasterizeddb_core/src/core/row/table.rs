@@ -3136,7 +3136,10 @@ impl<S: StorageIO> Table<S> {
         if new_len >= before {
             return 0;
         }
-        match io.truncate(new_len).await {
+        // Logged: every move before it was, so a replay — a crash's, a
+        // restore's, a standby's — makes the same cut at the same place, and
+        // a copy's files end where the primary's do.
+        match io.truncate_logged(new_len).await {
             Ok(()) => before - new_len,
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
                 report.truncation_unsupported = true;

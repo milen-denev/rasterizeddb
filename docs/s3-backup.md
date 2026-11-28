@@ -22,6 +22,7 @@ Target: `rasterizeddb_core::core::backup`, edition 2024.
 | Scheduled snapshots, scheduled archive flush, retention | **Done.** §9 |
 | Compaction interlock | **Done.** §10.1 |
 | `backup::standby` — a physical log standby of one database, from another server's prefix | **Done.** §14 |
+| Changes the log did not describe: logged, or fenced by generation | **Done.** §15 |
 
 Not done: cross-region replication of the prefix, encryption at rest beyond
 whatever the bucket applies, and incremental (delta) snapshots. §12.
@@ -883,7 +884,8 @@ answers `STANDBY` for them, `SHOW STANDBY STATUS` included: it names other
 servers' prefixes). They need the server to have a backup destination
 (`--s3-bucket`). `FOLLOW` is refused when a database of that name exists here.
 `state` is one of `seeding` (replayed short of the snapshot's window end),
-`following`, `needs reseed`, `failed` and `promoted`. `lag_secs` is now less
+`following`, `reseeding` (past a change the log cannot replay, waiting for or
+taking the snapshot after it, §15), `needs reseed`, `failed` and `promoted`. `lag_secs` is now less
 the `archived_at` of the last bundle applied, so it grows while the source is
 idle too; it is empty for a promoted database. Rounds run every
 `--s3-standby-round-secs` (5); `STANDBY PROMOTE` always runs one more first.
@@ -976,16 +978,112 @@ registered and the follower's own archive never sees it.
 
 ### 14.6 Limits
 
-* **Writes the log does not describe are not followed.** A rename's or a
-  move's file copy (`RENAME TABLE`, `STORAGE MOVE`, the `ALTER` rewrites) and
-  compaction's final truncation write no redo record. A point-in-time restore
-  across them has the same limit. Records written to such a file later name a
-  file the copy lacks, and stop the follower with `needs reseed`; reseed once
-  the source has taken a snapshot since. A renamed table nothing writes to
-  afterwards is not detected. Compaction's truncation leaves the copy's files
-  longer than the source's, with the cut tail unreferenced: the rows are the
-  same, the file lengths are not.
-* `DROP DATABASE` and a re-create of the same name on the source are not
-  followed; reseed.
-* Tables on a key/value store or on another storage location are refused at
-  `FOLLOW`.
+* Tables on a key/value store or outside the database's directory are refused
+  at `FOLLOW`, and at an automatic reseed (the copy is then `failed`).
+* `lag_secs` grows while the source is idle.
+
+## 15. Changes the log does not describe
+
+Replay rebuilds a database only from what its log says. A few operations
+changed a database's files without saying it, and a point-in-time restore or
+a standby that replayed across one came back wrong or without a table, with
+no error. Each is now either written to the log, so replay does it, or fenced,
+so no replay crosses it.
+
+### 15.1 Replayed
+
+* **Copies** (`RENAME TABLE`, the `ALTER` rewrites' backups and their
+  restore, block DDL, `STORAGE MOVE`'s copy): the copy is written as before,
+  then `log_copied_file` writes the new file's bytes into its directory's log,
+  committed every 64 MiB, before anything writes the file again. A replay
+  rebuilds it from byte 0 at that point in log order. (Writing the copy itself
+  through logged appends changed what `DROP COLUMN`'s crash recovery found
+  on disk and failed its power-cut test, so the copy's own write path is
+  untouched.)
+* **Truncation** by compaction and by a move emptying a leftover
+  destination: `StorageIO::truncate_logged`, a `FLAG_TRUNCATE` record logged
+  and synced before the cut, which replay applies as a `set_len` at its place
+  in log order. A copy's files end at the source's lengths, and records from
+  before the cut no longer grow a file back. Only where everything written
+  to the file afterwards is logged too: replay makes the cut and then has only
+  the log to rebuild from. A mirror's resync (a cut, then a rewrite around the
+  log) keeps the plain `truncate`.
+* **`DROP DATABASE` and a database created again under the name**: the new
+  database's log begins with a `created` fence (below), and replay crosses it
+  by emptying the directory. The dropped log's commit sequence and next
+  transaction id are kept under `<location>/.rdb_stream_marks/<name>` and the
+  new log resumes past them, so the stream's LSNs never repeat and one
+  generation's markers never commit the other's records.
+
+### 15.2 Fenced: generations
+
+Every database directory has a generation, an id in `db_generation`. A
+directory gets a new one, and its log a **fence** record (`FLAG_FENCE`,
+committed and synced, naming the generation and its kind), whenever its files
+change in a way no record describes:
+
+| Event | Kind |
+|---|---|
+| A database being created (first open of an empty directory) | `created` |
+| A directory first opened with no generation (an existing database after the upgrade, a branch, a promoted standby, any adopted directory) | `replaced` |
+| `RESET` / `PROMOTE BRANCH` (the swapped-in directories lose their generation) | `replaced` |
+| The end of an import's unlogged load | `replaced` |
+| `STORAGE MOVE TABLE` | `replaced` |
+| A table placed outside the database's directory (another location, a key/value store) | `replaced` |
+
+The fence is written before the file, and both under the relocation gate a
+snapshot holds while it copies, so a snapshot copies one generation's files
+and records it (`SnapshotEntry.generations`). Each archived bundle's fences
+go into the catalogue (`Manifest.fences`, which makes it version 5).
+
+A replay is given the generation of the files it replays onto
+(`wal::plan_generations`). It skips everything up to that generation's own
+fence and crosses a `created` fence by emptying the directory. It stops at a
+`replaced` fence: the records before it describe files that are not there
+after it.
+
+* **Restore.** Before anything is downloaded, `Manifest::blocking_fence` asks
+  whether a `replaced` fence lies between the chosen snapshot and the target
+  in any database. A target past one starts from a snapshot taken after it
+  (the usual newest-at-or-before rule finds it when one exists). Otherwise the
+  restore is refused, naming the nearest restorable points: the last instant
+  before the fence from the same snapshot, and the first snapshot taken after
+  it, or that none is taken yet. The replay checks the same thing again and
+  refuses rather than stop short.
+* **Snapshot.** The backup service takes a snapshot about a second after any
+  `replaced` fence in its location (`FENCE_SNAPSHOT_DELAY_MS`), retrying with
+  backoff, and at start when a database's current generation is in no
+  snapshot. The window in which a point is unrestorable is therefore the
+  length of one snapshot.
+* **Standby.** A round that reaches a `replaced` fence applies everything
+  before it, then goes `reseeding`. It waits for the first snapshot that
+  copied the generation the fence started, or a later one, and seeds itself
+  from that snapshot with no statement needed. `reseeding` is recorded in the
+  followed set, so a follower killed in the middle of that reseed seeds again
+  at its next start.
+
+### 15.3 Audit
+
+Every path that writes a database's files around its log, and how it is
+covered:
+
+| Path | Cover |
+|---|---|
+| `copy_files_between` (rename, `ALTER` rewrite backup and its restore, block DDL) | Copied bytes logged after the copy (15.1) |
+| `copy_between` (`STORAGE MOVE` and `REBALANCE`, to a directory or a store) | Logged emptying and copied bytes in the destination's log, and a `replaced` fence in the database's own log (the table left this stream) |
+| Compaction's tail cut, `copy_between`'s emptying | `truncate_logged`: a `FLAG_TRUNCATE` record |
+| Mirror resync to a backup location, a partition map's torn-tail cut, a failed append's cut back | Plain `truncate`, as before: a backup location has no log, and the other two cut bytes no committed record wrote |
+| Barrier-voided deletes (`DROP TABLE`, a rename's old files, rewrites) | Already logged barriers |
+| Bulk load (`IMPORT`, `core::bulk_load`) | `replaced` fence at the import's end |
+| Branch copy, restore-to-branch, `RESET`/`PROMOTE BRANCH`, start-up's promote recovery | Branch drops the generation file; `attach`/`finish_promote` forget it; the open fences `replaced`. A branch's own replay of its parent's log honours generations too |
+| `DatabaseCatalog::adopt_directory` (branch publish, standby promote) | Generation forgotten; the open fences `replaced` |
+| `DROP DATABASE` and create again | `created` fence + counters carried (15.1) |
+| Pool placement of a new table outside the directory (`STORAGE PLACE`, a location policy) | `replaced` fence at placement |
+| Pool, key/value registry, prepared-transaction and shard files rewritten by rename | Configuration, not data: a placement change that moves data is fenced above; the rest is node state |
+| Index-store snapshots, paged index runs, durable floors, the lock file | Not in snapshots; rebuilt or derived at open |
+| Status-log reservation and settled sidecar | Logged (`log_and_commit`), or a checksummed cache rebuilt when wrong |
+| Staged `.tmp` appends | No write path stages; a snapshot refuses a fold during its copy |
+
+Not covered, and refused rather than served wrong: a table on a key/value
+store has no log at all, so it comes back as of the snapshot that copied it,
+as before, and a standby refuses to follow one.

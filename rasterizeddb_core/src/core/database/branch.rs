@@ -268,6 +268,8 @@ fn excluded(name: &str) -> bool {
         || name.starts_with(".rdb_")
         || name == "RESTORED.json"
         || name == REPLAY_FILE
+        // A branch's files are not its parent's log's: it starts its own.
+        || name == crate::core::database::generation::GENERATION_FILE
         // What ntfs-3g (FUSE) keeps of a file removed while open: the parent's
         // garbage, never its data.
         || name.starts_with(".fuse_hidden")
@@ -572,9 +574,12 @@ async fn copy_live(
         .iter()
         .map(|s| (s.dest.clone(), s.copied_at, s.named.clone()))
         .collect();
+    // Fixed while the copy ran: a generation changes only under the
+    // relocation gate, which the copy held.
+    let holding = crate::core::database::generation::read(source);
     tokio::task::spawn_blocking(move || -> io::Result<()> {
         for (dest, copied_at, named) in replays {
-            replay_into(&dest, &dest.join(REPLAY_FILE), copied_at, &named)?;
+            replay_into(&dest, &dest.join(REPLAY_FILE), copied_at, &named, holding.as_deref())?;
             std::fs::remove_file(dest.join(REPLAY_FILE))?;
         }
         Ok(())
@@ -749,7 +754,25 @@ fn replay_into(
     log: &Path,
     copied_at: u64,
     named: &[String],
+    holding: Option<&str>,
 ) -> io::Result<crate::core::wal::RecoveryStats> {
+    // Only the records of the generation the copied files are: records from
+    // before a fence describe files that were replaced since.
+    let span = crate::core::wal::plan_generations(log, None, holding)?;
+    if let Some(fence) = &span.stopped_at {
+        return Err(io::Error::other(format!(
+            "the copied log crosses a change its records do not describe (generation {}); retry the branch",
+            fence.generation
+        )));
+    }
+    if span.wipe {
+        for entry in std::fs::read_dir(dir)?.flatten() {
+            let name = entry.file_name();
+            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) && name != REPLAY_FILE {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+    }
     // File ids are a name within the directory, never a path: what lets the
     // parent's log replay into the branch.
     let mut resolver: HashMap<u64, PathBuf> = HashMap::new();
@@ -782,7 +805,7 @@ fn replay_into(
     // A file copied mid-append can end inside a record: cut back first, as an
     // open does, so the replayed records are not written after a fragment.
     crate::core::torn_tail::cut_torn_tails(dir, &Default::default())?;
-    crate::core::wal::Wal::recover_restoring(log, |id| resolver.get(&id).cloned(), None, copied_at)
+    crate::core::wal::Wal::recover_span(log, |id| resolver.get(&id).cloned(), None, copied_at, &span)
 }
 
 /// Copies a closed directory tree (a built branch, into its base).
@@ -1432,6 +1455,9 @@ impl DatabaseCatalog {
         let dir = self
             .directory_of(name)
             .ok_or_else(|| "the catalogue is in memory".to_string())?;
+        // What is served under the name now was swapped in, not written by
+        // the name's log: a new generation, fenced in that log.
+        crate::core::database::generation::forget(&dir);
         let database =
             Arc::new(Database::try_new_named(&dir.to_string_lossy(), false, name).await?);
         self.databases
@@ -1986,6 +2012,11 @@ fn finish_promote(root: &Path, intent: &mut PromoteIntent) -> io::Result<()> {
     let parent_dir = root.join(&intent.parent);
     let branch_dir = root.join(&intent.branch);
     let aside = root.join(format!("{PROMOTING_PREFIX}{}", intent.parent));
+    // Whichever directories end under the two names were swapped there, as
+    // `attach` says of the swap done live.
+    for dir in [&parent_dir, &branch_dir, &aside] {
+        crate::core::database::generation::forget(dir);
+    }
     // A rename done but not yet recorded is seen on disk.
     if intent.step == 0 && aside.exists() && !parent_dir.exists() {
         intent.step = 1;

@@ -97,6 +97,11 @@ const SET_FILE: &str = "~standby.json";
 /// First word of a progress file, before its checksum.
 const STATE_MAGIC: &str = "RDBSTANDBY1";
 
+/// Source prefixes whose next seed stops after unpacking, as a kill there
+/// would.
+#[cfg(test)]
+pub(super) static FAIL_NEXT_SEED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
 /// Ids of transactions given up on that a follower keeps watching for.
 const PRESUMED_DEAD_KEPT: usize = 4096;
 
@@ -140,6 +145,10 @@ pub enum Phase {
     /// Something that will not fix itself: a damaged bundle or progress file,
     /// another instance's catalogue at the prefix.
     Failed,
+    /// The archive reached a change it cannot replay (a `Replaced`
+    /// generation fence): the copy waits for the first snapshot taken after
+    /// it and seeds itself again from that one, with no statement needed.
+    Reseeding,
     /// Being moved into the catalogue: what start-up finishes.
     Promoting,
     /// A database of this server now; nothing is followed.
@@ -156,6 +165,17 @@ struct SetEntry {
     reason: Option<String>,
     #[serde(default)]
     promoted_at: Option<u64>,
+    /// While [`Phase::Reseeding`]: the fence it waits past.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    awaiting: Option<Awaiting>,
+}
+
+/// The fence a [`Phase::Reseeding`] copy waits past: a snapshot of this
+/// generation, or of one started after it, is what it seeds again from.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Awaiting {
+    generation: String,
+    lsn: u64,
 }
 
 /// How far a copy has been brought, in `<name>.state`.
@@ -201,6 +221,11 @@ pub struct FollowState {
     /// Every file name the applied bundles wrote to: what replay creates a
     /// file the copy does not have yet from.
     pub known_files: Vec<String>,
+    /// The generation the copy's files are (`crate::core::database::generation`):
+    /// only its records are replayed onto them. `None` for a snapshot from
+    /// before generations.
+    #[serde(default)]
+    pub generation: Option<String>,
 }
 
 impl FollowState {
@@ -454,6 +479,11 @@ pub struct RoundReport {
     pub records_discarded: u64,
     /// Bytes of log held for transactions the round left open.
     pub carry_bytes: u64,
+    /// The round reached a change the log does not describe and stopped
+    /// there: the generation it started.
+    pub fenced: Option<(String, u64)>,
+    /// The round seeded the copy again past such a change.
+    pub reseeded: bool,
 }
 
 /// Replays the round's file onto the copy and records how far it got.
@@ -508,8 +538,16 @@ pub(super) fn apply_replay(
     }
     let named: Vec<String> = named.into_iter().collect();
 
-    let stats = restore::replay_into(&replay, &layout.copy(), None, state.copied_at, &named, !state.replayed)
-        .map_err(|e| {
+    let (stats, span) = restore::replay_into(
+        &replay,
+        &layout.copy(),
+        None,
+        state.copied_at,
+        &named,
+        !state.replayed,
+        state.generation.as_deref(),
+    )
+    .map_err(|e| {
             if e.kind() == io::ErrorKind::InvalidData {
                 RoundError::Stop(Phase::Failed, format!("replaying the archive of {} failed: {e}", state.name))
             } else {
@@ -538,11 +576,14 @@ pub(super) fn apply_replay(
     let after = before + bundles.len() as u64;
     let prior: HashMap<u64, u64> = state.open_since.iter().copied().collect();
     let dead: HashSet<u64> = state.presumed_dead.iter().copied().collect();
+    // Past a fence the replay stops at, nothing is carried: the copy waits
+    // for a snapshot instead. Before the span (an earlier generation's), a
+    // transaction is no business of the copy's.
     let mut open: Vec<(u64, u64, u64)> = scan
         .open
         .iter()
-        .filter(|(txn, _)| !dead.contains(txn))
-        .map(|&(txn, at)| {
+        .filter(|(txn, _, ordinal)| !dead.contains(txn) && span.stopped_at.is_none() && span.contains(*ordinal))
+        .map(|&(txn, at, _)| {
             let since = if at < carry_len {
                 prior.get(&txn).copied().unwrap_or(before)
             } else {
@@ -603,6 +644,7 @@ pub(super) fn apply_replay(
     state.bundles_applied = after;
     state.known_files = named;
     state.replayed = true;
+    state.generation = span.generation.clone();
     state.seen_high = state.seen_high.max(seen_high);
     state.save(layout).map_err(RoundError::retry)?;
 
@@ -616,6 +658,8 @@ pub(super) fn apply_replay(
         records_applied: stats.applied,
         records_discarded: stats.rolled_back,
         carry_bytes,
+        fenced: span.stopped_at.map(|f| (f.generation, f.lsn)),
+        reseeded: false,
     })
 }
 
@@ -686,6 +730,7 @@ struct Follower {
     work: tokio::sync::Mutex<Option<FollowState>>,
     phase: parking_lot::Mutex<(Phase, Option<String>)>,
     promoted_at: parking_lot::Mutex<Option<u64>>,
+    awaiting: parking_lot::Mutex<Option<Awaiting>>,
     progress: parking_lot::Mutex<Progress>,
     halted: AtomicBool,
     looping: AtomicBool,
@@ -701,6 +746,7 @@ impl Follower {
             work: tokio::sync::Mutex::new(state),
             phase: parking_lot::Mutex::new((phase, reason)),
             promoted_at: parking_lot::Mutex::new(None),
+            awaiting: parking_lot::Mutex::new(None),
             progress: parking_lot::Mutex::new(Progress {
                 last_error: None,
                 ..progress
@@ -727,6 +773,7 @@ impl Follower {
             phase,
             reason,
             promoted_at: *self.promoted_at.lock(),
+            awaiting: self.awaiting.lock().clone(),
         }
     }
 
@@ -753,7 +800,8 @@ fn progress_of(state: &FollowState) -> Progress {
 pub struct StandbyStatus {
     pub name: String,
     pub prefix: String,
-    /// `seeding`, `following`, `needs reseed`, `failed` or `promoted`.
+    /// `seeding`, `following`, `reseeding`, `needs reseed`, `failed` or
+    /// `promoted`.
     pub state: String,
     pub applied_lsn: u64,
     /// The newest commit the prefix holds for the database.
@@ -858,6 +906,13 @@ impl StandbyService {
                     f
                 }
                 Phase::Promoting => service.resume_promotion(&entry, &layout).await,
+                // Its copy is being made again, and may be half made: the
+                // next round starts the seed over, whatever is there.
+                Phase::Reseeding => {
+                    let f = Follower::new(&entry.name, &entry.prefix, Phase::Reseeding, entry.reason.clone(), FollowState::load(&layout).ok());
+                    *f.awaiting.lock() = entry.awaiting.clone();
+                    f
+                }
                 phase => match FollowState::load(&layout) {
                     Ok(state) => {
                         layout.sweep(Some(&state));
@@ -938,7 +993,7 @@ impl StandbyService {
                     break;
                 }
                 let Some(service) = me.upgrade() else { break };
-                if follower.phase() == Phase::Following {
+                if matches!(follower.phase(), Phase::Following | Phase::Reseeding) {
                     let _ = service.run_round(&follower).await;
                 }
             }
@@ -1007,11 +1062,11 @@ impl StandbyService {
         }
 
         let layout = self.layout(name);
-        let state = match self.seed(&layout, name, prefix).await {
+        let state = match self.seed(&layout, name, prefix, None).await {
             Ok(state) => state,
             Err(e) => {
                 layout.remove_all();
-                return Err(e);
+                return Err(e.message().to_string());
             }
         };
         let follower = Follower::new(name, prefix, Phase::Following, None, Some(state));
@@ -1058,15 +1113,17 @@ impl StandbyService {
         let mut slot = follower.work.lock().await;
         *slot = None;
         let layout = self.layout(name);
-        match self.seed(&layout, name, &follower.prefix).await {
+        match self.seed(&layout, name, &follower.prefix, None).await {
             Ok(state) => *slot = Some(state),
             Err(e) => {
+                let e = e.message().to_string();
                 layout.remove_all();
                 follower.set_phase(Phase::Failed, Some(format!("reseeding failed: {e}")));
                 self.persist_set_logged();
                 return Err(e);
             }
         }
+        *follower.awaiting.lock() = None;
         follower.set_phase(Phase::Following, None);
         let outcome = self.round_locked(&follower, &mut slot).await;
         self.settle(&follower, &slot, &outcome);
@@ -1190,7 +1247,7 @@ impl StandbyService {
 
     async fn run_round(&self, follower: &Follower) -> Result<RoundReport, String> {
         let mut slot = follower.work.lock().await;
-        if follower.phase() != Phase::Following {
+        if !matches!(follower.phase(), Phase::Following | Phase::Reseeding) {
             return Err(format!("{} is {}; no round runs", follower.name, state_word(follower.phase(), false)));
         }
         let outcome = self.round_locked(follower, &mut slot).await;
@@ -1229,6 +1286,77 @@ impl StandbyService {
     }
 
     async fn round_locked(&self, follower: &Follower, slot: &mut Option<FollowState>) -> Result<RoundReport, RoundError> {
+        if follower.phase() == Phase::Reseeding {
+            return self.auto_reseed(follower, slot).await;
+        }
+        let report = self.follow_round(follower, slot).await?;
+        let Some((generation, lsn)) = report.fenced.clone() else {
+            return Ok(report);
+        };
+        // A change the log cannot carry: the copy is good up to it, and is
+        // made again from the first snapshot taken after it.
+        warn!(
+            "Standby {}: the primary's files changed at LSN {lsn} in a way its log does not \
+             describe (generation {generation}); seeding again from the first snapshot taken after it",
+            follower.name
+        );
+        *follower.awaiting.lock() = Some(Awaiting { generation, lsn });
+        follower.set_phase(Phase::Reseeding, None);
+        self.persist_set_logged();
+        match self.auto_reseed(follower, slot).await {
+            Ok(mut reseeded) => {
+                reseeded.bundles += report.bundles;
+                Ok(reseeded)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A [`Phase::Reseeding`] copy's round: when the catalogue holds a
+    /// snapshot taken after the fence it waits past, the copy is thrown away
+    /// and seeded from that snapshot, then followed as before. A stop part
+    /// way leaves the phase recorded, and the next start seeds again.
+    async fn auto_reseed(&self, follower: &Follower, slot: &mut Option<FollowState>) -> Result<RoundReport, RoundError> {
+        let name = follower.name.clone();
+        let Some(awaiting) = follower.awaiting.lock().clone() else {
+            return Err(RoundError::Stop(
+                Phase::Failed,
+                format!("{name} was reseeding with no record of what it waits for; STANDBY RESEED {name}"),
+            ));
+        };
+        let config = self.source_config(&follower.prefix);
+        let manifest = read_manifest(&self.client, &config).await?;
+        let mut after: HashSet<String> = manifest
+            .fences
+            .iter()
+            .filter(|f| f.database == name && f.lsn >= awaiting.lsn)
+            .map(|f| f.generation.clone())
+            .collect();
+        after.insert(awaiting.generation.clone());
+        let ready = manifest
+            .snapshots
+            .iter()
+            .any(|s| s.generation_of(&name).is_some_and(|g| after.contains(g)));
+        if !ready {
+            return Err(RoundError::Retry(format!(
+                "waiting for the primary to take a snapshot after generation {} of {name} (LSN {})",
+                awaiting.generation, awaiting.lsn
+            )));
+        }
+        *slot = None;
+        let layout = self.layout(&name);
+        let state = self.seed(&layout, &name, &follower.prefix, Some(&after)).await?;
+        *slot = Some(state);
+        *follower.awaiting.lock() = None;
+        follower.set_phase(Phase::Following, None);
+        self.persist_set_logged();
+        info!("Standby {name}: seeded again past generation {}", awaiting.generation);
+        let mut report = Box::pin(self.round_locked(follower, slot)).await?;
+        report.reseeded = true;
+        Ok(report)
+    }
+
+    async fn follow_round(&self, follower: &Follower, slot: &mut Option<FollowState>) -> Result<RoundReport, RoundError> {
         let Some(state) = slot.as_mut() else {
             return Err(RoundError::Stop(
                 Phase::Failed,
@@ -1314,12 +1442,20 @@ impl StandbyService {
 
     /// A new copy of `name`, unpacked from the newest snapshot that holds it.
     /// Not replayed yet: the first round does that.
-    async fn seed(&self, layout: &Layout, name: &str, prefix: &str) -> Result<FollowState, String> {
+    async fn seed(
+        &self,
+        layout: &Layout,
+        name: &str,
+        prefix: &str,
+        allowed: Option<&HashSet<String>>,
+    ) -> Result<FollowState, RoundError> {
+        let refused = |m: String| RoundError::Stop(Phase::Failed, m);
         let config = self.source_config(prefix);
-        let manifest = read_manifest(&self.client, &config).await.map_err(|e| e.message().to_string())?;
+        let manifest = read_manifest(&self.client, &config).await?;
         let snapshot = manifest
             .snapshots_newest_first()
             .into_iter()
+            .filter(|s| allowed.is_none_or(|a| s.generation_of(name).is_some_and(|g| a.contains(g))))
             .find(|s| s.windows.iter().any(|w| w.database == name))
             .ok_or_else(|| {
                 format!(
@@ -1327,28 +1463,30 @@ impl StandbyService {
                     config.bucket,
                     config.normalized_prefix()
                 )
-            })?;
+            })
+            .map_err(refused)?;
         let floor = snapshot.first_segment_sequence.ok_or_else(|| {
             format!(
                 "snapshot {} predates bundle sequences, which a standby follows by; take a new \
                  snapshot on the primary (BACKUP DATABASE)",
                 snapshot.id
             )
-        })?;
+        })
+        .map_err(refused)?;
         let window = snapshot.window_for(name).expect("found by its window");
         if let Some(table) = snapshot.uncovered.iter().find(|u| u.database == name) {
-            return Err(format!(
+            return Err(refused(format!(
                 "snapshot {} does not hold {} ({}), so a copy of {name} would lack it",
                 snapshot.id,
                 table.qualified(),
                 table.reason
-            ));
+            )));
         }
         if let Some(table) = snapshot.cold_tables.iter().find(|c| c.database == name) {
-            return Err(format!(
+            return Err(refused(format!(
                 "{name} keeps table {} on a key/value store, which has no log to follow",
                 table.table
-            ));
+            )));
         }
         // The restore's refusal, for one database: a window the archive does
         // not reach yet leaves a copy that is not consistent.
@@ -1361,29 +1499,37 @@ impl StandbyService {
                 .max()
                 .unwrap_or(0);
             if archived < window.end_lsn {
-                return Err(format!(
+                return Err(RoundError::Retry(format!(
                     "snapshot {} needs the log of {name} through LSN {}, and the catalogue reaches \
                      LSN {archived}",
                     snapshot.id, window.end_lsn
-                ));
+                )));
             }
         }
 
         layout.remove_all();
         let copy = layout.copy();
-        std::fs::create_dir_all(&copy).map_err(|e| format!("could not create {}: {e}", copy.display()))?;
+        std::fs::create_dir_all(&copy).map_err(|e| RoundError::Retry(format!("could not create {}: {e}", copy.display())))?;
         let within = format!("{name}/");
         let select = within.clone();
         restore::download_snapshot_selected(&self.client, snapshot, &copy, move |entry| {
             entry.strip_prefix(select.as_str()).map(str::to_string)
         })
         .await
-        .map_err(|e| format!("could not unpack snapshot {}: {e}", snapshot.id))?;
+        .map_err(|e| RoundError::Retry(format!("could not unpack snapshot {}: {e}", snapshot.id)))?;
+        #[cfg(test)]
+        if {
+            let mut failing = FAIL_NEXT_SEED.lock();
+            let at = failing.iter().position(|p| p == prefix);
+            at.map(|i| failing.remove(i)).is_some()
+        } {
+            return Err(RoundError::Retry("injected: the seed stopped after unpacking".to_string()));
+        }
         for object in &snapshot.objects {
             if let Some(rest) = object.name.strip_prefix(&within) {
                 restore::download_object_as(&self.client, object, &copy, rest)
                     .await
-                    .map_err(|e| format!("could not fetch {}: {e}", object.key))?;
+                    .map_err(|e| RoundError::Retry(format!("could not fetch {}: {e}", object.key)))?;
             }
         }
         // A file created while the copy ran is named with no entry; replay
@@ -1395,24 +1541,25 @@ impl StandbyService {
                 let path = copy.join(rest);
                 if !path.exists() {
                     if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        std::fs::create_dir_all(parent).map_err(RoundError::retry)?;
                     }
-                    std::fs::File::create(&path).map_err(|e| e.to_string())?;
+                    std::fs::File::create(&path).map_err(RoundError::retry)?;
                 }
             }
         }
         if !copy.join("db_data_schema.db").is_file() {
-            return Err(format!("snapshot {} holds no database files under {within}", snapshot.id));
+            return Err(refused(format!("snapshot {} holds no database files under {within}", snapshot.id)));
         }
         // A table on a storage location has its own log and its own place in
         // the snapshot; following one database's directory would leave it out.
-        let locations = crate::core::storage::data_locations(&copy).map_err(|e| e.to_string())?;
-        if locations.len() > 1 {
-            return Err(format!(
-                "{name} keeps tables on storage locations outside its directory ({}), which a \
-                 standby does not follow",
-                locations.join(", ")
-            ));
+        // A location with nothing of this database's on it is no matter.
+        let outside = crate::core::storage::tables_placed_outside(&copy).map_err(|e| refused(e.to_string()))?;
+        if !outside.is_empty() {
+            return Err(refused(format!(
+                "{name} keeps tables outside its directory ({}), which have logs of their own \
+                 or none, and a standby does not follow them",
+                outside.iter().map(|(t, at)| format!("{t} on {at}")).collect::<Vec<_>>().join(", ")
+            )));
         }
 
         let state = FollowState {
@@ -1441,8 +1588,10 @@ impl StandbyService {
             open_since: Vec::new(),
             presumed_dead: Vec::new(),
             known_files: Vec::new(),
+            generation: crate::core::database::generation::read(&copy)
+                .or_else(|| snapshot.generation_of(name).map(str::to_string)),
         };
-        state.save(layout).map_err(|e| format!("could not record the copy's progress: {e}"))?;
+        state.save(layout).map_err(|e| RoundError::Retry(format!("could not record the copy's progress: {e}")))?;
         info!(
             "Standby: seeded {name} from snapshot {} (taken {})",
             snapshot.id,
@@ -1500,6 +1649,7 @@ fn primary_lsn(manifest: &Manifest, database: &str) -> u64 {
 
 fn state_word(phase: Phase, consistent: bool) -> &'static str {
     match phase {
+        Phase::Reseeding => "reseeding",
         Phase::Following | Phase::Promoting if !consistent => "seeding",
         Phase::Following | Phase::Promoting => "following",
         Phase::NeedsReseed => "needs reseed",

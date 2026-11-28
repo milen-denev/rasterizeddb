@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod generation;
 pub mod incompat;
 pub mod index_checkpoint;
 #[cfg(feature = "sharding_2pc")]
@@ -1282,6 +1283,24 @@ fn pool_place(pool: &StoragePool, table_name: &str) {
         return;
     }
     pool.place(table_name);
+    // A table whose files are not in this directory is written to another
+    // log, or to a store with none: this database's log stops describing all
+    // of it here. A new generation, so a standby following this directory, or
+    // a restore of it alone, is never handed a database missing the table.
+    if let Some(root) = pool.root() {
+        let outside = match pool.backend_of(table_name) {
+            Some(crate::core::storage::TableBackend::Directory(dir)) => {
+                crate::core::storage::normalize(&dir) != crate::core::storage::normalize(root)
+            }
+            Some(crate::core::storage::TableBackend::KeyValue(_)) => true,
+            _ => false,
+        };
+        if outside
+            && let Err(e) = generation::bump(std::path::Path::new(root), "a table placed outside its directory")
+        {
+            log::error!("{table_name} was placed outside {root}, and the log could not be fenced for it: {e}");
+        }
+    }
 }
 
 #[cfg(not(feature = "storage_pools"))]
@@ -1641,6 +1660,9 @@ impl Database {
             if let Err(e) = incompat::check(std::path::Path::new(location)) {
                 return Err(format!("refusing to open the database at {location}: {e}"));
             }
+            // Asked before anything below creates a file: a directory being
+            // made a database now starts a `Created` generation.
+            let fresh = generation::is_fresh(std::path::Path::new(location));
 
             // Replay before anything opens a table. A log on disk means writes
             // that may not have reached their data files, and every reader below
@@ -1662,6 +1684,15 @@ impl Database {
                         );
                     }
                     if crate::wal_enabled() {
+                        // Before any record of this open: its fence, when the
+                        // directory has no generation yet, must come first in
+                        // the log, or a replay crossing it would drop them.
+                        if let Err(e) = generation::ensure(std::path::Path::new(location), &w, fresh) {
+                            return Err(format!(
+                                "refusing to open the database at {location}: its generation could \
+                                 not be recorded ({e})"
+                            ));
+                        }
                         crate::core::wal::install_for(location, w);
                         installed_root_log = true;
                     }
@@ -3972,6 +4003,21 @@ impl Database {
             );
         }
 
+        // The copy went to another log, or to a store with none, so this
+        // database's log stops describing where the table is: a new
+        // generation, under the relocation gate still held. A replay of this
+        // log past here would otherwise come back with the table missing.
+        // Before the report of a kept source: the table moved either way.
+        if let Some(location) = self.location.as_deref()
+            && let Err(e) = generation::bump(std::path::Path::new(location), "STORAGE MOVE TABLE")
+        {
+            return Err(io::Error::other(format!(
+                "moved {table_name} to {}, but the move could not be fenced in the log ({e}); a \
+                 restore or a standby past this point cannot be trusted until the next snapshot",
+                destination.as_spec()
+            )));
+        }
+
         if source_kept {
             return Err(io::Error::other(format!(
                 "moved {} to {}, but its files on {} could not be released (the log there \
@@ -5883,8 +5929,12 @@ async fn copy_between(
                 "{} already exists at the destination ({} bytes); replacing it",
                 file, existing
             );
+            // Logged, and so is the copy below: a replay of the
+            // destination's log empties it here and rebuilds it from the
+            // copy's records, rather than putting the leftover's records back
+            // over the copy.
             destination
-                .truncate(0)
+                .truncate_logged(0)
                 .await
                 .map_err(|e| io::Error::other(format!("could not empty {}: {e:?}", file)))?;
         }
@@ -5906,6 +5956,9 @@ async fn copy_between(
             .commit_durable(token)
             .await
             .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        // In the destination's log too, after the logged emptying above, as
+        // `copy_files_between` does.
+        log_copied_file(&destination, &file, len).await?;
 
         // Verified rather than assumed. A short copy that nobody checked is how
         // a table becomes a file full of rows the pointers cannot resolve.
@@ -6281,6 +6334,8 @@ pub(super) async fn copy_files_between(
 
         // Chunked rather than one allocation: a table is not bounded by
         // memory and a rename of a large one should not be.
+        // Chunked rather than one allocation: a table is not bounded by
+        // memory and a rename of a large one should not be.
         const CHUNK: usize = 1 << 20;
         let mut position = 0u64;
         let mut buffer = vec![0u8; CHUNK.min(len as usize)];
@@ -6311,8 +6366,53 @@ pub(super) async fn copy_files_between(
                 new_name, suffix, written, len
             )));
         }
+        log_copied_file(&destination, &format!("{}{}", new_name, suffix), len).await?;
     }
     Ok(())
+}
+
+/// Writes the `len` bytes a copy just put in `destination`'s file `name` into
+/// the log of the directory it is in, committed and synced.
+///
+/// A copy goes around the log (its bytes are staged and landed by the
+/// provider), and a copy with no record behind it was in no archive: a
+/// point-in-time restore or a standby replaying past a rename, a rewrite or a
+/// move came back without the new file, and nothing said so. Logged after
+/// the copy and before the caller writes the file again, these records sit
+/// where the copy happened in log order, so a replay — a crash's, a
+/// restore's, a standby's — rebuilds the file from byte 0 there, the bytes
+/// it already holds included, which redo allows. Committed every 64 MiB, so a
+/// large table is not one transaction a replay has to hold open.
+async fn log_copied_file(destination: &DbStorageProvider, name: &str, len: u64) -> io::Result<()> {
+    let Some(location) = destination.get_location() else {
+        return Ok(());
+    };
+    if crate::core::bulk_load::is_active(&location) {
+        return Ok(());
+    }
+    let Some(wal) = crate::core::wal::wal_for(&location) else {
+        return Ok(());
+    };
+    const CHUNK: usize = 1 << 20;
+    const CHUNKS_PER_COMMIT: u64 = 64;
+    let id = crate::core::wal::file_id_for_name(name);
+    let mut buffer = vec![0u8; CHUNK.min(len as usize)];
+    let mut position = 0u64;
+    let mut chunks = 0u64;
+    let mut txn = wal.begin();
+    while position < len {
+        let take = ((len - position) as usize).min(buffer.len());
+        let mut cursor = position;
+        destination.read_data_into_buffer(&mut cursor, &mut buffer[..take]).await?;
+        wal.log(txn, id, position, &buffer[..take])?;
+        position += take as u64;
+        chunks += 1;
+        if chunks % CHUNKS_PER_COMMIT == 0 && position < len {
+            wal.commit_txn(txn)?;
+            txn = wal.begin();
+        }
+    }
+    wal.commit_txn(txn)
 }
 
 /// [`discard_files`] for only the files of `name` ending in one of

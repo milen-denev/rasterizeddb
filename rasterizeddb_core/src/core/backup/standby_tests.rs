@@ -648,3 +648,289 @@ async fn a_copy_is_neither_a_database_nor_backed_up_before_its_promotion() {
     drop(standby);
     pair.close();
 }
+
+// ---- changes the log does not carry by itself --------------------------------
+//
+// Each scenario makes one change on the primary, and checks it through a
+// standby (followed across it, then promoted and compared byte for byte) and
+// through point-in-time restores to before it, just after it (before any new
+// snapshot) and after it. Renames, rewrites, compaction and a dropped and
+// re-created database replay; a STORAGE MOVE cannot, and is refused until the
+// snapshot the backup takes after it, which the standby then seeds from.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    RenameIdle,
+    RenameThenWrite,
+    StorageMove,
+    AlterRewrite,
+    Compaction,
+    DropRecreate,
+}
+
+impl Change {
+    fn replayable(self) -> bool {
+        self != Change::StorageMove
+    }
+}
+
+async fn answers(db: &Arc<Database>, tables: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for table in tables {
+        let response = run(db, &format!("SELECT * FROM {table}")).await;
+        assert_eq!(response.first(), Some(&2), "{table}: {}", String::from_utf8_lossy(&response[1..]));
+        out.extend(response);
+    }
+    out
+}
+
+fn now() -> u64 {
+    super::timeutil::now_unix()
+}
+
+/// Past the second: `AT TIME` resolves to whole seconds of archiving.
+async fn tick() {
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+}
+
+/// Restores the primary's prefix as of `at` and answers `tables` from the
+/// restored `shop`.
+async fn restored_answers(pair: &Pair, at: u64, tables: &[&str]) -> Result<Vec<u8>, String> {
+    let target = pair.base.path().join(format!("restore-{at}-{:08x}", fastrand::u32(..)));
+    super::restore_from(&config(&pair.primary_prefix), &target, super::manifest::RecoveryTarget::Time(at))
+        .await
+        .map_err(|e| e.to_string())?;
+    let dir = target.join("shop");
+    let db = Arc::new(Database::new(&path_str(&dir)).await);
+    let out = answers(&db, tables).await;
+    drop(db);
+    crate::core::wal::remove_for(&path_str(&dir));
+    crate::core::wal::remove_for(&path_str(&target));
+    Ok(out)
+}
+
+/// Waits for the snapshot the primary's backup takes after a fence: one
+/// that copied `shop`'s current generation.
+async fn snapshot_of_current_generation(pair: &Pair) {
+    let dir = pair.base.path().join("live").join("shop");
+    let current = crate::core::database::generation::read(&dir).expect("shop has a generation");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let manifest = pair.backup.manifest_snapshot().await;
+        if manifest.snapshots.iter().any(|s| s.generation_of("shop") == Some(current.as_str())) {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "the backup took no snapshot after the fence");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+fn file_len(dir: &Path, name: &str) -> u64 {
+    std::fs::metadata(dir.join(name)).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Rounds until the standby is following and has applied all the primary
+/// shipped.
+async fn caught_up(standby: &StandbyService) {
+    for _ in 0..40 {
+        let _ = standby.round_now("shop").await;
+        let status = status_of(standby, "shop");
+        if status.state == "following" && status.applied_lsn == status.primary_lsn {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    panic!("the standby never caught up: {:?}", status_of(standby, "shop"));
+}
+
+async fn x_table(db: &Arc<Database>, name: &str, from: u64, n: u64) {
+    for i in from..from + n {
+        ok(db, &format!("INSERT INTO {name} (id, note) VALUES ({i}, '{name} {i}')")).await;
+    }
+}
+
+async fn through_a_change(change: Change) {
+    super::FENCE_SNAPSHOT_DELAY_MS.store(3000, std::sync::atomic::Ordering::Relaxed);
+    let mut pair = Pair::new(&format!("{change:?}").to_lowercase()).await;
+    let live_shop = pair.base.path().join("live").join("shop");
+    ok(&pair.shop, "CREATE TABLE x (id INT, note STRING)").await;
+    x_table(&pair.shop, "x", 0, 30).await;
+    pair.ship().await;
+    let standby = pair.standby().await;
+    standby.follow("shop", &pair.primary_prefix).await.expect("follow");
+    pair.write(3).await;
+    pair.ship().await;
+    standby.round_now("shop").await.expect("round");
+
+    let before_tables = ["t", "stamps", "x"];
+    let t_before = now();
+    let before = answers(&pair.shop, &before_tables).await;
+    tick().await;
+
+    let x_before = file_len(&live_shop, "x.db");
+    let after_tables: Vec<&str> = match change {
+        Change::RenameIdle => {
+            ok(&pair.shop, "ALTER TABLE x RENAME TO y").await;
+            vec!["t", "stamps", "y"]
+        }
+        Change::RenameThenWrite => {
+            ok(&pair.shop, "ALTER TABLE x RENAME TO y").await;
+            x_table(&pair.shop, "y", 100, 5).await;
+            ok(&pair.shop, "UPDATE y SET note = 'moved' WHERE id = 3").await;
+            vec!["t", "stamps", "y"]
+        }
+        Change::StorageMove => {
+            let disk2 = pair.base.path().join("disk2");
+            std::fs::create_dir_all(&disk2).unwrap();
+            ok(&pair.shop, &format!("STORAGE ADD LOCATION '{}'", path_str(&disk2))).await;
+            ok(&pair.shop, &format!("STORAGE MOVE TABLE x TO '{}'", path_str(&disk2))).await;
+            x_table(&pair.shop, "x", 200, 3).await;
+            ok(&pair.shop, &format!("STORAGE MOVE TABLE x TO '{}'", path_str(&live_shop))).await;
+            vec!["t", "stamps", "x"]
+        }
+        Change::AlterRewrite => {
+            ok(&pair.shop, "ALTER TABLE x ADD COLUMN extra INT").await;
+            vec!["t", "stamps", "x"]
+        }
+        Change::Compaction => {
+            ok(&pair.shop, "DELETE FROM x WHERE id < 25").await;
+            ok(&pair.shop, "VACUUM FULL x").await;
+            vec!["t", "stamps", "x"]
+        }
+        Change::DropRecreate => {
+            pair.primary.drop_database("shop", "master").await.expect("drop shop");
+            pair.shop = pair.primary.create("shop").await.expect("create shop again");
+            ok(&pair.shop, "CREATE TABLE t (id INT, note STRING)").await;
+            ok(&pair.shop, "CREATE TABLE stamps (id INT, at TIMESTAMP)").await;
+            ok(&pair.shop, "CREATE TABLE x (id INT, note STRING)").await;
+            x_table(&pair.shop, "x", 500, 4).await;
+            vec!["t", "stamps", "x"]
+        }
+    };
+    if change == Change::Compaction {
+        assert!(file_len(&live_shop, "x.db") < x_before, "VACUUM FULL did not shorten x.db");
+    }
+    pair.ship().await;
+    let t_at = now();
+    let at = answers(&pair.shop, &after_tables).await;
+    tick().await;
+
+    if !change.replayable() {
+        // Past the fence and before a snapshot: the standby says it waits.
+        let _ = standby.round_now("shop").await;
+        let status = status_of(&standby, "shop");
+        assert!(matches!(status.state.as_str(), "reseeding" | "following"), "{status:?}");
+        snapshot_of_current_generation(&pair).await;
+        tick().await;
+    }
+
+    pair.write(2).await;
+    let last = after_tables[2];
+    x_table(&pair.shop, last, 900, 2).await;
+    pair.ship().await;
+    let t_after = now();
+    let after = answers(&pair.shop, &after_tables).await;
+    tick().await;
+
+    caught_up(&standby).await;
+    if change == Change::Compaction {
+        let copy = Layout::new(&pair.follower_root, "shop").copy();
+        for file in ["x.db", "x_pointers.db"] {
+            assert_eq!(file_len(&copy, file), file_len(&live_shop, file), "{file} differs in length after compaction");
+        }
+    }
+
+    // Point in time: before, just after (no snapshot since), after.
+    assert_eq!(restored_answers(&pair, t_before, &before_tables).await.expect("restore before"), before);
+    match restored_answers(&pair, t_at, &after_tables).await {
+        Ok(answer) => {
+            assert!(change.replayable(), "a restore across a {change:?} before any snapshot after it succeeded");
+            assert_eq!(answer, at, "a restore just after the {change:?} is not what the primary held");
+        }
+        Err(e) => {
+            assert!(!change.replayable(), "restore just after the {change:?}: {e}");
+            assert!(e.contains("does not describe") && e.contains("AT TIME"), "{e}");
+        }
+    }
+    assert_eq!(restored_answers(&pair, t_after, &after_tables).await.expect("restore after"), after);
+
+    // And the standby, promoted, is the primary.
+    standby.promote("shop").await.expect("promote");
+    let promoted = pair.follower().get("shop").expect("promoted");
+    assert_eq!(answers(&promoted, &after_tables).await, after, "the promoted standby is not the primary");
+    drop(promoted);
+    drop(standby);
+    pair.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rename_with_no_writes_after_it_is_followed_and_restored() {
+    through_a_change(Change::RenameIdle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rename_then_writes_is_followed_and_restored() {
+    through_a_change(Change::RenameThenWrite).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_storage_move_fences_and_the_standby_reseeds_past_it() {
+    through_a_change(Change::StorageMove).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_alter_rewrite_is_followed_and_restored() {
+    through_a_change(Change::AlterRewrite).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_is_followed_and_restored_to_the_same_lengths() {
+    through_a_change(Change::Compaction).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_and_recreated_database_is_followed_and_restored() {
+    through_a_change(Change::DropRecreate).await;
+}
+
+/// A follower stopped in the middle of the reseed a fence started (its seed
+/// cut off after unpacking, then its service dropped, as a kill does) seeds
+/// again at the next start and ends equal to the primary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_killed_mid_reseed_resumes_and_ends_equal() {
+    super::FENCE_SNAPSHOT_DELAY_MS.store(3000, std::sync::atomic::Ordering::Relaxed);
+    let mut pair = Pair::new("killed-reseed").await;
+    let live_shop = pair.base.path().join("live").join("shop");
+    ok(&pair.shop, "CREATE TABLE x (id INT, note STRING)").await;
+    x_table(&pair.shop, "x", 0, 10).await;
+    pair.ship().await;
+    let standby = pair.standby().await;
+    standby.follow("shop", &pair.primary_prefix).await.expect("follow");
+
+    let disk2 = pair.base.path().join("disk2");
+    std::fs::create_dir_all(&disk2).unwrap();
+    ok(&pair.shop, &format!("STORAGE ADD LOCATION '{}'", path_str(&disk2))).await;
+    ok(&pair.shop, &format!("STORAGE MOVE TABLE x TO '{}'", path_str(&disk2))).await;
+    ok(&pair.shop, &format!("STORAGE MOVE TABLE x TO '{}'", path_str(&live_shop))).await;
+    pair.ship().await;
+    snapshot_of_current_generation(&pair).await;
+    pair.write(2).await;
+    pair.ship().await;
+
+    super::standby::FAIL_NEXT_SEED.lock().push(pair.primary_prefix.clone());
+    let err = standby.round_now("shop").await.expect_err("the cut-off reseed succeeded");
+    assert!(err.contains("injected"), "{err}");
+    assert_eq!(status_of(&standby, "shop").state, "reseeding");
+    drop(standby);
+
+    let restarted = pair.standby().await;
+    assert_eq!(status_of(&restarted, "shop").state, "reseeding", "the restart forgot the reseed");
+    caught_up(&restarted).await;
+    let shipped = answers(&pair.shop, &["t", "stamps", "x"]).await;
+    restarted.promote("shop").await.expect("promote");
+    let promoted = pair.follower().get("shop").expect("promoted");
+    assert_eq!(answers(&promoted, &["t", "stamps", "x"]).await, shipped);
+    drop(promoted);
+    drop(restarted);
+    pair.close();
+}

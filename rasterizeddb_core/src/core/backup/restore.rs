@@ -376,6 +376,18 @@ async fn build(
     };
     let ceiling = ceiling_for("");
 
+    // Before anything is downloaded: a target past a change the log does not
+    // describe cannot be reached from this snapshot, whatever is replayed.
+    // Refused, naming where a restore can go instead, rather than handing
+    // back a database that is quietly wrong (or missing a table).
+    let databases = databases_to_replay(&manifest, snapshot);
+    if let Some(fence) = manifest.blocking_fence(snapshot, &databases, ceiling_for) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            manifest.describe_fence(snapshot, fence),
+        ));
+    }
+
     info!(
         "Restoring snapshot {} (taken {}, LSN {}..{}) into {}",
         snapshot.id,
@@ -570,7 +582,36 @@ async fn build(
             // deleted a file the copy still holds. A database with no window
             // had every file created during the copy, which began at 0.
             let copied_at = window.as_ref().map_or(0, |w| w.start_lsn);
-            let applied = replay(&replay_path, &into, ceiling_for(&database), copied_at, &named)?;
+            // The generation the unpacked files are, by their own file first:
+            // only that generation's records are replayed onto them.
+            let holding = crate::core::database::generation::read(&into)
+                .or_else(|| snapshot.generation_of(&database).map(str::to_string));
+            let (applied, span) = replay_into(
+                &replay_path,
+                &into,
+                ceiling_for(&database),
+                copied_at,
+                &named,
+                true,
+                holding.as_deref(),
+            )?;
+            if let Some(fence) = span.stopped_at {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "the archived log of {} reaches a change it does not describe (generation \
+                         {} at LSN {}) before the restore's target; refusing to restore across it",
+                        if database.is_empty() { "the default database" } else { database.as_str() },
+                        fence.generation,
+                        fence.lsn
+                    ),
+                ));
+            }
+            if let Some(generation) = span.generation.filter(|g| holding.as_deref() != Some(g.as_str())) {
+                // A database dropped and created again: the restore holds the
+                // new one, and says so for the open that follows.
+                std::fs::write(into.join(crate::core::database::generation::GENERATION_FILE), generation)?;
+            }
             stats.applied += applied.applied;
             stats.rolled_back += applied.rolled_back;
             stats.unresolved += applied.unresolved;
@@ -1133,6 +1174,7 @@ pub(super) async fn fetch_segment(client: &S3Client, key: &str) -> io::Result<Ve
 /// [`crate::core::wal::Wal::recover_restoring`]). Without that, a table
 /// dropped and created again after the snapshot came back holding every old
 /// row past the new table's end.
+#[cfg(test)]
 pub(super) fn replay(
     replay_path: &Path,
     target_dir: &Path,
@@ -1140,7 +1182,7 @@ pub(super) fn replay(
     copied_at: u64,
     named: &[String],
 ) -> io::Result<crate::core::wal::RecoveryStats> {
-    replay_into(replay_path, target_dir, ceiling, copied_at, named, true)
+    replay_into(replay_path, target_dir, ceiling, copied_at, named, true, None).map(|(stats, _)| stats)
 }
 
 /// [`replay`], cutting torn tails first only when `cut_torn` says to.
@@ -1157,7 +1199,24 @@ pub(super) fn replay_into(
     copied_at: u64,
     named: &[String],
     cut_torn: bool,
-) -> io::Result<crate::core::wal::RecoveryStats> {
+    holding: Option<&str>,
+) -> io::Result<(crate::core::wal::RecoveryStats, crate::core::wal::ReplaySpan)> {
+    // Only the records of the generation the target is brought to: see
+    // `crate::core::database::generation`.
+    let span = crate::core::wal::plan_generations(replay_path, ceiling, holding)?;
+    if span.wipe {
+        // The database was dropped and created again past what the target
+        // holds: the new one starts from nothing, and the log has all of it.
+        for entry in std::fs::read_dir(target_dir)?.flatten() {
+            let name = entry.file_name();
+            if entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+                && entry.path() != replay_path
+                && name != MARKER_FILE
+            {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+    }
     // File ids are derived from a name within a database directory, never an
     // absolute path, which is exactly what lets a log recorded under one mount
     // point replay under another.
@@ -1206,12 +1265,14 @@ pub(super) fn replay_into(
         crate::core::torn_tail::cut_torn_tails(target_dir, &Default::default())?;
     }
 
-    crate::core::wal::Wal::recover_restoring(
+    let stats = crate::core::wal::Wal::recover_span(
         replay_path,
         |id| resolver.get(&id).cloned(),
         ceiling,
         copied_at,
-    )
+        &span,
+    )?;
+    Ok((stats, span))
 }
 
 fn write_marker(target_dir: &Path, report: &RestoreReport) -> io::Result<()> {
@@ -1312,6 +1373,7 @@ mod tests {
             cold_tables: Vec::new(),
             cold_copied_at: None,
             uncovered: Vec::new(),
+            generations: Vec::new(),
         }
     }
 

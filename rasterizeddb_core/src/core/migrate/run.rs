@@ -748,6 +748,13 @@ async fn finish(database: &Arc<Database>) -> Result<(), String> {
         .transactions
         .flush()
         .map_err(|e| format!("the import's transactions could not be made durable: {}", e))?;
+    // The rows went around the log, so no replay of it reaches them: a new
+    // generation, which the backup answers with a snapshot. Without it a
+    // point-in-time restore or a standby past the import came back with the
+    // tables it created and none of their rows.
+    crate::core::database::generation::bump_gated(std::path::Path::new(location), "an import's unlogged load")
+        .await
+        .map_err(|e| format!("the import could not be fenced in the log: {}", e))?;
     Ok(())
 }
 

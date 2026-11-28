@@ -112,6 +112,58 @@ const FLAG_COMMIT: u8 = 1 << 0;
 /// one it always did rather than a refusal to open the log at all.
 const FLAG_FORGET: u8 = 1 << 1;
 
+/// Once its transaction commits, the file `file_id` is cut to `offset` bytes.
+///
+/// A truncation used to have no record (compaction's tail, a move's emptied
+/// leftover), so a replay over a copy taken before it left the file at its
+/// old length, and one taken after it, with records from before the cut,
+/// grew it back. Carried by the log, replay shortens the file at the place
+/// in log order the primary did. A build that predates it reads the record
+/// as a zero-length write and applies nothing, as it always did.
+const FLAG_TRUNCATE: u8 = 1 << 2;
+
+/// A generation fence: the database's files changed here in a way the log
+/// does not describe, or the database started afresh. The payload is the
+/// new generation's id and `offset` its kind ([`FenceKind`]). See
+/// [`plan_generations`]. A build that predates it reads a zero-length write
+/// to file id 0, which names no file.
+const FLAG_FENCE: u8 = 1 << 3;
+
+/// What a [`FLAG_FENCE`] says about the records before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FenceKind {
+    /// The database starts empty here (`CREATE DATABASE`, also over the name
+    /// of one dropped before): everything it holds from here on is logged, so
+    /// a replay crosses it by emptying the directory.
+    Created,
+    /// The directory's files changed without a log record (a branch swapped
+    /// in, an import's unlogged load, a table moved off the log, a directory
+    /// adopted): no replay of the records before it can reach what is there
+    /// after it. Only a snapshot taken since can.
+    Replaced,
+}
+
+impl FenceKind {
+    fn code(self) -> u64 {
+        match self {
+            FenceKind::Created => 1,
+            FenceKind::Replaced => 2,
+        }
+    }
+
+    fn from_code(code: u64) -> Self {
+        // Anything unknown is the kind that cannot be crossed.
+        if code == 1 { FenceKind::Created } else { FenceKind::Replaced }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FenceKind::Created => "created",
+            FenceKind::Replaced => "replaced",
+        }
+    }
+}
+
 /// magic + version + flags + pad + txn + file_id + offset + len + crc
 const HEADER_LEN: usize = 4 + 1 + 1 + 2 + 8 + 8 + 8 + 4 + 4;
 /// Bytes of the header covered by the CRC (everything before the CRC field).
@@ -661,7 +713,7 @@ fn log_extent(path: &Path, len: u64) -> Option<LogExtent> {
         match scan.next() {
             // A commit marker names no file, and a barrier describes no bytes.
             Ok(Some(h)) if h.flags & FLAG_COMMIT != 0 && h.file_id == 0 => {}
-            Ok(Some(h)) if h.flags & FLAG_FORGET != 0 => {}
+            Ok(Some(h)) if h.flags & (FLAG_FORGET | FLAG_FENCE) != 0 => {}
             Ok(Some(h)) => {
                 ids.insert(h.file_id);
             }
@@ -1273,6 +1325,12 @@ impl Wal {
     /// carries the commit flag, so a crash mid-transaction applies none of it.
     pub fn begin(&self) -> u64 {
         self.next_txn.fetch_add(1, Ordering::AcqRel)
+    }
+
+    /// The first transaction id not yet handed out: what a log taking over
+    /// this one's stream starts at, so ids never repeat within it.
+    pub fn next_txn_id(&self) -> u64 {
+        self.next_txn.load(Ordering::Acquire)
     }
 
     /// Appends a redo record and returns its sequence number.
@@ -2130,6 +2188,28 @@ impl Wal {
     /// writes could leave, and pages persisted out of order collapse to (a) or
     /// (b) because a gap fails the CRC of the record it falls in.
     fn log_with_marker(&self, file_id: u64, offset: u64, bytes: &[u8]) -> io::Result<u64> {
+        self.log_with_marker_flags(0, file_id, offset, bytes)
+    }
+
+    /// Cuts `file_id` to `len` bytes in the log, committed and durable: the
+    /// caller then shortens the file. Logged first, so a crash between the two
+    /// replays the cut rather than records past it (see [`FLAG_TRUNCATE`]).
+    pub fn log_truncate(&self, file_id: u64, len: u64) -> io::Result<()> {
+        let seq = self.log_with_marker_flags(FLAG_TRUNCATE, file_id, len, &[])?;
+        self.commit_through(seq)
+    }
+
+    /// Records a generation fence, committed and durable. Returns its commit
+    /// sequence.
+    pub fn log_fence(&self, kind: FenceKind, generation: &str) -> io::Result<u64> {
+        let seq = self.log_with_marker_flags(FLAG_FENCE, 0, kind.code(), generation.as_bytes())?;
+        self.commit_through(seq)?;
+        let lsn = self.commit_lsn();
+        notify_fence(&self.path, kind, generation);
+        Ok(lsn)
+    }
+
+    fn log_with_marker_flags(&self, flags: u8, file_id: u64, offset: u64, bytes: &[u8]) -> io::Result<u64> {
         // `finish_txn` refuses a poisoned log before writing its marker; this
         // refuses before writing either half, which leaves less behind.
         if unlikely(self.poisoned.load(Ordering::Acquire)) {
@@ -2143,7 +2223,7 @@ impl Wal {
             ));
         }
         let txn = self.begin();
-        let header = record_header(txn, file_id, offset, bytes);
+        let header = record_header_flagged(flags, txn, file_id, offset, bytes);
         let framed = (2 * HEADER_LEN + bytes.len()) as u64;
 
         let seq = {
@@ -2163,7 +2243,9 @@ impl Wal {
                 self.commit_lsn.fetch_sub(1, Ordering::AcqRel);
                 return Err(e);
             }
-            self.mark_dirty_locked(file_id);
+            if flags & FLAG_FENCE == 0 {
+                self.mark_dirty_locked(file_id);
+            }
             self.write_pos.fetch_add(framed, Ordering::Relaxed);
             // Two records, bumped under the lock like their bytes: the marker's
             // sequence is the second.
@@ -3000,7 +3082,7 @@ impl Wal {
         resolve: impl Fn(u64) -> Option<PathBuf>,
         upto: Option<u64>,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, None)
+        Self::replay_log(path.as_ref(), resolve, upto, None, None)
     }
 
     /// [`Wal::recover_upto`] over files restored from a copy taken when the
@@ -3027,7 +3109,20 @@ impl Wal {
         upto: Option<u64>,
         copied_at: u64,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at))
+        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), None)
+    }
+
+    /// [`Wal::recover_restoring`] over only the records `span` selects
+    /// ([`plan_generations`]): those of the one generation the target is
+    /// brought to. A marker or a barrier outside the span commits nothing.
+    pub fn recover_span(
+        path: impl AsRef<Path>,
+        resolve: impl Fn(u64) -> Option<PathBuf>,
+        upto: Option<u64>,
+        copied_at: u64,
+        span: &ReplaySpan,
+    ) -> io::Result<RecoveryStats> {
+        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), Some(span))
     }
 
     /// [`Wal::recover_upto`], and with `copied_at`, [`Wal::recover_restoring`].
@@ -3036,7 +3131,9 @@ impl Wal {
         resolve: impl Fn(u64) -> Option<PathBuf>,
         upto: Option<u64>,
         copied_at: Option<u64>,
+        span: Option<&ReplaySpan>,
     ) -> io::Result<RecoveryStats> {
+        let inside = |ordinal: u64| span.is_none_or(|s| s.contains(ordinal));
         let mut stats = RecoveryStats::default();
 
         let total = match std::fs::metadata(path) {
@@ -3071,6 +3168,9 @@ impl Wal {
                 let at = ordinal;
                 ordinal += 1;
                 stats.last_txn = stats.last_txn.max(h.txn);
+                if !inside(at) {
+                    continue;
+                }
                 if h.flags & FLAG_COMMIT != 0 {
                     // Resolved by this marker either way: one past the
                     // ceiling did not commit them by it.
@@ -3136,9 +3236,14 @@ impl Wal {
             while let Some(h) = scan.next()? {
                 let at = ordinal;
                 ordinal += 1;
-                // Commit markers and barriers are control records: they
-                // describe no bytes and must not be replayed as if they did.
-                if h.flags & (FLAG_COMMIT | FLAG_FORGET) != 0 {
+                // Commit markers, barriers and fences are control records:
+                // they describe no bytes and must not be replayed as if they
+                // did.
+                if h.flags & (FLAG_COMMIT | FLAG_FORGET | FLAG_FENCE) != 0 {
+                    continue;
+                }
+                if !inside(at) {
+                    stats.rolled_back += 1;
                     continue;
                 }
 
@@ -3164,11 +3269,18 @@ impl Wal {
                 });
 
                 match entry {
+                    // The cut itself, where the primary made it in log order.
+                    Some(target) if h.flags & FLAG_TRUNCATE != 0 => {
+                        target.set_len(h.offset)?;
+                        stats.applied += 1;
+                    }
                     Some(target) => {
                         target.seek(SeekFrom::Start(h.offset))?;
                         target.write_all(&scan.payload)?;
                         stats.applied += 1;
                     }
+                    // A file the target does not have is as short as any cut.
+                    None if h.flags & FLAG_TRUNCATE != 0 => {}
                     None => stats.unresolved += 1,
                 }
             }
@@ -3326,10 +3438,16 @@ struct PendingWrite {
 /// header's first `HEADER_CRC_LEN` bytes and the payload.
 #[inline]
 fn record_header(txn: u64, file_id: u64, offset: u64, bytes: &[u8]) -> [u8; HEADER_LEN] {
+    record_header_flagged(0, txn, file_id, offset, bytes)
+}
+
+/// [`record_header`] with `flags` set: a truncation or a fence.
+#[inline]
+fn record_header_flagged(flags: u8, txn: u64, file_id: u64, offset: u64, bytes: &[u8]) -> [u8; HEADER_LEN] {
     let mut header = [0u8; HEADER_LEN];
     header[0..4].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
     header[4] = FORMAT_VERSION;
-    header[5] = 0;
+    header[5] = flags;
     // header[6..8] reserved, left zero
     header[8..16].copy_from_slice(&txn.to_le_bytes());
     header[16..24].copy_from_slice(&file_id.to_le_bytes());
@@ -3945,7 +4063,7 @@ pub fn scan_file_ids(bytes: &[u8]) -> std::collections::BTreeSet<u64> {
         if len > MAX_RECORD_PAYLOAD || offset + HEADER_LEN + len > bytes.len() {
             break;
         }
-        if header[5] & FLAG_COMMIT == 0 {
+        if header[5] & (FLAG_COMMIT | FLAG_FENCE) == 0 {
             ids.insert(u64::from_le_bytes(header[16..24].try_into().expect("8 bytes")));
         }
         offset += HEADER_LEN + len;
@@ -3960,8 +4078,8 @@ pub struct OpenTransactions {
     /// Bytes of whole records from the start, where replay stops too.
     pub valid_bytes: u64,
     /// Every transaction with a record and no commit marker anywhere in the
-    /// run, with the offset of its first record, lowest offset first.
-    pub open: Vec<(u64, u64)>,
+    /// run: `(txn, byte offset, ordinal)` of its first record, lowest first.
+    pub open: Vec<(u64, u64, u64)>,
     /// Every transaction a marker in the run commits.
     pub committed: HashSet<u64>,
 }
@@ -3975,28 +4093,181 @@ pub struct OpenTransactions {
 /// arrives (`backup::standby`) and keeps the bytes from the first record of
 /// the oldest transaction still open, to replay again with the next piece.
 pub fn open_transactions(path: &Path) -> io::Result<OpenTransactions> {
-    let mut first_at: HashMap<u64, u64> = HashMap::new();
+    let mut first_at: HashMap<u64, (u64, u64)> = HashMap::new();
     let mut committed: HashSet<u64> = HashSet::new();
     let mut scan = LogScanner::open(path)?;
+    let mut ordinal = 0u64;
     loop {
         let at = scan.consumed;
         let Some(h) = scan.next()? else { break };
         if h.flags & FLAG_COMMIT != 0 {
             committed.insert(h.txn);
         } else {
-            first_at.entry(h.txn).or_insert(at);
+            first_at.entry(h.txn).or_insert((at, ordinal));
         }
+        ordinal += 1;
     }
-    let mut open: Vec<(u64, u64)> = first_at
+    let mut open: Vec<(u64, u64, u64)> = first_at
         .into_iter()
         .filter(|(txn, _)| !committed.contains(txn))
+        .map(|(txn, (at, ordinal))| (txn, at, ordinal))
         .collect();
-    open.sort_by_key(|&(txn, at)| (at, txn));
+    open.sort_by_key(|&(txn, at, _)| (at, txn));
     Ok(OpenTransactions {
         valid_bytes: scan.consumed,
         open,
         committed,
     })
+}
+
+/// A committed generation fence in a run of log records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogFence {
+    /// Its place among the records, counting from 0.
+    pub ordinal: u64,
+    pub kind: FenceKind,
+    pub generation: String,
+    /// The commit sequence of the marker that committed it.
+    pub lsn: u64,
+}
+
+/// Which records of a run a replay applies, for a target holding one
+/// generation: see [`plan_generations`].
+#[derive(Clone, Debug, Default)]
+pub struct ReplaySpan {
+    /// Records at or before this ordinal belong to an earlier generation.
+    pub after: Option<u64>,
+    /// Records at or past this ordinal belong to a generation no replay of
+    /// this run reaches: the fence there.
+    pub stopped_at: Option<LogFence>,
+    /// A `Created` fence was crossed: the target must be emptied before the
+    /// records after it are applied.
+    pub wipe: bool,
+    /// The generation the target holds once replayed (`None` when it held
+    /// none and nothing named one).
+    pub generation: Option<String>,
+}
+
+impl ReplaySpan {
+    pub fn contains(&self, ordinal: u64) -> bool {
+        self.after.is_none_or(|a| ordinal > a) && self.stopped_at.as_ref().is_none_or(|f| ordinal < f.ordinal)
+    }
+}
+
+/// The committed fences of the log at `path`, in log order, with markers
+/// past `upto` committing nothing.
+pub fn fences_in(path: &Path, upto: Option<u64>) -> io::Result<Vec<LogFence>> {
+    let mut open: Vec<(u64, u64, FenceKind, String)> = Vec::new();
+    let mut fences: Vec<LogFence> = Vec::new();
+    let mut scan = LogScanner::open(path)?;
+    let mut ordinal = 0u64;
+    while let Some(h) = scan.next()? {
+        let at = ordinal;
+        ordinal += 1;
+        if h.flags & FLAG_FENCE != 0 {
+            open.push((at, h.txn, FenceKind::from_code(h.offset), String::from_utf8_lossy(&scan.payload).into_owned()));
+        } else if h.flags & FLAG_COMMIT != 0 && upto.is_none_or(|ceiling| h.offset <= ceiling) {
+            // The first marker of its transaction after it, as a barrier's.
+            if let Some(i) = open.iter().position(|(_, txn, _, _)| *txn == h.txn) {
+                let (ordinal, _, kind, generation) = open.remove(i);
+                fences.push(LogFence { ordinal, kind, generation, lsn: h.offset });
+            }
+        }
+    }
+    fences.sort_by_key(|f| f.ordinal);
+    Ok(fences)
+}
+
+/// Which records of the log at `path` a replay applies to a target holding
+/// generation `holding`.
+///
+/// Records before the target's own fence are an earlier generation's. Past
+/// it, a `Created` fence is crossed by emptying the target (the database
+/// started afresh, and everything after is logged); a `Replaced` fence is
+/// where the replay stops, since what the directory held after it is in no
+/// log. A target whose generation is unknown — a copy that predates
+/// generations — has no fence of its own in the run, so everything up to the
+/// first fence it cannot cross is its own.
+pub fn plan_generations(path: &Path, upto: Option<u64>, holding: Option<&str>) -> io::Result<ReplaySpan> {
+    let fences = fences_in(path, upto)?;
+    let mut span = ReplaySpan {
+        generation: holding.map(str::to_string),
+        ..ReplaySpan::default()
+    };
+    let own = holding.and_then(|g| fences.iter().position(|f| f.generation == g));
+    let from = match own {
+        Some(i) => {
+            span.after = Some(fences[i].ordinal);
+            i + 1
+        }
+        None => 0,
+    };
+    for fence in &fences[from..] {
+        match fence.kind {
+            FenceKind::Created => {
+                span.after = Some(fence.ordinal);
+                span.wipe = true;
+                span.generation = Some(fence.generation.clone());
+            }
+            FenceKind::Replaced => {
+                span.stopped_at = Some(fence.clone());
+                break;
+            }
+        }
+    }
+    Ok(span)
+}
+
+/// The fences a run of log records commits, from the framing alone, as
+/// [`scan_commit_range`] reads it: `(kind, generation, commit sequence)`.
+/// What a backup records with each archived bundle, so a restore can be
+/// planned around them from the catalogue.
+pub fn scan_fences(bytes: &[u8]) -> Vec<(FenceKind, String, u64)> {
+    let mut open: Vec<(u64, FenceKind, String)> = Vec::new();
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset + HEADER_LEN <= bytes.len() {
+        let header = &bytes[offset..offset + HEADER_LEN];
+        let magic = u32::from_le_bytes(header[0..4].try_into().expect("4 bytes"));
+        if magic != RECORD_MAGIC || header[4] != FORMAT_VERSION {
+            break;
+        }
+        let len = u32::from_le_bytes(header[32..36].try_into().expect("4 bytes")) as usize;
+        if len > MAX_RECORD_PAYLOAD || offset + HEADER_LEN + len > bytes.len() {
+            break;
+        }
+        let txn = u64::from_le_bytes(header[8..16].try_into().expect("8 bytes"));
+        let field = u64::from_le_bytes(header[24..32].try_into().expect("8 bytes"));
+        if header[5] & FLAG_FENCE != 0 {
+            let payload = &bytes[offset + HEADER_LEN..offset + HEADER_LEN + len];
+            open.push((txn, FenceKind::from_code(field), String::from_utf8_lossy(payload).into_owned()));
+        } else if header[5] & FLAG_COMMIT != 0 {
+            if let Some(i) = open.iter().position(|(t, _, _)| *t == txn) {
+                let (_, kind, generation) = open.remove(i);
+                out.push((kind, generation, field));
+            }
+        }
+        offset += HEADER_LEN + len;
+    }
+    out
+}
+
+type FenceHook = Box<dyn Fn(&Path, FenceKind, &str) + Send + Sync>;
+
+static FENCE_HOOKS: std::sync::RwLock<Vec<FenceHook>> = std::sync::RwLock::new(Vec::new());
+
+/// Calls `hook` with the directory of every log a fence is written to, for
+/// the backup service, which takes a snapshot after a fence no replay can
+/// cross. Hooks live for the process.
+pub fn on_fence(hook: impl Fn(&Path, FenceKind, &str) + Send + Sync + 'static) {
+    FENCE_HOOKS.write().unwrap_or_else(|e| e.into_inner()).push(Box::new(hook));
+}
+
+fn notify_fence(log: &Path, kind: FenceKind, generation: &str) {
+    let dir = log.parent().unwrap_or(Path::new(""));
+    for hook in FENCE_HOOKS.read().unwrap_or_else(|e| e.into_inner()).iter() {
+        hook(dir, kind, generation);
+    }
 }
 
 /// For each file a log at `path` writes to, the lowest offset any of its
@@ -4009,7 +4280,9 @@ pub fn file_starts(path: &Path) -> io::Result<std::collections::HashMap<u64, u64
     let mut starts: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
     let mut scan = LogScanner::open(path)?;
     while let Some(h) = scan.next()? {
-        if h.flags & (FLAG_COMMIT | FLAG_FORGET) != 0 {
+        // A cut writes nothing, so it says nothing about where the log's
+        // coverage of the file begins.
+        if h.flags & (FLAG_COMMIT | FLAG_FORGET | FLAG_FENCE | FLAG_TRUNCATE) != 0 {
             continue;
         }
         let start = starts.entry(h.file_id).or_insert(h.offset);

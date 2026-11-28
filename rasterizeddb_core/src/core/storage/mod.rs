@@ -1566,6 +1566,45 @@ fn warn_if_written_elsewhere(text: &str, root: &str, path: &Path) {
 /// which has no `Database` and must not trigger [`StorageManager::open`]'s
 /// side effects. A file that cannot be parsed is an error rather than "no
 /// locations": the caller is deciding what a backup leaves out.
+/// The tables of the pool file in `db_dir` placed anywhere but the directory
+/// the file names as its own (its first `location`): `(table, where)`, a
+/// directory or a key/value store's spec. Read from the file, as
+/// [`data_locations`] is, for a copy no `Database` has opened.
+pub fn tables_placed_outside(db_dir: &Path) -> io::Result<Vec<(String, String)>> {
+    let path = db_dir.join(POOL_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let own = first_location(&text).unwrap_or_else(|| normalize(&db_dir.to_string_lossy()));
+    let mut state = PoolState {
+        policy: PlacementPolicy::Primary,
+        min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+        locations: Vec::new(),
+        placements: HashMap::new(),
+        aliases: Vec::new(),
+    };
+    parse_into(&text, &own, &mut state).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("{} cannot be parsed ({e})", path.display()))
+    })?;
+    let mut out: Vec<(String, String)> = state
+        .placements
+        .iter()
+        .filter_map(|(table, spec)| {
+            let backend = TableBackend::parse(spec);
+            match backend.directory() {
+                Some(dir) if normalize(dir) == own => None,
+                Some(dir) => Some((table.clone(), dir.to_string())),
+                None if matches!(backend, TableBackend::Memory) => None,
+                None => Some((table.clone(), backend.as_spec())),
+            }
+        })
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
 pub fn data_locations(db_dir: &Path) -> io::Result<Vec<String>> {
     let path = db_dir.join(POOL_FILE);
     let text = match std::fs::read_to_string(&path) {

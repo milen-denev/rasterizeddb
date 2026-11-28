@@ -366,6 +366,18 @@ impl StorageIO for DbStorageProvider {
         }
     }
 
+    async fn truncate_logged(&self, len: u64) -> super::traits::IOResult<()> {
+        match self {
+            Self::File(p) => p.truncate_logged(len).await,
+            // No log to write the cut to.
+            Self::Memory(p) => p.truncate(len).await,
+            #[cfg(feature = "kv_storage")]
+            Self::KeyValue(p) => p.truncate(len).await,
+            #[cfg(feature = "storage_pools")]
+            Self::Mirror(p) => p.truncate_logged(len).await,
+        }
+    }
+
     async fn truncate(&self, len: u64) -> super::traits::IOResult<()> {
         match self {
             Self::File(p) => p.truncate(len).await,

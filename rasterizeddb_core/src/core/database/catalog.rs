@@ -497,6 +497,10 @@ impl DatabaseCatalog {
         if !staged.join(DATABASE_MARKER_FILE).is_file() {
             return Err(format!("{} does not hold a database", staged.display()));
         }
+        // No record of this name's log wrote these files: its open starts a
+        // `Replaced` generation, so no replay of the name's earlier log is
+        // ever taken for theirs.
+        super::generation::forget(staged);
         std::fs::rename(staged, &final_dir)
             .map_err(|e| format!("could not move {} into place: {e}", staged.display()))?;
         let _ = crate::core::wal::sync_parent_dir(&final_dir);
@@ -671,6 +675,10 @@ impl DatabaseCatalog {
                 }
                 tokio::fs::create_dir_all(&path)
                     .await
+                    .map_err(|e| format!("could not create database \"{}\": {}", name, e))?;
+                // A database dropped under this name left its counters:
+                // this one's log goes on past them (see `keep_stream_marks`).
+                resume_stream_marks(std::path::Path::new(root), name, &path)
                     .map_err(|e| format!("could not create database \"{}\": {}", name, e))?;
                 // Refused as an error, not a panic: a panic here ends the
                 // client's session where it should answer the statement.
@@ -861,7 +869,16 @@ impl DatabaseCatalog {
             // unlinked it describes nothing — and the registry would otherwise
             // keep it, and its open handle to the now-unlinked log file, for the
             // life of the process. Nothing else removes registry entries.
-            let _ = crate::core::wal::remove_for(&path.to_string_lossy());
+            //
+            // Its counters first: a database created again under this name
+            // writes the same stream of the archive, and must go on past the
+            // commit sequences and transaction ids this one used, or a replay
+            // across the two would match one's markers to the other's records
+            // and a point in time would mean two places in the stream.
+            let removed = crate::core::wal::remove_for(&path.to_string_lossy());
+            if let Err(e) = keep_stream_marks(std::path::Path::new(root), name, removed.as_deref(), &path) {
+                warn!("the counters of dropped database \"{name}\" could not be kept for its name: {e}");
+            }
             // And for the same reason, any data-file flush failure recorded
             // against it: a database recreated under this name reuses the path,
             // and would otherwise refuse every commit for a failure in files
@@ -914,6 +931,67 @@ const PENDING_CREATE: &str = "db_replication.pending_create";
 /// In the root, followed by a name: that database's `DROP` is not yet
 /// recorded for the peers. See [`DatabaseCatalog::drop_database`].
 const PENDING_DROP: &str = "db_replication.pending_drop.";
+
+/// Where a dropped database's log counters wait for a database created again
+/// under its name. A leading dot: never a database.
+const STREAM_MARKS_DIR: &str = ".rdb_stream_marks";
+
+/// Keeps the commit sequence and next transaction id of database `name`'s log
+/// (`wal`, or the marks in `dir` when it had none open) under the root.
+fn keep_stream_marks(
+    root: &std::path::Path,
+    name: &str,
+    wal: Option<&crate::core::wal::Wal>,
+    dir: &std::path::Path,
+) -> std::io::Result<()> {
+    let read = |suffix: &str| {
+        std::fs::read_to_string(dir.join(format!("{}{suffix}", crate::core::wal::DEFAULT_WAL_NAME)))
+            .ok()
+            .and_then(|t| t.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let lsn = wal.map_or(0, |w| w.commit_lsn()).max(read(crate::core::wal::LSN_MARK_SUFFIX));
+    let txn = wal.map_or(0, |w| w.next_txn_id()).max(read(crate::core::wal::TXN_MARK_SUFFIX));
+    if lsn == 0 && txn == 0 {
+        return Ok(());
+    }
+    let marks = root.join(STREAM_MARKS_DIR);
+    std::fs::create_dir_all(&marks)?;
+    let at = marks.join(name);
+    let temp = marks.join(format!("{name}.partial"));
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&temp)?;
+        write!(file, "{lsn} {txn}")?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&temp, &at)?;
+    crate::core::wal::sync_parent_dir(&at)
+}
+
+/// Seeds the log marks of a database being created as `name` in `dir` from
+/// those a dropped one left, so its log starts past them; then lets them go.
+fn resume_stream_marks(root: &std::path::Path, name: &str, dir: &std::path::Path) -> std::io::Result<()> {
+    let at = root.join(STREAM_MARKS_DIR).join(name);
+    let text = match std::fs::read_to_string(&at) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut parts = text.split_whitespace().map(|p| p.parse::<u64>().unwrap_or(0));
+    let (lsn, txn) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    for (suffix, value) in [(crate::core::wal::LSN_MARK_SUFFIX, lsn), (crate::core::wal::TXN_MARK_SUFFIX, txn)] {
+        let path = dir.join(format!("{}{suffix}", crate::core::wal::DEFAULT_WAL_NAME));
+        let current = std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
+        if value > current {
+            std::fs::write(&path, value.to_string())?;
+            std::fs::File::open(&path)?.sync_all()?;
+        }
+    }
+    crate::core::wal::sync_parent_dir(&dir.join(crate::core::wal::DEFAULT_WAL_NAME))?;
+    std::fs::remove_file(&at)?;
+    Ok(())
+}
 
 /// Writes an empty marker file durably: the file, then its directory entry.
 fn write_marker(path: &std::path::Path) -> std::io::Result<()> {

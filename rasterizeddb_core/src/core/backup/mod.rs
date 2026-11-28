@@ -169,6 +169,8 @@ const EXCLUDED: &[&str] = &[
     // Branches' merge bases: closed copies of databases the snapshot already
     // holds, needed only by a merge on this host.
     ".rdb_branch_bases",
+    // A dropped database's log counters, kept for its name on this host.
+    ".rdb_stream_marks",
     // Standby copies of another server's databases: that server's backup
     // holds them, and until a promotion makes one a database here it is not
     // this one's data. Every walk that skips this list skips them.
@@ -214,6 +216,9 @@ fn staging_copy(name: &str) -> bool {
 fn intent_file(name: &str) -> bool {
     name.starts_with("__") && name.ends_with(".intent")
 }
+
+/// How long after a `Replaced` fence the snapshot it calls for starts.
+pub static FENCE_SNAPSHOT_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
 
 /// S3 minimum for any part but the last.
 const MIN_PART_SIZE: usize = 5 * 1024 * 1024;
@@ -708,6 +713,20 @@ impl BackupService {
         crate::core::wal::on_log_installed(move |dir, wal| {
             if let Some(service) = weak.upgrade() {
                 service.attach_new_log(dir, wal);
+            }
+        });
+        // A fence no replay crosses leaves every point after it unrestorable
+        // until a snapshot is taken past it, so one is taken now rather than
+        // at the next scheduled time, which may be a day away.
+        let weak = Arc::downgrade(&service);
+        crate::core::wal::on_fence(move |dir, kind, generation| {
+            if kind != crate::core::wal::FenceKind::Replaced {
+                return;
+            }
+            let Some(service) = weak.upgrade() else { return };
+            let root = crate::core::wal::dir_key(&service.location);
+            if let Some(stream) = stream_key(&root, &dir.to_string_lossy()) {
+                service.snapshot_after_fence(&stream, generation);
             }
         });
         if loaded {
@@ -1428,6 +1447,24 @@ impl BackupService {
             }
         }
 
+        // Read under the relocation gate this copy still holds, which a
+        // generation only changes under: the one each copied directory
+        // carries in its own file.
+        let generations: Vec<manifest::DbGeneration> = windows
+            .iter()
+            .filter(|w| !w.database.starts_with(LOCATION_KEY_PREFIX))
+            .filter_map(|w| {
+                let dir = if w.database.is_empty() {
+                    PathBuf::from(&self.location)
+                } else {
+                    Path::new(&self.location).join(&w.database)
+                };
+                crate::core::database::generation::read(&dir).map(|generation| manifest::DbGeneration {
+                    database: w.database.clone(),
+                    generation,
+                })
+            })
+            .collect();
         let entry = SnapshotEntry {
             id: id.clone(),
             sequence: self.manifest.lock().await.next_snapshot_sequence(),
@@ -1454,6 +1491,7 @@ impl BackupService {
             cold_tables: cold.tables.clone(),
             cold_copied_at: cold.copied_at,
             uncovered: cold.uncovered.clone(),
+            generations,
         };
 
         // Released before the archive flush: that is network work and holding
@@ -2280,6 +2318,46 @@ impl BackupService {
         }
     }
 
+    /// Takes a snapshot shortly, after a `Replaced` fence in `stream`: until
+    /// one is taken, a restore to any point past the fence is refused
+    /// (`Manifest::blocking_fence`) and a standby waits for it. One at a time;
+    /// fences meanwhile are covered by the one that is coming.
+    fn snapshot_after_fence(self: &Arc<Self>, stream: &str, generation: &str) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            warn!(
+                "generation {generation} of {stream:?} needs a snapshot and none could be scheduled \
+                 here; the next scheduled one covers it"
+            );
+            return;
+        };
+        if self.snapshot_wanted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        info!(
+            "A change the log does not describe started generation {generation} of {}: a snapshot \
+             is due now",
+            if stream.is_empty() { "the default database" } else { stream }
+        );
+        let service = self.clone();
+        runtime.spawn(async move {
+            // A moment for the statement that fenced to finish, so the
+            // snapshot holds what it did, not the middle of it.
+            tokio::time::sleep(Duration::from_millis(FENCE_SNAPSHOT_DELAY_MS.load(Ordering::Relaxed))).await;
+            let mut wait = Duration::from_secs(5);
+            for attempt in 1..=5 {
+                match service.snapshot_now().await {
+                    Ok(_) => break,
+                    Err(e) => {
+                        error!("The snapshot after a generation fence failed (attempt {attempt}): {e}");
+                        tokio::time::sleep(wait).await;
+                        wait *= 2;
+                    }
+                }
+            }
+            service.snapshot_wanted.store(false, Ordering::Release);
+        });
+    }
+
     async fn cut_all_logs(self: &Arc<Self>, insist: Option<Duration>) -> io::Result<()> {
         self.apply_inclusion();
         let (streams, mut failed) = self.log_streams_checked();
@@ -2425,6 +2503,7 @@ impl BackupService {
                     }
 
                     let (first_lsn, last_lsn, commits) = crate::core::wal::scan_commit_range(&body);
+                    let fences = crate::core::wal::scan_fences(&body);
                     let uncompressed = body.len() as u64;
                     let files = self.file_names_in(&database, &body);
 
@@ -2451,11 +2530,25 @@ impl BackupService {
 
                     {
                         let mut manifest = self.manifest.lock().await;
+                        let archived_at = timeutil::now_unix();
+                        // Recorded with the bundle, in the same catalogue
+                        // write, so no restore is planned from one without
+                        // the other.
+                        for (kind, generation, lsn) in &fences {
+                            manifest.fences.push(manifest::ArchivedFence {
+                                database: database.clone(),
+                                segment_sequence: sequence,
+                                archived_at,
+                                kind: kind.as_str().to_string(),
+                                generation: generation.clone(),
+                                lsn: *lsn,
+                            });
+                        }
                         manifest.record_segment(SegmentEntry {
                             sequence,
                             database: database.clone(),
                             key,
-                            archived_at: timeutil::now_unix(),
+                            archived_at,
                             first_lsn,
                             last_lsn,
                             compressed_bytes,
@@ -2750,6 +2843,10 @@ impl BackupService {
             }
             manifest.snapshots = plan.snapshots;
             manifest.segments = plan.segments;
+            // A fence goes with the bundle it is in: one whose bundle no
+            // survivor replays is behind every snapshot kept.
+            let kept: std::collections::HashSet<u64> = manifest.segments.iter().map(|s| s.sequence).collect();
+            manifest.fences.retain(|f| kept.contains(&f.segment_sequence));
             plan.doomed
         };
 
@@ -2863,6 +2960,28 @@ impl BackupService {
 
     /// The schedules themselves, once the catalogue is loaded.
     fn spawn_schedules(self: &Arc<Self>) {
+        // A database whose generation no snapshot copied — one fenced before
+        // this service was up to see it, such as every database's first open
+        // after the upgrade that added generations — has no restore point
+        // past its fence until a snapshot is taken.
+        let uncovered = {
+            let manifest = self.manifest.try_lock().ok().map(|m| m.snapshots_newest_first().first().map(|s| (*s).clone()));
+            let newest = manifest.flatten();
+            self.log_streams()
+                .into_iter()
+                .filter(|(key, _)| !key.starts_with(LOCATION_KEY_PREFIX))
+                .find_map(|(key, _)| {
+                    let dir = if key.is_empty() { PathBuf::from(&self.location) } else { Path::new(&self.location).join(&key) };
+                    let current = crate::core::database::generation::read(&dir)?;
+                    // With no snapshot at all, the base one is due at once anyway.
+                    let newest = newest.as_ref()?;
+                    let copied = newest.generation_of(&key).map(str::to_string);
+                    (copied.as_deref() != Some(current.as_str())).then_some((key, current))
+                })
+        };
+        if let Some((stream, generation)) = uncovered {
+            self.snapshot_after_fence(&stream, &generation);
+        }
         if self.config.wal_flush_secs > 0 {
             let service = self.clone();
             let interval = Duration::from_secs(service.config.wal_flush_secs);

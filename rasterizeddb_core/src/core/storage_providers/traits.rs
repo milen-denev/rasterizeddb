@@ -259,6 +259,19 @@ pub trait StorageIO: Clone + Sync + Send + 'static {
         }
     }
 
+    /// [`StorageIO::truncate`], with the cut written to the log first, where
+    /// there is one, so a replay — a crash's, a restore's, a standby's —
+    /// makes it too, at its place in log order.
+    ///
+    /// Only for a caller whose every write to the file after the cut is
+    /// logged as well (compaction, a move's logged copy): a replay applies
+    /// the cut and then has only the log to rebuild the file from. A cut
+    /// followed by writes around the log (a mirror's resync) stays
+    /// [`StorageIO::truncate`].
+    fn truncate_logged(&self, len: u64) -> impl Future<Output = IOResult<()>> + Send + Sync {
+        self.truncate(len)
+    }
+
     fn get_len(&self) -> impl Future<Output = u64> + Send + Sync;
 
     fn exists(location: &str, table_name: &str) -> bool;
