@@ -21,6 +21,7 @@ Target: `rasterizeddb_core::core::backup`, edition 2024.
 | CLI flags, including restore-before-open | **Done.** §7 |
 | Scheduled snapshots, scheduled archive flush, retention | **Done.** §9 |
 | Compaction interlock | **Done.** §10.1 |
+| `backup::standby` — a physical log standby of one database, from another server's prefix | **Done.** §14 |
 
 Not done: cross-region replication of the prefix, encryption at rest beyond
 whatever the bucket applies, and incremental (delta) snapshots. §12.
@@ -852,3 +853,139 @@ relying on it.
 - **Parallel segment download on restore.** Bundles are fetched in order; a
   restore is bounded by decompression and disk rather than by round-trip
   latency, but a very long archived history would benefit.
+
+## 14. Standby
+
+A standby keeps a closed copy of one database of *another* server — a
+database created there with `CREATE DATABASE`, which lives whole in
+`<location>/<name>` with a log of its own — continuously current, from that
+server's backup prefix alone. The follower reads the prefix with its own
+bucket, endpoint, region and credentials (`BackupConfig`); only the prefix is
+the source's. The source does not know it is being followed.
+
+It exists for per-database high availability, and it is physical on purpose.
+Statement replication runs every statement again on the replica, where
+`NOW()` and `RANDOM()` give other answers, and the copies drift. The archive
+holds the source's redo log as written, so the copy is byte for byte what the
+source committed, up to the last bundle it shipped.
+
+```sql
+STANDBY FOLLOW DATABASE shop FROM S3 PREFIX 'shards/shard-07';
+SHOW STANDBY STATUS;        -- name, source_prefix, state, applied_lsn,
+                            -- primary_lsn, lag_secs, last_round_at, last_error
+STANDBY PROMOTE shop;       -- a last round, then `shop` is a database here
+STANDBY RESEED shop;        -- throw the copy away, seed it again
+STANDBY STOP shop;          -- stop following and remove the copy
+```
+
+All five need a superuser of the default database (`pgwire::privileged_statement`
+answers `STANDBY` for them, `SHOW STANDBY STATUS` included: it names other
+servers' prefixes). They need the server to have a backup destination
+(`--s3-bucket`). `FOLLOW` is refused when a database of that name exists here.
+`state` is one of `seeding` (replayed short of the snapshot's window end),
+`following`, `needs reseed`, `failed` and `promoted`. `lag_secs` is now less
+the `archived_at` of the last bundle applied, so it grows while the source is
+idle too; it is empty for a promoted database. Rounds run every
+`--s3-standby-round-secs` (5); `STANDBY PROMOTE` always runs one more first.
+
+### 14.1 Seed
+
+From the newest snapshot whose windows name the database: its entries under
+`<name>/` (and its incremental objects there) are unpacked, nothing else, and
+the bundles that snapshot needs are replayed exactly as a restore replays
+them — `segment_needed_by`, the window's `start_lsn` as `copied_at`, the torn
+tail cut before the first replay. Refused, before anything is downloaded, for
+a snapshot without `first_segment_sequence`, a window the catalogue does not
+reach yet, a table the snapshot left out or keeps on a key/value store (no
+log to follow), and a database with tables on another storage location (a
+log of its own, not followed).
+
+### 14.2 Rounds, and the transaction split across two bundles
+
+Each round reads the catalogue, takes this database's bundles with a sequence
+past the last one applied, and replays them. Replay applies a record only
+when its transaction's commit marker is in what it replays (§6.2), so a round
+ending at bundle N would discard a transaction whose commit is in N+1, and the
+next round would never see its records.
+
+A round therefore keeps a **carry**: the log from the first record of the
+oldest transaction it left open to the end of what it replayed. The next round
+replays the carry and then the new bundles. That is the whole suffix of the log
+from that point, in order, so it gives exactly what one replay of everything
+since the snapshot would:
+
+* for any byte, the last committed record that writes it is either after the
+  carry's start — replayed again, last — or before it, and then nothing the
+  round replays writes that byte at all;
+* every record before the carry's start belongs to a transaction that
+  committed (and was applied) or never will;
+* the committed records inside the carry are applied twice, which physical
+  redo allows only because everything after them is applied again too. A carry
+  of the open transaction's own records would replay them after newer
+  committed writes that followed them in the log, and an older write would
+  land over a newer one;
+* barriers keep their meaning: one that commits in a later round empties its
+  file at that round's start (its commit is past `copied_at`), which removes
+  what earlier rounds applied before it, as one replay would have voided it.
+
+A transaction that never commits would hold the carry open for ever. One
+still open after 64 more bundles, or whose carry would pass 1 GiB, is given up
+on: dropped from the carry, its id remembered. A commit for it arriving later
+stops the follower with `needs reseed` — the records it needed are gone —
+rather than applying part of it.
+
+Each round's progress goes to `<name>.state`, checksummed: the new carry is
+written first, the progress file naming it next, the old carry last. A crash
+anywhere leaves a progress file whose carry exists, and the next round replays
+the same suffix again, which is the same argument as above. A restart resumes;
+it never reseeds.
+
+### 14.3 Gaps, and later snapshots
+
+Bundles are found by the catalogue's sequence, never by LSN, so a snapshot the
+source takes later changes nothing for the follower. Retention deletes the
+bundles below the oldest snapshot it keeps. Each round records the catalogue's
+next sequence as it read it; when a later read finds every bundle below some
+higher number gone, a bundle the follower never read — possibly this
+database's — went with them, and the follower stops with `needs reseed`
+instead of replaying around the hole. So is a bundle record that names a file
+the copy does not have and whose start the log does not cover (see 14.5).
+Reseeding is always explicit.
+
+### 14.4 Promote
+
+A last round; then the same leftovers a restore removes go (the replay file,
+the live log name, `wal_archive`, the instance id), and replication's files,
+which are the source node's; the log's `.lsn`/`.txn` marks are carried past
+what was replayed; the pool file is pointed at `<location>/<name>`; the
+restore's incompatibility fence is applied; and the directory is adopted by
+the catalogue through `DatabaseCatalog::adopt_directory`, the path `CREATE
+BRANCH` publishes a built copy with. It is then discovered by its directory
+at every start like any database. A promotion a stop interrupts is finished at
+the next start.
+
+### 14.5 Layout and isolation
+
+Everything is under `<location>/.rdb_standby`: the followed set
+(`~standby.json`), and per database the copy (`<name>/`), its progress, its
+carry and a round's replay file. A leading dot is no database name, so the
+catalogue never discovers a copy, and the directory is in the snapshot's
+`EXCLUDED` list, so the follower's own snapshots, pool scan and staging walks
+skip it. A copy is never opened before its promotion, so no log of it is
+registered and the follower's own archive never sees it.
+
+### 14.6 Limits
+
+* **Writes the log does not describe are not followed.** A rename's or a
+  move's file copy (`RENAME TABLE`, `STORAGE MOVE`, the `ALTER` rewrites) and
+  compaction's final truncation write no redo record. A point-in-time restore
+  across them has the same limit. Records written to such a file later name a
+  file the copy lacks, and stop the follower with `needs reseed`; reseed once
+  the source has taken a snapshot since. A renamed table nothing writes to
+  afterwards is not detected. Compaction's truncation leaves the copy's files
+  longer than the source's, with the cut tail unreferenced: the rows are the
+  same, the file lengths are not.
+* `DROP DATABASE` and a re-create of the same name on the source are not
+  followed; reseed.
+* Tables on a key/value store or on another storage location are refused at
+  `FOLLOW`.

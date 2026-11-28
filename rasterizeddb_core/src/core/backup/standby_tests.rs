@@ -1,0 +1,650 @@
+//! A standby follower: a copy of another server's database kept from its
+//! backup prefix alone (`standby.rs`).
+//!
+//! Two kinds of test. The log-level ones drive [`super::standby::apply_replay`]
+//! with bundles cut by a real log, to pin what the carry does with a
+//! transaction that spans bundles. The end-to-end ones run a primary
+//! catalogue and its backup against the in-process store, and a follower
+//! catalogue in another directory reading that prefix, through seeding,
+//! rounds, a restart, a gap and a promotion.
+
+use std::path::{Path, PathBuf};
+
+use rclite::Arc;
+
+use super::manifest::SegmentEntry;
+use super::s3::{Credentials, Endpoint};
+use super::standby::{
+    BundleInfo, FollowState, Layout, ReplayFile, RoundError, StandbyConfig, StandbyService, apply_replay,
+};
+use super::{BackupConfig, BackupService};
+use crate::core::database::Database;
+use crate::core::database::catalog::DatabaseCatalog;
+use crate::core::row::row::vec_into_rows;
+use crate::core::rql::executor::execute;
+use crate::core::rql::lexer_s1::recognize_query_purpose;
+use crate::core::wal::{SEGMENT_SUFFIX, Wal, file_id_for_name};
+
+// ---- the carry, at the log ---------------------------------------------------
+
+/// Bundles cut by a live log, fed to a copy one round at a time.
+struct LogHarness {
+    _root: tempfile::TempDir,
+    staging: PathBuf,
+    wal: Wal,
+    layout: Layout,
+    state: FollowState,
+    fed: usize,
+    sequence: u64,
+    config: StandbyConfig,
+}
+
+impl LogHarness {
+    fn new(config: StandbyConfig) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let live = root.path().join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        let staging = root.path().join("staging");
+        let wal = Wal::open(live.join("rasterized.wal")).unwrap();
+        wal.set_archive_dir(Some(staging.clone())).unwrap();
+        let follower = root.path().join("follower");
+        let layout = Layout::new(&follower, "shop");
+        std::fs::create_dir_all(layout.copy()).unwrap();
+        let state = FollowState {
+            name: "shop".to_string(),
+            known_files: vec!["rows.db".to_string()],
+            // The copy starts as an empty directory: nothing to cut.
+            replayed: true,
+            ..Default::default()
+        };
+        Self {
+            _root: root,
+            staging,
+            wal,
+            layout,
+            state,
+            fed: 0,
+            sequence: 0,
+            config,
+        }
+    }
+
+    /// The staged segments not fed yet, oldest first.
+    fn unfed(&self) -> Vec<PathBuf> {
+        let mut staged: Vec<PathBuf> = std::fs::read_dir(&self.staging)
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        staged.retain(|p| p.to_string_lossy().ends_with(SEGMENT_SUFFIX));
+        staged.sort();
+        staged.split_off(self.fed.min(staged.len()))
+    }
+
+    /// One round over every segment cut since the last, each its own bundle.
+    fn round(&mut self) -> Result<super::standby::RoundReport, RoundError> {
+        let unfed = self.unfed();
+        self.fed += unfed.len();
+        let mut file = ReplayFile::begin(&self.layout, &self.state)?;
+        for path in &unfed {
+            let bytes = std::fs::read(path).unwrap();
+            let entry = SegmentEntry {
+                sequence: self.sequence,
+                database: "shop".to_string(),
+                key: path.to_string_lossy().into_owned(),
+                archived_at: 1_000 + self.sequence,
+                first_lsn: 0,
+                last_lsn: 0,
+                compressed_bytes: 0,
+                uncompressed_bytes: bytes.len() as u64,
+                segment_count: 1,
+                files: vec!["rows.db".to_string()],
+            };
+            self.sequence += 1;
+            file.push(&entry, &bytes).unwrap();
+        }
+        let (carry, bundles): (u64, Vec<BundleInfo>) = file.finish().unwrap();
+        let mut working = self.state.clone();
+        let report = apply_replay(&mut working, &self.layout, carry, &bundles, self.sequence, &self.config)?;
+        self.state = working;
+        Ok(report)
+    }
+
+    fn rows(&self) -> Vec<u8> {
+        std::fs::read(self.layout.copy().join("rows.db")).unwrap_or_default()
+    }
+
+    /// Every segment ever cut, replayed at once as a restore does.
+    fn replayed_whole(&self) -> Vec<u8> {
+        let mut staged: Vec<PathBuf> = std::fs::read_dir(&self.staging)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().ends_with(SEGMENT_SUFFIX))
+            .collect();
+        staged.sort();
+        let whole = self._root.path().join("whole");
+        std::fs::create_dir_all(&whole).unwrap();
+        let log = self._root.path().join("whole.wal");
+        let mut bytes = Vec::new();
+        for path in staged {
+            bytes.extend(std::fs::read(path).unwrap());
+        }
+        std::fs::write(&log, bytes).unwrap();
+        super::restore::replay(&log, &whole, None, 0, &["rows.db".to_string()]).unwrap();
+        std::fs::read(whole.join("rows.db")).unwrap_or_default()
+    }
+}
+
+fn commit_write(wal: &Wal, offset: u64, bytes: &[u8]) {
+    let txn = wal.begin();
+    wal.log(txn, file_id_for_name("rows.db"), offset, bytes).unwrap();
+    wal.commit_txn(txn).unwrap();
+}
+
+/// A transaction whose record is in one bundle and whose commit is in the
+/// next: not applied by the first round, which has no commit for it, and
+/// applied by the second, which has. A committed write that followed it in
+/// the first bundle is applied at once. Mutation: the carry dropped (every
+/// round replays only its own bundles) leaves the first write out for good.
+#[test]
+fn a_transaction_split_across_two_bundles_is_applied_once_its_commit_arrives() {
+    let mut h = LogHarness::new(StandbyConfig::default());
+    let id = file_id_for_name("rows.db");
+    let split = h.wal.begin();
+    h.wal.log(split, id, 0, b"WXYZ").unwrap();
+    commit_write(&h.wal, 8, b"cccc");
+    h.wal.checkpoint().unwrap();
+
+    let first = h.round().expect("first round");
+    assert_eq!(first.bundles, 1);
+    assert!(first.carry_bytes > 0, "the open transaction's records were not held");
+    assert_eq!(h.rows(), b"\0\0\0\0\0\0\0\0cccc", "an uncommitted write was applied, or a committed one was not");
+
+    // A round with nothing new changes nothing.
+    h.round().expect("an empty round");
+    assert_eq!(h.rows(), b"\0\0\0\0\0\0\0\0cccc");
+
+    h.wal.commit_txn(split).unwrap();
+    h.wal.checkpoint().unwrap();
+    let second = h.round().expect("second round");
+    assert_eq!(second.bundles, 1);
+    assert_eq!(second.carry_bytes, 0, "nothing is open any more");
+    assert_eq!(h.rows(), b"WXYZ\0\0\0\0cccc");
+    assert_eq!(h.rows(), h.replayed_whole());
+}
+
+/// Physical redo is only right in log order. An open transaction writes
+/// bytes that a later, committed one overwrites; when the first commits, a
+/// carry of its own records alone would replay them after the newer write
+/// and leave the older bytes. The carry is the whole suffix instead, so the
+/// newer write is replayed after it again. Mutation: carrying only the open
+/// transaction's records ends with `AAAA`.
+#[test]
+fn an_older_write_is_never_replayed_over_a_newer_one() {
+    let mut h = LogHarness::new(StandbyConfig::default());
+    let id = file_id_for_name("rows.db");
+    let older = h.wal.begin();
+    h.wal.log(older, id, 0, b"AAAA").unwrap();
+    commit_write(&h.wal, 0, b"BBBB");
+    h.wal.checkpoint().unwrap();
+    h.round().expect("first round");
+    assert_eq!(h.rows(), b"BBBB");
+
+    h.wal.commit_txn(older).unwrap();
+    commit_write(&h.wal, 4, b"tail");
+    h.wal.checkpoint().unwrap();
+    h.round().expect("second round");
+    assert_eq!(h.rows(), h.replayed_whole(), "the rounds disagree with one replay of the whole log");
+    assert_eq!(h.rows(), b"BBBBtail");
+}
+
+/// A transaction that never commits cannot hold the carry for ever: after
+/// `max_open_bundles` later bundles it is given up on. If its commit then
+/// arrives after all, the records it needed are gone, and the standby stops
+/// with `needs reseed` instead of applying half of it.
+#[test]
+fn a_transaction_given_up_on_that_commits_later_stops_the_copy() {
+    let mut h = LogHarness::new(StandbyConfig {
+        max_open_bundles: 2,
+        ..StandbyConfig::default()
+    });
+    let id = file_id_for_name("rows.db");
+    let lingering = h.wal.begin();
+    h.wal.log(lingering, id, 0, b"LATE").unwrap();
+    h.wal.checkpoint().unwrap();
+    h.round().expect("first round");
+    assert!(h.state.carry_len > 0);
+    for i in 0..2u64 {
+        commit_write(&h.wal, 8 + 4 * i, b"more");
+        h.wal.checkpoint().unwrap();
+        h.round().expect("a round while it stays open");
+    }
+    assert!(h.state.presumed_dead.contains(&lingering), "{:?}", h.state.presumed_dead);
+    assert_eq!(h.state.carry_len, 0, "the carry still holds the transaction given up on");
+    assert_eq!(&h.rows()[..4], b"\0\0\0\0");
+
+    h.wal.commit_txn(lingering).unwrap();
+    h.wal.checkpoint().unwrap();
+    match h.round() {
+        Err(RoundError::Stop(super::standby::Phase::NeedsReseed, message)) => {
+            assert!(message.contains("RESEED"), "{message}")
+        }
+        other => panic!("a late commit of a transaction given up on was not refused: {other:?}"),
+    }
+    assert_eq!(&h.rows()[..4], b"\0\0\0\0", "half of the transaction was applied");
+}
+
+/// The progress file is checked before it is trusted: one damaged on disk
+/// is reported as such, never read as a copy at some other point.
+#[test]
+fn a_damaged_progress_file_is_refused() {
+    let mut h = LogHarness::new(StandbyConfig::default());
+    commit_write(&h.wal, 0, b"abcd");
+    h.wal.checkpoint().unwrap();
+    h.round().unwrap();
+    let loaded = FollowState::load(&h.layout).expect("the progress a round saved");
+    assert_eq!(loaded.bundles_applied, 1);
+
+    let path = h.layout.copy().with_file_name("shop.state");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 3;
+    bytes[last] ^= 0x01;
+    std::fs::write(&path, bytes).unwrap();
+    let err = FollowState::load(&h.layout).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+}
+
+#[test]
+fn standby_statements_reach_the_backup_surface() {
+    use crate::core::rql::lexer_backup::BackupStatement;
+    use crate::core::rql::lexer_s1::QueryPurpose;
+    for (sql, expected) in [
+        ("SHOW STANDBY STATUS", BackupStatement::StandbyStatus),
+        ("STANDBY PROMOTE shop", BackupStatement::StandbyPromote("shop".to_string())),
+    ] {
+        match recognize_query_purpose(sql) {
+            Some(QueryPurpose::Backup(statement)) => assert_eq!(statement, expected, "{sql}"),
+            other => panic!("{sql} was recognised as {other:?}"),
+        }
+    }
+    // Refused unless the session administers the server: a superuser of the
+    // operator's database, as BACKUP is.
+    assert_eq!(crate::pgwire::privileged_statement("SHOW STANDBY STATUS"), Some("STANDBY"));
+    assert_eq!(
+        crate::core::policy_hooks::surface_of_verb("STANDBY"),
+        Some(crate::core::policy_hooks::ProcessSurface::StoragePaths)
+    );
+}
+
+// ---- end to end ------------------------------------------------------------
+
+fn init_globals() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(1024);
+}
+
+/// A configuration on the in-process store under `prefix`.
+fn config(prefix: &str) -> BackupConfig {
+    BackupConfig {
+        bucket: "rdbtest".to_string(),
+        prefix: prefix.to_string(),
+        region: "us-east-1".to_string(),
+        endpoint: Endpoint::parse(&super::fake_s3::shared().endpoint()).unwrap(),
+        credentials: Credentials {
+            access_key: "fake".to_string(),
+            secret_key: "fake".to_string(),
+            session_token: None,
+        },
+        path_style: true,
+        snapshot_level: 3,
+        segment_level: 3,
+        compression_threads: 1,
+        long_range: false,
+        part_size: 5 * 1024 * 1024,
+        upload_concurrency: 2,
+        max_attempts: 3,
+        snapshot_interval_secs: 0,
+        wal_flush_secs: 0,
+        wal_bundle_bytes: 0,
+        rollover_interval_secs: 0,
+        retain_snapshots: 0,
+        staging_max_bytes: 0,
+        incremental_min_bytes: 0,
+    }
+}
+
+fn path_str(p: &Path) -> String {
+    p.to_str().unwrap().to_string()
+}
+
+async fn run(db: &Arc<Database>, sql: &str) -> Vec<u8> {
+    let purpose = recognize_query_purpose(sql).unwrap_or_else(|| panic!("unrecognised: {sql}"));
+    execute(purpose, db.clone()).await
+}
+
+async fn ok(db: &Arc<Database>, sql: &str) {
+    let response = run(db, sql).await;
+    assert_ne!(
+        response.first(),
+        Some(&3),
+        "{sql} failed: {}",
+        String::from_utf8_lossy(&response[1..])
+    );
+}
+
+/// What the database answers, as the bytes it sends: equal answers from two
+/// databases are the same rows in the same order with the same values.
+async fn answer(db: &Arc<Database>) -> (usize, Vec<u8>, usize) {
+    let response = run(db, "SELECT * FROM t").await;
+    assert_eq!(response.first(), Some(&2), "{}", String::from_utf8_lossy(&response[1..]));
+    let rows = vec_into_rows(&response[1..]).expect("rows decode").len();
+    let stamps = run(db, "SELECT * FROM stamps").await;
+    assert_eq!(stamps.first(), Some(&2), "{}", String::from_utf8_lossy(&stamps[1..]));
+    let stamped = vec_into_rows(&stamps[1..]).expect("rows decode").len();
+    let mut bytes = response;
+    bytes.extend(stamps);
+    (rows, bytes, stamped)
+}
+
+/// A primary: a catalogue with a created database `shop`, backed up to a
+/// prefix of its own; and a follower catalogue in another directory.
+struct Pair {
+    base: tempfile::TempDir,
+    primary: Arc<DatabaseCatalog>,
+    shop: Arc<Database>,
+    backup: std::sync::Arc<BackupService>,
+    primary_prefix: String,
+    follower_root: PathBuf,
+    follower: Option<Arc<DatabaseCatalog>>,
+    follower_config: BackupConfig,
+    next_id: u64,
+}
+
+impl Pair {
+    async fn new(test: &str) -> Self {
+        init_globals();
+        let base = tempfile::tempdir().unwrap();
+        let live = base.path().join("live");
+        let follower_root = base.path().join("follower");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&follower_root).unwrap();
+        let run_id = format!("{:016x}", fastrand::u64(..));
+        let primary_prefix = format!("standby/{run_id}/{test}/primary");
+        let primary = DatabaseCatalog::open(Some(&path_str(&live)), "master").await.expect("primary catalogue");
+        let shop = primary.create("shop").await.expect("create shop");
+        ok(&shop, "CREATE TABLE t (id INT, note STRING)").await;
+        ok(&shop, "CREATE TABLE stamps (id INT, at TIMESTAMP)").await;
+        let backup = BackupService::connect(config(&primary_prefix), &path_str(&live)).await.expect("connect");
+        let follower = DatabaseCatalog::open(Some(&path_str(&follower_root)), "master")
+            .await
+            .expect("follower catalogue");
+        let mut pair = Self {
+            base,
+            primary,
+            shop,
+            backup,
+            primary_prefix,
+            follower_root,
+            follower: Some(follower),
+            follower_config: config(&format!("standby/{run_id}/{test}/follower")),
+            next_id: 0,
+        };
+        pair.write(10).await;
+        pair.backup.snapshot_now().await.expect("snapshot");
+        pair
+    }
+
+    /// `n` inserts, an update and a delete, and a row stamped with the
+    /// primary's clock — what statement replication would get wrong.
+    async fn write(&mut self, n: u64) {
+        let from = self.next_id;
+        for i in from..from + n {
+            ok(&self.shop, &format!("INSERT INTO t (id, note) VALUES ({i}, 'row {i}')")).await;
+        }
+        self.next_id += n;
+        ok(&self.shop, &format!("UPDATE t SET note = 'changed {from}' WHERE id = {from}")).await;
+        if n > 2 {
+            ok(&self.shop, &format!("DELETE FROM t WHERE id = {}", from + 1)).await;
+        }
+        ok(&self.shop, &format!("INSERT INTO stamps (id, at) VALUES ({from}, NOW())")).await;
+    }
+
+    async fn ship(&self) {
+        self.backup.archive_wal_now().await.expect("archive");
+    }
+
+    async fn standby(&self) -> std::sync::Arc<StandbyService> {
+        StandbyService::open(
+            self.follower_config.clone(),
+            &self.follower_root,
+            self.follower.clone(),
+            StandbyConfig {
+                round_secs: 0,
+                ..StandbyConfig::default()
+            },
+        )
+        .await
+        .expect("standby service")
+    }
+
+    fn follower(&self) -> &Arc<DatabaseCatalog> {
+        self.follower.as_ref().expect("the follower catalogue is open")
+    }
+
+    /// Closes the follower's catalogue and opens it again from its directory.
+    async fn reopen_follower(&mut self) {
+        let names = self.follower().names();
+        self.follower = None;
+        for name in names {
+            let dir = if name == "master" { self.follower_root.clone() } else { self.follower_root.join(&name) };
+            crate::core::wal::remove_for(&path_str(&dir));
+        }
+        self.follower = Some(
+            DatabaseCatalog::open(Some(&path_str(&self.follower_root)), "master")
+                .await
+                .expect("reopen the follower catalogue"),
+        );
+    }
+
+    fn close(self) {
+        let live = self.base.path().join("live");
+        drop(self.shop);
+        drop(self.primary);
+        drop(self.follower);
+        crate::core::wal::remove_for(&path_str(&live.join("shop")));
+        crate::core::wal::remove_for(&path_str(&live));
+        crate::core::wal::remove_for(&path_str(&self.follower_root.join("shop")));
+        crate::core::wal::remove_for(&path_str(&self.follower_root));
+    }
+}
+
+fn status_of(standby: &StandbyService, name: &str) -> super::standby::StandbyStatus {
+    standby
+        .status()
+        .into_iter()
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("{name} is not in SHOW STANDBY STATUS"))
+}
+
+/// Seed, several rounds — one after the primary took a later snapshot —,
+/// then a promotion. The promoted database answers exactly what the primary
+/// answered at its last shipped bundle, byte for byte, and not what it wrote
+/// after; and a restart of the follower still serves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followed_database_promotes_to_exactly_what_was_shipped() {
+    let mut pair = Pair::new("promote").await;
+    pair.write(5).await;
+    pair.ship().await;
+
+    let standby = pair.standby().await;
+    let seeded = standby.follow("shop", &pair.primary_prefix).await.expect("follow");
+    assert_eq!(seeded.state, "following", "{seeded:?}");
+    assert!(seeded.applied_lsn > 0 && seeded.applied_lsn == seeded.primary_lsn, "{seeded:?}");
+
+    for round in 0..3 {
+        pair.write(4).await;
+        pair.ship().await;
+        if round == 1 {
+            // A later snapshot on the primary: the follower keeps going by
+            // bundle sequence and is not thrown by it.
+            pair.backup.snapshot_now().await.expect("a later snapshot");
+            pair.write(3).await;
+            pair.ship().await;
+        }
+        let report = standby.round_now("shop").await.expect("round");
+        assert!(report.bundles > 0, "round {round} applied nothing");
+        let status = status_of(&standby, "shop");
+        assert_eq!(status.state, "following", "{status:?}");
+        assert_eq!(status.applied_lsn, status.primary_lsn, "{status:?}");
+    }
+    let shipped = answer(&pair.shop).await;
+    assert!(shipped.0 > 20 && shipped.2 >= 4, "{} rows, {} stamps", shipped.0, shipped.2);
+
+    // Written and committed on the primary but never shipped: not in the copy.
+    pair.write(3).await;
+    let promoted_msg = standby.promote("shop").await.expect("promote");
+    assert!(promoted_msg.contains("promoted"), "{promoted_msg}");
+    assert_eq!(status_of(&standby, "shop").state, "promoted");
+
+    let promoted = pair.follower().get("shop").expect("the promoted database is served");
+    assert_eq!(answer(&promoted).await, shipped, "the promoted copy is not what the primary shipped");
+    // It is a database of its own now: it takes writes.
+    ok(&promoted, "INSERT INTO t (id, note) VALUES (9999, 'after the promotion')").await;
+    let after = answer(&promoted).await;
+    assert_eq!(after.0, shipped.0 + 1);
+    assert!(!pair.follower_root.join(super::standby::STANDBY_DIR).join("shop").exists());
+
+    drop(promoted);
+    drop(standby);
+    pair.reopen_follower().await;
+    let reopened = pair.follower().get("shop").expect("the catalogue finds the promoted database after a restart");
+    assert_eq!(answer(&reopened).await, after);
+    let resumed = pair.standby().await;
+    assert_eq!(status_of(&resumed, "shop").state, "promoted");
+    drop(reopened);
+    pair.close();
+}
+
+/// A follower stopped mid-follow (its service dropped, as a restart does)
+/// picks up from its progress file: same seed, rounds go on from the last
+/// bundle it applied, and the promoted copy equals the primary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_follower_resumes_from_its_progress() {
+    let mut pair = Pair::new("restart").await;
+    pair.ship().await;
+    let standby = pair.standby().await;
+    standby.follow("shop", &pair.primary_prefix).await.expect("follow");
+    pair.write(4).await;
+    pair.ship().await;
+    standby.round_now("shop").await.expect("round");
+    let layout = Layout::new(&pair.follower_root, "shop");
+    let before = FollowState::load(&layout).expect("progress");
+    drop(standby);
+
+    // The primary goes on while the follower is down.
+    pair.write(6).await;
+    pair.ship().await;
+    pair.write(2).await;
+    pair.ship().await;
+
+    let restarted = pair.standby().await;
+    assert_eq!(status_of(&restarted, "shop").state, "following");
+    let report = restarted.round_now("shop").await.expect("round after the restart");
+    assert_eq!(report.bundles, 2, "{report:?}");
+    let after = FollowState::load(&layout).expect("progress");
+    assert_eq!(after.snapshot_id, before.snapshot_id, "the restart reseeded");
+    assert_eq!(after.seeded_at, before.seeded_at, "the restart reseeded");
+    assert_eq!(after.bundles_applied, before.bundles_applied + 2);
+
+    let shipped = answer(&pair.shop).await;
+    restarted.promote("shop").await.expect("promote");
+    let promoted = pair.follower().get("shop").expect("promoted");
+    assert_eq!(answer(&promoted).await, shipped);
+    drop(promoted);
+    drop(restarted);
+    pair.close();
+}
+
+/// Bundles the primary pruned before the follower read them are a gap: the
+/// follower stops with `needs reseed` rather than replaying around it, and a
+/// reseed starts it again from the snapshot that replaced them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gap_in_the_archive_needs_a_reseed() {
+    let mut pair = Pair::new("gap").await;
+    pair.ship().await;
+    let standby = pair.standby().await;
+    standby.follow("shop", &pair.primary_prefix).await.expect("follow");
+
+    // Shipped and then deleted by a rollover, all while the follower slept.
+    pair.write(5).await;
+    pair.ship().await;
+    pair.backup.rollover_now().await.expect("rollover");
+
+    let err = standby.round_now("shop").await.expect_err("a round across a gap succeeded");
+    assert!(err.contains("RESEED"), "{err}");
+    let status = status_of(&standby, "shop");
+    assert_eq!(status.state, "needs reseed", "{status:?}");
+    assert!(standby.round_now("shop").await.is_err(), "rounds went on after a gap");
+    assert!(standby.promote("shop").await.is_err(), "a copy with a gap was promoted");
+
+    let reseeded = standby.reseed("shop").await.expect("reseed");
+    assert_eq!(reseeded.state, "following", "{reseeded:?}");
+    pair.write(2).await;
+    pair.ship().await;
+    standby.round_now("shop").await.expect("round after the reseed");
+    let shipped = answer(&pair.shop).await;
+    standby.promote("shop").await.expect("promote");
+    let promoted = pair.follower().get("shop").expect("promoted");
+    assert_eq!(answer(&promoted).await, shipped);
+    drop(promoted);
+    drop(standby);
+    pair.close();
+}
+
+/// Until it is promoted the copy is nobody's database here: the catalogue
+/// does not serve it, does not find it when it opens again, and the
+/// follower's own backup leaves it out of its snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_is_neither_a_database_nor_backed_up_before_its_promotion() {
+    let mut pair = Pair::new("hidden").await;
+    pair.ship().await;
+    let standby = pair.standby().await;
+    standby.follow("shop", &pair.primary_prefix).await.expect("follow");
+    let copy = Layout::new(&pair.follower_root, "shop").copy();
+    assert!(copy.join("db_data_schema.db").is_file(), "no copy at {}", copy.display());
+
+    assert!(pair.follower().get("shop").is_none());
+    assert_eq!(pair.follower().names(), vec!["master".to_string()]);
+    assert!(!pair.follower_root.join("shop").exists(), "the copy is in a database's place");
+    // The service holds the catalogue; a reopen needs it closed, as a restart
+    // closes both.
+    drop(standby);
+    pair.reopen_follower().await;
+    let standby = pair.standby().await;
+    assert_eq!(pair.follower().names(), vec!["master".to_string()], "a reopen discovered the copy");
+
+    let own = BackupService::connect(pair.follower_config.clone(), &path_str(&pair.follower_root))
+        .await
+        .expect("the follower's own backup");
+    own.snapshot_now().await.expect("the follower's own snapshot");
+    let manifest = own.manifest_snapshot().await;
+    let snapshot = manifest.snapshots_newest_first()[0].clone();
+    let leaked: Vec<&String> = snapshot
+        .files
+        .iter()
+        .filter(|f| f.starts_with(super::standby::STANDBY_DIR) || f.starts_with("shop/"))
+        .collect();
+    assert!(leaked.is_empty(), "the follower's snapshot holds the copy: {leaked:?}");
+    assert!(snapshot.windows.iter().all(|w| w.database.is_empty()), "{:?}", snapshot.windows);
+    assert!(
+        manifest.segments.iter().all(|s| s.database.is_empty()),
+        "the follower archived a log that is not its own"
+    );
+
+    // Following goes on regardless.
+    pair.write(2).await;
+    pair.ship().await;
+    standby.round_now("shop").await.expect("round");
+    drop(own);
+    drop(standby);
+    pair.close();
+}

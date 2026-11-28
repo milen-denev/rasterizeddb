@@ -2633,7 +2633,8 @@ impl Principal {
 /// Recognised by leading keywords so the check sits in one place ahead of
 /// every dispatch path, rather than in each handler where one could be
 /// forgotten. The `SHOW` forms are deliberately absent: reading the state is
-/// not administering it.
+/// not administering it. `SHOW BRANCH` and `SHOW STANDBY` are the exceptions,
+/// each for the reason given at its line.
 pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
     let upper = stmt.trim().to_ascii_uppercase();
     let mut words = upper.split_whitespace();
@@ -2670,6 +2671,11 @@ pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
         ("RESET", "QUERY") => Some("RESET QUERY STATS"),
         ("BACKUP", _) => Some("BACKUP"),
         ("RESTORE", _) => Some("RESTORE"),
+        // A standby writes another server's database into this one's
+        // location and can make it a database here. Its status is
+        // administration's too, unlike the other `SHOW`s: it names the
+        // other servers' prefixes this one reads.
+        ("STANDBY", _) | ("SHOW", "STANDBY") => Some("STANDBY"),
         // Placing or moving one of this database's tables onto a location
         // or store already registered is this database's business; adding
         // a location (a path the server writes to) or a store is the
@@ -17967,6 +17973,9 @@ mod authorization_tests {
             ("RESET FILTER", "SET FILTER"),
             ("BACKUP DATABASE", "BACKUP"),
             ("RESTORE DATABASE FROM S3 TO '/etc'", "RESTORE"),
+            ("STANDBY FOLLOW DATABASE shop FROM S3 PREFIX 'p'", "STANDBY"),
+            ("standby promote shop", "STANDBY"),
+            ("SHOW STANDBY STATUS", "STANDBY"),
             ("STORAGE ADD LOCATION '/mnt/x'", "STORAGE"),
             ("REPLICATION ENABLE", "REPLICATION"),
             ("KV FLUSHALL", "KV FLUSHALL"),

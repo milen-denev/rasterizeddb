@@ -940,12 +940,23 @@ async fn download_snapshot(
     snapshot: &SnapshotEntry,
     target_dir: &Path,
 ) -> io::Result<u64> {
+    download_snapshot_selected(client, snapshot, target_dir, |name| Some(name.to_string())).await
+}
+
+/// [`download_snapshot`], keeping only the entries `select` names a place for
+/// (see [`archive::unpack_selected`]).
+pub(super) async fn download_snapshot_selected(
+    client: &S3Client,
+    snapshot: &SnapshotEntry,
+    target_dir: &Path,
+    select: impl FnMut(&str) -> Option<String> + Send + 'static,
+) -> io::Result<u64> {
     let (tx, rx) = kanal::bounded::<Vec<u8>>(4);
     let target = target_dir.to_path_buf();
 
     let unpacker = tokio::task::spawn_blocking(move || -> io::Result<u64> {
         let mut decoder = zstd::stream::read::Decoder::new(ChannelReader::new(rx))?;
-        let entries = archive::unpack(&mut decoder, &target)?;
+        let entries = archive::unpack_selected(&mut decoder, &target, select)?;
         Ok(entries.iter().map(|e| e.len).sum())
     });
 
@@ -976,13 +987,24 @@ async fn download_object(
     object: &manifest::FileObject,
     target_dir: &Path,
 ) -> io::Result<u64> {
-    if !archive::is_safe_name(&object.name) {
+    download_object_as(client, object, target_dir, &object.name).await
+}
+
+/// [`download_object`], written under `name` rather than the name the
+/// catalogue gives it.
+pub(super) async fn download_object_as(
+    client: &S3Client,
+    object: &manifest::FileObject,
+    target_dir: &Path,
+    name: &str,
+) -> io::Result<u64> {
+    if !archive::is_safe_name(&object.name) || !archive::is_safe_name(name) {
         return Err(io::Error::other(format!(
             "backup catalogue names an unsafe path: {}",
             object.name
         )));
     }
-    let path = target_dir.join(&object.name);
+    let path = target_dir.join(name);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1067,27 +1089,7 @@ async fn download_segments(
     // and a restore is bounded by decompression and disk rather than by
     // round-trip latency.
     for segment in &needed {
-        let (tx, rx) = kanal::bounded::<Vec<u8>>(4);
-        let decompressed = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
-            let mut decoder = zstd::stream::read::Decoder::new(ChannelReader::new(rx))?;
-            let mut out = Vec::new();
-            decoder.read_to_end(&mut out)?;
-            Ok(out)
-        });
-
-        let download = client
-            .get_object_streaming(&segment.key, |chunk| {
-                tx.send(chunk.to_vec())
-                    .map_err(|_| io::Error::other("the segment decompressor stopped"))
-            })
-            .await;
-        drop(tx);
-
-        let bytes = decompressed
-            .await
-            .map_err(|e| io::Error::other(format!("segment decompressor panicked: {e}")))?;
-        download?;
-        out.write_all(&bytes?)?;
+        out.write_all(&fetch_segment(client, &segment.key).await?)?;
     }
 
     out.flush()?;
@@ -1096,6 +1098,31 @@ async fn download_segments(
         .sync_data()?;
 
     Ok((needed.len() as u32, replay_path, named))
+}
+
+/// One segment bundle's log records, decompressed.
+pub(super) async fn fetch_segment(client: &S3Client, key: &str) -> io::Result<Vec<u8>> {
+    let (tx, rx) = kanal::bounded::<Vec<u8>>(4);
+    let decompressed = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+        let mut decoder = zstd::stream::read::Decoder::new(ChannelReader::new(rx))?;
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out)?;
+        Ok(out)
+    });
+
+    let download = client
+        .get_object_streaming(key, |chunk| {
+            tx.send(chunk.to_vec())
+                .map_err(|_| io::Error::other("the segment decompressor stopped"))
+        })
+        .await;
+    drop(tx);
+
+    let bytes = decompressed
+        .await
+        .map_err(|e| io::Error::other(format!("segment decompressor panicked: {e}")))?;
+    download?;
+    bytes
 }
 
 /// Applies the concatenated log to the restored files, stopping at `ceiling`.
@@ -1112,6 +1139,24 @@ pub(super) fn replay(
     ceiling: Option<u64>,
     copied_at: u64,
     named: &[String],
+) -> io::Result<crate::core::wal::RecoveryStats> {
+    replay_into(replay_path, target_dir, ceiling, copied_at, named, true)
+}
+
+/// [`replay`], cutting torn tails first only when `cut_torn` says to.
+///
+/// A snapshot's copy needs the cut: a file copied mid-append can end inside a
+/// record. A standby's later rounds replay onto files that earlier rounds
+/// wrote, which end where a record does, and a cut there could only take
+/// away bytes a record before the replayed span wrote — bytes no record in
+/// the span puts back.
+pub(super) fn replay_into(
+    replay_path: &Path,
+    target_dir: &Path,
+    ceiling: Option<u64>,
+    copied_at: u64,
+    named: &[String],
+    cut_torn: bool,
 ) -> io::Result<crate::core::wal::RecoveryStats> {
     // File ids are derived from a name within a database directory, never an
     // absolute path, which is exactly what lets a log recorded under one mount
@@ -1157,7 +1202,9 @@ pub(super) fn replay(
     // before the log replays, as an open does, so the records it rewrites are
     // not appended after a fragment. A restored file has no durable floor:
     // what the copy holds past its last whole record is what the log replays.
-    crate::core::torn_tail::cut_torn_tails(target_dir, &Default::default())?;
+    if cut_torn {
+        crate::core::torn_tail::cut_torn_tails(target_dir, &Default::default())?;
+    }
 
     crate::core::wal::Wal::recover_restoring(
         replay_path,

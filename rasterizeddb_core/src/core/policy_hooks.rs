@@ -199,7 +199,7 @@ pub fn surface_of_verb(verb: &str) -> Option<ProcessSurface> {
         // session's own database.
         "CREATE ROLE" | "ALTER ROLE" | "DROP ROLE" | "STORAGE PLACE" => return None,
         "SET CONFIG" | "SET FILTER" | "KV CONFIG" | "KV SAVE" => ProcessSurface::SetConfig,
-        "STORAGE" | "BACKUP" | "RESTORE" | "KV FLUSHALL" => ProcessSurface::StoragePaths,
+        "STORAGE" | "BACKUP" | "RESTORE" | "STANDBY" | "KV FLUSHALL" => ProcessSurface::StoragePaths,
         "IMPORT DATABASE" | "IMPORT" => ProcessSurface::Import,
         "RESET QUERY STATS" | "SHOW BRANCH DIFF" => ProcessSurface::QueryStats,
         // They change what the process replicates and which rows it owns.

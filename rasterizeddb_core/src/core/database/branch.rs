@@ -1193,28 +1193,22 @@ impl DatabaseCatalog {
             .await
             .map_err(|e| format!("could not create branch \"{name}\": {e}"))?;
 
+        // Before the adopt, as before it was shared: a database of the name
+        // that appeared meanwhile is someone else's, bases included.
         if self.databases.contains_key(name) {
             return Err(format!("database \"{}\" already exists", name));
         }
-        std::fs::rename(&staging, &final_dir)
-            .map_err(|e| format!("could not publish branch \"{name}\": {e}"))?;
+        // Published as every built directory is (a standby's promotion too).
+        // A copy that will not open comes back to `staging`, which the guard
+        // then removes.
+        let database = match self.adopt_directory(name, &staging).await {
+            Ok(database) => database,
+            Err(e) => {
+                self.remove_bases(name).await;
+                return Err(format!("branch \"{name}\" was copied but would not open: {e}"));
+            }
+        };
         std::mem::forget(guard);
-        let _ = crate::core::wal::sync_parent_dir(&final_dir);
-
-        let database =
-            match Database::try_new_named(&final_dir.to_string_lossy(), false, name).await {
-                Ok(d) => Arc::new(d),
-                Err(e) => {
-                    forget_directory(&final_dir);
-                    remove_quietly(&final_dir);
-                    self.remove_bases(name).await;
-                    return Err(format!(
-                        "branch \"{name}\" was copied but would not open: {e}"
-                    ));
-                }
-            };
-        self.databases
-            .insert(name.to_string(), Entry::new(database.clone()));
         info!(
             "Created branch \"{}\" of \"{}\" ({}, {}, {})",
             name,

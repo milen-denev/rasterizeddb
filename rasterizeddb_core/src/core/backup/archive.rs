@@ -132,6 +132,20 @@ pub struct Entry {
 /// separator or `..` would otherwise write outside the directory the operator
 /// named.
 pub fn unpack(source: &mut impl Read, target_dir: &Path) -> io::Result<Vec<Entry>> {
+    unpack_selected(source, target_dir, |name| Some(name.to_string()))
+}
+
+/// [`unpack`], writing only the entries `select` names a place for, under
+/// the name it gives. Every other entry is still read and its checksum
+/// checked, so the archive is verified to its end whatever is kept of it.
+///
+/// What a standby uses to take one database out of a snapshot of the whole
+/// location: the entries under `<db>/`, written without that prefix.
+pub fn unpack_selected(
+    source: &mut impl Read,
+    target_dir: &Path,
+    mut select: impl FnMut(&str) -> Option<String>,
+) -> io::Result<Vec<Entry>> {
     let mut header = [0u8; 12];
     source.read_exact(&mut header)?;
 
@@ -178,11 +192,19 @@ pub fn unpack(source: &mut impl Read, target_dir: &Path) -> io::Result<Vec<Entry
         source.read_exact(&mut len)?;
         let len = u64::from_le_bytes(len);
 
-        let path = target_dir.join(&name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut out = io::BufWriter::with_capacity(256 * 1024, File::create(&path)?);
+        // A name `select` gives is checked as an entry's is: it becomes a
+        // path under the target just the same.
+        let kept = select(&name).filter(|n| is_safe_name(n));
+        let mut out = match &kept {
+            Some(kept) => {
+                let path = target_dir.join(kept);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                Some(io::BufWriter::with_capacity(256 * 1024, File::create(&path)?))
+            }
+            None => None,
+        };
         let mut digest = CRC.digest();
         let mut remaining = len;
         let mut chunk = vec![0u8; 1024 * 1024];
@@ -191,13 +213,17 @@ pub fn unpack(source: &mut impl Read, target_dir: &Path) -> io::Result<Vec<Entry
             let want = chunk.len().min(remaining as usize);
             source.read_exact(&mut chunk[..want])?;
             digest.update(&chunk[..want]);
-            out.write_all(&chunk[..want])?;
+            if let Some(out) = out.as_mut() {
+                out.write_all(&chunk[..want])?;
+            }
             remaining -= want as u64;
         }
-        out.flush()?;
-        out.into_inner()
-            .map_err(|e| io::Error::other(e.to_string()))?
-            .sync_data()?;
+        if let Some(mut out) = out {
+            out.flush()?;
+            out.into_inner()
+                .map_err(|e| io::Error::other(e.to_string()))?
+                .sync_data()?;
+        }
 
         let mut expected = [0u8; 4];
         source.read_exact(&mut expected)?;
@@ -217,7 +243,9 @@ pub fn unpack(source: &mut impl Read, target_dir: &Path) -> io::Result<Vec<Entry
             index + 1,
             entry_count
         );
-        entries.push(Entry { name, len });
+        if let Some(name) = kept {
+            entries.push(Entry { name, len });
+        }
     }
 
     // To the end of the stream. The per-entry checksum covers an entry's

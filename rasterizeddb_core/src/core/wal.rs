@@ -3953,6 +3953,52 @@ pub fn scan_file_ids(bytes: &[u8]) -> std::collections::BTreeSet<u64> {
     ids
 }
 
+/// What a run of log records leaves undecided, read as replay's first pass
+/// reads it: see [`open_transactions`].
+#[derive(Debug, Clone, Default)]
+pub struct OpenTransactions {
+    /// Bytes of whole records from the start, where replay stops too.
+    pub valid_bytes: u64,
+    /// Every transaction with a record and no commit marker anywhere in the
+    /// run, with the offset of its first record, lowest offset first.
+    pub open: Vec<(u64, u64)>,
+    /// Every transaction a marker in the run commits.
+    pub committed: HashSet<u64>,
+}
+
+/// The transactions a log at `path` leaves open, and where each one's records
+/// begin.
+///
+/// Replay applies a record only when its transaction's marker is somewhere in
+/// what it replays, so a log replayed in pieces discards a transaction whose
+/// marker is in a later piece. A standby replays the archive in pieces as it
+/// arrives (`backup::standby`) and keeps the bytes from the first record of
+/// the oldest transaction still open, to replay again with the next piece.
+pub fn open_transactions(path: &Path) -> io::Result<OpenTransactions> {
+    let mut first_at: HashMap<u64, u64> = HashMap::new();
+    let mut committed: HashSet<u64> = HashSet::new();
+    let mut scan = LogScanner::open(path)?;
+    loop {
+        let at = scan.consumed;
+        let Some(h) = scan.next()? else { break };
+        if h.flags & FLAG_COMMIT != 0 {
+            committed.insert(h.txn);
+        } else {
+            first_at.entry(h.txn).or_insert(at);
+        }
+    }
+    let mut open: Vec<(u64, u64)> = first_at
+        .into_iter()
+        .filter(|(txn, _)| !committed.contains(txn))
+        .collect();
+    open.sort_by_key(|&(txn, at)| (at, txn));
+    Ok(OpenTransactions {
+        valid_bytes: scan.consumed,
+        open,
+        committed,
+    })
+}
+
 /// For each file a log at `path` writes to, the lowest offset any of its
 /// records writes at. A restore creates a file the snapshot did not hold only
 /// when this is 0: a log that covers the file from its first byte. One whose

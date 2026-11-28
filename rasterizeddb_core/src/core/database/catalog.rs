@@ -462,6 +462,71 @@ impl DatabaseCatalog {
         Ok(database)
     }
 
+    /// Makes the closed database directory `staged` the database `name`:
+    /// renamed to where the catalogue keeps it, opened, and served.
+    ///
+    /// How a directory built elsewhere becomes a database — a branch's copy
+    /// (`CREATE BRANCH`), a standby's at its promotion
+    /// (`backup::standby`). Renamed rather than copied, so `staged` must be
+    /// on the root's filesystem; and the open discovers it at the next start
+    /// the way it discovers any database, by its directory, so nothing else
+    /// records it. When it will not open it is renamed back to `staged`
+    /// (left where it is if even that fails) and the reason returned: the
+    /// caller decides whether the copy is kept or removed.
+    pub(crate) async fn adopt_directory(
+        &self,
+        name: &str,
+        staged: &std::path::Path,
+    ) -> Result<Arc<Database>, String> {
+        validate_name(name)?;
+        if name == self.default_name {
+            return Err(format!("\"{name}\" is the default database, which is the catalogue root"));
+        }
+        if self.databases.contains_key(name) {
+            return Err(format!("database \"{}\" already exists", name));
+        }
+        let Some(final_dir) = self.dir_of(name) else {
+            return Err("the catalogue is in memory".to_string());
+        };
+        if final_dir.exists() {
+            return Err(format!(
+                "{} already exists and is not a database this catalogue serves; move it aside first",
+                final_dir.display()
+            ));
+        }
+        if !staged.join(DATABASE_MARKER_FILE).is_file() {
+            return Err(format!("{} does not hold a database", staged.display()));
+        }
+        std::fs::rename(staged, &final_dir)
+            .map_err(|e| format!("could not move {} into place: {e}", staged.display()))?;
+        let _ = crate::core::wal::sync_parent_dir(&final_dir);
+
+        match Database::try_new_named(&final_dir.to_string_lossy(), false, name).await {
+            Ok(database) => {
+                let database = Arc::new(database);
+                self.databases.insert(name.to_string(), Entry::new(database.clone()));
+                Ok(database)
+            }
+            Err(e) => {
+                // What the failed open registered under the directory, as a
+                // drop forgets it: a later open of the same path must not
+                // find this one's log or flush failures.
+                let key = final_dir.to_string_lossy();
+                let _ = crate::core::wal::remove_for(&key);
+                crate::core::storage_providers::file_sync::forget_directory_failure(&key);
+                if let Err(back) = std::fs::rename(&final_dir, staged) {
+                    warn!(
+                        "{} would not open and could not be moved back to {}: {}",
+                        final_dir.display(),
+                        staged.display(),
+                        back
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Whether catalogue changes replicate: the default database replicates,
     /// and its replication was started with this catalogue
     /// (`Database::start_replication_with`). A node replicating its one

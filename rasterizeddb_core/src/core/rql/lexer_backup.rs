@@ -35,6 +35,18 @@ pub enum BackupStatement {
         target_dir: String,
         target: RecoveryTarget,
     },
+    /// `STANDBY FOLLOW DATABASE <name> FROM S3 PREFIX '<prefix>'`: keep a
+    /// closed copy of another server's database from its backup prefix, in
+    /// this server's bucket (`core::backup::standby`).
+    StandbyFollow { name: String, prefix: String },
+    /// `STANDBY STOP <name>`: stop following and remove the copy.
+    StandbyStop(String),
+    /// `STANDBY PROMOTE <name>`: a last round, then a database of this server.
+    StandbyPromote(String),
+    /// `STANDBY RESEED <name>`: a new copy from the newest snapshot.
+    StandbyReseed(String),
+    /// `SHOW STANDBY STATUS`.
+    StandbyStatus,
 }
 
 /// Parses a backup statement, or returns why it could not.
@@ -54,6 +66,16 @@ pub fn parse(sql: &str) -> Result<Option<BackupStatement>, String> {
         "SHOW" if words.len() >= 2 && words[1].eq_ignore_ascii_case("BACKUPS") => {
             Ok(Some(BackupStatement::Show))
         }
+        "SHOW" if words.len() >= 2 && words[1].eq_ignore_ascii_case("STANDBY") => {
+            match words.get(2) {
+                None if words.len() == 2 => Ok(Some(BackupStatement::StandbyStatus)),
+                Some(w) if w.eq_ignore_ascii_case("STATUS") && words.len() == 3 => {
+                    Ok(Some(BackupStatement::StandbyStatus))
+                }
+                _ => Err("the statement is SHOW STANDBY STATUS".to_string()),
+            }
+        }
+        "STANDBY" => parse_standby(&words).map(Some),
         _ => Ok(None),
     }
 }
@@ -76,6 +98,65 @@ fn parse_backup(words: &[String]) -> Result<BackupStatement, String> {
             "BACKUP {other} is not something this engine backs up; \
              expected DATABASE, WAL, PRUNE or ROLLOVER"
         )),
+    }
+}
+
+/// `STANDBY FOLLOW DATABASE <name> FROM S3 PREFIX '<prefix>'`, and
+/// `STANDBY STOP|PROMOTE|RESEED [DATABASE] <name>`.
+fn parse_standby(words: &[String]) -> Result<BackupStatement, String> {
+    const FORMS: &str = "STANDBY FOLLOW DATABASE <name> FROM S3 PREFIX '<prefix>', \
+                         STANDBY STOP <name>, STANDBY PROMOTE <name> or STANDBY RESEED <name>";
+    let keyword = |at: usize, expected: &str| {
+        words.get(at).is_some_and(|w| w.eq_ignore_ascii_case(expected))
+    };
+    let verb = words
+        .get(1)
+        .map(|w| w.to_ascii_uppercase())
+        .ok_or_else(|| format!("STANDBY needs a verb: {FORMS}"))?;
+    match verb.as_str() {
+        "FOLLOW" => {
+            if !keyword(2, "DATABASE") {
+                return Err(format!("expected STANDBY FOLLOW DATABASE <name> ...; {FORMS}"));
+            }
+            let name = words
+                .get(3)
+                .map(|w| unquote(w))
+                .filter(|n| !n.is_empty())
+                .ok_or("STANDBY FOLLOW DATABASE needs the database's name")?;
+            if !(keyword(4, "FROM") && keyword(5, "S3") && keyword(6, "PREFIX")) {
+                return Err(format!(
+                    "STANDBY FOLLOW DATABASE {name} needs FROM S3 PREFIX '<prefix>': the source's \
+                     backup prefix in this server's bucket"
+                ));
+            }
+            let raw = words
+                .get(7)
+                .ok_or("FROM S3 PREFIX needs the prefix, as in FROM S3 PREFIX 'shards/shard-07'")?;
+            if words.len() > 8 {
+                return Err(format!("unexpected '{}' after the prefix", words[8]));
+            }
+            Ok(BackupStatement::StandbyFollow {
+                name,
+                prefix: unquote(raw),
+            })
+        }
+        "STOP" | "PROMOTE" | "RESEED" => {
+            let at = if keyword(2, "DATABASE") { 3 } else { 2 };
+            let name = words
+                .get(at)
+                .map(|w| unquote(w))
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| format!("STANDBY {verb} needs the database's name"))?;
+            if words.len() > at + 1 {
+                return Err(format!("unexpected '{}' after STANDBY {verb} {name}", words[at + 1]));
+            }
+            Ok(match verb.as_str() {
+                "STOP" => BackupStatement::StandbyStop(name),
+                "PROMOTE" => BackupStatement::StandbyPromote(name),
+                _ => BackupStatement::StandbyReseed(name),
+            })
+        }
+        other => Err(format!("STANDBY {other} is not a standby statement; {FORMS}")),
     }
 }
 
@@ -348,6 +429,40 @@ mod tests {
             err.contains("expected DATABASE, WAL, PRUNE or ROLLOVER"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn standby_statements_are_parsed() {
+        assert_eq!(
+            ok("STANDBY FOLLOW DATABASE shop FROM S3 PREFIX 'shards/shard-07'"),
+            BackupStatement::StandbyFollow {
+                name: "shop".to_string(),
+                prefix: "shards/shard-07".to_string(),
+            }
+        );
+        assert_eq!(
+            ok("standby follow database shop from s3 prefix 'a/b';"),
+            BackupStatement::StandbyFollow {
+                name: "shop".to_string(),
+                prefix: "a/b".to_string(),
+            }
+        );
+        assert_eq!(ok("STANDBY STOP shop"), BackupStatement::StandbyStop("shop".to_string()));
+        assert_eq!(ok("STANDBY PROMOTE DATABASE shop"), BackupStatement::StandbyPromote("shop".to_string()));
+        assert_eq!(ok("STANDBY RESEED shop"), BackupStatement::StandbyReseed("shop".to_string()));
+        assert_eq!(ok("SHOW STANDBY STATUS"), BackupStatement::StandbyStatus);
+        assert_eq!(ok("show standby"), BackupStatement::StandbyStatus);
+    }
+
+    #[test]
+    fn a_malformed_standby_statement_says_what_was_expected() {
+        assert!(parse("STANDBY FOLLOW DATABASE shop").unwrap_err().contains("FROM S3 PREFIX"));
+        assert!(parse("STANDBY FOLLOW shop FROM S3 PREFIX 'x'").unwrap_err().contains("FOLLOW DATABASE"));
+        assert!(parse("STANDBY FOLLOW DATABASE shop FROM S3 PREFIX").unwrap_err().contains("prefix"));
+        assert!(parse("STANDBY PROMOTE").unwrap_err().contains("name"));
+        assert!(parse("STANDBY PROMOTE a b").unwrap_err().contains("unexpected"));
+        assert!(parse("STANDBY START shop").unwrap_err().contains("not a standby statement"));
+        assert!(parse("SHOW STANDBY STATS").unwrap_err().contains("SHOW STANDBY STATUS"));
     }
 
     #[test]

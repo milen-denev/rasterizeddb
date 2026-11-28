@@ -40,6 +40,10 @@ pub fn result_fields(statement: &BackupStatement) -> Option<Vec<(String, DbType)
             ("records_applied".to_string(), DbType::I64),
             ("records_discarded".to_string(), DbType::I64),
         ]),
+        BackupStatement::StandbyStatus
+        | BackupStatement::StandbyFollow { .. }
+        | BackupStatement::StandbyReseed(_) => Some(standby_fields()),
+        BackupStatement::StandbyPromote(_) => Some(vec![("promoted".to_string(), DbType::STRING)]),
         _ => None,
     }
 }
@@ -125,7 +129,91 @@ pub async fn execute(statement: BackupStatement) -> Vec<u8> {
             Err(response) => response,
             Ok(service) => restore(&service, &target_dir, target).await,
         },
+
+        BackupStatement::StandbyFollow { name, prefix } => match require_standby() {
+            Err(response) => response,
+            Ok(standby) => match standby.follow(&name, &prefix).await {
+                Ok(status) => rows(vec![standby_row(&status)]),
+                Err(e) => {
+                    error!("STANDBY FOLLOW DATABASE {name} failed: {e}");
+                    failure(&format!("STANDBY FOLLOW DATABASE {name} failed: {e}"))
+                }
+            },
+        },
+        BackupStatement::StandbyStop(name) => match require_standby() {
+            Err(response) => response,
+            Ok(standby) => match standby.stop(&name).await {
+                Ok(()) => count(1),
+                Err(e) => failure(&format!("STANDBY STOP {name} failed: {e}")),
+            },
+        },
+        BackupStatement::StandbyPromote(name) => match require_standby() {
+            Err(response) => response,
+            Ok(standby) => match standby.promote(&name).await {
+                Ok(message) => rows(vec![row(&[Cell::Text(message)])]),
+                Err(e) => {
+                    error!("STANDBY PROMOTE {name} failed: {e}");
+                    failure(&format!("STANDBY PROMOTE {name} failed: {e}"))
+                }
+            },
+        },
+        BackupStatement::StandbyReseed(name) => match require_standby() {
+            Err(response) => response,
+            Ok(standby) => match standby.reseed(&name).await {
+                Ok(status) => rows(vec![standby_row(&status)]),
+                Err(e) => {
+                    error!("STANDBY RESEED {name} failed: {e}");
+                    failure(&format!("STANDBY RESEED {name} failed: {e}"))
+                }
+            },
+        },
+        BackupStatement::StandbyStatus => match require_standby() {
+            Err(response) => response,
+            Ok(standby) => rows(standby.status().iter().map(standby_row).collect()),
+        },
     }
+}
+
+fn standby_fields() -> Vec<(String, DbType)> {
+    vec![
+        ("name".to_string(), DbType::STRING),
+        ("source_prefix".to_string(), DbType::STRING),
+        ("state".to_string(), DbType::STRING),
+        ("applied_lsn".to_string(), DbType::I64),
+        ("primary_lsn".to_string(), DbType::I64),
+        ("lag_secs".to_string(), DbType::STRING),
+        ("last_round_at".to_string(), DbType::STRING),
+        ("last_error".to_string(), DbType::STRING),
+    ]
+}
+
+/// One row of `SHOW STANDBY STATUS`. `lag_secs` is text so that "no bundle
+/// yet" can be told from "no lag": an empty cell, not a zero.
+fn standby_row(status: &backup::standby::StandbyStatus) -> Row {
+    row(&[
+        Cell::Text(status.name.clone()),
+        Cell::Text(status.prefix.clone()),
+        Cell::Text(status.state.clone()),
+        Cell::Number(status.applied_lsn),
+        Cell::Number(status.primary_lsn),
+        Cell::Text(status.lag_secs.map(|s| s.to_string()).unwrap_or_default()),
+        Cell::Text(
+            status
+                .last_round_at
+                .map(backup::timeutil::format_rfc3339)
+                .unwrap_or_default(),
+        ),
+        Cell::Text(status.last_error.clone().unwrap_or_default()),
+    ])
+}
+
+fn require_standby() -> Result<Arc<backup::standby::StandbyService>, Vec<u8>> {
+    backup::standby::service().ok_or_else(|| {
+        failure(
+            "standby needs a backup destination: start the server with --s3-bucket (the \
+             source's prefix is read with this server's bucket, endpoint and credentials)",
+        )
+    })
 }
 
 async fn restore(

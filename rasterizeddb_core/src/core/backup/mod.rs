@@ -98,6 +98,9 @@ mod pitr_tests;
 mod upload_window_tests;
 pub mod restore;
 pub mod s3;
+pub mod standby;
+#[cfg(test)]
+mod standby_tests;
 /// An in-process S3 for tests; see its module docs.
 #[doc(hidden)]
 pub mod fake_s3;
@@ -166,6 +169,10 @@ const EXCLUDED: &[&str] = &[
     // Branches' merge bases: closed copies of databases the snapshot already
     // holds, needed only by a merge on this host.
     ".rdb_branch_bases",
+    // Standby copies of another server's databases: that server's backup
+    // holds them, and until a promotion makes one a database here it is not
+    // this one's data. Every walk that skips this list skips them.
+    standby::STANDBY_DIR,
 ];
 
 /// Whether a file is left out of every snapshot: [`EXCLUDED`], and the

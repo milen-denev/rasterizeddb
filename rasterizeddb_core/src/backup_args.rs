@@ -198,6 +198,13 @@ pub struct BackupArgs {
     #[arg(long = "s3-start-offline", default_value_t = false)]
     pub start_offline: bool,
 
+    /// Seconds between a standby's rounds: each reads the source's catalogue
+    /// and replays the bundles it archived since the last one (`STANDBY
+    /// FOLLOW`, docs/s3-backup.md §14). 0 runs a round only when a statement
+    /// asks for one (`STANDBY PROMOTE` always runs a last one).
+    #[arg(long = "s3-standby-round-secs", value_name = "SECS", default_value_t = 5)]
+    pub standby_round_secs: u64,
+
     // ---- restore ----------------------------------------------------------
     /// Restore from S3 before opening any table, replacing the database at
     /// --location.
