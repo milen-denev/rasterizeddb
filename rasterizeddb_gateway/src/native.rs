@@ -70,7 +70,9 @@ struct Links(Arc<Mutex<HashMap<u32, MuxClient>>>);
 
 impl Links {
     /// One request to `shard`, saying Hello first on a fresh connection.
-    async fn call(&self, shared: &Shared, shard: u32, req: &[u8]) -> Result<Response, String> {
+    /// Its bytes are the gateway's own (`hooks::GATEWAY_TRAFFIC`), or
+    /// `database`'s, `statements` statements' (`on`), for an observer.
+    async fn call(&self, shared: &Shared, shard: u32, req: &[u8], on: Option<(&str, u64)>) -> Result<Response, String> {
         let map = shared.map.get();
         let client = {
             let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -92,9 +94,25 @@ impl Links {
                 map_digest: map.digest(),
             }
             .encode();
-            client.send(&hello).await.map_err(|e| format!("08006: shard {shard}: {e}"))?;
+            let b = client.send(&hello).await.map_err(|e| format!("08006: shard {shard}: {e}"))?;
+            crate::meter::record_unmetered(hello.len(), hello.len(), b.len(), b.len());
         }
         let bytes = client.send(req).await.map_err(|e| format!("08006: shard {shard}: {e}"))?;
+        // This front end's links are not compressed: plain is wire.
+        match (on, &shared.hooks.observer) {
+            (Some((database, statements)), Some(o)) => o.shard_traffic(
+                database,
+                &crate::meter::Traffic {
+                    calls: 1,
+                    statements,
+                    out_plain: req.len() as u64,
+                    out_wire: req.len() as u64,
+                    in_plain: bytes.len() as u64,
+                    in_wire: bytes.len() as u64,
+                },
+            ),
+            _ => crate::meter::record_unmetered(req.len(), req.len(), bytes.len(), bytes.len()),
+        }
         Response::decode(&bytes).map_err(|e| format!("08P01: shard {shard}: {e}"))
     }
 }
@@ -187,7 +205,7 @@ impl NativeScram {
         }
         let shard = keys_shard(&self.shared, database, role);
         let req = Request::AuthFetch { database: database.to_string(), role: role.to_string() }.encode();
-        match self.links.call(&self.shared, shard, &req).await? {
+        match self.links.call(&self.shared, shard, &req, None).await? {
             Response::AuthKeys(k) => {
                 self.shared.auth.put(database, role, k.clone());
                 Ok(k)
@@ -393,7 +411,7 @@ impl Inner {
 
     async fn close_sessions(&self, sessions: HashMap<u32, u64>) {
         for (shard, id) in sessions {
-            let _ = self.links.call(&self.shared, shard, &Request::CloseSession { session: id }.encode()).await;
+            let _ = self.links.call(&self.shared, shard, &Request::CloseSession { session: id }.encode(), Some((&self.database, 0))).await;
         }
     }
 
@@ -450,7 +468,7 @@ impl Inner {
                         multiplexed: self.multiplexed,
                     }
                     .encode();
-                    match self.links.call(&self.shared, shard, &open).await {
+                    match self.links.call(&self.shared, shard, &open, Some((&self.database, 0))).await {
                         Ok(Response::Done) => {}
                         Ok(Response::Refused(r)) => return error(&format!("{}: {}", r.sqlstate_str(), r.message)),
                         Ok(_) => return error("XX000: unexpected reply from the shard"),
@@ -464,7 +482,7 @@ impl Inner {
             (shard, session)
         };
         let map_epoch = self.shared.map.epoch();
-        let answer = match self.links.call(&self.shared, shard, &Request::Native { session, map_epoch, bytes: req }.encode()).await {
+        let answer = match self.links.call(&self.shared, shard, &Request::Native { session, map_epoch, bytes: req }.encode(), Some((&self.database, 1))).await {
             Ok(Response::NativeReply { bytes, in_block, .. }) => {
                 if self.in_block.swap(in_block, Ordering::AcqRel) != in_block
                     && let Some(w) = self.route.get()

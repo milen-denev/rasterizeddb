@@ -143,6 +143,52 @@ impl SharedTemplates {
     }
 }
 
+/// The compression each shard's link is wanted at, where it differs from
+/// the gateway's `shard_compression` (on a dedicated shard, the customer's
+/// own setting). Each core's [`crate::core::Link`] compares [`epoch`]
+/// (one relaxed load) before a call, and asks its shard again
+/// (`Request::Compression`) when the level it wants moved: a change takes
+/// effect on every core's next call to that shard, without a reconnect.
+///
+/// [`epoch`]: LinkCompression::epoch
+#[derive(Default)]
+pub struct LinkCompression {
+    /// shard → zstd level, 0 for off.
+    levels: RwLock<HashMap<u32, i32>>,
+    epoch: AtomicU64,
+}
+
+impl LinkCompression {
+    /// Replaces every shard's setting (the store's table, read again).
+    pub fn set_all(&self, levels: HashMap<u32, i32>) {
+        let mut g = self.levels.write().unwrap_or_else(|e| e.into_inner());
+        if *g != levels {
+            *g = levels;
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Shard `shard`'s own setting (0: off), if it has one.
+    pub fn level(&self, shard: u32) -> Option<i32> {
+        self.levels.read().unwrap_or_else(|e| e.into_inner()).get(&shard).copied()
+    }
+
+    /// Raised by every change.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// The level `shard`'s link compresses at: its own setting, else
+    /// `default` (the gateway's `shard_compression`); `None` is off.
+    pub fn effective(&self, shard: u32, default: Option<i32>) -> Option<i32> {
+        match self.level(shard) {
+            Some(0) => None,
+            Some(l) => Some(l),
+            None => default,
+        }
+    }
+}
+
 /// Role keys fetched from the home shard (G9), per `(database, role)`.
 pub struct AuthCache {
     inner: Mutex<HashMap<(String, String), (AuthKeys, Instant)>>,

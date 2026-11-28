@@ -479,9 +479,16 @@ impl Session {
             }
             w.closed();
         }
-        self.close_all().await;
-        if let Some(o) = &observer {
-            o.session_closed(&self.client);
+        match &observer {
+            // The shards' sessions closed (or reset for the pool): this
+            // session's traffic, though no statement's.
+            Some(o) => {
+                let meter = std::rc::Rc::new(crate::meter::Meter::default());
+                crate::meter::scoped(meter.clone(), self.close_all()).await;
+                o.shard_traffic(&self.client.database, &meter.traffic(0));
+                o.session_closed(&self.client);
+            }
+            None => self.close_all().await,
         }
         result
     }
@@ -636,7 +643,16 @@ impl Session {
                     r?
                 }
                 b'd' | b'c' | b'f' => {
-                    let r = self.copy_data(conn, t, &msg).await;
+                    // COPY data: the COPY statement's, after its Query.
+                    let r = match &observer {
+                        None => self.copy_data(conn, t, &msg).await,
+                        Some(o) => {
+                            let meter = std::rc::Rc::new(crate::meter::Meter::default());
+                            let r = crate::meter::scoped(meter.clone(), self.copy_data(conn, t, &msg)).await;
+                            o.shard_traffic(&self.client.database, &meter.traffic(0));
+                            r
+                        }
+                    };
                     self.flush(conn).await?;
                     r?
                 }

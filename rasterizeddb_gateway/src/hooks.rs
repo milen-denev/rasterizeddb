@@ -177,6 +177,12 @@ pub trait Observer: Send + Sync {
     fn session_opened(&self, _client: &ClientInfo) {}
     fn statement(&self, client: &ClientInfo, stats: &StatementStats);
     fn session_closed(&self, _client: &ClientInfo) {}
+    /// Shard bytes of `database` that belong to no statement the observer
+    /// was told of: a PostgreSQL session's COPY data and its close, the
+    /// native front end's requests (each a statement), and the gateway's
+    /// own calls (`database` = [`GATEWAY_TRAFFIC`]) when an observer asks
+    /// for those ([`crate::meter::take_unmetered`]).
+    fn shard_traffic(&self, _database: &str, _traffic: &crate::meter::Traffic) {}
     /// A statement the observer answers itself (`SHOW CLIENT STATS`), asked
     /// by `client`; `None` for every other.
     fn answer<'a>(&'a self, _client: &'a ClientInfo, _sql: &'a str) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send + 'a>>> {
@@ -185,6 +191,36 @@ pub trait Observer: Send + Sync {
     /// Lines appended to the metrics endpoint (Prometheus text).
     fn metrics(&self) -> String {
         String::new()
+    }
+}
+
+/// The database a traffic ledger books the gateway's own shard calls under
+/// (Hello, map fetches, the configuration API's statements): never a real
+/// database's name, which cannot hold parentheses unquoted.
+pub const GATEWAY_TRAFFIC: &str = "(gateway)";
+
+/// Several observers as one: each is told everything; the first that
+/// answers a statement answers it; metrics are concatenated.
+pub struct Observers(pub Vec<Arc<dyn Observer>>);
+
+impl Observer for Observers {
+    fn session_opened(&self, client: &ClientInfo) {
+        self.0.iter().for_each(|o| o.session_opened(client));
+    }
+    fn statement(&self, client: &ClientInfo, stats: &StatementStats) {
+        self.0.iter().for_each(|o| o.statement(client, stats));
+    }
+    fn session_closed(&self, client: &ClientInfo) {
+        self.0.iter().for_each(|o| o.session_closed(client));
+    }
+    fn shard_traffic(&self, database: &str, traffic: &crate::meter::Traffic) {
+        self.0.iter().for_each(|o| o.shard_traffic(database, traffic));
+    }
+    fn answer<'a>(&'a self, client: &'a ClientInfo, sql: &'a str) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send + 'a>>> {
+        self.0.iter().find_map(|o| o.answer(client, sql))
+    }
+    fn metrics(&self) -> String {
+        self.0.iter().map(|o| o.metrics()).collect()
     }
 }
 
@@ -200,6 +236,9 @@ pub struct Hooks {
     /// Paths of the configuration API a hook crate serves.
     #[cfg(feature = "config_api")]
     pub api: Option<Arc<dyn crate::api::ApiExtension>>,
+    /// Per-shard link compression, which a hook crate may set at run time
+    /// (the enterprise API's `/v1/shards/{id}/compression`).
+    pub link_compression: Arc<crate::state::LinkCompression>,
 }
 
 impl Default for Hooks {
@@ -210,6 +249,7 @@ impl Default for Hooks {
             observer: None,
             #[cfg(feature = "config_api")]
             api: None,
+            link_compression: Arc::default(),
         }
     }
 }

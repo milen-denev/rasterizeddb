@@ -421,7 +421,10 @@ async fn handle(conn: &Conn, data: &[u8]) -> Response {
                 return refuse(*b"0A000", true, format!("compression codec {codec} is not spoken here"));
             }
             let level = if level == 0 { 3 } else { level.clamp(-7, 22) };
-            *conn.compress.lock().unwrap() = Some((level, min_bytes.max(64)));
+            // Asked again on a live connection (a gateway's per-shard
+            // setting moved): the new one replaces the old, and
+            // COMPRESSION_OFF turns it off.
+            *conn.compress.lock().unwrap() = (min_bytes != rshard::COMPRESSION_OFF).then(|| (level, min_bytes.max(64)));
             Response::Done
         }
         Request::ReleaseCommits => {

@@ -47,8 +47,11 @@ pub struct Link {
     /// Hello has been exchanged on the current connection.
     hello: Cell<bool>,
     /// The zstd level this connection's frames are compressed with, once
-    /// the shard agreed (`shard_compression`).
+    /// the shard agreed (`shard_compression`, or the shard's own setting).
     compress: Cell<Option<i32>>,
+    /// The [`crate::state::LinkCompression`] epoch `compress` was settled
+    /// at: a call under another asks the shard again.
+    compress_epoch: Cell<u64>,
     /// The shard's id as it said in Hello, checked against the map.
     pub schema_epoch: Cell<u64>,
     /// Raised at each Hello: a new connection, on which the shard holds
@@ -75,6 +78,8 @@ impl Link {
         }
         if !self.hello.get() {
             self.hello(core).await?;
+        } else if self.compress_epoch.get() != core.shared.hooks.link_compression.epoch() {
+            self.renegotiate(core).await?;
         }
         let started = Instant::now();
         let packed = self.pack(core, req);
@@ -144,17 +149,74 @@ impl Link {
         Ok(plain)
     }
 
-    /// After Hello: asks the shard to compress this connection when the
-    /// gateway is set to. A shard that does not know the request (or
-    /// refuses it) leaves the link uncompressed.
+    /// The level this link is wanted at: the shard's own setting, else the
+    /// gateway's `shard_compression`; `None` is off.
+    fn wanted(&self, core: &Core) -> Option<i32> {
+        #[cfg(feature = "shard_compression")]
+        {
+            core.shared.hooks.link_compression.effective(self.shard, core.shared.cfg.shard_compression)
+        }
+        #[cfg(not(feature = "shard_compression"))]
+        {
+            let _ = core;
+            None
+        }
+    }
+
+    /// After Hello: asks the shard to compress this connection when it is
+    /// wanted. A shard that does not know the request (or refuses it)
+    /// leaves the link uncompressed.
     async fn negotiate(&self, core: &Core) {
         self.compress.set(None);
-        let Some(level) = core.shared.cfg.shard_compression else { return };
+        self.compress_epoch.set(core.shared.hooks.link_compression.epoch());
+        let Some(level) = self.wanted(core) else { return };
         let ask = Request::Compression { codec: rshard::CODEC_ZSTD, level, min_bytes: core.shared.cfg.shard_compression_min_bytes }.encode();
-        match self.client.send(&ask).await.map(|b| Response::decode(&b)) {
+        let reply = self.client.send(&ask).await;
+        if let Ok(b) = &reply {
+            crate::meter::record_unmetered(ask.len(), ask.len(), b.len(), b.len());
+        }
+        match reply.map(|b| Response::decode(&b)) {
             Ok(Ok(Response::Done)) => self.compress.set(Some(level)),
             other => log::warn!("shard {} at {} does not compress its link: {other:?}", self.shard, self.addr),
         }
+    }
+
+    /// The shard's wanted level moved (`LinkCompression`) on a live
+    /// connection: asks the shard for the new one. Off is asked as a
+    /// threshold no frame reaches ([`rshard::COMPRESSION_OFF`]), which every
+    /// shard honours, so the connection and the sessions on it stay. This
+    /// side stops compressing at once; the shard reads either kind of frame
+    /// at any time, and so does this side.
+    async fn renegotiate(&self, core: &Core) -> Result<(), CallError> {
+        self.compress_epoch.set(core.shared.hooks.link_compression.epoch());
+        let want = self.wanted(core);
+        if want == self.compress.get() {
+            return Ok(());
+        }
+        let ask = match want {
+            Some(level) => Request::Compression { codec: rshard::CODEC_ZSTD, level, min_bytes: core.shared.cfg.shard_compression_min_bytes },
+            None => {
+                self.compress.set(None);
+                Request::Compression { codec: rshard::CODEC_ZSTD, level: 1, min_bytes: rshard::COMPRESSION_OFF }
+            }
+        }
+        .encode();
+        let bytes = self.client.send(&ask).await.map_err(|e| {
+            self.hello.set(false);
+            if !self.client.is_connected() {
+                self.mark_down();
+            }
+            CallError::Down(format!("shard {} at {}: compression: {e}", self.shard, self.addr))
+        })?;
+        crate::meter::record_unmetered(ask.len(), ask.len(), bytes.len(), bytes.len());
+        match Response::decode(&bytes) {
+            Ok(Response::Done) => {
+                self.compress.set(want);
+                log::info!("shard {} at {}: link compression now {}", self.shard, self.addr, want.map_or("off".to_string(), |l| format!("zstd:{l}")));
+            }
+            other => log::warn!("shard {} at {} kept its link compression: {other:?}", self.shard, self.addr),
+        }
+        Ok(())
     }
 
     async fn hello(&self, core: &Core) -> Result<(), CallError> {
@@ -171,6 +233,7 @@ impl Link {
             self.mark_down();
             CallError::Down(format!("shard {} at {}: hello: {e}", self.shard, self.addr))
         })?;
+        crate::meter::record_unmetered(req.len(), req.len(), bytes.len(), bytes.len());
         match Response::decode(&bytes).map_err(CallError::Bad)? {
             Response::HelloOk { cluster_id, shard_id, map_epoch, schema_epoch, .. } => {
                 if cluster_id != map.cluster_id() {
@@ -400,6 +463,7 @@ impl Core {
             circuit: Cell::new(Circuit::Up),
             hello: Cell::new(false),
             compress: Cell::new(None),
+            compress_epoch: Cell::new(0),
             schema_epoch: Cell::new(0),
             connection: Cell::new(0),
         });

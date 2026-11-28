@@ -84,6 +84,11 @@ pub trait ApiExtension: Send + Sync {
     fn may_remove_shard<'a>(&'a self, _ctx: &'a ApiContext, _id: u32) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+    /// The gateway is stopping, its sessions drained (or past the drain
+    /// deadline): the last chance to write what it keeps in memory.
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// A string as an SQL literal.
@@ -477,7 +482,11 @@ pub async fn shard_query_at(shared: &Shared, shard: u32, addr: &str, database: &
     client.connect().await.map_err(|e| format!("shard {shard}: {e}"))?;
     let call = |req: Vec<u8>| {
         let client = &client;
-        async move { client.send(&req).await.map_err(|e| format!("shard {shard}: {e}")).and_then(|b| Response::decode(&b)) }
+        async move {
+            let b = client.send(&req).await.map_err(|e| format!("shard {shard}: {e}"))?;
+            crate::meter::record_unmetered(req.len(), req.len(), b.len(), b.len());
+            Response::decode(&b)
+        }
     };
     let hello = Request::Hello {
         cluster_id: map.cluster_id(),
@@ -763,9 +772,10 @@ pub async fn shard_status(ctx: &ApiContext, id: u32, addr: &str) -> Value {
         let client = crate::core::build_client(shared, addr)?;
         client.connect().await.map_err(|e| e.to_string())?;
         let connect = dialing.elapsed();
-        let hello = Request::Hello { cluster_id: map.cluster_id(), gateway: format!("{} api", shared.cfg.gateway_name), map_epoch: map.epoch(), map_digest: map.digest() };
+        let hello = Request::Hello { cluster_id: map.cluster_id(), gateway: format!("{} api", shared.cfg.gateway_name), map_epoch: map.epoch(), map_digest: map.digest() }.encode();
         let sent = std::time::Instant::now();
-        let bytes = client.send(&hello.encode()).await.map_err(|e| e.to_string())?;
+        let bytes = client.send(&hello).await.map_err(|e| e.to_string())?;
+        crate::meter::record_unmetered(hello.len(), hello.len(), bytes.len(), bytes.len());
         let round_trip = sent.elapsed();
         Response::decode(&bytes).map(|r| (r, connect, round_trip))
     };

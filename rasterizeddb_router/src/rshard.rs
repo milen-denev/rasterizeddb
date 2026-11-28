@@ -45,7 +45,7 @@
 //! | 0x15 | Pg, routed | as 0x05. The gateway sent the statement here by a route template that names one shard (a key, a fixed block, the home shard): the shard runs it as it is, and does not ask itself whether it is a keyless statement to coordinate |
 //! | 0x16 | Forget | gid str: every part of global transaction `gid` has been told its outcome, so the anchor's decision for it is dropped. Answered Done |
 //! | 0x17 | ResetSession | session u64: the session is put back as it was when opened (`RESET ROLE`, `DISCARD ALL`), for another client of the same database, role and parameters. Answered Done; Refused when the session is mid-statement, in a transaction, or did not reset cleanly (the gateway then closes it) |
-//! | 0x14 | Compression | codec u8 (1 zstd), level i32, min_bytes u32: frames from now on may be [`compressed_frame`]s |
+//! | 0x14 | Compression | codec u8 (1 zstd), level i32, min_bytes u32: frames from now on may be [`compressed_frame`]s. Asked again on a live connection, the new level and threshold replace the old; `min_bytes` = [`COMPRESSION_OFF`] turns compression off (a shard that predates it keeps a threshold no frame reaches, which is the same). Either side reads both kinds of frame at any time |
 //! | 0x13 | Coordinate | session u64, map_epoch u64, partials list(bytes), bytes (one simple Query) |
 //! | 0x0B | Native | session u64, map_epoch u64, bytes (one native-protocol request, in the native session opened as `session`) |
 //! | 0x18 | NativeOpen | session u64, database str, role str, pinned u8, multiplexed u8 |
@@ -293,6 +293,9 @@ pub enum Request {
 pub const ZMAGIC: [u8; 2] = *b"RZ";
 /// zstd, the one codec in rshard version 1.
 pub const CODEC_ZSTD: u8 = 1;
+/// `Request::Compression`'s `min_bytes` that turns a connection's
+/// compression off.
+pub const COMPRESSION_OFF: u32 = u32::MAX;
 
 /// A compressed frame: [`ZMAGIC`], the codec, the plain frame's length (u32
 /// LE), then the compressed bytes.

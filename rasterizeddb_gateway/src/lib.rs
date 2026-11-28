@@ -196,6 +196,16 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     if left > 0 {
         log::warn!("drain deadline passed with {left} sessions open; they are closed");
     }
+    // What an extension keeps in memory (a traffic ledger) written out
+    // while the store is still open, within five seconds.
+    #[cfg(feature = "config_api")]
+    if let (Some(x), Some(_)) = (&shared.hooks.api, &store) {
+        side.block_on(async {
+            if tokio::time::timeout(Duration::from_secs(5), x.shutdown()).await.is_err() {
+                log::warn!("the configuration API's extension did not finish its shutdown within 5 s");
+            }
+        });
+    }
     // Workers stop accepting at the signal; their sessions end with the
     // process past the deadline.
     drop(threads);
@@ -358,8 +368,10 @@ fn load_map(cfg: &Config) -> Result<(ShardMap, Option<String>), String> {
         // `cluster_id` 0: a gateway with no map yet. The shard answers
         // HelloOk and MapFetch only.
         let hello = Request::Hello { cluster_id: 0, gateway: "bootstrap".into(), map_epoch: 0, map_digest: 0 }.encode();
-        client.send(&hello).await.map_err(|e| format!("map_from {addr}: {e}"))?;
-        let bytes = client.send(&Request::MapFetch.encode()).await.map_err(|e| format!("map_from {addr}: {e}"))?;
+        let said = client.send(&hello).await.map_err(|e| format!("map_from {addr}: {e}"))?;
+        let fetch = Request::MapFetch.encode();
+        let bytes = client.send(&fetch).await.map_err(|e| format!("map_from {addr}: {e}"))?;
+        crate::meter::record_unmetered(hello.len() + fetch.len(), hello.len() + fetch.len(), said.len() + bytes.len(), said.len() + bytes.len());
         client.close().await;
         match Response::decode(&bytes)? {
             Response::MapBytes { map, .. } => ShardMap::from_binary(&map),
