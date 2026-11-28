@@ -123,7 +123,7 @@ const CONSTRUCTORS: [(&str, &str); 17] = [
 
 /// Fns that change nothing: lookups, planning, sizes, keys, readiness and
 /// epochs read, and the read-only view.
-const READ_ONLY: [(&str, &str); 73] = [
+const READ_ONLY: [(&str, &str); 84] = [
     ("GinIndex", "is_paged"),
     ("GinIndex", "list"),
     ("GinIndex", "list_len"),
@@ -205,6 +205,22 @@ const READ_ONLY: [(&str, &str); 73] = [
     ("TableFilters", "load_sealed"),
     // The audit's per-slot question, the probe's bit for one slot (B18).
     ("TableFilters", "admits_eq"),
+    // How many slots a range of an index lists, about: read off its key
+    // histogram. Building one walks the index and installs the histogram in
+    // the index's statistics; nothing the index holds for a lookup changes.
+    ("LiveIndex", "estimate_range"),
+    ("LiveIndex", "estimate_all"),
+    ("LiveIndex", "histogram"),
+    ("LiveIndex", "build_histogram"),
+    // A range's slots among a given set, and planning by those estimates:
+    // which index answers a conjunction, an OR beside it, an ordered walk.
+    ("LiveIndex", "listed_among"),
+    ("TableIndexes", "estimate_conjunction"),
+    ("TableIndexes", "eval_nested"),
+    ("TableIndexes", "leading_ranges"),
+    ("TableIndexes", "leads"),
+    ("TableIndexes", "estimate_residual"),
+    ("TableIndexes", "ordered_plan"),
 ];
 
 /// More read-only fns, kept apart only to keep the list above readable:
