@@ -150,6 +150,27 @@ else
     install -m 0644 "$public_cert" "$etc/tls/public.pem"
     install -m 0600 "$public_key" "$etc/tls/public.key"
     client_cert=/etc/rasterizeddb/tls/public.pem client_key=/etc/rasterizeddb/tls/public.key
+    # certbot keeps its keys root's: a renewal is copied over by its deploy
+    # hook, and the gateway takes it within tls_reload_secs, no restart.
+    case "$public_cert" in
+      /etc/letsencrypt/live/*)
+        hook=$R/etc/letsencrypt/renewal-hooks/deploy/rasterizeddb-gateway.sh
+        install -d -m 0755 "$(dirname "$hook")"
+        cat > "$hook" <<HOOK
+#!/bin/sh
+# install.sh: a renewed certificate for the RasterizedDB gateway. certbot
+# runs this after each renewal; the gateway serves it to new connections
+# within tls_reload_secs (gateway.conf), open sessions are not touched.
+set -e
+install -o $user -g $user -m 0644 "$public_cert" /etc/rasterizeddb/tls/public.pem.new
+install -o $user -g $user -m 0600 "$public_key" /etc/rasterizeddb/tls/public.key.new
+mv /etc/rasterizeddb/tls/public.key.new /etc/rasterizeddb/tls/public.key
+mv /etc/rasterizeddb/tls/public.pem.new /etc/rasterizeddb/tls/public.pem
+HOOK
+        chmod 0755 "$hook"
+        echo "install.sh: certbot deploy hook in $hook"
+        ;;
+    esac
   else
     echo "install.sh: no --public-cert: customers will see the internal CA's certificate"
     client_cert=/etc/rasterizeddb/tls/gateway.pem client_key=/etc/rasterizeddb/tls/gateway.key

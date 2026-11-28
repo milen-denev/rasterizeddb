@@ -29,7 +29,8 @@ the file. A dash in a key means the same as an underscore.
 | `map_from` | — | Fetch the map from a shard (`host:port`) at start, instead of reading a file. |
 | `home_shard` | lowest shard id | Where global tables, sequences, catalogue reads, session `SET`s, classification and authentication go. |
 | `gateway_name` | `rasterizeddb_gateway` | The name the gateway gives shards in Hello and in `OpenSession`. |
-| `tls_cert`, `tls_key` | off | Client TLS. The gateway terminates TLS, so SCRAM channel binding (`-PLUS`) works. |
+| `tls_cert`, `tls_key` | off | Client TLS. The gateway terminates TLS, so SCRAM channel binding (`-PLUS`) works. The PostgreSQL and native front ends serve the same certificate. |
+| `tls_reload_secs` | `60` | How often the certificate files are checked for a renewal (`0`: never). A new pair is served to new connections without a restart; sessions already open keep theirs. A pair that does not load, or a key that does not match its certificate, leaves the one in use in place and is logged. A PostgreSQL handshake that straddles the swap is ended, and the client connects again. |
 | `shard_trust` | `accept_any` | How shard certificates are checked: `accept_any`, `ca:<file>` or `pinned:<sha256>[,…]`. |
 | `shard_cert`, `shard_key` | off | The gateway's mTLS identity towards the shards. |
 | `auth` | `scram` | `scram` (SCRAM-SHA-256, checked by the gateway) or `trust` (loopback benches only). |

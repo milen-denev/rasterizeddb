@@ -71,8 +71,14 @@ async fn startup(core: Rc<Core>, mut stream: TcpStream, shutdown: tokio::sync::w
                     if !reader.is_empty() {
                         return Err(pg::protocol("data received before the TLS handshake"));
                     }
-                    let end_point = tls.end_point;
+                    // The channel binding names the certificate the handshake
+                    // used: one that straddled a renewal cannot tell which, and
+                    // is ended for the client to connect again.
+                    let (generation, end_point) = (tls.cert.generation(), tls.cert.end_point());
                     let tls_stream = tls.acceptor.accept(stream).await?;
+                    if tls.cert.generation() != generation {
+                        return Err(pg::protocol("the server certificate was renewed during the handshake; connect again"));
+                    }
                     let mut s = tls_stream;
                     return after_tls(core, &mut s, Some(end_point), shutdown, peer).await;
                 }

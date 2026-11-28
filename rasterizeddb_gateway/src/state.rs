@@ -225,9 +225,11 @@ impl CancelRegistry {
 /// Client-facing TLS, when configured.
 #[cfg(feature = "tls")]
 pub struct ClientTls {
+    /// Takes the certificate from `cert` at each handshake.
     pub acceptor: tokio_rustls::TlsAcceptor,
-    /// `tls-server-end-point`: SHA-256 of the leaf certificate (G9).
-    pub end_point: [u8; 32],
+    /// The certificate in use, replaced when its files are renewed; the
+    /// native front end serves the same one.
+    pub cert: Arc<rastcp::tls::ReloadingCert>,
 }
 
 pub struct Shared {

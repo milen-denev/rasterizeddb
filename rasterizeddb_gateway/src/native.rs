@@ -487,12 +487,22 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
     let links = Links::default();
     let default_database = if database.is_empty() { shared.cfg.api_shard_database.clone() } else { database.clone() };
     let mut b = TcpServerBuilder::new(&addr.ip().to_string(), addr.port()).handler_timeout(None).reuse_port(true);
-    if let (Some(c), Some(k)) = (&shared.cfg.tls_cert, &shared.cfg.tls_key) {
-        match (rastcp::tls::load_certificates(c), rastcp::tls::load_private_key(k)) {
-            (Ok(certs), Ok(key)) => b = b.with_certificates(certs, key),
-            _ => {
-                log::error!("native front end: the TLS certificate or key could not be loaded");
-                return;
+    // The same certificate as the PostgreSQL front end, renewed with it.
+    #[cfg(feature = "tls")]
+    let reloading = shared.tls.as_ref().map(|t| t.cert.clone());
+    #[cfg(not(feature = "tls"))]
+    let reloading: Option<Arc<rastcp::tls::ReloadingCert>> = None;
+    match reloading {
+        Some(cert) => b = b.with_reloading_cert(cert),
+        None => {
+            if let (Some(c), Some(k)) = (&shared.cfg.tls_cert, &shared.cfg.tls_key) {
+                match (rastcp::tls::load_certificates(c), rastcp::tls::load_private_key(k)) {
+                    (Ok(certs), Ok(key)) => b = b.with_certificates(certs, key),
+                    _ => {
+                        log::error!("native front end: the TLS certificate or key could not be loaded");
+                        return;
+                    }
+                }
             }
         }
     }

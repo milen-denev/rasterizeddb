@@ -120,6 +120,9 @@ pub struct TcpServerBuilder {
     addr: String,
     port: u16,
     custom_certs: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+    /// A certificate replaced while the server runs (`with_reloading_cert`):
+    /// it wins over `custom_certs`.
+    reloading: Option<Arc<crate::tls::ReloadingCert>>,
     max_connections: Option<usize>,
     connection_backoff_ms: Option<u64>,
     session_cache_size: usize,
@@ -191,6 +194,7 @@ impl TcpServerBuilder {
             addr: addr.to_string(),
             port,
             custom_certs: None,
+            reloading: None,
             max_connections: None,
             connection_backoff_ms: Some(100), // Default backoff of 100ms
             session_cache_size: 1024,         // Increased from 128
@@ -348,6 +352,13 @@ impl TcpServerBuilder {
         key: PrivateKeyDer<'static>,
     ) -> Self {
         self.custom_certs = Some((certs, key));
+        self
+    }
+
+    /// Takes the certificate from `cert` at each handshake, so a renewed
+    /// one is served without a restart (see [`crate::tls::ReloadingCert`]).
+    pub fn with_reloading_cert(mut self, cert: Arc<crate::tls::ReloadingCert>) -> Self {
+        self.reloading = Some(cert);
         self
     }
 
@@ -569,13 +580,21 @@ impl TcpServerBuilder {
         }
 
         // Load TLS certificates
-        let (certs, private_key) = match self.custom_certs {
-            Some(certs_key) => certs_key,
-            None => generate_self_signed_cert()
-                .map_err(|e| RastcpError::CertificateLoading(e.to_string()))?,
+        // A reloading certificate is the server's own; nothing is generated.
+        let (certs, private_key) = match (&self.reloading, self.custom_certs) {
+            (Some(_), _) => (Vec::new(), None),
+            (None, Some((certs, key))) => (certs, Some(key)),
+            (None, None) => {
+                let (certs, key) = generate_self_signed_cert()
+                    .map_err(|e| RastcpError::CertificateLoading(e.to_string()))?;
+                (certs, Some(key))
+            }
         };
 
-        let certificate_fingerprint = certs.first().map(crate::tls::fingerprint);
+        let certificate_fingerprint = match &self.reloading {
+            Some(r) => Some(r.leaf_fingerprint()),
+            None => certs.first().map(crate::tls::fingerprint),
+        };
 
         if self.allow_tls12 && self.authenticator.is_some() {
             return Err(RastcpError::AuthenticationError(
@@ -598,9 +617,12 @@ impl TcpServerBuilder {
             Some(verifier) => builder.with_client_cert_verifier(verifier),
             None => builder.with_no_client_auth(),
         };
-        let mut server_config = wants_cert
-            .with_single_cert(certs, private_key)
-            .map_err(|e| RastcpError::CertificateLoading(e.to_string()))?;
+        let mut server_config = match &self.reloading {
+            Some(reloading) => wants_cert.with_cert_resolver(reloading.clone()),
+            None => wants_cert
+                .with_single_cert(certs, private_key.expect("a key goes with every certificate but a reloading one"))
+                .map_err(|e| RastcpError::CertificateLoading(e.to_string()))?,
+        };
 
         // 0 disables 0-RTT entirely; see `TcpServerBuilder::early_data`.
         server_config.max_early_data_size = if self.early_data { 1024 } else { 0 };

@@ -52,7 +52,16 @@ run_as_unit() {
 
 echo "== install"
 check "install.sh shard" on shard0 "/media/cluster-copy/kit/install.sh shard --kit /media/cluster-copy/kit --bundle /media/cluster-copy/cluster/shard0 --private-addr $shard_ip"
-check "install.sh gateway" on gateway "/media/cluster-copy/kit/install.sh gateway --kit /media/cluster-copy/kit --bundle /media/cluster-copy/cluster/gateway-$gw_ip --api-bind $gw_ip"
+# A public certificate as a customer would see it (a public CA's, in
+# production), and the renewal that replaces it later.
+for n in first second; do
+  openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=db-$n.example" \
+    -keyout "$work/public-$n.key" -out "$work/public-$n.pem" 2>/dev/null
+done
+chmod a+r "$work"/public-*
+check "install.sh gateway" on gateway "/media/cluster-copy/kit/install.sh gateway --kit /media/cluster-copy/kit --bundle /media/cluster-copy/cluster/gateway-$gw_ip --api-bind $gw_ip --public-cert /media/cluster-copy/public-first.pem --public-key /media/cluster-copy/public-first.key"
+# Checked every 2 s here (60 s by default), so the test does not wait.
+on gateway "echo 'tls_reload_secs = 2' >> /etc/rasterizeddb/gateway.conf"
 check "the shard's key is the service user's alone" on shard0 "[ \"\$(stat -c '%U %a' /etc/rasterizeddb/tls/shard0.key)\" = 'rasterizeddb 600' ]"
 check "the unit file is in place" on shard0 "grep -q 'ExecStart=/usr/local/lib/rasterizeddb-cloud/shard.sh' /etc/systemd/system/rdb-shard.service"
 check "the gateway host holds no shard key" on gateway "! ls /etc/rasterizeddb/tls | grep -q shard"
@@ -84,6 +93,23 @@ check "its owner logs in and writes" bash -c "[ \"\$(PGPASSWORD=acme-password-12
 check "a wrong password is refused" bash -c "! PGPASSWORD=nope-nope-nope psql 'host=$gw_ip port=6432 user=acme_admin dbname=acme sslmode=require' -XAtc 'SELECT 1'"
 check "the deny-list holds on a host too" bash -c "q() { PGPASSWORD=acme-password-123 psql 'host=$gw_ip port=6432 user=acme_admin dbname=acme sslmode=require' -XAtc \"\$1\" 2>&1; }; q 'CREATE DATABASE other' | grep -q 'not allowed'"
 check "the data is in the shard host's data directory" on shard0 "[ -d /var/lib/rasterizeddb/data/acme ]"
+
+echo "== certificate renewal"
+check "customers see the public certificate" bash -c "served() { echo | timeout 5 openssl s_client -starttls postgres -connect $gw_ip:6432 2>/dev/null | openssl x509 -noout -subject; }; served | grep -q db-first.example"
+gw_pid_before=$(on gateway 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = rasterizeddb_ga ] && echo ${p#/proc/}; done' | head -1)
+# An open session across the renewal.
+PGPASSWORD=acme-password-123 psql "host=$gw_ip port=6432 user=acme_admin dbname=acme sslmode=require" -XAt \
+  -c "SELECT 1" -c "SELECT pg_sleep(6)" -c "SELECT id FROM t" > "$work/held.out" 2>&1 &
+held=$!
+sleep 1
+on gateway "install -o rasterizeddb -m 0644 /media/cluster-copy/public-second.pem /etc/rasterizeddb/tls/public.pem.new && install -o rasterizeddb -m 0600 /media/cluster-copy/public-second.key /etc/rasterizeddb/tls/public.key.new && mv /etc/rasterizeddb/tls/public.key.new /etc/rasterizeddb/tls/public.key && mv /etc/rasterizeddb/tls/public.pem.new /etc/rasterizeddb/tls/public.pem"
+sleep 4
+check "new connections get the renewed certificate" bash -c "echo | timeout 5 openssl s_client -starttls postgres -connect $gw_ip:6432 2>/dev/null | openssl x509 -noout -subject | grep -q db-second.example"
+check "and log in (channel binding on the new one)" bash -c "[ \"\$(PGPASSWORD=acme-password-123 psql 'host=$gw_ip port=6432 user=acme_admin dbname=acme sslmode=require' -XAtc 'SELECT id FROM t')\" = 7 ]"
+wait "$held"
+check "a session open across the renewal carries on" bash -c "tail -1 '$work/held.out' | grep -qx 7"
+gw_pid_after=$(on gateway 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = rasterizeddb_ga ] && echo ${p#/proc/}; done' | head -1)
+check "the gateway did not restart" test -n "$gw_pid_before" -a "$gw_pid_before" = "$gw_pid_after"
 
 echo
 echo "$pass passed, $fail failed"

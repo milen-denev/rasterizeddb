@@ -130,6 +130,10 @@ pub struct Config {
     /// How long a login of a paused route waits for it to open again
     /// before it is refused (`57P03`, retry).
     pub route_pause_wait: Duration,
+    /// How often the client certificate files are checked for a renewal
+    /// (`tls_reload_secs`, 0 = never): a new pair is taken by new
+    /// handshakes, open sessions keep theirs.
+    pub tls_reload: Duration,
     /// The role and database the configuration API runs shard statements
     /// as (`SHARD MAP INSTALL`, tenants, hosting): a superuser of the
     /// shards' operator database.
@@ -204,6 +208,7 @@ impl Default for Config {
             server_version: "17.0".to_string(),
             retries: 3,
             route_pause_wait: Duration::from_secs(30),
+            tls_reload: Duration::from_secs(60),
             api_shard_role: "rasterized".to_string(),
             api_shard_database: "postgres".to_string(),
             shard_compression: None,
@@ -384,6 +389,7 @@ impl Config {
             }
             "server_version" => self.server_version = v.to_string(),
             "route_pause_wait_secs" => self.route_pause_wait = Duration::from_secs(num(v)?),
+            "tls_reload_secs" => self.tls_reload = Duration::from_secs(num(v)?),
             "api_shard_role" => self.api_shard_role = v.trim().to_string(),
             "api_shard_database" => self.api_shard_database = v.trim().to_string(),
             "retries" => self.retries = num(v)?.min(10) as u32,

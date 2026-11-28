@@ -27,7 +27,7 @@
 //! | GET | `/v1/settings` | the settings stored here |
 //! | PUT | `/v1/settings/{key}` | `{"value": "…"}`: checked as a config line, stored; applied at the next start |
 //! | DELETE | `/v1/settings/{key}` | forgets a stored setting |
-//! | GET | `/v1/audit?limit=N` | the latest changes |
+//! | GET | `/v1/audit?limit=N` | the latest changes: when, method, path, status, `actor` (the caller's `X-Rdb-Actor` header, when it sent one), `from` (its address), and the error of a refused one |
 //!
 //! A map edit is published one epoch up on every shard, then here and in
 //! the map file. Editors take turns; sessions never wait for one. A
@@ -155,6 +155,11 @@ pub async fn serve(
                     let r = answer(&ctx, ext.as_deref(), &token_hash, &req).await;
                     if req.method != "GET" && r.0 != 401 {
                         let detail = if r.0 < 300 { String::new() } else { r.1.to_string() };
+                        // `actor @ peer: detail`, read apart again by GET /v1/audit.
+                        let who = match &req.actor {
+                            Some(a) => format!("{a} @ {peer}"),
+                            None => peer.to_string(),
+                        };
                         let _ = ctx
                             .store
                             .run(&format!(
@@ -163,7 +168,7 @@ pub async fn serve(
                                 sql_text(&req.method),
                                 sql_text(&req.path),
                                 r.0,
-                                sql_text(&format!("{peer}: {detail}"))
+                                sql_text(&format!("{who}: {detail}"))
                             ))
                             .await;
                     }
@@ -201,6 +206,10 @@ pub struct Request {
     pub path: String,
     pub query: String,
     pub token: Option<String>,
+    /// `X-Rdb-Actor`: who the caller says is acting (an operator's name in
+    /// a console), for the audit log. The token alone authorises; this
+    /// only names.
+    pub actor: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -231,11 +240,17 @@ async fn read_request(s: &mut tokio::net::TcpStream) -> Result<Request, (u16, St
         let (path, query) = target.split_once('?').map(|(p, q)| (p.to_string(), q.to_string())).unwrap_or((target, String::new()));
         let mut length = 0usize;
         let mut token = None;
+        let mut actor = None;
         for l in lines {
             let Some((k, v)) = l.split_once(':') else { continue };
             match k.trim().to_ascii_lowercase().as_str() {
                 "content-length" => length = v.trim().parse().map_err(|_| (400, "a bad content-length".to_string()))?,
                 "authorization" => token = v.trim().strip_prefix("Bearer ").map(|t| t.trim().to_string()),
+                // Printable and short: it lands in a log an operator reads.
+                "x-rdb-actor" => {
+                    let a: String = v.trim().chars().filter(|c| !c.is_control()).take(64).collect();
+                    actor = Some(a).filter(|a| !a.is_empty());
+                }
                 _ => {}
             }
         }
@@ -251,7 +266,7 @@ async fn read_request(s: &mut tokio::net::TcpStream) -> Result<Request, (u16, St
             body.extend_from_slice(&chunk[..n]);
         }
         body.truncate(length);
-        Ok(Request { method, path, query, token, body })
+        Ok(Request { method, path, query, token, actor, body })
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), read).await.map_err(|_| (400, "the request took too long".to_string()))?
 }
@@ -385,12 +400,20 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
                     let list: Vec<Value> = rows
                         .iter()
                         .map(|r| {
+                            let raw = r.get::<String>(4).unwrap_or_default();
+                            let (who, detail) = raw.split_once(": ").map(|(w, d)| (w.to_string(), d.to_string())).unwrap_or((raw.clone(), String::new()));
+                            let (actor, from) = match who.split_once(" @ ") {
+                                Some((a, f)) => (Some(a.to_string()), f.to_string()),
+                                None => (None, who),
+                            };
                             json!({
                                 "at": r.get::<i64>(0).unwrap_or(0),
                                 "method": r.get::<String>(1).unwrap_or_default(),
                                 "path": r.get::<String>(2).unwrap_or_default(),
                                 "status": r.get::<i64>(3).unwrap_or(0),
-                                "detail": r.get::<String>(4).unwrap_or_default(),
+                                "actor": actor,
+                                "from": from,
+                                "detail": detail,
                             })
                         })
                         .collect();

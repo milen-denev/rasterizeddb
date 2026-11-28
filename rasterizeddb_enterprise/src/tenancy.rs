@@ -137,11 +137,13 @@ impl TenancyPolicy for StrictTenancy {
     /// The deny-list, then the features this database has (its tenant's
     /// own settings over the shard's defaults). The operator is held to
     /// neither.
-    /// A database is backed up when its `backup` feature is on (the
-    /// tenant's own setting over the shard's default); the operator's is
-    /// always.
+    /// A database is in the shard's backup stream when its `backup` or its
+    /// `ha` feature is on (the tenant's own setting over the shard's
+    /// default): a standby follows the same archived log. The operator's is
+    /// always in. Restoring a past point still needs `backup`
+    /// (`RESTORE TENANT`).
     fn backs_up(&self, database: &str) -> bool {
-        database == self.operator_database || self.features_of(database) & crate::gate::BACKUP != 0
+        database == self.operator_database || self.features_of(database) & (crate::gate::BACKUP | crate::gate::HA) != 0
     }
 
     fn check_statement(&self, ctx: &SessionContext<'_>, stmt: &str) -> Result<(), String> {
@@ -226,7 +228,7 @@ mod tests {
     #[test]
     fn gate_backup_is_sold_per_database() {
         let t = tempfile::tempdir().unwrap();
-        let mut p = strict("tenant_mode strict\noperator_database postgres\nfeature backup off");
+        let mut p = strict("tenant_mode strict\noperator_database postgres\nfeature backup off\nfeature ha off");
         p.directory = crate::tenants::Directory::open(Some(t.path().join("tenants"))).unwrap().with_defaults(p.features);
         let op = SessionContext { role: "rasterized", database: "postgres", protocol: "pgwire", superuser: true };
         p.rewrite_statement(&op, "CREATE TENANT plain OWNER o PASSWORD 'p'").unwrap().unwrap();
@@ -244,6 +246,12 @@ mod tests {
         let e = p.rewrite_statement(&op, "RESTORE TENANT cheap AS y AT '2026-11-28T10:00:00Z'").unwrap().unwrap_err();
         assert!(e.contains("backup"), "{e}");
         assert!(p.rewrite_statement(&op, "RESTORE TENANT cheap AS z").unwrap().is_ok());
+        // High availability archives the log for a standby, but sells no
+        // restore of the past.
+        p.rewrite_statement(&op, "CREATE TENANT ha_only OWNER o PASSWORD 'p' FEATURES (ha = on)").unwrap().unwrap();
+        assert!(p.backs_up("ha_only"), "a standby follows its archived log");
+        let e = p.rewrite_statement(&op, "RESTORE TENANT ha_only AS h AT '2026-11-28T10:00:00Z'").unwrap().unwrap_err();
+        assert!(e.contains("backup add-on"), "{e}");
     }
 
     #[test]

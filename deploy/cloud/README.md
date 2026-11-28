@@ -62,6 +62,13 @@ ssh root@10.0.0.10 /root/kit/install.sh gateway --bundle /root/gateway-10.0.0.10
   --public-key  /etc/letsencrypt/live/db.example.com/privkey.pem
 ```
 
+With a certificate from `/etc/letsencrypt/live/…`, install.sh also adds a
+certbot deploy hook. After each renewal it copies the new pair to
+`/etc/rasterizeddb/tls/public.*`, and the gateway serves it to new
+connections within `tls_reload_secs` (60 s) without a restart. Open
+sessions keep theirs. With another ACME client, copy the pair there the
+same way: write to a `.new` file, then rename over the old one.
+
 Start the shards first: a gateway refuses customers until it reaches them.
 `journalctl -u rdb-shard -f` and `journalctl -u rdb-gateway -f` follow them.
 

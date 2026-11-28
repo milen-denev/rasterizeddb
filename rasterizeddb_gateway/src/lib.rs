@@ -394,17 +394,29 @@ fn probe_shared(cfg: Config) -> Shared {
 #[cfg(feature = "tls")]
 fn client_tls(cfg: &Config) -> Result<Option<state::ClientTls>, String> {
     let (Some(cert), Some(key)) = (&cfg.tls_cert, &cfg.tls_key) else { return Ok(None) };
-    let certs = rastcp::tls::load_certificates(cert).map_err(|e| e.to_string())?;
-    let key = rastcp::tls::load_private_key(key).map_err(|e| e.to_string())?;
-    let leaf = certs.first().ok_or_else(|| format!("{cert} holds no certificate"))?;
-    let end_point = scram::sha256(leaf.as_ref());
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| format!("{cert}: {e}"))?;
+    let reloading = rastcp::tls::ReloadingCert::from_files(cert, key).map_err(|e| e.to_string())?;
+    let config = reloading.server_config();
+    if !cfg.tls_reload.is_zero() {
+        // A renewal (certbot, acme.sh) rewrites the files in place; the
+        // next handshake after this notices takes the new pair.
+        let (r, every) = (reloading.clone(), cfg.tls_reload);
+        std::thread::Builder::new()
+            .name("tls-reload".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(every);
+                    match r.reload_if_changed() {
+                        Ok(true) => log::info!("client TLS: a renewed certificate is in use from now on"),
+                        Ok(false) => {}
+                        Err(e) => log::warn!("client TLS: the certificate files changed but do not load ({e}); the one in use stays"),
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
     Ok(Some(state::ClientTls {
         acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(config)),
-        end_point,
+        cert: reloading,
     }))
 }
 
