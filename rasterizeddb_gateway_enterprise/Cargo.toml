@@ -25,7 +25,7 @@ rasterizeddb_embedded = { path = "../rasterizeddb_embedded", optional = true }
 rasterizeddb_client = { path = "../rasterizeddb_client", default-features = false }
 
 [features]
-default = ["user_routing", "client_stats", "client_stats_embedded"]
+default = ["user_routing", "client_stats", "client_stats_embedded", "traffic_ledger"]
 # Per-user shards (G11): a login locked to its shard.
 user_routing = []
 # Per-client statistics: latency, errors, client traffic and shard traffic
@@ -34,3 +34,12 @@ client_stats = []
 # Their history, in intervals, kept in an embedded RasterizedDB
 # (--client-stats-dir; SHOW CLIENT STATS HISTORY).
 client_stats_embedded = ["client_stats", "dep:rasterizeddb_embedded"]
+# The traffic ledger, for billing: every database's shard traffic (both
+# ways, before and after compression) per UTC hour, kept in the
+# configuration store's `traffic` table and never reset (GET /v1/traffic).
+traffic_ledger = []
+
+[dev-dependencies]
+# The ledger's and the compression table's SQL, run on a real store.
+rasterizeddb_embedded = { path = "../rasterizeddb_embedded" }
+tokio = { version = "1.54", features = ["rt-multi-thread"] }

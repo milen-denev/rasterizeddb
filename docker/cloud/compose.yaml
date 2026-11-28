@@ -106,6 +106,8 @@ services:
     networks: [shards, public]
     environment:
       RUST_LOG: ${RDB_CLOUD_LOG:-warn}
+      # How often the traffic ledger (GET /v1/traffic) is written.
+      RDB_TRAFFIC_FLUSH_SECS: ${RDB_CLOUD_TRAFFIC_FLUSH_SECS:-60}
     volumes: [state:/state:ro, gateway:/var/lib/rdb-gateway, ./config:/etc/rdb-cloud:ro]
     ports:
       - "${RDB_CLOUD_BIND:-127.0.0.1}:${RDB_CLOUD_PG_PORT:-6432}:6432"

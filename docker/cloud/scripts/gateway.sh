@@ -14,4 +14,5 @@ exec rasterizeddb_gateway_enterprise \
   --config "${GATEWAY_CONFIG:-/etc/rdb-cloud/gateway.conf}" \
   --api-operator-database postgres --api-shard-role rasterized \
   --client-stats-roles rasterized \
+  --traffic-flush-secs "${RDB_TRAFFIC_FLUSH_SECS:-60}" \
   "$@"

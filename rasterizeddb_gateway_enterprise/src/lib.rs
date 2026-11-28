@@ -6,6 +6,8 @@
 pub mod api;
 #[cfg(feature = "client_stats")]
 pub mod stats;
+#[cfg(feature = "traffic_ledger")]
+pub mod traffic;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};

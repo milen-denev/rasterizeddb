@@ -60,6 +60,8 @@ trap cleanup EXIT
 for b in rasterizeddb_core_enterprise rasterizeddb_gateway_enterprise; do
   [ -x "bin/$b" ] || { echo "bin/$b is missing: run ./build.sh first"; exit 2; }
 done
+# The traffic ledger written every 2 s, so its checks need not wait a minute.
+export RDB_CLOUD_TRAFFIC_FLUSH_SECS=${RDB_CLOUD_TRAFFIC_FLUSH_SECS:-2}
 docker compose down -v --remove-orphans >/dev/null 2>&1
 echo "starting the local cloud…"
 docker compose up -d --build --wait --quiet-pull >/dev/null || { docker compose logs --tail 40; exit 1; }
@@ -277,6 +279,48 @@ check "api failover: acme moved 1 -> 0 from the record kept at standby time" bas
 check "  ...acme logs in with the same password and has the shipped rows" bash -c "$(declare -f as); port=$port; [ \"\$(as $A $APW acme 'SELECT count(*) FROM pit')\" = 5 ]"
 check "  ...and keeps its limits and add-ons" bash -c "./api.sh GET /v1/shards/0/tenants/acme | jq -e '.connections == 20 and (.features | index(\"backup\"))'"
 check "api failover: shard 1 back" bash -c "docker start ${COMPOSE_PROJECT_NAME:-rdb-cloud}-shard1-1 >/dev/null && $(declare -f until_ok on_shard); OPERATOR_PW='$OPERATOR_PW' until_ok 120 on_shard 1 postgres 'SELECT 1' || { docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} {{.State.Error}}' ${COMPOSE_PROJECT_NAME:-rdb-cloud}-shard1-1; docker logs --tail 40 ${COMPOSE_PROJECT_NAME:-rdb-cloud}-shard1-1 > /tmp/rdb-smoke-shard1.diag 2>&1; exit 1; }"
+
+# --- the traffic ledger and per-shard link compression -------------------------
+# The shard acme is routed to now (after the failovers above).
+acme_shard() { for s in 0 1 2; do ./api.sh GET "/v1/shards/$s/routes" 2>/dev/null | jq -e '.routes[] | select(.database == "acme" and .state == "open")' >/dev/null && { echo "$s"; return; }; done; return 1; }
+# acme's month in the ledger, `[in_wire, in_plain, statements]`, once it is
+# settled: two reads a flush (2 s here) apart that agree.
+ledger_now() {
+  local a b i
+  b=$(./api.sh GET /v1/traffic/acme | jq -c '[.in_wire, .in_plain, .statements]') || return 1
+  for i in $(seq 20); do
+    sleep 2.5; a=$b
+    b=$(./api.sh GET /v1/traffic/acme | jq -c '[.in_wire, .in_plain, .statements]') || return 1
+    [ "$a" = "$b" ] && { echo "$b"; return 0; }
+  done
+  return 1
+}
+# Three statements each moving 200 KB from the shard; then what the ledger
+# added for them: `$1` wire / plain at most (compressed), or at least `$2`.
+T0=/tmp/rdb-cloud-smoke.ledger0
+traffic_moved() { # max-ratio min-ratio
+  ledger_now >"$T0" || { echo "the ledger did not settle"; return 1; }
+  for i in 1 2 3; do as $A $APW acme "SELECT repeat('x', 200000)" | wc -c | grep -qx 200001 || return 1; done
+  local after; after=$(ledger_now) || { echo "the ledger did not settle"; return 1; }
+  echo "before $(cat "$T0") after $after"
+  jq -en --argjson a "$(cat "$T0")" --argjson b "$after" --argjson max "$1" --argjson min "$2" \
+    '($b[1] - $a[1]) as $plain | ($b[0] - $a[0]) as $wire | $plain >= 600000 and ($b[2] - $a[2]) >= 3 and $wire <= $plain * $max and $wire >= $plain * $min'
+}
+S=$(acme_shard)
+check "traffic: acme is on shard ${S:-?}" test -n "$S"
+check "compression: shard $S's link set to zstd 9 through the API" bash -c "./api.sh PUT /v1/shards/$S/compression '{\"level\": 9}' | jq -e '.level == 9 and .effective == 9 and .source == \"shard\"'"
+check "  ...shown with the gateway's default" bash -c "./api.sh GET /v1/shards/$S/compression | jq -e '.level == 9 and .effective == 9 and .default == \"off\"'"
+check "  ...a level past 19 is refused" bash -c "! ./api.sh PUT /v1/shards/$S/compression '{\"level\": 23}'"
+check "  ...the change is in the audit" bash -c "./api.sh GET '/v1/audit?limit=5' | jq -e '[.audit[] | select(.method == \"PUT\" and .path == \"/v1/shards/$S/compression\" and .status == 200)] | length >= 1'"
+check "traffic: 600 KB from the shard, compressed: in_wire well under in_plain" traffic_moved 0.1 0
+check "  ...GET /v1/traffic/acme shows the bytes" bash -c "./api.sh GET /v1/traffic/acme | jq -e '.in_plain > 600000 and .in_wire > 0 and .out_wire > 0 and .statements > 0 and .in_wire < .in_plain'"
+check "  ...GET /v1/traffic over the hour, hourly, lists acme and the gateway's own calls" bash -c \
+  "now=\$(date +%s); ./api.sh GET \"/v1/traffic?from=\$((now - now % 3600))&to=\$((now + 3600))&hourly=1\" | jq -e '([.databases[].database] | index(\"acme\") and index(\"(gateway)\")) and ([.hours[] | select(.database == \"acme\")] | length) == 1'"
+check "  ...one database's range" bash -c \
+  "now=\$(date +%s); ./api.sh GET \"/v1/traffic?from=0&to=\$((now + 3600))&database=acme\" | jq -e '[.databases[].database] == [\"acme\"] and .databases[0].in_plain > 600000'"
+check "compression: shard $S's link off through the API" bash -c "./api.sh PUT /v1/shards/$S/compression '{\"level\": \"off\"}' | jq -e '.level == \"off\" and .effective == \"off\"'"
+check "traffic: the same 600 KB uncompressed: in_wire about in_plain" traffic_moved 1.05 0.95
+check "compression: shard $S back to the default" bash -c "./api.sh DELETE /v1/shards/$S/compression | jq -e '.level == null and .source == \"default\" and .effective == \"off\"'"
 
 # --- removal -------------------------------------------------------------------
 check "API: globex paused and drained" bash -c "./api.sh PUT '/v1/shards/2/routes/globex/*' '{\"state\": \"paused\", \"drain_secs\": 10}' | jq -e '.drained'"

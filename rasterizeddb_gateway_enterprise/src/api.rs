@@ -20,6 +20,11 @@
 //! | GET | `/v1/standbys` | every standby the gateway set up, with each standby shard's `SHOW STANDBY STATUS` row |
 //! | POST | `/v1/shards/{id}/tenants/{name}/failover` | `{"to": N, "drain_secs"?: 30, "force"?: false}`: the whole failover to the standby on N, in order — the route here paused and drained and this shard's log shipped (`BACKUP WAL`) when it answers (sessions still open, or a shipment failing, put the route back and refuse unless `force`), the standby promoted, its record adopted there (this shard's, or the one kept at standby time), hosted and routed there, unhosted here. Each step is reported; it stops at the first that fails, saying which |
 //! | GET | `/v1/clients` | `SHOW CLIENT STATS` as JSON (feature `client_stats`) |
+//! | GET | `/v1/traffic?from=<unix>&to=<unix>[&database=x][&hourly=1]` | the traffic ledger (feature `traffic_ledger`, [`crate::traffic`]): per database, the bytes between its shards and this gateway over the UTC hours that start in [from, to) — `in_wire`/`in_plain` from the shards (the egress a provider bills), `out_wire`/`out_plain` to them, as sent and before compression — and its statements; with `hourly=1` each hour's rows too. The gateway's own calls are the database `(gateway)`. What is written: up to a flush interval (`--traffic-flush-secs`, 60) behind |
+//! | GET | `/v1/traffic/{database}` | this UTC month's totals so far for one database |
+//! | GET | `/v1/shards/{id}/compression` | the shard's link compression: its own `level` (or `null`), the gateway's `default` (`shard_compression`) and the `effective` one, `"off"` or a zstd level |
+//! | PUT | `/v1/shards/{id}/compression` | `{"level": 1..19}` or `{"level": "off"}` (`0` is off too): the shard's own link compression, on every core's link at its next call, without a reconnect. On a dedicated shard, the customer's own setting |
+//! | DELETE | `/v1/shards/{id}/compression` | back to the gateway's default |
 //!
 //! **Editing a route touches that route only.** Its open sessions end once
 //! idle (each finishes the transaction it is in), and while it is
@@ -58,6 +63,151 @@ pub struct EnterpriseApi {
     /// configuration store once it opens.
     #[cfg(feature = "client_stats_embedded")]
     pub history: Option<(std::time::Duration, std::time::Duration)>,
+    /// The traffic ledger, written to the configuration store once it
+    /// opens (and on shutdown).
+    #[cfg(feature = "traffic_ledger")]
+    pub traffic: Option<Arc<crate::traffic::Ledger>>,
+    /// Per-shard link compression: the same holder as the gateway's
+    /// (`Hooks::link_compression`), loaded from [`COMPRESSION_TABLE`].
+    pub link_compression: Arc<rasterizeddb_gateway::state::LinkCompression>,
+}
+
+/// Each shard's own link compression (0: off; 1 to 19: zstd); a shard
+/// without a row has the gateway's `shard_compression`.
+const COMPRESSION_TABLE: &str = "CREATE TABLE IF NOT EXISTS shard_compression (shard BIGINT PRIMARY KEY, level INT)";
+
+/// The level a `PUT /v1/shards/{id}/compression` body asks for: `{"level":
+/// N}` with N from 0 (off) to 19, or `{"level": "off"}`.
+fn compression_level(body: &Value) -> Result<i32, String> {
+    const SHAPE: &str = "the body is {\"level\": 1..19} or {\"level\": \"off\"}";
+    let level = match body.get("level") {
+        Some(Value::Number(n)) => n.as_i64().ok_or(SHAPE)?,
+        Some(Value::String(t)) if t.eq_ignore_ascii_case("off") => 0,
+        Some(Value::String(t)) => t.trim().parse::<i64>().map_err(|_| SHAPE)?,
+        _ => return Err(SHAPE.to_string()),
+    };
+    if !(0..=19).contains(&level) {
+        return Err(format!("level {level}: 1 to 19 (zstd), or off"));
+    }
+    Ok(level as i32)
+}
+
+/// A level as the API shows it: `"off"` or the zstd level.
+fn level_json(l: Option<i32>) -> Value {
+    match l {
+        None | Some(0) => Value::from("off"),
+        Some(l) => Value::from(l),
+    }
+}
+
+fn compression_json(lc: &rasterizeddb_gateway::state::LinkCompression, shard: u32, default: Option<i32>) -> Value {
+    let own = lc.level(shard);
+    json!({
+        "shard": shard,
+        "level": own.map(|l| level_json(Some(l))),
+        "default": level_json(default),
+        "effective": level_json(lc.effective(shard, default)),
+        "source": if own.is_some() { "shard" } else { "default" },
+    })
+}
+
+/// Every shard's own level, from the store.
+async fn stored_compression(store: &rasterizeddb_client::Client) -> Result<std::collections::HashMap<u32, i32>, String> {
+    let rows = store.run("SELECT shard, level FROM shard_compression").await.map_err(|e| e.to_string())?;
+    let mut out = std::collections::HashMap::new();
+    for r in rows.iter() {
+        let shard = r.get::<i64>(0).map_err(|e| e.to_string())?;
+        let level = r.get::<i64>(1).map_err(|e| e.to_string())?;
+        if let (Ok(s), Ok(l)) = (u32::try_from(shard), i32::try_from(level)) {
+            out.insert(s, l);
+        }
+    }
+    Ok(out)
+}
+
+/// A database name the ledger may hold: a customer's, or one of its own
+/// rows (`(gateway)`, `(overflow)`).
+#[cfg(feature = "traffic_ledger")]
+fn ledger_name(s: &str) -> Option<String> {
+    let s = s.replace("%28", "(").replace("%29", ")");
+    (plain_name(&s) || s == rasterizeddb_gateway::hooks::GATEWAY_TRAFFIC || s == crate::traffic::OVERFLOW).then_some(s)
+}
+
+#[cfg(feature = "traffic_ledger")]
+fn counts_json(c: &crate::traffic::Counts) -> serde_json::Map<String, Value> {
+    let Value::Object(m) = json!({
+        "in_wire": c.in_wire, "in_plain": c.in_plain, "out_wire": c.out_wire, "out_plain": c.out_plain, "statements": c.statements,
+    }) else {
+        unreachable!("an object")
+    };
+    m
+}
+
+/// `GET /v1/traffic`.
+#[cfg(feature = "traffic_ledger")]
+async fn traffic_range(ctx: &ApiContext, query: &str) -> Reply {
+    use rasterizeddb_gateway::api::query_param;
+    let time = |name: &str| query_param(query, name).and_then(|v| v.parse::<i64>().ok());
+    let (Some(from), Some(to)) = (time("from"), time("to")) else {
+        return (400, json!({ "error": "from and to are unix seconds: /v1/traffic?from=<unix>&to=<unix>[&database=x][&hourly=1]" }));
+    };
+    if to < from {
+        return (400, json!({ "error": "to is before from" }));
+    }
+    let database = match query_param(query, "database") {
+        None | Some("") => None,
+        Some(d) => match ledger_name(d) {
+            Some(d) => Some(d),
+            None => return (400, json!({ "error": format!("{d:?} is not a database name") })),
+        },
+    };
+    let rows = match crate::traffic::read(&ctx.store, from, to, database.as_deref()).await {
+        Ok(r) => r,
+        Err(e) => return (500, json!({ "error": e })),
+    };
+    let databases: Vec<Value> = crate::traffic::totals(&rows)
+        .iter()
+        .map(|(db, c)| {
+            let mut m = counts_json(c);
+            m.insert("database".into(), Value::from(db.as_str()));
+            Value::Object(m)
+        })
+        .collect();
+    let mut out = json!({ "from": from, "to": to, "databases": databases });
+    if query_param(query, "hourly").is_some_and(|v| v == "1" || v == "true") {
+        let hours: Vec<Value> = rows
+            .iter()
+            .map(|(h, db, c)| {
+                let mut m = counts_json(c);
+                m.insert("hour".into(), Value::from(*h));
+                m.insert("database".into(), Value::from(db.as_str()));
+                Value::Object(m)
+            })
+            .collect();
+        out["hours"] = Value::from(hours);
+    }
+    (200, out)
+}
+
+/// `GET /v1/traffic/{database}`: this UTC month so far.
+#[cfg(feature = "traffic_ledger")]
+async fn traffic_month(ctx: &ApiContext, database: &str) -> Reply {
+    let Some(db) = ledger_name(database) else {
+        return (400, json!({ "error": format!("{database:?} is not a database name") }));
+    };
+    let (from, to) = crate::traffic::month_of(now_secs());
+    match crate::traffic::read(&ctx.store, from, to, Some(&db)).await {
+        Ok(rows) => {
+            let total = crate::traffic::totals(&rows).remove(&db).unwrap_or_default();
+            let mut m = counts_json(&total);
+            m.insert("database".into(), Value::from(db.as_str()));
+            m.insert("from".into(), Value::from(from));
+            m.insert("to".into(), Value::from(now_secs()));
+            m.insert("hours".into(), Value::from(rows.len()));
+            (200, Value::Object(m))
+        }
+        Err(e) => (500, json!({ "error": e })),
+    }
 }
 
 const ROUTES_TABLE: &str =
@@ -723,22 +873,84 @@ impl EnterpriseApi {
     }
 }
 
+impl EnterpriseApi {
+    /// `GET`, `PUT` and `DELETE /v1/shards/{id}/compression`. A change is
+    /// stored, then the whole table read again into the links' shared
+    /// holder (what a restart would load).
+    async fn shard_compression(&self, ctx: &ApiContext, method: &str, id: &str, body: &Value) -> Reply {
+        let shard = match Self::shard_of(ctx, id) {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let default = ctx.shared.cfg.shard_compression;
+        let sql = match method {
+            "GET" => return (200, compression_json(&self.link_compression, shard, default)),
+            "PUT" => {
+                let level = match compression_level(body) {
+                    Ok(l) => l,
+                    Err(e) => return (400, json!({ "error": e })),
+                };
+                if level > 0 && ctx.shared.cfg.clone().set("shard_compression", "zstd").is_err() {
+                    return (409, json!({ "error": "this gateway was built without the shard_compression feature" }));
+                }
+                format!("INSERT INTO shard_compression (shard, level) VALUES ({shard}, {level}) ON CONFLICT (shard) DO UPDATE SET level = EXCLUDED.level")
+            }
+            _ => format!("DELETE FROM shard_compression WHERE shard = {shard}"),
+        };
+        if let Err(e) = ctx.store.run(&sql).await {
+            return (500, json!({ "error": e.to_string() }));
+        }
+        match stored_compression(&ctx.store).await {
+            Ok(levels) => self.link_compression.set_all(levels),
+            Err(e) => return (500, json!({ "error": format!("stored, but not read back: {e}") })),
+        }
+        (200, compression_json(&self.link_compression, shard, default))
+    }
+}
+
 impl ApiExtension for EnterpriseApi {
     fn schema(&self) -> Vec<String> {
-        vec![STANDBYS_TABLE.to_string(), ROUTES_TABLE.to_string()]
+        let mut s = vec![STANDBYS_TABLE.to_string(), ROUTES_TABLE.to_string(), COMPRESSION_TABLE.to_string()];
+        #[cfg(feature = "traffic_ledger")]
+        s.push(crate::traffic::TRAFFIC_TABLE.to_string());
+        s
     }
 
-    #[cfg(feature = "client_stats_embedded")]
     fn store_ready(&self, store: Arc<rasterizeddb_client::Client>, rt: tokio::runtime::Handle) {
-        let (Some(stats), Some((flush, retention))) = (&self.stats, self.history) else { return };
-        let h = crate::stats::History::start_on(store, &rt, flush, retention, Arc::downgrade(stats));
-        if stats.set_history(h) {
-            log::info!("client statistics history kept in the configuration store, an interval every {} s", flush.as_secs());
+        #[cfg(feature = "traffic_ledger")]
+        if let Some(l) = &self.traffic {
+            l.start(store.clone(), &rt);
+            log::info!("traffic ledger kept in the configuration store, written every {} s", l.flush_every.as_secs());
         }
+        #[cfg(feature = "client_stats_embedded")]
+        if let (Some(stats), Some((flush, retention))) = (&self.stats, self.history) {
+            let h = crate::stats::History::start_on(store.clone(), &rt, flush, retention, Arc::downgrade(stats));
+            if stats.set_history(h) {
+                log::info!("client statistics history kept in the configuration store, an interval every {} s", flush.as_secs());
+            }
+        }
+        let _ = (store, rt);
+    }
+
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            #[cfg(feature = "traffic_ledger")]
+            if let Some(l) = &self.traffic {
+                match l.flush().await {
+                    Ok(n) => log::info!("traffic ledger written at shutdown ({n} row(s))"),
+                    Err(e) => log::error!("traffic ledger: the counts since the last flush were not written at shutdown: {e}"),
+                }
+            }
+        })
     }
 
     fn load<'a>(&'a self, store: &'a rasterizeddb_client::Client) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
+            let levels = stored_compression(store).await?;
+            if !levels.is_empty() {
+                log::info!("{} shard(s) with their own link compression", levels.len());
+            }
+            self.link_compression.set_all(levels);
             if self.routes.from_file() {
                 return Ok(());
             }
@@ -773,7 +985,7 @@ impl ApiExtension for EnterpriseApi {
         })
     }
 
-    fn handle<'a>(&'a self, ctx: &'a ApiContext, method: &'a str, path: &'a str, _query: &'a str, body: &'a Value) -> Option<BoxFuture<'a, Reply>> {
+    fn handle<'a>(&'a self, ctx: &'a ApiContext, method: &'a str, path: &'a str, query: &'a str, body: &'a Value) -> Option<BoxFuture<'a, Reply>> {
         let segs: Vec<String> = path.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect();
         let seg: Vec<&str> = segs.iter().map(String::as_str).collect();
         let fut: BoxFuture<'a, Reply> = match (method, seg.as_slice()) {
@@ -1074,6 +1286,17 @@ impl ApiExtension for EnterpriseApi {
                     }
                 })
             }
+            #[cfg(feature = "traffic_ledger")]
+            ("GET", ["v1", "traffic"]) => Box::pin(async move { traffic_range(ctx, query).await }),
+            #[cfg(feature = "traffic_ledger")]
+            ("GET", ["v1", "traffic", db]) => {
+                let db = db.to_string();
+                Box::pin(async move { traffic_month(ctx, &db).await })
+            }
+            (method @ ("GET" | "PUT" | "DELETE"), ["v1", "shards", id, "compression"]) => {
+                let (id, method) = (id.to_string(), method.to_string());
+                Box::pin(async move { self.shard_compression(ctx, &method, &id, body).await })
+            }
             #[cfg(feature = "client_stats")]
             ("GET", ["v1", "clients"]) => Box::pin(async move {
                 let Some(stats) = &self.stats else {
@@ -1085,5 +1308,121 @@ impl ApiExtension for EnterpriseApi {
             _ => return None,
         };
         Some(fut)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rasterizeddb_gateway::state::LinkCompression;
+
+    #[test]
+    fn compression_level_parses_and_validates() {
+        assert_eq!(compression_level(&json!({ "level": 9 })), Ok(9));
+        assert_eq!(compression_level(&json!({ "level": 1 })), Ok(1));
+        assert_eq!(compression_level(&json!({ "level": 19 })), Ok(19));
+        assert_eq!(compression_level(&json!({ "level": 0 })), Ok(0), "0 is off");
+        assert_eq!(compression_level(&json!({ "level": "off" })), Ok(0));
+        assert_eq!(compression_level(&json!({ "level": "OFF" })), Ok(0));
+        assert_eq!(compression_level(&json!({ "level": "7" })), Ok(7));
+        for bad in [json!({ "level": 20 }), json!({ "level": -1 }), json!({ "level": 2.5 }), json!({ "level": "zstd" }), json!({ "level": null }), json!({}), Value::Null] {
+            assert!(compression_level(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn compression_effective_level_per_shard() {
+        let lc = LinkCompression::default();
+        let e0 = lc.epoch();
+        assert_eq!(lc.effective(1, None), None, "no row, no default: off");
+        assert_eq!(lc.effective(1, Some(3)), Some(3), "no row: the gateway's default");
+        lc.set_all([(1, 9), (2, 0)].into_iter().collect());
+        assert!(lc.epoch() > e0, "a change moves the epoch the links compare");
+        assert_eq!(lc.effective(1, None), Some(9), "its own level over no default");
+        assert_eq!(lc.effective(1, Some(3)), Some(9), "its own level over the default");
+        assert_eq!(lc.effective(2, Some(3)), None, "0 turns the default off");
+        assert_eq!(lc.effective(3, Some(3)), Some(3), "another shard keeps the default");
+        let e1 = lc.epoch();
+        lc.set_all([(2, 0), (1, 9)].into_iter().collect());
+        assert_eq!(lc.epoch(), e1, "the same table read again changes nothing");
+        lc.set_all(Default::default());
+        assert_eq!(lc.effective(1, Some(3)), Some(3), "a DELETE goes back to the default");
+        assert!(lc.epoch() > e1);
+
+        lc.set_all([(1, 9), (2, 0)].into_iter().collect());
+        let j = compression_json(&lc, 1, Some(3));
+        assert_eq!(j, json!({ "shard": 1, "level": 9, "default": 3, "effective": 9, "source": "shard" }));
+        let j = compression_json(&lc, 2, Some(3));
+        assert_eq!((&j["level"], &j["effective"]), (&json!("off"), &json!("off")));
+        let j = compression_json(&lc, 5, None);
+        assert_eq!(j, json!({ "shard": 5, "level": null, "default": "off", "effective": "off", "source": "default" }));
+    }
+
+    /// The tables' SQL on a real store (one engine per process: the only
+    /// test here that starts one): the ledger's UPSERT adds to the stored
+    /// rows, a failed flush keeps its counts, and the compression table
+    /// reads back.
+    #[cfg(feature = "traffic_ledger")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn store_ledger_adds_to_its_rows_and_compression_reads_back() {
+        use crate::traffic::{Counts, Ledger};
+        let db = rasterizeddb_embedded::Builder::in_memory().low_memory().start().await.unwrap();
+        let store = db.connect().await.unwrap();
+        store.run(crate::traffic::TRAFFIC_TABLE).await.unwrap();
+        store.run(COMPRESSION_TABLE).await.unwrap();
+        let run = |sql: String| {
+            let store = &store;
+            async move { store.run(&sql).await.map(|_| ()).map_err(|e| e.to_string()) }
+        };
+        let c = |i: u64| Counts { in_wire: i, in_plain: 10 * i, out_wire: 1, out_plain: 2, statements: 1 };
+
+        let l = Ledger::new(std::time::Duration::from_secs(60));
+        // The process-wide unmetered count is booked too: whatever this
+        // process's other tests left in it lands under (gateway).
+        l.add(3600, "acme", &c(5));
+        l.add(3600, "globex", &c(7));
+        l.add(7200, "acme", &c(1));
+        l.flush_with(run).await.unwrap();
+        l.add(3600, "acme", &c(100));
+        l.add(3700, "acme", &c(1000));
+        l.flush_with(run).await.unwrap();
+        assert!(l.pending().is_empty());
+
+        let rows = crate::traffic::read(&store, 0, 10_800, Some("acme")).await.unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].0, 3600);
+        assert_eq!(rows[0].2, Counts { in_wire: 1105, in_plain: 11050, out_wire: 3, out_plain: 6, statements: 3 }, "added to the row, not replaced");
+        assert_eq!(rows[1].2.in_wire, 1);
+        assert_eq!(crate::traffic::read(&store, 3600, 7200, None).await.unwrap().iter().filter(|r| r.1 != "(gateway)").count(), 2, "[from, to): 7200 is out");
+        let totals = crate::traffic::totals(&crate::traffic::read(&store, 0, 10_800, None).await.unwrap());
+        assert_eq!(totals["acme"].in_wire, 1106);
+        assert_eq!(totals["globex"].in_plain, 70);
+
+        // The store failing (its table gone): the counts stay, and land once
+        // it is back.
+        store.run("DROP TABLE traffic").await.unwrap();
+        l.add(3600, "acme", &c(1));
+        assert!(l.flush_with(run).await.is_err());
+        assert_eq!(l.pending().get(&(3600, "acme".to_string())).copied(), Some(c(1)));
+        store.run(crate::traffic::TRAFFIC_TABLE).await.unwrap();
+        l.flush_with(run).await.unwrap();
+        let rows = crate::traffic::read(&store, 3600, 7200, Some("acme")).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, c(1), "written once");
+
+        // The compression table.
+        for sql in [
+            "INSERT INTO shard_compression (shard, level) VALUES (1, 9) ON CONFLICT (shard) DO UPDATE SET level = EXCLUDED.level",
+            "INSERT INTO shard_compression (shard, level) VALUES (2, 0) ON CONFLICT (shard) DO UPDATE SET level = EXCLUDED.level",
+            "INSERT INTO shard_compression (shard, level) VALUES (1, 4) ON CONFLICT (shard) DO UPDATE SET level = EXCLUDED.level",
+        ] {
+            store.run(sql).await.unwrap();
+        }
+        let levels = stored_compression(&store).await.unwrap();
+        assert_eq!(levels, [(1, 4), (2, 0)].into_iter().collect());
+        store.run("DELETE FROM shard_compression WHERE shard = 2").await.unwrap();
+        assert_eq!(stored_compression(&store).await.unwrap(), [(1, 4)].into_iter().collect());
+        drop(store);
+        db.shutdown().await.unwrap();
     }
 }
