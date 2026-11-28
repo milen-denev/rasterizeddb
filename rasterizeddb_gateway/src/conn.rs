@@ -160,7 +160,7 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     let keys_from = match shared.cfg.user_routing {
         UserRoutingMode::Off => KeysFrom::Home,
         _ => match shared.hooks.user_routing.pin(&database, &role) {
-            UserPin::Shard(id) => KeysFrom::Shard(id),
+            UserPin::Shard(id) | UserPin::Paused(id) => KeysFrom::Shard(id),
             // A refused role's shard is not known here: its keys are looked
             // for on every shard, so a right password hears the refusal and
             // not "password authentication failed".
@@ -180,21 +180,43 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     }
     pg::put(&mut out, b'R', &0i32.to_be_bytes());
 
-    // G11: the login's shard, once.
+    // G11: the login's shard, once, and its route's handle: an edit of
+    // that route (and of no other) ends the session once it is idle. A
+    // paused route's login waits for it to open, on its shard or another;
+    // the watch is taken before the pin is read, so an edit between the two
+    // is seen at once.
+    let mut route = None;
     let pinned = match shared.cfg.user_routing {
         UserRoutingMode::Off => None,
-        mode => match shared.hooks.user_routing.pin(&database, &role) {
-            UserPin::Shard(id) => Some(id),
-            UserPin::Refuse(m) => {
-                pg::error(&mut out, "FATAL", "28000", &m);
-                return pg::write_all(s, &out).await;
+        mode => {
+            let deadline = std::time::Instant::now() + shared.cfg.route_pause_wait;
+            loop {
+                let watch = shared.hooks.user_routing.watch(&database, &role);
+                let seen = watch.as_ref().map(|w| w.subscribe());
+                match shared.hooks.user_routing.pin(&database, &role) {
+                    UserPin::Shard(id) => {
+                        route = watch.zip(seen);
+                        break Some(id);
+                    }
+                    UserPin::Paused(_) if std::time::Instant::now() < deadline => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    UserPin::Paused(_) => {
+                        pg::error(&mut out, "FATAL", "57P03", &format!("database \"{database}\" is being moved or edited by the operator; retry shortly"));
+                        return pg::write_all(s, &out).await;
+                    }
+                    UserPin::Refuse(m) => {
+                        pg::error(&mut out, "FATAL", "28000", &m);
+                        return pg::write_all(s, &out).await;
+                    }
+                    UserPin::None if mode == UserRoutingMode::Require => {
+                        pg::error(&mut out, "FATAL", "28000", &format!("role \"{role}\" is not mapped to a shard on this gateway"));
+                        return pg::write_all(s, &out).await;
+                    }
+                    UserPin::None => break None,
+                }
             }
-            UserPin::None if mode == UserRoutingMode::Require => {
-                pg::error(&mut out, "FATAL", "28000", &format!("role \"{role}\" is not mapped to a shard on this gateway"));
-                return pg::write_all(s, &out).await;
-            }
-            UserPin::None => None,
-        },
+        }
     };
 
     for (k, v) in [
@@ -226,7 +248,7 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
         all.into_iter().filter(|(k, _)| k != "user" && k != "database").collect();
     let application = params.iter().find(|(k, _)| k == "application_name").map(|(_, v)| v.clone()).unwrap_or_default();
     let client = crate::hooks::ClientInfo { session: pid, database: database.clone(), role: role.clone(), address: peer, application };
-    let mut session = Session::new(core.clone(), Login { database, role, params, pinned, cancel });
+    let mut session = Session::new(core.clone(), Login { database, role, params, pinned, cancel, route });
     session.client = client;
     let result = CatchUnwind(Box::pin(session.serve(s, &mut reader, shutdown))).await;
     shared.cancels.remove((pid, secret));

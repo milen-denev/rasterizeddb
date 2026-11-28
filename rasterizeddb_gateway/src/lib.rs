@@ -265,9 +265,12 @@ fn worker(id: usize, shared: Arc<Shared>, listeners: Vec<std::net::TcpListener>,
                     tick.tick().await;
                     core.publish();
                     // Idle shard sessions kept too long are closed.
-                    for (shard, id) in core.expired_idle() {
+                    for (shard, id, route) in core.expired_idle() {
                         if let Ok(link) = core.link(shard) {
                             let _ = link.call(&core, &Request::CloseSession { session: id }.encode()).await;
+                        }
+                        if let Some(w) = route {
+                            w.pool(false);
                         }
                     }
                 }

@@ -28,6 +28,9 @@ pub struct StrictTenancy {
     operator_database: String,
     limits: BTreeMap<String, TenantLimits>,
     directory: crate::tenants::Directory,
+    deny: Vec<crate::gate::DenyRule>,
+    /// The shard's feature defaults (`feature` lines).
+    features: u32,
 }
 
 impl StrictTenancy {
@@ -36,7 +39,9 @@ impl StrictTenancy {
             outbound_hosts: cfg.outbound_hosts.clone(),
             operator_database: cfg.operator_database.clone(),
             limits: cfg.limits.clone(),
-            directory: crate::tenants::Directory::open(cfg.tenants_file.clone())?,
+            directory: crate::tenants::Directory::open(cfg.tenants_file.clone())?.with_defaults(cfg.features),
+            deny: cfg.deny_statements.clone(),
+            features: cfg.features,
         })
     }
 }
@@ -119,6 +124,28 @@ impl TenancyPolicy for StrictTenancy {
     fn is_process_admin(&self, ctx: &SessionContext<'_>) -> bool {
         ctx.superuser && ctx.database == self.operator_database
     }
+
+    fn checks_statements(&self) -> bool {
+        !self.deny.is_empty() || self.features != crate::gate::ALL || self.directory.has_feature_overrides()
+    }
+
+    /// The deny-list, then the features this database has (its tenant's
+    /// own settings over the shard's defaults). The operator is held to
+    /// neither.
+    fn check_statement(&self, ctx: &SessionContext<'_>, stmt: &str) -> Result<(), String> {
+        if self.is_process_admin(ctx) {
+            return Ok(());
+        }
+        let allowed = self.directory.features(ctx.database).apply(self.features);
+        crate::gate::check(&self.deny, allowed, stmt)
+    }
+}
+
+impl StrictTenancy {
+    /// The features on for `database` (`SHOW TENANTS`, the API).
+    pub fn features_of(&self, database: &str) -> u32 {
+        self.directory.features(database).apply(self.features)
+    }
 }
 
 #[cfg(test)]
@@ -132,6 +159,8 @@ mod tests {
             operator_database: cfg.operator_database.clone(),
             limits: cfg.limits.clone(),
             directory: crate::tenants::Directory::open(None).unwrap(),
+            deny: cfg.deny_statements.clone(),
+            features: cfg.features,
         }
     }
 
@@ -148,6 +177,21 @@ mod tests {
         assert!(held.may_connect("amazonaws.com.evil.example", 443).is_err());
         assert!(held.may_connect("evilamazonaws.com", 443).is_err(), "a suffix match is per label");
         assert!(held.may_connect("10.0.0.1", 5432).is_err());
+    }
+
+    #[test]
+    fn gate_strict_tenancy_holds_customers_not_the_operator() {
+        let p = strict("tenant_mode strict\noperator_database postgres\ndeny_statement CREATE DATABASE\nfeature kv off");
+        let ctx = |db: &'static str, su: bool| SessionContext { role: "r", database: db, protocol: "rshard", superuser: su };
+        assert!(p.checks_statements());
+        assert!(p.check_statement(&ctx("postgres", true), "CREATE DATABASE x").is_ok(), "the operator");
+        assert!(p.check_statement(&ctx("postgres", true), "KV GET a").is_ok());
+        let e = p.check_statement(&ctx("acme", true), "create database x").unwrap_err();
+        assert!(e.starts_with("42501: CREATE DATABASE"), "{e}");
+        assert!(p.check_statement(&ctx("postgres", false), "CREATE DATABASE x").is_err(), "not a superuser there");
+        assert!(p.check_statement(&ctx("acme", false), "KV GET a").unwrap_err().starts_with("0A000: "));
+        assert!(p.check_statement(&ctx("acme", false), "SELECT 1").is_ok());
+        assert!(!strict("tenant_mode strict").checks_statements(), "nothing to check: off the statement path");
     }
 
     #[test]

@@ -1032,6 +1032,7 @@ pub async fn copy_roles(
 
     run(to.clone(), ROLE_TABLE_DDL.to_string()).await?;
 
+    let mut copied: Vec<String> = Vec::new();
     for row in &rows {
         let text = |index: usize| -> Option<String> {
             let column = row.columns.get(index)?;
@@ -1068,6 +1069,22 @@ pub async fn copy_roles(
             ),
         )
         .await?;
+        copied.push(name);
+    }
+
+    // Each copied role comes across as the role it is: its attributes
+    // (CREATEDB, CREATEROLE, CONNECTION LIMIT, VALID UNTIL, BYPASSRLS) are
+    // ACL rows beside `rdb_roles`, and went missing with only the row
+    // copied, so an OWNER made CREATEROLE could not manage its own
+    // database's roles. Nothing else of the ACL is copied: grants on the
+    // source's objects mean nothing in the new database.
+    let attrs: Vec<_> = crate::core::rql::privileges::load(from, None)
+        .await?
+        .into_iter()
+        .filter(|r| r.relation == ROLE_ATTR_RELATION && copied.iter().any(|c| *c == r.grantee))
+        .collect();
+    for r in attrs {
+        crate::core::rql::privileges::set_role_attr(to, &r.grantee, &r.privilege, Some(r.grantor), None).await?;
     }
 
     Ok(())

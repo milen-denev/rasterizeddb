@@ -129,6 +129,9 @@ pub struct Login {
     /// G11: locked to this shard.
     pub pinned: Option<u32>,
     pub cancel: CancelTargets,
+    /// The route that pinned it, and the version it was read at: an edit
+    /// of that route ends the session once it is idle.
+    pub route: Option<(std::sync::Arc<crate::hooks::RouteWatch>, tokio::sync::watch::Receiver<u64>)>,
 }
 
 /// Messages the gateway strips from a reply, in order.
@@ -224,6 +227,8 @@ pub struct Session {
     /// After an error in a batch that ended in Flush: drop messages until
     /// Sync, then ReadyForQuery.
     pub(crate) discard_until_sync: bool,
+    /// Counted in the route's `in_transaction` (`RouteWatch`).
+    route_busy: bool,
     /// The channels this session listens on, once it has (B4.3).
     pub(crate) listener: Option<crate::notify::Listener>,
     /// Set by `decide_extended` when the batch's statement fans out: how it
@@ -395,6 +400,7 @@ impl Session {
             last_shard: None,
             copy_shard: None,
             discard_until_sync: false,
+            route_busy: false,
             listener: None,
             pending_fanout: None,
             pending_gather: None,
@@ -459,9 +465,20 @@ impl Session {
         if let Some(o) = &observer {
             o.session_opened(&self.client);
         }
+        let watch = self.login.route.as_ref().map(|(w, _)| w.clone());
+        if let Some(w) = &watch {
+            w.opened();
+        }
         // However the loop ends, a failed write to the client included, the
         // shards' sessions are closed and the observer is told.
         let result = self.serve_loop(conn, reader, shutdown).await;
+        if let Some(w) = &watch {
+            if self.route_busy {
+                w.transaction(false);
+                self.route_busy = false;
+            }
+            w.closed();
+        }
         self.close_all().await;
         if let Some(o) = &observer {
             o.session_closed(&self.client);
@@ -479,9 +496,20 @@ impl Session {
         let observer = self.core.shared.hooks.observer.clone();
         // When the batch being collected began, for its latency.
         let mut batch_started: Option<std::time::Instant> = None;
+        // The route's version, outside `self`: the select below borrows it
+        // beside the session.
+        let mut route_rx = self.login.route.as_ref().map(|(_, rx)| rx.clone());
         let result = loop {
             reader.trim();
             let idle = self.txn.status == b'I' && batch.is_empty();
+            // Whether this session holds its route's data mid-transaction:
+            // what a route edit waits for. One comparison when unchanged.
+            if let Some((w, _)) = &self.login.route
+                && idle == self.route_busy
+            {
+                self.route_busy = !idle;
+                w.transaction(!idle);
+            }
             let listening = self.listener.is_some();
             let next = tokio::select! {
                 // A notification while the session waits (B4.3).
@@ -512,6 +540,26 @@ impl Session {
                 }),
                 _ = shutdown.changed(), if self.txn.status == b'I' && batch.is_empty() => {
                     pg::error(&mut self.out, "FATAL", "57P01", "terminating connection: the gateway is shutting down");
+                    let _ = self.flush(conn).await;
+                    break Ok(());
+                }
+                // The operator edited this session's route (and only an
+                // edit of it wakes this): ended once idle, so it reconnects
+                // to wherever the route now says.
+                _ = async {
+                    match route_rx.as_mut() {
+                        Some(rx) => {
+                            let _ = rx.changed().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if idle && route_rx.is_some() => {
+                    pg::error(
+                        &mut self.out,
+                        "FATAL",
+                        "57P01",
+                        &format!("terminating connection: the operator is editing database \"{}\"; reconnect", self.login.database),
+                    );
                     let _ = self.flush(conn).await;
                     break Ok(());
                 }
@@ -646,7 +694,11 @@ impl Session {
     /// outside a transaction is reset and kept for the next client instead;
     /// the shard refuses the reset of one that is not, and it is closed.
     pub(crate) async fn close_all(&mut self) {
+        // A session whose route was edited is not pooled: its database may
+        // be about to move or go.
+        let route_kept = self.login.route.as_ref().is_none_or(|(_, rx)| !rx.has_changed().unwrap_or(true));
         let pool = self.core.shared.cfg.session_pool > 0
+            && route_kept
             && self.txn.status == b'I'
             && self.copy_shard.is_none()
             && self.copy_split.is_none();
@@ -656,7 +708,7 @@ impl Session {
             if pool
                 && vs.connection == link.connection.get()
                 && matches!(link.call(&self.core, &Request::ResetSession { session: vs.id }.encode()).await, Ok(Response::Done))
-                && self.core.keep_idle(self.session_key(shard), vs.id, vs.connection, vs.backend_key)
+                && self.core.keep_idle(self.session_key(shard), vs.id, vs.connection, vs.backend_key, self.login.route.clone())
             {
                 continue;
             }
@@ -682,8 +734,10 @@ impl Session {
             self.error_ready("08P01", "malformed Query message");
             return Ok(Outcome::Done { error: true });
         };
-        // A statement an observer answers itself (`SHOW CLIENT STATS`).
-        if let Some(o) = self.core.shared.hooks.observer.clone() {
+        // A statement an observer answers itself (`SHOW CLIENT STATS`): the
+        // operator's, never a session locked to its shard (a customer's,
+        // whatever its role is called).
+        if let Some(o) = self.core.shared.hooks.observer.clone().filter(|_| self.login.pinned.is_none()) {
             let client = self.client.clone();
             if let Some(answer) = o.answer(&client, text) {
                 match answer.await {
@@ -723,6 +777,10 @@ impl Session {
             return Ok(outcome);
         }
         match local_of(text) {
+            Local::ShowGateway if self.login.pinned.is_some() => {
+                self.error_ready("42501", "SHOW GATEWAY is the operator's: this role is locked to its shard");
+                return Ok(Outcome::Done { error: true });
+            }
             Local::ShowGateway => {
                 let rows = crate::admin::show_gateway(&self.core.shared);
                 pg::row_description(&mut self.out, &["name", "value"]);

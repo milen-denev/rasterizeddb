@@ -1306,7 +1306,8 @@ def broadcast_limits():
 def config_api(tls, cmap):
     """The configuration API end to end: the token, every read, a setting
     stored, applied at the next start and kept across it, its removal, the
-    audit log; with the enterprise gateway, routes and a customer."""
+    audit log; with the enterprise gateway, a customer's hosting and route
+    under its shard, and a pause that holds only that customer."""
     # The token: none, a wrong one, and nothing changes without it.
     code, _ = api("GET", "/v1/health", token=False)
     check("config API: no token is refused", code == 401, code)
@@ -1316,7 +1317,7 @@ def config_api(tls, cmap):
     check("  ...and changed nothing", code == 200 and not any(x["name"] == "unrouted" for x in body["settings"]), body)
     # Reads.
     check("  ...health", api("GET", "/v1/health") == (200, {"ok": True}), api("GET", "/v1/health"))
-    code, body = api("GET", "/v1/map")
+    code, body = api("GET", "/v1/shards")
     check("  ...the map: its shards and epoch", code == 200 and sorted(s["id"] for s in body["shards"]) == sorted(SHARDS) and body["epoch"] >= 1, body)
     code, body = api("GET", "/v1/gateway")
     check("  ...SHOW GATEWAY as an object", code == 200 and isinstance(body, dict) and len(body) > 5, body)
@@ -1353,20 +1354,39 @@ def config_api(tls, cmap):
     check("  ...and the refused change", ("PUT", "/v1/settings/unrouted", 400) in seen, seen)
     if not ENTERPRISE:
         return
-    # Routes: a role pinned to a shard, live at its next login.
-    code, body = api("PUT", "/v1/routes/postgres/nobody_yet", {"shard": 99})
-    check("enterprise API: a route to a shard not in the map is refused", code == 400, (code, body))
-    code, body = api("POST", "/v1/customers", {"database": "acme", "role": "acme_app", "password": "acme-password-123", "shard": 1})
-    check("  ...a customer is made on its shard", code == 201 and body.get("shard") == 1, (code, body))
-    code, body = api("GET", "/v1/routes")
-    check("  ...its route is listed", code == 200 and {"database": "acme", "role": "acme_app", "shard": 1} in body["routes"], body)
+    # Routes live under their shard, and act at the role's next login.
+    code, body = api("PUT", "/v1/shards/99/routes/postgres/nobody_yet", {"state": "open"})
+    check("enterprise API: a route to a shard not in the map is refused", code == 404, (code, body))
+    code, body = api("PUT", "/v1/shards/1/routes/acme/acme_app", {"state": "sideways"})
+    check("  ...a state other than open or paused is refused", code == 400, (code, body))
     if not ENTERPRISE_CORE:
-        print("SKIP   ...the customer's logins: set CLUSTER_ENTERPRISE_CORE to the enterprise server binary", flush=True)
+        print("SKIP   ...a customer's hosting and logins: set CLUSTER_ENTERPRISE_CORE to the enterprise server binary", flush=True)
         return
+    # A customer as a provisioning service makes one on a shard that is not
+    # in strict tenant mode: its database and role there, then hosted and
+    # routed through the API.
+    def on(n, db, sql):
+        r = subprocess.run(["psql", "-h", "127.0.0.1", "-p", str(PG[n]), "-U", "rasterized", "-d", db, "-At", "-v", "ON_ERROR_STOP=1",
+                            "-c", sql], env=ENV, capture_output=True, text=True, timeout=30)
+        return r.returncode, (r.stdout.strip() if r.returncode == 0 else r.stderr.strip())
+    made = [on(1, "postgres", "CREATE DATABASE acme"),
+            on(1, "acme", "CREATE ROLE acme_app LOGIN PASSWORD 'acme-password-123'"),
+            on(1, "acme", "GRANT ALL ON DATABASE acme TO acme_app"),
+            on(1, "acme", "GRANT CREATE ON SCHEMA public TO acme_app")]
+    check("  ...a customer's database and role made on shard 1", all(c == 0 for c, _ in made), made)
+    code, body = api("PUT", "/v1/shards/1/hosted/acme/acme_app")
+    check("  ...hosted there", code == 200 and body.get("hosted") is True, (code, body))
+    code, body = api("PUT", "/v1/shards/1/routes/acme/acme_app", {"state": "open"})
+    check("  ...and routed", code == 200 and body.get("state") == "open" and body.get("shard") == 1, (code, body))
+    code, body = api("GET", "/v1/shards/1/routes")
+    check("  ...the route is listed under shard 1",
+          code == 200 and any(r["database"] == "acme" and r["role"] == "acme_app" and r["state"] == "open" for r in body["routes"]), body)
+    code, body = api("GET", "/v1/shards/2/routes")
+    check("  ...and not under shard 2", code == 200 and not any(r["database"] == "acme" for r in body["routes"]), body)
     env = dict(ENV, PGPASSWORD="acme-password-123")
-    def as_customer(sql):
+    def as_customer(sql, timeout=60):
         r = subprocess.run(["psql", "-h", "127.0.0.1", "-p", str(GW), "-U", "acme_app", "-d", "acme", "-At", "-v", "ON_ERROR_STOP=1",
-                            "-c", sql], env=env, capture_output=True, text=True, timeout=60)
+                            "-c", sql], env=env, capture_output=True, text=True, timeout=timeout)
         return r.returncode, (r.stdout.strip() if r.returncode == 0 else r.stderr.strip())
     code, out = as_customer("CREATE TABLE notes (id INT PRIMARY KEY, body TEXT NOT NULL)")
     check("  ...the customer logs in through the gateway and makes a table", code == 0, out)
@@ -1377,17 +1397,27 @@ def config_api(tls, cmap):
     check("  ...and the table is on shard 1 only",
           on_shard[1].returncode == 0 and on_shard[1].stdout.strip() == "1" and all(on_shard[n].returncode != 0 for n in SHARDS if n != 1),
           {n: (r.returncode, (r.stdout or r.stderr).strip()[:80]) for n, r in on_shard.items()})
-    code, body = api("PUT", "/v1/routes/acme/acme_app", {"refuse": True})
-    check("  ...a route set to refuse", code == 200, (code, body))
-    code, out = as_customer("SELECT 1")
-    check("  ...refuses the next login", code != 0 and "may not log in" in out, out)
+    # Paused: this route's logins wait, everyone else's do not.
+    code, body = api("PUT", "/v1/shards/1/routes/acme/acme_app", {"state": "paused", "drain_secs": 5})
+    check("  ...a route paused, its sessions drained", code == 200 and body.get("state") == "paused" and body.get("drained") is True, (code, body))
+    t0 = time.time()
+    check("  ...the operator's own login does not wait on it", psql(GW, "SELECT 1") == (0, "1") and time.time() - t0 < 2, time.time() - t0)
     restart_gateway(tls, cmap)
-    code, out = as_customer("SELECT 1")
-    # No keys cached after the restart: the refused role's keys are found
-    # on whichever shard has it, so the refusal says why.
-    check("  ...and still after a restart (kept in the store), saying why", code != 0 and "may not log in" in out, out)
-    code, body = api("DELETE", "/v1/routes/acme/acme_app")
+    code, body = api("GET", "/v1/shards/1/routes")
+    check("  ...still paused after a restart (kept in the store)",
+          code == 200 and any(r["database"] == "acme" and r["state"] == "paused" for r in body["routes"]), body)
+    import threading
+    threading.Timer(2.0, lambda: api("PUT", "/v1/shards/1/routes/acme/acme_app", {"state": "open"})).start()
+    t0 = time.time()
+    code, out = as_customer("SELECT body FROM notes WHERE id = 1", timeout=60)
+    waited = time.time() - t0
+    check("  ...a login while paused waits, then gets in once it opens", (code, out) == (0, "hello") and waited >= 1.5, (code, out, waited))
+    code, body = api("DELETE", "/v1/shards/2/routes/acme/acme_app")
+    check("  ...a route is removed only under its own shard", code == 404, (code, body))
+    code, body = api("DELETE", "/v1/shards/1/routes/acme/acme_app")
     check("  ...a route removed", code == 200, (code, body))
+    code, body = api("DELETE", "/v1/shards/1/hosted/acme/acme_app")
+    check("  ...no longer hosted", code == 200 and body.get("hosted") is False, (code, body))
 
 
 def stop(name):

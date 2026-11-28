@@ -191,6 +191,11 @@ struct VSession {
     /// ([`owned_at`]): what its fan-out parts read here, and the epoch a
     /// coordinator asks its peers at.
     owned: Option<StdArc<ownership::Ownership>>,
+    /// A pinned session of a database this shard holds whole (a hosted
+    /// tenant's): no cluster range is its, so the map's epoch, ownership
+    /// and fan-out coordination are not its business. A map edit, or
+    /// another tenant's, never refuses its statements.
+    whole: bool,
 }
 
 /// Starts the listener; runs until the process ends.
@@ -316,18 +321,10 @@ async fn handle(conn: &Conn, data: &[u8]) -> Response {
                     format!("role \"{role}\" of \"{database}\" is not placed on this shard: refresh the user's route"),
                 );
             }
-            open_session(conn, session, &database, &role, params).await
+            let whole = pinned && crate::core::policy_hooks::placement().hosts_pinned_role(&database, "*");
+            open_session(conn, session, &database, &role, params, whole).await
         }
-        Request::Pg { session, map_epoch, bytes, routed } => {
-            if let Some(r) = epoch_refusal(map_epoch, served.map.epoch()) {
-                return r;
-            }
-            let owned = match owned_at(map_epoch) {
-                Ok(o) => o,
-                Err(r) => return r,
-            };
-            pg(conn, session, &bytes, routed, owned).await
-        }
+        Request::Pg { session, map_epoch, bytes, routed } => pg(conn, session, &bytes, routed, map_epoch, served.map.epoch()).await,
         Request::Coordinate { session, map_epoch, partials, bytes } => {
             if let Some(r) = epoch_refusal(map_epoch, served.map.epoch()) {
                 return r;
@@ -679,7 +676,7 @@ async fn auth_fetch(conn: &Conn, database: &str, role: &str) -> Response {
     })
 }
 
-async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, params: Vec<(String, String)>) -> Response {
+async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, params: Vec<(String, String)>, whole: bool) -> Response {
     use crate::pgwire::proxied::{BridgeOptions, OpenRefused, PgBridge, ProxiedLogin};
     let Some(guard) = conn.catalog.connect(database) else {
         return refuse(*b"3D000", true, format!("database \"{database}\" does not exist"));
@@ -741,6 +738,7 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, par
             finished: true,
             ready_left: 0,
             owned: None,
+            whole,
         })),
     );
     if previous.is_some() {
@@ -799,12 +797,26 @@ fn last_tag(bytes: &[u8]) -> Option<u8> {
     (i == bytes.len()).then_some(last).flatten()
 }
 
-async fn pg(conn: &Conn, session: u64, bytes: &[u8], routed: bool, owned: Option<StdArc<ownership::Ownership>>) -> Response {
+async fn pg(conn: &Conn, session: u64, bytes: &[u8], routed: bool, map_epoch: u64, served_epoch: u64) -> Response {
     let Some(s) = session_of(conn, session) else {
         return refuse(SESSION_GONE, true, format!("session {session} is gone"));
     };
     let mut s = s.lock().await;
-    s.owned = owned;
+    // A tenant's session held whole here runs whatever map the gateway and
+    // this shard are at: it is never coordinated, and owns no range.
+    let routed = if s.whole {
+        s.owned = None;
+        true
+    } else {
+        if let Some(r) = epoch_refusal(map_epoch, served_epoch) {
+            return r;
+        }
+        s.owned = match owned_at(map_epoch) {
+            Ok(o) => o,
+            Err(r) => return r,
+        };
+        routed
+    };
     match last_tag(bytes) {
         None => return refuse(PROTOCOL, true, "a Pg request must carry whole frontend messages"),
         Some(b'H') => return refuse(*b"0A000", true, "a batch ending in Flush is not in rshard version 1; end it with Sync"),

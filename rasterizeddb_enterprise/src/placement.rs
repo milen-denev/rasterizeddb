@@ -118,8 +118,9 @@ impl PlacementPolicy for LabelPlacement {
     }
 
     fn hosts_pinned_role(&self, database: &str, role: &str) -> bool {
-        self.pinned_roles.iter().any(|(d, r)| d == database && r == role)
-            || self.hosted.read().unwrap_or_else(|e| e.into_inner()).iter().any(|(d, r)| d == database && r == role)
+        // `*`: every role of that database (a hosted customer's).
+        let hit = |(d, r): &(String, String)| d == database && (r == role || r == "*");
+        self.pinned_roles.iter().any(hit) || self.hosted.read().unwrap_or_else(|e| e.into_inner()).iter().any(hit)
     }
 
     fn host_role(&self, database: &str, role: &str, on: bool) -> Result<(), String> {

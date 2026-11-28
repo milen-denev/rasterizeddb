@@ -7095,6 +7095,20 @@ async fn process_native_request_plain(
         crate::core::redact::statement(&query)
     );
 
+    // The operator's deny-list and the features off for this database, as
+    // at the pgwire gate.
+    {
+        let ctx = crate::core::policy_hooks::SessionContext {
+            role: &principal.user,
+            database: &context.database.name,
+            protocol: "native",
+            superuser: principal.superuser,
+        };
+        if let Err(e) = crate::core::policy_hooks::check_statement(&ctx, &query) {
+            return error_response(&e);
+        }
+    }
+
     // What administers the server rather than the data (`BACKUP`, `RESTORE`,
     // `STORAGE`, `REPLICATION`, `SET CONFIG`, `KV FLUSHALL`, databases)
     // needs a superuser, as on pgwire (`pgwire::privileged_statement`). Only
@@ -7127,7 +7141,6 @@ async fn process_native_request_plain(
             return error_response(&e);
         }
     }
-
     // A transaction block needs a session that holds it between requests;
     // a caller with none (an embedding that serves requests without
     // connections) has each statement commit on its own. Said plainly rather

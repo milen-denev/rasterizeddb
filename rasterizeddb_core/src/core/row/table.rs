@@ -5078,7 +5078,7 @@ impl<S: StorageIO> Table<S> {
             guard.check_insert(&row_write)?;
         }
         crate::core::shard_hooks::check_stamp(
-            d.guard.as_ref().map(|g| g.range()),
+            d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::Insert,
         )?;
 
@@ -5250,7 +5250,7 @@ impl<S: StorageIO> Table<S> {
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::RawVersion)?;
         crate::core::shard_hooks::check_stamp(
-            d.guard.as_ref().map(|g| g.range()),
+            d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::InsertVersion,
         )?;
         // A rewrite's added column (its DEFAULT) is held to its declared
@@ -6113,7 +6113,7 @@ impl<S: StorageIO> Table<S> {
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
         info!("Deleting rows");
         crate::core::shard_hooks::check_stamp(
-            d.guard.as_ref().map(|g| g.range()),
+            d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::Delete,
         )?;
 
@@ -6524,7 +6524,7 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         info!("Updating rows");
         crate::core::shard_hooks::check_stamp(
-            self.data()?.guard.as_ref().map(|g| g.range()),
+            self.data()?.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::Update,
         )?;
 

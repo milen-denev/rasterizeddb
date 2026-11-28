@@ -26,11 +26,27 @@ pub const KEY_CHANGE_REFUSAL: &str = "changing a partition key value is not supp
 pub struct RangeGuard {
     spec: KeySpec,
     range: PointRange,
+    /// The table is in a database a shard holds whole (a hosted tenant's,
+    /// `SHARD HOST ROLE 'db' '*'`): its rows are no cluster range's, so a
+    /// stamp is never checked against the shard's ownership.
+    whole: bool,
 }
 
 impl RangeGuard {
     pub fn new(spec: KeySpec, range: PointRange) -> Self {
-        RangeGuard { spec, range }
+        RangeGuard { spec, range, whole: false }
+    }
+
+    /// This guard, for a table of a database held whole.
+    pub fn held_whole(mut self, whole: bool) -> Self {
+        self.whole = whole;
+        self
+    }
+
+    /// The range a stamp is checked against the shard's ownership with
+    /// (`shard_hooks::check_stamp`): none for a database held whole.
+    pub fn stamped_range(&self) -> Option<PointRange> {
+        (!self.whole).then_some(self.range)
     }
 
     pub fn spec(&self) -> &KeySpec {

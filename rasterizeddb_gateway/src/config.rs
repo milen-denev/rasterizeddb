@@ -127,6 +127,14 @@ pub struct Config {
     pub shard_timeout: Option<Duration>,
     pub server_version: String,
     pub retries: u32,
+    /// How long a login of a paused route waits for it to open again
+    /// before it is refused (`57P03`, retry).
+    pub route_pause_wait: Duration,
+    /// The role and database the configuration API runs shard statements
+    /// as (`SHARD MAP INSTALL`, tenants, hosting): a superuser of the
+    /// shards' operator database.
+    pub api_shard_role: String,
+    pub api_shard_database: String,
     /// zstd level for the links to the shards (`shard_compression = zstd` or
     /// `zstd:LEVEL`); `None`: uncompressed, the default.
     pub shard_compression: Option<i32>,
@@ -195,6 +203,9 @@ impl Default for Config {
             shard_timeout: None,
             server_version: "17.0".to_string(),
             retries: 3,
+            route_pause_wait: Duration::from_secs(30),
+            api_shard_role: "rasterized".to_string(),
+            api_shard_database: "postgres".to_string(),
             shard_compression: None,
             shard_compression_min_bytes: 1024,
             session_pool: 0,
@@ -372,6 +383,9 @@ impl Config {
                 self.shard_timeout = (ms > 0).then(|| Duration::from_millis(ms));
             }
             "server_version" => self.server_version = v.to_string(),
+            "route_pause_wait_secs" => self.route_pause_wait = Duration::from_secs(num(v)?),
+            "api_shard_role" => self.api_shard_role = v.trim().to_string(),
+            "api_shard_database" => self.api_shard_database = v.trim().to_string(),
             "retries" => self.retries = num(v)?.min(10) as u32,
             "shard_compression" => {
                 self.shard_compression = match v.trim().to_ascii_lowercase().as_str() {

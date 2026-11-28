@@ -11,7 +11,14 @@
 //! pinned_role acme alice
 //! pinned_roles_file /var/lib/rasterizeddb/rdb_pinned_roles
 //! tenants_file /var/lib/rasterizeddb/rdb_tenants
+//! deny_statement CREATE DATABASE
+//! deny_statement COPY * PROGRAM
+//! feature branching off
 //! ```
+//!
+//! `deny_statement` and `feature` (the statement gate, `crate::gate`) need
+//! `tenant_mode strict`: they hold customers' sessions, never the
+//! operator's.
 //!
 //! `#` starts a comment. A `policy` names a range of level-0 blocks, the
 //! labels a shard must carry to hold it, and `exclusive` when no other
@@ -46,6 +53,11 @@ pub struct EnterpriseConfig {
     pub ledger_anchors: Vec<String>,
     /// Vault key providers by name (`vault_key name provider-uri`).
     pub vault_keys: Vec<(String, String)>,
+    /// Statements no customer may run (`deny_statement WORDS…`).
+    pub deny_statements: Vec<crate::gate::DenyRule>,
+    /// The features on for a database that sets none itself
+    /// (`feature NAME on|off`; all on unless switched off).
+    pub features: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -68,7 +80,7 @@ fn block(s: &str) -> Result<u64, String> {
 
 impl EnterpriseConfig {
     pub fn parse(text: &str) -> Result<EnterpriseConfig, String> {
-        let mut c = EnterpriseConfig { operator_database: "rasterizeddb".to_string(), ..Default::default() };
+        let mut c = EnterpriseConfig { operator_database: "rasterizeddb".to_string(), features: crate::gate::ALL, ..Default::default() };
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -119,9 +131,41 @@ impl EnterpriseConfig {
                 ["ledger_dir", dir] => c.ledger_dir = Some(std::path::PathBuf::from(dir)),
                 ["ledger_anchor", sink] => c.ledger_anchors.push(sink.to_string()),
                 ["vault_key", name, provider] => c.vault_keys.push((name.to_string(), provider.to_string())),
+                ["deny_statement", words @ ..] => c.deny_statements.push(crate::gate::DenyRule::parse(words).map_err(|e| bad(&e))?),
+                ["feature", name, value] => {
+                    let f = crate::gate::feature(name).ok_or_else(|| bad(&crate::gate::unknown_feature(name)))?;
+                    if crate::gate::on_off(value).map_err(|e| bad(&e))? {
+                        c.features |= f.bit;
+                    } else {
+                        c.features &= !f.bit;
+                    }
+                }
                 _ => return Err(bad("unknown setting")),
             }
         }
+        if !c.tenant_mode_strict && (!c.deny_statements.is_empty() || c.features != crate::gate::ALL) {
+            return Err("deny_statement and feature hold tenants' sessions: they need `tenant_mode strict`".to_string());
+        }
         Ok(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_config_reads_deny_statements_and_features() {
+        let c = EnterpriseConfig::parse(
+            "tenant_mode strict\ndeny_statement CREATE DATABASE\ndeny_statement copy * program\nfeature kv off\nfeature branching on\n",
+        )
+        .unwrap();
+        assert_eq!(c.deny_statements.len(), 2);
+        assert_eq!(c.deny_statements[1].text(), "COPY * PROGRAM");
+        assert_eq!(c.features, crate::gate::ALL & !crate::gate::KV);
+        assert!(EnterpriseConfig::parse("tenant_mode strict\nfeature warp on").is_err());
+        assert!(EnterpriseConfig::parse("tenant_mode strict\nfeature kv maybe").is_err());
+        assert!(EnterpriseConfig::parse("deny_statement BACKUP").is_err(), "the gate needs strict tenant mode");
+        assert!(EnterpriseConfig::parse("tenant_mode strict\ndeny_statement").is_err());
     }
 }

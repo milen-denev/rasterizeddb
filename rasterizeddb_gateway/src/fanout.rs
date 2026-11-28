@@ -1916,7 +1916,9 @@ impl Session {
             _ => return Ok(None),
         };
         let cfg = &self.core.shared.cfg;
-        if !cfg.rebalance_roles.iter().any(|r| *r == self.login.role) {
+        // A customer's session (locked to its shard) never rebalances,
+        // whatever its role is called.
+        if self.login.pinned.is_some() || !cfg.rebalance_roles.iter().any(|r| *r == self.login.role) {
             let msg = format!("role \"{}\" may not rebalance the cluster: the gateway's rebalance_roles does not name it", self.login.role);
             self.error_ready("42501", &msg);
             return Ok(Some(Outcome::Done { error: true }));

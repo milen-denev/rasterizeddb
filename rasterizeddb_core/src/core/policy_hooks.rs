@@ -107,6 +107,41 @@ pub trait TenancyPolicy: Send + Sync + 'static {
     fn may_connect(&self, _host: &str, _port: u16) -> Result<(), String> {
         Ok(())
     }
+
+    /// Whether `ctx` may run `stmt` at all: the operator's deny-list and the
+    /// features switched off for its database (a hosted service's plan).
+    /// Consulted at every statement gate (pgwire, which MySQL, TDS and the
+    /// gateway's sessions run through, and native), after the privilege
+    /// checks, for every statement a session runs, function bodies
+    /// included. `Err` carries `SQLSTATE: message`. Open by default.
+    fn check_statement(&self, _ctx: &SessionContext<'_>, _stmt: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Whether this policy refuses any statement at all: `false` keeps
+    /// [`TenancyPolicy::check_statement`] off the statement path.
+    fn checks_statements(&self) -> bool {
+        false
+    }
+}
+
+/// The statement-gate check ([`TenancyPolicy::check_statement`]); free when
+/// no policy that checks statements is installed.
+#[inline]
+pub fn check_statement(ctx: &SessionContext<'_>, stmt: &str) -> Result<(), String> {
+    match TENANCY.get() {
+        Some(p) if p.checks_statements() => p.check_statement(ctx, stmt),
+        _ => Ok(()),
+    }
+}
+
+/// Splits a policy refusal `"SQLSTATE: message"` into its code and message
+/// (`42501` when it names no code).
+pub fn refusal_parts(e: &str) -> (&str, &str) {
+    match e.split_once(": ") {
+        Some((code, msg)) if code.len() == 5 && code.bytes().all(|b| b.is_ascii_alphanumeric()) => (code, msg),
+        _ => ("42501", e),
+    }
 }
 
 /// Placement's hook: which shards a range or a tenant may live on.

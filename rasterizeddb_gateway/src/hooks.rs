@@ -28,6 +28,86 @@ pub enum Pin {
     Shard(u32),
     /// Refused at login with this message (`28000`).
     Refuse(String),
+    /// Held while the operator edits it (a move, maintenance): a login
+    /// waits (`route_pause_wait_secs`) for it to open again, on this shard
+    /// or another. Only this route's logins wait.
+    Paused(u32),
+}
+
+/// One route's live handle, which every session it pinned keeps: an edit
+/// of that route moves its version, and only its own sessions see it. They
+/// close (`57P01`) once idle, so a session's transaction always ends where
+/// it began; nothing any other session does reads it.
+pub struct RouteWatch {
+    version: tokio::sync::watch::Sender<u64>,
+    sessions: std::sync::atomic::AtomicUsize,
+    in_transaction: std::sync::atomic::AtomicUsize,
+    /// Shard sessions of this route kept idle in a gateway pool: they hold
+    /// the database open on its shard until the pool closes them.
+    pooled: std::sync::atomic::AtomicUsize,
+}
+
+impl RouteWatch {
+    pub fn new() -> Arc<RouteWatch> {
+        Arc::new(RouteWatch {
+            version: tokio::sync::watch::Sender::new(0),
+            sessions: Default::default(),
+            in_transaction: Default::default(),
+            pooled: Default::default(),
+        })
+    }
+
+    /// The route was edited: its sessions drain.
+    pub fn bump(&self) {
+        self.version.send_modify(|v| *v += 1);
+    }
+
+    pub fn version(&self) -> u64 {
+        *self.version.borrow()
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.version.subscribe()
+    }
+
+    /// Sessions open under this route, and those of them inside a
+    /// transaction (what an edit waits for before it moves the data).
+    pub fn sessions(&self) -> usize {
+        self.sessions.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn in_transaction(&self) -> usize {
+        self.in_transaction.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Pooled shard sessions of this route not closed yet.
+    pub fn pooled(&self) -> usize {
+        self.pooled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn pool(&self, kept: bool) {
+        if kept {
+            self.pooled.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        } else {
+            self.pooled.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn opened(&self) {
+        self.sessions.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    pub(crate) fn closed(&self) {
+        self.sessions.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    pub(crate) fn transaction(&self, open: bool) {
+        if open {
+            self.in_transaction.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        } else {
+            self.in_transaction.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
 }
 
 /// Per-user shards (module docs). Called once per login, after the
@@ -38,6 +118,11 @@ pub trait UserRouting: Send + Sync {
     /// role's next login.
     fn epoch(&self) -> u64 {
         0
+    }
+    /// The handle of the route [`UserRouting::pin`] answers from, which the
+    /// session keeps (`None`: nothing to watch, as for an unmapped login).
+    fn watch(&self, _database: &str, _role: &str) -> Option<Arc<RouteWatch>> {
+        None
     }
 }
 

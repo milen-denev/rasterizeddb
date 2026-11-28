@@ -234,6 +234,16 @@ pub struct IdleSession {
     pub connection: u64,
     pub backend_key: u64,
     since: Instant,
+    /// The route its client was pinned by: once that route is edited the
+    /// session is never handed out again, and the sweep closes it.
+    route: Option<IdleRoute>,
+}
+
+/// A pooled session's route, as its client's login saw it.
+pub type IdleRoute = (std::sync::Arc<crate::hooks::RouteWatch>, tokio::sync::watch::Receiver<u64>);
+
+fn stale(route: &Option<IdleRoute>) -> bool {
+    route.as_ref().is_some_and(|(_, rx)| rx.has_changed().unwrap_or(true))
 }
 
 /// A core's route-template cache: `database → shapes / parse texts`.
@@ -419,13 +429,23 @@ impl Core {
         let mut idle = self.idle.borrow_mut();
         let list = idle.get_mut(key)?;
         let mut found = None;
+        // An edited route's sessions stay for the sweep to close.
+        let mut edited = Vec::new();
         while let Some(s) = list.pop() {
+            if stale(&s.route) {
+                edited.push(s);
+                continue;
+            }
             self.idle_count.set(self.idle_count.get() - 1);
+            if let Some((w, _)) = &s.route {
+                w.pool(false);
+            }
             if s.connection == connection {
                 found = Some(s);
                 break;
             }
         }
+        list.extend(edited);
         if list.is_empty() {
             idle.remove(key);
         }
@@ -434,18 +454,22 @@ impl Core {
 
     /// Keeps a reset session for the next client; `false` when the pool is
     /// full (the caller closes it).
-    pub fn keep_idle(&self, key: SessionKey, id: u64, connection: u64, backend_key: u64) -> bool {
-        if self.idle_count.get() >= self.shared.cfg.session_pool {
+    pub fn keep_idle(&self, key: SessionKey, id: u64, connection: u64, backend_key: u64, route: Option<IdleRoute>) -> bool {
+        if self.idle_count.get() >= self.shared.cfg.session_pool || stale(&route) {
             return false;
         }
-        self.idle.borrow_mut().entry(key).or_default().push(IdleSession { id, connection, backend_key, since: Instant::now() });
+        if let Some((w, _)) = &route {
+            w.pool(true);
+        }
+        self.idle.borrow_mut().entry(key).or_default().push(IdleSession { id, connection, backend_key, since: Instant::now(), route });
         self.idle_count.set(self.idle_count.get() + 1);
         true
     }
 
-    /// The idle sessions kept past `session_pool_idle`, taken out: the
-    /// caller closes them on their shards.
-    pub fn expired_idle(&self) -> Vec<(u32, u64)> {
+    /// The idle sessions kept past `session_pool_idle`, and those of a route
+    /// edited since, taken out: the caller closes them on their shards, then
+    /// tells the route (`RouteWatch::pool`).
+    pub fn expired_idle(&self) -> Vec<(u32, u64, Option<std::sync::Arc<crate::hooks::RouteWatch>>)> {
         if self.idle_count.get() == 0 {
             return Vec::new();
         }
@@ -453,9 +477,9 @@ impl Core {
         let mut out = Vec::new();
         self.idle.borrow_mut().retain(|key, list| {
             list.retain(|s| {
-                let keep = s.since.elapsed() < ttl;
+                let keep = s.since.elapsed() < ttl && !stale(&s.route);
                 if !keep {
-                    out.push((key.shard, s.id));
+                    out.push((key.shard, s.id, s.route.as_ref().map(|(w, _)| w.clone())));
                 }
                 keep
             });

@@ -3,8 +3,10 @@
 //!
 //! ```sql
 //! CREATE TENANT acme OWNER acme_admin PASSWORD '…'
-//!        [LIMITS (connections = 50, storage = '20GB', statement_timeout = '60s')];
+//!        [LIMITS (connections = 50, storage = '20GB', statement_timeout = '60s')]
+//!        [FEATURES (kv = off, branching = on)];
 //! ALTER TENANT acme SET LIMITS (…);
+//! ALTER TENANT acme SET FEATURES (kv = on, branching = default);
 //! DROP TENANT acme;
 //! SHOW TENANTS;
 //! ```
@@ -14,13 +16,17 @@
 //! as its OWNER (which copies only the creator and the owner, roles plan
 //! RD1), and the role then dropped from the operator's database, so the
 //! tenant's administrator can log in to its own database alone. The
-//! directory (one `name owner connections max_bytes statement_timeout_ms`
-//! line per tenant) is rewritten atomically on every change, and its limits
+//! directory (one `name owner connections max_bytes statement_timeout_ms
+//! [features]` line per tenant; a file without the features column reads as
+//! none set) is rewritten atomically on every change, and its limits
 //! take effect at once.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::gate::Overrides;
 
 use rasterizeddb_core::core::policy_hooks::TenantLimits;
 
@@ -28,11 +34,18 @@ use rasterizeddb_core::core::policy_hooks::TenantLimits;
 pub struct Tenant {
     pub owner: String,
     pub limits: TenantLimits,
+    /// The tenant's own feature settings over the shard's defaults.
+    pub features: Overrides,
 }
 
 pub struct Directory {
     path: Option<PathBuf>,
     tenants: RwLock<BTreeMap<String, Tenant>>,
+    /// Whether any tenant sets a feature: the statement gate stays off the
+    /// path while none does and the shard has no deny-list.
+    overrides: AtomicBool,
+    /// The shard's feature defaults, for `SHOW TENANTS`.
+    defaults: std::sync::atomic::AtomicU32,
 }
 
 fn opt(v: Option<u64>) -> String {
@@ -51,22 +64,48 @@ impl Directory {
                 Ok(text) => {
                     for line in text.lines().filter(|l| !l.trim().is_empty()) {
                         let w: Vec<&str> = line.split_whitespace().collect();
-                        let [name, owner, conns, bytes, timeout] = w.as_slice() else {
-                            return Err(format!("{}: a malformed line {line:?}", p.display()));
+                        let (name, owner, conns, bytes, timeout, features) = match w.as_slice() {
+                            [n, o, c, b, t] => (n, o, c, b, t, Overrides::default()),
+                            [n, o, c, b, t, f] => (n, o, c, b, t, Overrides::from_text(f).map_err(|e| format!("{}: {e}", p.display()))?),
+                            _ => return Err(format!("{}: a malformed line {line:?}", p.display())),
                         };
                         let limits = TenantLimits {
                             max_connections: parse_opt(conns)?.map(|v| v as u32),
                             max_bytes: parse_opt(bytes)?,
                             statement_timeout_ms: parse_opt(timeout)?,
                         };
-                        tenants.insert(name.to_string(), Tenant { owner: owner.to_string(), limits });
+                        tenants.insert(name.to_string(), Tenant { owner: owner.to_string(), limits, features });
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("{}: {e}", p.display())),
             }
         }
-        Ok(Directory { path, tenants: RwLock::new(tenants) })
+        let overrides = AtomicBool::new(tenants.values().any(|t| !t.features.is_empty()));
+        Ok(Directory { path, tenants: RwLock::new(tenants), overrides, defaults: std::sync::atomic::AtomicU32::new(crate::gate::ALL) })
+    }
+
+    /// The shard's feature defaults, shown by `SHOW TENANTS`.
+    pub fn with_defaults(self, defaults: u32) -> Directory {
+        self.defaults.store(defaults, Ordering::Relaxed);
+        self
+    }
+
+    pub fn has_feature_overrides(&self) -> bool {
+        self.overrides.load(Ordering::Relaxed)
+    }
+
+    /// `database`'s own feature settings (none for a database that is not
+    /// a tenant).
+    pub fn features(&self, database: &str) -> Overrides {
+        if !self.has_feature_overrides() {
+            return Overrides::default();
+        }
+        self.tenants.read().unwrap().get(database).map(|t| t.features).unwrap_or_default()
+    }
+
+    fn note_overrides(&self, tenants: &BTreeMap<String, Tenant>) {
+        self.overrides.store(tenants.values().any(|t| !t.features.is_empty()), Ordering::Relaxed);
     }
 
     pub fn limits(&self, database: &str) -> Option<TenantLimits> {
@@ -80,11 +119,12 @@ impl Directory {
         let mut text = String::new();
         for (name, t) in tenants {
             text.push_str(&format!(
-                "{name} {} {} {} {}\n",
+                "{name} {} {} {} {} {}\n",
                 t.owner,
                 opt(t.limits.max_connections.map(u64::from)),
                 opt(t.limits.max_bytes),
-                opt(t.limits.statement_timeout_ms)
+                opt(t.limits.statement_timeout_ms),
+                t.features.to_text()
             ));
         }
         let tmp = path.with_extension("tmp");
@@ -102,6 +142,7 @@ impl Directory {
         match upw.as_slice() {
             ["CREATE", "TENANT", ..] => Some(self.create(t, &words, &upw)),
             ["ALTER", "TENANT", _, "SET", "LIMITS", ..] => Some(self.alter(t, &words)),
+            ["ALTER", "TENANT", _, "SET", "FEATURES", ..] => Some(self.alter_features(t, &words)),
             ["DROP", "TENANT", ..] => Some(self.drop(&words, &upw)),
             ["SHOW", "TENANTS"] => Some(Ok(vec![self.show()])),
             ["MOVE", "TENANT", ..] => Some(Err(
@@ -112,7 +153,7 @@ impl Directory {
     }
 
     fn create(&self, t: &str, words: &[&str], up: &[&str]) -> Result<Vec<String>, String> {
-        let usage = "the statement is `CREATE TENANT name OWNER role PASSWORD '…' [LIMITS (…)]`";
+        let usage = "the statement is `CREATE TENANT name OWNER role PASSWORD '…' [LIMITS (…)] [FEATURES (…)]`";
         if up.get(3) != Some(&"OWNER") || up.get(5) != Some(&"PASSWORD") {
             return Err(usage.to_string());
         }
@@ -121,25 +162,33 @@ impl Directory {
         let at = t.find('\'').ok_or(usage)?;
         let end = literal_end(t, at).ok_or(usage)?;
         let password = &t[at..end];
-        let rest = t[end..].trim();
-        let limits = if rest.is_empty() {
-            TenantLimits::default()
-        } else if rest.len() > 6 && rest[..6].eq_ignore_ascii_case("LIMITS") {
-            parse_limits(&rest[6..])?
-        } else {
-            return Err(usage.to_string());
-        };
+        let mut rest = t[end..].trim();
+        let mut limits = TenantLimits::default();
+        let mut features = Overrides::default();
+        while !rest.is_empty() {
+            let (clause, group, after) = clause(rest).ok_or(usage)?;
+            match clause.to_ascii_uppercase().as_str() {
+                "LIMITS" => limits = parse_limits(group)?,
+                "FEATURES" => parse_features(group, &mut features)?,
+                _ => return Err(usage.to_string()),
+            }
+            rest = after.trim();
+        }
         let mut tenants = self.tenants.write().unwrap();
         if tenants.contains_key(&name) {
             return Err(format!("tenant \"{name}\" already exists"));
         }
-        tenants.insert(name.clone(), Tenant { owner: owner.clone(), limits });
+        tenants.insert(name.clone(), Tenant { owner: owner.clone(), limits, features });
         if let Err(e) = self.save(&tenants) {
             tenants.remove(&name);
             return Err(e);
         }
+        self.note_overrides(&tenants);
         Ok(vec![
-            format!("CREATE ROLE \"{owner}\" LOGIN PASSWORD {password}"),
+            // CREATEROLE: the owner manages the roles of its own database
+            // (roles are per database), never a superuser (R2), and the
+            // operator's deny-list holds on top.
+            format!("CREATE ROLE \"{owner}\" LOGIN CREATEROLE PASSWORD {password}"),
             format!("CREATE DATABASE \"{name}\" OWNER \"{owner}\""),
             format!("DROP ROLE \"{owner}\""),
         ])
@@ -147,7 +196,7 @@ impl Directory {
 
     fn alter(&self, t: &str, words: &[&str]) -> Result<Vec<String>, String> {
         let name = ident(words[2])?;
-        let at = t.to_ascii_uppercase().find("LIMITS").unwrap() + 6;
+        let at = keyword_after_name(t, words, "LIMITS")? + 6;
         let limits = parse_limits(&t[at..])?;
         let mut tenants = self.tenants.write().unwrap();
         let Some(entry) = tenants.get_mut(&name) else {
@@ -162,6 +211,29 @@ impl Directory {
         Ok(vec![format!("SELECT 'tenant {name}''s limits are set' AS result")])
     }
 
+    fn alter_features(&self, t: &str, words: &[&str]) -> Result<Vec<String>, String> {
+        let name = ident(words[2])?;
+        let at = keyword_after_name(t, words, "FEATURES")?;
+        let (_, group, after) = clause(&t[at..]).ok_or("ALTER TENANT name SET FEATURES (name = on | off | default, …)")?;
+        if !after.trim().is_empty() {
+            return Err("ALTER TENANT name SET FEATURES (…) takes nothing after the list".to_string());
+        }
+        let mut tenants = self.tenants.write().unwrap();
+        let Some(entry) = tenants.get_mut(&name) else {
+            return Err(format!("tenant \"{name}\" does not exist"));
+        };
+        let before = entry.features;
+        let mut features = before;
+        parse_features(group, &mut features)?;
+        entry.features = features;
+        if let Err(e) = self.save(&tenants) {
+            tenants.get_mut(&name).unwrap().features = before;
+            return Err(e);
+        }
+        self.note_overrides(&tenants);
+        Ok(vec![format!("SELECT 'tenant {name}''s features are set' AS result")])
+    }
+
     fn drop(&self, words: &[&str], up: &[&str]) -> Result<Vec<String>, String> {
         let if_exists = up.get(2) == Some(&"IF") && up.get(3) == Some(&"EXISTS");
         let name = ident(words.get(if if_exists { 4 } else { 2 }).ok_or("DROP TENANT names no tenant")?)?;
@@ -174,6 +246,7 @@ impl Directory {
             };
         }
         self.save(&tenants)?;
+        self.note_overrides(&tenants);
         Ok(vec![format!("DROP DATABASE \"{name}\"")])
     }
 
@@ -181,20 +254,23 @@ impl Directory {
         let tenants = self.tenants.read().unwrap();
         if tenants.is_empty() {
             return "SELECT CAST(NULL AS TEXT) AS tenant, CAST(NULL AS TEXT) AS owner, CAST(NULL AS BIGINT) AS connections, \
-                    CAST(NULL AS BIGINT) AS max_bytes, CAST(NULL AS BIGINT) AS statement_timeout_ms WHERE 1 = 0"
+                    CAST(NULL AS BIGINT) AS max_bytes, CAST(NULL AS BIGINT) AS statement_timeout_ms, \
+                    CAST(NULL AS TEXT) AS features WHERE 1 = 0"
                 .to_string();
         }
         let n = |v: Option<u64>| v.map_or("CAST(NULL AS BIGINT)".to_string(), |v| v.to_string());
+        let defaults = self.defaults.load(Ordering::Relaxed);
         tenants
             .iter()
             .map(|(name, t)| {
                 format!(
-                    "SELECT '{}' AS tenant, '{}' AS owner, {} AS connections, {} AS max_bytes, {} AS statement_timeout_ms",
+                    "SELECT '{}' AS tenant, '{}' AS owner, {} AS connections, {} AS max_bytes, {} AS statement_timeout_ms, '{}' AS features",
                     name.replace('\'', "''"),
                     t.owner.replace('\'', "''"),
                     n(t.limits.max_connections.map(u64::from)),
                     n(t.limits.max_bytes),
-                    n(t.limits.statement_timeout_ms)
+                    n(t.limits.statement_timeout_ms),
+                    crate::gate::names(t.features.apply(defaults))
                 )
             })
             .collect::<Vec<_>>()
@@ -230,6 +306,53 @@ fn literal_end(t: &str, at: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// Where `keyword` starts in `ALTER TENANT name SET keyword …`: searched
+/// past the name, which may itself contain the keyword.
+fn keyword_after_name(t: &str, words: &[&str], keyword: &str) -> Result<usize, String> {
+    let name_at = t.find(words[2]).ok_or("ALTER TENANT names no tenant")? + words[2].len();
+    let up = t[name_at..].to_ascii_uppercase();
+    up.find(keyword).map(|i| name_at + i).ok_or_else(|| format!("ALTER TENANT name SET {keyword} (…)"))
+}
+
+/// A clause `WORD ( … )` at the start of `s`: the word, what is inside the
+/// parentheses, and what follows them.
+fn clause(s: &str) -> Option<(&str, &str, &str)> {
+    let open = s.find('(')?;
+    let word = s[..open].trim();
+    if word.is_empty() || word.contains(char::is_whitespace) {
+        return None;
+    }
+    let b = s.as_bytes();
+    let (mut depth, mut i, mut quoted) = (0usize, open, false);
+    while i < b.len() {
+        match b[i] {
+            b'\'' => quoted = !quoted,
+            b'(' if !quoted => depth += 1,
+            b')' if !quoted => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((word, &s[open..=i], &s[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `(kv = off, branching = on, roles = default)` into `o`.
+fn parse_features(s: &str, o: &mut Overrides) -> Result<(), String> {
+    let inner = s.trim().strip_prefix('(').and_then(|s| s.strip_suffix(')')).ok_or("FEATURES takes (name = on | off | default, …)")?;
+    for part in inner.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (k, v) = part.split_once('=').ok_or_else(|| format!("{part:?}: write name = on | off | default"))?;
+        let f = crate::gate::feature(k.trim()).ok_or_else(|| crate::gate::unknown_feature(k.trim()))?;
+        let v = v.trim().trim_matches('\'');
+        o.set(f.bit, if v.eq_ignore_ascii_case("default") { None } else { Some(crate::gate::on_off(v)?) });
+    }
+    Ok(())
 }
 
 /// `(connections = 50, storage = '20GB', statement_timeout = '60s')`.
@@ -271,4 +394,66 @@ fn duration_ms(v: &str) -> Result<u64, String> {
         (v.as_str(), 1)
     };
     num.trim().parse::<u64>().map(|n| n * mul).map_err(|_| format!("statement_timeout = {v:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gate::{ALL, BRANCHING, KV, ROLES};
+
+    fn dir() -> (tempfile::TempDir, Directory) {
+        let t = tempfile::tempdir().unwrap();
+        let d = Directory::open(Some(t.path().join("tenants"))).unwrap();
+        (t, d)
+    }
+
+    #[test]
+    fn gate_create_tenant_takes_limits_and_features_in_either_order() {
+        let (_t, d) = dir();
+        let out = d
+            .rewrite("CREATE TENANT acme OWNER acme_admin PASSWORD 'pw ''x'' (LIMITS)' FEATURES (kv = off, branching = on) LIMITS (connections = 5)")
+            .unwrap()
+            .unwrap();
+        assert_eq!(out[0], "CREATE ROLE \"acme_admin\" LOGIN CREATEROLE PASSWORD 'pw ''x'' (LIMITS)'");
+        assert_eq!(d.limits("acme").unwrap().max_connections, Some(5));
+        assert_eq!(d.features("acme").apply(ALL & !BRANCHING), ALL & !KV);
+        assert!(d.has_feature_overrides());
+        assert!(d.rewrite("CREATE TENANT b OWNER o PASSWORD 'p' FEATURES (teleport = on)").unwrap().is_err());
+        assert!(d.rewrite("CREATE TENANT c OWNER o PASSWORD 'p' COLOURS (red)").unwrap().is_err());
+    }
+
+    #[test]
+    fn gate_alter_tenant_features_merges_and_survives_a_reopen() {
+        let (t, d) = dir();
+        d.rewrite("CREATE TENANT features_co OWNER o PASSWORD 'p'").unwrap().unwrap();
+        assert!(!d.has_feature_overrides());
+        // The name holds the keyword: the list is the one after SET.
+        d.rewrite("ALTER TENANT features_co SET FEATURES (kv = off)").unwrap().unwrap();
+        d.rewrite("ALTER TENANT features_co SET FEATURES (roles = off, kv = default)").unwrap().unwrap();
+        assert_eq!(d.features("features_co").apply(ALL), ALL & !ROLES);
+        assert!(d.rewrite("ALTER TENANT nobody SET FEATURES (kv = on)").unwrap().is_err());
+        let again = Directory::open(Some(t.path().join("tenants"))).unwrap();
+        assert_eq!(again.features("features_co").apply(ALL), ALL & !ROLES);
+        assert!(again.has_feature_overrides());
+        again.rewrite("ALTER TENANT features_co SET FEATURES (roles = default)").unwrap().unwrap();
+        assert!(!again.has_feature_overrides(), "no tenant sets one: the gate can stay off the path");
+    }
+
+    #[test]
+    fn gate_tenants_file_without_features_reads() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("tenants");
+        std::fs::write(&p, "acme acme_admin 50 - 60000\n").unwrap();
+        let d = Directory::open(Some(p)).unwrap();
+        assert_eq!(d.limits("acme").unwrap().max_connections, Some(50));
+        assert_eq!(d.features("acme"), Overrides::default());
+    }
+
+    #[test]
+    fn gate_alter_tenant_limits_with_the_keyword_in_the_name() {
+        let (_t, d) = dir();
+        d.rewrite("CREATE TENANT limits_inc OWNER o PASSWORD 'p'").unwrap().unwrap();
+        d.rewrite("ALTER TENANT limits_inc SET LIMITS (connections = 7)").unwrap().unwrap();
+        assert_eq!(d.limits("limits_inc").unwrap().max_connections, Some(7));
+    }
 }

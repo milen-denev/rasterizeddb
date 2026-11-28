@@ -1,0 +1,156 @@
+# The local cloud
+
+RasterizedDB as a hosted service, on one machine. It has one **gateway**
+that every customer logs in to and three **shards** that hold the
+customers' databases. Each customer gets one database on one shard.
+
+This directory is the cluster only. Deciding who is a customer, which
+plan they are on and which shard they go to is a provisioning service's
+job, and that service lives outside this repository. It drives the cluster
+through the enterprise gateway's configuration API, using the per-shard
+tenant, hosting and route calls below.
+
+```
+ customers ──► gateway :6432 (PostgreSQL protocol)          ┐ public network
+                 │  SCRAM + TLS, route: database → shard   │
+                 │  config API :9102, metrics :9101 (loopback only)
+                 ▼  mTLS (rshard)                           ┘
+          shard0   shard1   shard2                          internal network,
+          strict tenant mode, deny-list, features           no way in or out
+```
+
+## Running it
+
+```sh
+cd docker/cloud
+./build.sh                  # the two binaries, built inside Ubuntu 26.04 (minutes, cold)
+docker compose up -d --wait # init (certs, map, secrets) runs once, then shards, then gateway
+# a tenant by hand: made on shard 1, hosted there, routed to it
+./api.sh POST /v1/shards/1/tenants '{"name": "acme", "owner": "acme_admin", "password": "a-long-password",
+                                     "features": {"kv": false}, "limits": {"connections": 20, "storage": "5GB"}}'
+./api.sh PUT '/v1/shards/1/hosted/acme/*'
+./api.sh PUT '/v1/shards/1/routes/acme/*' '{"state": "open"}'
+psql "host=127.0.0.1 port=6432 user=acme_admin dbname=acme sslmode=require"
+./smoke.sh                  # the end-to-end check (starts and removes its own cloud)
+```
+
+`docker compose down` stops the cloud and keeps the data.
+`docker compose down -v` removes all of it, including the certificates and
+secrets, so the next `up` makes a new cluster.
+
+## What a customer gets, and what they don't
+
+- **A database of their own.** `POST /v1/shards/{id}/tenants` runs
+  `CREATE TENANT` on that shard: the database, with the customer's owner
+  role in it. Hosting the whole database there (`acme *`) and routing it
+  (`PUT /v1/shards/1/routes/acme/*`) locks the owner, and every role they make in
+  it, to that shard for every session.
+- **No way out of it.** The shards run strict tenant mode, so a customer
+  cannot see or reach other databases, server settings, storage paths,
+  other sessions, the query log, or the Redis port. The gateway refuses a
+  pinned session the statements it answers itself (`SHOW GATEWAY`,
+  rebalancing, client statistics). It also refuses fan-out and route-key
+  overrides. A login with no route, the operator included, is refused at
+  the gateway.
+- **The deny-list** (`config/shard.conf`, `deny_statement`). These are
+  statements no customer may run, matched on their leading words past
+  comments, `EXPLAIN` and `PREPARE … AS`; `*` stands for any run of words
+  (`COPY * PROGRAM`). A match fails with `42501`. The operator is not held
+  to the list.
+- **Features** (`config/shard.conf`, `feature NAME on|off`). Each shard has
+  its defaults, and each tenant can override them through the API. A
+  statement of a disabled feature fails with `0A000`. A change applies to
+  the tenant's next statement, with no reconnect.
+
+| feature | covers |
+|---|---|
+| `kv` | `KV …` statements |
+| `ledger` | `CREATE LEDGER TABLE`, `ALTER LEDGER` |
+| `vault` | `VAULT …`, `CREATE/ALTER/DROP VAULT`, `ENCRYPTED WITH VAULT` columns |
+| `broker` | `BROKER …` statements |
+| `listen_notify` | `LISTEN`, `UNLISTEN`, `NOTIFY`, `pg_notify()` |
+| `roles` | `CREATE/ALTER/DROP ROLE` or `USER` inside the tenant's database |
+| `branching` | `… BRANCH`, `SHOW BRANCH(ES)` — strict tenant mode refuses these to tenants anyway today (a branch is a database) |
+| `import` | `IMPORT …` — likewise refused by strict tenant mode today |
+
+## Operating it
+
+`api.sh METHOD PATH [JSON]` makes one call to the configuration API. It
+reads the token from the gateway container unless `RDB_CLOUD_TOKEN` is
+set. These are the calls a provisioning service makes:
+
+Everything is under `/v1/shards`:
+
+| call | does |
+|---|---|
+| `GET /v1/shards[/{id}]` | the map (epoch, shards, text), or one shard |
+| `POST /v1/shards` | `{"id", "address", "standbys"?}`: a shard added, owning nothing yet (start it with the map text the call returns) |
+| `PATCH /v1/shards/{id}` | `{"address"?, "standbys"?}` |
+| `DELETE /v1/shards/{id}` | only once it owns no range and no route points at it |
+| `GET /v1/shards/{id}/tenants[/{name}]` | a shard's tenants: owner, limits, features in force |
+| `POST /v1/shards/{id}/tenants` | `{"name", "owner", "password", "limits"?, "features"?}`: `CREATE TENANT` |
+| `PATCH /v1/shards/{id}/tenants/{name}` | `{"features": {"kv": false, "roles": null}}` (`null` is the shard's default), `{"limits": {…}}` (replaces them all); live at the tenant's next statement |
+| `DELETE /v1/shards/{id}/tenants/{name}` | `DROP TENANT`: the database and its data |
+| `PUT`, `DELETE /v1/shards/{id}/hosted/{db}/{role}` | whether the shard admits pinned sessions of that login (`*`: every role of `db`) |
+| `GET /v1/shards/{id}/routes` | the routes to the shard, each with its state, sessions and sessions in a transaction |
+| `PUT /v1/shards/{id}/routes/{db}/{role}` | `{"state": "open" \| "paused", "drain_secs"?: N}`: where the gateway sends that login |
+| `DELETE /v1/shards/{id}/routes/{db}/{role}` | removes the route |
+
+**Editing one thing slows nothing else.**
+- *A map edit* (adding a shard, changing an address) is installed on
+  every shard and then on the gateway, one epoch up. Editors take turns,
+  but sessions never wait on them. A tenant's session does not even see
+  the epoch change: a database its shard holds whole (`db *`) is outside
+  the range map altogether, so its tables are never range-checked, its
+  statements are never refused for a map epoch, and they are never fanned
+  out.
+- *A route edit* touches that route only. While a route is `paused`, its
+  new logins wait (`route_pause_wait_secs`, 30) instead of failing, and
+  its open sessions end once idle: each first finishes the transaction it
+  is in. With `drain_secs` the call waits until the route has no session
+  left and says so (`drained`). Every other tenant goes on as before.
+- *Features and limits* (`PATCH …/tenants/{name}`) apply at the tenant's
+  next statement, with no reconnect.
+
+The order matters. To make a customer: create the tenant, then host it,
+then open its route, so no login reaches a shard that does not hold it
+yet. To move one: pause its route with `drain_secs`, move the data, then
+open the route on the new shard. To remove one: pause and drain, drop the
+tenant, unhost it, and delete the route.
+
+The operator reaches a shard directly, as `rasterized` in `postgres`, from
+the internal network. The password is in the `state` volume:
+
+```sh
+pw=$(docker compose exec -T gateway cat /state/secrets/operator_password)
+docker run --rm -it --network rdb-cloud_shards -e PGPASSWORD="$pw" postgres:17 \
+  psql -h shard1 -U rasterized -d postgres -c 'SHOW TENANTS'
+```
+
+## Knobs
+
+| env | default | |
+|---|---|---|
+| `RDB_CLOUD_BIND` | `127.0.0.1` | where the gateway's client ports are published (`0.0.0.0` to offer them) |
+| `RDB_CLOUD_PG_PORT` | `6432` | |
+| `RDB_CLOUD_API_PORT`, `RDB_CLOUD_METRICS_PORT` | `9102`, `9101` | always on loopback |
+| `RDB_CLOUD_LOG` | `warn` | log level of every service |
+| `PROFILE`, `JOBS` (build.sh) | `dev_opt3`, `6` | `PROFILE=release` for what ships |
+
+## Not here yet
+
+- **Native protocol through the gateway.** The gateway's native front end
+  takes only `auth = trust` with one fixed role (there is no native SCRAM
+  yet), so customers connect with the PostgreSQL protocol only.
+
+- **Secrets share one volume.** Every container mounts `state`, so a shard
+  could read the gateway's key and the API token. In production each
+  service gets only its own files (Docker secrets or a vault).
+- **One replica per shard.** There is no Raft group or standby, so a shard
+  that goes down takes its customers with it.
+- **Adding a shard** means a new map. `init` makes the map once;
+  `rdb-shard split` is the online path (docs/sharding-plan.md).
+- **Moving a customer's data.** Pausing a route, draining it and opening
+  it on another shard all work, and only that customer waits. The copy of
+  a whole database between shards (`MOVE TENANT`) is not built yet, so a
+  move today needs a dump and restore while the route is paused.

@@ -55,6 +55,8 @@ the file. A dash in a key means the same as an underscore.
 | `retries` | `3` | How many times a before-effect refusal is retried. |
 | `session_pool` | `0` (off) | How many idle shard sessions each core keeps for its next clients (below). |
 | `session_pool_idle_secs` | `30` | How long an idle shard session is kept before it is closed. |
+| `route_pause_wait_secs` | `30` | Per-user shards: how long a login of a paused route (`PUT /v1/shards/{id}/routes/…` `{"state": "paused"}`) waits for it to open before it gets `57P03`. Only that route's logins wait. |
+| `api_shard_role`, `api_shard_database` | `rasterized`, `postgres` | Who the configuration API runs its shard statements as (`SHARD MAP INSTALL` for `/v1/shards` edits): a superuser of the shards' operator database. |
 
 ### Upgrading without downtime
 

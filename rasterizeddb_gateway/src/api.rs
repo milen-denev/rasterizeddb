@@ -13,14 +13,24 @@
 //! |---|---|---|
 //! | GET | `/v1/health` | `{"ok": true}` |
 //! | GET | `/v1/gateway` | `SHOW GATEWAY`'s rows as an object |
-//! | GET | `/v1/map` | the shard map (epoch, shards, text) |
+//! | GET | `/v1/shards[/{id}]` | the shard map (epoch, shards, text), or one shard |
+//! | POST | `/v1/shards` | `{"id", "address", "standbys"?}`: a shard added, owning nothing yet |
+//! | PATCH | `/v1/shards/{id}` | `{"address"?, "standbys"?}`: where a shard is reached |
+//! | DELETE | `/v1/shards/{id}` | a shard that owns no range (and, with the enterprise gateway, holds no routed tenant) leaves the map |
 //! | GET | `/v1/settings` | the settings stored here |
 //! | PUT | `/v1/settings/{key}` | `{"value": "…"}`: checked as a config line, stored; applied at the next start |
 //! | DELETE | `/v1/settings/{key}` | forgets a stored setting |
 //! | GET | `/v1/audit?limit=N` | the latest changes |
 //!
-//! A hook crate adds its own paths ([`ApiExtension`]); the enterprise gateway
-//! adds user routes and customers.
+//! A map edit is published one epoch up on every shard, then here and in
+//! the map file. Editors take turns; sessions never wait for one. A
+//! session pinned to a database its shard holds whole does not see the
+//! epoch move at all, and a range-routed one is refused once before effect
+//! and retried.
+//!
+//! A hook crate adds its own paths under the same `/v1/shards/{id}`
+//! ([`ApiExtension`]): the enterprise gateway's tenants, hosting and
+//! routes.
 //!
 //! Stored settings are applied over the config file at start: what the API
 //! set is what the gateway runs with.
@@ -33,6 +43,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::state::Shared;
+use rasterizeddb_router::shard_map::ShardMap;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -61,6 +72,11 @@ pub trait ApiExtension: Send + Sync {
     /// extension that keeps more in it (the embedded engine is one per
     /// process, so it must not open one of its own).
     fn store_ready(&self, _store: Arc<rasterizeddb_client::Client>, _rt: tokio::runtime::Handle) {}
+    /// Whether shard `id` may leave the map (`DELETE /v1/shards/{id}`):
+    /// `Err` with why not (a tenant still routed there).
+    fn may_remove_shard<'a>(&'a self, _ctx: &'a ApiContext, _id: u32) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// A string as an SQL literal.
@@ -255,14 +271,52 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
             let rows = crate::admin::show_gateway(&ctx.shared);
             (200, Value::Object(rows.into_iter().map(|(k, v)| (k, Value::String(v))).collect()))
         }
-        ("GET", ["v1", "map"]) => {
+        ("GET", ["v1", "shards"]) => (200, map_json(&ctx.shared.map.get())),
+        ("GET", ["v1", "shards", id]) => {
             let map = ctx.shared.map.get();
-            let shards: Vec<Value> = map
-                .shards()
-                .iter()
-                .map(|s| json!({ "id": s.id, "address": s.addr, "standbys": s.standbys, "ranges": map.ranges_of(s.id).len() }))
-                .collect();
-            (200, json!({ "epoch": map.epoch(), "cluster_id": format!("{:032x}", map.cluster_id()), "shards": shards, "text": map.to_text() }))
+            match id.parse::<u32>().ok().and_then(|id| map.shard(id)) {
+                Some(s) => (200, shard_json(&map, s)),
+                None => (404, json!({ "error": format!("shard {id} is not in the map") })),
+            }
+        }
+        ("POST", ["v1", "shards"]) => {
+            let Some(id) = body.get("id").and_then(Value::as_u64).and_then(|i| u32::try_from(i).ok()) else {
+                return (400, json!({ "error": "the body is {\"id\", \"address\", \"standbys\"?}" }));
+            };
+            let info = match shard_info(id, &body, None) {
+                Ok(i) => i,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            edit_map(ctx, |m| m.with_shard(info.clone()), Some(id)).await
+        }
+        ("PATCH", ["v1", "shards", id]) => {
+            let Ok(id) = id.parse::<u32>() else { return (400, json!({ "error": format!("{id:?} is not a shard id") })) };
+            let map = ctx.shared.map.get();
+            let Some(cur) = map.shard(id).cloned() else { return (404, json!({ "error": format!("shard {id} is not in the map") })) };
+            let info = match shard_info(id, &body, Some(&cur)) {
+                Ok(i) => i,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            if info == cur {
+                return (200, map_json(&map));
+            }
+            edit_map(ctx, |m| m.with_shard_info(info.clone()), None).await
+        }
+        ("DELETE", ["v1", "shards", id]) => {
+            let Ok(id) = id.parse::<u32>() else { return (400, json!({ "error": format!("{id:?} is not a shard id") })) };
+            let map = ctx.shared.map.get();
+            if map.shard(id).is_none() {
+                return (404, json!({ "error": format!("shard {id} is not in the map") }));
+            }
+            if !map.ranges_of(id).is_empty() {
+                return (409, json!({ "error": format!("shard {id} still owns {} range(s): move them first (rebalance)", map.ranges_of(id).len()) }));
+            }
+            if let Some(ext) = ext
+                && let Err(e) = ext.may_remove_shard(ctx, id).await
+            {
+                return (409, json!({ "error": e }));
+            }
+            edit_map(ctx, |m| m.without_shard(id), None).await
         }
         ("GET", ["v1", "settings"]) => match stored_settings(&ctx.store).await {
             Ok(s) => (200, json!({ "settings": s.into_iter().map(|(k, v)| json!({ "name": k, "value": v })).collect::<Vec<_>>(), "applied": "at the next start" })),
@@ -347,10 +401,25 @@ pub fn read_token(path: &std::path::Path) -> Result<[u8; 32], String> {
 /// a session of its own over the gateway's mTLS link: for an extension that
 /// provisions (a customer's database and role). The first error stops it.
 pub async fn shard_statements(shared: &Shared, shard: u32, database: &str, role: &str, statements: &[String]) -> Result<(), String> {
+    shard_query(shared, shard, database, role, statements).await.map(|_| ())
+}
+
+/// A result's column names and its rows, as text.
+pub type Rows = (Vec<String>, Vec<Vec<Option<String>>>);
+
+/// [`shard_statements`], keeping the rows of the last statement that
+/// returned any (text format).
+pub async fn shard_query(shared: &Shared, shard: u32, database: &str, role: &str, statements: &[String]) -> Result<Rows, String> {
+    let addr = shared.map.get().shard(shard).map(|s| s.addr.clone()).ok_or_else(|| format!("shard {shard} is not in the map"))?;
+    shard_query_at(shared, shard, &addr, database, role, statements).await
+}
+
+/// [`shard_query`] at an address (a shard the gateway's map may not list
+/// yet), its statements at the map epoch the shard answers Hello with.
+pub async fn shard_query_at(shared: &Shared, shard: u32, addr: &str, database: &str, role: &str, statements: &[String]) -> Result<Rows, String> {
     use rasterizeddb_router::rshard::{Request, Response};
     let map = shared.map.get();
-    let info = map.shard(shard).ok_or_else(|| format!("shard {shard} is not in the map"))?;
-    let client = crate::core::build_client(shared, &info.addr)?;
+    let client = crate::core::build_client(shared, addr)?;
     client.connect().await.map_err(|e| format!("shard {shard}: {e}"))?;
     let call = |req: Vec<u8>| {
         let client = &client;
@@ -362,11 +431,11 @@ pub async fn shard_statements(shared: &Shared, shard: u32, database: &str, role:
         map_epoch: map.epoch(),
         map_digest: map.digest(),
     };
-    match call(hello.encode()).await? {
-        Response::HelloOk { .. } => {}
+    let epoch = match call(hello.encode()).await? {
+        Response::HelloOk { map_epoch, .. } => map_epoch,
         Response::Refused(r) => return Err(format!("shard {shard}: {}", r.message)),
         other => return Err(format!("shard {shard} answered Hello with kind {:#04x}", other.kind())),
-    }
+    };
     let session = u64::from_le_bytes(sha256(format!("{database}/{role}/{:?}", std::time::Instant::now()).as_bytes())[..8].try_into().unwrap());
     let open = Request::OpenSession {
         session,
@@ -381,18 +450,27 @@ pub async fn shard_statements(shared: &Shared, shard: u32, database: &str, role:
         Response::Refused(r) => return Err(format!("shard {shard}: {}", r.message)),
         other => return Err(format!("shard {shard} answered OpenSession with kind {:#04x}", other.kind())),
     }
-    let mut result = Ok(());
+    let mut result: Result<Rows, String> = Ok((Vec::new(), Vec::new()));
     'statements: for sql in statements {
         let mut q = vec![b'Q'];
         q.extend_from_slice(&((sql.len() + 5) as i32).to_be_bytes());
         q.extend_from_slice(sql.as_bytes());
         q.push(0);
         let mut req = Vec::new();
-        Request::encode_pg(&mut req, session, map.epoch(), &q);
+        Request::encode_pg(&mut req, session, epoch, &q);
         let mut reply = call(req).await;
         loop {
             match reply {
                 Ok(Response::PgReply { more, bytes, .. }) => {
+                    if let Ok(rows) = result.as_mut() {
+                        for (t, m) in crate::pg::messages(&bytes) {
+                            match t {
+                                b'T' => *rows = (row_names(m), Vec::new()),
+                                b'D' => rows.1.push(row_cells(m)),
+                                _ => {}
+                            }
+                        }
+                    }
                     if let Some((_, m)) = crate::pg::messages(&bytes).find(|(t, _)| *t == b'E') {
                         result = Err(format!(
                             "shard {shard}: {}: {}",
@@ -423,4 +501,117 @@ pub async fn shard_statements(shared: &Shared, shard: u32, database: &str, role:
     }
     let _ = call(Request::CloseSession { session }.encode()).await;
     result
+}
+
+/// A RowDescription's column names.
+fn row_names(msg: &[u8]) -> Vec<String> {
+    let b = crate::pg::body(msg);
+    let n = b.get(0..2).map_or(0, |x| i16::from_be_bytes([x[0], x[1]]).max(0) as usize);
+    let mut rest = b.get(2..).unwrap_or(&[]);
+    let mut names = Vec::with_capacity(n);
+    for _ in 0..n {
+        let Some((name, after)) = crate::pg::cstr(rest) else { break };
+        names.push(name.to_string());
+        rest = after.get(18..).unwrap_or(&[]);
+    }
+    names
+}
+
+/// A DataRow's cells, as text.
+fn row_cells(msg: &[u8]) -> Vec<Option<String>> {
+    let b = crate::pg::body(msg);
+    let n = b.get(0..2).map_or(0, |x| i16::from_be_bytes([x[0], x[1]]).max(0) as usize);
+    let mut at = 2usize;
+    let mut cells = Vec::with_capacity(n);
+    for _ in 0..n {
+        let Some(len) = b.get(at..at + 4).map(|x| i32::from_be_bytes([x[0], x[1], x[2], x[3]])) else { break };
+        at += 4;
+        if len < 0 {
+            cells.push(None);
+            continue;
+        }
+        let end = at + len as usize;
+        cells.push(b.get(at..end).map(|v| String::from_utf8_lossy(v).into_owned()));
+        at = end;
+    }
+    cells
+}
+
+/// The map as the API shows it.
+fn map_json(map: &ShardMap) -> Value {
+    let shards: Vec<Value> = map.shards().iter().map(|s| shard_json(map, s)).collect();
+    json!({ "epoch": map.epoch(), "cluster_id": format!("{:032x}", map.cluster_id()), "shards": shards, "text": map.to_text() })
+}
+
+fn shard_json(map: &ShardMap, s: &rasterizeddb_router::shard_map::ShardInfo) -> Value {
+    json!({ "id": s.id, "address": s.addr, "standbys": s.standbys, "ranges": map.ranges_of(s.id).len() })
+}
+
+/// A shard's entry from a request body (`address`, `standbys`), over `cur`.
+fn shard_info(
+    id: u32,
+    body: &Value,
+    cur: Option<&rasterizeddb_router::shard_map::ShardInfo>,
+) -> Result<rasterizeddb_router::shard_map::ShardInfo, String> {
+    let addr = match body.get("address") {
+        Some(Value::String(a)) => a.clone(),
+        Some(_) => return Err("address is host:port".to_string()),
+        None => cur.map(|c| c.addr.clone()).ok_or("the body names the shard's address")?,
+    };
+    let standbys = match body.get("standbys") {
+        Some(Value::Array(list)) => list.iter().map(|v| v.as_str().map(str::to_string).ok_or("standbys are host:port strings")).collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err("standbys is a list of host:port".to_string()),
+        None => cur.map(|c| c.standbys.clone()).unwrap_or_default(),
+    };
+    for a in std::iter::once(&addr).chain(&standbys) {
+        if a.is_empty() || a.contains(char::is_whitespace) || !a.contains(':') {
+            return Err(format!("{a:?} is not host:port"));
+        }
+    }
+    Ok(rasterizeddb_router::shard_map::ShardInfo { id, addr, standbys })
+}
+
+/// Map edits, one at a time. Only editors wait on this: sessions read the
+/// map through `MapHolder` and never take it.
+static MAP_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Publishes the map `edit` makes of the current one, one epoch up: on every
+/// shard it lists (and `also`, a shard being added, best effort), then here,
+/// and in the map file. A session pinned to a database its shard holds
+/// whole never sees the epoch move; a range-routed one is refused once,
+/// before effect, and retried at the new epoch.
+async fn edit_map(ctx: &ApiContext, edit: impl Fn(&ShardMap) -> Result<ShardMap, String>, also: Option<u32>) -> Reply {
+    let _one = MAP_EDIT.lock().await;
+    let cur = ctx.shared.map.get();
+    let next = match edit(&cur) {
+        Ok(m) => m,
+        Err(e) => return (400, json!({ "error": e })),
+    };
+    let text = next.to_text();
+    let install = format!("SHARD MAP INSTALL {}", sql_text(&text));
+    let cfg = &ctx.shared.cfg;
+    let mut failed = Vec::new();
+    let mut installed = Vec::new();
+    for s in next.shards() {
+        match shard_query_at(&ctx.shared, s.id, &s.addr, &cfg.api_shard_database, &cfg.api_shard_role, std::slice::from_ref(&install)).await {
+            Ok(_) => installed.push(s.id),
+            Err(e) if Some(s.id) == also => log::warn!("shard {} took no map yet (start it with this map): {e}", s.id),
+            Err(e) => failed.push(json!({ "shard": s.id, "error": e })),
+        }
+    }
+    if !failed.is_empty() {
+        // The shards that took it move the gateway on when it next talks to
+        // them (R7); a rerun installs it on the rest.
+        return (502, json!({ "error": "the map was not installed on every shard: run the edit again", "epoch": next.epoch(), "installed": installed, "failed": failed }));
+    }
+    if let Some(path) = &cfg.map_file {
+        let tmp = format!("{path}.tmp");
+        if let Err(e) = std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, path)) {
+            return (500, json!({ "error": format!("the shards are at epoch {}, but {path} was not written: {e}", next.epoch()) }));
+        }
+    }
+    if let Err(e) = ctx.shared.map.install(next.clone()) {
+        return (500, json!({ "error": e }));
+    }
+    (200, map_json(&next))
 }

@@ -4,6 +4,9 @@
 //! - `--user-routes FILE` (and `--user-routes-require`): per-user shards
 //!   (G11). The file is reread within five seconds of a change; each role's
 //!   next login sees it.
+//! - `--api-operator-database NAME` (`postgres`): the shards' operator
+//!   database, where the configuration API's tenant and hosting statements
+//!   run.
 //! - `--client-stats off` turns the per-client statistics off (on by
 //!   default when built with `client_stats`); `--client-stats-roles r1,r2`
 //!   names the roles that may read them; `--client-stats-max-clients N`
@@ -24,6 +27,7 @@ fn main() {
     let mut max_clients: usize = 4096;
     let mut stats_dir: Option<String> = None;
     let mut shard_role = "rasterized".to_string();
+    let mut operator_database = "postgres".to_string();
     let mut flush_secs: u64 = 60;
     let mut retention_hours: u64 = 168;
     let mut rest = Vec::new();
@@ -53,6 +57,7 @@ fn main() {
             "--client-stats-dir" => stats_dir = args.next(),
             "--client-stats-flush-secs" => flush_secs = num("--client-stats-flush-secs", args.next()).max(1),
             "--client-stats-retention-hours" => retention_hours = num("--client-stats-retention-hours", args.next()).max(1),
+            "--api-operator-database" => operator_database = args.next().unwrap_or_else(|| fail("--api-operator-database takes a name".into())),
             "--api-shard-role" => shard_role = args.next().unwrap_or_else(|| fail("--api-shard-role takes a role".into())),
             _ => rest.push(a),
         }
@@ -109,6 +114,7 @@ fn main() {
     if let Some(routes) = routes.clone().filter(|_| cfg.config_dir.is_some()) {
         hooks.api = Some(Arc::new(rasterizeddb_gateway_enterprise::api::EnterpriseApi {
             routes,
+            operator_database,
             shard_role,
             #[cfg(feature = "client_stats")]
             stats: stats_handle,

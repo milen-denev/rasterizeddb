@@ -8943,6 +8943,25 @@ where
     if let Some((code, message)) = catalogue_guard(state, stmt) {
         return fail_statement(state, stream, code, &message).await;
     }
+    // The operator's deny-list and the features off for this database
+    // (licensed hook; nothing is checked by default), before anything else
+    // answers the statement (COPY, PREPARE, the privilege gate), so a
+    // refused statement is refused the same way whatever would have
+    // handled it. The engine's own statements (view and trigger
+    // catalogues, dumps) are not the session's, and are not held to it.
+    if !state.view_internal && !state.system_catalog && !state.system_statement {
+        let ctx = crate::core::policy_hooks::SessionContext {
+            role: &state.principal.name,
+            database: &database.name,
+            protocol: "pgwire",
+            superuser: state.principal.superuser,
+        };
+        if let Err(e) = crate::core::policy_hooks::check_statement(&ctx, stmt) {
+            let (code, message) = crate::core::policy_hooks::refusal_parts(&e);
+            let code = code.to_string();
+            return fail_statement(state, stream, &code, message).await;
+        }
+    }
     // sqlx's query for where a result's columns come from, answered from the
     // tables with the record array it reads (`column_origins`), as written:
     // the passes below make its `VALUES` list a derived table.

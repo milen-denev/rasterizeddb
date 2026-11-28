@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# The local cloud end to end: starts it, provisions two tenants through the
+# gateway's API (tenant on its shard, hosted there, routed to it: what a
+# provisioning service does), and checks what a hosted service promises
+# them. Needs psql, curl and
+# jq on the host, the postgres:17 image (for the operator's look at the
+# shards), and the binaries from ./build.sh.
+#
+#   ./smoke.sh            start, check, then `docker compose down -v`
+#   SMOKE_KEEP=1 ./smoke.sh   leave the cloud running afterwards
+set -uo pipefail
+cd "$(dirname "$0")"
+port=${RDB_CLOUD_PG_PORT:-6432}
+pass=0
+fail=0
+check() { # name, then a command that must succeed
+  local name=$1; shift
+  if "$@" >/tmp/rdb-cloud-smoke.out 2>&1; then
+    pass=$((pass + 1)); echo "PASS  $name"
+  else
+    fail=$((fail + 1)); echo "FAIL  $name"; sed 's/^/        /' /tmp/rdb-cloud-smoke.out | head -8
+  fi
+}
+# psql as a customer, through the gateway: $1 role, $2 password, $3 database.
+as() {
+  PGPASSWORD=$2 psql "host=127.0.0.1 port=$port user=$1 dbname=$3 sslmode=require connect_timeout=10" \
+    -X -At -v ON_ERROR_STOP=1 -c "$4"
+}
+# Must fail, with this text in the error.
+refused() {
+  local out
+  if out=$(as "$1" "$2" "$3" "$4" 2>&1); then echo "ran: $out"; return 1; fi
+  grep -q -- "$5" <<<"$out" || { echo "refused otherwise: $out"; return 1; }
+}
+# The operator on a shard directly (the internal network), as `rasterized`.
+on_shard() {
+  docker run --rm --network rdb-cloud_shards -e PGPASSWORD="$OPERATOR_PW" postgres:17 \
+    psql "host=shard$1 port=5432 user=rasterized dbname=$2 connect_timeout=10" -X -At -v ON_ERROR_STOP=1 -c "$3"
+}
+api() { ./api.sh "$@"; }
+# A tenant: made on its shard, hosted there for every role, routed to it.
+provision() { # db owner password shard [features-json]
+  local features=${5:-}
+  [ -n "$features" ] || features='{}'
+  local body="{\"name\": \"$1\", \"owner\": \"$2\", \"password\": \"$3\", \"features\": $features, \"limits\": {\"connections\": 20, \"statement_timeout\": \"30s\"}}"
+  api POST "/v1/shards/$4/tenants" "$body" && api PUT "/v1/shards/$4/hosted/$1/*" && api PUT "/v1/shards/$4/routes/$1/*" '{"state": "open"}'
+}
+# A session in the background whose statements run 2 s apart; all it
+# prints (rows and errors) goes to $4.
+slow_session() { # role password database out statements...
+  local role=$1 pw=$2 db=$3 out=$4; shift 4
+  ( for st in "$@"; do echo "$st"; sleep 2; done ) |
+    PGPASSWORD=$pw psql "host=127.0.0.1 port=$port user=$role dbname=$db sslmode=require connect_timeout=10" -X -At >"$out" 2>&1 &
+}
+cleanup() {
+  if [ -z "${SMOKE_KEEP:-}" ]; then docker compose down -v --remove-orphans >/dev/null 2>&1; fi
+}
+trap cleanup EXIT
+
+for b in rasterizeddb_core_enterprise rasterizeddb_gateway_enterprise; do
+  [ -x "bin/$b" ] || { echo "bin/$b is missing: run ./build.sh first"; exit 2; }
+done
+docker compose down -v --remove-orphans >/dev/null 2>&1
+echo "starting the local cloud…"
+docker compose up -d --build --wait --quiet-pull >/dev/null || { docker compose logs --tail 40; exit 1; }
+OPERATOR_PW=$(docker compose exec -T gateway cat /state/secrets/operator_password)
+
+A=acme_admin; APW=acme-password-123
+G=globex_admin; GPW=globex-password-123
+
+# --- provisioning ---------------------------------------------------------
+check "API: health" api GET /v1/health
+check "API: tenant acme on shard 1, kv off" provision acme $A $APW 1 '{"kv": false}'
+check "API: tenant globex on shard 2" provision globex $G $GPW 2
+check "API: a second acme on shard 1 is refused" bash -c "! ./api.sh POST /v1/shards/1/tenants '{\"name\": \"acme\", \"owner\": \"x\", \"password\": \"$APW\"}'"
+check "API: a tenant on a shard not in the map is refused" bash -c "! ./api.sh GET /v1/shards/9/tenants"
+check "API: shard 1 lists acme with its limits, without kv" bash -c \
+  "./api.sh GET /v1/shards/1/tenants | jq -e '.tenants | map(select(.database==\"acme\" and .connections==20 and (.features|index(\"kv\")|not))) | length == 1'"
+check "API: shard 2 lists globex only" bash -c "./api.sh GET /v1/shards/2/tenants | jq -e '[.tenants[].database] == [\"globex\"]'"
+check "API: shard 1's routes are acme's database, open" bash -c "./api.sh GET /v1/shards/1/routes | jq -e '.routes == [.routes[] | select(.database==\"acme\" and .role==\"*\" and .state==\"open\")] and (.routes|length) == 1'"
+check "API: the map lists three shards" bash -c "./api.sh GET /v1/shards | jq -e '.shards | length == 3'"
+
+# --- a customer's own database ----------------------------------------------
+check "acme logs in through the gateway (TLS + SCRAM)" as $A $APW acme "SELECT 1"
+check "acme makes a table and reads it back" bash -c \
+  "$(declare -f as); port=$port; as $A $APW acme 'CREATE TABLE notes (id INT PRIMARY KEY, body TEXT)' && as $A $APW acme \"INSERT INTO notes VALUES (1, 'hi')\" && [ \"\$(as $A $APW acme 'SELECT body FROM notes')\" = hi ]"
+check "acme's own hash-partitioned table takes every key (no cluster range is a tenant's)" bash -c \
+  "$(declare -f as); port=$port; as $A $APW acme 'CREATE TABLE ev (id INT PRIMARY KEY, v TEXT NOT NULL) PARTITION BY HASH (id)' && as $A $APW acme \"INSERT INTO ev VALUES (1, 'v1'),(2, 'v2'),(3, 'v3'),(4, 'v4'),(5, 'v5'),(6, 'v6'),(7, 'v7'),(8, 'v8'),(9, 'v9'),(10, 'v10'),(11, 'v11'),(12, 'v12'),(13, 'v13'),(14, 'v14'),(15, 'v15'),(16, 'v16'),(17, 'v17'),(18, 'v18'),(19, 'v19'),(20, 'v20'),(21, 'v21'),(22, 'v22'),(23, 'v23'),(24, 'v24'),(25, 'v25'),(26, 'v26'),(27, 'v27'),(28, 'v28'),(29, 'v29'),(30, 'v30'),(31, 'v31'),(32, 'v32'),(33, 'v33'),(34, 'v34'),(35, 'v35'),(36, 'v36'),(37, 'v37'),(38, 'v38'),(39, 'v39'),(40, 'v40'),(41, 'v41'),(42, 'v42'),(43, 'v43'),(44, 'v44'),(45, 'v45'),(46, 'v46'),(47, 'v47'),(48, 'v48'),(49, 'v49'),(50, 'v50'),(51, 'v51'),(52, 'v52'),(53, 'v53'),(54, 'v54'),(55, 'v55'),(56, 'v56'),(57, 'v57'),(58, 'v58'),(59, 'v59'),(60, 'v60'),(61, 'v61'),(62, 'v62'),(63, 'v63'),(64, 'v64'),(65, 'v65'),(66, 'v66'),(67, 'v67'),(68, 'v68'),(69, 'v69'),(70, 'v70'),(71, 'v71'),(72, 'v72'),(73, 'v73'),(74, 'v74'),(75, 'v75'),(76, 'v76'),(77, 'v77'),(78, 'v78'),(79, 'v79'),(80, 'v80'),(81, 'v81'),(82, 'v82'),(83, 'v83'),(84, 'v84'),(85, 'v85'),(86, 'v86'),(87, 'v87'),(88, 'v88'),(89, 'v89'),(90, 'v90'),(91, 'v91'),(92, 'v92'),(93, 'v93'),(94, 'v94'),(95, 'v95'),(96, 'v96'),(97, 'v97'),(98, 'v98'),(99, 'v99'),(100, 'v100'),(101, 'v101'),(102, 'v102'),(103, 'v103'),(104, 'v104'),(105, 'v105'),(106, 'v106'),(107, 'v107'),(108, 'v108'),(109, 'v109'),(110, 'v110'),(111, 'v111'),(112, 'v112'),(113, 'v113'),(114, 'v114'),(115, 'v115'),(116, 'v116'),(117, 'v117'),(118, 'v118'),(119, 'v119'),(120, 'v120'),(121, 'v121'),(122, 'v122'),(123, 'v123'),(124, 'v124'),(125, 'v125'),(126, 'v126'),(127, 'v127'),(128, 'v128'),(129, 'v129'),(130, 'v130'),(131, 'v131'),(132, 'v132'),(133, 'v133'),(134, 'v134'),(135, 'v135'),(136, 'v136'),(137, 'v137'),(138, 'v138'),(139, 'v139'),(140, 'v140'),(141, 'v141'),(142, 'v142'),(143, 'v143'),(144, 'v144'),(145, 'v145'),(146, 'v146'),(147, 'v147'),(148, 'v148'),(149, 'v149'),(150, 'v150'),(151, 'v151'),(152, 'v152'),(153, 'v153'),(154, 'v154'),(155, 'v155'),(156, 'v156'),(157, 'v157'),(158, 'v158'),(159, 'v159'),(160, 'v160'),(161, 'v161'),(162, 'v162'),(163, 'v163'),(164, 'v164'),(165, 'v165'),(166, 'v166'),(167, 'v167'),(168, 'v168'),(169, 'v169'),(170, 'v170'),(171, 'v171'),(172, 'v172'),(173, 'v173'),(174, 'v174'),(175, 'v175'),(176, 'v176'),(177, 'v177'),(178, 'v178'),(179, 'v179'),(180, 'v180'),(181, 'v181'),(182, 'v182'),(183, 'v183'),(184, 'v184'),(185, 'v185'),(186, 'v186'),(187, 'v187'),(188, 'v188'),(189, 'v189'),(190, 'v190'),(191, 'v191'),(192, 'v192'),(193, 'v193'),(194, 'v194'),(195, 'v195'),(196, 'v196'),(197, 'v197'),(198, 'v198'),(199, 'v199'),(200, 'v200')\" && [ \"\$(as $A $APW acme 'SELECT count(*) FROM ev')\" = 200 ] && [ \"\$(as $A $APW acme 'SELECT v FROM ev WHERE id = 177')\" = v177 ]"
+check "the table is on shard 1" bash -c "[ \"\$($(declare -f on_shard); OPERATOR_PW='$OPERATOR_PW' on_shard 1 acme 'SELECT count(*) FROM notes')\" = 1 ]"
+check "shard 0 has no database acme" bash -c "! ($(declare -f on_shard); OPERATOR_PW='$OPERATOR_PW' on_shard 0 acme 'SELECT 1')"
+
+# --- isolation -------------------------------------------------------------
+check "acme's owner cannot log in to globex" bash -c "! ($(declare -f as); port=$port; as $A $APW globex 'SELECT 1')"
+check "acme does not see globex in pg_database" bash -c \
+  "$(declare -f as); port=$port; ! as $A $APW acme 'SELECT datname FROM pg_database' | grep -qx globex"
+check "an unrouted login (the operator) is refused at the gateway" bash -c "! ($(declare -f as); port=$port; as rasterized '$OPERATOR_PW' postgres 'SELECT 1')"
+check "SHOW GATEWAY is the operator's" refused $A $APW acme "SHOW GATEWAY" "operator"
+check "rdb.route_key cannot be set" refused $A $APW acme "SET rdb.route_key = '1'" "locked to its shard"
+
+# --- the deny-list -----------------------------------------------------------
+check "deny: CREATE DATABASE" refused $A $APW acme "CREATE DATABASE other" "not allowed"
+check "deny: behind a comment and EXPLAIN" refused $A $APW acme "/* x */ explain analyze create database other" "not allowed"
+check "deny: COPY … PROGRAM" refused $A $APW acme "COPY notes TO PROGRAM 'id'" "not allowed"
+check "deny: making a superuser" refused $A $APW acme "ALTER ROLE $A SUPERUSER" "not allowed"
+check "deny: SET CONFIG" refused $A $APW acme "SET CONFIG max_connections = 1" "not allowed"
+check "deny: SHOW TENANTS" refused $A $APW acme "SHOW TENANTS" "not allowed"
+check "deny: pg_terminate_backend" refused $A $APW acme "SELECT pg_terminate_backend(1)" "not allowed"
+
+# --- features, per tenant ----------------------------------------------------
+check "feature: kv off for acme" refused $A $APW acme "KV SET k 1" "kv feature"
+check "feature: kv on for globex (the shard's default)" as $G $GPW globex "KV SET k 1"
+check "feature: kv on for acme, live at its next statement" api PATCH /v1/shards/1/tenants/acme '{"features": {"kv": true}}'
+check "  ...acme now runs KV" as $A $APW acme "KV SET k 1"
+check "feature: roles on: acme makes an app role" as $A $APW acme "CREATE ROLE acme_app LOGIN PASSWORD 'acme-app-password-1'"
+check "  ...which logs in through the gateway, locked to acme's shard" bash -c \
+  "$(declare -f as); port=$port; as $A $APW acme 'GRANT SELECT ON notes TO acme_app' && [ \"\$(as acme_app acme-app-password-1 acme 'SELECT body FROM notes')\" = hi ]"
+check "  ...and cannot use SHOW GATEWAY either" refused acme_app acme-app-password-1 acme "SHOW GATEWAY" "operator"
+check "feature: roles off for acme" api PATCH /v1/shards/1/tenants/acme '{"features": {"roles": false}}'
+check "  ...CREATE ROLE is refused" refused $A $APW acme "CREATE ROLE other LOGIN" "roles feature"
+check "feature: listen_notify on" as $A $APW acme "NOTIFY ch, 'x'"
+check "feature: broker off (the shard's default)" refused $G $GPW globex "BROKER CREATE TOPIC t" "broker feature"
+check "feature: an unknown name is refused" bash -c "! ./api.sh PATCH /v1/shards/1/tenants/acme '{\"features\": {\"teleport\": true}}'"
+
+# --- limits ----------------------------------------------------------------------
+check "limits: set through the API" bash -c "./api.sh PATCH /v1/shards/2/tenants/globex '{\"limits\": {\"connections\": 5}}' | jq -e '.connections == 5'"
+
+# --- editing the map, and one tenant, without the others ------------------------
+T=/tmp/rdb-cloud-smoke
+rm -f $T.*
+slow_session $A $APW acme $T.acme "SELECT 'a1';" "SELECT 'a2';" "SELECT 'a3';"
+sleep 1
+epoch0=$(./api.sh GET /v1/shards | jq .epoch)
+check "map: shard 0 gets a standby (an edit, one epoch up), while acme's session runs" bash -c \
+  "./api.sh PATCH /v1/shards/0 '{\"standbys\": [\"shard0:7700\"]}' | jq -e '.epoch == $((epoch0 + 1))'"
+wait
+check "  ...acme's open session ran every statement, before and after it" bash -c "[ \"\$(cat $T.acme)\" = \"\$(printf 'a1\\na2\\na3')\" ]"
+check "  ...and the next session at the new epoch too" as $A $APW acme "SELECT 1"
+check "map: a shard still owning ranges cannot leave" bash -c "! ./api.sh DELETE /v1/shards/0"
+check "map: an address that is not host:port is refused" bash -c "! ./api.sh PATCH /v1/shards/0 '{\"address\": \"nowhere\"}'"
+
+# globex: a transaction that is open when its route is paused.
+slow_session $G $GPW globex $T.globex "BEGIN;" "SELECT 'g1';" "SELECT 'g2';" "COMMIT;" "SELECT 'g3';"
+sleep 3
+( ./api.sh PUT "/v1/shards/2/routes/globex/*" '{"state": "paused", "drain_secs": 20}' > $T.pause 2>&1 ) &
+sleep 1
+start=$(date +%s%N)
+check "pause: acme runs while globex is paused" as $A $APW acme "SELECT count(*) FROM notes"
+took=$(( ($(date +%s%N) - start) / 1000000 ))
+check "  ...without waiting on it (${took} ms)" test "$took" -lt 1500
+( s0=$(date +%s); out=$(as $G $GPW globex "SELECT 'late'" 2>&1); echo "$out $(( $(date +%s) - s0 ))" > $T.late ) &
+while ! grep -q drained $T.pause 2>/dev/null; do sleep 0.2; done
+check "  ...the pause waited for globex's transaction, then its session was gone" jq -e '.drained == true and .state == "paused"' $T.pause
+sleep 1
+check "  ...reopened" api PUT "/v1/shards/2/routes/globex/*" '{"state": "open"}'
+wait
+check "  ...globex's transaction finished where it began" bash -c "grep -qx g1 $T.globex && grep -qx g2 $T.globex && grep -qx COMMIT $T.globex"
+check "  ...then its session was ended (57P01), not its next statement run" bash -c "! grep -qx g3 $T.globex && grep -qE 'editing database|closed the connection|terminating connection' $T.globex"
+check "  ...a login during the pause waited, then got in" bash -c "read out secs < $T.late; [ \"\$out\" = late ] && [ \"\$secs\" -ge 1 ]"
+
+# --- removal -------------------------------------------------------------------
+check "API: globex paused and drained" bash -c "./api.sh PUT '/v1/shards/2/routes/globex/*' '{\"state\": \"paused\", \"drain_secs\": 10}' | jq -e '.drained'"
+check "  ...its tenant dropped" api DELETE /v1/shards/2/tenants/globex
+check "  ...no longer hosted" api DELETE "/v1/shards/2/hosted/globex/*"
+check "  ...its route removed" api DELETE "/v1/shards/2/routes/globex/*"
+check "  ...now shard 2 holds no route" bash -c "./api.sh GET /v1/shards/2/routes | jq -e '.routes == []'"
+check "  ...its owner can no longer log in" bash -c "! ($(declare -f as); port=$port; as $G $GPW globex 'SELECT 1')"
+check "  ...acme is untouched" bash -c "$(declare -f as); port=$port; [ \"\$(as $A $APW acme 'SELECT count(*) FROM notes')\" = 1 ]"
+
+echo
+echo "$pass passed, $fail failed"
+[ "$fail" = 0 ] || { echo "--- gateway log"; docker compose logs --tail 30 gateway; }
+[ "$fail" = 0 ]

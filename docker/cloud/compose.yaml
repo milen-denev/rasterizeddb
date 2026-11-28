@@ -1,0 +1,88 @@
+# The local cloud: one gateway every customer logs in to, three shards that
+# hold the customers' databases (one database per customer, on one shard),
+# and a one-shot init that makes the certificates, the shard map and the
+# secrets. Build the binaries first (./build.sh), then: docker compose up -d
+#
+# Only the gateway is reachable from the host, and only on loopback unless
+# RDB_CLOUD_BIND says otherwise. The shards sit on an internal network: no
+# client reaches them but through the gateway.
+name: rdb-cloud
+
+x-shard: &shard
+  build: { context: ., target: shard }
+  image: rdb-cloud-shard:local
+  depends_on:
+    init: { condition: service_completed_successfully }
+  networks: [shards]
+  stop_grace_period: 60s
+  restart: unless-stopped
+  environment: &shard-env
+    LOG_LEVEL: ${RDB_CLOUD_LOG:-warn}
+  healthcheck:
+    test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/5432"]
+    interval: 2s
+    timeout: 2s
+    retries: 60
+
+services:
+  init:
+    build: { context: ., target: init }
+    image: rdb-cloud-init:local
+    environment:
+      SHARDS: "3"
+    volumes:
+      - state:/state
+    networks: [shards]
+
+  shard0:
+    <<: *shard
+    hostname: shard0
+    environment: { <<: *shard-env, SHARD_ID: "0" }
+    volumes: [state:/state:ro, shard0:/var/lib/rasterizeddb, ./config:/etc/rdb-cloud:ro]
+  shard1:
+    <<: *shard
+    hostname: shard1
+    environment: { <<: *shard-env, SHARD_ID: "1" }
+    volumes: [state:/state:ro, shard1:/var/lib/rasterizeddb, ./config:/etc/rdb-cloud:ro]
+  shard2:
+    <<: *shard
+    hostname: shard2
+    environment: { <<: *shard-env, SHARD_ID: "2" }
+    volumes: [state:/state:ro, shard2:/var/lib/rasterizeddb, ./config:/etc/rdb-cloud:ro]
+
+  gateway:
+    build: { context: ., target: gateway }
+    image: rdb-cloud-gateway:local
+    hostname: gateway
+    depends_on:
+      shard0: { condition: service_healthy }
+      shard1: { condition: service_healthy }
+      shard2: { condition: service_healthy }
+    networks: [shards, public]
+    environment:
+      RUST_LOG: ${RDB_CLOUD_LOG:-warn}
+    volumes: [state:/state:ro, gateway:/var/lib/rdb-gateway, ./config:/etc/rdb-cloud:ro]
+    ports:
+      - "${RDB_CLOUD_BIND:-127.0.0.1}:${RDB_CLOUD_PG_PORT:-6432}:6432"
+      # The operator's: never on a public address.
+      - "127.0.0.1:${RDB_CLOUD_METRICS_PORT:-9101}:9101"
+      - "127.0.0.1:${RDB_CLOUD_API_PORT:-9102}:9102"
+    stop_grace_period: 40s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6432"]
+      interval: 2s
+      timeout: 2s
+      retries: 60
+
+networks:
+  # No route out and none in: the shards' only peer is the gateway.
+  shards: { internal: true }
+  public: {}
+
+volumes:
+  state:
+  shard0:
+  shard1:
+  shard2:
+  gateway:
