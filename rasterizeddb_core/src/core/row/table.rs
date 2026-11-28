@@ -5252,10 +5252,26 @@ impl<S: StorageIO> Table<S> {
         // Both are supersets of the matches, so their intersection is too.
         let from_index = self.index_candidates(d, &tokens).await;
         if let Some(found) = &from_index {
-            if found.count() <= INDEX_ANSWER_TAKEN_AS_IS || d.filters.is_none() {
+            let Some(filters) = d.filters.as_ref() else {
+                return from_index;
+            };
+            if found.count() <= INDEX_ANSWER_TAKEN_AS_IS {
                 return from_index;
             }
-            let Some((mask, _)) = self.filter_mask(d, &tokens).await else {
+            // The mask is evaluated over the whole table, predicate by
+            // predicate, to save fetches among `found`: a forty-value list
+            // over 200,000 slots costs what fetching three thousand rows
+            // does, and where the index answered that same list it takes
+            // nothing out. So the answer is also taken as it is when it is
+            // short beside what the mask would cost.
+            let Some(program) = sarg::extract_with_scales(&tokens, filters, &self.decimal_scales()) else {
+                return from_index;
+            };
+            let mask_cost = (program.root.leaves() as u64).saturating_mul(found.n_slots()) / MASK_SLOTS_PER_FETCH;
+            if found.count() <= mask_cost {
+                return from_index;
+            }
+            let Some(mask) = filters.evaluate(&program, found.n_slots().max(1)) else {
                 return from_index;
             };
             // Two bitmaps intersect word by word, and a slot past the
@@ -7846,6 +7862,11 @@ impl Drop for IdsInFlight<'_> {
         self.0.fetch_sub(1, AtomicOrdering::AcqRel);
     }
 }
+
+/// A filter predicate evaluated over this many slots costs about what one
+/// row fetched and checked does (measured: half an instruction a slot for
+/// each predicate, some thousand a row).
+const MASK_SLOTS_PER_FETCH: u64 = 2048;
 
 /// An index answer at most this long is scanned as it is; a longer one is
 /// intersected with the filter's mask first. Below it, evaluating the mask

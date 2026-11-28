@@ -89,6 +89,16 @@ impl MaskExpr {
         }
     }
 
+    /// How many predicates the tree holds: what evaluating it over a table
+    /// costs is in proportion.
+    pub fn leaves(&self) -> usize {
+        match self {
+            MaskExpr::All => 0,
+            MaskExpr::Pred(_) => 1,
+            MaskExpr::And(v) | MaskExpr::Or(v) => v.iter().map(|e| e.leaves()).sum(),
+        }
+    }
+
     fn walk<'a>(&'a self, out: &mut Vec<&'a SargPredicate>) {
         match self {
             MaskExpr::All => {}
