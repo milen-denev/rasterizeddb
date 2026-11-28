@@ -6196,10 +6196,59 @@ impl<S: StorageIO> Table<S> {
         .await
     }
 
+    /// [`Self::query_row_bytes_unshaped`], and the rows as the statement's
+    /// shape leaves them when one is in scope for this read (`row::shaped`):
+    /// written so by the scan where it writes rows from the file's bytes,
+    /// and by one pass here for every other way the rows were read.
+    #[allow(clippy::too_many_arguments)]
+    async fn query_row_bytes_reporting(
+        &self,
+        query: &str,
+        schema_fields: &[SchemaField],
+        query_row_fetch: RowFetch,
+        requested_row_fetch: RowFetch,
+        limit: Option<u64>,
+        order_by: Option<String>,
+        reader: TxId,
+        visibility: Option<Visibility>,
+        cache: bool,
+    ) -> Result<(Vec<u8>, bool)> {
+        self.data()?;
+        let shape = crate::core::row::shaped::current_for(
+            &self.schema.name,
+            query,
+            requested_row_fetch.columns_fetching_data.len(),
+        );
+        let Some(shape) = shape else {
+            return self
+                .query_row_bytes_unshaped(query, schema_fields, query_row_fetch, requested_row_fetch, limit, order_by, reader, visibility, cache)
+                .await;
+        };
+        shape.scan_starts();
+        shape.arm(true);
+        let read = self
+            .query_row_bytes_unshaped(query, schema_fields, query_row_fetch, requested_row_fetch, limit, order_by, reader, visibility, cache)
+            .await;
+        shape.arm(false);
+        let (bytes, _) = read?;
+        let bytes = if shape.shaped_by_scan() {
+            bytes
+        } else {
+            let mut out = Vec::with_capacity(bytes.len());
+            for row in crate::core::row::row::serialized_rows(&bytes) {
+                crate::core::row::row::extend_retyped(row?, &shape.null_flags, shape.visible, shape.always_trim, &mut out)?;
+            }
+            out
+        };
+        shape.set_applied();
+        crate::core::row::shaped::SHAPED.fetch_add(1, AtomicOrdering::Relaxed);
+        Ok((bytes, false))
+    }
+
     /// The one bytes-mode read: as `reader`, whose snapshot is taken once the
     /// read holds its guards, or under `visibility` when the caller took one.
     #[allow(clippy::too_many_arguments)]
-    async fn query_row_bytes_reporting(
+    async fn query_row_bytes_unshaped(
         &self,
         query: &str,
         schema_fields: &[SchemaField],
@@ -6412,6 +6461,7 @@ impl<S: StorageIO> Table<S> {
                 return Ok(None);
             }
         }
+        let shape = crate::core::row::shaped::armed(requested.columns_fetching_data.len());
         let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone()).await.unwrap();
         iterator.set_candidates(Some(found.clone()));
         iterator.reset();
@@ -6452,14 +6502,22 @@ impl<S: StorageIO> Table<S> {
             if branches::unlikely(!holds_key) {
                 continue;
             }
-            if branches::unlikely(!pointer.try_serialize_into(io_rows, requested, &mut out)) {
+            if branches::unlikely(!pointer.try_serialize_shaped(io_rows, requested, shape.as_deref(), &mut out)) {
                 if let Err(e) = pointer.fetch_row_reuse_async(io_rows, requested, &mut row).await {
                     error!("Failed to fetch requested row for pointer {:?}: kind={:?} err={}", pointer, e.kind(), e);
                     continue;
                 }
+                let mark = out.len();
                 row.extend_serialized(&mut out);
+                if let Some(shape) = shape.as_deref() {
+                    let whole = out.split_off(mark);
+                    crate::core::row::row::extend_retyped(&whole, &shape.null_flags, shape.visible, shape.always_trim, &mut out)?;
+                }
             }
             emitted += 1;
+        }
+        if let Some(shape) = shape.as_deref() {
+            shape.scan_shaped();
         }
         Ok(Some(out))
     }

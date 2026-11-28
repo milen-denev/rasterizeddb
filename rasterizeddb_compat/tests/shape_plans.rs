@@ -1407,6 +1407,11 @@ async fn an_exact_key_read_answers_as_the_scan_does() {
             let point = simple(&mut conn, sql).await;
             let took = POINT_ROWS.load(Ordering::Relaxed) - before;
             assert_eq!(point, scan, "{sql}");
+            if round % 4 == 0 {
+                rasterizeddb_core::core::row::shaped::set_enabled(false);
+                assert_eq!(simple(&mut conn, sql).await, scan, "{sql} (rows shaped after the read)");
+                rasterizeddb_core::core::row::shaped::set_enabled(true);
+            }
             if *exact {
                 answered += took;
             } else {
@@ -1439,6 +1444,7 @@ async fn an_exact_key_read_answers_as_the_scan_does() {
 async fn rows_written_from_cells_are_the_decoded_rows() {
     use rasterizeddb_core::core::processor::concurrent_processor::set_direct_rows;
     use rasterizeddb_core::core::rql::executor::{ROW_RETRIMS, set_row_retrim};
+    use rasterizeddb_core::core::row::shaped;
     let _one = ONE_AT_A_TIME.lock().await;
     let server = TestServer::start().await.expect("server should start");
     let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
@@ -1466,6 +1472,7 @@ async fn rows_written_from_cells_are_the_decoded_rows() {
 
     let mut rng = Rng(0xA5A5_1234_9E37_79B9);
     let before = ROW_RETRIMS.load(Ordering::Relaxed);
+    let shaped_before = shaped::SHAPED.load(Ordering::Relaxed);
     for _ in 0..120 {
         let lo = 1 + rng.below(2900);
         let hi = lo + 1 + rng.below(300);
@@ -1489,9 +1496,12 @@ async fn rows_written_from_cells_are_the_decoded_rows() {
         let distinct = if rng.below(9) == 0 { "DISTINCT " } else { "" };
         let sql = format!("SELECT {distinct}{columns} FROM rc WHERE {clause}{tail}");
         let mut answers = Vec::new();
-        for (direct, retrim) in [(false, false), (true, true), (true, false), (false, true)] {
+        for (direct, retrim, shapes) in
+            [(false, false, false), (true, true, true), (true, true, false), (true, false, true), (false, true, true), (false, true, false)]
+        {
             set_direct_rows(direct);
             set_row_retrim(retrim);
+            shaped::set_enabled(shapes);
             let mut got = simple(&mut conn, &sql).await;
             // Without an order the rows are a set.
             if !tail.contains("ORDER BY") && let Ok(rows) = got.as_mut() {
@@ -1505,7 +1515,9 @@ async fn rows_written_from_cells_are_the_decoded_rows() {
     }
     set_direct_rows(true);
     set_row_retrim(true);
+    shaped::set_enabled(true);
     assert!(ROW_RETRIMS.load(Ordering::Relaxed) > before + 100, "results retyped from their cells");
+    assert!(shaped::SHAPED.load(Ordering::Relaxed) > shaped_before + 100, "results shaped by their scan");
     // A NULL is a NULL and an empty string is not, on the cell paths alone.
     let rows = simple(&mut conn, "SELECT id, name, qty FROM rc WHERE id >= 9 AND id < 13 ORDER BY id").await.unwrap();
     assert_eq!(rows, vec!["Some(9)|None|Some(9)", "Some(10)|Some(\"\")|Some(10)", "Some(11)|Some(\"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long \")|Some(11)", "Some(12)|Some(\"name-12\")|None"]);

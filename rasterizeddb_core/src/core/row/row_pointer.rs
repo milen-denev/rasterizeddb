@@ -2672,6 +2672,20 @@ impl RowPointer {
     /// or in the row's tail frame, or anything about it would be refused. The
     /// caller then fetches it the other way, which also decides the error.
     pub fn try_serialize_into<S: StorageIO>(&self, io: &S, row_fetch: &RowFetch, out: &mut Vec<u8>) -> bool {
+        self.try_serialize_shaped(io, row_fetch, None, out)
+    }
+
+    /// [`Self::try_serialize_into`], the row written as `shape` leaves it
+    /// (`row::shaped`): only its leading cells, and a cell typed `NULL` where
+    /// the companion column named for it is set. What serializing the whole
+    /// fetch and then `row::extend_retyped` writes.
+    pub fn try_serialize_shaped<S: StorageIO>(
+        &self,
+        io: &S,
+        row_fetch: &RowFetch,
+        shape: Option<&crate::core::row::shaped::RowShape>,
+        out: &mut Vec<u8>,
+    ) -> bool {
         if unlikely(self.deleted) || unlikely(self.check_column_range().is_err()) {
             return false;
         }
@@ -2691,8 +2705,24 @@ impl RowPointer {
                 let at = usize::try_from(at).ok()?;
                 bytes.get(at..at.checked_add(len)?)
             };
-            for column in row_fetch.columns_fetching_data.iter() {
+            let listed = row_fetch.columns_fetching_data.len();
+            let kept = shape.map_or(listed, |s| s.kept(listed));
+            for (i, column) in row_fetch.columns_fetching_data.iter().take(kept).enumerate() {
                 let at = position + column.column_offset as u64;
+                // Its NULL flag: the first byte of the companion's cell, as
+                // `nullable::flag_is_set` reads the cell once fetched.
+                let is_null = match shape.and_then(|s| s.null_flags.get(i).copied().flatten()) {
+                    None => false,
+                    Some(flag) => match row_fetch.columns_fetching_data.get(flag) {
+                        None => false,
+                        Some(f) if f.column_type == DbType::STRING => return false,
+                        Some(f) if f.size == 0 => false,
+                        Some(f) => match cell(position + f.column_offset as u64, 1) {
+                            Some(byte) => byte[0] != 0,
+                            None => return false,
+                        },
+                    },
+                };
                 let (data, type_byte) = if column.column_type == DbType::STRING {
                     let Some(header) = cell(at, STRING_HEADER_BYTES) else { return false };
                     match string_cell(position, row_length, header) {
@@ -2715,7 +2745,7 @@ impl RowPointer {
                     4 => out.extend_from_slice(&<[u8; 4]>::try_from(data).unwrap()),
                     _ => out.extend_from_slice(data),
                 }
-                out.push(type_byte);
+                out.push(if is_null { DbType::NULL.to_byte() } else { type_byte });
             }
             true
         });

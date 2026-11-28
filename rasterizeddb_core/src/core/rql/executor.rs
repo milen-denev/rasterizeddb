@@ -26823,8 +26823,35 @@ async fn execute_query_rows_body(
         .map(|f| f.write_order)
         .collect();
 
+    // Only NULL retyping and trimming to do to a plain table's rows: the
+    // scan is told, and writes them so (`row::shaped`). Every other step
+    // below reads or changes a row's columns and has the rows as scanned.
+    let scan_shape: Option<std::sync::Arc<crate::core::row::shaped::RowShape>> = (crate::core::row::shaped::enabled()
+        && row_retrim_on()
+        && source.is_single()
+        && (trim_sort_key || has_nullable || predicate_needs_extra_columns)
+        && !distinct
+        && !has_distinct_on
+        && !has_literals
+        && !has_json
+        && row_lock.is_none()
+        && lock_fetch.is_none()
+        && !has_windows
+        && !has_order_exprs)
+        .then(|| {
+            std::sync::Arc::new(crate::core::row::shaped::RowShape::new(
+                schema.name.as_str().into(),
+                query_row.where_clause.as_str().into(),
+                query_row.requested_row_fetch.columns_fetching_data.len(),
+                null_flags.iter().copied().collect(),
+                visible_columns,
+                trim_sort_key || has_nullable,
+            ))
+        });
+    let shaped_by_scan = scan_shape.clone();
+
     {
-        match source
+        match crate::core::row::shaped::scope(scan_shape, source
             .query_bytes_reporting(
                 &query_row.where_clause,
                 slot_schema,
@@ -26842,7 +26869,7 @@ async fn execute_query_rows_body(
                 if skip_locked || has_windows { None } else { query_row.limit },
                 query_row.order_by,
                 tx,
-            )
+            ))
             .await
         {
             Ok((rows_bytes, scan_overfetched)) => {
@@ -26863,7 +26890,10 @@ async fn execute_query_rows_body(
                 // is deliberately not in it: on its own it only drops
                 // rows from the front, which the length headers can do
                 // without decoding anything (below).
-                let needs_rows = trim_sort_key
+                // The table says every row is shaped already: nothing
+                // of what `scan_shape` was made for is left to do.
+                let shaped = shaped_by_scan.as_ref().is_some_and(|shape| shape.applied());
+                let needs_rows = !shaped && (trim_sort_key
                     || distinct
                     || has_distinct_on
                     || has_nullable
@@ -26872,7 +26902,7 @@ async fn execute_query_rows_body(
                     || may_overfetch
                     || row_lock.is_some()
                     || has_windows
-                    || has_order_exprs;
+                    || has_order_exprs);
 
                 // How many rows of an expression sort's output the
                 // steps below can use, when that is fewer than all of

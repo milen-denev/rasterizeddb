@@ -414,6 +414,50 @@ fn select_rows_indirect(
 /// shorter than the hand-off is worth.
 pub(crate) const SORT_OFF_RUNTIME_ROWS: usize = 20_000;
 
+/// The row serialized last into `out` (from `mark` on), written again as
+/// `shape` leaves it: for a row a worker could not write shaped from the
+/// file's bytes and serialized from its buffer instead.
+fn reshape_last(out: &mut Vec<u8>, mark: usize, shape: &crate::core::row::shaped::RowShape, scratch: &mut Vec<u8>) {
+    scratch.clear();
+    scratch.extend_from_slice(&out[mark..]);
+    out.truncate(mark);
+    if crate::core::row::row::extend_retyped(scratch, &shape.null_flags, shape.visible, shape.always_trim, out).is_err() {
+        // A row this worker just serialized reads back; were it not to, it
+        // goes out as it was written.
+        out.truncate(mark);
+        out.extend_from_slice(scratch);
+    }
+}
+
+/// What a worker last found for one set of a row's stamps (its slot flag,
+/// creator and remover), kept for the next row of the batch: the rows a
+/// transaction wrote lie together (a bulk load, a multi-row insert), and
+/// each asked the status log the same question again, twice or three times
+/// a row. What a snapshot sees of a transaction does not change while the
+/// statement runs, and a batch is over in well under a millisecond, so the
+/// answer for the same stamps a moment later is the same answer.
+struct StampMemo(std::cell::Cell<Option<(bool, u64, u64, bool)>>);
+
+impl StampMemo {
+    fn new() -> Self {
+        Self(std::cell::Cell::new(None))
+    }
+
+    #[inline(always)]
+    fn judged(&self, deleted: bool, xmin: u64, xmax: u64, judge: impl FnOnce() -> bool) -> bool {
+        if let Some((d, lo, hi, found)) = self.0.get()
+            && d == deleted
+            && lo == xmin
+            && hi == xmax
+        {
+            return found;
+        }
+        let found = judge();
+        self.0.set(Some((deleted, xmin, xmax, found)));
+        found
+    }
+}
+
 static DIRECT_ROWS_ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
 
 fn direct_rows_switch() -> &'static std::sync::atomic::AtomicBool {
@@ -1087,6 +1131,9 @@ impl ConcurrentProcessor {
         // fetched to be emitted, the worker notes where it starts instead, and
         // reads the noted rows' cells at the end of each batch.
         cells: Option<column_scan::CellSink>,
+        // What becomes of each emitted row in bytes mode (`row::shaped`):
+        // with one, every row a worker writes is written shaped.
+        shape: Option<std::sync::Arc<crate::core::row::shaped::RowShape>>,
         // Returned with the handles, not instead of them: the workers are
         // already running and must be joined before the error is reported.
         // `Some` means a pointer read failed and the scan stopped short, so the
@@ -1185,6 +1232,7 @@ impl ConcurrentProcessor {
             let tx_bytes_clone = tx_bytes.as_ref().map(|s| s.clone());
             let bytes_mode = tx_bytes_clone.is_some();
             let direct_rows = direct_rows_on();
+            let shape_ref = shape.clone();
             let tx_rp_clone = tx_rp.as_ref().map(|s| s.clone());
             let schema_ref = Arc::clone(&schema_arc);
             let compiled_plan_ref = compiled_plan.as_ref().map(Arc::clone);
@@ -1267,6 +1315,11 @@ impl ConcurrentProcessor {
                 let mut top_bounded = false;
 
                 while let Ok(pointers) = work_rx.recv().await {
+                    // Fresh for each batch: what they hold is a reading
+                    // taken moments ago, never one from an earlier batch.
+                    let mut shape_scratch: Vec<u8> = Vec::new();
+                    let reclaim_memo = StampMemo::new();
+                    let visible_memo = StampMemo::new();
                     let batch_len = pointers.len();
                     // Asked before the batch rather than after: the point is not
                     // to finish this batch faster but to stop starting new ones.
@@ -1325,11 +1378,7 @@ impl ConcurrentProcessor {
                             // and only then discard them — one refactor away
                             // from returning them. See
                             // `mvcc::visibility::reclamation_lemma`.
-                            if unlikely(!visibility_ref.visible(
-                                pointer.deleted,
-                                pointer.xmin,
-                                pointer.xmax,
-                            )) {
+                            if unlikely(!visible_memo.judged(pointer.deleted, pointer.xmin, pointer.xmax, || visibility_ref.visible(pointer.deleted, pointer.xmin, pointer.xmax))) {
                                 continue;
                             }
 
@@ -1382,7 +1431,7 @@ impl ConcurrentProcessor {
                             let row_mark = acc_bytes.len();
                             let direct = bytes_mode
                                 && direct_rows
-                                && pointer.try_serialize_into(io_rows_ref, scan_fetch, &mut acc_bytes);
+                                && pointer.try_serialize_shaped(io_rows_ref, scan_fetch, shape_ref.as_deref(), &mut acc_bytes);
                             if !direct
                                 && unlikely(
                                     pointer
@@ -1417,6 +1466,9 @@ impl ConcurrentProcessor {
                             if direct {
                             } else if likely(bytes_mode) {
                                 buffer.row.extend_serialized(&mut acc_bytes);
+                                if let Some(shape) = shape_ref.as_deref() {
+                                    reshape_last(&mut acc_bytes, row_mark, shape, &mut shape_scratch);
+                                }
                             } else if let (Some(_), Some(top)) = (deferred_ref.as_ref(), top_n_ref.as_ref()) {
                                 Self::keep_for_top_n(
                                     top,
@@ -1445,7 +1497,7 @@ impl ConcurrentProcessor {
                                     pointers.iter(),
                                     |p| {
                                         p.deleted
-                                            || horizon_ref.is_reclaimable(p.deleted, p.xmin, p.xmax)
+                                            || reclaim_memo.judged(p.deleted, p.xmin, p.xmax, || horizon_ref.is_reclaimable(p.deleted, p.xmin, p.xmax))
                                     },
                                     &mut prefilter_scratch,
                                 ) =>
@@ -1469,16 +1521,8 @@ impl ConcurrentProcessor {
                             for (batch_index, pointer) in pointers.iter().enumerate() {
                                 if prefilter::kept(keep, batch_index)
                                     && !pointer.deleted
-                                    && !horizon_ref.is_reclaimable(
-                                        pointer.deleted,
-                                        pointer.xmin,
-                                        pointer.xmax,
-                                    )
-                                    && visibility_ref.visible(
-                                        pointer.deleted,
-                                        pointer.xmin,
-                                        pointer.xmax,
-                                    )
+                                    && !reclaim_memo.judged(pointer.deleted, pointer.xmin, pointer.xmax, || horizon_ref.is_reclaimable(pointer.deleted, pointer.xmin, pointer.xmax))
+                                    && visible_memo.judged(pointer.deleted, pointer.xmin, pointer.xmax, || visibility_ref.visible(pointer.deleted, pointer.xmin, pointer.xmax))
                                 {
                                     matched += 1;
                                 }
@@ -1524,11 +1568,7 @@ impl ConcurrentProcessor {
                             // version is invisible to every snapshot that can
                             // still be taken, so no cache entry built from this
                             // scan could ever need to serve it.
-                            if unlikely(horizon_ref.is_reclaimable(
-                                pointer.deleted,
-                                pointer.xmin,
-                                pointer.xmax,
-                            )) {
+                            if unlikely(reclaim_memo.judged(pointer.deleted, pointer.xmin, pointer.xmax, || horizon_ref.is_reclaimable(pointer.deleted, pointer.xmin, pointer.xmax))) {
                                 continue;
                             }
 
@@ -1608,11 +1648,7 @@ impl ConcurrentProcessor {
                                 // and only then discard them — one refactor away
                                 // from returning them. See
                                 // `mvcc::visibility::reclamation_lemma`.
-                                if unlikely(!visibility_ref.visible(
-                                    pointer.deleted,
-                                    pointer.xmin,
-                                    pointer.xmax,
-                                )) {
+                                if unlikely(!visible_memo.judged(pointer.deleted, pointer.xmin, pointer.xmax, || visibility_ref.visible(pointer.deleted, pointer.xmin, pointer.xmax))) {
                                     continue;
                                 }
 
@@ -1660,7 +1696,7 @@ impl ConcurrentProcessor {
                                 let direct = bytes_mode
                                     && direct_rows
                                     && matched_fetch.is_some_and(|fetch| {
-                                        pointer.try_serialize_into(io_rows_ref, fetch, &mut acc_bytes)
+                                        pointer.try_serialize_shaped(io_rows_ref, fetch, shape_ref.as_deref(), &mut acc_bytes)
                                     });
                                 if let Some(matched_fetch) = matched_fetch.filter(|_| !direct) {
                                     if let Err(e) = pointer
@@ -1699,6 +1735,9 @@ impl ConcurrentProcessor {
                                 if direct {
                                 } else if likely(bytes_mode) {
                                     buffer.row.extend_serialized(&mut acc_bytes);
+                                    if let Some(shape) = shape_ref.as_deref() {
+                                        reshape_last(&mut acc_bytes, row_mark, shape, &mut shape_scratch);
+                                    }
                                 } else if let (Some(_), Some(top)) =
                                     (deferred_ref.as_ref(), top_n_ref.as_ref())
                                 {
@@ -2537,6 +2576,7 @@ impl ConcurrentProcessor {
             None,
             Some(Arc::clone(&counter)),
             None,
+            None,
         )
         .await;
 
@@ -2664,6 +2704,7 @@ impl ConcurrentProcessor {
             None,
             None,
             Some(sink.clone()),
+            None,
         )
         .await;
 
@@ -2849,6 +2890,7 @@ impl ConcurrentProcessor {
             // Rows are the answer here.
             None,
             None,
+            None,
         )
         .await;
 
@@ -2942,6 +2984,10 @@ impl ConcurrentProcessor {
         generation: Option<u64>,
         visibility: Visibility,
     ) -> std::io::Result<(Vec<u8>, bool)> {
+        // Nothing a scan before this one wrote counts as shaped.
+        if let Some(shape) = crate::core::row::shaped::armed(requested_row_fetch.columns_fetching_data.len()) {
+            shape.scan_starts();
+        }
         // ORDER BY requires materialized Row structs to sort by column value;
         // fall back to the row-mode path and serialize at the end.
         if order_by.is_some() {
@@ -2990,6 +3036,10 @@ impl ConcurrentProcessor {
             // The cached path fetches `requested_row_fetch` and nothing else.
             return Ok((bytes, false));
         }
+
+        // The statement's shape for these rows, when its table's scan is
+        // this one (`row::shaped`): every row below is then written shaped.
+        let shape = crate::core::row::shaped::armed(requested_row_fetch.columns_fetching_data.len());
 
         let (tx_b, rx_b) = kanal::unbounded_async::<Vec<u8>>();
 
@@ -3082,6 +3132,7 @@ impl ConcurrentProcessor {
             // Bytes mode never serves an aggregate.
             None,
             None,
+            shape.clone(),
         )
         .await;
 
@@ -3149,6 +3200,9 @@ impl ConcurrentProcessor {
             bytes.len()
         );
 
+        if let Some(shape) = shape.as_deref() {
+            shape.scan_shaped();
+        }
         Ok((bytes, overfetched))
     }
 
