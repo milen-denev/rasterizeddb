@@ -4,15 +4,19 @@
 # holds its own key, the gateway's holds its own, neither holds the other's.
 #
 #   ./pki.sh --out ./cluster \
-#     --shard 0=10.0.0.11 --shard 1=10.0.0.12 --shard 2=db2.internal \
-#     --gateway 10.0.0.10 [--gateway 10.0.0.20 ...]
+#     --shard 0=2001:db8:1::11 --shard 1=2001:db8:2::12 --shard 2=db2.example \
+#     --gateway 2001:db8:1::10 [--gateway ...]
+#
+# A shard's address is what the gateways dial: its public IPv6 address (the
+# links are mutual TLS with this CA, and the shard's firewall admits only
+# the gateways), a DNS name, or an IPv4 address.
 #
 # Writes:
 #   cluster/ca/ca.pem, ca.key        the internal CA (keep ca.key offline;
 #                                    a new host needs it to be signed)
 #   cluster/shard<N>/                cluster.map, cluster.id, ca.pem,
 #                                    shard<N>.pem/.key, secrets/operator_password
-#   cluster/gateway-<host>/          cluster.map, ca.pem, gateway.pem/.key,
+#   cluster/gateway-<host>/          (colons as dashes) cluster.map, ca.pem, gateway.pem/.key,
 #                                    secrets/api.token
 #
 # The CA is for the cluster's own links only (gateway <-> shard mTLS). What
@@ -78,7 +82,10 @@ map="$out/cluster.map"
   echo "cluster $(cat "$out/cluster.id")"
   echo "epoch 1"
   echo "route_v 1"
-  for s in "${shards[@]}"; do echo "shard ${s%%=*} ${s#*=}:7700"; done
+  for s in "${shards[@]}"; do
+    h=${s#*=}
+    case "$h" in *:*) echo "shard ${s%%=*} [$h]:7700" ;; *) echo "shard ${s%%=*} $h:7700" ;; esac
+  done
   n=${#shards[@]}; blocks=$((1 << 48)); i=0
   for s in "${shards[@]}"; do printf 'range 0x%x %d\n' $((blocks * i / n)) "${s%%=*}"; i=$((i + 1)); done
 } > "$map.new"
@@ -101,7 +108,8 @@ for s in "${shards[@]}"; do
 done
 
 for host in "${gateways[@]}"; do
-  d="$out/gateway-$host"
+  # Colons (IPv6) as dashes: a directory name scp and shells take as is.
+  d="$out/gateway-${host//:/-}"
   mkdir -p "$d/secrets"
   cert "$d" gateway "$host"
   cp "$ca/ca.pem" "$map" "$d/"

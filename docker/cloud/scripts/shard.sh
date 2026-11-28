@@ -12,6 +12,10 @@ set -euo pipefail
 S=${RDB_STATE:-/state}
 D=${RDB_DATA:-/var/lib/rasterizeddb}
 local_addr=${SHARD_LOCAL_ADDR:-0.0.0.0}
+# host:port, an IPv6 address in brackets ([2001:db8::7]:7700): the
+# gateways reach shards over public IPv6 (no IPv4 to pay for).
+with_port() { case "$1" in *:*) case "$1" in \[*) echo "$1:$2" ;; *) echo "[$1]:$2" ;; esac ;; *) echo "$1:$2" ;; esac; }
+listen=$(with_port "${SHARD_LISTEN_ADDR:-0.0.0.0}" 7700)
 # The map is the shard's own from its first start on: a later SHARD MAP
 # INSTALL writes it here, not into the shared state.
 [ -f "$D/cluster.map" ] || cp "$S/cluster.map" "$D/cluster.map"
@@ -42,7 +46,7 @@ exec rasterizeddb_core_enterprise \
   --location "$D/data" \
   --protocol both --pg-addr "$local_addr" --pg-port 5432 --rdb-addr "$local_addr" --rdb-port 61170 \
   --role shard --cluster-map "$D/cluster.map" --shard-id "$SHARD_ID" --cluster-id "$(cat "$S/cluster.id")" \
-  --shard-listen "${SHARD_LISTEN_ADDR:-0.0.0.0}:7700" \
+  --shard-listen "$listen" \
   --shard-cert "$S/tls/shard$SHARD_ID.pem" --shard-key "$S/tls/shard$SHARD_ID.key" \
   --gateway-ca "$S/tls/ca.pem" --peer-ca "$S/tls/ca.pem" \
   --log-level "${LOG_LEVEL:-warn}" "${backup[@]}" "$@"

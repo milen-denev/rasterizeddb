@@ -701,7 +701,9 @@ impl TcpServerBuilder {
 
         let addr = SocketAddr::from((ip_addr, port));
 
-        let socket = Socket::new_raw(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
+        // The address's own family: an IPv6 address (a shard's public one,
+        // which gateways dial to save an IPv4 address) needs an IPv6 socket.
+        let socket = Socket::new_raw(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
             .map_err(|e| RastcpError::SocketBindingError(e.to_string()))?;
 
         _ = socket.set_tcp_nodelay(true);
@@ -2058,6 +2060,16 @@ mod tests {
         let max_connections = normalize_max_connections_with_budget(Some(5_000), 64);
 
         assert_eq!(max_connections, 64);
+    }
+
+    #[test]
+    fn a_server_binds_ipv6_as_well_as_ipv4() {
+        // A shard's rshard port on its public IPv6 address: this was refused
+        // with EAFNOSUPPORT while every socket was made IPv4.
+        let v6 = TcpServerBuilder::bind_socket("::1", 0, false).expect("an IPv6 listener on ::1");
+        assert!(v6.local_addr().unwrap().is_ipv6());
+        let v4 = TcpServerBuilder::bind_socket("127.0.0.1", 0, false).expect("an IPv4 listener");
+        assert!(v4.local_addr().unwrap().is_ipv4());
     }
 
     #[test]

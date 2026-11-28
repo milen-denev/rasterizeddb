@@ -36,19 +36,19 @@ On the operator's machine, from this repository:
 cd deploy/cloud
 ./make-kit.sh                      # kit/ and kit.tar.gz: binaries, scripts, configs, units
 ./pki.sh --out ./cluster \
-  --shard 0=10.0.0.11 --shard 1=10.0.0.12 --shard 2=10.0.0.13 \
-  --gateway 10.0.0.10              # the CA, the map, a bundle per host
+  --shard 0=2001:db8:1::11 --shard 1=2001:db8:2::12 --shard 2=2001:db8:3::13 \
+  --gateway 2001:db8:1::10         # the CA, the map, a bundle per host
 ```
 
 Then, for each shard:
 
 ```sh
-scp -r kit cluster/shard0 s3-access-key s3-secret-key root@10.0.0.11:/root/
-ssh root@10.0.0.11 /root/kit/install.sh shard --bundle /root/shard0 \
-  --private-addr 10.0.0.11 \
+scp -r kit cluster/shard0 s3-access-key s3-secret-key root@[2001:db8:1::11]:/root/
+ssh root@2001:db8:1::11 /root/kit/install.sh shard --bundle /root/shard0 \
+  --private-addr 2001:db8:1::11 \
   --s3-bucket rdb-backups --s3-region eu-central-1 \
   --s3-access-key-file /root/s3-access-key --s3-secret-key-file /root/s3-secret-key
-ssh root@10.0.0.11 shred -u /root/s3-access-key /root/s3-secret-key
+ssh root@2001:db8:1::11 shred -u /root/s3-access-key /root/s3-secret-key
 ```
 
 For a MinIO- or RustFS-style store, add `--s3-endpoint https://… --s3-path-style`.
@@ -56,8 +56,8 @@ For a MinIO- or RustFS-style store, add `--s3-endpoint https://… --s3-path-sty
 And each gateway:
 
 ```sh
-scp -r kit cluster/gateway-10.0.0.10 root@10.0.0.10:/root/
-ssh root@10.0.0.10 /root/kit/install.sh gateway --bundle /root/gateway-10.0.0.10 \
+scp -r kit cluster/gateway-2001-db8-1--10 root@[2001:db8:1::10]:/root/
+ssh root@2001:db8:1::10 /root/kit/install.sh gateway --bundle /root/gateway-2001-db8-1--10 \
   --public-cert /etc/letsencrypt/live/db.example.com/fullchain.pem \
   --public-key  /etc/letsencrypt/live/db.example.com/privkey.pem
 ```
@@ -75,22 +75,39 @@ Start the shards first: a gateway refuses customers until it reaches them.
 ## The network
 
 ```
-customers ──6432/61170──▶ gateway ──7700 (mTLS)──▶ shards ──443──▶ S3
-provisioning ──9102──▶ gateway (API, bearer token)
+customers ──6432/61170 (IPv4 and IPv6)──▶ gateway
+gateway   ──7700, mTLS, public IPv6────▶ shards ──443──▶ S3
+provisioning ──9102──▶ gateway (API, bearer token, loopback)
 ```
 
-On each shard, allow 7700 from the gateways and nothing else in:
+**Gateways reach shards over the shards' public IPv6 addresses.** Cloud
+providers charge for public IPv4 addresses (OVH from 1 October 2026), and a
+shard needs none: customers never connect to it. Give `pki.sh` each
+shard's IPv6 address (`--shard 0=2001:db8:1::11`); the map then names it
+`[2001:db8:1::11]:7700`, and `install.sh --private-addr` binds rshard to
+it.
+
+That link crosses the public internet, so it must not depend on being
+hidden:
+
+- it is mutual TLS with the cluster's own CA: a shard admits only a peer
+  holding a gateway certificate that CA signed, and a gateway only a shard
+  it signed;
+- a shard admits only sessions for databases it hosts;
+- each shard's firewall admits port 7700 from the gateways' IPv6 addresses
+  and nothing else.
 
 ```sh
+# on each shard (ufw handles IPv6 when IPV6=yes in /etc/default/ufw)
 ufw default deny incoming
-ufw allow from 10.0.0.10 to any port 7700 proto tcp
+ufw allow from 2001:db8:1::10 to any port 7700 proto tcp     # each gateway
 ufw allow from <admin network> to any port 22 proto tcp
 ```
 
+The shard's own pgwire and native ports (5432, 61170) stay on loopback.
 On each gateway, open 6432 and 61170 to customers. Leave 9102 on loopback
 (the default, `--api-bind`) and run the provisioning service on the gateway
-host. Otherwise bind it to a private address and allow only the
-provisioning host.
+host, or bind it to an address only the provisioning host can reach.
 
 ## Backups
 
@@ -129,5 +146,5 @@ upgrade the gateways, one at a time behind the load balancer.
 - **A shard:** run `pki.sh` again with the new `--shard`. That writes
   `cluster.map.new`, because a live cluster's map changes through the API
   and not from a file. Install the shard, then add it to the running map:
-  `POST /v1/shards {"id": 3, "address": "10.0.0.14:7700"}`. New databases can
+  `POST /v1/shards {"id": 3, "address": "[2001:db8:4::14]:7700"}`. New databases can
   be placed there right away.

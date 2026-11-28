@@ -15,6 +15,10 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/rdb-hosts.XXXXXX")
 net=rdb-hosts-test
 subnet=10.89.0
 shard_ip=$subnet.11 gw_ip=$subnet.10
+# The gateway dials shards over IPv6 (in production their public IPv6
+# addresses: no IPv4 to pay for). Customers reach the gateway over IPv4 here.
+subnet6=fd89:89::
+shard_ip6=${subnet6}11 gw_ip6=${subnet6}10
 pass=0 fail=0
 cleanup() {
   docker rm -f rdbhost-shard0 rdbhost-gateway >/dev/null 2>&1
@@ -29,7 +33,7 @@ check() {
 
 echo "== kit and bundles"
 "$here/make-kit.sh" "$work/kit" >/dev/null || { echo "make-kit failed"; exit 1; }
-"$here/pki.sh" --out "$work/cluster" --shard "0=$shard_ip" --gateway "$gw_ip" >/dev/null || { echo "pki failed"; exit 1; }
+"$here/pki.sh" --out "$work/cluster" --shard "0=$shard_ip6" --gateway "$gw_ip" >/dev/null || { echo "pki failed"; exit 1; }
 chmod -R a+rX "$work"   # the stand-in hosts read the copy as root
 check "a shard's bundle holds no gateway key" test ! -e "$work/cluster/shard0/gateway.key"
 check "a gateway's bundle holds no shard key" test ! -e "$work/cluster/gateway-$gw_ip/shard0.key"
@@ -37,11 +41,13 @@ check "no bundle holds the CA key" bash -c "! find '$work/cluster' -path '*/ca/*
 
 echo "== two hosts"
 docker network rm "$net" >/dev/null 2>&1
-docker network create --subnet "$subnet.0/24" "$net" >/dev/null
-for h in shard0:$shard_ip gateway:$gw_ip; do
-  docker run -d --name "rdbhost-${h%%:*}" --hostname "rdbhost-${h%%:*}" --network "$net" --ip "${h#*:}" \
+docker network create --subnet "$subnet.0/24" --ipv6 --subnet "${subnet6}/64" "$net" >/dev/null
+for h in "shard0 $shard_ip $shard_ip6" "gateway $gw_ip $gw_ip6"; do
+  set -- $h
+  docker run -d --name "rdbhost-$1" --hostname "rdbhost-$1" --network "$net" --ip "$2" --ip6 "$3" \
     -v "$work:/media/cluster-copy:ro" ubuntu:26.04 sleep infinity >/dev/null
 done
+check "the map names the shard by its IPv6 address" grep -q "^shard 0 \[$shard_ip6\]:7700$" "$work/cluster/cluster.map"
 on() { local host=$1; shift; docker exec "rdbhost-$host" bash -c "$*"; }
 # What a unit's ExecStart does, as its User=, with its EnvironmentFile=.
 # run_as_unit HOST ROLE DATA_DIR
@@ -51,7 +57,7 @@ run_as_unit() {
 }
 
 echo "== install"
-check "install.sh shard" on shard0 "/media/cluster-copy/kit/install.sh shard --kit /media/cluster-copy/kit --bundle /media/cluster-copy/cluster/shard0 --private-addr $shard_ip"
+check "install.sh shard" on shard0 "/media/cluster-copy/kit/install.sh shard --kit /media/cluster-copy/kit --bundle /media/cluster-copy/cluster/shard0 --private-addr $shard_ip6"
 # A public certificate as a customer would see it (a public CA's, in
 # production), and the renewal that replaces it later.
 for n in first second; do
@@ -65,12 +71,13 @@ on gateway "echo 'tls_reload_secs = 2' >> /etc/rasterizeddb/gateway.conf"
 check "the shard's key is the service user's alone" on shard0 "[ \"\$(stat -c '%U %a' /etc/rasterizeddb/tls/shard0.key)\" = 'rasterizeddb 600' ]"
 check "the unit file is in place" on shard0 "grep -q 'ExecStart=/usr/local/lib/rasterizeddb-cloud/shard.sh' /etc/systemd/system/rdb-shard.service"
 check "the gateway host holds no shard key" on gateway "! ls /etc/rasterizeddb/tls | grep -q shard"
-check "a second install keeps the config" on shard0 "echo '# kept' >> /etc/rasterizeddb/shard.conf; /media/cluster-copy/kit/install.sh shard --kit /media/cluster-copy/kit --bundle /media/cluster-copy/cluster/shard0 --private-addr $shard_ip >/dev/null; grep -q '# kept' /etc/rasterizeddb/shard.conf"
+check "a second install keeps the config" on shard0 "echo '# kept' >> /etc/rasterizeddb/shard.conf; /media/cluster-copy/kit/install.sh shard --kit /media/cluster-copy/kit --bundle /media/cluster-copy/cluster/shard0 --private-addr $shard_ip6 >/dev/null; grep -q '# kept' /etc/rasterizeddb/shard.conf"
 
 echo "== start"
 run_as_unit shard0 shard rasterizeddb
-for _ in $(seq 60); do on shard0 "exec 3<>/dev/tcp/$shard_ip/7700" 2>/dev/null && break; sleep 1; done
-check "the shard answers on its private address" on shard0 "exec 3<>/dev/tcp/$shard_ip/7700"
+for _ in $(seq 60); do on shard0 "exec 3<>/dev/tcp/$shard_ip6/7700" 2>/dev/null && break; sleep 1; done
+check "the shard answers the gateway over IPv6" on gateway "exec 3<>/dev/tcp/$shard_ip6/7700"
+check "and not over IPv4" bash -c "! docker exec rdbhost-gateway timeout 2 bash -c 'exec 3<>/dev/tcp/$shard_ip/7700'"
 # Only meaningful with the shard up: its operator port answers on loopback
 # and not on the private address.
 check "its operator port answers on loopback" on shard0 "exec 3<>/dev/tcp/127.0.0.1/5432"

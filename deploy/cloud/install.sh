@@ -27,8 +27,8 @@
 # Options for both: --kit DIR (default: this script's directory), --root DIR
 # (install under DIR instead of /, nothing started: for building an image or
 # checking the layout), --no-start (install, enable, do not start).
-# A shard: --private-addr (what its rshard port 7700 binds; the gateway
-# reaches it there), --s3-* (backups; without them it has none),
+# A shard: --private-addr (what its rshard port 7700 binds and the gateways
+# dial: its public IPv6 address, by default the one in its bundle), --s3-* (backups; without them it has none),
 # --snapshot-secs, --wal-flush-secs, --retain. A gateway: --public-cert,
 # --public-key (what customers see; the internal certificate otherwise),
 # --bind (the client ports' address, 0.0.0.0), --api-bind (127.0.0.1: the
