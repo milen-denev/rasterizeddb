@@ -1172,6 +1172,16 @@ async fn index_choice_by_estimate_changes_no_answer() {
     assert!(!rows.is_empty());
     assert!(counted(&estimate::NESTED) > before, "the long list did not answer in place of the predicate");
 
+    // A list on the column in front of the ordered one: a range for each
+    // value, walked together in order.
+    let before = (counted(&ordered::MERGED_WALKS), counted(&ordered::ANSWERED));
+    let rows = three_ways(&mut conn, "SELECT id, ts FROM ev WHERE kind IN (2, 5, 2) ORDER BY ts, id LIMIT 7").await;
+    assert_eq!(rows.len(), 7);
+    let rows = three_ways(&mut conn, "SELECT id, ts FROM ev WHERE kind IN (8, 1) AND ts < 9000 ORDER BY ts DESC, id LIMIT 3").await;
+    assert_eq!(rows.len(), 3);
+    assert!(counted(&ordered::MERGED_WALKS) >= before.0 + 2, "the list was not walked as ranges");
+    assert!(counted(&ordered::ANSWERED) >= before.1 + 2, "the merged walk did not answer");
+
     // And at random.
     let mut rng = Rng(0x00e5_71a7_e5u64);
     for _ in 0..200 {
@@ -1204,6 +1214,7 @@ async fn index_choice_by_estimate_changes_no_answer() {
         match rng.below(8) {
             0 => terms.push(format!("(account = {} OR account = {})", rng.below(400), rng.below(400))),
             1 => terms.push(format!("kind IN ({}, {})", rng.below(10), rng.below(10))),
+            6 => terms.push(format!("kind IN ({}, {}, {})", rng.below(10), rng.below(12), rng.below(10))),
             2 => terms.push(format!("(ts < {} OR account = {})", rng.below(3_000), rng.below(400))),
             3 => {
                 let n = 3 + rng.below(22);
