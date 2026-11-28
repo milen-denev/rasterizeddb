@@ -16,6 +16,9 @@
 //! | POST | `/v1/shards/{id}/tenants/{name}/password` | `{"password", "role"?}`: a new password for the tenant's owner (or `role`, a role of that database); its sessions stay, its next login needs the new one |
 //! | POST | `/v1/shards/{id}/tenants/{name}/adopt` | `{"from": N}` (the record shard N has for it) or `{"owner", "limits"?, "features"?}`: `ADOPT TENANT` — records a database this shard already holds (a promoted standby, after a failover) as a tenant, making nothing; refused unless the shard holds it |
 //! | GET | `/v1/shards/{id}/databases` | the databases the shard holds (`SHOW DATABASES`), tenant or not |
+//! | POST | `/v1/shards/{id}/tenants/{name}/standby` | `{"on": N}`: a standby of this database on shard N, following this shard's archived log (`STANDBY FOLLOW`; when no snapshot holds the database yet, one is taken first); the tenant's record (owner, limits, features) is kept here, so a failover works with this shard gone. Needs the `ha` or `backup` feature |
+//! | GET | `/v1/standbys` | every standby the gateway set up, with each standby shard's `SHOW STANDBY STATUS` row |
+//! | POST | `/v1/shards/{id}/tenants/{name}/failover` | `{"to": N, "drain_secs"?: 30, "force"?: false}`: the whole failover to the standby on N, in order — the route here paused and drained and this shard's log shipped (`BACKUP WAL`) when it answers (sessions still open, or a shipment failing, put the route back and refuse unless `force`), the standby promoted, its record adopted there (this shard's, or the one kept at standby time), hosted and routed there, unhosted here. Each step is reported; it stops at the first that fails, saying which |
 //! | GET | `/v1/clients` | `SHOW CLIENT STATS` as JSON (feature `client_stats`) |
 //!
 //! **Editing a route touches that route only.** Its open sessions end once
@@ -146,6 +149,15 @@ fn limits_clause(v: &Value) -> Result<String, String> {
         parts.push(format!("{k} = '{text}'"));
     }
     Ok(format!("({})", parts.join(", ")))
+}
+
+/// The standbys set up here, and what failover needs when the primary is
+/// gone: the tenant record as it stood.
+const STANDBYS_TABLE: &str =
+    "CREATE TABLE IF NOT EXISTS standbys (database TEXT PRIMARY KEY, primary_shard BIGINT NOT NULL, standby_shard BIGINT NOT NULL, record TEXT NOT NULL, at BIGINT NOT NULL)";
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 /// Every feature a shard's gate knows (rasterizeddb_enterprise::gate::
@@ -354,6 +366,215 @@ impl EnterpriseApi {
         }
     }
 
+    /// This shard's backup prefix (`SHOW BACKUP STATUS`'s `prefix`).
+    async fn backup_prefix(&self, ctx: &ApiContext, shard: u32) -> Result<String, String> {
+        let rows = self.tenant_statements(ctx, shard, &["SHOW BACKUP STATUS".to_string()]).await?;
+        let (metric, value) = (rows.0.iter().position(|c| c == "metric"), rows.0.iter().position(|c| c == "value"));
+        let (Some(m), Some(v)) = (metric, value) else { return Err("SHOW BACKUP STATUS has no metric/value columns".to_string()) };
+        let get = |k: &str| rows.1.iter().find(|r| r.get(m).cloned().flatten().as_deref() == Some(k)).and_then(|r| r.get(v).cloned().flatten());
+        if get("configured").as_deref() != Some("true") {
+            return Err(format!("shard {shard} has no backup store: a standby follows its archived log, so it needs one"));
+        }
+        get("prefix").filter(|p| !p.is_empty()).ok_or_else(|| format!("shard {shard} reports no backup prefix"))
+    }
+
+    async fn start_standby(&self, ctx: &ApiContext, shard: u32, name: &str, body: &Value) -> Reply {
+        let Some(on) = body.get("on").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) else {
+            return (400, json!({ "error": "the body is {\"on\": N}: the shard to keep the standby on" }));
+        };
+        if on == shard {
+            return (400, json!({ "error": "a standby on the primary's own shard protects nothing: pick another" }));
+        }
+        if ctx.shared.map.get().shard(on).is_none() {
+            return (404, json!({ "error": format!("shard {on} is not in the map") }));
+        }
+        let tenant = match self.show_tenant(ctx, shard, name).await {
+            Ok(Some(t)) => t,
+            Ok(None) => return (404, json!({ "error": format!("shard {shard} has no tenant {name}") })),
+            Err(e) => return (502, json!({ "error": e })),
+        };
+        let has = |f: &str| tenant.get("features").and_then(Value::as_array).is_some_and(|a| a.iter().any(|x| x == f));
+        if !has("ha") && !has("backup") {
+            return (409, json!({ "error": format!("{name} has neither the ha nor the backup add-on: its log is not archived, so nothing can follow it") }));
+        }
+        let prefix = match self.backup_prefix(ctx, shard).await {
+            Ok(p) => p,
+            Err(e) => return (409, json!({ "error": e })),
+        };
+        let follow = format!("STANDBY FOLLOW DATABASE {name} FROM S3 PREFIX {}", sql_text(&prefix));
+        if let Err(e) = self.tenant_statements(ctx, on, std::slice::from_ref(&follow)).await {
+            // A database just given its add-on is in no snapshot yet: one is
+            // taken on the primary now, and the follow tried once more.
+            if !e.contains("no snapshot") {
+                return (409, json!({ "error": format!("shard {on}: {e}") }));
+            }
+            if let Err(e) = self.tenant_statements(ctx, shard, &["BACKUP DATABASE".to_string()]).await {
+                return (409, json!({ "error": format!("no snapshot holds {name} yet, and shard {shard} could not take one: {e}") }));
+            }
+            if let Err(e) = self.tenant_statements(ctx, on, &[follow]).await {
+                return (409, json!({ "error": format!("shard {on}: {e}") }));
+            }
+        }
+        // The record now, kept here: the primary may be the one that fails.
+        let sql = format!(
+            "INSERT INTO standbys (database, primary_shard, standby_shard, record, at) VALUES ({}, {shard}, {on}, {}, {}) \
+             ON CONFLICT (database) DO UPDATE SET primary_shard = EXCLUDED.primary_shard, standby_shard = EXCLUDED.standby_shard, record = EXCLUDED.record, at = EXCLUDED.at",
+            sql_text(name),
+            sql_text(&tenant.to_string()),
+            now_secs()
+        );
+        if let Err(e) = ctx.store.run(&sql).await {
+            return (500, json!({ "error": format!("the standby follows, but its record was not kept here: {e}") }));
+        }
+        (201, json!({ "database": name, "primary": shard, "standby": on, "prefix": prefix, "state": "seeding" }))
+    }
+
+    async fn kept_record(&self, ctx: &ApiContext, name: &str) -> Option<(u32, u32, Value)> {
+        let rows = ctx.store.run(&format!("SELECT primary_shard, standby_shard, record FROM standbys WHERE database = {}", sql_text(name))).await.ok()?;
+        let r = rows.iter().next()?;
+        let record: Value = serde_json::from_str(&r.get::<String>(2).ok()?).ok()?;
+        Some((r.get::<i64>(0).ok()? as u32, r.get::<i64>(1).ok()? as u32, record))
+    }
+
+    async fn list_standbys(&self, ctx: &ApiContext) -> Reply {
+        let rows = match ctx.store.run("SELECT database, primary_shard, standby_shard, at FROM standbys").await {
+            Ok(r) => r,
+            Err(e) => return (500, json!({ "error": e.to_string() })),
+        };
+        let mut out = Vec::new();
+        for r in rows.iter() {
+            let (db, primary, standby, at) = (r.get::<String>(0).unwrap_or_default(), r.get::<i64>(1).unwrap_or(-1), r.get::<i64>(2).unwrap_or(-1), r.get::<i64>(3).unwrap_or(0));
+            let status = match self.tenant_statements(ctx, standby as u32, &["SHOW STANDBY STATUS".to_string()]).await {
+                Ok(rows) => rows
+                    .1
+                    .iter()
+                    .find(|row| row.first().cloned().flatten().as_deref() == Some(db.as_str()))
+                    .map(|row| {
+                        let o: serde_json::Map<String, Value> = rows.0.iter().cloned().zip(row.iter().map(|c| c.clone().map_or(Value::Null, Value::from))).collect();
+                        Value::Object(o)
+                    })
+                    .unwrap_or(json!({ "state": "absent" })),
+                Err(e) => json!({ "error": e }),
+            };
+            out.push(json!({ "database": db, "primary": primary, "standby": standby, "since": at, "status": status }));
+        }
+        (200, json!({ "standbys": out }))
+    }
+
+    async fn failover(&self, ctx: &ApiContext, from: u32, name: &str, body: &Value) -> Reply {
+        let Some(to) = body.get("to").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) else {
+            return (400, json!({ "error": "the body is {\"to\": N, \"drain_secs\"?: 30, \"force\"?: false}" }));
+        };
+        let drain = body.get("drain_secs").and_then(Value::as_u64).unwrap_or(30).min(600);
+        if !plain_name(name) || to == from {
+            return (400, json!({ "error": "a failover names a tenant and another shard" }));
+        }
+        let mut steps: Vec<Value> = Vec::new();
+        let step = |steps: &mut Vec<Value>, what: &str, ok: bool, detail: String| steps.push(json!({ "step": what, "ok": ok, "detail": detail }));
+        let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+        // 1. The old route paused and drained, when the shard answers. A dead
+        //    primary has no sessions to drain: its route is moved below.
+        let primary_up = self.show_tenant(ctx, from, name).await;
+        if let Ok(None) = primary_up {
+            return (404, json!({ "error": format!("shard {from} answers but has no tenant {name}: name the shard it is on") }));
+        }
+        let live_record = match &primary_up {
+            Ok(Some(t)) => Some(t.clone()),
+            _ => None,
+        };
+        if primary_up.is_ok() {
+            match self.put_route(ctx, name, "*", Pin::Paused(from)).await {
+                Ok(()) => {
+                    let state = self.route_state(name, "*", Some(std::time::Duration::from_secs(drain))).await;
+                    let drained = state.get("drained").and_then(Value::as_bool).unwrap_or(false);
+                    if !drained && !force {
+                        // A session left open could commit after the log is
+                        // shipped below: that commit would be lost.
+                        let _ = self.put_route(ctx, name, "*", Pin::Shard(from)).await;
+                        step(&mut steps, "pause and drain the route", false, format!("{state}: sessions still open after {drain}s; the route is reopened. Retry with a longer drain_secs, or force: true to end them and lose what they commit"));
+                        return (409, json!({ "database": name, "steps": steps }));
+                    }
+                    step(&mut steps, "pause and drain the route", true, if drained { "drained".into() } else { format!("{state} (forced: sessions left end when the route moves)") });
+                }
+                Err(e) => {
+                    step(&mut steps, "pause and drain the route", false, e);
+                    return (409, json!({ "database": name, "steps": steps }));
+                }
+            }
+            // 1b. Every commit shipped, so the standby's final round has it.
+            match self.tenant_statements(ctx, from, &["BACKUP WAL".to_string()]).await {
+                Ok(_) => step(&mut steps, "ship the primary's log", true, format!("shard {from}: every commit archived")),
+                Err(e) if !force => {
+                    let _ = self.put_route(ctx, name, "*", Pin::Shard(from)).await;
+                    step(&mut steps, "ship the primary's log", false, format!("{e}; the route is reopened (force: true promotes from what was shipped, losing the rest)"));
+                    return (409, json!({ "database": name, "steps": steps }));
+                }
+                Err(e) => step(&mut steps, "ship the primary's log", true, format!("forced past: {e}")),
+            }
+        } else {
+            step(&mut steps, "pause and drain the route", true, format!("shard {from} does not answer: nothing to drain; the standby has what was shipped"));
+        }
+        // 2. The standby promoted: its final round reads what the primary shipped.
+        match self.tenant_statements(ctx, to, &[format!("STANDBY PROMOTE DATABASE {name}")]).await {
+            Ok(_) => step(&mut steps, "promote the standby", true, format!("on shard {to}")),
+            Err(e) => {
+                step(&mut steps, "promote the standby", false, e);
+                // Nothing moved yet: the route is put back.
+                if primary_up.is_ok() {
+                    let _ = self.put_route(ctx, name, "*", Pin::Shard(from)).await;
+                    step(&mut steps, "reopen the old route", true, format!("shard {from} serves {name} again"));
+                }
+                return (409, json!({ "database": name, "steps": steps }));
+            }
+        }
+        // 3. The record adopted there: the live one, or the one kept.
+        let record = match live_record {
+            Some(r) => Some(r),
+            None => self.kept_record(ctx, name).await.map(|(_, _, r)| r),
+        };
+        let Some(record) = record else {
+            step(&mut steps, "adopt the record", false, "no record: shard down and none kept at standby time; ADOPT TENANT by hand".into());
+            return (409, json!({ "database": name, "steps": steps }));
+        };
+        let owner = record.get("owner").and_then(Value::as_str).unwrap_or("").to_string();
+        let n = |k: &str| record.get(k).and_then(Value::as_u64);
+        let mut limits = serde_json::Map::new();
+        if let Some(c) = n("connections") {
+            limits.insert("connections".into(), c.into());
+        }
+        if let Some(b) = n("max_bytes") {
+            limits.insert("storage".into(), format!("{b}B").into());
+        }
+        if let Some(ms) = n("statement_timeout_ms") {
+            limits.insert("statement_timeout".into(), format!("{ms}ms").into());
+        }
+        let on: Vec<String> = record.get("features").and_then(Value::as_array).map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let features: serde_json::Map<String, Value> = FEATURE_NAMES.iter().map(|x| (x.to_string(), Value::Bool(on.iter().any(|o| o == x)))).collect();
+        let r = self.adopt_tenant(ctx, to, name, &json!({ "owner": owner, "limits": limits, "features": features })).await;
+        if r.0 >= 300 && !r.1.to_string().contains("already exists") {
+            step(&mut steps, "adopt the record", false, r.1.to_string());
+            return (409, json!({ "database": name, "steps": steps }));
+        }
+        step(&mut steps, "adopt the record", true, format!("owner {owner}, its limits and features"));
+        // 4. Hosted and routed there; unhosted here.
+        if let Err(e) = self.tenant_statements(ctx, to, &[format!("SHARD HOST ROLE {} '*'", sql_text(name))]).await {
+            step(&mut steps, "host on the new shard", false, e);
+            return (409, json!({ "database": name, "steps": steps }));
+        }
+        step(&mut steps, "host on the new shard", true, format!("shard {to}"));
+        if let Err(e) = self.put_route(ctx, name, "*", Pin::Shard(to)).await {
+            step(&mut steps, "route to the new shard", false, e);
+            return (409, json!({ "database": name, "steps": steps }));
+        }
+        step(&mut steps, "route to the new shard", true, format!("logins go to shard {to}"));
+        match self.tenant_statements(ctx, from, &[format!("SHARD UNHOST ROLE {} '*'", sql_text(name))]).await {
+            Ok(_) => step(&mut steps, "unhost on the old shard", true, format!("shard {from} admits no session of {name}")),
+            Err(e) => step(&mut steps, "unhost on the old shard", true, format!("shard {from} did not answer ({e}): unhost it when it is back")),
+        }
+        let _ = ctx.store.run(&format!("DELETE FROM standbys WHERE database = {}", sql_text(name))).await;
+        (200, json!({ "database": name, "from": from, "to": to, "steps": steps, "old_copy": format!("shard {from} still holds the old copy: drop it once sure (DELETE /v1/shards/{from}/tenants/{name})") }))
+    }
+
     async fn set_password(&self, ctx: &ApiContext, shard: u32, database: &str, body: &Value) -> Reply {
         let Some(password) = body.get("password").and_then(Value::as_str) else {
             return (400, json!({ "error": "the body is {\"password\", \"role\"?}" }));
@@ -420,7 +641,7 @@ impl EnterpriseApi {
 
 impl ApiExtension for EnterpriseApi {
     fn schema(&self) -> Vec<String> {
-        vec![ROUTES_TABLE.to_string()]
+        vec![STANDBYS_TABLE.to_string(), ROUTES_TABLE.to_string()]
     }
 
     #[cfg(feature = "client_stats_embedded")]
@@ -567,6 +788,20 @@ impl ApiExtension for EnterpriseApi {
                     }
                 })
             }
+            ("POST", ["v1", "shards", id, "tenants", name, action @ ("standby" | "failover")]) => {
+                let (id, name, action) = (id.to_string(), name.to_string(), action.to_string());
+                Box::pin(async move {
+                    let shard = match Self::shard_of(ctx, &id) {
+                        Ok(s) => s,
+                        Err(r) => return r,
+                    };
+                    if !plain_name(&name) {
+                        return (400, json!({ "error": format!("{name:?} is not a tenant name") }));
+                    }
+                    if action == "standby" { self.start_standby(ctx, shard, &name, body).await } else { self.failover(ctx, shard, &name, body).await }
+                })
+            }
+            ("GET", ["v1", "standbys"]) => Box::pin(async move { self.list_standbys(ctx).await }),
             ("POST", ["v1", "shards", id, "tenants", name, "adopt"]) => {
                 let (id, name) = (id.to_string(), name.to_string());
                 Box::pin(async move {

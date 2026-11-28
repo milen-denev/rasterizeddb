@@ -1041,10 +1041,27 @@ impl StandbyService {
     pub async fn follow(&self, name: &str, prefix: &str) -> Result<StandbyStatus, String> {
         crate::core::database::catalog::validate_name(name)?;
         let _serial = self.statements.lock().await;
-        if self.followers.lock().contains_key(name) {
-            return Err(format!(
-                "\"{name}\" is already followed; STANDBY STOP {name} first to follow it from somewhere else"
-            ));
+        let held = self.catalog.as_ref().is_some_and(|c| c.get(name).is_some() || c.default_name() == name)
+            || self.root.join(name).exists();
+        let existing = self.followers.lock().get(name).cloned();
+        if let Some(f) = existing {
+            // A promoted entry is only the memory of a promotion. Once that
+            // database is gone (dropped after a failover back), the name can
+            // be followed again: without this, a shard that was promoted to
+            // once could never hold that database's standby again.
+            if f.phase() == Phase::Promoted && !held {
+                self.followers.lock().remove(name);
+                self.persist_set().map_err(|e| format!("could not forget the earlier promotion of {name}: {e}"))?;
+                info!("Standby: {name} was promoted here and has since been dropped; following it again");
+            } else if f.phase() == Phase::Promoted {
+                return Err(format!(
+                    "\"{name}\" was promoted here and is a database of this server; drop it before following it again"
+                ));
+            } else {
+                return Err(format!(
+                    "\"{name}\" is already followed; STANDBY STOP {name} first to follow it from somewhere else"
+                ));
+            }
         }
         if let Some(catalog) = &self.catalog
             && (catalog.get(name).is_some() || catalog.default_name() == name)

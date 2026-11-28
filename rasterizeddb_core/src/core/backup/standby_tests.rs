@@ -524,6 +524,36 @@ async fn a_followed_database_promotes_to_exactly_what_was_shipped() {
     pair.close();
 }
 
+/// A shard promoted to once can hold that database's standby again: after
+/// a failover there and back, the promoted entry is forgotten once the
+/// database is dropped, and refused while it is still there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promoted_name_can_be_followed_again_once_dropped() {
+    let mut pair = Pair::new("refollow").await;
+    pair.write(5).await;
+    pair.ship().await;
+    let standby = pair.standby().await;
+    standby.follow("shop", &pair.primary_prefix).await.expect("follow");
+    standby.promote("shop").await.expect("promote");
+    let again = standby.follow("shop", &pair.primary_prefix).await.expect_err("the promoted database is still here");
+    assert!(again.contains("was promoted here") && again.contains("drop it"), "{again}");
+
+    pair.follower().drop_database("shop", "master").await.expect("drop the promoted copy");
+    pair.write(2).await;
+    pair.ship().await;
+    let refollowed = standby.follow("shop", &pair.primary_prefix).await.expect("followed again");
+    assert_eq!(refollowed.state, "following", "{refollowed:?}");
+    assert_eq!(refollowed.applied_lsn, refollowed.primary_lsn, "{refollowed:?}");
+    // A copy again, so a second promotion gives what was shipped.
+    let shipped = answer(&pair.shop).await;
+    standby.promote("shop").await.expect("promoted again");
+    let promoted = pair.follower().get("shop").expect("served");
+    assert_eq!(answer(&promoted).await, shipped);
+    drop(promoted);
+    drop(standby);
+    pair.close();
+}
+
 /// A follower stopped mid-follow (its service dropped, as a restart does)
 /// picks up from its progress file: same seed, rounds go on from the last
 /// bundle it applied, and the promoted copy equals the primary.

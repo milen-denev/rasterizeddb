@@ -254,6 +254,30 @@ check "  ...one that fits is taken" bash -c \
   "./api.sh POST /v1/shards/2/tenants '{\"name\": \"small\", \"owner\": \"small_admin\", \"password\": \"small-password-1\", \"limits\": {\"connections\": 5, \"storage\": \"512MB\"}}' | jq -e '.database == \"small\"' && ./api.sh DELETE /v1/shards/2/tenants/small >/dev/null"
 check "admission: both shards opened again" bash -c "$(declare -f on_shard); OPERATOR_PW='$OPERATOR_PW'; on_shard 0 postgres 'ALTER SHARD SET ADMISSION OPEN' >/dev/null && on_shard 2 postgres 'ALTER SHARD SET ADMISSION OPEN' >/dev/null"
 
+# --- the API's standby and failover: planned, then with the primary dead ------
+# Shard $1's standby row for acme: caught up when following and applied = shipped.
+caught_up_on() { on_shard "$1" postgres "SHOW STANDBY STATUS" | awk -F'|' '$1 == "acme" && $3 == "following" && $4 == $5 { ok = 1 } END { exit !ok }'; }
+check "api standby: refused on acme's own shard" bash -c "./api.sh POST /v1/shards/0/tenants/acme/standby '{\"on\": 0}' 2>&1 | grep -q 'protects nothing'"
+check "api standby: shard 1 follows acme from shard 0" bash -c "./api.sh POST /v1/shards/0/tenants/acme/standby '{\"on\": 1}' | jq -e '.standby == 1 and .prefix != null'"
+check "  ...listed, with shard 1's status" until_ok 90 bash -c "./api.sh GET /v1/standbys | jq -e '.standbys[] | select(.database == \"acme\" and .standby == 1 and .status.state == \"following\")'"
+check "  ...caught up" until_ok 90 bash -c "$(declare -f on_shard caught_up_on); OPERATOR_PW='$OPERATOR_PW' caught_up_on 1"
+check "api failover: a row written just before, its log not shipped by hand" bash -c "$(declare -f as); port=$port; as $A $APW acme 'INSERT INTO pit VALUES (4)'"
+check "api failover: acme moved 0 -> 1, primary up: every step ok" bash -c \
+  "./api.sh POST /v1/shards/0/tenants/acme/failover '{\"to\": 1, \"drain_secs\": 20}' | tee /dev/stderr | jq -e '[.steps[].ok] | all and length == 7'"
+check "  ...the log was shipped by the failover itself: the last row is there" bash -c "$(declare -f as); port=$port; [ \"\$(as $A $APW acme 'SELECT count(*) FROM pit')\" = 4 ]"
+check "  ...writes land on shard 1" bash -c \
+  "$(declare -f as on_shard); port=$port; OPERATOR_PW='$OPERATOR_PW'; as $A $APW acme 'INSERT INTO pit VALUES (5)' && [ \"\$(on_shard 1 acme 'SELECT count(*) FROM pit')\" = 5 ]"
+check "  ...shard 0 no longer admits acme's sessions, its copy dropped" api DELETE /v1/shards/0/tenants/acme
+check "  ...the standby's entry is gone" bash -c "./api.sh GET /v1/standbys | jq -e '[.standbys[] | select(.database == \"acme\")] == []'"
+check "api standby: shard 0 follows acme from shard 1" bash -c "./api.sh POST /v1/shards/1/tenants/acme/standby '{\"on\": 0}' | jq -e '.standby == 0'"
+check "  ...caught up after a shipment" until_ok 120 bash -c "$(declare -f ship_log on_shard caught_up_on); OPERATOR_PW='$OPERATOR_PW'; ship_log 1; caught_up_on 0"
+check "api failover: shard 1 stopped (the primary lost)" docker stop -t 2 "${COMPOSE_PROJECT_NAME:-rdb-cloud}-shard1-1"
+check "api failover: acme moved 1 -> 0 from the record kept at standby time" bash -c \
+  "./api.sh POST /v1/shards/1/tenants/acme/failover '{\"to\": 0}' | tee /dev/stderr | jq -e '[.steps[].ok] | all'"
+check "  ...acme logs in with the same password and has the shipped rows" bash -c "$(declare -f as); port=$port; [ \"\$(as $A $APW acme 'SELECT count(*) FROM pit')\" = 5 ]"
+check "  ...and keeps its limits and add-ons" bash -c "./api.sh GET /v1/shards/0/tenants/acme | jq -e '.connections == 20 and (.features | index(\"backup\"))'"
+check "api failover: shard 1 back" bash -c "docker start ${COMPOSE_PROJECT_NAME:-rdb-cloud}-shard1-1 >/dev/null && $(declare -f until_ok on_shard); OPERATOR_PW='$OPERATOR_PW' until_ok 120 on_shard 1 postgres 'SELECT 1' || { docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} {{.State.Error}}' ${COMPOSE_PROJECT_NAME:-rdb-cloud}-shard1-1; docker logs --tail 40 ${COMPOSE_PROJECT_NAME:-rdb-cloud}-shard1-1 > /tmp/rdb-smoke-shard1.diag 2>&1; exit 1; }"
+
 # --- removal -------------------------------------------------------------------
 check "API: globex paused and drained" bash -c "./api.sh PUT '/v1/shards/2/routes/globex/*' '{\"state\": \"paused\", \"drain_secs\": 10}' | jq -e '.drained'"
 check "  ...its tenant dropped" api DELETE /v1/shards/2/tenants/globex
