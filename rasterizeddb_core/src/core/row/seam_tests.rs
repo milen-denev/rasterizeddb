@@ -57,6 +57,9 @@ const SCHEMA_ONLY: &[&str] = &[
     "dead_stamps",
     "in_place_column_updates",
     "is_shell",
+    // Whether a clause fixes a key by equality: read from the clause and
+    // the schema, never from the data, and false for a shell.
+    "pins_key_by_equality",
     "data",
     // A reload's retirement (§7 step 2): the maintenance flag and the
     // vacuum join, on `Table` itself (a shell has both, and runs nothing).
@@ -124,6 +127,7 @@ const CALLED_ON_SHELL: &[&str] = &[
     "query_row_bytes_reporting_in_txn",
     "query_row_bytes_with_visibility",
     "query_row_bytes_reporting_with_visibility",
+    "query_row_bytes_among_keys",
     "delete_rows",
     "delete_rows_in_txn",
     "delete_rows_as_of",
@@ -534,6 +538,10 @@ async fn a_shell_refuses_every_data_method() {
                 .query_row_bytes_with_visibility("", &fields, fetch(&shell), fetch(&shell), None, None, vis(), false)
                 .await,
         ),
+    );
+    expect(
+        "query_row_bytes_among_keys",
+        unit(shell.query_row_bytes_among_keys("", &fields, fetch(&shell), fetch(&shell), "id", &[1], vis()).await),
     );
     expect(
         "query_row_bytes_reporting_with_visibility",

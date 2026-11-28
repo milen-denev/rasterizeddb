@@ -1151,9 +1151,40 @@ async fn index_choice_by_estimate_changes_no_answer() {
         ["Some(19000)", "Some(19001)", "Some(19002)"]
     );
 
+    // An `OR` beside a long predicate: each branch is answered with the
+    // predicate, from the index that is shortest for the two together.
+    let before = counted(&estimate::DISTRIBUTED);
+    let rows = three_ways(&mut conn, "SELECT id FROM ev WHERE kind = 3 AND (account = 3 OR account = 13) ORDER BY id").await;
+    assert!(!rows.is_empty());
+    assert!(counted(&estimate::DISTRIBUTED) > before, "the OR was not distributed");
+    let before = counted(&estimate::DISTRIBUTED);
+    let rows = three_ways(&mut conn, "SELECT id FROM ev WHERE kind IN (1, 4, 7) AND ts >= 100 AND ts < 700 ORDER BY id").await;
+    assert!(!rows.is_empty());
+    assert!(counted(&estimate::DISTRIBUTED) > before, "the IN list was not distributed over the range");
+    // A list too long to distribute, and far shorter than the predicate
+    // beside it: the list answers alone.
+    let before = counted(&estimate::NESTED);
+    let rows = three_ways(
+        &mut conn,
+        "SELECT id FROM ev WHERE kind = 3 AND account IN (3, 13, 23, 33, 43, 53, 63, 73, 83, 93, 103, 113, 123, 133, 143, 153, 163) ORDER BY id",
+    )
+    .await;
+    assert!(!rows.is_empty());
+    assert!(counted(&estimate::NESTED) > before, "the long list did not answer in place of the predicate");
+
+    // A list on the column in front of the ordered one: a range for each
+    // value, walked together in order.
+    let before = (counted(&ordered::MERGED_WALKS), counted(&ordered::ANSWERED));
+    let rows = three_ways(&mut conn, "SELECT id, ts FROM ev WHERE kind IN (2, 5, 2) ORDER BY ts, id LIMIT 7").await;
+    assert_eq!(rows.len(), 7);
+    let rows = three_ways(&mut conn, "SELECT id, ts FROM ev WHERE kind IN (8, 1) AND ts < 9000 ORDER BY ts DESC, id LIMIT 3").await;
+    assert_eq!(rows.len(), 3);
+    assert!(counted(&ordered::MERGED_WALKS) >= before.0 + 2, "the list was not walked as ranges");
+    assert!(counted(&ordered::ANSWERED) >= before.1 + 2, "the merged walk did not answer");
+
     // And at random.
     let mut rng = Rng(0x00e5_71a7_e5u64);
-    for _ in 0..120 {
+    for _ in 0..200 {
         let mut terms: Vec<String> = Vec::new();
         if rng.below(3) != 0 {
             let lo = rng.below(400);
@@ -1179,6 +1210,24 @@ async fn index_choice_by_estimate_changes_no_answer() {
         if rng.below(5) == 0 {
             terms.push(format!("amount < {}", rng.below(97)));
         }
+        // An `OR`, or a list, beside whatever else there is.
+        match rng.below(8) {
+            0 => terms.push(format!("(account = {} OR account = {})", rng.below(400), rng.below(400))),
+            1 => terms.push(format!("kind IN ({}, {})", rng.below(10), rng.below(10))),
+            6 => terms.push(format!("kind IN ({}, {}, {})", rng.below(10), rng.below(12), rng.below(10))),
+            2 => terms.push(format!("(ts < {} OR account = {})", rng.below(3_000), rng.below(400))),
+            3 => {
+                let n = 3 + rng.below(22);
+                let list: Vec<String> = (0..n).map(|_| rng.below(420).to_string()).collect();
+                terms.push(format!("account IN ({})", list.join(", ")));
+            }
+            4 => {
+                let (a, b, c) = (rng.below(400), rng.below(20_011), rng.below(10));
+                terms.push(format!("(account = {a} AND ts < {b} OR kind = {c} AND ts >= {b} AND ts < {})", b + 1 + rng.below(900)));
+            }
+            5 => terms.push(format!("(amount = {} OR account = {} OR ts = {})", rng.below(97), rng.below(400), rng.below(20_011))),
+            _ => {}
+        }
         if terms.is_empty() {
             terms.push(format!("id >= {}", rng.below(ROWS as u64)));
         }
@@ -1191,3 +1240,108 @@ async fn index_choice_by_estimate_changes_no_answer() {
     }
     set_text_shapes(true);
 }
+
+/// A join whose scanned relation holds more distinct keys than a term in
+/// the other's clause is worth: the other relation is read through its
+/// index by those keys. With the pushdown off, every relation is scanned by
+/// its own predicate alone, and the rows are the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_reads_its_other_side_by_a_long_key_list() {
+    use rasterizeddb_core::core::rql::join;
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server should start");
+    let mut conn = PgConnection::connect(&server.url()).await.expect("connect");
+    run(&mut conn, "CREATE TABLE acct (id BIGINT NOT NULL, city BIGINT NOT NULL, active BIGINT NOT NULL, small INTEGER, PRIMARY KEY (id))").await;
+    run(&mut conn, "CREATE TABLE moves (id BIGINT NOT NULL, acct BIGINT NOT NULL, ts BIGINT NOT NULL, kind BIGINT NOT NULL, opt BIGINT, PRIMARY KEY (id))").await;
+    const ACCTS: i64 = 6_000;
+    const MOVES: i64 = 24_000;
+    for chunk in (1..=ACCTS).collect::<Vec<i64>>().chunks(2_000) {
+        let values: Vec<String> = chunk.iter().map(|i| format!("({i}, {}, {}, {})", i % 40, i64::from(i % 3 != 0), i % 500)).collect();
+        run(&mut conn, &format!("INSERT INTO acct VALUES {}", values.join(", "))).await;
+    }
+    for chunk in (1..=MOVES).collect::<Vec<i64>>().chunks(2_000) {
+        // Some accounts no row of `acct` holds, and some keys that are NULL.
+        let values: Vec<String> = chunk
+            .iter()
+            .map(|i| {
+                let opt = if i % 11 == 0 { "NULL".to_string() } else { ((i * 13) % 7_000).to_string() };
+                format!("({i}, {}, {}, {}, {opt})", (i * 31) % 6_500, (i * 7) % 24_007, i % 8)
+            })
+            .collect();
+        run(&mut conn, &format!("INSERT INTO moves VALUES {}", values.join(", "))).await;
+    }
+    run(&mut conn, "CREATE INDEX moves_acct ON moves (acct)").await;
+    run(&mut conn, "CREATE INDEX moves_ts ON moves (ts)").await;
+    run(&mut conn, "CREATE INDEX moves_opt ON moves (opt)").await;
+    run(&mut conn, "CREATE INDEX acct_city ON acct (city)").await;
+    run(&mut conn, "CREATE INDEX acct_small ON acct (small)").await;
+    // Versions the indexes still list and no reader sees, and keys moved.
+    run(&mut conn, "DELETE FROM moves WHERE id % 37 = 0").await;
+    run(&mut conn, "UPDATE moves SET acct = acct + 1 WHERE id % 29 = 0").await;
+    run(&mut conn, "DELETE FROM acct WHERE id % 61 = 0").await;
+
+    async fn both_ways(conn: &mut PgConnection, sql: &str) -> Vec<String> {
+        join::set_key_pushdown(false);
+        let plain = simple(conn, sql).await;
+        join::set_key_pushdown(true);
+        let pushed = simple(conn, sql).await;
+        let (plain, pushed) = (plain.unwrap(), pushed.unwrap());
+        assert_eq!(pushed, plain, "{sql}: the key list changes the answer");
+        pushed
+    }
+
+    // A range of `moves` holding some six hundred accounts, joined to each.
+    let before = join::key_lists();
+    let rows = both_ways(
+        &mut conn,
+        "SELECT m.id, a.city FROM moves m JOIN acct a ON a.id = m.acct WHERE m.ts >= 1000 AND m.ts < 1700 AND a.active = 1 ORDER BY m.id",
+    )
+    .await;
+    assert!(rows.len() > 200, "{} rows", rows.len());
+    assert!(join::key_lists() > before, "the accounts were not read by their keys");
+    // The other way round: a city's accounts, and the moves an index lists
+    // under them.
+    let before = join::key_lists();
+    let rows = both_ways(
+        &mut conn,
+        "SELECT a.id, COUNT(*) FROM acct a JOIN moves m ON m.acct = a.id WHERE a.city = 7 GROUP BY a.id ORDER BY a.id",
+    )
+    .await;
+    assert!(rows.len() > 100, "{} rows", rows.len());
+    assert!(join::key_lists() > before, "the moves were not read by their keys");
+
+    let mut rng = Rng(0x10_1157_0f_4e75);
+    for _ in 0..60 {
+        let lo = rng.below(24_007);
+        let span = [150, 600, 3_000, 30_000][rng.below(4) as usize];
+        let moves_term = match rng.below(4) {
+            0 => format!("m.ts >= {lo} AND m.ts < {}", lo + span),
+            1 => format!("m.kind = {}", rng.below(8)),
+            2 => format!("m.opt >= {} AND m.opt < {}", lo % 7_000, lo % 7_000 + span / 4),
+            _ => format!("m.id > {}", rng.below(MOVES as u64)),
+        };
+        let acct_term = match rng.below(5) {
+            0 => format!(" AND a.city = {}", rng.below(40)),
+            1 => " AND a.active = 1".to_string(),
+            2 => format!(" AND a.small < {}", rng.below(500)),
+            3 => format!(" AND a.id < {}", rng.below(7_000)),
+            _ => String::new(),
+        };
+        // The key the join is on: the primary key of one side, a nullable
+        // column of the other, an INTEGER against a BIGINT.
+        let (join_kind, on) = match rng.below(6) {
+            0 => ("LEFT JOIN", "a.id = m.acct"),
+            1 => ("JOIN", "a.id = m.opt"),
+            2 => ("JOIN", "a.small = m.kind"),
+            _ => ("JOIN", "a.id = m.acct"),
+        };
+        let (first, second) = if rng.below(2) == 0 { ("moves m", "acct a") } else { ("acct a", "moves m") };
+        let sql = match rng.below(3) {
+            0 => format!("SELECT COUNT(*), SUM(m.id), COUNT(a.id) FROM {first} {join_kind} {second} ON {on} WHERE {moves_term}{acct_term}"),
+            1 => format!("SELECT a.city, COUNT(*) FROM {first} {join_kind} {second} ON {on} WHERE {moves_term}{acct_term} GROUP BY a.city ORDER BY a.city"),
+            _ => format!("SELECT m.id, a.id, a.city FROM {first} {join_kind} {second} ON {on} WHERE {moves_term}{acct_term} ORDER BY m.id, a.id LIMIT 300"),
+        };
+        both_ways(&mut conn, &sql).await;
+    }
+}
+

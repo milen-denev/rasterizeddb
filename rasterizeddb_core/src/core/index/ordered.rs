@@ -35,7 +35,7 @@
 use std::ops::Bound;
 use std::sync::Arc;
 
-use super::{Data, LeadingRange, LiveIndex, Method, TableIndexes, key};
+use super::{Data, KeyBuf, LeadingRange, LiveIndex, Method, Slots, TableIndexes, key};
 use crate::core::db_type::DbType;
 use crate::core::filter::SargOp;
 use crate::core::filter::sarg::{MaskExpr, SargPredicate};
@@ -53,6 +53,14 @@ pub const WINDOW_GROWTH: usize = 8;
 /// keeps the statement if its candidates are no more than this: another
 /// index already names about as few rows as a window would read.
 pub const NARROW_ENOUGH: u64 = 4096;
+
+/// A list of at most this many values on a column in front of the ordered
+/// one (`kind IN (1, 4) ORDER BY ts`) is walked as that many ranges at once,
+/// merged in the ordered column's order.
+pub const LISTED_RANGES: usize = 16;
+
+/// Walks of more than one range, for tests and diagnostics.
+pub static MERGED_WALKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static ENABLED: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
 
@@ -122,17 +130,27 @@ fn ordered_width(ty: &DbType) -> usize {
     }
 }
 
-/// A key range of one in-memory B-tree, read in the ordered column's order.
-pub struct OrderedPlan {
-    index: Arc<LiveIndex>,
+/// One key range of a plan: the keys under one value of each column fixed
+/// in front of the ordered one.
+struct Range {
     lo: Option<(Vec<u8>, bool)>,
     hi: Option<(Vec<u8>, bool)>,
-    /// How many leading bytes of a key hold the columns fixed in front of
-    /// the ordered one and the ordered one itself: two keys that agree on
-    /// them hold the same value of the ordered column. `None` when the
-    /// ordered column ends the key and has no fixed width (text): the whole
-    /// key is then its value, and every key another.
-    ordered_len: Option<usize>,
+    /// How many leading bytes of its keys hold the columns fixed in front:
+    /// the ordered column's value starts there.
+    at: usize,
+}
+
+/// Key ranges of one in-memory B-tree, read together in the ordered
+/// column's order: one range, or one for each value of a list on a column
+/// in front of the ordered one.
+pub struct OrderedPlan {
+    index: Arc<LiveIndex>,
+    ranges: Vec<Range>,
+    /// How many bytes of a key, after the columns fixed in front, hold the
+    /// ordered column: two keys that agree on them hold the same value of
+    /// it. `None` when the ordered column ends the key and has no fixed
+    /// width (text): the rest of the key is then its value.
+    ordered_width: Option<usize>,
     /// Whether the range is all the index-readable part of the `WHERE`:
     /// every predicate the clause yielded fixed a column in front of the
     /// ordered one or bounded the ordered one. When false, another index may
@@ -179,29 +197,30 @@ impl TableIndexes {
         order_column: u32,
     ) -> Option<OrderedPlan> {
         let mut preds: Vec<&SargPredicate> = Vec::new();
-        let mut other_terms = false;
+        let mut ors: Vec<&[MaskExpr]> = Vec::new();
         // Every predicate of the conjunction, through any nesting of it: a
         // comparison of a nullable column arrives as a group of its own
         // (`(__null_c = 0 AND c = 5)`), a conjunction inside the
         // conjunction. Read one level deep, such a group counted as a term
         // the range does not hold, and a page filtered on a nullable column
         // was left to the ordinary plan.
-        fn conjuncts<'e>(expr: &'e MaskExpr, preds: &mut Vec<&'e SargPredicate>, other_terms: &mut bool) {
+        fn conjuncts<'e>(expr: &'e MaskExpr, preds: &mut Vec<&'e SargPredicate>, ors: &mut Vec<&'e [MaskExpr]>) {
             match expr {
                 MaskExpr::All => {}
                 MaskExpr::Pred(p) => preds.push(p),
                 MaskExpr::And(children) => {
                     for c in children {
-                        conjuncts(c, preds, other_terms);
+                        conjuncts(c, preds, ors);
                     }
                 }
-                // A disjunction fixes nothing every row shares; what it
-                // bounds is read below (`bounds_of_disjunctions`).
-                MaskExpr::Or(_) => *other_terms = true,
+                // A disjunction fixes nothing every row shares. What it
+                // bounds is read below (`bounds_of_disjunctions`), and one
+                // that lists a column's values gives a range for each.
+                MaskExpr::Or(branches) => ors.push(branches),
             }
         }
         if let Some(expr) = expr {
-            conjuncts(expr, &mut preds, &mut other_terms);
+            conjuncts(expr, &mut preds, &mut ors);
         }
         // Bounds every branch of a disjunction puts on the ordered column,
         // as one bound: a keyset written as a row comparison, `(ts, id) >
@@ -214,6 +233,14 @@ impl TableIndexes {
         preds.extend(implied.iter());
         let order_type = self.type_of(fields, order_column)?;
         let eq_of = |wo: u32| preds.iter().find(|p| p.write_order == wo && p.op == SargOp::Eq);
+        // The disjunction that is a short list of one column's values: every
+        // row the clause admits holds one of them.
+        let list_of = |wo: u32| {
+            ors.iter().position(|branches| {
+                branches.len() <= LISTED_RANGES
+                    && branches.iter().all(|b| matches!(b, MaskExpr::Pred(p) if p.write_order == wo && p.op == SargOp::Eq))
+            })
+        };
 
         let mut best: Option<(usize, OrderedPlan)> = None;
         'index: for index in self.list.iter() {
@@ -229,11 +256,36 @@ impl TableIndexes {
             if index.columns[k].1 != order_type || !walkable(&order_type, k + 1 == n) {
                 continue;
             }
-            let mut prefix = Vec::new();
+            // What is fixed in front of the ordered column: one prefix, or
+            // one for each value of the one column a list fixes.
+            let mut prefixes: Vec<Vec<u8>> = vec![Vec::new()];
+            let mut listed: Option<usize> = None;
             for (wo, _) in &index.columns[..k] {
-                let Some(p) = eq_of(*wo) else { continue 'index };
                 let Some(ty) = self.type_of(fields, *wo) else { continue 'index };
-                if key::encode_ordered(&ty, &p.value, false, &mut prefix).is_none() {
+                if let Some(p) = eq_of(*wo) {
+                    for prefix in &mut prefixes {
+                        if key::encode_ordered(&ty, &p.value, false, prefix).is_none() {
+                            continue 'index;
+                        }
+                    }
+                } else if let (None, Some(at)) = (listed, list_of(*wo)) {
+                    let mut each = Vec::with_capacity(prefixes.len() * ors[at].len());
+                    for prefix in &prefixes {
+                        for branch in ors[at] {
+                            let MaskExpr::Pred(p) = branch else { continue 'index };
+                            let mut one = prefix.clone();
+                            if key::encode_ordered(&ty, &p.value, false, &mut one).is_none() {
+                                continue 'index;
+                            }
+                            each.push(one);
+                        }
+                    }
+                    // A value listed twice is one range.
+                    each.sort();
+                    each.dedup();
+                    prefixes = each;
+                    listed = Some(at);
+                } else {
                     continue 'index;
                 }
             }
@@ -241,28 +293,35 @@ impl TableIndexes {
                 continue;
             }
             let whole_key = k + 1 == n;
-            let mut range = LeadingRange::within(prefix);
-            let mut unread = other_terms;
+            // Any disjunction but the list the ranges were made of.
+            let mut unread = ors.len() > usize::from(listed.is_some());
             for p in &preds {
-                if p.write_order == order_column {
+                if p.write_order != order_column
+                    && !(p.op == SargOp::Eq && index.columns[..k].iter().any(|(wo, _)| *wo == p.write_order))
+                {
+                    unread = true;
+                }
+            }
+            let mut ranges = Vec::with_capacity(prefixes.len());
+            for prefix in prefixes {
+                let at = prefix.len();
+                let mut range = LeadingRange::within(prefix);
+                for p in preds.iter().filter(|p| p.write_order == order_column) {
                     // A bound the encoding cannot express narrows nothing,
                     // which is a wider range and still holds every match.
                     if range.narrow(&order_type, p, whole_key).is_none() {
                         unread = true;
                     }
-                } else if !(p.op == SargOp::Eq && index.columns[..k].iter().any(|(wo, _)| *wo == p.write_order)) {
-                    unread = true;
                 }
+                ranges.push(Range { lo: range.lo, hi: range.hi, at });
             }
-            let ordered_len = orders_as_sorted(&order_type).then(|| range.prefix.len() + ordered_width(&order_type));
             best = Some((
                 k,
                 OrderedPlan {
-                    narrowed: k > 0 || range.lo.is_some() || range.hi.is_some(),
+                    narrowed: k > 0 || ranges.iter().any(|r| r.lo.is_some() || r.hi.is_some()),
                     index: index.clone(),
-                    lo: range.lo,
-                    hi: range.hi,
-                    ordered_len,
+                    ranges,
+                    ordered_width: orders_as_sorted(&order_type).then(|| ordered_width(&order_type)),
                     whole_clause: !unread,
                     consumed: index.columns[..=k].iter().map(|(wo, _)| *wo).collect(),
                 },
@@ -358,79 +417,112 @@ fn bounds_of_disjunctions(expr: &MaskExpr, column: u32, ty: &DbType) -> Vec<Sarg
     found
 }
 
-impl OrderedPlan {
-    /// About how many slots the range lists in all, or `None` when the index
-    /// cannot say ([`LiveIndex::estimate_range`]).
-    pub fn estimate(&self) -> Option<u64> {
-        fn bound(b: &Option<(Vec<u8>, bool)>) -> Bound<&[u8]> {
-            match b {
-                None => Bound::Unbounded,
-                Some((v, true)) => Bound::Included(v.as_slice()),
-                Some((v, false)) => Bound::Excluded(v.as_slice()),
+fn bound(b: &Option<(Vec<u8>, bool)>) -> Bound<&[u8]> {
+    match b {
+        None => Bound::Unbounded,
+        Some((v, true)) => Bound::Included(v.as_slice()),
+        Some((v, false)) => Bound::Excluded(v.as_slice()),
+    }
+}
+
+/// Several walks of one index read as one, in the ordered column's order:
+/// each step takes the key whose value of that column comes first among the
+/// walks' next keys, one value of it at a time until at least `want` slots
+/// are held or every walk has ended. `walks` pairs each range's entries, in
+/// the direction asked for, with where the ordered column starts in its keys.
+///
+/// The window's claim holds across the ranges: the walk stops only at a
+/// value that differs from the last one taken, and every key left in any
+/// range holds that value or one past it.
+fn merged<'a, I>(mut walks: Vec<(std::iter::Peekable<I>, usize)>, width: Option<usize>, descending: bool, want: usize) -> Window
+where
+    I: Iterator<Item = (&'a KeyBuf, &'a Slots)>,
+{
+    // A key shorter than its ordered column (never built for these types)
+    // has no value, and ends nothing.
+    let value = |key: &'a KeyBuf, at: usize| -> Option<&'a [u8]> {
+        match width {
+            Some(width) => key.get(at..at + width),
+            None => key.get(at..),
+        }
+    };
+    let mut slots = Vec::with_capacity(want.min(1 << 16) + 8);
+    let mut last: Option<&[u8]> = None;
+    loop {
+        let mut next: Option<(usize, Option<&'a [u8]>)> = None;
+        for (i, (walk, at)) in walks.iter_mut().enumerate() {
+            let Some((key, _)) = walk.peek() else { continue };
+            let v = value(key, *at);
+            let first = match &next {
+                None => true,
+                Some((_, held)) => {
+                    if descending {
+                        v > *held
+                    } else {
+                        v < *held
+                    }
+                }
+            };
+            if first {
+                next = Some((i, v));
             }
         }
-        self.index.estimate_range(bound(&self.lo), bound(&self.hi))
+        let Some((i, v)) = next else {
+            return Window { slots, exhausted: true };
+        };
+        if slots.len() >= want && v.is_some() && v != last {
+            return Window { slots, exhausted: false };
+        }
+        if let Some((_, listed)) = walks[i].0.next() {
+            slots.extend_from_slice(listed);
+        }
+        last = v;
+    }
+}
+
+impl OrderedPlan {
+    /// About how many slots the ranges list in all, or `None` when the index
+    /// cannot say ([`LiveIndex::estimate_range`]).
+    pub fn estimate(&self) -> Option<u64> {
+        self.ranges
+            .iter()
+            .map(|r| self.index.estimate_range(bound(&r.lo), bound(&r.hi)))
+            .try_fold(0u64, |sum, e| Some(sum.saturating_add(e?)))
     }
 
-    /// The slots under the first keys of the range, ascending or descending,
-    /// one value of the ordered column at a time until at least `want` slots
-    /// are held or the range ends. `None` when the index cannot vouch for
-    /// the window: it lists a slot under no key, which may hold any value.
+    /// The slots under the first keys of the ranges, ascending or
+    /// descending, one value of the ordered column at a time until at least
+    /// `want` slots are held or the ranges end. `None` when the index cannot
+    /// vouch for the window: it lists a slot under no key, which may hold
+    /// any value.
     pub fn window(&self, descending: bool, want: usize) -> Option<Window> {
         let Data::BTree(map) = &self.index.data else { return None };
-        // Held across the walk, so no key is added to the range midway
+        // Held across the walk, so no key is added to a range midway
         // through it; and the unkeyed list is read under it, so a version
         // that could not be keyed is seen here or was appended after.
         let map = map.read();
         if !self.index.unkeyed.read().is_empty() {
             return None;
         }
-        fn bound(b: &Option<(Vec<u8>, bool)>) -> Bound<&[u8]> {
-            match b {
-                None => Bound::Unbounded,
-                Some((v, true)) => Bound::Included(v.as_slice()),
-                Some((v, false)) => Bound::Excluded(v.as_slice()),
-            }
-        }
-        let (lo, hi) = (bound(&self.lo), bound(&self.hi));
         // An inverted or empty range holds nothing; `BTreeMap::range` panics
         // on one.
-        if let (Bound::Included(l) | Bound::Excluded(l), Bound::Included(h) | Bound::Excluded(h)) = (lo, hi)
-            && (l > h || (l == h && (matches!(lo, Bound::Excluded(_)) || matches!(hi, Bound::Excluded(_)))))
-        {
-            return Some(Window { slots: Vec::new(), exhausted: true });
+        let live = self.ranges.iter().filter(|r| {
+            let (lo, hi) = (bound(&r.lo), bound(&r.hi));
+            !matches!(
+                (lo, hi),
+                (Bound::Included(l) | Bound::Excluded(l), Bound::Included(h) | Bound::Excluded(h))
+                    if l > h || (l == h && (matches!(lo, Bound::Excluded(_)) || matches!(hi, Bound::Excluded(_))))
+            )
+        });
+        if self.ranges.len() > 1 {
+            MERGED_WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let mut slots = Vec::with_capacity(want.min(1 << 16) + 8);
-        let mut exhausted = true;
-        // The ordered column's value, with what is fixed in front of it, of
-        // the last key taken: the walk stops only at a key that differs
-        // there. A key shorter than that (never built for these types) ends
-        // nothing.
-        let ordered_len = self.ordered_len;
-        let mut last: Option<&[u8]> = None;
-        // Two loops, as the two walks are two iterator types.
-        macro_rules! walk {
-            ($entries:expr) => {
-                for (key, listed) in $entries {
-                    let value = match ordered_len {
-                        Some(len) => key.get(..len),
-                        None => Some(key.as_slice()),
-                    };
-                    if slots.len() >= want && value.is_some() && value != last {
-                        exhausted = false;
-                        break;
-                    }
-                    slots.extend_from_slice(listed);
-                    last = value;
-                }
-            };
-        }
-        if descending {
-            walk!(map.range_rev(lo, hi));
+        // Two calls, as the two walks are two iterator types.
+        Some(if descending {
+            merged(live.map(|r| (map.range_rev(bound(&r.lo), bound(&r.hi)).peekable(), r.at)).collect(), self.ordered_width, true, want)
         } else {
-            walk!(map.range(lo, hi));
-        }
-        Some(Window { slots, exhausted })
+            merged(live.map(|r| (map.range(bound(&r.lo), bound(&r.hi)).peekable(), r.at)).collect(), self.ordered_width, false, want)
+        })
     }
 }
 
@@ -471,6 +563,57 @@ mod tests {
 
     fn cmp(write_order: u32, op: SargOp, v: i64) -> MaskExpr {
         MaskExpr::Pred(SargPredicate { write_order, op, value: v.to_le_bytes().to_vec() })
+    }
+
+    /// `a IN (1, 3) ORDER BY b`: one range for each value, read together in
+    /// `b`'s order. Against a model, in both directions and at every size:
+    /// the window is the first rows by `b` among those with `a` listed, cut
+    /// only where `b` changes.
+    #[test]
+    fn a_list_in_front_is_walked_as_one_order() {
+        let rows: Vec<(i64, i64, u64)> = (0..400u64).map(|s| ((s % 4) as i64, ((s * 7) % 50) as i64, s)).collect();
+        let (indexes, fields) = two_column_index(&rows);
+        // A value twice is one range; one that is in no row is an empty one.
+        let list = MaskExpr::Or(vec![eq(0, 1), eq(0, 3), eq(0, 1), eq(0, 77)]);
+        let bounded = MaskExpr::And(vec![list.clone(), cmp(1, SargOp::Ge, 10), cmp(1, SargOp::Lt, 41)]);
+        for (clause, lo, hi) in [(&list, i64::MIN, i64::MAX), (&bounded, 10, 41)] {
+            let plan = indexes.ordered_plan(Some(clause), &fields, 1).expect("a plan");
+            assert!(plan.whole_clause && plan.narrowed);
+            for descending in [false, true] {
+                let mut matching: Vec<(i64, u64)> =
+                    rows.iter().filter(|(a, b, _)| (*a == 1 || *a == 3) && *b >= lo && *b < hi).map(|(_, b, s)| (*b, *s)).collect();
+                matching.sort_unstable();
+                if descending {
+                    matching.reverse();
+                }
+                for want in [1usize, 2, 5, 9, 40, 150, 10_000] {
+                    let mut expected: Vec<u64> = Vec::new();
+                    let mut last = None;
+                    let mut whole = true;
+                    for (b, slot) in &matching {
+                        if expected.len() >= want && Some(*b) != last {
+                            whole = false;
+                            break;
+                        }
+                        expected.push(*slot);
+                        last = Some(*b);
+                    }
+                    expected.sort_unstable();
+                    let mut window = plan.window(descending, want).unwrap();
+                    window.slots.sort_unstable();
+                    assert_eq!(window.slots, expected, "want {want}, descending {descending}");
+                    assert_eq!(window.exhausted, whole, "want {want}, descending {descending}");
+                }
+            }
+        }
+        // A second disjunction is a term the ranges do not hold; a list
+        // longer than the limit, or one not of plain values, gives no plan.
+        let other = MaskExpr::And(vec![list.clone(), MaskExpr::Or(vec![cmp(1, SargOp::Lt, 5), cmp(1, SargOp::Gt, 40)])]);
+        assert!(!indexes.ordered_plan(Some(&other), &fields, 1).expect("a plan").whole_clause);
+        let long = MaskExpr::Or((0..=LISTED_RANGES as i64).map(|v| eq(0, v)).collect());
+        assert!(indexes.ordered_plan(Some(&long), &fields, 1).is_none());
+        let ranged = MaskExpr::Or(vec![eq(0, 1), cmp(0, SargOp::Gt, 2)]);
+        assert!(indexes.ordered_plan(Some(&ranged), &fields, 1).is_none());
     }
 
     #[test]

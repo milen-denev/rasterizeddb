@@ -1178,7 +1178,72 @@ pub(crate) fn note_key_pushdown() {
 /// match on all of them. A neighbour with no key at all gives `1 = 0`: nothing
 /// in `target` can pair with it.
 pub fn key_restriction(plan: &JoinPlan, target: usize, scanned: &[Option<RowSet>]) -> Option<String> {
-    let relation = plan.relations.get(target)?;
+    let terms: Vec<String> = edge_keys(plan, target, scanned, KEY_PUSHDOWN_MAX * 8, KEY_PUSHDOWN_MAX)
+        .into_iter()
+        .map(|(column, values)| match values.as_slice() {
+            [] => "1 = 0".to_string(),
+            [one] => format!("{} = {}", column, one),
+            many => format!("{} IN ({})", column, many.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")),
+        })
+        .collect();
+    if terms.is_empty() {
+        return None;
+    }
+    // One `1 = 0` decides the whole restriction.
+    if terms.iter().any(|t| t == "1 = 0") {
+        return Some("1 = 0".to_string());
+    }
+    let mut terms = terms;
+    terms.dedup();
+    Some(terms.join(" AND "))
+}
+
+/// The most distinct key values one scanned relation hands a neighbour's scan
+/// as a list of keys to look up in an index ([`key_list`]), where a term in
+/// the scan's clause ([`key_restriction`]) would be too long to parse and to
+/// test on every row.
+pub const KEY_LIST_MAX: usize = 16_384;
+
+/// Scans that read only the rows an index lists under a neighbour's keys.
+static KEY_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many relation scans have run from a key list.
+#[doc(hidden)]
+pub fn key_lists() -> u64 {
+    KEY_LISTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts one scan from a key list.
+pub(crate) fn note_key_list() {
+    KEY_LISTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Relation `target`'s key column and the distinct values of it its scanned
+/// neighbours hold, for a scan that reads only the rows an index lists under
+/// them: the same restriction as [`key_restriction`], under the same rule,
+/// for more keys than a term in the clause is worth. Of several edges, the
+/// one with the fewest values; each alone is a superset of the rows that
+/// can pair. `None` when no neighbour is scanned, or none is small enough.
+pub fn key_list(plan: &JoinPlan, target: usize, scanned: &[Option<RowSet>]) -> Option<(String, Vec<i128>)> {
+    if !key_pushdown() {
+        return None;
+    }
+    edge_keys(plan, target, scanned, KEY_LIST_MAX * 8, KEY_LIST_MAX).into_iter().min_by_key(|(_, values)| values.len())
+}
+
+/// For each join edge between `target` and a scanned relation that may
+/// restrict it (the rule is [`key_restriction`]'s): `target`'s key column and
+/// the distinct key values the scanned relation holds, sorted. An edge whose
+/// relation holds more than `max_rows` rows or `max_values` distinct keys, or
+/// a key that cannot be read, is left out.
+fn edge_keys(
+    plan: &JoinPlan,
+    target: usize,
+    scanned: &[Option<RowSet>],
+    max_rows: usize,
+    max_values: usize,
+) -> Vec<(String, Vec<i128>)> {
+    let Some(relation) = plan.relations.get(target) else { return Vec::new() };
     // (the scanned relation, its key column, `target`'s key column)
     let mut edges: Vec<(usize, &str, &str)> = Vec::new();
     if let Some(join) = relation.join.as_ref() {
@@ -1212,14 +1277,14 @@ pub fn key_restriction(plan: &JoinPlan, target: usize, scanned: &[Option<RowSet>
             .find(|f| f.name.eq_ignore_ascii_case(name) && !f.is_deleted)
             .cloned()
     };
-    let mut terms: Vec<String> = Vec::new();
+    let mut found: Vec<(String, Vec<i128>)> = Vec::new();
     for (source, source_column, target_column) in edges {
         let source_relation = &plan.relations[source];
         let Some(set) = scanned[source].as_ref() else { continue };
         // Bounded before any row is read: more rows than this could still
         // hold few distinct keys, but reading them all to find out is the
         // cost this exists to avoid paying on a large relation.
-        if set.len() > KEY_PUSHDOWN_MAX * 8 {
+        if set.len() > max_rows {
             continue;
         }
         let (Some(from), Some(to)) = (key_field(source_relation, source_column), key_field(relation, target_column)) else {
@@ -1283,28 +1348,12 @@ pub fn key_restriction(plan: &JoinPlan, target: usize, scanned: &[Option<RowSet>
         }
         values.sort_unstable();
         values.dedup();
-        if values.len() > KEY_PUSHDOWN_MAX {
+        if values.len() > max_values {
             continue;
         }
-        terms.push(match values.as_slice() {
-            [] => "1 = 0".to_string(),
-            [one] => format!("{} = {}", to.name, one),
-            many => format!(
-                "{} IN ({})",
-                to.name,
-                many.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")
-            ),
-        });
+        found.push((to.name.clone(), values));
     }
-    if terms.is_empty() {
-        return None;
-    }
-    // One `1 = 0` decides the whole restriction.
-    if terms.iter().any(|t| t == "1 = 0") {
-        return Some("1 = 0".to_string());
-    }
-    terms.dedup();
-    Some(terms.join(" AND "))
+    found
 }
 
 /// Which relation of a join to scan next, and the key term to scan it with.
@@ -1323,6 +1372,10 @@ pub fn next_to_scan(plan: &JoinPlan, scanned: &[Option<RowSet>]) -> Option<(usiz
         if let Some(term) = key_restriction(plan, idx, scanned) {
             return Some((idx, Some(term)));
         }
+    }
+    // Then one a neighbour's keys can be looked up for, however many.
+    if let Some(idx) = pending().find(|idx| key_list(plan, *idx, scanned).is_some()) {
+        return Some((idx, None));
     }
     let own_share = |predicate: &str| {
         predicate.split(" AND ").any(|term| {

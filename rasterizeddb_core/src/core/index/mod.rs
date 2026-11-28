@@ -87,6 +87,11 @@ const _: () = assert!(HASH_SHARDS <= 256);
 /// are independent, and past this the deal before them is the bound.
 const INSTALL_WORKERS: usize = 8;
 
+/// An `OR` of at most this many plain branches beside other predicates is
+/// distributed over them (see `TableIndexes::eval_nested`): each branch is
+/// planned on its own, so the planning is paid that many times.
+const DISTRIBUTED_BRANCHES: usize = 16;
+
 /// Above this many candidates an index answer is not worth returning: the
 /// filter or a plain scan reads that many rows about as cheaply, and the
 /// candidate list itself becomes the cost.
@@ -1895,6 +1900,9 @@ impl TableIndexes {
                         _ => None,
                     })
                     .collect();
+                if let Some(found) = self.eval_nested(children, &preds, fields, cap) {
+                    return Some(found);
+                }
                 if let Some(found) = self.eval_conjunction(&preds, fields, cap) {
                     return Some(found);
                 }
@@ -1918,6 +1926,113 @@ impl TableIndexes {
                 Some(out)
             }
         }
+    }
+
+    /// A conjunction with an `OR` among its children (`kind = 3 AND (account
+    /// = 7 OR account = 9)`, `kind IN (1, 4) AND ts < 50`), answered through
+    /// the `OR` where the estimates say that is shorter than the predicates
+    /// beside it. `None` leaves the conjunction to its predicates alone.
+    ///
+    /// Two ways, both supersets of the matches:
+    /// - a short `OR` of plain predicates is distributed: `P AND (a OR b)` is
+    ///   `(P AND a) OR (P AND b)`, and each branch then has every index to
+    ///   choose from, a composite one that needs both `P` and `a` included;
+    /// - any other `OR` is asked on its own, up to what the predicates are
+    ///   estimated to give, and stands in for them when it comes back shorter.
+    ///
+    /// An estimate decides only which lists are read: each is read in full.
+    fn eval_nested(
+        &self,
+        children: &[MaskExpr],
+        preds: &[&SargPredicate],
+        fields: &[SchemaField],
+        cap: usize,
+    ) -> Option<Vec<u64>> {
+        if !estimate::enabled() || children.len() == preds.len() {
+            return None;
+        }
+        let beside = self.estimate_conjunction(preds, fields);
+        // A handful of rows already: nothing an `OR` could save.
+        if beside.is_some_and(|rows| rows <= estimate::PROBE as u64) {
+            return None;
+        }
+        let nested = || children.iter().filter(|c| !matches!(c, MaskExpr::Pred(_)));
+        let mut held: Option<Vec<u64>> = None;
+        let mut keep = |found: Vec<u64>| {
+            if held.as_ref().is_none_or(|h| found.len() < h.len()) {
+                held = Some(found);
+            }
+        };
+        for child in nested() {
+            let MaskExpr::Or(branches) = child else { continue };
+            // Distributed, where every branch is plain and each one's
+            // estimate is known and their sum is under the predicates' own.
+            let merged: Option<Vec<Vec<&SargPredicate>>> = (branches.len() <= DISTRIBUTED_BRANCHES)
+                .then(|| {
+                    branches
+                        .iter()
+                        .map(|b| {
+                            let mut all: Vec<&SargPredicate> = match b {
+                                MaskExpr::Pred(p) => vec![p],
+                                MaskExpr::And(inner) => inner
+                                    .iter()
+                                    .map(|c| match c {
+                                        MaskExpr::Pred(p) => Some(p),
+                                        _ => None,
+                                    })
+                                    .collect::<Option<Vec<_>>>()?,
+                                _ => return None,
+                            };
+                            // The branch's own predicates first: where both
+                            // fix one column, the branch's value is the key.
+                            all.extend(preds.iter().copied());
+                            Some(all)
+                        })
+                        .collect()
+                })
+                .flatten();
+            if let Some(merged) = merged {
+                let total: Option<u64> = merged
+                    .iter()
+                    .map(|m| self.estimate_conjunction(m, fields))
+                    .try_fold(0u64, |sum, e| Some(sum.saturating_add(e?)));
+                if let Some(total) = total.filter(|t| beside.is_none_or(|rows| *t < rows) && *t <= cap as u64) {
+                    let mut out = Vec::with_capacity(total as usize);
+                    let all = merged.iter().all(|m| match self.eval_conjunction(m, fields, cap) {
+                        Some(found) => {
+                            out.extend(found);
+                            out.len() <= cap
+                        }
+                        None => false,
+                    });
+                    if all {
+                        estimate::DISTRIBUTED.fetch_add(1, Ordering::Relaxed);
+                        keep(out);
+                        continue;
+                    }
+                }
+            }
+            // On its own, and not past what the predicates would give.
+            let limit = beside.map_or(cap, |rows| cap.min(rows as usize));
+            if let Some(found) = self.eval(child, fields, limit) {
+                keep(found);
+            }
+        }
+        let mut held = held?;
+        // The predicates beside it are read as well only when they are not
+        // estimated far longer, and then both narrow.
+        let longer = |rows: u64| rows > (held.len() as u64).saturating_mul(5) / 4 + estimate::PROBE as u64;
+        if beside.is_none_or(|rows| !longer(rows))
+            && let Some(mut found) = self.eval_conjunction(preds, fields, cap)
+        {
+            found.sort_unstable();
+            found.dedup();
+            held.sort_unstable();
+            held.dedup();
+            return Some(intersect_sorted(&found, &held));
+        }
+        estimate::NESTED.fetch_add(1, Ordering::Relaxed);
+        Some(held)
     }
 
     /// The best index answer for a set of ANDed predicates.

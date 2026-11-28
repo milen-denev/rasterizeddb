@@ -288,6 +288,12 @@ async fn execute_join_with(
             }
         }
         let predicate: &str = &predicate;
+        // More keys than a term in the clause is worth: the rows an index
+        // lists under them are read, by the relation's own predicate.
+        let key_list = match key_term {
+            Some(_) => None,
+            None => crate::core::rql::join::key_list(&plan, index, &sets),
+        };
 
         // The scan needs whatever the predicate reads, which may be columns the
         // join itself never looks at.
@@ -310,7 +316,30 @@ async fn execute_join_with(
                     crate::core::mvcc::Visibility::All => crate::core::mvcc::Visibility::All,
                     own => statement_snapshot.get_or_insert(own).clone(),
                 };
-                if legacy_rows {
+                let from_keys = match &key_list {
+                    Some((column, keys)) if !legacy_rows && scan_limit.is_none() => {
+                        match table
+                            .query_row_bytes_among_keys(
+                                predicate,
+                                &schema,
+                                query_fetch.clone(),
+                                requested.clone(),
+                                column,
+                                keys,
+                                visibility.clone(),
+                            )
+                            .await
+                        {
+                            Ok(found) => found,
+                            Err(e) => return error(&e.to_string()),
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(bytes) = from_keys {
+                    crate::core::rql::join::note_key_list();
+                    crate::core::rql::join::RowSet::from_serialized(bytes)
+                } else if legacy_rows {
                     table
                         .query_row_with_visibility(
                             predicate,
