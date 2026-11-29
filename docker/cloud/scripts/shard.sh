@@ -30,10 +30,15 @@ export RASTERIZEDDB_PG_PASSWORD
 # The shard starts even when the store does not answer and holds its log
 # until it does.
 backup=()
-if [ -n "${S3_BUCKET:-}" ] && [ -f "$S/secrets/s3_secret_key" ]; then
+# The deployment's S3 keys sign its backups and its S3 key/value store
+# (kv_s3), so they are in the environment whenever they exist, backups on
+# or off.
+if [ -f "$S/secrets/s3_secret_key" ]; then
   AWS_ACCESS_KEY_ID=$(cat "$S/secrets/s3_access_key")
   AWS_SECRET_ACCESS_KEY=$(cat "$S/secrets/s3_secret_key")
   export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+fi
+if [ -n "${S3_BUCKET:-}" ] && [ -f "$S/secrets/s3_secret_key" ]; then
   backup=(--s3-bucket "$S3_BUCKET" --s3-prefix "${S3_PREFIX:-shard$SHARD_ID}" --s3-region "${S3_REGION:-us-east-1}"
     --s3-snapshot-interval-secs "${S3_SNAPSHOT_SECS:-21600}" --s3-wal-flush-secs "${S3_WAL_FLUSH_SECS:-60}"
     --s3-retain-snapshots "${S3_RETAIN:-14}" --s3-start-offline)
