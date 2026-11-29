@@ -29,6 +29,8 @@ pub mod copysplit;
 pub mod core;
 pub mod counters;
 pub mod fanout;
+#[cfg(feature = "firewall")]
+pub mod firewall;
 pub mod hooks;
 pub mod meter;
 mod kv;
@@ -95,6 +97,16 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
                 side.block_on(x.load(&client))?;
             }
             let client = Arc::new(client);
+            // The firewall's rules, read before any listener accepts; a
+            // store that cannot give them leaves it refusing all but
+            // loopback (firewall.rs).
+            #[cfg(feature = "firewall")]
+            {
+                if let Err(e) = side.block_on(client.run(firewall::TABLE)) {
+                    log::error!("firewall: the configuration store's table: {e}");
+                }
+                firewall::load_at_start(client.clone(), &side);
+            }
             if let Some(x) = &hooks.api {
                 x.store_ready(client.clone(), side.handle().clone());
             }
@@ -109,6 +121,14 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     #[cfg(not(feature = "config_api"))]
     if cfg.api_listen.is_some() || cfg.config_dir.is_some() {
         return Err("api_listen and config_dir need a build with config_api".into());
+    }
+    #[cfg(feature = "firewall")]
+    match &store {
+        None => log::warn!("firewall: no config_dir, so no firewall rule can be set; every address may connect"),
+        Some(_) if matches!(cfg.relay, Relay::Tcp(_)) && (firewall::global().is_unavailable() || !firewall::global().rules().is_empty()) => {
+            return Err("relay mode cannot enforce the firewall's rules (it reads no login): refused while any rule is set".into());
+        }
+        Some(_) => {}
     }
     if let Relay::Tcp(addr) = &cfg.relay {
         return relay::run(&cfg, addr.clone());

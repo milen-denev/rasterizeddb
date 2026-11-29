@@ -216,6 +216,33 @@ What a pinned session gets:
 - **Shard sessions.** Sessions on shards are opened as the authenticated
   role, and the shards check grants again.
 
+## Per-database IP firewall (feature `firewall`)
+
+The enterprise gateway is built with it. Each database can have a rule:
+`off`, `allow` (only the listed client addresses may connect; an empty
+list refuses everyone) or `deny` (the listed addresses may not), over at
+most 256 IPv4/IPv6 addresses or CIDRs. An IPv4 client reached over an IPv6
+socket (`::ffff:a.b.c.d`) is matched as IPv4; IPv6 entries never match an
+IPv4 client. Rules live in the configuration store (`gateway_firewall`) and
+are managed with `/v1/firewall[/{database}]` (see `src/api.rs`).
+
+- **Where.** A PostgreSQL login as soon as its startup message names the
+  database, before any password exchange or shard contact (`28000`, `no
+  access to database "x" from this address`, the same whether or not the
+  database exists); a native login as soon as its hello names it; the Redis
+  front end at accept (the shards' default database) and at each `AUTH
+  role@database`; a port forward at accept, by its label.
+- **Changes** apply at once to new connections, and close the open
+  sessions and forwarded connections they refuse (a PostgreSQL session
+  between messages, an open transaction rolled back; one running a
+  statement once its reply is written).
+- **Start.** The rules are read before any listener accepts. If they cannot
+  be read, every connection is refused except from loopback, and the read
+  is retried every five seconds. A stored rule that does not parse refuses
+  everyone to its database. Without `config_dir` no rule can be set.
+- **The client address** is the TCP peer: a NAT or proxy in front of the
+  gateway (Docker's userland proxy included) must keep it.
+
 ## Refusals and errors
 
 | SQLSTATE | When |

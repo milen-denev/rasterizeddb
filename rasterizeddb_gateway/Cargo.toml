@@ -49,6 +49,10 @@ shard_compression = ["dep:zstd"]
 tls = ["dep:tokio-rustls"]
 # The native (rastcp) front end, routed by the request's `route=` option.
 native = []
+# The per-database IP firewall (firewall.rs): allow or deny lists of client
+# addresses per database, kept in the configuration store and managed
+# through `/v1/firewall`. The enterprise gateway turns it on.
+firewall = ["config_api"]
 # Tier-1 fan-out merges (B1b): concatenation, COUNT sums, top-N by the
 # shards' sort keys. Without it every statement without a key is refused.
 fanout = []

@@ -57,7 +57,8 @@ pub async fn handle(core: Rc<Core>, stream: TcpStream, shutdown: tokio::sync::wa
 }
 
 async fn startup(core: Rc<Core>, mut stream: TcpStream, shutdown: tokio::sync::watch::Receiver<bool>) -> io::Result<()> {
-    let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+    let peer_addr = stream.peer_addr().ok();
+    let peer = peer_addr.map(|a| a.to_string()).unwrap_or_default();
     let mut reader = MsgReader::new(8 << 10, core.shared.cfg.max_message_bytes);
     loop {
         let (code, rest) = reader.startup(&mut stream).await?;
@@ -80,7 +81,7 @@ async fn startup(core: Rc<Core>, mut stream: TcpStream, shutdown: tokio::sync::w
                         return Err(pg::protocol("the server certificate was renewed during the handshake; connect again"));
                     }
                     let mut s = tls_stream;
-                    return after_tls(core, &mut s, Some(end_point), shutdown, peer).await;
+                    return after_tls(core, &mut s, Some(end_point), shutdown, peer, peer_addr).await;
                 }
                 pg::write_all(&mut stream, b"N").await?;
             }
@@ -93,7 +94,7 @@ async fn startup(core: Rc<Core>, mut stream: TcpStream, shutdown: tokio::sync::w
                 }
                 return Ok(());
             }
-            pg::PROTOCOL_3 => return login(core, &mut stream, reader, rest, None, shutdown, peer).await,
+            pg::PROTOCOL_3 => return login(core, &mut stream, reader, rest, None, shutdown, peer, peer_addr).await,
             other => {
                 let mut out = Vec::new();
                 pg::error(&mut out, "FATAL", "08P01", &format!("unsupported frontend protocol {}.{}", other >> 16, other & 0xFFFF));
@@ -111,12 +112,13 @@ async fn after_tls<S: AsyncRead + AsyncWrite + Unpin>(
     cbind: Option<[u8; 32]>,
     shutdown: tokio::sync::watch::Receiver<bool>,
     peer: String,
+    peer_addr: Option<std::net::SocketAddr>,
 ) -> io::Result<()> {
     let mut reader = MsgReader::new(8 << 10, core.shared.cfg.max_message_bytes);
     loop {
         let (code, rest) = reader.startup(s).await?;
         match code {
-            pg::PROTOCOL_3 => return login(core, s, reader, rest, cbind, shutdown, peer.clone()).await,
+            pg::PROTOCOL_3 => return login(core, s, reader, rest, cbind, shutdown, peer.clone(), peer_addr).await,
             pg::GSSENC_REQUEST | pg::SSL_REQUEST => pg::write_all(s, b"N").await?,
             _ => return Err(pg::protocol("unexpected startup packet after TLS")),
         }
@@ -133,6 +135,7 @@ async fn cancel(core: &Core, pid: i32, secret: i32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     core: Rc<Core>,
     s: &mut S,
@@ -141,6 +144,7 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     cbind: Option<[u8; 32]>,
     shutdown: tokio::sync::watch::Receiver<bool>,
     peer: String,
+    peer_addr: Option<std::net::SocketAddr>,
 ) -> io::Result<()> {
     let shared = core.shared.clone();
     let mut out = Vec::new();
@@ -155,6 +159,21 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
         return pg::write_all(s, &out).await;
     };
     let database = get("database").unwrap_or_else(|| role.clone());
+    // The firewall, as soon as the database is named: before any password
+    // exchange or shard contact, worded the same whether or not it exists.
+    #[cfg(feature = "firewall")]
+    let firewall = {
+        let fw = crate::firewall::global();
+        let rx = fw.subscribe();
+        let ip = peer_addr.map(|a| a.ip());
+        if !fw.admit(&database, ip, "PostgreSQL") {
+            pg::error(&mut out, "FATAL", "28000", &crate::firewall::refusal(&database));
+            return pg::write_all(s, &out).await;
+        }
+        Some((rx, ip))
+    };
+    #[cfg(not(feature = "firewall"))]
+    let _ = peer_addr;
     if get("replication").is_some_and(|v| v != "false" && v != "0") {
         pg::error(&mut out, "FATAL", "0A000", "replication connections are not supported through the gateway");
         return pg::write_all(s, &out).await;
@@ -254,7 +273,19 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
         all.into_iter().filter(|(k, _)| k != "user" && k != "database").collect();
     let application = params.iter().find(|(k, _)| k == "application_name").map(|(_, v)| v.clone()).unwrap_or_default();
     let client = crate::hooks::ClientInfo { session: pid, database: database.clone(), role: role.clone(), address: peer, application };
-    let mut session = Session::new(core.clone(), Login { database, role, params, pinned, cancel, route });
+    let mut session = Session::new(
+        core.clone(),
+        Login {
+            database,
+            role,
+            params,
+            pinned,
+            cancel,
+            route,
+            #[cfg(feature = "firewall")]
+            firewall,
+        },
+    );
     session.client = client;
     let result = CatchUnwind(Box::pin(session.serve(s, &mut reader, shutdown))).await;
     shared.cancels.remove((pid, secret));
@@ -405,5 +436,141 @@ async fn fetch_keys_on(core: &Core, database: &str, role: &str, home: u32) -> Re
         Ok(Response::Refused(r)) => Err(format!("{} {}", r.sqlstate_str(), r.message)),
         Ok(other) => Err(format!("unexpected reply kind {:#04x} to AuthFetch", other.kind())),
         Err(e) => Err(format!("{e:?}")),
+    }
+}
+
+#[cfg(all(test, feature = "firewall"))]
+mod firewall_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::config::{AuthMode, Config};
+    use crate::firewall::{self, Rule};
+
+    fn startup(user: &str, database: &str) -> Vec<u8> {
+        let mut body = 196608i32.to_be_bytes().to_vec();
+        for (k, v) in [("user", user), ("database", database)] {
+            body.extend_from_slice(k.as_bytes());
+            body.push(0);
+            body.extend_from_slice(v.as_bytes());
+            body.push(0);
+        }
+        body.push(0);
+        let mut m = ((body.len() + 4) as i32).to_be_bytes().to_vec();
+        m.extend_from_slice(&body);
+        m
+    }
+
+    /// One backend message: its type and body.
+    async fn message(c: &mut tokio::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+        let t = c.read_u8().await.ok()?;
+        let len = c.read_i32().await.ok()? as usize;
+        let mut b = vec![0; len.saturating_sub(4)];
+        c.read_exact(&mut b).await.ok()?;
+        Some((t, b))
+    }
+
+    /// An ErrorResponse's SQLSTATE and message.
+    fn fields(b: &[u8]) -> (String, String) {
+        let (mut code, mut msg) = (String::new(), String::new());
+        for f in b.split(|&x| x == 0).filter(|f| !f.is_empty()) {
+            let v = String::from_utf8_lossy(&f[1..]).to_string();
+            match f[0] {
+                b'C' => code = v,
+                b'M' => msg = v,
+                _ => {}
+            }
+        }
+        (code, msg)
+    }
+
+    /// A gateway core on loopback (its map's one shard unreachable), the
+    /// test run against its address.
+    fn with_gateway<F: std::future::Future<Output = ()>>(auth: AuthMode, test: impl FnOnce(std::net::SocketAddr) -> F) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async move {
+            let mut cfg = Config::default();
+            cfg.auth = auth;
+            let core = std::rc::Rc::new(crate::core::Core::new(0, Arc::new(crate::probe_shared(cfg))));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            tokio::task::spawn_local(async move {
+                while let Ok((s, _)) = listener.accept().await {
+                    tokio::task::spawn_local(super::handle(core.clone(), s, stop_rx.clone()));
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(20), test(addr)).await.expect("the test finished in time");
+        });
+    }
+
+    fn rule(mode: &str, cidrs: &[&str]) -> Rule {
+        Rule::parse(mode, &cidrs.iter().map(|c| c.to_string()).collect::<Vec<_>>(), 0).unwrap()
+    }
+
+    #[test]
+    fn a_refused_pg_login_hears_28000_before_any_authentication() {
+        let fw = firewall::test_loaded();
+        fw.set("fw_pg_refused", rule("allow", &["10.0.0.0/8"]));
+        fw.set("fw_pg_empty", rule("allow", &[]));
+        fw.set("fw_pg_denied", rule("deny", &["127.0.0.0/8"]));
+        fw.set("fw_pg_v6_only", rule("deny", &["::/0"]));
+        with_gateway(AuthMode::Scram, |addr| async move {
+            for db in ["fw_pg_refused", "fw_pg_empty", "fw_pg_denied", "fw_pg_no_such_db_but_listed"] {
+                if db == "fw_pg_no_such_db_but_listed" {
+                    fw.set(db, rule("allow", &["192.0.2.1"]));
+                }
+                let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+                c.write_all(&startup("alice", db)).await.unwrap();
+                let (t, b) = message(&mut c).await.expect("a reply");
+                assert_eq!(t, b'E', "{db}: refused with an error, not an authentication request ({})", t as char);
+                let (code, msg) = fields(&b);
+                assert_eq!(code, "28000", "{db}: {msg}");
+                assert_eq!(msg, format!("no access to database \"{db}\" from this address"));
+                assert!(message(&mut c).await.is_none(), "{db}: the connection closes after the refusal");
+                assert_eq!(fw.refused(db), 1, "{db}: counted");
+            }
+            // Open databases go on to authentication: the shard's keys are
+            // fetched (and, its one shard unreachable, that fails 08006),
+            // not refused here. An IPv6-only deny leaves IPv4 clients in.
+            for db in ["fw_pg_open", "fw_pg_v6_only"] {
+                let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+                c.write_all(&startup("alice", db)).await.unwrap();
+                let (t, b) = message(&mut c).await.expect("a reply");
+                let (code, msg) = fields(&b);
+                assert!(t != b'E' || code != "28000", "{db} is not refused by the firewall: {code} {msg}");
+                assert_eq!(fw.refused(db), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn an_open_pg_session_is_closed_when_a_rule_refuses_it() {
+        let fw = firewall::test_loaded();
+        fw.set("fw_pg_live", rule("allow", &["127.0.0.1"]));
+        with_gateway(AuthMode::Trust, |addr| async move {
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            c.write_all(&startup("alice", "fw_pg_live")).await.unwrap();
+            loop {
+                let (t, _) = message(&mut c).await.expect("the login's replies");
+                if t == b'Z' {
+                    break;
+                }
+                assert_ne!(t, b'E', "admitted");
+            }
+            // Another database's change leaves it open.
+            fw.set("fw_pg_live_other", rule("deny", &["127.0.0.1"]));
+            assert!(tokio::time::timeout(Duration::from_millis(200), message(&mut c)).await.is_err(), "still open");
+            fw.set("fw_pg_live", rule("deny", &["127.0.0.0/8"]));
+            let (t, b) = tokio::time::timeout(Duration::from_secs(5), message(&mut c)).await.expect("closed at once").expect("a FATAL");
+            assert_eq!(t, b'E');
+            let (code, msg) = fields(&b);
+            assert_eq!(code, "28000", "{msg}");
+            assert!(msg.contains("no access to database \"fw_pg_live\""), "{msg}");
+            assert!(message(&mut c).await.is_none(), "and the connection closes");
+        });
     }
 }

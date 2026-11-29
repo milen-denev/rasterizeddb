@@ -15,7 +15,7 @@ name = "rasterizeddb_gateway_enterprise"
 path = "src/main.rs"
 
 [dependencies]
-rasterizeddb_gateway = { path = "../rasterizeddb_gateway", version = "1.0.0" }
+rasterizeddb_gateway = { path = "../rasterizeddb_gateway", version = "1.0.0", features = ["firewall"] }
 env_logger = "0.11"
 log = "0.4"
 tokio = { version = "1.54", features = ["rt", "sync", "time", "macros"] }
