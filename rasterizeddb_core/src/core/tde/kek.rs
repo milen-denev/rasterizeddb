@@ -16,6 +16,13 @@
 //!   unavailable. Every KMS that has a wrap/unwrap API (OCI Vault's
 //!   `encrypt`/`decrypt`, AWS KMS's, Vault Transit) sits behind this with a
 //!   thin proxy that holds its credentials on the customer's side.
+//! - `okms+https://<region>.okms.ovh.net/api/<okms-id>/v1/servicekey/<key-id>
+//!   ?cert=<pem>&cert-key=<pem>[&ca=<pem>][&timeout=<secs>]` (or a bearer
+//!   token, as above): an OVHcloud KMS service key (type `oct`, operations
+//!   `encrypt`/`decrypt`). `POST …/encrypt` with `{"plaintext","context"}`
+//!   answers `{"ciphertext"}` (OVH's own text, stored as it comes);
+//!   `POST …/decrypt` with `{"ciphertext","context"}` answers
+//!   `{"plaintext"}`. The key never leaves OVH's service.
 //! - `kms+http://127.0.0.1:<port>/…`: the same in plain HTTP, to a loopback
 //!   address only (a sidecar on the same host; tests).
 //! - `file:<path>`: a 32-byte key-encryption key in a local file (raw, or 64
@@ -82,7 +89,7 @@ pub fn provider(uri: &str) -> Result<Box<dyn Kek>, String> {
     if let Some(path) = uri.strip_prefix("file:") {
         return Ok(Box::new(FileKek { path: PathBuf::from(path) }));
     }
-    if uri.starts_with("kms+https://") || uri.starts_with("kms+http://") {
+    if uri.starts_with("kms+https://") || uri.starts_with("kms+http://") || uri.starts_with("okms+https://") {
         return Ok(Box::new(HttpKek::parse(uri)?));
     }
     for (prefix, factory) in EXTRA.read().iter() {
@@ -91,7 +98,7 @@ pub fn provider(uri: &str) -> Result<Box<dyn Kek>, String> {
         }
     }
     Err(format!(
-        "unknown key provider '{}': expected kms+https://…, file:…",
+        "unknown key provider '{}': expected kms+https://…, okms+https://…, file:…",
         uri.split(':').next().unwrap_or(uri)
     ))
 }
@@ -184,6 +191,9 @@ impl Kek for FileKek {
 
 /// The generic key service over HTTP(S).
 struct HttpKek {
+    /// OVHcloud KMS's `encrypt`/`decrypt` instead of this crate's
+    /// `wrap`/`unwrap`.
+    okms: bool,
     tls: bool,
     host: String,
     port: u16,
@@ -221,7 +231,8 @@ fn query_value(raw: &str) -> String {
 
 impl HttpKek {
     fn parse(uri: &str) -> Result<Self, String> {
-        let (tls, rest) = if let Some(rest) = uri.strip_prefix("kms+https://") {
+        let okms = uri.starts_with("okms+https://");
+        let (tls, rest) = if let Some(rest) = uri.strip_prefix("kms+https://").or_else(|| uri.strip_prefix("okms+https://")) {
             (true, rest)
         } else if let Some(rest) = uri.strip_prefix("kms+http://") {
             (false, rest)
@@ -262,6 +273,7 @@ impl HttpKek {
             }
         }
         let mut kek = HttpKek {
+            okms,
             tls,
             host,
             port,
@@ -293,6 +305,18 @@ impl HttpKek {
                     return Err("the key URI must not carry a secret: use token-file= or token-env=".into());
                 }
                 other => return Err(format!("the key URI has an unknown parameter '{other}'")),
+            }
+        }
+        if kek.okms {
+            // The key is the path's last part: …/v1/servicekey/<key-id>.
+            match kek.path.rsplit_once("/servicekey/") {
+                Some((_, id)) if !id.is_empty() && !id.contains('/') => {
+                    if !kek.key_id.is_empty() && kek.key_id != id {
+                        return Err("okms+https: key= differs from the service key in the path".into());
+                    }
+                    kek.key_id = id.to_string();
+                }
+                _ => return Err("an okms+https URI ends in /api/<okms-id>/v1/servicekey/<key-id>".into()),
             }
         }
         if kek.key_id.is_empty() {
@@ -504,7 +528,8 @@ fn b64() -> base64::engine::GeneralPurpose {
 impl Kek for HttpKek {
     fn describe(&self) -> String {
         format!(
-            "kms+{}://{}:{}{} key {}",
+            "{}kms+{}://{}:{}{} key {}",
+            if self.okms { "o" } else { "" },
             if self.tls { "https" } else { "http" },
             self.host,
             self.port,
@@ -519,14 +544,19 @@ impl Kek for HttpKek {
         // Written by hand into a buffer that is wiped: a `serde_json::Value`
         // would keep a copy of the key it never wipes.
         let mut payload = Zeroizing::new(Vec::with_capacity(160));
-        payload.extend_from_slice(b"{\"key_id\":");
-        payload.extend_from_slice(json_string(&self.key_id).as_bytes());
-        payload.extend_from_slice(b",\"context\":");
+        if !self.okms {
+            payload.extend_from_slice(b"{\"key_id\":");
+            payload.extend_from_slice(json_string(&self.key_id).as_bytes());
+            payload.extend_from_slice(b",");
+        } else {
+            payload.extend_from_slice(b"{");
+        }
+        payload.extend_from_slice(b"\"context\":");
         payload.extend_from_slice(json_string(context).as_bytes());
         payload.extend_from_slice(b",\"plaintext\":\"");
         payload.extend_from_slice(plaintext.as_bytes());
         payload.extend_from_slice(b"\"}");
-        let answer = self.call("wrap", payload)?;
+        let answer = self.call(if self.okms { "encrypt" } else { "wrap" }, payload)?;
         #[derive(serde::Deserialize)]
         struct Wrapped {
             ciphertext: Option<String>,
@@ -536,6 +566,13 @@ impl Kek for HttpKek {
         let text = parsed
             .ciphertext
             .ok_or_else(|| KekError::Unavailable("the key service's wrap answer has no ciphertext".into()))?;
+        if self.okms {
+            // OVH's ciphertext is its own text format: kept as it comes.
+            if text.is_empty() || text.len() > 8192 || text.contains(|c: char| c.is_control()) {
+                return Err(KekError::Unavailable("the key service's ciphertext has an implausible form".into()));
+            }
+            return Ok(text.into_bytes());
+        }
         let wrapped = b64()
             .decode(text)
             .map_err(|_| KekError::Unavailable("the key service's ciphertext is not base64".into()))?;
@@ -547,16 +584,19 @@ impl Kek for HttpKek {
 
     fn unwrap(&self, wrapped: &[u8], context: &str) -> Result<DataKey, KekError> {
         use base64::Engine;
-        let payload = Zeroizing::new(
+        let payload = Zeroizing::new(if self.okms {
+            let text = std::str::from_utf8(wrapped).map_err(|_| KekError::Invalid("a stored OKMS ciphertext is not text".into()))?;
+            format!("{{\"context\":{},\"ciphertext\":{}}}", json_string(context), json_string(text)).into_bytes()
+        } else {
             format!(
                 "{{\"key_id\":{},\"context\":{},\"ciphertext\":\"{}\"}}",
                 json_string(&self.key_id),
                 json_string(context),
                 b64().encode(wrapped)
             )
-            .into_bytes(),
-        );
-        let answer = self.call("unwrap", payload)?;
+            .into_bytes()
+        });
+        let answer = self.call(if self.okms { "decrypt" } else { "unwrap" }, payload)?;
         // Into a field wiped as soon as it is read: no `Value` keeps a copy.
         #[derive(serde::Deserialize)]
         struct Unwrapped {

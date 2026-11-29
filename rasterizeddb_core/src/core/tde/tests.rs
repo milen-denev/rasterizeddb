@@ -176,6 +176,18 @@ fn tde_key_uris_carry_no_secret_and_plain_http_stays_on_the_host() {
     assert!(kek::check_uri("vault:thing").is_err());
 }
 
+#[test]
+fn okms_uris_name_the_service_key_in_their_path() {
+    let base = "okms+https://eu-west-lim.okms.ovh.net/api/0c1e/v1/servicekey";
+    let p = kek::provider(&format!("{base}/k-9?cert=/c.pem&cert-key=/k.pem")).unwrap();
+    assert_eq!(p.describe(), "okms+https://eu-west-lim.okms.ovh.net:443/api/0c1e/v1/servicekey/k-9 key k-9");
+    assert!(kek::check_uri(&format!("{base}/k-9?token-env=T")).is_ok());
+    assert!(kek::check_uri(&format!("{base}/k-9?key=other&token-env=T")).unwrap_err().contains("differs"));
+    assert!(kek::check_uri("okms+https://eu-west-lim.okms.ovh.net/api/0c1e?token-env=T").unwrap_err().contains("servicekey"));
+    assert!(kek::check_uri(&format!("{base}/k-9")).unwrap_err().contains("credential"));
+    assert!(kek::check_uri(&format!("{base}/k-9?cert=/c.pem")).unwrap_err().contains("cert-key"));
+}
+
 // ---- the kernel side ------------------------------------------------------
 
 /// A fresh directory on a filesystem that can encrypt, or `None` (after
