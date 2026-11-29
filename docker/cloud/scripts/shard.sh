@@ -48,6 +48,20 @@ if [ -n "${S3_BUCKET:-}" ] && [ -f "$S/secrets/s3_secret_key" ]; then
   [ "${S3_PATH_STYLE:-0}" != 1 ] || backup+=(--s3-path-style)
 fi
 
+# MySQL / MariaDB and SQL Server clients, on the private address (only the
+# gateways reach it: each deployment has its own forwarded port there), TLS
+# required. SHARD_MYSQL=0 / SHARD_MSSQL=0 turn either off.
+fronts=()
+priv=${SHARD_LISTEN_ADDR:-}
+# They bind "addr:port": an IPv6 address goes in brackets.
+case "$priv" in *:*) priv="[${priv#[}"; priv="${priv%]}]" ;; esac
+if [ -n "$priv" ] && [ "${SHARD_MYSQL:-1}" = 1 ]; then
+  fronts+=(--mysql-port "${SHARD_MYSQL_PORT:-3306}" --mysql-addr "$priv" --mysql-tls require)
+fi
+if [ -n "$priv" ] && [ "${SHARD_MSSQL:-1}" = 1 ]; then
+  fronts+=(--mssql-port "${SHARD_MSSQL_PORT:-1433}" --mssql-addr "$priv" --mssql-tls require)
+fi
+
 exec rasterizeddb_core_enterprise \
   --enterprise-config "${ENTERPRISE_CONFIG:-/etc/rdb-cloud/shard.conf}" \
   --location "$D/data" \
@@ -56,4 +70,4 @@ exec rasterizeddb_core_enterprise \
   --shard-listen "$listen" \
   --shard-cert "$S/tls/shard$SHARD_ID.pem" --shard-key "$S/tls/shard$SHARD_ID.key" \
   --gateway-ca "$S/tls/ca.pem" --peer-ca "$S/tls/ca.pem" \
-  --log-level "${LOG_LEVEL:-warn}" "${backup[@]}" "$@"
+  --log-level "${LOG_LEVEL:-warn}" "${backup[@]}" "${fronts[@]}" "$@"

@@ -113,6 +113,7 @@ pub async fn open_store(dir: &std::path::Path) -> Result<(rasterizeddb_embedded:
     for sql in [
         "CREATE TABLE IF NOT EXISTS gateway_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at BIGINT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS api_audit (at BIGINT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, status BIGINT NOT NULL, detail TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS gateway_forwards (port BIGINT PRIMARY KEY, target TEXT NOT NULL, label TEXT NOT NULL, updated_at BIGINT NOT NULL)",
     ] {
         client.run(sql).await.map_err(|e| format!("the configuration store: {e}"))?;
     }
@@ -141,6 +142,8 @@ pub async fn serve(
     store: Arc<rasterizeddb_client::Client>,
     ext: Option<Arc<dyn ApiExtension>>,
 ) {
+    // The forwards kept, opened again (they need the map: it is loaded).
+    crate::forward::restore(&store, &shared).await;
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {
@@ -366,6 +369,34 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
         // "endpoint"?, "region"?, "bucket"?, "prefix"?}]}`. Re-sent, the same
         // definitions are a no-op (`IF NOT EXISTS`). An S3 store signs with
         // the shard's own environment: no secret is ever in the statement.
+        // Port forwards to a shard's MySQL / SQL Server listener (forward.rs).
+        ("GET", ["v1", "forwards"]) => (200, json!({ "forwards": crate::forward::list().into_iter().map(|(p, t)| json!({ "port": p, "target": t })).collect::<Vec<_>>() })),
+        ("PUT", ["v1", "forwards", port]) => {
+            let Ok(port) = port.parse::<u16>() else { return (400, json!({ "error": "the port is a number" })) };
+            let Some(target) = body.get("target").and_then(Value::as_str).map(str::to_string) else { return (400, json!({ "error": "the body is {\"target\": \"[addr]:3306\", \"label\"?}" })) };
+            let label: String = body.get("label").and_then(Value::as_str).unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/')).take(100).collect();
+            if let Err(e) = crate::forward::check(&ctx.shared, port, &target) {
+                return (400, json!({ "error": e }));
+            }
+            let sql = format!(
+                "INSERT INTO gateway_forwards (port, target, label, updated_at) VALUES ({port}, {}, {}, {}) ON CONFLICT (port) DO UPDATE SET target = EXCLUDED.target, label = EXCLUDED.label, updated_at = EXCLUDED.updated_at",
+                sql_text(&target),
+                sql_text(&label),
+                now_secs()
+            );
+            if let Err(e) = ctx.store.run(&sql).await {
+                return (500, json!({ "error": e.to_string() }));
+            }
+            match crate::forward::start(port, target.clone()).await {
+                Ok(()) => (200, json!({ "port": port, "target": target, "label": label })),
+                Err(e) => (409, json!({ "error": e })),
+            }
+        }
+        ("DELETE", ["v1", "forwards", port]) => {
+            let Ok(port) = port.parse::<u16>() else { return (400, json!({ "error": "the port is a number" })) };
+            let _ = ctx.store.run(&format!("DELETE FROM gateway_forwards WHERE port = {port}")).await;
+            (200, json!({ "port": port, "closed": crate::forward::stop(port) }))
+        }
         ("POST", ["v1", "shards", id, "stores"]) => {
             let Some(database) = body.get("database").and_then(Value::as_str).filter(|d| plain_name(d)) else {
                 return (400, json!({ "error": "a plain database name is needed" }));
