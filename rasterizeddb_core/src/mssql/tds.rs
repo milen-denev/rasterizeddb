@@ -56,6 +56,11 @@ pub(crate) struct Shim {
     pub(crate) passthrough: bool,
     /// Payload bytes of the PRELOGIN packet being unwrapped.
     payload_left: usize,
+    /// Handshake bytes written and not yet framed: a flight goes out as
+    /// one PRELOGIN message on flush, not a packet per TLS record.
+    stage: Vec<u8>,
+    /// The next PRELOGIN packet's id.
+    packet_id: u8,
     out: Vec<u8>,
     out_sent: usize,
 }
@@ -68,6 +73,8 @@ impl Shim {
             pending_pos: 0,
             passthrough: true,
             payload_left: 0,
+            stage: Vec::new(),
+            packet_id: 1,
             out: Vec::new(),
             out_sent: 0,
         }
@@ -215,7 +222,7 @@ impl AsyncWrite for Shim {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.passthrough && this.out_sent == this.out.len() {
+        if this.passthrough && this.stage.is_empty() && this.out_sent == this.out.len() {
             return this.poll_base_write(cx, data);
         }
         if this.passthrough {
@@ -226,19 +233,21 @@ impl AsyncWrite for Shim {
                 Poll::Pending => return Poll::Pending,
             }
         }
-        // One PRELOGIN packet per write, as SQL Server sends them.
-        for chunk in data.chunks(DEFAULT_PACKET - 8) {
-            let len = (chunk.len() + 8) as u16;
-            this.out.extend_from_slice(&[PT_PRELOGIN, ST_EOM]);
-            this.out.extend_from_slice(&len.to_be_bytes());
-            this.out.extend_from_slice(&[0, 0, 0, 0]);
-            this.out.extend_from_slice(chunk);
-        }
+        // Held until the flush, which frames the whole flight: rustls writes
+        // a TLS record at a time, and ODBC (Schannel's and OpenSSL's
+        // builds alike) reads one PRELOGIN message per handshake step, so a
+        // ServerHello, ChangeCipherSpec and encrypted flight each in its own
+        // EOM packet fails its handshake (SEC_E_INVALID_TOKEN, 0x80090308).
+        this.stage.extend_from_slice(data);
         Poll::Ready(Ok(data.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if !this.stage.is_empty() {
+            let stage = std::mem::take(&mut this.stage);
+            frame_prelogin(&mut this.out, &stage, &mut this.packet_id);
+        }
         while this.out_sent < this.out.len() {
             let out = std::mem::take(&mut this.out);
             let r = this.poll_base_write(cx, &out[this.out_sent..]);
@@ -267,6 +276,21 @@ impl AsyncWrite for Shim {
             #[cfg(unix)]
             Base::Unix(s) => Pin::new(s).poll_shutdown(cx),
         }
+    }
+}
+
+/// `data` as one PRELOGIN message: packets of at most [`DEFAULT_PACKET`]
+/// bytes, EOM on the last, ids counting up from `packet_id`.
+pub(crate) fn frame_prelogin(out: &mut Vec<u8>, data: &[u8], packet_id: &mut u8) {
+    let mut chunks = data.chunks(DEFAULT_PACKET - 8).peekable();
+    while let Some(chunk) = chunks.next() {
+        let status = if chunks.peek().is_none() { ST_EOM } else { 0 };
+        let len = (chunk.len() + 8) as u16;
+        out.extend_from_slice(&[PT_PRELOGIN, status]);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&[0, 0, *packet_id, 0]);
+        *packet_id = packet_id.wrapping_add(1);
+        out.extend_from_slice(chunk);
     }
 }
 
@@ -2405,5 +2429,202 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// TLS inside PRELOGIN as ODBC Driver 18 frames it: the client's flights
+/// split across PRELOGIN packets, each server flight answered as one
+/// PRELOGIN message (EOM on its last packet only, ids counting up), and every
+/// record bare once the handshake is over.
+#[cfg(all(test, unix))]
+mod tls_framing_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Debug)]
+    struct AcceptAny(Arc<rustls::crypto::CryptoProvider>);
+
+    impl rustls::client::danger::ServerCertVerifier for AcceptAny {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            m: &[u8],
+            c: &rustls::pki_types::CertificateDer<'_>,
+            d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
+        }
+        fn verify_tls13_signature(
+            &self,
+            m: &[u8],
+            c: &rustls::pki_types::CertificateDer<'_>,
+            d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    /// One PRELOGIN message off the socket: its payload, and the ids of its
+    /// packets. Fails on anything but PRELOGIN packets, or EOM before the last.
+    async fn read_message(s: &mut tokio::net::UnixStream) -> (Vec<u8>, Vec<u8>) {
+        let (mut payload, mut ids) = (Vec::new(), Vec::new());
+        loop {
+            let mut h = [0u8; 8];
+            s.read_exact(&mut h).await.expect("a PRELOGIN header");
+            assert_eq!(h[0], PT_PRELOGIN, "handshake bytes outside a PRELOGIN packet: {h:02x?}");
+            let len = u16::from_be_bytes([h[2], h[3]]) as usize;
+            assert!(len > 8 && len <= DEFAULT_PACKET, "packet length {len}");
+            ids.push(h[6]);
+            let at = payload.len();
+            payload.resize(at + len - 8, 0);
+            s.read_exact(&mut payload[at..]).await.unwrap();
+            if h[1] & ST_EOM != 0 {
+                return (payload, ids);
+            }
+        }
+    }
+
+    /// What the client has to send, as PRELOGIN packets of at most `split`
+    /// payload bytes each (EOM on the last).
+    async fn send_flight(c: &mut rustls::ClientConnection, s: &mut tokio::net::UnixStream, split: usize, id: &mut u8) {
+        let mut tls = Vec::new();
+        while c.wants_write() {
+            c.write_tls(&mut tls).unwrap();
+        }
+        assert!(!tls.is_empty());
+        let mut out = Vec::new();
+        let mut chunks = tls.chunks(split).peekable();
+        while let Some(chunk) = chunks.next() {
+            let status = if chunks.peek().is_none() { ST_EOM } else { 0 };
+            out.extend_from_slice(&[PT_PRELOGIN, status]);
+            out.extend_from_slice(&((chunk.len() + 8) as u16).to_be_bytes());
+            out.extend_from_slice(&[0, 0, *id, 0]);
+            *id = id.wrapping_add(1);
+            out.extend_from_slice(chunk);
+        }
+        s.write_all(&out).await.unwrap();
+    }
+
+    fn feed(c: &mut rustls::ClientConnection, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            c.read_tls(&mut bytes).unwrap();
+            c.process_new_packets().expect("the server's flight");
+        }
+    }
+
+    async fn odbc_style(version: &'static rustls::SupportedProtocolVersion) {
+        let acceptor = crate::pgwire::proxied::tls_acceptor_with_alpn(None, None, vec![b"tds/8.0".to_vec()]).unwrap();
+        let (server_end, mut client) = tokio::net::UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move {
+            let mut shim = Shim::new(Base::Unix(server_end), Vec::new());
+            shim.passthrough = false;
+            let mut tls = acceptor.accept(shim).await.expect("the handshake");
+            tls.get_mut().0.passthrough = true;
+            let mut ping = [0u8; 4];
+            tls.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"ping");
+            tls.write_all(b"pong").await.unwrap();
+            tls.flush().await.unwrap();
+        });
+
+        let provider = rustls::crypto::CryptoProvider::get_default().cloned().unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
+            .with_no_client_auth();
+        let mut c = rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap()).unwrap();
+        let mut id = 1u8;
+        // The ClientHello split over packets of 100 bytes.
+        send_flight(&mut c, &mut client, 100, &mut id).await;
+        // The server's whole first flight, in one message.
+        let (flight, ids) = read_message(&mut client).await;
+        assert!(ids.windows(2).all(|w| w[1] == w[0].wrapping_add(1)), "packet ids {ids:?}");
+        feed(&mut c, &flight);
+        assert!(c.wants_write(), "one message did not hold the server's flight");
+        if version == &rustls::version::TLS12 {
+            // ClientKeyExchange, ChangeCipherSpec, Finished — split too; then
+            // the server's ChangeCipherSpec and Finished in one message.
+            send_flight(&mut c, &mut client, 20, &mut id).await;
+            let (last, _) = read_message(&mut client).await;
+            feed(&mut c, &last);
+        } else {
+            // The client's Finished, wrapped (ODBC) — nothing comes back.
+            send_flight(&mut c, &mut client, 20, &mut id).await;
+        }
+        assert!(!c.is_handshaking());
+        // Bare records from here on, both ways.
+        use std::io::Write;
+        c.writer().write_all(b"ping").unwrap();
+        let mut raw = Vec::new();
+        while c.wants_write() {
+            c.write_tls(&mut raw).unwrap();
+        }
+        client.write_all(&raw).await.unwrap();
+        let mut got = Vec::new();
+        while got.len() < 4 {
+            let mut h = [0u8; 5];
+            client.read_exact(&mut h).await.unwrap();
+            assert!((0x14..=0x17).contains(&h[0]), "a TLS record after the handshake, got {h:02x?}");
+            let mut rec = vec![0u8; u16::from_be_bytes([h[3], h[4]]) as usize];
+            client.read_exact(&mut rec).await.unwrap();
+            let mut all = h.to_vec();
+            all.extend_from_slice(&rec);
+            feed(&mut c, &all);
+            let mut buf = [0u8; 16];
+            if let Ok(n) = std::io::Read::read(&mut c.reader(), &mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+        }
+        assert_eq!(&got, b"pong");
+        tokio::time::timeout(std::time::Duration::from_secs(10), server).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls13_handshake_framed_as_odbc_reads_it() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), odbc_style(&rustls::version::TLS13)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls12_handshake_framed_as_odbc_reads_it() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), odbc_style(&rustls::version::TLS12)).await.unwrap();
+    }
+
+    #[test]
+    fn a_long_flight_is_one_message() {
+        let data = vec![0x16u8; 9000];
+        let mut out = Vec::new();
+        let mut id = 1;
+        frame_prelogin(&mut out, &data, &mut id);
+        let mut at = 0;
+        let mut seen = Vec::new();
+        while at < out.len() {
+            let len = u16::from_be_bytes([out[at + 2], out[at + 3]]) as usize;
+            seen.push((out[at], out[at + 1], out[at + 6], len));
+            at += len;
+        }
+        assert_eq!(
+            seen,
+            vec![
+                (PT_PRELOGIN, 0, 1, DEFAULT_PACKET),
+                (PT_PRELOGIN, 0, 2, DEFAULT_PACKET),
+                (PT_PRELOGIN, ST_EOM, 3, 9000 - 2 * (DEFAULT_PACKET - 8) + 8),
+            ]
+        );
+        assert_eq!(id, 4);
     }
 }
