@@ -777,21 +777,63 @@ pub async fn shard_status(ctx: &ApiContext, id: u32, addr: &str) -> Value {
         let bytes = client.send(&hello).await.map_err(|e| e.to_string())?;
         crate::meter::record_unmetered(hello.len(), hello.len(), bytes.len(), bytes.len());
         let round_trip = sent.elapsed();
-        Response::decode(&bytes).map(|r| (r, connect, round_trip))
+        let r = Response::decode(&bytes)?;
+        // A shard on a newer map than this gateway's: fetched from it and
+        // installed (as a session's R7 refresh does), so a gateway no
+        // customer has used yet still follows the map's edits.
+        let mut refreshed = None;
+        if let Response::HelloOk { map_epoch, .. } = &r
+            && *map_epoch > shared.map.epoch()
+        {
+            refreshed = Some(refresh_map_from(shared, &client).await);
+        }
+        Ok::<_, String>((r, connect, round_trip, refreshed))
     };
     let timeout = std::time::Duration::from_secs(5);
     match tokio::time::timeout(timeout, answer).await {
-        Ok(Ok((Response::HelloOk { map_epoch, schema_epoch, .. }, connect, round_trip))) => json!({
-            "shard": id, "address": addr, "reachable": true,
-            "round_trip_ms": ms(round_trip), "connect_ms": ms(connect),
-            "map_epoch": map_epoch, "gateway_map_epoch": map.epoch(), "schema_epoch": schema_epoch,
-            "map_current": map_epoch == map.epoch(),
-        }),
+        Ok(Ok((Response::HelloOk { map_epoch, schema_epoch, .. }, connect, round_trip, refreshed))) => {
+            let now = shared.map.epoch();
+            let mut v = json!({
+                "shard": id, "address": addr, "reachable": true,
+                "round_trip_ms": ms(round_trip), "connect_ms": ms(connect),
+                "map_epoch": map_epoch, "gateway_map_epoch": now, "schema_epoch": schema_epoch,
+                "map_current": map_epoch == now,
+            });
+            match refreshed {
+                Some(Ok(())) => v["map_refreshed_from"] = json!(map.epoch()),
+                Some(Err(e)) => v["map_refresh_error"] = json!(e),
+                None => {}
+            }
+            v
+        }
         Ok(Ok((Response::Refused(r), ..))) => json!({ "shard": id, "address": addr, "reachable": true, "error": r.message }),
         Ok(Ok((other, ..))) => json!({ "shard": id, "address": addr, "reachable": true, "error": format!("answered Hello with kind {:#04x}", other.kind()) }),
         Ok(Err(e)) => json!({ "shard": id, "address": addr, "reachable": false, "error": e }),
         Err(_) => json!({ "shard": id, "address": addr, "reachable": false, "error": "no answer within 5 s" }),
     }
+}
+
+/// The map from a shard this gateway is talking to, installed when newer,
+/// and written to the map file as an API edit writes it.
+async fn refresh_map_from(shared: &Shared, client: &rastcp::mux::MuxClient) -> Result<(), String> {
+    use rasterizeddb_router::rshard::{Request, Response};
+    let fetch = Request::MapFetch.encode();
+    let bytes = client.send(&fetch).await.map_err(|e| format!("MapFetch: {e}"))?;
+    crate::meter::record_unmetered(fetch.len(), fetch.len(), bytes.len(), bytes.len());
+    let next = match Response::decode(&bytes)? {
+        Response::MapBytes { map, .. } => ShardMap::from_binary(&map)?,
+        Response::Refused(r) => return Err(format!("MapFetch refused: {} {}", r.sqlstate_str(), r.message)),
+        other => return Err(format!("MapFetch answered with kind {:#04x}", other.kind())),
+    };
+    let text = next.to_text();
+    if shared.map.install(next)? {
+        log::info!("map epoch {} fetched from a shard by the status poll", shared.map.epoch());
+        if let Some(path) = &shared.cfg.map_file {
+            let tmp = format!("{path}.tmp");
+            std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| format!("{path}: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Every shard's status (one after another), its backup status (asked of
