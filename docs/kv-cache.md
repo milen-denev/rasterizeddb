@@ -34,10 +34,29 @@ redis-cli -p 6379 -a secret PING
 | `--kv-persist` | off | Save periodically and on clean shutdown |
 | `--kv-save-interval-secs N` | `300` | Interval between periodic saves |
 
-The Redis port serves the default database (`--pg-default-db`). Its numbered
-databases (`SELECT 0`–`15`) belong to that database. Every database in the
-catalogue has a store of its own, reachable over SQL by connecting to that
-database.
+The Redis port serves every database of the server. Each database has a store
+of its own, and a client picks one when it logs in: `AUTH alice@shop <password>`
+(or `HELLO 3 AUTH alice@shop <password>`, or the user name `alice@shop` in a
+`redis://alice%40shop:<password>@host:6379` URL) checks `alice` against the
+roles of database `shop` and works on `shop`'s store from then on. A plain
+`AUTH alice <password>` is the default database's (`--pg-default-db`), as
+`AUTH <password>` is for `--kv-user`. A name whose part after the last `@` is
+not a database is taken whole, as a role of the default database. The numbered
+databases (`SELECT 0`–`15`) are the chosen database's, and the store is the same
+one SQL reaches with `KV …` on a connection to that database.
+
+Nothing of one database is reachable from a login to another: keys, the
+sixteen numbered databases, pub/sub channels and patterns (`PUBLISH` reaches
+the subscribers of the same database only, `PUBSUB` counts only them),
+`WATCH`, blocked pops, `FLUSHALL`, `SAVE`, `INFO`'s counters and `CLIENT LIST`
+(which lists the connection itself). An `AUTH` to another database mid-connection
+ends the connection's subscriptions and `WATCH`es and goes back to `SELECT 0`;
+`RESET` goes back to the default database until the next `AUTH`. A database
+that does not exist is refused with the same `WRONGPASS` as a wrong password, so
+a client cannot learn which databases the server holds. The login holds the
+database the way a PostgreSQL session does: `DROP DATABASE` waits for it.
+Under `--kv-auth trust` there is no login, and every connection is the
+default database's.
 
 The settings can be changed at runtime with `CONFIG SET maxmemory 1gb` and
 `CONFIG SET maxmemory-policy allkeys-lru`.
@@ -101,6 +120,27 @@ atomic group of key/value commands.
 both ports, as `SET CONFIG` does in SQL. A Redis client gets `NOPERM`; a SQL
 client gets the same refusal as any other privileged statement. `CONFIG GET`
 and everything else is open to any role that can log in.
+
+**What is the process's** needs a *process administrator*: a superuser of the
+default database (in strict tenant mode, of the operator's database). A
+superuser of any other database administers that database's store only. Per
+command, on the Redis port:
+
+| Command | Reaches | Who may |
+|---|---|---|
+| `CONFIG SET`, `CONFIG RESETSTAT`, `CONFIG REWRITE` | the process (`maxmemory`, the eviction policy and persistence bound and save every database's store) | process administrator; anyone else gets `NOPERM` |
+| `CONFIG GET` | the process's settings | anyone; `maxmemory`, `maxmemory-policy` and `save` are left out for all but a process administrator |
+| `INFO` | the chosen database's counters | anyone; `process_id`, `os`, `multiplexing_api`, `maxmemory`, the eviction policy and the snapshot's path are left out for all but a process administrator |
+| `FLUSHALL` | the chosen database's sixteen numbered databases | a superuser of the chosen database |
+| `SAVE`, `BGSAVE` | the chosen database's own snapshot | a superuser of the chosen database |
+| `LASTSAVE`, `FLUSHDB`, `MOVE`, `PUBSUB`, `CLIENT` (`LIST`/`INFO` show the connection itself) | the chosen database | any role |
+| `SWAPDB` | — | refused for everyone (not supported) |
+| `SHUTDOWN`, `DEBUG`, `MONITOR`, `SLAVEOF`/`REPLICAOF`, `MODULE`, `ACL`, `BGREWRITEAOF`, `CLIENT KILL` | — | not implemented: refused for everyone |
+
+Strict tenant mode (sharding-plan.md §4.10) no longer keeps tenants off the
+port: a tenant's roles log in as `role@tenantdb` and reach their own database
+only, and the operator's lock-out of a customer-controlled database holds here
+as on every other port.
 
 The statement log, `SHOW QUERIES` and `pg_stat_statements` record a `KV`
 statement as its command alone (`KV SET <redacted>`). A key such as

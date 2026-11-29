@@ -1237,3 +1237,125 @@ async fn a_listener_needs_a_port_or_a_socket() {
     };
     assert!(super::resp::bind(&config).await.is_err());
 }
+
+/// A server of two databases on one Redis port, logging in with roles.
+async fn start_served_server() -> u16 {
+    let served = crate::core::listen::test_served().await;
+    let handle = served.default.kv_cache.clone();
+    let config = super::resp::RespConfig {
+        addr: "127.0.0.1".into(),
+        port: Some(0),
+        socket: None,
+        auth: super::resp::RespAuth::Roles { default_user: "root".into() },
+        threads: Some(2),
+        tls: None,
+    };
+    let listener = super::resp::bind(&config).await.expect("bind");
+    let port = listener.tcp_port().unwrap();
+    tokio::spawn(super::resp::serve(listener, served, handle, config));
+    port
+}
+
+/// `AUTH role@database` works on that database's store: its keys, its
+/// numbered databases and its channels are invisible from the default
+/// database's, and the other way round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tenants_auth_role_at_database_selects_its_store() {
+    let _settings = default_settings();
+    let port = start_served_server().await;
+    let mut op = Client::connect(port).await;
+    assert_eq!(op.call(&["AUTH", "root", "rootpw"]).await, "+OK");
+    let mut acme = Client::connect(port).await;
+    assert_eq!(acme.call(&["AUTH", "root@acme", "rootpw"]).await, "+OK");
+    let mut clerk = Client::connect(port).await;
+    assert_eq!(clerk.call(&["HELLO", "2", "AUTH", "clerk@acme", "clerkpw"]).await.starts_with('['), true);
+
+    assert_eq!(op.call(&["SET", "k", "operator"]).await, "+OK");
+    assert_eq!(acme.call(&["GET", "k"]).await, "nil", "the default database's key is not acme's");
+    assert_eq!(acme.call(&["SET", "k", "acme"]).await, "+OK");
+    assert_eq!(clerk.call(&["GET", "k"]).await, "acme", "both acme logins share acme's store");
+    assert_eq!(op.call(&["GET", "k"]).await, "operator");
+    // SELECT is within the chosen database.
+    assert_eq!(acme.call(&["SELECT", "3"]).await, "+OK");
+    assert_eq!(acme.call(&["SET", "n", "three"]).await, "+OK");
+    assert_eq!(op.call(&["SELECT", "3"]).await, "+OK");
+    assert_eq!(op.call(&["GET", "n"]).await, "nil");
+    assert_eq!(acme.call(&["DBSIZE"]).await, ":1");
+    // FLUSHALL (a superuser of acme) empties acme's alone.
+    assert_eq!(acme.call(&["FLUSHALL"]).await, "+OK");
+    assert_eq!(op.call(&["SELECT", "0"]).await, "+OK");
+    assert_eq!(op.call(&["GET", "k"]).await, "operator", "FLUSHALL in acme reached the default database");
+    assert_eq!(clerk.call(&["GET", "k"]).await, "nil");
+
+    // Pub/sub: a channel of acme's hears acme's publishes only.
+    let mut sub = Client::connect(port).await;
+    assert_eq!(sub.call(&["AUTH", "clerk@acme", "clerkpw"]).await, "+OK");
+    assert_eq!(sub.call(&["SUBSCRIBE", "news"]).await, "[subscribe,news,:1]");
+    assert_eq!(op.call(&["PUBLISH", "news", "from-default"]).await, ":0", "a default-database publish reached acme");
+    assert_eq!(acme.call(&["PUBLISH", "news", "from-acme"]).await, ":1");
+    assert_eq!(sub.read().await, "[message,news,from-acme]");
+    assert_eq!(op.call(&["PUBSUB", "NUMSUB", "news"]).await, "[news,:0]");
+
+    // A connection that logs in again elsewhere leaves the first store.
+    assert_eq!(acme.call(&["SELECT", "0"]).await, "+OK");
+    assert_eq!(acme.call(&["SET", "mine", "acme"]).await, "+OK");
+    assert_eq!(acme.call(&["AUTH", "root", "rootpw"]).await, "+OK");
+    assert_eq!(acme.call(&["GET", "mine"]).await, "nil");
+    assert_eq!(acme.call(&["GET", "k"]).await, "operator");
+}
+
+/// A database that does not exist is refused exactly as a wrong password
+/// is, so a client cannot learn which databases the server holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tenants_unknown_database_reads_as_a_wrong_password() {
+    let _settings = default_settings();
+    let port = start_served_server().await;
+    let mut c = Client::connect(port).await;
+    let wrong_password = c.call(&["AUTH", "root@acme", "nope"]).await;
+    let no_database = c.call(&["AUTH", "root@nosuch", "rootpw"]).await;
+    let no_role = c.call(&["AUTH", "clerk", "clerkpw"]).await;
+    assert!(wrong_password.starts_with("-WRONGPASS"), "{wrong_password}");
+    assert_eq!(no_database, wrong_password);
+    assert_eq!(no_role, wrong_password, "clerk is acme's, not the default database's");
+    assert_eq!(c.call(&["GET", "k"]).await, "-NOAUTH Authentication required.");
+}
+
+/// What is the process's needs a superuser of the default database: a
+/// superuser of acme is refused CONFIG SET/RESETSTAT/REWRITE and does not
+/// see the process's settings, which the operator does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tenants_process_wide_commands_need_the_operator() {
+    let _settings = default_settings();
+    let port = start_served_server().await;
+    let mut tenant = Client::connect(port).await;
+    assert_eq!(tenant.call(&["AUTH", "root@acme", "rootpw"]).await, "+OK");
+    for cmd in [&["CONFIG", "SET", "timeout", "0"][..], &["CONFIG", "RESETSTAT"], &["CONFIG", "REWRITE"]] {
+        let got = tenant.call(cmd).await;
+        assert!(got.starts_with("-NOPERM"), "{cmd:?}: {got}");
+    }
+    // Inside MULTI the refusal aborts the transaction.
+    assert_eq!(tenant.call(&["MULTI"]).await, "+OK");
+    assert!(tenant.call(&["CONFIG", "SET", "timeout", "0"]).await.starts_with("-NOPERM"));
+    assert!(tenant.call(&["EXEC"]).await.starts_with("-EXECABORT"));
+    let config = tenant.call(&["CONFIG", "GET", "*"]).await;
+    assert!(!config.contains("maxmemory,") && !config.contains("save,"), "{config}");
+    assert!(config.contains("databases,16"), "{config}");
+    let info = tenant.call(&["INFO"]).await;
+    assert!(info.contains("redis_version:"), "{info}");
+    assert!(!info.contains("process_id:") && !info.contains("kv_snapshot:") && !info.contains("maxmemory:"), "{info}");
+    // acme's own: SAVE of an in-memory store is refused as it always is.
+    assert!(!tenant.call(&["DBSIZE"]).await.starts_with('-'));
+
+    let mut op = Client::connect(port).await;
+    assert_eq!(op.call(&["AUTH", "root", "rootpw"]).await, "+OK");
+    assert_eq!(op.call(&["CONFIG", "SET", "timeout", "0"]).await, "+OK");
+    assert_eq!(op.call(&["CONFIG", "RESETSTAT"]).await, "+OK");
+    assert!(op.call(&["CONFIG", "GET", "maxmemory"]).await.starts_with("[maxmemory,"));
+    assert!(op.call(&["INFO", "server"]).await.contains("process_id:"));
+
+    // A plain role of acme is no superuser there either.
+    let mut clerk = Client::connect(port).await;
+    assert_eq!(clerk.call(&["AUTH", "clerk@acme", "clerkpw"]).await, "+OK");
+    assert!(clerk.call(&["CONFIG", "SET", "timeout", "0"]).await.starts_with("-NOPERM"));
+    assert!(clerk.call(&["FLUSHALL"]).await.starts_with("-NOPERM"));
+}

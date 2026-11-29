@@ -12,7 +12,11 @@
 //! - **T7, limits** per database, from the configuration.
 //! - **T8/T9, paths and outbound connections** (`STORAGE`, `COPY` to files,
 //!   `IMPORT`) need process admin.
-//! - **T10, the Redis port** is refused for customers.
+//! - **T10, the Redis and broker ports** serve each customer its own
+//!   database (`role@database` logins, docs/kv-cache.md, docs/broker.md):
+//!   what is process-wide on them (the Redis port's `CONFIG SET`, …) needs
+//!   process admin, which the ports check through
+//!   [`TenancyPolicy::is_process_admin`].
 //!
 //! The security floor (roles plan R0) holds underneath in every build; this
 //! only refuses more.
@@ -74,9 +78,6 @@ impl TenancyPolicy for StrictTenancy {
     }
 
     fn admit(&self, ctx: &SessionContext<'_>) -> Result<(), String> {
-        if ctx.protocol == "redis" && ctx.database != self.operator_database {
-            return Err("the Redis protocol is not offered to tenants in strict tenant mode".to_string());
-        }
         // The lock-out (crate::privacy): no operator session in a
         // customer-controlled database, whatever let it authenticate (a
         // role left behind, a trust login, the gateway's shard role). A

@@ -12,7 +12,21 @@
 //!
 //! Against the database's own roles, the ones the PostgreSQL port
 //! authenticates. `AUTH <user> <password>`, or `AUTH <password>` for the
-//! configured default user, checked with the same SCRAM verifier. Until a
+//! configured default user, checked with the same SCRAM verifier.
+//!
+//! # Which database
+//!
+//! Every database of the server has its own store. `AUTH role@database
+//! <password>` (or `HELLO 3 AUTH role@database <password>`) logs in to that
+//! database's roles and works on its store from then on; a plain `role` is
+//! the default database's. `SELECT 0`–`15` are the chosen database's
+//! numbered databases. Its pub/sub channels, `WATCH`es, blocked pops and
+//! statistics are its own: nothing of one database is reachable from a
+//! login to another. A database that does not exist is refused exactly as a
+//! wrong password is. What is the process's rather than a database's
+//! (`CONFIG SET`, `CONFIG REWRITE`, `CONFIG RESETSTAT`; see
+//! [`process_wide`]) needs a process administrator: a superuser of the
+//! default database (in strict tenant mode, of the operator's). Until a
 //! client authenticates it may send only `AUTH`, `HELLO`, `PING`, `QUIT` and
 //! `RESET`, and its frames are capped (10 arguments, 16 KiB each), as Redis
 //! caps unauthenticated clients. `--kv-auth trust` turns authentication off;
@@ -153,12 +167,16 @@ pub async fn bind(config: &RespConfig) -> io::Result<RespListeners> {
 }
 
 /// Accepts connections until a listener fails.
+///
+/// `served` is the default database (whose store `handle` is) and the
+/// catalogue an `AUTH role@database` picks another from.
 pub async fn serve(
     listeners: RespListeners,
-    database: rclite::Arc<Database>,
+    served: impl Into<crate::core::listen::Served>,
     handle: KvCacheHandle,
     config: RespConfig,
 ) -> io::Result<()> {
+    let database = served.into();
     let port = listeners.tcp_port().unwrap_or(0);
     handle.inner().port.store(port as u64, Ordering::Relaxed);
     let auth = match &config.auth {
@@ -242,7 +260,7 @@ pub async fn serve(
 async fn connection(
     socket: Sock,
     peer: String,
-    database: rclite::Arc<Database>,
+    database: crate::core::listen::Served,
     handle: KvCacheHandle,
     config: Arc<RespConfig>,
     main: tokio::runtime::Handle,
@@ -274,7 +292,8 @@ async fn connection(
         }
     }
     conn.cleanup();
-    handle.inner().stats.connected.fetch_sub(1, Ordering::Relaxed);
+    // The database it ended on counts it now (`Conn::switch`).
+    conn.handle.inner().stats.connected.fetch_sub(1, Ordering::Relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -508,8 +527,15 @@ struct Watch {
 struct Conn {
     /// The server's main runtime, for work that runs SQL through the engine.
     main: tokio::runtime::Handle,
+    /// The default database, and the catalogue `AUTH role@database` picks
+    /// another from.
+    served: crate::core::listen::Served,
+    /// The chosen database's store (the default one's until a login names
+    /// another), and the database.
     handle: KvCacheHandle,
     database: rclite::Arc<Database>,
+    /// Keeps a database a login chose attached while the connection lives.
+    session: Option<crate::core::database::catalog::SessionGuard>,
     /// The database's replication, held here so a write asks whether it is
     /// on with one load (see `super::repl`).
     repl: Arc<crate::replication::Replication>,
@@ -519,6 +545,11 @@ struct Conn {
     /// commands (`CONFIG SET`, `SAVE`, `FLUSHALL`) need one, as their SQL
     /// counterparts do. Everyone is one under `trust`.
     superuser: bool,
+    /// Whether it may change what is the process's rather than its
+    /// database's ([`process_wide`]): a superuser of the default database,
+    /// as the tenancy policy also says. Everyone is one under `trust`, which
+    /// serves the default database only.
+    process_admin: bool,
     user: String,
     id: u64,
     peer: String,
@@ -541,7 +572,7 @@ struct Conn {
 impl Conn {
     fn new(
         handle: KvCacheHandle,
-        database: rclite::Arc<Database>,
+        served: crate::core::listen::Served,
         config: &RespConfig,
         peer: String,
         main: tokio::runtime::Handle,
@@ -551,14 +582,17 @@ impl Conn {
             main,
             authed: matches!(config.auth, RespAuth::Trust),
             superuser: matches!(config.auth, RespAuth::Trust),
+            process_admin: matches!(config.auth, RespAuth::Trust),
             auth: config.auth.clone(),
             user: match &config.auth {
                 RespAuth::Trust => "default".into(),
                 RespAuth::Roles { default_user } => default_user.clone(),
             },
             handle,
-            repl: database.replication.clone(),
-            database,
+            repl: served.default.replication.clone(),
+            database: served.default.clone(),
+            served,
+            session: None,
             id: NEXT_CLIENT.fetch_add(1, Ordering::Relaxed),
             peer,
             name: None,
@@ -890,6 +924,17 @@ impl Conn {
             ));
             return Ok(Flow::Continue);
         }
+        if !self.process_admin && process_wide(spec, args) {
+            r.error(&format!(
+                "NOPERM this user has no permissions to run the '{}' command; it changes the whole server, \
+                 which only a superuser of the server's default database may",
+                spec.name
+            ));
+            if self.multi.is_some() {
+                self.multi_failed = true;
+            }
+            return Ok(Flow::Continue);
+        }
         if !self.superuser && administers(spec, args) {
             r.error(&format!(
                 "NOPERM this user has no permissions to run the '{}' command; it needs a superuser role",
@@ -943,7 +988,7 @@ impl Conn {
                 _ if spec.is(WRITE) && self.repl.is_active() => {
                     super::repl::run_server_write(&self.repl, &self.handle, self.db, spec, args, &mut r)
                 }
-                _ => super::server::run(spec, &self.handle, self.db, args, &mut r),
+                _ => super::server::run_as(spec, &self.handle, self.db, args, &mut r, self.process_admin),
             }
             return Ok(Flow::Continue);
         }
@@ -1004,6 +1049,10 @@ impl Conn {
                 if !matches!(self.auth, RespAuth::Trust) {
                     self.authed = false;
                     self.superuser = false;
+                    self.process_admin = false;
+                    // Back to the default database: the next AUTH says which.
+                    let default = self.served.default.clone();
+                    self.switch(default, None);
                 }
                 r.simple("RESET");
             }
@@ -1167,44 +1216,49 @@ impl Conn {
             ),
             RespAuth::Roles { .. } => {
                 let password = String::from_utf8_lossy(password).to_string();
-                // The lookup runs SQL through the engine, which belongs on
-                // the main runtime rather than this connection's I/O thread.
-                let (database, name) = (self.database.clone(), user.to_string());
-                let role = self
-                    .main
-                    .spawn(async move { crate::auth::lookup_role(&database, &name).await })
-                    .await
-                    .ok()
-                    .flatten();
-                let (ok, superuser) = match role {
-                    Some(role) if role.can_login => (
-                        role.verifier
-                            .as_ref()
-                            .is_some_and(|v| crate::auth::verify_password(v, user, &password)),
-                        role.is_superuser,
-                    ),
-                    _ => (false, false),
-                };
-                if ok {
-                    // Strict tenant mode keeps tenants off this port (T10).
-                    let ctx = crate::core::policy_hooks::SessionContext {
-                        role: user,
-                        database: &self.database.name,
-                        protocol: "redis",
-                        superuser,
-                    };
-                    if let Err(e) = crate::core::policy_hooks::tenancy().admit(&ctx) {
-                        return Err(format!("NOPERM {e}"));
+                match crate::core::listen::login(&self.served, &self.main, user, &password, "redis", None).await {
+                    Ok(login) => {
+                        self.switch(login.database, login.session);
+                        self.authed = true;
+                        self.superuser = login.superuser;
+                        self.process_admin = login.process_admin;
+                        self.user = login.role;
+                        Ok(())
                     }
-                    self.authed = true;
-                    self.superuser = superuser;
-                    self.user = user.to_string();
-                    Ok(())
-                } else {
-                    Err("WRONGPASS invalid username-password pair or user is disabled.".into())
+                    // No such database fails here too, with the same words.
+                    Err(crate::core::listen::LoginError::Denied) => {
+                        Err("WRONGPASS invalid username-password pair or user is disabled.".into())
+                    }
+                    // Strict tenant mode's refusals (a customer-controlled
+                    // database's lock-out of the operator, …).
+                    Err(crate::core::listen::LoginError::NotAdmitted(e)) => Err(format!("NOPERM {e}")),
                 }
             }
         }
+    }
+
+    /// Moves the connection to `database`'s store. A login to another
+    /// database leaves nothing of the one before reachable: its
+    /// subscriptions end, its `WATCH`es go, and `SELECT` starts again at 0.
+    fn switch(&mut self, database: rclite::Arc<Database>, session: Option<crate::core::database::catalog::SessionGuard>) {
+        if !rclite::Arc::ptr_eq(&database, &self.database) {
+            self.unsubscribe_all();
+            self.sub = None;
+            self.rx = None;
+            self.watches.clear();
+            let handle = database.kv_cache.clone();
+            // The port is the process's; INFO reports it on every database.
+            handle.inner().port.store(self.handle.inner().port.load(Ordering::Relaxed), Ordering::Relaxed);
+            self.handle.inner().stats.connected.fetch_sub(1, Ordering::Relaxed);
+            handle.inner().stats.connected.fetch_add(1, Ordering::Relaxed);
+            handle.inner().stats.connections_total.fetch_add(1, Ordering::Relaxed);
+            self.repl = database.replication.clone();
+            self.handle = handle;
+            self.database = database;
+            self.db = 0;
+            self.store = self.handle.db(0).clone();
+        }
+        self.session = session;
     }
 
     async fn hello(&mut self, args: &[&[u8]], r: &mut Resp<'_>) {
@@ -1393,7 +1447,7 @@ impl Conn {
                 let n = self.handle.inner().pubsub.publish(refs[1], refs[2]);
                 r.int(n as i64);
             } else if spec.is(SERVER) {
-                super::server::run(spec, &self.handle, self.db, &refs, r);
+                super::server::run_as(spec, &self.handle, self.db, &refs, r, self.process_admin);
             } else if spec.is(CONN) {
                 r.error(&format!("ERR '{}' cannot run inside a transaction", spec.name));
             } else {
@@ -1507,6 +1561,26 @@ impl Conn {
             stats.blocked.fetch_sub(1, Ordering::Relaxed);
         }
         Ok(Flow::Continue)
+    }
+}
+
+/// Whether a command changes what is the process's rather than one
+/// database's, so needs a process administrator (a superuser of the default
+/// database; of the operator's in strict tenant mode). The settings `CONFIG
+/// SET` changes bound and save every database's store, and `CONFIG
+/// RESETSTAT`/`REWRITE` are the server's. Everything else this port
+/// implements works on the logged-in database's store alone: `FLUSHALL`
+/// empties its sixteen numbered databases, `SAVE`/`BGSAVE` write its own
+/// snapshot, `CLIENT LIST` shows this connection, `PUBSUB` its channels;
+/// `INFO` and `CONFIG GET` leave out the process's settings for anyone
+/// else (`server::run_as`). The process-wide commands Redis has beyond
+/// these (`SHUTDOWN`, `DEBUG`, `MONITOR`, `REPLICAOF`/`SLAVEOF`, `MODULE`,
+/// `ACL`, `BGREWRITEAOF`, `CLIENT KILL`, a cross-database `SWAPDB`) are not
+/// implemented and refused for everyone.
+fn process_wide(spec: &Spec, args: &[&[u8]]) -> bool {
+    match spec.cmd {
+        Cmd::Config => !args.get(1).is_some_and(|sub| eq(sub, b"GET")),
+        _ => false,
     }
 }
 
