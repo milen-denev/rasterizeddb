@@ -116,6 +116,33 @@ else
 fi
 echo "shard.sh: $cores core(s), $mem_mib MiB: ${sizing[*]}" >&2
 
+# Redis (the key/value cache), the message broker's own protocol, Kafka,
+# AMQP 0-9-1 and MQTT: on the private address, TLS on, a login of the
+# form role@database picks the database. Each deployment has its own
+# forwarded port for each on the gateways. Kafka clients reconnect to the
+# address the broker advertises: the deployment's gateway host and port
+# (KAFKA_ADVERTISED_HOST/PORT, set by the portal); without it Kafka stays
+# off. SHARD_KV=0 / SHARD_BROKER=0 turn the groups off.
+# The key/value cache: a quarter of the memory (half in low-memory mode),
+# saved to disk every 5 minutes and at a clean stop, and full rather than
+# silently evicting (noeviction: a write past the bound fails).
+# These bind (address, port) as given: an IPv6 address without brackets.
+bare=${SHARD_LISTEN_ADDR:-}; bare=${bare#[}; bare=${bare%]}
+if [ -n "$bare" ] && [ "${SHARD_KV:-1}" = 1 ]; then
+  kv_mib=$(( mem_mib / 4 )); [ "${LOW_MEMORY:-0}" != 1 ] || kv_mib=$(( mem_mib / 2 ))
+  fronts+=(--kv-port "${SHARD_KV_PORT:-6379}" --kv-addr "$bare" --kv-tls on --kv-auth password
+    --kv-max-memory "${KV_MAX_MEMORY:-${kv_mib}mb}" --kv-eviction "${KV_EVICTION:-noeviction}" --kv-persist --kv-save-interval-secs 300)
+fi
+if [ -n "$bare" ] && [ "${SHARD_BROKER:-1}" = 1 ]; then
+  fronts+=(--broker-port "${SHARD_BROKER_PORT:-7171}" --broker-addr "$bare" --broker-tls on --broker-auth password
+    --amqp-port "${SHARD_AMQP_PORT:-5672}" --amqp-addr "$bare" --amqp-tls on --amqp-auth password
+    --mqtt-port "${SHARD_MQTT_PORT:-1883}" --mqtt-addr "$bare" --mqtt-tls on --mqtt-auth password)
+  if [ -n "${KAFKA_ADVERTISED_HOST:-}" ] && [ -n "${KAFKA_ADVERTISED_PORT:-}" ]; then
+    fronts+=(--kafka-port "${SHARD_KAFKA_PORT:-9092}" --kafka-addr "$bare" --kafka-tls on
+      --kafka-advertised-host "$KAFKA_ADVERTISED_HOST" --kafka-advertised-port "$KAFKA_ADVERTISED_PORT")
+  fi
+fi
+
 exec rasterizeddb_core_enterprise \
   --enterprise-config "${ENTERPRISE_CONFIG:-/etc/rdb-cloud/shard.conf}" \
   --location "$D/data" \

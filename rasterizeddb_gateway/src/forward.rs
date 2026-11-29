@@ -1,11 +1,12 @@
 //! Port forwards: a port of this gateway carried, byte for byte, to one
-//! shard's MySQL (3306) or SQL Server (1433) listener. Those protocols
-//! carry the login inside TLS, salted by the server, so the gateway cannot
-//! route by user as it does PostgreSQL and native logins; a deployment gets
-//! a port of its own instead, and the shard does the TLS and the login.
+//! shard's MySQL (3306), SQL Server (1433), Redis (6379), broker (7171),
+//! Kafka (9092), AMQP (5672) or MQTT (1883) listener. Those protocols carry
+//! the login inside TLS, so the gateway cannot route by user as it does
+//! PostgreSQL and native logins; a deployment gets a port of its own for
+//! each instead, and the shard does the TLS and the login.
 //!
-//! A forward only ever reaches a shard of the map, on 3306 or 1433: never
-//! an open proxy. Kept in the store (`gateway_forwards`) and opened again at
+//! A forward only ever reaches a shard of the map, on one of those ports:
+//! never an open proxy. Kept in the store (`gateway_forwards`) and opened again at
 //! start; managed through the configuration API (`/v1/forwards`).
 
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::state::Shared;
 
 /// The ports a forward may target on a shard.
-pub const TARGET_PORTS: [u16; 2] = [3306, 1433];
+pub const TARGET_PORTS: [u16; 7] = [3306, 1433, 6379, 7171, 9092, 5672, 1883];
 /// The ports a forward may listen on.
 pub const LISTEN_RANGE: std::ops::RangeInclusive<u16> = 20_000..=39_999;
 
@@ -31,7 +32,7 @@ pub fn check(shared: &Shared, port: u16, target: &str) -> Result<(), String> {
     let (host, tport) = target.rsplit_once(':').ok_or("the target is host:port")?;
     let tport: u16 = tport.parse().map_err(|_| "the target's port is a number")?;
     if !TARGET_PORTS.contains(&tport) {
-        return Err("a forward reaches a shard's MySQL (3306) or SQL Server (1433) port only".into());
+        return Err("a forward reaches a shard's MySQL (3306), SQL Server (1433), Redis (6379), broker (7171), Kafka (9092), AMQP (5672) or MQTT (1883) port only".into());
     }
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let map = shared.map.get();
