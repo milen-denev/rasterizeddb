@@ -2047,6 +2047,14 @@ async fn shard_admin(database: &Arc<Database>, admin: &ShardAdmin) -> Result<Str
             for (lo, hi) in map.ranges_of(served.shard_id) {
                 crate::core::policy_hooks::placement().may_place(lo, hi, served.shard_id, &[])?;
             }
+            // The very map this shard serves, again: installed already. Two
+            // gateways making the same edit from the same map (one of them
+            // cannot learn the other's: the shard's old address is gone)
+            // send the same text at the same epoch; the second is not a
+            // conflict.
+            if map.epoch() == served.map.epoch() && map.digest() == served.map.digest() {
+                return Ok(format!("cluster map epoch {} installed", map.epoch()));
+            }
             if map.epoch() <= served.map.epoch() {
                 return Err(format!("the map is at epoch {}, this shard is already at {}", map.epoch(), served.map.epoch()));
             }
