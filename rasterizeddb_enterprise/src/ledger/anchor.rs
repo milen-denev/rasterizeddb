@@ -524,28 +524,40 @@ mod s3 {
         tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())
     }
 
+    /// Runs `f` on a thread of its own. The S3 calls block on a runtime
+    /// they make, and the caller may already be on one: `VERIFY LEDGER`
+    /// and a sync-mode anchor run on the statement's worker, where starting
+    /// a runtime panics ("Cannot start a runtime from within a runtime").
+    fn off_runtime<T: Send>(f: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
+        std::thread::scope(|s| s.spawn(f).join().unwrap_or_else(|_| Err("the anchor store call panicked".to_string())))
+    }
+
     pub fn put(sink: &str, key: &str, body: &[u8]) -> Result<(), String> {
-        let (client, prefix) = client(sink)?;
-        let full = if prefix.is_empty() { key.to_string() } else { format!("{prefix}/{key}") };
-        let until = super::super::clock::rfc3339_days_from_now(lock_days());
-        let date = runtime()?.block_on(client.put_object_locked(&full, body, &until)).map_err(|e| e.to_string())?;
-        if let Some(micros) = date.as_deref().and_then(super::super::clock::parse_http_date) {
-            super::super::clock::witness(micros);
-        }
-        Ok(())
+        off_runtime(|| {
+            let (client, prefix) = client(sink)?;
+            let full = if prefix.is_empty() { key.to_string() } else { format!("{prefix}/{key}") };
+            let until = super::super::clock::rfc3339_days_from_now(lock_days());
+            let date = runtime()?.block_on(client.put_object_locked(&full, body, &until)).map_err(|e| e.to_string())?;
+            if let Some(micros) = date.as_deref().and_then(super::super::clock::parse_http_date) {
+                super::super::clock::witness(micros);
+            }
+            Ok(())
+        })
     }
 
     pub fn read_all(sink: &str, dir: &str) -> Result<Vec<String>, String> {
-        let (client, prefix) = client(sink)?;
-        let full = if prefix.is_empty() { format!("{dir}/") } else { format!("{prefix}/{dir}/") };
-        let rt = runtime()?;
-        let keys = rt.block_on(client.list_prefix(&full)).map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for (key, _) in keys {
-            let bytes = rt.block_on(client.get_object(&key)).map_err(|e| e.to_string())?;
-            out.push(String::from_utf8_lossy(&bytes).into_owned());
-        }
-        Ok(out)
+        off_runtime(|| {
+            let (client, prefix) = client(sink)?;
+            let full = if prefix.is_empty() { format!("{dir}/") } else { format!("{prefix}/{dir}/") };
+            let rt = runtime()?;
+            let keys = rt.block_on(client.list_prefix(&full)).map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for (key, _) in keys {
+                let bytes = rt.block_on(client.get_object(&key)).map_err(|e| e.to_string())?;
+                out.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            Ok(out)
+        })
     }
 }
 
