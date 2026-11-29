@@ -95,33 +95,11 @@ services:
     environment: { <<: *shard-env, SHARD_ID: "2" }
     volumes: [state:/state:ro, shard2:/var/lib/rasterizeddb, ./config:/etc/rdb-cloud:ro]
 
-  # The gateway's configuration store: a RasterizedDB server (the shard's
-  # image) on a unix socket in a volume only it and the gateway mount; no
-  # network at all.
-  gateway-store:
-    image: rdb-cloud-shard:local
-    depends_on:
-      shard0: { condition: service_healthy }
-    entrypoint: ["rdb-cloud-gateway-store"]
-    network_mode: none
-    environment:
-      RDB_DATA: /var/lib/rdb-gateway
-      LOG_LEVEL: ${RDB_CLOUD_LOG:-warn}
-    volumes: [gateway:/var/lib/rdb-gateway, gateway-store-run:/run/rdb-gateway-store]
-    stop_grace_period: 60s
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "bash", "-c", "test -S /run/rdb-gateway-store/store.sock"]
-      interval: 2s
-      timeout: 2s
-      retries: 60
-
   gateway:
     build: { context: ., target: gateway }
     image: rdb-cloud-gateway:local
     hostname: gateway
     depends_on:
-      gateway-store: { condition: service_healthy }
       shard0: { condition: service_healthy }
       shard1: { condition: service_healthy }
       shard2: { condition: service_healthy }
@@ -130,7 +108,7 @@ services:
       RUST_LOG: ${RDB_CLOUD_LOG:-warn}
       # How often the traffic ledger (GET /v1/traffic) is written.
       RDB_TRAFFIC_FLUSH_SECS: ${RDB_CLOUD_TRAFFIC_FLUSH_SECS:-60}
-    volumes: [state:/state:ro, gateway:/var/lib/rdb-gateway, gateway-store-run:/run/rdb-gateway-store, ./config:/etc/rdb-cloud:ro]
+    volumes: [state:/state:ro, gateway:/var/lib/rdb-gateway, ./config:/etc/rdb-cloud:ro]
     ports:
       - "${RDB_CLOUD_BIND:-127.0.0.1}:${RDB_CLOUD_PG_PORT:-6432}:6432"
       - "${RDB_CLOUD_BIND:-127.0.0.1}:${RDB_CLOUD_NATIVE_PORT:-61170}:61170"
@@ -157,4 +135,3 @@ volumes:
   shard1:
   shard2:
   gateway:
-  gateway-store-run:

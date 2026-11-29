@@ -55,7 +55,7 @@ fn push_line(line: String) {
 
 /// Where a run keeps its state files and the map it starts from.
 pub fn state_dir(cfg: &Config) -> std::path::PathBuf {
-    cfg.state_dir.clone().unwrap_or_else(std::env::temp_dir).join("rebalance")
+    cfg.config_dir.clone().unwrap_or_else(std::env::temp_dir).join("rebalance")
 }
 
 /// The arguments `rdb-shard` runs with: plan from `current` (the map the

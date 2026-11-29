@@ -11,13 +11,13 @@
 //!   default when built with `client_stats`); `--client-stats-roles r1,r2`
 //!   names the roles that may read them; `--client-stats-max-clients N`
 //!   (4096) bounds how many are tracked apart.
-//! - their history is kept in the configuration store (`config_store`,
-//!   feature `client_stats_history`), an interval every
+//! - `--client-stats-dir DIR` keeps their history in an embedded
+//!   RasterizedDB there (`client_stats_embedded`), an interval every
 //!   `--client-stats-flush-secs` (60), for `--client-stats-retention-hours`
-//!   (168). A gateway without a store keeps none.
+//!   (168).
 //! - `--traffic-flush-secs N` (60): how often the traffic ledger
 //!   (`traffic_ledger`, kept in the configuration store, so only with a
-//!   `config_store`) is written; `--traffic-ledger off` turns it off.
+//!   `config_dir`) is written; `--traffic-ledger off` turns it off.
 
 use std::sync::Arc;
 
@@ -28,6 +28,7 @@ fn main() {
     let mut stats_on = cfg!(feature = "client_stats");
     let mut stats_roles: Vec<String> = Vec::new();
     let mut max_clients: usize = 4096;
+    let mut stats_dir: Option<String> = None;
     let mut shard_role = "rasterized".to_string();
     let mut operator_database = "postgres".to_string();
     let mut flush_secs: u64 = 60;
@@ -58,9 +59,7 @@ fn main() {
                 stats_roles = args.next().unwrap_or_default().split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect()
             }
             "--client-stats-max-clients" => max_clients = num("--client-stats-max-clients", args.next()).max(1) as usize,
-            // It started an embedded engine of its own; the history is
-            // kept in the configuration store now.
-            "--client-stats-dir" => fail("--client-stats-dir is gone: the history is kept in the configuration store (config_store)".into()),
+            "--client-stats-dir" => stats_dir = args.next(),
             "--client-stats-flush-secs" => flush_secs = num("--client-stats-flush-secs", args.next()).max(1),
             "--client-stats-retention-hours" => retention_hours = num("--client-stats-retention-hours", args.next()).max(1),
             "--traffic-ledger" => {
@@ -82,7 +81,7 @@ fn main() {
     };
     let mut hooks = rasterizeddb_gateway::hooks::Hooks::default();
     // Per-user routes: from a file, or kept by the configuration API in the
-    // configuration store (config_store).
+    // local store (config_dir).
     let routes = if let Some(path) = routes_path {
         let routes = match rasterizeddb_gateway_enterprise::Routes::open(std::path::Path::new(&path), require) {
             Ok(r) => Arc::new(r),
@@ -90,11 +89,11 @@ fn main() {
         };
         watch_routes(routes.clone(), std::path::PathBuf::from(&path));
         Some(routes)
-    } else if cfg.config_store.is_some() {
+    } else if cfg.config_dir.is_some() {
         Some(Arc::new(rasterizeddb_gateway_enterprise::Routes::held(require)))
     } else {
         if require {
-            fail("--user-routes-require needs --user-routes FILE or a config_store".into());
+            fail("--user-routes-require needs --user-routes FILE or a config_dir".into());
         }
         None
     };
@@ -106,25 +105,36 @@ fn main() {
     let mut stats_handle = None;
     let mut observers: Vec<Arc<dyn rasterizeddb_gateway::hooks::Observer>> = Vec::new();
     if stats_on {
-        // The history, when kept, is in the configuration store
-        // (EnterpriseApi::store_ready).
-        let o = client_stats(stats_roles, max_clients);
+        // One embedded engine per process: with a configuration store the
+        // history is kept there (EnterpriseApi::store_ready), not in a
+        // second engine on --client-stats-dir.
+        let own_dir = if cfg.config_dir.is_some() {
+            if let Some(d) = &stats_dir {
+                log::warn!("--client-stats-dir {d} is not used: the history is kept in the configuration store (config_dir)");
+            }
+            None
+        } else {
+            stats_dir.clone()
+        };
+        let o = client_stats(stats_roles, max_clients, own_dir, flush_secs, retention_hours);
         #[cfg(feature = "client_stats")]
         {
             stats_handle = Some(o.clone());
         }
         observers.push(o);
+    } else if stats_dir.is_some() {
+        fail("--client-stats-dir needs the client statistics on".into());
     }
     // The traffic ledger lives in the configuration store.
     #[cfg(feature = "traffic_ledger")]
-    let traffic = match (traffic_on, cfg.config_store.is_some()) {
+    let traffic = match (traffic_on, cfg.config_dir.is_some()) {
         (true, true) => {
             let l = Arc::new(rasterizeddb_gateway_enterprise::traffic::Ledger::new(std::time::Duration::from_secs(traffic_flush_secs)));
             observers.push(l.clone());
             Some(l)
         }
         (true, false) => {
-            log::warn!("no traffic ledger: it is kept in the configuration store, and this gateway has no config_store");
+            log::warn!("no traffic ledger: it is kept in the configuration store, and this gateway has no config_dir");
             None
         }
         _ => None,
@@ -139,14 +149,14 @@ fn main() {
         1 => observers.pop(),
         _ => Some(Arc::new(rasterizeddb_gateway::hooks::Observers(observers))),
     };
-    if let Some(routes) = routes.clone().filter(|_| cfg.config_store.is_some()) {
+    if let Some(routes) = routes.clone().filter(|_| cfg.config_dir.is_some()) {
         hooks.api = Some(Arc::new(rasterizeddb_gateway_enterprise::api::EnterpriseApi {
             routes,
             operator_database,
             shard_role,
             #[cfg(feature = "client_stats")]
             stats: stats_handle,
-            #[cfg(feature = "client_stats_history")]
+            #[cfg(feature = "client_stats_embedded")]
             history: stats_on.then(|| (std::time::Duration::from_secs(flush_secs), std::time::Duration::from_secs(retention_hours * 3600))),
             #[cfg(feature = "traffic_ledger")]
             traffic,
@@ -178,16 +188,56 @@ fn watch_routes(routes: Arc<rasterizeddb_gateway_enterprise::Routes>, path: std:
 }
 
 #[cfg(feature = "client_stats")]
-fn client_stats(roles: Vec<String>, max_clients: usize) -> Arc<rasterizeddb_gateway_enterprise::stats::ClientStats> {
+fn client_stats(
+    roles: Vec<String>,
+    max_clients: usize,
+    dir: Option<String>,
+    flush_secs: u64,
+    retention_hours: u64,
+) -> Arc<rasterizeddb_gateway_enterprise::stats::ClientStats> {
     use rasterizeddb_gateway_enterprise::stats::{ClientStats, Settings};
     if roles.is_empty() {
         log::warn!("client statistics are kept, but no role may read them: name some with --client-stats-roles");
     }
-    Arc::new(ClientStats::new(Settings { max_clients, roles }))
+    let settings = Settings { max_clients, roles };
+    let Some(dir) = dir else {
+        return Arc::new(ClientStats::new(settings));
+    };
+    #[cfg(feature = "client_stats_embedded")]
+    {
+        // The history thread reads the live aggregate through a weak handle
+        // (it reads only after its first interval), and the aggregate holds
+        // the thread's channel.
+        let stats = Arc::new_cyclic(|weak: &std::sync::Weak<ClientStats>| {
+            let base = ClientStats::new(settings.clone());
+            match rasterizeddb_gateway_enterprise::stats::History::start(
+                std::path::PathBuf::from(&dir),
+                std::time::Duration::from_secs(flush_secs),
+                std::time::Duration::from_secs(retention_hours * 3600),
+                weak.clone(),
+            ) {
+                Ok(h) => {
+                    log::info!("client statistics history kept in {dir}, an interval every {flush_secs} s");
+                    base.with_history(h)
+                }
+                Err(e) => {
+                    log::error!("client statistics history not kept ({e}); the live statistics still are");
+                    base
+                }
+            }
+        });
+        stats
+    }
+    #[cfg(not(feature = "client_stats_embedded"))]
+    {
+        let _ = (dir, flush_secs, retention_hours);
+        eprintln!("--client-stats-dir needs a build with client_stats_embedded");
+        std::process::exit(2);
+    }
 }
 
 #[cfg(not(feature = "client_stats"))]
-fn client_stats(_: Vec<String>, _: usize) -> Arc<dyn rasterizeddb_gateway::hooks::Observer> {
+fn client_stats(_: Vec<String>, _: usize, _: Option<String>, _: u64, _: u64) -> Arc<dyn rasterizeddb_gateway::hooks::Observer> {
     eprintln!("this gateway was built without client_stats");
     std::process::exit(2);
 }

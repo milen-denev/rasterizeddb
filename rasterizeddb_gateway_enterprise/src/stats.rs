@@ -10,8 +10,8 @@
 //!
 //! - `SHOW CLIENT STATS` answers the aggregate since the start (or the last
 //!   `RESET CLIENT STATS`), busiest first;
-//! - `SHOW CLIENT STATS HISTORY [minutes]` answers the intervals kept in
-//!   the configuration store (feature `client_stats_history`, [`History`]);
+//! - `SHOW CLIENT STATS HISTORY [minutes]` answers the intervals an embedded
+//!   RasterizedDB kept (feature `client_stats_embedded`, [`History`]);
 //! - the metrics endpoint gets a line per client and measure.
 //!
 //! All three name other clients, so only the roles the operator lists
@@ -137,7 +137,7 @@ impl Agg {
 
     /// What happened since `before` (an earlier copy of this one): an
     /// interval of the history.
-    #[cfg(any(test, feature = "client_stats_history"))]
+    #[cfg(any(test, feature = "client_stats_embedded"))]
     fn since(&self, before: &Agg) -> Agg {
         let mut latency = Box::new([0u64; BUCKETS]);
         for (i, l) in latency.iter_mut().enumerate() {
@@ -192,7 +192,7 @@ pub struct ClientStats {
     settings: Settings,
     /// Set once: at start from `--client-stats-dir`, or when the gateway's
     /// configuration store opens (the history is kept there then).
-    #[cfg(feature = "client_stats_history")]
+    #[cfg(feature = "client_stats_embedded")]
     history: std::sync::OnceLock<History>,
 }
 
@@ -204,20 +204,20 @@ impl ClientStats {
             shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             tracked: AtomicUsize::new(0),
             settings,
-            #[cfg(feature = "client_stats_history")]
+            #[cfg(feature = "client_stats_embedded")]
             history: std::sync::OnceLock::new(),
         }
     }
 
     /// Keeps intervals in `history` from now on.
-    #[cfg(feature = "client_stats_history")]
+    #[cfg(feature = "client_stats_embedded")]
     pub fn with_history(self, history: History) -> ClientStats {
         let _ = self.history.set(history);
         self
     }
 
     /// Keeps intervals in `history` from now on, if none is kept yet.
-    #[cfg(feature = "client_stats_history")]
+    #[cfg(feature = "client_stats_embedded")]
     pub fn set_history(&self, history: History) -> bool {
         self.history.set(history).is_ok()
     }
@@ -413,13 +413,13 @@ impl Observer for ClientStats {
                     self.reset();
                     Ok((vec!["reset".to_string()], vec![vec![Some("ok".to_string())]]))
                 }
-                #[cfg(feature = "client_stats_history")]
+                #[cfg(feature = "client_stats_embedded")]
                 Ours::History(minutes) => match self.history.get() {
                     Some(h) => h.read(minutes).await,
                     None => Err("55000: no history is kept: start the gateway with --client-stats-dir".to_string()),
                 },
-                #[cfg(not(feature = "client_stats_history"))]
-                Ours::History(_) => Err("0A000: this gateway was built without client_stats_history, which keeps the history".to_string()),
+                #[cfg(not(feature = "client_stats_embedded"))]
+                Ours::History(_) => Err("0A000: this gateway was built without client_stats_embedded, which keeps the history".to_string()),
             }
         }))
     }
@@ -453,16 +453,16 @@ impl Observer for ClientStats {
     }
 }
 
-/// Intervals of the aggregate kept in the configuration store (feature
-/// `client_stats_history`): a task on the API's runtime writes
+/// Intervals of the aggregate kept in an embedded RasterizedDB (feature
+/// `client_stats_embedded`): a thread of its own runs the engine, writes
 /// each interval's deltas every `flush`, drops what is older than
 /// `retention`, and answers `SHOW CLIENT STATS HISTORY` over a channel.
-#[cfg(feature = "client_stats_history")]
+#[cfg(feature = "client_stats_embedded")]
 pub struct History {
     ask: tokio::sync::mpsc::UnboundedSender<(u64, tokio::sync::oneshot::Sender<Answer>)>,
 }
 
-#[cfg(feature = "client_stats_history")]
+#[cfg(feature = "client_stats_embedded")]
 pub const HISTORY_COLUMNS: [&str; 17] = [
     "at",
     "database",
@@ -483,11 +483,62 @@ pub const HISTORY_COLUMNS: [&str; 17] = [
     "shard_bytes_in_wire",
 ];
 
-#[cfg(feature = "client_stats_history")]
+#[cfg(feature = "client_stats_embedded")]
 impl History {
-    /// The history kept in the gateway's configuration store
-    /// (`config_store`): its table made there and its interval task run on
-    /// `rt`.
+    /// Starts the history thread on `dir`, reading `stats` every `flush`.
+    /// The engine's start failing (a CPU without AVX2, a directory in use)
+    /// is returned, and the gateway runs without history.
+    pub fn start(
+        dir: std::path::PathBuf,
+        flush: std::time::Duration,
+        retention: std::time::Duration,
+        stats: std::sync::Weak<ClientStats>,
+    ) -> Result<History, String> {
+        let (ask_tx, mut ask_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, tokio::sync::oneshot::Sender<Answer>)>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        std::thread::Builder::new()
+            .name("client-stats-history".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    // Low-memory mode, always: it keeps a few rows a minute.
+                    let db = match rasterizeddb_embedded::Builder::open(&dir).low_memory().start().await {
+                        Ok(db) => db,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(format!("{}: {e}", dir.display())));
+                            return;
+                        }
+                    };
+                    let client = match db.connect().await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    };
+                    if let Err(e) = client.run(HISTORY_TABLE).await {
+                        let _ = ready_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                    let _ = ready_tx.send(Ok(()));
+                    keep_history(&client, &mut ask_rx, flush, retention, &stats).await;
+                    let _ = db.shutdown().await;
+                });
+            })
+            .map_err(|e| e.to_string())?;
+        ready_rx.recv().map_err(|_| "the history thread ended".to_string())??;
+        Ok(History { ask: ask_tx })
+    }
+
+    /// The history kept in a store already open (the gateway's
+    /// configuration store, `config_dir`): its table made there and its
+    /// interval task run on `rt`. One embedded engine runs per process.
     pub fn start_on(
         store: std::sync::Arc<rasterizeddb_client::Client>,
         rt: &tokio::runtime::Handle,
@@ -513,7 +564,7 @@ impl History {
     }
 }
 
-#[cfg(feature = "client_stats_history")]
+#[cfg(feature = "client_stats_embedded")]
 const HISTORY_TABLE: &str = "CREATE TABLE IF NOT EXISTS client_stats (at BIGINT NOT NULL, database TEXT NOT NULL, role TEXT NOT NULL, \
     client TEXT NOT NULL, application TEXT NOT NULL, statements BIGINT, errors BIGINT, p50_us BIGINT, \
     p95_us BIGINT, p99_us BIGINT, client_bytes_in BIGINT, client_bytes_out BIGINT, shard_calls BIGINT, \
@@ -521,7 +572,7 @@ const HISTORY_TABLE: &str = "CREATE TABLE IF NOT EXISTS client_stats (at BIGINT 
 
 /// Writes an interval every `flush` and answers history reads, until the
 /// aggregate or every asker is gone.
-#[cfg(feature = "client_stats_history")]
+#[cfg(feature = "client_stats_embedded")]
 async fn keep_history(
     client: &rasterizeddb_client::Client,
     ask_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(u64, tokio::sync::oneshot::Sender<Answer>)>,
@@ -548,14 +599,14 @@ async fn keep_history(
     }
 }
 
-#[cfg(feature = "client_stats_history")]
+#[cfg(feature = "client_stats_embedded")]
 fn sql_text(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
 /// Writes every client's interval (what changed since `last`) and drops rows
 /// past `retention`.
-#[cfg(feature = "client_stats_history")]
+#[cfg(feature = "client_stats_embedded")]
 async fn flush_interval(
     client: &rasterizeddb_client::Client,
     stats: &ClientStats,
@@ -607,7 +658,7 @@ async fn flush_interval(
 }
 
 /// The intervals of the last `minutes`, newest first.
-#[cfg(feature = "client_stats_history")]
+#[cfg(feature = "client_stats_embedded")]
 async fn read_history(client: &rasterizeddb_client::Client, minutes: u64) -> Answer {
     let since = now_secs().saturating_sub(minutes.saturating_mul(60));
     let rows = client

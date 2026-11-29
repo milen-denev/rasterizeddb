@@ -1,9 +1,6 @@
 //! The configuration API (feature `config_api`): HTTP with a bearer token,
-//! on `api_listen`, its configuration kept in a RasterizedDB server, the
-//! configuration store (`config_store`). On a host that server runs beside
-//! the gateway on a unix socket only its user can reach (`install.sh`'s
-//! `rdb-gateway-store.service`); it may be any server the gateway can log in
-//! to (`StoreConfig`).
+//! on `api_listen`, its configuration kept in a local embedded RasterizedDB
+//! in `config_dir` (low-memory mode, always).
 //!
 //! The port is meant to be reachable only from the operator's own network
 //! (firewall it from everyone else): there is no TLS of its own. Every
@@ -79,7 +76,8 @@ pub trait ApiExtension: Send + Sync {
     }
     fn handle<'a>(&'a self, ctx: &'a ApiContext, method: &'a str, path: &'a str, query: &'a str, body: &'a Value) -> Option<BoxFuture<'a, Reply>>;
     /// The store, once open, with the runtime the API runs on: for an
-    /// extension that keeps more in it.
+    /// extension that keeps more in it (the embedded engine is one per
+    /// process, so it must not open one of its own).
     fn store_ready(&self, _store: Arc<rasterizeddb_client::Client>, _rt: tokio::runtime::Handle) {}
     /// Whether shard `id` may leave the map (`DELETE /v1/shards/{id}`):
     /// `Err` with why not (a tenant still routed there).
@@ -103,102 +101,22 @@ fn sha256(b: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(b).into()
 }
 
-/// Where the configuration store is and how the gateway logs in there.
-///
-/// - `unix:/path`: a server's unix socket (`--rdb-socket`). Under
-///   `--rdb-socket-auth trust` no `user` is given, and who may connect is the
-///   socket's permissions (`--socket-mode 0600`, the gateway's own user);
-///   with a `user` and no password, peer login as that operating-system
-///   user; with a password, SCRAM.
-/// - `host:port`: over TLS, with `user` and its password (required), the
-///   server's certificate checked against `ca` (required: a store across a
-///   network is never believed unchecked).
-#[derive(Clone, Debug)]
-pub struct StoreConfig {
-    pub address: String,
-    pub user: Option<String>,
-    pub password_file: Option<std::path::PathBuf>,
-    pub ca: Option<std::path::PathBuf>,
-    pub database: Option<String>,
-}
-
-impl StoreConfig {
-    /// The store the configuration names, if any.
-    pub fn from_config(cfg: &crate::config::Config) -> Option<StoreConfig> {
-        cfg.config_store.clone().map(|address| StoreConfig {
-            address,
-            user: cfg.config_store_user.clone(),
-            password_file: cfg.config_store_password_file.clone(),
-            ca: cfg.config_store_ca.clone(),
-            database: cfg.config_store_database.clone(),
-        })
-    }
-
-    /// The client's options for it: the login, the trust and the database.
-    pub fn options(&self) -> Result<rasterizeddb_client::Options, String> {
-        use rasterizeddb_client::Login;
-        let password = match &self.password_file {
-            Some(p) => {
-                let text = std::fs::read_to_string(p).map_err(|e| format!("config_store_password_file {}: {e}", p.display()))?;
-                let text = text.trim_end_matches(['\r', '\n']).to_string();
-                if text.is_empty() {
-                    return Err(format!("config_store_password_file {} is empty", p.display()));
-                }
-                Some(text)
-            }
-            None => None,
-        };
-        let unix = self.address.starts_with("unix:");
-        let login = match (&self.user, password) {
-            (Some(user), Some(password)) => Login::Password { user: user.clone(), password },
-            (None, Some(_)) => return Err("config_store_password_file needs config_store_user".into()),
-            (Some(user), None) if unix => Login::PeerAs(user.clone()),
-            (None, None) if unix => Login::Trust,
-            (_, None) => return Err(format!("config_store {} is over the network: set config_store_user and config_store_password_file", self.address)),
-        };
-        let mut options = rasterizeddb_client::Options { login, database: self.database.clone(), ..Default::default() };
-        if !unix {
-            let ca = self.ca.as_ref().ok_or_else(|| format!("config_store {} is over the network: set config_store_ca, the CA its certificate is checked against", self.address))?;
-            options.trust = rasterizeddb_client::load_ca(&ca.to_string_lossy()).map_err(|e| format!("config_store_ca {}: {e}", ca.display()))?;
-        } else if self.ca.is_some() {
-            return Err("config_store_ca is for a store over the network; a unix socket carries no TLS".into());
-        }
-        Ok(options)
-    }
-}
-
-/// How long the gateway waits at start for its store to answer: the store's
-/// unit may still be opening (a host's boot starts both at once).
-const STORE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// The store: connected (retried for [`STORE_WAIT`] while it does not
-/// answer yet), its tables in place.
-pub async fn open_store(store: &StoreConfig) -> Result<rasterizeddb_client::Client, String> {
-    let options = store.options()?;
-    let deadline = std::time::Instant::now() + STORE_WAIT;
-    let mut tries = 0u32;
-    let client = loop {
-        match rasterizeddb_client::Client::connect(&store.address, options.clone()).await {
-            Ok(c) => break c,
-            // A refused login or a bad certificate does not get better
-            // by waiting; only a store that does not answer yet does.
-            Err(e) if std::time::Instant::now() < deadline && e.is_transport() => {
-                if tries % 20 == 0 {
-                    log::info!("the configuration store at {} does not answer yet ({e}); retrying for up to {} s", store.address, STORE_WAIT.as_secs());
-                }
-                tries += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
-            Err(e) => return Err(format!("the configuration store at {}: {e}", store.address)),
-        }
-    };
+/// The store: opened (or made) in `dir`, low-memory, its tables in place.
+pub async fn open_store(dir: &std::path::Path) -> Result<(rasterizeddb_embedded::Embedded, rasterizeddb_client::Client), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let db = rasterizeddb_embedded::Builder::open(dir)
+        .low_memory()
+        .start()
+        .await
+        .map_err(|e| format!("the configuration store in {}: {e}", dir.display()))?;
+    let client = db.connect().await.map_err(|e| format!("the configuration store: {e}"))?;
     for sql in [
         "CREATE TABLE IF NOT EXISTS gateway_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at BIGINT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS api_audit (at BIGINT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, status BIGINT NOT NULL, detail TEXT NOT NULL)",
     ] {
         client.run(sql).await.map_err(|e| format!("the configuration store: {e}"))?;
     }
-    Ok(client)
+    Ok((db, client))
 }
 
 /// The settings stored, `(name, value)`, in name order.
@@ -968,56 +886,4 @@ pub async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
     })
     .await;
     out.into_iter().map(|v| v.expect("every future finished")).collect()
-}
-
-#[cfg(test)]
-mod store_config_tests {
-    use super::StoreConfig;
-    use rasterizeddb_client::Login;
-
-    fn at(address: &str) -> StoreConfig {
-        StoreConfig { address: address.into(), user: None, password_file: None, ca: None, database: None }
-    }
-
-    #[test]
-    fn a_unix_socket_logs_in_by_its_permissions_or_as_its_peer() {
-        assert!(matches!(at("unix:/run/s.sock").options().unwrap().login, Login::Trust));
-        let peer = StoreConfig { user: Some("rasterizeddb".into()), ..at("unix:/run/s.sock") };
-        assert!(matches!(peer.options().unwrap().login, Login::PeerAs(ref u) if u == "rasterizeddb"));
-        let with_ca = StoreConfig { ca: Some("/etc/ca.pem".into()), ..at("unix:/run/s.sock") };
-        assert!(with_ca.options().unwrap_err().contains("no TLS"), "a socket names no CA");
-    }
-
-    #[test]
-    fn a_store_over_the_network_needs_a_password_and_a_ca() {
-        let e = at("10.0.0.5:61170").options().unwrap_err();
-        assert!(e.contains("config_store_user"), "{e}");
-        let dir = std::env::temp_dir().join(format!("gw-store-cfg-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let pw = dir.join("pw");
-        std::fs::write(&pw, "s3cret\n").unwrap();
-        let no_ca = StoreConfig { user: Some("gw".into()), password_file: Some(pw.clone()), ..at("10.0.0.5:61170") };
-        assert!(no_ca.options().unwrap_err().contains("config_store_ca"), "never believed unchecked");
-        let no_user = StoreConfig { password_file: Some(pw.clone()), ..at("unix:/run/s.sock") };
-        assert!(no_user.options().unwrap_err().contains("needs config_store_user"));
-        let unix_pw = StoreConfig { user: Some("gw".into()), password_file: Some(pw.clone()), ..at("unix:/run/s.sock") };
-        match unix_pw.options().unwrap().login {
-            Login::Password { user, password } => assert_eq!((user.as_str(), password.as_str()), ("gw", "s3cret"), "the newline is trimmed"),
-            _ => panic!("a password on a socket is SCRAM"),
-        }
-        std::fs::write(&pw, "\n").unwrap();
-        assert!(unix_pw.options().unwrap_err().contains("is empty"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_embedded_store_setting_is_refused_with_the_way_forward() {
-        let mut cfg = crate::config::Config::default();
-        let e = cfg.set("config_dir", "/var/lib/rdb-gateway/config").unwrap_err().to_string();
-        assert!(e.contains("config_store"), "{e}");
-        cfg.set("config_store", "unix:/run/rdb-gateway-store/store.sock").unwrap();
-        cfg.set("state_dir", "/var/lib/rdb-gateway").unwrap();
-        assert_eq!(StoreConfig::from_config(&cfg).unwrap().address, "unix:/run/rdb-gateway-store/store.sock");
-        assert_eq!(crate::rebalance::state_dir(&cfg), std::path::PathBuf::from("/var/lib/rdb-gateway/rebalance"));
-    }
 }

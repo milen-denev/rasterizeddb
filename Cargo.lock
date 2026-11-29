@@ -5330,6 +5330,7 @@ dependencies = [
  "log",
  "rastcp",
  "rasterizeddb_client",
+ "rasterizeddb_embedded",
  "rasterizeddb_router",
  "rustls",
  "serde_json",

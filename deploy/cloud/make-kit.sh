@@ -18,7 +18,7 @@ out=${1:-$here/kit}
 rm -rf "$out"
 mkdir -p "$out/bin" "$out/scripts" "$out/config" "$out/systemd"
 cp "$repo/docker/cloud/bin/rasterizeddb_core_enterprise" "$repo/docker/cloud/bin/rasterizeddb_gateway_enterprise" "$out/bin/"
-cp "$repo/docker/cloud/scripts/shard.sh" "$repo/docker/cloud/scripts/gateway.sh" "$repo/docker/cloud/scripts/gateway-store.sh" "$out/scripts/"
+cp "$repo/docker/cloud/scripts/shard.sh" "$repo/docker/cloud/scripts/gateway.sh" "$out/scripts/"
 cp "$repo/docker/cloud/config/shard.conf" "$here/config/gateway.conf.in" "$out/config/"
 cp "$here/systemd/"*.service "$out/systemd/"
 cp "$here/install.sh" "$here/pki.sh" "$here/README.md" "$out/"
