@@ -48,8 +48,25 @@ pub fn check(shared: &Shared, port: u16, target: &str) -> Result<(), String> {
 
 /// Opens (or re-targets) the forward on `port`.
 pub async fn start(port: u16, target: String) -> Result<(), String> {
+    // Asked again for the same target (a portal retrying, a restart's
+    // replay): it is open, and stays so.
+    if open().lock().unwrap_or_else(|e| e.into_inner()).get(&port).is_some_and(|(t, _)| *t == target) {
+        return Ok(());
+    }
+    // A re-target: the old listener goes when its task is next polled, not
+    // at `abort`, so the port is free a moment later.
     stop(port);
-    let listener = tokio::net::TcpListener::bind(("::", port)).await.map_err(|e| format!("port {port}: {e}"))?;
+    let mut tries = 0;
+    let listener = loop {
+        match tokio::net::TcpListener::bind(("::", port)).await {
+            Ok(l) => break l,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 20 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(e) => return Err(format!("port {port}: {e}")),
+        }
+    };
     let t2 = target.clone();
     let task = tokio::spawn(async move {
         loop {

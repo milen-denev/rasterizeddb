@@ -141,6 +141,13 @@ impl TenancyPolicy for StrictTenancy {
         if self.is_process_admin(ctx) {
             return Ok(());
         }
+        // The operator's superuser defines a database's stores in that
+        // database (a superuser of one is the operator's by construction:
+        // `admit`); the deny-list still refuses it BACKUP, RESTORE and
+        // STANDBY there.
+        if ctx.superuser && surface == ProcessSurface::StoragePaths {
+            return Ok(());
+        }
         // Said to a tenant: what it may not do, never where the operator's
         // own database is.
         let what = match surface {
@@ -219,6 +226,12 @@ impl TenancyPolicy for StrictTenancy {
             return Ok(());
         }
         let allowed = self.directory.features(ctx.database).apply(self.features);
+        // The operator's superuser defines a database's stores in it (no
+        // customer is a superuser: the deny-list refuses making one), so a
+        // STORAGE statement of a superuser is held to the features only.
+        if ctx.superuser && crate::gate::statement_words(stmt).next().is_some_and(|w| w.eq_ignore_ascii_case("STORAGE")) {
+            return crate::gate::check(&[], allowed, stmt);
+        }
         crate::gate::check(&self.deny, allowed, stmt)
     }
 }
@@ -296,6 +309,25 @@ mod tests {
         assert!(p.check_statement(&ctx("acme", false), "KV GET a").unwrap_err().starts_with("0A000: "));
         assert!(p.check_statement(&ctx("acme", false), "SELECT 1").is_ok());
         assert!(!strict("tenant_mode strict").checks_statements(), "nothing to check: off the statement path");
+    }
+
+    #[test]
+    fn gate_the_operator_defines_a_tenant_s_stores_and_the_tenant_places_tables() {
+        let conf = "tenant_mode strict\noperator_database postgres\ndeny_statement STORAGE ADD\ndeny_statement STORAGE DROP\ndeny_statement STORAGE ALTER\ndeny_statement BACKUP\ndeny_statement STANDBY";
+        let p = strict(conf);
+        let op = SessionContext { role: "rasterized", database: "acme", protocol: "rshard", superuser: true };
+        let customer = SessionContext { role: "acme_admin", database: "acme", protocol: "pgwire", superuser: false };
+        let add = "STORAGE ADD STORE IF NOT EXISTS kv_disk DIRECTORY WITH (PATH = '/var/lib/x', PREFIX = 'acme')";
+        assert!(p.check_statement(&op, add).is_ok(), "the operator's superuser in the tenant database");
+        assert!(p.may_use(&op, ProcessSurface::StoragePaths).is_ok());
+        assert!(p.check_statement(&op, "BACKUP NOW").is_err(), "the deny-list holds it to STORAGE");
+        assert!(p.check_statement(&op, "STANDBY FOLLOW x").is_err());
+        assert!(p.may_use(&op, ProcessSurface::SetConfig).is_err(), "nothing else process-wide");
+        assert!(p.check_statement(&customer, add).unwrap_err().starts_with("42501: STORAGE ADD"));
+        assert!(p.check_statement(&customer, "storage drop store kv_disk").is_err());
+        assert!(p.may_use(&customer, ProcessSurface::StoragePaths).is_err());
+        assert!(p.check_statement(&customer, "STORAGE PLACE TABLE events AT 'kv:kv_s3'").is_ok());
+        assert!(p.check_statement(&customer, "STORAGE MOVE TABLE events TO 'disk'").is_ok());
     }
 
     #[test]
