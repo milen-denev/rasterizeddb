@@ -167,10 +167,20 @@ pub async fn bind(config: &KafkaConfig) -> io::Result<Listeners> {
     listen::bind(&config.addr, config.port, config.socket.as_ref()).await
 }
 
-struct Shared {
-    broker: Arc<Broker>,
+/// One database's Kafka: its broker and its consumer groups. Two databases'
+/// groups of the same name are two groups.
+struct Tenant {
     database: rclite::Arc<Database>,
+    broker: Arc<Broker>,
     groups: Groups,
+}
+
+struct Shared {
+    served: listen::Served,
+    /// The default database's, held for the server's life.
+    default: Arc<Tenant>,
+    /// Every other database's, while a connection uses it.
+    tenants: listen::PerDatabase<Tenant>,
     config: KafkaConfig,
     port: u16,
     main: tokio::runtime::Handle,
@@ -178,7 +188,13 @@ struct Shared {
 }
 
 /// Serves the Kafka protocol until a listener fails.
-pub async fn serve(listeners: Listeners, database: rclite::Arc<Database>, config: KafkaConfig) -> io::Result<()> {
+///
+/// A SASL PLAIN user `role@database` works on that database's broker; a
+/// plain `role` (and every connection under `trust`) on the default
+/// database's.
+pub async fn serve(listeners: Listeners, served: impl Into<listen::Served>, config: KafkaConfig) -> io::Result<()> {
+    let served = served.into();
+    let database = served.default.clone();
     let broker = database.broker.get().map_err(|e| io::Error::other(e.to_string()))?;
     if matches!(config.auth, KafkaAuth::Sasl) && config.tls.is_none() && !listen::is_loopback(&config.addr) {
         log::warn!(
@@ -201,9 +217,9 @@ pub async fn serve(listeners: Listeners, database: rclite::Arc<Database>, config
     // inherit an old one's sequence: start from the clock.
     let start = (super::now_us().max(1) << 8) & i64::MAX;
     let shared = Arc::new(Shared {
-        broker,
-        database,
-        groups: Groups::default(),
+        served,
+        default: Arc::new(Tenant { database, broker, groups: Groups::default() }),
+        tenants: listen::PerDatabase::default(),
         port,
         main: tokio::runtime::Handle::current(),
         next_producer: AtomicI64::new(start),
@@ -215,7 +231,10 @@ pub async fn serve(listeners: Listeners, database: rclite::Arc<Database>, config
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let Some(s) = weak.upgrade() else { return };
-                s.groups.tick();
+                s.default.groups.tick();
+                for t in s.tenants.live() {
+                    t.groups.tick();
+                }
             }
         });
     }
@@ -243,6 +262,10 @@ const UNAUTH_REQUEST: usize = 64 << 10;
 
 struct Conn {
     shared: Arc<Shared>,
+    /// The database the connection works on: the default one's until a
+    /// SASL login names another.
+    t: Arc<Tenant>,
+    _session: Option<crate::core::database::catalog::SessionGuard>,
     authed: bool,
     /// Who the connection is and what it may use (`acl`).
     access: Access,
@@ -260,6 +283,8 @@ async fn connection(mut sock: Sock, shared: Arc<Shared>) -> io::Result<()> {
         authed: trust,
         access: if trust { Access::unrestricted("") } else { Access::new("", false) },
         acl_effects: Vec::new(),
+        t: shared.default.clone(),
+        _session: None,
         shared,
         raw_sasl: false,
         mechanism_ok: false,
@@ -381,7 +406,7 @@ impl Conn {
             return false;
         }
         if !matches!(key, SASL_HANDSHAKE | SASL_AUTHENTICATE)
-            && let Err(e) = self.access.refresh(&self.shared.database, &self.shared.main).await
+            && let Err(e) = self.access.refresh(&self.t.database, &self.shared.main).await
         {
             log::warn!("kafka: closing a connection of {}: {}", self.access.user(), e.message);
             return false;
@@ -412,9 +437,9 @@ impl Conn {
         // use it at once.
         for (kind, name, created) in std::mem::take(&mut self.acl_effects) {
             if created {
-                acl::created(&self.shared.database, &self.shared.main, kind, &name, self.access.user()).await;
+                acl::created(&self.t.database, &self.shared.main, kind, &name, self.access.user()).await;
             } else {
-                acl::removed(&self.shared.database, &self.shared.main, kind, &name).await;
+                acl::removed(&self.t.database, &self.shared.main, kind, &name).await;
             }
         }
         match result {
@@ -445,10 +470,10 @@ impl Conn {
     /// The topic, created when the server auto-creates topics and the role
     /// may create (its creator then owns it).
     fn topic_or_create(&mut self, name: &str) -> Result<Arc<super::Topic>, BrokerError> {
-        match self.shared.broker.topic(name) {
+        match self.t.broker.topic(name) {
             Some(t) => Ok(t),
             None if self.shared.config.auto_create && self.may_create() => {
-                let (t, created) = self.shared.broker.create_topic_reporting(
+                let (t, created) = self.t.broker.create_topic_reporting(
                     name,
                     TopicConfig { partitions: self.shared.config.default_partitions.max(1), ..TopicConfig::default() },
                     true,
@@ -500,14 +525,14 @@ impl Conn {
         // those it may not see, and one asked by name is refused.
         let topics: Vec<(String, Result<Arc<super::Topic>, BrokerError>)> = match names {
             None => {
-                let mut all = self.shared.broker.topics();
+                let mut all = self.t.broker.topics();
                 all.retain(|t| self.access.sees(Kind::Topic, &t.name));
                 all.into_iter().map(|t| (t.name.clone(), Ok(t))).collect()
             }
             Some(list) => {
                 let mut out = Vec::with_capacity(list.len());
                 for n in list {
-                    let t = if allow_create { self.topic_or_create(&n) } else { self.shared.broker.require_topic(&n) };
+                    let t = if allow_create { self.topic_or_create(&n) } else { self.t.broker.require_topic(&n) };
                     let t = match t {
                         Ok(_) if !self.sees_topic(&n) => {
                             Err(BrokerError::new(Code::Permission, format!("permission denied for topic {n}")))
@@ -630,12 +655,12 @@ impl Conn {
                 (E_TOPIC_AUTH, Some("creating topics needs a superuser here".to_string()))
             } else if config.partitions == 0 || config.partitions > super::engine::MAX_PARTITIONS {
                 (E_INVALID_PARTITIONS, Some(format!("partitions must be 1 to {}", super::engine::MAX_PARTITIONS)))
-            } else if self.shared.broker.topic(&name).is_some() {
+            } else if self.t.broker.topic(&name).is_some() {
                 (E_TOPIC_EXISTS, Some(format!("topic \"{name}\" already exists")))
             } else if validate_only {
                 (E_NONE, None)
             } else {
-                match self.shared.broker.create_topic_reporting(&name, config, false) {
+                match self.t.broker.create_topic_reporting(&name, config, false) {
                     Ok((_, created)) => {
                         if created {
                             self.acl_effects.push((Kind::Topic, name.clone(), true));
@@ -668,11 +693,11 @@ impl Conn {
         }
         w.array(names.len());
         for name in names {
-            let allowed = self.shared.broker.topic(&name).is_none() || self.access.topic(&name, Need::Own).is_ok();
+            let allowed = self.t.broker.topic(&name).is_none() || self.access.topic(&name, Need::Own).is_ok();
             let code = if !allowed || !self.may_create() {
                 E_TOPIC_AUTH
             } else {
-                match self.shared.broker.delete_topic(&name, false) {
+                match self.t.broker.delete_topic(&name, false) {
                     Ok(_) => {
                         self.acl_effects.push((Kind::Topic, name.clone(), false));
                         E_NONE
@@ -704,7 +729,7 @@ impl Conn {
         w.array(resources.len());
         for (kind, name) in resources {
             // Resource type 2 is a topic; brokers (4) get an empty list.
-            let topic = if kind == 2 { self.shared.broker.topic(&name) } else { None };
+            let topic = if kind == 2 { self.t.broker.topic(&name) } else { None };
             let configs: Vec<(&str, String)> = match &topic {
                 Some(t) => {
                     let c = t.config();
@@ -816,7 +841,7 @@ impl Conn {
                                 po.message = Some("transactions are not supported by this server".into());
                                 break;
                             }
-                            match self.shared.broker.produce(t, part.index, &mut native, false) {
+                            match self.t.broker.produce(t, part.index, &mut native, false) {
                                 Ok((p, a)) => {
                                     if po.base < 0 {
                                         po.base = a.base_offset as i64;
@@ -926,7 +951,7 @@ impl Conn {
         // A topic the role may not read answers TOPIC_AUTHORIZATION_FAILED
         // and is neither waited on nor read.
         let allowed: Vec<bool> = wants.iter().map(|w| self.access.topic(&w.topic, Need::Consume).is_ok()).collect();
-        let resolve = |i: usize, w: &Want| if allowed[i] { self.shared.broker.topic(&w.topic) } else { None };
+        let resolve = |i: usize, w: &Want| if allowed[i] { self.t.broker.topic(&w.topic) } else { None };
         let has_data = || {
             wants.iter().enumerate().any(|(i, w)| {
                 resolve(i, w).is_some_and(|t| {
@@ -1037,7 +1062,7 @@ impl Conn {
         w.array(asked.len());
         for (name, parts) in asked {
             let allowed = self.access.topic(&name, Need::Consume).is_ok();
-            let topic = self.shared.broker.topic(&name).filter(|_| allowed);
+            let topic = self.t.broker.topic(&name).filter(|_| allowed);
             w.str(&name);
             w.array(parts.len());
             for (p, at) in parts {
@@ -1112,7 +1137,7 @@ impl Conn {
             let meta = r.nbytes()?.unwrap_or(&[]).to_vec();
             protocols.push((name, meta));
         }
-        let g = self.shared.groups.get(&group);
+        let g = self.t.groups.get(&group);
         let joined = g
             .join(
                 &member,
@@ -1158,7 +1183,7 @@ impl Conn {
             let a = r.nbytes()?.unwrap_or(&[]).to_vec();
             assignments.push((id, a));
         }
-        let (code, assignment) = match self.shared.groups.existing(&group) {
+        let (code, assignment) = match self.t.groups.existing(&group) {
             Some(g) => g.sync(&member, generation, assignments).await,
             None => (group::UNKNOWN_MEMBER_ID, Vec::new()),
         };
@@ -1178,7 +1203,7 @@ impl Conn {
         if v >= 3 {
             let _instance = r.nstr()?;
         }
-        let code = match self.shared.groups.existing(&group) {
+        let code = match self.t.groups.existing(&group) {
             Some(g) => g.heartbeat(&member, generation),
             None => group::UNKNOWN_MEMBER_ID,
         };
@@ -1203,7 +1228,7 @@ impl Conn {
         } else {
             members.push(r.str()?.to_string());
         }
-        let g = self.shared.groups.existing(&group);
+        let g = self.t.groups.existing(&group);
         let codes: Vec<i16> = members
             .iter()
             .map(|m| g.as_ref().map_or(group::UNKNOWN_MEMBER_ID, |g| g.leave(m)))
@@ -1237,7 +1262,7 @@ impl Conn {
             start: rasterizeddb_mq::wire::Start::Offset(at),
             ..SubConfig::default()
         };
-        self.shared.broker.subscription(topic, group, config).ok()
+        self.t.broker.subscription(topic, group, config).ok()
     }
 
     fn offset_commit(&mut self, v: i16, mut r: In<'_>, out: &mut Vec<u8>) -> codec::R<Reply> {
@@ -1253,7 +1278,7 @@ impl Conn {
         // A commit from a group member is checked against its generation; a
         // commit without one (generation -1) is a standalone consumer's.
         let gate = if generation >= 0 {
-            self.shared.groups.existing(&group).map_or(group::UNKNOWN_MEMBER_ID, |g| g.check_member(&member, generation))
+            self.t.groups.existing(&group).map_or(group::UNKNOWN_MEMBER_ID, |g| g.check_member(&member, generation))
         } else {
             E_NONE
         };
@@ -1263,7 +1288,7 @@ impl Conn {
             let name = r.str()?.to_string();
             let pn = r.array()?;
             let allowed = self.access.topic(&name, Need::Consume).is_ok();
-            let topic = self.shared.broker.topic(&name);
+            let topic = self.t.broker.topic(&name);
             let mut parts = Vec::with_capacity(pn);
             for _ in 0..pn {
                 let p = r.i32()?;
@@ -1329,7 +1354,7 @@ impl Conn {
         };
         // A null list (v2+) asks for every topic the group has offsets on.
         let asked = asked.unwrap_or_else(|| {
-            self.shared
+            self.t
                 .broker
                 .topics()
                 .into_iter()
@@ -1345,7 +1370,7 @@ impl Conn {
         }
         w.array(asked.len());
         for (name, parts, allowed) in asked {
-            let topic = self.shared.broker.topic(&name).filter(|_| allowed);
+            let topic = self.t.broker.topic(&name).filter(|_| allowed);
             let sub = topic.as_ref().and_then(|t| self.offsets_sub(t, &group, None));
             w.str(&name);
             w.array(parts.len());
@@ -1413,10 +1438,28 @@ impl Conn {
         };
         let user = std::str::from_utf8(user).map_err(|_| "user name is not UTF-8")?.to_string();
         let pass = std::str::from_utf8(pass).map_err(|_| "password is not UTF-8")?.to_string();
-        match listen::login(&self.shared.database, &self.shared.main, &user, &pass, "kafka").await {
-            Ok(superuser) => {
+        match listen::login(&self.shared.served, &self.shared.main, &user, &pass, "kafka", None).await {
+            Ok(login) => {
+                if !rclite::Arc::ptr_eq(&login.database, &self.t.database) {
+                    let database = login.database.clone();
+                    let t = self.shared.tenants.get_or_make(
+                        &database.name,
+                        |t| rclite::Arc::ptr_eq(&t.database, &database),
+                        || -> Result<Tenant, BrokerError> {
+                            Ok(Tenant { broker: database.broker.get()?, database: database.clone(), groups: Groups::default() })
+                        },
+                    );
+                    match t {
+                        Ok(t) => self.t = t,
+                        Err(e) => {
+                            log::warn!("kafka: could not open {}'s broker: {e}", database.name);
+                            return Err("authentication failed".into());
+                        }
+                    }
+                }
+                self._session = login.session;
                 self.authed = true;
-                self.access = Access::new(&user, superuser);
+                self.access = Access::new(&login.role, login.superuser);
                 Ok(())
             }
             Err(listen::LoginError::Denied) => Err("authentication failed".into()),

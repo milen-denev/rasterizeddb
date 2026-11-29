@@ -2241,7 +2241,8 @@ fn main() -> std::io::Result<()> {
                 Ok(Some(config)) => {
                     match rasterizeddb_core::core::kv_cache::resp::bind(&config).await {
                         Ok(listener) => {
-                            let database = arc_database.clone();
+                            // `AUTH role@database` reaches every database.
+                            let database = rasterizeddb_core::core::listen::Served::new(arc_database.clone(), Some(catalog.clone()));
                             let handle = arc_database.kv_cache.clone();
                             // Moved into the task: the socket file is removed
                             // when the listener is dropped.
@@ -2578,7 +2579,8 @@ fn main() -> std::io::Result<()> {
                             eprintln!("could not open the broker: {e}");
                             std::process::exit(2);
                         }
-                        let database = arc_database.clone();
+                        // `role@database` logins reach every database.
+                        let database = rasterizeddb_core::core::listen::Served::new(arc_database.clone(), Some(catalog.clone()));
                         tokio::spawn(async move {
                             if let Err(e) = rasterizeddb_core::core::broker::net::serve(listeners, database, config).await {
                                 log::error!("broker: the native listener stopped: {e}");
@@ -2604,7 +2606,8 @@ fn main() -> std::io::Result<()> {
                             eprintln!("could not open the broker: {e}");
                             std::process::exit(2);
                         }
-                        let database = arc_database.clone();
+                        // `role@database` logins reach every database.
+                        let database = rasterizeddb_core::core::listen::Served::new(arc_database.clone(), Some(catalog.clone()));
                         tokio::spawn(async move {
                             if let Err(e) = rasterizeddb_core::core::broker::kafka::serve(listeners, database, config).await {
                                 log::error!("broker: the Kafka listener stopped: {e}");
@@ -2630,7 +2633,8 @@ fn main() -> std::io::Result<()> {
                             eprintln!("could not open the broker: {e}");
                             std::process::exit(2);
                         }
-                        let database = arc_database.clone();
+                        // `role@database` logins reach every database.
+                        let database = rasterizeddb_core::core::listen::Served::new(arc_database.clone(), Some(catalog.clone()));
                         tokio::spawn(async move {
                             if let Err(e) = rasterizeddb_core::core::broker::amqp::serve(listeners, database, config).await {
                                 log::error!("broker: the AMQP listener stopped: {e}");
@@ -2656,7 +2660,8 @@ fn main() -> std::io::Result<()> {
                             eprintln!("could not open the broker: {e}");
                             std::process::exit(2);
                         }
-                        let database = arc_database.clone();
+                        // `role@database` logins reach every database.
+                        let database = rasterizeddb_core::core::listen::Served::new(arc_database.clone(), Some(catalog.clone()));
                         tokio::spawn(async move {
                             if let Err(e) = rasterizeddb_core::core::broker::mqtt::serve(listeners, database, config).await {
                                 log::error!("broker: the MQTT listener stopped: {e}");

@@ -382,19 +382,115 @@ pub enum LoginError {
     NotAdmitted(String),
 }
 
-/// Checks `user` and `password` against the database's roles, the ones the
-/// PostgreSQL port authenticates, then asks the tenancy policy to admit the
-/// session on `protocol`. The role lookup runs SQL through the engine, so it
-/// is sent to `main` (the server's runtime) rather than run on the caller's
-/// I/O thread. Returns whether the role is a superuser.
+/// The databases a port serves: the one a plain login reaches (the
+/// server's default database), and the catalogue a `role@database` login
+/// picks another from. Without a catalogue (an embedded server, a test of
+/// one database) every login reaches the default.
+#[derive(Clone)]
+pub struct Served {
+    pub default: rclite::Arc<crate::core::database::Database>,
+    pub catalog: Option<rclite::Arc<crate::core::database::catalog::DatabaseCatalog>>,
+}
+
+impl Served {
+    pub fn new(
+        default: rclite::Arc<crate::core::database::Database>,
+        catalog: Option<rclite::Arc<crate::core::database::catalog::DatabaseCatalog>>,
+    ) -> Served {
+        Served { default, catalog }
+    }
+
+    /// The role and the database a login name names, and the session held
+    /// on that database for the connection's life (`DROP DATABASE` counts
+    /// it). `explicit` is a database the protocol named on its own (AMQP's
+    /// virtual host); a login name ending in `@` and that same name is the
+    /// role before it. Otherwise `role@database` picks `database` when the
+    /// catalogue has one by that name, and any other name is a role of the
+    /// default database, whole (a role may have `@` in its name). `None`:
+    /// `explicit` names no database.
+    fn resolve(
+        &self,
+        login: &str,
+        explicit: Option<&str>,
+    ) -> Option<(String, rclite::Arc<crate::core::database::Database>, Option<crate::core::database::catalog::SessionGuard>)> {
+        let attach = |name: &str| {
+            if name == self.default.name {
+                return Some((self.default.clone(), None));
+            }
+            let catalog = self.catalog.as_ref()?;
+            if catalog.is_loading(name) {
+                return None;
+            }
+            let guard = catalog.connect(name)?;
+            Some((guard.database().clone(), Some(guard)))
+        };
+        if let Some(name) = explicit {
+            let role = login.strip_suffix(name).and_then(|r| r.strip_suffix('@')).unwrap_or(login);
+            let (database, guard) = attach(name)?;
+            return Some((role.to_string(), database, guard));
+        }
+        if let Some((role, name)) = login.rsplit_once('@')
+            && !role.is_empty()
+            && let Some((database, guard)) = attach(name)
+        {
+            return Some((role.to_string(), database, guard));
+        }
+        Some((login.to_string(), self.default.clone(), None))
+    }
+}
+
+impl From<rclite::Arc<crate::core::database::Database>> for Served {
+    fn from(default: rclite::Arc<crate::core::database::Database>) -> Served {
+        Served { default, catalog: None }
+    }
+}
+
+/// A login that succeeded: the database the connection now works on, and
+/// who it is there.
+pub struct LoggedIn {
+    pub database: rclite::Arc<crate::core::database::Database>,
+    pub role: String,
+    /// A superuser of `database`.
+    pub superuser: bool,
+    /// May administer the process, not only `database`: a superuser of the
+    /// default database, as the tenancy policy also says (strict tenant mode:
+    /// of the operator's database). What is process-wide on these ports
+    /// (the Redis port's `CONFIG SET`, …) needs this.
+    pub process_admin: bool,
+    /// Keeps `database` attached while the connection lives.
+    pub session: Option<crate::core::database::catalog::SessionGuard>,
+}
+
+impl std::fmt::Debug for LoggedIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoggedIn")
+            .field("database", &self.database.name)
+            .field("role", &self.role)
+            .field("superuser", &self.superuser)
+            .field("process_admin", &self.process_admin)
+            .finish()
+    }
+}
+
+/// Checks a login against the roles of the database it names (see
+/// [`Served::resolve`]), the ones the PostgreSQL port authenticates, then
+/// asks the tenancy policy to admit the session on `protocol` in that
+/// database. A database that does not exist fails as a wrong password does:
+/// one answer, so a client cannot learn which databases a server holds. The
+/// role lookup runs SQL through the engine, so it is sent to `main` (the
+/// server's runtime) rather than run on the caller's I/O thread.
 pub async fn login(
-    database: &rclite::Arc<crate::core::database::Database>,
+    served: &Served,
     main: &tokio::runtime::Handle,
-    user: &str,
+    login: &str,
     password: &str,
     protocol: &str,
-) -> Result<bool, LoginError> {
-    let (db, name) = (database.clone(), user.to_string());
+    explicit: Option<&str>,
+) -> Result<LoggedIn, LoginError> {
+    let Some((role_name, database, session)) = served.resolve(login, explicit) else {
+        return Err(LoginError::Denied);
+    };
+    let (db, name) = (database.clone(), role_name.clone());
     let role = main
         .spawn(async move { crate::auth::lookup_role(&db, &name).await })
         .await
@@ -403,13 +499,87 @@ pub async fn login(
     let superuser = match role {
         Some(role)
             if role.can_login
-                && role.verifier.as_ref().is_some_and(|v| crate::auth::verify_password(v, user, password)) =>
+                && role.verifier.as_ref().is_some_and(|v| crate::auth::verify_password(v, &role_name, password)) =>
         {
             role.is_superuser
         }
         _ => return Err(LoginError::Denied),
     };
-    let ctx = crate::core::policy_hooks::SessionContext { role: user, database: &database.name, protocol, superuser };
+    let ctx = crate::core::policy_hooks::SessionContext { role: &role_name, database: &database.name, protocol, superuser };
     crate::core::policy_hooks::tenancy().admit(&ctx).map_err(LoginError::NotAdmitted)?;
-    Ok(superuser)
+    let process_admin = superuser
+        && rclite::Arc::ptr_eq(&database, &served.default)
+        && crate::core::policy_hooks::tenancy().is_process_admin(&ctx);
+    Ok(LoggedIn { database, role: role_name, superuser, process_admin, session })
+}
+
+/// Per-database state of a port (a broker protocol's consumer groups, its
+/// retained messages, …), made the first time a connection logs in to that
+/// database and kept while one uses it. Held weakly: a database nobody is
+/// connected to through this port holds nothing here, so a dropped
+/// database's files are not kept open by it.
+pub struct PerDatabase<T> {
+    map: parking_lot::Mutex<std::collections::HashMap<String, std::sync::Weak<T>>>,
+}
+
+impl<T> Default for PerDatabase<T> {
+    fn default() -> Self {
+        PerDatabase { map: parking_lot::Mutex::new(std::collections::HashMap::new()) }
+    }
+}
+
+impl<T> PerDatabase<T> {
+    /// The state of `database`, made by `make` when there is none, or when
+    /// what there is belongs to an earlier database of the same name
+    /// (`same` says whether it is this one).
+    pub fn get_or_make<E>(
+        &self,
+        name: &str,
+        same: impl Fn(&T) -> bool,
+        make: impl FnOnce() -> Result<T, E>,
+    ) -> Result<std::sync::Arc<T>, E> {
+        let mut map = self.map.lock();
+        if let Some(t) = map.get(name).and_then(|w| w.upgrade()).filter(|t| same(t)) {
+            return Ok(t);
+        }
+        map.retain(|_, w| w.strong_count() > 0);
+        let t = std::sync::Arc::new(make()?);
+        map.insert(name.to_string(), std::sync::Arc::downgrade(&t));
+        Ok(t)
+    }
+
+    /// Every state still in use.
+    pub fn live(&self) -> Vec<std::sync::Arc<T>> {
+        self.map.lock().values().filter_map(|w| w.upgrade()).collect()
+    }
+}
+
+/// A served catalogue for the ports' tests: the default database
+/// (`postgres`) with the superuser `root` (password `rootpw`), and `acme`,
+/// which starts with a copy of every default role (so `root@acme` is a
+/// superuser of `acme` and of nothing else) plus `clerk` (`clerkpw`), a
+/// plain role of `acme` only.
+#[cfg(test)]
+pub(crate) async fn test_served() -> Served {
+    use crate::core::database::catalog::DatabaseCatalog;
+    use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(10_000);
+    let catalog = DatabaseCatalog::open(None, crate::core::database::DEFAULT_DATABASE_NAME).await.expect("a catalogue");
+    let default = catalog.get(catalog.default_name()).expect("the default database");
+    crate::auth::ensure_role_catalogue(&default, "root", Some("rootpw"), crate::auth::AuthMethod::ScramSha256)
+        .await
+        .expect("the default roles");
+    let acme = catalog.create("acme").await.expect("acme");
+    let clerk = crate::auth::Role {
+        name: "clerk".into(),
+        verifier: Some(crate::auth::build_scram_verifier("clerkpw")),
+        can_login: true,
+        is_superuser: false,
+    };
+    let sql = clerk.insert_statement();
+    let purpose = recognize_query_purpose(&sql).expect("the insert parses");
+    let response = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, acme.clone()).await;
+    assert_ne!(response.first(), Some(&3), "clerk: {}", String::from_utf8_lossy(&response[1..]));
+    Served::new(default, Some(catalog))
 }

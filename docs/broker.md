@@ -262,7 +262,7 @@ once. Pushed deliveries carry `corr = subscription handle`.
 | op | body |
 |---|---|
 | `HELLO` | version, client name; reply: server version, limits |
-| `AUTH` | user, password: checked against the database's roles, as `kv_cache`'s AUTH does |
+| `AUTH` | user (`role` or `role@database`, §8), password: checked against that database's roles, as `kv_cache`'s AUTH does |
 | `TOPIC_CREATE` / `TOPIC_DELETE` / `TOPIC_LIST` / `TOPIC_ALTER` | name, partitions, durability, retention |
 | `RESOLVE` | name → topic id, partition count. Afterwards a client names a topic by its `u32` id |
 | `PRODUCE` | topic id, partition (`u32::MAX` = by key hash, `u32::MAX-1` = round robin), records_crc, ack mode (0 none, 1 written, 2 durable), then a batch in §2.1 layout; reply: base offset |
@@ -294,7 +294,7 @@ Other members of the group have the rest.
   (v3+), Fetch (v4+), ListOffsets, FindCoordinator,
   JoinGroup/SyncGroup/Heartbeat/LeaveGroup, OffsetCommit/OffsetFetch,
   InitProducerId (idempotent producers, which clients enable by default),
-  CreateTopics, DeleteTopics, DescribeConfigs and SASL PLAIN/SCRAM. Kafka
+  CreateTopics, DeleteTopics, DescribeConfigs and SASL PLAIN. Kafka
   RecordBatch v2 is converted to and from §2.1 at the adapter. Compressed
   Kafka batches are decoded: zstd with the zstd crate already in the tree,
   gzip, snappy and lz4 with small crates behind `broker_kafka`. A Kafka topic
@@ -312,10 +312,39 @@ Other members of the group have the rest.
 
 ## 8. Security
 
-- Logging in uses the database's roles, through `crate::auth::lookup_role`
-  and `verify_password`. Strict tenant mode applies through
-  `policy_hooks::tenancy().admit` with `protocol = "broker"`, `"kafka"`,
-  `"amqp"` or `"mqtt"`.
+- **Every database has its own broker**, and every port serves all of them.
+  A login picks the database, and is checked against that database's roles:
+
+  | Protocol | Login | Database |
+  |---|---|---|
+  | native | `AUTH` user `role@database` | `database`; a plain `role`: the default database |
+  | Kafka | SASL PLAIN user name `role@database` | `database`; a plain `role`, and every connection under `--kafka-auth trust`: the default database |
+  | AMQP | the virtual host of `connection.open`, or the user name `role@database` (PLAIN, AMQPLAIN) | the virtual host when it is neither empty nor `/` (a user name `role@<that host>` is the role `role`); otherwise `database` from the user name, or the default database |
+  | MQTT | CONNECT user name `role@database` | `database`; a plain `role`: the default database |
+
+  A name whose part after the last `@` is no database is taken whole, as a
+  role of the default database (a role may have `@` in its name). A database
+  that does not exist fails exactly as a wrong password does (native
+  `AuthFailed` "invalid user name or password", Kafka's SASL authentication
+  error, AMQP's `403 ACCESS_REFUSED - login refused`, MQTT's CONNACK 4 /
+  `0x86`), so a client cannot learn which databases a server holds. AMQP
+  checks the credentials of `start-ok` at `connection.open`, once the virtual
+  host is known. Under `trust` there is no login, and every connection is the
+  default database's (AMQP's virtual host is then not read).
+- **Nothing of one database is reachable from another**: its topics, queues,
+  exchanges, bindings and their privileges (`__rdb_acl` is the database's),
+  Kafka consumer groups (two databases' groups of one name are two groups),
+  MQTT sessions, client ids (a client id in one database never takes over
+  the same id in another), retained messages and wills. A native `AUTH` to
+  another database mid-connection ends the connection's subscriptions.
+- The login holds its database the way a PostgreSQL session does: `DROP
+  DATABASE` waits for it.
+- Strict tenant mode applies through `policy_hooks::tenancy().admit` with
+  `protocol = "broker"`, `"kafka"`, `"amqp"` or `"mqtt"`, for the database
+  the login chose: a tenant's roles reach their own database, and the
+  operator's lock-out of a customer-controlled database holds. Nothing on
+  these ports is process-wide: what a superuser of a database may do
+  (`--broker-ddl superuser`) is that database's.
 - Who may create topics, queues and exchanges is `--broker-ddl`: `any`
   (the default, any role that logged in) or `superuser`.
 - Using them is the database's own privileges (`broker::acl`, kept in
