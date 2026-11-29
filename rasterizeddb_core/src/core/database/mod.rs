@@ -7297,7 +7297,11 @@ async fn process_native_request_plain(
     // could restore over the database or reconfigure the process.
     // Asked once: it reads the statement's leading words.
     let privileged = crate::pgwire::privileged_statement(&query);
+    // A database's own owner (CREATEROLE) places and moves its tables, as
+    // on pgwire.
+    let owner_places = privileged == Some("STORAGE PLACE") && crate::auth::role_attrs(&context.database, &principal.user, None).await.create_role;
     if let Some(verb) = privileged
+        && !owner_places
         && !native_admin(&context, &principal, session).await
     {
         return error_response(&format!("permission denied: {verb} requires superuser ({principal} is not one)"));

@@ -360,6 +360,45 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
             let (_, sql, _) = SHARD_VIEWS.iter().find(|(v, _, _)| v == view).expect("matched above");
             shard_view(ctx, id, &req.query, sql).await
         }
+        // A database's key/value stores, defined by the operator in it (its
+        // owner may then place and move tables on them, never change them):
+        // `{"database", "stores": [{"name", "kind": "directory"|"s3", "path"?,
+        // "endpoint"?, "region"?, "bucket"?, "prefix"?}]}`. Re-sent, the same
+        // definitions are a no-op (`IF NOT EXISTS`). An S3 store signs with
+        // the shard's own environment: no secret is ever in the statement.
+        ("POST", ["v1", "shards", id, "stores"]) => {
+            let Some(database) = body.get("database").and_then(Value::as_str).filter(|d| plain_name(d)) else {
+                return (400, json!({ "error": "a plain database name is needed" }));
+            };
+            let ok = |v: &str| !v.is_empty() && v.len() <= 512 && !v.contains('\'') && !v.contains('"') && !v.chars().any(char::is_control);
+            let mut made = Vec::new();
+            for st in body.get("stores").and_then(Value::as_array).into_iter().flatten() {
+                let get = |k: &str| st.get(k).and_then(Value::as_str).unwrap_or("");
+                let name = get("name");
+                if !plain_name(name) {
+                    return (400, json!({ "error": format!("store name {name:?} is not a plain name") }));
+                }
+                let sql = match get("kind") {
+                    "directory" if ok(get("path")) && ok(get("prefix")) => {
+                        format!("STORAGE ADD STORE IF NOT EXISTS {name} DIRECTORY WITH (PATH = '{}', PREFIX = '{}')", get("path"), get("prefix"))
+                    }
+                    "s3" if ok(get("endpoint")) && ok(get("bucket")) && ok(get("region")) && ok(get("prefix")) => format!(
+                        "STORAGE ADD STORE IF NOT EXISTS {name} S3 WITH (ENDPOINT = '{}', REGION = '{}', BUCKET = '{}', PREFIX = '{}', ADDRESSING = 'virtual')",
+                        get("endpoint"),
+                        get("region"),
+                        get("bucket"),
+                        get("prefix")
+                    ),
+                    k => return (400, json!({ "error": format!("store {name}: kind {k:?} with its fields (directory: path, prefix; s3: endpoint, region, bucket, prefix), no quotes") })),
+                };
+                let (code, v) = shard_view(ctx, id, &format!("database={database}"), &sql).await;
+                if code != 200 {
+                    return (code, json!({ "error": format!("store {name}: {}", v["error"].as_str().unwrap_or("refused")), "made": made }));
+                }
+                made.push(name.to_string());
+            }
+            (200, json!({ "database": database, "stores": made }))
+        }
         ("POST", ["v1", "shards", id, "backup"]) => {
             let sql = match body.get("kind").and_then(Value::as_str).unwrap_or("database") {
                 "database" => "BACKUP DATABASE",

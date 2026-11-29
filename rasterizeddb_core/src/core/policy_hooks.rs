@@ -281,6 +281,9 @@ pub fn surface_of_show(stmt: &str) -> Option<ProcessSurface> {
     let up = stmt.trim().to_ascii_uppercase();
     let words: Vec<&str> = up.split_whitespace().take(3).collect();
     match words.as_slice() {
+        // The stores of the session's own database (a tenant's, which the
+        // operator defined): its to read, never its to change.
+        ["SHOW", "STORAGE", "STORES"] => None,
         ["SHOW", "QUERIES", ..] | ["SHOW", "QUERY", "STATS", ..] | ["SHOW", "RECENT", ..] => Some(ProcessSurface::QueryStats),
         ["SHOW", "BACKUP", ..]
         | ["SHOW", "REPLICATION", ..]

@@ -10426,7 +10426,13 @@ where
             // RD1 says, as the role it is here, no superuser there either.
             || (!state.principal.may_administer()
                 && verb == "CREATE DATABASE"
-                && crate::auth::role_attrs(database, &state.principal.name, state.current_tx()).await.create_db);
+                && crate::auth::role_attrs(database, &state.principal.name, state.current_tx()).await.create_db)
+            // A database's own owner (CREATEROLE, as a tenant's is) places
+            // and moves its tables between the locations and stores the
+            // operator gave it; adding or changing one stays the operator's.
+            || (!state.principal.may_administer()
+                && verb == "STORAGE PLACE"
+                && crate::auth::role_attrs(database, &state.principal.name, state.current_tx()).await.create_role);
         if !delegated && !state.principal.may_administer() {
             log::info!(
                 "permission denied: {} attempted {} without superuser",
