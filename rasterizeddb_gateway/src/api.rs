@@ -20,7 +20,7 @@
 //! | GET | `/v1/overview` | every shard's status (reachable, round trip, epochs) and backup status, and the gateway's counters: one call for a dashboard |
 //! | GET | `/v1/shards/{id}/status` | reachable, `round_trip_ms` (a Hello on an open connection), `connect_ms` (the poll's own dial: TCP, TLS, handshake), map and schema epoch |
 //! | GET | `/v1/shards/{id}/{view}` | the shard's own view as rows ([`SHARD_VIEWS`]); `?database=` for the per-database ones |
-//! | POST | `/v1/shards/{id}/backup` | `{"kind": "database" \| "wal" \| "prune"}`: `BACKUP DATABASE`, `BACKUP WAL` (a point-in-time barrier), `BACKUP PRUNE` |
+//! | POST | `/v1/shards/{id}/backup` | `{"kind": "database" \| "wal" \| "prune" \| "rollover"}`: `BACKUP DATABASE`, `BACKUP WAL` (a point-in-time barrier), `BACKUP PRUNE`, `BACKUP ROLLOVER` (a new generation; the old one deleted) |
 //!
 //! A view's rows come back as objects keyed by column, numbers and booleans
 //! as such; each call is one statement on the shard, as its operator.
@@ -365,7 +365,9 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
                 "database" => "BACKUP DATABASE",
                 "wal" => "BACKUP WAL",
                 "prune" => "BACKUP PRUNE",
-                other => return (400, json!({ "error": format!("kind {other:?}: database, wal or prune") })),
+                // A new generation: a fresh snapshot, then what came before deleted.
+                "rollover" => "BACKUP ROLLOVER",
+                other => return (400, json!({ "error": format!("kind {other:?}: database, wal, prune or rollover") })),
             };
             shard_view(ctx, id, "", sql).await
         }
