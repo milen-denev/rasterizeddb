@@ -531,8 +531,23 @@ fn set(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, Strin
 }
 
 /// `STORAGE PLACE TABLE <name> AT '<path>'`
+/// `disk` (or `file:`, `default`): this database's own directory, by name
+/// rather than by path (a tenant never sees the server's paths). Anything
+/// else as it is.
+fn own_directory(target: String, database: &Arc<Database>) -> String {
+    if matches!(target.trim().to_ascii_lowercase().as_str(), "disk" | "file" | "file:" | "default") {
+        if let Ok(pool) = pool(database)
+            && let Some(root) = pool.root()
+        {
+            return root.to_string();
+        }
+    }
+    target
+}
+
 fn place_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, String> {
     let (table, target) = table_and_path(tokens, "AT")?;
+    let target = own_directory(target, database);
     let pool = pool(database)?;
     let backend = super::TableBackend::parse(&target);
 
@@ -640,6 +655,7 @@ async fn move_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<S
             .to_string());
     }
     let (table, target) = table_and_path(tokens, "TO")?;
+    let target = own_directory(target, database);
     let destination = super::TableBackend::parse(&target);
     database
         .refuse_partitioned(&table, "STORAGE MOVE TABLE (a partition moves with MOVE PARTITION, in a later version)")

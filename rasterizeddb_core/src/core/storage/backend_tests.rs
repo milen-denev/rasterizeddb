@@ -507,6 +507,8 @@ async fn a_table_converts_between_every_backend_and_keeps_its_rows() {
     for (target, expected) in [
         ("memory:", TableBackend::Memory),
         ("kv:local", TableBackend::KeyValue("local".to_string())),
+        // `disk` names the database's own directory, as a tenant writes it.
+        ("disk", TableBackend::Directory(root_path.clone())),
         ("memory:", TableBackend::Memory),
         (
             root_path.as_str(),
