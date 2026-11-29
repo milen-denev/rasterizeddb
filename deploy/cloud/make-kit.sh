@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Makes the kit install.sh installs from: the two binaries, built inside
+# Makes the kit install.sh installs from: the binaries (shard, gateway, key service), built inside
 # Ubuntu 26.04 so they run on its hosts and later ones (docker/cloud/build.sh,
 # PROFILE=release by default here), the start scripts, the configs and the
 # systemd units, as one directory and a tarball beside it:
@@ -18,11 +18,13 @@ out=${1:-$here/kit}
 rm -rf "$out"
 mkdir -p "$out/bin" "$out/scripts" "$out/config" "$out/systemd"
 cp "$repo/docker/cloud/bin/rasterizeddb_core_enterprise" "$repo/docker/cloud/bin/rasterizeddb_gateway_enterprise" "$out/bin/"
-cp "$repo/docker/cloud/scripts/shard.sh" "$repo/docker/cloud/scripts/gateway.sh" "$out/scripts/"
-cp "$repo/docker/cloud/config/shard.conf" "$here/config/gateway.conf.in" "$out/config/"
+# The key service (install.sh kms), when build.sh made it.
+[ ! -x "$repo/docker/cloud/bin/rasterizeddb_kms" ] || cp "$repo/docker/cloud/bin/rasterizeddb_kms" "$out/bin/"
+cp "$repo/docker/cloud/scripts/shard.sh" "$repo/docker/cloud/scripts/gateway.sh" "$here/scripts/kms-store.sh" "$out/scripts/"
+cp "$repo/docker/cloud/config/shard.conf" "$here/config/gateway.conf.in" "$here/config/kms.conf.in" "$out/config/"
 cp "$here/systemd/"*.service "$out/systemd/"
-cp "$here/install.sh" "$here/pki.sh" "$here/README.md" "$out/"
-chmod 0755 "$out/install.sh" "$out/pki.sh" "$out/scripts/"*.sh "$out/bin/"*
+cp "$here/install.sh" "$here/install-kms.sh" "$here/pki.sh" "$here/README.md" "$out/"
+chmod 0755 "$out/install.sh" "$out/install-kms.sh" "$out/pki.sh" "$out/scripts/"*.sh "$out/bin/"*
 version=$(git -C "$repo" describe --always --dirty 2>/dev/null || echo unknown)
 echo "$version" > "$out/VERSION"
 tar -C "$(dirname "$out")" -czf "$out.tar.gz" "$(basename "$out")"

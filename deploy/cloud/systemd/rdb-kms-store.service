@@ -1,0 +1,59 @@
+# install.sh kms puts this in /etc/systemd/system. Its settings are in
+# /etc/rdb-kms-store/kms-store.env. The key service's store: a RasterizedDB
+# enterprise server on a unix socket only (no network at all).
+[Unit]
+Description=RasterizedDB key service store (key material in a vault)
+Documentation=file:///etc/rdb-kms
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=rdb-kms-store
+# The socket's group: the key service's user, and nobody else.
+Group=rdb-kms
+EnvironmentFile=/etc/rdb-kms-store/kms-store.env
+ExecStart=/usr/local/lib/rasterizeddb-cloud/kms-store.sh
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=60
+UMask=0077
+RuntimeDirectory=rdb-kms-store
+RuntimeDirectoryMode=0750
+StateDirectory=rdb-kms-store
+StateDirectoryMode=0700
+# The vault keeps keys and plaintext in locked pages.
+LimitMEMLOCK=256M
+LimitCORE=0
+
+ReadWritePaths=/var/lib/rdb-kms-store
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# A TPM or HSM root (tpm:, pkcs11:) needs its device: install.sh --tpm adds a
+# drop-in with PrivateDevices=no and DeviceAllow=/dev/tpmrm0.
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# The socket, and the root key's service (OVHcloud KMS) and S3 over the
+# network; install.sh denies every address (IPAddressDeny=any) when neither
+# is used.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

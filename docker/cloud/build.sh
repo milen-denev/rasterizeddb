@@ -4,6 +4,7 @@
 #
 #   rasterizeddb_core_enterprise     the shard (strict tenant mode, the gate)
 #   rasterizeddb_gateway_enterprise  the gateway (per-user shards, the API)
+#   rasterizeddb_kms                 the key service (deploy/cloud install.sh kms)
 #   native_probe                     a native-protocol client, for smoke.sh
 #
 # Env: PROFILE (dev_opt3: thin LTO, a few minutes; `release` is what ships,
@@ -37,11 +38,12 @@ done
   cargo build --profile "$profile" -j "$jobs" \
     -p rasterizeddb_server --bin rasterizeddb_core_enterprise --features rasterizeddb_server/sharding_2pc \
     -p rasterizeddb_gateway_enterprise --bin rasterizeddb_gateway_enterprise \
+    -p rasterizeddb_kms --bin rasterizeddb_kms \
     -p rasterizeddb_client --example native_probe
 
 dir=$profile
 [ "$profile" = dev ] && dir=debug
-for b in rasterizeddb_core_enterprise rasterizeddb_gateway_enterprise; do
+for b in rasterizeddb_core_enterprise rasterizeddb_gateway_enterprise rasterizeddb_kms; do
   install -m 0755 "$target/$dir/$b" "$here/bin/$b"
 done
 # The smoke test's native client (not in any image).
