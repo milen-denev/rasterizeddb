@@ -486,7 +486,10 @@ impl Directory {
         }
         self.note_overrides(&tenants);
         self.dropping.lock().unwrap().insert(name.clone(), record);
-        Ok(vec![format!("DROP DATABASE \"{name}\"")])
+        // IF EXISTS: a record whose database is gone already (one left by
+        // a failure before the directory took such records back) is
+        // dropped too, never put back by a DROP DATABASE that found nothing.
+        Ok(vec![format!("DROP DATABASE IF EXISTS \"{name}\"")])
     }
 
     /// `RESTORE TENANT src AS dst [AT '2026-11-28T10:00:00Z' | AT LSN n | AT SNAPSHOT '…']`:
@@ -977,6 +980,8 @@ mod tests {
         assert_eq!(tenants(&d), vec!["c", "c_r"]);
         // A DROP DATABASE that failed puts the record back, limits and all.
         let sql = "DROP TENANT c";
+        assert_eq!(d.rewrite(sql).unwrap().unwrap(), vec!["DROP DATABASE IF EXISTS \"c\"".to_string()], "a record with no database goes too");
+        d.finished(sql, Some(0));
         d.rewrite(sql).unwrap().unwrap();
         assert_eq!(tenants(&d), vec!["c_r"]);
         d.finished(sql, Some(0));
