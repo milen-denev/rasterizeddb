@@ -80,7 +80,9 @@ fn statement_text(req: &[u8]) -> Option<&str> {
 
 /// The front end's links to the shards, one mux connection each.
 #[derive(Clone, Default)]
-struct Links(Arc<Mutex<HashMap<u32, MuxClient>>>);
+/// One link per shard, with the address it was made for: a shard the map
+/// moves (a placeholder taken over, a failover) gets a fresh link.
+struct Links(Arc<Mutex<HashMap<u32, (String, MuxClient)>>>);
 
 impl Links {
     /// One request to `shard`, saying Hello first on a fresh connection.
@@ -89,13 +91,14 @@ impl Links {
     async fn call(&self, shared: &Shared, shard: u32, req: &[u8], on: Option<(&str, u64)>) -> Result<Response, String> {
         let map = shared.map.get();
         let client = {
+            let info = map.shard(shard).ok_or_else(|| format!("08006: shard {shard} is not in the map"))?;
+            let addr = info.addr.to_string();
             let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
             match g.get(&shard) {
-                Some(c) => c.clone(),
-                None => {
-                    let info = map.shard(shard).ok_or_else(|| format!("08006: shard {shard} is not in the map"))?;
+                Some((a, c)) if *a == addr => c.clone(),
+                _ => {
                     let c = crate::core::build_client(shared, &info.addr).map_err(|e| format!("08006: {e}"))?;
-                    g.insert(shard, c.clone());
+                    g.insert(shard, (addr, c.clone()));
                     c
                 }
             }
