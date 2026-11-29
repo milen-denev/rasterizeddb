@@ -130,6 +130,14 @@ pub fn admit_writes(store_key: &str) -> Result<(), String> {
     if sinks_of(store_key).is_empty() {
         return Ok(());
     }
+    // Overdue: one attempt now before refusing. The head may have gone
+    // unanchored only because no sink was known yet (vault audits chained
+    // before the first ledger-table write named its sinks), not because a
+    // sink failed.
+    let overdue = states().lock().get(store_key).and_then(|st| st.pending).is_some_and(|(_, _, since)| since.elapsed() > max_unanchored());
+    if overdue {
+        anchor_now(store_key);
+    }
     let s = states().lock();
     let Some(st) = s.get(store_key) else { return Ok(()) };
     let Some((seq, _, since)) = st.pending else { return Ok(()) };
