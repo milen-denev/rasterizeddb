@@ -3,8 +3,10 @@
 [Unit]
 Description=RasterizedDB Cloud gateway (customer logins, configuration API)
 Documentation=file:///etc/rasterizeddb
-After=network-online.target
-Wants=network-online.target
+After=network-online.target rdb-gateway-store.service
+# Its configuration store. Wants, not Requires: a restart of the store does
+# not stop the gateway, whose client reconnects.
+Wants=network-online.target rdb-gateway-store.service
 StartLimitIntervalSec=300
 StartLimitBurst=10
 

@@ -87,12 +87,20 @@ pub struct Config {
     pub template_cache_shared: usize,
     pub auth_cache_secs: u64,
     pub admin: Option<SocketAddr>,
-    /// The configuration API (`api`): where it listens, the file holding
-    /// its bearer token, and the directory of the local store it keeps the
-    /// configuration in.
+    /// The configuration API (`api`): where it listens and the file holding
+    /// its bearer token.
     pub api_listen: Option<SocketAddr>,
     pub api_token_file: Option<std::path::PathBuf>,
-    pub config_dir: Option<std::path::PathBuf>,
+    /// The configuration store: a RasterizedDB server the gateway keeps its
+    /// settings, routes, audit and ledgers in (`unix:/path` or `host:port`,
+    /// rastcp), and how it logs in there (`crate::api::StoreConfig`).
+    pub config_store: Option<String>,
+    pub config_store_user: Option<String>,
+    pub config_store_password_file: Option<std::path::PathBuf>,
+    pub config_store_ca: Option<std::path::PathBuf>,
+    pub config_store_database: Option<String>,
+    /// Where the gateway keeps its own working files (a rebalance's state).
+    pub state_dir: Option<std::path::PathBuf>,
     /// Rebalancing from a client (`crate::rebalance`): the `rdb-shard`
     /// binary, the roles that may plan and run it, its login on the shards
     /// (the password in the environment variable named), each shard's native
@@ -185,7 +193,12 @@ impl Default for Config {
             admin: None,
             api_listen: None,
             api_token_file: None,
-            config_dir: None,
+            config_store: None,
+            config_store_user: None,
+            config_store_password_file: None,
+            config_store_ca: None,
+            config_store_database: None,
+            state_dir: None,
             rebalance_tool: None,
             rebalance_roles: Vec::new(),
             rebalance_user: String::new(),
@@ -409,7 +422,17 @@ impl Config {
             "shard_compression_min_bytes" => self.shard_compression_min_bytes = num(v)?.clamp(64, u32::MAX as u64) as u32,
             "api_listen" => self.api_listen = opt(v).map(|a| a.parse()).transpose().map_err(|_| "not host:port")?,
             "api_token_file" => self.api_token_file = opt(v).map(std::path::PathBuf::from),
-            "config_dir" => self.config_dir = opt(v).map(std::path::PathBuf::from),
+            // The store was an embedded engine in this directory; it is a
+            // server now. Its data directory is the old `config_dir`.
+            "config_dir" => {
+                return Err("config_dir (an embedded store) is gone: run a RasterizedDB server on that directory and set config_store to its address (deploy/cloud/install.sh does both)".into());
+            }
+            "config_store" => self.config_store = opt(v),
+            "config_store_user" => self.config_store_user = opt(v),
+            "config_store_password_file" => self.config_store_password_file = opt(v).map(std::path::PathBuf::from),
+            "config_store_ca" => self.config_store_ca = opt(v).map(std::path::PathBuf::from),
+            "config_store_database" => self.config_store_database = opt(v),
+            "state_dir" => self.state_dir = opt(v).map(std::path::PathBuf::from),
             "rebalance_tool" => self.rebalance_tool = opt(v),
             "rebalance_roles" => self.rebalance_roles = list(v),
             "rebalance_user" => self.rebalance_user = v.trim().to_string(),

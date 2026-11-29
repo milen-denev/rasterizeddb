@@ -35,4 +35,8 @@ session_pool = 8
 admin = 127.0.0.1:9101
 api_listen = @API_BIND@:9102
 api_token_file = /etc/rasterizeddb/secrets/api.token
-config_dir = /var/lib/rdb-gateway/config
+# The configuration store: a RasterizedDB server beside the gateway
+# (rdb-gateway-store.service), on a unix socket only its user reaches.
+config_store = unix:/run/rdb-gateway-store/store.sock
+# The gateway's own working files (a rebalance's state).
+state_dir = /var/lib/rdb-gateway

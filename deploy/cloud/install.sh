@@ -20,6 +20,11 @@
 #   /var/lib/rasterizeddb/             a shard's data   (/var/lib/rdb-gateway
 #                                      for a gateway)
 #   /etc/systemd/system/rdb-<role>.service
+#                                      (a gateway also gets
+#                                      rdb-gateway-store.service: its
+#                                      configuration store, a server on a
+#                                      unix socket, data in
+#                                      /var/lib/rdb-gateway/config)
 #
 # Run again, it updates the binary, the script and the unit, and keeps the
 # config, the certificates and the data (--force-config rewrites the config).
@@ -101,6 +106,15 @@ install -d -m 0750 "$etc"
 install -d -m 0700 "$etc/tls" "$etc/secrets" "$data"
 install -m 0755 "$kit/bin/$bin" "$R/usr/local/bin/$bin"
 install -m 0755 "$kit/scripts/$role.sh" "$lib/$role.sh"
+if [ "$role" = gateway ]; then
+  # The configuration store: a server beside the gateway (gateway-store.sh,
+  # rdb-gateway-store.service), the kit's other binary.
+  [ -x "$kit/bin/rasterizeddb_core_enterprise" ] || die "the kit has no bin/rasterizeddb_core_enterprise (the configuration store)"
+  [ -f "$kit/scripts/gateway-store.sh" ] || die "the kit has no scripts/gateway-store.sh"
+  install -m 0755 "$kit/bin/rasterizeddb_core_enterprise" "$R/usr/local/bin/rasterizeddb_core_enterprise"
+  install -m 0755 "$kit/scripts/gateway-store.sh" "$lib/gateway-store.sh"
+  install -d -m 0700 "$data/config"
+fi
 
 # This host's certificates and secrets, and nothing of any other host's.
 install -m 0644 "$bundle/ca.pem" "$etc/tls/ca.pem"
@@ -182,6 +196,17 @@ HOOK
         "$kit/config/gateway.conf.in" > "$etc/gateway.conf"
     chmod 0640 "$etc/gateway.conf"
   fi
+  # A gateway from before the store was a server: its config named the
+  # embedded store's directory (config_dir). The store server opens that
+  # same directory, so the gateway only needs its address; a rebalance's
+  # working files move out of it.
+  if grep -q '^config_dir[[:space:]]*=' "$etc/gateway.conf"; then
+    sed -i -e 's|^config_dir[[:space:]]*=.*$|config_store = unix:/run/rdb-gateway-store/store.sock\nstate_dir = /var/lib/rdb-gateway|' "$etc/gateway.conf"
+    echo "install.sh: gateway.conf: config_dir replaced by config_store (the store server) and state_dir"
+  fi
+  if [ -d "$data/config/rebalance" ] && [ ! -e "$data/rebalance" ]; then
+    mv "$data/config/rebalance" "$data/rebalance"
+  fi
   cat > "$etc/gateway.env" <<EOF
 # rdb-gateway.service (install.sh). The start script reads these.
 RDB_STATE=/etc/rasterizeddb
@@ -192,6 +217,11 @@ EOF
 fi
 chmod 0640 "$etc/$role.env"
 install -m 0644 "$kit/systemd/rdb-$role.service" "$unitdir/rdb-$role.service"
+units="rdb-$role.service"
+if [ "$role" = gateway ]; then
+  install -m 0644 "$kit/systemd/rdb-gateway-store.service" "$unitdir/rdb-gateway-store.service"
+  units="rdb-gateway-store.service rdb-gateway.service"
+fi
 owner "$etc" "$data"
 
 if [ "$root" != / ]; then
@@ -204,10 +234,16 @@ if ! command -v systemctl >/dev/null || [ ! -d /run/systemd/system ]; then
   exit 0
 fi
 systemctl daemon-reload
-systemctl enable "rdb-$role.service" >/dev/null
+# shellcheck disable=SC2086
+systemctl enable $units >/dev/null
 if [ "$start" = 1 ]; then
-  systemctl restart "rdb-$role.service"
-  sleep 2
-  systemctl --no-pager --lines=5 status "rdb-$role.service" || true
+  # The gateway first stopped, so the store's directory is no longer held
+  # by an old gateway's embedded engine when the store opens it.
+  if [ "$role" = gateway ]; then systemctl stop rdb-gateway.service || true; fi
+  for u in $units; do
+    systemctl restart "$u"
+    sleep 2
+    systemctl --no-pager --lines=5 status "$u" || true
+  done
 fi
 echo "install.sh: $role installed (journalctl -u rdb-$role -f)"

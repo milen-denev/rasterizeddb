@@ -26,6 +26,9 @@ FROM base AS shard
 RUN mkdir -p /var/lib/rasterizeddb && chown rasterizeddb:rasterizeddb /var/lib/rasterizeddb && chmod 700 /var/lib/rasterizeddb
 COPY --chmod=0755 bin/rasterizeddb_core_enterprise /usr/local/bin/
 COPY --chmod=0755 scripts/shard.sh /usr/local/bin/rdb-cloud-shard
+# The gateway's configuration store runs this image too (compose.yaml's
+# gateway-store): the same server, on a unix socket only.
+COPY --chmod=0755 scripts/gateway-store.sh /usr/local/bin/rdb-cloud-gateway-store
 USER rasterizeddb
 WORKDIR /var/lib/rasterizeddb
 VOLUME /var/lib/rasterizeddb

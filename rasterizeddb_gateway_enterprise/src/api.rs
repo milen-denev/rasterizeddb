@@ -61,7 +61,7 @@ pub struct EnterpriseApi {
     pub stats: Option<Arc<crate::stats::ClientStats>>,
     /// The client statistics' history interval and retention, kept in the
     /// configuration store once it opens.
-    #[cfg(feature = "client_stats_embedded")]
+    #[cfg(feature = "client_stats_history")]
     pub history: Option<(std::time::Duration, std::time::Duration)>,
     /// The traffic ledger, written to the configuration store once it
     /// opens (and on shutdown).
@@ -922,7 +922,7 @@ impl ApiExtension for EnterpriseApi {
             l.start(store.clone(), &rt);
             log::info!("traffic ledger kept in the configuration store, written every {} s", l.flush_every.as_secs());
         }
-        #[cfg(feature = "client_stats_embedded")]
+        #[cfg(feature = "client_stats_history")]
         if let (Some(stats), Some((flush, retention))) = (&self.stats, self.history) {
             let h = crate::stats::History::start_on(store.clone(), &rt, flush, retention, Arc::downgrade(stats));
             if stats.set_history(h) {

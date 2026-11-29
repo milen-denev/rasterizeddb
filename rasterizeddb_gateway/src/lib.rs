@@ -73,18 +73,18 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    // The local configuration store: its settings are applied over the
-    // config file's, before anything reads them.
+    // The configuration store (a RasterizedDB server): its settings are
+    // applied over the config file's, before anything reads them.
     #[cfg(feature = "config_api")]
-    let store = match cfg.config_dir.clone() {
-        Some(dir) => {
-            let (db, client) = side.block_on(api::open_store(&dir))?;
+    let store = match api::StoreConfig::from_config(&cfg) {
+        Some(at) => {
+            let client = side.block_on(api::open_store(&at))?;
             let stored = side.block_on(api::stored_settings(&client))?;
             for (k, v) in &stored {
                 cfg.set(k, v).map_err(|e| format!("the configuration store's {k} = {v}: {e}"))?;
             }
             if !stored.is_empty() {
-                log::info!("{} setting(s) applied from the configuration store in {}", stored.len(), dir.display());
+                log::info!("{} setting(s) applied from the configuration store at {}", stored.len(), at.address);
             }
             if let Some(x) = &hooks.api {
                 for sql in x.schema() {
@@ -96,17 +96,17 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
             if let Some(x) = &hooks.api {
                 x.store_ready(client.clone(), side.handle().clone());
             }
-            Some((db, client))
+            Some(client)
         }
         None => None,
     };
     #[cfg(feature = "config_api")]
     if cfg.api_listen.is_some() && (store.is_none() || cfg.api_token_file.is_none()) {
-        return Err("api_listen needs config_dir (the store) and api_token_file (the bearer token)".into());
+        return Err("api_listen needs config_store (the store) and api_token_file (the bearer token)".into());
     }
     #[cfg(not(feature = "config_api"))]
-    if cfg.api_listen.is_some() || cfg.config_dir.is_some() {
-        return Err("api_listen and config_dir need a build with config_api".into());
+    if cfg.api_listen.is_some() || cfg.config_store.is_some() {
+        return Err("api_listen and config_store need a build with config_api".into());
     }
     if let Relay::Tcp(addr) = &cfg.relay {
         return relay::run(&cfg, addr.clone());
@@ -168,7 +168,7 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     }
 
     #[cfg(feature = "config_api")]
-    if let (Some(addr), Some((_, client))) = (shared.cfg.api_listen, &store) {
+    if let (Some(addr), Some(client)) = (shared.cfg.api_listen, &store) {
         let token = api::read_token(shared.cfg.api_token_file.as_ref().expect("checked above"))?;
         side.spawn(api::serve(shared.clone(), addr, token, client.clone(), shared.hooks.api.clone()));
     }

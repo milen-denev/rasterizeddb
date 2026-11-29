@@ -1,0 +1,54 @@
+# install.sh puts this in /etc/systemd/system on a gateway host. The
+# gateway's configuration store: a RasterizedDB server on a unix socket only
+# (no port), which rdb-gateway.service reaches as `config_store`.
+[Unit]
+Description=RasterizedDB Cloud gateway configuration store
+Documentation=file:///etc/rasterizeddb
+Before=rdb-gateway.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=rasterizeddb
+Group=rasterizeddb
+EnvironmentFile=/etc/rasterizeddb/gateway.env
+ExecStart=/usr/local/lib/rasterizeddb-cloud/gateway-store.sh
+Restart=on-failure
+RestartSec=2
+# A stop lets the log reach its last checkpoint.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+UMask=0077
+# The socket's directory: 0700, the service user's alone. It is kept across
+# a restart of this unit, so the gateway's reconnect finds the same path.
+RuntimeDirectory=rdb-gateway-store
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+
+# The service writes its data directory and nothing else, and has no
+# network: only the unix socket.
+ReadWritePaths=/var/lib/rdb-gateway/config
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
