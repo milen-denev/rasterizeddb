@@ -132,6 +132,10 @@ pub struct Login {
     /// The route that pinned it, and the version it was read at: an edit
     /// of that route ends the session once it is idle.
     pub route: Option<(std::sync::Arc<crate::hooks::RouteWatch>, tokio::sync::watch::Receiver<u64>)>,
+    /// The firewall's changes and the client's address: a rule that no
+    /// longer admits it ends the session (firewall.rs).
+    #[cfg(feature = "firewall")]
+    pub firewall: Option<(tokio::sync::watch::Receiver<u64>, Option<std::net::IpAddr>)>,
 }
 
 /// Messages the gateway strips from a reply, in order.
@@ -506,6 +510,11 @@ impl Session {
         // The route's version, outside `self`: the select below borrows it
         // beside the session.
         let mut route_rx = self.login.route.as_ref().map(|(_, rx)| rx.clone());
+        // The firewall's changes, likewise outside `self`.
+        #[cfg(feature = "firewall")]
+        let mut firewall = self.login.firewall.clone();
+        #[cfg(feature = "firewall")]
+        let fw_database = self.login.database.clone();
         let result = loop {
             reader.trim();
             let idle = self.txn.status == b'I' && batch.is_empty();
@@ -547,6 +556,29 @@ impl Session {
                 }),
                 _ = shutdown.changed(), if self.txn.status == b'I' && batch.is_empty() => {
                     pg::error(&mut self.out, "FATAL", "57P01", "terminating connection: the gateway is shutting down");
+                    let _ = self.flush(conn).await;
+                    break Ok(());
+                }
+                // A firewall rule changed and no longer admits this
+                // client: ended at once, a transaction included (its shard
+                // sessions are closed, not pooled, so it rolls back).
+                _ = async {
+                    #[cfg(feature = "firewall")]
+                    if let Some((rx, ip)) = firewall.as_mut() {
+                        // Only a change is checked: nothing per message.
+                        loop {
+                            if rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                            if !crate::firewall::global().allows(&fw_database, *ip) {
+                                return;
+                            }
+                        }
+                    }
+                    std::future::pending::<()>().await
+                } => {
+                    log::info!("firewall: closed a PostgreSQL session of database {:?} from {}: a rule changed", self.login.database, self.client.address);
+                    pg::error(&mut self.out, "FATAL", "28000", &format!("terminating connection: {}", firewall_refusal(&self.login.database)));
                     let _ = self.flush(conn).await;
                     break Ok(());
                 }
@@ -2199,6 +2231,13 @@ impl Session {
 }
 
 /// One simple Query message per `(shard, sql)`.
+fn firewall_refusal(database: &str) -> String {
+    #[cfg(feature = "firewall")]
+    return crate::firewall::refusal(database);
+    #[cfg(not(feature = "firewall"))]
+    format!("no access to database \"{database}\"")
+}
+
 fn query_each(work: &[(u32, String)]) -> Vec<(u32, Vec<u8>)> {
     work.iter()
         .map(|(s, sql)| {

@@ -150,12 +150,22 @@ pub async fn serve(shared: Arc<Shared>, addr: SocketAddr, shards: BTreeMap<u32, 
     log::info!("kv (Redis protocol) listening on {addr}");
     let shards = Arc::new(shards);
     loop {
-        let Ok((sock, _)) = listener.accept().await else {
+        let Ok((sock, from)) = listener.accept().await else {
             continue;
         };
+        // The firewall (firewall.rs): a connection that names no database
+        // works on the shards' default one, so that one's rule applies at
+        // accept; an `AUTH role@database` is checked again for its own.
+        #[cfg(feature = "firewall")]
+        if !crate::firewall::global().admit(&shared.cfg.api_shard_database, Some(from.ip()), "Redis") {
+            drop(sock);
+            continue;
+        }
+        #[cfg(not(feature = "firewall"))]
+        let _ = from;
         let (shared, shards) = (shared.clone(), shards.clone());
         tokio::spawn(async move {
-            if let Err(e) = client(shared, shards, sock).await {
+            if let Err(e) = client(shared, shards, sock, from.ip()).await {
                 log::debug!("kv client ended: {e}");
             }
         });
@@ -167,15 +177,69 @@ struct Upstream {
     w: tokio::net::tcp::OwnedWriteHalf,
 }
 
-async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, sock: TcpStream) -> std::io::Result<()> {
+#[cfg(any(feature = "firewall", test))]
+/// The database a Redis login name picks, as the shard reads it
+/// (`listen::Served::resolve`): `role@database`, else the default one. A
+/// suffix that names no database there is a default-database role, so
+/// checking the suffix's rule too only ever refuses more.
+fn login_database<'a>(user: &'a [u8], default: &'a str) -> std::borrow::Cow<'a, str> {
+    let user = String::from_utf8_lossy(user);
+    match user.rsplit_once('@') {
+        Some((role, db)) if !role.is_empty() => std::borrow::Cow::Owned(db.to_string()),
+        _ => std::borrow::Cow::Borrowed(default),
+    }
+}
+
+#[cfg(any(feature = "firewall", test))]
+/// The login name an `AUTH` or `HELLO … AUTH user pass` carries, if any.
+fn login_user<'a>(name: &str, args: &[&'a [u8]]) -> Option<&'a [u8]> {
+    match name {
+        "AUTH" if args.len() >= 3 => Some(args[1]),
+        "HELLO" => args.iter().position(|a| a.eq_ignore_ascii_case(b"AUTH")).and_then(|i| args.get(i + 1).copied()),
+        _ => None,
+    }
+}
+
+async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, sock: TcpStream, ip: std::net::IpAddr) -> std::io::Result<()> {
     let (rd, mut wr) = sock.into_split();
     let mut rd = BufReader::new(rd);
     let mut ups: BTreeMap<u32, Upstream> = BTreeMap::new();
     // Session commands replayed on each new upstream, in order.
     let mut replay: Vec<Vec<u8>> = Vec::new();
+    // The databases this connection has logged in to (the default first):
+    // a rule change that refuses any of them closes it.
+    #[cfg(feature = "firewall")]
+    let mut fw_rx = crate::firewall::global().subscribe();
+    #[cfg(feature = "firewall")]
+    let mut databases: Vec<String> = vec![shared.cfg.api_shard_database.clone()];
+    #[cfg(not(feature = "firewall"))]
+    let _ = ip;
     loop {
         let mut cmd = Vec::new();
-        match read_value(&mut rd, &mut cmd).await {
+        #[cfg(feature = "firewall")]
+        let read = {
+            let refused = async {
+                loop {
+                    if fw_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                    if let Some(d) = databases.iter().find(|d| !crate::firewall::global().allows(d, Some(ip))) {
+                        return d.clone();
+                    }
+                }
+            };
+            tokio::select! {
+                r = read_value(&mut rd, &mut cmd) => r,
+                d = refused => {
+                    log::info!("firewall: closed a Redis connection of database {d:?} from {}: a rule changed", crate::firewall::normalise(ip));
+                    let _ = wr.write_all(format!("-ERR {}\r\n", crate::firewall::refusal(&d)).as_bytes()).await;
+                    return Ok(());
+                }
+            }
+        };
+        #[cfg(not(feature = "firewall"))]
+        let read = read_value(&mut rd, &mut cmd).await;
+        match read {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),
@@ -202,6 +266,17 @@ async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, sock: T
             continue;
         }
         if session(&name) {
+            #[cfg(feature = "firewall")]
+            if let Some(user) = login_user(&name, &args) {
+                let database = login_database(user, &shared.cfg.api_shard_database).into_owned();
+                if !crate::firewall::global().admit(&database, Some(ip), "Redis") {
+                    wr.write_all(format!("-ERR {}\r\n", crate::firewall::refusal(&database)).as_bytes()).await?;
+                    return Ok(());
+                }
+                if !databases.contains(&database) {
+                    databases.push(database);
+                }
+            }
             // Checked by the first shard it reaches; replayed on the others.
             let target = match ups.keys().next().copied().or_else(|| shards.keys().next().copied()) {
                 Some(s) => s,
@@ -317,6 +392,20 @@ async fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kv_login_names_its_database() {
+        let args: Vec<&[u8]> = vec![b"AUTH", b"bob@acme", b"pw"];
+        assert_eq!(login_user("AUTH", &args), Some(&b"bob@acme"[..]));
+        assert_eq!(login_user("AUTH", &[b"AUTH", b"pw"]), None, "AUTH pass logs in the default user");
+        let hello: Vec<&[u8]> = vec![b"HELLO", b"3", b"auth", b"eve@shop", b"pw", b"SETNAME", b"x"];
+        assert_eq!(login_user("HELLO", &hello), Some(&b"eve@shop"[..]));
+        assert_eq!(login_user("HELLO", &[b"HELLO", b"3"]), None);
+        assert_eq!(login_database(b"bob@acme", "postgres"), "acme");
+        assert_eq!(login_database(b"a@b@acme", "postgres"), "acme");
+        assert_eq!(login_database(b"bob", "postgres"), "postgres");
+        assert_eq!(login_database(b"@acme", "postgres"), "postgres", "no role before the @: a default-database role");
+    }
 
     #[test]
     fn kv_arguments_and_key_positions() {

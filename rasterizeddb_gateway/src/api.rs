@@ -27,6 +27,10 @@
 //! | GET | `/v1/settings` | the settings stored here |
 //! | PUT | `/v1/settings/{key}` | `{"value": "…"}`: checked as a config line, stored; applied at the next start |
 //! | DELETE | `/v1/settings/{key}` | forgets a stored setting |
+//! | GET | `/v1/firewall` | (feature `firewall`) every database's IP rule: `{"rules": [{"database", "mode", "cidrs", "updated_at", "refused"}], "state"}` |
+//! | GET | `/v1/firewall/{database}` | its rule, or `{"database", "mode": "off", "cidrs": []}`; `refused` counts connections refused since start |
+//! | PUT | `/v1/firewall/{database}` | `{"mode": "allow" \| "deny" \| "off", "cidrs": [...]}` (at most 256 addresses or CIDRs): stored, then in force at once; open sessions it refuses are closed |
+//! | DELETE | `/v1/firewall/{database}` | the rule off |
 //! | GET | `/v1/audit?limit=N` | the latest changes: when, method, path, status, `actor` (the caller's `X-Rdb-Actor` header, when it sent one), `from` (its address), and the error of a refused one |
 //!
 //! A map edit is published one epoch up on every shard, then here and in
@@ -295,6 +299,10 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
     };
     let path = req.path.trim_end_matches('/');
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    #[cfg(feature = "firewall")]
+    if let ["v1", "firewall", rest @ ..] = segs.as_slice() {
+        return firewall_api(ctx, &req.method, rest, &body).await;
+    }
     match (req.method.as_str(), segs.as_slice()) {
         ("GET", ["v1", "health"]) => (200, json!({ "ok": true })),
         ("GET", ["v1", "gateway"]) => {
@@ -370,7 +378,7 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
         // definitions are a no-op (`IF NOT EXISTS`). An S3 store signs with
         // the shard's own environment: no secret is ever in the statement.
         // Port forwards to a shard's MySQL / SQL Server listener (forward.rs).
-        ("GET", ["v1", "forwards"]) => (200, json!({ "forwards": crate::forward::list().into_iter().map(|(p, t)| json!({ "port": p, "target": t })).collect::<Vec<_>>() })),
+        ("GET", ["v1", "forwards"]) => (200, json!({ "forwards": crate::forward::list().into_iter().map(|(p, t, l)| json!({ "port": p, "target": t, "label": l })).collect::<Vec<_>>() })),
         ("PUT", ["v1", "forwards", port]) => {
             let Ok(port) = port.parse::<u16>() else { return (400, json!({ "error": "the port is a number" })) };
             let Some(target) = body.get("target").and_then(Value::as_str).map(str::to_string) else { return (400, json!({ "error": "the body is {\"target\": \"[addr]:3306\", \"label\"?}" })) };
@@ -387,7 +395,7 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
             if let Err(e) = ctx.store.run(&sql).await {
                 return (500, json!({ "error": e.to_string() }));
             }
-            match crate::forward::start(port, target.clone()).await {
+            match crate::forward::start(port, target.clone(), label.clone()).await {
                 Ok(()) => (200, json!({ "port": port, "target": target, "label": label })),
                 Err(e) => (409, json!({ "error": e })),
             }
@@ -769,6 +777,94 @@ pub const SHARD_VIEWS: &[(&str, &str, bool)] = &[
     ("prepared", "SHOW PREPARED TRANSACTIONS", true),
 ];
 
+/// `/v1/firewall[/{database}]` (firewall.rs): GET every rule or one, PUT
+/// `{"mode": "allow"|"deny"|"off", "cidrs": [...]}`, DELETE (off). Stored
+/// first; only a stored rule is put in force.
+#[cfg(feature = "firewall")]
+async fn firewall_api(ctx: &ApiContext, method: &str, rest: &[&str], body: &Value) -> Reply {
+    use crate::firewall::{self, Mode, Rule};
+    let fw = firewall::global();
+    let rule_json = |database: &str, rule: Option<&Rule>| {
+        let mut v = match rule {
+            Some(r) => json!({ "database": database, "mode": r.mode.as_str(), "cidrs": r.cidrs(), "updated_at": r.updated_at }),
+            None => json!({ "database": database, "mode": "off", "cidrs": [] }),
+        };
+        v["refused"] = json!(fw.refused(database));
+        if let Some(e) = rule.and_then(|r| r.broken.as_ref()) {
+            v["error"] = json!(format!("the stored rule does not parse ({e}): every connection to this database is refused until it is set again"));
+        }
+        if rule.is_some_and(|r| r.mode == Mode::Allow && r.nets.is_empty()) {
+            v["warning"] = json!("an allow rule with no addresses refuses every connection to this database");
+        }
+        v
+    };
+    match (method, rest) {
+        ("GET", []) => {
+            let rules: Vec<Value> = fw.rules().iter().map(|(d, r)| rule_json(d, Some(r))).collect();
+            (200, json!({ "rules": rules, "state": fw.state_name(), "refused_while_unavailable": fw.refused_while_unavailable() }))
+        }
+        (_, [database]) if !plain_name(database) => (400, json!({ "error": format!("{database:?} is not a database name") })),
+        ("GET", [database]) => (200, rule_json(database, fw.rule(database).as_deref())),
+        ("PUT", [database]) => {
+            let Some(mode) = body.get("mode").and_then(Value::as_str) else {
+                return (400, json!({ "error": "the body is {\"mode\": \"allow\" | \"deny\" | \"off\", \"cidrs\": [\"203.0.113.0/24\", \"2001:db8::1\", …]}" }));
+            };
+            let cidrs: Vec<String> = match body.get("cidrs") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(a)) => {
+                    let mut v = Vec::with_capacity(a.len());
+                    for c in a {
+                        match c.as_str() {
+                            Some(c) => v.push(c.to_string()),
+                            None => return (400, json!({ "error": format!("cidrs holds strings; {c} is not one") })),
+                        }
+                    }
+                    v
+                }
+                Some(_) => return (400, json!({ "error": "cidrs is an array of addresses or CIDRs" })),
+            };
+            let mut rule = match Rule::parse(mode, &cidrs, now_secs()) {
+                Ok(r) => r,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            let _turn = fw.edits.lock().await;
+            let sql = if rule.mode == Mode::Off {
+                rule.nets.clear();
+                format!("DELETE FROM gateway_firewall WHERE database = {}", sql_text(database))
+            } else {
+                format!(
+                    "INSERT INTO gateway_firewall (database, mode, cidrs, updated_at) VALUES ({}, {}, {}, {}) ON CONFLICT (database) DO UPDATE SET mode = EXCLUDED.mode, cidrs = EXCLUDED.cidrs, updated_at = EXCLUDED.updated_at",
+                    sql_text(database),
+                    sql_text(rule.mode.as_str()),
+                    sql_text(&rule.cidrs_text()),
+                    rule.updated_at
+                )
+            };
+            if let Err(e) = ctx.store.run(&sql).await {
+                return (500, json!({ "error": format!("the rule was not stored, and is not in force: {e}") }));
+            }
+            fw.set(database, rule.clone());
+            log::info!("firewall: database {database:?} set to {} with {} entr(ies)", rule.mode.as_str(), rule.nets.len());
+            let mut v = rule_json(database, Some(&rule));
+            if rule.mode == Mode::Off {
+                v = rule_json(database, None);
+            }
+            (200, v)
+        }
+        ("DELETE", [database]) => {
+            let _turn = fw.edits.lock().await;
+            if let Err(e) = ctx.store.run(&format!("DELETE FROM gateway_firewall WHERE database = {}", sql_text(database))).await {
+                return (500, json!({ "error": format!("the rule was not removed: {e}") }));
+            }
+            fw.set(database, Rule { mode: Mode::Off, nets: Vec::new(), updated_at: now_secs(), broken: None });
+            log::info!("firewall: database {database:?} set to off");
+            (200, rule_json(database, None))
+        }
+        (_, [] | [_]) => (405, json!({ "error": format!("{method} is not served on this path") })),
+        _ => (404, json!({ "error": "no such path" })),
+    }
+}
+
 fn plain_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 63 && s.as_bytes()[0].is_ascii_alphabetic() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
@@ -958,4 +1054,86 @@ pub async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
     })
     .await;
     out.into_iter().map(|v| v.expect("every future finished")).collect()
+}
+
+/// The firewall's API on a real store (the only test of this crate that
+/// starts an engine: one per process): validation, PUT/GET/DELETE, and the
+/// stored rows read back at a start.
+#[cfg(all(test, feature = "firewall"))]
+mod firewall_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_firewall_api_stores_validates_and_reloads() {
+        let db = rasterizeddb_embedded::Builder::in_memory().low_memory().start().await.unwrap();
+        let store = db.connect().await.unwrap();
+        store.run(crate::firewall::TABLE).await.unwrap();
+        let ctx = ApiContext { shared: Arc::new(crate::probe_shared(crate::config::Config::default())), store: Arc::new(store) };
+        crate::firewall::test_loaded();
+        let put = |db: &'static str, body: Value| {
+            let ctx = &ctx;
+            async move { firewall_api(ctx, "PUT", &[db], &body).await }
+        };
+
+        let (s, v) = put("fwapi_acme", json!({ "mode": "allow", "cidrs": ["203.0.113.0/24", "2001:db8::1", "::ffff:198.51.100.7"] })).await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["cidrs"], json!(["203.0.113.0/24", "2001:db8::1/128", "198.51.100.7/32"]));
+        assert_eq!(v["mode"], "allow");
+        assert_eq!(v["refused"], 0);
+        assert!(v.get("warning").is_none());
+        let (s, v) = put("fwapi_shut", json!({ "mode": "allow", "cidrs": [] })).await;
+        assert_eq!(s, 200);
+        assert!(v["warning"].as_str().unwrap().contains("refuses every connection"), "{v}");
+        let (s, _) = put("fwapi_deny", json!({ "mode": "deny", "cidrs": ["10.0.0.0/8"] })).await;
+        assert_eq!(s, 200);
+
+        for (body, why) in [
+            (json!({ "mode": "allow", "cidrs": ["10.1.2.3/8"] }), "host bits"),
+            (json!({ "mode": "allow", "cidrs": ["nope"] }), "not an address"),
+            (json!({ "mode": "allow", "cidrs": [5] }), "not a string"),
+            (json!({ "mode": "allow", "cidrs": "10.0.0.0/8" }), "not an array"),
+            (json!({ "mode": "maybe", "cidrs": [] }), "bad mode"),
+            (json!({ "cidrs": [] }), "no mode"),
+            (json!({ "mode": "deny", "cidrs": (0..257).map(|i| format!("10.0.{}.{}", i / 256, i % 256)).collect::<Vec<_>>() }), "too many"),
+        ] {
+            let (s, v) = put("fwapi_acme", body).await;
+            assert_eq!(s, 400, "{why}: {v}");
+            assert!(v["error"].is_string(), "{why}");
+        }
+        let (s, _) = firewall_api(&ctx, "PUT", &["bad name"], &json!({ "mode": "off" })).await;
+        assert_eq!(s, 400, "a plain database name");
+        let (s, _) = firewall_api(&ctx, "GET", &["x;drop"], &Value::Null).await;
+        assert_eq!(s, 400);
+
+        let (s, v) = firewall_api(&ctx, "GET", &["fwapi_acme"], &Value::Null).await;
+        assert_eq!(s, 200);
+        assert_eq!(v["cidrs"].as_array().unwrap().len(), 3, "a refused PUT changed nothing: {v}");
+        let (_, v) = firewall_api(&ctx, "GET", &["fwapi_none"], &Value::Null).await;
+        assert_eq!(v, json!({ "database": "fwapi_none", "mode": "off", "cidrs": [], "refused": 0 }));
+        let (_, v) = firewall_api(&ctx, "GET", &[], &Value::Null).await;
+        let names: Vec<&str> = v["rules"].as_array().unwrap().iter().filter_map(|r| r["database"].as_str()).filter(|d| d.starts_with("fwapi_")).collect();
+        assert_eq!(names, ["fwapi_acme", "fwapi_deny", "fwapi_shut"]);
+
+        let (s, v) = firewall_api(&ctx, "DELETE", &["fwapi_deny"], &Value::Null).await;
+        assert_eq!((s, v["mode"].as_str()), (200, Some("off")));
+        let (s, _) = put("fwapi_shut", json!({ "mode": "off" })).await;
+        assert_eq!(s, 200);
+        assert!(crate::firewall::global().rule("fwapi_shut").is_none());
+
+        // What a restart reads: only acme's rule is left, as stored.
+        let fresh = crate::firewall::Firewall::default();
+        assert_eq!(crate::firewall::load(&fresh, &ctx.store).await.unwrap(), 1);
+        let r = fresh.rule("fwapi_acme").expect("stored");
+        assert_eq!(r.cidrs(), ["203.0.113.0/24", "2001:db8::1/128", "198.51.100.7/32"]);
+        assert!(fresh.allows("fwapi_acme", Some("203.0.113.9".parse().unwrap())));
+        assert!(!fresh.allows("fwapi_acme", Some("192.0.2.1".parse().unwrap())));
+        // A row that does not parse refuses everyone; a table that cannot
+        // be read is an error (the gateway then refuses all but loopback).
+        ctx.store.run("INSERT INTO gateway_firewall (database, mode, cidrs, updated_at) VALUES ('fwapi_bad', 'allow', 'garbage', 0)").await.unwrap();
+        crate::firewall::load(&fresh, &ctx.store).await.unwrap();
+        assert!(fresh.rule("fwapi_bad").unwrap().broken.is_some());
+        assert!(!fresh.allows("fwapi_bad", Some("127.0.0.1".parse().unwrap())));
+        ctx.store.run("DROP TABLE gateway_firewall").await.unwrap();
+        assert!(crate::firewall::load(&fresh, &ctx.store).await.is_err());
+    }
 }

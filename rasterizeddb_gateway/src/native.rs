@@ -242,6 +242,12 @@ impl NativeScram {
             return Err(Self::refuse(channel, &user).await);
         }
         let database = named.unwrap_or_else(|| self.default_database.clone());
+        // The firewall, as soon as the hello names the database: before any
+        // key is fetched or SCRAM begins (firewall.rs).
+        #[cfg(feature = "firewall")]
+        if !crate::firewall::global().admit(&database, channel.peer().socket_addr().map(|a| a.ip()), "native") {
+            return Err(Self::say_no(channel, &format!("28000: {}", crate::firewall::refusal(&database))).await);
+        }
         let keys = match self.keys(&database, &user).await {
             Ok(k) => k,
             Err(e) => return Err(Self::say_no(channel, &format!("08006: the shard cannot be reached to authenticate: {e}")).await),
@@ -334,6 +340,9 @@ struct Inner {
     watched: AtomicBool,
     /// Closes the client's connection (a drained route).
     closer: rastcp::server::ConnectionCloser,
+    /// Ends the firewall's watch of this connection.
+    #[cfg(feature = "firewall")]
+    fw_stop: Arc<tokio::sync::Notify>,
 }
 
 /// One client connection (rastcp's `run_with_session`).
@@ -344,6 +353,8 @@ impl Drop for NativeConn {
         // rastcp drops a session only once its last request has finished.
         let inner = self.0.clone();
         inner.gone.store(true, Ordering::Release);
+        #[cfg(feature = "firewall")]
+        inner.fw_stop.notify_one();
         if inner.watched.load(Ordering::Acquire) {
             inner.gone_notify.notify_one();
         } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -424,6 +435,45 @@ impl Inner {
             }
         }
         self.finish(Some(())).await;
+    }
+
+    /// Until a firewall rule no longer admits the client (then its
+    /// sessions are closed, an open block rolled back, and its connection
+    /// closed at once) or the connection ends.
+    #[cfg(feature = "firewall")]
+    fn watch_firewall(this: &Arc<Self>, ip: Option<std::net::IpAddr>, mut rx: tokio::sync::watch::Receiver<u64>) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            // No runtime to watch on: closed rather than left unwatched.
+            this.closer.close();
+            return;
+        };
+        let (weak, stop, database) = (Arc::downgrade(this), this.fw_stop.clone(), this.database.clone());
+        rt.spawn(async move {
+            let refused = async {
+                loop {
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                    if !crate::firewall::global().allows(&database, ip) {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = refused => {}
+                _ = stop.notified() => return,
+            }
+            let Some(me) = weak.upgrade() else { return };
+            let who = ip.map(|i| crate::firewall::normalise(i).to_string()).unwrap_or_default();
+            log::info!("firewall: closed a native connection of database {database:?} from {who}: a rule changed");
+            let message = format!("28000: terminating connection: {}", crate::firewall::refusal(&database));
+            let sessions = match std::mem::replace(&mut *me.phase.lock().await, Phase::Closed(message)) {
+                Phase::Open { sessions, .. } => sessions,
+                _ => HashMap::new(),
+            };
+            me.close_sessions(sessions).await;
+            me.closer.close();
+        });
     }
 
     async fn close_sessions(&self, sessions: HashMap<u32, u64>) {
@@ -568,13 +618,31 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
             } else {
                 (role.clone(), default_database.clone())
             };
-            NativeConn(Arc::new(Inner {
+            #[cfg(feature = "firewall")]
+            let ip = info.peer.socket_addr().map(|a| a.ip());
+            // Under scram the login was checked already; under trust this
+            // is the first the database is known.
+            // Subscribed before the check, so a change after it is seen.
+            #[cfg(feature = "firewall")]
+            let fw_rx = crate::firewall::global().subscribe();
+            #[cfg(feature = "firewall")]
+            let refused = if scram {
+                // A rule changed between the login and here.
+                !crate::firewall::global().allows(&database, ip)
+            } else {
+                !crate::firewall::global().admit(&database, ip, "native")
+            };
+            #[cfg(feature = "firewall")]
+            let phase = if refused { Phase::Closed(format!("28000: {}", crate::firewall::refusal(&database))) } else { Phase::New };
+            #[cfg(not(feature = "firewall"))]
+            let phase = Phase::New;
+            let inner = Arc::new(Inner {
                 shared: shared.clone(),
                 links: links.clone(),
                 role,
                 database,
                 multiplexed: info.multiplexed,
-                phase: tokio::sync::Mutex::new(Phase::New),
+                phase: tokio::sync::Mutex::new(phase),
                 inflight: AtomicUsize::new(0),
                 in_block: AtomicBool::new(false),
                 idle: tokio::sync::Notify::new(),
@@ -583,7 +651,16 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
                 gone_notify: tokio::sync::Notify::new(),
                 watched: AtomicBool::new(false),
                 closer,
-            }))
+                #[cfg(feature = "firewall")]
+                fw_stop: Arc::new(tokio::sync::Notify::new()),
+            });
+            #[cfg(feature = "firewall")]
+            if refused {
+                inner.closer.close();
+            } else {
+                Inner::watch_firewall(&inner, ip, fw_rx);
+            }
+            NativeConn(inner)
         }
     };
     let handler = |_: (), _principal: Arc<Principal>, conn: Arc<NativeConn>, req: Vec<u8>| async move { conn.0.request(req).await };
