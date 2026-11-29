@@ -495,16 +495,16 @@ impl Store {
             Some(k) => {
                 self.client
                     .query(
-                        &format!("SELECT {AUDIT_COLUMNS} FROM {AUDIT} WHERE seq > $1 AND key_id = $2 ORDER BY seq LIMIT $3"),
-                        &[Param::I64(after_seq), Param::Text(k), Param::I64(limit)],
+                        &format!("SELECT {AUDIT_COLUMNS} FROM {AUDIT} WHERE seq > $1 AND key_id = $2 ORDER BY seq LIMIT {}", limit.max(1)),
+                        &[Param::I64(after_seq), Param::Text(k)],
                     )
                     .await
             }
             None => {
                 self.client
                     .query(
-                        &format!("SELECT {AUDIT_COLUMNS} FROM {AUDIT} WHERE seq > $1 ORDER BY seq LIMIT $2"),
-                        &[Param::I64(after_seq), Param::I64(limit)],
+                        &format!("SELECT {AUDIT_COLUMNS} FROM {AUDIT} WHERE seq > $1 ORDER BY seq LIMIT {}", limit.max(1)),
+                        &[Param::I64(after_seq)],
                     )
                     .await
             }
