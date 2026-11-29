@@ -62,6 +62,60 @@ if [ -n "$priv" ] && [ "${SHARD_MSSQL:-1}" = 1 ]; then
   fronts+=(--mssql-port "${SHARD_MSSQL_PORT:-1433}" --mssql-addr "$priv" --mssql-tls require)
 fi
 
+# Every engine setting is given here, none left to the server's defaults:
+# sized from the machine (its cores and memory), or as the customer chose in
+# the portal (the agent's ConfigureServer writes these to shard.env).
+#
+# Sized from the machine:
+#  - worker threads: one per core, at least 2 (the server's own default is
+#    16 whatever the machine, which on a small one only costs memory);
+#  - malloc arenas: two per core under 8 GiB, four per core above (glibc's
+#    own is eight per core: freed memory goes back sooner, for a little
+#    throughput under many clients);
+#  - connections: a quarter of the memory in MiB, 100 to 500;
+#  - log between checkpoints: 64 MiB under 8 GiB, 256 MiB above (a larger
+#    log is fewer checkpoints and a longer replay after a crash);
+#  - open partitions: 1,024 under 4 GiB, 4,096 above;
+#  - the query cache, when on: 25,000 entries under 4 GiB, 100,000 above.
+# Chosen by the customer (defaults in brackets):
+#  - LOW_MEMORY [0]: 1 keeps the B-tree, hash and path indexes on disk
+#    behind a small block cache (1/32 of the memory, at least 32 MiB)
+#    instead of wholly in RAM, and one arena per core, so more memory is
+#    left for in-memory tables and the key/value cache;
+#  - INDEX_STORAGE [snapshot]: an open loads the indexes' snapshot instead
+#    of rebuilding them from the rows (rebuild);
+#  - FILTER [1], FILTER_BLOOM [1]: the bit-level filter index and its span
+#    summaries;
+#  - QUERY_CACHE [0]: the query result cache;
+#  - SYNC_COMMIT [on]: off returns a commit before its sync; an OS crash or
+#    a power loss can then lose the last WAL_WRITER_DELAY_MS [200] of
+#    commits (never part of one);
+#  - WAL_CHECKPOINT_MB: the log between checkpoints, over the sizing above.
+cores=$(nproc 2>/dev/null || echo 2)
+mem_mib=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 4194304) / 1024 ))
+onoff() { case "${1:-}" in 1|on|true|yes) echo "$2" ;; *) echo "$3" ;; esac; }
+threads=${SHARD_THREADS:-$(( cores < 2 ? 2 : cores ))}
+conns=$(( mem_mib / 4 )); [ "$conns" -ge 100 ] || conns=100; [ "$conns" -le 500 ] || conns=500
+if [ "$mem_mib" -lt 8192 ]; then arenas=$(( cores * 2 )); ckpt_mb=64; else arenas=$(( cores * 4 )); ckpt_mb=256; fi
+if [ "$mem_mib" -lt 4096 ]; then parts=1024; qcache=25000; else parts=4096; qcache=100000; fi
+ckpt_mb=${WAL_CHECKPOINT_MB:-$ckpt_mb}
+sizing=(--concurrent-threads "$threads" --max-connections "${SHARD_MAX_CONNECTIONS:-$conns}"
+  --partition-max-open "$parts" --batch-size 10000 --simd auto --tune-allocator false
+  --index-storage "${INDEX_STORAGE:-snapshot}"
+  --filter "$(onoff "${FILTER:-1}" true false)" --filter-bloom "$(onoff "${FILTER_BLOOM:-1}" true false)"
+  --filter-zone-bounds true --filter-backfill true --scan-prefilter true
+  --enable-cache "$(onoff "${QUERY_CACHE:-0}" true false)" --cache-size "$qcache"
+  --synchronous-commit "$(onoff "${SYNC_COMMIT:-on}" on off)" --wal-writer-delay-ms "${WAL_WRITER_DELAY_MS:-200}"
+  --wal-checkpoint-bytes "$(( ckpt_mb * 1048576 ))" --wal-prealloc-kb 1024
+  --auto-compact on --query-stats on --json-shadow-tables false)
+if [ "${LOW_MEMORY:-0}" = 1 ]; then
+  icache=$(( mem_mib / 32 )); [ "$icache" -ge 32 ] || icache=32
+  sizing+=(--malloc-arenas "${SHARD_MALLOC_ARENAS:-$cores}" --index-residency disk --index-cache-mb "$icache" --index-delta-mb 16)
+else
+  sizing+=(--malloc-arenas "${SHARD_MALLOC_ARENAS:-$arenas}" --index-residency memory)
+fi
+echo "shard.sh: $cores core(s), $mem_mib MiB: ${sizing[*]}" >&2
+
 exec rasterizeddb_core_enterprise \
   --enterprise-config "${ENTERPRISE_CONFIG:-/etc/rdb-cloud/shard.conf}" \
   --location "$D/data" \
@@ -70,4 +124,4 @@ exec rasterizeddb_core_enterprise \
   --shard-listen "$listen" \
   --shard-cert "$S/tls/shard$SHARD_ID.pem" --shard-key "$S/tls/shard$SHARD_ID.key" \
   --gateway-ca "$S/tls/ca.pem" --peer-ca "$S/tls/ca.pem" \
-  --log-level "${LOG_LEVEL:-warn}" "${backup[@]}" "${fronts[@]}" "$@"
+  --log-level "${LOG_LEVEL:-warn}" "${backup[@]}" "${fronts[@]}" "${sizing[@]}" "$@"
