@@ -711,6 +711,78 @@ fn unwrap_parens(text: &str) -> &str {
 }
 
 pub fn exists_to_in(clause: &ExistsClause, outer_relations: &[String]) -> Result<String, String> {
+    exists_to_in_pinned(clause, outer_relations, &|_, _, _| None)
+}
+
+/// The literal a statement pins `outer_ref` to beside the `EXISTS` at
+/// `clause`: `WHERE b.id = 7 AND EXISTS (… o.bench_id = b.id)` pins `b.id`
+/// to `7`. `None` unless the `EXISTS` (or `NOT EXISTS`) is itself a conjunct
+/// of the statement's top-level `WHERE` and another conjunct of that same
+/// `WHERE` is `outer_ref = literal`, the literal an unsigned whole number or
+/// a plain quoted string.
+///
+/// Every row the statement can return then holds that value in the column,
+/// so the only inner rows that can answer the `EXISTS` for it are those that
+/// equal the literal ([`exists_to_in_pinned`]).
+pub fn pinned_outer_literal(sql: &str, clause: &ExistsClause, outer_ref: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|k| find_keyword(sql, k, 0).is_some()) {
+        return None;
+    }
+    let where_at = find_keyword(sql, "WHERE", 0)?;
+    let body_start = where_at + "WHERE".len();
+    let end = ["GROUP BY", "HAVING", "WINDOW", "ORDER BY", "LIMIT", "OFFSET", "FETCH", "FOR", "RETURNING"]
+        .iter()
+        .filter_map(|k| find_keyword(sql, k, body_start))
+        .min()
+        .unwrap_or(sql.len());
+    if clause.start < body_start || clause.end > end {
+        return None;
+    }
+    let normal = |name: &str| name.chars().filter(|c| !c.is_whitespace() && *c != '"').collect::<String>().to_ascii_lowercase();
+    let wanted = normal(outer_ref);
+    let exists_text = sql.get(clause.start..clause.end)?.trim();
+    let conjuncts = crate::core::rql::join::split_conjuncts(&sql[body_start..end]);
+    if !conjuncts.iter().any(|c| c.trim() == exists_text) {
+        return None;
+    }
+    let literal = |text: &str| -> bool {
+        let b = text.as_bytes();
+        if b.len() >= 2 && b[0] == b'\'' && b[b.len() - 1] == b'\'' {
+            return !b[1..b.len() - 1].iter().any(|c| *c == b'\'' || *c == b'\\');
+        }
+        !b.is_empty() && b.len() <= 18 && b.iter().all(u8::is_ascii_digit)
+    };
+    for conjunct in &conjuncts {
+        let term = unwrap_parens(conjunct.trim());
+        let Some(eq) = find_bare_equals(term) else { continue };
+        let lhs = unwrap_parens(term[..eq].trim());
+        let rhs = unwrap_parens(term[eq + 1..].trim());
+        if normal(lhs) == wanted && literal(rhs) {
+            return Some(rhs.to_string());
+        }
+        if normal(rhs) == wanted && literal(lhs) {
+            return Some(lhs.to_string());
+        }
+    }
+    None
+}
+
+/// [`exists_to_in`], with the outer column's pin put into the subquery.
+///
+/// `pin(outer column, inner relation, inner column)` answers the literal the
+/// statement pins the outer column to, when it does and the inner column
+/// compares with that literal as it compares with the column
+/// ([`pinned_outer_literal`]; the caller knows the types). The subquery then
+/// asks only for inner rows equal to it, and for one of them: `b.id IN
+/// (SELECT bench_id FROM orders WHERE bench_id IS NOT NULL AND bench_id = 7
+/// LIMIT 1)`. Unpinned, it listed every value of the inner column, the whole
+/// table's, to test one row against.
+pub fn exists_to_in_pinned(
+    clause: &ExistsClause,
+    outer_relations: &[String],
+    pin: &dyn Fn(&str, &str, &str) -> Option<String>,
+) -> Result<String, String> {
     const SELECT_LEN: usize = "SELECT".len();
     let inner = clause.inner_sql.trim();
     let inner_text = inner;
@@ -862,18 +934,27 @@ pub fn exists_to_in(clause: &ExistsClause, outer_relations: &[String]) -> Result
     // `NOT IN` can never hold, and `NOT EXISTS` would have lost every row. The
     // rest of the predicate is parenthesised so the extra term cannot bind to
     // one arm of an `OR`.
+    // Only over one inner relation: its column is then named bare, and one
+    // row of it answers.
+    let pinned = if joined { None } else { pin(&outer_ref, relation_text, &inner_column) };
+    let (pin_term, one_row) = match &pinned {
+        Some(literal) => (format!(" AND {} = {}", inner_column, literal), " LIMIT 1"),
+        None => (String::new(), ""),
+    };
     let subquery = if rest.is_empty() {
         format!(
-            "SELECT {} FROM {} WHERE {} IS NOT NULL",
-            inner_column, relation_text, inner_column
+            "SELECT {} FROM {} WHERE {} IS NOT NULL{}{}",
+            inner_column, relation_text, inner_column, pin_term, one_row
         )
     } else {
         format!(
-            "SELECT {} FROM {} WHERE {} IS NOT NULL AND ({})",
+            "SELECT {} FROM {} WHERE {} IS NOT NULL{} AND ({}){}",
             inner_column,
             relation_text,
             inner_column,
-            rest.join(" AND ")
+            pin_term,
+            rest.join(" AND "),
+            one_row
         )
     };
 
@@ -2496,5 +2577,64 @@ mod tests {
         for sql in ["UPDATE acc SET balance = 70 WHERE id = 10", "SELECT selection FROM t", "INSERT INTO t VALUES (1)"] {
             assert!(find_in_subquery(sql).is_none() && find_scalar_subquery(sql).is_none() && find_exists(sql).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod pinned_exists_tests {
+    use super::*;
+
+    fn pin_of(sql: &str, outer_ref: &str) -> Option<String> {
+        let clause = find_exists(sql).expect("an EXISTS");
+        pinned_outer_literal(sql, &clause, outer_ref)
+    }
+
+    #[test]
+    fn a_top_level_equality_beside_the_exists_pins_the_column() {
+        let exists = "EXISTS (SELECT 1 FROM orders o WHERE o.bench_id = b.id)";
+        assert_eq!(pin_of(&format!("SELECT b.id FROM bench b WHERE b.id = 7 AND {exists}"), "b.id").as_deref(), Some("7"));
+        assert_eq!(pin_of(&format!("SELECT b.id FROM bench b WHERE {exists} AND (7 = B.ID) ORDER BY b.id"), "b.id").as_deref(), Some("7"));
+        assert_eq!(pin_of(&format!("SELECT b.id FROM bench b WHERE b.name = 'x' AND NOT {exists} AND b.id = 12 LIMIT 3"), "b.id").as_deref(), Some("12"));
+        assert_eq!(pin_of(&format!("SELECT b.id FROM bench b WHERE \"b\".\"id\" = 'k-1' AND {exists}"), "b.id").as_deref(), Some("'k-1'"));
+    }
+
+    #[test]
+    fn anything_weaker_pins_nothing() {
+        let exists = "EXISTS (SELECT 1 FROM orders o WHERE o.bench_id = b.id)";
+        for sql in [
+            format!("SELECT b.id FROM bench b WHERE b.id = 7 OR {exists}"),
+            format!("SELECT b.id FROM bench b WHERE (b.id = 7 OR b.qty = 1) AND {exists}"),
+            format!("SELECT b.id FROM bench b WHERE b.id = 7 AND (b.qty = 1 OR {exists})"),
+            format!("SELECT b.id FROM bench b WHERE b.id > 7 AND {exists}"),
+            format!("SELECT b.id FROM bench b WHERE b.id = b.qty AND {exists}"),
+            format!("SELECT b.id FROM bench b WHERE b.id = -7 AND {exists}"),
+            format!("SELECT b.id FROM bench b WHERE b.id = 7 + 1 AND {exists}"),
+            format!("SELECT b.id FROM bench b WHERE b.id = 'it''s' AND {exists}"),
+            format!("SELECT b.id FROM bench b WHERE b.qty = 7 AND {exists}"),
+            format!("SELECT b.id FROM bench b WHERE id = 7 AND {exists}"),
+            format!("SELECT b.id FROM bench b WHERE NOT (b.id = 7) AND {exists}"),
+            format!("SELECT b.id FROM bench b WHERE b.id = 7 AND {exists} UNION SELECT 1"),
+            format!("SELECT b.id, {exists} FROM bench b WHERE b.id = 7"),
+        ] {
+            assert_eq!(pin_of(&sql, "b.id"), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn the_pin_goes_into_the_subquery() {
+        let sql = "SELECT b.id FROM bench b WHERE b.id = 7 AND EXISTS (SELECT 1 FROM orders o WHERE o.bench_id = b.id AND o.amount > 3)";
+        let clause = find_exists(sql).unwrap();
+        let outer = vec!["bench".to_string(), "b".to_string()];
+        let pinned = exists_to_in_pinned(&clause, &outer, &|outer_ref, relation, column| {
+            assert_eq!((outer_ref, relation, column), ("b.id", "orders o", "bench_id"));
+            Some("7".to_string())
+        })
+        .unwrap();
+        assert_eq!(pinned, "b.id IN (SELECT bench_id FROM orders o WHERE bench_id IS NOT NULL AND bench_id = 7 AND (o.amount > 3) LIMIT 1)");
+        // Unpinned, as it was.
+        assert_eq!(
+            exists_to_in(&clause, &outer).unwrap(),
+            "b.id IN (SELECT bench_id FROM orders o WHERE bench_id IS NOT NULL AND (o.amount > 3))"
+        );
     }
 }

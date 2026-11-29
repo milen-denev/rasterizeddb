@@ -5200,7 +5200,7 @@ dependencies = [
 
 [[package]]
 name = "rasterizeddb_core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -5274,7 +5274,7 @@ dependencies = [
 
 [[package]]
 name = "rasterizeddb_embedded"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "log",
  "rasterizeddb_client",

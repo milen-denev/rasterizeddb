@@ -1875,6 +1875,20 @@ pub fn typed_literals_as_casts(sql: &str) -> Option<String> {
             continue;
         }
         let word_end = |from: usize| bytes[from..].iter().position(|b| !is_identifier_byte(*b)).map_or(bytes.len(), |p| from + p);
+        // Every type's words are followed by white space and then a quote or
+        // the type's next word, and each begins with one of the listed first
+        // words. A word that is followed by neither, or is none of those
+        // (nearly every word of a statement), is no typed literal, and is
+        // passed without trying each type's words on it: this ran on every
+        // word of every statement holding a string, sixty types a word.
+        let first_end = word_end(i);
+        let after = bytes[first_end..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+        let may_follow = after > 0
+            && bytes.get(first_end + after).is_some_and(|b| *b == b'\'' || b.is_ascii_alphabetic());
+        if !may_follow || !TYPED_LITERAL_TYPES.iter().any(|(words, _)| words[0].eq_ignore_ascii_case(&sql[i..first_end])) {
+            i = first_end;
+            continue;
+        }
         let found = TYPED_LITERAL_TYPES.iter().find_map(|(words, cast)| {
             let mut at = i;
             for (n, word) in words.iter().enumerate() {

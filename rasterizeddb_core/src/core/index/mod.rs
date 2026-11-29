@@ -50,7 +50,9 @@
 pub mod ddl;
 pub mod gin;
 pub mod decl;
+pub mod estimate;
 pub mod key;
+pub mod ordered;
 pub mod paged;
 pub mod sorted;
 
@@ -84,6 +86,11 @@ const _: () = assert!(HASH_SHARDS <= 256);
 /// Threads a hash index's load fills its shards with, at most: the shards
 /// are independent, and past this the deal before them is the bound.
 const INSTALL_WORKERS: usize = 8;
+
+/// An `OR` of at most this many plain branches beside other predicates is
+/// distributed over them (see `TableIndexes::eval_nested`): each branch is
+/// planned on its own, so the planning is paid that many times.
+const DISTRIBUTED_BRANCHES: usize = 16;
 
 /// Above this many candidates an index answer is not worth returning: the
 /// filter or a plain scan reads that many rows about as cheaply, and the
@@ -134,6 +141,9 @@ pub struct LiveIndex {
     /// one (see [`TableIndexes::path_column`]), whose value is the path's
     /// text, read out of the document.
     pub path: Option<(u32, Vec<crate::core::jsonb::Step>)>,
+    /// What its row estimates are made from (`estimate`): counts of its
+    /// changes, and a histogram of its keys. Nothing a lookup's answer reads.
+    stats: estimate::Stats,
 }
 
 impl LiveIndex {
@@ -195,6 +205,7 @@ impl LiveIndex {
             present,
             unkeyed: RwLock::new(Vec::new()),
             path: None,
+            stats: estimate::Stats::default(),
         }
     }
 
@@ -406,7 +417,10 @@ impl LiveIndex {
                 }
             }
             Some(key) => match &self.data {
-                Data::BTree(map) => add_sorted(map.write().entry(key), slot),
+                Data::BTree(map) => {
+                    add_sorted(map.write().entry(key), slot);
+                    self.stats.inserted();
+                }
                 Data::Hash(shards, _) => add_sorted(shards[self.shard(&key)].write().entry(key).or_default(), slot),
                 Data::Paged(store) => {
                     // The bit before the entry, the reverse of the maps: a
@@ -440,7 +454,10 @@ impl LiveIndex {
             }
         }
         match &self.data {
-            Data::BTree(map) => drop_slot(&mut *map.write(), key, slot),
+            Data::BTree(map) => {
+                drop_slot(&mut *map.write(), key, slot);
+                self.stats.removed();
+            }
             Data::Hash(shards, _) => drop_slot(&mut *shards[self.shard(key)].write(), key, slot),
             Data::Paged(store) => store.remove(slot, key),
         }
@@ -464,6 +481,7 @@ impl LiveIndex {
             Data::Hash(shards, _) => shards.iter().for_each(|s| s.write().clear()),
             Data::Paged(store) => store.clear(),
         }
+        self.stats.reset();
         self.present.write().clear();
         self.unkeyed.write().clear();
     }
@@ -645,6 +663,7 @@ impl LiveIndex {
                         merge_sorted(map.entry(key), listed);
                     }
                 }
+                self.stats.reset();
             }
             Data::Hash(shards, _) => {
                 // Dealt out to the shards first, so each is locked once, and
@@ -835,6 +854,33 @@ impl LiveIndex {
             }
         }
         true
+    }
+
+    /// Of `among` (sorted, distinct), the slots this index lists under a key
+    /// of the range, or under no key: what a row matching the range can be
+    /// at. In no order. `None` for an index that is not an in-memory B-tree,
+    /// or once the range has listed more than `limit` slots.
+    fn listed_among(&self, lo: Bound<&[u8]>, hi: Bound<&[u8]>, among: &[u64], limit: usize) -> Option<Vec<u64>> {
+        let Data::BTree(map) = &self.data else { return None };
+        let among = Among::of(among);
+        let mut kept = Vec::new();
+        if let (Bound::Included(l) | Bound::Excluded(l), Bound::Included(h) | Bound::Excluded(h)) = (lo, hi)
+            && (l > h || (l == h && (matches!(lo, Bound::Excluded(_)) || matches!(hi, Bound::Excluded(_)))))
+        {
+            // An empty range lists nothing under a key.
+        } else {
+            let map = map.read();
+            let mut walked = 0usize;
+            for (_, slots) in map.range(lo, hi) {
+                walked += slots.len();
+                if walked > limit {
+                    return None;
+                }
+                kept.extend(slots.iter().filter(|slot| among.holds(**slot)));
+            }
+        }
+        kept.extend(self.unkeyed.read().iter().filter(|slot| among.holds(**slot)));
+        Some(kept)
     }
 
     /// Every slot that may hold exactly `key`: those under it, and the
@@ -1074,6 +1120,19 @@ impl Ranged {
             Bound::Unbounded => self.maps.len() - 1,
         };
         self.maps[first..=last.max(first)].iter().flat_map(move |m| m.range::<[u8], _>((lo, hi)))
+    }
+
+    /// [`Self::range`] from its high end down.
+    fn range_rev<'a>(&'a self, lo: Bound<&'a [u8]>, hi: Bound<&'a [u8]>) -> impl Iterator<Item = (&'a KeyBuf, &'a Slots)> + 'a {
+        let first = match lo {
+            Bound::Included(k) | Bound::Excluded(k) => self.at(k),
+            Bound::Unbounded => 0,
+        };
+        let last = match hi {
+            Bound::Included(k) | Bound::Excluded(k) => self.at(k),
+            Bound::Unbounded => self.maps.len() - 1,
+        };
+        self.maps[first..=last.max(first)].iter().rev().flat_map(move |m| m.range::<[u8], _>((lo, hi)).rev())
     }
 }
 
@@ -1414,6 +1473,7 @@ impl TableIndexes {
                 data: _,
                 present: _,
                 unkeyed: _,
+                stats: _,
             } = &**index;
             let IndexDecl {
                 name: _,
@@ -1562,6 +1622,12 @@ impl TableIndexes {
         self.list.iter().find(|i| {
             i.columns.len() == columns.len() && columns.iter().all(|c| i.columns.iter().any(|(wo, _)| wo == c))
         })
+    }
+
+    /// Whether some index over stored columns has this column first, so a
+    /// range of it is a run of that index's keys.
+    pub fn leads(&self, write_order: u32) -> bool {
+        self.list.iter().any(|i| i.path.is_none() && i.columns.first().is_some_and(|(wo, _)| *wo == write_order))
     }
 
     /// Whether any index can answer a predicate on this column.
@@ -1840,6 +1906,9 @@ impl TableIndexes {
                         _ => None,
                     })
                     .collect();
+                if let Some(found) = self.eval_nested(children, &preds, fields, cap) {
+                    return Some(found);
+                }
                 if let Some(found) = self.eval_conjunction(&preds, fields, cap) {
                     return Some(found);
                 }
@@ -1863,6 +1932,113 @@ impl TableIndexes {
                 Some(out)
             }
         }
+    }
+
+    /// A conjunction with an `OR` among its children (`kind = 3 AND (account
+    /// = 7 OR account = 9)`, `kind IN (1, 4) AND ts < 50`), answered through
+    /// the `OR` where the estimates say that is shorter than the predicates
+    /// beside it. `None` leaves the conjunction to its predicates alone.
+    ///
+    /// Two ways, both supersets of the matches:
+    /// - a short `OR` of plain predicates is distributed: `P AND (a OR b)` is
+    ///   `(P AND a) OR (P AND b)`, and each branch then has every index to
+    ///   choose from, a composite one that needs both `P` and `a` included;
+    /// - any other `OR` is asked on its own, up to what the predicates are
+    ///   estimated to give, and stands in for them when it comes back shorter.
+    ///
+    /// An estimate decides only which lists are read: each is read in full.
+    fn eval_nested(
+        &self,
+        children: &[MaskExpr],
+        preds: &[&SargPredicate],
+        fields: &[SchemaField],
+        cap: usize,
+    ) -> Option<Vec<u64>> {
+        if !estimate::enabled() || children.len() == preds.len() {
+            return None;
+        }
+        let beside = self.estimate_conjunction(preds, fields);
+        // A handful of rows already: nothing an `OR` could save.
+        if beside.is_some_and(|rows| rows <= estimate::PROBE as u64) {
+            return None;
+        }
+        let nested = || children.iter().filter(|c| !matches!(c, MaskExpr::Pred(_)));
+        let mut held: Option<Vec<u64>> = None;
+        let mut keep = |found: Vec<u64>| {
+            if held.as_ref().is_none_or(|h| found.len() < h.len()) {
+                held = Some(found);
+            }
+        };
+        for child in nested() {
+            let MaskExpr::Or(branches) = child else { continue };
+            // Distributed, where every branch is plain and each one's
+            // estimate is known and their sum is under the predicates' own.
+            let merged: Option<Vec<Vec<&SargPredicate>>> = (branches.len() <= DISTRIBUTED_BRANCHES)
+                .then(|| {
+                    branches
+                        .iter()
+                        .map(|b| {
+                            let mut all: Vec<&SargPredicate> = match b {
+                                MaskExpr::Pred(p) => vec![p],
+                                MaskExpr::And(inner) => inner
+                                    .iter()
+                                    .map(|c| match c {
+                                        MaskExpr::Pred(p) => Some(p),
+                                        _ => None,
+                                    })
+                                    .collect::<Option<Vec<_>>>()?,
+                                _ => return None,
+                            };
+                            // The branch's own predicates first: where both
+                            // fix one column, the branch's value is the key.
+                            all.extend(preds.iter().copied());
+                            Some(all)
+                        })
+                        .collect()
+                })
+                .flatten();
+            if let Some(merged) = merged {
+                let total: Option<u64> = merged
+                    .iter()
+                    .map(|m| self.estimate_conjunction(m, fields))
+                    .try_fold(0u64, |sum, e| Some(sum.saturating_add(e?)));
+                if let Some(total) = total.filter(|t| beside.is_none_or(|rows| *t < rows) && *t <= cap as u64) {
+                    let mut out = Vec::with_capacity(total as usize);
+                    let all = merged.iter().all(|m| match self.eval_conjunction(m, fields, cap) {
+                        Some(found) => {
+                            out.extend(found);
+                            out.len() <= cap
+                        }
+                        None => false,
+                    });
+                    if all {
+                        estimate::DISTRIBUTED.fetch_add(1, Ordering::Relaxed);
+                        keep(out);
+                        continue;
+                    }
+                }
+            }
+            // On its own, and not past what the predicates would give.
+            let limit = beside.map_or(cap, |rows| cap.min(rows as usize));
+            if let Some(found) = self.eval(child, fields, limit) {
+                keep(found);
+            }
+        }
+        let mut held = held?;
+        // The predicates beside it are read as well only when they are not
+        // estimated far longer, and then both narrow.
+        let longer = |rows: u64| rows > (held.len() as u64).saturating_mul(5) / 4 + estimate::PROBE as u64;
+        if beside.is_none_or(|rows| !longer(rows))
+            && let Some(mut found) = self.eval_conjunction(preds, fields, cap)
+        {
+            found.sort_unstable();
+            found.dedup();
+            held.sort_unstable();
+            held.dedup();
+            return Some(intersect_sorted(&found, &held));
+        }
+        estimate::NESTED.fetch_add(1, Ordering::Relaxed);
+        Some(held)
     }
 
     /// The best index answer for a set of ANDed predicates.
@@ -1914,49 +2090,59 @@ impl TableIndexes {
         //    on the first `k`, and any bounds on column `k`, as one range
         //    scan. `cat = 5 AND price > 990` over `(cat, price)` reads the
         //    `cat = 5` keys above `990` and no others.
-        'index: for index in self.list.iter().filter(|i| i.method() == Method::BTree) {
-            let n = index.columns.len();
-            let mut prefix = Vec::new();
-            let mut k = 0;
-            while k < n {
-                let (wo, _) = &index.columns[k];
-                let Some(p) = eq_of(*wo) else { break };
-                let Some(ty) = self.type_of(fields, *wo) else { continue 'index };
-                if key::encode_ordered(&ty, &p.value, k + 1 == n, &mut prefix).is_none() {
-                    continue 'index;
-                }
-                k += 1;
-            }
-            // Every column fixed is a whole key, which step 1 asked.
-            if k == n {
+        //
+        //    Where there is a choice, each range is estimated first
+        //    (`estimate`) and they are read smallest estimate first, so the
+        //    first read is usually the answer; one estimated far above the
+        //    answer in hand is not read at all. An estimate only orders and
+        //    skips: every list kept was read in full from its index.
+        let plans = self.leading_ranges(preds, fields);
+        let estimates: Vec<Option<u64>> = if plans.len() > 1 || (best.is_some() && !plans.is_empty()) {
+            plans.iter().map(|plan| plan.estimate()).collect()
+        } else {
+            vec![None; plans.len()]
+        };
+        let mut order: Vec<usize> = (0..plans.len()).collect();
+        // Stable: ranges with no estimate keep their place, after the rest.
+        order.sort_by_key(|i| estimates[*i].unwrap_or(u64::MAX));
+        // The columns the answer in hand was read by, and the ranges not
+        // read into it, which step 4 may still narrow it by.
+        let mut best_columns: SmallVec<[u32; 4]> = match best_from {
+            Some(i) => keyed[i].0.columns.iter().map(|(wo, _)| *wo).collect(),
+            None => SmallVec::new(),
+        };
+        let mut unread: SmallVec<[usize; 4]> = SmallVec::new();
+        for i in order {
+            let plan = &plans[i];
+            // Not read when it is estimated longer than the answer in hand,
+            // by more than an estimate is off by: it would be read up to
+            // that answer's length and dropped.
+            if let (Some(estimate), Some(held)) = (estimates[i], best.as_ref())
+                && estimate > (held.len() as u64 + held.len() as u64 / 4).saturating_add(estimate::PROBE as u64)
+            {
+                estimate::SKIPPED.fetch_add(1, Ordering::Relaxed);
+                unread.push(i);
                 continue;
             }
-            let next = index.columns[k].0;
-            let on_next: Vec<&&SargPredicate> = preds.iter().filter(|p| p.write_order == next).collect();
-            if k == 0 && on_next.is_empty() {
-                continue;
-            }
-            let Some(ty) = self.type_of(fields, next) else { continue };
-            let whole_key = k + 1 == n;
-            let mut range = LeadingRange::within(prefix);
-            if on_next.iter().any(|p| range.narrow(&ty, p, whole_key).is_none()) {
-                continue;
-            }
-            let (lo, hi) = range.bounds();
+            let (lo, hi) = plan.range.bounds();
             let mut out = Vec::new();
             let limit = best.as_ref().map_or(cap, |b| b.len().saturating_sub(1));
-            if !index.lookup_range(lo, hi, &mut out, limit) {
+            if !plan.index.lookup_range(lo, hi, &mut out, limit) {
+                unread.push(i);
                 continue;
             }
-            index.append_unkeyed(&mut out);
+            plan.index.append_unkeyed(&mut out);
             if best.as_ref().is_none_or(|b| out.len() < b.len()) {
-                if index.path.is_some() {
+                if plan.index.path.is_some() {
                     PATH_LOOKUPS.fetch_add(1, Ordering::Relaxed);
                 } else {
                     count_key_lookup();
                 }
                 best = Some(out);
                 best_from = None;
+                best_columns = plan.columns.clone();
+            } else {
+                unread.push(i);
             }
         }
 
@@ -1990,7 +2176,179 @@ impl TableIndexes {
                 }
             }
         }
+
+        // 4. A range of another index, over a column the answer was not read
+        //    by, narrows it the same way: `account < 500 AND ts > 9000` reads
+        //    the shorter of the two ranges and keeps the slots the other
+        //    lists too. The other range is walked, not copied: each slot it
+        //    lists is looked for in the answer, so the cost is its entries,
+        //    about a twentieth of a row fetched each. Worth it only when
+        //    that range is short enough beside the answer and leaves most of
+        //    its index out, which is what its estimate says; without an
+        //    estimate it is not tried. Both lists are supersets of the
+        //    matches, so their intersection is one.
+        if let Some(found) = best.as_mut() {
+            let mut others: Vec<(u64, usize)> = unread
+                .iter()
+                .filter(|i| plans[**i].columns.iter().any(|wo| !best_columns.contains(wo)))
+                .filter_map(|i| Some((estimates[*i]?, *i)))
+                .collect();
+            others.sort_unstable();
+            let mut sorted = false;
+            for (estimate, i) in others {
+                let plan = &plans[i];
+                let held = found.len() as u64;
+                if held < estimate::PROBE as u64 || estimate > held.saturating_mul(8) {
+                    break;
+                }
+                // A range that lists most of its index keeps most of
+                // anything.
+                let Some(all) = plan.index.estimate_all() else { continue };
+                if estimate.saturating_mul(4) > all {
+                    continue;
+                }
+                if !sorted {
+                    found.sort_unstable();
+                    found.dedup();
+                    sorted = true;
+                }
+                let (lo, hi) = plan.range.bounds();
+                // Walked no further than twice its estimate and the cap:
+                // past that the estimate was wrong, and the answer stays.
+                let limit = (estimate as usize).saturating_mul(2).max(cap);
+                let Some(mut kept) = plan.index.listed_among(lo, hi, found, limit) else { continue };
+                kept.sort_unstable();
+                kept.dedup();
+                *found = kept;
+                estimate::INTERSECTED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         best
+    }
+
+    /// The ranges a conjunction makes of each in-memory or paged B-tree: its
+    /// leading columns fixed by equality and the next one bounded, in the
+    /// order the indexes are declared. An index every column of which is
+    /// fixed is a whole key, not a range, and is left out.
+    fn leading_ranges<'a>(&'a self, preds: &[&SargPredicate], fields: &[SchemaField]) -> Vec<RangePlan<'a>> {
+        let eq_of = |wo: u32| preds.iter().find(|p| p.write_order == wo && p.op == SargOp::Eq);
+        let mut plans = Vec::new();
+        'index: for index in self.list.iter().filter(|i| i.method() == Method::BTree) {
+            let n = index.columns.len();
+            let mut prefix = Vec::new();
+            let mut columns: SmallVec<[u32; 4]> = SmallVec::new();
+            let mut k = 0;
+            while k < n {
+                let (wo, _) = &index.columns[k];
+                let Some(p) = eq_of(*wo) else { break };
+                let Some(ty) = self.type_of(fields, *wo) else { continue 'index };
+                if key::encode_ordered(&ty, &p.value, k + 1 == n, &mut prefix).is_none() {
+                    continue 'index;
+                }
+                columns.push(*wo);
+                k += 1;
+            }
+            // Every column fixed is a whole key.
+            if k == n {
+                continue;
+            }
+            let next = index.columns[k].0;
+            let on_next: Vec<&&SargPredicate> = preds.iter().filter(|p| p.write_order == next).collect();
+            if k == 0 && on_next.is_empty() {
+                continue;
+            }
+            let Some(ty) = self.type_of(fields, next) else { continue };
+            let whole_key = k + 1 == n;
+            let mut range = LeadingRange::within(prefix);
+            if on_next.iter().any(|p| range.narrow(&ty, p, whole_key).is_none()) {
+                continue;
+            }
+            if !on_next.is_empty() {
+                columns.push(next);
+            }
+            plans.push(RangePlan { index, range, columns });
+        }
+        plans
+    }
+
+    /// About how many candidate slots the indexes would give for a set of
+    /// ANDed predicates: the least of what each whole key lists (counted)
+    /// and each range is estimated to. `None` when no index answers them or
+    /// none can say (see [`LiveIndex::estimate_range`]).
+    pub fn estimate_conjunction(&self, preds: &[&SargPredicate], fields: &[SchemaField]) -> Option<u64> {
+        if preds.is_empty() || !estimate::enabled() {
+            return None;
+        }
+        let eq_of = |wo: u32| preds.iter().find(|p| p.write_order == wo && p.op == SargOp::Eq);
+        let whole = self
+            .list
+            .iter()
+            .filter(|i| !i.is_paged() && i.columns.iter().all(|(wo, _)| eq_of(*wo).is_some()))
+            .filter_map(|index| {
+                let key = index.key_of_values(|wo| eq_of(wo).map(|p| p.value.as_slice()))?;
+                Some((index.listed_under(&key) + index.unkeyed.read().len()) as u64)
+            })
+            .min();
+        let ranged = self.leading_ranges(preds, fields).iter().filter_map(|plan| plan.estimate()).min();
+        match (whole, ranged) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// A sorted, distinct slot list, asked many times whether it holds a slot:
+/// as one bit per slot between its first and last when that is not much
+/// more than the list itself (a probe is then one load, where a search of
+/// ten thousand slots is fourteen that miss the cache), as the list
+/// otherwise.
+enum Among<'a> {
+    Bits { first: u64, words: Vec<u64> },
+    Sorted(&'a [u64]),
+}
+
+impl<'a> Among<'a> {
+    fn of(sorted: &'a [u64]) -> Among<'a> {
+        let (Some(first), Some(last)) = (sorted.first().copied(), sorted.last().copied()) else {
+            return Among::Sorted(sorted);
+        };
+        let words = ((last - first) / 64 + 1) as usize;
+        // A word per slot listed, at most sixteen times over.
+        if words > sorted.len().saturating_mul(16) {
+            return Among::Sorted(sorted);
+        }
+        let mut bits = vec![0u64; words];
+        for slot in sorted {
+            let at = slot - first;
+            bits[(at / 64) as usize] |= 1 << (at % 64);
+        }
+        Among::Bits { first, words: bits }
+    }
+
+    #[inline]
+    fn holds(&self, slot: u64) -> bool {
+        match self {
+            Among::Sorted(sorted) => sorted.binary_search(&slot).is_ok(),
+            Among::Bits { first, words } => slot
+                .checked_sub(*first)
+                .and_then(|at| words.get((at / 64) as usize).map(|word| word & (1 << (at % 64)) != 0))
+                .unwrap_or(false),
+        }
+    }
+}
+
+/// One B-tree's range for a conjunction ([`TableIndexes::leading_ranges`]).
+struct RangePlan<'a> {
+    index: &'a Arc<LiveIndex>,
+    range: LeadingRange,
+    /// The columns whose predicates made the range.
+    columns: SmallVec<[u32; 4]>,
+}
+
+impl RangePlan<'_> {
+    fn estimate(&self) -> Option<u64> {
+        let (lo, hi) = self.range.bounds();
+        self.index.estimate_range(lo, hi)
     }
 }
 

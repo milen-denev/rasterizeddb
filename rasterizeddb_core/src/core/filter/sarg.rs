@@ -89,6 +89,36 @@ impl MaskExpr {
         }
     }
 
+    /// How many predicates the tree holds: what evaluating it over a table
+    /// costs is in proportion.
+    pub fn leaves(&self) -> usize {
+        match self {
+            MaskExpr::All => 0,
+            MaskExpr::Pred(_) => 1,
+            MaskExpr::And(v) | MaskExpr::Or(v) => v.iter().map(|e| e.leaves()).sum(),
+        }
+    }
+
+    /// The one column this tree's predicates read, when it is predicates of
+    /// one column all of which must hold (a predicate, or an `AND` of them).
+    pub fn conjunction_on_one_column(&self) -> Option<u32> {
+        match self {
+            MaskExpr::Pred(p) => Some(p.write_order),
+            MaskExpr::And(v) => {
+                let mut column = None;
+                for e in v {
+                    let MaskExpr::Pred(p) = e else { return None };
+                    if column.is_some_and(|c| c != p.write_order) {
+                        return None;
+                    }
+                    column = Some(p.write_order);
+                }
+                column
+            }
+            _ => None,
+        }
+    }
+
     fn walk<'a>(&'a self, out: &mut Vec<&'a SargPredicate>) {
         match self {
             MaskExpr::All => {}

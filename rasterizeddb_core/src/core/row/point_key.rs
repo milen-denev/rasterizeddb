@@ -56,6 +56,12 @@ pub struct PointKey {
     pub levels: SmallVec<[(u32, DbType, SmallVec<[u8; 16]>); 3]>,
     /// Per key column, its name, checked against the live field.
     pub names: SmallVec<[Arc<str>; 3]>,
+    /// The clause is these equalities and nothing else: `k1 = v1 AND k2 = v2`
+    /// over the key's columns (`WhereTemplate::pins_exactly`). A row whose
+    /// key cells hold these bytes then matches the whole clause, so the rows
+    /// the key finds can be answered without the clause being read at all
+    /// (`Table::point_rows`). `false` says nothing: the clause is evaluated.
+    pub exact: bool,
 }
 
 tokio::task_local! {

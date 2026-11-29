@@ -9,6 +9,7 @@ pub mod math;
 pub mod row;
 pub mod row_pointer;
 pub mod schema;
+pub mod shaped;
 pub mod table;
 #[cfg(test)]
 mod write_path_tests;

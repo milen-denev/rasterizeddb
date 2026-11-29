@@ -119,6 +119,19 @@ pub trait StorageIO: Clone + Sync + Send + 'static {
         false
     }
 
+    /// Runs `read` over this storage's resident bytes (those a
+    /// [`Self::try_read_vectored_sync`] would copy from), so a reader that
+    /// writes what it reads somewhere else copies each byte once. `None`
+    /// when this storage has no such bytes to lend or `read` gives up.
+    ///
+    /// `read` may run more than once: a pass an in-place write overlapped is
+    /// discarded and repeated, so it must start over each time it is called
+    /// and leave nothing behind from an earlier call.
+    #[inline(always)]
+    fn try_with_resident(&self, _read: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        false
+    }
+
     /// [`Self::try_read_vectored_sync`] for a batch of rows' fixed-width
     /// cells. `rows` is each row's start (and its length, which this does
     /// not read); `cells` is each cell's offset within a row and its width.
