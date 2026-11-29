@@ -177,6 +177,15 @@ impl TenancyPolicy for StrictTenancy {
         self.directory.rewrite(sql)
     }
 
+    fn rewrite_finished(&self, ctx: &SessionContext<'_>, sql: &str, failed_at: Option<usize>) -> Vec<String> {
+        // Only a statement this policy rewrote got here, and only the
+        // operator's are rewritten.
+        if !self.is_process_admin(ctx) || !crate::tenants::Directory::is_tenant_statement(sql) {
+            return Vec::new();
+        }
+        self.directory.finished(sql, failed_at)
+    }
+
     fn is_process_admin(&self, ctx: &SessionContext<'_>) -> bool {
         ctx.superuser && ctx.database == self.operator_database
     }

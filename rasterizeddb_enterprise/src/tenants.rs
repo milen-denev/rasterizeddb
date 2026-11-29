@@ -56,6 +56,10 @@ pub struct Directory {
     pub(crate) permits: Permits,
     /// Approvals already used.
     spent: Spent,
+    /// The records `DROP TENANT` took out, by name, until its `DROP
+    /// DATABASE` has run: put back when it fails, so a database that is
+    /// still here keeps its limits and features.
+    dropping: std::sync::Mutex<BTreeMap<String, Tenant>>,
 }
 
 fn opt(v: Option<u64>) -> String {
@@ -110,6 +114,7 @@ impl Directory {
             defaults: std::sync::atomic::AtomicU32::new(crate::gate::ALL),
             permits: Permits::default(),
             spent,
+            dropping: std::sync::Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -468,15 +473,19 @@ impl Directory {
         let if_exists = up.get(2) == Some(&"IF") && up.get(3) == Some(&"EXISTS");
         let name = ident(words.get(if if_exists { 4 } else { 2 }).ok_or("DROP TENANT names no tenant")?)?;
         let mut tenants = self.tenants.write().unwrap();
-        if tenants.remove(&name).is_none() {
+        let Some(record) = tenants.remove(&name) else {
             return if if_exists {
                 Ok(vec![format!("SELECT 'tenant {name} does not exist, skipping' AS result")])
             } else {
                 Err(format!("tenant \"{name}\" does not exist"))
             };
+        };
+        if let Err(e) = self.save(&tenants) {
+            tenants.insert(name.clone(), record);
+            return Err(e);
         }
-        self.save(&tenants)?;
         self.note_overrides(&tenants);
+        self.dropping.lock().unwrap().insert(name.clone(), record);
         Ok(vec![format!("DROP DATABASE \"{name}\"")])
     }
 
@@ -544,6 +553,60 @@ impl Directory {
         }
         self.note_overrides(&tenants);
         Ok(vec![format!("CREATE BRANCH \"{dst}\" FROM \"{src}\"{point} WITHOUT BASE")])
+    }
+
+    /// The statements [`Directory::rewrite`] gave for `sql` have run, all
+    /// of them (`failed_at` `None`) or up to the one at `failed_at`, which
+    /// failed: takes back what the directory recorded for work that did not
+    /// happen, and returns statements undoing the steps that did.
+    ///
+    /// - `CREATE TENANT` (CREATE ROLE, CREATE DATABASE, DROP ROLE): no
+    ///   database when either of the first two failed, so no tenant; the
+    ///   role a CREATE ROLE made goes too. A failed CREATE ROLE made none
+    ///   (the role was already there, and is not this statement's to drop).
+    /// - `RESTORE TENANT` (CREATE BRANCH): no copy, no tenant.
+    /// - `DROP TENANT` (DROP DATABASE): the database is still here, so its
+    ///   record comes back.
+    pub fn finished(&self, sql: &str, failed_at: Option<usize>) -> Vec<String> {
+        let t = sql.trim().trim_end_matches(';').trim();
+        let up = t.to_ascii_uppercase();
+        let words: Vec<&str> = t.split_whitespace().collect();
+        let upw: Vec<&str> = up.split_whitespace().collect();
+        let name_at = |i: usize| words.get(i).and_then(|w| ident(w).ok());
+        match (upw.as_slice(), failed_at) {
+            (["DROP", "TENANT", ..], _) => {
+                let if_exists = upw.get(2) == Some(&"IF") && upw.get(3) == Some(&"EXISTS");
+                let Some(name) = name_at(if if_exists { 4 } else { 2 }) else { return Vec::new() };
+                let record = self.dropping.lock().unwrap().remove(&name);
+                if let (Some(record), Some(0)) = (record, failed_at) {
+                    let mut tenants = self.tenants.write().unwrap();
+                    // A CREATE TENANT of the name in between made its own.
+                    if !tenants.contains_key(&name) {
+                        tenants.insert(name.clone(), record);
+                        if let Err(e) = self.save(&tenants) {
+                            log::error!("DROP TENANT {name} failed and its record could not be put back: {e}");
+                        }
+                        self.note_overrides(&tenants);
+                    }
+                }
+                Vec::new()
+            }
+            (["CREATE", "TENANT", ..], Some(i @ (0 | 1))) => {
+                let (Some(name), Some(owner)) = (name_at(2), name_at(4)) else { return Vec::new() };
+                if let Err(e) = self.forget(&name) {
+                    log::error!("CREATE TENANT {name} failed and its record could not be taken out: {e}");
+                }
+                if i == 1 { vec![format!("DROP ROLE IF EXISTS \"{owner}\"")] } else { Vec::new() }
+            }
+            (["RESTORE", "TENANT", ..], Some(0)) => {
+                let Some(dst) = name_at(4) else { return Vec::new() };
+                if let Err(e) = self.forget(&dst) {
+                    log::error!("RESTORE TENANT … AS {dst} failed and its record could not be taken out: {e}");
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Takes `name` out of the directory alone, its database left: what a
@@ -836,7 +899,7 @@ fn duration_ms(v: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gate::{ALL, BRANCHING, KV, ROLES};
+    use crate::gate::{ALL, BACKUP, BRANCHING, KV, ROLES};
 
     fn dir() -> (tempfile::TempDir, Directory) {
         let t = tempfile::tempdir().unwrap();
@@ -884,6 +947,49 @@ mod tests {
         let d = Directory::open(Some(p)).unwrap();
         assert_eq!(d.limits("acme").unwrap().max_connections, Some(50));
         assert_eq!(d.features("acme"), Overrides::default());
+    }
+
+    #[test]
+    fn a_tenant_statement_whose_database_work_failed_is_taken_back() {
+        let (t, d) = dir();
+        let tenants = |d: &Directory| d.tenants.read().unwrap().keys().cloned().collect::<Vec<_>>();
+        // CREATE ROLE failed (the role was there): no tenant, and the role
+        // stays, not this statement's.
+        let sql = "CREATE TENANT a OWNER taken PASSWORD 'p'";
+        d.rewrite(sql).unwrap().unwrap();
+        assert!(d.finished(sql, Some(0)).is_empty());
+        // CREATE DATABASE failed: no tenant, the role it made is dropped.
+        let sql = "CREATE TENANT b OWNER b_admin PASSWORD 'p'";
+        d.rewrite(sql).unwrap().unwrap();
+        assert_eq!(d.finished(sql, Some(1)), vec!["DROP ROLE IF EXISTS \"b_admin\"".to_string()]);
+        // The last step (DROP ROLE) failed: the database is made, kept.
+        let sql = "CREATE TENANT c OWNER c_admin PASSWORD 'p' FEATURES (backup = on)";
+        d.rewrite(sql).unwrap().unwrap();
+        assert!(d.finished(sql, Some(2)).is_empty());
+        assert_eq!(tenants(&d), vec!["c"]);
+        // A refused restore leaves no copy behind; a made one stays.
+        let sql = "RESTORE TENANT c AS c_r AT '2026-11-28T10:00:00Z'";
+        d.rewrite(sql).unwrap().unwrap();
+        d.finished(sql, Some(0));
+        assert_eq!(tenants(&d), vec!["c"], "the name is free again");
+        d.rewrite(sql).unwrap().unwrap();
+        d.finished(sql, None);
+        assert_eq!(tenants(&d), vec!["c", "c_r"]);
+        // A DROP DATABASE that failed puts the record back, limits and all.
+        let sql = "DROP TENANT c";
+        d.rewrite(sql).unwrap().unwrap();
+        assert_eq!(tenants(&d), vec!["c_r"]);
+        d.finished(sql, Some(0));
+        assert_eq!(tenants(&d), vec!["c", "c_r"]);
+        assert!(d.features("c").apply(0) & BACKUP != 0, "with its features");
+        // A drop that worked is gone for good, and forgets what it held.
+        d.rewrite(sql).unwrap().unwrap();
+        d.finished(sql, None);
+        d.finished(sql, Some(0));
+        assert_eq!(tenants(&d), vec!["c_r"]);
+        assert!(d.dropping.lock().unwrap().is_empty());
+        let again = Directory::open(Some(t.path().join("tenants"))).unwrap();
+        assert_eq!(tenants(&again), vec!["c_r"], "what was taken back is saved");
     }
 
     #[test]

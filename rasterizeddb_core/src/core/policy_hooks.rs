@@ -85,6 +85,17 @@ pub trait TenancyPolicy: Send + Sync + 'static {
         None
     }
 
+    /// The statements [`TenancyPolicy::rewrite_statement`] gave for `sql`
+    /// have run: all of them (`failed_at` `None`), or up to the one at
+    /// `failed_at`, which failed (the rest did not run). What the policy
+    /// recorded before they ran is its to keep or take back: a tenant whose
+    /// database was never made must not stay in its directory. Returns
+    /// statements that undo what the ones before `failed_at` did, run as
+    /// the session with their output discarded.
+    fn rewrite_finished(&self, _ctx: &SessionContext<'_>, _sql: &str, _failed_at: Option<usize>) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Whether the role is a process administrator: may administer the
     /// whole server, not only its own database. Today every superuser is;
     /// the roles plan's R1 `PROCESS ADMIN` attribute narrows it, and strict

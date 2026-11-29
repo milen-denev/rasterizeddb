@@ -10156,19 +10156,46 @@ where
                 return Ok(());
             }
             Some(Ok(statements)) => {
-                for s in statements {
+                // The first failure ends the run, in a block or not: the
+                // statements are steps of one (CREATE ROLE, CREATE DATABASE,
+                // DROP ROLE), and a step after a failed one acts on the
+                // wrong thing (a DROP ROLE of a role CREATE ROLE found
+                // already there).
+                let mut failed_at = None;
+                for (i, s) in statements.iter().enumerate() {
                     Box::pin(execute_single_statement_unscoped(
                         database,
                         state,
                         stream,
-                        &s,
+                        s,
                         result_formats,
                         omit_description,
                     ))
                     .await?;
-                    if state.transaction.as_ref().is_some_and(|t| t.failed) {
+                    if state.statement_failed || state.transaction.as_ref().is_some_and(|t| t.failed) {
+                        failed_at = Some(i);
                         break;
                     }
+                }
+                let (role, db) = (state.principal.name.clone(), database.name.clone());
+                let ctx = crate::core::policy_hooks::SessionContext {
+                    role: &role,
+                    database: &db,
+                    protocol: "pgwire",
+                    superuser: state.principal.superuser,
+                };
+                let undo = crate::core::policy_hooks::tenancy().rewrite_finished(&ctx, stmt, failed_at);
+                if !undo.is_empty() {
+                    // The client has its failure: the undo's own outcome
+                    // goes to the log, and the failure stays the statement's.
+                    let kept = (state.statement_failed, state.statement_error.take(), state.error_in_batch);
+                    for u in &undo {
+                        match Box::pin(view_statements::run_internal(database, state, u)).await? {
+                            Ok(_) => {}
+                            Err(e) => log::warn!("undoing a failed tenant statement: {u}: {e}"),
+                        }
+                    }
+                    (state.statement_failed, state.statement_error, state.error_in_batch) = kept;
                 }
                 return Ok(());
             }
