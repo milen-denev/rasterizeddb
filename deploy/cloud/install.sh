@@ -48,6 +48,7 @@ bundle=""
 start=1
 force_config=0
 private_addr=""
+ledger_bucket=""
 s3_endpoint="" s3_bucket="" s3_region="us-east-1" s3_ak="" s3_sk="" s3_path_style=0
 snapshot_secs=21600 wal_flush_secs=60 retain=14
 public_cert="" public_key=""
@@ -62,6 +63,7 @@ while [ $# -gt 0 ]; do
     --private-addr) private_addr=$2; shift 2 ;;
     --s3-endpoint) s3_endpoint=$2; shift 2 ;;
     --s3-bucket) s3_bucket=$2; shift 2 ;;
+    --ledger-bucket) ledger_bucket=$2; shift 2 ;;
     --s3-region) s3_region=$2; shift 2 ;;
     --s3-access-key-file) s3_ak=$2; shift 2 ;;
     --s3-secret-key-file) s3_sk=$2; shift 2 ;;
@@ -106,6 +108,11 @@ install -m 0755 "$kit/scripts/$role.sh" "$lib/$role.sh"
 install -m 0644 "$bundle/ca.pem" "$etc/tls/ca.pem"
 install -m 0644 "$bundle/cluster.map" "$etc/cluster.map"
 if [ "$role" = shard ]; then
+  # The ledger chains, on the root disk: never the device the data is on
+  # (the data volume is mounted at /var/lib/rasterizeddb), so one failure or
+  # one attacker cannot take both.
+  install -d -m 0700 "$R/var/lib/rasterizeddb-ledger"
+  owner "$R/var/lib/rasterizeddb-ledger"
   id=$(basename "$(ls "$bundle"/shard*.pem | head -1)" .pem); id=${id#shard}
   [ -n "$id" ] || die "$bundle holds no shard<N>.pem"
   install -m 0644 "$bundle/shard$id.pem" "$etc/tls/shard$id.pem"
@@ -140,6 +147,8 @@ S3_SNAPSHOT_SECS=$snapshot_secs
 S3_WAL_FLUSH_SECS=$wal_flush_secs
 S3_RETAIN=$retain
 S3_PATH_STYLE=$s3_path_style
+# The Object Lock bucket the ledger chains are anchored to (empty: none).
+LEDGER_BUCKET=$ledger_bucket
 EOF
 else
   install -m 0644 "$bundle/gateway.pem" "$etc/tls/gateway.pem"

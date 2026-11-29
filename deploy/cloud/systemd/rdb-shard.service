@@ -24,6 +24,9 @@ UMask=0077
 
 # The service writes its data directory and nothing else.
 ReadWritePaths=/var/lib/rasterizeddb
+# The ledger chains, on the root disk (not the data volume). "-": a host
+# installed before it existed still starts.
+ReadWritePaths=-/var/lib/rasterizeddb-ledger
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

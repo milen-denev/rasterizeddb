@@ -143,6 +143,25 @@ if [ -n "$bare" ] && [ "${SHARD_BROKER:-1}" = 1 ]; then
   fi
 fi
 
+# The ledger, hardened and ready to use (CREATE LEDGER TABLE, vaults):
+#  - its hash chains on the root disk, never the device the data is on;
+#  - every chain head anchored to the deployment's own Object Lock bucket
+#    (<machine>-ledger, made with the deployment): an anchor cannot be
+#    rewritten or deleted before its lock ends, by anyone, so a rollback of
+#    the whole server shows. Anchored within a minute of a write; a ledger
+#    write is refused while anchoring fails (fail closed).
+# LEDGER_BUCKET (shard.env, written once the bucket exists) names it;
+# without it nothing is anchored. LEDGER_ANCHORS=0 turns anchoring off.
+if [ -d /var/lib/rasterizeddb-ledger ] && [ -w /var/lib/rasterizeddb-ledger ]; then
+  export RDB_LEDGER_DIR=/var/lib/rasterizeddb-ledger
+fi
+ledger_bucket=${LEDGER_BUCKET:-}
+if [ "${LEDGER_ANCHORS:-1}" = 1 ] && [ -n "$ledger_bucket" ] && [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${S3_ENDPOINT:-}" ]; then
+  export RDB_LEDGER_ANCHORS="s3://$ledger_bucket/shard$SHARD_ID"
+  export RDB_LEDGER_S3_ENDPOINT="$S3_ENDPOINT" AWS_REGION="${S3_REGION:-us-east-1}"
+  export RDB_LEDGER_ANCHOR_LOCK_DAYS="${LEDGER_LOCK_DAYS:-400}"
+fi
+
 exec rasterizeddb_core_enterprise \
   --enterprise-config "${ENTERPRISE_CONFIG:-/etc/rdb-cloud/shard.conf}" \
   --location "$D/data" \
