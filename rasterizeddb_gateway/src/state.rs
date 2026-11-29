@@ -81,13 +81,38 @@ impl MapHolder {
     }
 
     fn persist(&self) {
-        if let Some(f) = &self.epoch_file {
-            let tmp = format!("{f}.tmp");
-            if std::fs::write(&tmp, format!("{}\n", self.epoch())).is_ok() {
-                let _ = std::fs::rename(&tmp, f);
-            }
+        if let Some(f) = &self.epoch_file
+            && let Err(e) = write_atomic(f, format!("{}\n", self.epoch()).as_bytes())
+        {
+            log::warn!("{f}: {e}");
         }
     }
+}
+
+/// Writes `bytes` to `path` so a crash leaves the old file or the new one,
+/// never a part of either: a temporary file of this process and write
+/// alone (two writers never share one), synced, renamed over `path`, and
+/// the directory synced so the rename itself survives a power loss.
+pub fn write_atomic(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = format!("{path}.tmp.{}.{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    let written = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return written;
+    }
+    #[cfg(unix)]
+    {
+        let dir = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// One cached route template.
@@ -309,5 +334,25 @@ impl Shared {
 
     pub fn note_schema_epoch(&self, e: u64) {
         self.schema_epoch.fetch_max(e, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn write_atomic_replaces_whole_and_leaves_no_temporary() {
+        let dir = std::env::temp_dir().join(format!("rdb-gw-write-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cluster.map");
+        let p = path.to_str().unwrap();
+        super::write_atomic(p, b"epoch 1\n").unwrap();
+        super::write_atomic(p, b"epoch 2\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"epoch 2\n");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("cluster.map")], "no temporary left behind");
+        // A write that cannot happen leaves the file as it was.
+        assert!(super::write_atomic(dir.join("missing/x").to_str().unwrap(), b"y").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"epoch 2\n");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

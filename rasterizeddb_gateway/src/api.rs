@@ -668,8 +668,9 @@ async fn edit_map(ctx: &ApiContext, edit: impl Fn(&ShardMap) -> Result<ShardMap,
         return (502, json!({ "error": "the map was not installed on every shard: run the edit again", "epoch": next.epoch(), "installed": installed, "failed": failed }));
     }
     if let Some(path) = &cfg.map_file {
-        let tmp = format!("{path}.tmp");
-        if let Err(e) = std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, path)) {
+        let (p, bytes) = (path.clone(), text.clone().into_bytes());
+        let wrote = tokio::task::spawn_blocking(move || crate::state::write_atomic(&p, &bytes)).await.unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        if let Err(e) = wrote {
             return (500, json!({ "error": format!("the shards are at epoch {}, but {path} was not written: {e}", next.epoch()) }));
         }
     }
@@ -829,8 +830,11 @@ async fn refresh_map_from(shared: &Shared, client: &rastcp::mux::MuxClient) -> R
     if shared.map.install(next)? {
         log::info!("map epoch {} fetched from a shard by the status poll", shared.map.epoch());
         if let Some(path) = &shared.cfg.map_file {
-            let tmp = format!("{path}.tmp");
-            std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| format!("{path}: {e}"))?;
+            let (p, bytes) = (path.clone(), text.into_bytes());
+            tokio::task::spawn_blocking(move || crate::state::write_atomic(&p, &bytes))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("{path}: {e}"))?;
         }
     }
     Ok(())
