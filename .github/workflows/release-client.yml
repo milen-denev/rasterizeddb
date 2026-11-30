@@ -60,7 +60,7 @@ jobs:
       - name: Test
         run: >
           cargo test --locked --target ${{ matrix.target }}
-          -p rastcp -p rasterizeddb_client_derive -p rasterizeddb_client ${{ matrix.features || '--all-features' }}
+          -p rastcp -p rasterizeddb_client_derive -p rasterizeddb_client -p rasterizeddb_client_enterprise ${{ matrix.features || '--all-features' }}
       - name: Live tests against this tree's server (unix only)
         if: runner.os == 'Linux'
         shell: bash
@@ -81,19 +81,20 @@ jobs:
 
       - name: The tag matches the crate versions
         if: github.event_name == 'push'
-        run: bash .github/scripts/check-version.sh client-v rasterizeddb_client rasterizeddb_client_derive
+        run: bash .github/scripts/check-version.sh client-v rasterizeddb_client rasterizeddb_client_derive rasterizeddb_client_enterprise
 
       - name: Publish (dry run)
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
         run: >
           cargo package --locked
           -p rastcp -p rasterizeddb_mq -p rasterizeddb_router -p rasterizeddb_client_derive -p rasterizeddb_client
+          -p rasterizeddb_client_enterprise
 
       - name: Publish to crates.io
         if: github.event_name == 'push' || !inputs.dry_run
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: bash .github/scripts/publish-crates.sh rastcp rasterizeddb_mq rasterizeddb_router rasterizeddb_client_derive rasterizeddb_client
+        run: bash .github/scripts/publish-crates.sh rastcp rasterizeddb_mq rasterizeddb_router rasterizeddb_client_derive rasterizeddb_client rasterizeddb_client_enterprise
 
       - name: GitHub release
         if: github.event_name == 'push'
@@ -107,6 +108,7 @@ jobs:
             - [`rasterizeddb_client`](https://crates.io/crates/rasterizeddb_client) - client, ORM, migrations, key/value API ([docs](https://docs.rs/rasterizeddb_client))
             - [`rasterizeddb_client_derive`](https://crates.io/crates/rasterizeddb_client_derive) - `#[derive(Model, FromRow, SqlEnum)]`
             - [`rastcp`](https://crates.io/crates/rastcp) - the transport both client and server use
+            - [`rasterizeddb_client_enterprise`](https://crates.io/crates/rasterizeddb_client_enterprise) - secret vaults and ledger tables over the client, under the RasterizedDB Enterprise License
 
             ```toml
             [dependencies]
