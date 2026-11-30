@@ -108,9 +108,11 @@ fn sha256(b: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(b).into()
 }
 
-/// The store's password off unix: `<dir>.login`, made on first use.
+/// An embedded store's password off unix: `<dir>.login`, made on first use.
+/// The gateway's configuration store and the enterprise statistics history
+/// both take it.
 #[cfg(not(unix))]
-fn store_password(dir: &std::path::Path) -> Result<String, String> {
+pub fn store_password(dir: &std::path::Path) -> Result<String, String> {
     let path = dir.with_extension("login");
     match std::fs::read_to_string(&path) {
         Ok(p) if !p.trim().is_empty() => return Ok(p.trim().to_string()),
@@ -1123,7 +1125,7 @@ mod firewall_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_firewall_api_stores_validates_and_reloads() {
         let _turn = crate::ENGINE_TEST.lock().await;
-        let db = rasterizeddb_embedded::Builder::in_memory().low_memory().start().await.unwrap();
+        let db = rasterizeddb_embedded::Builder::in_memory().low_memory().allow_unauthenticated_loopback(true).start().await.unwrap();
         let store = db.connect().await.unwrap();
         store.run(crate::firewall::TABLE).await.unwrap();
         let ctx = ApiContext { shared: Arc::new(crate::probe_shared(crate::config::Config::default())), store: Arc::new(store) };
@@ -1216,7 +1218,7 @@ mod forward_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_forwards_api_takes_stores_and_restores_the_tls_mode() {
         let _turn = crate::ENGINE_TEST.lock().await;
-        let db = rasterizeddb_embedded::Builder::in_memory().low_memory().start().await.unwrap();
+        let db = rasterizeddb_embedded::Builder::in_memory().low_memory().allow_unauthenticated_loopback(true).start().await.unwrap();
         let store = Arc::new(db.connect().await.unwrap());
         // A loopback address of this test's own: a forward's target port is
         // one of the real ones, which something else may hold on 127.0.0.1.

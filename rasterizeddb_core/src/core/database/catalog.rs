@@ -1075,7 +1075,9 @@ fn resume_stream_marks(root: &std::path::Path, name: &str, dir: &std::path::Path
         let current = std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
         if value > current {
             std::fs::write(&path, value.to_string())?;
-            std::fs::File::open(&path)?.sync_all()?;
+            // Not `File::open(..)?.sync_all()`: Windows refuses to flush a
+            // read-only handle, and re-creating a dropped database failed.
+            crate::core::sync_path::sync_file(&path)?;
         }
     }
     crate::core::wal::sync_parent_dir(&dir.join(crate::core::wal::DEFAULT_WAL_NAME))?;

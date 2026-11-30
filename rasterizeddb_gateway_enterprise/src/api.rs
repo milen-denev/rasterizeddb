@@ -1405,7 +1405,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn store_ledger_adds_to_its_rows_and_compression_reads_back() {
         use crate::traffic::{Counts, Ledger};
-        let db = rasterizeddb_embedded::Builder::in_memory().low_memory().start().await.unwrap();
+        let db = rasterizeddb_embedded::Builder::in_memory().low_memory().allow_unauthenticated_loopback(true).start().await.unwrap();
         let store = db.connect().await.unwrap();
         store.run(crate::traffic::TRAFFIC_TABLE).await.unwrap();
         store.run(COMPRESSION_TABLE).await.unwrap();

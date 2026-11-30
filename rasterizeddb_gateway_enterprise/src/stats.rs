@@ -508,7 +508,18 @@ impl History {
                 };
                 rt.block_on(async move {
                     // Low-memory mode, always: it keeps a few rows a minute.
-                    let db = match rasterizeddb_embedded::Builder::open(&dir).low_memory().start().await {
+                    let builder = rasterizeddb_embedded::Builder::open(&dir).low_memory();
+                    // Off unix its endpoint is a loopback TCP port, which
+                    // takes a login (as the configuration store's).
+                    #[cfg(not(unix))]
+                    let builder = match rasterizeddb_gateway::api::store_password(&dir) {
+                        Ok(p) => builder.password("gateway", p),
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let db = match builder.start().await {
                         Ok(db) => db,
                         Err(e) => {
                             let _ = ready_tx.send(Err(format!("{}: {e}", dir.display())));

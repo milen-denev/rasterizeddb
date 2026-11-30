@@ -1107,6 +1107,18 @@ async fn index_choice_by_estimate_changes_no_answer() {
     run(&mut conn, "DELETE FROM ev WHERE id % 53 = 0").await;
     run(&mut conn, "UPDATE ev SET account = account + 1 WHERE id % 41 = 0").await;
     run(&mut conn, "UPDATE ev SET amount = amount + 1 WHERE id % 17 = 0").await;
+    // The indexes are built (and rebuilt after writes) in the background:
+    // until they are ready a statement is answered by a scan, the same rows
+    // and no decision to count. On a two-core runner the first statement
+    // came before them, and "did not narrow" (seen on CI, 2026-11-30).
+    {
+        let t = server.database().table_for_tests("ev").expect("the table");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !t.filters_ready().unwrap() || t.indexes().unwrap().is_some_and(|ix| !ix.is_ready()) {
+            assert!(std::time::Instant::now() < deadline, "the filter or the indexes never became ready");
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    }
 
     // Each statement under the three plans.
     async fn three_ways(conn: &mut PgConnection, sql: &str) -> Vec<String> {
