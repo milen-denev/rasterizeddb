@@ -3223,3 +3223,38 @@ async fn tiberius_a_value_saying_similar_keeps_the_session() {
     let r = batch(&mut c, "SELECT COUNT(*) FROM [dbo].[DenevCloud.Core.Redox.Files] WHERE FileName LIKE '%Similar%'").await.unwrap();
     assert_eq!(int(&r[0]), [52]);
 }
+
+/// DATEPART of the millisecond and the microsecond, over columns that keep
+/// no seventh digit and over a value with no table: they were sent one `)`
+/// short, and the engine took the statement's FROM for part of the
+/// expression ("column … does not exist").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_datepart_within_the_second() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE [Dp] ([Id] int PRIMARY KEY, [A] datetime2(3) NOT NULL, [B] datetime NOT NULL, [C] datetime2(6) NOT NULL); \
+         INSERT INTO [Dp] VALUES (1, '2026-03-23 15:03:07.123', '2026-03-23 15:03:07.123', '2026-03-23 15:03:07.123456')",
+    )
+    .await
+    .unwrap();
+    let r = batch(
+        &mut c,
+        "SELECT DATEPART(millisecond, [A]), DATEPART(microsecond, [A]), DATEPART(ms, [B]), DATEPART(mcs, [C]), DATEPART(second, [C]) FROM [Dp] WHERE [Id] = 1; \
+         SELECT DATENAME(millisecond, [A]) FROM [Dp]; \
+         SELECT [Id] FROM [Dp] WHERE DATEPART(millisecond, [A]) = 123; \
+         SELECT DATEPART(millisecond, CAST('2026-01-01 10:00:00.456' AS datetime2(3)))",
+    )
+    .await
+    .unwrap();
+    let row = &r[0][0];
+    assert_eq!(row.get::<i32, _>(0), Some(123));
+    assert_eq!(row.get::<i32, _>(1), Some(123_000));
+    assert_eq!(row.get::<i32, _>(2), Some(123));
+    assert_eq!(row.get::<i32, _>(3), Some(123_456));
+    assert_eq!(row.get::<i32, _>(4), Some(7));
+    assert_eq!(texts(&r[1]), [Some("123".to_string())]);
+    assert_eq!(int(&r[2]), [1]);
+    assert_eq!(int(&r[3]), [456]);
+}

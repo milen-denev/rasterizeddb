@@ -45,6 +45,13 @@ pub(crate) fn parse(stmt: &str) -> Option<Result<NoFrom, String>> {
     if !head.eq_ignore_ascii_case("SELECT") || !body[6..].starts_with(char::is_whitespace) {
         return None;
     }
+    // A parenthesis left open hides the clauses after it from the search
+    // below: `SELECT ((f(c)) FROM t` was taken for a SELECT with no FROM,
+    // and its column reported as one that does not exist. PostgreSQL's
+    // answer is a syntax error.
+    if !parentheses_close(body) {
+        return Some(Err("syntax error at end of input: a parenthesis is not closed".to_string()));
+    }
     if find_keyword(body, "FROM", 6).is_some() || FOREIGN.iter().any(|k| find_keyword(body, k, 6).is_some()) {
         return None;
     }
@@ -144,6 +151,28 @@ fn build(list: &str, condition: Option<&str>, limit: Option<&str>, offset: Optio
         }
     }
     Ok(NoFrom { items, emits })
+}
+
+/// Whether every `(` outside quotes is closed, and no `)` comes first.
+fn parentheses_close(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'\'' | b'"') => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, q);
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+    depth == 0
 }
 
 /// An unknown name in a `SELECT` with no `FROM` is a column that does not
@@ -303,5 +332,22 @@ fn sleep_call(e: &Expr) -> Option<(crate::core::rql::pg_functions::PgFunc, &Expr
             args.first().map(|a| (*f, a))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_open_parenthesis_is_a_syntax_error_not_a_missing_from() {
+        let e = parse("SELECT ((floor(extract(microseconds from ((f(c, 0))::timestamp)))::bigint % 1000)::int FROM p").unwrap().err().unwrap();
+        assert!(e.starts_with("syntax error"), "{e}");
+        assert!(parse("SELECT (1)) FROM p").unwrap().is_err());
+        // Balanced: a FROM is found, and this is not the no-FROM shape.
+        assert!(parse("SELECT ((floor(extract(microseconds from ((f(c, 0))::timestamp))))::bigint % 1000)::int FROM p").is_none());
+        // Parentheses in a string are text.
+        assert!(parse("SELECT '(' AS a").unwrap().is_ok());
+        assert!(parentheses_close("SELECT f('))', \"a(\")"));
     }
 }

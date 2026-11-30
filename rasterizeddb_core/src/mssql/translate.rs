@@ -1836,8 +1836,12 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             out.extend(wrap(ts));
             out.push(Token::raw(match field {
                 "dow" => "))::int + 1)",
-                "milliseconds" => "))::bigint % 1000)::int",
-                "microseconds" => "))::bigint % 1000000)::int",
+                // `((floor(extract(…)))::bigint % 1000)::int`: with the `(`
+                // put in front below. One `)` short, the statement's own
+                // FROM sat inside an open parenthesis, and the engine took
+                // it for a SELECT without FROM ("column … does not exist").
+                "milliseconds" => ")))::bigint % 1000)::int",
+                "microseconds" => ")))::bigint % 1000000)::int",
                 _ => "))::int)",
             }));
             if matches!(field, "milliseconds" | "microseconds") {
@@ -4573,9 +4577,7 @@ fn tick_pass(rest: Vec<Token>, ticks: &TickScope, cx: &mut Cx) -> Result<Vec<Tok
             // `DATEPART(nanosecond | microsecond | millisecond, c)`: within the
             // second, from the microsecond the value is in, the 100 ns digit
             // added for nanoseconds (SQL Server's answer is a multiple of
-            // 100). Written out here: the general DATEPART's
-            // `(…::timestamp)::bigint % 1000000` over this column's floor
-            // was refused by the engine ("column … does not exist").
+            // 100). Written out here, from the floor and the digit.
             "DATEPART"
                 if matches!(first_arg.as_str(), "NANOSECOND" | "NS" | "MICROSECOND" | "MCS" | "MILLISECOND" | "MS")
                     && rest.get(end).is_some_and(|t| t.is_op(")")) =>
@@ -6941,6 +6943,22 @@ mod tests {
         let f = translate(sql, tokens, e).unwrap();
         // Its statements, then the front end's own on its catalogue.
         f.statements.into_iter().chain(f.system).collect::<Vec<_>>().join("; ")
+    }
+
+    /// DATEPART of a part within the second keeps its parentheses whole:
+    /// one short, the statement's FROM was read as inside an expression.
+    #[test]
+    fn datepart_within_the_second_is_balanced() {
+        let e = env();
+        for part in ["millisecond", "ms", "microsecond", "mcs", "second", "weekday", "year"] {
+            for name in ["DATEPART", "DATENAME"] {
+                let sql = tr(&e, &format!("SELECT {name}({part}, a) FROM t"));
+                let (open, close) = (sql.matches('(').count(), sql.matches(')').count());
+                assert_eq!(open, close, "{part}: {sql}");
+                assert!(sql.ends_with("FROM t"), "{sql}");
+            }
+        }
+        assert!(tr(&e, "SELECT DATEPART(ms, a) FROM t").contains("% 1000)::int"));
     }
 
     /// A vault or ledger statement from SqlClient reaches the engine as
