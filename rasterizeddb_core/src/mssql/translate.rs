@@ -2019,7 +2019,14 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                 .collect();
             vec![Token::raw(format!("CAST(CASE ({id}){arms} END AS text)"))]
         }
-        "DB_NAME" => vec![literal_str(cx.env.database_name())],
+        // As DB_ID() and sys.databases name it: the server's default
+        // database is `master` (id 1) there, so `WHERE name = DB_NAME()`
+        // found no row in it.
+        "DB_NAME" => {
+            let current = cx.env.database_name();
+            let shown = if database_id(current, cx.env.default_database().as_deref()) == 1 { "master" } else { current };
+            vec![literal_str(shown)]
+        }
         "DB_ID" if !inner.is_empty() => {
             let name = render_text(&rewrite_expr(inner.to_vec(), cx)?);
             let arms: String = database_ids(cx.env)
@@ -2289,10 +2296,21 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
         ("sys", "schemas") => "(SELECT * FROM (VALUES ('dbo', 1, 1), ('sys', 4, 4), ('INFORMATION_SCHEMA', 3, 4)) AS v(name, schema_id, principal_id))".into(),
         ("sys", "databases") => {
             let mut rows = Vec::new();
+            // Readers take a snapshot and never wait for writers: what SQL
+            // Server calls READ_COMMITTED_SNAPSHOT and snapshot isolation,
+            // both on (Gitea reads the first and turns it on when it is off).
             for (name, id) in database_ids(cx.env) {
-                rows.push(format!("({}, {id}, 'Latin1_General_BIN2', 0, 'ONLINE', 160)", sql_str(&name)));
+                rows.push(format!(
+                    "({}, {id}, 'Latin1_General_BIN2', 0, 'ONLINE', 160, true, 1, 'ON', 'FULL', 'MULTI_USER', false, false, 0)",
+                    sql_str(&name)
+                ));
             }
-            format!("(SELECT * FROM (VALUES {}) AS v(name, database_id, collation_name, state, state_desc, compatibility_level))", rows.join(", "))
+            format!(
+                "(SELECT * FROM (VALUES {}) AS v(name, database_id, collation_name, state, state_desc, compatibility_level, \
+                 is_read_committed_snapshot_on, snapshot_isolation_state, snapshot_isolation_state_desc, recovery_model_desc, \
+                 user_access_desc, is_auto_close_on, is_read_only, containment))",
+                rows.join(", ")
+            )
         }
         ("sys", "columns") | ("sys", "all_columns") => {
             let cols = ["object_id", "name", "column_id", "system_type_id", "user_type_id", "max_length", "precision", "scale", "is_nullable", "is_identity", "is_computed"];

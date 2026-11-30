@@ -3276,6 +3276,15 @@ async fn tiberius_catalogue_joins_on_an_empty_database() {
                    WHERE s.name = (SELECT 'dbo') AND i.is_primary_key = 0 order by t.name, i.name";
     let r = batch(&mut c, umbraco).await.expect("on an empty database");
     assert!(r[0].is_empty());
+    // Gitea's start: whether readers wait for writers (they never do here).
+    // In the server's default database, which SQL Server's views call
+    // `master`: DB_NAME() agrees with DB_ID() and sys.databases.
+    let r = batch(&mut c, "SELECT DB_NAME(), DB_ID(), DB_NAME(DB_ID())").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>(0), Some("master"));
+    assert_eq!(r[0][0].get::<&str, _>(2), Some("master"));
+    let r = batch(&mut c, "SELECT is_read_committed_snapshot_on, snapshot_isolation_state FROM sys.databases WHERE name = DB_NAME()").await.unwrap();
+    assert_eq!(r[0][0].get::<bool, _>(0), Some(true));
+    assert_eq!(r[0][0].get::<i32, _>(1), Some(1));
     let r = batch(&mut c, "SELECT COUNT(*) FROM sys.tables t JOIN sys.all_columns c ON c.object_id = t.object_id WHERE t.is_ms_shipped = 0").await.unwrap();
     assert_eq!(int(&r[0]), [0]);
     batch(&mut c, "CREATE TABLE [umbracoNode] ([id] int NOT NULL PRIMARY KEY, [uniqueId] uniqueidentifier NOT NULL); CREATE UNIQUE INDEX [IX_umbracoNode_UniqueId] ON [umbracoNode] ([uniqueId])").await.unwrap();
