@@ -15,6 +15,8 @@ Type=simple
 User=rdb-kms
 Group=rdb-kms
 # The admin socket's group (root and its members administer the service).
+# The service holds it only to give the socket that group; its own user is
+# refused on the socket (admin_allow_service_user no).
 SupplementaryGroups=rdb-kms-admin
 ExecStart=/usr/local/bin/rasterizeddb_kms serve --config /etc/rdb-kms/kms.conf
 Restart=on-failure
@@ -28,8 +30,9 @@ RuntimeDirectoryMode=0755
 StateDirectory=rdb-kms
 StateDirectoryMode=0755
 LimitNOFILE=65536
-# Key material is held in locked pages (one page per key version).
-LimitMEMLOCK=256M
+# All of the process's memory is locked (memory_lock required: mlockall), so
+# no page of it ever reaches swap; key pages come from memfd_secret.
+LimitMEMLOCK=1G
 LimitCORE=0
 
 ReadWritePaths=/var/lib/rdb-kms
@@ -55,9 +58,10 @@ MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-SystemCallFilter=memfd_secret
+SystemCallFilter=@memlock memfd_secret
 SystemCallErrorNumber=EPERM
 # Nobody but the callers (the drop-in lists them; loopback for a health check).
+# A master key at OVHcloud KMS needs its address too (install.sh --master-allow).
 IPAddressDeny=any
 IPAddressAllow=localhost
 

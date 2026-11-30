@@ -158,8 +158,9 @@ already speak. It runs on a host of its own, as two services:
 
 - **`rdb-kms-store`**: an enterprise server on a unix socket only
   (`/run/rdb-kms-store/rdb.sock`, mode 660, group `rdb-kms`), no TCP port.
-  Its vault `kms_vault` holds each key version's material, sealed under the
-  root key (`--root-key`): an HSM or TPM through PKCS#11 (`pkcs11:`), a TPM
+  Its vault `kms_vault` holds each key version's material, sealed first by
+  the service's own master key (the store never sees a key in the clear)
+  and then under the root key (`--root-key`): an HSM or TPM through PKCS#11 (`pkcs11:`), a TPM
   (`tpm:`, a server built with `--features tpm`), OVHcloud KMS
   (`okms+https://`) while no HSM exists, or a file (`file:`, development
   only, refused without `--allow-file-key`). The audit is the ledger table
@@ -171,7 +172,12 @@ already speak. It runs on a host of its own, as two services:
   comes from its own CA (`--server-name`), or from a public CA
   (`--tls-cert`, `--tls-key`). Administration is a CLI on the host, over
   `/run/rdb-kms/admin.sock` (root and group `rdb-kms-admin`), never the
-  network.
+  network. Its master key (`--master-key`, or `--master-same-as-root`) is
+  opened by this process only: it seals what goes to the store and signs the
+  metadata, every audit row and the lease. At start it locks all its memory,
+  checks the host (swap, lockdown, `memfd_secret`, confidential VM: `admin
+  status`), and refuses metadata the master key did not sign or a store that
+  went back in time. docs/kms-hardening.md has the whole model.
 
 ```sh
 ./make-kit.sh
@@ -179,12 +185,23 @@ scp -r kit okms.pem okms.key root@[2001:db8:9::20]:/root/
 ssh root@2001:db8:9::20 /root/kit/install.sh kms \
   --root-key 'okms+https://eu-west-lim.okms.ovh.net/api/<okms-id>/v1/servicekey/<key-id>?cert=/etc/rdb-kms-store/root/okms.pem&cert-key=/etc/rdb-kms-store/root/okms.key' \
   --root-file /root/okms.pem --root-file /root/okms.key \
+  --master-same-as-root --master-allow <the OKMS endpoint's address> \
+  --escrow-key /root/escrow.pub --admin alice --admin bob \
+  --anchor s3://rdb-kms-anchors/kms --kernel-hardening \
   --server-name kms.example.com --server-name 2001:db8:9::20 \
   --allow 2001:db8:1::10 --allow 2001:db8:1::11 \
   --s3-bucket rdb-kms-backups --s3-region eu-west-1 \
   --s3-access-key-file /root/ak --s3-secret-key-file /root/sk
 ssh root@2001:db8:9::20 shred -u /root/okms.key /root/ak /root/sk
 ```
+
+The escrow key pair is made once, on an offline machine
+(`rasterizeddb_kms escrow-keygen --private-out escrow.key --public-out
+escrow.pub`); only `escrow.pub` goes to the service. With two `--admin`
+users the quorum is 2: a grant, a certificate, a token, enabling a key,
+scheduling or cancelling a destruction and moving a root of trust each
+return a pending id that another administrator approves (`admin pending`,
+`admin approve <id>`, `admin reject <id>`).
 
 Then a key per vault, an identity per caller, a credential and a grant:
 
@@ -206,20 +223,39 @@ with one statement, run where the vault is:
 VAULT cp_pii ROTATE KEY TO 'kms+https://kms.example.com:8443/v1?key=cp_pii&cert=/etc/rdb-cloud/kms/cp-store.pem&cert-key=/etc/rdb-cloud/kms/cp-store.key&ca=/etc/rdb-cloud/kms/ca.pem'
 ```
 
-A bearer token instead of (or with) the certificate: `admin token issue
-<caller> --out <file>` (shown once, only its SHA-256 kept), and
-`token-file=<file>` in the URI.
+A bearer token with the certificate (a second factor; alone only with
+`require_client_cert no`): `admin token issue <caller> --out <file> [--days
+N]` (shown once, only its SHA-256 kept, 90 days by default), and
+`token-file=<file>` in the URI. A grant can be narrowed to contexts:
+`--context 'rasterizeddb:shop*'`.
 
-The other admin operations: `key list | rotate | disable | enable |
-schedule-destroy [--days N≥7] | cancel-destroy`, `revoke`, `grants`,
+The other admin operations: `key list | rotate | set-rotation <key> <days> |
+disable | enable | schedule-destroy [--days N≥7] | cancel-destroy` (`key
+create --backend hsm` makes a key inside the master key's PKCS#11 token,
+`--rotate-days N` rotates it by itself), `revoke`, `grants`,
 `identity list`, `cert revoke <fingerprint>`, `token revoke <id>`, `audit
 [--key K] [--after-seq N] [--limit N]`, `audit-verify`, and `root-rotate
 '<uri>'` to move the store's vault to another root key (write the new URI
-into `/etc/rdb-kms/kms.conf` as well). A rotation adds a key version: new
+into `/etc/rdb-kms/kms.conf` as well), `master-rotate '<uri>'` likewise for
+the master key, and `status`. A rotation adds a key version: new
 wraps use it, old ciphertexts keep unwrapping. A destruction erases the
 material once its waiting period ends (the vault's `RETAIN DELETED` enforces
 the same period); the key's audit rows stay.
 
-v1 is one node. The store is an ordinary server, so a read-only replica or
-a standby is the store's replication plus a second `rdb-kms` pointed at it;
-neither is built yet.
+**More than one node.** One node serves at a time: the one holding the
+lease (`kms_lease`, renewed every 10 s). A standby is a second host whose
+store is a replica of the first's (synchronous replication), installed with
+`--role standby` and the same master key provider (an HSM or OVHcloud KMS
+both hosts reach; a TPM cannot be shared). It answers 503 to everything
+until `rasterizeddb_kms admin promote` (once the active node is down; `--force`
+only once it is fenced). Callers list every node:
+`kms+https://kms-a:8443,kms-b:8443/v1?key=…` and move on past a node that is
+down or standing by; a refusal (401/403/404) is never retried elsewhere.
+
+**Disaster recovery.** When the store's backup survived but its root or
+master key did not (a TPM with its machine, a lost HSM): restore the store,
+then `rasterizeddb_kms recover --escrow-private escrow.key` with the
+service stopped. It opens the master key from the escrow, puts every key
+version from its recovery copy into a new vault under the configured root
+key, and wraps the master key under the configured master key. HSM-backed
+keys come back only from the token's own backup.

@@ -1,8 +1,9 @@
 //! TLS 1.3 only. The server's certificate is a public CA's (`tls_cert`,
 //! `tls_key`, read again every minute so a renewal needs no restart) or one
 //! the service's own CA issues itself at start, renewed daily, its key only
-//! in memory. Client certificates are checked against the service's own CA;
-//! a connection without one may still bring a bearer token.
+//! in memory. Client certificates are checked against the service's own CA.
+//! With `require_client_cert` (the default) a connection without one is
+//! refused in the handshake; otherwise it may still bring a bearer token.
 
 use std::sync::Arc;
 
@@ -26,13 +27,12 @@ pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
-fn build(ca: &Ca, chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> Result<ServerConfig, String> {
+fn build(ca: &Ca, chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>, require_client_cert: bool) -> Result<ServerConfig, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(ca.cert_der.clone())).map_err(|e| format!("the CA certificate: {e}"))?;
-    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
-        .allow_unauthenticated()
-        .build()
-        .map_err(|e| format!("the client verifier: {e}"))?;
+    let builder = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider());
+    let builder = if require_client_cert { builder } else { builder.allow_unauthenticated() };
+    let verifier = builder.build().map_err(|e| format!("the client verifier: {e}"))?;
     let mut config = ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| e.to_string())?
@@ -58,7 +58,7 @@ fn from_files(config: &Config) -> Result<(Vec<CertificateDer<'static>>, PrivateK
 impl Tls {
     pub fn new(config: &Config, ca: &Ca) -> Result<Tls, String> {
         let (chain, key) = Self::material(config, ca)?;
-        Ok(Tls { current: RwLock::new(Arc::new(build(ca, chain, key)?)) })
+        Ok(Tls { current: RwLock::new(Arc::new(build(ca, chain, key, config.require_client_cert)?)) })
     }
 
     fn material(config: &Config, ca: &Ca) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
@@ -71,7 +71,7 @@ impl Tls {
 
     /// Takes the files again, or a fresh certificate from the CA.
     pub fn refresh(&self, config: &Config, ca: &Ca) {
-        match Self::material(config, ca).and_then(|(c, k)| build(ca, c, k)) {
+        match Self::material(config, ca).and_then(|(c, k)| build(ca, c, k, config.require_client_cert)) {
             Ok(next) => *self.current.write() = Arc::new(next),
             Err(e) => log::error!("the server certificate could not be renewed: {e} (the old one is kept)"),
         }

@@ -42,8 +42,40 @@ pub fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
     TcpListener::from_std(socket.into())
 }
 
+/// Open connections by peer address: one address may hold at most
+/// `max_connections_per_ip` of the slots, so a single caller (or one that
+/// sends its headers slowly) cannot take them all.
+#[derive(Default)]
+pub struct PerIp(parking_lot::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>);
+
+struct IpSlot(Arc<PerIp>, std::net::IpAddr);
+
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        let mut m = self.0.0.lock();
+        if let Some(n) = m.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
+    }
+}
+
+impl PerIp {
+    fn take(self: &Arc<Self>, ip: std::net::IpAddr, max: usize) -> Option<IpSlot> {
+        let mut m = self.0.lock();
+        let n = m.entry(ip).or_default();
+        if *n >= max {
+            return None;
+        }
+        *n += 1;
+        Some(IpSlot(self.clone(), ip))
+    }
+}
+
 /// Accepts on `listener` until the process ends.
-pub async fn serve(service: Arc<Service>, listener: TcpListener, tls: Arc<crate::tls::Tls>, slots: Arc<Semaphore>) {
+pub async fn serve(service: Arc<Service>, listener: TcpListener, tls: Arc<crate::tls::Tls>, slots: Arc<Semaphore>, per_ip: Arc<PerIp>) {
     loop {
         let (tcp, peer) = match listener.accept().await {
             Ok(x) => x,
@@ -52,6 +84,11 @@ pub async fn serve(service: Arc<Service>, listener: TcpListener, tls: Arc<crate:
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 continue;
             }
+        };
+        let Some(ip_slot) = per_ip.take(peer.ip(), service.config.max_connections_per_ip) else {
+            log::warn!("peer={peer} refused: {} connections from it already open", service.config.max_connections_per_ip);
+            drop(tcp);
+            continue;
         };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             // Over the connection limit: closed at once, which the client
@@ -65,6 +102,7 @@ pub async fn serve(service: Arc<Service>, listener: TcpListener, tls: Arc<crate:
         tokio::spawn(async move {
             connection(service, acceptor, tcp, peer).await;
             drop(permit);
+            drop(ip_slot);
         });
     }
 }
@@ -307,6 +345,9 @@ async fn handle(
     let plain = |status: u16, why: &str| (status, Zeroizing::new(why_body(why).into_bytes()), "-".to_string(), "-".to_string(), "-".to_string());
     let base = service.config.path.as_str();
     let op = match (request.method.as_str(), request.path.as_str()) {
+        // 503 on a node that is not serving: a balancer, and the client's
+        // list of hosts, move on to the active one.
+        ("GET" | "HEAD", "/health") if !service.is_active() => return plain(503, "standby"),
         ("GET" | "HEAD", "/health") => return (200, Zeroizing::new(Vec::new()), "-".into(), "-".into(), "health".into()),
         ("POST", p) if p.strip_prefix(base) == Some("/wrap") => "wrap",
         ("POST", p) if p.strip_prefix(base) == Some("/unwrap") => "unwrap",
@@ -317,6 +358,12 @@ async fn handle(
         // path in a URI is a mistake, not a revocation.
         _ => return plain(400, "no such endpoint"),
     };
+
+    // A node that is not serving answers nothing, and writes nothing (its
+    // store may be a replica).
+    if !service.is_active() {
+        return plain(503, "this node is not serving (standby)");
+    }
 
     // Who: refused before anything else, and audited.
     let principal = service.authenticate(cert, request.bearer.as_ref().map(|t| t.as_str()));

@@ -1,20 +1,33 @@
-//! What the service knows, in memory: the keys (their material in locked
-//! pages), the grants, the identities and their credentials. The store is
-//! the record; this is loaded from it at start and changed only after the
-//! store took a change, by the admin operations, one at a time.
+//! What the service knows.
+//!
+//! **The metadata** ([`Meta`]: keys, grants, identities, certificates,
+//! tokens, pending approvals, the CA's certificate, recovery copies) is one
+//! document. Every change writes a whole new version of it, numbered
+//! (`epoch`) and signed with an HMAC under a key derived from the master key
+//! (`store::save_meta`), in one INSERT: a change is all there or not there,
+//! and nobody without the master key can make a version the service will
+//! load. A grant, a certificate fingerprint or a token hash slipped into the
+//! store's files, or an old version put back, is refused at start: the
+//! document's MAC fails, or its epoch is older than the audit chain says it
+//! reached.
+//!
+//! **The material** (software keys) is held in locked pages by version, and
+//! kept in the store's vault sealed under the master key.
 
 use std::collections::{BTreeMap, HashMap};
 
 use rasterizeddb_enterprise::crypto::secure::SecretBuf;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum KeyState {
     Enabled,
     /// Every call refused (403); reversible.
     Disabled,
     /// Every call refused; the material is erased once `destroy_after` passes.
     PendingDestruction,
-    /// The material is gone; the key's rows and its audit stay.
+    /// The material is gone; the key's record and its audit stay.
     Destroyed,
 }
 
@@ -27,32 +40,31 @@ impl KeyState {
             KeyState::Destroyed => "destroyed",
         }
     }
+}
 
-    pub fn parse(s: &str) -> Option<KeyState> {
-        Some(match s {
-            "enabled" => KeyState::Enabled,
-            "disabled" => KeyState::Disabled,
-            "pending_destruction" => KeyState::PendingDestruction,
-            "destroyed" => KeyState::Destroyed,
-            _ => return None,
-        })
+/// Where a key's versions live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Backend {
+    /// Material generated here, held in locked memory, sealed in the vault.
+    #[default]
+    Software,
+    /// Generated inside the master key's PKCS#11 token, used there, never
+    /// exported: wrap and unwrap are AES-256-GCM on the token.
+    Hsm,
+}
+
+impl Backend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Backend::Software => "software",
+            Backend::Hsm => "hsm",
+        }
     }
 }
 
-/// 32 bytes of key material, in pages kept out of swap and core dumps.
-pub struct Material(SecretBuf);
-
-impl Material {
-    pub fn new(bytes: &[u8; 32]) -> Result<Material, String> {
-        Ok(Material(SecretBuf::from_slice(bytes)?))
-    }
-
-    pub fn bytes(&self) -> &[u8; 32] {
-        self.0.as_slice().try_into().expect("32 bytes")
-    }
-}
-
-pub struct Key {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct KeyMeta {
     pub id: String,
     pub state: KeyState,
     /// The version a wrap uses.
@@ -61,25 +73,41 @@ pub struct Key {
     /// Microseconds; 0 unless pending destruction.
     pub destroy_after: i64,
     pub description: String,
-    /// Material by version: every version while the key is enabled or
-    /// disabled, none once its destruction is scheduled.
-    pub versions: BTreeMap<u32, Material>,
+    #[serde(default)]
+    pub backend: Backend,
+    /// A new version every this many days (0: never by itself).
+    #[serde(default)]
+    pub rotate_days: u32,
+    /// When the latest version was made.
+    #[serde(default)]
+    pub rotated_at: i64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Ops {
-    pub wrap: bool,
-    pub unwrap: bool,
+/// One right: `identity` may `op` (wrap or unwrap) with `key`, for contexts
+/// matching `context`: `*` any, `prefix*` those starting so, else exactly.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Grant {
+    pub key: String,
+    pub identity: String,
+    pub op: String,
+    pub context: String,
 }
 
-#[derive(Debug, Clone)]
+pub fn context_matches(pattern: &str, context: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => context.starts_with(prefix),
+        None => pattern == context,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Identity {
     pub name: String,
     pub created_at: i64,
     pub note: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Cert {
     pub fingerprint: String,
     pub identity: String,
@@ -90,7 +118,7 @@ pub struct Cert {
     pub revoked_at: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Token {
     pub id: String,
     pub identity: String,
@@ -98,23 +126,93 @@ pub struct Token {
     pub hash: String,
     pub issued_at: i64,
     pub revoked_at: i64,
+    /// Microseconds; past it the token is refused.
+    #[serde(default)]
+    pub expires_at: i64,
+}
+
+/// An operation that needs more than one administrator, waiting for them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Pending {
+    pub id: String,
+    pub op: String,
+    pub args: serde_json::Value,
+    pub requested_by: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    /// Every administrator that approved, the requester first.
+    pub approvals: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Meta {
+    pub epoch: u64,
+    /// The vault the material is in (another after a recovery).
+    pub vault: String,
+    pub keys: BTreeMap<String, KeyMeta>,
+    /// Sorted, so the document's bytes are one function of its content.
+    pub grants: Vec<Grant>,
+    pub identities: BTreeMap<String, Identity>,
+    /// By fingerprint (SHA-256 of the certificate's DER, hex).
+    pub certs: BTreeMap<String, Cert>,
+    /// By the token's hash.
+    pub tokens: BTreeMap<String, Token>,
+    pub pending: BTreeMap<String, Pending>,
+    /// The service CA's certificate, DER as hex.
+    pub ca_cert: String,
+    /// `key/version` → that version's material sealed under the recovery
+    /// key (kept only with an escrow configured).
+    pub recovery: BTreeMap<String, String>,
+}
+
+impl Meta {
+    /// The bytes the MAC covers.
+    pub fn canonical(&self) -> Vec<u8> {
+        let mut out = b"rdb-kms-meta-v1\n".to_vec();
+        out.extend_from_slice(&serde_json::to_vec(self).expect("the metadata serializes"));
+        out
+    }
+
+    pub fn allowed(&self, key: &str, identity: &str, op: &str, context: &str) -> bool {
+        self.grants.iter().any(|g| g.key == key && g.identity == identity && g.op == op && context_matches(&g.context, context))
+    }
+
+    pub fn has_grant(&self, key: &str, identity: &str) -> bool {
+        self.grants.iter().any(|g| g.key == key && g.identity == identity)
+    }
+}
+
+/// 32 bytes of key material, in pages kept out of swap, core dumps and (with
+/// `memfd_secret`) the kernel's direct map.
+pub struct Material(SecretBuf);
+
+impl Material {
+    pub fn new(bytes: &[u8; 32]) -> Result<Material, String> {
+        Ok(Material(SecretBuf::from_slice(bytes)?))
+    }
+
+    pub fn bytes(&self) -> &[u8; 32] {
+        self.0.as_slice().try_into().expect("32 bytes")
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.0.is_locked()
+    }
 }
 
 #[derive(Default)]
 pub struct State {
-    pub keys: HashMap<String, Key>,
-    /// (key, identity) → what it may do.
-    pub grants: HashMap<(String, String), Ops>,
-    pub identities: BTreeMap<String, Identity>,
-    /// By fingerprint (SHA-256 of the certificate's DER, hex).
-    pub certs: HashMap<String, Cert>,
-    /// By the token's hash.
-    pub tokens: HashMap<String, Token>,
+    pub meta: Meta,
+    /// Software keys' material, by (key, version).
+    pub materials: HashMap<(String, u32), Material>,
+    /// Wraps per HSM key version since this process started: the token picks
+    /// a random IV per call, so a version is rotated before 2³⁰ of them.
+    pub hsm_wraps: HashMap<(String, u32), u64>,
 }
 
 /// A key id, an identity name: 1 to 128 of `A-Z a-z 0-9 . _ -`, starting
-/// with a letter or digit. They go into secret names and audit rows, so
-/// nothing else is taken.
+/// with a letter or digit. They go into secret names, token labels and audit
+/// rows, so nothing else is taken.
 pub fn valid_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
@@ -129,6 +227,8 @@ pub fn now_micros() -> i64 {
         .unwrap_or(0)
 }
 
+pub const DAY_US: i64 = 86_400 * 1_000_000;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,14 +242,39 @@ mod tests {
         assert!(!valid_name("a b"));
         assert!(!valid_name("ключ"));
         assert!(!valid_name(&"a".repeat(129)));
-        for s in [KeyState::Enabled, KeyState::Disabled, KeyState::PendingDestruction, KeyState::Destroyed] {
-            assert_eq!(KeyState::parse(s.as_str()), Some(s));
-        }
     }
 
     #[test]
     fn material_is_held() {
         let m = Material::new(&[7u8; 32]).unwrap();
         assert_eq!(m.bytes(), &[7u8; 32]);
+    }
+
+    #[test]
+    fn grants_match_contexts() {
+        assert!(context_matches("*", "anything"));
+        assert!(context_matches("tenant-1:*", "tenant-1:db"));
+        assert!(!context_matches("tenant-1:*", "tenant-2:db"));
+        assert!(context_matches("exact", "exact"));
+        assert!(!context_matches("exact", "exact2"));
+        let mut m = Meta::default();
+        m.grants.push(Grant { key: "k".into(), identity: "a".into(), op: "unwrap".into(), context: "t1:*".into() });
+        assert!(m.allowed("k", "a", "unwrap", "t1:x"));
+        assert!(!m.allowed("k", "a", "wrap", "t1:x"));
+        assert!(!m.allowed("k", "a", "unwrap", "t2:x"));
+        assert!(!m.allowed("k", "b", "unwrap", "t1:x"));
+    }
+
+    #[test]
+    fn the_canonical_form_is_stable_and_sensitive() {
+        let mut m = Meta { epoch: 3, vault: "v".into(), ..Default::default() };
+        m.identities.insert("b".into(), Identity { name: "b".into(), created_at: 1, note: String::new() });
+        m.identities.insert("a".into(), Identity { name: "a".into(), created_at: 1, note: String::new() });
+        let one = m.canonical();
+        let back: Meta = serde_json::from_slice(&one[16..]).unwrap();
+        assert_eq!(back, m);
+        assert_eq!(back.canonical(), one);
+        m.epoch = 4;
+        assert_ne!(m.canonical(), one);
     }
 }

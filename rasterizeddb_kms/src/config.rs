@@ -8,6 +8,14 @@
 //! # The root of trust: the store vault's KEY PROVIDER, used when the vault
 //! # is first made (later: `admin root rotate`).
 //! root_key         pkcs11:module=/usr/lib/x86_64-linux-gnu/libtpm2_pkcs11.so;token=rdb;key=kms-root
+//! # The service's own master key: it seals every key version and the CA's
+//! # key before they reach the store, and keys the MACs on the metadata, the
+//! # audit rows and the lease. Opened by this process, never by the store.
+//! master_key       pkcs11:module=/usr/lib/softhsm/libsofthsm2.so;token=kms;key=kms-master
+//! # Disaster recovery: the master key and every key version are also
+//! # wrapped to this public key (ML-KEM-768 + X25519); its private half is
+//! # kept offline (`rasterizeddb_kms escrow-keygen`, `rasterizeddb_kms recover`).
+//! escrow_key       /etc/rdb-kms/escrow.pub
 //! # The network listener: IPv6 first, IPv4 optional, one line each.
 //! listen           [::]:8443
 //! listen           0.0.0.0:8443
@@ -30,11 +38,49 @@
 //! destroy_min_days 7
 //! audit_retention_days 2562                # 7 years of 366 days
 //! client_cert_days 365
+//! token_days       90                      # a bearer token's life
+//! require_client_cert yes                  # a token alone is not enough
+//! memory_lock      required                # mlockall, or refuse to start
+//! require_secretmem no
+//! require_kernel_lockdown no
+//! require_confidential_vm no
+//! admin_quorum     2                       # approvals for grants, certificates, …
+//! pending_hours    24
+//! key_durability   backup                  # BACKUP WAL before a new version is used
+//! role             active                  # or standby (a replica's node)
+//! node_name        kms-a
+//! lease_secs       30
+//! max_connections_per_ip 32
+//! hsm_rotate_days  30
 //! ```
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryLock {
+    /// `mlockall` or no start.
+    Required,
+    /// `mlockall` when granted; otherwise only the key pages are locked.
+    Preferred,
+    /// Tests and development.
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Durability {
+    /// A new key version is used only once `BACKUP WAL` has put it off the host.
+    Backup,
+    /// On the store's disk only.
+    Local,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Active,
+    Standby,
+}
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -59,6 +105,43 @@ pub struct Config {
     pub audit_retention_days: u32,
     pub client_cert_days: u32,
     pub server_cert_days: u32,
+    pub master_key: String,
+    pub escrow_key: Option<PathBuf>,
+    pub allow_unescrowed_machine_key: bool,
+    pub memory_lock: MemoryLock,
+    pub require_secretmem: bool,
+    pub require_kernel_lockdown: bool,
+    pub require_confidential_vm: bool,
+    pub admin_quorum: usize,
+    pub admin_allow_service_user: bool,
+    pub pending_hours: u32,
+    pub require_client_cert: bool,
+    pub token_days: u32,
+    pub key_durability: Durability,
+    pub role: Role,
+    pub node_name: String,
+    pub lease_secs: u64,
+    pub max_connections_per_ip: usize,
+    pub hsm_rotate_days: u32,
+}
+
+fn yes_no(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "yes" | "on" | "true" | "1" => Some(true),
+        "no" | "off" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// This host's name, for the lease.
+pub fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    let r = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if r != 0 {
+        return "kms".to_string();
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
 /// The shortest waiting period before a key's material is erased.
@@ -91,6 +174,24 @@ impl Config {
             audit_retention_days: 2562,
             client_cert_days: 365,
             server_cert_days: 30,
+            master_key: String::new(),
+            escrow_key: None,
+            allow_unescrowed_machine_key: false,
+            memory_lock: MemoryLock::Required,
+            require_secretmem: false,
+            require_kernel_lockdown: false,
+            require_confidential_vm: false,
+            admin_quorum: 1,
+            admin_allow_service_user: false,
+            pending_hours: 24,
+            require_client_cert: true,
+            token_days: 90,
+            key_durability: Durability::Backup,
+            role: Role::Active,
+            node_name: hostname(),
+            lease_secs: 30,
+            max_connections_per_ip: 32,
+            hsm_rotate_days: 30,
         };
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split_once('#').map_or(raw, |(l, _)| l).trim();
@@ -103,6 +204,7 @@ impl Config {
                 return Err(at("needs a value"));
             }
             let number = |v: &str| v.parse::<u64>().map_err(|_| at("expected a number"));
+            let flag = |v: &str| yes_no(v).ok_or_else(|| at("expected yes or no"));
             match name {
                 "store" => c.store = value.to_string(),
                 "store_role" => c.store_role = Some(value.to_string()),
@@ -136,6 +238,48 @@ impl Config {
                 "audit_retention_days" => c.audit_retention_days = (number(value)? as u32).max(1),
                 "client_cert_days" => c.client_cert_days = (number(value)? as u32).clamp(1, 3650),
                 "server_cert_days" => c.server_cert_days = (number(value)? as u32).clamp(1, 397),
+                "master_key" => c.master_key = value.to_string(),
+                "escrow_key" => c.escrow_key = Some(PathBuf::from(value)),
+                "allow_unescrowed_machine_key" => c.allow_unescrowed_machine_key = flag(value)?,
+                "memory_lock" => {
+                    c.memory_lock = match value {
+                        "required" => MemoryLock::Required,
+                        "preferred" => MemoryLock::Preferred,
+                        "off" => MemoryLock::Off,
+                        _ => return Err(at("required, preferred or off")),
+                    }
+                }
+                "require_secretmem" => c.require_secretmem = flag(value)?,
+                "require_kernel_lockdown" => c.require_kernel_lockdown = flag(value)?,
+                "require_confidential_vm" => c.require_confidential_vm = flag(value)?,
+                "admin_quorum" => c.admin_quorum = number(value)?.clamp(1, 16) as usize,
+                "admin_allow_service_user" => c.admin_allow_service_user = flag(value)?,
+                "pending_hours" => c.pending_hours = (number(value)? as u32).clamp(1, 24 * 14),
+                "require_client_cert" => c.require_client_cert = flag(value)?,
+                "token_days" => c.token_days = (number(value)? as u32).clamp(1, 3650),
+                "key_durability" => {
+                    c.key_durability = match value {
+                        "backup" => Durability::Backup,
+                        "local" => Durability::Local,
+                        _ => return Err(at("backup or local")),
+                    }
+                }
+                "role" => {
+                    c.role = match value {
+                        "active" => Role::Active,
+                        "standby" => Role::Standby,
+                        _ => return Err(at("active or standby")),
+                    }
+                }
+                "node_name" => {
+                    if !crate::state::valid_name(value) {
+                        return Err(at("a node name is 1 to 128 of A-Z a-z 0-9 . _ -"));
+                    }
+                    c.node_name = value.to_string()
+                }
+                "lease_secs" => c.lease_secs = number(value)?.clamp(5, 600),
+                "max_connections_per_ip" => c.max_connections_per_ip = number(value)?.clamp(1, 1 << 20) as usize,
+                "hsm_rotate_days" => c.hsm_rotate_days = (number(value)? as u32).clamp(1, 3650),
                 other => return Err(format!("line {}: unknown setting '{other}'", n + 1)),
             }
         }
@@ -149,6 +293,16 @@ impl Config {
             return Err("no root_key (pkcs11:…, tpm:…, okms+https://… or file:…)".to_string());
         }
         check_root(&c.root_key)?;
+        if c.master_key.is_empty() {
+            return Err("no master_key (pkcs11:…, tpm:…, okms+https://… or file:…): the service's own key, opened by it".to_string());
+        }
+        check_root(&c.master_key).map_err(|e| e.replace("root_key", "master_key"))?;
+        let machine_bound = |u: &str| u.starts_with("tpm:") || (u.starts_with("pkcs11:") && u.contains("tpm2"));
+        if (machine_bound(&c.root_key) || machine_bound(&c.master_key)) && c.escrow_key.is_none() && !c.allow_unescrowed_machine_key {
+            return Err("a TPM-bound root_key or master_key dies with this machine, and with it every key: set escrow_key \
+                        (rasterizeddb_kms escrow-keygen), or allow_unescrowed_machine_key yes to accept that"
+                .to_string());
+        }
         if c.listen.is_empty() {
             return Err("no listen address (listen [::]:8443)".to_string());
         }
@@ -190,10 +344,10 @@ pub fn check_root(uri: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    const BASE: &str = "store unix:/run/s.sock\nroot_key pkcs11:module=/x.so;token=t;key=k\nlisten [::]:8443\nserver_name kms.test\n";
+    pub(crate) const BASE: &str = "store unix:/run/s.sock\nroot_key pkcs11:module=/x.so;token=t;key=k\nmaster_key pkcs11:module=/x.so;token=t;key=m\nlisten [::]:8443\nserver_name kms.test\n";
 
     #[test]
     fn a_minimal_file_parses_with_defaults() {
@@ -217,5 +371,24 @@ mod tests {
         let c = Config::parse(&format!("{BASE}listen 0.0.0.0:8443 # v4 too\npath /keys/\n")).unwrap();
         assert_eq!(c.listen.len(), 2);
         assert_eq!(c.path, "/keys");
+    }
+
+    #[test]
+    fn hardening_settings() {
+        let c = Config::parse(BASE).unwrap();
+        assert_eq!(c.memory_lock, MemoryLock::Required);
+        assert!(c.require_client_cert);
+        assert_eq!(c.key_durability, Durability::Backup);
+        assert_eq!(c.admin_quorum, 1);
+        assert!(Config::parse(&BASE.replace("master_key pkcs11:module=/x.so;token=t;key=m\n", "")).is_err());
+        // A TPM-bound key needs an escrow, or an explicit acceptance.
+        let tpm = BASE.replace("key=m", "key=m").replace("master_key pkcs11:module=/x.so", "master_key pkcs11:module=/usr/lib/libtpm2_pkcs11.so");
+        assert!(Config::parse(&tpm).unwrap_err().contains("escrow"));
+        assert!(Config::parse(&format!("{tpm}escrow_key /e.pub\n")).is_ok());
+        assert!(Config::parse(&format!("{tpm}allow_unescrowed_machine_key yes\n")).is_ok());
+        let c = Config::parse(&format!("{BASE}memory_lock off\nadmin_quorum 2\nrole standby\nkey_durability local\nrequire_client_cert no\n")).unwrap();
+        assert_eq!((c.memory_lock, c.admin_quorum, c.role, c.key_durability, c.require_client_cert), (MemoryLock::Off, 2, Role::Standby, Durability::Local, false));
+        assert!(Config::parse(&format!("{BASE}memory_lock maybe\n")).is_err());
+        assert!(Config::parse(&format!("{BASE}require_client_cert perhaps\n")).is_err());
     }
 }

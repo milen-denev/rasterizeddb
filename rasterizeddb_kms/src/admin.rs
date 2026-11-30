@@ -3,8 +3,11 @@
 //!
 //! Who may connect is the socket file's mode (0660) and group
 //! (`admin_group`), and each caller is checked again by the kernel's word
-//! (`SO_PEERCRED`): root, the service's own user, or a member of the admin
-//! group. The audit names the caller by uid.
+//! (`SO_PEERCRED`): root or a member of the admin group. Not the service's
+//! own user (unless `admin_allow_service_user`): it is in the admin group
+//! only so it can give the socket that group, and a process running as the
+//! network-facing service must not administer it. The audit names the
+//! caller by uid; with `admin_quorum`, distinct uids approve.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -92,6 +95,7 @@ fn peer(stream: &UnixStream) -> Option<(u32, Vec<u32>)> {
 
 pub async fn serve(service: Arc<Service>, listener: UnixListener, group: Option<u32>) {
     let me = unsafe { libc::geteuid() };
+    let allow_me = service.config.admin_allow_service_user;
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -100,10 +104,10 @@ pub async fn serve(service: Arc<Service>, listener: UnixListener, group: Option<
         let service = service.clone();
         tokio::spawn(async move {
             let Some((uid, groups)) = peer(&stream) else { return };
-            let allowed = uid == 0 || uid == me || group.is_some_and(|g| groups.contains(&g));
+            let allowed = if uid == me && me != 0 { allow_me } else { uid == 0 || group.is_some_and(|g| groups.contains(&g)) };
             let mut stream = stream;
             if !allowed {
-                log::warn!("admin socket: uid {uid} is not root, the service or in the admin group; refused");
+                log::warn!("admin socket: uid {uid} is not root or in the admin group (or is the service's own user); refused");
                 let _ = stream.write_all(b"{\"ok\":false,\"error\":\"not allowed\"}\n").await;
                 return;
             }

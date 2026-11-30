@@ -2,8 +2,12 @@
 //! client's private key never leaves its host) and, unless a public CA's
 //! certificate is configured, the service's own server certificate.
 //!
-//! The CA's private key lives in the store's vault (`ca/key`) and, while the
-//! service runs, in this process. It is made at the first start.
+//! The CA's private key lives in the store's vault (`ca/key`, sealed under
+//! the master key) and, while the service runs, in locked pages here
+//! (PKCS#8). It is parsed into a signing key only for the moment a
+//! certificate is signed, and that copy is wiped when it is dropped (the
+//! process's allocator wipes every freed block). It is made at the first
+//! start.
 
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -14,7 +18,7 @@ use zeroize::Zeroizing;
 
 pub struct Ca {
     pub cert_der: Vec<u8>,
-    key: KeyPair,
+    key: rasterizeddb_enterprise::crypto::secure::SecretBuf,
 }
 
 fn serial() -> SerialNumber {
@@ -54,21 +58,29 @@ impl Ca {
         (params.not_before, params.not_after) = days_from_now(3653);
         let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
         let pkcs8 = Zeroizing::new(key.serialize_der());
-        Ok((Ca { cert_der: cert.der().to_vec(), key }, pkcs8))
+        let held = rasterizeddb_enterprise::crypto::secure::SecretBuf::from_slice(&pkcs8)?;
+        Ok((Ca { cert_der: cert.der().to_vec(), key: held }, pkcs8))
     }
 
     pub fn open(cert_der: Vec<u8>, key_pkcs8: &[u8]) -> Result<Ca, String> {
         let key = KeyPair::try_from(key_pkcs8).map_err(|e| format!("the CA key: {e}"))?;
         Issuer::from_ca_cert_der(&CertificateDer::from(cert_der.clone()), &key).map_err(|e| format!("the CA certificate: {e}"))?;
-        Ok(Ca { cert_der, key })
+        drop(key);
+        Ok(Ca { cert_der, key: rasterizeddb_enterprise::crypto::secure::SecretBuf::from_slice(key_pkcs8)? })
+    }
+
+    /// The CA's key (PKCS#8), for its recovery copy.
+    pub fn pkcs8(&self) -> &[u8] {
+        self.key.as_slice()
     }
 
     pub fn pem(&self) -> String {
         pem_of("CERTIFICATE", &self.cert_der)
     }
 
-    fn issuer(&self) -> Result<Issuer<'static, &KeyPair>, String> {
-        Issuer::from_ca_cert_der(&CertificateDer::from(self.cert_der.clone()), &self.key).map_err(|e| e.to_string())
+    /// The signing key, for one signature.
+    fn signing_key(&self) -> Result<KeyPair, String> {
+        KeyPair::try_from(self.key.as_slice()).map_err(|e| format!("the CA key: {e}"))
     }
 
     /// A client certificate for `identity` from `csr_pem`: the CSR's
@@ -91,7 +103,11 @@ impl Ca {
         params.serial_number = Some(sn);
         (params.not_before, params.not_after) = days_from_now(days);
         let not_after = (params.not_after.unix_timestamp_nanos() / 1000) as i64;
-        let cert = params.signed_by(&csr.public_key, &self.issuer()?).map_err(|e| e.to_string())?;
+        let ca_key = self.signing_key()?;
+        let issuer = Issuer::from_ca_cert_der(&CertificateDer::from(self.cert_der.clone()), &ca_key).map_err(|e| e.to_string())?;
+        let cert = params.signed_by(&csr.public_key, &issuer).map_err(|e| e.to_string())?;
+        drop(issuer);
+        drop(ca_key);
         let der = cert.der().to_vec();
         Ok(Issued {
             fingerprint: crate::crypto::sha256_hex(&der),
@@ -124,7 +140,11 @@ impl Ca {
         params.use_authority_key_identifier_extension = true;
         params.serial_number = Some(serial());
         (params.not_before, params.not_after) = days_from_now(days);
-        let cert = params.signed_by(&key, &self.issuer()?).map_err(|e| e.to_string())?;
+        let ca_key = self.signing_key()?;
+        let issuer = Issuer::from_ca_cert_der(&CertificateDer::from(self.cert_der.clone()), &ca_key).map_err(|e| e.to_string())?;
+        let cert = params.signed_by(&key, &issuer).map_err(|e| e.to_string())?;
+        drop(issuer);
+        drop(ca_key);
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
         Ok((vec![cert.der().clone(), CertificateDer::from(self.cert_der.clone())], key_der))
     }
