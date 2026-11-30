@@ -4454,7 +4454,13 @@ fn tick_pass(rest: Vec<Token>, ticks: &TickScope, cx: &mut Cx) -> Result<Vec<Tok
         };
         let digit = column_sql(&q, &tick_column(&column));
         // ORDER BY / GROUP BY `c`: the digit next.
-        let after_dir = if within(order, i) && (kw(&rest, end, "ASC") || kw(&rest, end, "DESC")) { end + 1 } else { end };
+        let mut after_dir = if within(order, i) && (kw(&rest, end, "ASC") || kw(&rest, end, "DESC")) { end + 1 } else { end };
+        // SQL Server's null order, written in already where this query is
+        // a derived table (`sql_server_null_order` ran over the outer
+        // query's tail, this one included): part of the term.
+        if within(order, i) && kw(&rest, after_dir, "NULLS") && (kw(&rest, after_dir + 1, "FIRST") || kw(&rest, after_dir + 1, "LAST")) {
+            after_dir += 2;
+        }
         let whole_term = rest.get(after_dir).is_none_or(|t| t.is_op(",") || is_clause_word(t))
             && (kw(&rest, i.saturating_sub(1), "BY") || rest.get(i.wrapping_sub(1)).is_some_and(|t| t.is_op(",")));
         // An expression term is read as any argument is, below.
@@ -4564,6 +4570,29 @@ fn tick_pass(rest: Vec<Token>, ticks: &TickScope, cx: &mut Cx) -> Result<Vec<Tok
         };
         match name.as_str() {
             "YEAR" | "MONTH" | "DAY" | "EOMONTH" => out.push(Token::raw(floor)),
+            // `DATEPART(nanosecond | microsecond | millisecond, c)`: within the
+            // second, from the microsecond the value is in, the 100 ns digit
+            // added for nanoseconds (SQL Server's answer is a multiple of
+            // 100). Written out here: the general DATEPART's
+            // `(…::timestamp)::bigint % 1000000` over this column's floor
+            // was refused by the engine ("column … does not exist").
+            "DATEPART"
+                if matches!(first_arg.as_str(), "NANOSECOND" | "NS" | "MICROSECOND" | "MCS" | "MILLISECOND" | "MS")
+                    && rest.get(end).is_some_and(|t| t.is_op(")")) =>
+            {
+                let d = format!("coalesce({digit}, 0)");
+                let within_second = format!("(extract(microseconds from {floor}) % 1000000)");
+                let sql = match first_arg.as_str() {
+                    "NANOSECOND" | "NS" => format!("CAST({within_second} * 1000 + ((({d} % 10) + 10) % 10) * 100 AS integer)"),
+                    "MICROSECOND" | "MCS" => format!("CAST({within_second} AS integer)"),
+                    _ => format!("CAST(floor({within_second} / 1000) AS integer)"),
+                };
+                let (n, _) = call.ok_or_else(|| tick_refused(&column, "DATEPART"))?;
+                out.truncate(out.len().checked_sub(i - n).ok_or_else(|| tick_refused(&column, "DATEPART"))?);
+                out.push(Token::raw(sql));
+                i = end + 1;
+                continue;
+            }
             "DATEPART" | "DATENAME" | "DATEDIFF" | "DATEDIFF_BIG" if !sub_microsecond => out.push(Token::raw(floor)),
             // `COUNT(DISTINCT c)`: the engine counts distinct values of a
             // column only; `SELECT COUNT(*) FROM (SELECT DISTINCT c …)`

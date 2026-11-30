@@ -610,7 +610,7 @@ pub(crate) fn lower_similar_to_where(text: &str, keep: &dyn Fn(&str, usize) -> b
         // `NOT` directly before.
         let before = out[..at].trim_end();
         let (op_start, negated) = match before.len().checked_sub(3) {
-            Some(n) if before[n..].eq_ignore_ascii_case("NOT")
+            Some(n) if before.as_bytes()[n..].eq_ignore_ascii_case(b"NOT")
                 && (n == 0 || !before.as_bytes()[n - 1].is_ascii_alphanumeric()) => (n, true),
             _ => (at, false),
         };
@@ -687,7 +687,11 @@ fn find_word_outside_quotes(upper: &str, word: &str) -> Option<usize> {
             i = crate::core::sql_scan::quoted_end(bytes, i, b'\'');
             continue;
         }
-        if upper[i..].starts_with(word)
+        // Bytes, not `upper[i..]`: `i` walks every byte, and a slice that
+        // starts inside a multi-byte character panics (a statement naming
+        // `denevcloud․erp…`, the SQL Server front end's dots, with "similar"
+        // anywhere in it closed the connection).
+        if bytes[i..].starts_with(word.as_bytes())
             && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
             && !bytes.get(i + word.len()).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
         {
@@ -943,7 +947,7 @@ fn operand_after(text: &str, at: usize) -> Option<usize> {
         _ => return None,
     }
     // A cast on it.
-    if text[i..].starts_with("::") {
+    if bytes[i..].starts_with(b"::") {
         i += 2;
         while i < bytes.len() && (word(bytes[i]) || bytes[i] == b'[' || bytes[i] == b']') {
             i += 1;
@@ -1114,7 +1118,7 @@ fn find_outside_quotes(upper: &str, needle: &str) -> Option<usize> {
             i = crate::core::sql_scan::quoted_end(bytes, i, b'\'');
             continue;
         }
-        if upper[i..].starts_with(needle) {
+        if bytes[i..].starts_with(needle.as_bytes()) {
             return Some(i);
         }
         i += 1;
@@ -1145,6 +1149,22 @@ fn find_keyword(upper: &str, keyword: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scanners walk bytes: a multi-byte character before the word they
+    /// look for (the SQL Server front end's `․` in a dotted table name, an
+    /// accented name) must not panic, which closed the client's connection.
+    #[test]
+    fn scanners_step_over_multibyte_characters() {
+        let insert = "INSERT INTO dbo.\"denevcloud․core․redox․files\" (id, filename) VALUES ('da18', 'Views\\_SimilarProductsRecommendations.cshtml')";
+        assert_eq!(lower_similar_to(insert), insert, "a value's word is not an operator");
+        let named = "SELECT \"naïve․name\" SIMILAR TO 'a%' FROM \"tablé\"";
+        assert!(lower_similar_to(named).contains("similar_to_escape('a%')"), "{}", lower_similar_to(named));
+        let negated = "SELECT ‥x NOT SIMILAR TO 'a%'";
+        assert!(lower_similar_to(negated).contains("!~"), "{}", lower_similar_to(negated));
+        assert_eq!(find_word_outside_quotes("“É” SIMILAR", "SIMILAR"), Some("“É” ".len()));
+        assert_eq!(find_outside_quotes("ÄÖ ~ ANY", "~ ANY"), Some("ÄÖ ".len()));
+        assert_eq!(lower_regex_any("SELECT 1 FROM \"tablé\" WHERE a ~ ANY (ARRAY['x', 'y'])"), "SELECT 1 FROM \"tablé\" WHERE (a ~ 'x' OR a ~ 'y')");
+    }
 
     #[test]
     fn a_text_match_is_lowered_to_the_call_its_operands_mean() {

@@ -3293,7 +3293,9 @@ fn constant_key(element: &str) -> Option<String> {
                         k = quoted_end(ib, k, ib[k]).max(k + 1);
                         continue;
                     }
-                    if upper[k..].starts_with(" AS ") {
+                    // Bytes: `k` walks every byte (a `str` slice inside a
+                    // multi-byte character panics).
+                    if upper.as_bytes()[k..].starts_with(b" AS ") {
                         cut = Some(k);
                     }
                     k += 1;

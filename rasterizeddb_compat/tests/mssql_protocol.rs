@@ -3047,3 +3047,179 @@ async fn tiberius_openjson_over_a_column() {
     let e = batch(&mut c, "SELECT [b].[Id] FROM [Blog] AS [b] WHERE N'c' NOT IN (SELECT [t].[value] FROM OPENJSON([b].[Tags]) WITH ([value] nvarchar(max) '$') AS [t])").await.unwrap_err();
     assert_eq!(number(&e), Some(40000), "{e}");
 }
+
+/// EF Core's paging puts the page in a derived table and sorts it again
+/// outside (`SELECT … FROM (SELECT … ORDER BY c OFFSET … FETCH …) AS s
+/// ORDER BY s.c`): a `datetime2(7)` coming out of a derived table is sorted,
+/// compared and taken apart with its seventh digit, as SQL Server does.
+/// Rows 1, 2, 3 and 6 share their microsecond. Reported from the DenevCloud
+/// ERP, where every paged grid was refused ("whose seventh digit it would
+/// not read").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_datetime2_through_a_derived_table() {
+    use chrono::{NaiveDate, NaiveDateTime};
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE [dbo].[DenevCloud.ERP.Products] ([Id] int PRIMARY KEY, [Created] datetime2 NOT NULL, [Name] nvarchar(20) NULL); \
+         INSERT INTO [dbo].[DenevCloud.ERP.Products] ([Id], [Created], [Name]) VALUES \
+         (1, '2026-03-23 15:03:07.0429161', 'a'), (2, '2026-03-23 15:03:07.0429169', 'b'), (3, '2026-03-23 15:03:07.0429165', 'c'), \
+         (4, '2026-03-22 10:00:00.0000001', 'd'), (5, '2026-03-24 10:00:00.0000009', 'e'), (6, '2026-03-23 15:03:07.0429160', 'f')",
+    )
+    .await
+    .unwrap();
+    let at = |nanos: u32| -> NaiveDateTime { NaiveDate::from_ymd_opt(2026, 3, 23).unwrap().and_hms_nano_opt(15, 3, 7, nanos).unwrap() };
+    // Newest first: 5, 2, 3, 1, 6, 4.
+    let mut r = Vec::new();
+    for sql in [
+        "SELECT Id FROM [dbo].[DenevCloud.ERP.Products] ORDER BY Created DESC OFFSET 0 ROWS FETCH NEXT 2 ROWS ONLY",
+        "SELECT TOP 2 s.Id FROM (SELECT Id, Created FROM [dbo].[DenevCloud.ERP.Products] ORDER BY Created DESC OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY) s ORDER BY s.Created DESC",
+        "SELECT s.Id, s.Created FROM (SELECT Id, Created FROM [dbo].[DenevCloud.ERP.Products] ORDER BY Created DESC OFFSET 1 ROWS FETCH NEXT 4 ROWS ONLY) AS s ORDER BY s.Created",
+        "SELECT [s].[Id] FROM (SELECT [p].[Id], [p].[Created] AS [When] FROM [dbo].[DenevCloud.ERP.Products] AS [p]) AS [s] WHERE [s].[When] > '2026-03-23 15:03:07.0429162' ORDER BY [s].[When]",
+        "SELECT DATEPART(nanosecond, Created), DATEPART(microsecond, Created), DATEPART(millisecond, Created), DATEPART(second, Created) FROM [dbo].[DenevCloud.ERP.Products] WHERE Id = 2",
+        "SELECT DATEPART(nanosecond, Created) FROM [dbo].[DenevCloud.ERP.Products] WHERE Id = 2 AND DATEPART(nanosecond, Created) > 0",
+    ] {
+        let mut one = batch(&mut c, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        r.push(one.remove(0));
+    }
+    assert_eq!(int(&r[0]), [5, 2]);
+    assert_eq!(int(&r[1]), [5, 2], "the page, sorted again outside");
+    assert_eq!(int(&r[2]), [6, 1, 3, 2], "ascending outside, the digit deciding within one microsecond");
+    assert_eq!(r[2][3].get::<NaiveDateTime, _>(1), Some(at(42_916_900)), "the value keeps its seventh digit");
+    assert_eq!(int(&r[3]), [3, 2, 5], "a comparison through an alias reads the digit");
+    assert_eq!(int(&r[4]), [42_916_900]);
+    assert_eq!(r[4][0].get::<i32, _>(1), Some(42_916), "microsecond: within the second");
+    assert_eq!(r[4][0].get::<i32, _>(2), Some(42), "millisecond");
+    assert_eq!(r[4][0].get::<i32, _>(3), Some(7));
+    assert_eq!(int(&r[5]), [42_916_900], "through WHERE on the same column");
+    // Through a derived table the column is its seven-digit value; what
+    // cannot read the digit there is refused, not answered to the
+    // microsecond.
+    let e = batch(&mut c, "SELECT DATEPART(nanosecond, s.Created) FROM (SELECT Id, Created FROM [dbo].[DenevCloud.ERP.Products]) s").await.unwrap_err();
+    assert!(e.to_string().contains("nanosecond"), "{e}");
+    // A parameter compared through a derived table, as EF Core filters a
+    // page: the seventh digit decides.
+    let rows = c
+        .query(
+            "SELECT [s].[Id] FROM (SELECT [p].[Id], [p].[Created] FROM [dbo].[DenevCloud.ERP.Products] AS [p]) AS [s] WHERE [s].[Created] > @P1 ORDER BY [s].[Created]",
+            &[&at(42_916_200)],
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    assert_eq!(int(&rows), [3, 2, 5]);
+
+    // EF Core's own text, with its parameters.
+    let rows = c
+        .query(
+            "SELECT [p0].[Id], [p0].[Name] FROM (SELECT [p].[Id], [p].[Created], [p].[Name] FROM [dbo].[DenevCloud.ERP.Products] AS [p] \
+             ORDER BY [p].[Created] DESC OFFSET @P1 ROWS FETCH NEXT @P2 ROWS ONLY) AS [p0] ORDER BY [p0].[Created] DESC",
+            &[&1i32, &3i32],
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    assert_eq!(int(&rows), [2, 3, 1]);
+}
+
+/// A SqlBulkCopy-style load into one table of uniqueidentifier and
+/// nvarchar(max) columns, in loads of 1,000 rows, keeps the session to the
+/// last row. Reported from the cloud, where the session ended after 6,000 to
+/// 7,300 rows of `DenevCloud.Core.Redox.Files` (8,746 rows, about 1.5 MB).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_bulk_load_a_text_table_to_the_last_row() {
+    use tiberius::{ColumnData, TokenRow, Uuid};
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE [dbo].[DenevCloud.Core.Redox.Files] ([Id] uniqueidentifier NOT NULL PRIMARY KEY, [FilePath] nvarchar(max) NULL, \
+         [FileName] nvarchar(max) NULL, [FileHash] nvarchar(max) NULL, [WebsiteId] uniqueidentifier NOT NULL)",
+    )
+    .await
+    .unwrap();
+    let website = Uuid::new_v4();
+    let total = 8_746usize;
+    let mut sent = 0;
+    while sent < total {
+        let n = (total - sent).min(1_000);
+        let mut load = c.bulk_insert("[dbo].[DenevCloud.Core.Redox.Files]").await.unwrap_or_else(|e| panic!("after {sent} rows: {e}"));
+        for k in sent..sent + n {
+            let mut row = TokenRow::new();
+            row.push(ColumnData::Guid(Some(Uuid::new_v4())));
+            row.push(ColumnData::String(Some(format!("/var/www/sites/{website}/uploads/2026/11/{k:06}/image-{k}.webp").into())));
+            row.push(ColumnData::String(Some(format!("image-{k}.webp").into())));
+            row.push(ColumnData::String(Some(format!("{:064x}", (k as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15)).into())));
+            row.push(ColumnData::Guid(Some(website)));
+            load.send(row).await.unwrap_or_else(|e| panic!("row {k}: {e}"));
+        }
+        load.finalize().await.unwrap_or_else(|e| panic!("the load after {sent} rows: {e}"));
+        sent += n;
+    }
+    let r = batch(&mut c, "SELECT COUNT(*) FROM [dbo].[DenevCloud.Core.Redox.Files]").await.unwrap();
+    assert_eq!(int(&r[0]), [total as i32]);
+}
+
+/// A value with "similar" in it, written into a table whose name has dots
+/// (`DenevCloud.Core.Redox.Files`, kept with `․` in the engine): the scan for
+/// `SIMILAR TO` sliced the statement inside that character and panicked,
+/// and the session ended (08006). Reported from the cloud on its 7,362nd
+/// file, the first named `_SimilarProductsRecommendations.cshtml`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_value_saying_similar_keeps_the_session() {
+    use tiberius::{ColumnData, TokenRow, Uuid};
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE [dbo].[DenevCloud.Core.Redox.Files] (Id uniqueidentifier NOT NULL, FilePath nvarchar(max) NULL, FileName nvarchar(max) NULL, \
+         FileHash nvarchar(max) NULL, WebsiteId uniqueidentifier NOT NULL, CONSTRAINT [PK_DenevCloud.Core.Redox.Files] PRIMARY KEY (Id))",
+    )
+    .await
+    .unwrap();
+    // As written in the report.
+    batch(
+        &mut c,
+        "INSERT INTO [dbo].[DenevCloud.Core.Redox.Files] (Id, FilePath, FileName, FileHash, WebsiteId) VALUES ('da18667c-952e-46b9-aa25-da04f7707453', \
+         N'Websites/GumeriStoreTest', N'Views\\Products\\Partials\\_SimilarProductsRecommendations.cshtml', N'63DDB17FE55368CC45AA7C62FFDDD859', 'a99251a8-3eb0-4aa2-b963-e8c465888d08')",
+    )
+    .await
+    .unwrap();
+    // Parameterized, as SqlClient sends it.
+    let website = Uuid::new_v4();
+    c.execute(
+        "INSERT INTO [dbo].[DenevCloud.Core.Redox.Files] (Id, FilePath, FileName, FileHash, WebsiteId) VALUES (@P1, @P2, @P3, @P4, @P5)",
+        &[&Uuid::new_v4(), &"Websites/x", &"Similar\\NOT SIMILAR TO.txt", &"00", &website],
+    )
+    .await
+    .unwrap();
+    // A bulk load of such rows.
+    let mut load = c.bulk_insert("[dbo].[DenevCloud.Core.Redox.Files]").await.unwrap();
+    for k in 0..50 {
+        let mut row = TokenRow::new();
+        row.push(ColumnData::Guid(Some(Uuid::new_v4())));
+        row.push(ColumnData::String(Some(format!("Websites/{k}").into())));
+        row.push(ColumnData::String(Some(format!("_SimilarProducts{k}.cshtml").into())));
+        row.push(ColumnData::String(Some("ab".into())));
+        row.push(ColumnData::Guid(Some(website)));
+        load.send(row).await.unwrap();
+    }
+    load.finalize().await.unwrap();
+    let r = batch(
+        &mut c,
+        "SELECT COUNT(*) FROM [dbo].[DenevCloud.Core.Redox.Files]; \
+         SELECT FileName FROM [dbo].[DenevCloud.Core.Redox.Files] WHERE Id = 'da18667c-952e-46b9-aa25-da04f7707453'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(int(&r[0]), [52]);
+    assert_eq!(texts(&r[1]), [Some("Views\\Products\\Partials\\_SimilarProductsRecommendations.cshtml".to_string())]);
+    // And the rows are found by what they say.
+    let r = batch(&mut c, "SELECT COUNT(*) FROM [dbo].[DenevCloud.Core.Redox.Files] WHERE FileName LIKE '%Similar%'").await.unwrap();
+    assert_eq!(int(&r[0]), [52]);
+}
