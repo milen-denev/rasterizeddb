@@ -204,7 +204,8 @@ impl Spent {
         let text: String = nonces.iter().map(|(n, e)| format!("{n} {e}\n")).collect();
         let tmp = path.with_extension("approvals.tmp");
         let written = std::fs::write(&tmp, text)
-            .and_then(|()| std::fs::File::open(&tmp).and_then(|f| f.sync_all()))
+            // Opened for writing: Windows refuses to flush a read-only handle.
+            .and_then(|()| std::fs::OpenOptions::new().write(true).open(&tmp).and_then(|f| f.sync_all()))
             .and_then(|()| std::fs::rename(&tmp, path));
         if let Err(e) = written {
             nonces.remove(nonce);

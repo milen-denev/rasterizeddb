@@ -108,11 +108,32 @@ fn sha256(b: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(b).into()
 }
 
+/// The store's password off unix: `<dir>.login`, made on first use.
+#[cfg(not(unix))]
+fn store_password(dir: &std::path::Path) -> Result<String, String> {
+    let path = dir.with_extension("login");
+    match std::fs::read_to_string(&path) {
+        Ok(p) if !p.trim().is_empty() => return Ok(p.trim().to_string()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("a password for the configuration store: {e}"))?;
+    let password: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(&path, &password).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(password)
+}
+
 /// The store: opened (or made) in `dir`, low-memory, its tables in place.
 pub async fn open_store(dir: &std::path::Path) -> Result<(rasterizeddb_embedded::Embedded, rasterizeddb_client::Client), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let db = rasterizeddb_embedded::Builder::open(dir)
-        .low_memory()
+    let builder = rasterizeddb_embedded::Builder::open(dir).low_memory();
+    // Off unix the store's endpoint is a loopback TCP port, which takes a
+    // login: a random password made with the store and kept beside it.
+    #[cfg(not(unix))]
+    let builder = builder.password("gateway", store_password(dir)?);
+    let db = builder
         .start()
         .await
         .map_err(|e| format!("the configuration store in {}: {e}", dir.display()))?;

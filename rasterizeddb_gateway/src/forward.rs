@@ -216,6 +216,22 @@ fn terminator(shared: &Shared, target: &str) -> Result<Terminator, String> {
     Ok(Terminator { acceptor: tls.acceptor.clone(), connector: tokio_rustls::TlsConnector::from(Arc::new(config)), name })
 }
 
+/// A listener on every address, IPv4 and IPv6, on `port`. Dual stack is
+/// asked for explicitly: Linux gives it to `[::]` by default, Windows does
+/// not (IPV6_V6ONLY is on there), and its IPv4 clients were refused.
+fn bind_dual_stack(port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_only_v6(false)?;
+    // As tokio's own bind: a port in TIME_WAIT is taken again at once.
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.bind(&std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(socket.into())
+}
+
 /// Opens (or re-targets, or re-labels, or changes the mode of) the forward
 /// on `port`. A `terminate` forward that cannot be one here
 /// ([`can_terminate`]) is an error, and nothing is opened.
@@ -244,7 +260,7 @@ pub async fn start(shared: &Shared, port: u16, target: String, label: String, tl
     stop(port);
     let mut tries = 0;
     let listener = loop {
-        match tokio::net::TcpListener::bind(("::", port)).await {
+        match bind_dual_stack(port) {
             Ok(l) => break l,
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 20 => {
                 tries += 1;

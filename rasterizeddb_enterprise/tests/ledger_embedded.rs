@@ -47,7 +47,7 @@ async fn ledger_tables_and_vaults() {
 
     // As an application does: the licensed hooks before the engine opens.
     rasterizeddb_enterprise::install_always().unwrap();
-    let db = Builder::open(&data).worker_threads(2).start().await.unwrap();
+    let db = Builder::open(&data).worker_threads(2).allow_unauthenticated_loopback(true).start().await.unwrap();
     let c = db.connect().await.unwrap();
 
     // --- a ledger table ------------------------------------------------------
@@ -194,7 +194,7 @@ async fn ledger_tables_and_vaults() {
     bytes[mid] ^= 0x40;
     std::fs::write(&chain, &bytes).unwrap();
 
-    let db = Builder::open(&data).worker_threads(2).start().await.unwrap();
+    let db = Builder::open(&data).worker_threads(2).allow_unauthenticated_loopback(true).start().await.unwrap();
     let c = db.connect().await.unwrap();
     eprintln!("after tampering: {:#?}", c.query("VERIFY LEDGER pay", &[]).await.map(|r| r.iter().map(|x| x.get::<String>(0).unwrap()).collect::<Vec<_>>()));
     // A broken chain stops ledger writes and says so.

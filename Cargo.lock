@@ -5332,6 +5332,7 @@ name = "rasterizeddb_gateway"
 version = "1.0.0"
 dependencies = [
  "env_logger",
+ "getrandom 0.3.4",
  "log",
  "rastcp",
  "rasterizeddb_client",
