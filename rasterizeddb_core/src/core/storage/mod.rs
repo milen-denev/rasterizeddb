@@ -1346,6 +1346,15 @@ pub fn repoint_restored_pool(
                 let to = map(to).unwrap_or_else(|| normalize(to));
                 alias(normalize(from), to);
             }
+            // A table on `memory:` is in no directory: its placement is true
+            // wherever the copy lands, and its definition file came with the
+            // database directory's, so the copy has the table, empty. Dropped
+            // with the other disks' tables, it was a catalogue row resolved to
+            // the directory, where it has no files: unreadable at every open.
+            ["table", at, _] if matches!(TableBackend::parse(at), TableBackend::Memory) => {
+                out.push_str(line);
+                out.push('\n');
+            }
             ["table", at, table] => match map(at) {
                 Some(restored) => out.push_str(&format!("table\t{restored}\t{table}\n")),
                 None => dropped.push((*table).to_string()),

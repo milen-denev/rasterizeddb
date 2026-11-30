@@ -646,7 +646,7 @@ fn refuse_uncopyable(source: &Path) -> io::Result<()> {
             "WARNING",
             "01000",
             format!(
-                "in-memory table(s) {} come over empty: nothing of them is on disk to copy",
+                "in-memory table(s) {} come over empty: only their definitions are on disk to copy",
                 memory.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(", ")
             ),
         );

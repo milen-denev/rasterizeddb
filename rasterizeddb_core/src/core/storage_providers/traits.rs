@@ -341,6 +341,14 @@ pub trait StorageIO: Clone + Sync + Send + 'static {
 
     fn get_hash(&self) -> u32;
 
+    /// Holds back the durable copy of a `memory:` table's definition until
+    /// the returned hold is dropped, so the changes made meanwhile reach the
+    /// disk as one (`memory::DefinitionSink`). `None`, and nothing held, for
+    /// every provider whose files are their own durable copy.
+    fn hold_definition(&self) -> Option<super::memory::DefinitionHold> {
+        None
+    }
+
     fn start_service(&self) -> impl Future<Output = ()> + Send + Sync;
 
     fn get_name(&self) -> String;

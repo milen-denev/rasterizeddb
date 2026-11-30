@@ -6,6 +6,8 @@ pub mod index_checkpoint;
 mod prepared;
 #[cfg(test)]
 mod catalogue_present_tests;
+#[cfg(all(test, feature = "storage_pools"))]
+mod memory_definition_tests;
 #[cfg(test)]
 mod cached_clause_candidates_tests;
 #[cfg(test)]
@@ -930,9 +932,10 @@ async fn seed_on_other_backend(
             return Some(existing.clone());
         }
         let seed: Arc<DbStorageProvider> = match &backend {
-            TableBackend::Memory => Arc::new(DbStorageProvider::new_memory(&format!(
-                "{_table_name}_pointers.db"
-            ))),
+            // With the definition its file holds: this is the family every
+            // open of the table resolves to, the first after a restart
+            // included.
+            TableBackend::Memory => Arc::new(memory_seed(_pool, _table_name, true)),
             #[cfg(feature = "kv_storage")]
             TableBackend::KeyValue(store) => match _kv.family(store).await {
                 Ok(family) => match DbStorageProvider::new_key_value(
@@ -1194,6 +1197,57 @@ async fn seed_at(pool: &StoragePool, location: &str, table_name: &str) -> Arc<Db
     )
 }
 
+/// The family of a table placed on `memory:`.
+///
+/// Its rows are buffers of this process. Its definition (the schema file and
+/// every schema sidecar) is also kept in `<table>.memdef` in the database's
+/// directory, written whole after each change
+/// (`storage_providers::memory::DefinitionSink`), so the table is there
+/// after a restart, empty, where it used to come back as a catalogue row
+/// nothing could open. `load` starts the family from that file; without it
+/// the file is removed, for a table that is only now arriving on `memory:`.
+/// A database with no directory keeps nothing, as before.
+#[cfg(feature = "storage_pools")]
+fn memory_seed(pool: &StoragePool, table_name: &str, load: bool) -> DbStorageProvider {
+    let name = format!("{table_name}_pointers.db");
+    match pool.root() {
+        Some(root) => DbStorageProvider::new_memory_defined(&name, table_name, std::path::Path::new(root), load),
+        None => DbStorageProvider::new_memory(&name),
+    }
+}
+
+/// Before a table is created under `table_name`, or one renamed to it: a
+/// `memory:` definition file left under the name, and the cached family read
+/// from it, go. Nothing owns either (the caller found no table under the
+/// name): they are what a crash left between a DROP's catalogue tombstone and
+/// its sweep, and a family that started from them would hand the new table
+/// the old one's schema. A directory's leftovers are refused instead
+/// (`table_files_conflict`), because they may hold rows; these cannot.
+#[cfg(feature = "storage_pools")]
+fn discard_orphan_definition(pool: &StoragePool, seeds: &SeedCache, table_name: &str) {
+    use crate::core::storage::TableBackend;
+    let (Some(root), Some(TableBackend::Memory)) = (pool.root(), pool.backend_of(table_name)) else {
+        return;
+    };
+    seeds.retain(|(_, name), _| name != table_name);
+    let path = crate::core::storage_providers::memory::definition_path(std::path::Path::new(root), table_name);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            warn!(
+                "Removed {}: a definition left under the name of in-memory table {}, which did not exist",
+                path.display(),
+                table_name
+            );
+            let _ = crate::core::wal::sync_parent_dir(&path);
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => warn!("Could not remove the stale definition {}: {}", path.display(), e),
+    }
+}
+
+#[cfg(not(feature = "storage_pools"))]
+fn discard_orphan_definition(_pool: &StoragePool, _seeds: &SeedCache, _table_name: &str) {}
+
 /// The provider a table's files are created from, on a named *backend*.
 ///
 /// The generalisation of [`seed_at`] that a move between backends needs: it has
@@ -1216,9 +1270,9 @@ async fn seed_for_backend(
 
     match backend {
         TableBackend::Directory(path) => Ok(seed_at(pool, path, table_name).await),
-        TableBackend::Memory => Ok(Arc::new(DbStorageProvider::new_memory(&format!(
-            "{table_name}_pointers.db"
-        )))),
+        // A destination: the table is not on `memory:` yet, so a definition
+        // file under its name is nobody's, and goes.
+        TableBackend::Memory => Ok(Arc::new(memory_seed(pool, table_name, false))),
         #[cfg(feature = "kv_storage")]
         TableBackend::KeyValue(store) => {
             let family = _kv.family(store).await?;
@@ -1924,6 +1978,9 @@ impl Database {
         // Opened after every plain table, so one that cannot open stops nothing
         // else (§7.1).
         let mut partitioned_rows: Vec<(String, u64)> = Vec::new();
+        // `memory:` tables found with no definition, each handled once (an
+        // older build could leave several rows for one).
+        let mut memory_ghosts: Vec<String> = Vec::new();
         for (table_name, clusters) in tables_names {
             // First, ahead of the reap, the backend check, `seed_in` and
             // `Table::new`: each of those would create `<name>*` files, and a
@@ -1985,6 +2042,39 @@ impl Database {
             // table has no placement, so a single-directory database opens
             // exactly as it did before.
             let seed = seed_in(&io_pointers, &storage, &kv_stores, &seeds, &table_name).await;
+
+            // A table on `memory:` with no definition kept: created by a
+            // build that kept none (its definition went with the process, and
+            // every start since logged it as unreadable), or its file is
+            // gone. There is nothing to open and nothing to lose, so the
+            // catalogue rows naming it go, said once, and the name is free
+            // again; its placement stays, so a CREATE of the name lands in
+            // memory as before.
+            if seed.memory_definition_missing(&table_name) {
+                if !memory_ghosts.contains(&table_name) {
+                    warn!(
+                        "in-memory table '{}' has no definition on disk (it was created before \
+                         definitions were kept, or its file is gone); its catalogue entry is removed, \
+                         and CREATE TABLE makes it again",
+                        table_name
+                    );
+                    loop {
+                        match tombstone_catalogue_row(&io_pointers, &io_rows, &io_schema, &table_name).await {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(e) => {
+                                error!(
+                                    "could not remove the catalogue entry of in-memory table '{}': {}",
+                                    table_name, e
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    memory_ghosts.push(table_name.clone());
+                }
+                continue;
+            }
 
             let mut table = Table::new(&table_name, seed, vec![]).await;
             // Its schema did not load, so every column is missing. Left out of
@@ -3275,6 +3365,7 @@ impl Database {
         // failed one, and the recovery sweep after a crash — resolves the new
         // name to the directory its files are actually in.
         pool_rename(&self.storage, old_name, new_name);
+        discard_orphan_definition(&self.storage, &self.seeds, new_name);
 
         // The instance is retired first so its maintenance stops before the
         // files are read: a background flush landing mid-copy would put bytes
@@ -4606,6 +4697,7 @@ impl Database {
         // created there, so the files are where the intent's discard (or the
         // next `CREATE TABLE` of the name) looks for them.
         pool_place(&self.storage, table_name);
+        discard_orphan_definition(&self.storage, &self.seeds, table_name);
         let seed = seed_in(
             &self.db_io_pointers,
             &self.storage,
@@ -6310,6 +6402,8 @@ async fn carry_index_store(
 /// vouch for a snapshot of rows that a rename back to this name brings home
 /// changed.
 async fn sweep_files(io_pointers: &Arc<DbStorageProvider>, name: &str) {
+    // A `memory:` table's definition file goes once, with the last of them.
+    let _definition = io_pointers.hold_definition();
     for suffix in RENAMED_SUFFIXES {
         io_pointers.drop_file(format!("{}{}", name, suffix)).await;
     }
@@ -6330,6 +6424,9 @@ pub(super) async fn copy_files_between(
     new_name: &str,
     suffixes: &[&str],
 ) -> io::Result<()> {
+    // A `memory:` destination's definition is written once, with every file
+    // copied, not once per file.
+    let _definition = to.hold_definition();
     for suffix in suffixes {
         let source = from.create_new(format!("{}{}", old_name, suffix)).await;
         let len = source.get_len().await;
@@ -6480,8 +6577,11 @@ pub(super) async fn discard_files_unsynced(
         );
         return false;
     }
-    for suffix in suffixes {
-        io_pointers.drop_file(format!("{}{}", name, suffix)).await;
+    {
+        let _definition = io_pointers.hold_definition();
+        for suffix in suffixes {
+            io_pointers.drop_file(format!("{}{}", name, suffix)).await;
+        }
     }
     // No directory to sync for a database with none. One with its log
     // disabled still has directories, whose unlinks a power cut could

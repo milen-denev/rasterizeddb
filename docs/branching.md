@@ -96,7 +96,7 @@ store itself, where the branch would write among the parent's objects; for the
 same reason the store definitions (`db_kv.cfg`, `db_kv_secrets.cfg`) are not
 copied. Each store is cut at its own moment, just after the directories: a
 transaction that wrote both a store's table and a directory's may be in one
-copy and not the other. In-memory tables come over empty, with a warning.
+copy and not the other. In-memory tables come over empty (defined, with no rows), with a warning.
 
 **Refused:** the partitions of a partitioned table placed on a key/value store
 (not copied by backups either; the message names the stores), and a server

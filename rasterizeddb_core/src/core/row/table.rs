@@ -1339,6 +1339,9 @@ impl<S: StorageIO> Table<S> {
                 // must not replace them with an empty one.
                 TableSchema::new(table_name.to_string(), false)
             } else {
+                // One write of a `memory:` table's definition for the schema
+                // and all its field records, not one per record.
+                let _definition = io_schema.hold_definition();
                 match Self::create_schema_files_with(io_schema.clone(), table_name, columns, unique_columns, own_scale).await {
                     Ok(schema) => schema,
                     // A CREATE whose schema or a field record could not be
