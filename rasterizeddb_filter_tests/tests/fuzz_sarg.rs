@@ -47,6 +47,7 @@ fn random_token() -> Token {
 
 #[test]
 fn random_token_streams_never_panic() {
+    fuzz_seed();
     let (_fields, f) = catalog();
     for _ in 0..20_000 {
         let len = fastrand::usize(0..14);
@@ -60,6 +61,7 @@ fn random_token_streams_never_panic() {
 
 #[test]
 fn random_token_streams_never_produce_an_unsound_mask() {
+    fuzz_seed();
     // Whatever a random stream parses to, every predicate it yields must be one
     // of the five sound operators, on a column the catalog actually indexes,
     // with a literal at the column's exact width.
@@ -103,6 +105,7 @@ fn random_token_streams_never_produce_an_unsound_mask() {
 
 #[test]
 fn deeply_nested_parens_are_handled_without_stack_trouble() {
+    fuzz_seed();
     let (fields, f) = catalog();
     for depth in [1usize, 8, 32, 64] {
         let inner = "id = 5";
@@ -118,6 +121,7 @@ fn deeply_nested_parens_are_handled_without_stack_trouble() {
 
 #[test]
 fn very_wide_disjunctions_are_handled() {
+    fuzz_seed();
     let ticket = test_mint();
     let proof = Proof::from(&ticket);
     // An ORM `IN` list can be long; the desugared form is a wide OR.
@@ -147,6 +151,7 @@ fn very_wide_disjunctions_are_handled() {
 
 #[test]
 fn very_long_conjunctions_are_handled() {
+    fuzz_seed();
     let (fields, f) = catalog();
     for width in [2usize, 16, 128] {
         let q = (0..width)
@@ -162,6 +167,7 @@ fn very_long_conjunctions_are_handled() {
 
 #[test]
 fn unbalanced_paren_streams_always_decline() {
+    fuzz_seed();
     let (_fields, f) = catalog();
     let ident = Token::Ident(("id".to_string(), DbType::U64, 0));
     let eq = Token::Op("=".to_string());
@@ -192,6 +198,7 @@ fn unbalanced_paren_streams_always_decline() {
 
 #[test]
 fn arbitrary_literal_bytes_never_break_extraction() {
+    fuzz_seed();
     let (_fields, f) = catalog();
     for _ in 0..4000 {
         let len = fastrand::usize(0..300);
@@ -208,6 +215,7 @@ fn arbitrary_literal_bytes_never_break_extraction() {
 
 #[test]
 fn extraction_is_deterministic() {
+    fuzz_seed();
     // Same tokens must yield the same program, or a cached plan could diverge
     // from a fresh one.
     let (fields, f) = catalog();
@@ -223,4 +231,22 @@ fn extraction_is_deterministic() {
         let bv: Vec<_> = b.all_preds().iter().map(|p| (p.write_order, p.op, p.value.clone())).collect();
         assert_eq!(av, bv, "`{}` extracted differently across calls", q);
     }
+}
+
+/// Seeds this thread's generator from `RDB_FUZZ_SEED`, or a fresh seed, and
+/// prints it: a failure's output then says how to replay it exactly
+/// (`RDB_FUZZ_SEED=<n> cargo test -p rasterizeddb_filter_tests <name>`).
+fn fuzz_seed() -> u64 {
+    let seed = std::env::var("RDB_FUZZ_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1)
+        });
+    eprintln!("RDB_FUZZ_SEED={seed}");
+    fastrand::seed(seed);
+    seed
 }

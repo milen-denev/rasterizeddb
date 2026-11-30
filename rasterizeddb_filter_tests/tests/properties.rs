@@ -72,6 +72,7 @@ fn truth(e: &Expr, id: u64, cat: i32) -> bool {
 
 #[test]
 fn masks_are_supersets_of_truth_over_random_boolean_trees() {
+    fuzz_seed();
     let ticket = test_mint();
     let proof = Proof::from(&ticket);
     let fields = fields_of(&[("id", DbType::U64), ("cat", DbType::I32)]);
@@ -109,6 +110,7 @@ fn masks_are_supersets_of_truth_over_random_boolean_trees() {
 
 #[test]
 fn masks_survive_a_random_mutation_workload() {
+    fuzz_seed();
     let ticket = test_mint();
     let proof = Proof::from(&ticket);
     // Interleaved inserts, updates and deletes, then every live value must
@@ -156,6 +158,7 @@ fn masks_survive_a_random_mutation_workload() {
 
 #[test]
 fn range_masks_are_supersets_for_every_ordered_type() {
+    fuzz_seed();
     for ty in INDEXABLE {
         if *ty == DbType::STRING {
             continue;
@@ -202,6 +205,7 @@ fn range_masks_are_supersets_for_every_ordered_type() {
 
 #[test]
 fn checkpoint_round_trips_under_random_workloads() {
+    fuzz_seed();
     let ticket = test_mint();
     let proof = Proof::from(&ticket);
     for _ in 0..12 {
@@ -236,6 +240,7 @@ fn checkpoint_round_trips_under_random_workloads() {
 
 #[test]
 fn arbitrary_byte_values_never_panic_a_probe() {
+    fuzz_seed();
     // Values come from user queries; nothing about them should be able to take
     // the filter down.
     for ty in INDEXABLE {
@@ -260,6 +265,7 @@ fn arbitrary_byte_values_never_panic_a_probe() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn end_to_end_results_match_brute_force_over_random_queries() {
+    fuzz_seed();
     let (_d, t) = std_table("prop_e2e").await;
 
     for _ in 0..60 {
@@ -315,6 +321,7 @@ async fn end_to_end_results_match_brute_force_over_random_queries() {
 /// how exactly this bug once passed review.
 #[tokio::test(flavor = "multi_thread")]
 async fn engine_results_match_brute_force_over_random_parenthesised_clauses() {
+    fuzz_seed();
     let (_d, t) = std_table("prop_paren").await;
 
     #[derive(Clone)]
@@ -413,6 +420,7 @@ async fn engine_results_match_brute_force_over_random_parenthesised_clauses() {
 /// — which is how the bug hid.
 #[tokio::test(flavor = "multi_thread")]
 async fn operand_order_does_not_change_results() {
+    fuzz_seed();
     let (_d, t) = std_table("prop_order").await;
 
     for _ in 0..40 {
@@ -437,4 +445,22 @@ async fn operand_order_does_not_change_results() {
             .collect();
         assert_eq!(a, expected, "`{}`", forward);
     }
+}
+
+/// Seeds this thread's generator from `RDB_FUZZ_SEED`, or a fresh seed, and
+/// prints it: a failure's output then says how to replay it exactly
+/// (`RDB_FUZZ_SEED=<n> cargo test -p rasterizeddb_filter_tests <name>`).
+fn fuzz_seed() -> u64 {
+    let seed = std::env::var("RDB_FUZZ_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1)
+        });
+    eprintln!("RDB_FUZZ_SEED={seed}");
+    fastrand::seed(seed);
+    seed
 }
