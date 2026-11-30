@@ -20,6 +20,8 @@ env_logger = "0.11"
 log = "0.4"
 tokio = { version = "1.54", features = ["rt", "sync", "time", "macros"] }
 serde_json = "1"
+# The per-core session cache's hasher (keys are the gateway's own ids).
+foldhash = "0.2"
 # The statistics' history, kept in an embedded engine (client_stats_embedded).
 rasterizeddb_embedded = { path = "../rasterizeddb_embedded", optional = true }
 rasterizeddb_client = { path = "../rasterizeddb_client", default-features = false }
