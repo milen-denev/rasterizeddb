@@ -4735,7 +4735,7 @@ async fn describe_for_wire(
             log::warn!(
                 "Could not describe the columns of a prepared statement; \
                  the client will see it as returning none: {}",
-                query.trim()
+                crate::core::redact::for_log(query.trim())
             );
         }
     }
@@ -9042,8 +9042,8 @@ where
     .await;
     if state.statement_failed {
         match state.statement_error.as_deref() {
-            Some(reason) => log::error!("Statement failed ({}): {}", reason, crate::core::redact::statement(stmt)),
-            None => log::error!("Statement failed: {}", crate::core::redact::statement(stmt)),
+            Some(reason) => log::error!("Statement failed ({}): {}", reason, crate::core::redact::for_log(stmt)),
+            None => log::error!("Statement failed: {}", crate::core::redact::for_log(stmt)),
         }
     }
     result
@@ -10242,11 +10242,11 @@ where
             Some(reason) => log::error!(
                 "Statement failed ({}): {}",
                 reason,
-                crate::core::redact::statement(effective)
+                crate::core::redact::for_log(effective)
             ),
             None => log::error!(
                 "Statement failed: {}",
-                crate::core::redact::statement(effective)
+                crate::core::redact::for_log(effective)
             ),
         }
     }
@@ -10362,7 +10362,7 @@ where
     // nothing on this side naming the statement that produced it — which is the
     // position several days of debugging started from. Off at the default
     // level; `--log-level debug` turns it on.
-    log::debug!("Statement: {}", crate::core::redact::statement(stmt.trim()));
+    log::debug!("Statement: {}", crate::core::redact::for_log(stmt.trim()));
 
     if handle_transaction_control(database, state, stream, stmt).await? {
         return Ok(());

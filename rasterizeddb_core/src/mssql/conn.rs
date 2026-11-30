@@ -1580,10 +1580,10 @@ impl Session {
             // a describe gap to close.
             let rerun = is_plain_select(sql) && !calls_volatile(sql);
             if let Some(text) = rerun.then(|| inline_params(sql, params, &self.bound_numbers)).flatten() {
-                log::warn!("SQL Server session: a bound SELECT was described as rowless and runs again with its values inlined: {sql}");
+                log::warn!("SQL Server session: a bound SELECT was described as rowless and runs again with its values inlined: {}", crate::core::redact::for_log(&sql));
                 return Box::pin(self.exchange(&text, &[], capture, extra)).await;
             }
-            log::warn!("SQL Server session: a bound statement was described as rowless and returned rows: {sql}");
+            log::warn!("SQL Server session: a bound statement was described as rowless and returned rows: {}", crate::core::redact::for_log(&sql));
             return Ok(Outcome::Failed(
                 PgNotice {
                     code: "0A000".into(),

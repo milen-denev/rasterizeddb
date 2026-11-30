@@ -147,7 +147,9 @@ sizing=(--concurrent-threads "$threads" --max-connections "${SHARD_MAX_CONNECTIO
   --enable-cache "$(onoff "${QUERY_CACHE:-0}" true false)" --cache-size "$qcache"
   --synchronous-commit "$(onoff "${SYNC_COMMIT:-on}" on off)" --wal-writer-delay-ms "${WAL_WRITER_DELAY_MS:-200}"
   --wal-checkpoint-bytes "$(( ckpt_mb * 1048576 ))" --wal-prealloc-kb 1024
-  --auto-compact on --query-stats on --json-shadow-tables false)
+  --auto-compact on --query-stats on --json-shadow-tables false
+  # A customer's rows never reach the operator's log (a failed INSERT's text).
+  --log-statement-values off)
 if [ "${LOW_MEMORY:-0}" = 1 ]; then
   icache=$(( mem_mib / 32 )); [ "$icache" -ge 32 ] || icache=32
   sizing+=(--malloc-arenas "${SHARD_MALLOC_ARENAS:-$cores}" --index-residency disk --index-cache-mb "$icache" --index-delta-mb 16)
