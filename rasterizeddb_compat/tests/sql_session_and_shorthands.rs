@@ -325,4 +325,9 @@ async fn what_drivers_and_migrators_ask_at_startup() {
     rows(&c, "CREATE TABLE dn (a int DEFAULT 0 CONSTRAINT dn_a_not_null NOT NULL, b int DEFAULT 1 CONSTRAINT dn_b_not_null1 NOT NULL, c int)").await;
     rows(&c, "INSERT INTO dn (c) VALUES (5)").await;
     assert_eq!(rows(&c, "SELECT a, b, c FROM dn").await, ["0|1|5"]);
+    // Templates that break lines after the opening keyword (Grafana).
+    rows(&c, "INSERT\n    INTO dn (c) VALUES (6)").await;
+    rows(&c, "UPDATE\n    dn SET a = 9 WHERE c = 6").await;
+    rows(&c, "DELETE\n    FROM dn\n    WHERE c = 5").await;
+    assert_eq!(rows(&c, "SELECT\n    a, c FROM dn").await, ["9|6"]);
 }
