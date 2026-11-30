@@ -47,7 +47,9 @@ use serde::{Deserialize, Serialize};
 /// 5: the archived logs carry generation fences ([`Manifest::fences`]), where
 /// a database's files changed in a way no record describes. A version-4
 /// reader would replay across one and restore a database that is quietly
-/// wrong; a catalogue with any is written as version 5, which it refuses.
+/// wrong; a catalogue with any is written as version 5, which it refuses —
+/// except the `created` fence a database's history begins with, which such a
+/// reader replays correctly ([`Manifest::fence_is_a_beginning`]).
 ///
 /// 6: a customer-controlled database's file names are sealed
 /// ([`SEALED_NAMES_PREFIX`]) and its bundles and snapshot entries are
@@ -282,7 +284,7 @@ impl Manifest {
         let sealed = |files: &[String]| files.iter().any(|f| f.starts_with(SEALED_NAMES_PREFIX));
         if self.snapshots.iter().any(|s| sealed(&s.files)) || self.segments.iter().any(|s| sealed(&s.files)) {
             6
-        } else if !self.fences.is_empty() {
+        } else if self.fences.iter().any(|f| !self.fence_is_a_beginning(f)) {
             5
         } else if self.snapshots.iter().any(|s| !s.cold_tables.is_empty()) {
             4
@@ -293,6 +295,38 @@ impl Manifest {
         } else {
             1
         }
+    }
+
+    /// Whether `fence` is only where its database's archived history begins:
+    /// the `created` fence every database's log opens with, with nothing of
+    /// that name archived before it. A version-4 reader replaying from there
+    /// starts from the same empty directory the fence would give it, and
+    /// skips the fence record itself (file id 0 names no file), so such a
+    /// fence alone keeps a catalogue at the version its other contents need.
+    /// A `created` fence over a name that held a database before, or any
+    /// `replaced` one, needs version 5.
+    fn fence_is_a_beginning(&self, fence: &ArchivedFence) -> bool {
+        if fence.replaced() {
+            return false;
+        }
+        let db = fence.database.as_str();
+        let earlier_fence = self
+            .fences
+            .iter()
+            .any(|f| f.database == db && (f.segment_sequence, f.lsn) < (fence.segment_sequence, fence.lsn));
+        let earlier_bundle = self.segments.iter().any(|s| s.database == db && s.sequence < fence.segment_sequence);
+        // The fence is the first commit in its bundle.
+        let first_in_bundle = self
+            .segments
+            .iter()
+            .find(|s| s.database == db && s.sequence == fence.segment_sequence)
+            .is_some_and(|s| s.first_lsn == 0 || s.first_lsn >= fence.lsn);
+        // No snapshot copied another generation under this name.
+        let other_generation = self
+            .snapshots
+            .iter()
+            .any(|snap| snap.generation_of(db).is_some_and(|g| g != fence.generation));
+        !earlier_fence && !earlier_bundle && first_in_bundle && !other_generation
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -1238,6 +1272,74 @@ mod tests {
         let m = Manifest::decode(json).unwrap();
         assert!(m.snapshots[0].locations.is_empty());
         assert_eq!(m.required_version(), 2);
+    }
+
+    fn bundle(database: &str, sequence: u64, first_lsn: u64, last_lsn: u64) -> SegmentEntry {
+        SegmentEntry {
+            sequence,
+            database: database.to_string(),
+            key: format!("wal/{database}/{sequence}"),
+            archived_at: sequence,
+            first_lsn,
+            last_lsn,
+            compressed_bytes: 1,
+            uncompressed_bytes: 1,
+            segment_count: 1,
+            files: Vec::new(),
+        }
+    }
+
+    fn fence(database: &str, segment_sequence: u64, kind: &str, generation: &str, lsn: u64) -> ArchivedFence {
+        ArchivedFence {
+            database: database.to_string(),
+            segment_sequence,
+            archived_at: segment_sequence,
+            kind: kind.to_string(),
+            generation: generation.to_string(),
+            lsn,
+        }
+    }
+
+    /// Every database's log opens with a `created` fence; that alone must not
+    /// lock older builds out of the catalogue. Anything a version-4 reader
+    /// would replay wrongly still does.
+    #[test]
+    fn only_a_fence_an_older_reader_would_misreplay_needs_version_5() {
+        let mut m = Manifest::new("test".to_string());
+        m.segments = vec![bundle("shop", 1, 1, 9), bundle("shop", 2, 10, 20)];
+        m.fences = vec![fence("shop", 1, "created", "g1", 1)];
+        assert_eq!(m.required_version(), 1, "the fence a database begins with");
+
+        // A snapshot of the same generation changes nothing.
+        let mut snap = snapshot("s1", 1_000, 15);
+        snap.generations = vec![DbGeneration { database: "shop".into(), generation: "g1".into() }];
+        m.snapshots = vec![snap];
+        assert_eq!(m.required_version(), 1);
+
+        // A name dropped and made again: a second `created` fence.
+        let mut again = m.clone();
+        again.fences.push(fence("shop", 2, "created", "g2", 12));
+        assert_eq!(again.required_version(), 5);
+
+        // A `created` fence after other commits in its bundle.
+        let mut late = m.clone();
+        late.fences = vec![fence("shop", 1, "created", "g1", 4)];
+        assert_eq!(late.required_version(), 5);
+
+        // A bundle of that name archived before the fence.
+        let mut earlier = m.clone();
+        earlier.segments.insert(0, bundle("shop", 0, 1, 1));
+        assert_eq!(earlier.required_version(), 5);
+
+        // A snapshot holding another generation under the name.
+        let mut other = m.clone();
+        other.snapshots[0].generations[0].generation = "g0".into();
+        assert_eq!(other.required_version(), 5);
+
+        // Any `replaced` fence.
+        let mut replaced = m.clone();
+        replaced.fences.push(fence("shop", 2, "replaced", "g2", 15));
+        assert_eq!(replaced.required_version(), 5);
     }
 
     fn manifest() -> Manifest {
