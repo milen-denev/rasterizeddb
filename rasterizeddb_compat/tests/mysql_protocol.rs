@@ -1156,3 +1156,22 @@ async fn mysql_information_schema_tables_has_engine_and_collation() {
     let row = sqlx::query("SELECT t.engine FROM information_schema.tables t WHERE t.table_name = 'board'").fetch_one(&mut c).await.unwrap();
     assert_eq!(row.try_get::<String, _>(0).unwrap(), "InnoDB");
 }
+
+/// A negative number is a number: Grafana's first insert on MySQL is
+/// `VALUES (1,-1,-1,NULL,…)`, which was sent as `- 1` and refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_negative_numbers_are_numbers() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE acl (id BIGINT PRIMARY KEY, org_id BIGINT, d DECIMAL(5,2))").await.unwrap();
+    c.execute("INSERT INTO acl (id, org_id, d) VALUES (8,-1,-2.5),(9, -7, - 1.25)").await.unwrap();
+    let rows = sqlx::query("SELECT org_id, d, org_id -1, 3 - -1 FROM acl ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows[0].try_get::<i64, _>(0).unwrap(), -1);
+    assert_eq!(rows[0].try_get::<rust_decimal::Decimal, _>(1).unwrap().to_string(), "-2.50");
+    assert_eq!(rows[0].try_get::<i64, _>(2).unwrap(), -2);
+    assert_eq!(rows[1].try_get::<i64, _>(0).unwrap(), -7);
+    assert_eq!(rows[1].try_get::<i64, _>(3).unwrap(), 4);
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM acl WHERE org_id = -1").fetch_one(&mut c).await.unwrap();
+    assert_eq!(n, 1);
+}

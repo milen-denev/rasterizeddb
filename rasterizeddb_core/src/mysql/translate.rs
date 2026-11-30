@@ -3563,6 +3563,51 @@ pub(crate) fn zero_date_stand_in(text: &[u8]) -> Option<&'static str> {
 pub(crate) const ZERO_DATE_STAND_IN: &str = "0001-01-01 00:00:00";
 pub(crate) const ZERO_DATE_STAND_IN_DATE: &str = "0001-01-01";
 
+/// A unary minus on a number, as one literal: `VALUES (8,-1)` was sent as
+/// `(8, - 1)`, and the engine's VALUES reader took `- 1` as one value
+/// ("invalid input syntax for type bigint: \"- 1\""; Grafana's first insert
+/// on MySQL). A minus is unary after an operator, an opening parenthesis, a
+/// comma, a keyword, or at the start.
+fn signed_numbers(tokens: Vec<Token>) -> Vec<Token> {
+    if !tokens.windows(2).any(|w| w[0].is_op("-") && matches!(w[1].tok, Tok::Num(_))) {
+        return tokens;
+    }
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if t.is_op("-") {
+            if let Some(Token { tok: Tok::Num(n), span: number_span, .. }) = tokens.get(i + 1) {
+                let unary = match out.last().map(|p| &p.tok) {
+                    None => true,
+                    Some(Tok::Op(o)) => o != ")",
+                    Some(Tok::Word(w)) => {
+                        // A keyword, not a column: `SELECT -1`, `THEN -1`,
+                        // `LIMIT`… but `a -1` is a subtraction.
+                        matches!(
+                            w.to_ascii_uppercase().as_str(),
+                            "SELECT" | "VALUES" | "VALUE" | "WHERE" | "AND" | "OR" | "NOT" | "THEN" | "ELSE" | "WHEN"
+                                | "CASE" | "SET" | "ON" | "HAVING" | "BY" | "IN" | "IS" | "RETURN" | "DEFAULT"
+                                | "BETWEEN" | "LIKE" | "INTERVAL" | "ROW"
+                        )
+                    }
+                    _ => false,
+                };
+                if unary && !n.starts_with('-') {
+                    // Its source bytes run through the number, so a result
+                    // column named as written reads `-1`.
+                    out.push(Token { tok: Tok::Num(format!("-{n}")), span: (t.span.0, number_span.1), ..t.clone() });
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        out.push(t.clone());
+        i += 1;
+    }
+    out
+}
+
 /// The columns MySQL's `information_schema.tables` has that the engine's view
 /// leaves out, with the answers `SHOW TABLE STATUS` already gives here.
 const MYSQL_TABLE_COLUMNS: [&str; 17] = [
@@ -3705,6 +3750,7 @@ pub(crate) fn translate(
         tokens
     };
     let tokens = with_mysql_table_columns(tokens);
+    let tokens = signed_numbers(tokens);
     let params = tokens
         .iter()
         .filter(|t| matches!(t.tok, Tok::Param(_)))
@@ -4071,6 +4117,10 @@ mod tests {
             ),
             "SELECT table_name FROM information_schema.tables WHERE table_catalog = 'app'"
         );
+        // A negative number is one literal.
+        assert_eq!(tr(&e, "INSERT INTO t (a, b) VALUES (8,-1)"), "INSERT INTO t (a, b) VALUES (8, -1)");
+        assert!(tr(&e, "SELECT a -1 FROM t").starts_with("SELECT a - 1 "));
+        assert!(tr(&e, "SELECT 3 - -1").starts_with("SELECT 3 - -1 AS \"3 - -1\""), "{}", tr(&e, "SELECT 3 - -1"));
         // MySQL's own columns: the relation becomes a derived table that has them.
         let got = tr(
             &e,
