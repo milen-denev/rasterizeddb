@@ -93,6 +93,27 @@ jobs:
           cargo test --locked --target ${{ matrix.target }}
           -p rastcp -p rasterizeddb_client -p rasterizeddb_client_derive -p rasterizeddb_embedded
 
+      # A software token for the PKCS#11 tests (the enterprise key provider's
+      # and the key service's HSM-backed keys), which skip without it. Its own
+      # token directory, so no root and no softhsm group are needed. The
+      # variables reach every later step of this job.
+      - name: SoftHSM token for the PKCS#11 tests (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq softhsm2 opensc
+          dir="$RUNNER_TEMP/softhsm"
+          mkdir -p "$dir/tokens"
+          printf 'directories.tokendir = %s\nobjectstore.backend = file\nlog.level = ERROR\n' "$dir/tokens" > "$dir/softhsm2.conf"
+          export SOFTHSM2_CONF="$dir/softhsm2.conf"
+          softhsm2-util --init-token --free --label rdb-test --pin 1234 --so-pin 0000
+          module=$(dpkg -L softhsm2 | grep '/libsofthsm2\.so$' | head -1)
+          test -n "$module"
+          echo "SOFTHSM2_CONF=$SOFTHSM2_CONF" >> "$GITHUB_ENV"
+          echo "RDB_TEST_SOFTHSM_MODULE=$module" >> "$GITHUB_ENV"
+
       # The crates around the engine: the sharding router, the broker, raft,
       # the gateways, the enterprise crates (server features, client) and
       # Studio. Their defaults; tests that need an outside service (an
