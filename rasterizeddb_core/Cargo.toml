@@ -200,8 +200,14 @@ name = "kv_table_bench"
 required-features = ["kv_storage"]
 
 [features]
-default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt"]
+default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http"]
 enable_long_row = []
+
+# Liveness, readiness and Prometheus metrics over HTTP (src/ops_http.rs) for
+# an orchestrator and a pager. In the default list and dormant: no socket and
+# no task unless the server starts with `--ops-listen ADDR:PORT`. No crate of
+# its own.
+ops_http = []
 
 # Sharding (docs/sharding-plan.md §4): a shard's ownership of level-0 block
 # ranges, the guard on every path that stamps a row, its partition maps'

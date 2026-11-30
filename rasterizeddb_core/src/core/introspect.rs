@@ -1324,7 +1324,7 @@ async fn database_stats(database: &Arc<Database>) -> Result<Vec<Row>, String> {
 /// `StorageManager::prepare_locations`), and a commit that touched a table
 /// there is refused when *that* log is poisoned, so reading only the root's
 /// reported a healthy database whose second disk refused every commit.
-fn durability_locations(database: &Database) -> Vec<String> {
+pub(crate) fn durability_locations(database: &Database) -> Vec<String> {
     let mut locations: Vec<String> = database.location.iter().cloned().collect();
     #[cfg(feature = "storage_pools")]
     for path in database.storage.all_paths() {

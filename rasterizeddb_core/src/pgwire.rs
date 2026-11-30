@@ -2389,7 +2389,7 @@ where
         match (startup_statement_timeout(parameters), tenant_timeout) {
             (Some(asked), Some(cap)) if asked > 0 => Some(asked.min(cap)),
             (_, Some(cap)) => Some(cap),
-            (asked, None) => asked,
+            (asked, None) => asked.or_else(default_statement_timeout),
         },
         startup_lock_timeout(parameters),
         startup_shape_change(parameters),
@@ -2477,6 +2477,23 @@ mod peer_watch_tests {
 ///
 /// Both spellings are accepted: the parameter on its own, which PostgreSQL
 /// allows for any GUC, and inside `options`.
+/// The server-wide default `statement_timeout`, in milliseconds; 0 is none
+/// (`--statement-timeout-ms`). A session that asks for its own (startup
+/// packet, role setting, `SET`) has that instead, and a tenant's cap still
+/// bounds both.
+static DEFAULT_STATEMENT_TIMEOUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_default_statement_timeout_ms(ms: u64) {
+    DEFAULT_STATEMENT_TIMEOUT_MS.store(ms, Ordering::Relaxed);
+}
+
+fn default_statement_timeout() -> Option<u64> {
+    match DEFAULT_STATEMENT_TIMEOUT_MS.load(Ordering::Relaxed) {
+        0 => None,
+        ms => Some(ms),
+    }
+}
+
 fn startup_statement_timeout(parameters: &HashMap<String, String>) -> Option<u64> {
     startup_time_setting(parameters, "statement_timeout")
 }

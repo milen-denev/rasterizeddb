@@ -182,6 +182,22 @@ struct Args {
     #[arg(long = "log-statement-values", value_name = "on|off")]
     log_statement_values: Option<String>,
 
+    /// The `statement_timeout` a pgwire session starts with, in milliseconds
+    /// (default: 0, none). A runaway query then fails with SQLSTATE 57014
+    /// instead of holding its locks and memory for ever. A session can still
+    /// set its own (`SET statement_timeout`, the startup packet, a role
+    /// setting), and a tenant's cap bounds both.
+    #[arg(long = "statement-timeout-ms", value_name = "MS")]
+    statement_timeout_ms: Option<u64>,
+
+    /// Serve `/livez`, `/readyz` and `/metrics` (Prometheus) over HTTP at
+    /// this address (default: off). `/readyz` answers 503 while a log is
+    /// poisoned or, under strict replication, too few peers stream. No
+    /// authentication: bind it to loopback or a management network.
+    #[cfg(feature = "ops_http")]
+    #[arg(long = "ops-listen", value_name = "ADDR:PORT")]
+    ops_listen: Option<std::net::SocketAddr>,
+
     /// Seconds between two looks at every table and open partition (default: 60)
     #[arg(long = "auto-compact-interval-secs", value_name = "SECS")]
     auto_compact_interval_secs: Option<u64>,
@@ -1756,6 +1772,9 @@ fn main() -> std::io::Result<()> {
             Err(e) => return Err(std::io::Error::other(format!("--log-statement-values: {}", e))),
         }
     }
+    if let Some(ms) = args.statement_timeout_ms {
+        rasterizeddb_core::pgwire::set_default_statement_timeout_ms(ms);
+    }
     if let Some(spec) = args.auto_compact.as_deref() {
         match rasterizeddb_core::core::introspect::parse_bool(spec) {
             Ok(on) => rasterizeddb_core::set_auto_compact_enabled(on),
@@ -1909,6 +1928,36 @@ fn main() -> std::io::Result<()> {
             .filter_level(level)
             .init();
 
+        // A panic is caught where a statement or a background task runs and
+        // the server goes on, so the default hook's stderr line was its only
+        // trace, and outside a terminal often lost. Sent to the log as well,
+        // with where it happened and a backtrace. Its message is withheld
+        // under `--log-statement-values off`: a panic's text can quote a value.
+        {
+            let default_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let location = info
+                    .location()
+                    .map(|l| format!("{}:{}", l.file(), l.line()))
+                    .unwrap_or_else(|| "an unknown place".to_string());
+                let message = if rasterizeddb_core::core::redact::log_values() {
+                    info.payload()
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "(no message)".to_string())
+                } else {
+                    "(message withheld: --log-statement-values off)".to_string()
+                };
+                log::error!(
+                    "panic at {location} on thread {:?}: {message}\n{}",
+                    std::thread::current().name().unwrap_or("unnamed"),
+                    std::backtrace::Backtrace::force_capture()
+                );
+                default_hook(info);
+            }));
+        }
+
         // Freed heap goes back to the kernel once the server has been quiet
         // for a few seconds (`idle_trim`); `RDB_IDLE_TRIM=0` turns it off.
         rasterizeddb_core::idle_trim::spawn();
@@ -2040,6 +2089,16 @@ fn main() -> std::io::Result<()> {
                     std::process::exit(2);
                 }
             }
+        }
+
+        // The probes and metrics, once there is a catalogue to report on.
+        #[cfg(feature = "ops_http")]
+        if let Some(addr) = args.ops_listen {
+            if let Err(e) = rasterizeddb_core::ops_http::spawn(addr, catalog.clone()).await {
+                eprintln!("--ops-listen {addr}: {e}");
+                std::process::exit(2);
+            }
+            println!("Ops endpoints (/livez, /readyz, /metrics) on http://{addr}");
         }
 
         // The shard's Raft group (sharding-plan.md B3): its store, its
