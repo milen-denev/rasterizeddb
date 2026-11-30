@@ -175,6 +175,13 @@ struct Args {
     #[arg(long = "auto-compact", alias = "auto_compact", value_name = "on|off")]
     auto_compact: Option<String>,
 
+    /// Whether the server log keeps the values written into a statement's
+    /// text when it logs one (a failed statement, a describe gap). `off`
+    /// blanks every string literal, as a hosted server needs: the operator's
+    /// log must not hold the customer's rows. Default: on.
+    #[arg(long = "log-statement-values", value_name = "on|off")]
+    log_statement_values: Option<String>,
+
     /// Seconds between two looks at every table and open partition (default: 60)
     #[arg(long = "auto-compact-interval-secs", value_name = "SECS")]
     auto_compact_interval_secs: Option<u64>,
@@ -1733,6 +1740,12 @@ fn main() -> std::io::Result<()> {
     }
     // The same runtime state `SET CONFIG auto_compact.*` writes; before any
     // catalogue opens, so its task's first pass sees them.
+    if let Some(spec) = args.log_statement_values.as_deref() {
+        match rasterizeddb_core::core::introspect::parse_bool(spec) {
+            Ok(on) => rasterizeddb_core::core::redact::set_log_values(on),
+            Err(e) => return Err(std::io::Error::other(format!("--log-statement-values: {}", e))),
+        }
+    }
     if let Some(spec) = args.auto_compact.as_deref() {
         match rasterizeddb_core::core::introspect::parse_bool(spec) {
             Ok(on) => rasterizeddb_core::set_auto_compact_enabled(on),
