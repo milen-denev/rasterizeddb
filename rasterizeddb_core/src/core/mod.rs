@@ -91,5 +91,7 @@ pub mod tde;
 pub mod torn_tail;
 pub mod tokenizer;
 pub mod vacuum;
+/// `rdb_verify_table` / `rdb_verify_database`: read back and cross-check.
+pub mod verify;
 pub mod value_codec;
 pub mod wal;

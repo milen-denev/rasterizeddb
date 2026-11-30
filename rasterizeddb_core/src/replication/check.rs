@@ -44,7 +44,7 @@ fn comparable(name: &str) -> bool {
         || name == crate::auth::ROLE_TABLE)
 }
 
-async fn query(database: &Arc<Database>, sql: &str) -> Result<Vec<crate::core::row::row::Row>, String> {
+pub(crate) async fn query(database: &Arc<Database>, sql: &str) -> Result<Vec<crate::core::row::row::Row>, String> {
     let purpose = recognize_query_purpose(sql).ok_or_else(|| format!("cannot parse `{sql}`"))?;
     let response = crate::core::rql::executor::execute(purpose, database.clone()).await;
     match response.first() {
@@ -67,7 +67,7 @@ fn fnv(mut state: u64, bytes: &[u8]) -> u64 {
 /// A table's columns as a client sees them, in order, each with whether it
 /// is a `character(n)`: the one text type whose trailing spaces are padding.
 /// `None` when the table is not there.
-fn live_columns(database: &Arc<Database>, name: &str) -> Option<Vec<(String, bool)>> {
+pub(crate) fn live_columns(database: &Arc<Database>, name: &str) -> Option<Vec<(String, bool)>> {
     use crate::core::rql::type_modifier::{is_legacy_bpchar, is_marked_bpchar};
     let relation = database.relation(name)?;
     let schema = relation.schema();

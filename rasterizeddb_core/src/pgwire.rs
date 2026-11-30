@@ -6319,6 +6319,13 @@ async fn describe_resolved(
                 true,
             )));
         }
+        // One row per table (core/verify.rs), the columns `run_verify` sends.
+        if parse_verify(stmt).is_some() {
+            return Ok(Some((
+                crate::core::verify::COLUMNS.iter().map(|c| (c.to_string(), DbType::STRING)).collect(),
+                true,
+            )));
+        }
         if builtin {
             if lower == "select version()" {
                 return Ok(Some((vec![("version".to_string(), DbType::STRING)], true)));
@@ -10567,6 +10574,12 @@ where
     // B18): the audit's check on demand, answered above the engine.
     if let Some(name) = parse_index_check(stmt) {
         return run_index_check(database, state, stream, name, omit_description).await;
+    }
+
+    // `SELECT rdb_verify_table('t')` / `SELECT rdb_verify_database()`
+    // (core/verify.rs): every value read back, indexes and filter checked.
+    if let Some(target) = parse_verify(stmt) {
+        return run_verify(database, state, stream, target, omit_description).await;
     }
 
     if handle_builtin_query(state, stream, stmt, omit_description).await? {
@@ -15406,6 +15419,79 @@ pub(crate) fn parse_index_checkpoint(stmt: &str) -> Option<Result<String, String
 /// as [`parse_index_checkpoint`] reads its argument (B18).
 fn parse_index_check(stmt: &str) -> Option<Result<String, String>> {
     parse_regclass_call(stmt, "rdb_index_check")
+}
+
+/// `SELECT rdb_verify_table('t')` (`Some(Ok(Some(t)))`) or `SELECT
+/// rdb_verify_database()` (`Some(Ok(None))`); `None` for anything else.
+fn parse_verify(stmt: &str) -> Option<Result<Option<String>, String>> {
+    if let Some(name) = parse_regclass_call(stmt, "rdb_verify_table") {
+        return Some(name.map(Some));
+    }
+    let s = stmt.trim();
+    if !matches!(s.as_bytes().first(), Some(b's' | b'S')) {
+        return None;
+    }
+    let s = s.trim_end_matches(';').trim_end();
+    let words: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    words.eq_ignore_ascii_case("select rdb_verify_database()").then_some(Ok(None))
+}
+
+/// `rdb_verify_table` / `rdb_verify_database` (core/verify.rs). Superuser
+/// only: it reads every value of every table. One row per table, a notice
+/// per remark, and an error-level notice (still a result) for each table
+/// that failed, so a script can read the `result` column.
+async fn run_verify<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    target: Result<Option<String>, String>,
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    if !state.principal.may_administer() {
+        return fail_statement(state, stream, "42501", "permission denied: rdb_verify requires superuser").await;
+    }
+    let target = match target {
+        Ok(target) => target,
+        Err(e) => return fail_statement(state, stream, "22023", &e).await,
+    };
+    let block = state.transaction.as_ref().map(|t| t.id);
+    let verdicts = match &target {
+        Some(name) => {
+            if database.relation(name).is_none() {
+                return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await;
+            }
+            vec![crate::core::verify::verify_table(database, name, block).await]
+        }
+        None => crate::core::verify::verify_database(database, block).await,
+    };
+    for v in &verdicts {
+        for note in &v.notes {
+            send_notice(stream, "01000", &format!("{}: {note}", v.table)).await?;
+        }
+        if !v.ok() {
+            log::error!("rdb_verify: table {} FAILED: {}", v.table, v.problems.join("; "));
+            send_notice(stream, "XX001", &format!("{}: {}", v.table, v.result())).await?;
+        }
+    }
+    if !omit_description {
+        let fields: Vec<(&str, DbType)> = crate::core::verify::COLUMNS.iter().map(|c| (*c, DbType::STRING)).collect();
+        send_row_description(stream, &fields, &[]).await?;
+    }
+    for v in &verdicts {
+        let values = [
+            v.table.clone(),
+            v.rows_decoded.to_string(),
+            v.columns.to_string(),
+            v.index_result.clone(),
+            v.result(),
+        ];
+        let cells: Vec<Option<&[u8]>> = values.iter().map(|x| Some(x.as_bytes())).collect();
+        send_data_row(stream, &cells).await?;
+    }
+    send_command_complete(stream, &format!("SELECT {}", verdicts.len())).await
 }
 
 /// `SELECT <function>('t')`, `<function>` one of the index store's
