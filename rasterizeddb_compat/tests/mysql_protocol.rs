@@ -1204,3 +1204,44 @@ async fn mysql_a_primary_key_is_named_primary() {
         assert!(!create.contains("UNIQUE KEY"), "{create}");
     }
 }
+
+/// information_schema.STATISTICS, SCHEMATA and KEYWORDS, and a table's
+/// TABLE_ROWS a number (Grafana, Keycloak's Liquibase, Connector/J, xorm).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_statistics_schemata_and_keywords() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE permission (id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, role_id BIGINT, scope VARCHAR(40))").await.unwrap();
+    c.execute("CREATE INDEX `IDX_permission_role_id_scope` ON `permission` (`role_id`, `scope`)").await.unwrap();
+    let rows = sqlx::query(
+        "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME FROM information_schema.statistics \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'permission' ORDER BY INDEX_NAME, SEQ_IN_INDEX",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    let got: Vec<(String, i64, String)> = rows
+        .iter()
+        .map(|r| (r.try_get::<String, _>(1).unwrap(), r.try_get::<i64, _>(2).unwrap(), r.try_get::<String, _>(4).unwrap()))
+        .collect();
+    assert!(got.contains(&("PRIMARY".into(), 0, "id".into())), "{got:?}");
+    assert!(got.iter().any(|(n, u, col)| n.eq_ignore_ascii_case("IDX_permission_role_id_scope") && *u == 1 && col == "scope"), "{got:?}");
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM `INFORMATION_SCHEMA`.`STATISTICS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'permission' AND `INDEX_NAME` = 'IDX_permission_role_id_scope'")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(n, 2, "the index as Grafana created it");
+    let cs: String = sqlx::query_scalar("SELECT default_character_set_name FROM information_schema.schemata WHERE schema_name = DATABASE()")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(cs, "utf8mb4");
+    let kw: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM INFORMATION_SCHEMA.KEYWORDS WHERE RESERVED=1 AND WORD = 'SELECT'").fetch_one(&mut c).await.unwrap();
+    assert_eq!(kw, 1);
+    let rows: i64 = sqlx::query_scalar("SELECT TABLE_ROWS FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'permission' AND ENGINE = 'InnoDB'")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}

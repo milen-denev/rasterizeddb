@@ -3384,6 +3384,13 @@ fn drop_index_statement(database: &Database, table: &str, name: &str) -> String 
     format!("DROP INDEX {}", ident_sql(name))
 }
 
+/// The key an index's declared name is recorded under in [`NAMES_TABLE`],
+/// beside its table's columns: no column can be named with the leading
+/// control character.
+pub(crate) fn index_name_key(index: &str) -> String {
+    format!("\u{1}index {}", index.to_lowercase())
+}
+
 fn rewrite_create_index(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
     // CREATE [UNIQUE|FULLTEXT|SPATIAL] INDEX name [USING x] ON t (cols) [USING x] [options]
     let mut i = 1usize;
@@ -3404,15 +3411,21 @@ fn rewrite_create_index(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyEr
         if_not_exists = true;
         i += 3;
     }
-    let name = tokens
+    let declared = tokens
         .get(i)
         .and_then(|t| t.ident())
         .ok_or_else(|| MyError::syntax("CREATE INDEX needs a name"))?
-        .to_lowercase();
+        .to_string();
+    let name = declared.to_lowercase();
     let on =
         find_top(&tokens, i, &["ON"]).ok_or_else(|| MyError::syntax("CREATE INDEX needs ON"))?;
     let (table, after) = table_name_at(&tokens, on + 1)
         .ok_or_else(|| MyError::syntax("CREATE INDEX needs a table"))?;
+    // The name as created (`IDX_permission_role_id_scope`), which Grafana
+    // compares with STATISTICS.INDEX_NAME exactly.
+    if declared != name {
+        cx.meta.push(MetaOp::Name(table.clone(), index_name_key(&name), Some(declared.clone())));
+    }
     let paren = (after..tokens.len())
         .find(|&k| tokens[k].is_op("("))
         .ok_or_else(|| MyError::syntax("CREATE INDEX needs columns"))?;
@@ -3608,6 +3621,117 @@ fn signed_numbers(tokens: Vec<Token>) -> Vec<Token> {
     out
 }
 
+/// MySQL's `information_schema` views the engine has none of, built here
+/// from the database: `STATISTICS` (one row per index column, as SHOW INDEX
+/// lists them: Grafana checks each index's existence by it, Prisma and
+/// Doctrine read it), `SCHEMATA` (Liquibase reads the database's character
+/// set) and `KEYWORDS` (Connector/J's getSQLKeywords). Each is a derived
+/// table under the view's name, or the statement's alias. A view's schema
+/// column is `table_catalog`, as `translate` renames `TABLE_SCHEMA`.
+fn with_mysql_catalog_views(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
+    let named = |t: &Token, view: &str| t.ident().is_some_and(|w| w.eq_ignore_ascii_case(view));
+    if !tokens.windows(3).any(|w| {
+        named(&w[0], "information_schema")
+            && w[1].is_op(".")
+            && ["statistics", "schemata", "keywords"].iter().any(|v| named(&w[2], v))
+    }) {
+        return tokens;
+    }
+    let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let database = env.database();
+    let db = env.database_name().to_string();
+    let derived = |view: &str| -> Option<String> {
+        match view {
+            "statistics" => {
+                let mut rows: Vec<String> = Vec::new();
+                let mut tables: Vec<String> = database
+                    .table_names()
+                    .into_iter()
+                    .filter(|n| !n.starts_with("__") && n != crate::auth::ROLE_TABLE)
+                    .collect();
+                tables.sort();
+                for t in &tables {
+                    let declared = env.declared_columns(t);
+                    for r in super::conn::index_rows_of(database, t).unwrap_or_default() {
+                        let get = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+                        let index = get(2);
+                        let index = declared.and_then(|d| d.get(&index_name_key(&index))).cloned().unwrap_or(index);
+                        rows.push(format!(
+                            "({}, {}, {}, {}, {}, {}, {}, 'A', 0, NULL, NULL, 'YES', {}, '', '', 'YES', NULL)",
+                            lit(&db),
+                            lit(&get(0)),
+                            get(1).parse::<i64>().unwrap_or(0),
+                            lit(&db),
+                            lit(&index),
+                            get(3).parse::<i64>().unwrap_or(1),
+                            lit(&get(4)),
+                            lit(&get(10)),
+                        ));
+                    }
+                }
+                let cols = "table_catalog, table_name, non_unique, index_schema, index_name, seq_in_index, column_name, \
+                            collation, cardinality, sub_part, packed, nullable, index_type, comment, index_comment, \
+                            is_visible, expression";
+                Some(if rows.is_empty() {
+                    format!(
+                        "(SELECT CAST(NULL AS TEXT) AS table_catalog, CAST(NULL AS TEXT) AS table_name, CAST(NULL AS BIGINT) AS non_unique, \
+                         CAST(NULL AS TEXT) AS index_schema, CAST(NULL AS TEXT) AS index_name, CAST(NULL AS BIGINT) AS seq_in_index, \
+                         CAST(NULL AS TEXT) AS column_name, CAST(NULL AS TEXT) AS collation, CAST(NULL AS BIGINT) AS cardinality, \
+                         CAST(NULL AS BIGINT) AS sub_part, CAST(NULL AS TEXT) AS packed, CAST(NULL AS TEXT) AS nullable, \
+                         CAST(NULL AS TEXT) AS index_type, CAST(NULL AS TEXT) AS comment, CAST(NULL AS TEXT) AS index_comment, \
+                         CAST(NULL AS TEXT) AS is_visible, CAST(NULL AS TEXT) AS expression WHERE 1 = 0)"
+                    )
+                } else {
+                    format!("(SELECT * FROM (VALUES {}) AS v({cols}))", rows.join(", "))
+                })
+            }
+            "schemata" => {
+                let rows: Vec<String> = [db.as_str(), "information_schema"]
+                    .iter()
+                    .map(|n| format!("('def', {}, 'utf8mb4', 'utf8mb4_bin', CAST(NULL AS TEXT), 'NO')", lit(n)))
+                    .collect();
+                Some(format!(
+                    "(SELECT * FROM (VALUES {}) AS v(catalog_name, schema_name, default_character_set_name, \
+                     default_collation_name, sql_path, default_encryption))",
+                    rows.join(", ")
+                ))
+            }
+            "keywords" => {
+                let rows: Vec<String> = crate::core::sql_scan::RESERVED_WORDS.iter().map(|w| format!("({}, 1)", lit(w))).collect();
+                Some(format!("(SELECT * FROM (VALUES {}) AS v(word, reserved))", rows.join(", ")))
+            }
+            _ => None,
+        }
+    };
+    const FOLLOWS: [&str; 17] = [
+        "WHERE", "JOIN", "LEFT", "RIGHT", "INNER", "CROSS", "OUTER", "NATURAL", "STRAIGHT_JOIN",
+        "ON", "USING", "GROUP", "ORDER", "LIMIT", "UNION", "HAVING", "WINDOW",
+    ];
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let view = (named(&tokens[i], "information_schema")
+            && tokens.get(i + 1).is_some_and(|t| t.is_op("."))
+            && !tokens.get(i + 3).is_some_and(|t| t.is_op(".")))
+        .then(|| tokens.get(i + 2).and_then(|t| t.ident()).map(str::to_ascii_lowercase))
+        .flatten();
+        let Some(text) = view.as_deref().and_then(&derived) else {
+            out.push(tokens[i].clone());
+            i += 1;
+            continue;
+        };
+        let aliased = match tokens.get(i + 3).map(|t| &t.tok) {
+            Some(Tok::Word(w)) => !FOLLOWS.iter().any(|k| k.eq_ignore_ascii_case(w)),
+            Some(Tok::Quoted(_)) => true,
+            _ => false,
+        };
+        let text = if aliased { text } else { format!("{text} AS {}", view.unwrap_or_default()) };
+        out.push(Token { tok: Tok::Raw(text), ..tokens[i].clone() });
+        i += 3;
+    }
+    out
+}
+
 /// The columns MySQL's `information_schema.tables` has that the engine's view
 /// leaves out, with the answers `SHOW TABLE STATUS` already gives here.
 const MYSQL_TABLE_COLUMNS: [&str; 17] = [
@@ -3637,7 +3761,9 @@ const MYSQL_TABLE_COLUMNS: [&str; 17] = [
 /// here. A table is InnoDB with `utf8mb4_bin`, as `SHOW TABLE STATUS` and
 /// `SHOW CREATE TABLE` say; a view has neither, as in MySQL. What the engine
 /// does not track (row counts, times, the next AUTO_INCREMENT) is NULL, which
-/// MySQL also answers when its statistics are not cached.
+/// MySQL also answers when its statistics are not cached; the sizes and row
+/// count of a table are 0 rather than NULL (xorm, under Grafana and Gitea,
+/// scans TABLE_ROWS into a string and fails on NULL).
 fn with_mysql_table_columns(tokens: Vec<Token>) -> Vec<Token> {
     let wanted = tokens.iter().any(|t| {
         t.ident()
@@ -3650,12 +3776,12 @@ fn with_mysql_table_columns(tokens: Vec<Token>) -> Vec<Token> {
         CASE WHEN table_type = 'VIEW' THEN NULL ELSE 'InnoDB' END AS engine, \
         CASE WHEN table_type = 'VIEW' THEN NULL ELSE 10 END AS version, \
         CASE WHEN table_type = 'VIEW' THEN NULL ELSE 'Dynamic' END AS row_format, \
-        CAST(NULL AS BIGINT) AS table_rows, \
-        CAST(NULL AS BIGINT) AS avg_row_length, \
-        CAST(NULL AS BIGINT) AS data_length, \
-        CAST(NULL AS BIGINT) AS max_data_length, \
-        CAST(NULL AS BIGINT) AS index_length, \
-        CAST(NULL AS BIGINT) AS data_free, \
+        CASE WHEN table_type = 'VIEW' THEN CAST(NULL AS BIGINT) ELSE 0 END AS table_rows, \
+        CASE WHEN table_type = 'VIEW' THEN CAST(NULL AS BIGINT) ELSE 0 END AS avg_row_length, \
+        CASE WHEN table_type = 'VIEW' THEN CAST(NULL AS BIGINT) ELSE 0 END AS data_length, \
+        CASE WHEN table_type = 'VIEW' THEN CAST(NULL AS BIGINT) ELSE 0 END AS max_data_length, \
+        CASE WHEN table_type = 'VIEW' THEN CAST(NULL AS BIGINT) ELSE 0 END AS index_length, \
+        CASE WHEN table_type = 'VIEW' THEN CAST(NULL AS BIGINT) ELSE 0 END AS data_free, \
         CAST(NULL AS BIGINT) AS auto_increment, \
         CAST(NULL AS TIMESTAMP) AS create_time, \
         CAST(NULL AS TIMESTAMP) AS update_time, \
@@ -3750,6 +3876,7 @@ pub(crate) fn translate(
         tokens
     };
     let tokens = with_mysql_table_columns(tokens);
+    let tokens = with_mysql_catalog_views(tokens, env);
     let tokens = signed_numbers(tokens);
     let params = tokens
         .iter()

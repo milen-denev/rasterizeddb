@@ -1160,7 +1160,9 @@ impl Session {
             self.names_read = None;
             return;
         }
-        if !tokens.iter().any(|t| t.is_op("*")) {
+        // Spellings are read for a `*` and for STATISTICS, which shows an
+        // index's declared name.
+        if !tokens.iter().any(|t| t.is_op("*") || t.ident().is_some_and(|w| w.eq_ignore_ascii_case("statistics"))) {
             return;
         }
         let database = self.database_name().to_string();
