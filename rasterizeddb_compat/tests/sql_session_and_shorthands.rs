@@ -315,6 +315,12 @@ async fn what_drivers_and_migrators_ask_at_startup() {
     assert!(kw[0].split(',').any(|w| w == "select"), "{kw:?}");
     assert_eq!(rows(&c, "SELECT * FROM current_schema()").await, ["public"]);
     assert_eq!(rows(&c, "SELECT current_schema FROM current_schema()").await, ["public"]);
+    // Bare, as Keycloak's Liquibase changeset 1.9.0 writes it.
+    assert_eq!(rows(&c, "SELECT current_schema").await, ["public"]);
+    assert_eq!(
+        rows(&c, "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema AND upper(c.relname) = 'OFFLINE_CLIENT_SESSION'").await,
+        ["0"]
+    );
     rows(&c, "CREATE TABLE t1 (id int, active boolean)").await;
     rows(&c, "INSERT INTO t1 VALUES (1, true), (2, false)").await;
     assert_eq!(rows(&c, "SELECT count(*) FROM \"information_schema\".\"tables\" WHERE \"table_name\" = 't1'").await, ["1"]);
@@ -379,4 +385,18 @@ async fn a_unique_index_on_a_qualified_quoted_table() {
     assert_eq!(e.as_db_error().map(|d| d.code().code()), Some("23505"), "{e:?}");
     let e = c.simple_query("INSERT INTO \"user\" VALUES (3, 'c@x', 'a')").await.unwrap_err();
     assert_eq!(e.as_db_error().map(|d| d.code().code()), Some("23505"), "{e:?}");
+}
+
+/// A LIKE pattern built with || from a column (Grafana's migration: `login
+/// NOT LIKE 'sa-' || org_id::text || '-%'`), in a WHERE and an UPDATE.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_like_pattern_built_from_a_column() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE lk (id int, org_id int, login text)").await;
+    rows(&c, "INSERT INTO lk VALUES (1, 2, 'bob'), (2, 2, 'sa-2-x'), (3, 3, 'sa-old'), (4, 2, NULL)").await;
+    assert_eq!(rows(&c, "SELECT id FROM lk WHERE login NOT LIKE 'sa-' || org_id::text || '-%' ORDER BY id").await, ["1", "3"]);
+    assert_eq!(rows(&c, "SELECT id FROM lk WHERE login LIKE ('sa-' || org_id::text || '-%') ORDER BY id").await, ["2"]);
+    rows(&c, "UPDATE lk SET login = 'sa-' || org_id::text || '-' || login WHERE login IS NOT NULL AND login NOT LIKE 'sa-' || org_id::text || '-%'").await;
+    assert_eq!(rows(&c, "SELECT login FROM lk WHERE login IS NOT NULL ORDER BY id").await, ["sa-2-bob", "sa-2-x", "sa-3-sa-old"]);
 }

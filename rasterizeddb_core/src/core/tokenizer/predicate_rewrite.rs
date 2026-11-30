@@ -4277,6 +4277,11 @@ fn padded_and_varying_columns(schema: &SmallVec<[SchemaField; 20]>) -> bool {
 }
 
 /// Whether `rest`, a comparison from its operator on, is a pattern match.
+/// Whether a pattern match names an `ESCAPE` at the top level.
+fn mentions_escape(rest: &str) -> bool {
+    top_level_words(rest).iter().any(|&(s, e)| rest[s..e].eq_ignore_ascii_case("ESCAPE"))
+}
+
 fn is_pattern_operator(rest: &str) -> bool {
     let mut words = rest.split_whitespace();
     let mut first = words.next().unwrap_or("");
@@ -5020,6 +5025,13 @@ fn lift_comparison(
             if let Some(spelled) = spell_out_list_or_range(left_text.trim(), rest, schema)? {
                 return Ok(spelled);
             }
+        }
+        // A pattern only the evaluator computes, `login NOT LIKE 'sa-' ||
+        // org_id::text || '-%'` (Grafana's migrations): the whole match is
+        // the evaluator's, tested for true. The pattern lexer reads no `||`
+        // and refused it ("unexpected character '|'").
+        if is_pattern_operator(rest) && evaluated(rest, schema) && !mentions_escape(rest) {
+            return Ok(format!("{} = true", lift_side(&format!("({})", body.trim()), schema)?));
         }
         return Ok(body.to_string());
     }
@@ -9143,3 +9155,4 @@ mod where_shape_multibyte_tests {
         assert_eq!(normalize_where_shapes("a = 'Δ' AND b IN (b / 10, 2)", &schema()), "a = 'Δ' AND (b = b / 10 OR b = 2)");
     }
 }
+

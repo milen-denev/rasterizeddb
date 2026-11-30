@@ -1175,3 +1175,32 @@ async fn mysql_negative_numbers_are_numbers() {
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM acl WHERE org_id = -1").fetch_one(&mut c).await.unwrap();
     assert_eq!(n, 1);
 }
+
+/// A primary key is PRIMARY in SHOW INDEX and SHOW CREATE TABLE, composite
+/// or added later (Connector/J's getPrimaryKeys reads Key_name = 'PRIMARY';
+/// Keycloak's Liquibase added it a second time when it found none).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_a_primary_key_is_named_primary() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_pk2 (id VARCHAR(20) NOT NULL, a VARCHAR(20) NOT NULL)").await.unwrap();
+    c.execute("ALTER TABLE ed_pk2 ADD PRIMARY KEY (id, a)").await.unwrap();
+    c.execute("CREATE TABLE ed_pk3 (id INT NOT NULL, b INT NOT NULL, PRIMARY KEY (id, b))").await.unwrap();
+    for (t, show, create) in [
+        ("ed_pk2", "SHOW INDEX FROM ed_pk2", "SHOW CREATE TABLE ed_pk2"),
+        ("ed_pk3", "SHOW INDEX FROM ed_pk3", "SHOW CREATE TABLE ed_pk3"),
+    ] {
+        let keys: Vec<String> = sqlx::query(show)
+            .fetch_all(&mut c)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.try_get::<String, _>("Key_name").unwrap())
+            .collect();
+        assert_eq!(keys, ["PRIMARY", "PRIMARY"], "{t}");
+        let create: String = sqlx::query(create).fetch_one(&mut c).await.unwrap().try_get(1).unwrap();
+        assert!(create.contains("PRIMARY KEY ("), "{create}");
+        assert!(!create.contains("UNIQUE KEY"), "{create}");
+    }
+}

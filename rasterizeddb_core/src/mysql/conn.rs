@@ -2931,15 +2931,22 @@ impl Session {
     }
 
     fn index_rows(&mut self, table: &str) -> Result<Vec<Vec<Option<String>>>, MyError> {
+        index_rows_of(self.database(), table).ok_or_else(|| {
+            MyError::new(1146, "42S02", format!("Table '{}.{}' doesn't exist", self.database_name(), table))
+        })
+    }
+}
+
+/// `SHOW INDEX`'s rows for `table`, one per key column, in its columns'
+/// order (Table, Non_unique, Key_name, Seq_in_index, Column_name, …); `None`
+/// when there is no such table. Shared with `information_schema.STATISTICS`
+/// (`translate`). A primary key is `PRIMARY` however it was declared, as
+/// MySQL names it: a composite one was `<table>_pkey`, a UNIQUE KEY to
+/// Connector/J, so Liquibase added it a second time (42P16).
+pub(crate) fn index_rows_of(database: &Database, table: &str) -> Option<Vec<Vec<Option<String>>>> {
+    {
         let name = table.to_lowercase();
-        let database = self.database().clone();
-        let Some(view) = database.schema_view(&name) else {
-            return Err(MyError::new(
-                1146,
-                "42S02",
-                format!("Table '{}.{}' doesn't exist", self.database_name(), table),
-            ));
-        };
+        let view = database.schema_view(&name)?;
         let schema = view.schema();
         let mut rows = Vec::new();
         let mut push = |key: &str, non_unique: bool, columns: &[String], kind: &str| {
@@ -2980,8 +2987,9 @@ impl Session {
                 .iter()
                 .map(|c| crate::core::rql::collation::companion_of(c).map_or_else(|| c.clone(), |(b, _)| b.to_string()))
                 .collect();
+            let primary = key.primary && schema.primary_key.is_none();
             push(
-                translate::plain_index_name(&name, &key.name),
+                if primary { "PRIMARY" } else { translate::plain_index_name(&name, &key.name) },
                 false,
                 &columns,
                 "BTREE",
@@ -3012,8 +3020,11 @@ impl Session {
                 kind,
             );
         }
-        Ok(rows)
+        Some(rows)
     }
+}
+
+impl Session {
 
     async fn create_table_text(&mut self, table: &str) -> Result<String, MyError> {
         let described = self.describe_table(table).await?;

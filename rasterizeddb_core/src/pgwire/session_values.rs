@@ -353,6 +353,11 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
                 privilege_answer(f, sql[open + 1..close].trim(), session).map(|v| (v, close + 1))
             }
             ("current_catalog", false) => Some((literal(session.database), j)),
+            // `current_schema` without parentheses is the same keyword
+            // function as with them, as in PostgreSQL (Keycloak's changeset
+            // 1.9.0: `WHERE n.nspname = current_schema`). This engine has the
+            // one schema.
+            ("current_schema", false) => Some((literal("public"), j)),
             ("current_database" | "pg_backend_pid" | "pg_is_in_recovery" | "current_schemas" | "current_setting", true) => {
                 let open = j + gap;
                 let Some(close) = matching_close(sql, open) else {
