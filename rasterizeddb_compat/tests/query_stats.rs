@@ -134,6 +134,7 @@ async fn the_statement_log_reports_what_ran_and_what_it_read() {
             "errors",
             "last_seen",
             "statement",
+            "database",
         ],
     );
 
