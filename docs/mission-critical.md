@@ -111,9 +111,12 @@ Stated plainly so nobody discovers it in production:
    minority from writing, but a commit that returned `08007` on one side is
    not undone. A single serialisable history across nodes is the sharded
    deployment with `sharding_raft`, which is not in the default build yet.
-3. **No rolling upgrade across versions.** Replication peers must run the
-   same protocol version. Upgrade a cluster by stopping writes, upgrading
-   every node, and starting them together.
+3. **Rolling upgrades are untested.** The replication protocol has been at
+   version 1 since it shipped, so nodes on different releases do connect,
+   but replication carries statements, and a newer node can send SQL an
+   older one does not parse (that stops the stream, visibly, rather than
+   diverging). Until mixed-version runs are tested, upgrade a cluster by
+   stopping writes, upgrading every node, and starting them together.
 4. **Statements replicate, not row images.** A non-deterministic function in
    a write (`now()`, `random()`) is warned about, not refused; keep them out of
    replicated writes or pass values in from the client.
