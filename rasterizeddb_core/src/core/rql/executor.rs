@@ -16555,7 +16555,9 @@ fn compares_bpchar(text: &str) -> bool {
             i = crate::core::sql_scan::quoted_end(bytes, i, b'\'');
             continue;
         }
-        if lower[i..].starts_with("::") {
+        // Bytes: `i` walks every byte, and a `str` slice inside a
+        // multi-byte character panics.
+        if bytes[i..].starts_with(b"::") {
             let rest = lower[i + 2..].trim_start().trim_start_matches('"');
             if rest.starts_with("bpchar") {
                 return true;
