@@ -404,6 +404,11 @@ fn load_map(cfg: &Config) -> Result<(ShardMap, Option<String>), String> {
     Ok((map, Some(format!("{}.epoch", cfg.gateway_name))))
 }
 
+/// The tests that start an embedded engine (one per process) take turns:
+/// held from before the engine starts until after it is dropped.
+#[cfg(all(test, feature = "config_api"))]
+pub(crate) static ENGINE_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn probe_shared(cfg: Config) -> Shared {
     let placeholder = ShardMap::initial(1, vec![rasterizeddb_router::ShardInfo { id: 0, addr: String::new(), standbys: vec![] }])
         .expect("a one-shard map is valid");

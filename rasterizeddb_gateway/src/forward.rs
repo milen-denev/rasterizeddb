@@ -1,35 +1,115 @@
-//! Port forwards: a port of this gateway carried, byte for byte, to one
-//! shard's MySQL (3306), SQL Server (1433), Redis (6379), broker (7171),
-//! Kafka (9092), AMQP (5672) or MQTT (1883) listener. Those protocols carry
-//! the login inside TLS, so the gateway cannot route by user as it does
-//! PostgreSQL and native logins; a deployment gets a port of its own for
-//! each instead, and the shard does the TLS and the login.
+//! Port forwards: a port of this gateway carried to one shard's MySQL
+//! (3306), SQL Server (1433), Redis (6379), broker (7171), Kafka (9092),
+//! AMQP (5672) or MQTT (1883) listener. Those protocols carry the login
+//! inside TLS, so the gateway cannot route by user as it does PostgreSQL and
+//! native logins; a deployment gets a port of its own for each instead.
 //!
 //! A forward only ever reaches a shard of the map, on one of those ports:
 //! never an open proxy. Kept in the store (`gateway_forwards`) and opened again at
 //! start; managed through the configuration API (`/v1/forwards`).
 //!
+//! # TLS: `passthrough` or `terminate`
+//!
+//! Each forward has a mode ([`TlsMode`]), stored with it.
+//!
+//! `passthrough` (the default): the bytes are carried as they are. The
+//! shard does the TLS and the login, with the shard's own certificate, so
+//! a client sees a certificate that does not name the host it dialled (the
+//! gateway's) and cannot verify it.
+//!
+//! `terminate`: the gateway does the client's TLS itself, so the client
+//! sees, and can verify, the gateway's public certificate.
+//!
+//! - The client's handshake is taken by the very acceptor the PostgreSQL
+//!   front end uses (`tls_cert` / `tls_key`: the same certificate, taken
+//!   again when its files are renewed, TLS 1.2 or 1.3, no client
+//!   certificate asked).
+//! - The gateway then dials the target over TLS 1.3 and verifies the
+//!   shard's certificate as the rshard link does: its chain against
+//!   `shard_trust = ca:<file>` (the cluster CA), its validity, and its
+//!   subject alternative names against the host of the forward's target,
+//!   which [`check`] has found to be the host the map gives that shard, so
+//!   the name checked is the one the rshard link checks. No client
+//!   certificate is sent: those listeners authenticate by password inside
+//!   the protocol.
+//! - Plaintext is relayed between the two sessions, and only once both are
+//!   up. A shard that fails verification, speaks no TLS, or does not finish
+//!   its handshake in [`HANDSHAKE_TIMEOUT`] ends the client's connection
+//!   (logged at warn) with nothing relayed: there is no fallback to an
+//!   unverified or a plaintext hop.
+//!
+//! A `terminate` forward needs TLS from the first byte on its port (Redis
+//! over TLS, amqps, MQTT over TLS, Kafka SSL / SASL_SSL, the broker's own
+//! protocol). MySQL and SQL Server negotiate TLS inside their own protocol,
+//! which a byte relay cannot take part in: targets 3306 and 1433 are
+//! `passthrough` only ([`PASSTHROUGH_ONLY`]). It also needs the gateway to
+//! have a client certificate (`tls_cert`) and to verify its shards by a CA
+//! (`shard_trust = ca:`): without either it is refused when set and not
+//! opened at start, never opened as `passthrough` instead.
+//!
+//! # The firewall
+//!
 //! A forward's `label` names the deployment's database: with the
 //! `firewall` feature that database's rule is applied to every connection
-//! at accept (a refused one is closed before a byte is read or the shard is
-//! dialled), and each forwarded connection is closed as soon as a changed
-//! rule no longer admits it. A forward without a label has no database and
-//! no rule.
+//! at accept (a refused one is closed before a byte is read, a handshake is
+//! begun or the shard is dialled), and each forwarded connection is closed
+//! as soon as a changed rule no longer admits it, in either mode. A forward
+//! without a label has no database and no rule.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use crate::state::Shared;
 
 /// The ports a forward may target on a shard.
 pub const TARGET_PORTS: [u16; 7] = [3306, 1433, 6379, 7171, 9092, 5672, 1883];
+/// The target ports whose protocol starts in plaintext and negotiates TLS
+/// itself (MySQL, SQL Server): never terminated here.
+pub const PASSTHROUGH_ONLY: [u16; 2] = [3306, 1433];
 /// The ports a forward may listen on.
 pub const LISTEN_RANGE: std::ops::RangeInclusive<u16> = 20_000..=39_999;
+/// How long each TLS handshake of a `terminate` forward may take: the
+/// client's, and the dial and handshake to the shard.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// An open forward: its target, its label and its listener's task.
+/// The store's table. An older store's has no `tls` column: [`migrate`].
+pub const TABLE: &str = "CREATE TABLE IF NOT EXISTS gateway_forwards (port BIGINT PRIMARY KEY, target TEXT NOT NULL, label TEXT NOT NULL, updated_at BIGINT NOT NULL, tls TEXT NOT NULL DEFAULT 'passthrough')";
+
+/// Who does the TLS on a forward (module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TlsMode {
+    /// The bytes as they are: the shard does the TLS.
+    Passthrough,
+    /// The gateway does the client's TLS with its public certificate, and
+    /// its own, verified, to the shard.
+    Terminate,
+}
+
+impl TlsMode {
+    /// Exactly `passthrough` or `terminate`: anything else is no mode (and
+    /// never read as one).
+    pub fn parse(s: &str) -> Option<TlsMode> {
+        match s {
+            "passthrough" => Some(TlsMode::Passthrough),
+            "terminate" => Some(TlsMode::Terminate),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TlsMode::Passthrough => "passthrough",
+            TlsMode::Terminate => "terminate",
+        }
+    }
+}
+
+/// An open forward: its target, its label, its mode and its listener's task.
 struct Open {
     target: String,
     label: String,
+    tls: TlsMode,
     task: tokio::task::AbortHandle,
 }
 
@@ -43,17 +123,29 @@ pub fn label_of(port: u16) -> Option<String> {
     open().lock().unwrap_or_else(|e| e.into_inner()).get(&port).map(|o| o.label.clone())
 }
 
-/// Why `target` (`[ipv6]:port` or `host:port`) may not be forwarded to.
-pub fn check(shared: &Shared, port: u16, target: &str) -> Result<(), String> {
+/// The host of a target, `[ipv6]:port` or `host:port`, without brackets,
+/// and its port.
+fn host_port(target: &str) -> Result<(&str, u16), String> {
+    let (host, tport) = target.rsplit_once(':').ok_or("the target is host:port")?;
+    let tport: u16 = tport.parse().map_err(|_| "the target's port is a number")?;
+    Ok((host.trim_start_matches('[').trim_end_matches(']'), tport))
+}
+
+/// Why `target` (`[ipv6]:port` or `host:port`) may not be forwarded to in
+/// mode `tls`.
+pub fn check(shared: &Shared, port: u16, target: &str, tls: TlsMode) -> Result<(), String> {
     if !LISTEN_RANGE.contains(&port) {
         return Err(format!("a forward listens on {} to {}", LISTEN_RANGE.start(), LISTEN_RANGE.end()));
     }
-    let (host, tport) = target.rsplit_once(':').ok_or("the target is host:port")?;
-    let tport: u16 = tport.parse().map_err(|_| "the target's port is a number")?;
+    let (host, tport) = host_port(target)?;
     if !TARGET_PORTS.contains(&tport) {
         return Err("a forward reaches a shard's MySQL (3306), SQL Server (1433), Redis (6379), broker (7171), Kafka (9092), AMQP (5672) or MQTT (1883) port only".into());
     }
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if tls == TlsMode::Terminate && PASSTHROUGH_ONLY.contains(&tport) {
+        return Err(format!(
+            "port {tport} (MySQL 3306, SQL Server 1433) negotiates TLS inside its own protocol and cannot be terminated here: its forward is \"tls\": \"passthrough\""
+        ));
+    }
     let map = shared.map.get();
     let known = map.shards().iter().any(|s| {
         let a = s.addr.to_string();
@@ -66,22 +158,89 @@ pub fn check(shared: &Shared, port: u16, target: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Opens (or re-targets, or re-labels) the forward on `port`.
-pub async fn start(port: u16, target: String, label: String) -> Result<(), String> {
-    // Asked again for the same target (a portal retrying, a restart's
-    // replay): it is open, and stays so; a new label applies from the next
-    // connection (and to the open ones at the next rule change).
+/// What a `terminate` forward relays with: the client-facing acceptor and
+/// the verifying connector to its shard.
+#[cfg(feature = "tls")]
+#[derive(Clone)]
+struct Terminator {
+    /// The PostgreSQL front end's own: the certificate current at each
+    /// handshake.
+    acceptor: tokio_rustls::TlsAcceptor,
+    connector: tokio_rustls::TlsConnector,
+    /// The name the shard's certificate must carry: the target's host.
+    name: rustls::pki_types::ServerName<'static>,
+}
+/// Without the `tls` feature nothing terminates: no value of this exists.
+#[cfg(not(feature = "tls"))]
+#[derive(Clone)]
+enum Terminator {}
+
+/// Why this gateway cannot terminate TLS on a forward to `target` now
+/// (`Ok` when it can): no client certificate, or shards not verified by a
+/// CA. Checked before a `terminate` forward is stored, and again when it
+/// is opened.
+pub fn can_terminate(shared: &Shared, target: &str) -> Result<(), String> {
+    terminator(shared, target).map(|_| ())
+}
+
+#[cfg(not(feature = "tls"))]
+fn terminator(_shared: &Shared, _target: &str) -> Result<Terminator, String> {
+    Err("\"tls\": \"terminate\": this gateway was built without the tls feature".into())
+}
+
+#[cfg(feature = "tls")]
+fn terminator(shared: &Shared, target: &str) -> Result<Terminator, String> {
+    let Some(tls) = &shared.tls else {
+        return Err("\"tls\": \"terminate\" needs the gateway's client certificate (tls_cert, tls_key): none is configured".into());
+    };
+    // The cluster CA and nothing else: `accept_any` verifies nothing, and a
+    // pin list names the rshard certificates one by one where a CA names
+    // the cluster. A forward is never opened on less than the CA.
+    let crate::config::ShardTrust::RootCa(file) = &shared.cfg.shard_trust else {
+        return Err("\"tls\": \"terminate\" verifies the shard's certificate against the cluster CA: it needs shard_trust = ca:<file>".into());
+    };
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rastcp::tls::load_certificates(file).map_err(|e| e.to_string())? {
+        roots.add(cert).map_err(|e| format!("{file}: not a usable authority certificate: {e}"))?;
+    }
+    if roots.is_empty() {
+        return Err(format!("{file} holds no certificate"));
+    }
+    // As the rshard link: TLS 1.3, the chain to those roots, the name. No
+    // client certificate, no early data (rustls's default is off).
+    let config = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let (host, _) = host_port(target)?;
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| format!("{host:?} is not a server name"))?;
+    Ok(Terminator { acceptor: tls.acceptor.clone(), connector: tokio_rustls::TlsConnector::from(Arc::new(config)), name })
+}
+
+/// Opens (or re-targets, or re-labels, or changes the mode of) the forward
+/// on `port`. A `terminate` forward that cannot be one here
+/// ([`can_terminate`]) is an error, and nothing is opened.
+pub async fn start(shared: &Shared, port: u16, target: String, label: String, tls: TlsMode) -> Result<(), String> {
+    // Asked again for the same target and mode (a portal retrying, a
+    // restart's replay): it is open, and stays so; a new label applies from
+    // the next connection (and to the open ones at the next rule change).
     {
         let mut g = open().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(o) = g.get_mut(&port)
             && o.target == target
+            && o.tls == tls
         {
             o.label = label;
             return Ok(());
         }
     }
-    // A re-target: the old listener goes when its task is next polled, not
-    // at `abort`, so the port is free a moment later.
+    // Before the old listener goes: a mode this gateway cannot serve
+    // changes nothing.
+    let term = match tls {
+        TlsMode::Passthrough => None,
+        TlsMode::Terminate => Some(terminator(shared, &target)?),
+    };
+    // A re-target or another mode: the old listener goes when its task is
+    // next polled, not at `abort`, so the port is free a moment later.
     stop(port);
     let mut tries = 0;
     let listener = loop {
@@ -113,29 +272,81 @@ pub async fn start(port: u16, target: String, label: String) -> Result<(), Strin
                 (label, rx)
             };
             let t = t2.clone();
+            let term = term.clone();
             tokio::spawn(async move {
-                let mut client = client;
-                match tokio::net::TcpStream::connect(&t).await {
-                    Ok(mut shard) => {
-                        let _ = client.set_nodelay(true);
-                        let _ = shard.set_nodelay(true);
-                        #[cfg(feature = "firewall")]
-                        tokio::select! {
-                            _ = tokio::io::copy_bidirectional(&mut client, &mut shard) => {}
-                            _ = refused_later(port, label.clone(), from.ip(), fw_rx) => {
-                                log::info!("firewall: closed a forwarded connection (port {port}, database {label:?}) from {}: a rule changed", crate::firewall::normalise(from.ip()));
-                            }
-                        }
-                        #[cfg(not(feature = "firewall"))]
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut shard).await;
+                let relay = async {
+                    match &term {
+                        None => passthrough(port, from, client, &t).await,
+                        Some(term) => terminated(port, from, client, &t, term).await,
                     }
-                    Err(e) => log::warn!("forward {port} from {from}: {t}: {e}"),
+                };
+                // From accept on, handshakes included: a rule change that
+                // no longer admits the client ends it.
+                #[cfg(feature = "firewall")]
+                tokio::select! {
+                    _ = relay => {}
+                    _ = refused_later(port, label.clone(), from.ip(), fw_rx) => {
+                        log::info!("firewall: closed a forwarded connection (port {port}, database {label:?}) from {}: a rule changed", crate::firewall::normalise(from.ip()));
+                    }
                 }
+                #[cfg(not(feature = "firewall"))]
+                relay.await;
             });
         }
     });
-    open().lock().unwrap_or_else(|e| e.into_inner()).insert(port, Open { target, label, task: task.abort_handle() });
+    open().lock().unwrap_or_else(|e| e.into_inner()).insert(port, Open { target, label, tls, task: task.abort_handle() });
     Ok(())
+}
+
+/// One `passthrough` connection: the client's bytes to the shard and back.
+async fn passthrough(port: u16, from: std::net::SocketAddr, mut client: tokio::net::TcpStream, target: &str) {
+    match tokio::net::TcpStream::connect(target).await {
+        Ok(mut shard) => {
+            let _ = client.set_nodelay(true);
+            let _ = shard.set_nodelay(true);
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut shard).await;
+        }
+        Err(e) => log::warn!("forward {port} from {from}: {target}: {e}"),
+    }
+}
+
+#[cfg(not(feature = "tls"))]
+async fn terminated(_port: u16, _from: std::net::SocketAddr, _client: tokio::net::TcpStream, _target: &str, term: &Terminator) {
+    match *term {}
+}
+
+/// One `terminate` connection: the client's TLS, then the shard's
+/// (verified), then plaintext between the two. Anything short of both
+/// sessions ends it with nothing relayed.
+#[cfg(feature = "tls")]
+async fn terminated(port: u16, from: std::net::SocketAddr, client: tokio::net::TcpStream, target: &str, term: &Terminator) {
+    use tokio::io::AsyncWriteExt;
+    let _ = client.set_nodelay(true);
+    // The client's side first: a scanner that speaks no TLS costs the
+    // shard nothing.
+    let mut client = match tokio::time::timeout(HANDSHAKE_TIMEOUT, term.acceptor.accept(client)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return log::debug!("forward {port} from {from}: the client's TLS handshake: {e}"),
+        Err(_) => return log::debug!("forward {port} from {from}: the client's TLS handshake took over {} s", HANDSHAKE_TIMEOUT.as_secs()),
+    };
+    let dial = async {
+        let shard = tokio::net::TcpStream::connect(target).await.map_err(|e| e.to_string())?;
+        let _ = shard.set_nodelay(true);
+        term.connector.connect(term.name.clone(), shard).await.map_err(|e| format!("its TLS handshake: {e}"))
+    };
+    let mut shard = match tokio::time::timeout(HANDSHAKE_TIMEOUT, dial).await {
+        Ok(Ok(s)) => s,
+        refused => {
+            let why = match refused {
+                Ok(Err(e)) => e,
+                _ => format!("no TLS session within {} s", HANDSHAKE_TIMEOUT.as_secs()),
+            };
+            log::warn!("forward {port} from {from}: {target}: {why}; the client's connection is closed, nothing was relayed");
+            let _ = client.shutdown().await;
+            return;
+        }
+    };
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut shard).await;
 }
 
 /// Until a rule change no longer admits `ip` to the forward's database
@@ -164,27 +375,56 @@ pub fn stop(port: u16) -> bool {
     }
 }
 
-/// The forwards open now: `(port, target, label)`.
-pub fn list() -> Vec<(u16, String, String)> {
-    let mut v: Vec<(u16, String, String)> =
-        open().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(p, o)| (*p, o.target.clone(), o.label.clone())).collect();
+/// The forwards open now: `(port, target, label, mode)`.
+pub fn list() -> Vec<(u16, String, String, TlsMode)> {
+    let mut v: Vec<(u16, String, String, TlsMode)> =
+        open().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(p, o)| (*p, o.target.clone(), o.label.clone(), o.tls)).collect();
     v.sort();
     v
 }
 
-/// The stored forwards opened again (at start).
+/// Gives a table made before forwards had a mode its `tls` column: every
+/// forward it holds was, and stays, `passthrough`.
+pub async fn migrate(store: &rasterizeddb_client::Client) -> Result<(), String> {
+    if store.run("SELECT tls FROM gateway_forwards LIMIT 1").await.is_ok() {
+        return Ok(());
+    }
+    store
+        .run("ALTER TABLE gateway_forwards ADD COLUMN tls TEXT NOT NULL DEFAULT 'passthrough'")
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("gateway_forwards: adding the tls column: {e}"))
+}
+
+/// The stored forwards opened again (at start), each in its stored mode. A
+/// `terminate` one this gateway cannot terminate, or a mode it does not
+/// know, is not opened: never as `passthrough` instead.
 pub async fn restore(store: &rasterizeddb_client::Client, shared: &Arc<Shared>) {
-    let Ok(rows) = store.run("SELECT port, target, label FROM gateway_forwards").await else { return };
+    let rows = match store.run("SELECT port, target, label, tls FROM gateway_forwards").await {
+        Ok(rows) => rows,
+        Err(e) => return log::warn!("the stored forwards cannot be read ({e}): none is opened"),
+    };
     for r in rows.iter() {
         let (Ok(port), Ok(target)) = (r.get::<i64>(0), r.get::<String>(1)) else { continue };
         let label = r.get::<String>(2).unwrap_or_default();
         let Ok(port) = u16::try_from(port) else { continue };
-        if let Err(e) = check(shared, port, &target) {
+        // A row from before the column (should a store hand one back
+        // without the default) was a pass-through forward.
+        let tls = match r.get::<Option<String>>(3) {
+            Ok(None) => Some(TlsMode::Passthrough),
+            Ok(Some(m)) => TlsMode::parse(&m),
+            Err(_) => None,
+        };
+        let Some(tls) = tls else {
+            log::warn!("forward {port} → {target} not opened: its stored tls mode is not one this gateway knows");
+            continue;
+        };
+        if let Err(e) = check(shared, port, &target, tls) {
             log::warn!("forward {port} → {target} not opened: {e}");
             continue;
         }
-        if let Err(e) = start(port, target.clone(), label).await {
-            log::warn!("forward {port} → {target}: {e}");
+        if let Err(e) = start(shared, port, target.clone(), label, tls).await {
+            log::warn!("forward {port} → {target} ({}) not opened: {e}", tls.as_str());
         }
     }
 }
@@ -224,7 +464,7 @@ mod tests {
             }
         });
         let port = 30_000 + (std::process::id() % 9_000) as u16;
-        super::start(port, target, "fw_fwd".into()).await.expect("the forward opens");
+        super::start(&crate::probe_shared(crate::config::Config::default()), port, target, "fw_fwd".into(), super::TlsMode::Passthrough).await.expect("the forward opens");
         // Over the dual-stack listener a 127.0.0.1 client is ::ffff:127.0.0.1,
         // matched as IPv4.
         let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -245,5 +485,404 @@ mod tests {
         let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut b)).await.expect("closed at once");
         assert!(matches!(n, Ok(0) | Err(_)), "closed by the rule change");
         assert!(super::stop(port));
+    }
+}
+
+/// A test cluster for the `terminate` mode: a "public" CA and the gateway's
+/// certificate from it, a cluster CA and what it signs, shards on loopback.
+#[cfg(all(test, feature = "tls", feature = "config_api"))]
+pub(crate) mod test_kit {
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::state::Shared;
+
+    /// The name the gateway's public certificate carries.
+    pub const PUBLIC_NAME: &str = "fra.db.test";
+
+    pub struct Ca {
+        params: CertificateParams,
+        key: KeyPair,
+        pub der: CertificateDer<'static>,
+        pub pem: String,
+    }
+
+    pub fn ca(name: &str) -> Ca {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.distinguished_name.push(DnType::CommonName, name);
+        let cert = params.self_signed(&key).unwrap();
+        Ca { der: cert.der().clone(), pem: cert.pem(), params, key }
+    }
+
+    /// A certificate for `sans` (names or addresses) signed by `ca`.
+    pub struct Leaf {
+        pub der: CertificateDer<'static>,
+        key: Vec<u8>,
+        pub pem: String,
+        pub key_pem: String,
+    }
+
+    impl Leaf {
+        pub fn key(&self) -> PrivateKeyDer<'static> {
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.clone()))
+        }
+    }
+
+    pub fn leaf(ca: &Ca, sans: &[&str]) -> Leaf {
+        let key = KeyPair::generate().unwrap();
+        let params = CertificateParams::new(sans.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let cert = params.signed_by(&key, &Issuer::from_params(&ca.params, &ca.key)).unwrap();
+        Leaf { der: cert.der().clone(), key: key.serialize_der(), pem: cert.pem(), key_pem: key.serialize_pem() }
+    }
+
+    /// A gateway's state: one shard at `shard_ip` in its map, the cluster
+    /// CA as its shard trust and, with `public`, a client certificate for
+    /// [`PUBLIC_NAME`] from the public CA (in files, as configured ones are).
+    pub struct Kit {
+        dir: std::path::PathBuf,
+        pub public_ca: Ca,
+        pub cluster_ca: Ca,
+        pub shared: Arc<Shared>,
+    }
+
+    impl Drop for Kit {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Kit {
+        pub fn new(tag: &str, shard_ip: &str, public: bool) -> Kit {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let dir = std::env::temp_dir().join(format!("rdb-gw-fwd-{}-{tag}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (public_ca, cluster_ca) = (ca("a public CA"), ca("rasterizeddb cluster CA"));
+            let path = |n: &str| dir.join(n).to_str().unwrap().to_string();
+            std::fs::write(path("ca.pem"), &cluster_ca.pem).unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.shard_trust = crate::config::ShardTrust::RootCa(path("ca.pem"));
+            // Renewals are taken by hand in the tests (`renew`).
+            cfg.tls_reload = std::time::Duration::ZERO;
+            let kit = Kit { dir: dir.clone(), public_ca, cluster_ca, shared: Arc::new(crate::probe_shared(crate::config::Config::default())) };
+            if public {
+                kit.write_public(PUBLIC_NAME);
+                cfg.tls_cert = Some(path("public.pem"));
+                cfg.tls_key = Some(path("public.key"));
+            }
+            kit.with(cfg, shard_ip)
+        }
+
+        fn with(mut self, cfg: crate::config::Config, shard_ip: &str) -> Kit {
+            let mut shared = crate::probe_shared(cfg);
+            shared.tls = crate::client_tls(&shared.cfg).unwrap();
+            let map = rasterizeddb_router::shard_map::ShardMap::initial(
+                1,
+                vec![rasterizeddb_router::ShardInfo { id: 0, addr: format!("{shard_ip}:7700"), standbys: vec![] }],
+            )
+            .unwrap();
+            shared.map = crate::state::MapHolder::new(map, None).unwrap();
+            self.shared = Arc::new(shared);
+            self
+        }
+
+        fn write_public(&self, name: &str) {
+            let l = leaf(&self.public_ca, &[name]);
+            std::fs::write(self.dir.join("public.key"), &l.key_pem).unwrap();
+            std::fs::write(self.dir.join("public.pem"), &l.pem).unwrap();
+        }
+
+        /// A renewal: the certificate files rewritten for `name`, and taken
+        /// as the reload thread takes them.
+        pub fn renew(&self, name: &str) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            self.write_public(name);
+            assert!(self.shared.tls.as_ref().unwrap().cert.reload_if_changed().unwrap(), "the renewal is taken");
+        }
+    }
+
+    /// A listener standing in for a shard's: what it accepted and the
+    /// plaintext it was sent.
+    pub struct Shard {
+        pub addr: SocketAddr,
+        pub accepted: Arc<AtomicUsize>,
+        pub got: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Shard {
+        pub fn accepted(&self) -> usize {
+            self.accepted.load(Ordering::SeqCst)
+        }
+        pub fn got(&self) -> Vec<u8> {
+            self.got.lock().unwrap().clone()
+        }
+    }
+
+    /// A TLS listener on `bind` with `cert`: answers what it reads in upper
+    /// case.
+    pub async fn tls_shard(bind: &str, cert: &Leaf) -> Shard {
+        let config = rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert.der.clone()], cert.key()).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+        let shard = Shard { addr: listener.local_addr().unwrap(), accepted: Arc::default(), got: Arc::default() };
+        let (accepted, got) = (shard.accepted.clone(), shard.got.clone());
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let (acceptor, got) = (acceptor.clone(), got.clone());
+                tokio::spawn(async move {
+                    let Ok(mut s) = acceptor.accept(s).await else { return };
+                    let mut b = [0u8; 256];
+                    while let Ok(n) = s.read(&mut b).await {
+                        if n == 0 {
+                            break;
+                        }
+                        got.lock().unwrap().extend_from_slice(&b[..n]);
+                        if s.write_all(&b[..n].to_ascii_uppercase()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        shard
+    }
+
+    /// A listener that speaks no TLS: with `greets` it sends a plaintext
+    /// line first (as a broker's banner would), and it keeps what it reads.
+    pub async fn plain_shard(greets: bool) -> Shard {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let shard = Shard { addr: listener.local_addr().unwrap(), accepted: Arc::default(), got: Arc::default() };
+        let (accepted, got) = (shard.accepted.clone(), shard.got.clone());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let got = got.clone();
+                tokio::spawn(async move {
+                    if greets {
+                        let _ = s.write_all(b"+OK plaintext here\r\n").await;
+                    }
+                    let mut b = [0u8; 256];
+                    while let Ok(n) = s.read(&mut b).await {
+                        if n == 0 {
+                            break;
+                        }
+                        got.lock().unwrap().extend_from_slice(&b[..n]);
+                    }
+                });
+            }
+        });
+        shard
+    }
+
+    /// A client that verifies: TLS to the gateway's `port`, trusting only
+    /// `ca`, expecting `name` in the certificate.
+    pub async fn client(port: u16, ca: &Ca, name: &str) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+        connect(SocketAddr::from(([127, 0, 0, 1], port)), ca, name).await
+    }
+
+    pub async fn connect(addr: SocketAddr, ca: &Ca, name: &str) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.der.clone()).unwrap();
+        let config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let tcp = tokio::net::TcpStream::connect(addr).await?;
+        tokio_rustls::TlsConnector::from(Arc::new(config)).connect(ServerName::try_from(name.to_string()).unwrap(), tcp).await
+    }
+
+    /// Sends `say` and reads as many bytes back, within 5 s.
+    pub async fn exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(s: &mut S, say: &[u8]) -> Vec<u8> {
+        s.write_all(say).await.unwrap();
+        let mut got = vec![0u8; say.len()];
+        tokio::time::timeout(std::time::Duration::from_secs(5), s.read_exact(&mut got)).await.expect("an answer in 5 s").unwrap();
+        got
+    }
+
+    /// Whether the peer ends `s` within `secs` with nothing readable: what a
+    /// refused connection looks like to its client.
+    pub async fn closed_unanswered<S: tokio::io::AsyncRead + Unpin>(s: &mut S, secs: u64) -> bool {
+        let mut b = [0u8; 64];
+        matches!(tokio::time::timeout(std::time::Duration::from_secs(secs), s.read(&mut b)).await, Ok(Ok(0) | Err(_)))
+    }
+
+    /// A gateway port for test `n` of this process (tests run side by side).
+    pub fn port(n: u16) -> u16 {
+        20_000 + (std::process::id() % 9_000) as u16 + n
+    }
+}
+
+#[cfg(all(test, feature = "tls", feature = "firewall"))]
+mod terminate_tests {
+    use tokio::io::AsyncWriteExt;
+
+    use super::test_kit::*;
+    use super::{TlsMode, start, stop};
+    use crate::firewall::{self, Rule};
+
+    const SECRET: &[u8] = b"AUTH app@db s3cret-payload\r\n";
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn a_mode_is_one_of_two_words_and_mysql_and_sql_server_stay_pass_through() {
+        assert_eq!(TlsMode::parse("passthrough"), Some(TlsMode::Passthrough));
+        assert_eq!(TlsMode::parse("terminate"), Some(TlsMode::Terminate));
+        for no in ["", "Terminate", "terminate ", "off", "tls", "true"] {
+            assert_eq!(TlsMode::parse(no), None, "{no:?}");
+        }
+        let kit = Kit::new("check", "127.0.0.1", true);
+        for tport in [3306, 1433] {
+            let target = format!("127.0.0.1:{tport}");
+            let e = super::check(&kit.shared, 20_001, &target, TlsMode::Terminate).unwrap_err();
+            assert!(e.contains("cannot be terminated"), "{e}");
+            super::check(&kit.shared, 20_001, &target, TlsMode::Passthrough).unwrap();
+        }
+        for tport in [6379, 7171, 9092, 5672, 1883] {
+            super::check(&kit.shared, 20_001, &format!("127.0.0.1:{tport}"), TlsMode::Terminate).unwrap();
+        }
+        // Still only a shard of the map, in either mode.
+        assert!(super::check(&kit.shared, 20_001, "127.0.0.9:6379", TlsMode::Terminate).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_client_verifies_the_public_certificate_and_bytes_go_both_ways() {
+        let kit = Kit::new("ok", "127.0.0.1", true);
+        let shard = tls_shard("127.0.0.1:0", &leaf(&kit.cluster_ca, &["127.0.0.1"])).await;
+        let port = port(1);
+        start(&kit.shared, port, shard.addr.to_string(), String::new(), TlsMode::Terminate).await.expect("the forward opens");
+        assert_eq!(super::list().into_iter().find(|f| f.0 == port).map(|f| f.3), Some(TlsMode::Terminate));
+
+        let mut c = client(port, &kit.public_ca, PUBLIC_NAME).await.expect("the public certificate verifies by name");
+        assert_eq!(exchange(&mut c, b"ping one").await, b"PING ONE");
+        assert_eq!(exchange(&mut c, b"and two").await, b"AND TWO");
+        assert_eq!(shard.got(), b"ping oneand two", "the shard got the plaintext, inside its own TLS session");
+        // The client's end of stream reaches the shard and the session ends.
+        c.shutdown().await.unwrap();
+        assert!(closed_unanswered(&mut c, 5).await);
+
+        // It is the public certificate and no other: another name, or a
+        // client that trusts the cluster CA instead, does not verify.
+        assert!(client(port, &kit.public_ca, "other.db.test").await.is_err(), "the name is checked");
+        assert!(client(port, &kit.cluster_ca, PUBLIC_NAME).await.is_err(), "not the shard's certificate");
+        assert!(client(port, &kit.cluster_ca, "127.0.0.1").await.is_err());
+
+        // A renewed certificate is the one the next handshake gets, as on
+        // the PostgreSQL port: the acceptor is the same.
+        kit.renew("renewed.db.test");
+        let mut c = client(port, &kit.public_ca, "renewed.db.test").await.expect("the renewed certificate");
+        assert_eq!(exchange(&mut c, b"again").await, b"AGAIN");
+        assert!(client(port, &kit.public_ca, PUBLIC_NAME).await.is_err(), "the old one is gone");
+        assert!(stop(port));
+    }
+
+    #[tokio::test]
+    async fn a_shard_that_does_not_verify_gets_nothing_and_the_client_is_closed() {
+        let kit = Kit::new("bad", "127.0.0.1", true);
+        let elsewhere = ca("someone else's CA");
+        let self_signed = ca("self-signed");
+        let cases = [
+            ("signed by another CA", tls_shard("127.0.0.1:0", &leaf(&elsewhere, &["127.0.0.1"])).await),
+            ("the cluster CA's, for another host", tls_shard("127.0.0.1:0", &leaf(&kit.cluster_ca, &["127.0.0.2", "shard9.internal"])).await),
+            ("self-signed", tls_shard("127.0.0.1:0", &leaf(&self_signed, &["127.0.0.1"])).await),
+            ("plaintext, greeting first", plain_shard(true).await),
+        ];
+        for (n, (what, shard)) in cases.iter().enumerate() {
+            let port = port(2 + n as u16);
+            start(&kit.shared, port, shard.addr.to_string(), String::new(), TlsMode::Terminate).await.expect("the forward opens");
+            // The client's own handshake is with the gateway and succeeds;
+            // what it then sends goes nowhere and it is closed.
+            let mut c = client(port, &kit.public_ca, PUBLIC_NAME).await.expect(what);
+            let _ = c.write_all(SECRET).await;
+            assert!(closed_unanswered(&mut c, 5).await, "{what}: closed, nothing answered");
+            assert_eq!(shard.accepted(), 1, "{what}: dialled once");
+            assert!(!contains(&shard.got(), b"s3cret"), "{what}: nothing of the client's reached it");
+            assert!(stop(port));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shard_that_never_answers_the_handshake_is_given_up_on() {
+        let kit = Kit::new("mute", "127.0.0.1", true);
+        let shard = plain_shard(false).await;
+        let port = port(6);
+        start(&kit.shared, port, shard.addr.to_string(), String::new(), TlsMode::Terminate).await.unwrap();
+        let mut c = client(port, &kit.public_ca, PUBLIC_NAME).await.unwrap();
+        let _ = c.write_all(SECRET).await;
+        let started = std::time::Instant::now();
+        assert!(closed_unanswered(&mut c, super::HANDSHAKE_TIMEOUT.as_secs() + 5).await, "closed at the handshake timeout");
+        assert!(started.elapsed() >= super::HANDSHAKE_TIMEOUT - std::time::Duration::from_secs(1), "not before it: {:?}", started.elapsed());
+        assert!(!contains(&shard.got(), b"s3cret"), "it saw a TLS hello and nothing else");
+        assert!(stop(port));
+    }
+
+    #[tokio::test]
+    async fn the_firewall_refuses_before_any_handshake_and_closes_on_a_rule_change() {
+        let fw = firewall::test_loaded();
+        let rule = |mode: &str, cidrs: &[&str]| Rule::parse(mode, &cidrs.iter().map(|c| c.to_string()).collect::<Vec<_>>(), 0).unwrap();
+        fw.set("fw_term", rule("allow", &["10.0.0.0/8"]));
+        let kit = Kit::new("fw", "127.0.0.1", true);
+        let shard = tls_shard("127.0.0.1:0", &leaf(&kit.cluster_ca, &["127.0.0.1"])).await;
+        let port = port(7);
+        start(&kit.shared, port, shard.addr.to_string(), "fw_term".into(), TlsMode::Terminate).await.unwrap();
+
+        // Refused: closed with not one byte sent (no ServerHello, no alert)
+        // though the client has sent nothing either.
+        let mut raw = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut b = [0u8; 16];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), tokio::io::AsyncReadExt::read(&mut raw, &mut b)).await.expect("closed at once");
+        assert!(matches!(n, Ok(0) | Err(_)), "closed before a handshake: {n:?}");
+        assert!(client(port, &kit.public_ca, PUBLIC_NAME).await.is_err(), "no handshake for a refused address");
+        assert_eq!(shard.accepted(), 0, "the shard was never dialled");
+        assert_eq!(fw.refused("fw_term"), 2);
+
+        fw.set("fw_term", rule("allow", &["127.0.0.1/32"]));
+        let mut c = client(port, &kit.public_ca, PUBLIC_NAME).await.expect("admitted");
+        assert_eq!(exchange(&mut c, b"ping").await, b"PING");
+        fw.set("fw_term", rule("deny", &["::ffff:127.0.0.0/104"]));
+        assert!(closed_unanswered(&mut c, 5).await, "closed by the rule change");
+        assert!(stop(port));
+    }
+
+    #[tokio::test]
+    async fn a_gateway_that_cannot_terminate_opens_nothing_and_keeps_what_it_has() {
+        let no_cert = Kit::new("nocert", "127.0.0.1", false);
+        let shard = tls_shard("127.0.0.1:0", &leaf(&no_cert.cluster_ca, &["127.0.0.1"])).await;
+        let target = shard.addr.to_string();
+        let port = port(8);
+        let e = start(&no_cert.shared, port, target.clone(), String::new(), TlsMode::Terminate).await.unwrap_err();
+        assert!(e.contains("tls_cert"), "{e}");
+        assert!(super::can_terminate(&no_cert.shared, &target).is_err());
+        assert!(super::list().iter().all(|f| f.0 != port), "nothing was opened, in any mode");
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(), "nothing listens");
+
+        // An open pass-through forward asked to terminate where that
+        // cannot be done stays as it is.
+        start(&no_cert.shared, port, target.clone(), String::new(), TlsMode::Passthrough).await.unwrap();
+        assert!(start(&no_cert.shared, port, target.clone(), String::new(), TlsMode::Terminate).await.is_err());
+        assert_eq!(super::list().into_iter().find(|f| f.0 == port).map(|f| f.3), Some(TlsMode::Passthrough));
+        // Pass-through is the bytes as they are: the client's TLS is with
+        // the shard itself, whose certificate is the cluster CA's.
+        let mut c = client(port, &no_cert.cluster_ca, "127.0.0.1").await.expect("the shard's own certificate");
+        assert_eq!(exchange(&mut c, b"through").await, b"THROUGH");
+        assert!(stop(port));
+
+        // A certificate but shards not verified by a CA: no either.
+        let kit = Kit::new("anytrust", "127.0.0.1", true);
+        for trust in [crate::config::ShardTrust::AcceptAny, crate::config::ShardTrust::Pinned(vec!["00".repeat(32)])] {
+            let mut cfg = kit.shared.cfg.clone();
+            cfg.shard_trust = trust;
+            let mut shared = crate::probe_shared(cfg);
+            shared.tls = crate::client_tls(&shared.cfg).unwrap();
+            let e = start(&shared, port, target.clone(), String::new(), TlsMode::Terminate).await.unwrap_err();
+            assert!(e.contains("shard_trust = ca:"), "{e}");
+        }
+        assert!(super::list().iter().all(|f| f.0 != port), "nothing was opened");
     }
 }
