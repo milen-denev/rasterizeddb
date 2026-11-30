@@ -202,9 +202,6 @@ struct HttpKek {
     /// `wrap`/`unwrap`.
     okms: bool,
     tls: bool,
-    /// The first of `hosts`: what `describe` names.
-    host: String,
-    port: u16,
     /// Every host, in the order they are tried.
     hosts: Vec<(String, u16)>,
     path: String,
@@ -289,12 +286,9 @@ impl HttpKek {
         if hosts.len() > 8 {
             return Err("a key URI names at most 8 hosts".into());
         }
-        let (host, port) = hosts[0].clone();
         let mut kek = HttpKek {
             okms,
             tls,
-            host,
-            port,
             hosts,
             path,
             key_id: String::new(),

@@ -114,7 +114,20 @@ pub(crate) trait Env {
     fn on_update_columns(&self, _table: &str) -> Vec<String> {
         Vec::new()
     }
+    /// A table's columns declared with another spelling than the engine's
+    /// lower-case name ([`NAMES_TABLE`]): engine name → as declared.
+    fn declared_columns(&self, _table: &str) -> Option<&std::collections::HashMap<String, String>> {
+        None
+    }
 }
+
+/// Where the spellings columns were declared with are recorded, for the
+/// columns whose spelling is not the engine's lower-case name (`ID`,
+/// `userName`): MySQL names a result's columns as declared, and `SELECT *`
+/// from the engine gave `id`, which `$post->ID` (WordPress) did not find.
+/// `SELECT *` and `t.*` over such a table are spelled out, each column named
+/// as declared (`rewrite_select`).
+pub(crate) const NAMES_TABLE: &str = "__rdb_mysql_names";
 
 /// Where `ON UPDATE CURRENT_TIMESTAMP` columns are recorded, one row per
 /// column: the engine has no such attribute, so UPDATE sets them here.
@@ -128,16 +141,26 @@ pub(crate) enum MetaOp {
     DropTable(String),
     RenameTable(String, String),
     RenameColumn(String, String, String),
+    /// A column's declared spelling (table, engine name, as declared), or
+    /// `None`: none other than the engine's.
+    Name(String, String, Option<String>),
 }
 
 /// The statements that keep [`ON_UPDATE_TABLE`] in step with a DDL
 /// statement, run after it.
 fn meta_statements(cx: &Cx) -> Vec<String> {
-    if cx.meta.is_empty() {
+    let mut out = on_update_statements(cx);
+    out.extend(name_statements(cx));
+    out
+}
+
+fn on_update_statements(cx: &Cx) -> Vec<String> {
+    let ops: Vec<&MetaOp> = cx.meta.iter().filter(|m| !matches!(m, MetaOp::Name(..))).collect();
+    if ops.is_empty() {
         return Vec::new();
     }
     let exists = cx.env.database().has_table(ON_UPDATE_TABLE);
-    if !exists && !cx.meta.iter().any(|m| matches!(m, MetaOp::Set(..))) {
+    if !exists && !ops.iter().any(|m| matches!(m, MetaOp::Set(..))) {
         return Vec::new();
     }
     let lit = |s: &str| crate::sqlcompat::string_sql(s.as_bytes());
@@ -148,7 +171,7 @@ fn meta_statements(cx: &Cx) -> Vec<String> {
             "CREATE TABLE IF NOT EXISTS {ON_UPDATE_TABLE} (id text PRIMARY KEY, tbl text NOT NULL, col text NOT NULL)"
         ));
     }
-    for op in &cx.meta {
+    for op in ops {
         out.push(match op {
             MetaOp::Set(t, c) => format!(
                 "INSERT INTO {ON_UPDATE_TABLE} (id, tbl, col) VALUES ({}, {}, {}) ON CONFLICT (id) DO NOTHING",
@@ -169,7 +192,49 @@ fn meta_statements(cx: &Cx) -> Vec<String> {
                 key(t, b),
                 key(t, a)
             ),
+            MetaOp::Name(..) => unreachable!("filtered out"),
         });
+    }
+    out
+}
+
+/// The statements keeping [`NAMES_TABLE`] in step with a DDL statement: made
+/// at the first column declared with capitals, then each spelling recorded,
+/// dropped, and moved with its table or column.
+fn name_statements(cx: &Cx) -> Vec<String> {
+    let exists = cx.env.database().has_table(NAMES_TABLE);
+    let records = cx.meta.iter().any(|m| matches!(m, MetaOp::Name(_, _, Some(_))));
+    if !exists && !records {
+        return Vec::new();
+    }
+    let lit = |s: &str| crate::sqlcompat::string_sql(s.as_bytes());
+    let key = |t: &str, c: &str| lit(&format!("{t}.{c}"));
+    let mut out = Vec::new();
+    if !exists {
+        out.push(format!(
+            "CREATE TABLE IF NOT EXISTS {NAMES_TABLE} (id text PRIMARY KEY, tbl text NOT NULL, col text NOT NULL, shown text NOT NULL)"
+        ));
+    }
+    for op in &cx.meta {
+        match op {
+            MetaOp::Name(t, c, Some(shown)) => out.push(format!(
+                "INSERT INTO {NAMES_TABLE} (id, tbl, col, shown) VALUES ({}, {}, {}, {}) ON CONFLICT (id) DO UPDATE SET shown = excluded.shown",
+                key(t, c),
+                lit(t),
+                lit(c),
+                lit(shown)
+            )),
+            MetaOp::Name(t, c, None) | MetaOp::Unset(t, c) if exists => {
+                out.push(format!("DELETE FROM {NAMES_TABLE} WHERE id = {}", key(t, c)))
+            }
+            MetaOp::DropTable(t) if exists => out.push(format!("DELETE FROM {NAMES_TABLE} WHERE tbl = {}", lit(t))),
+            MetaOp::RenameTable(a, b) if exists => out.push(format!(
+                "UPDATE {NAMES_TABLE} SET tbl = {b}, id = {b} || '.' || col WHERE tbl = {a}",
+                a = lit(a),
+                b = lit(b)
+            )),
+            _ => {}
+        }
     }
     out
 }
@@ -1434,6 +1499,140 @@ fn written_text(sql: &[u8], item: &[Token]) -> String {
 
 /// Rewrites a SELECT (or the SELECT of an INSERT … SELECT / UNION branch).
 /// `name_items` names unaliased items as MySQL would (the outermost select).
+/// The relations a SELECT's FROM names, in order: (the label a column is
+/// qualified with, the table when it is one; `None` for a derived table or
+/// a function).
+fn from_relations(tokens: &[Token], at: usize) -> Vec<(String, Option<String>)> {
+    if !kw(tokens, at, "FROM") {
+        return Vec::new();
+    }
+    let end = find_top(
+        tokens,
+        at + 1,
+        &["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "EXCEPT", "INTERSECT", "FOR", "LOCK", "WINDOW", "INTO"],
+    )
+    .unwrap_or(tokens.len());
+    let from = &tokens[at + 1..end];
+    const JOINING: &[&str] = &["JOIN", "STRAIGHT_JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER", "NATURAL", "LATERAL"];
+    const NOT_AN_ALIAS: &[&str] =
+        &["ON", "USING", "JOIN", "STRAIGHT_JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER", "NATURAL", "USE", "FORCE", "IGNORE", "PARTITION"];
+    let mut out = Vec::new();
+    let mut k = 0usize;
+    while k < from.len() {
+        let t = &from[k];
+        if t.is_op(",") || t.upper().is_some_and(|w| JOINING.contains(&w.as_str())) {
+            k += 1;
+            continue;
+        }
+        if t.is_word("ON") || t.is_word("USING") {
+            // To the next relation: a join word or a comma at this depth.
+            let mut j = k + 1;
+            while j < from.len() {
+                if from[j].is_op("(") {
+                    j = matching_paren(from, j).map_or(from.len(), |c| c + 1);
+                    continue;
+                }
+                if from[j].is_op(",") || from[j].upper().is_some_and(|w| JOINING.contains(&w.as_str())) {
+                    break;
+                }
+                j += 1;
+            }
+            k = j;
+            continue;
+        }
+        // Index hints: `USE INDEX (…)`, `FORCE KEY FOR JOIN (…)`.
+        if t.is_word("USE") || t.is_word("FORCE") || t.is_word("IGNORE") {
+            let mut j = k + 1;
+            while j < from.len() && !from[j].is_op("(") {
+                j += 1;
+            }
+            k = matching_paren(from, j).map_or(from.len(), |c| c + 1);
+            continue;
+        }
+        let (table, after) = if t.is_op("(") {
+            let Some(close) = matching_paren(from, k) else { break };
+            (None, close + 1)
+        } else if let Some((name, after)) = table_name_at(from, k) {
+            if from.get(after).is_some_and(|p| p.is_op("(")) {
+                let close = matching_paren(from, after).unwrap_or(from.len() - 1);
+                (None, close + 1)
+            } else {
+                (Some(name), after)
+            }
+        } else {
+            k += 1;
+            continue;
+        };
+        let mut j = after;
+        if kw(from, j, "AS") {
+            j += 1;
+        }
+        let alias = from
+            .get(j)
+            .filter(|a| a.ident().is_some() && !a.upper().is_some_and(|w| NOT_AN_ALIAS.contains(&w.as_str())))
+            .and_then(|a| a.ident());
+        let label = alias.map(str::to_lowercase).or_else(|| table.clone()).unwrap_or_default();
+        out.push((label, table));
+        k = if alias.is_some() { j + 1 } else { j };
+    }
+    out
+}
+
+/// `*` and `q.*` over a table with columns declared in capitals
+/// ([`NAMES_TABLE`]) spelled out, each column named as declared: what MySQL
+/// answers, where the engine's `*` names them in lower case. Unchanged when
+/// no table in the FROM has such a column, or when a `*` covers a derived
+/// table (whose columns are not read here).
+fn spell_out_stars(items: Vec<Vec<Token>>, tokens: &[Token], from: usize, cx: &Cx) -> Vec<Vec<Token>> {
+    if !items.iter().any(|i| i.last().is_some_and(|t| t.is_op("*"))) {
+        return items;
+    }
+    let relations = from_relations(tokens, from);
+    if !relations.iter().any(|(_, t)| t.as_deref().is_some_and(|t| cx.env.declared_columns(t).is_some())) {
+        return items;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let covered: Option<Vec<&(String, Option<String>)>> = match item.as_slice() {
+            [star] if star.is_op("*") => Some(relations.iter().collect()),
+            [q, dot, star] if dot.is_op(".") && star.is_op("*") => {
+                let q = q.ident().map(str::to_lowercase);
+                Some(relations.iter().filter(|(l, _)| Some(l) == q.as_ref()).collect())
+            }
+            _ => None,
+        };
+        let Some(covered) = covered.filter(|c| !c.is_empty() && c.iter().all(|(_, t)| t.is_some())) else {
+            out.push(item);
+            continue;
+        };
+        let mut spelled = Vec::new();
+        for (label, table) in covered {
+            let table = table.as_deref().expect("checked");
+            let Some(view) = cx.env.database().schema_view(table) else {
+                spelled.clear();
+                break;
+            };
+            let declared = cx.env.declared_columns(table);
+            for f in view.schema().fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name)) {
+                let shown = declared.and_then(|d| d.get(&f.name)).cloned().unwrap_or_else(|| f.name.clone());
+                spelled.push(vec![
+                    Token::new(Tok::Quoted(label.clone())),
+                    Token::op("."),
+                    Token::new(Tok::Quoted(f.name.clone())),
+                    Token::word("AS"),
+                    Token::new(Tok::Quoted(shown)),
+                ]);
+            }
+        }
+        if spelled.is_empty() {
+            out.push(item);
+        } else {
+            out.extend(spelled);
+        }
+    }
+    out
+}
+
 pub(crate) fn rewrite_select(
     sql: &[u8],
     tokens: Vec<Token>,
@@ -1474,7 +1673,7 @@ pub(crate) fn rewrite_select(
     }
     let end = find_top(&tokens, i, SELECT_LIST_END).unwrap_or(tokens.len());
     // Collect the aliases first: they may be referred to later.
-    let items = split_commas(&tokens[i..end]);
+    let items = spell_out_stars(split_commas(&tokens[i..end]), &tokens, end, cx);
     let mut prepared: Vec<(Vec<Token>, Option<String>)> = Vec::new();
     for item in items {
         let (expr, alias) = split_alias(&item);
@@ -1707,6 +1906,11 @@ fn primary_key(database: &Database, table: &str) -> Option<String> {
 
 /// The table name a statement names at `tokens[i]` (`db.t` keeps `t`), and
 /// the index after it.
+/// A column's name in the engine: folded and fitted, as `ident_sql` writes it.
+fn engine_column(name: &str) -> String {
+    crate::sqlcompat::fit_name(name.to_lowercase())
+}
+
 fn table_name_at(tokens: &[Token], i: usize) -> Option<(String, usize)> {
     let first = tokens.get(i)?.ident()?;
     if tokens.get(i + 1).is_some_and(|t| t.is_op(".")) {
@@ -2326,6 +2530,12 @@ fn column_definition(def: &[Token], cx: &mut Cx) -> Result<(String, Vec<String>)
         .and_then(|t| t.ident())
         .ok_or_else(|| MyError::syntax("a column name was expected"))?;
     let column = ident_sql(name);
+    // A spelling other than the engine's is recorded (`NAMES_TABLE`).
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        if let Some(table) = cx.table.clone() {
+            cx.meta.push(MetaOp::Name(table, engine_column(name), Some(name.to_string())));
+        }
+    }
     // The type runs to the first attribute keyword.
     const ATTRS: &[&str] = &[
         "NOT",
@@ -2972,7 +3182,8 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyErr
                     ));
                 }
                 // MODIFY/CHANGE replace the definition: ON UPDATE goes
-                // unless the new one says it again.
+                // unless the new one says it again, and so does a declared
+                // spelling (the definition records its own).
                 cx.meta.push(MetaOp::Unset(table.clone(), old.clone()));
                 let (column, checks) = column_definition(&def, cx)?;
                 // `name type attrs…` → TYPE, then NULL-ness and default.
@@ -3046,6 +3257,10 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyErr
                         a.to_lowercase(),
                         b.to_lowercase(),
                     ));
+                    cx.meta.push(MetaOp::Name(table.clone(), engine_column(a), None));
+                    if b.bytes().any(|c| c.is_ascii_uppercase()) {
+                        cx.meta.push(MetaOp::Name(table.clone(), engine_column(b), Some(b.to_string())));
+                    }
                 } else if kw(&spec, 1, "INDEX") || kw(&spec, 1, "KEY") {
                     return Err(MyError::unsupported("RENAME INDEX"));
                 } else {

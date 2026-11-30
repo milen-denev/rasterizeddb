@@ -375,7 +375,7 @@ async fn mysql_driver_end_to_end() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mysql_refuses_a_wrong_password_and_plain_first_login() {
+async fn mysql_refuses_a_wrong_password_and_takes_a_plain_first_login_by_rsa() {
     let s = start(MyAuth::Password);
     let wrong = format!(
         "mysql://rasterized:nope@127.0.0.1:{}/postgres?ssl-mode=required",
@@ -383,16 +383,19 @@ async fn mysql_refuses_a_wrong_password_and_plain_first_login() {
     );
     let e = sqlx::MySqlConnection::connect(&wrong).await.unwrap_err();
     assert_eq!(code(&e).0, Some(1045), "{e}");
-    // Without TLS, a first login has no way to send its password safely.
-    let e = sqlx::MySqlConnection::connect(&mysql_url(&s, "postgres", "disabled"))
+    // Without TLS, a first login (nothing cached: a full authentication)
+    // asks for the server's RSA key and sends its password encrypted to it,
+    // as with MySQL. It was refused: PHP applications without TLS could not
+    // log in after a restart.
+    let wrong_plain = format!("mysql://rasterized:nope@127.0.0.1:{}/postgres?ssl-mode=disabled", s.mysql_port);
+    let e = sqlx::MySqlConnection::connect(&wrong_plain).await.unwrap_err();
+    assert_eq!(code(&e).0, Some(1045), "a wrong password over RSA: {e}");
+    let mut c = sqlx::MySqlConnection::connect(&mysql_url(&s, "postgres", "disabled"))
         .await
-        .unwrap_err();
-    assert!(
-        e.to_string().to_lowercase().contains("secure")
-            || e.to_string().contains("RSA")
-            || code(&e).0.is_some(),
-        "{e}"
-    );
+        .expect("a plain first login, by RSA");
+    let one: i64 = sqlx::query_scalar("SELECT 1").fetch_one(&mut c).await.unwrap();
+    assert_eq!(one, 1);
+    c.close().await.unwrap();
     // An unknown database.
     let e = sqlx::MySqlConnection::connect(&mysql_url(&s, "nosuch", "required"))
         .await
@@ -1017,4 +1020,59 @@ async fn mysql_aggregates_over_a_boolean_still_answer() {
         (row.get::<i64, _>("a"), row.get::<i64, _>("d"), row.get::<i64, _>("m"), row.get::<i64, _>("n")),
         (2, 2, 1, 0)
     );
+}
+
+/// `SELECT *` names its columns as they were declared, as MySQL does: the
+/// engine's `*` gave `id` for a column declared `ID`, and WordPress's
+/// `$post->ID` found nothing (every page then looped in get_page_children).
+/// Per table, so two tables spelling one name differently each keep theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_select_star_names_columns_as_declared() {
+    use sqlx::{Column, Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    for sql in [
+        "CREATE TABLE wp_posts (ID bigint unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY, post_title text, postStatus varchar(20))",
+        "CREATE TABLE wc_orders (id bigint NOT NULL PRIMARY KEY, parent_order_id bigint)",
+        "CREATE TABLE plain (a int, b int)",
+        "INSERT INTO wp_posts (post_title, postStatus) VALUES ('Hello', 'publish')",
+        "INSERT INTO wc_orders VALUES (7, 1)",
+        "INSERT INTO plain VALUES (1, 2)",
+    ] {
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    async fn names(c: &mut sqlx::MySqlConnection, sql: &'static str) -> Vec<String> {
+        let row = sqlx::query(sql).fetch_one(&mut *c).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        row.columns().iter().map(|col| col.name().to_string()).collect()
+    }
+    assert_eq!(names(&mut c, "SELECT * FROM wp_posts").await, ["ID", "post_title", "postStatus"]);
+    assert_eq!(names(&mut c, "SELECT p.* FROM wp_posts p").await, ["ID", "post_title", "postStatus"]);
+    assert_eq!(names(&mut c, "SELECT wp_posts.* FROM wp_posts WHERE ID = 1").await, ["ID", "post_title", "postStatus"]);
+    assert_eq!(
+        names(&mut c, "SELECT * FROM wp_posts p JOIN wc_orders o ON o.parent_order_id = p.ID").await,
+        ["ID", "post_title", "postStatus", "id", "parent_order_id"],
+        "each table keeps its own spelling"
+    );
+    assert_eq!(names(&mut c, "SELECT o.*, p.ID FROM wc_orders o, wp_posts p").await, ["id", "parent_order_id", "ID"]);
+    assert_eq!(names(&mut c, "SELECT * FROM plain").await, ["a", "b"], "a table with none is as before");
+    // Not covered: `*` over a derived table (`FROM (SELECT ID …) d`) names
+    // its columns as the engine does (`id`); naming them as written would
+    // make them case-sensitive to the outer query's references.
+    let row = sqlx::query("SELECT * FROM wp_posts").fetch_one(&mut c).await.unwrap();
+    assert_eq!(row.try_get::<String, _>("postStatus").unwrap(), "publish");
+    // DDL keeps the spellings in step.
+    c.execute("ALTER TABLE wp_posts RENAME COLUMN postStatus TO PostState").await.unwrap();
+    c.execute("ALTER TABLE wp_posts ADD COLUMN menuOrder int DEFAULT 0").await.unwrap();
+    c.execute("ALTER TABLE wp_posts CHANGE post_title PostTitle text").await.unwrap();
+    assert_eq!(names(&mut c, "SELECT * FROM wp_posts").await, ["ID", "PostTitle", "PostState", "menuOrder"]);
+    c.execute("ALTER TABLE wp_posts DROP COLUMN menuOrder").await.unwrap();
+    assert_eq!(names(&mut c, "SELECT * FROM wp_posts").await, ["ID", "PostTitle", "PostState"]);
+    c.execute("DROP TABLE wp_posts").await.unwrap();
+    c.execute("CREATE TABLE wp_posts (id int, title text)").await.unwrap();
+    c.execute("INSERT INTO wp_posts VALUES (1, 'x')").await.unwrap();
+    assert_eq!(names(&mut c, "SELECT * FROM wp_posts").await, ["id", "title"], "a dropped table's spellings went with it");
+    // The record is the front end's own.
+    let tables: Vec<String> = sqlx::query_scalar("SHOW TABLES").fetch_all(&mut c).await.unwrap();
+    assert!(!tables.iter().any(|t| t.starts_with("__")), "{tables:?}");
+    c.close().await.unwrap();
 }

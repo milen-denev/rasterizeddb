@@ -361,7 +361,7 @@ broker_mqtt = ["broker"]
 # in-process PostgreSQL session, so it adds no crate of its own: SHA-256 and
 # TLS are the ones pgwire already uses. Dormant until a port or socket is
 # configured.
-mysql_wire = []
+mysql_wire = ["dep:aws-lc-rs", "dep:zeroize"]
 
 # The SQL Server (TDS) client protocol (`--mssql-port`, `--mssql-socket`),
 # built the same way as `mysql_wire`.

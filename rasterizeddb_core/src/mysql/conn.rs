@@ -181,6 +181,11 @@ pub(crate) struct Session {
     /// The ON UPDATE CURRENT_TIMESTAMP columns of each table, read before a
     /// write is translated.
     on_update: HashMap<String, Vec<String>>,
+    /// Columns declared with capitals, by table (`translate::NAMES_TABLE`):
+    /// engine name → as declared. Read for a statement with a `*`, again
+    /// after DDL here or once `NAMES_TTL` has passed (another session's DDL).
+    names: HashMap<String, HashMap<String, String>>,
+    names_read: Option<(String, std::time::Instant)>,
     /// TEMPORARY tables: their name → the table that holds them (the engine
     /// has no temporary tables; see [`crate::sqlcompat::TEMP_PREFIX`]).
     temp_tables: HashMap<String, String>,
@@ -283,6 +288,8 @@ pub(crate) async fn serve_connection(
         row_count: -1,
         warnings: Vec::new(),
         on_update: HashMap::new(),
+        names: HashMap::new(),
+        names_read: None,
         temp_tables: HashMap::new(),
         temp_prefix: crate::sqlcompat::temp_table_prefix(
             "my",
@@ -514,6 +521,29 @@ async fn handshake(
     Ok(Some((caps, user, database, login)))
 }
 
+/// This process's RSA key for `caching_sha2_password`'s full authentication
+/// over plain TCP, and its public half as PEM: made at the first request,
+/// kept for the process's life (MySQL keeps one too; clients fetch it each
+/// time, so a restart changing it is harmless). `None` if it cannot be made.
+fn rsa_key() -> Option<&'static (aws_lc_rs::rsa::OaepPrivateDecryptingKey, String)> {
+    static KEY: std::sync::OnceLock<Option<(aws_lc_rs::rsa::OaepPrivateDecryptingKey, String)>> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        use aws_lc_rs::encoding::AsDer;
+        use base64::Engine;
+        let private = aws_lc_rs::rsa::PrivateDecryptingKey::generate(aws_lc_rs::rsa::KeySize::Rsa2048).ok()?;
+        let der = private.public_key().as_der().ok()?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+        let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
+        for line in b64.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(line).ok()?);
+            pem.push('\n');
+        }
+        pem.push_str("-----END PUBLIC KEY-----\n");
+        Some((aws_lc_rs::rsa::OaepPrivateDecryptingKey::new(private).ok()?, pem))
+    })
+    .as_ref()
+}
+
 /// `caching_sha2_password`. `None` for a refused login.
 async fn authenticate(
     io: &mut Packets,
@@ -605,25 +635,41 @@ async fn authenticate(
     io.packet(&[0x01, 0x04]);
     io.flush().await?;
     let answer = io.read().await?;
-    if answer.as_slice() == [0x02] {
-        // A request for the server's RSA key: not offered.
-        let error = MyError::new(
-            2061,
-            "HY000",
-            "Authentication requires a secure connection: connect with TLS (or over the unix socket) for the first login",
-        );
-        results::write_err(io, &error);
+    let password = if answer.as_slice() == [0x02] {
+        // A request for the server's RSA key, as a client on plain TCP makes
+        // (PHP's mysqlnd, Connector/NET with AllowPublicKeyRetrieval): the
+        // key, then the password XORed with the scramble and encrypted to it
+        // (RSA-OAEP with SHA-1, MySQL's). Refused, every PHP application
+        // without TLS failed its first login after each restart ("MySQL
+        // server has gone away") until some client had logged in over TLS.
+        let Some((key, pem)) = rsa_key() else {
+            let error = MyError::new(2061, "HY000", "Authentication requires a secure connection: connect with TLS for the first login");
+            results::write_err(io, &error);
+            io.flush().await?;
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "RSA key requested"));
+        };
+        let mut p = vec![0x01];
+        p.extend_from_slice(pem.as_bytes());
+        io.packet(&p);
         io.flush().await?;
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "RSA key requested",
-        ));
-    }
-    if !io.stream.is_secure() {
-        return Ok(None);
-    }
-    let password = answer.strip_suffix(&[0]).unwrap_or(&answer);
-    let password = String::from_utf8_lossy(password).into_owned();
+        let sealed = io.read().await?;
+        let mut buf = zeroize::Zeroizing::new(vec![0u8; key.min_output_size()]);
+        let Ok(plain) = key.decrypt(&aws_lc_rs::rsa::OAEP_SHA1_MGF1SHA1, &sealed, &mut buf[..], None) else {
+            return Ok(None);
+        };
+        let mut plain = zeroize::Zeroizing::new(plain.to_vec());
+        for (i, b) in plain.iter_mut().enumerate() {
+            *b ^= nonce[i % nonce.len()];
+        }
+        let text = plain.strip_suffix(&[0]).unwrap_or(&plain);
+        String::from_utf8_lossy(text).into_owned()
+    } else {
+        if !io.stream.is_secure() {
+            return Ok(None);
+        }
+        let password = answer.strip_suffix(&[0]).unwrap_or(&answer);
+        String::from_utf8_lossy(password).into_owned()
+    };
     let verifier = verifier.unwrap_or(Verifier::Plain(String::new()));
     if !may_login || !crate::auth::verify_password(&verifier, user, &password) {
         return Ok(None);
@@ -683,6 +729,9 @@ impl Env for Session {
     }
     fn on_update_columns(&self, table: &str) -> Vec<String> {
         self.on_update.get(table).cloned().unwrap_or_default()
+    }
+    fn declared_columns(&self, table: &str) -> Option<&HashMap<String, String>> {
+        self.names.get(table)
     }
     fn mode(&self) -> Mode {
         Mode::from_sql_mode(
@@ -1098,6 +1147,50 @@ impl Session {
         match error {
             Some(e) => Err(e),
             None => Ok(tag),
+        }
+    }
+
+    /// Before a statement with a `*` is translated: the columns declared
+    /// with capitals (`translate::NAMES_TABLE`), which `SELECT *` names as
+    /// declared. Kept while fresh; DDL here makes them stale.
+    async fn load_names(&mut self, tokens: &[Token]) {
+        const NAMES_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        let head = tokens.first().and_then(|t| t.upper()).unwrap_or_default();
+        if matches!(head.as_str(), "CREATE" | "ALTER" | "DROP" | "RENAME" | "TRUNCATE") {
+            self.names_read = None;
+            return;
+        }
+        if !tokens.iter().any(|t| t.is_op("*")) {
+            return;
+        }
+        let database = self.database_name().to_string();
+        if !self.bridge().database.has_table(translate::NAMES_TABLE) {
+            self.names.clear();
+            self.names_read = None;
+            return;
+        }
+        if self.names_read.as_ref().is_some_and(|(d, at)| *d == database && at.elapsed() < NAMES_TTL) {
+            return;
+        }
+        let guard = self.bridge().in_block();
+        if guard {
+            let _ = self.silent("SAVEPOINT rdb_mysql_names").await;
+        }
+        let read = self.fetch_system(&format!("SELECT tbl, col, shown FROM {}", translate::NAMES_TABLE)).await;
+        if guard {
+            if read.is_err() {
+                let _ = self.silent("ROLLBACK TO SAVEPOINT rdb_mysql_names").await;
+            }
+            let _ = self.silent("RELEASE SAVEPOINT rdb_mysql_names").await;
+        }
+        self.names.clear();
+        if let Ok((_, rows)) = read {
+            for row in rows {
+                if let (Some(Some(t)), Some(Some(c)), Some(Some(shown))) = (row.first(), row.get(1), row.get(2)) {
+                    self.names.entry(t.clone()).or_default().insert(c.clone(), shown.clone());
+                }
+            }
+            self.names_read = Some((database, std::time::Instant::now()));
         }
     }
 
@@ -1629,6 +1722,7 @@ impl Session {
         match action {
             Action::Data => {
                 self.load_on_update(&tokens).await;
+                self.load_names(&tokens).await;
                 let translated = translate::translate(sql, tokens, self, false);
                 match translated {
                     Ok(mut forward) => {
@@ -3028,6 +3122,12 @@ impl Session {
             || super::fulltext::binds_search_string(&tokens);
         if matches!(action, Action::Data) {
             self.load_on_update(&tokens).await;
+            self.load_names(&tokens).await;
+            // A `*` over a table with declared spellings is spelled out by
+            // the translation, which DDL can make stale (a renamed column):
+            // translated again at each execute, as MySQL re-prepares.
+            let respelled = tokens.iter().any(|t| t.is_op("*"))
+                && tokens.iter().any(|t| t.ident().is_some_and(|i| self.names.contains_key(&i.to_lowercase())));
             let forward = match translate::translate(sql, tokens, self, true) {
                 Ok(f) => f,
                 Err(e) => {
@@ -3040,6 +3140,7 @@ impl Session {
                 && forward.found_rows.is_none()
                 && forward.kind != Kind::Ddl
                 && !reads_variables
+                && !respelled
             {
                 let name = format!("my{}_{}", self.conn_id, id);
                 let b = self.bridge();
