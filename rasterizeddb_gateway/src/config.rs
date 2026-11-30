@@ -114,6 +114,13 @@ pub struct Config {
     /// Two-phase commit for a transaction that writes on several shards
     /// (sharding-plan.md B5). Off: a transaction stays on its first shard.
     pub two_phase: bool,
+    /// `balance_cores` (off by default): a core that accepted a connection
+    /// hands it to the least loaded core when it holds more than one more.
+    /// Off: the kernel's `SO_REUSEPORT` hash alone places connections, which
+    /// for a handful of busy long-lived connections can leave cores idle;
+    /// on, a lightly loaded gateway pays more wake-ups per statement (its
+    /// sessions are spread thin), so it is for a gateway whose cores fill.
+    pub balance_cores: bool,
     /// The lock timeout every part of a multi-shard transaction runs under
     /// (ms), so a deadlock across shards, which no shard's own detector
     /// sees whole, ends in an error instead of a hang (B6).
@@ -198,6 +205,7 @@ impl Default for Config {
             kv_listen: None,
             kv_shards: BTreeMap::new(),
             two_phase: false,
+            balance_cores: false,
             two_phase_lock_timeout_ms: 5000,
             deadlock_check_ms: 1000,
             gather: true,
@@ -365,6 +373,13 @@ impl Config {
             "session_pool" => self.session_pool = num(v)? as usize,
             "session_pool_idle_secs" => self.session_pool_idle = Duration::from_secs(num(v)?.max(1)),
             "gather" => self.gather = matches!(v, "on" | "true" | "1"),
+            "balance_cores" => {
+                self.balance_cores = match v.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => return Err("on or off".into()),
+                }
+            }
             "two_phase" => {
                 self.two_phase = match v.to_ascii_lowercase().as_str() {
                     "on" | "true" | "1" => true,

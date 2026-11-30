@@ -61,7 +61,7 @@ fn session(cmd: &str) -> bool {
 /// The shard a key's bytes hash to.
 fn shard_of_key(shared: &Shared, key: &[u8]) -> Result<u32, String> {
     let h = level_hash(0, KeyFamily::Text, key)?;
-    Ok(shared.map.get().shard_of_block(h >> 16))
+    Ok(shared.map.local().shard_of_block(h >> 16))
 }
 
 /// Reads one RESP value's bytes from `r` into `out` (whole, nested).

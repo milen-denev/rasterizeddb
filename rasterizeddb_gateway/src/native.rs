@@ -51,7 +51,7 @@ fn route_of(req: &[u8], shared: &Shared) -> Result<Option<u32>, String> {
     let opts = std::str::from_utf8(&rest[..end]).map_err(|_| "native options are not UTF-8")?;
     for opt in opts.split(',') {
         let Some(v) = opt.strip_prefix("route=") else { continue };
-        let map = shared.map.get();
+        let map = shared.map.local();
         let block = if let Some(text) = rshard::parse_native_text_route(v) {
             let t = String::from_utf8(text).map_err(|_| "a text route key is not UTF-8")?;
             shard_block(KeyValue::Text(&t), KeyFamily::Text)?
@@ -89,16 +89,16 @@ impl Links {
     /// Its bytes are the gateway's own (`hooks::GATEWAY_TRAFFIC`), or
     /// `database`'s, `statements` statements' (`on`), for an observer.
     async fn call(&self, shared: &Shared, shard: u32, req: &[u8], on: Option<(&str, u64)>) -> Result<Response, String> {
-        let map = shared.map.get();
+        let map = shared.map.local();
         let client = {
             let info = map.shard(shard).ok_or_else(|| format!("08006: shard {shard} is not in the map"))?;
-            let addr = info.addr.to_string();
+            // One front end per core: this lock is the core's own.
             let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
             match g.get(&shard) {
-                Some((a, c)) if *a == addr => c.clone(),
+                Some((a, c)) if *a == info.addr => c.clone(),
                 _ => {
                     let c = crate::core::build_client(shared, &info.addr).map_err(|e| format!("08006: {e}"))?;
-                    g.insert(shard, (addr, c.clone()));
+                    g.insert(shard, (info.addr.clone(), c.clone()));
                     c
                 }
             }
@@ -141,7 +141,7 @@ fn keys_shard(shared: &Shared, database: &str, role: &str) -> u32 {
     {
         return s;
     }
-    shared.home(&shared.map.get())
+    shared.home(&shared.map.local())
 }
 
 // --------------------------------------------------------------- login
@@ -525,7 +525,7 @@ impl Inner {
                 Some(s) => s,
                 None => match route_of(&req, &self.shared) {
                     Ok(Some(s)) => s,
-                    Ok(None) => self.shared.home(&self.shared.map.get()),
+                    Ok(None) => self.shared.home(&self.shared.map.local()),
                     Err(e) => return error(&format!("0A000: {e}")),
                 },
             };
