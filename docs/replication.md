@@ -648,9 +648,11 @@ all the other has released. Otherwise it is tried again a few times and then
 reported as `NOT in step`, since a table read while a transaction is in flight
 differs for an honest reason. Run it when the nodes are quiet.
 
-What it does not do: a table of more than two million rows is counted but not
-read, because its rows are held in memory while they are hashed; and it says
-which table differs, not which rows.
+A table of more than two million rows is read in slices of its integer primary
+key (`pk % K`, each slice about two million rows), so memory stays bounded; the
+note column says how many. One without an integer primary key is counted but
+not read, because its rows would be held in memory while they are hashed. It
+says which table differs, not which rows.
 
 ## 8. The files
 

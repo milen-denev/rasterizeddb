@@ -27,8 +27,9 @@ use crate::core::rql::lexer_s1::recognize_query_purpose;
 use super::peer::PeerHandle;
 use super::protocol::{self, FrameKind, NodeDigest, Reader, TableDigest};
 
-/// A table with more rows than this is counted and not read: its rows are
-/// held in memory while they are hashed.
+/// Rows read at once: a bigger table is read in slices of its integer
+/// primary key, or, without one, counted and not read, since a read holds
+/// its rows in memory while they are hashed.
 pub const MAX_ROWS_READ: u64 = 2_000_000;
 
 /// How often an out-of-step comparison is tried again, and how long between.
@@ -170,42 +171,93 @@ async fn table_digest(database: &Arc<Database>, name: &str) -> TableDigest {
             .unwrap_or(0),
         Err(e) => return unread(0, format!("could not be counted: {e}")),
     };
-    if count > MAX_ROWS_READ {
-        return unread(count, format!("more than {MAX_ROWS_READ} rows: counted, contents not read"));
-    }
     // Each live column by name. Not `*`, and not the row as stored: a
     // dropped column stays in the layout, and two nodes that altered a table
     // at different points relative to their rows lay the same row out
     // differently.
     let list: Vec<&str> = columns.iter().map(|(column, _)| column.as_str()).collect();
     let expected: usize = list.len();
-    match query(database, &format!("SELECT {} FROM {name}", list.join(", "))).await {
-        Ok(rows) => {
-            if let Some(odd) = rows.iter().find(|row| row.columns.len() != expected) {
+    // A table too big to hold is read in slices, when it has an integer
+    // primary key to slice by: `pk % K` buckets, each at most about
+    // MAX_ROWS_READ rows, so memory stays bounded. The checksum is a sum, so
+    // slices add up to the whole table's, and both nodes slice alike.
+    let slices: Vec<String> = if count > MAX_ROWS_READ {
+        match integer_primary_key(database, name) {
+            Some(pk) => {
+                let k = count.div_ceil(MAX_ROWS_READ).max(2);
+                (0..k)
+                    .map(|i| {
+                        if i == 0 {
+                            format!(" WHERE {pk} % {k} = 0")
+                        } else {
+                            // `%` keeps the sign of the dividend.
+                            format!(" WHERE {pk} % {k} = {i} OR {pk} % {k} = -{i}")
+                        }
+                    })
+                    .collect()
+            }
+            None => {
                 return unread(
                     count,
                     format!(
-                        "its rows came back with {} columns where {} were asked for; not compared",
-                        odd.columns.len(),
-                        expected
+                        "more than {MAX_ROWS_READ} rows and no integer primary key to read it in slices by: \
+                         counted, contents not read"
                     ),
-                );
-            }
-            // A sum, so the order the rows came in does not matter, and a
-            // row held twice does not cancel itself the way it would in an
-            // exclusive-or.
-            let checksum = rows
-                .iter()
-                .fold(0u64, |sum, row| sum.wrapping_add(row_hash(row, &columns)));
-            TableDigest {
-                name: name.to_string(),
-                rows: rows.len() as u64,
-                checksum,
-                note: String::new(),
+                )
             }
         }
-        Err(e) => unread(count, format!("could not be read: {e}")),
+    } else {
+        vec![String::new()]
+    };
+    let mut checksum = 0u64;
+    let mut read = 0u64;
+    for slice in &slices {
+        match query(database, &format!("SELECT {} FROM {name}{slice}", list.join(", "))).await {
+            Ok(rows) => {
+                if let Some(odd) = rows.iter().find(|row| row.columns.len() != expected) {
+                    return unread(
+                        count,
+                        format!(
+                            "its rows came back with {} columns where {} were asked for; not compared",
+                            odd.columns.len(),
+                            expected
+                        ),
+                    );
+                }
+                // A sum, so the order the rows came in does not matter, and a
+                // row held twice does not cancel itself the way it would in
+                // an exclusive-or.
+                checksum = rows
+                    .iter()
+                    .fold(checksum, |sum, row| sum.wrapping_add(row_hash(row, &columns)));
+                read += rows.len() as u64;
+            }
+            Err(e) => return unread(count, format!("could not be read: {e}")),
+        }
     }
+    TableDigest {
+        name: name.to_string(),
+        rows: read,
+        checksum,
+        note: if slices.len() > 1 { format!("read in {} slices", slices.len()) } else { String::new() },
+    }
+}
+
+/// `name`'s primary key column when it is a single integer column.
+fn integer_primary_key(database: &Arc<Database>, name: &str) -> Option<String> {
+    use crate::core::db_type::DbType;
+    let relation = database.relation(name)?;
+    let schema = relation.schema();
+    let pk = schema.primary_key.clone()?;
+    if pk.contains(',') {
+        return None;
+    }
+    let field = schema.fields.iter().find(|f| f.name == pk)?;
+    matches!(
+        field.db_type,
+        DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64
+    )
+    .then_some(pk)
 }
 
 /// This node's tables, and where its streams stood around reading them.
