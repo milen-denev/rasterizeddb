@@ -189,6 +189,19 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
     family(&mut out, "rdb_wal_checkpoints_declined_total", "counter", "checkpoints that declined to cut the log");
     family(&mut out, "rdb_wal_checkpoints_failed_total", "counter", "checkpoints that failed");
     out.push_str(&checkpoint_rows);
+    #[cfg(feature = "s3_backup")]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        use crate::core::backup::{VERIFY_FAILED, VERIFY_LAST_AT, VERIFY_LAST_OK, VERIFY_PASSED};
+        family(&mut out, "rdb_backup_verify_passed_total", "counter", "VERIFY BACKUP runs that restored and verified");
+        let _ = writeln!(out, "rdb_backup_verify_passed_total {}", VERIFY_PASSED.load(Relaxed));
+        family(&mut out, "rdb_backup_verify_failed_total", "counter", "VERIFY BACKUP runs that failed");
+        let _ = writeln!(out, "rdb_backup_verify_failed_total {}", VERIFY_FAILED.load(Relaxed));
+        family(&mut out, "rdb_backup_verify_last_timestamp_seconds", "gauge", "when the last VERIFY BACKUP finished, 0 for never");
+        let _ = writeln!(out, "rdb_backup_verify_last_timestamp_seconds {}", VERIFY_LAST_AT.load(Relaxed));
+        family(&mut out, "rdb_backup_verify_last_ok", "gauge", "1 when the last VERIFY BACKUP passed");
+        let _ = writeln!(out, "rdb_backup_verify_last_ok {}", VERIFY_LAST_OK.load(Relaxed) as u8);
+    }
     if !repl_rows.is_empty() {
         family(&mut out, "rdb_replication_max_lag_records", "gauge", "records the furthest-behind peer has yet to take");
         out.push_str(&repl_rows);

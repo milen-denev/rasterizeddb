@@ -159,3 +159,51 @@ pub async fn verify_database(database: &Arc<Database>, block: Option<TxId>) -> V
     }
     out
 }
+
+/// Opens the database directory `dir` (a restored copy nobody else holds),
+/// verifies every table, then closes it and removes the directory, as
+/// `DROP DATABASE` tears one down. `VERIFY BACKUP`'s second half.
+pub async fn verify_scratch_directory(dir: &std::path::Path) -> Result<Vec<TableVerdict>, String> {
+    let key = dir.to_string_lossy().to_string();
+    let opened = crate::core::database::Database::try_new_named(&key, false, "__rdb_verify_backup").await;
+    let result = match opened {
+        Ok(database) => {
+            let database = Arc::new(database);
+            let id = database.id;
+            let verdicts = verify_database(&database, None).await;
+            database.stop_replication();
+            drop(database);
+            crate::core::rql::sequence::forget_database(id);
+            Ok(verdicts)
+        }
+        Err(e) => Err(format!("the restored copy would not open: {e}")),
+    };
+    // Process-wide records keyed by the directory go before it does.
+    let _ = crate::core::wal::remove_for(&key);
+    crate::core::storage_providers::file_sync::forget_directory_failure(&key);
+    wait_released(dir).await;
+    crate::core::database::catalog::remove_eventually(dir);
+    result
+}
+
+/// Waits (up to five seconds) until this process holds no file under `dir`
+/// open: a database just let go closes its files from its own tasks.
+async fn wait_released(dir: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    {
+        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        for _ in 0..50 {
+            let open = std::fs::read_dir("/proc/self/fd").ok().is_some_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|e| std::fs::read_link(e.path()).is_ok_and(|t| t.starts_with(&dir)))
+            });
+            if !open {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dir;
+}

@@ -2704,6 +2704,8 @@ pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
         ("RESET", "QUERY") => Some("RESET QUERY STATS"),
         ("BACKUP", _) => Some("BACKUP"),
         ("RESTORE", _) => Some("RESTORE"),
+        // Restores the archive and reads every value back: superuser's.
+        ("VERIFY", "BACKUP") => Some("VERIFY BACKUP"),
         // A standby writes another server's database into this one's
         // location and can make it a database here. Its status is
         // administration's too, unlike the other `SHOW`s: it names the

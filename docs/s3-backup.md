@@ -822,10 +822,20 @@ Things the implementation cannot do for you:
 - **Restrict the credentials.** The client needs `s3:PutObject`,
   `s3:GetObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload` and
   `s3:ListBucketMultipartUploads` on the prefix, and nothing else.
-- **Verify a restore.** `--restore-to` exists for exactly this: it rebuilds
-  into a scratch directory without touching the live database, and the
-  restored directory can be opened and queried. A backup nobody has restored
-  is a hypothesis.
+- **Verify a restore, on a schedule.** `VERIFY BACKUP` does the whole drill
+  in one statement: it restores the newest snapshot and its archived log (or
+  `FROM SNAPSHOT '<id>'`, `AT LSN n`, `AT TIME '<t>'`) into a scratch
+  directory beside the data directory (or `TO '<dir>'`), reading every
+  archive checksum to its end; opens the copy; runs `rdb_verify_database` on
+  it (every value of every table read back, every index and the filter
+  checked against the rows); and removes the directory. It returns one row
+  per table and **fails** if the restore or any table did, so a cron job only
+  has to check the exit status. `--s3-verify-hours N` runs it every N hours
+  inside the server and reports to the log and `/metrics`
+  (`rdb_backup_verify_passed_total`, `_failed_total`, `_last_ok`,
+  `_last_timestamp_seconds`). Each run downloads a full snapshot and needs
+  its size free on disk, which is why it is off by default. A backup nobody
+  has restored is a hypothesis.
 - **Decide the recovery point objective.** `--s3-wal-flush-secs` is it: the
   default of 300 means a lost host can lose up to five minutes of write
   history. Lowering it costs two more requests per flush.

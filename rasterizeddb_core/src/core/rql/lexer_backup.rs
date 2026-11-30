@@ -35,6 +35,15 @@ pub enum BackupStatement {
         target_dir: String,
         target: RecoveryTarget,
     },
+    /// `VERIFY BACKUP [FROM SNAPSHOT '<id>' | AT LSN n | AT TIME '<t>' |
+    /// LATEST] [TO '<scratch dir>']`: restore into a scratch directory (every
+    /// archive checksum read to its end), open it, verify every table
+    /// (`core::verify`), and remove it. The scratch directory defaults to a
+    /// sibling of the data directory.
+    VerifyBackup {
+        scratch_dir: Option<String>,
+        target: RecoveryTarget,
+    },
     /// `STANDBY FOLLOW DATABASE <name> FROM S3 PREFIX '<prefix>'`: keep a
     /// closed copy of another server's database from its backup prefix, in
     /// this server's bucket (`core::backup::standby`).
@@ -63,6 +72,9 @@ pub fn parse(sql: &str) -> Result<Option<BackupStatement>, String> {
     match words[0].to_ascii_uppercase().as_str() {
         "BACKUP" => parse_backup(&words).map(Some),
         "RESTORE" => parse_restore(&words).map(Some),
+        "VERIFY" if words.len() >= 2 && words[1].eq_ignore_ascii_case("BACKUP") => {
+            parse_verify_backup(&words).map(Some)
+        }
         "SHOW" if words.len() >= 2 && words[1].eq_ignore_ascii_case("BACKUPS") => {
             Ok(Some(BackupStatement::Show))
         }
@@ -168,6 +180,34 @@ fn parse_restore(words: &[String]) -> Result<BackupStatement, String> {
         return Err("RESTORE only takes DATABASE: RESTORE DATABASE ... TO '<dir>'".to_string());
     }
 
+    let (target_dir, target) = parse_restore_clauses(words, "RESTORE DATABASE")?;
+
+    let target_dir = target_dir.ok_or(
+        "RESTORE DATABASE needs a destination: RESTORE DATABASE FROM S3 TO '/path/to/new/dir'. \
+         Restoring over the live database is the server's --restore-from-s3 flag, because the \
+         files cannot be swapped while tables are open.",
+    )?;
+
+    Ok(BackupStatement::Restore {
+        target_dir,
+        target: target.unwrap_or(RecoveryTarget::Latest),
+    })
+}
+
+fn parse_verify_backup(words: &[String]) -> Result<BackupStatement, String> {
+    let (scratch_dir, target) = parse_restore_clauses(words, "VERIFY BACKUP")?;
+    Ok(BackupStatement::VerifyBackup {
+        scratch_dir,
+        target: target.unwrap_or(RecoveryTarget::Latest),
+    })
+}
+
+/// The clauses after `RESTORE DATABASE` / `VERIFY BACKUP`: where to, and to
+/// which point.
+fn parse_restore_clauses(
+    words: &[String],
+    statement: &str,
+) -> Result<(Option<String>, Option<RecoveryTarget>), String> {
     let mut target_dir: Option<String> = None;
     let mut target: Option<RecoveryTarget> = None;
     let mut index = 2;
@@ -243,21 +283,11 @@ fn parse_restore(words: &[String]) -> Result<BackupStatement, String> {
                 index += 1;
             }
             other => {
-                return Err(format!("unexpected '{other}' in RESTORE DATABASE"));
+                return Err(format!("unexpected '{other}' in {statement}"));
             }
         }
     }
-
-    let target_dir = target_dir.ok_or(
-        "RESTORE DATABASE needs a destination: RESTORE DATABASE FROM S3 TO '/path/to/new/dir'. \
-         Restoring over the live database is the server's --restore-from-s3 flag, because the \
-         files cannot be swapped while tables are open.",
-    )?;
-
-    Ok(BackupStatement::Restore {
-        target_dir,
-        target: target.unwrap_or(RecoveryTarget::Latest),
-    })
+    Ok((target_dir, target))
 }
 
 /// Rejects a second recovery target rather than letting the last one silently
