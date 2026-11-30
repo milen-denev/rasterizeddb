@@ -313,7 +313,7 @@ fn may_name_a_view(sql: &str) -> bool {
         memchr::memchr2_iter(word[0], word[0].to_ascii_uppercase(), b)
             .any(|i| b.len() - i >= word.len() && b[i..i + word.len()].eq_ignore_ascii_case(word))
     };
-    at(b"pg_") || at(b"information_schema.")
+    at(b"pg_") || at(b"information_schema.") || at(b"information_schema\"")
 }
 
 /// A schema equivalent to the one the materialised view will have, for
@@ -399,6 +399,8 @@ pub async fn materialize(
     if !may_name_a_view(sql) {
         return Ok(None);
     }
+    let unquoted = unquote_catalog_names(sql);
+    let sql = unquoted.as_deref().unwrap_or(sql);
     let shortcut = empty_answer(sql);
     let sql = shortcut.as_deref().unwrap_or(sql);
     let mut wanted: Vec<String> = Vec::new();
@@ -793,6 +795,69 @@ fn outside_subqueries(text: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// `"information_schema"."tables"`: a quoted lower-case name is the same
+/// name, and TypeORM quotes every part (`SELECT * FROM
+/// "information_schema"."tables" WHERE …`, its check for its migrations
+/// table). The quotes come off a catalogue schema, and off the name after
+/// one, so the views are matched as when written bare. `None` when there is
+/// nothing to unquote.
+fn unquote_catalog_names(sql: &str) -> Option<String> {
+    if !sql.contains("\"information_schema\"") && !sql.contains("\"pg_catalog\"") && !sql.contains("information_schema.\"") && !sql.contains("pg_catalog.\"") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let plain = |name: &str| !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') && !name.as_bytes()[0].is_ascii_digit();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0usize;
+    let mut after_schema = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            let end = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len());
+            out.push_str(&sql[i..end]);
+            i = end.max(i + 1);
+            after_schema = false;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let end = sql[i + 1..].find('"').map(|e| i + 1 + e);
+            if let Some(end) = end {
+                let name = &sql[i + 1..end];
+                let schema = matches!(name, "information_schema" | "pg_catalog") && bytes.get(end + 1) == Some(&b'.');
+                if (schema || after_schema) && plain(name) {
+                    out.push_str(name);
+                    i = end + 1;
+                    after_schema = schema;
+                    if schema {
+                        out.push('.');
+                        i += 1;
+                    }
+                    continue;
+                }
+                out.push_str(&sql[i..=end]);
+                i = end + 1;
+                after_schema = false;
+                continue;
+            }
+        }
+        // A bare schema, then a quoted name: `information_schema."tables"`.
+        let rest = &sql[i..];
+        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if boundary {
+            if let Some(schema) = ["information_schema.", "pg_catalog."].iter().find(|s| rest.len() >= s.len() && rest[..s.len()].eq_ignore_ascii_case(s)) {
+                out.push_str(&rest[..schema.len()]);
+                i += schema.len();
+                after_schema = true;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().expect("in bounds");
+        out.push(ch);
+        after_schema = false;
+        i += ch.len_utf8();
+    }
+    (out != sql).then_some(out)
 }
 
 /// Whether `sql` uses `view` as a relation, rather than merely containing the
@@ -2277,6 +2342,24 @@ mod tests {
 
     /// A literal cast to `regnamespace` is the schema's oid; a column cast
     /// to it is the schema's name.
+    #[test]
+    fn quoted_catalogue_names_are_the_names() {
+        for sql in [
+            "SELECT * FROM \"information_schema\".\"tables\" WHERE \"table_schema\" = $1",
+            "SELECT * FROM information_schema.\"tables\" WHERE \"table_schema\" = $1",
+            "SELECT * FROM \"information_schema\".tables WHERE \"table_schema\" = $1",
+        ] {
+            assert_eq!(
+                unquote_catalog_names(sql).as_deref(),
+                Some("SELECT * FROM information_schema.tables WHERE \"table_schema\" = $1"),
+                "{sql}"
+            );
+        }
+        // A mixed-case quoted name is another name; a literal is data.
+        assert_eq!(unquote_catalog_names("SELECT \"Tables\" FROM information_schema.\"Tables\""), None);
+        assert_eq!(unquote_catalog_names("SELECT 'é \"pg_catalog\".x' FROM t"), None);
+    }
+
     #[test]
     fn a_regnamespace_literal_is_its_oid() {
         assert_eq!(

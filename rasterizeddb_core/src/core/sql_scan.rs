@@ -3488,13 +3488,67 @@ pub fn fold_unquoted_identifiers(sql: &str) -> Cow<'_, str> {
 /// a `\u` that names no character — is an error, as it is in PostgreSQL.
 pub fn normalize_string_literals(sql: &str) -> Result<Cow<'_, str>, String> {
     let bytes = sql.as_bytes();
-    if !needs_normalizing(bytes) {
-        return Ok(zone_free_timestamp_literals(sql));
-    }
-    escapes_resolved(sql).map(|out| match zone_free_timestamp_literals(&out) {
-        Cow::Borrowed(_) => Cow::Owned(out),
-        Cow::Owned(rewritten) => Cow::Owned(rewritten),
+    let text: Cow<'_, str> = if !needs_normalizing(bytes) {
+        zone_free_timestamp_literals(sql)
+    } else {
+        escapes_resolved(sql).map(|out| match zone_free_timestamp_literals(&out) {
+            Cow::Borrowed(_) => Cow::Owned(out),
+            Cow::Owned(rewritten) => Cow::Owned(rewritten),
+        })?
+    };
+    Ok(match glued_quoted_names_spaced(&text) {
+        Some(spaced) => Cow::Owned(spaced),
+        None => text,
     })
+}
+
+/// A word glued to a quoted name, `WHERE"tablename"=$1` (Grafana's index
+/// check), or a quoted name glued to a word, `"a"AND`: two tokens to
+/// PostgreSQL's lexer, one run of text to every scanner here that looks for
+/// ` WHERE `, which made it a syntax error. A space between them changes
+/// nothing PostgreSQL reads. `U&"…"` is left alone (the `&` is no word), and
+/// nothing inside a string, quoted name or comment is touched. `None` when
+/// there is nothing to space.
+fn glued_quoted_names_spaced(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    if memchr::memchr(b'"', bytes).is_none() {
+        return None;
+    }
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_comment(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if let Some(end) = skip_quoted(bytes, i) {
+            let end = end.max(i + 1);
+            if bytes[i] == b'"' {
+                let glued_before = i > 0 && word(bytes[i - 1]);
+                let glued_after = end < bytes.len() && word(bytes[end]) && bytes[end - 1] == b'"';
+                if glued_before || glued_after {
+                    let o = out.get_or_insert_with(|| String::with_capacity(sql.len() + 8));
+                    o.push_str(&sql[copied..i]);
+                    if glued_before {
+                        o.push(' ');
+                    }
+                    o.push_str(&sql[i..end]);
+                    if glued_after {
+                        o.push(' ');
+                    }
+                    copied = end;
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    let mut o = out?;
+    o.push_str(&sql[copied..]);
+    Some(o)
 }
 
 /// [`normalize_string_literals`]'s escape and dollar-quote rewrite.
@@ -4012,6 +4066,21 @@ fn read_hex(body: &[u8], at: usize, width: usize) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+
+    /// `WHERE"tablename"=$1` is `WHERE "tablename"=$1`; quoted text and
+    /// `U&"…"` are left as they are.
+    #[test]
+    fn a_word_glued_to_a_quoted_name_is_two_tokens() {
+        let n = |s: &str| normalize_string_literals(s).unwrap().into_owned();
+        assert_eq!(
+            n("SELECT 1 FROM \"pg_indexes\" WHERE\"tablename\"=$1 AND \"indexname\"=$2"),
+            "SELECT 1 FROM \"pg_indexes\" WHERE \"tablename\"=$1 AND \"indexname\"=$2"
+        );
+        assert_eq!(n("SELECT\"a\"FROM q"), "SELECT \"a\" FROM q");
+        assert_eq!(n("SELECT 'x\"y' FROM \"q\""), "SELECT 'x\"y' FROM \"q\"");
+        assert_eq!(n("SELECT U&\"d\\0061t\" FROM q"), "SELECT U&\"d\\0061t\" FROM q");
+        assert_eq!(n("SELECT 1 -- WHERE\"x\"\nFROM q"), "SELECT 1 -- WHERE\"x\"\nFROM q");
+    }
 
     #[test]
     fn starts_with_operator_is_the_function() {

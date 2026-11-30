@@ -297,3 +297,28 @@ async fn grouped_by_a_table_level_key_selects_the_other_columns() {
     let message = e.as_db_error().map(|d| d.message().to_string()).unwrap_or_default();
     assert!(message.contains("GROUP BY"), "{message}");
 }
+
+/// What pgjdbc, Hibernate, Liquibase, TypeORM and Grafana ask as they start:
+/// SHOW's multi-word forms, pg_settings, pg_get_keywords(), a scalar function
+/// used as a relation, quoted catalogue names, and a keyword glued to a
+/// quoted name.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_drivers_and_migrators_ask_at_startup() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    assert_eq!(rows(&c, "SHOW TRANSACTION ISOLATION LEVEL").await, ["read committed"]);
+    assert_eq!(rows(&c, "show  transaction  isolation  level").await, ["read committed"]);
+    assert_eq!(rows(&c, "SELECT setting FROM pg_settings WHERE name='default_transaction_isolation'").await, ["read committed"]);
+    assert!(rows(&c, "select setting from pg_settings where name = 'edb_redwood_date'").await.is_empty());
+    assert_eq!(rows(&c, "SELECT count(*) > 10 FROM pg_catalog.pg_settings s").await, ["t"]);
+    let kw = rows(&c, "select string_agg(word, ',') from pg_get_keywords() where word <> ALL ('{a,abs}')").await;
+    assert!(kw[0].split(',').any(|w| w == "select"), "{kw:?}");
+    assert_eq!(rows(&c, "SELECT * FROM current_schema()").await, ["public"]);
+    assert_eq!(rows(&c, "SELECT current_schema FROM current_schema()").await, ["public"]);
+    rows(&c, "CREATE TABLE t1 (id int, active boolean)").await;
+    rows(&c, "INSERT INTO t1 VALUES (1, true), (2, false)").await;
+    assert_eq!(rows(&c, "SELECT count(*) FROM \"information_schema\".\"tables\" WHERE \"table_name\" = 't1'").await, ["1"]);
+    assert_eq!(rows(&c, "SELECT count(*) FROM information_schema.\"columns\" WHERE table_name = 't1'").await, ["2"]);
+    assert_eq!(rows(&c, "SELECT 1 FROM \"t1\" WHERE\"id\"=1 AND \"active\"=true").await, ["1"]);
+    assert_eq!(rows(&c, "SELECT count(*) FROM \"t1\"WHERE active = true").await, ["1"]);
+}

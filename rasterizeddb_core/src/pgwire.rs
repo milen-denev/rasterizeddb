@@ -15342,6 +15342,15 @@ where
 
     if s_lower.starts_with("show ") {
         let key = s_lower[5..].trim();
+        // The grammar's multi-word forms, each another name for a parameter
+        // (and labelled by it): pgjdbc's getTransactionIsolation() sends the
+        // first, and Keycloak could not open a connection without it.
+        let key = match key.split_whitespace().collect::<Vec<_>>().join(" ").as_str() {
+            "transaction isolation level" => "transaction_isolation",
+            "time zone" => "timezone",
+            "session authorization" => "session_authorization",
+            _ => key,
+        };
         // A parameter this server does not have is an error, as it is in
         // PostgreSQL. It used to be answered with an empty string under a
         // success tag, so `SHOW transaction_isolation` — which JDBC and psql
