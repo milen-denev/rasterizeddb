@@ -209,6 +209,12 @@ EOF
 fi
 chmod 0640 "$etc/$role.env"
 install -m 0644 "$kit/systemd/rdb-$role.service" "$unitdir/rdb-$role.service"
+# Kernel networking for many clients: packet processing spread over every
+# core (one-queue cloud NICs put it all on one or two), a deeper backlog.
+mkdir -p "$R/etc/sysctl.d"
+install -m 0644 "$kit/config/90-rdb-net.sysctl.conf" "$R/etc/sysctl.d/90-rdb-net.conf"
+install -m 0755 "$kit/scripts/net-rps.sh" "$lib/net-rps.sh"
+install -m 0644 "$kit/systemd/rdb-net-rps.service" "$unitdir/rdb-net-rps.service"
 owner "$etc" "$data"
 
 if [ "$root" != / ]; then
@@ -222,6 +228,8 @@ if ! command -v systemctl >/dev/null || [ ! -d /run/systemd/system ]; then
 fi
 systemctl daemon-reload
 systemctl enable "rdb-$role.service" >/dev/null
+sysctl -q -p /etc/sysctl.d/90-rdb-net.conf || echo "install.sh: could not apply 90-rdb-net.conf now (applied at the next boot)" >&2
+systemctl enable --now rdb-net-rps.service >/dev/null || echo "install.sh: rdb-net-rps.service did not start" >&2
 if [ "$start" = 1 ]; then
   systemctl restart "rdb-$role.service"
   sleep 2

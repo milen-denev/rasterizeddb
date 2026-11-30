@@ -1,0 +1,14 @@
+[Unit]
+Description=RasterizedDB Cloud: receive packet steering over every core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Every receive queue of every NIC but lo, over every CPU, 32768 flows each
+# (net.core.rps_sock_flow_entries in 90-rdb-net.conf is the global table).
+ExecStart=/usr/local/lib/rasterizeddb-cloud/net-rps.sh
+
+[Install]
+WantedBy=multi-user.target
