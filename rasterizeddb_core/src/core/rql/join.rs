@@ -4890,9 +4890,15 @@ pub fn plan(
             // The declared type comes from the expression itself, so the row
             // description and the bytes that follow it agree.
             let db_type = crate::core::rql::expr::static_type(&parsed);
+            // A `timestamp` (without time zone) is said to be one: `ts AT
+            // TIME ZONE u.tz` over a join was sent as a timestamptz with
+            // `+00`, and a client applied the user's offset a second time
+            // (Miniflux showed every date shifted).
+            let without_zone = db_type == DbType::DATETIME && crate::core::rql::expr::yields_timestamp(&parsed);
             if let Some(item) = items.get_mut(*position) {
                 item.field.db_type = db_type.clone();
                 item.field.size = db_type.get_size();
+                item.field.without_time_zone = without_zone;
                 item.expr = Some(parsed);
                 item.pending_expression = false;
             }

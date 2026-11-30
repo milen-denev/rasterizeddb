@@ -15744,6 +15744,12 @@ fn join_output_columns(
         if let Some(n) = item.expr.as_ref().and_then(crate::core::rql::expr::bpchar_width) {
             return DbType::bpchar(n);
         }
+        // A `timestamp` an expression yields (`ts AT TIME ZONE u.tz`) is
+        // one, not a timestamptz (`JoinSelectItem::field` is marked when the
+        // expression is parsed).
+        if item.expr.is_some() && fallback == DbType::DATETIME && item.field.without_time_zone {
+            return DbType::TIMESTAMP;
+        }
         if item.scalar.is_some() || item.literal.is_some() || item.expr.is_some() {
             return fallback;
         }

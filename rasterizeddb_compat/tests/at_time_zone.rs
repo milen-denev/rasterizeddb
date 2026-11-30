@@ -103,3 +103,25 @@ async fn unknown_zones_and_abbreviations_are_refused() {
         assert!(text.contains(needle), "{sql}: {text}");
     }
 }
+
+/// The zone read from a column of another relation (Miniflux: `e.published_at
+/// at time zone u.timezone`, entries joined to their users): a timestamp
+/// without an offset, described as one (OID 1114), and the reverse a
+/// timestamptz. It was sent as a timestamptz with `+00`, so every date was
+/// shifted by the user's offset a second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zone_from_a_joined_column() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    rows(&c, "CREATE TABLE tzu (id int, tz text)").await;
+    rows(&c, "CREATE TABLE tze (id int, uid int, ts timestamptz, plain timestamp)").await;
+    rows(&c, "INSERT INTO tzu VALUES (1, 'Europe/Sofia')").await;
+    rows(&c, "INSERT INTO tze VALUES (52, 1, '2026-11-29 21:59:59+00', '2026-11-29 21:59:59')").await;
+    assert_eq!(
+        rows(&c, "SELECT e.ts AT TIME ZONE u.tz AS pz, e.plain AT TIME ZONE u.tz AS back FROM tze e JOIN tzu u ON u.id = e.uid").await,
+        ["2026-11-29 23:59:59|2026-11-29 19:59:59+00"]
+    );
+    let stmt = c.prepare("SELECT e.ts AT TIME ZONE u.tz, e.plain AT TIME ZONE u.tz FROM tze e JOIN tzu u ON u.id = e.uid").await.unwrap();
+    assert_eq!(stmt.columns()[0].type_(), &tokio_postgres::types::Type::TIMESTAMP);
+    assert_eq!(stmt.columns()[1].type_(), &tokio_postgres::types::Type::TIMESTAMPTZ);
+}
