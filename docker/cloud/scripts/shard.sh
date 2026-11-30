@@ -71,11 +71,35 @@ fronts=()
 priv=${SHARD_LISTEN_ADDR:-}
 # They bind "addr:port": an IPv6 address goes in brackets.
 case "$priv" in *:*) priv="[${priv#[}"; priv="${priv%]}]" ;; esac
+# MySQL and SQL Server clients reach these listeners straight through the
+# gateway (their TLS is inside their own protocol), so they see this
+# listener's certificate: a neutral self-signed one of its own, made once,
+# never the cluster certificate (whose name and address are internal).
+sql_cert_mysql=()
+sql_cert_mssql=()
+sql_pair="$D/sql-front"
+if [ ! -s "$sql_pair.pem" ] || [ ! -s "$sql_pair.key" ]; then
+  if command -v openssl >/dev/null 2>&1; then
+    ( umask 077
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+        -subj "/CN=rasterizeddb" -keyout "$sql_pair.key.tmp" -out "$sql_pair.pem.tmp" >/dev/null 2>&1 \
+        && mv "$sql_pair.key.tmp" "$sql_pair.key" && mv "$sql_pair.pem.tmp" "$sql_pair.pem" ) || true
+  fi
+fi
+if [ -s "$sql_pair.pem" ] && [ -s "$sql_pair.key" ]; then
+  sql_cert_mysql=(--mysql-cert "$sql_pair.pem" --mysql-key "$sql_pair.key")
+  sql_cert_mssql=(--mssql-cert "$sql_pair.pem" --mssql-key "$sql_pair.key")
+else
+  # Without one they would fall back to the cluster certificate: off instead.
+  echo "shard.sh: no certificate for the MySQL and SQL Server listeners could be made: they stay off" >&2
+  SHARD_MYSQL=0
+  SHARD_MSSQL=0
+fi
 if [ -n "$priv" ] && [ "${SHARD_MYSQL:-1}" = 1 ]; then
-  fronts+=(--mysql-port "${SHARD_MYSQL_PORT:-3306}" --mysql-addr "$priv" --mysql-tls require)
+  fronts+=(--mysql-port "${SHARD_MYSQL_PORT:-3306}" --mysql-addr "$priv" --mysql-tls require "${sql_cert_mysql[@]}")
 fi
 if [ -n "$priv" ] && [ "${SHARD_MSSQL:-1}" = 1 ]; then
-  fronts+=(--mssql-port "${SHARD_MSSQL_PORT:-1433}" --mssql-addr "$priv" --mssql-tls require)
+  fronts+=(--mssql-port "${SHARD_MSSQL_PORT:-1433}" --mssql-addr "$priv" --mssql-tls require "${sql_cert_mssql[@]}")
 fi
 
 # Every engine setting is given here, none left to the server's defaults:
