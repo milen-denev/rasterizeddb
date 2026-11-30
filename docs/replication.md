@@ -172,6 +172,28 @@ long a slow peer can hold a client's write open. A peer that refuses the
 transaction has not applied it, so the wait times out and the timeout is
 counted in the status view.
 
+By default that wait is a best effort: a commit that times out still returns
+success (with a warning in the server log), and paused peers are left out of
+the count, so pausing every peer quietly makes `sync` asynchronous.
+`--replication-strict` (`REPLICATION SET strict on`) makes the mode a
+guarantee:
+
+- every configured peer counts, paused or not;
+- a commit whose peers have not acknowledged it within `ack_timeout` **fails**
+  with SQLSTATE `08007` (transaction resolution unknown). It committed on this
+  node; the client is told it may not have reached the others. With
+  `ack_timeout_ms = 0` the commit waits without bound instead, as PostgreSQL's
+  synchronous replication does;
+- a write is refused before it commits, with SQLSTATE `25006`, while fewer peers
+  are streaming than the mode needs. A node cut off from its peers stops taking
+  writes, so a partition cannot grow two histories that the conflict policy
+  later has to choose between. Reads continue.
+
+The price is write availability: under `sync` with one peer, losing either node
+stops writes on the other. Use `quorum:N` with `N` a majority of the other
+nodes to keep writing through the loss of a minority. Refusals are counted as
+`strict_refusals` in `SHOW REPLICATION STATS`.
+
 ## 4. The wire
 
 ```text
@@ -486,6 +508,7 @@ rasterizeddb_core --location /data --replication --node-id 2 \
 | `--replication-compression <SPEC>` | `auto:zstd:1` |
 | `--replication-mode <MODE>` | `async` |
 | `--replication-ack-timeout-ms <MS>` | 5000 |
+| `--replication-strict` | off (see §3.3) |
 | `--replication-conflict <POLICY>` | `abort` |
 | `--replication-batch-records <N>` | 256 |
 | `--replication-batch-bytes <N>` | 1 MiB |
@@ -710,10 +733,15 @@ and restarting the nodes that trusted it — there is no CRL or OCSP check.
 
 ### 9.3 This is not consensus
 
-No leader election, no quorum reads, no split-brain protection. Two partitioned
-halves both keep accepting writes, and the conflict policy decides what happens
-when they meet. If you need a single serialisable history, this is the wrong
-shape.
+No leader election and no quorum reads. By default there is no split-brain
+protection either: two partitioned halves both keep accepting writes, and the
+conflict policy decides what happens when they meet. `--replication-strict`
+with `quorum:N` (N a majority of the other nodes) closes most of that: the
+minority side refuses writes (§3.3). It is still not consensus. A write that
+committed on the majority side's node before the partition was noticed, and
+was not yet acknowledged, is reported to its client as `08007`, not undone. If
+you need a single serialisable history, use the sharded deployment with
+`sharding_raft`.
 
 ### 9.4 Ordering is per origin
 

@@ -720,8 +720,7 @@ async fn commit(database: &Arc<Database>, tx: crate::core::mvcc::TxId) -> Result
     if let Some(owner) = crate::core::mvcc::owner::LockOwner::block(tx) {
         database.release_owner(owner);
     }
-    database.publish_transaction(family).await;
-    Ok(())
+    database.publish_transaction(family).await
 }
 
 /// Makes the finished import durable, in the order that survives a crash

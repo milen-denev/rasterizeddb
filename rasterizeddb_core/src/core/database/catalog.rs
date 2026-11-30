@@ -700,7 +700,9 @@ impl DatabaseCatalog {
         let tx = default.transactions.begin();
         default.replication.note_statement(tx, &op.statement(), None);
         let family = default.commit_transaction(tx);
-        default.publish_transaction(family).await;
+        if let Err(e) = default.publish_transaction(family).await {
+            log::error!("{} ran, but its record did not reach the peers in time: {e}", op.statement());
+        }
         // Durable before the caller lets its marker go.
         if let Err(e) = default.sync_own_log() {
             log::error!("The record of {} could not be made durable: {}", op.statement(), e);

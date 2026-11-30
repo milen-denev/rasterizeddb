@@ -103,6 +103,10 @@ pub const KEYS: &[Key] = &[
         help: "forward transactions received from one peer to the others",
     },
     Key {
+        name: "strict",
+        help: "on: a sync commit its peers miss fails (08007), paused peers count, and writes are refused (25006) while too few peers stream",
+    },
+    Key {
         name: "log_retention_mb",
         help: "history kept for peers that fall behind",
     },
@@ -739,6 +743,7 @@ fn apply_setting(config: &mut ReplicationConfig, key: &str, value: &str) -> Resu
         "batch_linger_us" => config.batch_linger = Duration::from_micros(parse_number(value, key)?),
         "queue_capacity" => config.queue_capacity = parse_number(value, key)?,
         "relay" => config.relay = parse_bool(value)?,
+        "strict" => config.strict = parse_bool(value)?,
         "log_retention_mb" => {
             config.log_retention_bytes = parse_number::<u64>(value, key)? * 1024 * 1024
         }
@@ -789,6 +794,7 @@ fn describe_setting(config: &ReplicationConfig, key: &str) -> String {
         "batch_linger_us" => config.batch_linger.as_micros().to_string(),
         "queue_capacity" => config.queue_capacity.to_string(),
         "relay" => config.relay.to_string(),
+        "strict" => config.strict.to_string(),
         "log_retention_mb" => (config.log_retention_bytes / (1024 * 1024)).to_string(),
         "connect_timeout_ms" => config.connect_timeout.as_millis().to_string(),
         "request_timeout_ms" => config.request_timeout.as_millis().to_string(),
@@ -1191,6 +1197,11 @@ fn stats_rows(database: &Arc<Database>) -> Vec<crate::core::row::row::Row> {
         config.relay.to_string(),
         "forward what arrives from one peer to the others",
     );
+    push(
+        "strict",
+        config.strict.to_string(),
+        "a synchronous mode is a guarantee: missed acks fail the commit, an isolated node refuses writes",
+    );
 
     push("peers", peers.len().to_string(), "");
     push(
@@ -1291,6 +1302,11 @@ fn stats_rows(database: &Arc<Database>) -> Vec<crate::core::row::row::Row> {
         "ack_timeouts",
         load(&stats.ack_timeouts),
         "synchronous commits that gave up waiting for a peer",
+    );
+    push(
+        "strict_refusals",
+        load(&stats.strict_refusals),
+        "writes refused under strict because too few peers were streaming",
     );
     push(
         "push_round_trip_us",

@@ -888,6 +888,15 @@ struct Args {
     #[arg(long = "replication-relay", default_value_t = false)]
     replication_relay: bool,
 
+    /// Make `--replication-mode` a guarantee (default: off). A commit its
+    /// peers have not acknowledged within `--replication-ack-timeout-ms`
+    /// fails with SQLSTATE 08007 instead of succeeding with a warning (a
+    /// timeout of 0 waits without bound), paused peers still count, and a
+    /// node that sees fewer streaming peers than the mode needs refuses
+    /// writes with 25006. Trades write availability for no silent loss.
+    #[arg(long = "replication-strict", default_value_t = false)]
+    replication_strict: bool,
+
     /// History kept for peers that fall behind, in MiB (default: 256).
     #[arg(long = "replication-retention-mb", value_name = "N")]
     replication_retention_mb: Option<u64>,
@@ -1162,6 +1171,7 @@ fn replication_config(
         config.queue_capacity = n;
     }
     config.relay = args.replication_relay;
+    config.strict = args.replication_strict;
     if let Some(mb) = args.replication_retention_mb {
         config.log_retention_bytes = mb * 1024 * 1024;
     }

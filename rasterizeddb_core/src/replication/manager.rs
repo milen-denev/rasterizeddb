@@ -96,6 +96,8 @@ pub struct Stats {
     pub compressed_batches: AtomicU64,
     /// Commits that waited for a peer and gave up on the timeout.
     pub ack_timeouts: AtomicU64,
+    /// Writes refused under `strict` because too few peers were streaming.
+    pub strict_refusals: AtomicU64,
     /// Applies retried after a lock failure (40P01, 55P03, 57014, 57P01):
     /// aborted, released and run again rather than skipped (finding L2).
     pub apply_retries: AtomicU64,
@@ -1400,27 +1402,72 @@ impl Replication {
     /// peer that has gone away must not be able to hold a client's write open
     /// indefinitely. A commit that times out is reported in the statistics;
     /// the record is in the log, so the peer still gets it when it returns.
-    pub async fn publish_prepared(&self, root: TxId) {
+    ///
+    /// Under `strict` a commit its peers did not acknowledge is an error (see
+    /// [`super::config::ReplicationConfig::strict`]), returned for the client:
+    /// SQLSTATE 08007, the transaction committed here.
+    pub async fn publish_prepared(&self, root: TxId) -> Result<(), String> {
         let Some(seq) = self.release(root) else {
-            return;
+            return Ok(());
         };
-        self.wait_for_peers(seq).await;
+        self.wait_for_peers(seq).await
+    }
+
+    /// Under `strict` and a synchronous mode, whether this node may commit a
+    /// write now: as many peers streaming as the mode needs. Asked before a
+    /// written transaction commits, so a refusal leaves nothing committed.
+    /// The error leads with SQLSTATE 25006 (read-only transaction), which a
+    /// driver's failover logic reads as "not a writable node".
+    pub fn admit_write(&self) -> Result<(), String> {
+        let config = self.config.load();
+        if !config.strict {
+            return Ok(());
+        }
+        let peers = self.peers();
+        let required = config.sync_mode.required_acks(peers.len());
+        if required == 0 {
+            return Ok(());
+        }
+        let streaming = peers
+            .iter()
+            .filter(|peer| peer.is_connected() && !peer.is_paused())
+            .filter(|peer| peer.state() == super::peer::PeerState::Streaming)
+            .count();
+        if streaming >= required {
+            return Ok(());
+        }
+        self.stats.strict_refusals.fetch_add(1, Ordering::Relaxed);
+        Err(format!(
+            "25006: this node refuses writes: replication mode {} needs {} peer(s) streaming and {} \
+             of {} are (replication strict is on, so a node that cannot reach its peers does not \
+             take writes they would never see)",
+            config.sync_mode,
+            required,
+            streaming,
+            peers.len()
+        ))
     }
 
     /// Waits until as many peers as the mode asks for have applied `seq`.
-    async fn wait_for_peers(&self, seq: u64) {
+    async fn wait_for_peers(&self, seq: u64) -> Result<(), String> {
         let config = self.config.load_full();
+        let strict = config.strict;
+        // Strict counts every configured peer: a paused one has not applied
+        // the transaction, and leaving it out would let a pause turn a
+        // synchronous mode into an asynchronous one.
         let eligible = || -> Vec<Arc<PeerHandle>> {
             self.peers()
                 .into_iter()
-                .filter(|peer| !peer.is_paused())
+                .filter(|peer| strict || !peer.is_paused())
                 .collect()
         };
         let required = config.sync_mode.required_acks(eligible().len());
         if required == 0 {
-            return;
+            return Ok(());
         }
-        let deadline = tokio::time::Instant::now() + config.ack_timeout;
+        // Strict with no timeout waits for as long as it takes.
+        let deadline = (!(strict && config.ack_timeout.is_zero()))
+            .then(|| tokio::time::Instant::now() + config.ack_timeout);
         loop {
             // Registered before the count, so an acknowledgement landing
             // between the count and the wait still wakes this.
@@ -1432,10 +1479,27 @@ impl Replication {
                 .filter(|peer| peer.acked_seq() >= seq)
                 .count();
             if got >= required {
-                return;
+                return Ok(());
             }
+            let Some(deadline) = deadline else {
+                moved.await;
+                continue;
+            };
             if tokio::time::timeout_at(deadline, moved).await.is_err() {
                 self.stats.ack_timeouts.fetch_add(1, Ordering::Relaxed);
+                if strict {
+                    return Err(format!(
+                        "08007: transaction {}:{} committed on this node, but only {} of the {} \
+                         peer acknowledgement(s) replication mode {} requires arrived within {:?}; \
+                         whether the other nodes have it is unknown until they catch up",
+                        self.node_id(),
+                        seq,
+                        got,
+                        required,
+                        config.sync_mode,
+                        config.ack_timeout
+                    ));
+                }
                 warn!(
                     "Transaction {}:{} committed locally but only {} of {} peer(s) \
                      acknowledged within {:?}; they get it when they catch up",
@@ -1445,7 +1509,7 @@ impl Replication {
                     required,
                     config.ack_timeout
                 );
-                return;
+                return Ok(());
             }
         }
     }

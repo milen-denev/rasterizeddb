@@ -310,7 +310,7 @@ async fn append_rows(db: &Arc<Database>, table: &Arc<DbTable>, rows: u64) {
         table.insert_row_in_txn(rw, tx).await.expect("insert");
         if (i + 1) % 5_000 == 0 {
             let family = db.commit_transaction(tx);
-            db.publish_transaction(family).await;
+            db.publish_transaction(family).await.unwrap();
             tx = db.transactions.begin();
         }
         if (i + 1) % 1_000_000 == 0 {
@@ -318,7 +318,7 @@ async fn append_rows(db: &Arc<Database>, table: &Arc<DbTable>, rows: u64) {
         }
     }
     let family = db.commit_transaction(tx);
-    db.publish_transaction(family).await;
+    db.publish_transaction(family).await.unwrap();
 }
 
 async fn load_rows(args: &Args) {

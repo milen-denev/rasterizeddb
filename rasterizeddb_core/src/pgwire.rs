@@ -10293,7 +10293,9 @@ where
                 }
             } else if !wrote {
                 let family = database.commit_transaction(tx);
-                database.publish_transaction(family).await;
+                if let Err(e) = database.publish_transaction(family).await {
+                    return Err(io::Error::other(e));
+                }
             } else {
                 // Commit locally, make the outcome durable, and only then
                 // publish — the ordering the replication path depends on, so a
@@ -10338,7 +10340,9 @@ where
                         )));
                     }
                 }
-                database.publish_transaction(family).await;
+                if let Err(e) = database.publish_transaction(family).await {
+                    return Err(io::Error::other(e));
+                }
             }
         }
     }
@@ -12045,13 +12049,21 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // existing one 42710, a bad argument 22023, …), which matched no phrase.
     for code in [
         "RDB02", "RDB03", "57P03", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
-        "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001",
+        "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
     ] {
         if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
             && message[code.len()..].starts_with(':')
         {
             return code;
         }
+    }
+    // Strict replication's refusal and shortfall, wrapped by a commit's
+    // "could not commit: …".
+    if has("25006: this node refuses writes") {
+        return "25006";
+    }
+    if has("08007: transaction ") {
+        return "08007";
     }
     // Wrapped by a caller that names the table or partition first.
     if has("rdb02: ") {
@@ -12997,7 +13009,9 @@ async fn commit_block(
     // The block's notifications, sent once it has committed (`notify`).
     let notifies = std::mem::take(&mut t.notifies);
     let committed = Box::pin(commit_block_inner(database, state, t)).await;
-    if committed.is_ok() {
+    // 08007 is a block that committed here and whose peers did not
+    // acknowledge it in time: committed, so its notifications go.
+    if committed.is_ok() || matches!(committed, Err(("08007", _))) {
         for (channel, payload) in &notifies {
             notify::publish(database.id, state.backend_pid, channel, payload);
         }
@@ -13026,8 +13040,7 @@ async fn commit_block_inner(
         run_deferred_drops(database, t.id).await;
         database.block_ddl_commit(t.id).await;
         t.owner.release();
-        database.publish_transaction(family).await;
-        return Ok(());
+        return database.publish_transaction(family).await.map_err(|e| ("08007", e));
     }
 
     // The block's rows on the other storage locations are synced before the
@@ -13114,9 +13127,9 @@ async fn commit_block_inner(
     t.owner.release();
     // Durable, so the block's writes may now go to the other instances.
     // Before the flush they could have been published and then rolled back
-    // here.
-    database.publish_transaction(family).await;
-    Ok(())
+    // here. Under strict replication a block its peers missed is reported
+    // (08007): it committed here.
+    database.publish_transaction(family).await.map_err(|e| ("08007", e))
 }
 
 /// A committed block's deferred drops, each run under its locks. The

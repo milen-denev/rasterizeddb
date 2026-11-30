@@ -182,7 +182,7 @@ async fn a_transaction_that_saw_another_is_shipped_after_it() {
     one.transactions.flush().expect("flush");
 
     run_ok(&one, "UPDATE repl_race SET name = 'second' WHERE id = 1").await;
-    one.publish_transaction(family).await;
+    one.publish_transaction(family).await.unwrap();
 
     settled(&one, &two).await;
     assert_eq!(
