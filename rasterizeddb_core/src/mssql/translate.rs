@@ -2187,11 +2187,30 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             });
         }
     }
+    // A view with no rows still has its columns' types: an empty database's
+    // `sys.tables` gave every column as text, and Umbraco's first boot joined
+    // its `object_id` to `sys.indexes`' integer one ("operator does not
+    // exist: text = integer").
     let empty = |cols: &[&str]| -> String {
         format!(
             "(SELECT {} WHERE 1 = 0)",
             cols.iter()
-                .map(|c| format!("CAST(NULL AS text) AS {}", ident_sql(c)))
+                .map(|c| {
+                    let ty = match *c {
+                        c if c.starts_with("is_") || c.starts_with("uses_") => "boolean",
+                        "create_date" | "modify_date" => "timestamp",
+                        c if c.ends_with("_id")
+                            || matches!(
+                                c,
+                                "column_id" | "max_length" | "precision" | "scale" | "key_ordinal" | "index_column_id" | "state" | "compatibility_level"
+                            ) =>
+                        {
+                            "integer"
+                        }
+                        _ => "text",
+                    };
+                    format!("CAST(NULL AS {ty}) AS {}", ident_sql(c))
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         )

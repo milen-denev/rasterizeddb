@@ -3258,3 +3258,29 @@ async fn tiberius_datepart_within_the_second() {
     assert_eq!(int(&r[2]), [1]);
     assert_eq!(int(&r[3]), [456]);
 }
+
+/// The catalogue views keep their columns' types with no rows: on an empty
+/// database `sys.tables` gave every column as text, and Umbraco's first boot
+/// (its index check, below as it sends it) failed with "operator does not
+/// exist: text = integer" joining `object_id` to `sys.indexes`'.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_catalogue_joins_on_an_empty_database() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    let umbraco = "select t.name AS TABLE_NAME, i.name AS INDEX_NAME, ac.name AS COLUMN_NAME, \
+                   CASE WHEN i.is_unique_constraint = 1 OR i.is_unique = 1 THEN 1 ELSE 0 END AS [UNIQUE] \
+                   from sys.tables t inner join sys.indexes i on t.object_id = i.object_id \
+                   inner join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id \
+                   inner join sys.all_columns ac on ic.object_id = ac.object_id and ic.column_id = ac.column_id \
+                   inner join sys.schemas s on t.schema_id = s.schema_id \
+                   WHERE s.name = (SELECT 'dbo') AND i.is_primary_key = 0 order by t.name, i.name";
+    let r = batch(&mut c, umbraco).await.expect("on an empty database");
+    assert!(r[0].is_empty());
+    let r = batch(&mut c, "SELECT COUNT(*) FROM sys.tables t JOIN sys.all_columns c ON c.object_id = t.object_id WHERE t.is_ms_shipped = 0").await.unwrap();
+    assert_eq!(int(&r[0]), [0]);
+    batch(&mut c, "CREATE TABLE [umbracoNode] ([id] int NOT NULL PRIMARY KEY, [uniqueId] uniqueidentifier NOT NULL); CREATE UNIQUE INDEX [IX_umbracoNode_UniqueId] ON [umbracoNode] ([uniqueId])").await.unwrap();
+    let r = batch(&mut c, umbraco).await.expect("with a table");
+    assert_eq!(r[0].len(), 1, "{:?}", r[0]);
+    assert_eq!(r[0][0].get::<&str, _>(1), Some("IX_umbracoNode_UniqueId"));
+    assert_eq!(r[0][0].get::<&str, _>(2), Some("uniqueId"));
+}
