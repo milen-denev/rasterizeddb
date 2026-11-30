@@ -195,6 +195,11 @@ pub struct Record {
 #[derive(Clone, Debug)]
 pub struct Aggregate {
     pub queryid: u64,
+    /// The database the statements ran in. A shape is totalled per database,
+    /// as `pg_stat_statements` keys by `dbid`: a server that holds several
+    /// databases tells each one's work apart, and one database is never
+    /// shown another's statements.
+    pub database: String,
     /// The normalised text: literals replaced by `$n`, whitespace collapsed.
     pub query: String,
     pub calls: u64,
@@ -648,6 +653,8 @@ pub fn finish(
         sql: sql_text,
     };
 
+    let in_database = record.database.clone();
+    let key = shape_key(queryid, &in_database);
     if capacity > 0 {
         log.recent.push_front(record);
         while log.recent.len() > capacity {
@@ -659,11 +666,11 @@ pub fn finish(
 
     // A new shape into a full map evicts the coldest tenth in one scan, so the
     // scan is paid once per `EVICT_BATCH` new shapes rather than once each.
-    if log.aggregate.len() >= MAX_DISTINCT && !log.aggregate.contains_key(&queryid) {
+    if log.aggregate.len() >= MAX_DISTINCT && !log.aggregate.contains_key(&key) {
         let mut by_age: Vec<(i64, u64)> = log
             .aggregate
             .values()
-            .map(|a| (a.last_seen_unix_us, a.queryid))
+            .map(|a| (a.last_seen_unix_us, shape_key(a.queryid, &a.database)))
             .collect();
         let batch = EVICT_BATCH.min(by_age.len());
         if batch > 0 && batch < by_age.len() {
@@ -675,8 +682,9 @@ pub fn finish(
         }
     }
 
-    let entry = log.aggregate.entry(queryid).or_insert_with(|| Aggregate {
+    let entry = log.aggregate.entry(key).or_insert_with(|| Aggregate {
         queryid,
+        database: in_database.to_string(),
         query: normalized
             .take()
             .map(|n| n.into_boxed_str().into_string())
@@ -735,6 +743,18 @@ pub fn counts() -> (usize, usize) {
 
 /// Every statement shape, slowest by total time first — which is the order the
 /// question "what should I fix" is asked in.
+/// The aggregate map's key: the shape within its database. Both parts are
+/// already 64-bit hashes of text, so a collision is as unlikely as one
+/// between two shapes.
+fn shape_key(queryid: u64, database: &str) -> u64 {
+    if database.is_empty() { queryid } else { queryid ^ hash_query(database).rotate_left(29) }
+}
+
+/// [`aggregated`], for one database only.
+pub fn aggregated_in(database: &str) -> Vec<Aggregate> {
+    aggregated().into_iter().filter(|a| a.database == database).collect()
+}
+
 pub fn aggregated() -> Vec<Aggregate> {
     let mut out: Vec<Aggregate> = log().lock().aggregate.values().cloned().collect();
     out.sort_by(|a, b| {
@@ -1658,6 +1678,26 @@ mod tests {
     }
 
     #[test]
+    fn a_shape_is_totalled_per_database() {
+        let _serial = super::exclusive();
+        reset();
+        for (db, n) in [("app", 3), ("other", 2)] {
+            for i in 0..n {
+                let r = begin().unwrap();
+                finish(r, &format!("SELECT * FROM t WHERE id = {i}"), db, "u", None);
+            }
+        }
+        let all = aggregated();
+        assert_eq!(all.len(), 2, "one shape, two databases");
+        assert_eq!(aggregated_in("app").len(), 1);
+        assert_eq!(aggregated_in("app")[0].calls, 3);
+        assert_eq!(aggregated_in("other")[0].calls, 2);
+        assert_eq!(aggregated_in("app")[0].queryid, aggregated_in("other")[0].queryid, "the same shape keeps the same queryid");
+        assert!(aggregated_in("nobody").is_empty());
+        reset();
+    }
+
+    #[test]
     fn a_failure_is_recorded_as_one() {
         let _serial = super::exclusive();
         reset();
@@ -1673,6 +1713,7 @@ mod tests {
     fn statistics_are_computable_from_what_is_kept() {
         let mut agg = Aggregate {
             queryid: 1,
+            database: String::new(),
             query: String::new(),
             calls: 0,
             errors: 0,

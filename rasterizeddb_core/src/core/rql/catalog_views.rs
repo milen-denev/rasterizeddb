@@ -1601,7 +1601,9 @@ async fn build(
         // than in the caller's arithmetic.
         #[cfg(feature = "query_stats")]
         "pg_stat_statements" => {
-            let stats = crate::core::query_stats::aggregated();
+            // This database's statements only: on a server that holds several
+            // databases (tenants among them) one never reads another's.
+            let stats = crate::core::query_stats::aggregated_in(&database.name);
             let mut rows = Vec::with_capacity(stats.len());
             for agg in &stats {
                 rows.push(format!(

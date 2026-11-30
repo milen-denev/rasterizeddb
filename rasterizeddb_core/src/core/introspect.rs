@@ -593,6 +593,8 @@ pub fn result_fields(statement: &Introspect) -> Option<Vec<(String, DbType)>> {
             number("errors"),
             text("last_seen"),
             text("statement"),
+            // Last, so the columns before it keep their places.
+            text("database"),
         ],
         Introspect::ResetQueryStats => vec![text("result")],
         Introspect::Checks => vec![text("table_name"), text("constraint_name"), text("status"), text("reason"), text("expression")],
@@ -4056,6 +4058,7 @@ fn query_stats() -> Result<Vec<Row>, String> {
                 Cell::Number(agg.errors),
                 Cell::Text(crate::pg_params::format_timestamp_us(agg.last_seen_unix_us)),
                 Cell::Text(agg.query),
+                Cell::Text(agg.database),
             ])
         })
         .collect())
