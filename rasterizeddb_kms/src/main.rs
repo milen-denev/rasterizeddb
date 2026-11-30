@@ -16,22 +16,45 @@
 //! rasterizeddb_kms csr --name vault-cp --key-out vault-cp.key --csr-out vault-cp.csr   # on the client's host
 //! ```
 
+// The service is Unix-only: its admin socket is a Unix socket owned by its
+// service user, and it reloads and stops on Unix signals. Elsewhere the
+// binary only says so.
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("rasterizeddb_kms runs on Linux and other Unix systems only");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 mod admin;
+#[cfg(unix)]
 mod ca;
+#[cfg(unix)]
 mod config;
+#[cfg(unix)]
 mod crypto;
+#[cfg(unix)]
 mod http;
+#[cfg(unix)]
 mod service;
+#[cfg(unix)]
 mod state;
+#[cfg(unix)]
 mod store;
+#[cfg(unix)]
 mod tls;
 
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use clap::{Parser, Subcommand};
 
+#[cfg(unix)]
 #[derive(Parser)]
 #[command(name = "rasterizeddb_kms", version, about = "RasterizedDB's key service (kms+https://)")]
 struct Cli {
@@ -39,6 +62,7 @@ struct Cli {
     command: Command,
 }
 
+#[cfg(unix)]
 #[derive(Subcommand)]
 enum Command {
     /// Runs the service.
@@ -65,6 +89,7 @@ enum Command {
     },
 }
 
+#[cfg(unix)]
 #[derive(Subcommand)]
 enum AdminOp {
     /// Keys: create, list, rotate, disable, enable, schedule-destroy, cancel-destroy.
@@ -123,6 +148,7 @@ enum AdminOp {
     Ca,
 }
 
+#[cfg(unix)]
 #[derive(Subcommand)]
 enum KeyOp {
     Create {
@@ -142,6 +168,7 @@ enum KeyOp {
     CancelDestroy { key: String },
 }
 
+#[cfg(unix)]
 #[derive(Subcommand)]
 enum IdentityOp {
     Create {
@@ -152,6 +179,7 @@ enum IdentityOp {
     List,
 }
 
+#[cfg(unix)]
 #[derive(Subcommand)]
 enum CertOp {
     Issue {
@@ -167,6 +195,7 @@ enum CertOp {
     Revoke { fingerprint: String },
 }
 
+#[cfg(unix)]
 #[derive(Subcommand)]
 enum TokenOp {
     Issue {
@@ -178,6 +207,7 @@ enum TokenOp {
     Revoke { token_id: String },
 }
 
+#[cfg(unix)]
 fn main() {
     let cli = Cli::parse();
     let code = match cli.command {
@@ -188,10 +218,12 @@ fn main() {
     std::process::exit(code);
 }
 
+#[cfg(unix)]
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a runtime")
 }
 
+#[cfg(unix)]
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -200,6 +232,7 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     f.sync_all()
 }
 
+#[cfg(unix)]
 fn csr(name: &str, key_out: &std::path::Path, csr_out: &std::path::Path) -> i32 {
     match ca::make_csr(name) {
         Ok((key, csr)) => {
@@ -221,6 +254,7 @@ fn csr(name: &str, key_out: &std::path::Path, csr_out: &std::path::Path) -> i32 
     }
 }
 
+#[cfg(unix)]
 fn run_admin(socket: PathBuf, op: AdminOp) -> i32 {
     use serde_json::json;
     let mut out_file: Option<(PathBuf, &'static str)> = None;
@@ -299,6 +333,7 @@ fn run_admin(socket: PathBuf, op: AdminOp) -> i32 {
     }
 }
 
+#[cfg(unix)]
 fn serve(path: PathBuf) -> i32 {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,rasterizeddb_kms=info")).format_timestamp_millis().init();
     // No core dumps, no ptrace by other users: key material lives here.

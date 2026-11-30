@@ -11,6 +11,8 @@
 //!
 //! `RDB_KMS_TEST_SERVER` names another server binary.
 
+#![cfg(unix)]
+
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
