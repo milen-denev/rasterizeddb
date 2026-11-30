@@ -21,12 +21,16 @@
 pub mod admin;
 #[cfg(feature = "config_api")]
 pub mod api;
+#[cfg(feature = "config_api")]
+pub mod forward;
 pub mod config;
 pub mod conn;
 pub mod copysplit;
 pub mod core;
 pub mod counters;
 pub mod fanout;
+#[cfg(feature = "firewall")]
+pub mod firewall;
 pub mod hooks;
 pub mod meter;
 mod kv;
@@ -93,6 +97,16 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
                 side.block_on(x.load(&client))?;
             }
             let client = Arc::new(client);
+            // The firewall's rules, read before any listener accepts; a
+            // store that cannot give them leaves it refusing all but
+            // loopback (firewall.rs).
+            #[cfg(feature = "firewall")]
+            {
+                if let Err(e) = side.block_on(client.run(firewall::TABLE)) {
+                    log::error!("firewall: the configuration store's table: {e}");
+                }
+                firewall::load_at_start(client.clone(), &side);
+            }
             if let Some(x) = &hooks.api {
                 x.store_ready(client.clone(), side.handle().clone());
             }
@@ -107,6 +121,14 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     #[cfg(not(feature = "config_api"))]
     if cfg.api_listen.is_some() || cfg.config_dir.is_some() {
         return Err("api_listen and config_dir need a build with config_api".into());
+    }
+    #[cfg(feature = "firewall")]
+    match &store {
+        None => log::warn!("firewall: no config_dir, so no firewall rule can be set; every address may connect"),
+        Some(_) if matches!(cfg.relay, Relay::Tcp(_)) && (firewall::global().is_unavailable() || !firewall::global().rules().is_empty()) => {
+            return Err("relay mode cannot enforce the firewall's rules (it reads no login): refused while any rule is set".into());
+        }
+        Some(_) => {}
     }
     if let Relay::Tcp(addr) = &cfg.relay {
         return relay::run(&cfg, addr.clone());
@@ -196,6 +218,16 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     if left > 0 {
         log::warn!("drain deadline passed with {left} sessions open; they are closed");
     }
+    // What an extension keeps in memory (a traffic ledger) written out
+    // while the store is still open, within five seconds.
+    #[cfg(feature = "config_api")]
+    if let (Some(x), Some(_)) = (&shared.hooks.api, &store) {
+        side.block_on(async {
+            if tokio::time::timeout(Duration::from_secs(5), x.shutdown()).await.is_err() {
+                log::warn!("the configuration API's extension did not finish its shutdown within 5 s");
+            }
+        });
+    }
     // Workers stop accepting at the signal; their sessions end with the
     // process past the deadline.
     drop(threads);
@@ -265,9 +297,12 @@ fn worker(id: usize, shared: Arc<Shared>, listeners: Vec<std::net::TcpListener>,
                     tick.tick().await;
                     core.publish();
                     // Idle shard sessions kept too long are closed.
-                    for (shard, id) in core.expired_idle() {
+                    for (shard, id, route) in core.expired_idle() {
                         if let Ok(link) = core.link(shard) {
                             let _ = link.call(&core, &Request::CloseSession { session: id }.encode()).await;
+                        }
+                        if let Some(w) = route {
+                            w.pool(false);
                         }
                     }
                 }
@@ -355,8 +390,10 @@ fn load_map(cfg: &Config) -> Result<(ShardMap, Option<String>), String> {
         // `cluster_id` 0: a gateway with no map yet. The shard answers
         // HelloOk and MapFetch only.
         let hello = Request::Hello { cluster_id: 0, gateway: "bootstrap".into(), map_epoch: 0, map_digest: 0 }.encode();
-        client.send(&hello).await.map_err(|e| format!("map_from {addr}: {e}"))?;
-        let bytes = client.send(&Request::MapFetch.encode()).await.map_err(|e| format!("map_from {addr}: {e}"))?;
+        let said = client.send(&hello).await.map_err(|e| format!("map_from {addr}: {e}"))?;
+        let fetch = Request::MapFetch.encode();
+        let bytes = client.send(&fetch).await.map_err(|e| format!("map_from {addr}: {e}"))?;
+        crate::meter::record_unmetered(hello.len() + fetch.len(), hello.len() + fetch.len(), said.len() + bytes.len(), said.len() + bytes.len());
         client.close().await;
         match Response::decode(&bytes)? {
             Response::MapBytes { map, .. } => ShardMap::from_binary(&map),
@@ -366,6 +403,11 @@ fn load_map(cfg: &Config) -> Result<(ShardMap, Option<String>), String> {
     })?;
     Ok((map, Some(format!("{}.epoch", cfg.gateway_name))))
 }
+
+/// The tests that start an embedded engine (one per process) take turns:
+/// held from before the engine starts until after it is dropped.
+#[cfg(all(test, feature = "config_api"))]
+pub(crate) static ENGINE_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn probe_shared(cfg: Config) -> Shared {
     let placeholder = ShardMap::initial(1, vec![rasterizeddb_router::ShardInfo { id: 0, addr: String::new(), standbys: vec![] }])
@@ -391,17 +433,29 @@ fn probe_shared(cfg: Config) -> Shared {
 #[cfg(feature = "tls")]
 fn client_tls(cfg: &Config) -> Result<Option<state::ClientTls>, String> {
     let (Some(cert), Some(key)) = (&cfg.tls_cert, &cfg.tls_key) else { return Ok(None) };
-    let certs = rastcp::tls::load_certificates(cert).map_err(|e| e.to_string())?;
-    let key = rastcp::tls::load_private_key(key).map_err(|e| e.to_string())?;
-    let leaf = certs.first().ok_or_else(|| format!("{cert} holds no certificate"))?;
-    let end_point = scram::sha256(leaf.as_ref());
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| format!("{cert}: {e}"))?;
+    let reloading = rastcp::tls::ReloadingCert::from_files(cert, key).map_err(|e| e.to_string())?;
+    let config = reloading.server_config();
+    if !cfg.tls_reload.is_zero() {
+        // A renewal (certbot, acme.sh) rewrites the files in place; the
+        // next handshake after this notices takes the new pair.
+        let (r, every) = (reloading.clone(), cfg.tls_reload);
+        std::thread::Builder::new()
+            .name("tls-reload".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(every);
+                    match r.reload_if_changed() {
+                        Ok(true) => log::info!("client TLS: a renewed certificate is in use from now on"),
+                        Ok(false) => {}
+                        Err(e) => log::warn!("client TLS: the certificate files changed but do not load ({e}); the one in use stays"),
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
     Ok(Some(state::ClientTls {
         acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(config)),
-        end_point,
+        cert: reloading,
     }))
 }
 

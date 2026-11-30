@@ -190,9 +190,9 @@ pub fn parse(kind: SpecialTable, clauses: &str) -> Result<LedgerPolicy, String> 
         } else if vault && c.word("KEY") {
             c.expect("PROVIDER")?;
             let k = c.quoted()?;
-            if !(k.starts_with("file:") || k.starts_with("pkcs11:") || k.starts_with("mlkem:") || k.starts_with("tpm:")) {
+            if !(k.starts_with("file:") || k.starts_with("pkcs11:") || k.starts_with("mlkem:") || k.starts_with("tpm:") || k.starts_with("kms+https://") || k.starts_with("kms+http://") || k.starts_with("okms+https://")) {
                 return Err(format!(
-                    "'{k}': a key provider is file:<path>, pkcs11:<attributes> or mlkem:<path> (post-quantum)"
+                    "'{k}': a key provider is file:<path>, pkcs11:<attributes>, mlkem:<path> (post-quantum), tpm:<path>, kms+https://… or okms+https://…"
                 ));
             }
             p.key_provider = Some(k);

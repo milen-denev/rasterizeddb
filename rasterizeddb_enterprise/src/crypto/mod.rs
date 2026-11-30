@@ -11,6 +11,11 @@
 //!   a key inside an HSM, a cloud HSM or a TPM 2.0 (through tpm2-pkcs11).
 //!   The KEK never leaves the device. Wrapping and unwrapping run inside it.
 //!
+//! - `kms+https://…` and `okms+https://…` (feature `customer_keys`): a key
+//!   service over HTTPS, ours or OVHcloud KMS (the core's TDE key client,
+//!   [`rasterizeddb_core::core::tde::kek`]). The KEK stays in the service;
+//!   each wrap is bound to the context `rasterizeddb-vault`.
+//!
 //! - `mlkem:<path>` (feature `pqc`): a hybrid ML-KEM-768 + X25519 key pair
 //!   ([`pqc`]), for wrapping that stays sound against a quantum computer.
 //!
@@ -169,6 +174,12 @@ pub fn provider(uri: &str) -> Result<Box<dyn KeyProvider>, String> {
     if let Some(path) = uri.strip_prefix("file:") {
         return Ok(Box::new(FileKey::open(path)?));
     }
+    if uri.starts_with("kms+https://") || uri.starts_with("kms+http://") || uri.starts_with("okms+https://") {
+        #[cfg(feature = "customer_keys")]
+        return Ok(Box::new(RemoteKey::open(uri)?));
+        #[cfg(not(feature = "customer_keys"))]
+        return Err("this build has no key-service provider (feature `customer_keys`)".to_string());
+    }
     if let Some(rest) = uri.strip_prefix("pkcs11:") {
         #[cfg(feature = "pkcs11")]
         return Ok(Box::new(pkcs11::Pkcs11Key::open(rest)?));
@@ -203,7 +214,39 @@ pub fn provider(uri: &str) -> Result<Box<dyn KeyProvider>, String> {
             return Err("this build has no post-quantum key provider (feature `pqc`)".to_string());
         }
     }
-    Err(format!("{uri}: a key provider is file:<path>, pkcs11:<attributes> or mlkem:<path>"))
+    Err(format!("{uri}: a key provider is file:<path>, pkcs11:<attributes>, mlkem:<path>, tpm:<path>, kms+https://… or okms+https://…"))
+}
+
+/// A key-encryption key held by a key service (ours, or OVHcloud KMS):
+/// every wrap and unwrap is one HTTPS call to it.
+#[cfg(feature = "customer_keys")]
+pub struct RemoteKey {
+    kek: Box<dyn rasterizeddb_core::core::tde::kek::Kek>,
+}
+
+#[cfg(feature = "customer_keys")]
+impl RemoteKey {
+    /// Bound into every wrap: a vault's wrapped key does not unwrap as a
+    /// customer database's, nor the reverse.
+    const CONTEXT: &'static str = "rasterizeddb-vault";
+
+    pub fn open(uri: &str) -> Result<RemoteKey, String> {
+        rasterizeddb_core::core::tde::kek::check_uri(uri)?;
+        Ok(RemoteKey { kek: rasterizeddb_core::core::tde::kek::provider(uri)? })
+    }
+}
+
+#[cfg(feature = "customer_keys")]
+impl KeyProvider for RemoteKey {
+    fn describe(&self) -> String {
+        self.kek.describe()
+    }
+    fn wrap(&self, dek: &[u8; 32]) -> Result<Vec<u8>, String> {
+        self.kek.wrap(dek, Self::CONTEXT).map_err(|e| format!("58030: {e}"))
+    }
+    fn unwrap(&self, wrapped: &[u8]) -> Result<Dek, String> {
+        self.kek.unwrap(wrapped, Self::CONTEXT).map_err(|e| format!("58030: {e}"))
+    }
 }
 
 /// A key-encryption key read from a file.

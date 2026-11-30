@@ -1339,6 +1339,9 @@ impl<S: StorageIO> Table<S> {
                 // must not replace them with an empty one.
                 TableSchema::new(table_name.to_string(), false)
             } else {
+                // One write of a `memory:` table's definition for the schema
+                // and all its field records, not one per record.
+                let _definition = io_schema.hold_definition();
                 match Self::create_schema_files_with(io_schema.clone(), table_name, columns, unique_columns, own_scale).await {
                     Ok(schema) => schema,
                     // A CREATE whose schema or a field record could not be
@@ -3217,7 +3220,10 @@ impl<S: StorageIO> Table<S> {
         if new_len >= before {
             return 0;
         }
-        match io.truncate(new_len).await {
+        // Logged: every move before it was, so a replay — a crash's, a
+        // restore's, a standby's — makes the same cut at the same place, and
+        // a copy's files end where the primary's do.
+        match io.truncate_logged(new_len).await {
             Ok(()) => before - new_len,
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
                 report.truncation_unsupported = true;
@@ -5441,7 +5447,7 @@ impl<S: StorageIO> Table<S> {
             guard.check_insert(&row_write)?;
         }
         crate::core::shard_hooks::check_stamp(
-            d.guard.as_ref().map(|g| g.range()),
+            d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::Insert,
         )?;
 
@@ -5613,7 +5619,7 @@ impl<S: StorageIO> Table<S> {
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::RawVersion)?;
         crate::core::shard_hooks::check_stamp(
-            d.guard.as_ref().map(|g| g.range()),
+            d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::InsertVersion,
         )?;
         // A rewrite's added column (its DEFAULT) is held to its declared
@@ -6929,7 +6935,7 @@ impl<S: StorageIO> Table<S> {
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
         info!("Deleting rows");
         crate::core::shard_hooks::check_stamp(
-            d.guard.as_ref().map(|g| g.range()),
+            d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::Delete,
         )?;
 
@@ -7375,7 +7381,7 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         info!("Updating rows");
         crate::core::shard_hooks::check_stamp(
-            self.data()?.guard.as_ref().map(|g| g.range()),
+            self.data()?.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::Update,
         )?;
 

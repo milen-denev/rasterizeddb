@@ -218,8 +218,8 @@ pub(crate) struct Backup {
     /// Each table and its backup's name.
     entries: Vec<(String, String)>,
     set: FileSet,
-    /// `None` for an in-memory database or a table on `memory:`: nothing
-    /// survives a crash there, so there is nothing to recover.
+    /// `None` for an in-memory database: nothing survives a crash there, so
+    /// there is nothing to recover.
     intent: Option<PathBuf>,
 }
 
@@ -229,21 +229,19 @@ impl Database {
         seed_in(&self.db_io_pointers, &self.storage, &self.kv, &self.seeds, name).await
     }
 
-    /// Whether `table` lives somewhere a crash leaves: the database has a
-    /// directory, and the table is not on `memory:`.
+    /// Whether a crash leaves something of `table` behind, so a change to
+    /// it needs an intent to be put back from: the database has a directory.
+    ///
+    /// A table on `memory:` counts. Its rows go with the process, but its
+    /// definition is kept in the directory (`memory_seed`), and so is its
+    /// backup's or its copy's, which sits on the same backend: without an
+    /// intent a cut inside an ALTER left the table with whichever half of
+    /// the change had been written, or, between a rewrite's discard and its
+    /// create, with no definition at all. Recovery copies through the
+    /// seeds, which for `memory:` hold exactly the definition.
     pub(super) fn survives_a_crash(&self, table: &str) -> bool {
-        if self.location.is_none() {
-            return false;
-        }
-        #[cfg(feature = "storage_pools")]
-        if let Some(spec) = self.storage.spec_of(table) {
-            return !matches!(
-                crate::core::storage::TableBackend::parse(&spec),
-                crate::core::storage::TableBackend::Memory
-            );
-        }
         let _ = table;
-        true
+        self.location.is_some()
     }
 
     /// Discards a backup's `suffixes`, and its placement once they are gone.

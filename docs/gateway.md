@@ -29,7 +29,8 @@ the file. A dash in a key means the same as an underscore.
 | `map_from` | — | Fetch the map from a shard (`host:port`) at start, instead of reading a file. |
 | `home_shard` | lowest shard id | Where global tables, sequences, catalogue reads, session `SET`s, classification and authentication go. |
 | `gateway_name` | `rasterizeddb_gateway` | The name the gateway gives shards in Hello and in `OpenSession`. |
-| `tls_cert`, `tls_key` | off | Client TLS. The gateway terminates TLS, so SCRAM channel binding (`-PLUS`) works. |
+| `tls_cert`, `tls_key` | off | Client TLS. The gateway terminates TLS, so SCRAM channel binding (`-PLUS`) works. The PostgreSQL and native front ends serve the same certificate. |
+| `tls_reload_secs` | `60` | How often the certificate files are checked for a renewal (`0`: never). A new pair is served to new connections without a restart; sessions already open keep theirs. A pair that does not load, or a key that does not match its certificate, leaves the one in use in place and is logged. A PostgreSQL handshake that straddles the swap is ended, and the client connects again. |
 | `shard_trust` | `accept_any` | How shard certificates are checked: `accept_any`, `ca:<file>` or `pinned:<sha256>[,…]`. |
 | `shard_cert`, `shard_key` | off | The gateway's mTLS identity towards the shards. |
 | `auth` | `scram` | `scram` (SCRAM-SHA-256, checked by the gateway) or `trust` (loopback benches only). |
@@ -42,7 +43,7 @@ the file. A dash in a key means the same as an underscore.
 | `max_in_flight` | `4096` | Requests in flight per mux connection. |
 | `max_message_bytes` | 64 MiB | The largest client message. A larger one ends the connection with `08P01`. |
 | `max_batch_bytes` | 16 MiB | Pipelined extended messages without a Sync. A larger batch ends the connection with `54000`. |
-| `shard_compression` | `off` | `zstd` or `zstd:LEVEL` (-7 to 22): after Hello each link to a shard asks it to compress (rshard `Compression`, 0x14), and from then on frames of at least `shard_compression_min_bytes` go compressed both ways, each only when that makes it smaller. A shard too old to know the request leaves that link uncompressed (logged). Worth it on links between machines: fan-out rows, partials and RETURNING rows compress well; on one host it costs CPU for nothing. `SHOW GATEWAY` reports it, with `shard_frames_compressed_in`/`_out` and `shard_compression_saved_bytes`. Built with the default `shard_compression` feature. |
+| `shard_compression` | `off` | `zstd` or `zstd:LEVEL` (-7 to 22): after Hello each link to a shard asks it to compress (rshard `Compression`, 0x14), and from then on frames of at least `shard_compression_min_bytes` go compressed both ways, each only when that makes it smaller. A shard too old to know the request leaves that link uncompressed (logged). Worth it on links between machines: fan-out rows, partials and RETURNING rows compress well; on one host it costs CPU for nothing. `SHOW GATEWAY` reports it, with `shard_frames_compressed_in`/`_out` and `shard_compression_saved_bytes`. Built with the default `shard_compression` feature. The enterprise gateway's API sets a shard's own level over this one (`PUT /v1/shards/{id}/compression`, 1 to 19 or off): each link asks its shard again at its next call, on the live connection. |
 | `shard_compression_min_bytes` | 1024 | Frames shorter than this are sent as they are. |
 | `gather_max_bytes` | 256 MiB | A fan-out's gathered result. Past it the statement fails with `54000`; it is never truncated. |
 | `template_cache_per_core`, `template_cache_shared` | 4096, 65536 | Sizes of the route-template caches. |
@@ -55,6 +56,8 @@ the file. A dash in a key means the same as an underscore.
 | `retries` | `3` | How many times a before-effect refusal is retried. |
 | `session_pool` | `0` (off) | How many idle shard sessions each core keeps for its next clients (below). |
 | `session_pool_idle_secs` | `30` | How long an idle shard session is kept before it is closed. |
+| `route_pause_wait_secs` | `30` | Per-user shards: how long a login of a paused route (`PUT /v1/shards/{id}/routes/…` `{"state": "paused"}`) waits for it to open before it gets `57P03`. Only that route's logins wait. |
+| `api_shard_role`, `api_shard_database` | `rasterized`, `postgres` | Who the configuration API runs its shard statements as (`SHARD MAP INSTALL` for `/v1/shards` edits): a superuser of the shards' operator database. |
 
 ### Upgrading without downtime
 
@@ -212,6 +215,33 @@ What a pinned session gets:
   unknown role and a wrong password look the same to the client (`28P01`).
 - **Shard sessions.** Sessions on shards are opened as the authenticated
   role, and the shards check grants again.
+
+## Per-database IP firewall (feature `firewall`)
+
+The enterprise gateway is built with it. Each database can have a rule:
+`off`, `allow` (only the listed client addresses may connect; an empty
+list refuses everyone) or `deny` (the listed addresses may not), over at
+most 256 IPv4/IPv6 addresses or CIDRs. An IPv4 client reached over an IPv6
+socket (`::ffff:a.b.c.d`) is matched as IPv4; IPv6 entries never match an
+IPv4 client. Rules live in the configuration store (`gateway_firewall`) and
+are managed with `/v1/firewall[/{database}]` (see `src/api.rs`).
+
+- **Where.** A PostgreSQL login as soon as its startup message names the
+  database, before any password exchange or shard contact (`28000`, `no
+  access to database "x" from this address`, the same whether or not the
+  database exists); a native login as soon as its hello names it; the Redis
+  front end at accept (the shards' default database) and at each `AUTH
+  role@database`; a port forward at accept, by its label.
+- **Changes** apply at once to new connections, and close the open
+  sessions and forwarded connections they refuse (a PostgreSQL session
+  between messages, an open transaction rolled back; one running a
+  statement once its reply is written).
+- **Start.** The rules are read before any listener accepts. If they cannot
+  be read, every connection is refused except from loopback, and the read
+  is retried every five seconds. A stored rule that does not parse refuses
+  everyone to its database. Without `config_dir` no rule can be set.
+- **The client address** is the TCP peer: a NAT or proxy in front of the
+  gateway (Docker's userland proxy included) must keep it.
 
 ## Refusals and errors
 

@@ -1,23 +1,40 @@
-//! The native (rastcp) front end (B1a.8): routed by the request's `route=`
-//! option, so routing reads no SQL (`rshard::parse_native_route`).
+//! The native (rastcp) front end (B1a.8, `native_listen`).
 //!
-//! Version 1's limits, stated: it runs with `auth = trust` only (native
-//! SCRAM is not in the gateway yet), as the configured `native_role` in
-//! `native_database`; every request is its own autocommit statement
-//! (`rshard::Request::Native`); and a request with no `route=` goes to the
-//! home shard, where a statement on a sharded table without its key is
-//! refused by the shard's own ownership checks. Native transactions keep
-//! going direct to a shard (Track A).
+//! **Logins.** Under `auth = scram` each connection runs the native
+//! protocol's own login (`docs/native-protocol.md`, Login): a hello naming
+//! the role (and, version 2, the database), then SCRAM-SHA-256 bound to the
+//! connection's TLS exporter, checked here against the role's keys from the
+//! shard that holds the login, as a PostgreSQL login is. Under `auth = trust`
+//! nobody logs in and every connection runs as `native_role` in
+//! `native_database`.
+//!
+//! **Sessions.** Each client connection is one native session on its shard
+//! (rshard `NativeOpen`): transaction blocks, temporary tables and sequence
+//! state work as on a direct connection. A login with a per-user route
+//! (G11) is locked to its shard, and its route is watched as a PostgreSQL
+//! session's is: an edit ends the session once no block is open, and the
+//! gateway then closes the client's connection (a request that slips in
+//! first is answered `57P01`), so the client's reconnect lands wherever the
+//! route now says; a paused route's new connections wait for it. A connection without a route is sent where each
+//! request's `route=` option says (the home shard without one), with a
+//! session per shard it reaches; a block there stays on one shard.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use rastcp::error::RastcpError;
 use rastcp::mux::MuxClient;
 use rastcp::server::TcpServerBuilder;
+use rastcp::session::{AuthChannel, AuthFuture, Principal, ServerAuthenticator};
 use rasterizeddb_router::key::shard_block;
-use rasterizeddb_router::rshard::{self, Request, Response};
+use rasterizeddb_router::rshard::{self, AuthKeys, Request, Response};
 use rasterizeddb_router::{KeyFamily, KeyValue};
 
+use crate::config::{AuthMode, UserRoutingMode};
+use crate::hooks::{Pin, RouteWatch};
+use crate::scram;
 use crate::state::Shared;
 
 /// The native error frame: `3 ‖ message` (`core::database::error_response`).
@@ -47,17 +64,542 @@ fn route_of(req: &[u8], shared: &Shared) -> Result<Option<u32>, String> {
     Ok(None)
 }
 
-pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String, database: String) {
-    let clients: Arc<Mutex<HashMap<u32, MuxClient>>> = Arc::new(Mutex::new(HashMap::new()));
-    let mut b = TcpServerBuilder::new(&addr.ip().to_string(), addr.port()).handler_timeout(None).reuse_port(true);
-    if let (Some(c), Some(k)) = (&shared.cfg.tls_cert, &shared.cfg.tls_key) {
-        match (rastcp::tls::load_certificates(c), rastcp::tls::load_private_key(k)) {
-            (Ok(certs), Ok(key)) => b = b.with_certificates(certs, key),
-            _ => {
-                log::error!("native front end: the TLS certificate or key could not be loaded");
-                return;
+/// A request's statement text: after the `\x01SIMPLE[:options];` prefix, or
+/// the whole request when it has none; None for a binary request.
+fn statement_text(req: &[u8]) -> Option<&str> {
+    let text = match req.strip_prefix(b"\x01SIMPLE") {
+        Some(rest) => {
+            let end = rest.iter().position(|&b| b == b';')?;
+            &rest[end + 1..]
+        }
+        None if req.first().is_some_and(|&b| b < 0x09) => return None,
+        None => req,
+    };
+    std::str::from_utf8(text).ok()
+}
+
+/// The front end's links to the shards, one mux connection each.
+#[derive(Clone, Default)]
+/// One link per shard, with the address it was made for: a shard the map
+/// moves (a placeholder taken over, a failover) gets a fresh link.
+struct Links(Arc<Mutex<HashMap<u32, (String, MuxClient)>>>);
+
+impl Links {
+    /// One request to `shard`, saying Hello first on a fresh connection.
+    /// Its bytes are the gateway's own (`hooks::GATEWAY_TRAFFIC`), or
+    /// `database`'s, `statements` statements' (`on`), for an observer.
+    async fn call(&self, shared: &Shared, shard: u32, req: &[u8], on: Option<(&str, u64)>) -> Result<Response, String> {
+        let map = shared.map.get();
+        let client = {
+            let info = map.shard(shard).ok_or_else(|| format!("08006: shard {shard} is not in the map"))?;
+            let addr = info.addr.to_string();
+            let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            match g.get(&shard) {
+                Some((a, c)) if *a == addr => c.clone(),
+                _ => {
+                    let c = crate::core::build_client(shared, &info.addr).map_err(|e| format!("08006: {e}"))?;
+                    g.insert(shard, (addr, c.clone()));
+                    c
+                }
+            }
+        };
+        if !client.is_connected() {
+            let hello = Request::Hello {
+                cluster_id: map.cluster_id(),
+                gateway: shared.cfg.gateway_name.clone(),
+                map_epoch: map.epoch(),
+                map_digest: map.digest(),
+            }
+            .encode();
+            let b = client.send(&hello).await.map_err(|e| format!("08006: shard {shard}: {e}"))?;
+            crate::meter::record_unmetered(hello.len(), hello.len(), b.len(), b.len());
+        }
+        let bytes = client.send(req).await.map_err(|e| format!("08006: shard {shard}: {e}"))?;
+        // This front end's links are not compressed: plain is wire.
+        match (on, &shared.hooks.observer) {
+            (Some((database, statements)), Some(o)) => o.shard_traffic(
+                database,
+                &crate::meter::Traffic {
+                    calls: 1,
+                    statements,
+                    out_plain: req.len() as u64,
+                    out_wire: req.len() as u64,
+                    in_plain: bytes.len() as u64,
+                    in_wire: bytes.len() as u64,
+                },
+            ),
+            _ => crate::meter::record_unmetered(req.len(), req.len(), bytes.len(), bytes.len()),
+        }
+        Response::decode(&bytes).map_err(|e| format!("08P01: shard {shard}: {e}"))
+    }
+}
+
+/// Where a login lives: its route's shard, or the home shard.
+fn keys_shard(shared: &Shared, database: &str, role: &str) -> u32 {
+    if shared.cfg.user_routing != UserRoutingMode::Off
+        && let Pin::Shard(s) | Pin::Paused(s) = shared.hooks.user_routing.pin(database, role)
+    {
+        return s;
+    }
+    shared.home(&shared.map.get())
+}
+
+// --------------------------------------------------------------- login
+
+const C_HELLO: u8 = 0x01;
+const C_SASL_INITIAL: u8 = 0x02;
+const C_SASL_FINAL: u8 = 0x03;
+const S_OK: u8 = 0x00;
+const S_SASL: u8 = 0x01;
+const S_CONTINUE: u8 = 0x02;
+const S_ERROR: u8 = 0xFF;
+
+/// The native login, checked against the shards' roles.
+struct NativeScram {
+    shared: Arc<Shared>,
+    links: Links,
+    /// The database of a version-1 hello, which names none.
+    default_database: String,
+}
+
+impl std::fmt::Debug for NativeScram {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NativeScram")
+    }
+}
+
+/// `[0x01][version][u16 user][user]` (version 1) or with `[u16
+/// database][database]` after it (version 2), lengths little-endian.
+fn parse_hello(m: &[u8]) -> Result<(String, Option<String>), String> {
+    if m.len() < 4 || m[0] != C_HELLO {
+        return Err("malformed hello".into());
+    }
+    let names_database = match m[1] {
+        1 => false,
+        2 => true,
+        v => return Err(format!("unsupported authentication protocol version {v}")),
+    };
+    let field = |at: usize| -> Result<(String, usize), String> {
+        let h = m.get(at..at + 2).ok_or("malformed hello")?;
+        let end = at + 2 + u16::from_le_bytes([h[0], h[1]]) as usize;
+        let text = std::str::from_utf8(m.get(at + 2..end).ok_or("malformed hello")?).map_err(|_| "a hello name is not UTF-8")?;
+        Ok((text.to_string(), end))
+    };
+    let (user, end) = field(2)?;
+    let (database, end) = if names_database {
+        let (d, end) = field(end)?;
+        if d.is_empty() {
+            return Err("the hello names an empty database".into());
+        }
+        (Some(d), end)
+    } else {
+        (None, end)
+    };
+    if end != m.len() {
+        return Err("malformed hello".into());
+    }
+    Ok((user, database))
+}
+
+impl NativeScram {
+    async fn say_no(channel: &mut AuthChannel<'_>, message: &str) -> RastcpError {
+        let mut m = vec![S_ERROR];
+        m.extend_from_slice(message.as_bytes());
+        let _ = channel.send(&m).await;
+        RastcpError::AuthenticationError(message.to_string())
+    }
+
+    /// A wrong password, an unknown role and one that may not log in are
+    /// told the same, after the same delay.
+    async fn refuse(channel: &mut AuthChannel<'_>, user: &str) -> RastcpError {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        Self::say_no(channel, &format!("authentication failed for user \"{user}\"")).await
+    }
+
+    async fn keys(&self, database: &str, role: &str) -> Result<AuthKeys, String> {
+        if let Some(k) = self.shared.auth.get(database, role) {
+            return Ok(k);
+        }
+        let shard = keys_shard(&self.shared, database, role);
+        let req = Request::AuthFetch { database: database.to_string(), role: role.to_string() }.encode();
+        match self.links.call(&self.shared, shard, &req, None).await? {
+            Response::AuthKeys(k) => {
+                self.shared.auth.put(database, role, k.clone());
+                Ok(k)
+            }
+            Response::Refused(r) => Err(format!("{}: {}", r.sqlstate_str(), r.message)),
+            other => Err(format!("unexpected reply kind {:#04x} to AuthFetch", other.kind())),
+        }
+    }
+
+    async fn run(&self, channel: &mut AuthChannel<'_>) -> Result<Principal, RastcpError> {
+        let hello = channel.recv().await?;
+        let (user, named) = match parse_hello(&hello) {
+            Ok(h) => h,
+            Err(e) => return Err(Self::say_no(channel, &e).await),
+        };
+        if user.is_empty() {
+            return Err(Self::refuse(channel, &user).await);
+        }
+        let database = named.unwrap_or_else(|| self.default_database.clone());
+        // The firewall, as soon as the hello names the database: before any
+        // key is fetched or SCRAM begins (firewall.rs).
+        #[cfg(feature = "firewall")]
+        if !crate::firewall::global().admit(&database, channel.peer().socket_addr().map(|a| a.ip()), "native") {
+            return Err(Self::say_no(channel, &format!("28000: {}", crate::firewall::refusal(&database))).await);
+        }
+        let keys = match self.keys(&database, &user).await {
+            Ok(k) => k,
+            Err(e) => return Err(Self::say_no(channel, &format!("08006: the shard cannot be reached to authenticate: {e}")).await),
+        };
+        let verifier = if keys.found && keys.can_login {
+            scram::Verifier { iterations: keys.iterations, salt: keys.salt.clone(), stored_key: keys.stored_key, server_key: keys.server_key, real: true }
+        } else {
+            scram::Verifier::fake(&user, &self.shared.secret)
+        };
+        channel.send(&[S_SASL]).await?;
+        let binding: [u8; 32] = *channel.channel_binding();
+        let client_first = read_text(channel, C_SASL_INITIAL).await?;
+        let (ex, server_first) = match scram::server_first_exporter(&client_first, &verifier, &scram::nonce()) {
+            Ok(v) => v,
+            Err(e) => return Err(Self::say_no(channel, &e).await),
+        };
+        let mut m = vec![S_CONTINUE];
+        m.extend_from_slice(server_first.as_bytes());
+        channel.send(&m).await?;
+        let client_final = read_text(channel, C_SASL_FINAL).await?;
+        let Ok(server_final) = scram::server_final(&ex, &client_final, &verifier, Some(&binding)) else {
+            // A cached key may be stale: the next attempt fetches afresh.
+            self.shared.auth.forget(&database, &user);
+            return Err(Self::refuse(channel, &user).await);
+        };
+        let mut m = vec![S_OK];
+        m.extend_from_slice(server_final.as_bytes());
+        channel.send(&m).await?;
+        Ok(Principal::new(user, false).in_database(database))
+    }
+}
+
+async fn read_text(channel: &mut AuthChannel<'_>, tag: u8) -> Result<String, RastcpError> {
+    let m = channel.recv().await?;
+    match m.split_first() {
+        Some((t, rest)) if *t == tag => {
+            String::from_utf8(rest.to_vec()).map_err(|_| RastcpError::AuthenticationError("a SCRAM message is not UTF-8".into()))
+        }
+        _ => Err(RastcpError::AuthenticationError("unexpected login message".into())),
+    }
+}
+
+impl ServerAuthenticator for NativeScram {
+    fn authenticate<'a>(&'a self, channel: &'a mut AuthChannel<'_>) -> AuthFuture<'a, Principal> {
+        Box::pin(self.run(channel))
+    }
+}
+
+// ------------------------------------------------------------ sessions
+
+static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A fresh native session id: the front end's own range, apart from the
+/// cores' (`Core::session_id` puts the core id in the top 16 bits).
+fn session_id() -> u64 {
+    0xFFFF_0000_0000_0000 | NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
+}
+
+enum Phase {
+    /// No request yet: nothing is open on a shard.
+    New,
+    Open {
+        /// Locked to this shard by the login's route.
+        pinned: Option<u32>,
+        /// The native session on each shard the connection reached.
+        sessions: HashMap<u32, u64>,
+    },
+    /// Ended (its route was edited, or the open was refused): every request
+    /// is answered with this.
+    Closed(String),
+}
+
+struct Inner {
+    shared: Arc<Shared>,
+    links: Links,
+    role: String,
+    database: String,
+    multiplexed: bool,
+    phase: tokio::sync::Mutex<Phase>,
+    /// Requests forwarded and not answered yet.
+    inflight: AtomicUsize,
+    /// The pinned session holds an open block (counted in its route).
+    in_block: AtomicBool,
+    /// A request ended: what a route edit waits on.
+    idle: tokio::sync::Notify,
+    route: std::sync::OnceLock<Arc<RouteWatch>>,
+    /// The connection ended.
+    gone: AtomicBool,
+    gone_notify: tokio::sync::Notify,
+    watched: AtomicBool,
+    /// Closes the client's connection (a drained route).
+    closer: rastcp::server::ConnectionCloser,
+    /// Ends the firewall's watch of this connection.
+    #[cfg(feature = "firewall")]
+    fw_stop: Arc<tokio::sync::Notify>,
+}
+
+/// One client connection (rastcp's `run_with_session`).
+struct NativeConn(Arc<Inner>);
+
+impl Drop for NativeConn {
+    fn drop(&mut self) {
+        // rastcp drops a session only once its last request has finished.
+        let inner = self.0.clone();
+        inner.gone.store(true, Ordering::Release);
+        #[cfg(feature = "firewall")]
+        inner.fw_stop.notify_one();
+        if inner.watched.load(Ordering::Acquire) {
+            inner.gone_notify.notify_one();
+        } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { inner.finish(None).await });
+        }
+    }
+}
+
+impl Inner {
+    /// Resolves the login's place (waiting while its route is paused) and
+    /// watches its route.
+    async fn open(self: &Arc<Self>) -> Result<Option<u32>, String> {
+        let shared = &self.shared;
+        let mode = shared.cfg.user_routing;
+        if mode == UserRoutingMode::Off {
+            return Ok(None);
+        }
+        let deadline = std::time::Instant::now() + shared.cfg.route_pause_wait;
+        loop {
+            let watch = shared.hooks.user_routing.watch(&self.database, &self.role);
+            let seen = watch.as_ref().map(|w| w.subscribe());
+            match shared.hooks.user_routing.pin(&self.database, &self.role) {
+                Pin::Shard(id) => {
+                    if let (Some(w), Some(rx)) = (watch, seen) {
+                        w.opened();
+                        let _ = self.route.set(w);
+                        self.watched.store(true, Ordering::Release);
+                        let me = self.clone();
+                        tokio::spawn(async move { me.watch(rx).await });
+                    }
+                    return Ok(Some(id));
+                }
+                Pin::Paused(_) if std::time::Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(100)).await,
+                Pin::Paused(_) => {
+                    return Err(format!("57P03: database \"{}\" is being moved or edited by the operator; retry shortly", self.database));
+                }
+                Pin::Refuse(m) => return Err(format!("28000: {m}")),
+                Pin::None if mode == UserRoutingMode::Require => {
+                    return Err(format!("28000: role \"{}\" is not mapped to a shard on this gateway", self.role));
+                }
+                Pin::None => return Ok(None),
             }
         }
+    }
+
+    /// Until the route is edited (or the connection ends), then until no
+    /// request is running and no block is open: the session ends there.
+    async fn watch(self: Arc<Self>, mut rx: tokio::sync::watch::Receiver<u64>) {
+        tokio::select! {
+            _ = rx.changed() => {}
+            _ = self.gone_notify.notified() => return self.finish(None).await,
+        }
+        let message = format!(
+            "57P01: terminating connection: the operator is editing database \"{}\"; reconnect",
+            self.database
+        );
+        loop {
+            let notified = self.idle.notified();
+            if self.gone.load(Ordering::Acquire) {
+                break;
+            }
+            {
+                let mut phase = self.phase.lock().await;
+                if self.inflight.load(Ordering::Acquire) == 0 && !self.in_block.load(Ordering::Acquire) {
+                    let sessions = match std::mem::replace(&mut *phase, Phase::Closed(message.clone())) {
+                        Phase::Open { sessions, .. } => sessions,
+                        _ => HashMap::new(),
+                    };
+                    drop(phase);
+                    self.close_sessions(sessions).await;
+                    self.closer.close();
+                    break;
+                }
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = self.gone_notify.notified() => break,
+            }
+        }
+        self.finish(Some(())).await;
+    }
+
+    /// Until a firewall rule no longer admits the client (then its
+    /// sessions are closed, an open block rolled back, and its connection
+    /// closed at once) or the connection ends.
+    #[cfg(feature = "firewall")]
+    fn watch_firewall(this: &Arc<Self>, ip: Option<std::net::IpAddr>, mut rx: tokio::sync::watch::Receiver<u64>) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            // No runtime to watch on: closed rather than left unwatched.
+            this.closer.close();
+            return;
+        };
+        let (weak, stop, database) = (Arc::downgrade(this), this.fw_stop.clone(), this.database.clone());
+        rt.spawn(async move {
+            let refused = async {
+                loop {
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                    if !crate::firewall::global().allows(&database, ip) {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = refused => {}
+                _ = stop.notified() => return,
+            }
+            let Some(me) = weak.upgrade() else { return };
+            let who = ip.map(|i| crate::firewall::normalise(i).to_string()).unwrap_or_default();
+            log::info!("firewall: closed a native connection of database {database:?} from {who}: a rule changed");
+            let message = format!("28000: terminating connection: {}", crate::firewall::refusal(&database));
+            let sessions = match std::mem::replace(&mut *me.phase.lock().await, Phase::Closed(message)) {
+                Phase::Open { sessions, .. } => sessions,
+                _ => HashMap::new(),
+            };
+            me.close_sessions(sessions).await;
+            me.closer.close();
+        });
+    }
+
+    async fn close_sessions(&self, sessions: HashMap<u32, u64>) {
+        for (shard, id) in sessions {
+            let _ = self.links.call(&self.shared, shard, &Request::CloseSession { session: id }.encode(), Some((&self.database, 0))).await;
+        }
+    }
+
+    /// The connection is done with its shards: what is still open is
+    /// closed (an open block rolls back there), and its route told.
+    /// `Some(())` when the watch already closed the sessions.
+    async fn finish(&self, closed: Option<()>) {
+        if closed.is_none() {
+            let sessions = match std::mem::replace(&mut *self.phase.lock().await, Phase::Closed(String::new())) {
+                Phase::Open { sessions, .. } => sessions,
+                _ => HashMap::new(),
+            };
+            self.close_sessions(sessions).await;
+        }
+        if let Some(w) = self.route.get() {
+            if self.in_block.swap(false, Ordering::AcqRel) {
+                w.transaction(false);
+            }
+            w.closed();
+        }
+    }
+
+    async fn request(self: &Arc<Self>, req: Vec<u8>) -> Vec<u8> {
+        let (shard, session) = {
+            let mut phase = self.phase.lock().await;
+            if let Phase::New = *phase {
+                *phase = match self.open().await {
+                    Ok(pinned) => Phase::Open { pinned, sessions: HashMap::new() },
+                    Err(e) => Phase::Closed(e),
+                };
+            }
+            let (pinned, sessions) = match &mut *phase {
+                Phase::Closed(m) => return error(m),
+                Phase::New => unreachable!("opened above"),
+                Phase::Open { pinned, sessions } => (*pinned, sessions),
+            };
+            // A login locked to its shard does not read the gateway, as on
+            // the PostgreSQL front end (the shard would take it for a
+            // setting).
+            if pinned.is_some() && statement_text(&req).is_some_and(|t| matches!(crate::session::local_of(t), crate::session::Local::ShowGateway)) {
+                return error("42501: SHOW GATEWAY is the operator's: this role is locked to its shard");
+            }
+            let shard = match pinned {
+                Some(s) => s,
+                None => match route_of(&req, &self.shared) {
+                    Ok(Some(s)) => s,
+                    Ok(None) => self.shared.home(&self.shared.map.get()),
+                    Err(e) => return error(&format!("0A000: {e}")),
+                },
+            };
+            let session = match sessions.get(&shard) {
+                Some(id) => *id,
+                None => {
+                    let id = session_id();
+                    let open = Request::NativeOpen {
+                        session: id,
+                        database: self.database.clone(),
+                        role: self.role.clone(),
+                        pinned: pinned.is_some(),
+                        multiplexed: self.multiplexed,
+                    }
+                    .encode();
+                    match self.links.call(&self.shared, shard, &open, Some((&self.database, 0))).await {
+                        Ok(Response::Done) => {}
+                        Ok(Response::Refused(r)) => return error(&format!("{}: {}", r.sqlstate_str(), r.message)),
+                        Ok(_) => return error("XX000: unexpected reply from the shard"),
+                        Err(e) => return error(&e),
+                    }
+                    sessions.insert(shard, id);
+                    id
+                }
+            };
+            self.inflight.fetch_add(1, Ordering::AcqRel);
+            (shard, session)
+        };
+        let map_epoch = self.shared.map.epoch();
+        let answer = match self.links.call(&self.shared, shard, &Request::Native { session, map_epoch, bytes: req }.encode(), Some((&self.database, 1))).await {
+            Ok(Response::NativeReply { bytes, in_block, .. }) => {
+                if self.in_block.swap(in_block, Ordering::AcqRel) != in_block
+                    && let Some(w) = self.route.get()
+                {
+                    w.transaction(in_block);
+                }
+                bytes
+            }
+            Ok(Response::Refused(r)) => error(&format!("{}: {}", r.sqlstate_str(), r.message)),
+            Ok(_) => error("XX000: unexpected reply from the shard"),
+            Err(e) => error(&e),
+        };
+        self.inflight.fetch_sub(1, Ordering::AcqRel);
+        self.idle.notify_waiters();
+        answer
+    }
+}
+
+pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String, database: String) {
+    let links = Links::default();
+    let default_database = if database.is_empty() { shared.cfg.api_shard_database.clone() } else { database.clone() };
+    let mut b = TcpServerBuilder::new(&addr.ip().to_string(), addr.port()).handler_timeout(None).reuse_port(true);
+    // The same certificate as the PostgreSQL front end, renewed with it.
+    #[cfg(feature = "tls")]
+    let reloading = shared.tls.as_ref().map(|t| t.cert.clone());
+    #[cfg(not(feature = "tls"))]
+    let reloading: Option<Arc<rastcp::tls::ReloadingCert>> = None;
+    match reloading {
+        Some(cert) => b = b.with_reloading_cert(cert),
+        None => {
+            if let (Some(c), Some(k)) = (&shared.cfg.tls_cert, &shared.cfg.tls_key) {
+                match (rastcp::tls::load_certificates(c), rastcp::tls::load_private_key(k)) {
+                    (Ok(certs), Ok(key)) => b = b.with_certificates(certs, key),
+                    _ => {
+                        log::error!("native front end: the TLS certificate or key could not be loaded");
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let scram = shared.cfg.auth == AuthMode::Scram;
+    if scram {
+        b = b.authenticator(Arc::new(NativeScram { shared: shared.clone(), links: links.clone(), default_database: default_database.clone() }));
     }
     let server = match b.build().await {
         Ok(s) => s,
@@ -66,59 +608,106 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
             return;
         }
     };
-    let handler = move |req: Vec<u8>| {
+    let open = {
         let shared = shared.clone();
-        let clients = clients.clone();
-        let role = role.clone();
-        let database = database.clone();
-        async move {
-            let map = shared.map.get();
-            let shard = match route_of(&req, &shared) {
-                Ok(Some(s)) => s,
-                Ok(None) => shared.home(&map),
-                Err(e) => return error(&format!("0A000: {e}")),
+        let links = links.clone();
+        move |_: &(), principal: &Arc<Principal>, info: &rastcp::server::ConnectionInfo, closer: rastcp::server::ConnectionCloser| {
+            // Under trust nobody proved anything: the configured account.
+            let (role, database) = if scram {
+                (principal.user.clone(), principal.database.clone().unwrap_or_else(|| default_database.clone()))
+            } else {
+                (role.clone(), default_database.clone())
             };
-            let client = {
-                let mut g = clients.lock().unwrap_or_else(|e| e.into_inner());
-                match g.get(&shard) {
-                    Some(c) => c.clone(),
-                    None => {
-                        let Some(info) = map.shard(shard) else { return error("shard not in the map") };
-                        match crate::core::build_client(&shared, &info.addr) {
-                            Ok(c) => {
-                                g.insert(shard, c.clone());
-                                c
-                            }
-                            Err(e) => return error(&format!("08006: {e}")),
-                        }
-                    }
-                }
+            #[cfg(feature = "firewall")]
+            let ip = info.peer.socket_addr().map(|a| a.ip());
+            // Under scram the login was checked already; under trust this
+            // is the first the database is known.
+            // Subscribed before the check, so a change after it is seen.
+            #[cfg(feature = "firewall")]
+            let fw_rx = crate::firewall::global().subscribe();
+            #[cfg(feature = "firewall")]
+            let refused = if scram {
+                // A rule changed between the login and here.
+                !crate::firewall::global().allows(&database, ip)
+            } else {
+                !crate::firewall::global().admit(&database, ip, "native")
             };
-            // Hello on every request would cost a round trip: the shard
-            // accepts Native on a connection whose Hello it has seen, so a
-            // fresh connection says Hello first.
-            if !client.is_connected() {
-                let hello = Request::Hello {
-                    cluster_id: map.cluster_id(),
-                    gateway: shared.cfg.gateway_name.clone(),
-                    map_epoch: map.epoch(),
-                    map_digest: map.digest(),
-                }
-                .encode();
-                if let Err(e) = client.send(&hello).await {
-                    return error(&format!("08006: shard {shard}: {e}"));
-                }
+            #[cfg(feature = "firewall")]
+            let phase = if refused { Phase::Closed(format!("28000: {}", crate::firewall::refusal(&database))) } else { Phase::New };
+            #[cfg(not(feature = "firewall"))]
+            let phase = Phase::New;
+            let inner = Arc::new(Inner {
+                shared: shared.clone(),
+                links: links.clone(),
+                role,
+                database,
+                multiplexed: info.multiplexed,
+                phase: tokio::sync::Mutex::new(phase),
+                inflight: AtomicUsize::new(0),
+                in_block: AtomicBool::new(false),
+                idle: tokio::sync::Notify::new(),
+                route: std::sync::OnceLock::new(),
+                gone: AtomicBool::new(false),
+                gone_notify: tokio::sync::Notify::new(),
+                watched: AtomicBool::new(false),
+                closer,
+                #[cfg(feature = "firewall")]
+                fw_stop: Arc::new(tokio::sync::Notify::new()),
+            });
+            #[cfg(feature = "firewall")]
+            if refused {
+                inner.closer.close();
+            } else {
+                Inner::watch_firewall(&inner, ip, fw_rx);
             }
-            let req = Request::Native { database, role, map_epoch: map.epoch(), bytes: req }.encode();
-            match client.send(&req).await.map_err(|e| e.to_string()).and_then(|b| Response::decode(&b)) {
-                Ok(Response::NativeReply { bytes, .. }) => bytes,
-                Ok(Response::Refused(r)) => error(&format!("{}: {}", r.sqlstate_str(), r.message)),
-                Ok(_) => error("XX000: unexpected reply from the shard"),
-                Err(e) => error(&format!("08007: shard {shard}: {e}")),
-            }
+            NativeConn(inner)
         }
     };
-    if let Err(e) = server.run(handler).await {
+    let handler = |_: (), _principal: Arc<Principal>, conn: Arc<NativeConn>, req: Vec<u8>| async move { conn.0.request(req).await };
+    if let Err(e) = server.run_with_closable_session((), open, handler).await {
         log::error!("native front end {addr}: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_requests_statement_text() {
+        assert_eq!(statement_text(b"\x01SIMPLE;SHOW GATEWAY"), Some("SHOW GATEWAY"));
+        assert_eq!(statement_text(b"\x01SIMPLE:route=i42;show gateway;"), Some("show gateway;"));
+        assert_eq!(statement_text(b"SELECT 1"), Some("SELECT 1"));
+        assert_eq!(statement_text(b"\x02binary"), None);
+        assert_eq!(statement_text(b"\x01SIMPLE"), None, "no statement after the options");
+        assert!(matches!(crate::session::local_of("show gateway;"), crate::session::Local::ShowGateway));
+    }
+
+    #[test]
+    fn native_hello_versions() {
+        let mut v1 = vec![C_HELLO, 1];
+        v1.extend_from_slice(&3u16.to_le_bytes());
+        v1.extend_from_slice(b"bob");
+        assert_eq!(parse_hello(&v1).unwrap(), ("bob".to_string(), None));
+        let mut v2 = v1.clone();
+        v2[1] = 2;
+        v2.extend_from_slice(&4u16.to_le_bytes());
+        v2.extend_from_slice(b"acme");
+        assert_eq!(parse_hello(&v2).unwrap(), ("bob".to_string(), Some("acme".to_string())));
+        let mut empty_db = v1.clone();
+        empty_db[1] = 2;
+        empty_db.extend_from_slice(&0u16.to_le_bytes());
+        assert!(parse_hello(&empty_db).is_err());
+        let mut v9 = v1.clone();
+        v9[1] = 9;
+        assert!(parse_hello(&v9).is_err());
+        assert!(parse_hello(&v1[..5]).is_err(), "cut short");
+    }
+
+    #[test]
+    fn native_sessions_have_their_own_id_range() {
+        let (a, b) = (session_id(), session_id());
+        assert_ne!(a, b);
+        assert_eq!(a >> 48, 0xFFFF);
     }
 }

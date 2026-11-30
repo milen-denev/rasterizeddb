@@ -376,6 +376,18 @@ async fn build(
     };
     let ceiling = ceiling_for("");
 
+    // Before anything is downloaded: a target past a change the log does not
+    // describe cannot be reached from this snapshot, whatever is replayed.
+    // Refused, naming where a restore can go instead, rather than handing
+    // back a database that is quietly wrong (or missing a table).
+    let databases = databases_to_replay(&manifest, snapshot);
+    if let Some(fence) = manifest.blocking_fence(snapshot, &databases, ceiling_for) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            manifest.describe_fence(snapshot, fence),
+        ));
+    }
+
     info!(
         "Restoring snapshot {} (taken {}, LSN {}..{}) into {}",
         snapshot.id,
@@ -424,7 +436,7 @@ async fn build(
     // A file that was created while the snapshot was being copied is named in
     // the catalogue but has no archive entry. Replay needs it to exist before
     // it can write into it.
-    for name in &snapshot.files {
+    for name in &manifest::open_names(&snapshot.files, target_dir, true)? {
         let path = target_dir.join(name);
         if !path.exists() {
             // A name may carry a directory: every database created with
@@ -557,11 +569,20 @@ async fn build(
             target_dir.join(&database)
         };
         // A database whose every file was created while the copy ran is named
-        // in the catalogue but has nothing on disk yet.
+        // in the catalogue but has nothing on disk yet. A customer-controlled
+        // one's directory is encrypted under its key before anything lands.
+        #[cfg(feature = "tde")]
+        if !database.is_empty() && crate::core::tde::is_customer_controlled(target_dir, &database) && !into.exists() {
+            let record = crate::core::tde::Record::read(target_dir, &database)?
+                .ok_or_else(|| io::Error::other(format!("\"{database}\" lost its key record")))?;
+            crate::core::tde::backup_key_of(&record, Some(target_dir))
+                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("restoring \"{database}\" needs its key: {e}")))?;
+            crate::core::tde::encrypt_dir_with(&into, &record.identifier)?;
+        }
         std::fs::create_dir_all(&into)?;
 
         let (count, replay_path, named) =
-            download_segments(client, &manifest, snapshot, &database, &into).await?;
+            download_segments(client, &manifest, snapshot, &database, &into, target_dir).await?;
         segments_replayed += count;
 
         let window = snapshot.window_for(&database);
@@ -570,7 +591,36 @@ async fn build(
             // deleted a file the copy still holds. A database with no window
             // had every file created during the copy, which began at 0.
             let copied_at = window.as_ref().map_or(0, |w| w.start_lsn);
-            let applied = replay(&replay_path, &into, ceiling_for(&database), copied_at, &named)?;
+            // The generation the unpacked files are, by their own file first:
+            // only that generation's records are replayed onto them.
+            let holding = crate::core::database::generation::read(&into)
+                .or_else(|| snapshot.generation_of(&database).map(str::to_string));
+            let (applied, span) = replay_into(
+                &replay_path,
+                &into,
+                ceiling_for(&database),
+                copied_at,
+                &named,
+                true,
+                holding.as_deref(),
+            )?;
+            if let Some(fence) = span.stopped_at {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "the archived log of {} reaches a change it does not describe (generation \
+                         {} at LSN {}) before the restore's target; refusing to restore across it",
+                        if database.is_empty() { "the default database" } else { database.as_str() },
+                        fence.generation,
+                        fence.lsn
+                    ),
+                ));
+            }
+            if let Some(generation) = span.generation.filter(|g| holding.as_deref() != Some(g.as_str())) {
+                // A database dropped and created again: the restore holds the
+                // new one, and says so for the open that follows.
+                std::fs::write(into.join(crate::core::database::generation::GENERATION_FILE), generation)?;
+            }
             stats.applied += applied.applied;
             stats.rolled_back += applied.rolled_back;
             stats.unresolved += applied.unresolved;
@@ -940,12 +990,23 @@ async fn download_snapshot(
     snapshot: &SnapshotEntry,
     target_dir: &Path,
 ) -> io::Result<u64> {
+    download_snapshot_selected(client, snapshot, target_dir, |name| Some(name.to_string())).await
+}
+
+/// [`download_snapshot`], keeping only the entries `select` names a place for
+/// (see [`archive::unpack_selected`]).
+pub(super) async fn download_snapshot_selected(
+    client: &S3Client,
+    snapshot: &SnapshotEntry,
+    target_dir: &Path,
+    select: impl FnMut(&str) -> Option<String> + Send + 'static,
+) -> io::Result<u64> {
     let (tx, rx) = kanal::bounded::<Vec<u8>>(4);
     let target = target_dir.to_path_buf();
 
     let unpacker = tokio::task::spawn_blocking(move || -> io::Result<u64> {
         let mut decoder = zstd::stream::read::Decoder::new(ChannelReader::new(rx))?;
-        let entries = archive::unpack(&mut decoder, &target)?;
+        let entries = archive::unpack_selected(&mut decoder, &target, select)?;
         Ok(entries.iter().map(|e| e.len).sum())
     });
 
@@ -976,13 +1037,24 @@ async fn download_object(
     object: &manifest::FileObject,
     target_dir: &Path,
 ) -> io::Result<u64> {
-    if !archive::is_safe_name(&object.name) {
+    download_object_as(client, object, target_dir, &object.name).await
+}
+
+/// [`download_object`], written under `name` rather than the name the
+/// catalogue gives it.
+pub(super) async fn download_object_as(
+    client: &S3Client,
+    object: &manifest::FileObject,
+    target_dir: &Path,
+    name: &str,
+) -> io::Result<u64> {
+    if !archive::is_safe_name(&object.name) || !archive::is_safe_name(name) {
         return Err(io::Error::other(format!(
             "backup catalogue names an unsafe path: {}",
             object.name
         )));
     }
-    let path = target_dir.join(&object.name);
+    let path = target_dir.join(name);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1040,6 +1112,7 @@ async fn download_segments(
     snapshot: &SnapshotEntry,
     database: &str,
     target_dir: &Path,
+    records_root: &Path,
 ) -> io::Result<(u32, PathBuf, Vec<String>)> {
     let needed: Vec<&manifest::SegmentEntry> = manifest
         .segments_for(database)
@@ -1054,7 +1127,10 @@ async fn download_segments(
     let replay_path = target_dir.join("restore_replay.wal");
     // The files the replayed bundles write to, by name: a file made after the
     // snapshot is in none of what it holds, and is created from these.
-    let mut named: Vec<String> = needed.iter().flat_map(|s| s.files.iter().cloned()).collect();
+    let mut named: Vec<String> = Vec::new();
+    for segment in &needed {
+        named.extend(manifest::open_names(&segment.files, records_root, false)?);
+    }
     named.sort();
     named.dedup();
     if needed.is_empty() {
@@ -1067,27 +1143,7 @@ async fn download_segments(
     // and a restore is bounded by decompression and disk rather than by
     // round-trip latency.
     for segment in &needed {
-        let (tx, rx) = kanal::bounded::<Vec<u8>>(4);
-        let decompressed = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
-            let mut decoder = zstd::stream::read::Decoder::new(ChannelReader::new(rx))?;
-            let mut out = Vec::new();
-            decoder.read_to_end(&mut out)?;
-            Ok(out)
-        });
-
-        let download = client
-            .get_object_streaming(&segment.key, |chunk| {
-                tx.send(chunk.to_vec())
-                    .map_err(|_| io::Error::other("the segment decompressor stopped"))
-            })
-            .await;
-        drop(tx);
-
-        let bytes = decompressed
-            .await
-            .map_err(|e| io::Error::other(format!("segment decompressor panicked: {e}")))?;
-        download?;
-        out.write_all(&bytes?)?;
+        out.write_all(&fetch_bundle(client, segment, records_root).await?)?;
     }
 
     out.flush()?;
@@ -1098,6 +1154,64 @@ async fn download_segments(
     Ok((needed.len() as u32, replay_path, named))
 }
 
+/// One bundle's log records: [`fetch_segment`], or for a customer-controlled
+/// database (its key record is in `records_root`, which the snapshot being
+/// restored filled), the sealed object opened under its key first. Such a
+/// database's bundle that is not sealed is refused, not replayed: it is not
+/// one this database's backup wrote.
+pub(super) async fn fetch_bundle(
+    client: &S3Client,
+    segment: &manifest::SegmentEntry,
+    #[allow(unused_variables)] records_root: &Path,
+) -> io::Result<Vec<u8>> {
+    #[cfg(feature = "tde")]
+    if !segment.database.is_empty() && crate::core::tde::is_customer_controlled(records_root, &segment.database) {
+        use crate::core::tde::envelope;
+        let key = crate::core::tde::backup_key_for(records_root, &segment.database)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+        let sealed = client.get_object(&segment.key).await?;
+        if !envelope::is_sealed(&sealed) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bundle {} of customer-controlled \"{}\" is not sealed", segment.key, segment.database),
+            ));
+        }
+        let context = super::bundle_context(&segment.database, segment.sequence, segment.first_lsn);
+        return tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+            let compressed = envelope::open(&key, envelope::Kind::LogBundle, &context, &sealed)?;
+            zstd::stream::decode_all(&compressed[..])
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("segment decompressor panicked: {e}")))?;
+    }
+    fetch_segment(client, &segment.key).await
+}
+
+/// One segment bundle's log records, decompressed.
+pub(super) async fn fetch_segment(client: &S3Client, key: &str) -> io::Result<Vec<u8>> {
+    let (tx, rx) = kanal::bounded::<Vec<u8>>(4);
+    let decompressed = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+        let mut decoder = zstd::stream::read::Decoder::new(ChannelReader::new(rx))?;
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out)?;
+        Ok(out)
+    });
+
+    let download = client
+        .get_object_streaming(key, |chunk| {
+            tx.send(chunk.to_vec())
+                .map_err(|_| io::Error::other("the segment decompressor stopped"))
+        })
+        .await;
+    drop(tx);
+
+    let bytes = decompressed
+        .await
+        .map_err(|e| io::Error::other(format!("segment decompressor panicked: {e}")))?;
+    download?;
+    bytes
+}
+
 /// Applies the concatenated log to the restored files, stopping at `ceiling`.
 ///
 /// `copied_at` is the commit sequence when the snapshot's copy of this
@@ -1106,6 +1220,7 @@ async fn download_segments(
 /// [`crate::core::wal::Wal::recover_restoring`]). Without that, a table
 /// dropped and created again after the snapshot came back holding every old
 /// row past the new table's end.
+#[cfg(test)]
 pub(super) fn replay(
     replay_path: &Path,
     target_dir: &Path,
@@ -1113,6 +1228,41 @@ pub(super) fn replay(
     copied_at: u64,
     named: &[String],
 ) -> io::Result<crate::core::wal::RecoveryStats> {
+    replay_into(replay_path, target_dir, ceiling, copied_at, named, true, None).map(|(stats, _)| stats)
+}
+
+/// [`replay`], cutting torn tails first only when `cut_torn` says to.
+///
+/// A snapshot's copy needs the cut: a file copied mid-append can end inside a
+/// record. A standby's later rounds replay onto files that earlier rounds
+/// wrote, which end where a record does, and a cut there could only take
+/// away bytes a record before the replayed span wrote — bytes no record in
+/// the span puts back.
+pub(super) fn replay_into(
+    replay_path: &Path,
+    target_dir: &Path,
+    ceiling: Option<u64>,
+    copied_at: u64,
+    named: &[String],
+    cut_torn: bool,
+    holding: Option<&str>,
+) -> io::Result<(crate::core::wal::RecoveryStats, crate::core::wal::ReplaySpan)> {
+    // Only the records of the generation the target is brought to: see
+    // `crate::core::database::generation`.
+    let span = crate::core::wal::plan_generations(replay_path, ceiling, holding)?;
+    if span.wipe {
+        // The database was dropped and created again past what the target
+        // holds: the new one starts from nothing, and the log has all of it.
+        for entry in std::fs::read_dir(target_dir)?.flatten() {
+            let name = entry.file_name();
+            if entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+                && entry.path() != replay_path
+                && name != MARKER_FILE
+            {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+    }
     // File ids are derived from a name within a database directory, never an
     // absolute path, which is exactly what lets a log recorded under one mount
     // point replay under another.
@@ -1157,14 +1307,18 @@ pub(super) fn replay(
     // before the log replays, as an open does, so the records it rewrites are
     // not appended after a fragment. A restored file has no durable floor:
     // what the copy holds past its last whole record is what the log replays.
-    crate::core::torn_tail::cut_torn_tails(target_dir, &Default::default())?;
+    if cut_torn {
+        crate::core::torn_tail::cut_torn_tails(target_dir, &Default::default())?;
+    }
 
-    crate::core::wal::Wal::recover_restoring(
+    let stats = crate::core::wal::Wal::recover_span(
         replay_path,
         |id| resolver.get(&id).cloned(),
         ceiling,
         copied_at,
-    )
+        &span,
+    )?;
+    Ok((stats, span))
 }
 
 fn write_marker(target_dir: &Path, report: &RestoreReport) -> io::Result<()> {
@@ -1265,6 +1419,7 @@ mod tests {
             cold_tables: Vec::new(),
             cold_copied_at: None,
             uncovered: Vec::new(),
+            generations: Vec::new(),
         }
     }
 

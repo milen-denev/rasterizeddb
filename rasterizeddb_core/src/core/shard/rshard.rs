@@ -160,6 +160,9 @@ pub struct Conn {
     catalog: Arc<DatabaseCatalog>,
     hello: std::sync::Mutex<Hello>,
     sessions: std::sync::Mutex<HashMap<u64, StdArc<Mutex<VSession>>>>,
+    /// Native sessions a gateway opened for its native clients
+    /// (`NativeOpen`), by the same session ids.
+    natives: std::sync::Mutex<HashMap<u64, StdArc<NativeVSession>>>,
     /// The zstd level and threshold this connection's replies are
     /// compressed with, once it asked (`Request::Compression`).
     compress: std::sync::Mutex<Option<(i32, u32)>>,
@@ -191,6 +194,20 @@ struct VSession {
     /// ([`owned_at`]): what its fan-out parts read here, and the epoch a
     /// coordinator asks its peers at.
     owned: Option<StdArc<ownership::Ownership>>,
+    /// A pinned session of a database this shard holds whole (a hosted
+    /// tenant's): no cluster range is its, so the map's epoch, ownership
+    /// and fan-out coordination are not its business. A map edit, or
+    /// another tenant's, never refuses its statements.
+    whole: bool,
+}
+
+/// A gateway client's native connection on this shard.
+struct NativeVSession {
+    context: crate::core::database::NativeContext,
+    connection: StdArc<crate::core::database::NativeConnection>,
+    /// A pinned session of a database this shard holds whole: as
+    /// [`VSession::whole`], no map epoch refuses it.
+    whole: bool,
 }
 
 /// Starts the listener; runs until the process ends.
@@ -231,6 +248,7 @@ pub async fn serve(catalog: Arc<DatabaseCatalog>, config: RshardConfig) -> std::
                 catalog: catalog.clone(),
                 hello: std::sync::Mutex::new(Hello::None),
                 sessions: std::sync::Mutex::new(HashMap::new()),
+                natives: std::sync::Mutex::new(HashMap::new()),
                 compress: std::sync::Mutex::new(None),
             },
             |_catalog, _principal, conn: StdArc<Conn>, data: Vec<u8>| async move {
@@ -316,18 +334,10 @@ async fn handle(conn: &Conn, data: &[u8]) -> Response {
                     format!("role \"{role}\" of \"{database}\" is not placed on this shard: refresh the user's route"),
                 );
             }
-            open_session(conn, session, &database, &role, params).await
+            let whole = pinned && crate::core::policy_hooks::placement().hosts_pinned_role(&database, "*");
+            open_session(conn, session, &database, &role, params, whole).await
         }
-        Request::Pg { session, map_epoch, bytes, routed } => {
-            if let Some(r) = epoch_refusal(map_epoch, served.map.epoch()) {
-                return r;
-            }
-            let owned = match owned_at(map_epoch) {
-                Ok(o) => o,
-                Err(r) => return r,
-            };
-            pg(conn, session, &bytes, routed, owned).await
-        }
+        Request::Pg { session, map_epoch, bytes, routed } => pg(conn, session, &bytes, routed, map_epoch, served.map.epoch()).await,
         Request::Coordinate { session, map_epoch, partials, bytes } => {
             if let Some(r) = epoch_refusal(map_epoch, served.map.epoch()) {
                 return r;
@@ -341,6 +351,11 @@ async fn handle(conn: &Conn, data: &[u8]) -> Response {
         Request::Continue { session } => continue_reply(conn, session).await,
         Request::ResetSession { session } => reset_session(conn, session).await,
         Request::CloseSession { session } => {
+            // A native one ends with its last reference: its open block, if
+            // any, rolls back as a dropped direct connection's does.
+            if conn.natives.lock().unwrap().remove(&session).is_some() {
+                return Response::Closed { session };
+            }
             let gone = conn.sessions.lock().unwrap().remove(&session);
             if let Some(s) = gone
                 && let Ok(s) = StdArc::try_unwrap(s)
@@ -363,7 +378,29 @@ async fn handle(conn: &Conn, data: &[u8]) -> Response {
             crate::core::cancel::cancel_request((backend_key >> 32) as i32, backend_key as u32 as i32);
             Response::Done
         }
-        Request::Native { .. } => refuse(*b"0A000", true, "native requests through the gateway are not in rshard version 1"),
+        Request::NativeOpen { session, database, role, pinned, multiplexed } => {
+            if pinned && !crate::core::policy_hooks::placement().hosts_pinned_role(&database, &role) {
+                return refuse(
+                    MOVED,
+                    true,
+                    format!("role \"{role}\" of \"{database}\" is not placed on this shard: refresh the user's route"),
+                );
+            }
+            let whole = pinned && crate::core::policy_hooks::placement().hosts_pinned_role(&database, "*");
+            open_native(conn, session, &database, &role, multiplexed, whole).await
+        }
+        Request::Native { session, map_epoch, bytes } => {
+            let Some(n) = conn.natives.lock().unwrap().get(&session).cloned() else {
+                return refuse(SESSION_GONE, true, format!("native session {session} is gone"));
+            };
+            if !n.whole
+                && let Some(r) = epoch_refusal(map_epoch, served.map.epoch())
+            {
+                return r;
+            }
+            let (bytes, in_block) = crate::core::database::serve_gateway_native(n.context.clone(), n.connection.clone(), bytes).await;
+            Response::NativeReply { map_epoch: epoch(), in_block, bytes }
+        }
         Request::Decide { gid, commit } => {
             // A consistent fan-out is starting its snapshots (B6.1): a commit
             // decision waits for it, never longer than its hold.
@@ -384,7 +421,10 @@ async fn handle(conn: &Conn, data: &[u8]) -> Response {
                 return refuse(*b"0A000", true, format!("compression codec {codec} is not spoken here"));
             }
             let level = if level == 0 { 3 } else { level.clamp(-7, 22) };
-            *conn.compress.lock().unwrap() = Some((level, min_bytes.max(64)));
+            // Asked again on a live connection (a gateway's per-shard
+            // setting moved): the new one replaces the old, and
+            // COMPRESSION_OFF turns it off.
+            *conn.compress.lock().unwrap() = (min_bytes != rshard::COMPRESSION_OFF).then(|| (level, min_bytes.max(64)));
             Response::Done
         }
         Request::ReleaseCommits => {
@@ -679,7 +719,30 @@ async fn auth_fetch(conn: &Conn, database: &str, role: &str) -> Response {
     })
 }
 
-async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, params: Vec<(String, String)>) -> Response {
+/// Opens a gateway client's native session (`NativeOpen`): the role must
+/// exist here and may log in, as for [`open_session`]; its attributes are
+/// this shard's.
+async fn open_native(conn: &Conn, session: u64, database: &str, role: &str, multiplexed: bool, whole: bool) -> Response {
+    let Some(guard) = conn.catalog.connect(database) else {
+        return refuse(*b"3D000", true, format!("database \"{database}\" does not exist"));
+    };
+    let Some(r) = crate::auth::lookup_role(guard.database(), role).await else {
+        return refuse(*b"28000", true, format!("role \"{role}\" does not exist"));
+    };
+    if !r.can_login {
+        return refuse(*b"28000", true, format!("role \"{role}\" is not permitted to log in"));
+    }
+    let (context, connection) =
+        crate::core::database::gateway_native_connection(&conn.catalog, guard.database().clone(), &r.name, r.is_superuser, multiplexed);
+    drop(guard);
+    let previous = conn.natives.lock().unwrap().insert(session, StdArc::new(NativeVSession { context, connection, whole }));
+    if previous.is_some() {
+        return refuse(PROTOCOL, false, format!("native session {session} was already open on this connection; it was replaced"));
+    }
+    Response::Done
+}
+
+async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, params: Vec<(String, String)>, whole: bool) -> Response {
     use crate::pgwire::proxied::{BridgeOptions, OpenRefused, PgBridge, ProxiedLogin};
     let Some(guard) = conn.catalog.connect(database) else {
         return refuse(*b"3D000", true, format!("database \"{database}\" does not exist"));
@@ -741,6 +804,7 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, par
             finished: true,
             ready_left: 0,
             owned: None,
+            whole,
         })),
     );
     if previous.is_some() {
@@ -799,12 +863,26 @@ fn last_tag(bytes: &[u8]) -> Option<u8> {
     (i == bytes.len()).then_some(last).flatten()
 }
 
-async fn pg(conn: &Conn, session: u64, bytes: &[u8], routed: bool, owned: Option<StdArc<ownership::Ownership>>) -> Response {
+async fn pg(conn: &Conn, session: u64, bytes: &[u8], routed: bool, map_epoch: u64, served_epoch: u64) -> Response {
     let Some(s) = session_of(conn, session) else {
         return refuse(SESSION_GONE, true, format!("session {session} is gone"));
     };
     let mut s = s.lock().await;
-    s.owned = owned;
+    // A tenant's session held whole here runs whatever map the gateway and
+    // this shard are at: it is never coordinated, and owns no range.
+    let routed = if s.whole {
+        s.owned = None;
+        true
+    } else {
+        if let Some(r) = epoch_refusal(map_epoch, served_epoch) {
+            return r;
+        }
+        s.owned = match owned_at(map_epoch) {
+            Ok(o) => o,
+            Err(r) => return r,
+        };
+        routed
+    };
     match last_tag(bytes) {
         None => return refuse(PROTOCOL, true, "a Pg request must carry whole frontend messages"),
         Some(b'H') => return refuse(*b"0A000", true, "a batch ending in Flush is not in rshard version 1; end it with Sync"),

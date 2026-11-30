@@ -85,6 +85,17 @@ pub trait TenancyPolicy: Send + Sync + 'static {
         None
     }
 
+    /// The statements [`TenancyPolicy::rewrite_statement`] gave for `sql`
+    /// have run: all of them (`failed_at` `None`), or up to the one at
+    /// `failed_at`, which failed (the rest did not run). What the policy
+    /// recorded before they ran is its to keep or take back: a tenant whose
+    /// database was never made must not stay in its directory. Returns
+    /// statements that undo what the ones before `failed_at` did, run as
+    /// the session with their output discarded.
+    fn rewrite_finished(&self, _ctx: &SessionContext<'_>, _sql: &str, _failed_at: Option<usize>) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Whether the role is a process administrator: may administer the
     /// whole server, not only its own database. Today every superuser is;
     /// the roles plan's R1 `PROCESS ADMIN` attribute narrows it, and strict
@@ -106,6 +117,103 @@ pub trait TenancyPolicy: Send + Sync + 'static {
     /// a licensed policy holds them to an allowlist.
     fn may_connect(&self, _host: &str, _port: u16) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Whether `ctx` may run `stmt` at all: the operator's deny-list and the
+    /// features switched off for its database (a hosted service's plan).
+    /// Consulted at every statement gate (pgwire, which MySQL, TDS and the
+    /// gateway's sessions run through, and native), after the privilege
+    /// checks, for every statement a session runs, function bodies
+    /// included. `Err` carries `SQLSTATE: message`. Open by default.
+    fn check_statement(&self, _ctx: &SessionContext<'_>, _stmt: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Whether this policy refuses any statement at all: `false` keeps
+    /// [`TenancyPolicy::check_statement`] off the statement path.
+    fn checks_statements(&self) -> bool {
+        false
+    }
+
+    /// Whether the backup service takes `database` (a database created with
+    /// `CREATE DATABASE`, by name) into its snapshots and archives its log:
+    /// a hosted service sells backups per database. Every database by
+    /// default; the one at the location itself is always taken.
+    fn backs_up(&self, _database: &str) -> bool {
+        true
+    }
+
+    /// Whether `ctx` (already the server's administrator) may make
+    /// `database` customer-controlled or change how it is: `change` is
+    /// `create <uri>`, `key <uri>`, `none`, `rotate` or `reopen`
+    /// (docs/customer-keys.md §5). A change that would give the operator
+    /// the data (back to managed, a key-encryption key of the operator's
+    /// choosing) is what a policy holds back for the customer's approval.
+    ///
+    /// `customer` says whether `database` is customer-controlled now. Without
+    /// a policy that can ask the customer, a change that would hand the
+    /// operator the data of a customer-controlled database is refused.
+    fn may_change_encryption(&self, _ctx: &SessionContext<'_>, _database: &str, change: &str, customer: bool) -> Result<(), String> {
+        if customer && (change == "none" || change.starts_with("key ")) {
+            return Err(
+                "this change would give the operator a customer-controlled database's data, and needs the customer's \
+                 approval, which only a tenancy policy can check"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// `ALTER DATABASE database ALTER ROLE role PASSWORD …`: whether `ctx`
+    /// (already the server's administrator) may set `role`'s password inside
+    /// `database`. `password` is what would be stored: a policy may require
+    /// a verifier (`SCRAM-SHA-256$…`) the customer computed, so the operator
+    /// never holds the password. Refused for a customer-controlled database
+    /// without a policy that can check the customer's approval: a password
+    /// the operator sets is the operator's way in.
+    fn may_set_password(
+        &self,
+        _ctx: &SessionContext<'_>,
+        _database: &str,
+        _role: &str,
+        _password: &str,
+        customer: bool,
+    ) -> Result<(), String> {
+        if customer {
+            return Err(
+                "the operator cannot set a password in a customer-controlled database without the customer's \
+                 approval, which only a tenancy policy can check"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// [`TenancyPolicy::backs_up`]: every database when no policy is installed.
+pub fn backs_up(database: &str) -> bool {
+    match TENANCY.get() {
+        Some(p) => p.backs_up(database),
+        None => true,
+    }
+}
+
+/// The statement-gate check ([`TenancyPolicy::check_statement`]); free when
+/// no policy that checks statements is installed.
+#[inline]
+pub fn check_statement(ctx: &SessionContext<'_>, stmt: &str) -> Result<(), String> {
+    match TENANCY.get() {
+        Some(p) if p.checks_statements() => p.check_statement(ctx, stmt),
+        _ => Ok(()),
+    }
+}
+
+/// Splits a policy refusal `"SQLSTATE: message"` into its code and message
+/// (`42501` when it names no code).
+pub fn refusal_parts(e: &str) -> (&str, &str) {
+    match e.split_once(": ") {
+        Some((code, msg)) if code.len() == 5 && code.bytes().all(|b| b.is_ascii_alphanumeric()) => (code, msg),
+        _ => ("42501", e),
     }
 }
 
@@ -148,7 +256,7 @@ pub fn surface_of_verb(verb: &str) -> Option<ProcessSurface> {
         // session's own database.
         "CREATE ROLE" | "ALTER ROLE" | "DROP ROLE" | "STORAGE PLACE" => return None,
         "SET CONFIG" | "SET FILTER" | "KV CONFIG" | "KV SAVE" => ProcessSurface::SetConfig,
-        "STORAGE" | "BACKUP" | "RESTORE" | "KV FLUSHALL" => ProcessSurface::StoragePaths,
+        "STORAGE" | "BACKUP" | "RESTORE" | "STANDBY" | "KV FLUSHALL" => ProcessSurface::StoragePaths,
         "IMPORT DATABASE" | "IMPORT" => ProcessSurface::Import,
         "RESET QUERY STATS" | "SHOW BRANCH DIFF" => ProcessSurface::QueryStats,
         // They change what the process replicates and which rows it owns.
@@ -173,6 +281,9 @@ pub fn surface_of_show(stmt: &str) -> Option<ProcessSurface> {
     let up = stmt.trim().to_ascii_uppercase();
     let words: Vec<&str> = up.split_whitespace().take(3).collect();
     match words.as_slice() {
+        // The stores of the session's own database (a tenant's, which the
+        // operator defined): its to read, never its to change.
+        ["SHOW", "STORAGE", "STORES"] => None,
         ["SHOW", "QUERIES", ..] | ["SHOW", "QUERY", "STATS", ..] | ["SHOW", "RECENT", ..] => Some(ProcessSurface::QueryStats),
         ["SHOW", "BACKUP", ..]
         | ["SHOW", "REPLICATION", ..]

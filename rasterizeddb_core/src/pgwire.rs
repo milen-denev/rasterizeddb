@@ -2633,7 +2633,8 @@ impl Principal {
 /// Recognised by leading keywords so the check sits in one place ahead of
 /// every dispatch path, rather than in each handler where one could be
 /// forgotten. The `SHOW` forms are deliberately absent: reading the state is
-/// not administering it.
+/// not administering it. `SHOW BRANCH` and `SHOW STANDBY` are the exceptions,
+/// each for the reason given at its line.
 pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
     // Only the leading words decide, so only they are upper-cased, each into
     // a buffer on the stack: the whole text was copied to the heap for this
@@ -2686,6 +2687,11 @@ pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
         ("RESET", "QUERY") => Some("RESET QUERY STATS"),
         ("BACKUP", _) => Some("BACKUP"),
         ("RESTORE", _) => Some("RESTORE"),
+        // A standby writes another server's database into this one's
+        // location and can make it a database here. Its status is
+        // administration's too, unlike the other `SHOW`s: it names the
+        // other servers' prefixes this one reads.
+        ("STANDBY", _) | ("SHOW", "STANDBY") => Some("STANDBY"),
         // Placing or moving one of this database's tables onto a location
         // or store already registered is this database's business; adding
         // a location (a path the server writes to) or a store is the
@@ -6323,6 +6329,9 @@ async fn describe_resolved(
         }
         _ => {}
     }
+    if let Some(Ok(DatabaseStatement::ListEncryption)) = parse_database_statement(stmt) {
+        return Ok(Some((ENCRYPTION_COLUMNS.iter().map(|c| (c.to_string(), DbType::STRING)).collect(), true)));
+    }
     if let Some(Ok(DatabaseStatement::List)) = parse_database_statement(stmt) {
         return Ok(Some((
             [
@@ -7011,6 +7020,115 @@ fn create_database_failure_codes() {
     assert_eq!(create_database_failure_code(false, "adoptable"), "58000");
 }
 
+/// `SHOW DATABASE ENCRYPTION`'s columns.
+const ENCRYPTION_COLUMNS: [&str; 4] = ["database", "mode", "key_provider", "detail"];
+
+/// Who may make or change a customer-controlled database
+/// (docs/customer-keys.md §5): a superuser, the server's administrator under
+/// a tenancy policy, and then whatever the policy itself requires (the
+/// enterprise build: the customer's approval for a change that would give
+/// the operator the data).
+fn admit_encryption_change(state: &SessionState, database: &str, change: &str, customer: bool) -> Result<(), String> {
+    let ctx = crate::core::policy_hooks::SessionContext {
+        role: &state.principal.name,
+        database: &state.database_name,
+        protocol: "pgwire",
+        superuser: state.principal.superuser,
+    };
+    let policy = crate::core::policy_hooks::tenancy();
+    if !state.principal.superuser || (crate::core::policy_hooks::installed() && !policy.is_process_admin(&ctx)) {
+        return Err("only the server's administrator may set a database's encryption".to_string());
+    }
+    policy.may_change_encryption(&ctx, database, change, customer)
+}
+
+/// The roles of the operator a database that becomes customer-controlled
+/// loses: the server's bootstrap role and the administrator running the
+/// switch.
+#[cfg(feature = "tde")]
+fn operator_roles(state: &SessionState) -> Vec<String> {
+    let mut roles = vec![state.auth.bootstrap_user.clone()];
+    if !roles.contains(&state.principal.name) {
+        roles.push(state.principal.name.clone());
+    }
+    roles
+}
+
+/// Refuses a switch to customer-controlled that would leave nobody able to
+/// log in once the operator's roles are gone.
+#[cfg(feature = "tde")]
+async fn lock_out_ready(state: &SessionState, name: &str) -> Result<(), String> {
+    let database = state.catalog.get(name).ok_or_else(|| format!("database \"{name}\" does not exist"))?;
+    let operator = operator_roles(state);
+    let others = crate::auth::all_roles(&database).await.into_iter().any(|r| r.can_login && !operator.contains(&r.name));
+    if others {
+        Ok(())
+    } else {
+        Err(format!(
+            "database \"{name}\" has no login role of its own: once the operator's roles leave it, nobody could log in. \
+             Create its owner's role first"
+        ))
+    }
+}
+
+/// The operator's roles leave a database that became customer-controlled
+/// (docs/customer-keys.md §3).
+#[cfg(feature = "tde")]
+async fn lock_out(state: &SessionState, name: &str) -> Result<(), String> {
+    let database = state.catalog.get(name).ok_or_else(|| format!("database \"{name}\" is not open"))?;
+    let operator = operator_roles(state);
+    let names: Vec<&str> = operator.iter().map(String::as_str).collect();
+    crate::auth::remove_roles(&database, &names, state.auth.method).await.map_err(|e| {
+        format!("database \"{name}\" is customer-controlled but the operator's roles could not be removed from it: {e}")
+    })?;
+    log::info!("audit: the operator's roles ({}) left customer-controlled database \"{name}\"", names.join(", "));
+    Ok(())
+}
+
+/// `ALTER DATABASE name ALTER ROLE role PASSWORD '…'`: the narrow path the
+/// operator resets a password by inside a database it is not let into. One
+/// statement, run by the server inside `name` on the operator's behalf, as
+/// the tenancy policy permits (docs/customer-keys.md §3); audited, and the
+/// password never logged.
+async fn set_password_inside(
+    state: &SessionState,
+    name: &str,
+    role: &str,
+    password: &str,
+) -> Result<(), (&'static str, String)> {
+    let ctx = crate::core::policy_hooks::SessionContext {
+        role: &state.principal.name,
+        database: &state.database_name,
+        protocol: "pgwire",
+        superuser: state.principal.superuser,
+    };
+    let policy = crate::core::policy_hooks::tenancy();
+    if !state.principal.superuser || (crate::core::policy_hooks::installed() && !policy.is_process_admin(&ctx)) {
+        return Err(("42501", "only the server's administrator may reset a password this way".to_string()));
+    }
+    #[cfg(feature = "tde")]
+    let customer = state.catalog.is_customer_controlled(name);
+    #[cfg(not(feature = "tde"))]
+    let customer = false;
+    policy.may_set_password(&ctx, name, role, password, customer).map_err(|e| ("42501", e))?;
+    let database = state.catalog.get(name).ok_or_else(|| ("3D000", format!("database \"{name}\" is not open")))?;
+    let existing = crate::auth::lookup_role(&database, role).await.ok_or_else(|| ("42704", format!("role \"{role}\" does not exist")))?;
+    if existing.is_superuser {
+        return Err(("42501", format!("role \"{role}\" is a superuser; this path sets only an ordinary role's password")));
+    }
+    let statement = crate::auth::RoleStatement::AlterPassword {
+        name: role.to_string(),
+        password: Some(password.to_string()),
+    };
+    crate::auth::execute_role_statement(&database, statement, state.auth.method).await.map_err(|e| ("58000", e))?;
+    log::info!(
+        "audit: {} reset the password of role \"{role}\" in database \"{name}\"{}",
+        state.principal.name,
+        if customer { " with the customer's approval" } else { "" }
+    );
+    Ok(())
+}
+
 /// Answers `CREATE DATABASE`, `DROP DATABASE` and `SHOW DATABASES`.
 ///
 /// These act on the catalogue rather than on the database the session is
@@ -7034,6 +7152,7 @@ where
             name,
             if_not_exists,
             owner,
+            encryption,
         } => {
             if if_not_exists && state.catalog.get(&name).is_some() {
                 // PostgreSQL has no `IF NOT EXISTS` here, but every migration
@@ -7053,6 +7172,7 @@ where
                 return fail_statement(state, stream, "42704", &format!("role \"{owner}\" does not exist")).await;
             }
             let roles = match session_db {
+                Some(db) if encryption.is_some() => Some((db, owner.clone().into_iter().collect())),
                 Some(db) if crate::auth::create_database_roles() == "owner" => {
                     let mut keep = vec![state.principal.name.clone()];
                     keep.extend(owner.clone().filter(|o| *o != state.principal.name));
@@ -7060,7 +7180,23 @@ where
                 }
                 _ => None,
             };
-            match state.catalog.create_with_roles(&name, roles).await {
+            if let Some(provider) = &encryption {
+                if let Err(e) = admit_encryption_change(state, &name, &format!("create {provider}"), false) {
+                    return fail_statement(state, stream, "42501", &e).await;
+                }
+                // Customer-controlled from the start: it holds its OWNER and
+                // no role of the operator's (docs/customer-keys.md §3).
+                if owner.is_none() {
+                    return fail_statement(
+                        state,
+                        stream,
+                        "42601",
+                        "CREATE DATABASE … ENCRYPTION KEY needs an OWNER: the operator's roles are not copied into it",
+                    )
+                    .await;
+                }
+            }
+            match state.catalog.create_with_options(&name, roles, encryption.as_deref()).await {
                 Ok(database) => {
                     // Replicated when the default database is and its
                     // replication carries the catalogue: the catalogue starts
@@ -7082,7 +7218,15 @@ where
                             ),
                         );
                     }
-                    if let Err(e) = seed_roles(&database, &state.auth).await {
+                    // No bootstrap role in a customer-controlled database: only its
+                    // relations' owner is settled.
+                    let seeded = if encryption.is_some() {
+                        crate::auth::prepare_owners(&database, owner.as_deref().unwrap_or("")).await;
+                        Ok(())
+                    } else {
+                        seed_roles(&database, &state.auth).await
+                    };
+                    if let Err(e) = seeded {
                         // The database exists but nobody can log into it, which
                         // is worse than not having created it.
                         let _ = state
@@ -7157,6 +7301,79 @@ where
                 omit_description,
             )
             .await
+        }
+        DatabaseStatement::AlterEncryption { name, to } => {
+            let change = match &to {
+                crate::core::database::catalog::EncryptionChange::Key(uri) => format!("key {uri}"),
+                crate::core::database::catalog::EncryptionChange::None => "none".to_string(),
+                crate::core::database::catalog::EncryptionChange::Rotate => "rotate".to_string(),
+                crate::core::database::catalog::EncryptionChange::Reopen => "reopen".to_string(),
+            };
+            #[cfg(feature = "tde")]
+            let customer = state.catalog.is_customer_controlled(&name);
+            #[cfg(not(feature = "tde"))]
+            let customer = false;
+            if let Err(e) = admit_encryption_change(state, &name, &change, customer) {
+                return fail_statement(state, stream, "42501", &e).await;
+            }
+            #[cfg(feature = "tde")]
+            {
+                let to_customer = !customer && matches!(to, crate::core::database::catalog::EncryptionChange::Key(_));
+                if to_customer && let Err(e) = lock_out_ready(state, &name).await {
+                    return fail_statement(state, stream, "55000", &e).await;
+                }
+                let current = state.database_name.clone();
+                match state.catalog.alter_encryption(&name, &current, to).await {
+                    Ok(done) => {
+                        if to_customer && let Err(e) = lock_out(state, &name).await {
+                            return fail_statement(state, stream, "58000", &e).await;
+                        }
+                        crate::core::notice::push("NOTICE", "00000", done);
+                        send_command_complete(stream, "ALTER DATABASE").await
+                    }
+                    Err(e) => fail_statement(state, stream, "55006", &e).await,
+                }
+            }
+            #[cfg(not(feature = "tde"))]
+            {
+                let _ = to;
+                fail_statement(state, stream, "0A000", "customer-held keys are not built into this server (feature tde)").await
+            }
+        }
+        DatabaseStatement::AlterRolePassword { name, role, password } => {
+            match set_password_inside(state, &name, &role, &password).await {
+                Ok(()) => send_command_complete(stream, "ALTER ROLE").await,
+                Err((code, e)) => fail_statement(state, stream, code, &e).await,
+            }
+        }
+        DatabaseStatement::ListEncryption => {
+            let ctx = crate::core::policy_hooks::SessionContext {
+                role: &state.principal.name,
+                database: &state.database_name,
+                protocol: "pgwire",
+                superuser: state.principal.superuser,
+            };
+            let policy = crate::core::policy_hooks::tenancy();
+            #[cfg(feature = "tde")]
+            let listing = state.catalog.encryption_listing();
+            #[cfg(not(feature = "tde"))]
+            let listing: Vec<crate::core::database::catalog::EncryptionListing> = Vec::new();
+            let fields: Vec<(String, DbType)> =
+                ENCRYPTION_COLUMNS.iter().map(|c| (c.to_string(), DbType::STRING)).collect();
+            let rows: Vec<Row> = listing
+                .into_iter()
+                .filter(|e| policy.may_see_database(&ctx, &e.database))
+                .map(|e| {
+                    catalog_row(&[
+                        CatalogCell::Text(e.database),
+                        CatalogCell::Text(e.mode.to_string()),
+                        CatalogCell::Text(e.provider),
+                        CatalogCell::Text(e.detail),
+                    ])
+                })
+                .collect();
+            let tag = format!("SELECT {}", rows.len());
+            send_query_result(stream, Some(&fields), None, &rows, &[], &tag, omit_description).await
         }
         DatabaseStatement::Drop { name, if_exists } => {
             if if_exists && state.catalog.get(&name).is_none() {
@@ -7330,7 +7547,12 @@ where
                 Err((code, e)) => fail_statement(state, stream, code, &e).await,
             }
         }
-        DatabaseStatement::Create { .. } | DatabaseStatement::Drop { .. } | DatabaseStatement::List => {
+        DatabaseStatement::Create { .. }
+        | DatabaseStatement::Drop { .. }
+        | DatabaseStatement::List
+        | DatabaseStatement::AlterEncryption { .. }
+        | DatabaseStatement::AlterRolePassword { .. }
+        | DatabaseStatement::ListEncryption => {
             unreachable!("answered by handle_database_statement")
         }
     }
@@ -9258,6 +9480,25 @@ where
     if let Some((code, message)) = catalogue_guard(state, stmt) {
         return fail_statement(state, stream, code, &message).await;
     }
+    // The operator's deny-list and the features off for this database
+    // (licensed hook; nothing is checked by default), before anything else
+    // answers the statement (COPY, PREPARE, the privilege gate), so a
+    // refused statement is refused the same way whatever would have
+    // handled it. The engine's own statements (view and trigger
+    // catalogues, dumps) are not the session's, and are not held to it.
+    if !state.view_internal && !state.system_catalog && !state.system_statement {
+        let ctx = crate::core::policy_hooks::SessionContext {
+            role: &state.principal.name,
+            database: &database.name,
+            protocol: "pgwire",
+            superuser: state.principal.superuser,
+        };
+        if let Err(e) = crate::core::policy_hooks::check_statement(&ctx, stmt) {
+            let (code, message) = crate::core::policy_hooks::refusal_parts(&e);
+            let code = code.to_string();
+            return fail_statement(state, stream, &code, message).await;
+        }
+    }
     // sqlx's query for where a result's columns come from, answered from the
     // tables with the record array it reads (`column_origins`), as written:
     // the passes below make its `VALUES` list a derived table.
@@ -10185,7 +10426,13 @@ where
             // RD1 says, as the role it is here, no superuser there either.
             || (!state.principal.may_administer()
                 && verb == "CREATE DATABASE"
-                && crate::auth::role_attrs(database, &state.principal.name, state.current_tx()).await.create_db);
+                && crate::auth::role_attrs(database, &state.principal.name, state.current_tx()).await.create_db)
+            // A database's own owner (CREATEROLE, as a tenant's is) places
+            // and moves its tables between the locations and stores the
+            // operator gave it; adding or changing one stays the operator's.
+            || (!state.principal.may_administer()
+                && verb == "STORAGE PLACE"
+                && crate::auth::role_attrs(database, &state.principal.name, state.current_tx()).await.create_role);
         if !delegated && !state.principal.may_administer() {
             log::info!(
                 "permission denied: {} attempted {} without superuser",
@@ -10230,19 +10477,46 @@ where
                 return Ok(());
             }
             Some(Ok(statements)) => {
-                for s in statements {
+                // The first failure ends the run, in a block or not: the
+                // statements are steps of one (CREATE ROLE, CREATE DATABASE,
+                // DROP ROLE), and a step after a failed one acts on the
+                // wrong thing (a DROP ROLE of a role CREATE ROLE found
+                // already there).
+                let mut failed_at = None;
+                for (i, s) in statements.iter().enumerate() {
                     Box::pin(execute_single_statement_unscoped(
                         database,
                         state,
                         stream,
-                        &s,
+                        s,
                         result_formats,
                         omit_description,
                     ))
                     .await?;
-                    if state.transaction.as_ref().is_some_and(|t| t.failed) {
+                    if state.statement_failed || state.transaction.as_ref().is_some_and(|t| t.failed) {
+                        failed_at = Some(i);
                         break;
                     }
+                }
+                let (role, db) = (state.principal.name.clone(), database.name.clone());
+                let ctx = crate::core::policy_hooks::SessionContext {
+                    role: &role,
+                    database: &db,
+                    protocol: "pgwire",
+                    superuser: state.principal.superuser,
+                };
+                let undo = crate::core::policy_hooks::tenancy().rewrite_finished(&ctx, stmt, failed_at);
+                if !undo.is_empty() {
+                    // The client has its failure: the undo's own outcome
+                    // goes to the log, and the failure stays the statement's.
+                    let kept = (state.statement_failed, state.statement_error.take(), state.error_in_batch);
+                    for u in &undo {
+                        match Box::pin(view_statements::run_internal(database, state, u)).await? {
+                            Ok(_) => {}
+                            Err(e) => log::warn!("undoing a failed tenant statement: {u}: {e}"),
+                        }
+                    }
+                    (state.statement_failed, state.statement_error, state.error_in_batch) = kept;
                 }
                 return Ok(());
             }
@@ -10356,6 +10630,8 @@ where
         let verb = match &parsed {
             Ok(DatabaseStatement::Create { .. }) => Some("CREATE DATABASE"),
             Ok(DatabaseStatement::Drop { .. }) => Some("DROP DATABASE"),
+            Ok(DatabaseStatement::AlterEncryption { .. }) => Some("ALTER DATABASE … ENCRYPTION"),
+            Ok(DatabaseStatement::AlterRolePassword { .. }) => Some("ALTER DATABASE … ALTER ROLE"),
             // A branch is a database too; a merge commits on its own.
             #[cfg(feature = "db_branching")]
             Ok(DatabaseStatement::CreateBranch { .. }) => Some("CREATE BRANCH"),
@@ -18275,6 +18551,9 @@ mod authorization_tests {
             ("RESET FILTER", "SET FILTER"),
             ("BACKUP DATABASE", "BACKUP"),
             ("RESTORE DATABASE FROM S3 TO '/etc'", "RESTORE"),
+            ("STANDBY FOLLOW DATABASE shop FROM S3 PREFIX 'p'", "STANDBY"),
+            ("standby promote shop", "STANDBY"),
+            ("SHOW STANDBY STATUS", "STANDBY"),
             ("STORAGE ADD LOCATION '/mnt/x'", "STORAGE"),
             ("REPLICATION ENABLE", "REPLICATION"),
             ("KV FLUSHALL", "KV FLUSHALL"),

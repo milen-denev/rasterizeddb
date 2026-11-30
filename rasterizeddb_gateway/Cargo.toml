@@ -36,6 +36,11 @@ rasterizeddb_embedded = { path = "../rasterizeddb_embedded", optional = true }
 rasterizeddb_client = { path = "../rasterizeddb_client", optional = true, default-features = false }
 serde_json = { version = "1", optional = true }
 
+[dev-dependencies]
+# Test certificates (a CA and what it signs) for the forwards' TLS: rastcp's
+# own dependency, so nothing new in the build.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+
 [features]
 default = ["tls", "native", "fanout", "shard_compression", "config_api"]
 # An HTTP API (bearer token) to read and change the gateway's configuration,
@@ -49,6 +54,10 @@ shard_compression = ["dep:zstd"]
 tls = ["dep:tokio-rustls"]
 # The native (rastcp) front end, routed by the request's `route=` option.
 native = []
+# The per-database IP firewall (firewall.rs): allow or deny lists of client
+# addresses per database, kept in the configuration store and managed
+# through `/v1/firewall`. The enterprise gateway turns it on.
+firewall = ["config_api"]
 # Tier-1 fan-out merges (B1b): concatenation, COUNT sums, top-N by the
 # shards' sort keys. Without it every statement without a key is refused.
 fanout = []

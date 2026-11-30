@@ -573,6 +573,10 @@ pub(crate) struct OpenCtx<'a> {
     pub scheduler: &'a StdArc<Scheduler>,
     /// Where partitions materialize (phase 4).
     pub placement: StdArc<dyn Placement>,
+    /// The database is held whole by this shard (a hosted tenant's): its
+    /// tables are laid out over the whole space and their rows are no
+    /// cluster range's (`RangeGuard::held_whole`).
+    pub whole: bool,
 }
 
 /// Everything a table that opened has; a broken one has none of it.
@@ -622,6 +626,8 @@ pub(crate) struct Parts {
     /// the map's `next_pid`, its entries only until a reshape (phase 5).
     index: Box<[u32]>,
     mirrored: MirrorsConfigured,
+    /// [`OpenCtx::whole`], kept for the partitions this opens.
+    whole: bool,
     torn: Option<String>,
     /// Set when a schema change replaced this instance or a DROP removed the
     /// table: nothing opens, materializes or closes through it from then on.
@@ -1074,10 +1080,13 @@ pub(crate) fn any_broken() -> bool {
 /// `RangeMap::initial(n)` on a plain node; on a shard, `n` partitions inside
 /// the ranges it owns (at least one per range) plus one per gap
 /// (`RangeMap::within`).
-fn initial_layout(n: u32) -> io::Result<(RangeMap, Vec<u32>)> {
+///
+/// A database the shard holds whole (`whole`) is laid out as on a plain
+/// node: its rows are no cluster range's.
+fn initial_layout(n: u32, whole: bool) -> io::Result<(RangeMap, Vec<u32>)> {
     let bad = |e: String| io::Error::new(io::ErrorKind::InvalidInput, e);
     #[cfg(feature = "sharding")]
-    if let Some(own) = crate::core::shard::ownership::current() {
+    if !whole && let Some(own) = crate::core::shard::ownership::current() {
         let owned: Vec<(u64, u64)> = own.owned.iter().chain(&own.incoming).copied().collect();
         let mut sorted = owned;
         sorted.sort_unstable();
@@ -1143,6 +1152,7 @@ impl PartitionedTable {
         uid: u64,
         spec: &KeySpec,
         n: u32,
+        whole: bool,
     ) -> io::Result<()> {
         refuse_mirrored(mirrored)?;
         let root = file_root(seed)?;
@@ -1150,7 +1160,7 @@ impl PartitionedTable {
             .to_str()
             .ok_or_else(|| invalid(format!("the root {} is not UTF-8", root.display())))?
             .to_string();
-        let (map, foreign) = initial_layout(n)?;
+        let (map, foreign) = initial_layout(n, whole)?;
         let header = MapHeader {
             uid,
             route_v: ROUTE_V1,
@@ -1366,6 +1376,7 @@ impl PartitionedTable {
         // The dealer's counts (§6.1), every location's, the root's included.
         ctx.placement.register(uid, counts);
         let parts = StdArc::new_cyclic(|me| Parts {
+            whole: ctx.whole,
             budget: budget::for_root(root),
             me: me.clone(),
             idle_round_at: parking_lot::Mutex::new(None),
@@ -1482,6 +1493,7 @@ impl PartitionedTable {
                         (slots, index, MapEpoch { epoch: state.epoch(), map: state.map().clone() })
                     };
                     let parts = StdArc::new_cyclic(|me| Parts {
+                        whole: old.whole,
                         budget: old.budget.clone(),
                         me: me.clone(),
                         idle_round_at: parking_lot::Mutex::new(None),
@@ -2677,7 +2689,7 @@ impl PartitionedTable {
                     io_schema: self.shell.io_schema.clone(),
                     schema: self.shell.schema.clone(),
                     ids: parts.ids.clone(),
-                    guard: RangeGuard::new(parts.spec.clone(), *range),
+                    guard: RangeGuard::new(parts.spec.clone(), *range).held_whole(parts.whole),
                     mode: MaintenanceMode::External,
                     watch: Some(board.watch(t.pid)?),
                     scan_only: true,
@@ -3288,7 +3300,7 @@ impl Parts {
             io_schema: self.shell.io_schema.clone(),
             schema: self.shell.schema.clone(),
             ids: self.ids.clone(),
-            guard: RangeGuard::new(self.spec.clone(), slot.range),
+            guard: RangeGuard::new(self.spec.clone(), slot.range).held_whole(self.whole),
             mode: MaintenanceMode::External,
             watch: Some(self.board.watch(slot.pid)?.clone()),
             scan_only,

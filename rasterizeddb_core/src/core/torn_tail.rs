@@ -320,6 +320,10 @@ impl SidecarWrites {
                 schema_io.create_new(file.clone()).await
             });
         }
+        // A `memory:` table has no log, but its definition has a copy on
+        // disk, rewritten whole after a change: held here, so that copy takes
+        // this statement's records together, as a log's transaction would.
+        let definition = schema_io.hold_definition();
         let txn = providers[0].begin_txn();
         let mut logged = None;
         for (io, (_, offset, bytes)) in providers.iter().zip(&self.files) {
@@ -332,6 +336,8 @@ impl SidecarWrites {
                 logged = Some((io, token));
             }
         }
+        // Written now; a failure is reported by the commits below.
+        drop(definition);
         match logged {
             // Through any one file: the transaction is the directory's, and
             // its commit reports a write of any of them that failed.

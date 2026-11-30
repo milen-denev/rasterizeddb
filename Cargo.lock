@@ -5268,6 +5268,7 @@ dependencies = [
  "webpki-roots",
  "winresource",
  "xutex",
+ "zeroize",
  "zstd",
 ]
 
@@ -5331,6 +5332,7 @@ dependencies = [
  "rasterizeddb_client",
  "rasterizeddb_embedded",
  "rasterizeddb_router",
+ "rcgen",
  "rustls",
  "serde_json",
  "sha2 0.11.1",

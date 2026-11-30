@@ -185,7 +185,7 @@ pub struct BranchListing {
 
 /// What a copy did, for the branch's metadata and the operator.
 #[derive(Debug, Default, Clone)]
-struct CopyStats {
+pub(super) struct CopyStats {
     files: u64,
     bytes: u64,
     cloned: u64,
@@ -268,6 +268,8 @@ fn excluded(name: &str) -> bool {
         || name.starts_with(".rdb_")
         || name == "RESTORED.json"
         || name == REPLAY_FILE
+        // A branch's files are not its parent's log's: it starts its own.
+        || name == crate::core::database::generation::GENERATION_FILE
         // What ntfs-3g (FUSE) keeps of a file removed while open: the parent's
         // garbage, never its data.
         || name.starts_with(".fuse_hidden")
@@ -352,7 +354,7 @@ fn location_dir_name(path: &str) -> String {
 /// Copies the live database at `source` into `staging`, which will be
 /// published as `final_dir`, consistent as of the parent's commit sequence
 /// it returns.
-async fn copy_live(
+pub(super) async fn copy_live(
     source: &Path,
     staging: &Path,
     final_dir: &Path,
@@ -457,18 +459,20 @@ async fn copy_live(
         if let Some(free) = free_bytes(staging)
             && free < needed
         {
+            // The disk's free space is the operator's, not the database's: a
+            // hosted database is sold a size, and the disk under it (the OS's
+            // share included) is never shown to it. The log has the figure.
+            log::warn!("branch refused: the copy needs {} and the filesystem has {} free", human(needed), human(free));
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 format!(
-                    "not enough space to branch: this filesystem cannot share blocks, so the copy{} \
-                     needs {} and {} is free",
+                    "not enough space to branch: the copy{} needs {}, more than this server has free",
                     if space_factor > 1 {
                         " and its merge base"
                     } else {
                         ""
                     },
-                    human(needed),
-                    human(free)
+                    human(needed)
                 ),
             ));
         }
@@ -572,9 +576,12 @@ async fn copy_live(
         .iter()
         .map(|s| (s.dest.clone(), s.copied_at, s.named.clone()))
         .collect();
+    // Fixed while the copy ran: a generation changes only under the
+    // relocation gate, which the copy held.
+    let holding = crate::core::database::generation::read(source);
     tokio::task::spawn_blocking(move || -> io::Result<()> {
         for (dest, copied_at, named) in replays {
-            replay_into(&dest, &dest.join(REPLAY_FILE), copied_at, &named)?;
+            replay_into(&dest, &dest.join(REPLAY_FILE), copied_at, &named, holding.as_deref())?;
             std::fs::remove_file(dest.join(REPLAY_FILE))?;
         }
         Ok(())
@@ -639,7 +646,7 @@ fn refuse_uncopyable(source: &Path) -> io::Result<()> {
             "WARNING",
             "01000",
             format!(
-                "in-memory table(s) {} come over empty: nothing of them is on disk to copy",
+                "in-memory table(s) {} come over empty: only their definitions are on disk to copy",
                 memory.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(", ")
             ),
         );
@@ -749,7 +756,25 @@ fn replay_into(
     log: &Path,
     copied_at: u64,
     named: &[String],
+    holding: Option<&str>,
 ) -> io::Result<crate::core::wal::RecoveryStats> {
+    // Only the records of the generation the copied files are: records from
+    // before a fence describe files that were replaced since.
+    let span = crate::core::wal::plan_generations(log, None, holding)?;
+    if let Some(fence) = &span.stopped_at {
+        return Err(io::Error::other(format!(
+            "the copied log crosses a change its records do not describe (generation {}); retry the branch",
+            fence.generation
+        )));
+    }
+    if span.wipe {
+        for entry in std::fs::read_dir(dir)?.flatten() {
+            let name = entry.file_name();
+            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) && name != REPLAY_FILE {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+    }
     // File ids are a name within the directory, never a path: what lets the
     // parent's log replay into the branch.
     let mut resolver: HashMap<u64, PathBuf> = HashMap::new();
@@ -782,7 +807,7 @@ fn replay_into(
     // A file copied mid-append can end inside a record: cut back first, as an
     // open does, so the replayed records are not written after a fragment.
     crate::core::torn_tail::cut_torn_tails(dir, &Default::default())?;
-    crate::core::wal::Wal::recover_restoring(log, |id| resolver.get(&id).cloned(), None, copied_at)
+    crate::core::wal::Wal::recover_span(log, |id| resolver.get(&id).cloned(), None, copied_at, &span)
 }
 
 /// Copies a closed directory tree (a built branch, into its base).
@@ -885,7 +910,7 @@ fn remove_quietly(path: &Path) {
 
 /// Forgets every process-wide record keyed by a database directory, before
 /// the directory goes or is replaced: what `DROP DATABASE` does.
-fn forget_directory(path: &Path) {
+pub(super) fn forget_directory(path: &Path) {
     let key = path.to_string_lossy();
     let _ = crate::core::wal::remove_for(&key);
     crate::core::storage_providers::file_sync::forget_directory_failure(&key);
@@ -1168,6 +1193,13 @@ impl DatabaseCatalog {
         if !self.databases.contains_key(source) {
             return Err(format!("database \"{}\" does not exist", source));
         }
+        // A branch is a plaintext copy in the root (and its base another):
+        // of a customer-controlled database, it would be its rows outside its
+        // key (docs/customer-keys.md).
+        #[cfg(feature = "tde")]
+        if crate::core::tde::is_customer_controlled(&root, source) {
+            return Err(format!("cannot branch \"{source}\": it is customer-controlled, and a branch would copy it outside its key"));
+        }
         let final_dir = root.join(name);
         if final_dir.exists() {
             return Err(format!(
@@ -1193,28 +1225,22 @@ impl DatabaseCatalog {
             .await
             .map_err(|e| format!("could not create branch \"{name}\": {e}"))?;
 
+        // Before the adopt, as before it was shared: a database of the name
+        // that appeared meanwhile is someone else's, bases included.
         if self.databases.contains_key(name) {
             return Err(format!("database \"{}\" already exists", name));
         }
-        std::fs::rename(&staging, &final_dir)
-            .map_err(|e| format!("could not publish branch \"{name}\": {e}"))?;
+        // Published as every built directory is (a standby's promotion too).
+        // A copy that will not open comes back to `staging`, which the guard
+        // then removes.
+        let database = match self.adopt_directory(name, &staging).await {
+            Ok(database) => database,
+            Err(e) => {
+                self.remove_bases(name).await;
+                return Err(format!("branch \"{name}\" was copied but would not open: {e}"));
+            }
+        };
         std::mem::forget(guard);
-        let _ = crate::core::wal::sync_parent_dir(&final_dir);
-
-        let database =
-            match Database::try_new_named(&final_dir.to_string_lossy(), false, name).await {
-                Ok(d) => Arc::new(d),
-                Err(e) => {
-                    forget_directory(&final_dir);
-                    remove_quietly(&final_dir);
-                    self.remove_bases(name).await;
-                    return Err(format!(
-                        "branch \"{name}\" was copied but would not open: {e}"
-                    ));
-                }
-            };
-        self.databases
-            .insert(name.to_string(), Entry::new(database.clone()));
         info!(
             "Created branch \"{}\" of \"{}\" ({}, {}, {})",
             name,
@@ -1404,7 +1430,7 @@ impl DatabaseCatalog {
 
     /// Takes `name` out of the catalogue for a swap: refused while anyone is
     /// attached, or when it is the default database or the caller's.
-    fn detach(&self, name: &str, current: &str, verb: &str) -> Result<Arc<Database>, String> {
+    pub(super) fn detach(&self, name: &str, current: &str, verb: &str) -> Result<Arc<Database>, String> {
         if name == self.default_name {
             return Err(format!(
                 "cannot {verb} the default database \"{name}\"; it is the catalogue root"
@@ -1434,10 +1460,13 @@ impl DatabaseCatalog {
     }
 
     /// Opens the database at `name`'s directory and serves it again.
-    async fn attach(&self, name: &str) -> Result<Arc<Database>, String> {
+    pub(super) async fn attach(&self, name: &str) -> Result<Arc<Database>, String> {
         let dir = self
             .directory_of(name)
             .ok_or_else(|| "the catalogue is in memory".to_string())?;
+        // What is served under the name now was swapped in, not written by
+        // the name's log: a new generation, fenced in that log.
+        crate::core::database::generation::forget(&dir);
         let database =
             Arc::new(Database::try_new_named(&dir.to_string_lossy(), false, name).await?);
         self.databases
@@ -1992,6 +2021,11 @@ fn finish_promote(root: &Path, intent: &mut PromoteIntent) -> io::Result<()> {
     let parent_dir = root.join(&intent.parent);
     let branch_dir = root.join(&intent.branch);
     let aside = root.join(format!("{PROMOTING_PREFIX}{}", intent.parent));
+    // Whichever directories end under the two names were swapped there, as
+    // `attach` says of the swap done live.
+    for dir in [&parent_dir, &branch_dir, &aside] {
+        crate::core::database::generation::forget(dir);
+    }
     // A rename done but not yet recorded is seen on disk.
     if intent.step == 0 && aside.exists() && !parent_dir.exists() {
         intent.step = 1;
@@ -2103,6 +2137,13 @@ pub(super) fn parse(trimmed: &str, upper: &str) -> Option<Result<DatabaseStateme
             };
             Some(Ok(DatabaseStatement::DiffBranch { name, into }))
         }
+        // A database the shard holds whole (a per-user shard's tenant) has
+        // no ranges to cut: a branch of it is the whole database, so a
+        // CREATE BRANCH naming it with FROM goes ahead (a point-in-time
+        // restore into a new database is one). The rest still refuse.
+        ("CREATE", "BRANCH") if on_a_shard() && create_source(&words, &name_at).is_some_and(|db| held_whole_here(&db)) => {
+            Some(parse_create(&words, &tokens, &name_at))
+        }
         ("CREATE", "BRANCH") | ("RESET", "BRANCH") | ("PROMOTE", "BRANCH") | ("MERGE", "BRANCH")
             if on_a_shard() && !(words[0] == "MERGE" && words.contains(&"USING")) =>
         {
@@ -2160,6 +2201,17 @@ pub(super) fn parse(trimmed: &str, upper: &str) -> Option<Result<DatabaseStateme
 }
 
 /// True when this node runs as a shard (sharding-plan.md B1a.11).
+/// The database a `CREATE BRANCH` copies when it names one with `FROM`.
+fn create_source(words: &[&str], name_at: &dyn Fn(usize) -> Option<String>) -> Option<String> {
+    let at = words.iter().skip(3).position(|w| *w == "FROM")? + 3;
+    name_at(at + 1)
+}
+
+/// Whether this shard holds `database` whole (`SHARD HOST ROLE 'db' '*'`).
+fn held_whole_here(database: &str) -> bool {
+    crate::core::policy_hooks::placement().hosts_pinned_role(database, "*")
+}
+
 fn on_a_shard() -> bool {
     #[cfg(feature = "sharding")]
     {

@@ -108,6 +108,10 @@ impl StorageIO for MockStorageProvider {
         self.inner.truncate(len).await
     }
 
+    async fn truncate_logged(&self, len: u64) -> super::traits::IOResult<()> {
+        self.inner.truncate_logged(len).await
+    }
+
     fn try_borrow_range(&self, position: u64, len: usize) -> Option<super::traits::BorrowedBytes> {
         self.inner.try_borrow_range(position, len)
     }

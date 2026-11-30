@@ -593,6 +593,11 @@ impl NativeSession {
     }
 
     /// The database this session's statements run in.
+    /// Whether a transaction block is open on the connection.
+    pub(crate) fn in_block(&self) -> bool {
+        self.in_block.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub(crate) fn database(&self) -> &Arc<Database> {
         &self.database
     }

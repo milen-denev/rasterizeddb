@@ -284,6 +284,101 @@ impl CommitState {
 }
 
 impl LocalStorageProvider {
+    /// [`StorageIO::truncate`], and with `logged`, [`StorageIO::truncate_logged`].
+    async fn truncate_with(&self, len: u64, logged: bool) -> io::Result<()> {
+        let _registered = gated!(self, Site::Truncate, |e| return Err(e));
+        // Staged appends live past the current end, so they are exactly the
+        // bytes a truncation would drop. Land them first and let the caller see
+        // a length that accounts for them, rather than silently discarding
+        // writes someone has already been told succeeded.
+        let _ = self.flush_temp_to_main().await;
+
+        let current = self.load_file_len();
+        if len > current {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("truncate to {} would grow a {}-byte file", len, current),
+            ));
+        }
+        if len == current {
+            // Nothing to cut, but a claim past it is still false: an in-place
+            // write at the end whose commit failed raised `inplace_end` and
+            // left the file as it was, and the next in-place commit would
+            // otherwise publish that write's end as the length (see below).
+            self.inplace_end.fetch_min(len, Ordering::AcqRel);
+            return Ok(());
+        }
+
+        // Appends must not land past the new end while we shorten the file.
+        while self
+            .append_blocked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            yield_now().await;
+        }
+        struct Unblock<'a>(&'a AtomicBool);
+        impl Drop for Unblock<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _unblock = Unblock(&self.append_blocked);
+
+        // The cut goes in the log first, committed and synced: a replay — a
+        // crash's, a restore's, a standby's — then shortens the file where the
+        // log says, instead of leaving the old length, or growing it back from
+        // records logged before the cut. A crash between the record and the
+        // cut replays the cut. Not while bulk-loading, where nothing is logged;
+        // and only when asked (`truncate_logged`): see the trait.
+        if logged && !crate::core::bulk_load::is_active(&self.location) {
+            crate::core::wal::with_wal_for(&self.location, |w| match w {
+                Some(w) => w.log_truncate(self.wal_file_id(), len),
+                None => Ok(()),
+            })?;
+        }
+
+        // A fixed-record file's durable floor must never be above what it
+        // holds, or a torn tail after this would refuse the next open: lowered
+        // durably before the cut, and again after it, past any checkpoint that
+        // sampled the old length in between (see `crate::core::torn_tail`).
+        crate::core::wal::lower_floor_for(&self.location, Path::new(&self.file_str), len)?;
+        {
+            let file = self.write_file.write();
+            file.set_len(len)?;
+            let _synced = crate::core::sync_audit::note("file.data", Path::new(&self.file_str));
+            file.sync_all()?;
+        }
+        let _ = crate::core::wal::sync_parent_dir(Path::new(&self.file_str));
+        if let Err(e) =
+            crate::core::wal::lower_floor_for(&self.location, Path::new(&self.file_str), len)
+        {
+            log::error!("{}: could not lower its durable floor after a cut: {}", self.file_str, e);
+        }
+
+        self.file_len.store(len, Ordering::Release);
+
+        // `inplace_end` is a high-water claim about where in-place writes have
+        // reached, and `commit_durable` raises `file_len` to it. Truncation
+        // makes any claim past the new end false, so leaving it would have the
+        // *next* in-place commit restore the pre-truncation length: the provider
+        // then reports a file longer than it is, and `RowPointerIterator` walks
+        // records that do not exist. Measured — truncate to 1024 with a mark at
+        // 4096, and the next commit reported 4096 against 1024 bytes on disk.
+        //
+        // `fetch_min` rather than `store`, for the same reason the other
+        // direction uses `fetch_max`: a length claim must only ever move the way
+        // the operation making it can justify.
+        self.inplace_end.fetch_min(len, Ordering::AcqRel);
+        // The old mapping still spans the discarded range; reading through it
+        // after the file shrank is a SIGBUS, not a short read.
+        self.update_memory_map();
+
+        Ok(())
+    }
+}
+
+impl LocalStorageProvider {
     /// [`StorageIO::commit_durable`], with whether staged appends are landed
     /// too. An immediate append commits only its own bytes and passes
     /// `false`: landing staged ones there would move them ahead of later
@@ -2222,83 +2317,13 @@ impl StorageIO for LocalStorageProvider {
     }
 
     async fn truncate(&self, len: u64) -> io::Result<()> {
-        let _registered = gated!(self, Site::Truncate, |e| return Err(e));
-        // Staged appends live past the current end, so they are exactly the
-        // bytes a truncation would drop. Land them first and let the caller see
-        // a length that accounts for them, rather than silently discarding
-        // writes someone has already been told succeeded.
-        let _ = self.flush_temp_to_main().await;
-
-        let current = self.load_file_len();
-        if len > current {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("truncate to {} would grow a {}-byte file", len, current),
-            ));
-        }
-        if len == current {
-            // Nothing to cut, but a claim past it is still false: an in-place
-            // write at the end whose commit failed raised `inplace_end` and
-            // left the file as it was, and the next in-place commit would
-            // otherwise publish that write's end as the length (see below).
-            self.inplace_end.fetch_min(len, Ordering::AcqRel);
-            return Ok(());
-        }
-
-        // Appends must not land past the new end while we shorten the file.
-        while self
-            .append_blocked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            yield_now().await;
-        }
-        struct Unblock<'a>(&'a AtomicBool);
-        impl Drop for Unblock<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        let _unblock = Unblock(&self.append_blocked);
-
-        // A fixed-record file's durable floor must never be above what it
-        // holds, or a torn tail after this would refuse the next open: lowered
-        // durably before the cut, and again after it, past any checkpoint that
-        // sampled the old length in between (see `crate::core::torn_tail`).
-        crate::core::wal::lower_floor_for(&self.location, Path::new(&self.file_str), len)?;
-        {
-            let file = self.write_file.write();
-            file.set_len(len)?;
-            let _synced = crate::core::sync_audit::note("file.data", Path::new(&self.file_str));
-            file.sync_all()?;
-        }
-        let _ = crate::core::wal::sync_parent_dir(Path::new(&self.file_str));
-        if let Err(e) =
-            crate::core::wal::lower_floor_for(&self.location, Path::new(&self.file_str), len)
-        {
-            log::error!("{}: could not lower its durable floor after a cut: {}", self.file_str, e);
-        }
-
-        self.file_len.store(len, Ordering::Release);
-
-        // `inplace_end` is a high-water claim about where in-place writes have
-        // reached, and `commit_durable` raises `file_len` to it. Truncation
-        // makes any claim past the new end false, so leaving it would have the
-        // *next* in-place commit restore the pre-truncation length: the provider
-        // then reports a file longer than it is, and `RowPointerIterator` walks
-        // records that do not exist. Measured — truncate to 1024 with a mark at
-        // 4096, and the next commit reported 4096 against 1024 bytes on disk.
-        //
-        // `fetch_min` rather than `store`, for the same reason the other
-        // direction uses `fetch_max`: a length claim must only ever move the way
-        // the operation making it can justify.
-        self.inplace_end.fetch_min(len, Ordering::AcqRel);
-        // The old mapping still spans the discarded range; reading through it
-        // after the file shrank is a SIGBUS, not a short read.
-        self.update_memory_map();
-
-        Ok(())
+        self.truncate_with(len, false).await
     }
+
+    async fn truncate_logged(&self, len: u64) -> io::Result<()> {
+        self.truncate_with(len, true).await
+    }
+
 
     async fn append_data(&self, buffer: &[u8], immediate: bool) {
         let _ = self.append_data_returning_offset(buffer, immediate).await;

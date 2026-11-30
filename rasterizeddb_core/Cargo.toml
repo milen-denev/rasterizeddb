@@ -24,6 +24,8 @@ lz4_flex = { version = "0.11", optional = true, default-features = false, featur
 # Ed25519 for signed cluster maps (sharding-plan.md B2); already in the tree
 # as rustls's crypto provider.
 aws-lc-rs = { version = "1.19", optional = true }
+# Wipes customer data keys (feature `tde`).
+zeroize = { version = "1", optional = true }
 # Per-shard Raft (sharding-plan.md B3): our own consensus core, no I/O.
 rasterizeddb_raft = { path = "../rasterizeddb_raft", version = "1.0.0", optional = true }
 # `AT TIME ZONE`: zone rules from the system's tz database
@@ -198,7 +200,7 @@ name = "kv_table_bench"
 required-features = ["kv_storage"]
 
 [features]
-default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt"]
+default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt"]
 enable_long_row = []
 
 # Sharding (docs/sharding-plan.md §4): a shard's ownership of level-0 block
@@ -365,6 +367,14 @@ mysql_wire = []
 # built the same way as `mysql_wire`.
 mssql_wire = []
 
+# Customer-held keys at rest (docs/customer-keys.md): a customer-controlled
+# database's directory is encrypted by the kernel (fscrypt, AES-256-XTS)
+# under its own data key, wrapped by a key-encryption key the customer holds
+# (`kms+https://` or `file:`), and what leaves for object storage is sealed
+# with AES-256-GCM. Dormant: nothing changes for a database without a key
+# record. Linux only at run time; elsewhere such a database is refused.
+tde = ["dep:aws-lc-rs", "dep:zeroize", "dep:webpki-roots"]
+
 # Snapshot + point-in-time backup to any S3-compatible object store.
 #
 # Off by default: it is the only feature that opens an outbound network
@@ -376,3 +386,9 @@ s3_backup = ["dep:zstd", "dep:webpki-roots", "storage_pools"]
 # feature it checks; that name is no feature of this crate.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("enterprise"))'] }
+
+[[example]]
+name = "tde_envelope_bench"
+# The backup envelope's AES-256-GCM (core::tde::envelope), against the zstd
+# pass a bundle already takes.
+required-features = ["tde", "s3_backup"]

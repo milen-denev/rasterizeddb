@@ -74,6 +74,15 @@ pub const ENCRYPTED_VALUES_V1: &str = "encrypted_values_v1";
 /// vault is installed.
 pub const VAULT_V1: &str = "vault_v1";
 
+/// The catalogue root holds a customer-controlled database
+/// (docs/customer-keys.md): a directory encrypted by the kernel under a key
+/// only its key record's provider unwraps (`core::tde`). Set in the root
+/// before the first such directory is made. A build without the `tde`
+/// feature could not read those databases, would not see them at all (their
+/// names are encrypted too), and could make a new database over one of their
+/// names, so it refuses the whole root.
+pub const CUSTOMER_KEYS_V1: &str = "customer_keys_v1";
+
 /// The flags a licensed crate may make known at run time, through
 /// [`register_licensed`]. Every other flag is decided by this build's
 /// features alone.
@@ -107,6 +116,7 @@ const DESCRIBED: &[(&str, &str)] = &[
     (LEDGER_V1, "ledger tables (the enterprise build, feature `ledger`)"),
     (ENCRYPTED_VALUES_V1, "encrypted columns (the enterprise build, feature `encryption`)"),
     (VAULT_V1, "secret vaults (the enterprise build, feature `vault`)"),
+    (CUSTOMER_KEYS_V1, "customer-controlled databases encrypted at rest (Cargo feature `tde`)"),
 ];
 
 /// The flags this build understands: those its features decide, and the
@@ -131,6 +141,9 @@ fn built_in() -> &'static [&'static str] {
         }
         if cfg!(feature = "sharding") {
             k.push(SHARD_V1);
+        }
+        if cfg!(feature = "tde") {
+            k.push(CUSTOMER_KEYS_V1);
         }
         k
     })

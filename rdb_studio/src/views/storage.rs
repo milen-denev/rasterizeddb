@@ -65,6 +65,9 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         );
     };
 
+    if snapshot.restricted {
+        return framed("STORAGE", None, crate::views::restricted());
+    }
     if !snapshot.supported {
         return framed(
             "STORAGE",
@@ -1079,7 +1082,13 @@ mod tests {
                     mirrored: false,
                 },
             ],
+            restricted: false,
         }
+    }
+
+    #[test]
+    fn the_page_renders_for_a_login_it_is_not_for() {
+        render(Some(StorageSnapshot { restricted: true, ..Default::default() }), Vec::new());
     }
 
     #[test]
@@ -1096,6 +1105,7 @@ mod tests {
                 locations: Vec::new(),
                 stores: Vec::new(),
                 placements: Vec::new(),
+                restricted: false,
             }),
             Vec::new(),
         );

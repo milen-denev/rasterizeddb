@@ -2047,12 +2047,24 @@ async fn shard_admin(database: &Arc<Database>, admin: &ShardAdmin) -> Result<Str
             for (lo, hi) in map.ranges_of(served.shard_id) {
                 crate::core::policy_hooks::placement().may_place(lo, hi, served.shard_id, &[])?;
             }
+            // The very map this shard serves, again: installed already. Two
+            // gateways making the same edit from the same map (one of them
+            // cannot learn the other's: the shard's old address is gone)
+            // send the same text at the same epoch; the second is not a
+            // conflict.
+            if map.epoch() == served.map.epoch() && map.digest() == served.map.digest() {
+                return Ok(format!("cluster map epoch {} installed", map.epoch()));
+            }
             if map.epoch() <= served.map.epoch() {
                 return Err(format!("the map is at epoch {}, this shard is already at {}", map.epoch(), served.map.epoch()));
             }
             let dir = database.location.clone().ok_or("the shard has no data directory")?;
             let dir = std::path::Path::new(&dir);
             start::check_epoch(dir, &map)?;
+            // The map itself before its epoch: a restart serves it (start::
+            // map_to_serve), not the older --cluster-map the epoch file would
+            // then refuse.
+            start::keep_installed(dir, &map, signature.as_deref())?;
             start::record_epoch(dir, map.epoch(), map.digest())?;
             ownership::adopt_map(map.ranges_of(served.shard_id), map.epoch())?;
             let epoch = map.epoch();

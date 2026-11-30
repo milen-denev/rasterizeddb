@@ -81,13 +81,38 @@ impl MapHolder {
     }
 
     fn persist(&self) {
-        if let Some(f) = &self.epoch_file {
-            let tmp = format!("{f}.tmp");
-            if std::fs::write(&tmp, format!("{}\n", self.epoch())).is_ok() {
-                let _ = std::fs::rename(&tmp, f);
-            }
+        if let Some(f) = &self.epoch_file
+            && let Err(e) = write_atomic(f, format!("{}\n", self.epoch()).as_bytes())
+        {
+            log::warn!("{f}: {e}");
         }
     }
+}
+
+/// Writes `bytes` to `path` so a crash leaves the old file or the new one,
+/// never a part of either: a temporary file of this process and write
+/// alone (two writers never share one), synced, renamed over `path`, and
+/// the directory synced so the rename itself survives a power loss.
+pub fn write_atomic(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = format!("{path}.tmp.{}.{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    let written = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return written;
+    }
+    #[cfg(unix)]
+    {
+        let dir = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// One cached route template.
@@ -139,6 +164,52 @@ impl SharedTemplates {
             if m.remove(text).is_some() {
                 self.count.fetch_sub(1, Ordering::Relaxed);
             }
+        }
+    }
+}
+
+/// The compression each shard's link is wanted at, where it differs from
+/// the gateway's `shard_compression` (on a dedicated shard, the customer's
+/// own setting). Each core's [`crate::core::Link`] compares [`epoch`]
+/// (one relaxed load) before a call, and asks its shard again
+/// (`Request::Compression`) when the level it wants moved: a change takes
+/// effect on every core's next call to that shard, without a reconnect.
+///
+/// [`epoch`]: LinkCompression::epoch
+#[derive(Default)]
+pub struct LinkCompression {
+    /// shard → zstd level, 0 for off.
+    levels: RwLock<HashMap<u32, i32>>,
+    epoch: AtomicU64,
+}
+
+impl LinkCompression {
+    /// Replaces every shard's setting (the store's table, read again).
+    pub fn set_all(&self, levels: HashMap<u32, i32>) {
+        let mut g = self.levels.write().unwrap_or_else(|e| e.into_inner());
+        if *g != levels {
+            *g = levels;
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Shard `shard`'s own setting (0: off), if it has one.
+    pub fn level(&self, shard: u32) -> Option<i32> {
+        self.levels.read().unwrap_or_else(|e| e.into_inner()).get(&shard).copied()
+    }
+
+    /// Raised by every change.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// The level `shard`'s link compresses at: its own setting, else
+    /// `default` (the gateway's `shard_compression`); `None` is off.
+    pub fn effective(&self, shard: u32, default: Option<i32>) -> Option<i32> {
+        match self.level(shard) {
+            Some(0) => None,
+            Some(l) => Some(l),
+            None => default,
         }
     }
 }
@@ -225,9 +296,11 @@ impl CancelRegistry {
 /// Client-facing TLS, when configured.
 #[cfg(feature = "tls")]
 pub struct ClientTls {
+    /// Takes the certificate from `cert` at each handshake.
     pub acceptor: tokio_rustls::TlsAcceptor,
-    /// `tls-server-end-point`: SHA-256 of the leaf certificate (G9).
-    pub end_point: [u8; 32],
+    /// The certificate in use, replaced when its files are renewed; the
+    /// native front end serves the same one.
+    pub cert: Arc<rastcp::tls::ReloadingCert>,
 }
 
 pub struct Shared {
@@ -261,5 +334,25 @@ impl Shared {
 
     pub fn note_schema_epoch(&self, e: u64) {
         self.schema_epoch.fetch_max(e, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn write_atomic_replaces_whole_and_leaves_no_temporary() {
+        let dir = std::env::temp_dir().join(format!("rdb-gw-write-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cluster.map");
+        let p = path.to_str().unwrap();
+        super::write_atomic(p, b"epoch 1\n").unwrap();
+        super::write_atomic(p, b"epoch 2\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"epoch 2\n");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("cluster.map")], "no temporary left behind");
+        // A write that cannot happen leaves the file as it was.
+        assert!(super::write_atomic(dir.join("missing/x").to_str().unwrap(), b"y").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"epoch 2\n");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

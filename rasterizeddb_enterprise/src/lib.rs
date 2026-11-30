@@ -10,11 +10,14 @@
 //! start-up, before the first session.
 
 #[cfg(feature = "segregation_policies")]
+pub mod admission;
 pub mod placement;
 #[cfg(feature = "tenant_isolation")]
 pub mod tenancy;
 #[cfg(feature = "tenant_isolation")]
 pub mod tenants;
+pub mod privacy;
+pub mod gate;
 
 #[cfg(feature = "ledger")]
 pub mod ledger;
@@ -47,6 +50,10 @@ pub fn install_always() -> Result<(), String> {
 pub fn install(path: &std::path::Path) -> Result<(), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let cfg = EnterpriseConfig::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Before the tenancy policy: its statement check and tenant statements
+    // read it.
+    let admission_file = cfg.admission_file.clone().or_else(|| cfg.tenants_file.as_ref().map(|t| t.with_extension("admission")));
+    admission::install(cfg.admission.clone(), admission_file)?;
     #[cfg(feature = "tenant_isolation")]
     if cfg.tenant_mode_strict {
         rasterizeddb_core::core::policy_hooks::install_tenancy(Box::new(tenancy::StrictTenancy::new(&cfg)?))?;

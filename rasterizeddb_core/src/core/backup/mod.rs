@@ -98,6 +98,9 @@ mod pitr_tests;
 mod upload_window_tests;
 pub mod restore;
 pub mod s3;
+pub mod standby;
+#[cfg(test)]
+mod standby_tests;
 /// An in-process S3 for tests; see its module docs.
 #[doc(hidden)]
 pub mod fake_s3;
@@ -142,6 +145,23 @@ const FLOORS_FILE: &str = "rasterized.wal.floors";
 /// restored, and a stale copy of it in the target directory would be replayed a
 /// second time on first open. `temp.db` is compaction scratch, and the instance
 /// id belongs to the database that made the backup, not the one restoring it.
+/// A customer-controlled database's backup key (docs/customer-keys.md §4).
+#[cfg(feature = "tde")]
+type SealKey = std::sync::Arc<zeroize::Zeroizing<[u8; 32]>>;
+#[cfg(not(feature = "tde"))]
+type SealKey = std::convert::Infallible;
+
+/// The database a snapshot entry's name belongs to: its first component, or
+/// `""` for the location's own files.
+fn database_of(name: &str) -> &str {
+    name.split_once('/').map(|(d, _)| d).unwrap_or("")
+}
+
+/// The prefix of the directories a mode switch stages and retires
+/// (`tde::switch`), never backed up: a copy in progress, of a database whose
+/// own directory is.
+const SWITCH_DIR_PREFIX: &str = ".tde-";
+
 const EXCLUDED: &[&str] = &[
     crate::core::wal::DEFAULT_WAL_NAME,
     // The durable floors name the source's files by inode; a restore's are
@@ -166,6 +186,12 @@ const EXCLUDED: &[&str] = &[
     // Branches' merge bases: closed copies of databases the snapshot already
     // holds, needed only by a merge on this host.
     ".rdb_branch_bases",
+    // A dropped database's log counters, kept for its name on this host.
+    ".rdb_stream_marks",
+    // Standby copies of another server's databases: that server's backup
+    // holds them, and until a promotion makes one a database here it is not
+    // this one's data. Every walk that skips this list skips them.
+    standby::STANDBY_DIR,
 ];
 
 /// Whether a file is left out of every snapshot: [`EXCLUDED`], and the
@@ -207,6 +233,9 @@ fn staging_copy(name: &str) -> bool {
 fn intent_file(name: &str) -> bool {
     name.starts_with("__") && name.ends_with(".intent")
 }
+
+/// How long after a `Replaced` fence the snapshot it calls for starts.
+pub static FENCE_SNAPSHOT_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
 
 /// S3 minimum for any part but the last.
 const MIN_PART_SIZE: usize = 5 * 1024 * 1024;
@@ -409,6 +438,12 @@ impl CopyGates {
     }
 }
 
+/// What a sealed log bundle is bound to: its database and its place in the
+/// stream, not its object key, whose prefix a standby reads under another.
+pub fn bundle_context(database: &str, sequence: u64, first_lsn: u64) -> String {
+    format!("{database}|bundle|{sequence:016x}|{first_lsn:016x}")
+}
+
 /// Whether a file is left out of a copy of a database's files: everything a
 /// snapshot leaves out, and the staged log segments.
 pub(crate) fn excluded_from_copy(name: &str) -> bool {
@@ -544,6 +579,24 @@ pub struct BackupService {
     /// pool file stopped parsing cannot be named, and its log kept staging
     /// past the ceiling that exists to protect the disk.
     attached: std::sync::Mutex<Vec<std::sync::Weak<crate::core::wal::Wal>>>,
+    /// The streams of databases the policy leaves out of backups
+    /// ([`crate::core::policy_hooks::backs_up`]), which this service
+    /// detached or never attached for that reason, and so re-attaches when
+    /// the policy takes them in again. Any other detached log stays detached:
+    /// `verify_log_is_archived` is what must notice it.
+    held_out: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// A snapshot asked for (a database came into the backup, or a fence
+    /// needs one past it), not yet taken: there is no restore point for it
+    /// until one is.
+    snapshot_wanted: AtomicBool,
+    /// A snapshot was asked for while one asked for earlier was due or
+    /// running ([`Self::snapshot_soon`]): that one may have begun its copy
+    /// before the reason for this one, so another follows it.
+    snapshot_again: AtomicBool,
+    /// The databases (directories created with `CREATE DATABASE`) the
+    /// policy took in at the last cut: one that joins asks for a snapshot,
+    /// whether or not its log is open yet. `None` until the first cut.
+    included: std::sync::Mutex<Option<std::collections::BTreeSet<String>>>,
     /// The last attempt of each operation and the next scheduled one, for
     /// `SHOW BACKUP STATUS`; see [`activity`].
     activity: activity::ActivityLog,
@@ -658,6 +711,10 @@ impl BackupService {
             shutting_down: AtomicBool::new(false).into(),
             archiving_suspended: AtomicBool::new(false).into(),
             attached: std::sync::Mutex::new(Vec::new()),
+            held_out: Default::default(),
+            snapshot_wanted: AtomicBool::new(false),
+            snapshot_again: AtomicBool::new(false),
+            included: Default::default(),
             activity: Default::default(),
             catalogue: std::sync::Mutex::new(state.clone()),
         });
@@ -685,6 +742,20 @@ impl BackupService {
         crate::core::wal::on_log_installed(move |dir, wal| {
             if let Some(service) = weak.upgrade() {
                 service.attach_new_log(dir, wal);
+            }
+        });
+        // A fence no replay crosses leaves every point after it unrestorable
+        // until a snapshot is taken past it, so one is taken now rather than
+        // at the next scheduled time, which may be a day away.
+        let weak = Arc::downgrade(&service);
+        crate::core::wal::on_fence(move |dir, kind, generation| {
+            if kind != crate::core::wal::FenceKind::Replaced {
+                return;
+            }
+            let Some(service) = weak.upgrade() else { return };
+            let root = crate::core::wal::dir_key(&service.location);
+            if let Some(stream) = stream_key(&root, &dir.to_string_lossy()) {
+                service.snapshot_after_fence(&stream, generation);
             }
         });
         if loaded {
@@ -920,6 +991,9 @@ impl BackupService {
             ));
         }
         streams.retain(|(key, _)| !clashing.contains(key));
+        // A database left out of backups is in no snapshot, no cut and no
+        // archive: as if it had no log here.
+        streams.retain(|(key, _)| stream_backed_up(key));
         (streams, problems)
     }
 
@@ -955,7 +1029,9 @@ impl BackupService {
                     {
                         continue;
                     }
-                    if entry.path().join(crate::core::storage::POOL_FILE).is_file() {
+                    if entry.path().join(crate::core::storage::POOL_FILE).is_file()
+                        && crate::core::policy_hooks::backs_up(&name)
+                    {
                         databases.push(entry.path());
                     }
                 }
@@ -1012,6 +1088,16 @@ impl BackupService {
     /// Points `wal`'s checkpoints at `key`'s staging directory, and remembers
     /// it for suspension.
     fn archive_log(&self, key: &str, wal: &Arc<crate::core::wal::Wal>) -> io::Result<()> {
+        // A customer-controlled database's cut segments are its rows: they
+        // wait in a directory encrypted under its key, or not at all.
+        #[cfg(feature = "tde")]
+        if !key.is_empty() && !key.starts_with(LOCATION_KEY_PREFIX) {
+            let dir = self.staging_dir_for(key);
+            std::fs::create_dir_all(self.staging_dir())?;
+            crate::core::tde::encrypt_dir(Path::new(&self.location), key, &dir).map_err(|e| {
+                io::Error::new(e.kind(), format!("the log of customer-controlled database \"{key}\" is not archived: {e}"))
+            })?;
+        }
         wal.set_archive_dir(Some(self.staging_dir_for(key)))?;
         let mut attached = self.attached.lock().unwrap_or_else(|e| e.into_inner());
         attached.retain(|w| w.strong_count() > 0);
@@ -1088,6 +1174,11 @@ impl BackupService {
                 }
             }
         };
+        if !stream_backed_up(&key) {
+            // Left out of backups: archived once the policy takes it in.
+            self.held_out.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+            return;
+        }
         if self.archiving_suspended.load(Ordering::Acquire) {
             // Staging is over its ceiling and nothing is being staged; the
             // resume path attaches every stream, this one included.
@@ -1142,6 +1233,52 @@ impl BackupService {
 
     pub fn staging_dir(&self) -> PathBuf {
         Path::new(&self.location).join(STAGING_DIR)
+    }
+
+    /// The backup key of `database` (a stream key: a top-level directory)
+    /// when it is customer-controlled, `None` for every other. `Err` when it
+    /// is one whose key this process does not hold: nothing of it may leave
+    /// in the clear, so the caller leaves it out.
+    fn customer_key(&self, database: &str) -> io::Result<Option<SealKey>> {
+        #[cfg(feature = "tde")]
+        {
+            if database.is_empty() || database.starts_with(LOCATION_KEY_PREFIX) {
+                return Ok(None);
+            }
+            let root = Path::new(&self.location);
+            if !crate::core::tde::is_customer_controlled(root, database) {
+                return Ok(None);
+            }
+            crate::core::tde::backup_key_for(root, database)
+                .map(Some)
+                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))
+        }
+        #[cfg(not(feature = "tde"))]
+        {
+            let _ = database;
+            Ok(None)
+        }
+    }
+
+    /// `names` as the catalogue records them: a customer-controlled
+    /// database's become one sealed list ([`manifest::SEALED_NAMES_PREFIX`]).
+    fn seal_names(&self, names: Vec<String>) -> io::Result<Vec<String>> {
+        let mut out = Vec::with_capacity(names.len());
+        let mut sealed: std::collections::BTreeMap<String, (SealKey, Vec<String>)> = Default::default();
+        for name in names {
+            let database = database_of(&name).to_string();
+            match self.customer_key(&database)? {
+                Some(key) => sealed.entry(database).or_insert_with(|| (key, Vec::new())).1.push(name),
+                None => out.push(name),
+            }
+        }
+        #[cfg(feature = "tde")]
+        for (database, (key, names)) in sealed {
+            out.push(manifest::seal_names(&database, &names, &key)?);
+        }
+        #[cfg(not(feature = "tde"))]
+        let _ = sealed;
+        Ok(out)
     }
 
     /// Where one log's cut segments wait.
@@ -1395,6 +1532,26 @@ impl BackupService {
             }
         }
 
+        // Read under the relocation gate this copy still holds, which a
+        // generation only changes under: the one each copied directory
+        // carries in its own file.
+        let generations: Vec<manifest::DbGeneration> = windows
+            .iter()
+            .filter(|w| !w.database.starts_with(LOCATION_KEY_PREFIX))
+            .filter_map(|w| {
+                let dir = if w.database.is_empty() {
+                    PathBuf::from(&self.location)
+                } else {
+                    Path::new(&self.location).join(&w.database)
+                };
+                crate::core::database::generation::read(&dir).map(|generation| manifest::DbGeneration {
+                    database: w.database.clone(),
+                    generation,
+                })
+            })
+            .collect();
+        let file_count = names.len() as u32;
+        let names = self.seal_names(names)?;
         let entry = SnapshotEntry {
             id: id.clone(),
             sequence: self.manifest.lock().await.next_snapshot_sequence(),
@@ -1407,7 +1564,7 @@ impl BackupService {
             windows,
             compressed_bytes: compressed,
             uncompressed_bytes: uncompressed,
-            file_count: names.len() as u32,
+            file_count,
             compression_level: self.config.snapshot_level,
             files: names,
             objects,
@@ -1421,6 +1578,7 @@ impl BackupService {
             cold_tables: cold.tables.clone(),
             cold_copied_at: cold.copied_at,
             uncovered: cold.uncovered.clone(),
+            generations,
         };
 
         // Released before the archive flush: that is network work and holding
@@ -1717,6 +1875,25 @@ impl BackupService {
                     if EXCLUDED.contains(&name.as_str()) {
                         continue;
                     }
+                    // A database left out of backups (sold per database):
+                    // its directory is not copied.
+                    if prefix.is_empty() && !crate::core::policy_hooks::backs_up(&name) {
+                        continue;
+                    }
+                    // A mode switch's copy in progress.
+                    if prefix.is_empty() && name.starts_with(SWITCH_DIR_PREFIX) {
+                        continue;
+                    }
+                    // A customer-controlled database whose key is not held
+                    // cannot be read, and is not sealed: left out, and said.
+                    #[cfg(feature = "tde")]
+                    if prefix.is_empty()
+                        && crate::core::tde::is_customer_controlled(dir, &name)
+                        && let Err(e) = crate::core::tde::backup_key_for(dir, &name)
+                    {
+                        warn!("Snapshot leaves out customer-controlled database \"{name}\": {e}");
+                        continue;
+                    }
                     let nested = format!("{}{}/", prefix, name);
                     walk(&entry.path(), &nested, files)?;
                     continue;
@@ -1783,7 +1960,23 @@ impl BackupService {
         let level = self.config.snapshot_level;
         let threads = self.compression_threads();
         let long_range = self.config.long_range;
-        let owned: Vec<(String, PathBuf)> = files.to_vec();
+        // Each file of a customer-controlled database is sealed under its
+        // key, as `<db>/~sealed-<n>` (archive::add_sealed_file).
+        let mut sealed_count: HashMap<String, usize> = HashMap::new();
+        let mut owned: Vec<(String, PathBuf, Option<(String, SealKey)>)> = Vec::with_capacity(files.len());
+        for (name, path) in files {
+            let database = database_of(name);
+            let seal = match self.customer_key(database)? {
+                Some(key) => {
+                    let n = sealed_count.entry(database.to_string()).or_insert(0);
+                    let sealed_name = archive::sealed_entry_name(database, *n);
+                    *n += 1;
+                    Some((sealed_name, key))
+                }
+                None => None,
+            };
+            owned.push((name.clone(), path.clone(), seal));
+        }
         let dropped = dropped.clone();
 
         let producer = tokio::task::spawn_blocking(move || -> io::Result<u64> {
@@ -1792,7 +1985,20 @@ impl BackupService {
 
             let mut writer = archive::ArchiveWriter::new(&mut encoder, owned.len() as u32)?;
             let mut total = 0u64;
-            for (name, path) in &owned {
+            for (name, path, seal) in &owned {
+                #[cfg(feature = "tde")]
+                if let Some((sealed_name, key)) = seal {
+                    match std::fs::File::open(path) {
+                        Ok(file) => total += writer.add_sealed_file(sealed_name, name, file, key)?,
+                        Err(e) => {
+                            dropped.leave_out(path, e)?;
+                            writer.add_sealed_reader(sealed_name, name, 0, io::empty(), key)?;
+                        }
+                    }
+                    continue;
+                }
+                #[cfg(not(feature = "tde"))]
+                let _ = seal;
                 match std::fs::File::open(path) {
                     Ok(file) => total += writer.add_open_file(name, file)?,
                     Err(e) => {
@@ -1856,7 +2062,10 @@ impl BackupService {
                     continue;
                 }
             };
-            if len < self.config.incremental_min_bytes {
+            // A customer-controlled database's files go into the archive,
+            // sealed: an object of its own would name it in the catalogue and
+            // record a hash of its plaintext.
+            if len < self.config.incremental_min_bytes || self.customer_key(database_of(name))?.is_some() {
                 archived.push((name.clone(), path.clone()));
                 continue;
             }
@@ -2169,7 +2378,154 @@ impl BackupService {
     /// commits never uploaded. A restore from it came back without them (CI,
     /// 2026-11-22: 10 rows of 20, the 10 committed just before `BACKUP WAL`,
     /// while an automatic checkpoint that began before them was running).
+    /// Follows the policy's choice of databases: detaches the log of one
+    /// it now leaves out, and attaches again one it now takes in, asking for
+    /// a snapshot so that database has a restore point (it was in none).
+    /// Runs before every cut, so a change is in force within one log
+    /// interval.
+    fn apply_inclusion(self: &Arc<Self>) {
+        let root = crate::core::wal::dir_key(&self.location);
+        let suspended = self.archiving_suspended.load(Ordering::Acquire);
+        let mut came_in = Vec::new();
+        {
+            let mut held = self.held_out.lock().unwrap_or_else(|e| e.into_inner());
+            for (dir, wal) in crate::core::wal::registered() {
+                let Some(key) = stream_key(&root, &dir) else { continue };
+                if key.is_empty() {
+                    continue;
+                }
+                if !stream_backed_up(&key) {
+                    if wal.is_archiving() {
+                        if let Err(e) = wal.set_archive_dir(None) {
+                            error!("Could not stop archiving the log of database {key}: {e}");
+                            continue;
+                        }
+                        info!("Database {key} is left out of backups from now on");
+                    }
+                    held.insert(key);
+                } else if held.contains(&key) && !suspended {
+                    match self.archive_log(&key, &wal) {
+                        Ok(()) => {
+                            held.remove(&key);
+                            came_in.push(key);
+                        }
+                        Err(e) => error!("Could not archive the log of database {key}: {e}"),
+                    }
+                }
+            }
+        }
+        // By directory, not by log: a database not opened since the start
+        // has no log registered, and its files are still what the snapshot
+        // copies. The first pass only records the set: the scheduler's
+        // snapshot at start covers what was in then.
+        let now_in: std::collections::BTreeSet<String> = std::fs::read_dir(&self.location)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.path().join(crate::core::storage::POOL_FILE).is_file())
+                    .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                    .filter(|name| !EXCLUDED.contains(&name.as_str()) && crate::core::policy_hooks::backs_up(name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        {
+            let mut last = self.included.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(before) = last.as_ref() {
+                for name in now_in.difference(before) {
+                    if !came_in.contains(name) {
+                        came_in.push(name.clone());
+                    }
+                }
+            }
+            *last = Some(now_in);
+        }
+        if !came_in.is_empty() {
+            self.snapshot_soon(
+                0,
+                &format!("Database(s) {} taken into backups: a snapshot is due now", came_in.join(", ")),
+            );
+        }
+    }
+
+    /// A snapshot shortly, `delay_ms` from now, retried a few times if it
+    /// fails. One at a time: asked for again while one is due, the one due
+    /// covers it — unless it has already begun its copy, which then may not
+    /// hold what this request is for (a database promoted, created or
+    /// fenced after its first listing), so one more is taken after it. That
+    /// follow-up used to be dropped: the request was folded into a snapshot
+    /// whose copy predated it, and nothing past it was snapshotted until the
+    /// schedule came round.
+    fn snapshot_soon(self: &Arc<Self>, delay_ms: u64, why: &str) {
+        if self.snapshot_wanted.swap(true, Ordering::AcqRel) {
+            self.snapshot_again.store(true, Ordering::Release);
+            return;
+        }
+        info!("{why}");
+        let service = self.clone();
+        tokio::spawn(async move {
+            loop {
+                // Cleared before the wait, so a request from here on — the
+                // copy has not begun — is one this snapshot covers or one
+                // that asks for the next.
+                service.snapshot_again.store(false, Ordering::Release);
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                let mut wait = Duration::from_secs(5);
+                for attempt in 1..=5 {
+                    match service.snapshot_now().await {
+                        Ok(_) => break,
+                        Err(e) => {
+                            error!("A snapshot that was due failed (attempt {attempt}): {e}");
+                            tokio::time::sleep(wait).await;
+                            wait *= 2;
+                        }
+                    }
+                }
+                if service.snapshot_again.load(Ordering::Acquire) {
+                    info!("Asked for again while it was being taken: another snapshot is due now");
+                    continue;
+                }
+                service.snapshot_wanted.store(false, Ordering::Release);
+                // A request between the load and the store found the flag
+                // still set and only marked itself: taken here, unless it
+                // was the one to start the next loop.
+                if !service.snapshot_again.load(Ordering::Acquire)
+                    || service.snapshot_wanted.swap(true, Ordering::AcqRel)
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Takes a snapshot shortly, after a `Replaced` fence in `stream`: until
+    /// one is taken, a restore to any point past the fence is refused
+    /// (`Manifest::blocking_fence`) and a standby waits for it. One at a time,
+    /// and one more after a copy a fence came too late for
+    /// ([`Self::snapshot_soon`]).
+    fn snapshot_after_fence(self: &Arc<Self>, stream: &str, generation: &str) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            warn!(
+                "generation {generation} of {stream:?} needs a snapshot and none could be scheduled \
+                 here; the next scheduled one covers it"
+            );
+            return;
+        }
+        // A moment for the statement that fenced to finish, so the snapshot
+        // holds what it did, not the middle of it.
+        self.snapshot_soon(
+            FENCE_SNAPSHOT_DELAY_MS.load(Ordering::Relaxed),
+            &format!(
+                "A change the log does not describe started generation {generation} of {}: a snapshot \
+                 is due now",
+                if stream.is_empty() { "the default database" } else { stream }
+            ),
+        );
+    }
+
     async fn cut_all_logs(self: &Arc<Self>, insist: Option<Duration>) -> io::Result<()> {
+        self.apply_inclusion();
         let (streams, mut failed) = self.log_streams_checked();
         self.attach_unattached(&streams);
         for (key, wal) in streams {
@@ -2295,6 +2651,15 @@ impl BackupService {
         // a crash before the next flush loses them from every restore.
         let uploaded: io::Result<()> = async {
             for (database, paths) in staged {
+                // A customer-controlled database's bundles go up sealed, or
+                // stay staged until its key is held again.
+                let seal = match self.customer_key(&database) {
+                    Ok(seal) => seal,
+                    Err(e) => {
+                        warn!("The staged log of \"{database}\" stays staged: {e}");
+                        continue;
+                    }
+                };
                 for group in group_by_size(&paths, self.config.wal_bundle_bytes)? {
                     // Opened first and sized from the handles, so the body is
                     // allocated once at its final size rather than regrown per
@@ -2313,6 +2678,7 @@ impl BackupService {
                     }
 
                     let (first_lsn, last_lsn, commits) = crate::core::wal::scan_commit_range(&body);
+                    let fences = crate::core::wal::scan_fences(&body);
                     let uncompressed = body.len() as u64;
                     let files = self.file_names_in(&database, &body);
 
@@ -2334,16 +2700,45 @@ impl BackupService {
                     .await
                     .map_err(|e| io::Error::other(format!("segment compressor panicked: {e}")))??;
 
+                    #[cfg(feature = "tde")]
+                    let (compressed, files) = match &seal {
+                        Some(seal_key) => (
+                            crate::core::tde::envelope::seal(
+                                seal_key,
+                                crate::core::tde::envelope::Kind::LogBundle,
+                                &bundle_context(&database, sequence, first_lsn),
+                                &compressed,
+                            )?,
+                            vec![manifest::seal_names(&database, &files, seal_key)?],
+                        ),
+                        None => (compressed, files),
+                    };
+                    #[cfg(not(feature = "tde"))]
+                    let _ = &seal;
                     let compressed_bytes = compressed.len() as u64;
                     self.client.put_object(&key, &compressed).await?;
 
                     {
                         let mut manifest = self.manifest.lock().await;
+                        let archived_at = timeutil::now_unix();
+                        // Recorded with the bundle, in the same catalogue
+                        // write, so no restore is planned from one without
+                        // the other.
+                        for (kind, generation, lsn) in &fences {
+                            manifest.fences.push(manifest::ArchivedFence {
+                                database: database.clone(),
+                                segment_sequence: sequence,
+                                archived_at,
+                                kind: kind.as_str().to_string(),
+                                generation: generation.clone(),
+                                lsn: *lsn,
+                            });
+                        }
                         manifest.record_segment(SegmentEntry {
                             sequence,
                             database: database.clone(),
                             key,
-                            archived_at: timeutil::now_unix(),
+                            archived_at,
                             first_lsn,
                             last_lsn,
                             compressed_bytes,
@@ -2638,6 +3033,10 @@ impl BackupService {
             }
             manifest.snapshots = plan.snapshots;
             manifest.segments = plan.segments;
+            // A fence goes with the bundle it is in: one whose bundle no
+            // survivor replays is behind every snapshot kept.
+            let kept: std::collections::HashSet<u64> = manifest.segments.iter().map(|s| s.sequence).collect();
+            manifest.fences.retain(|f| kept.contains(&f.segment_sequence));
             plan.doomed
         };
 
@@ -2751,6 +3150,28 @@ impl BackupService {
 
     /// The schedules themselves, once the catalogue is loaded.
     fn spawn_schedules(self: &Arc<Self>) {
+        // A database whose generation no snapshot copied — one fenced before
+        // this service was up to see it, such as every database's first open
+        // after the upgrade that added generations — has no restore point
+        // past its fence until a snapshot is taken.
+        let uncovered = {
+            let manifest = self.manifest.try_lock().ok().map(|m| m.snapshots_newest_first().first().map(|s| (*s).clone()));
+            let newest = manifest.flatten();
+            self.log_streams()
+                .into_iter()
+                .filter(|(key, _)| !key.starts_with(LOCATION_KEY_PREFIX))
+                .find_map(|(key, _)| {
+                    let dir = if key.is_empty() { PathBuf::from(&self.location) } else { Path::new(&self.location).join(&key) };
+                    let current = crate::core::database::generation::read(&dir)?;
+                    // With no snapshot at all, the base one is due at once anyway.
+                    let newest = newest.as_ref()?;
+                    let copied = newest.generation_of(&key).map(str::to_string);
+                    (copied.as_deref() != Some(current.as_str())).then_some((key, current))
+                })
+        };
+        if let Some((stream, generation)) = uncovered {
+            self.snapshot_after_fence(&stream, &generation);
+        }
         if self.config.wal_flush_secs > 0 {
             let service = self.clone();
             let interval = Duration::from_secs(service.config.wal_flush_secs);
@@ -3209,6 +3630,20 @@ pub(crate) mod upload_hooks {
 /// inside it, and `None` for a directory that is not under it — including the
 /// sibling trap, where `/var/lib/rasterizeddb2` starts with the same characters
 /// as `/var/lib/rasterizeddb` but is a different installation.
+/// Whether the stream `key` names belongs to a database the policy takes
+/// into backups: the one at the location itself and storage locations
+/// (each held by a database, filtered where it is read) always are; a
+/// database created with `CREATE DATABASE` is when
+/// [`crate::core::policy_hooks::backs_up`] says so of its name, the key's
+/// first segment.
+fn stream_backed_up(key: &str) -> bool {
+    if key.is_empty() || key.starts_with(LOCATION_KEY_PREFIX) {
+        return true;
+    }
+    let database = key.split('/').next().unwrap_or(key);
+    crate::core::policy_hooks::backs_up(database)
+}
+
 fn stream_key(root: &str, dir: &str) -> Option<String> {
     let dir = crate::core::wal::dir_key(dir);
     if dir == root {
@@ -4040,6 +4475,10 @@ mod tests {
             shutting_down: CacheGuard::new(AtomicBool::new(false)),
             archiving_suspended: CacheGuard::new(AtomicBool::new(false)),
             attached: std::sync::Mutex::new(Vec::new()),
+            held_out: Default::default(),
+            snapshot_wanted: AtomicBool::new(false),
+            snapshot_again: AtomicBool::new(false),
+            included: Default::default(),
             activity: Default::default(),
             catalogue: std::sync::Mutex::new(CatalogueState::Loaded),
         });
@@ -4109,6 +4548,10 @@ mod tests {
             shutting_down: CacheGuard::new(AtomicBool::new(false)),
             archiving_suspended: CacheGuard::new(AtomicBool::new(false)),
             attached: std::sync::Mutex::new(Vec::new()),
+            held_out: Default::default(),
+            snapshot_wanted: AtomicBool::new(false),
+            snapshot_again: AtomicBool::new(false),
+            included: Default::default(),
             activity: Default::default(),
             catalogue: std::sync::Mutex::new(CatalogueState::Loaded),
         })
