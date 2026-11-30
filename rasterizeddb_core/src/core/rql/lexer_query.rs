@@ -1370,7 +1370,7 @@ pub(crate) fn determines_its_relation(
     field: &SchemaField,
     schema: &SmallVec<[SchemaField; 20]>,
 ) -> bool {
-    field.is_unique
+    (field.is_unique || field.determines_row)
         && !field.is_deleted
         && crate::core::rql::nullable::flag_field(&field.name, schema).is_none()
 }
@@ -3855,6 +3855,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "name".to_string(),
@@ -3868,6 +3869,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "age".to_string(),
@@ -3881,6 +3883,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "email".to_string(),
@@ -3894,6 +3897,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
         ]
     }

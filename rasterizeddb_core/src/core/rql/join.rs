@@ -4432,8 +4432,35 @@ pub fn plan(
     // fold needs is added to `items` in time to be fetched.
     let mut expr_arguments: Vec<String> = Vec::new();
     let mut deferred_computed: Vec<(usize, String)> = Vec::new();
+    // `p.*` in a grouped join (WordPress: `SELECT wp_posts.* … GROUP BY
+    // wp_posts.ID`): the relation's columns, each then an item the fold reads
+    // like any other (and allowed when grouped by the relation's key). It was
+    // read as an expression, "'*' has no right operand".
+    let expanded_select: String;
+    let select_for_fold = if group_by_clause.is_some()
+        && split_top_level_commas(select_list).iter().any(|i| i.trim().ends_with(".*"))
+    {
+        let mut parts: Vec<String> = Vec::new();
+        for raw in split_top_level_commas(select_list) {
+            let item = raw.trim();
+            match (item.strip_suffix(".*"), star_relations(item)) {
+                (Some(qualifier), Some(rels)) => {
+                    for rel in rels? {
+                        for f in crate::core::rql::nullable::visible_fields(&schemas[rel]) {
+                            parts.push(format!("{}.{}", qualifier.trim(), crate::sqlcompat::quote_ident(&f.name)));
+                        }
+                    }
+                }
+                _ => parts.push(item.to_string()),
+            }
+        }
+        expanded_select = parts.join(", ");
+        expanded_select.as_str()
+    } else {
+        select_list
+    };
     let mut aggregate = build_aggregate_stage(
-        select_list,
+        select_for_fold,
         group_by_clause,
         having_clause,
         &order_by,

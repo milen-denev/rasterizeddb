@@ -146,6 +146,13 @@ pub struct SchemaField {
     /// read through [`SchemaField::text_typmod`]. A `timestamp(p)`-style
     /// precision is carried here too.
     pub typmod_packed: Option<crate::core::rql::type_modifier::PackedTypmod>,
+    /// The column alone is a key of the table: a single-column PRIMARY KEY
+    /// or UNIQUE declared at table level (`PRIMARY KEY (ID)`, as WordPress
+    /// and every MySQL dump write it), which goes to the key sidecar and so
+    /// leaves `is_unique` (the per-column constraint) unset. In memory only,
+    /// for the planner: grouped by it, a query may select the table's other
+    /// columns, as PostgreSQL and MySQL allow ([`TableSchema::refresh_key_marks`]).
+    pub determines_row: bool,
 }
 
 impl SchemaField {
@@ -192,6 +199,7 @@ impl SchemaField {
             is_unique,
             scale: None,
             typmod_packed: None,
+            determines_row: false,
             is_deleted: false,
         }
     }
@@ -319,6 +327,7 @@ impl SchemaField {
             // from the type-modifier sidecar once every field has been read.
             scale: None,
             typmod_packed: None,
+            determines_row: false,
         })
     }
 
@@ -668,6 +677,23 @@ pub struct TableSchema {
 
 
 impl TableSchema {
+    /// Marks [`SchemaField::determines_row`] on each column that alone is a
+    /// whole (not partial) unique key of the table, and clears it on the
+    /// rest. Called wherever the keys are read or changed; a mark left stale
+    /// by a dropped key only makes a grouped query group by more columns
+    /// (dependent columns join the group key, never assumed constant).
+    pub fn refresh_key_marks(&mut self) {
+        let keys: Vec<String> = self
+            .unique_keys
+            .iter()
+            .filter(|k| !k.is_deleted && k.predicate.is_none() && k.columns.len() == 1)
+            .map(|k| k.columns[0].clone())
+            .collect();
+        for field in self.fields.iter_mut() {
+            field.determines_row = keys.iter().any(|c| c.eq_ignore_ascii_case(&field.name));
+        }
+    }
+
     pub fn new(name: String, is_immutable: bool) -> Self {
         TableSchema {
             name,
@@ -790,6 +816,7 @@ impl TableSchema {
         table_schema.path_indexes = crate::core::rql::path_index::load(schema_io.clone()).await;
         table_schema.secondary_indexes = crate::core::index::decl::load(schema_io.clone()).await;
         table_schema.unique_keys = crate::core::rql::unique_key::load(schema_io.clone()).await;
+        table_schema.refresh_key_marks();
         table_schema.type_modifiers =
             crate::core::rql::type_modifier::load(schema_io.clone()).await;
         // Copied onto the fields, because the planner is handed the schema and
@@ -1447,12 +1474,15 @@ mod tests {
     /// of that empty slots, since almost no table declares any of them. 1408
     /// before the 16-byte incarnation; 1744 since each of the twenty inline
     /// fields carries its declared text length (`SchemaField::text_typmod`, 8
-    /// bytes) and `DbType` grew to 4 bytes for `BPCHAR`'s length.
+    /// bytes) and `DbType` grew to 4 bytes for `BPCHAR`'s length. 1824 since
+    /// a field knows it is a table-level single-column key
+    /// (`SchemaField::determines_row`): the field was exactly 64 bytes, and
+    /// one more flag pads it to 72.
     #[test]
     fn table_schema_stays_small() {
         let size = std::mem::size_of::<TableSchema>();
-        assert!(size <= 1744, "TableSchema grew to {size} bytes");
-        assert!(std::mem::size_of::<SchemaField>() <= 64, "SchemaField grew");
+        assert!(size <= 1824, "TableSchema grew to {size} bytes");
+        assert!(std::mem::size_of::<SchemaField>() <= 72, "SchemaField grew");
     }
     use crate::core::{db_type::DbType, storage_providers::file_sync::LocalStorageProvider};
     use std::{fs, io, path::Path};

@@ -5471,6 +5471,7 @@ async fn write_schema_sidecars(
         }
         schema.unique_keys.push(key.clone());
     }
+    schema.refresh_key_marks();
 
     for entry in &ct.type_modifiers {
         if let Err(e) =

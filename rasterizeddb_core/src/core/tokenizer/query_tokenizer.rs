@@ -1660,6 +1660,7 @@ mod tests {
             is_unique: false,
             scale: None,
             typmod_packed: None,
+            determines_row: false,
         });
         schema.push(SchemaField {
             name: "field2".to_string(),
@@ -1673,6 +1674,7 @@ mod tests {
             is_unique: false,
             scale: None,
             typmod_packed: None,
+            determines_row: false,
         });
         let tokens = tokenize("field1 + field2", &schema);
         assert_eq!(tokens.len(), 3);

@@ -275,3 +275,25 @@ async fn a_column_named_default_and_a_regnamespace_literal() {
         ["project_board"]
     );
 }
+
+/// Grouped by a table-level single-column PRIMARY KEY (`PRIMARY KEY (id)`,
+/// as WordPress writes every table), the table's other columns may be
+/// selected and ordered by, as with a column-level one; over a join too.
+#[tokio::test(flavor = "multi_thread")]
+async fn grouped_by_a_table_level_key_selects_the_other_columns() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE p (id bigint NOT NULL, d int, t text, PRIMARY KEY (id))").await;
+    rows(&c, "CREATE TABLE m (mid bigint NOT NULL, pid bigint NOT NULL, k text, PRIMARY KEY (mid))").await;
+    rows(&c, "INSERT INTO p VALUES (1, 20, 'a'), (2, 10, 'b')").await;
+    rows(&c, "INSERT INTO m VALUES (1, 1, 'x'), (2, 1, 'y'), (3, 2, 'x')").await;
+    assert_eq!(rows(&c, "SELECT t FROM p GROUP BY id ORDER BY d").await, ["b", "a"]);
+    assert_eq!(rows(&c, "SELECT id FROM p GROUP BY id ORDER BY d DESC").await, ["1", "2"]);
+    assert_eq!(rows(&c, "SELECT p.* FROM p JOIN m ON p.id = m.pid GROUP BY p.id ORDER BY p.d DESC").await, ["1|20|a", "2|10|b"]);
+    assert_eq!(rows(&c, "SELECT p.id FROM p JOIN m ON p.id = m.pid WHERE m.k = 'x' GROUP BY p.id ORDER BY p.d DESC").await, ["1", "2"]);
+    assert_eq!(rows(&c, "SELECT p.*, count(*) AS n FROM p JOIN m ON p.id = m.pid GROUP BY p.id ORDER BY n DESC").await, ["1|20|a|2", "2|10|b|1"]);
+    // A column that is no key still has to be grouped.
+    let e = c.simple_query("SELECT t FROM p GROUP BY d").await.unwrap_err();
+    let message = e.as_db_error().map(|d| d.message().to_string()).unwrap_or_default();
+    assert!(message.contains("GROUP BY"), "{message}");
+}
