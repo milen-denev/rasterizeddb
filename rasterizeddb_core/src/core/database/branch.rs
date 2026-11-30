@@ -108,6 +108,12 @@ pub struct BranchMeta {
     /// branch made again (or reset) never takes an old one's.
     #[serde(default)]
     pub id: String,
+    /// How many statements at the head of the branch's DDL log a merge has
+    /// already replayed into the parent. Kept here, in the one file a merge
+    /// rewrites atomically, rather than by trimming the log: a crash between
+    /// moving the base forward and trimming would have replayed them again.
+    #[serde(default)]
+    pub ddl_merged: usize,
 }
 
 impl BranchMeta {
@@ -130,10 +136,7 @@ impl BranchMeta {
         let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
         let temp = dir.join(format!("{META_FILE}.tmp"));
         std::fs::write(&temp, text.as_bytes())?;
-        let _ = crate::core::sync_path::sync_file(&temp);
-        std::fs::rename(&temp, dir.join(META_FILE))?;
-        let _ = crate::core::wal::sync_parent_dir(&dir.join(META_FILE));
-        Ok(())
+        crate::core::sync_path::replace_durably("branch.meta", &temp, &dir.join(META_FILE))
     }
 }
 
@@ -1291,6 +1294,7 @@ impl DatabaseCatalog {
             base_generation,
             via: Vec::new(),
             id: fresh_id(name),
+            ddl_merged: 0,
         };
         if options.with_base {
             self.write_base(name, staging, final_dir, base_generation)
@@ -1622,7 +1626,12 @@ impl DatabaseCatalog {
             parent: parent.clone(),
             branch: name.to_string(),
             step: 0,
-            parent_meta: BranchMeta::read(&parent_dir),
+            // Both DDL logs are removed by the swap, so nothing of either
+            // has been merged.
+            parent_meta: BranchMeta::read(&parent_dir).map(|mut m| {
+                m.ddl_merged = 0;
+                m
+            }),
             // The old parent becomes a branch of the new one, which `DROP
             // BRANCH` removes once it is not wanted.
             branch_meta: BranchMeta {
@@ -1637,6 +1646,7 @@ impl DatabaseCatalog {
                 base_generation: 0,
                 via: Vec::new(),
                 id: fresh_id(name),
+                ddl_merged: 0,
             },
         };
         let swapped = intent
@@ -1728,8 +1738,8 @@ impl DatabaseCatalog {
         let old = meta.base_generation;
         meta.base_generation = generation;
         meta.merged_at = Some(now_unix());
+        meta.ddl_merged += ddl_replayed;
         meta.write(&dir).map_err(|e| e.to_string())?;
-        trim_ddl(&dir, ddl_replayed).map_err(|e| e.to_string())?;
         if let Some((_, open)) = self.bases.insert(name.to_string(), (generation, database)) {
             drop(open);
         }
@@ -1785,11 +1795,15 @@ impl DatabaseCatalog {
         Ok(database)
     }
 
-    /// The schema changes recorded on `name` since its base.
-    pub fn branch_ddl(&self, name: &str) -> Vec<String> {
-        self.directory_of(name)
-            .map(|dir| read_ddl(&dir))
-            .unwrap_or_default()
+    /// The schema changes recorded on `name` since its base. An error when
+    /// the log is damaged: a merge that replayed only the lines it could read
+    /// would merge rows into a schema they were not written for.
+    pub fn branch_ddl(&self, name: &str) -> Result<Vec<String>, String> {
+        let Some(dir) = self.directory_of(name) else {
+            return Ok(Vec::new());
+        };
+        let skip = BranchMeta::read(&dir).map_or(0, |m| m.ddl_merged);
+        Ok(read_ddl(&dir)?.into_iter().skip(skip).collect())
     }
 }
 
@@ -1900,8 +1914,15 @@ fn append_ddl(dir: &Path, statements: &[String]) {
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .read(true)
             .open(&path)?;
         let mut text = String::new();
+        // A torn earlier append left a line with no end: start on a new one,
+        // so the fragment stays a damaged line of its own (which a merge
+        // refuses) instead of swallowing this record.
+        if ends_without_newline(&file)? {
+            text.push('\n');
+        }
         for s in statements {
             text.push_str(&serde_json::to_string(s).map_err(io::Error::other)?);
             text.push('\n');
@@ -1920,31 +1941,47 @@ fn append_ddl(dir: &Path, statements: &[String]) {
     }
 }
 
-fn read_ddl(dir: &Path) -> Vec<String> {
-    std::fs::read_to_string(dir.join(DDL_FILE))
-        .map(|text| {
-            text.lines()
-                .filter(|l| !l.trim().is_empty())
-                .filter_map(|l| serde_json::from_str::<String>(l).ok())
-                .collect()
-        })
-        .unwrap_or_default()
+/// Every statement in the DDL log in `dir`, oldest first. A line that does
+/// not parse is an error, never skipped: it is a schema change the log lost
+/// (a torn append, or damage), and a merge without it would be wrong.
+fn ends_without_newline(file: &std::fs::File) -> io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(false);
+    }
+    let mut f = file;
+    f.seek(SeekFrom::Start(len - 1))?;
+    let mut last = [0u8; 1];
+    f.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
 }
 
-/// Drops the first `n` statements of the log in `dir`.
-fn trim_ddl(dir: &Path, n: usize) -> io::Result<()> {
-    if n == 0 {
-        return Ok(());
+fn read_ddl(dir: &Path) -> Result<Vec<String>, String> {
+    let path = dir.join(DDL_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<String>(line) {
+            Ok(s) => out.push(s),
+            Err(_) => {
+                return Err(format!(
+                    "the branch's schema-change log {} is damaged at line {}; the branch cannot \
+                     be merged safely",
+                    path.display(),
+                    n + 1
+                ))
+            }
+        }
     }
-    let rest: Vec<String> = read_ddl(dir).into_iter().skip(n).collect();
-    let temp = dir.join(format!("{DDL_FILE}.tmp"));
-    let mut text = String::new();
-    for s in &rest {
-        text.push_str(&serde_json::to_string(s).map_err(io::Error::other)?);
-        text.push('\n');
-    }
-    std::fs::write(&temp, text)?;
-    std::fs::rename(&temp, dir.join(DDL_FILE))
+    Ok(out)
 }
 
 /// Backups the tests point a catalogue root at, in place of the server's

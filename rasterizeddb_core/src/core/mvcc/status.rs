@@ -1876,7 +1876,7 @@ fn write_sidecar(path: &Path, file: &mut File, settled: &Settled) -> io::Result<
     }
     std::fs::rename(&temp, &target)?;
     if let Some(dir) = target.parent() {
-        let _ = crate::core::sync_path::sync_dir(dir);
+        crate::core::sync_path::sync_dir(dir)?;
     }
     Ok(())
 }

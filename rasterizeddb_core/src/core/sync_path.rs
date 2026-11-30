@@ -49,6 +49,35 @@ pub fn sync_file(path: &Path) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Reports a failed flush that its caller has no error path for. A flush
+/// that fails may already have lost bytes (the kernel drops the pages it
+/// could not write), so it is logged as an error, never swallowed.
+pub fn report_failed_sync<T>(what: &str, path: &Path, result: io::Result<T>) {
+    if let Err(e) = result {
+        log::error!(
+            "flushing {what} for {} failed: {e}; it may not survive a power loss",
+            path.display()
+        );
+    }
+}
+
+/// Makes `temp` the file at `target`, durably: flushes `temp`'s bytes,
+/// renames it over `target`, and flushes the directory entry. Every step's
+/// error is returned. Renaming a file whose bytes are still only in the page
+/// cache can survive a power loss as an empty or partial `target`, so a
+/// failed flush must stop the rename, never be ignored. The sync and the
+/// rename are announced to the power-loss harness under `tag`.
+pub fn replace_durably(tag: &'static str, temp: &Path, target: &Path) -> io::Result<()> {
+    {
+        let _synced = crate::core::sync_audit::note(tag, temp);
+        sync_file(temp)?;
+    }
+    #[cfg(any(test, feature = "index_store_failpoints"))]
+    crate::core::sync_audit::dir_op(crate::core::sync_audit::DirOp::Rename { from: temp, to: target });
+    std::fs::rename(temp, target)?;
+    crate::core::wal::sync_parent_dir(target)
+}
+
 /// A handle `dir` can be flushed through, or `None` where this platform or
 /// volume cannot flush a directory.
 pub fn open_dir(dir: &Path) -> io::Result<Option<File>> {

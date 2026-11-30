@@ -311,7 +311,7 @@ impl DatabaseCatalog {
                 let _ = self.attach(name).await;
                 return Err(e);
             }
-            let _ = crate::core::wal::sync_parent_dir(&final_dir);
+            crate::core::sync_path::report_failed_sync("the directory entry", &final_dir, crate::core::wal::sync_parent_dir(&final_dir));
             let (r, sw) = (root.clone(), sw);
             let commit = {
                 let r = r.clone();
@@ -342,7 +342,7 @@ impl DatabaseCatalog {
                      it completes at the next start"
                 )
             })?;
-            let _ = crate::core::wal::sync_parent_dir(&final_dir);
+            crate::core::sync_path::report_failed_sync("the directory entry", &final_dir, crate::core::wal::sync_parent_dir(&final_dir));
             drop(gate);
             self.attach(name).await?;
             if let Err(e) = tde::switch::finish(&r, name) {

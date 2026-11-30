@@ -572,7 +572,8 @@ impl DatabaseCatalog {
             let _gate = crate::core::backup::relocation_permit().await;
             std::fs::rename(staged, &final_dir)
                 .map_err(|e| format!("could not move {} into place: {e}", staged.display()))?;
-            let _ = crate::core::wal::sync_parent_dir(&final_dir);
+            crate::core::wal::sync_parent_dir(&final_dir)
+                .map_err(|e| format!("could not make {} durable: {e}", final_dir.display()))?;
         }
 
         match Database::try_new_named(&final_dir.to_string_lossy(), false, name).await {

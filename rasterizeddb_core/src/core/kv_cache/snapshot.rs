@@ -170,7 +170,7 @@ pub fn save(handle: &KvCacheHandle) -> Result<usize, KvError> {
     if let Some(dir) = path.parent() {
         // The rename is what makes the new file the snapshot; a directory
         // that has not been synced can forget it happened.
-        let _ = crate::core::sync_path::sync_dir(dir);
+        crate::core::sync_path::sync_dir(dir).map_err(io)?;
     }
     for (store, version) in versions {
         store.saved_version.store(version, Ordering::Relaxed);
