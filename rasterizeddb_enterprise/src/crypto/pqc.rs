@@ -119,28 +119,87 @@ impl MlKemKey {
     }
 }
 
+/// `dek` wrapped for the holder of the private half of (`ek`, `x_public`).
+fn hybrid_wrap(ek: &Ek, x_public: &PublicKey, dek: &[u8; 32]) -> Result<Vec<u8>, String> {
+    let mut m = Zeroizing::new([0u8; 32]);
+    fill_random(&mut m[..])?;
+    let (ct, ss_kem) = ek.encapsulate_deterministic(&B32::from(*m)).map_err(|_| "ML-KEM encapsulation failed".to_string())?;
+    let mut eph = Zeroizing::new([0u8; 32]);
+    fill_random(&mut eph[..])?;
+    let eph_secret = StaticSecret::from(*eph);
+    let eph_public = PublicKey::from(&eph_secret);
+    let ss_x = eph_secret.diffie_hellman(x_public);
+    let kek = MlKemKey::kek(ss_kem.as_slice(), ss_x.as_bytes(), ct.as_slice(), eph_public.as_bytes());
+    let sealed = seal(&kek, dek, AAD)?;
+    let mut out = Vec::with_capacity(CT_LEN + 32 + sealed.len());
+    out.extend_from_slice(ct.as_slice());
+    out.extend_from_slice(eph_public.as_bytes());
+    out.extend_from_slice(&sealed);
+    Ok(out)
+}
+
+/// The public half of an `mlkem:` key alone ([`MlKemKey::public_hex`]): it
+/// wraps, and only the private key file's holder unwraps. An escrow: the
+/// private half stays offline, and a host that wraps to it cannot undo that.
+pub struct MlKemPublic {
+    source: String,
+    ek: Ek,
+    x_public: PublicKey,
+}
+
+/// ML-KEM-768's encapsulation key, in bytes.
+const EK_LEN: usize = 1184;
+
+impl MlKemPublic {
+    /// From [`MlKemKey::public_hex`]'s text (whitespace ignored).
+    pub fn from_hex(text: &str, source: &str) -> Result<MlKemPublic, String> {
+        let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        if t.len() != 2 * (EK_LEN + 32) || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("{source}: an ML-KEM public key is {} hex characters", 2 * (EK_LEN + 32)));
+        }
+        let bytes: Vec<u8> = (0..t.len() / 2).map(|i| u8::from_str_radix(&t[2 * i..2 * i + 2], 16).unwrap()).collect();
+        let enc = ml_kem::array::Array::try_from(&bytes[..EK_LEN]).map_err(|_| format!("{source}: bad ML-KEM key"))?;
+        let ek = Ek::from_bytes(&enc);
+        let x: [u8; 32] = bytes[EK_LEN..].try_into().unwrap();
+        Ok(MlKemPublic { source: source.to_string(), ek, x_public: PublicKey::from(x) })
+    }
+
+    /// From a file holding that text.
+    pub fn open(path: &str) -> Result<MlKemPublic, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        MlKemPublic::from_hex(&text, path)
+    }
+
+    /// A short fingerprint of the public key, to name it in records.
+    pub fn fingerprint(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(self.ek.as_bytes());
+        h.update(self.x_public.as_bytes());
+        h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+impl KeyProvider for MlKemPublic {
+    fn describe(&self) -> String {
+        format!("mlkem-public:{} (ML-KEM-768 + X25519, wrap only)", self.source)
+    }
+
+    fn wrap(&self, dek: &[u8; 32]) -> Result<Vec<u8>, String> {
+        hybrid_wrap(&self.ek, &self.x_public, dek)
+    }
+
+    fn unwrap(&self, _wrapped: &[u8]) -> Result<Dek, String> {
+        Err("a public key only wraps: unwrapping needs the private key file".to_string())
+    }
+}
+
 impl KeyProvider for MlKemKey {
     fn describe(&self) -> String {
         format!("mlkem:{} (ML-KEM-768 + X25519)", self.path)
     }
 
     fn wrap(&self, dek: &[u8; 32]) -> Result<Vec<u8>, String> {
-        let mut m = Zeroizing::new([0u8; 32]);
-        fill_random(&mut m[..])?;
-        let (ct, ss_kem) =
-            self.ek.encapsulate_deterministic(&B32::from(*m)).map_err(|_| "ML-KEM encapsulation failed".to_string())?;
-        let mut eph = Zeroizing::new([0u8; 32]);
-        fill_random(&mut eph[..])?;
-        let eph_secret = StaticSecret::from(*eph);
-        let eph_public = PublicKey::from(&eph_secret);
-        let ss_x = eph_secret.diffie_hellman(&self.x_public);
-        let kek = Self::kek(ss_kem.as_slice(), ss_x.as_bytes(), ct.as_slice(), eph_public.as_bytes());
-        let sealed = seal(&kek, dek, AAD)?;
-        let mut out = Vec::with_capacity(CT_LEN + 32 + sealed.len());
-        out.extend_from_slice(ct.as_slice());
-        out.extend_from_slice(eph_public.as_bytes());
-        out.extend_from_slice(&sealed);
-        Ok(out)
+        hybrid_wrap(&self.ek, &self.x_public, dek)
     }
 
     fn unwrap(&self, wrapped: &[u8]) -> Result<Dek, String> {
@@ -184,6 +243,12 @@ mod tests {
         assert!(k.unwrap(&bad).is_err());
         let again = MlKemKey::open(path.to_str().unwrap()).unwrap();
         assert_eq!(*again.unwrap(&w).unwrap(), *dek, "the key file gives back the same keys");
+        // The public half alone wraps for the private half, and cannot unwrap.
+        let public = MlKemPublic::from_hex(&k.public_hex(), "test").unwrap();
+        let escrowed = public.wrap(&dek).unwrap();
+        assert_eq!(*k.unwrap(&escrowed).unwrap(), *dek);
+        assert!(public.unwrap(&escrowed).is_err());
+        assert!(MlKemPublic::from_hex("abcd", "test").is_err());
         let _ = std::fs::remove_file(&path);
     }
 }

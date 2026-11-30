@@ -166,6 +166,32 @@ fn tde_http_kek_wraps_unwraps_and_tells_revoked_from_unavailable() {
 }
 
 #[test]
+fn tde_http_kek_moves_to_the_next_host_only_when_one_is_unavailable() {
+    let service = kek::test_service::start();
+    let var = format!("RDB_TDE_TEST_TOKEN_{}", service.port);
+    // SAFETY: a variable only this test reads.
+    unsafe { std::env::set_var(&var, &service.token) };
+    // A port nothing listens on, first.
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let uri = format!("kms+http://127.0.0.1:{dead},127.0.0.1:{}/v1/keys?key=customer-1&token-env={var}", service.port);
+    kek::check_uri(&uri).unwrap();
+    let p = kek::provider(&uri).unwrap();
+    assert!(p.describe().contains(&format!("127.0.0.1:{dead},127.0.0.1:{}", service.port)), "{}", p.describe());
+    let dk = key(23);
+    let wrapped = p.wrap(&dk, &context("shop")).unwrap();
+    assert_eq!(*p.unwrap(&wrapped, &context("shop")).unwrap(), dk);
+    // A refusal is final, not a reason to ask another host.
+    service.revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(p.unwrap(&wrapped, &context("shop")), Err(KekError::Denied(_))));
+    service.revoked.store(false, std::sync::atomic::Ordering::SeqCst);
+    // Every host unavailable: unavailable.
+    service.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(p.unwrap(&wrapped, &context("shop")), Err(KekError::Unavailable(_))));
+    // Plain HTTP stays on the host for every host named.
+    assert!(kek::check_uri(&format!("kms+http://127.0.0.1:1,10.0.0.1:2/v1?key=k&token-env={var}")).is_err());
+}
+
+#[test]
 fn tde_key_uris_carry_no_secret_and_plain_http_stays_on_the_host() {
     assert!(kek::check_uri("kms+https://kms.example/v1?key=k&token=abc").unwrap_err().contains("secret"));
     assert!(kek::check_uri("kms+http://10.0.0.5/v1?key=k&token-env=T").unwrap_err().contains("loopback"));

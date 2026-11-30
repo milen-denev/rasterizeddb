@@ -28,9 +28,25 @@ if [ -n "${S3_BUCKET:-}" ] && [ -f "$S/secrets/s3_secret_key" ]; then
   [ "${S3_PATH_STYLE:-0}" != 1 ] || backup+=(--s3-path-style)
 fi
 
+# The audit ledger's head anchored outside this host (S3 Object Lock or an
+# append-only directory): a rollback of the whole store then shows, even to
+# someone holding this host. ANCHORS is a sink list (s3://bucket/prefix,
+# dir:/path); writes are refused while anchoring fails (fail closed).
+if [ -n "${ANCHORS:-}" ]; then
+  export RDB_LEDGER_ANCHORS="$ANCHORS"
+  [ -z "${S3_ENDPOINT:-}" ] || export RDB_LEDGER_S3_ENDPOINT="$S3_ENDPOINT"
+  export AWS_REGION="${S3_REGION:-us-east-1}"
+  export RDB_LEDGER_ANCHOR_LOCK_DAYS="${ANCHOR_LOCK_DAYS:-400}"
+fi
+
+# More of the server's arguments (install.sh --store-arg): replication to a
+# standby's store. Split on spaces; none of them takes a value with one.
+extra=()
+[ -z "${STORE_ARGS:-}" ] || read -r -a extra <<< "$STORE_ARGS"
+
 exec rasterizeddb_core_enterprise \
   --location "$D/data" \
   --protocol rastcp --rdb-tcp off \
   --rdb-socket "$socket" --rdb-socket-auth peer --rdb-user "$kms_user" \
   --socket-mode 660 --socket-group "$kms_user" \
-  --log-level "${LOG_LEVEL:-warn}" "${backup[@]}" "$@"
+  --log-level "${LOG_LEVEL:-warn}" "${backup[@]}" "${extra[@]}" "$@"

@@ -23,6 +23,13 @@
 //!   answers `{"ciphertext"}` (OVH's own text, stored as it comes);
 //!   `POST …/decrypt` with `{"ciphertext","context"}` answers
 //!   `{"plaintext"}`. The key never leaves OVH's service.
+//! - **Several hosts** (`kms+https://kms-a:8443,kms-b:8443/v1?key=…`): the
+//!   same service on more than one node (the active one and its standbys).
+//!   They are tried in order; the next one only when this one is
+//!   *unavailable* (no connection, a timeout, 429 or 5xx, which is what a
+//!   standby answers). A refusal (401, 403, 404) is final: another node of the
+//!   same service would refuse the same way. Each host's certificate must
+//!   name it.
 //! - `kms+http://127.0.0.1:<port>/…`: the same in plain HTTP, to a loopback
 //!   address only (a sidecar on the same host; tests).
 //! - `file:<path>`: a 32-byte key-encryption key in a local file (raw, or 64
@@ -195,8 +202,11 @@ struct HttpKek {
     /// `wrap`/`unwrap`.
     okms: bool,
     tls: bool,
+    /// The first of `hosts`: what `describe` names.
     host: String,
     port: u16,
+    /// Every host, in the order they are tried.
+    hosts: Vec<(String, u16)>,
     path: String,
     key_id: String,
     token: Option<TokenSource>,
@@ -246,37 +256,46 @@ impl HttpKek {
         };
         let default_port = if tls { 443 } else { 80 };
         let bad_port = || "a bad port in the key URI".to_string();
-        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-            let (h, after) = rest.split_once(']').ok_or("an unclosed [ in the key URI")?;
-            match after.strip_prefix(':') {
-                Some(p) => (h.to_string(), p.parse::<u16>().map_err(|_| bad_port())?),
-                None if after.is_empty() => (h.to_string(), default_port),
-                None => return Err(bad_port()),
+        let one = |authority: &str| -> Result<(String, u16), String> {
+            let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+                let (h, after) = rest.split_once(']').ok_or("an unclosed [ in the key URI")?;
+                match after.strip_prefix(':') {
+                    Some(p) => (h.to_string(), p.parse::<u16>().map_err(|_| bad_port())?),
+                    None if after.is_empty() => (h.to_string(), default_port),
+                    None => return Err(bad_port()),
+                }
+            } else {
+                match authority.split_once(':') {
+                    Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| bad_port())?),
+                    None => (authority.to_string(), default_port),
+                }
+            };
+            if host.is_empty() {
+                return Err("the key URI has no host".into());
             }
-        } else {
-            match authority.split_once(':') {
-                Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| bad_port())?),
-                None => (authority.to_string(), default_port),
+            if !tls {
+                let loopback = host == "localhost"
+                    || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+                if !loopback {
+                    return Err(
+                        "kms+http:// is for a loopback key service only: a token must not cross a network in the clear"
+                            .into(),
+                    );
+                }
             }
+            Ok((host, port))
         };
-        if host.is_empty() {
-            return Err("the key URI has no host".into());
+        let hosts = authority.split(',').map(|a| one(a.trim())).collect::<Result<Vec<_>, String>>()?;
+        if hosts.len() > 8 {
+            return Err("a key URI names at most 8 hosts".into());
         }
-        if !tls {
-            let loopback = host == "localhost"
-                || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
-            if !loopback {
-                return Err(
-                    "kms+http:// is for a loopback key service only: a token must not cross a network in the clear"
-                        .into(),
-                );
-            }
-        }
+        let (host, port) = hosts[0].clone();
         let mut kek = HttpKek {
             okms,
             tls,
             host,
             port,
+            hosts,
             path,
             key_id: String::new(),
             token: None,
@@ -381,17 +400,34 @@ impl HttpKek {
     }
 
     /// One POST of `payload` (a JSON object, wiped after), answered by the
-    /// JSON body it returns (wiped when the caller drops it).
+    /// JSON body it returns (wiped when the caller drops it): to each host in
+    /// turn while they are unavailable.
     fn call(&self, op: &str, payload: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>, KekError> {
+        let mut last = None;
+        for (host, port) in &self.hosts {
+            match self.call_at(host, *port, op, &payload) {
+                Err(KekError::Unavailable(why)) => {
+                    if self.hosts.len() > 1 {
+                        log::warn!("the key service at {host}:{port} is unavailable ({why}); trying the next host");
+                    }
+                    last = Some(KekError::Unavailable(why));
+                }
+                other => return other,
+            }
+        }
+        Err(last.unwrap_or_else(|| KekError::Unavailable("no host".into())))
+    }
+
+    fn call_at(&self, host: &str, port: u16, op: &str, payload: &[u8]) -> Result<Zeroizing<Vec<u8>>, KekError> {
         crate::core::policy_hooks::tenancy()
-            .may_connect(&self.host, self.port)
+            .may_connect(host, port)
             .map_err(KekError::Invalid)?;
         let token = self.token()?;
         let mut request = Zeroizing::new(Vec::with_capacity(512 + payload.len()));
-        let authority = if (self.tls && self.port == 443) || (!self.tls && self.port == 80) {
-            self.host.clone()
+        let authority = if (self.tls && port == 443) || (!self.tls && port == 80) {
+            host.to_string()
         } else {
-            format!("{}:{}", self.host, self.port)
+            format!("{}:{}", host, port)
         };
         write!(
             request,
@@ -407,20 +443,20 @@ impl HttpKek {
             request.extend_from_slice(b"\r\n");
         }
         request.extend_from_slice(b"\r\n");
-        request.extend_from_slice(&payload);
+        request.extend_from_slice(payload);
 
-        let unavailable = |e: io::Error| KekError::Unavailable(format!("{}:{}: {e}", self.host, self.port));
-        let address = std::net::ToSocketAddrs::to_socket_addrs(&(self.host.as_str(), self.port))
+        let unavailable = |e: io::Error| KekError::Unavailable(format!("{}:{}: {e}", host, port));
+        let address = std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
             .map_err(unavailable)?
             .next()
-            .ok_or_else(|| KekError::Unavailable(format!("{} does not resolve", self.host)))?;
+            .ok_or_else(|| KekError::Unavailable(format!("{host} does not resolve")))?;
         let tcp = TcpStream::connect_timeout(&address, self.timeout).map_err(unavailable)?;
         tcp.set_read_timeout(Some(self.timeout)).map_err(unavailable)?;
         tcp.set_write_timeout(Some(self.timeout)).map_err(unavailable)?;
         let mut response = Vec::new();
         if self.tls {
-            let name = rustls::pki_types::ServerName::try_from(self.host.clone())
-                .map_err(|_| KekError::Invalid(format!("'{}' is not a TLS server name", self.host)))?;
+            let name = rustls::pki_types::ServerName::try_from(host.to_string())
+                .map_err(|_| KekError::Invalid(format!("'{host}' is not a TLS server name")))?;
             let conn = rustls::ClientConnection::new(self.tls_config()?, name)
                 .map_err(|e| KekError::Invalid(format!("TLS: {e}")))?;
             let mut stream = rustls::StreamOwned::new(conn, tcp);
@@ -527,12 +563,12 @@ fn b64() -> base64::engine::GeneralPurpose {
 
 impl Kek for HttpKek {
     fn describe(&self) -> String {
+        let hosts = self.hosts.iter().map(|(h, p)| format!("{h}:{p}")).collect::<Vec<_>>().join(",");
         format!(
-            "{}kms+{}://{}:{}{} key {}",
+            "{}kms+{}://{}{} key {}",
             if self.okms { "o" } else { "" },
             if self.tls { "https" } else { "http" },
-            self.host,
-            self.port,
+            hosts,
             self.path,
             self.key_id
         )

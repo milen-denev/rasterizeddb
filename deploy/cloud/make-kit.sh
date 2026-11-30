@@ -21,7 +21,7 @@ cp "$repo/docker/cloud/bin/rasterizeddb_core_enterprise" "$repo/docker/cloud/bin
 # The key service (install.sh kms), when build.sh made it.
 [ ! -x "$repo/docker/cloud/bin/rasterizeddb_kms" ] || cp "$repo/docker/cloud/bin/rasterizeddb_kms" "$out/bin/"
 cp "$repo/docker/cloud/scripts/shard.sh" "$repo/docker/cloud/scripts/gateway.sh" "$here/scripts/kms-store.sh" "$out/scripts/"
-cp "$repo/docker/cloud/config/shard.conf" "$here/config/gateway.conf.in" "$here/config/kms.conf.in" "$out/config/"
+cp "$repo/docker/cloud/config/shard.conf" "$here/config/gateway.conf.in" "$here/config/kms.conf.in" "$here/config/99-rdb-kms.sysctl.conf" "$here/config/99-rdb-kms.grub.cfg" "$out/config/"
 cp "$here/systemd/"*.service "$out/systemd/"
 cp "$here/install.sh" "$here/install-kms.sh" "$here/pki.sh" "$here/README.md" "$out/"
 chmod 0755 "$out/install.sh" "$out/install-kms.sh" "$out/pki.sh" "$out/scripts/"*.sh "$out/bin/"*

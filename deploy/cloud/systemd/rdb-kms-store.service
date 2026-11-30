@@ -23,7 +23,9 @@ RuntimeDirectory=rdb-kms-store
 RuntimeDirectoryMode=0750
 StateDirectory=rdb-kms-store
 StateDirectoryMode=0700
-# The vault keeps keys and plaintext in locked pages.
+# The vault keeps its data keys in locked pages. The key material it holds is
+# sealed by the key service's master key before it arrives: the store never
+# sees a key in the clear.
 LimitMEMLOCK=256M
 LimitCORE=0
 
@@ -54,6 +56,9 @@ MemoryDenyWriteExecute=yes
 # is used.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=@memlock memfd_secret
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

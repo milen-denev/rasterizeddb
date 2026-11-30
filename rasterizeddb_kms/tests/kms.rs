@@ -138,32 +138,69 @@ struct Kms {
     port6: u16,
 }
 
+fn key_file(path: &Path, byte: &str) {
+    std::fs::write(path, byte.repeat(32)).unwrap();
+    std::fs::set_permissions(path, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600)).unwrap();
+}
+
 impl Kms {
     fn new() -> Kms {
+        Kms::with("")
+    }
+
+    /// The service with `extra` configuration lines (later lines win).
+    fn with(extra: &str) -> Kms {
         let root = tempfile::Builder::new().prefix("kms").tempdir_in("/tmp").unwrap();
         let dir = root.path().to_path_buf();
-        let rootkey = dir.join("root.key");
-        std::fs::write(&rootkey, "5a".repeat(32)).unwrap();
-        std::fs::set_permissions(&rootkey, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600)).unwrap();
+        key_file(&dir.join("root.key"), "5a");
+        key_file(&dir.join("master.key"), "6b");
         std::fs::create_dir_all(dir.join("state")).unwrap();
         let (port4, port6) = (free_port(false), free_port(true));
-        std::fs::write(
-            dir.join("kms.conf"),
-            format!(
-                "store unix:{store}\nroot_key file:{root}\nlisten [::1]:{port6}\nlisten 127.0.0.1:{port4}\npath /v1\n\
-                 server_name localhost\nserver_name 127.0.0.1\nserver_name ::1\nadmin_socket {admin}\nstate_dir {state}\n\
-                 rate_per_sec 1000\nrate_burst 1000\n",
-                store = dir.join("store.sock").display(),
-                root = rootkey.display(),
-                admin = dir.join("admin.sock").display(),
-                state = dir.join("state").display(),
-            ),
-        )
-        .unwrap();
         let mut kms = Kms { store: Server { dir: dir.clone(), name: "store", child: None }, _root: root, dir, child: None, port4, port6 };
+        kms.configure(extra);
         kms.store.start();
         kms.start();
         kms
+    }
+
+    /// Writes kms.conf: the test base (no memory lock on a developer's
+    /// RLIMIT_MEMLOCK, tokens alone accepted, no S3 for the durability
+    /// barrier, this test's user on the admin socket) and `extra`.
+    fn configure(&self, extra: &str) {
+        let dir = &self.dir;
+        std::fs::write(
+            dir.join("kms.conf"),
+            format!(
+                "store unix:{store}\nroot_key file:{root}\nmaster_key file:{master}\nlisten [::1]:{port6}\nlisten 127.0.0.1:{port4}\npath /v1\n\
+                 server_name localhost\nserver_name 127.0.0.1\nserver_name ::1\nadmin_socket {admin}\nstate_dir {state}\n\
+                 rate_per_sec 1000\nrate_burst 1000\nmemory_lock off\nrequire_client_cert no\nkey_durability local\n\
+                 admin_allow_service_user yes\nnode_name node-a\nlease_secs 6\n{extra}\n",
+                store = dir.join("store.sock").display(),
+                root = dir.join("root.key").display(),
+                master = dir.join("master.key").display(),
+                admin = dir.join("admin.sock").display(),
+                state = dir.join("state").display(),
+                port4 = self.port4,
+                port6 = self.port6,
+            ),
+        )
+        .unwrap();
+    }
+
+    /// `serve` with these arguments, to its exit: its status and log.
+    fn serve_fails(&self, args: &[&str]) -> String {
+        let log = self.dir.join("serve-once.log");
+        let out = Command::new(kms_bin())
+            .args(["serve", "--config"])
+            .arg(self.dir.join("kms.conf"))
+            .args(args)
+            .env("RDB_VAULT_ALLOW_FILE_KEY", "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let _ = std::fs::write(&log, &out.stderr);
+        assert!(!out.status.success(), "serve should have refused to start:\n{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stderr).into_owned()
     }
 
     fn log(&self) -> PathBuf {
@@ -171,10 +208,15 @@ impl Kms {
     }
 
     fn start(&mut self) {
+        self.start_with(&[]);
+    }
+
+    fn start_with(&mut self, args: &[&str]) {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(self.log()).unwrap();
         let mut child = Command::new(kms_bin())
             .args(["serve", "--config"])
             .arg(self.dir.join("kms.conf"))
+            .args(args)
             .env("RDB_VAULT_ALLOW_FILE_KEY", "1")
             .env("RUST_LOG", "warn,rasterizeddb_kms=debug")
             .stdin(Stdio::null())
@@ -355,7 +397,7 @@ fn the_service_end_to_end() {
     for how in ["token", "cert", "both"] {
         let p = provider(&kms.uri("k1", "app", how));
         let c = p.wrap(&dk, ctx).unwrap_or_else(|e| panic!("{how}: {e}"));
-        assert_eq!(c[0], 1, "the format byte");
+        assert_eq!(c[0], 2, "the format byte: a key per wrap");
         assert_eq!(&c[1..5], &1u32.to_be_bytes(), "version 1");
         assert_eq!(*p.unwrap(&c, ctx).unwrap(), dk, "{how}");
         made.push(c);
@@ -571,6 +613,300 @@ fn the_service_end_to_end() {
         let found = files_with(&kms.dir.join("store-data"), s.as_bytes());
         assert!(found.is_empty(), "a secret is on disk in {found:?}");
     }
+}
+
+// ---- the hardening ----------------------------------------------------------------
+
+/// A statement on the store, as the test's OS user (the store's peer login).
+fn store_sql(kms: &Kms, sql: &str) -> Vec<Vec<String>> {
+    let addr = format!("unix:{}", kms.store.socket().display());
+    let sql = sql.to_string();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+            let options = rasterizeddb_client::Options { login: rasterizeddb_client::Login::Peer, ..Default::default() };
+            let c = rasterizeddb_client::Client::connect(&addr, options).await.unwrap();
+            let rows = c.run(&sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            rows.iter().map(|r| (0..r.len()).map(|i| r.get_opt_text(i).ok().flatten().map(str::to_string).or_else(|| r.get_opt_i64(i).ok().flatten().map(|n| n.to_string())).unwrap_or_default()).collect()).collect()
+        })
+    })
+    .join()
+    .unwrap()
+}
+
+/// The store sees no key in the clear; metadata changed behind the
+/// service's back, or put back to an older version, is refused at start;
+/// grants are bound to contexts; tokens alone are refused once a client
+/// certificate is required; the host's posture is reported.
+#[test]
+fn the_store_holds_only_sealed_and_signed_state() {
+    let mut kms = Kms::new();
+    kms.ok(&["key", "create", "k1"]);
+    kms.identity("app");
+    kms.ok(&["grant", "k1", "app", "--context", "tenant-a:*"]);
+    let app = provider(&kms.uri("k1", "app", "token"));
+    let dk = data_key(9);
+    let c = app.wrap(&dk, "tenant-a:db").unwrap();
+    assert_eq!(*app.unwrap(&c, "tenant-a:db").unwrap(), dk);
+    denied(app.wrap(&dk, "tenant-b:db"), "a context outside the grant");
+    denied(app.unwrap(&c, "tenant-b:db"), "a context outside the grant (unwrap)");
+
+    // The vault holds the material sealed (nonce, 32 bytes, tag), not 32 bytes.
+    for row in store_sql(&kms, "VAULT kms_vault GET ALL") {
+        let v: serde_json::Value = serde_json::from_str(&row[0]).unwrap();
+        let len = v["value"].as_str().unwrap().len() / 2;
+        assert!(len >= 12 + 32 + 16, "{}: {len} bytes: not sealed", v["name"]);
+    }
+    let status = kms.ok(&["status"]);
+    assert_eq!(status["serving"], true, "{status}");
+    assert!(status["posture"]["secretmem"].is_boolean(), "{status}");
+    assert!(status["epoch"].as_u64().unwrap() >= 4, "{status}");
+
+    // A grant slipped into the metadata: refused at start.
+    kms.stop();
+    let epoch = store_sql(&kms, "SELECT MAX(epoch) FROM kms_meta")[0][0].clone();
+    store_sql(&kms, &format!("UPDATE kms_meta SET doc = REPLACE(doc, 'tenant-a:*', '*') WHERE epoch = {epoch}"));
+    let refused = kms.serve_fails(&[]);
+    assert!(refused.contains("not signed"), "{refused}");
+
+    // An older version put back (the newest removed): refused, then accepted on purpose.
+    store_sql(&kms, &format!("DELETE FROM kms_meta WHERE epoch = {epoch}"));
+    let refused = kms.serve_fails(&[]);
+    assert!(refused.contains("rolled back") || refused.contains("audit records epoch"), "{refused}");
+    kms.start_with(&["--accept-store-rollback"]);
+    let rows = kms.ok(&["audit", "--limit", "100000"]);
+    assert!(rows.as_array().unwrap().iter().any(|r| r["operation"] == "start" && r["detail"].as_str().unwrap().contains("ACCEPTED")));
+    assert_eq!(kms.ok(&["audit-verify"])["signatures"], "verified");
+    // What the removed version held (the grant) is gone with it, and stays
+    // gone across a plain restart: the accepted state is the newest now.
+    denied(app.unwrap(&c, "tenant-a:db"), "the grant went with the rolled-back version");
+    kms.stop();
+    kms.start();
+    kms.ok(&["grant", "k1", "app", "--context", "tenant-a:*"]);
+    assert_eq!(*app.unwrap(&c, "tenant-a:db").unwrap(), dk);
+
+    // A client certificate required: a token alone is turned away.
+    kms.stop();
+    kms.configure("require_client_cert yes");
+    kms.start();
+    unavailable(provider(&kms.uri("k1", "app", "token")).wrap(&dk, "tenant-a:x"), "a token alone, a certificate required");
+    let both = provider(&kms.uri("k1", "app", "both"));
+    assert_eq!(*both.unwrap(&c, "tenant-a:db").unwrap(), dk, "a certificate and its token");
+}
+
+/// Dual control: a sensitive operation waits for a second administrator, the
+/// requester cannot approve it, a rejection drops it.
+#[test]
+fn a_quorum_holds_sensitive_operations() {
+    let kms = Kms::with("admin_quorum 2");
+    kms.ok(&["key", "create", "k1"]);
+    kms.ok(&["identity", "create", "app"]);
+    let p = kms.ok(&["grant", "k1", "app"]);
+    let id = p["pending"].as_str().unwrap_or_else(|| panic!("{p}")).to_string();
+    assert_eq!(kms.ok(&["grants"]).as_array().unwrap().len(), 0, "nothing granted yet");
+    let e = kms.admin(&["approve", &id]).unwrap_err();
+    assert!(e.contains("already approved"), "{e}");
+    assert_eq!(kms.ok(&["pending"]).as_array().unwrap().len(), 1);
+    kms.ok(&["reject", &id]);
+    assert_eq!(kms.ok(&["pending"]).as_array().unwrap().len(), 0);
+    // Protective operations need no quorum.
+    kms.ok(&["key", "disable", "k1"]);
+    let p = kms.ok(&["key", "enable", "k1"]);
+    assert!(p["pending"].is_string(), "enabling is sensitive: {p}");
+    let rows = kms.ok(&["audit", "--limit", "1000"]);
+    assert!(rows.as_array().unwrap().iter().any(|r| r["operation"] == "admin.grant" && r["detail"].as_str().unwrap().contains("pending")));
+}
+
+/// One node serves: a second on the same store is refused while the lease
+/// is held; as a standby it answers 503; promoted once the first stops, it
+/// serves, and a client listing both nodes moves past the dead one.
+#[test]
+fn one_node_serves_and_a_standby_takes_over() {
+    let mut a = Kms::new();
+    a.ok(&["key", "create", "k1"]);
+    a.identity("app");
+    a.ok(&["grant", "k1", "app"]);
+    let dk = data_key(4);
+    let c = provider(&a.uri("k1", "app", "token")).wrap(&dk, "ctx").unwrap();
+
+    // Node b: the same store, its own state, ports and admin socket.
+    let bdir = a.dir.join("b");
+    std::fs::create_dir_all(bdir.join("state")).unwrap();
+    let (b4, b6) = (free_port(false), free_port(true));
+    let bconf = |role: &str| {
+        format!(
+            "store unix:{store}\nroot_key file:{root}\nmaster_key file:{master}\nlisten [::1]:{b6}\nlisten 127.0.0.1:{b4}\npath /v1\n\
+             server_name localhost\nserver_name 127.0.0.1\nadmin_socket {admin}\nstate_dir {state}\nmemory_lock off\n\
+             require_client_cert no\nkey_durability local\nadmin_allow_service_user yes\nnode_name node-b\nlease_secs 6\nrole {role}\n",
+            store = a.dir.join("store.sock").display(),
+            root = a.dir.join("root.key").display(),
+            master = a.dir.join("master.key").display(),
+            admin = bdir.join("admin.sock").display(),
+            state = bdir.join("state").display(),
+        )
+    };
+    std::fs::write(bdir.join("kms.conf"), bconf("active")).unwrap();
+    let out = Command::new(kms_bin()).args(["serve", "--config"]).arg(bdir.join("kms.conf")).env("RDB_VAULT_ALLOW_FILE_KEY", "1").output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("lease is held by node 'node-a'"), "{}", String::from_utf8_lossy(&out.stderr));
+
+    std::fs::write(bdir.join("kms.conf"), bconf("standby")).unwrap();
+    let blog = bdir.join("kms.log");
+    let mut b = Command::new(kms_bin())
+        .args(["serve", "--config"])
+        .arg(bdir.join("kms.conf"))
+        .env("RDB_VAULT_ALLOW_FILE_KEY", "1")
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&blog).unwrap())
+        .stderr(std::fs::OpenOptions::new().append(true).open(&blog).unwrap())
+        .spawn()
+        .unwrap();
+    let badmin = bdir.join("admin.sock");
+    wait_for("standby", &mut b, &blog, || std::os::unix::net::UnixStream::connect(&badmin).is_ok() && std::net::TcpStream::connect(("127.0.0.1", b4)).is_ok());
+    let mut b = Some(b);
+    let badm = |args: &[&str]| -> Result<serde_json::Value, String> {
+        let out = Command::new(kms_bin()).arg("admin").arg("--socket").arg(&badmin).args(args).output().unwrap();
+        if out.status.success() { Ok(serde_json::from_slice(&out.stdout).unwrap()) } else { Err(String::from_utf8_lossy(&out.stderr).into_owned()) }
+    };
+    assert_eq!(badm(&["status"]).unwrap()["serving"], false);
+    assert!(badm(&["key", "list"]).unwrap_err().contains("not serving"));
+    let d = a.dir.display();
+    let both = format!("kms+https://127.0.0.1:{},127.0.0.1:{b4}/v1?key=k1&token-file={d}/app.token&ca={}&timeout=5", a.port4, a.ca().display());
+    let standby_first = format!("kms+https://127.0.0.1:{b4},127.0.0.1:{}/v1?key=k1&token-file={d}/app.token&ca={}&timeout=5", a.port4, a.ca().display());
+    assert_eq!(*provider(&standby_first).unwrap(&c, "ctx").unwrap(), dk, "past a standby's 503 to the active node");
+    // Promotion is refused while a holds the lease.
+    assert!(badm(&["promote"]).unwrap_err().contains("lease is held"));
+
+    // a goes; b takes over; the client moves past a.
+    a.stop();
+    let promoted = badm(&["promote"]).unwrap();
+    assert_eq!(promoted["active"], true, "{promoted}");
+    assert_eq!(*provider(&both).unwrap(&c, "ctx").unwrap(), dk, "through node b, node a down");
+    let c2 = provider(&both).wrap(&dk, "ctx").unwrap();
+    assert_eq!(*provider(&both).unwrap(&c2, "ctx").unwrap(), dk);
+    let rows = badm(&["audit", "--limit", "100000"]).unwrap();
+    assert!(rows.as_array().unwrap().iter().any(|r| r["operation"] == "admin.promote"));
+    assert_eq!(badm(&["audit-verify"]).unwrap()["signatures"], "verified", "one chain across both nodes");
+    stop(&mut b);
+}
+
+/// The store gone for longer than the lease: the node stops answering (it
+/// cannot know nobody else took over), and serves again once it holds the
+/// lease again.
+#[test]
+fn a_lapsed_lease_is_taken_back() {
+    let mut kms = Kms::new();
+    kms.ok(&["key", "create", "k1"]);
+    kms.identity("app");
+    kms.ok(&["grant", "k1", "app"]);
+    let app = provider(&kms.uri("k1", "app", "token"));
+    let dk = data_key(5);
+    let c = app.wrap(&dk, "ctx").unwrap();
+    kms.store.stop();
+    std::thread::sleep(Duration::from_secs(9));
+    let health = |kms: &Kms| raw(kms, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").0;
+    assert_eq!(health(&kms), 503, "a node whose lease lapsed answers nothing");
+    kms.store.start();
+    let start = Instant::now();
+    while health(&kms) != 200 {
+        assert!(start.elapsed() < Duration::from_secs(40), "the lease was not taken back:\n{}", std::fs::read_to_string(kms.log()).unwrap());
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert_eq!(*app.unwrap(&c, "ctx").unwrap(), dk);
+}
+
+/// key_durability backup with no backup configured: a new key is refused
+/// and undone, not left half there.
+#[test]
+fn a_key_that_is_not_durable_is_undone() {
+    let kms = Kms::with("key_durability backup");
+    let e = kms.admin(&["key", "create", "k1"]).unwrap_err();
+    assert!(e.contains("not durable"), "{e}");
+    assert_eq!(kms.ok(&["key", "list"]).as_array().unwrap().len(), 0, "the key was undone");
+}
+
+/// The escrow: the root and master keys lost, the store kept; `recover`
+/// brings every key back from the escrow's private key.
+#[test]
+fn recovery_from_the_escrow() {
+    let root = tempfile::Builder::new().prefix("esc").tempdir_in("/tmp").unwrap();
+    let (private, public) = (root.path().join("escrow.key"), root.path().join("escrow.pub"));
+    let out = Command::new(kms_bin())
+        .args(["escrow-keygen", "--private-out", private.to_str().unwrap(), "--public-out", public.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let mut kms = Kms::with(&format!("escrow_key {}", public.display()));
+    assert!(kms.ok(&["status"])["escrow"].is_string());
+    kms.ok(&["key", "create", "k1"]);
+    kms.ok(&["key", "rotate", "k1"]);
+    kms.identity("app");
+    kms.ok(&["grant", "k1", "app"]);
+    let app = provider(&kms.uri("k1", "app", "cert"));
+    let dk = data_key(7);
+    let c = app.wrap(&dk, "ctx").unwrap();
+
+    // Both keys lost: new files in their place.
+    kms.stop();
+    key_file(&kms.dir.join("root.key"), "77");
+    key_file(&kms.dir.join("master.key"), "88");
+    let refused = kms.serve_fails(&[]);
+    assert!(refused.contains("master key"), "{refused}");
+    let out = Command::new(kms_bin())
+        .args(["recover", "--config"])
+        .arg(kms.dir.join("kms.conf"))
+        .args(["--escrow-private", private.to_str().unwrap()])
+        .env("RDB_VAULT_ALLOW_FILE_KEY", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["key_versions"], 2, "{summary}");
+    kms.start();
+    assert_eq!(*app.unwrap(&c, "ctx").unwrap(), dk, "a ciphertext from before the loss, with the same client certificate");
+    assert_eq!(&app.wrap(&dk, "ctx").unwrap()[1..5], &2u32.to_be_bytes());
+    let rows = kms.ok(&["audit", "--limit", "100000"]);
+    assert!(rows.as_array().unwrap().iter().any(|r| r["operation"] == "recover"));
+    assert_eq!(kms.ok(&["audit-verify"])["signatures"], "verified");
+}
+
+/// HSM-backed keys: made and used inside the master key's PKCS#11 token.
+/// Runs where SoftHSM is: `RDB_TEST_SOFTHSM_MODULE` names its module, with a
+/// token labelled `rdb-test` (user PIN 1234) and `pkcs11-tool` on the PATH
+/// (the same token the enterprise crate's PKCS#11 test uses).
+#[test]
+fn hsm_backed_keys_never_leave_the_token() {
+    let Ok(module) = std::env::var("RDB_TEST_SOFTHSM_MODULE") else {
+        eprintln!("RDB_TEST_SOFTHSM_MODULE is not set: the HSM backend is not tested here");
+        return;
+    };
+    let label = format!("kms-master-{}", std::process::id());
+    let made = Command::new("pkcs11-tool")
+        .args(["--module", &module, "--token-label", "rdb-test", "--login", "--pin", "1234", "--keygen", "--key-type", "AES:32", "--label", &label])
+        .output()
+        .expect("pkcs11-tool");
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    // SAFETY: this test's own environment, before the service is spawned.
+    unsafe { std::env::set_var("RDB_TEST_KMS_PIN", "1234") };
+    let kms = Kms::with(&format!("master_key pkcs11:module={module};token=rdb-test;key={label};pin-env=RDB_TEST_KMS_PIN\nhsm_rotate_days 30"));
+    let k = kms.ok(&["key", "create", "hk", "--backend", "hsm"]);
+    assert_eq!(k["backend"], "hsm", "{k}");
+    kms.identity("app");
+    kms.ok(&["grant", "hk", "app"]);
+    let app = provider(&kms.uri("hk", "app", "token"));
+    let dk = data_key(3);
+    let c = app.wrap(&dk, "ctx").unwrap();
+    assert_eq!(c[0], 3, "format 3: the token's ciphertext");
+    assert_eq!(*app.unwrap(&c, "ctx").unwrap(), dk);
+    denied(app.unwrap(&c, "other"), "another context");
+    kms.ok(&["key", "rotate", "hk"]);
+    assert_eq!(&app.wrap(&dk, "ctx").unwrap()[1..5], &2u32.to_be_bytes());
+    assert_eq!(*app.unwrap(&c, "ctx").unwrap(), dk, "v1 still unwraps");
+    // Nothing of an HSM key is in the vault.
+    for row in store_sql(&kms, "VAULT kms_vault GET ALL") {
+        assert!(!row[0].contains("kms/hk/"), "an HSM key's material in the vault: {}", row[0]);
+    }
+    let keys = kms.ok(&["key", "list"]);
+    assert_eq!(keys[0]["rotate_days"], 30, "HSM keys rotate by default: {keys}");
 }
 
 // ---- the vault ----------------------------------------------------------------

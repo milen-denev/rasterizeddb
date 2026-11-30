@@ -69,6 +69,12 @@ pub trait HsmKeys {
     fn ec_verify(&self, label: &str, message: &[u8], signature: &[u8]) -> Result<bool, String>;
     /// The public key, as the token's `CKA_EC_POINT`.
     fn ec_public(&self, label: &str) -> Result<Vec<u8>, String>;
+    /// Destroys every object labelled `label` on the token: the key can never
+    /// be used again. Done already (no such object) is not an error.
+    fn destroy(&self, label: &str) -> Result<(), String> {
+        let _ = label;
+        Err("this provider cannot destroy token objects".to_string())
+    }
 }
 
 /// A fresh random data key.

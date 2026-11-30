@@ -207,6 +207,18 @@ impl Pkcs11Key {
 }
 
 impl HsmKeys for Pkcs11Key {
+    fn destroy(&self, label: &str) -> Result<(), String> {
+        let s = self.session.lock();
+        let found = s
+            .0
+            .find_objects(&[Attribute::Label(label.as_bytes().to_vec())])
+            .map_err(|e| format!("pkcs11 find {label}: {e}"))?;
+        for object in found {
+            s.0.destroy_object(object).map_err(|e| format!("pkcs11 destroy {label}: {e}"))?;
+        }
+        Ok(())
+    }
+
     fn generate_aes(&self, label: &str) -> Result<(), String> {
         let s = self.session.lock();
         if self.exists(&s.0, label) {

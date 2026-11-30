@@ -43,6 +43,7 @@ dependencies = [
  "cfg-if",
  "cipher 0.4.4",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -68,6 +69,7 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -2470,6 +2472,7 @@ checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
 dependencies = [
  "opaque-debug",
  "polyval",
+ "zeroize",
 ]
 
 [[package]]
@@ -5288,12 +5291,14 @@ dependencies = [
 name = "rasterizeddb_enterprise"
 version = "1.0.0"
 dependencies = [
+ "aes 0.8.4",
  "aes-gcm",
  "aws-lc-rs",
  "base64 0.23.1",
  "cryptoki",
  "fastrand",
  "getrandom 0.3.4",
+ "ghash",
  "libc",
  "log",
  "ml-dsa",
@@ -5359,6 +5364,7 @@ dependencies = [
 name = "rasterizeddb_kms"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "clap",
  "env_logger",
