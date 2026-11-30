@@ -416,6 +416,33 @@ fn repointing_moves_the_root_and_its_tables_to_the_restore() {
     assert!(text.contains("# comment"), "{text}");
 }
 
+/// A restore into another directory, and a branch, keep a table's `memory:`
+/// placement: it names no directory, and the table's definition file is in
+/// the copy, so the table is there, empty. Dropped (as a placement on a disk
+/// no snapshot copied is), the catalogue row resolved to the directory, where
+/// the table has no files, and was unreadable at every open of the copy.
+///
+/// Mutation: the `memory:` arm removed from `repoint_restored_pool`; the
+/// placement is gone from the rewritten file and `scratch` is reported
+/// dropped.
+#[test]
+fn repointing_keeps_an_in_memory_tables_placement() {
+    let target = std::path::PathBuf::from(temp_root("repoint-memory"));
+    std::fs::write(
+        target.join(POOL_FILE),
+        "version\t1\npolicy\tprimary\nlocation\tprimary\t1\tenabled\t/srv/live\n\
+         table\t/srv/live\torders\ntable\tmemory:\tscratch\n",
+    )
+    .unwrap();
+
+    let dropped = repoint_pool_config(&target, &target, Some("/srv/live")).unwrap();
+    assert!(dropped.is_empty(), "dropped {dropped:?}");
+    let text = std::fs::read_to_string(target.join(POOL_FILE)).unwrap();
+    assert!(text.contains("table\tmemory:\tscratch\n"), "{text}");
+    let root = normalize(&target.to_string_lossy());
+    assert!(text.contains(&format!("table\t{root}\torders")), "{text}");
+}
+
 #[test]
 fn repointing_drops_locations_no_snapshot_could_have_copied() {
     let target = std::path::PathBuf::from(temp_root("repoint_other_disk"));

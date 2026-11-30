@@ -594,8 +594,8 @@ fn place_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String
             format!("{table} will be created in {path} when it is created")
         }
         super::TableBackend::Memory => format!(
-            "{table} will be created in memory when it is created, and will not survive a \
-             restart, a backup or a relocation"
+            "{table} will be created in memory when it is created: its rows will not survive a \
+             restart, a backup or a relocation (the table itself does, and comes back empty)"
         ),
         super::TableBackend::KeyValue(store) => format!(
             "{table} will be created in key/value store '{store}' when it is created; a \

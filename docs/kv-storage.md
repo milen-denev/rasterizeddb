@@ -539,6 +539,42 @@ One database can hold file, in-memory and key/value tables at once. Nothing else
 about such a table differs: it is the same `Table` over the same
 `DbStorageProvider`, and only the bytes go somewhere else.
 
+### What an in-memory table keeps
+
+Its rows live in the server process and go when it stops. The table does not:
+after a restart it is there, empty, with the columns, types, primary key,
+defaults, constraints and index declarations it had (the indexes are rebuilt
+empty), and its grants, which are rows of ordinary catalogue tables.
+
+The definition is kept in one file beside the catalogue, `<table>.memdef`:
+the table's schema file and every schema sidecar, as they are in memory. It
+is rewritten whole after each change to any of them (a temporary file, synced,
+renamed over the old one, the directory synced), so `CREATE TABLE`, every
+`ALTER TABLE`, `CREATE INDEX` and `DROP INDEX` leave it in step; a statement's
+several sidecar records reach it as one write. `DROP TABLE` removes it, a
+`STORAGE MOVE TABLE` onto `memory:` writes it and one off `memory:` removes it,
+and a rename writes it under the new name. An ALTER or a transaction block cut
+by a crash is put back from its backup at the next open, as a file-backed
+table's is, so the table opens as it was or as the statement left it.
+
+A `SERIAL` column's sequence is a counter of the process, seeded from the
+largest value the column holds (as for every table), and the column holds
+none after a restart: numbering starts again from 1. No stored key can be
+repeated, since none is stored; a value handed out before the restart is
+handed out again, so a copy of those rows kept elsewhere must not be merged
+back by key. The engine's own row ids start over too.
+
+A snapshot and a branch copy the `.memdef` file like any other file of the
+directory, and the placement is kept when the copy lands in another directory,
+so a restore and a branch hold the table, empty. A snapshot still lists it as
+not contained, because its rows are not. A snapshot from before definitions
+were kept has no such file: restored, the table is forgotten at the first
+open, as below.
+
+A table placed on `memory:` by a build that kept no definition has only its
+catalogue row. The first open by this build removes that row with one warning,
+and `CREATE TABLE` makes the table again, in memory (the placement stays).
+
 ### What a non-file table does not get
 
 Relocation, the write-ahead log and the free-space policy are features *about
@@ -549,8 +585,9 @@ files*, and a table without files does not get them. A backup is the exception:
   ([s3-backup.md §10.14](s3-backup.md)). A restore brings it back as a table in
   the restored directory — never onto the store, which a clone would share with
   the live server — and as of that copy, since it has no log a point-in-time
-  target could replay. An in-memory table cannot be copied; a snapshot records
-  it as not contained, and `SHOW BACKUPS` and `SHOW BACKUP STATUS` say so.
+  target could replay. An in-memory table's rows cannot be copied; a snapshot
+  records it as not contained, and `SHOW BACKUPS` and `SHOW BACKUP STATUS` say
+  so. Its definition is in the snapshot, so a restore has the table, empty.
 - **Not a `STORAGE MOVE TABLE` between directories.** It has no files to put in
   one. `STORAGE MOVE TABLE t TO '/mnt/disk2'` converts it back into a file table
   instead, which is a different operation and says so.

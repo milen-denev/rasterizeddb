@@ -1,7 +1,9 @@
 use std::{
     cmp::min,
     io::{self, ErrorKind, SeekFrom},
-    sync::atomic::{AtomicBool, Ordering},
+    path::{Path, PathBuf},
+    sync::Arc as StdArc,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -41,6 +43,239 @@ pub struct MemoryStorageProvider {
     random_u32: u32,
     name: String,
     registry: BufferRegistry,
+    /// Where this family's table keeps its definition on disk, for a table
+    /// placed on `memory:` in a database that has a directory. `None` for
+    /// everything else in memory (an in-memory database, a statement's own
+    /// relation), which keeps nothing.
+    definition: Option<StdArc<DefinitionSink>>,
+    /// Whether this handle's buffer is one of the definition's files: the
+    /// one check a write pays.
+    defines: bool,
+}
+
+/// Extension of the file a `memory:` table's definition is kept in, beside
+/// the catalogue: `<table>.memdef`.
+pub const DEFINITION_EXTENSION: &str = "memdef";
+
+/// The file `table`'s definition is kept in, in the database directory `dir`.
+pub fn definition_path(dir: &Path, table: &str) -> PathBuf {
+    dir.join(format!("{table}.{DEFINITION_EXTENSION}"))
+}
+
+const DEFINITION_MAGIC: &[u8; 8] = b"RDBMDEF1";
+
+/// The suffix of `file` when it is one of `table`'s definition files: its
+/// schema file or a schema sidecar (`_schema_` and an upper-case tag, as
+/// `database::table_owns_file` reads one). The rows, the pointers, the id
+/// sequence and the filter are not: they describe rows, and the rows go
+/// with the process.
+fn definition_suffix<'a>(table: &str, file: &'a str) -> Option<&'a str> {
+    let rest = file.strip_prefix(table)?;
+    if rest == "_schema.db" {
+        return Some(rest);
+    }
+    let tag = rest.strip_prefix("_schema_")?.strip_suffix(".db")?;
+    (!tag.is_empty() && tag.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())).then_some(rest)
+}
+
+/// The durable copy of one `memory:` table's definition.
+///
+/// A table placed on `memory:` used to lose its schema with its rows: the
+/// catalogue row and the placement survived a restart, the schema buffers did
+/// not, and the table came back as a name nothing could open, create over
+/// cleanly, or drop. The rows are meant to go; the table is not.
+///
+/// So the buffers that define the table (its schema file and every schema
+/// sidecar: columns, keys, defaults, checks, index declarations) are mirrored
+/// into one file in the database's directory, rewritten whole after each
+/// change to any of them: a temporary file, synced, renamed over the old one,
+/// and the directory synced. A cut leaves the old file or the new one. A
+/// family built with `load` reads it back, so the seed of a `memory:` table
+/// holds its definition from the moment it exists, as a directory's holds
+/// its files, and everything that copies, discards or opens a table's files
+/// through a seed (a rename, an ALTER's backup and its recovery, a move, a
+/// drop) carries the definition without knowing about it.
+///
+/// Layout, little-endian: the magic `RDBMDEF1`; a `u32` count; per file a
+/// `u16` suffix length, the suffix (the file's name less the table's, so the
+/// bytes do not name the table), a `u64` length and the bytes; then a CRC-32
+/// of everything before it.
+pub struct DefinitionSink {
+    path: PathBuf,
+    table: String,
+    /// Holds in force ([`DefinitionHold`]): changes under one are written
+    /// once, when the last ends.
+    held: AtomicUsize,
+    /// A change not yet on disk.
+    dirty: AtomicBool,
+    /// One writer of the file at a time.
+    writing: parking_lot::Mutex<()>,
+    /// The last write's failure, until one succeeds.
+    failed: parking_lot::Mutex<Option<String>>,
+    /// The file was there when the family was built and could not be read
+    /// at all (not: read and found damaged). The definition may be whole on
+    /// disk, so nothing is concluded from the buffers being empty.
+    unread: bool,
+}
+
+impl DefinitionSink {
+    fn encode(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + files.iter().map(|(s, b)| s.len() + b.len() + 10).sum::<usize>());
+        out.extend_from_slice(DEFINITION_MAGIC);
+        out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+        for (suffix, bytes) in files {
+            out.extend_from_slice(&(suffix.len() as u16).to_le_bytes());
+            out.extend_from_slice(suffix.as_bytes());
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        let sum = crc32fast::hash(&out);
+        out.extend_from_slice(&sum.to_le_bytes());
+        out
+    }
+
+    /// The files a definition file holds, each as its suffix and bytes;
+    /// `None` for anything not exactly one definition.
+    fn decode(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+        let (body, sum) = bytes.split_at_checked(bytes.len().checked_sub(4)?)?;
+        if crc32fast::hash(body).to_le_bytes() != sum {
+            return None;
+        }
+        let mut rest = body.strip_prefix(DEFINITION_MAGIC.as_slice())?;
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let (head, tail) = rest.split_at_checked(n)?;
+            rest = tail;
+            Some(head)
+        };
+        let count = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        let mut files = Vec::new();
+        for _ in 0..count {
+            let suffix_len = u16::from_le_bytes(take(2)?.try_into().ok()?) as usize;
+            let suffix = String::from_utf8(take(suffix_len)?.to_vec()).ok()?;
+            let len = usize::try_from(u64::from_le_bytes(take(8)?.try_into().ok()?)).ok()?;
+            files.push((suffix, take(len)?.to_vec()));
+        }
+        rest.is_empty().then_some(files)
+    }
+
+    /// Reads the definition file: `Ok(None)` when there is none.
+    fn read(path: &Path) -> io::Result<Option<Vec<(String, Vec<u8>)>>> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Self::decode(&bytes).map(Some).ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!("{} is not a whole table definition", path.display()),
+            )
+        })
+    }
+
+    fn remove(path: &Path) -> io::Result<()> {
+        match std::fs::remove_file(path) {
+            Ok(()) => crate::core::wal::sync_parent_dir(path),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Writes what `registry` holds of the definition now, or removes the
+    /// file when it holds nothing of it (the table was dropped, or moved
+    /// away).
+    fn write(&self, registry: &BufferRegistry) -> io::Result<()> {
+        use std::io::Write;
+        let _one = self.writing.lock();
+        // Cleared before the buffers are read: a change after this point is
+        // either read below or written by its own call, which waits on the
+        // lock above.
+        self.dirty.store(false, Ordering::Release);
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in registry.iter() {
+            let Some(suffix) = definition_suffix(&self.table, entry.key()) else {
+                continue;
+            };
+            let bytes = entry.value().read();
+            // A sidecar opened and never written: not a file yet.
+            if !bytes.is_empty() {
+                files.push((suffix.to_string(), bytes.clone()));
+            }
+        }
+        files.sort();
+        let done = if files.is_empty() {
+            Self::remove(&self.path)
+        } else {
+            let temp = self.path.with_extension(format!("{DEFINITION_EXTENSION}.tmp"));
+            (|| {
+                let mut file = std::fs::File::create(&temp)?;
+                file.write_all(&Self::encode(&files))?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&temp, &self.path)?;
+                crate::core::wal::sync_parent_dir(&self.path)
+            })()
+        };
+        match &done {
+            Ok(()) => *self.failed.lock() = None,
+            Err(e) => {
+                log::error!(
+                    "The definition of in-memory table '{}' could not be written to {}: {}; \
+                     a restart would bring the table back as it was before this change",
+                    self.table,
+                    self.path.display(),
+                    e
+                );
+                *self.failed.lock() = Some(e.to_string());
+            }
+        }
+        done
+    }
+
+    /// A definition buffer changed: written now, or when the hold ends.
+    fn changed(&self, registry: &BufferRegistry) {
+        if self.held.load(Ordering::Acquire) > 0 {
+            self.dirty.store(true, Ordering::Release);
+            // A hold that ended between the two: nobody is left to write it.
+            if self.held.load(Ordering::Acquire) > 0 {
+                return;
+            }
+        }
+        let _ = self.write(registry);
+    }
+
+    /// Whether everything changed so far is on disk, writing what is not
+    /// (a change whose write failed is tried again). Under a hold: yes, as
+    /// far as can be said; the hold's end writes.
+    fn settle(&self, registry: &BufferRegistry) -> io::Result<()> {
+        if self.held.load(Ordering::Acquire) > 0 {
+            return Ok(());
+        }
+        if self.dirty.load(Ordering::Acquire) || self.failed.lock().is_some() {
+            return self.write(registry);
+        }
+        Ok(())
+    }
+}
+
+/// While one of these lives, changes to its table's definition are not
+/// written one by one: the definition is written once, when the last hold
+/// ends, with every change made under it. What makes a statement's several
+/// sidecar writes one change on disk (`SidecarWrites::commit`), and a copy or
+/// a sweep of a table's files one write rather than one per file.
+pub struct DefinitionHold {
+    sink: StdArc<DefinitionSink>,
+    registry: BufferRegistry,
+}
+
+impl Drop for DefinitionHold {
+    fn drop(&mut self) {
+        if self.sink.held.fetch_sub(1, Ordering::AcqRel) == 1 && self.sink.dirty.load(Ordering::Acquire) {
+            // Its failure is kept (`failed`), for the next `commit_durable`
+            // through a definition file to report.
+            let _ = self.sink.write(&self.registry);
+        }
+    }
 }
 
 impl Clone for MemoryStorageProvider {
@@ -51,6 +286,8 @@ impl Clone for MemoryStorageProvider {
             random_u32: self.random_u32,
             name: self.name.clone(),
             registry: self.registry.clone(),
+            definition: self.definition.clone(),
+            defines: self.defines,
         }
     }
 }
@@ -67,6 +304,79 @@ impl MemoryStorageProvider {
             random_u32: rand::rng().next_u32(),
             name: name.to_string(),
             registry,
+            definition: None,
+            defines: false,
+        }
+    }
+
+    /// A family for `table`, placed on `memory:` in the database at `dir`:
+    /// its rows live and die with the process, its definition is kept in
+    /// [`definition_path`] (see [`DefinitionSink`]).
+    ///
+    /// With `load`, the family starts with the definition that file holds:
+    /// what opening a table that already exists needs. Without, the file is
+    /// removed: the family is for a table arriving on `memory:` now (a
+    /// move's destination), and a file under its name is nobody's.
+    pub fn new_defined(name: &str, table: &str, dir: &Path, load: bool) -> MemoryStorageProvider {
+        let mut provider = Self::new(name);
+        let path = definition_path(dir, table);
+        let mut unread = false;
+        if load {
+            match DefinitionSink::read(&path) {
+                Ok(Some(files)) => {
+                    for (suffix, bytes) in files {
+                        provider
+                            .registry
+                            .insert(format!("{table}{suffix}"), Arc::new(RwLock::new(bytes)));
+                    }
+                }
+                Ok(None) => {}
+                // Written whole by a rename over it, so never torn by a cut:
+                // one that does not parse is damaged or not ours, and holds
+                // no definition.
+                Err(e) if e.kind() == ErrorKind::InvalidData => {
+                    log::warn!("in-memory table '{table}': {e}; it is not used")
+                }
+                Err(e) => {
+                    log::error!(
+                        "in-memory table '{table}': its definition {} could not be read: {e}",
+                        path.display()
+                    );
+                    unread = true;
+                }
+            }
+        } else if let Err(e) = DefinitionSink::remove(&path) {
+            log::warn!("in-memory table '{table}': a stale definition could not be removed: {e}");
+        }
+        provider.defines = definition_suffix(table, name).is_some();
+        provider.definition = Some(StdArc::new(DefinitionSink {
+            path,
+            table: table.to_string(),
+            held: AtomicUsize::new(0),
+            dirty: AtomicBool::new(false),
+            writing: parking_lot::Mutex::new(()),
+            failed: parking_lot::Mutex::new(None),
+            unread,
+        }));
+        provider
+    }
+
+    /// Whether this family keeps a table's definition on disk and was built
+    /// from whatever that file held (nothing, when there was none or it was
+    /// damaged). False as well when the file could not be read at all: then
+    /// the buffers say nothing about what is on disk.
+    pub(crate) fn definition_was_read(&self) -> bool {
+        self.definition.as_ref().is_some_and(|sink| !sink.unread)
+    }
+
+    /// After a change to this handle's buffer: the definition's copy on disk
+    /// follows, when the buffer is part of one.
+    #[inline(always)]
+    fn changed(&self) {
+        if self.defines
+            && let Some(sink) = &self.definition
+        {
+            sink.changed(&self.registry);
         }
     }
 
@@ -124,6 +434,8 @@ impl StorageIO for MemoryStorageProvider {
 
         let start = position as usize;
         buf_guard[start..end_usize].copy_from_slice(buffer);
+        drop(buf_guard);
+        self.changed();
     }
 
     async fn write_data_seek(&self, seek: std::io::SeekFrom, buffer: &[u8]) {
@@ -200,6 +512,8 @@ impl StorageIO for MemoryStorageProvider {
         }
 
         buf_guard.extend_from_slice(buffer);
+        drop(buf_guard);
+        self.changed();
         offset
     }
 
@@ -216,7 +530,21 @@ impl StorageIO for MemoryStorageProvider {
         // Hand the pages back rather than keeping a buffer sized to the table's
         // high-water mark for the life of the process.
         buf_guard.shrink_to_fit();
+        drop(buf_guard);
+        self.changed();
         Ok(())
+    }
+
+    /// Nothing to flush for the bytes, which are in memory; for a file of a
+    /// table's definition, whether the definition's copy on disk has every
+    /// change so far (a write of it that failed is tried again here), so a
+    /// DDL that commits through one does not report a change a restart
+    /// would undo.
+    async fn commit_durable(&self, _token: u64) -> Result<(), std::io::Error> {
+        match &self.definition {
+            Some(sink) if self.defines => sink.settle(&self.registry),
+            _ => Ok(()),
+        }
     }
 
     async fn get_len(&self) -> u64 {
@@ -253,6 +581,8 @@ impl StorageIO for MemoryStorageProvider {
             random_u32: rand::rng().next_u32(),
             name: "temp".to_string(),
             registry: self.registry.clone(),
+            definition: self.definition.clone(),
+            defines: false,
         }
     }
 
@@ -277,6 +607,7 @@ impl StorageIO for MemoryStorageProvider {
             let mut a = self.write_guard();
             std::mem::swap(&mut *a, &mut *b);
         }
+        self.changed();
     }
 
     fn get_location(&self) -> Option<String> {
@@ -293,12 +624,18 @@ impl StorageIO for MemoryStorageProvider {
             .or_insert_with(|| Arc::new(RwLock::new(Vec::new())))
             .clone();
 
+        let defines = self
+            .definition
+            .as_ref()
+            .is_some_and(|sink| definition_suffix(&sink.table, &name).is_some());
         MemoryStorageProvider {
             buf,
             dropped: Arc::new(AtomicBool::new(false)),
             random_u32: rand::rng().next_u32(),
             name,
             registry: self.registry.clone(),
+            definition: self.definition.clone(),
+            defines,
         }
     }
 
@@ -309,10 +646,20 @@ impl StorageIO for MemoryStorageProvider {
         // Forget the name too, so reopening it later starts empty rather than
         // finding the dropped buffer — which is what deleting a file does.
         self.registry.remove(&self.name);
+        self.changed();
     }
 
     fn get_hash(&self) -> u32 {
         self.random_u32
+    }
+
+    fn hold_definition(&self) -> Option<DefinitionHold> {
+        let sink = self.definition.as_ref()?;
+        sink.held.fetch_add(1, Ordering::AcqRel);
+        Some(DefinitionHold {
+            sink: sink.clone(),
+            registry: self.registry.clone(),
+        })
     }
 
     async fn start_service(&self) {}
@@ -407,5 +754,129 @@ mod concurrency_tests {
         // Writes after the drop start from empty.
         io.write_data(2, b"xy").await;
         assert_eq!(io.get_len().await, 4);
+    }
+}
+
+#[cfg(test)]
+mod definition_tests {
+    //! The file a `memory:` table's definition is kept in: which buffers it
+    //! holds, that only a whole file reads back, and that it follows every
+    //! change to them.
+    use super::*;
+
+    #[test]
+    fn only_the_schema_file_and_its_sidecars_are_the_definition() {
+        for (file, is) in [
+            ("t_schema.db", true),
+            ("t_schema_FIELDS.db", true),
+            ("t_schema_IDX.db", true),
+            ("t_schema_ZD2.db", true),
+            ("t.db", false),
+            ("t_pointers.db", false),
+            ("t_seq.db", false),
+            ("t_flt.db", false),
+            // Another table's files: `t_schema` is a name a table may have.
+            ("t_schema_x.db", false),
+            ("t_schema_pointers.db", false),
+            ("u_schema.db", false),
+        ] {
+            assert_eq!(definition_suffix("t", file).is_some(), is, "{file}");
+        }
+        // `t_schema`'s rows are not `t`'s schema to `t_schema`.
+        assert!(definition_suffix("t_schema", "t_schema.db").is_none());
+        assert!(definition_suffix("t_schema", "t_schema_schema.db").is_some());
+    }
+
+    #[test]
+    fn a_definition_round_trips_and_a_cut_one_does_not_read() {
+        let files = vec![
+            ("_schema.db".to_string(), vec![1u8; 300]),
+            ("_schema_FIELDS.db".to_string(), (0..=255u8).collect()),
+            ("_schema_IDX.db".to_string(), vec![9u8]),
+        ];
+        let bytes = DefinitionSink::encode(&files);
+        assert_eq!(DefinitionSink::decode(&bytes), Some(files));
+        for cut in 0..bytes.len() {
+            assert_eq!(DefinitionSink::decode(&bytes[..cut]), None, "a cut at {cut} read as a definition");
+        }
+        let mut flipped = bytes.clone();
+        flipped[20] ^= 1;
+        assert_eq!(DefinitionSink::decode(&flipped), None, "a changed byte read as a definition");
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(DefinitionSink::decode(&longer), None);
+    }
+
+    #[tokio::test]
+    async fn the_file_follows_the_buffers_and_a_new_family_reads_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = definition_path(dir.path(), "t");
+        let seed = MemoryStorageProvider::new_defined("t_pointers.db", "t", dir.path(), true);
+        // Rows and pointers are not the definition: nothing is written.
+        seed.append_data(b"pointers", false).await;
+        seed.create_new("t.db".to_string()).await.append_data(b"rows", false).await;
+        assert!(!path.exists(), "a row write made a definition file");
+
+        let schema = seed.create_new("t_schema.db".to_string()).await;
+        schema.append_data(b"schema-v1", false).await;
+        let fields = schema.create_new("t_schema_FIELDS.db".to_string()).await;
+        fields.append_data(b"fields", false).await;
+        schema.write_data(7, b"v2").await;
+
+        let again = MemoryStorageProvider::new_defined("t_pointers.db", "t", dir.path(), true);
+        assert_eq!(again.stored_len("t_schema.db"), Some(9));
+        assert_eq!(again.stored_len("t_schema_FIELDS.db"), Some(6));
+        assert_eq!(again.stored_len("t.db"), None, "rows came back");
+        assert_eq!(again.get_len().await, 0, "pointers came back");
+        let mut back = [0u8; 9];
+        let mut at = 0;
+        again
+            .create_new("t_schema.db".to_string())
+            .await
+            .read_data_into_buffer(&mut at, &mut back)
+            .await
+            .unwrap();
+        assert_eq!(&back, b"schema-v2");
+
+        // Under a hold nothing is written until it ends, then all of it.
+        let before = std::fs::read(&path).unwrap();
+        let hold = seed.hold_definition();
+        fields.append_data(b"-more", false).await;
+        schema.truncate(6).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before, "a held change was written");
+        drop(hold);
+        let third = MemoryStorageProvider::new_defined("t_pointers.db", "t", dir.path(), true);
+        assert_eq!(third.stored_len("t_schema.db"), Some(6));
+        assert_eq!(third.stored_len("t_schema_FIELDS.db"), Some(11));
+
+        // The last of them dropped: the file goes.
+        fields.drop_io();
+        assert!(path.exists());
+        schema.drop_io();
+        assert!(!path.exists(), "a table with no definition left kept its file");
+
+        // A family for a table arriving on memory starts from nothing.
+        std::fs::write(&path, &before).unwrap();
+        let arriving = MemoryStorageProvider::new_defined("t_pointers.db", "t", dir.path(), false);
+        assert_eq!(arriving.stored_len("t_schema.db"), None);
+        assert!(!path.exists(), "a stale definition was kept for a table arriving on memory");
+    }
+
+    #[tokio::test]
+    async fn a_definition_that_cannot_be_written_fails_the_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        std::fs::create_dir(&gone).unwrap();
+        let seed = MemoryStorageProvider::new_defined("t_pointers.db", "t", &gone, true);
+        let schema = seed.create_new("t_schema.db".to_string()).await;
+        std::fs::remove_dir(&gone).unwrap();
+        schema.append_data(b"schema", false).await;
+        assert!(schema.commit_durable(0).await.is_err(), "a lost definition write reported durable");
+        // Rows have nothing to report.
+        assert!(seed.commit_durable(0).await.is_ok());
+        // Once it can be written, the commit writes it.
+        std::fs::create_dir(&gone).unwrap();
+        schema.commit_durable(0).await.unwrap();
+        assert!(definition_path(&gone, "t").exists());
     }
 }
