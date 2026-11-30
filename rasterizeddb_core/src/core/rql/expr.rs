@@ -1675,6 +1675,8 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 return Err(format!("'{}' has no right operand", op.symbol()));
             }
             let (l, r) = (date_operand(parse(lhs, schema)?), date_operand(parse(rhs, schema)?));
+            let l = untyped_as_number(l, &r)?;
+            let r = untyped_as_number(r, &l)?;
             if let Some(exact) = exact_literal_arith(&l, op, &r, text) {
                 return exact;
             }
@@ -7591,6 +7593,28 @@ fn instant_of(db_type: &DbType, bytes: &[u8]) -> Option<i64> {
 /// `CURRENT_DATE` is evaluated as a timestamp at midnight. As an operand of
 /// arithmetic it is the date it names, so `CURRENT_DATE + 1` is tomorrow and
 /// not one microsecond past midnight.
+/// A quoted literal beside a number is that number's type, as PostgreSQL
+/// reads an untyped literal: `"lock" - '1'` (Nextcloud binds every amount as
+/// a string) was "'-' needs numeric operands", and its file locks were never
+/// released. Anything else is left as it is.
+fn untyped_as_number(expr: Expr, other: &Expr) -> Result<Expr, String> {
+    let Expr::Literal { db_type: DbType::STRING, .. } = &expr else {
+        return Ok(expr);
+    };
+    if matches!(other, Expr::Literal { db_type: DbType::STRING, .. }) {
+        return Ok(expr);
+    }
+    let target = match static_type(other) {
+        DbType::I8 | DbType::I16 | DbType::U8 => "smallint",
+        DbType::I32 | DbType::U16 => "integer",
+        DbType::I64 | DbType::U32 | DbType::U64 => "bigint",
+        DbType::F32 | DbType::F64 => "double precision",
+        DbType::DECIMAL | DbType::I128 | DbType::U128 => "numeric",
+        _ => return Ok(expr),
+    };
+    cast_to(expr, target)
+}
+
 fn date_operand(expr: Expr) -> Expr {
     match expr {
         Expr::Scalar(crate::core::rql::aggregate::ScalarFunc::CurrentDate) => {

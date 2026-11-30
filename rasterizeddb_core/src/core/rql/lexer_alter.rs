@@ -1125,10 +1125,26 @@ pub fn unique_index_as_constraint(sql: &str) -> Option<String> {
     if let Some(using_at) = crate::core::rql::join::find_keyword(head, "USING", 0) {
         head = head[..using_at].trim();
     }
-    let table = head.trim_matches('"');
-    if table.is_empty() {
+    // `public."user"` (pg_dump qualifies every table, and quotes a reserved
+    // name): the table is the last part. Trimming the quotes off the whole
+    // left `public."user`, "relation does not exist", and Grafana's unique
+    // keys on its user table were never made.
+    let (qualifier, last) = match head.rfind(|c: char| c == '.') {
+        Some(dot) if head[..dot].matches('"').count() % 2 == 0 => (Some(head[..dot].trim()), &head[dot + 1..]),
+        _ => (None, head),
+    };
+    let bare = last.trim().trim_matches('"');
+    if bare.is_empty() {
         return None;
     }
+    let qualified;
+    let table = match qualifier {
+        Some(q) => {
+            qualified = format!("{}.{}", q, bare);
+            qualified.as_str()
+        }
+        None => bare,
+    };
     // The parenthesis that closes the column list, not the last one in the
     // statement: a predicate has parentheses of its own, and `pg_dump` writes
     // it as `WHERE (deleted_at IS NULL)`.
@@ -1820,6 +1836,11 @@ mod tests {
         assert_eq!(
             unique_index_as_constraint("CREATE UNIQUE INDEX idx ON t (a, b)").as_deref(),
             Some("ALTER TABLE t ADD CONSTRAINT idx UNIQUE (a, b) AS INDEX")
+        );
+        // pg_dump's qualified, quoted table.
+        assert_eq!(
+            unique_index_as_constraint("CREATE UNIQUE INDEX \"UQE_user_email\" ON public.\"user\" USING btree (email)").as_deref(),
+            Some("ALTER TABLE public.user ADD CONSTRAINT UQE_user_email UNIQUE (email) AS INDEX")
         );
         // `IF NOT EXISTS` is carried through rather than dropped. Dropping it
         // made the second run of a migration fail with "constraint already

@@ -349,3 +349,34 @@ async fn an_identity_added_by_alter_counts() {
     // BY DEFAULT: an id given is taken.
     assert_eq!(rows(&c, "INSERT INTO ed_id (id, v) VALUES (100, 'd') RETURNING id").await, ["100"]);
 }
+
+/// A quoted literal beside a number is that number (Nextcloud's file locks:
+/// `"lock" = "lock" - '1'`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quoted_literal_in_arithmetic_takes_the_other_type() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_l (key varchar(64) PRIMARY KEY, lock int NOT NULL DEFAULT 0, f float8, n numeric(6,2))").await;
+    rows(&c, "INSERT INTO ed_l VALUES ('a', 2, 1.5, 2.25), ('b', 1, 0, 0)").await;
+    rows(&c, "UPDATE ed_l SET \"lock\" = \"lock\" - '1' WHERE (\"key\" IN ('a', 'b')) AND (\"lock\" > 0)").await;
+    assert_eq!(rows(&c, "SELECT key, lock FROM ed_l ORDER BY key").await, ["a|1", "b|0"]);
+    assert_eq!(rows(&c, "SELECT lock * '2', '3' + lock, f + '0.5', n - '0.25' FROM ed_l WHERE key = 'a'").await, ["2|4|2|2.00"]);
+    let e = c.simple_query("SELECT lock + 'x' FROM ed_l").await.unwrap_err();
+    assert!(e.as_db_error().is_some_and(|d| d.code().code() == "22P02"), "{e:?}");
+}
+
+/// pg_dump's `CREATE UNIQUE INDEX "x" ON public."user" …` (Grafana's user
+/// table): the index is made and enforced. It failed as relation '"user'.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unique_index_on_a_qualified_quoted_table() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE public.\"user\" (id int, email text, login text)").await;
+    rows(&c, "CREATE UNIQUE INDEX \"UQE_user_email\" ON public.\"user\" USING btree (email)").await;
+    rows(&c, "CREATE UNIQUE INDEX u5 ON public.\"user\" (login)").await;
+    rows(&c, "INSERT INTO \"user\" VALUES (1, 'a@x', 'a')").await;
+    let e = c.simple_query("INSERT INTO \"user\" VALUES (2, 'a@x', 'b')").await.unwrap_err();
+    assert_eq!(e.as_db_error().map(|d| d.code().code()), Some("23505"), "{e:?}");
+    let e = c.simple_query("INSERT INTO \"user\" VALUES (3, 'c@x', 'a')").await.unwrap_err();
+    assert_eq!(e.as_db_error().map(|d| d.code().code()), Some("23505"), "{e:?}");
+}
