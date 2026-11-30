@@ -1230,7 +1230,37 @@ impl Session {
         }
     }
 
-    /// Runs a query whose rows are for this session (SHOW, SET's values),
+        /// Moves `table`'s AUTO_INCREMENT counter past the column's largest
+    /// value, after an insert that gave the column values itself: MySQL's
+    /// counter does; the engine's sequence would hand out a taken one next.
+    async fn advance_auto_increment(&mut self, table: &str, column: &str) {
+        let lit = |s: &str| crate::sqlcompat::string_sql(s.as_bytes());
+        let Ok((_, rows)) = self.fetch(&format!("SELECT pg_get_serial_sequence({}, {})", lit(table), lit(column))).await else {
+            return;
+        };
+        let Some(Some(sequence)) = rows.first().and_then(|r| r.first()).cloned() else { return };
+        let Ok((_, rows)) = self
+            .fetch(&format!("SELECT max({}) FROM {}", crate::sqlcompat::ident_sql(column), crate::sqlcompat::ident_sql(table)))
+            .await
+        else {
+            return;
+        };
+        let Some(max) = rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|m| m.parse::<i128>().ok()) else {
+            return;
+        };
+        // As the SQL Server front end's identity: `nextval` takes one value
+        // (a gap, as MySQL leaves too), then the counter is set to the
+        // larger of it and the column's maximum.
+        let Ok((_, rows)) = self.fetch(&format!("SELECT nextval({})", lit(&sequence))).await else { return };
+        let Some(next) = rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|m| m.parse::<i128>().ok()) else {
+            return;
+        };
+        if let Err(e) = self.silent(&format!("SELECT setval({}, {})", lit(&sequence), max.max(next))).await {
+            log::warn!("MySQL session: could not move the AUTO_INCREMENT of {table}.{column} past {max}: {}", e.message);
+        }
+    }
+
+/// Runs a query whose rows are for this session (SHOW, SET's values),
     /// as text.
     async fn fetch(
         &mut self,
@@ -1473,7 +1503,7 @@ impl Session {
             }
         }
 
-        let capture = matches!(forward.kind, Kind::Insert { auto: Some(_) });
+        let capture = matches!(forward.kind, Kind::Insert { auto: Some(_), .. });
         let mut last: Option<Outcome> = None;
         let mut affected_total = 0u64;
         match bound {
@@ -1581,6 +1611,12 @@ impl Session {
                 if let Some(id) = insert_id_of(&forward.kind, insert_id) {
                     reported_id = id;
                     self.last_insert_id = id;
+                }
+                if let Kind::Insert { auto: Some(column), supplied: Some(table) } = &forward.kind {
+                    if affected > 0 {
+                        let (table, column) = (table.clone(), column.clone());
+                        self.advance_auto_increment(&table, &column).await;
+                    }
                 }
                 self.row_count = affected as i64;
                 let info = match &forward.kind {
@@ -5142,6 +5178,14 @@ fn decode_params(
                 }
             }
         };
+        // A zero date bound as a value: the engine's stand-in for it.
+        let v = match v {
+            ParamValue::Text(t) => match translate::zero_date_stand_in(t.as_bytes()) {
+                Some(stand_in) => ParamValue::Text(stand_in.to_string()),
+                None => ParamValue::Text(t),
+            },
+            other => other,
+        };
         out.push(Some(v));
     }
     Ok(out)
@@ -5237,7 +5281,7 @@ fn utc_offset(zone: &str) -> Option<String> {
 /// The insert id an INSERT's OK packet reports.
 fn insert_id_of(kind: &Kind, returned: Option<u64>) -> Option<u64> {
     match kind {
-        Kind::Insert { auto: Some(_) } => returned,
+        Kind::Insert { auto: Some(_), .. } => returned,
         _ => None,
     }
 }

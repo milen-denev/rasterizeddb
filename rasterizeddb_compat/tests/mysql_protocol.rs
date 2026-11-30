@@ -1076,3 +1076,61 @@ async fn mysql_select_star_names_columns_as_declared() {
     assert!(!tables.iter().any(|t| t.starts_with("__")), "{tables:?}");
     c.close().await.unwrap();
 }
+
+/// AUTO_INCREMENT moves past a value an INSERT gives the column itself, as
+/// MySQL's does: WordPress's installer writes its first category as
+/// term_id 1, and the next category collided with it. And the zero date,
+/// which MySQL accepts where NO_ZERO_DATE is off (WordPress's drafts carry
+/// `post_date_gmt = '0000-00-00 00:00:00'`): stored, compared and shown back
+/// as written, over the text and the binary protocol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_auto_increment_after_explicit_ids_and_zero_dates() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE wp_terms (term_id bigint unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY, name varchar(200))").await.unwrap();
+    c.execute("INSERT INTO wp_terms (term_id, name) VALUES (1, 'Uncategorized')").await.unwrap();
+    let r = c.execute("INSERT INTO wp_terms (name) VALUES ('News')").await.expect("the counter moved past 1");
+    assert!(r.last_insert_id() > 1, "{}", r.last_insert_id());
+    c.execute("INSERT INTO wp_terms VALUES (50, 'Fifty')").await.unwrap();
+    let r = c.execute("INSERT INTO wp_terms (name) VALUES ('After')").await.unwrap();
+    assert!(r.last_insert_id() > 50, "{}", r.last_insert_id());
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wp_terms").fetch_one(&mut c).await.unwrap();
+    assert_eq!(n, 4);
+
+    c.execute("CREATE TABLE wp_posts (ID bigint NOT NULL AUTO_INCREMENT PRIMARY KEY, post_date_gmt datetime NOT NULL DEFAULT '0000-00-00 00:00:00', d date, note varchar(30))").await.unwrap();
+    c.execute("INSERT INTO wp_posts (post_date_gmt, d, note) VALUES ('0000-00-00 00:00:00', '0000-00-00', 'draft'), ('2026-11-30 10:00:00', '2026-11-30', 'published')").await.expect("a zero date is accepted");
+    sqlx::query("INSERT INTO wp_posts (post_date_gmt, note) VALUES (?, 'bound')").bind("0000-00-00 00:00:00").execute(&mut c).await.expect("a bound zero date");
+    // The text protocol.
+    let rows = c.fetch_all("SELECT note, CAST(post_date_gmt AS CHAR) FROM wp_posts WHERE post_date_gmt = '0000-00-00 00:00:00' ORDER BY ID").await.unwrap();
+    let notes: Vec<String> = rows.iter().map(|r| r.get::<String, _>(0)).collect();
+    assert_eq!(notes, ["draft", "bound"], "compared with the zero date");
+    let shown: Vec<(String, Option<String>)> = sqlx::raw_sql("SELECT post_date_gmt, d FROM wp_posts ORDER BY ID")
+        .fetch_all(&mut c)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.try_get_unchecked::<String, _>(0).unwrap(), r.try_get_unchecked::<Option<String>, _>(1).unwrap()))
+        .collect();
+    assert_eq!(shown[0], ("0000-00-00 00:00:00".to_string(), Some("0000-00-00".to_string())));
+    assert_eq!(shown[1].0, "2026-11-30 10:00:00");
+    // The binary protocol (a prepared statement): MySQL sends the zero date with no bytes.
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wp_posts WHERE post_date_gmt = ? AND note = ?")
+        .bind("0000-00-00 00:00:00")
+        .bind("draft")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    // MySQL's binary protocol sends the zero date as a temporal value of
+    // length 0: the one length byte, which sqlx hands back raw; a stand-in
+    // sent instead would carry year 1's seven bytes.
+    let r = sqlx::query("SELECT post_date_gmt FROM wp_posts WHERE note = ?").bind("draft").fetch_one(&mut c).await.unwrap();
+    assert_eq!(r.try_get_unchecked::<String, _>(0).unwrap(), "\0", "a zero date over the binary protocol");
+    let r = sqlx::query("SELECT post_date_gmt FROM wp_posts WHERE note = ?").bind("published").fetch_one(&mut c).await.unwrap();
+    assert_eq!(
+        r.try_get::<chrono::NaiveDateTime, _>(0).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap().and_hms_opt(10, 0, 0).unwrap()
+    );
+    c.close().await.unwrap();
+}

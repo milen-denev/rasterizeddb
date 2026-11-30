@@ -284,8 +284,12 @@ pub(crate) enum Kind {
     /// Rows.
     Query,
     /// An INSERT or REPLACE. `auto` is the auto-increment column a
-    /// `RETURNING` was added for, whose first value is the insert id.
-    Insert { auto: Option<String> },
+    /// `RETURNING` was added for, whose first value is the insert id;
+    /// `supplied` (the table) when the statement may give that column a
+    /// value itself (named in its column list, or no list), after which the
+    /// counter moves past the column's largest value, as MySQL's
+    /// AUTO_INCREMENT does.
+    Insert { auto: Option<String>, supplied: Option<String> },
     /// An UPDATE, DELETE or anything else answered with a count.
     Write,
     /// DDL: commits an open transaction first, as MySQL does.
@@ -2144,12 +2148,18 @@ fn rewrite_insert(
         out.push(Token::raw(format!("RETURNING {}", ident_sql(&column))));
         auto = Some(column);
     }
+    // WordPress's installer writes its first category as term_id 1; the
+    // counter stayed at 1 and the next category collided with it.
+    let supplied = auto
+        .as_ref()
+        .is_some_and(|a| columns.as_ref().is_none_or(|c| c.iter().any(|x| x == a)))
+        .then(|| table.clone());
     Ok(Forward {
         statements: vec![render(&out)?],
         kind: if returning_at.is_some() {
             Kind::Query
         } else {
-            Kind::Insert { auto }
+            Kind::Insert { auto, supplied }
         },
         found_rows: None,
         params: 0,
@@ -3537,6 +3547,22 @@ fn rewrite_drop(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
 
 /// Translates one statement (already split) for the engine. Session
 /// statements (SET, SHOW, USE, transaction control) are not handled here.
+/// MySQL's zero date (`0000-00-00`, `0000-00-00 00:00:00[.000000]`), which
+/// it accepts where NO_ZERO_DATE is off (WordPress's mode: a draft's
+/// `post_date_gmt`), as the value the engine keeps for it: the first moment
+/// of year 1, below MySQL's own range (1000-01-01 on), so never a real
+/// MySQL date. Results show it back as the zero date (`results`).
+pub(crate) fn zero_date_stand_in(text: &[u8]) -> Option<&'static str> {
+    match text {
+        b"0000-00-00" => Some(ZERO_DATE_STAND_IN_DATE),
+        b"0000-00-00 00:00:00" | b"0000-00-00 00:00:00.000000" | b"0000-00-00T00:00:00" => Some(ZERO_DATE_STAND_IN),
+        _ => None,
+    }
+}
+
+pub(crate) const ZERO_DATE_STAND_IN: &str = "0001-01-01 00:00:00";
+pub(crate) const ZERO_DATE_STAND_IN_DATE: &str = "0001-01-01";
+
 pub(crate) fn translate(
     sql: &[u8],
     tokens: Vec<Token>,
@@ -3544,6 +3570,17 @@ pub(crate) fn translate(
     placeholders: bool,
 ) -> Result<Forward, MyError> {
     let mut cx = Cx::new(env, placeholders);
+    // The zero date, written as a literal: the engine's stand-in for it.
+    let tokens: Vec<Token> = tokens
+        .into_iter()
+        .map(|t| match &t.tok {
+            Tok::Str(b) => match zero_date_stand_in(b) {
+                Some(v) => Token { tok: Tok::Str(v.as_bytes().to_vec()), ..t },
+                None => t,
+            },
+            _ => t,
+        })
+        .collect();
     // MySQL's information_schema calls a database a schema: TABLE_SCHEMA
     // holds the database's name, which the engine's views keep in
     // table_catalog (their table_schema is the namespace, `public`).
@@ -4034,7 +4071,11 @@ mod tests {
              active boolean NOT NULL DEFAULT 1, role varchar(5) DEFAULT 'user', CHECK (role IN ('admin', 'user')), \
              created_at timestamptz NULL DEFAULT CURRENT_TIMESTAMP, bio text COLLATE rdb_ci_ai, PRIMARY KEY (id), \
              CONSTRAINT users__users_email_unique UNIQUE (email)); \
-             CREATE INDEX IF NOT EXISTS users__idx_created ON users (created_at)"
+             CREATE INDEX IF NOT EXISTS users__idx_created ON users (created_at); \
+             CREATE TABLE IF NOT EXISTS __rdb_mysql_names (id text PRIMARY KEY, tbl text NOT NULL, col text NOT NULL, shown text NOT NULL); \
+             INSERT INTO __rdb_mysql_names (id, tbl, col, shown) VALUES ('users.email', 'users', 'email', 'Email') \
+             ON CONFLICT (id) DO UPDATE SET shown = excluded.shown",
+            "`Email`'s spelling is recorded for SELECT *"
         );
         // A FULLTEXT key is the engine's full-text index (`fulltext`); a
         // parser plugin is refused.
