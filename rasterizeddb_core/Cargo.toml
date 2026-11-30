@@ -373,7 +373,9 @@ mssql_wire = []
 # (`kms+https://` or `file:`), and what leaves for object storage is sealed
 # with AES-256-GCM. Dormant: nothing changes for a database without a key
 # record. Linux only at run time; elsewhere such a database is refused.
-tde = ["dep:aws-lc-rs", "dep:zeroize", "dep:webpki-roots"]
+# Needs the storage pools (a database's directory under its pool root) and
+# branching's `attach` (UNLOCK reopens a database without a restart).
+tde = ["dep:aws-lc-rs", "dep:zeroize", "dep:webpki-roots", "storage_pools", "db_branching"]
 
 # Snapshot + point-in-time backup to any S3-compatible object store.
 #

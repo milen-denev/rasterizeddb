@@ -144,6 +144,10 @@ pub(crate) const SYNC_TAGS: &[(&str, bool)] = &[
     // `database::rewrite::write_intent`: a temporary file, a rename over the
     // intent and a directory sync.
     ("rewrite.intent", true),
+    // `tde::Record::write_at` and `tde::switch`'s intent: each notes its
+    // `.tmp` itself, then renames it over the record and syncs the directory.
+    ("tde.record", true),
+    ("tde.switch", true),
     // `index_store::file_gate`: the marker log's DIRTY append and its
     // truncate past it, each fdatasynced before the next step is issued.
     ("index_store.marker", true),

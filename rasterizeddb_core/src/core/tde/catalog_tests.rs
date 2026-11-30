@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use rclite::Arc;
 
-use super::tests::{fscrypt_root, kek_file};
+use super::tests::{ENOKEY, fscrypt_root, kek_file};
 use crate::core::backup::BackupConfig;
 use crate::core::backup::manifest::RecoveryTarget;
 use crate::core::backup::s3::{Credentials, Endpoint};
@@ -73,7 +73,10 @@ async fn open(root: &Path) -> Arc<DatabaseCatalog> {
 fn image_holds(needle: &[u8]) -> Option<bool> {
     let image = std::env::var_os("RDB_TDE_TEST_IMAGE")?;
     // SAFETY: `sync` takes no arguments and cannot fail.
-    unsafe { libc::sync() };
+    #[cfg(unix)]
+    unsafe {
+        libc::sync()
+    };
     // Streamed, with an overlap of the needle's length between reads: the
     // image is gigabytes, mostly holes.
     use std::io::Read;
@@ -208,7 +211,7 @@ async fn tde_fscrypt_a_revoked_key_closes_the_database_and_a_regrant_reopens_it(
     for entry in names {
         if entry.file_type().unwrap().is_file() {
             let err = std::fs::read(entry.path()).unwrap_err();
-            assert_eq!(err.raw_os_error(), Some(libc::ENOKEY), "the files are unreadable: {err}");
+            assert_eq!(err.raw_os_error(), Some(ENOKEY), "the files are unreadable: {err}");
         }
     }
 

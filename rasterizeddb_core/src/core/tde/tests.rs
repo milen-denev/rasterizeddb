@@ -13,6 +13,14 @@ use super::envelope::{self, Kind};
 use super::kek::{self, KekError};
 use super::*;
 
+/// The errno a read of a file whose fscrypt key is gone fails with. fscrypt
+/// is Linux's, and these tests skip elsewhere; the constant only has to
+/// compile there.
+#[cfg(target_os = "linux")]
+pub(crate) const ENOKEY: i32 = libc::ENOKEY;
+#[cfg(not(target_os = "linux"))]
+pub(crate) const ENOKEY: i32 = 126;
+
 fn key(byte: u8) -> [u8; 32] {
     [byte; 32]
 }
@@ -251,7 +259,7 @@ fn tde_fscrypt_a_database_directory_is_unreadable_once_its_key_is_revoked() {
     assert_eq!(names.len(), 1);
     assert_ne!(names[0], "rows.db", "the name is encrypted too");
     let err = std::fs::read(dir.join(&names[0])).unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(libc::ENOKEY), "{err}");
+    assert_eq!(err.raw_os_error(), Some(ENOKEY), "{err}");
 
     // The key comes back through its provider...
     prepare_root(root.path()).unwrap();

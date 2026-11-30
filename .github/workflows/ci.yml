@@ -109,7 +109,8 @@ jobs:
           printf 'directories.tokendir = %s\nobjectstore.backend = file\nlog.level = ERROR\n' "$dir/tokens" > "$dir/softhsm2.conf"
           export SOFTHSM2_CONF="$dir/softhsm2.conf"
           softhsm2-util --init-token --free --label rdb-test --pin 1234 --so-pin 0000
-          module=$(dpkg -L softhsm2 | grep '/libsofthsm2\.so$' | head -1)
+          # The module is in the libsofthsm2 package (/usr/lib/softhsm/).
+          module=$(dpkg -L libsofthsm2 softhsm2 2>/dev/null | grep '/libsofthsm2\.so$' | head -1 || true)
           test -n "$module"
           echo "SOFTHSM2_CONF=$SOFTHSM2_CONF" >> "$GITHUB_ENV"
           echo "RDB_TEST_SOFTHSM_MODULE=$module" >> "$GITHUB_ENV"
