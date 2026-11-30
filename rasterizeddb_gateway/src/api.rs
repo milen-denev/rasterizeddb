@@ -31,6 +31,9 @@
 //! | GET | `/v1/firewall/{database}` | its rule, or `{"database", "mode": "off", "cidrs": []}`; `refused` counts connections refused since start |
 //! | PUT | `/v1/firewall/{database}` | `{"mode": "allow" \| "deny" \| "off", "cidrs": [...]}` (at most 256 addresses or CIDRs): stored, then in force at once; open sessions it refuses are closed |
 //! | DELETE | `/v1/firewall/{database}` | the rule off |
+//! | GET | `/v1/forwards` | the port forwards open now ([`crate::forward`]): `{"forwards": [{"port", "target", "label", "tls"}]}` |
+//! | PUT | `/v1/forwards/{port}` | `{"target": "[addr]:port", "label"?, "tls"?: "passthrough" \| "terminate"}`: gateway port `{port}` (20000 to 39999) carried to that shard listener (3306, 1433, 6379, 7171, 9092, 5672 or 1883 of a shard of the map); `label` is the deployment's database, whose firewall rule applies. `tls`: `passthrough` (the default: bytes as they are, the shard's certificate) or `terminate` (the gateway's public certificate to the client, the shard's verified against the cluster CA; not for 3306 and 1433, `400`; `409` when the gateway has no `tls_cert` or no `shard_trust = ca:`). Stored, then open at once; the same again changes nothing, another target or mode re-opens the port |
+//! | DELETE | `/v1/forwards/{port}` | the forward closed (its connections with it) and forgotten |
 //! | GET | `/v1/audit?limit=N` | the latest changes: when, method, path, status, `actor` (the caller's `X-Rdb-Actor` header, when it sent one), `from` (its address), and the error of a refused one |
 //!
 //! A map edit is published one epoch up on every shard, then here and in
@@ -117,10 +120,11 @@ pub async fn open_store(dir: &std::path::Path) -> Result<(rasterizeddb_embedded:
     for sql in [
         "CREATE TABLE IF NOT EXISTS gateway_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at BIGINT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS api_audit (at BIGINT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, status BIGINT NOT NULL, detail TEXT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS gateway_forwards (port BIGINT PRIMARY KEY, target TEXT NOT NULL, label TEXT NOT NULL, updated_at BIGINT NOT NULL)",
+        crate::forward::TABLE,
     ] {
         client.run(sql).await.map_err(|e| format!("the configuration store: {e}"))?;
     }
+    crate::forward::migrate(&client).await.map_err(|e| format!("the configuration store: {e}"))?;
     Ok((db, client))
 }
 
@@ -371,40 +375,14 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
             let (_, sql, _) = SHARD_VIEWS.iter().find(|(v, _, _)| v == view).expect("matched above");
             shard_view(ctx, id, &req.query, sql).await
         }
+        // Port forwards to a shard's other listeners (forward.rs).
+        ("GET" | "PUT" | "DELETE", ["v1", "forwards", rest @ ..]) if rest.len() <= 1 => forwards_api(ctx, req.method.as_str(), rest, &body).await,
         // A database's key/value stores, defined by the operator in it (its
         // owner may then place and move tables on them, never change them):
         // `{"database", "stores": [{"name", "kind": "directory"|"s3", "path"?,
         // "endpoint"?, "region"?, "bucket"?, "prefix"?}]}`. Re-sent, the same
         // definitions are a no-op (`IF NOT EXISTS`). An S3 store signs with
         // the shard's own environment: no secret is ever in the statement.
-        // Port forwards to a shard's MySQL / SQL Server listener (forward.rs).
-        ("GET", ["v1", "forwards"]) => (200, json!({ "forwards": crate::forward::list().into_iter().map(|(p, t, l)| json!({ "port": p, "target": t, "label": l })).collect::<Vec<_>>() })),
-        ("PUT", ["v1", "forwards", port]) => {
-            let Ok(port) = port.parse::<u16>() else { return (400, json!({ "error": "the port is a number" })) };
-            let Some(target) = body.get("target").and_then(Value::as_str).map(str::to_string) else { return (400, json!({ "error": "the body is {\"target\": \"[addr]:3306\", \"label\"?}" })) };
-            let label: String = body.get("label").and_then(Value::as_str).unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/')).take(100).collect();
-            if let Err(e) = crate::forward::check(&ctx.shared, port, &target) {
-                return (400, json!({ "error": e }));
-            }
-            let sql = format!(
-                "INSERT INTO gateway_forwards (port, target, label, updated_at) VALUES ({port}, {}, {}, {}) ON CONFLICT (port) DO UPDATE SET target = EXCLUDED.target, label = EXCLUDED.label, updated_at = EXCLUDED.updated_at",
-                sql_text(&target),
-                sql_text(&label),
-                now_secs()
-            );
-            if let Err(e) = ctx.store.run(&sql).await {
-                return (500, json!({ "error": e.to_string() }));
-            }
-            match crate::forward::start(port, target.clone(), label.clone()).await {
-                Ok(()) => (200, json!({ "port": port, "target": target, "label": label })),
-                Err(e) => (409, json!({ "error": e })),
-            }
-        }
-        ("DELETE", ["v1", "forwards", port]) => {
-            let Ok(port) = port.parse::<u16>() else { return (400, json!({ "error": "the port is a number" })) };
-            let _ = ctx.store.run(&format!("DELETE FROM gateway_forwards WHERE port = {port}")).await;
-            (200, json!({ "port": port, "closed": crate::forward::stop(port) }))
-        }
         ("POST", ["v1", "shards", id, "stores"]) => {
             let Some(database) = body.get("database").and_then(Value::as_str).filter(|d| plain_name(d)) else {
                 return (400, json!({ "error": "a plain database name is needed" }));
@@ -1056,8 +1034,66 @@ pub async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
     out.into_iter().map(|v| v.expect("every future finished")).collect()
 }
 
-/// The firewall's API on a real store (the only test of this crate that
-/// starts an engine: one per process): validation, PUT/GET/DELETE, and the
+/// `/v1/forwards` (forward.rs): the forwards open now, one opened or changed
+/// (stored first, so a restart opens it again), one closed.
+async fn forwards_api(ctx: &ApiContext, method: &str, rest: &[&str], body: &Value) -> Reply {
+    use crate::forward::TlsMode;
+    match (method, rest) {
+        ("GET", []) => (
+            200,
+            json!({ "forwards": crate::forward::list().into_iter().map(|(p, t, l, m)| json!({ "port": p, "target": t, "label": l, "tls": m.as_str() })).collect::<Vec<_>>() }),
+        ),
+        ("PUT", [port]) => {
+            let Ok(port) = port.parse::<u16>() else { return (400, json!({ "error": "the port is a number" })) };
+            let Some(target) = body.get("target").and_then(Value::as_str).map(str::to_string) else {
+                return (400, json!({ "error": "the body is {\"target\": \"[addr]:3306\", \"label\"?, \"tls\"?: \"passthrough\" | \"terminate\"}" }));
+            };
+            let label: String = body.get("label").and_then(Value::as_str).unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/')).take(100).collect();
+            // Absent is pass-through; anything given must be a mode, word
+            // for word (a typo is never read as the weaker one).
+            let tls = match body.get("tls") {
+                None | Some(Value::Null) => TlsMode::Passthrough,
+                Some(v) => match v.as_str().and_then(TlsMode::parse) {
+                    Some(m) => m,
+                    None => return (400, json!({ "error": "\"tls\" is \"passthrough\" or \"terminate\"" })),
+                },
+            };
+            if let Err(e) = crate::forward::check(&ctx.shared, port, &target, tls) {
+                return (400, json!({ "error": e }));
+            }
+            // Before anything is stored or closed: a gateway that cannot
+            // terminate keeps what it has.
+            if tls == TlsMode::Terminate
+                && let Err(e) = crate::forward::can_terminate(&ctx.shared, &target)
+            {
+                return (409, json!({ "error": e }));
+            }
+            let sql = format!(
+                "INSERT INTO gateway_forwards (port, target, label, updated_at, tls) VALUES ({port}, {}, {}, {}, {}) ON CONFLICT (port) DO UPDATE SET target = EXCLUDED.target, label = EXCLUDED.label, updated_at = EXCLUDED.updated_at, tls = EXCLUDED.tls",
+                sql_text(&target),
+                sql_text(&label),
+                now_secs(),
+                sql_text(tls.as_str())
+            );
+            if let Err(e) = ctx.store.run(&sql).await {
+                return (500, json!({ "error": e.to_string() }));
+            }
+            match crate::forward::start(&ctx.shared, port, target.clone(), label.clone(), tls).await {
+                Ok(()) => (200, json!({ "port": port, "target": target, "label": label, "tls": tls.as_str() })),
+                Err(e) => (409, json!({ "error": e })),
+            }
+        }
+        ("DELETE", [port]) => {
+            let Ok(port) = port.parse::<u16>() else { return (400, json!({ "error": "the port is a number" })) };
+            let _ = ctx.store.run(&format!("DELETE FROM gateway_forwards WHERE port = {port}")).await;
+            (200, json!({ "port": port, "closed": crate::forward::stop(port) }))
+        }
+        _ => (404, json!({ "error": "no such path" })),
+    }
+}
+
+/// The firewall's API on a real store (one of the two tests of this crate
+/// that start an engine, one per process: they take turns, `ENGINE_TEST`): validation, PUT/GET/DELETE, and the
 /// stored rows read back at a start.
 #[cfg(all(test, feature = "firewall"))]
 mod firewall_tests {
@@ -1065,6 +1101,7 @@ mod firewall_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_firewall_api_stores_validates_and_reloads() {
+        let _turn = crate::ENGINE_TEST.lock().await;
         let db = rasterizeddb_embedded::Builder::in_memory().low_memory().start().await.unwrap();
         let store = db.connect().await.unwrap();
         store.run(crate::firewall::TABLE).await.unwrap();
@@ -1135,5 +1172,134 @@ mod firewall_tests {
         assert!(!fresh.allows("fwapi_bad", Some("127.0.0.1".parse().unwrap())));
         ctx.store.run("DROP TABLE gateway_firewall").await.unwrap();
         assert!(crate::firewall::load(&fresh, &ctx.store).await.is_err());
+    }
+}
+
+/// `/v1/forwards` on a real store: the `tls` mode validated, stored, listed,
+/// changed and read back at a start; an older store's table given its column.
+#[cfg(all(test, feature = "tls"))]
+mod forward_tests {
+    use super::*;
+    use crate::forward::test_kit::*;
+    use crate::forward::{self, TlsMode};
+
+    async fn stored(store: &rasterizeddb_client::Client) -> Vec<(i64, String, String)> {
+        let rows = store.run("SELECT port, target, tls FROM gateway_forwards ORDER BY port").await.unwrap();
+        rows.iter().map(|r| (r.get::<i64>(0).unwrap(), r.get::<String>(1).unwrap(), r.get::<String>(2).unwrap())).collect()
+    }
+
+    fn open_mode(port: u16) -> Option<TlsMode> {
+        forward::list().into_iter().find(|f| f.0 == port).map(|f| f.3)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_forwards_api_takes_stores_and_restores_the_tls_mode() {
+        let _turn = crate::ENGINE_TEST.lock().await;
+        let db = rasterizeddb_embedded::Builder::in_memory().low_memory().start().await.unwrap();
+        let store = Arc::new(db.connect().await.unwrap());
+        // A loopback address of this test's own: a forward's target port is
+        // one of the real ones, which something else may hold on 127.0.0.1.
+        let ip = format!("127.83.{}.{}", std::process::id() % 250 + 1, std::process::id() / 250 % 250 + 1);
+        let (redis, mysql, mssql) = (format!("{ip}:6379"), format!("{ip}:3306"), format!("{ip}:1433"));
+        let (old, term, pass, bad) = (port(10), port(11), port(12), port(13));
+
+        // A store from before the column: its forward was pass-through.
+        store.run("CREATE TABLE gateway_forwards (port BIGINT PRIMARY KEY, target TEXT NOT NULL, label TEXT NOT NULL, updated_at BIGINT NOT NULL)").await.unwrap();
+        store.run(&format!("INSERT INTO gateway_forwards (port, target, label, updated_at) VALUES ({old}, '{mysql}', '', 1)")).await.unwrap();
+        forward::migrate(&store).await.unwrap();
+        forward::migrate(&store).await.expect("a second start changes nothing");
+        store.run(forward::TABLE).await.expect("the table as a new store makes it, over the migrated one");
+        assert_eq!(stored(&store).await, [(old as i64, mysql.clone(), "passthrough".to_string())]);
+
+        let kit = Kit::new("api", &ip, true);
+        let bare = Kit::new("api-bare", &ip, false);
+        let ctx = ApiContext { shared: kit.shared.clone(), store: store.clone() };
+        let no_cert = ApiContext { shared: bare.shared.clone(), store: store.clone() };
+        let shard = tls_shard(&redis, &leaf(&kit.cluster_ca, &[&ip])).await;
+        let put = |ctx: &'static ApiContext, port: u16, body: Value| async move { forwards_api(ctx, "PUT", &[&port.to_string()], &body).await };
+        // The contexts outlive every call below.
+        let (ctx, no_cert): (&'static ApiContext, &'static ApiContext) = (Box::leak(Box::new(ctx)), Box::leak(Box::new(no_cert)));
+
+        // MySQL and SQL Server are pass-through only; a mode is one of two words.
+        for target in [&mysql, &mssql] {
+            let (s, v) = put(ctx, term, json!({ "target": target, "tls": "terminate" })).await;
+            assert_eq!(s, 400, "{v}");
+            assert!(v["error"].as_str().unwrap().contains("cannot be terminated"), "{v}");
+        }
+        for tls in [json!("Terminate"), json!("on"), json!(true), json!(1), json!("")] {
+            let (s, v) = put(ctx, term, json!({ "target": redis, "tls": tls })).await;
+            assert_eq!(s, 400, "{v}");
+        }
+        // No public certificate: refused, nothing stored, nothing opened.
+        let (s, v) = put(no_cert, term, json!({ "target": redis, "tls": "terminate" })).await;
+        assert_eq!(s, 409, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("tls_cert"), "{v}");
+        assert_eq!(stored(&store).await.len(), 1, "only the old row");
+        assert_eq!(open_mode(term), None);
+
+        // Terminate, with one: stored, listed, and it relays.
+        let (s, v) = put(ctx, term, json!({ "target": redis, "label": "acme", "tls": "terminate" })).await;
+        assert_eq!((s, &v), (200, &json!({ "port": term, "target": redis, "label": "acme", "tls": "terminate" })));
+        let (s, v) = put(ctx, pass, json!({ "target": redis })).await;
+        assert_eq!((s, v["tls"].as_str()), (200, Some("passthrough")), "the default");
+        let (_, v) = forwards_api(ctx, "GET", &[], &Value::Null).await;
+        let listed: Vec<(u64, &str)> =
+            v["forwards"].as_array().unwrap().iter().map(|f| (f["port"].as_u64().unwrap(), f["tls"].as_str().unwrap())).filter(|f| [term as u64, pass as u64].contains(&f.0)).collect();
+        assert_eq!(listed, [(term as u64, "terminate"), (pass as u64, "passthrough")]);
+        assert_eq!(stored(&store).await[1..], [(term as i64, redis.clone(), "terminate".to_string()), (pass as i64, redis.clone(), "passthrough".to_string())]);
+        let mut c = client(term, &kit.public_ca, PUBLIC_NAME).await.expect("the public certificate");
+        assert_eq!(exchange(&mut c, b"ping").await, b"PING");
+        // The pass-through one is the shard's own TLS, untouched.
+        let mut direct = client(pass, &kit.cluster_ca, &ip).await.expect("the shard's certificate, through the forward");
+        assert_eq!(exchange(&mut direct, b"direct").await, b"DIRECT");
+        assert!(client(pass, &kit.public_ca, PUBLIC_NAME).await.is_err());
+
+        // The same again changes nothing (the open connection lives on); a
+        // terminate asked of a gateway without a certificate leaves the
+        // stored and the open forward as they are.
+        let (s, _) = put(ctx, term, json!({ "target": redis, "label": "acme", "tls": "terminate" })).await;
+        assert_eq!(s, 200);
+        assert_eq!(exchange(&mut c, b"still").await, b"STILL");
+        let (s, _) = put(no_cert, pass, json!({ "target": redis, "tls": "terminate" })).await;
+        assert_eq!(s, 409);
+        assert_eq!(open_mode(pass), Some(TlsMode::Passthrough));
+        assert_eq!(stored(&store).await[2].2, "passthrough");
+
+        // Another mode re-opens the port in it, both ways.
+        let (s, _) = put(ctx, pass, json!({ "target": redis, "tls": "terminate" })).await;
+        assert_eq!(s, 200);
+        assert_eq!(open_mode(pass), Some(TlsMode::Terminate));
+        let mut c2 = client(pass, &kit.public_ca, PUBLIC_NAME).await.expect("terminated now");
+        assert_eq!(exchange(&mut c2, b"now").await, b"NOW");
+        let (s, _) = put(ctx, pass, json!({ "target": redis, "tls": "passthrough" })).await;
+        assert_eq!(s, 200);
+        assert_eq!(stored(&store).await[2].2, "passthrough");
+        let mut direct = client(pass, &kit.cluster_ca, &ip).await.expect("pass-through again");
+        assert_eq!(exchange(&mut direct, b"back").await, b"BACK");
+
+        // A restart: every stored forward in its stored mode.
+        store.run(&format!("INSERT INTO gateway_forwards (port, target, label, updated_at, tls) VALUES ({bad}, '{redis}', '', 1, 'opportunistic')")).await.unwrap();
+        for p in [old, term, pass, bad] {
+            forward::stop(p);
+        }
+        forward::restore(&store, &kit.shared).await;
+        assert_eq!([old, term, pass, bad].map(open_mode), [Some(TlsMode::Passthrough), Some(TlsMode::Terminate), Some(TlsMode::Passthrough), None], "a mode this gateway does not know is not opened");
+        let mut c = client(term, &kit.public_ca, PUBLIC_NAME).await.expect("terminated after the restart");
+        assert_eq!(exchange(&mut c, b"restored").await, b"RESTORED");
+        // The same store under a gateway without a certificate: the
+        // terminate forward is not opened, and not as pass-through either.
+        for p in [old, term, pass] {
+            forward::stop(p);
+        }
+        forward::restore(&store, &bare.shared).await;
+        assert_eq!([old, term, pass, bad].map(open_mode), [Some(TlsMode::Passthrough), None, Some(TlsMode::Passthrough), None]);
+        assert_eq!(stored(&store).await[1].2, "terminate", "and it stays stored as it was");
+
+        let (s, v) = forwards_api(ctx, "DELETE", &[&pass.to_string()], &Value::Null).await;
+        assert_eq!((s, v["closed"].as_bool()), (200, Some(true)));
+        assert_eq!(stored(&store).await.len(), 3);
+        forward::stop(old);
+        assert!(shard.accepted() > 0);
+        drop(store);
     }
 }
