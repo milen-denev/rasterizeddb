@@ -48,9 +48,25 @@ if [ -n "${S3_BUCKET:-}" ] && [ -f "$S/secrets/s3_secret_key" ]; then
   [ "${S3_PATH_STYLE:-0}" != 1 ] || backup+=(--s3-path-style)
 fi
 
+# The certificate every client-facing listener below presents: the shard's
+# cluster certificate (the one its rshard port has; pki.sh and init.sh sign
+# it for server authentication, with the address the gateways dial in its
+# names). The server calls it "the PostgreSQL port's" (--pg-cert/--pg-key):
+# its Redis, broker, Kafka, AMQP and MQTT listeners use that pair, and so do
+# MySQL and SQL Server (they have --mysql-cert / --mssql-cert of their own,
+# not given here), and the shard's own PostgreSQL port on loopback. Without
+# the pair each of them made a self-signed certificate at every start,
+# which nothing can verify. With it a gateway forward in "terminate" mode
+# verifies the shard against the cluster CA before it relays a byte
+# (rasterizeddb_gateway forward.rs).
+front_cert=(--pg-cert "$S/tls/shard$SHARD_ID.pem" --pg-key "$S/tls/shard$SHARD_ID.key")
+
 # MySQL / MariaDB and SQL Server clients, on the private address (only the
 # gateways reach it: each deployment has its own forwarded port there), TLS
-# required. SHARD_MYSQL=0 / SHARD_MSSQL=0 turn either off.
+# required. Their TLS starts inside their own protocol, so their forwards
+# stay pass-through: a client sees the shard's certificate (the cluster
+# one, see above), not the gateway's, and cannot verify it by the
+# gateway's name. SHARD_MYSQL=0 / SHARD_MSSQL=0 turn either off.
 fronts=()
 priv=${SHARD_LISTEN_ADDR:-}
 # They bind "addr:port": an IPv6 address goes in brackets.
@@ -117,9 +133,11 @@ fi
 echo "shard.sh: $cores core(s), $mem_mib MiB: ${sizing[*]}" >&2
 
 # Redis (the key/value cache), the message broker's own protocol, Kafka,
-# AMQP 0-9-1 and MQTT: on the private address, TLS on, a login of the
-# form role@database picks the database. Each deployment has its own
-# forwarded port for each on the gateways. Kafka clients reconnect to the
+# AMQP 0-9-1 and MQTT: on the private address, TLS on (from the first byte,
+# with the cluster certificate above), a login of the form role@database
+# picks the database. Each deployment has its own forwarded port for each
+# on the gateways, in "terminate" mode: the gateway shows the client its
+# public certificate and verifies this shard's. Kafka clients reconnect to the
 # address the broker advertises: the deployment's gateway host and port
 # (KAFKA_ADVERTISED_HOST/PORT, set by the portal); without it Kafka stays
 # off. SHARD_KV=0 / SHARD_BROKER=0 turn the groups off.
@@ -170,4 +188,5 @@ exec rasterizeddb_core_enterprise \
   --shard-listen "$listen" \
   --shard-cert "$S/tls/shard$SHARD_ID.pem" --shard-key "$S/tls/shard$SHARD_ID.key" \
   --gateway-ca "$S/tls/ca.pem" --peer-ca "$S/tls/ca.pem" \
+  "${front_cert[@]}" \
   --log-level "${LOG_LEVEL:-warn}" "${backup[@]}" "${fronts[@]}" "${sizing[@]}" "$@"

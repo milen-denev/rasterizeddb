@@ -61,6 +61,31 @@ secrets, so the next `up` makes a new cluster.
   A route edit ends it once no transaction is open, then closes the
   client's connection, and the client's reconnect lands wherever the route
   now points.
+- **The other protocols, each on a port of the deployment's own.** A
+  shard also serves MySQL (3306), SQL Server (1433), Redis (6379), the
+  message broker (7171), Kafka (9092), AMQP (5672) and MQTT (1883) on its
+  private address. Their logins are inside TLS, so the gateway cannot
+  route them by user: `PUT /v1/forwards/{port}` gives a deployment a
+  gateway port (20000 to 39999) carried to one of those listeners on its
+  shard, with the database's firewall rule applied (`label`).
+  - `"tls": "terminate"` (Redis, broker, Kafka, AMQP, MQTT, which are TLS
+    from the first byte): the gateway answers the client with its public
+    certificate (`tls_cert`, the one the PostgreSQL port has, renewed with
+    it), so a client verifies it by the gateway's host name
+    (`redis-cli --tls`, `amqps://`, `mqtts://`, Kafka `SASL_SSL`, with the
+    system's CAs and no `insecure` flag). The gateway then opens its own
+    TLS 1.3 session to the shard and verifies the shard's certificate
+    against the cluster CA and the shard's address, as on the rshard link,
+    before a byte is relayed. A shard that does not verify ends the
+    connection; nothing falls back to an unverified or plaintext hop. It
+    needs `tls_cert` and `shard_trust = ca:` on the gateway (`409`
+    otherwise), and the shard's listeners presenting the cluster
+    certificate, which `scripts/shard.sh` gives them (`--pg-cert`).
+  - `"tls": "passthrough"` (the default, and the only mode for MySQL and
+    SQL Server, whose TLS starts inside their own protocol): the bytes as
+    they are. The client's TLS is with the shard, whose certificate is the
+    cluster's, not one for the gateway's name: it encrypts, and a client
+    cannot verify it without the cluster CA and the shard's address.
 - **The deny-list** (`config/shard.conf`, `deny_statement`). These are
   statements no customer may run, matched on their leading words past
   comments, `EXPLAIN` and `PREPARE … AS`; `*` stands for any run of words
@@ -88,7 +113,7 @@ secrets, so the next `up` makes a new cluster.
 reads the token from the gateway container unless `RDB_CLOUD_TOKEN` is
 set. These are the calls a provisioning service makes:
 
-Everything is under `/v1/shards`:
+Everything but the port forwards is under `/v1/shards`:
 
 | call | does |
 |---|---|
@@ -104,6 +129,9 @@ Everything is under `/v1/shards`:
 | `GET /v1/shards/{id}/routes` | the routes to the shard, each with its state, sessions and sessions in a transaction |
 | `PUT /v1/shards/{id}/routes/{db}/{role}` | `{"state": "open" \| "paused", "drain_secs"?: N}`: where the gateway sends that login |
 | `DELETE /v1/shards/{id}/routes/{db}/{role}` | removes the route |
+| `GET /v1/forwards` | the port forwards open now: `{"forwards": [{"port", "target", "label", "tls"}]}` |
+| `PUT /v1/forwards/{port}` | `{"target": "[shard address]:6379", "label"?: "<database>", "tls"?: "passthrough" \| "terminate"}`: stored and open at once; the same again is a no-op, another target or mode re-opens the port. `terminate` is refused for 3306 and 1433 (`400`) and on a gateway without a public certificate or a cluster CA (`409`) |
+| `DELETE /v1/forwards/{port}` | closes and forgets it |
 | `GET /v1/shards/{id}/tenants/{name}/roles` | the database's roles (login, owner, superuser, limits, what each is granted, what it owns), its tables and views, and the table privileges there are |
 | `PUT /v1/shards/{id}/tenants/{name}/roles/{role}` | `{"password"?, "login"?, "grants": [{"table": "t" \| "*", "privileges": ["SELECT", …]}], "connection_limit"?, "valid_until"?}`: a role of that database with exactly those table privileges (made when missing; never a superuser, `CREATEROLE`, the owner or the operator), hosted and routed. `*` is every table and view now and the ones the owner makes later. On each gateway; the password only once |
 | `DELETE /v1/shards/{id}/tenants/{name}/roles/{role}` | its route removed, its privileges revoked, what it made given to the owner, the role dropped |
