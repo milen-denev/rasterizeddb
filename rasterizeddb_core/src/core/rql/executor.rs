@@ -24542,11 +24542,15 @@ async fn execute_with_need_inner(
                     return result.to_vec();
                 }
             } else {
-                error!("Table already exists");
+                // Reached only when the statement could not be read (an
+                // existing table is answered above, by `add_table`). It said
+                // "Table already exists", which sent Gitea's users looking
+                // for a table that was never made.
+                error!("Cannot create table: the statement could not be read");
                 let mut result: [u8; 1] = [1u8; 1];
                 result[0] = 3;
                 let mut result = result.to_vec();
-                let error_message = "Table already exists";
+                let error_message = "42601: syntax error: this CREATE TABLE could not be read";
                 let mut error_message_bytes = Vec::with_capacity(error_message.len());
                 error_message_bytes.extend_from_slice(error_message.as_bytes());
                 result.extend_from_slice(&mut error_message_bytes);

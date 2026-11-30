@@ -523,6 +523,41 @@ fn rewrite_reg_casts(sql: &str) -> String {
         };
         let class = *cast == "::regclass";
         let trimmed = out.trim_end().len();
+        if *cast == "::regnamespace" && out[..trimmed].ends_with('\'') {
+            // A literal is the input direction: the schema it names, as its
+            // oid (Directus: `rel.relnamespace IN ('public'::regnamespace)`).
+            // It was taken for a column, and the CASE went after the quote.
+            let ob = out[..trimmed].as_bytes();
+            let mut k = ob.len() - 1;
+            let start = loop {
+                match ob[..k].iter().rposition(|&b| b == b'\'') {
+                    Some(q) if q > 0 && ob[q - 1] == b'\'' => k = q - 1,
+                    found => break found,
+                }
+            };
+            if let Some(start) = start {
+                let text = out[start + 1..trimmed - 1].replace("''", "'");
+                let text = text.trim();
+                let name = if text.starts_with('"') { text.trim_matches('"').to_string() } else { text.to_ascii_lowercase() };
+                let oid = match name.as_str() {
+                    "pg_catalog" => Some(crate::core::rql::catalog_model::NS_CATALOG),
+                    "public" => Some(crate::core::rql::catalog_model::NS_PUBLIC),
+                    "information_schema" => Some(crate::core::rql::catalog_model::NS_INFORMATION_SCHEMA),
+                    n => n.parse::<i64>().ok(),
+                };
+                // A schema this engine does not have stays as written, and
+                // is refused, as PostgreSQL refuses it.
+                if let Some(oid) = oid {
+                    out.truncate(start);
+                    out.push_str(&oid.to_string());
+                    i += cast.len();
+                    continue;
+                }
+            }
+            out.push_str(cast);
+            i += cast.len();
+            continue;
+        }
         if matches!(*cast, "::regnamespace" | "::regrole") {
             // A column's: the schema's or the role's name.
             let ob = out[..trimmed].as_bytes();
@@ -2239,6 +2274,19 @@ mod unique_index_origin_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A literal cast to `regnamespace` is the schema's oid; a column cast
+    /// to it is the schema's name.
+    #[test]
+    fn a_regnamespace_literal_is_its_oid() {
+        assert_eq!(
+            rewrite_reg_casts("SELECT 1 FROM c WHERE c.relnamespace IN ('public'::regnamespace)"),
+            "SELECT 1 FROM c WHERE c.relnamespace IN (2200)"
+        );
+        assert_eq!(rewrite_reg_casts("SELECT 'pg_catalog'::regnamespace"), "SELECT 11");
+        assert_eq!(rewrite_reg_casts("SELECT 'nowhere'::regnamespace"), "SELECT 'nowhere'::regnamespace");
+        assert!(rewrite_reg_casts("SELECT c.relnamespace::regnamespace FROM c").contains("CASE c.relnamespace WHEN 11"));
+    }
 
     #[test]
     fn only_a_statement_naming_a_view_is_recognised() {

@@ -3293,3 +3293,44 @@ async fn tiberius_catalogue_joins_on_an_empty_database() {
     assert_eq!(r[0][0].get::<&str, _>(1), Some("IX_umbracoNode_UniqueId"));
     assert_eq!(r[0][0].get::<&str, _>(2), Some("uniqueId"));
 }
+
+/// The INFORMATION_SCHEMA constraint views carry the keys (Umbraco reads
+/// `CONSTRAINT_COLUMN_USAGE`), `sysobjects` is there (Gitea), and
+/// `sys.all_columns` has `default_object_id` (knex, under Directus).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_constraint_views_sysobjects_and_default_object_id() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    let r = batch(&mut c, "SELECT TABLE_NAME, COLUMN_NAME, CONSTRAINT_NAME FROM INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE").await.expect("empty");
+    assert!(r[0].is_empty());
+    batch(
+        &mut c,
+        "CREATE TABLE [umbracoNode] ([id] int NOT NULL, [code] nvarchar(20) NOT NULL, CONSTRAINT [PK_umbracoNode] PRIMARY KEY ([id]), CONSTRAINT [UQ_code] UNIQUE ([code])); \
+         CREATE TABLE [umbracoChild] ([id] int NOT NULL PRIMARY KEY, [nodeId] int NOT NULL CONSTRAINT [FK_child_node] REFERENCES [umbracoNode] ([id]) ON DELETE CASCADE, [note] nvarchar(10) NULL DEFAULT 'x')",
+    )
+    .await
+    .unwrap();
+    let r = batch(&mut c, "SELECT TABLE_NAME, COLUMN_NAME, CONSTRAINT_NAME FROM INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE ORDER BY CONSTRAINT_NAME").await.unwrap();
+    let got: Vec<(String, String, String)> = r[0]
+        .iter()
+        .map(|row| (row.get::<&str, _>(0).unwrap().into(), row.get::<&str, _>(1).unwrap().into(), row.get::<&str, _>(2).unwrap().into()))
+        .collect();
+    assert!(got.contains(&("umbracoNode".into(), "id".into(), "PK_umbracoNode".into())), "{got:?}");
+    assert!(got.contains(&("umbracoNode".into(), "code".into(), "UQ_code".into())), "{got:?}");
+    assert!(got.contains(&("umbracoChild".into(), "nodeId".into(), "FK_child_node".into())), "{got:?}");
+    let r = batch(&mut c, "SELECT CONSTRAINT_TYPE FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE TABLE_NAME = 'umbracoNode' ORDER BY CONSTRAINT_TYPE").await.unwrap();
+    let kinds: Vec<&str> = r[0].iter().map(|row| row.get::<&str, _>(0).unwrap()).collect();
+    assert_eq!(kinds, ["PRIMARY KEY", "UNIQUE"]);
+    let r = batch(&mut c, "SELECT UNIQUE_CONSTRAINT_NAME, DELETE_RULE FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_NAME = 'FK_child_node'").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>(0), Some("PK_umbracoNode"));
+    assert_eq!(r[0][0].get::<&str, _>(1), Some("CASCADE"));
+    let r = batch(&mut c, "select name from sysobjects where xtype = 'U' order by name").await.unwrap();
+    let names: Vec<&str> = r[0].iter().map(|row| row.get::<&str, _>(0).unwrap()).collect();
+    assert_eq!(names, ["umbracoChild", "umbracoNode"]);
+    let r = batch(&mut c, "SELECT dc.name FROM sys.all_columns c INNER JOIN sys.tables t ON c.object_id = t.object_id \
+                           INNER JOIN sys.default_constraints dc ON c.default_object_id = dc.object_id \
+                           WHERE t.name = 'umbracoChild' AND c.name = 'note'").await.unwrap();
+    assert!(r[0].is_empty());
+    let r = batch(&mut c, "SELECT MAX(default_object_id) FROM sys.columns").await.unwrap();
+    assert_eq!(int(&r[0]), [0]);
+}

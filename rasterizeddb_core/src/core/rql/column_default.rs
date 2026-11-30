@@ -720,9 +720,12 @@ pub fn split_clause(definition: &str) -> (String, Option<String>) {
     let mut end = after.len();
     let mut depth = 0usize;
     let mut quoted = false;
+    let mut named = false;
     for (i, c) in after.char_indices() {
         match c {
-            '\'' => quoted = !quoted,
+            '\'' if !named => quoted = !quoted,
+            '"' if !quoted => named = !named,
+            _ if named => {}
             '(' if !quoted => depth += 1,
             ')' if !quoted => depth = depth.saturating_sub(1),
             _ if !quoted && depth == 0 => {
@@ -765,14 +768,24 @@ fn find_keyword(upper: &str, keyword: &str) -> Option<usize> {
 
     let bytes = upper.as_bytes();
     let mut quoted = false;
+    // Inside a quoted identifier: a column named `"default"` (Gitea's
+    // `project_board` has one) is a name, not the clause. It was read as
+    // the keyword, the column definition fell apart and the CREATE failed.
+    let mut named = false;
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'\'' {
+        if bytes[i] == b'\'' && !named {
             quoted = !quoted;
             i += 1;
             continue;
         }
+        if bytes[i] == b'"' && !quoted {
+            named = !named;
+            i += 1;
+            continue;
+        }
         if !quoted
+            && !named
             && upper.as_bytes()[i..].starts_with(keyword.as_bytes())
             && (i == 0 || !is_word_byte(bytes[i - 1]))
             && (i + keyword.len() == bytes.len() || !is_word_byte(bytes[i + keyword.len()]))
@@ -938,5 +951,20 @@ mod tests {
             identity: None,
         };
         assert!(entry.expression.len() > MAX_EXPRESSION_LEN);
+    }
+
+    /// A column named `"default"` is a name: Gitea's `project_board` has
+    /// one, and its CREATE failed (as "Table already exists").
+    #[test]
+    fn a_quoted_default_is_a_name() {
+        assert_eq!(
+            split_clause("\"default\" bool DEFAULT false NOT NULL"),
+            ("\"default\" bool NOT NULL".to_string(), Some("false".to_string()))
+        );
+        assert_eq!(split_clause("\"default\" bool NOT NULL"), ("\"default\" bool NOT NULL".to_string(), None));
+        assert_eq!(
+            split_clause("s TEXT DEFAULT 'x' REFERENCES \"null\"(id)"),
+            ("s TEXT REFERENCES \"null\"(id)".to_string(), Some("'x'".to_string()))
+        );
     }
 }

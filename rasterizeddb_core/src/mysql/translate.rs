@@ -3563,6 +3563,109 @@ pub(crate) fn zero_date_stand_in(text: &[u8]) -> Option<&'static str> {
 pub(crate) const ZERO_DATE_STAND_IN: &str = "0001-01-01 00:00:00";
 pub(crate) const ZERO_DATE_STAND_IN_DATE: &str = "0001-01-01";
 
+/// The columns MySQL's `information_schema.tables` has that the engine's view
+/// leaves out, with the answers `SHOW TABLE STATUS` already gives here.
+const MYSQL_TABLE_COLUMNS: [&str; 17] = [
+    "engine",
+    "version",
+    "row_format",
+    "table_rows",
+    "avg_row_length",
+    "data_length",
+    "max_data_length",
+    "index_length",
+    "data_free",
+    "auto_increment",
+    "create_time",
+    "update_time",
+    "check_time",
+    "table_collation",
+    "checksum",
+    "create_options",
+    "table_comment",
+];
+
+/// `information_schema.tables` read for one of [`MYSQL_TABLE_COLUMNS`]
+/// (WordPress, Gitea and Directus all ask for `ENGINE` or `TABLE_COLLATION`)
+/// becomes a derived table that adds them: the engine's view keeps the
+/// standard's columns only, which PostgreSQL clients read, so MySQL's are made
+/// here. A table is InnoDB with `utf8mb4_bin`, as `SHOW TABLE STATUS` and
+/// `SHOW CREATE TABLE` say; a view has neither, as in MySQL. What the engine
+/// does not track (row counts, times, the next AUTO_INCREMENT) is NULL, which
+/// MySQL also answers when its statistics are not cached.
+fn with_mysql_table_columns(tokens: Vec<Token>) -> Vec<Token> {
+    let wanted = tokens.iter().any(|t| {
+        t.ident()
+            .is_some_and(|i| MYSQL_TABLE_COLUMNS.iter().any(|c| c.eq_ignore_ascii_case(i)))
+    });
+    if !wanted {
+        return tokens;
+    }
+    const DERIVED: &str = "(SELECT table_catalog, table_schema, table_name, table_type, \
+        CASE WHEN table_type = 'VIEW' THEN NULL ELSE 'InnoDB' END AS engine, \
+        CASE WHEN table_type = 'VIEW' THEN NULL ELSE 10 END AS version, \
+        CASE WHEN table_type = 'VIEW' THEN NULL ELSE 'Dynamic' END AS row_format, \
+        CAST(NULL AS BIGINT) AS table_rows, \
+        CAST(NULL AS BIGINT) AS avg_row_length, \
+        CAST(NULL AS BIGINT) AS data_length, \
+        CAST(NULL AS BIGINT) AS max_data_length, \
+        CAST(NULL AS BIGINT) AS index_length, \
+        CAST(NULL AS BIGINT) AS data_free, \
+        CAST(NULL AS BIGINT) AS auto_increment, \
+        CAST(NULL AS TIMESTAMP) AS create_time, \
+        CAST(NULL AS TIMESTAMP) AS update_time, \
+        CAST(NULL AS TIMESTAMP) AS check_time, \
+        CASE WHEN table_type = 'VIEW' THEN NULL ELSE 'utf8mb4_bin' END AS table_collation, \
+        CAST(NULL AS BIGINT) AS checksum, \
+        CASE WHEN table_type = 'VIEW' THEN NULL ELSE '' END AS create_options, \
+        CASE WHEN table_type = 'VIEW' THEN 'VIEW' ELSE '' END AS table_comment \
+        FROM information_schema.tables)";
+    // Words that end a FROM item: after one of these (or punctuation, or the
+    // end) the relation had no alias, and a derived table must have one.
+    const FOLLOWS: [&str; 17] = [
+        "WHERE", "JOIN", "LEFT", "RIGHT", "INNER", "CROSS", "OUTER", "NATURAL", "STRAIGHT_JOIN",
+        "ON", "USING", "GROUP", "ORDER", "LIMIT", "UNION", "HAVING", "WINDOW",
+    ];
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let hit = tokens[i]
+            .ident()
+            .is_some_and(|w| w.eq_ignore_ascii_case("information_schema"))
+            && tokens.get(i + 1).is_some_and(|t| t.is_op("."))
+            && tokens
+                .get(i + 2)
+                .and_then(|t| t.ident())
+                .is_some_and(|w| w.eq_ignore_ascii_case("tables"))
+            // `information_schema.tables.table_name`: a column, not the relation.
+            && !tokens.get(i + 3).is_some_and(|t| t.is_op("."));
+        if !hit {
+            out.push(tokens[i].clone());
+            i += 1;
+            continue;
+        }
+        let aliased = match tokens.get(i + 3) {
+            None => false,
+            Some(t) => match &t.tok {
+                Tok::Word(w) => !FOLLOWS.iter().any(|k| k.eq_ignore_ascii_case(w)),
+                Tok::Quoted(_) => true,
+                _ => false,
+            },
+        };
+        let text = if aliased {
+            DERIVED.to_string()
+        } else {
+            format!("{DERIVED} AS tables")
+        };
+        out.push(Token {
+            tok: Tok::Raw(text),
+            ..tokens[i].clone()
+        });
+        i += 3;
+    }
+    out
+}
+
 pub(crate) fn translate(
     sql: &[u8],
     tokens: Vec<Token>,
@@ -3601,6 +3704,7 @@ pub(crate) fn translate(
     } else {
         tokens
     };
+    let tokens = with_mysql_table_columns(tokens);
     let params = tokens
         .iter()
         .filter(|t| matches!(t.tok, Tok::Param(_)))
@@ -3967,6 +4071,15 @@ mod tests {
             ),
             "SELECT table_name FROM information_schema.tables WHERE table_catalog = 'app'"
         );
+        // MySQL's own columns: the relation becomes a derived table that has them.
+        let got = tr(
+            &e,
+            "SELECT TABLE_NAME, ENGINE FROM information_schema.tables WHERE TABLE_SCHEMA = 'app'",
+        );
+        assert!(got.contains("'InnoDB' END AS engine"), "{got}");
+        assert!(got.ends_with("FROM information_schema.tables) AS tables WHERE table_catalog = 'app'"), "{got}");
+        let got = tr(&e, "SELECT t.engine FROM information_schema.tables t WHERE t.table_name = 'x'");
+        assert!(got.ends_with("FROM information_schema.tables) t WHERE t.table_name = 'x'"), "{got}");
     }
 
     #[test]

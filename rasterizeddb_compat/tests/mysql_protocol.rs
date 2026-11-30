@@ -1134,3 +1134,25 @@ async fn mysql_auto_increment_after_explicit_ids_and_zero_dates() {
     );
     c.close().await.unwrap();
 }
+
+/// MySQL's own `information_schema.tables` columns: Gitea and WordPress read
+/// ENGINE, Directus TABLE_COLLATION.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_information_schema_tables_has_engine_and_collation() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE board (id bigint NOT NULL AUTO_INCREMENT PRIMARY KEY, title text)").await.unwrap();
+    let row = sqlx::query(
+        "SELECT TABLE_NAME, ENGINE, AUTO_INCREMENT, TABLE_COMMENT, TABLE_COLLATION FROM information_schema.tables \
+         WHERE TABLE_SCHEMA = DATABASE() AND (ENGINE = 'MyISAM' OR ENGINE = 'InnoDB' OR ENGINE = 'TokuDB') AND TABLE_NAME = 'board'",
+    )
+    .fetch_one(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(row.try_get::<String, _>(1).unwrap(), "InnoDB");
+    assert_eq!(row.try_get::<String, _>(4).unwrap(), "utf8mb4_bin");
+    assert_eq!(row.try_get::<String, _>(3).unwrap(), "");
+    let row = sqlx::query("SELECT t.engine FROM information_schema.tables t WHERE t.table_name = 'board'").fetch_one(&mut c).await.unwrap();
+    assert_eq!(row.try_get::<String, _>(0).unwrap(), "InnoDB");
+}

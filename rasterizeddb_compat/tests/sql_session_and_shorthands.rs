@@ -258,3 +258,20 @@ async fn version_has_postgresqls_form() {
     let shown = rows(&c, "SHOW server_version").await.remove(0);
     assert_eq!(shown, "16.3");
 }
+
+/// Gitea's `project_board` has a column named `"default"`: a name, not the
+/// DEFAULT clause (the CREATE failed, reported as "Table already exists").
+/// Directus asks for `'public'::regnamespace`, the schema's oid.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_named_default_and_a_regnamespace_literal() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE IF NOT EXISTS \"public\".\"project_board\" (\"id\" bigserial PRIMARY key NOT NULL, \"default\" bool DEFAULT false NOT NULL, \"sorting\" integer DEFAULT 0 NOT NULL)").await;
+    rows(&c, "INSERT INTO project_board (sorting) VALUES (3)").await;
+    assert_eq!(rows(&c, "SELECT \"default\", sorting FROM project_board").await, ["f|3"]);
+    rows(&c, "CREATE TABLE IF NOT EXISTS \"public\".\"project_board\" (\"id\" bigserial PRIMARY key NOT NULL, \"default\" bool DEFAULT false NOT NULL)").await;
+    assert_eq!(
+        rows(&c, "SELECT rel.relname FROM pg_class rel WHERE rel.relnamespace IN ('public'::regnamespace) AND rel.relkind = 'r' AND rel.relname = 'project_board'").await,
+        ["project_board"]
+    );
+}
