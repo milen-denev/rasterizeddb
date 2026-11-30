@@ -43,6 +43,11 @@ ENTERPRISE = os.environ.get("CLUSTER_ENTERPRISE")
 # for a customer the configuration API provisions to log in (the shard keeps
 # the roles it hosts, pinned_roles_file).
 ENTERPRISE_CORE = os.environ.get("CLUSTER_ENTERPRISE_CORE")
+# The shards in strict tenant mode (with CLUSTER_ENTERPRISE_CORE), holding
+# the operator's superuser in a tenant's database to a deny-list as a hosted
+# shard does: what the tenant paths of the configuration API need
+# (tenant_roles).
+TENANTS = os.environ.get("CLUSTER_TENANTS") == "1"
 procs = {}
 failures = 0
 
@@ -199,6 +204,9 @@ def start_shard(n, tls, cmap, extra=()):
         conf = f"{WORK}/enterprise{n}.conf"
         with open(conf, "w") as f:
             f.write(f"pinned_roles_file {WORK}/shard{n}.hosted_roles\n")
+            if TENANTS:
+                f.write(f"tenant_mode strict\noperator_database postgres\ntenants_file {WORK}/shard{n}.tenants\nfeature roles on\n"
+                        + "".join(f"deny_statement {verb} {noun} * SUPERUSER\n" for verb in ("CREATE", "ALTER") for noun in ("ROLE", "USER")))
         enterprise = ["--enterprise-config", conf]
     procs[f"shard{n}"] = subprocess.Popen(
         [ENTERPRISE_CORE or CORE, *enterprise, "--location", LOCATION.get(n, f"{WORK}/s{n}"), "--protocol", "all", "--pg-port", str(PG[n]), "--pg-password", "pw", "--pg-tls", "prefer",
@@ -1041,6 +1049,8 @@ def main():
     if ENTERPRISE:
         client_stats()
     config_api(tls, cmap)
+    if TENANTS:
+        tenant_roles()
     cluster_roles()
     broadcast_limits()
     stale_templates()
@@ -1418,6 +1428,219 @@ def config_api(tls, cmap):
     check("  ...a route removed", code == 200, (code, body))
     code, body = api("DELETE", "/v1/shards/1/hosted/acme/acme_app")
     check("  ...no longer hosted", code == 200 and body.get("hosted") is False, (code, body))
+
+
+def tenant_roles():
+    """A tenant's managed roles through the configuration API (the enterprise
+    gateway's roles module): made with grants on named tables, listed, held
+    to exactly those grants at the shard, narrowed, widened to every table
+    (and the owner's later ones), dropped; what the API refuses; and that no
+    password reaches a log. Needs CLUSTER_TENANTS=1 with the enterprise
+    gateway and server."""
+    if not (ENTERPRISE and ENTERPRISE_CORE and TENANTS):
+        print("SKIP  tenant roles: set CLUSTER_TENANTS=1, CLUSTER_ENTERPRISE and CLUSTER_ENTERPRISE_CORE", flush=True)
+        return
+    def sql_as(db, role, password, sql, timeout=60):
+        r = subprocess.run(["psql", "-h", "127.0.0.1", "-p", str(GW), "-U", role, "-d", db, "-At", "-v", "ON_ERROR_STOP=1", "-c", sql],
+                           env=dict(ENV, PGPASSWORD=password), capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout.strip() if r.returncode == 0 else r.stderr.strip())
+    OWNER_PW, APP_PW, APP_PW2 = "owner-Password-e2e-1", "app-Password-e2e-1", "app-Password-e2e-2"
+    T = "/v1/shards/1/tenants"
+    code, body = api("POST", T, {"name": "rolesco", "owner": "rolesco_owner", "password": OWNER_PW})
+    check("tenant roles: a tenant made on shard 1", code == 201 and body.get("owner") == "rolesco_owner", (code, body))
+    made = [api("PUT", "/v1/shards/1/hosted/rolesco/*")[0], api("PUT", "/v1/shards/1/routes/rolesco/*", {"state": "open"})[0]]
+    check("  ...hosted and routed as a database (*)", made == [200, 200], made)
+    owner = lambda sql: sql_as("rolesco", "rolesco_owner", OWNER_PW, sql)
+    made = [owner("CREATE TABLE notes (id INT PRIMARY KEY, body TEXT NOT NULL)"), owner("CREATE TABLE orders (id INT PRIMARY KEY, v INT NOT NULL)"),
+            owner("CREATE TABLE \"Items\" (id SERIAL PRIMARY KEY, name TEXT NOT NULL)"), owner("CREATE VIEW notes_v AS SELECT id FROM notes"),
+            owner("INSERT INTO notes (id, body) VALUES (1, 'hello')"), owner("INSERT INTO orders (id, v) VALUES (1, 10)")]
+    check("  ...its owner makes tables through the gateway", all(c == 0 for c, _ in made), made)
+
+    R = f"{T}/rolesco/roles"
+    grants = lambda *pairs: [{"table": t, "privileges": list(p)} for t, p in pairs]
+    # What is refused, before anything is made.
+    new = {"password": APP_PW, "grants": grants(("notes", ["SELECT"]))}
+    for name, path, body, want in [
+        ("the owner", f"{R}/rolesco_owner", new, 403),
+        ("the operator's role", f"{R}/rasterized", new, 403),
+        ("a name that is not plain", f"{R}/app-1", new, 400),
+        ("a reserved name", f"{R}/public", new, 400),
+        ("a body that asks for superuser", f"{R}/app", dict(new, superuser=True), 400),
+        ("a new role without a password", f"{R}/app", {"grants": []}, 400),
+        ("a short password", f"{R}/app", {"password": "short", "grants": []}, 400),
+        ("a table the database does not have", f"{R}/app", dict(new, grants=grants(("nosuch", ["SELECT"]))), 400),
+        ("an engine catalogue as a table", f"{R}/app", dict(new, grants=grants(("rdb_roles", ["SELECT"]))), 400),
+        ("an unknown privilege", f"{R}/app", dict(new, grants=grants(("notes", ["OWNER"]))), 400),
+        ("more than 200 grants", f"{R}/app", dict(new, grants=grants(*[("notes", ["SELECT"])] * 201)), 400),
+        ("a tenant the shard does not have", f"{T}/nosuchco/roles/app", new, 404),
+        ("the operator's database", f"{T}/postgres/roles/app", new, 400),
+    ]:
+        code, out = api("PUT", path, body)
+        check(f"  ...refused: {name}", code == want and "error" in out, (code, out))
+    code, body = api("GET", R)
+    check("  ...and none of it made a role", code == 200 and sorted(r["name"] for r in body["roles"]) == ["rasterized", "rolesco_owner"], (code, body))
+    check("  ...GET: the tables, the views, the privileges, the owner",
+          code == 200 and body["tables"] == ["Items", "notes", "orders"] and body["views"] == ["notes_v"] and body["owner"] == "rolesco_owner"
+          and body["privileges"] == ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN"], (code, body))
+
+    # Made, with grants on one table.
+    code, body = api("PUT", f"{R}/app", {"password": APP_PW, "grants": grants(("notes", ["SELECT", "INSERT"])),
+                                         "connection_limit": 5, "valid_until": "2099-01-01T00:00:00Z"})
+    check("tenant roles: a role made with SELECT, INSERT on one table",
+          code == 200 and body.get("created") is True and body.get("grants") == grants(("notes", ["SELECT", "INSERT"]))
+          and body.get("superuser") is False and body.get("create_role") is False and body.get("owner") is False and body.get("login") is True
+          and body.get("connection_limit") == 5 and body.get("valid_until") == "2099-01-01T00:00:00Z" and body.get("hosted") is True, (code, body))
+    check("  ...routed by the database's * route, none of its own", code == 200 and body.get("route") == {"shard": 1, "state": "open", "via": "*"}, body)
+    code, body = api("GET", R)
+    listed = {r["name"]: r for r in body["roles"]} if code == 200 else {}
+    check("  ...GET shows it and its grants", listed.get("app", {}).get("grants") == grants(("notes", ["SELECT", "INSERT"])), (code, body))
+    check("  ...and the owner as the owner, the operator as a superuser",
+          listed.get("rolesco_owner", {}).get("owner") is True and listed.get("rasterized", {}).get("superuser") is True
+          and listed.get("rolesco_owner", {}).get("owns") == ["Items", "notes", "notes_v", "orders"], listed)
+    app = lambda sql, pw=APP_PW: sql_as("rolesco", "app", pw, sql)
+    denied = lambda r: r[0] != 0 and "permission denied" in r[1]
+    check("  ...it reads the table it was granted", app("SELECT body FROM notes WHERE id = 1") == (0, "hello"), app("SELECT body FROM notes WHERE id = 1"))
+    check("  ...and inserts into it", app("INSERT INTO notes (id, body) VALUES (2, 'from app')")[0] == 0, app("SELECT count(*) FROM notes"))
+    for what, sql in [("UPDATE it", "UPDATE notes SET body = 'x' WHERE id = 1"), ("DELETE from it", "DELETE FROM notes WHERE id = 1"),
+                      ("TRUNCATE it", "TRUNCATE notes"), ("read another table", "SELECT v FROM orders"), ("write another table", "INSERT INTO orders (id, v) VALUES (9, 9)"),
+                      ("read a view over its own table", "SELECT id FROM notes_v"), ("read a third table", "SELECT name FROM \"Items\""),
+                      ("drop a table", "DROP TABLE orders"), ("alter its table", "ALTER TABLE notes ADD COLUMN extra INT"),
+                      ("make a role", "CREATE ROLE sidekick LOGIN PASSWORD 'sidekick-password-1'"), ("make itself a superuser", "ALTER ROLE app SUPERUSER"),
+                      ("grant itself more", "GRANT ALL ON orders TO app"), ("read the role catalogue", "SELECT * FROM rdb_roles"),
+                      ("read the privilege catalogue", "SELECT * FROM __rdb_acl"), ("make a database", "CREATE DATABASE elsewhere"),
+                      ("drop its tenant", "DROP TENANT rolesco"), ("set a server setting", "SET CONFIG roles.create_database_roles = all")]:
+        r = app(sql)
+        check(f"  ...refused to {what}", r[0] != 0, r)
+    check("  ...the refusals are privilege refusals", denied(app("SELECT v FROM orders")) and denied(app("UPDATE notes SET body = 'x'")), app("SELECT v FROM orders"))
+    check("  ...the owner's rows are as they were", owner("SELECT body FROM notes WHERE id = 1") == (0, "hello") and owner("SELECT count(*) FROM orders") == (0, "1"), owner("SELECT count(*) FROM orders"))
+    r = sql_as("postgres", "app", APP_PW, "SELECT 1")
+    check("  ...it has no login in the operator's database", r[0] != 0, r)
+    r = sql_as("rolesco", "app", "not-the-password-1", "SELECT 1")
+    check("  ...a wrong password is refused", r[0] != 0, r)
+
+    # Narrowed: exactly the new set, with no password in the call.
+    code, body = api("PUT", f"{R}/app", {"grants": grants(("orders", ["SELECT"]))})
+    check("tenant roles: grants narrowed to another table, no password sent",
+          code == 200 and body.get("created") is False and body.get("grants") == grants(("orders", ["SELECT"])) and body.get("connection_limit") == 5, (code, body))
+    check("  ...the table it lost is refused", denied(app("SELECT body FROM notes")) and denied(app("INSERT INTO notes (id, body) VALUES (3, 'no')")), app("SELECT body FROM notes"))
+    check("  ...the table it gained is read", app("SELECT v FROM orders WHERE id = 1") == (0, "10"), app("SELECT v FROM orders WHERE id = 1"))
+    check("  ...and only read", denied(app("UPDATE orders SET v = 0")), app("UPDATE orders SET v = 0"))
+    code, again = api("PUT", f"{R}/app", {"grants": grants(("orders", ["SELECT"]))})
+    check("  ...the same call again (another gateway's) changes nothing", code == 200 and again.get("grants") == body.get("grants") and again.get("created") is False, (code, again))
+
+    # "*": every table and view now, and the owner's later ones.
+    code, body = api("PUT", f"{R}/app", {"grants": grants(("*", ["SELECT"]), ("notes", ["UPDATE"]))})
+    want = grants(("Items", ["SELECT"]), ("notes", ["SELECT", "UPDATE"]), ("notes_v", ["SELECT"]), ("orders", ["SELECT"]), ("*", ["SELECT"]))
+    check("tenant roles: * grants every table and view", code == 200 and body.get("grants") == want, (code, body))
+    check("  ...all of them read", app("SELECT count(*) FROM notes")[0] == 0 and app("SELECT count(*) FROM \"Items\"") == (0, "0") and app("SELECT id FROM notes_v WHERE id = 1") == (0, "1"),
+          (app("SELECT count(*) FROM \"Items\""), app("SELECT id FROM notes_v WHERE id = 1")))
+    check("  ...the one named with more takes it", app("UPDATE notes SET body = 'updated' WHERE id = 2")[0] == 0 and denied(app("UPDATE orders SET v = 0")), app("UPDATE notes SET body = 'updated' WHERE id = 2"))
+    made = owner("CREATE TABLE later_t (id INT PRIMARY KEY)")
+    check("  ...a table the owner makes afterwards is read too", made[0] == 0 and app("SELECT count(*) FROM later_t") == (0, "0") and denied(app("INSERT INTO later_t (id) VALUES (1)")),
+          (made, app("SELECT count(*) FROM later_t")))
+    code, body = api("PUT", f"{R}/app", {"grants": grants(("orders", ["SELECT"]))})
+    check("  ...taken back: one table again", code == 200 and body.get("grants") == grants(("orders", ["SELECT"])) and denied(app("SELECT count(*) FROM later_t")), (code, body))
+    made = owner("CREATE TABLE later_u (id INT PRIMARY KEY)")
+    check("  ...and the owner's next table is closed to it", made[0] == 0 and denied(app("SELECT count(*) FROM later_u")), app("SELECT count(*) FROM later_u"))
+
+    # A new password, the limits changed, the login switched off and on.
+    code, body = api("PUT", f"{R}/app", {"password": APP_PW2, "grants": grants(("orders", ["SELECT"])), "connection_limit": None, "valid_until": None})
+    check("tenant roles: a new password, the limit and the expiry lifted",
+          code == 200 and body.get("connection_limit") is None and body.get("valid_until") is None, (code, body))
+    check("  ...the old password is refused, the new one gets in", app("SELECT 1")[0] != 0 and app("SELECT 1", APP_PW2) == (0, "1"), (app("SELECT 1"), app("SELECT 1", APP_PW2)))
+    code, body = api("PUT", f"{R}/app", {"login": False, "grants": grants(("orders", ["SELECT"]))})
+    check("  ...login off: it cannot log in", code == 200 and body.get("login") is False and app("SELECT 1", APP_PW2)[0] != 0, (code, body, app("SELECT 1", APP_PW2)))
+    code, body = api("PUT", f"{R}/app", {"login": True, "grants": grants(("orders", ["SELECT"])), "valid_until": "2001-01-01T00:00:00Z"})
+    direct = subprocess.run(["psql", "-h", "127.0.0.1", "-p", str(PG[1]), "-U", "app", "-d", "rolesco", "-At", "-c", "SELECT 1"],
+                            env=dict(ENV, PGPASSWORD=APP_PW2), capture_output=True, text=True, timeout=30)
+    check("  ...an expiry in the past: the shard refuses its password", code == 200 and direct.returncode != 0 and "password authentication failed" in direct.stderr,
+          (code, body, direct.stdout, direct.stderr))
+    # The shard checks an expiry when a session is opened on it; this
+    # gateway keeps idle shard sessions (session_pool = 8) and hands the role
+    # one of its own back until they idle out (30 s).
+    end, r = time.time() + 45, (0, "")
+    while time.time() < end:
+        r = app("SELECT 1", APP_PW2)
+        if r[0] != 0:
+            break
+        time.sleep(31)
+    check("  ...and so does the gateway, once its pooled sessions of the role idled out", r[0] != 0, r)
+    code, body = api("PUT", f"{R}/app", {"grants": grants(("orders", ["SELECT"])), "valid_until": None})
+    check("  ...lifted: it is back", code == 200 and app("SELECT v FROM orders WHERE id = 1", APP_PW2) == (0, "10"), (code, body, app("SELECT 1", APP_PW2)))
+
+    # A role the customer made with CREATEROLE is not one this API takes over.
+    made = owner("CREATE ROLE helper LOGIN CREATEROLE PASSWORD 'helper-Password-e2e-1'")
+    code, body = api("PUT", f"{R}/helper", {"grants": []})
+    code2, body2 = api("DELETE", f"{R}/helper")
+    check("tenant roles: a role that may create roles is left alone", made[0] == 0 and code == 409 and code2 == 409, (made, code, body, code2, body2))
+    r = owner("CREATE ROLE boss SUPERUSER LOGIN PASSWORD 'boss-Password-e2e-1'")
+    check("  ...and the owner cannot make a superuser", r[0] != 0, r)
+
+    # No password in any log: the shard's, the gateway's.
+    leaked = []
+    for log in [f"{WORK}/shard{n}.log" for n in SHARDS] + [f"{WORK}/gateway.log"]:
+        text = open(log, errors="replace").read()
+        leaked += [(log, pw) for pw in (OWNER_PW, APP_PW, APP_PW2) if pw in text]
+    check("tenant roles: no password in the shards' or the gateway's log", not leaked, leaked)
+    code, out = psql(PG[1], "SHOW QUERIES 500")
+    check("  ...nor in the shard's SHOW QUERIES", code == 0 and "ROLE \"app\"" in out and not any(pw in out for pw in (OWNER_PW, APP_PW, APP_PW2)),
+          [l for l in out.splitlines() if "app-Password" in l][:3] if code == 0 else out)
+    code, body = api("GET", "/v1/audit?limit=200")
+    check("  ...nor in the API's audit log", code == 200 and not any(pw in str(body) for pw in (OWNER_PW, APP_PW, APP_PW2)), code)
+
+    # Dropped: what it made goes to the owner, its login ends.
+    r = app("CREATE TABLE scratch (id INT PRIMARY KEY)", APP_PW2)
+    check("tenant roles: (the engine lets any role make a table of its own)", r[0] == 0, r)
+    code, body = api("DELETE", f"{R}/rolesco_owner")
+    check("  ...DELETE refuses the owner", code == 403, (code, body))
+    code, body = api("PUT", f"{R}/app", {"grants": grants(("orders", ["SELECT"]))})
+    held = PgClient(GW, "app", APP_PW2, "rolesco")
+    before = held.execute("SELECT v FROM orders WHERE id = 1", [], binary=False)[1]
+    code, body = api("DELETE", f"{R}/app")
+    try:
+        after = held.execute("SELECT v FROM orders WHERE id = 1", [], binary=False)[1]
+    except Exception as e:  # refused, or the connection ended
+        after = str(e)
+    check("  ...a connection it had open reads nothing it was granted", before == [[b"10"]] and isinstance(after, str), (before, after))
+    held.sock.close()
+    check("  ...the role dropped, its table given to the owner",
+          code == 200 and body.get("removed") is True and body.get("existed") is True and body.get("reassigned_to_owner") == ["scratch"], (code, body))
+    check("  ...its login is refused", app("SELECT 1", APP_PW2)[0] != 0, app("SELECT 1", APP_PW2))
+    code, body = api("GET", R)
+    listed = {r["name"]: r for r in body["roles"]} if code == 200 else {}
+    check("  ...GET no longer lists it, and the owner owns its table", "app" not in listed and "scratch" in listed.get("rolesco_owner", {}).get("owns", []), (code, body))
+    code, body = api("DELETE", f"{R}/app")
+    check("  ...a second DELETE (another gateway's) is 200", code == 200 and body.get("existed") is False, (code, body))
+
+    # A tenant routed by its owner's own route, not *: the role gets its own.
+    code, body = api("POST", T, {"name": "rolesco2", "owner": "rolesco2_owner", "password": OWNER_PW})
+    made = [code, api("PUT", "/v1/shards/1/hosted/rolesco2/rolesco2_owner")[0], api("PUT", "/v1/shards/1/routes/rolesco2/rolesco2_owner", {"state": "open"})[0]]
+    check("tenant roles: a tenant routed by its owner's own route", made == [201, 200, 200], (made, body))
+    made = sql_as("rolesco2", "rolesco2_owner", OWNER_PW, "CREATE TABLE t (id INT PRIMARY KEY)")
+    code, body = api("PUT", f"{T}/rolesco2/roles/Reader", {"password": APP_PW, "grants": grants(("t", ["SELECT"]))})
+    check("  ...a role there is hosted and gets a route of its own", made[0] == 0 and code == 200 and body.get("route") == {"shard": 1, "state": "open", "via": "role"}, (made, code, body))
+    code, body = api("GET", "/v1/shards/1/routes")
+    check("  ...listed under the shard", code == 200 and any(r["database"] == "rolesco2" and r["role"] == "Reader" and r["state"] == "open" for r in body["routes"]), body)
+    r = sql_as("rolesco2", "Reader", APP_PW, "SELECT count(*) FROM t")
+    check("  ...and it logs in through the gateway (a name kept as written)", r == (0, "0"), r)
+    code, body = api("PUT", f"{T}/rolesco2/roles/reader", {"password": APP_PW, "grants": []})
+    check("  ...a second role one letter case away is refused", code == 409, (code, body))
+    code, body = api("DELETE", f"{T}/rolesco2/roles/Reader")
+    check("  ...dropped: its route removed", code == 200 and body.get("route_removed") is True, (code, body))
+    code, body = api("GET", "/v1/shards/1/routes")
+    check("  ...no route left for it, the owner's kept",
+          code == 200 and not any(r["role"] == "Reader" for r in body["routes"]) and any(r["role"] == "rolesco2_owner" for r in body["routes"]), body)
+    r = sql_as("rolesco2", "Reader", APP_PW, "SELECT 1")
+    check("  ...its login is refused", r[0] != 0, r)
+
+    # Out again: each database drained first (a session left open, or kept
+    # in the gateway's pool, holds it).
+    drained = [api("PUT", "/v1/shards/1/routes/rolesco/*", {"state": "paused", "drain_secs": 20})[1].get("drained"),
+               api("PUT", "/v1/shards/1/routes/rolesco2/rolesco2_owner", {"state": "paused", "drain_secs": 20})[1].get("drained")]
+    check("tenant roles: both databases drained", drained == [True, True], drained)
+    gone = [api("DELETE", "/v1/shards/1/routes/rolesco/*")[0], api("DELETE", "/v1/shards/1/hosted/rolesco/*")[0], api("DELETE", f"{T}/rolesco")[0],
+            api("DELETE", "/v1/shards/1/routes/rolesco2/rolesco2_owner")[0], api("DELETE", "/v1/shards/1/hosted/rolesco2/rolesco2_owner")[0], api("DELETE", f"{T}/rolesco2")[0]]
+    check("tenant roles: the tenants removed", gone == [200] * 6, gone)
 
 
 def stop(name):

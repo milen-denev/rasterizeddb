@@ -14,6 +14,9 @@
 //! | GET | `/v1/shards/{id}/tenants/{name}/stats` | one customer at a glance: its limits and features, its database's statistics (`SHOW DATABASE STATS`, size included), its route (state, sessions, sessions in a transaction, pooled shard sessions), its clients' latency, errors and traffic (`client_stats`), and its latest statements (the shard's `SHOW QUERIES`, this database's, newest first, at most 50) |
 //! | POST | `/v1/shards/{id}/tenants/{name}/restore` | `{"name", "at"?: "2026-11-28T10:00:00Z" \| "lsn"?: N \| "snapshot"?: "snap-…"}`: `RESTORE TENANT` — a new tenant `name` on the same shard holding this one as it was then (now, when no point is named; a past point comes out of the shard's backup), with its owner, limits, features, roles and passwords. Not yet routed: host it and put its route as for a new tenant |
 //! | POST | `/v1/shards/{id}/tenants/{name}/password` | `{"password", "role"?}`: a new password for the tenant's owner (or `role`, a role of that database); its sessions stay, its next login needs the new one |
+//! | GET | `/v1/shards/{id}/tenants/{name}/roles` | the database's roles and what each may do ([`crate::roles`]): `{"database", "owner", "roles": [{"name", "login", "owner", "operator", "superuser", "create_role", "connection_limit", "valid_until", "grants": [{"table", "privileges"}], "member_of", "owns", "default_privileges"}], "tables", "views", "privileges", "public_grants"}` |
+//! | PUT | `/v1/shards/{id}/tenants/{name}/roles/{role}` | `{"password"?, "login"?, "grants": [{"table": "t" \| "*", "privileges": ["SELECT", …]}], "connection_limit"?: N \| null, "valid_until"?: RFC 3339 \| null}`: a managed role of that database (never a superuser, `CREATEROLE`, the owner or the operator), made when missing (then `password` is needed), its table privileges set to exactly `grants` (`*`: every table and view now, and the owner's later ones), hosted on the shard and routed here. Repeat it on each gateway, without the password |
+//! | DELETE | `/v1/shards/{id}/tenants/{name}/roles/{role}` | the role's route here removed, the role unhosted, its privileges revoked, what it owns given to the database's owner, and the role dropped; 200 too when another gateway's call already dropped it |
 //! | POST | `/v1/shards/{id}/tenants/{name}/adopt` | `{"from": N}` (the record shard N has for it) or `{"owner", "limits"?, "features"?}`: `ADOPT TENANT` — records a database this shard already holds (a promoted standby, after a failover) as a tenant, making nothing; refused unless the shard holds it |
 //! | GET | `/v1/shards/{id}/databases` | the databases the shard holds (`SHOW DATABASES`), tenant or not |
 //! | POST | `/v1/shards/{id}/tenants/{name}/standby` | `{"on": N}`: a standby of this database on shard N, following this shard's archived log (`STANDBY FOLLOW`; when no snapshot holds the database yet, one is taken first); the tenant's record (owner, limits, features) is kept here, so a failover works with this shard gone. Needs the `ha` or `backup` feature |
@@ -213,11 +216,11 @@ async fn traffic_month(ctx: &ApiContext, database: &str) -> Reply {
 const ROUTES_TABLE: &str =
     "CREATE TABLE IF NOT EXISTS user_routes (route TEXT PRIMARY KEY, database TEXT NOT NULL, role TEXT NOT NULL, target TEXT NOT NULL)";
 
-fn route_key(database: &str, role: &str) -> String {
+pub(crate) fn route_key(database: &str, role: &str) -> String {
     format!("{database}\u{1f}{role}")
 }
 
-fn pin_json(p: &Pin) -> Value {
+pub(crate) fn pin_json(p: &Pin) -> Value {
     match p {
         Pin::Shard(s) => json!({ "shard": s, "state": "open" }),
         Pin::Paused(s) => json!({ "shard": s, "state": "paused" }),
@@ -257,7 +260,7 @@ fn pin_of_target(target: &str, database: &str, role: &str) -> Pin {
     Pin::Refuse(format!("role \"{role}\" may not log in to \"{database}\" through this gateway"))
 }
 
-fn shard_of_pin(p: &Pin) -> Option<u32> {
+pub(crate) fn shard_of_pin(p: &Pin) -> Option<u32> {
     match p {
         Pin::Shard(s) | Pin::Paused(s) => Some(*s),
         _ => None,
@@ -278,7 +281,7 @@ fn routing_off(ctx: &ApiContext) -> Option<Reply> {
     })
 }
 
-fn plain_name(s: &str) -> bool {
+pub(crate) fn plain_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 63 && s.as_bytes()[0].is_ascii_alphabetic() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
@@ -384,11 +387,11 @@ fn tenants_json(shard: u32, rows: &rasterizeddb_gateway::api::Rows) -> Vec<Value
 }
 
 impl EnterpriseApi {
-    async fn tenant_statements(&self, ctx: &ApiContext, shard: u32, statements: &[String]) -> Result<rasterizeddb_gateway::api::Rows, String> {
+    pub(crate) async fn tenant_statements(&self, ctx: &ApiContext, shard: u32, statements: &[String]) -> Result<rasterizeddb_gateway::api::Rows, String> {
         rasterizeddb_gateway::api::shard_query(&ctx.shared, shard, &self.operator_database, &self.shard_role, statements).await
     }
 
-    async fn show_tenant(&self, ctx: &ApiContext, shard: u32, database: &str) -> Result<Option<Value>, String> {
+    pub(crate) async fn show_tenant(&self, ctx: &ApiContext, shard: u32, database: &str) -> Result<Option<Value>, String> {
         let rows = self.tenant_statements(ctx, shard, &["SHOW TENANTS".to_string()]).await?;
         Ok(tenants_json(shard, &rows).into_iter().find(|t| t.get("database").and_then(Value::as_str) == Some(database)))
     }
@@ -787,7 +790,11 @@ impl EnterpriseApi {
         // Roles are per database: the change is made in the tenant's own, as
         // the operator (whom CREATE DATABASE copied into it).
         let sql = format!("ALTER ROLE \"{role}\" PASSWORD {}", sql_text(password));
-        match rasterizeddb_gateway::api::shard_query(&ctx.shared, shard, database, &self.shard_role, &[sql]).await {
+        let done = rasterizeddb_gateway::api::shard_query(&ctx.shared, shard, database, &self.shard_role, &[sql]).await;
+        // The keys this gateway kept for the role (`auth_cache_secs`) are
+        // the old password's: its next login here reads the new ones.
+        ctx.shared.auth.forget(database, &role);
+        match done {
             Ok(_) => (200, json!({ "database": database, "role": role, "changed": true })),
             Err(e) if e.contains("does not exist") => (404, json!({ "error": e })),
             Err(e) => (409, json!({ "error": e })),
@@ -832,7 +839,9 @@ impl EnterpriseApi {
             _ => return Some((400, json!({ "error": "the body is {\"password\", \"role\"?}" }))),
         };
         let sql = format!("ALTER TENANT {database} RESET PASSWORD {}{}", sql_text(&secret), approval_clause(body));
-        Some(match self.tenant_statements(ctx, shard, &[sql]).await {
+        let done = self.tenant_statements(ctx, shard, &[sql]).await;
+        ctx.shared.auth.forget(database, &owner);
+        Some(match done {
             Ok(_) => (200, json!({ "database": database, "role": owner, "changed": true })),
             Err(e) if e.contains("42501") || e.contains("approval") => (403, json!({ "error": e })),
             Err(e) if e.contains("does not exist") => (404, json!({ "error": e })),
@@ -840,7 +849,7 @@ impl EnterpriseApi {
         })
     }
 
-    async fn put_route(&self, ctx: &ApiContext, database: &str, role: &str, pin: Pin) -> Result<(), String> {
+    pub(crate) async fn put_route(&self, ctx: &ApiContext, database: &str, role: &str, pin: Pin) -> Result<(), String> {
         let sql = format!(
             "INSERT INTO user_routes (route, database, role, target) VALUES ({}, {}, {}, {}) ON CONFLICT (route) DO UPDATE SET target = EXCLUDED.target",
             sql_text(&route_key(database, role)),
@@ -1000,6 +1009,25 @@ impl ApiExtension for EnterpriseApi {
                         Ok(rows) => (200, json!({ "shard": shard, "tenants": tenants_json(shard, &rows) })),
                         Err(e) => (502, json!({ "error": e })),
                     }
+                })
+            }
+            ("GET", ["v1", "shards", id, "tenants", name, "roles"]) => {
+                let (id, name) = (id.to_string(), name.to_string());
+                Box::pin(async move {
+                    match Self::shard_of(ctx, &id) {
+                        Ok(shard) => self.list_roles(ctx, shard, &name).await,
+                        Err(r) => r,
+                    }
+                })
+            }
+            (method @ ("PUT" | "DELETE"), ["v1", "shards", id, "tenants", name, "roles", role]) => {
+                let (id, name, role, put) = (id.to_string(), name.to_string(), role.to_string(), method == "PUT");
+                Box::pin(async move {
+                    let shard = match Self::shard_of(ctx, &id) {
+                        Ok(s) => s,
+                        Err(r) => return r,
+                    };
+                    if put { self.put_role(ctx, shard, &name, &role, body).await } else { self.delete_role(ctx, shard, &name, &role).await }
                 })
             }
             ("GET", ["v1", "shards", id, "tenants", name, "stats"]) => {

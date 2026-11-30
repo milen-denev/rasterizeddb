@@ -104,6 +104,9 @@ Everything is under `/v1/shards`:
 | `GET /v1/shards/{id}/routes` | the routes to the shard, each with its state, sessions and sessions in a transaction |
 | `PUT /v1/shards/{id}/routes/{db}/{role}` | `{"state": "open" \| "paused", "drain_secs"?: N}`: where the gateway sends that login |
 | `DELETE /v1/shards/{id}/routes/{db}/{role}` | removes the route |
+| `GET /v1/shards/{id}/tenants/{name}/roles` | the database's roles (login, owner, superuser, limits, what each is granted, what it owns), its tables and views, and the table privileges there are |
+| `PUT /v1/shards/{id}/tenants/{name}/roles/{role}` | `{"password"?, "login"?, "grants": [{"table": "t" \| "*", "privileges": ["SELECT", …]}], "connection_limit"?, "valid_until"?}`: a role of that database with exactly those table privileges (made when missing; never a superuser, `CREATEROLE`, the owner or the operator), hosted and routed. `*` is every table and view now and the ones the owner makes later. On each gateway; the password only once |
+| `DELETE /v1/shards/{id}/tenants/{name}/roles/{role}` | its route removed, its privileges revoked, what it made given to the owner, the role dropped |
 
 Statistics and admin views, all read as the shards' operator:
 

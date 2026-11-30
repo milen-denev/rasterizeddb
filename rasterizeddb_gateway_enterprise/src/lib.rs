@@ -4,6 +4,7 @@
 //! gateway enforces the lock (`rasterizeddb_gateway::hooks`).
 
 pub mod api;
+pub mod roles;
 #[cfg(feature = "client_stats")]
 pub mod stats;
 #[cfg(feature = "traffic_ledger")]
