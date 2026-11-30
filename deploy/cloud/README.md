@@ -148,3 +148,78 @@ upgrade the gateways, one at a time behind the load balancer.
   and not from a file. Install the shard, then add it to the running map:
   `POST /v1/shards {"id": 3, "address": "[2001:db8:4::14]:7700"}`. New databases can
   be placed there right away.
+
+## The key service
+
+`rasterizeddb_kms` holds key-encryption keys and wraps and unwraps data keys
+with them over `kms+https://`, the protocol the vaults (`KEY PROVIDER`,
+`ROTATE KEY TO`) and customer-controlled databases (`ENCRYPTION KEY`)
+already speak. It runs on a host of its own, as two services:
+
+- **`rdb-kms-store`**: an enterprise server on a unix socket only
+  (`/run/rdb-kms-store/rdb.sock`, mode 660, group `rdb-kms`), no TCP port.
+  Its vault `kms_vault` holds each key version's material, sealed under the
+  root key (`--root-key`): an HSM or TPM through PKCS#11 (`pkcs11:`), a TPM
+  (`tpm:`, a server built with `--features tpm`), OVHcloud KMS
+  (`okms+https://`) while no HSM exists, or a file (`file:`, development
+  only, refused without `--allow-file-key`). The audit is the ledger table
+  `kms_audit`: append-only under a retention lock, hash-chained by the
+  server and again row to row by the service.
+- **`rdb-kms`**: the service, as user `rdb-kms`, logged in to the store by
+  peer authentication. It listens on `[::]:8443` (TLS 1.3 only) and admits
+  only the addresses given with `--allow` (`IPAddressAllow`). Its certificate
+  comes from its own CA (`--server-name`), or from a public CA
+  (`--tls-cert`, `--tls-key`). Administration is a CLI on the host, over
+  `/run/rdb-kms/admin.sock` (root and group `rdb-kms-admin`), never the
+  network.
+
+```sh
+./make-kit.sh
+scp -r kit okms.pem okms.key root@[2001:db8:9::20]:/root/
+ssh root@2001:db8:9::20 /root/kit/install.sh kms \
+  --root-key 'okms+https://eu-west-lim.okms.ovh.net/api/<okms-id>/v1/servicekey/<key-id>?cert=/etc/rdb-kms-store/root/okms.pem&cert-key=/etc/rdb-kms-store/root/okms.key' \
+  --root-file /root/okms.pem --root-file /root/okms.key \
+  --server-name kms.example.com --server-name 2001:db8:9::20 \
+  --allow 2001:db8:1::10 --allow 2001:db8:1::11 \
+  --s3-bucket rdb-kms-backups --s3-region eu-west-1 \
+  --s3-access-key-file /root/ak --s3-secret-key-file /root/sk
+ssh root@2001:db8:9::20 shred -u /root/okms.key /root/ak /root/sk
+```
+
+Then a key per vault, an identity per caller, a credential and a grant:
+
+```sh
+# on the caller's host: its key never leaves it
+rasterizeddb_kms csr --name cp-store --key-out /etc/rdb-cloud/kms/cp-store.key --csr-out cp-store.csr
+# on the key service's host, as root
+rasterizeddb_kms admin key create cp_pii
+rasterizeddb_kms admin identity create cp-store
+rasterizeddb_kms admin cert issue cp-store --csr cp-store.csr --out cp-store.pem
+rasterizeddb_kms admin grant cp_pii cp-store          # --ops wrap|unwrap|both
+rasterizeddb_kms admin ca > ca.pem                     # the same as /var/lib/rdb-kms/ca.pem
+```
+
+Copy `cp-store.pem` and `ca.pem` back to the caller. The vault moves over
+with one statement, run where the vault is:
+
+```sql
+VAULT cp_pii ROTATE KEY TO 'kms+https://kms.example.com:8443/v1?key=cp_pii&cert=/etc/rdb-cloud/kms/cp-store.pem&cert-key=/etc/rdb-cloud/kms/cp-store.key&ca=/etc/rdb-cloud/kms/ca.pem'
+```
+
+A bearer token instead of (or with) the certificate: `admin token issue
+<caller> --out <file>` (shown once, only its SHA-256 kept), and
+`token-file=<file>` in the URI.
+
+The other admin operations: `key list | rotate | disable | enable |
+schedule-destroy [--days N≥7] | cancel-destroy`, `revoke`, `grants`,
+`identity list`, `cert revoke <fingerprint>`, `token revoke <id>`, `audit
+[--key K] [--after-seq N] [--limit N]`, `audit-verify`, and `root-rotate
+'<uri>'` to move the store's vault to another root key (write the new URI
+into `/etc/rdb-kms/kms.conf` as well). A rotation adds a key version: new
+wraps use it, old ciphertexts keep unwrapping. A destruction erases the
+material once its waiting period ends (the vault's `RETAIN DELETED` enforces
+the same period); the key's audit rows stay.
+
+v1 is one node. The store is an ordinary server, so a read-only replica or
+a standby is the store's replication plus a second `rdb-kms` pointed at it;
+neither is built yet.

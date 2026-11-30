@@ -5356,6 +5356,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "rasterizeddb_kms"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "clap",
+ "env_logger",
+ "libc",
+ "log",
+ "parking_lot 0.13.0",
+ "rasterizeddb_client",
+ "rasterizeddb_core",
+ "rasterizeddb_enterprise",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "socket2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
 name = "rasterizeddb_mq"
 version = "1.0.1"
 dependencies = [

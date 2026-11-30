@@ -1,0 +1,34 @@
+# The key service (rasterizeddb_kms). Written by install.sh kms; restart
+# rdb-kms after an edit. Format: one `name value` per line.
+
+# The key store: the local enterprise server, on its unix socket.
+store unix:/run/rdb-kms-store/rdb.sock
+
+# The root of trust: the store vault's KEY PROVIDER. Used when the vault is
+# first made; to move to another root later, run
+#   rasterizeddb_kms admin root-rotate '<uri>'
+# and write the new URI here too.
+root_key @ROOT_KEY@
+
+# The network listener: IPv6 first; add an IPv4 line if callers need it.
+@LISTEN@
+path /v1
+
+# TLS 1.3. The service's own CA issues its certificate for these names;
+# tls_cert/tls_key name a public CA's instead (reread every minute).
+@SERVER_NAMES@
+@TLS_FILES@
+
+admin_socket /run/rdb-kms/admin.sock
+admin_group rdb-kms-admin
+state_dir /var/lib/rdb-kms
+
+max_connections 256
+max_body 65536
+header_timeout_ms 5000
+io_timeout_ms 10000
+rate_per_sec 100
+rate_burst 200
+destroy_min_days 7
+audit_retention_days 2562
+client_cert_days 365

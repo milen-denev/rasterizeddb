@@ -1,0 +1,65 @@
+# install.sh kms puts this in /etc/systemd/system. Its settings are in
+# /etc/rdb-kms/kms.conf; the callers it admits in the drop-in
+# rdb-kms.service.d/callers.conf (IPAddressAllow).
+[Unit]
+Description=RasterizedDB key service (kms+https://)
+Documentation=file:///etc/rdb-kms
+After=network-online.target rdb-kms-store.service
+Wants=network-online.target
+Requires=rdb-kms-store.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=rdb-kms
+Group=rdb-kms
+# The admin socket's group (root and its members administer the service).
+SupplementaryGroups=rdb-kms-admin
+ExecStart=/usr/local/bin/rasterizeddb_kms serve --config /etc/rdb-kms/kms.conf
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=20
+UMask=0077
+RuntimeDirectory=rdb-kms
+# Traversable, so the admin group reaches its socket (which is 0660).
+RuntimeDirectoryMode=0755
+StateDirectory=rdb-kms
+StateDirectoryMode=0755
+LimitNOFILE=65536
+# Key material is held in locked pages (one page per key version).
+LimitMEMLOCK=256M
+LimitCORE=0
+
+ReadWritePaths=/var/lib/rdb-kms
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=memfd_secret
+SystemCallErrorNumber=EPERM
+# Nobody but the callers (the drop-in lists them; loopback for a health check).
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Installs one role of RasterizedDB Cloud on this machine, as a systemd
-# service: one shard, or one gateway. Run it as root on the host, from the
-# kit (make-kit.sh), with the host's bundle (pki.sh):
+# service: one shard, one gateway, or the key service. Run it as root on the
+# host, from the kit (make-kit.sh), with the host's bundle (pki.sh; the key
+# service needs none):
 #
 #   sudo ./install.sh shard --bundle ./shard0 \
 #     --private-addr 10.0.0.11 \
@@ -11,6 +12,12 @@
 #   sudo ./install.sh gateway --bundle ./gateway-10.0.0.10 \
 #     --public-cert /etc/letsencrypt/live/db.example.com/fullchain.pem \
 #     --public-key  /etc/letsencrypt/live/db.example.com/privkey.pem
+#
+#   sudo ./install.sh kms --root-key 'pkcs11:module=/usr/lib/x86_64-linux-gnu/libtpm2_pkcs11.so;token=rdb;key=kms-root;pin-source=/etc/rdb-kms-store/root/pin' \
+#     --root-file ./pin --tpm --server-name kms.example.com --server-name 2001:db8::5 \
+#     --allow 2001:db8:1::10 --allow 2001:db8:1::11
+#   (the key service: rasterizeddb_kms on [::]:8443, its store on a unix
+#   socket; see "The key service" in README.md and install.sh kms --help)
 #
 # What it puts where:
 #   /usr/local/bin/                    the role's binary
@@ -38,8 +45,9 @@ set -euo pipefail
 role=${1:-}
 case "$role" in
   shard|gateway) shift ;;
-  -h|--help|"") sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-  *) echo "install.sh: the first argument is shard or gateway, not $role" >&2; exit 2 ;;
+  kms) shift; exec "$(cd "$(dirname "$0")" && pwd)/install-kms.sh" "$@" ;;
+  -h|--help|"") sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) echo "install.sh: the first argument is shard, gateway or kms, not $role" >&2; exit 2 ;;
 esac
 
 kit=$(cd "$(dirname "$0")" && pwd)

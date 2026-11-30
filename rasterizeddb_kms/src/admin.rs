@@ -1,0 +1,147 @@
+//! Administration, on the host only: a unix socket (never the network
+//! listener), one JSON request per connection, one JSON answer.
+//!
+//! Who may connect is the socket file's mode (0660) and group
+//! (`admin_group`), and each caller is checked again by the kernel's word
+//! (`SO_PEERCRED`): root, the service's own user, or a member of the admin
+//! group. The audit names the caller by uid.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+
+use crate::service::Service;
+
+const MAX_REQUEST: usize = 256 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Request {
+    pub op: String,
+    #[serde(default)]
+    pub args: serde_json::Value,
+}
+
+/// The group's id, by name or number.
+pub fn group_id(name: &str) -> Result<u32, String> {
+    if let Ok(n) = name.parse::<u32>() {
+        return Ok(n);
+    }
+    let text = std::fs::read_to_string("/etc/group").map_err(|e| format!("/etc/group: {e}"))?;
+    for line in text.lines() {
+        let mut f = line.split(':');
+        if f.next() == Some(name) {
+            let _ = f.next();
+            if let Some(Ok(gid)) = f.next().map(str::parse::<u32>) {
+                return Ok(gid);
+            }
+        }
+    }
+    Err(format!("no group {name}"))
+}
+
+/// Binds the socket: a stale one replaced, mode 0660, the admin group's.
+pub fn bind(path: &Path, group: Option<u32>) -> Result<UnixListener, String> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => {
+            use std::os::unix::fs::FileTypeExt;
+            if !m.file_type().is_socket() {
+                return Err(format!("{} exists and is not a socket", path.display()));
+            }
+            if std::os::unix::net::UnixStream::connect(path).is_ok() {
+                return Err(format!("{}: another service is listening there", path.display()));
+            }
+            std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    // Made with no permissions for anyone else, then opened to the group.
+    let old = unsafe { libc::umask(0o177) };
+    let listener = UnixListener::bind(path);
+    unsafe { libc::umask(old) };
+    let listener = listener.map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(gid) = group {
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| "a NUL in the admin socket's path")?;
+        if unsafe { libc::chown(c.as_ptr(), u32::MAX, gid) } != 0 {
+            return Err(format!("{}: chown to group {gid}: {}", path.display(), std::io::Error::last_os_error()));
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)).map_err(|e| e.to_string())?;
+    }
+    Ok(listener)
+}
+
+/// The uid and every group of the process at the other end.
+fn peer(stream: &UnixStream) -> Option<(u32, Vec<u32>)> {
+    let cred = stream.peer_cred().ok()?;
+    let mut groups = vec![cred.gid()];
+    if let Some(pid) = cred.pid() {
+        if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            if let Some(line) = status.lines().find(|l| l.starts_with("Groups:")) {
+                groups.extend(line[7..].split_whitespace().filter_map(|g| g.parse::<u32>().ok()));
+            }
+        }
+    }
+    Some((cred.uid(), groups))
+}
+
+pub async fn serve(service: Arc<Service>, listener: UnixListener, group: Option<u32>) {
+    let me = unsafe { libc::geteuid() };
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        };
+        let service = service.clone();
+        tokio::spawn(async move {
+            let Some((uid, groups)) = peer(&stream) else { return };
+            let allowed = uid == 0 || uid == me || group.is_some_and(|g| groups.contains(&g));
+            let mut stream = stream;
+            if !allowed {
+                log::warn!("admin socket: uid {uid} is not root, the service or in the admin group; refused");
+                let _ = stream.write_all(b"{\"ok\":false,\"error\":\"not allowed\"}\n").await;
+                return;
+            }
+            let answer = match tokio::time::timeout(std::time::Duration::from_secs(30), read_request(&mut stream)).await {
+                Ok(Ok(req)) => match service.admin(&format!("admin:uid={uid}"), &req.op, &req.args).await {
+                    Ok(result) => serde_json::json!({ "ok": true, "result": result }),
+                    Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                },
+                Ok(Err(e)) => serde_json::json!({ "ok": false, "error": e }),
+                Err(_) => return,
+            };
+            let mut text = zeroize::Zeroizing::new(answer.to_string());
+            text.push('\n');
+            let _ = stream.write_all(text.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+    }
+}
+
+async fn read_request(stream: &mut UnixStream) -> Result<Request, String> {
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream).take(MAX_REQUEST as u64);
+    reader.read_line(&mut line).await.map_err(|e| e.to_string())?;
+    serde_json::from_str(&line).map_err(|e| format!("not an admin request: {e}"))
+}
+
+/// The CLI's side: sends `request`, returns the answer's `result` or its error.
+pub async fn call(socket: &Path, request: &Request) -> Result<serde_json::Value, String> {
+    let mut stream = UnixStream::connect(socket).await.map_err(|e| format!("{}: {e}", socket.display()))?;
+    let mut text = serde_json::to_string(request).map_err(|e| e.to_string())?;
+    text.push('\n');
+    stream.write_all(text.as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&answer).map_err(|_| format!("the service answered: {}", answer.trim()))?;
+    if v["ok"].as_bool() == Some(true) {
+        Ok(v["result"].clone())
+    } else {
+        Err(v["error"].as_str().unwrap_or("the operation failed").to_string())
+    }
+}
