@@ -869,10 +869,34 @@ fn names_relation(sql: &str, view: &str) -> bool {
             || names_relation(sql, &format!("pg_catalog.{}", view));
     }
     let lower = sql.to_ascii_lowercase();
+    // Where string literals are: `dc.relname = 'pg_class'` and
+    // `obj_description(x, 'pg_class')` compare with the *name*, as
+    // `replace_relation` reads them. Matched here, a statement still named
+    // the view after it had been built, and describing it built it again,
+    // until the stack ran out and the server aborted (pgjdbc getColumns).
+    let bytes = lower.as_bytes();
+    let mut literal: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                let end = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len());
+                literal.push((i, end));
+                i = end.max(i + 1);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    let in_literal = |at: usize| literal.iter().any(|&(a, b)| at > a && at < b);
     let mut from = 0usize;
     while let Some(at) = lower[from..].find(view) {
         let start = from + at;
         let end = start + view.len();
+        if in_literal(start) {
+            from = end;
+            continue;
+        }
         let before_ok = start == 0 || {
             let b = lower.as_bytes()[start - 1];
             // A `pg_catalog.` qualifier is part of the name, not a different one.

@@ -707,7 +707,11 @@ pub fn split_clause(definition: &str) -> (String, Option<String>) {
     // Where the expression ends: the next constraint keyword at the top level.
     // `COMPRESSION`, which may follow a DEFAULT in either order: it was read
     // as part of the expression (`DEFAULT '' COMPRESSION zstd`).
-    const TERMINATORS: [&str; 8] = [
+    // `CONSTRAINT`: pg_dump 18 names each NOT NULL (`DEFAULT 0 CONSTRAINT
+    // t_a_not_null NOT NULL`), and the name and keyword were read as part of
+    // the expression.
+    const TERMINATORS: [&str; 9] = [
+        "CONSTRAINT",
         "NOT NULL",
         "NULL",
         "PRIMARY KEY",
@@ -733,9 +737,12 @@ pub fn split_clause(definition: &str) -> (String, Option<String>) {
                     .iter()
                     .find(|t| after_upper.as_bytes()[i..].starts_with(t.as_bytes()))
                 {
-                    // Only at a word boundary, so `NULLABLE` is not `NULL`.
-                    let before_ok = i == 0 || !after.as_bytes()[i - 1].is_ascii_alphanumeric();
-                    if before_ok {
+                    // Only a whole word: `NULLABLE` is not `NULL`, and
+                    // neither is the end of a name (`t_a_not_null`).
+                    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+                    let before_ok = i == 0 || !word(after.as_bytes()[i - 1]);
+                    let after_ok = after.as_bytes().get(i + t.len()).is_none_or(|&b| !word(b));
+                    if before_ok && after_ok {
                         let _ = t;
                         end = i;
                         break;
@@ -951,6 +958,20 @@ mod tests {
             identity: None,
         };
         assert!(entry.expression.len() > MAX_EXPRESSION_LEN);
+    }
+
+    /// pg_dump 18 names a NOT NULL after a DEFAULT; a name ending in `null`
+    /// is a name.
+    #[test]
+    fn a_default_ends_at_a_named_constraint() {
+        assert_eq!(
+            split_clause("a int DEFAULT 0 CONSTRAINT dn4_a_not_null NOT NULL"),
+            ("a int CONSTRAINT dn4_a_not_null NOT NULL".to_string(), Some("0".to_string()))
+        );
+        assert_eq!(
+            split_clause("b boolean DEFAULT false CONSTRAINT \"x_nn1\" NOT NULL"),
+            ("b boolean CONSTRAINT \"x_nn1\" NOT NULL".to_string(), Some("false".to_string()))
+        );
     }
 
     /// A column named `"default"` is a name: Gitea's `project_board` has

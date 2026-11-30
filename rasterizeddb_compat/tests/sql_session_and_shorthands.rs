@@ -321,4 +321,8 @@ async fn what_drivers_and_migrators_ask_at_startup() {
     assert_eq!(rows(&c, "SELECT count(*) FROM information_schema.\"columns\" WHERE table_name = 't1'").await, ["2"]);
     assert_eq!(rows(&c, "SELECT 1 FROM \"t1\" WHERE\"id\"=1 AND \"active\"=true").await, ["1"]);
     assert_eq!(rows(&c, "SELECT count(*) FROM \"t1\"WHERE active = true").await, ["1"]);
+    // pg_dump 18 names every NOT NULL, after the DEFAULT.
+    rows(&c, "CREATE TABLE dn (a int DEFAULT 0 CONSTRAINT dn_a_not_null NOT NULL, b int DEFAULT 1 CONSTRAINT dn_b_not_null1 NOT NULL, c int)").await;
+    rows(&c, "INSERT INTO dn (c) VALUES (5)").await;
+    assert_eq!(rows(&c, "SELECT a, b, c FROM dn").await, ["0|1|5"]);
 }

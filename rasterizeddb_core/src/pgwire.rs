@@ -6415,7 +6415,14 @@ async fn describe_resolved(
         )
         .await
     {
-        let described = Box::pin(describe_query(database, &built.rewritten)).await;
+        // Never again over a text that still names a view: that built it
+        // again, and again, until the stack overflowed and the server
+        // aborted for every session.
+        let described = if crate::core::rql::catalog_views::view_of_statement(&built.rewritten).is_some() {
+            Ok(None)
+        } else {
+            Box::pin(describe_query(database, &built.rewritten)).await
+        };
         crate::core::rql::cte::drop_temps(database, &built.temps, crate::core::mvcc::transaction::FROZEN_TX).await;
         if let Ok(Some(described)) = described {
             return Ok(Some(described));
