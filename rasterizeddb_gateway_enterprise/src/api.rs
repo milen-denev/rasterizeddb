@@ -1011,6 +1011,17 @@ impl ApiExtension for EnterpriseApi {
                     }
                 })
             }
+            // One structured maintenance action in the tenant's database
+            // (optimize.rs): an index made or dropped, a vacuum, a table moved.
+            ("POST", ["v1", "shards", id, "tenants", name, "optimize"]) => {
+                let (id, name) = (id.to_string(), name.to_string());
+                Box::pin(async move {
+                    match Self::shard_of(ctx, &id) {
+                        Ok(shard) => self.optimize(ctx, shard, &name, body).await,
+                        Err(r) => r,
+                    }
+                })
+            }
             ("GET", ["v1", "shards", id, "tenants", name, "roles"]) => {
                 let (id, name) = (id.to_string(), name.to_string());
                 Box::pin(async move {
