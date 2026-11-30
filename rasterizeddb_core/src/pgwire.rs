@@ -9572,6 +9572,30 @@ where
             }
         };
     }
+    // A table this block has dropped is gone to the block (its drop runs at
+    // the commit): read, written or altered, it does not exist, as in
+    // PostgreSQL. It was still readable, and n8n's later migrations in the
+    // same transaction saw it.
+    if let Some(root) = state.transaction.as_ref().map(|t| t.id) {
+        let pending = database.block_drops_pending(root);
+        if !pending.is_empty()
+            && let Some(name) = names_a_dropped_relation(stmt, &pending)
+        {
+            return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await;
+        }
+    }
+    // `ALTER TABLE t ADD COLUMN c SERIAL`: its sequence, then the column
+    // defaulting to it (`lexer_alter::serial_add_column`). Both as the
+    // block's own DDL, so a ROLLBACK takes them back together.
+    if let Some((sequence, alter)) = crate::core::rql::lexer_alter::serial_add_column(stmt) {
+        for sql in [sequence.as_str(), alter.as_str()] {
+            if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, sql)).await? {
+                let code = sqlstate_for(&message);
+                return fail_statement(state, stream, code, &message).await;
+            }
+        }
+        return send_command_complete(stream, "ALTER TABLE").await;
+    }
     // `DO $$ … $$`: a PL/pgSQL block run once (`trigger_exec::run_do`).
     if let Some(parsed) = trigger_exec::parse_do(stmt) {
         let outcome = match parsed {
@@ -10373,7 +10397,15 @@ where
     // nothing on this side naming the statement that produced it — which is the
     // position several days of debugging started from. Off at the default
     // level; `--log-level debug` turns it on.
-    log::debug!("Statement: {}", crate::core::redact::statement(stmt.trim()));
+    // The session and whether it is in a block: a pooled client's
+    // statements interleave in the log, and which connection ran a DDL, in
+    // or out of a block, decides whether a ROLLBACK can undo it.
+    log::debug!(
+        "Statement [pid {}{}]: {}",
+        state.backend_pid,
+        if state.transaction.is_some() { ", in block" } else { "" },
+        crate::core::redact::statement(stmt.trim())
+    );
 
     if handle_transaction_control(database, state, stream, stmt).await? {
         return Ok(());
@@ -14211,6 +14243,56 @@ where
             ran
         }
     }
+}
+
+/// The first of `dropped` that `stmt` names as a relation (after FROM, JOIN,
+/// INTO, UPDATE or TABLE, a schema qualifier aside, outside quoted text), or
+/// `None`. A DROP of it again is left to the drop's own check.
+fn names_a_dropped_relation(stmt: &str, dropped: &[String]) -> Option<String> {
+    let head = stmt.split_whitespace().next().unwrap_or("");
+    if head.eq_ignore_ascii_case("DROP") {
+        return None;
+    }
+    let bytes = stmt.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut previous = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len()).max(i + 1);
+            previous.clear();
+            continue;
+        }
+        let quoted = bytes[i] == b'"';
+        if !(word(bytes[i]) || quoted) {
+            if !bytes[i].is_ascii_whitespace() && bytes[i] != b'.' {
+                previous.clear();
+            }
+            i += 1;
+            continue;
+        }
+        let (name, end) = if quoted {
+            let end = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len());
+            (stmt[i + 1..end.saturating_sub(1).max(i + 1)].to_string(), end)
+        } else {
+            let mut j = i;
+            while j < bytes.len() && word(bytes[j]) {
+                j += 1;
+            }
+            (stmt[i..j].to_ascii_lowercase(), j)
+        };
+        // `public.t`: the name after the dot is the relation.
+        let qualified = bytes.get(end) == Some(&b'.');
+        let relation_position = matches!(previous.as_str(), "from" | "join" | "into" | "update" | "table");
+        if relation_position && !qualified && dropped.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
+            return Some(name);
+        }
+        if !qualified {
+            previous = name.to_ascii_lowercase();
+        }
+        i = end.max(i + 1);
+    }
+    None
 }
 
 /// Whether `stmt` starts with a schema-changing verb (`CREATE`, `ALTER`,

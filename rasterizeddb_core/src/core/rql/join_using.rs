@@ -299,6 +299,69 @@ pub(crate) fn rewrite_statement(
     if !(has(b"using") || has(b"natural")) {
         return None;
     }
+    // A subquery's own USING first, innermost out: a derived table's
+    // `(SELECT … JOIN t USING (c)) AS x` (WooCommerce's product counts) is
+    // run on its own, past this rewrite, and was "JOIN of 't' is missing
+    // its ON condition".
+    let nested = match rewrite_subqueries(sql, columns_of) {
+        Ok(nested) => nested,
+        Err(refusal) => return Some(Err(refusal)),
+    };
+    match (nested, rewrite_top(sql, columns_of)) {
+        (None, top) => top,
+        (Some(text), _) => Some(Ok(match rewrite_top(&text, columns_of) {
+            Some(Ok(top)) => top,
+            Some(Err(refusal)) => return Some(Err(refusal)),
+            None => text,
+        })),
+    }
+}
+
+/// Each parenthesised `SELECT` in `sql` with its USING rewritten
+/// ([`rewrite_statement`]); `None` when none changed.
+fn rewrite_subqueries(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Result<Option<String>, Refusal> {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut copied = 0usize;
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i).or_else(|| crate::core::sql_scan::skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'(' {
+            let inner_start = i + 1;
+            let rest = sql[inner_start..].trim_start();
+            if rest.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+                if let Some(close) = crate::core::sql_scan::matching_close(sql, i) {
+                    let inner = &sql[inner_start..close];
+                    if let Some(rewritten) = rewrite_statement(inner, columns_of) {
+                        let rewritten = rewritten?;
+                        out.push_str(&sql[copied..inner_start]);
+                        out.push_str(&rewritten);
+                        copied = close;
+                        changed = true;
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if !changed {
+        return Ok(None);
+    }
+    out.push_str(&sql[copied..]);
+    Ok(Some(out))
+}
+
+/// [`rewrite_statement`] for the statement's own FROM.
+fn rewrite_top(
+    sql: &str,
+    columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
+) -> Option<Result<String, Refusal>> {
     let trimmed = sql.trim().trim_end_matches(';').trim_end();
     if !trimmed
         .get(..6)

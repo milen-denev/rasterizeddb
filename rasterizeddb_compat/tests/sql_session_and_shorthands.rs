@@ -324,6 +324,9 @@ async fn what_drivers_and_migrators_ask_at_startup() {
     rows(&c, "CREATE TABLE t1 (id int, active boolean)").await;
     rows(&c, "INSERT INTO t1 VALUES (1, true), (2, false)").await;
     assert_eq!(rows(&c, "SELECT count(*) FROM \"information_schema\".\"tables\" WHERE \"table_name\" = 't1'").await, ["1"]);
+    // The role table is the engine's own, listed nowhere.
+    assert_eq!(rows(&c, "SELECT count(*) FROM information_schema.tables WHERE table_name = 'rdb_roles'").await, ["0"]);
+    assert_eq!(rows(&c, "SELECT count(*) FROM pg_class WHERE relname = 'rdb_roles'").await, ["0"]);
     assert_eq!(rows(&c, "SELECT count(*) FROM information_schema.\"columns\" WHERE table_name = 't1'").await, ["2"]);
     assert_eq!(rows(&c, "SELECT 1 FROM \"t1\" WHERE\"id\"=1 AND \"active\"=true").await, ["1"]);
     assert_eq!(rows(&c, "SELECT count(*) FROM \"t1\"WHERE active = true").await, ["1"]);
@@ -399,4 +402,89 @@ async fn a_like_pattern_built_from_a_column() {
     assert_eq!(rows(&c, "SELECT id FROM lk WHERE login LIKE ('sa-' || org_id::text || '-%') ORDER BY id").await, ["2"]);
     rows(&c, "UPDATE lk SET login = 'sa-' || org_id::text || '-' || login WHERE login IS NOT NULL AND login NOT LIKE 'sa-' || org_id::text || '-%'").await;
     assert_eq!(rows(&c, "SELECT login FROM lk WHERE login IS NOT NULL ORDER BY id").await, ["sa-2-bob", "sa-2-x", "sa-3-sa-old"]);
+}
+
+/// ALTER TABLE … ADD COLUMN … SERIAL (Gitea's and Grafana's migrations): the
+/// rows there are numbered, later inserts continue, and PRIMARY KEY holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_serial_column_added_to_a_table() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE sa (role_name text, action text)").await;
+    rows(&c, "INSERT INTO sa VALUES ('r', 'a'), ('r2', 'b')").await;
+    rows(&c, "alter TABLE sa add COLUMN id serial PRIMARY key").await;
+    rows(&c, "ALTER TABLE sa ADD COLUMN big bigserial").await;
+    rows(&c, "INSERT INTO sa (role_name, action) VALUES ('r3', 'c')").await;
+    assert_eq!(rows(&c, "SELECT role_name, id, big FROM sa ORDER BY id").await, ["r|1|1", "r2|2|2", "r3|3|3"]);
+    let e = c.simple_query("INSERT INTO sa (role_name, action, id) VALUES ('dup', 'x', 1)").await.unwrap_err();
+    assert_eq!(e.as_db_error().map(|d| d.code().code()), Some("23505"), "{e:?}");
+}
+
+/// JOIN … USING inside a derived table (WooCommerce's product counts:
+/// `INNER JOIN (SELECT object_id FROM r INNER JOIN t using( term_taxonomy_id
+/// ) WHERE …) AS include_join ON …`).
+#[tokio::test(flavor = "multi_thread")]
+async fn join_using_inside_a_derived_table() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE jp (id int, status text)").await;
+    rows(&c, "CREATE TABLE jr (object_id int, term_taxonomy_id int)").await;
+    rows(&c, "CREATE TABLE jt (term_taxonomy_id int, term_id int)").await;
+    rows(&c, "INSERT INTO jp VALUES (1, 'publish'), (2, 'publish'), (3, 'draft')").await;
+    rows(&c, "INSERT INTO jr VALUES (1, 10), (2, 11), (3, 10)").await;
+    rows(&c, "INSERT INTO jt VALUES (10, 23), (11, 24)").await;
+    assert_eq!(
+        rows(&c, "SELECT x.object_id FROM (SELECT object_id FROM jr INNER JOIN jt using( term_taxonomy_id ) WHERE term_id IN ( 23 )) AS x ORDER BY 1").await,
+        ["1", "3"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT COUNT( DISTINCT id ) FROM jp p INNER JOIN ( SELECT object_id FROM jr INNER JOIN jt USING (term_taxonomy_id) WHERE term_id IN ( 23 ) ) AS include_join ON include_join.object_id = p.id WHERE p.status = 'publish'").await,
+        ["1"]
+    );
+}
+
+/// An index over a dropped column goes with it, name and all (Keycloak's
+/// changeset authz-3.4.0.CR1: drop the column, rename another onto its name,
+/// create the index again under the same name).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_goes_with_its_column() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_rsp (id varchar(36) PRIMARY KEY, name varchar(50), rs_id varchar(36), rs_client_id varchar(36))").await;
+    rows(&c, "CREATE INDEX ed_ix_rs ON ed_rsp (rs_id)").await;
+    rows(&c, "CREATE INDEX ed_ix_two ON ed_rsp (name, rs_id)").await;
+    rows(&c, "CREATE INDEX ed_ix_name ON ed_rsp (name)").await;
+    rows(&c, "ALTER TABLE ed_rsp DROP COLUMN rs_id").await;
+    assert_eq!(
+        rows(&c, "SELECT indexname FROM pg_indexes WHERE tablename = 'ed_rsp' ORDER BY 1").await,
+        ["ed_ix_name", "ed_rsp_pkey"]
+    );
+    rows(&c, "ALTER TABLE ed_rsp RENAME COLUMN rs_client_id TO rs_id").await;
+    rows(&c, "CREATE INDEX ed_ix_rs ON ed_rsp (rs_id)").await;
+    rows(&c, "CREATE INDEX ed_ix_two ON ed_rsp (name, rs_id)").await;
+    rows(&c, "INSERT INTO ed_rsp VALUES ('1', 'n', 'r')").await;
+    assert_eq!(rows(&c, "SELECT id FROM ed_rsp WHERE rs_id = 'r'").await, ["1"]);
+}
+
+/// A table dropped in a block is gone to the block: unreadable, and its
+/// foreign keys no longer hold its parent's key (n8n's migrations run in one
+/// transaction). A ROLLBACK brings it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_dropped_in_a_block_is_gone_to_it() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_we (id int NOT NULL, CONSTRAINT \"PK_edwe1\" PRIMARY KEY (\"id\"))").await;
+    rows(&c, "CREATE TABLE ed_cu (w int, CONSTRAINT \"FK_edcu_w\" FOREIGN KEY (w) REFERENCES ed_we (id))").await;
+    rows(&c, "BEGIN").await;
+    rows(&c, "DROP TABLE ed_cu").await;
+    let e = c.simple_query("SELECT count(*) FROM ed_cu").await.unwrap_err();
+    assert_eq!(e.as_db_error().map(|d| d.code().code()), Some("42P01"), "{e:?}");
+    rows(&c, "ROLLBACK").await;
+    rows(&c, "BEGIN").await;
+    rows(&c, "DROP TABLE ed_cu").await;
+    rows(&c, "ALTER TABLE ed_we DROP CONSTRAINT \"PK_edwe1\"").await;
+    rows(&c, "ROLLBACK").await;
+    assert_eq!(rows(&c, "SELECT count(*) FROM ed_cu").await, ["0"]);
+    let e = c.simple_query("ALTER TABLE ed_we DROP CONSTRAINT \"PK_edwe1\"").await.unwrap_err();
+    assert_eq!(e.as_db_error().map(|d| d.code().code()), Some("2BP01"), "{e:?}");
 }

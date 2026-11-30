@@ -1067,6 +1067,66 @@ pub fn parse_drop_table(sql: &str) -> Result<(String, bool), String> {
 /// a declared no-op, and a table that asked for one live account per email
 /// stored any number of them.
 ///
+/// `ALTER TABLE t ADD [COLUMN] [IF NOT EXISTS] c SERIAL …` (Gitea's and
+/// Grafana's "add a surrogate key" migrations) as the two statements that do
+/// it here: the column's sequence made, then the column added as its integer
+/// type, NOT NULL, defaulting to that sequence's next value, which numbers
+/// the rows already there in order (as PostgreSQL does) and every later one.
+/// `None` for any other statement, and for an action list (one ALTER, one
+/// action). The refusal in the ALTER parser stays for what this does not take.
+pub fn serial_add_column(sql: &str) -> Option<(String, String)> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
+    if upper.first().map(String::as_str) != Some("ALTER") || upper.get(1).map(String::as_str) != Some("TABLE") {
+        return None;
+    }
+    if crate::core::sql_scan::split_top_level(trimmed, b',').len() != 1 {
+        return None;
+    }
+    let mut i = 2;
+    let mut head = vec!["ALTER", "TABLE"];
+    for w in ["IF", "EXISTS", "ONLY"] {
+        if upper.get(i).map(String::as_str) == Some(w) {
+            head.push(words[i]);
+            i += 1;
+        }
+    }
+    let table = *words.get(i)?;
+    head.push(table);
+    i += 1;
+    if upper.get(i).map(String::as_str) != Some("ADD") {
+        return None;
+    }
+    i += 1;
+    if upper.get(i).map(String::as_str) == Some("COLUMN") {
+        i += 1;
+    }
+    let mut if_not_exists = "";
+    if upper.get(i).map(String::as_str) == Some("IF") && upper.get(i + 1).map(String::as_str) == Some("NOT") {
+        if_not_exists = "IF NOT EXISTS ";
+        i += 3;
+    }
+    let column = *words.get(i)?;
+    let kind = crate::core::rql::sequence::serial_type(words.get(i + 1)?)?;
+    let int = match kind {
+        DbType::I16 => "smallint",
+        DbType::I64 => "bigint",
+        _ => "integer",
+    };
+    let rest = words[i + 2..].join(" ");
+    let sequence = crate::core::rql::sequence::sequence_name(&bare_name(table), &bare_name(column));
+    Some((
+        format!("CREATE SEQUENCE IF NOT EXISTS {sequence}"),
+        format!(
+            "{} ADD COLUMN {if_not_exists}{column} {int} NOT NULL DEFAULT nextval('{sequence}'){}{}",
+            head.join(" "),
+            if rest.is_empty() { "" } else { " " },
+            rest
+        ),
+    ))
+}
+
 /// `None` when the statement is not one.
 pub fn unique_index_as_constraint(sql: &str) -> Option<String> {
     let trimmed = sql.trim().trim_end_matches(';');
@@ -1837,6 +1897,15 @@ mod tests {
             unique_index_as_constraint("CREATE UNIQUE INDEX idx ON t (a, b)").as_deref(),
             Some("ALTER TABLE t ADD CONSTRAINT idx UNIQUE (a, b) AS INDEX")
         );
+        assert_eq!(
+            serial_add_column("alter TABLE seed_assignment add COLUMN id serial PRIMARY key"),
+            Some((
+                "CREATE SEQUENCE IF NOT EXISTS seed_assignment_id_seq".to_string(),
+                "ALTER TABLE seed_assignment ADD COLUMN id integer NOT NULL DEFAULT nextval('seed_assignment_id_seq') PRIMARY key".to_string()
+            ))
+        );
+        assert_eq!(serial_add_column("ALTER TABLE t ADD COLUMN n bigint"), None);
+        assert_eq!(serial_add_column("ALTER TABLE t ADD COLUMN a serial, ADD COLUMN b int"), None);
         // pg_dump's qualified, quoted table.
         assert_eq!(
             unique_index_as_constraint("CREATE UNIQUE INDEX \"UQE_user_email\" ON public.\"user\" USING btree (email)").as_deref(),

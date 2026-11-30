@@ -7699,13 +7699,20 @@ fn keys_depending_on_constraint(
     schema: &crate::core::row::schema::TableSchema,
     table: &str,
     name: &str,
+    tx: Option<TxId>,
 ) -> Vec<(String, String)> {
     let Some(columns) = columns_losing_their_key(schema, table, name) else {
         return Vec::new();
     };
+    // A child this statement's block has dropped is gone to the block, as
+    // in PostgreSQL (its drop runs at the commit, `Undo::DropAtCommit`): n8n
+    // drops credential_usage and, later in the same transaction, the key
+    // it referenced, and was refused over a table it had dropped.
+    let dropped = tx.map(|tx| database.block_drops_pending(database.transactions.top_level(tx))).unwrap_or_default();
     let mut dependents: Vec<(String, String)> = database
         .referencing_keys(table)
         .into_iter()
+        .filter(|(child, _)| !dropped.iter().any(|d| d.eq_ignore_ascii_case(child)))
         .filter(|(_, fk)| {
             !fk.is_deleted
                 && fk.parent_columns.len() == columns.len()
@@ -19476,8 +19483,25 @@ async fn execute_alter_table_action(
             // The FK children whose keys reference the column: their sidecars
             // change with it, so they are held aside with it (one intent).
             let children = database.fk_children_on(&plan.table_name, Some(&[name.as_str()]));
+            // Every index over the column goes with it, as in PostgreSQL. Left
+            // declared, it was built no more ("names a column that no longer
+            // exists") yet kept its name: Keycloak's re-created
+            // IDX_RES_SERV_POL_RES_SERV was "already exists" and its migration
+            // stopped.
+            let dropped_indexes: Vec<crate::core::index::decl::IndexDecl> = schema
+                .secondary_indexes
+                .iter()
+                .filter(|x| !x.is_deleted && x.columns.iter().any(|c| u64::from(*c) == field.write_order))
+                .map(|x| crate::core::index::decl::IndexDecl { is_deleted: true, ..x.clone() })
+                .collect();
             let others = match database
                 .reload_atomic_with(&plan.table_name, children, |old| async move {
+                    for tombstone in &dropped_indexes {
+                        crate::core::index::decl::append(old.io_schema.clone(), tombstone)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        info!("index {} dropped with column {}", tombstone.name, field.name);
+                    }
                     // A partial unique index whose predicate reads the column
                     // goes with it, as in PostgreSQL.
                     for key in dropped_keys {
@@ -19742,7 +19766,7 @@ async fn execute_alter_table_action(
                     // PostgreSQL. The drop used to succeed and leave them:
                     // keys enforced against a column nothing kept unique,
                     // which no dump of the schema could be restored from.
-                    let dependents = keys_depending_on_constraint(&database, &schema, &plan.table_name, &name);
+                    let dependents = keys_depending_on_constraint(&database, &schema, &plan.table_name, &name, Some(tx));
                     if let Some((child, key)) = dependents.first()
                         && !crate::core::rql::unique_key::dropped_constraint_cascades(&description)
                     {
@@ -21003,7 +21027,7 @@ async fn execute_drop_unique_index(sql: &str, database: &Arc<Database>, tx: TxId
             return Some(row_locks_in_use(&table_name, "change the key that identifies its rows"));
         }
     }
-    let dependents = keys_depending_on_constraint(database, &schema, &table_name, &name);
+    let dependents = keys_depending_on_constraint(database, &schema, &table_name, &name, Some(tx));
     if let Some((child, key)) = dependents.first() {
         if !cascade {
             return Some(ddl_error(&format!(
@@ -22621,7 +22645,7 @@ pub(crate) fn alter_lock_set(
             // those keys: each such table is reloaded, ACCESS EXCLUSIVE.
             if crate::core::rql::unique_key::dropped_constraint_cascades(description) {
                 set.extend(
-                    keys_depending_on_constraint(database, view.schema(), table, &name)
+                    keys_depending_on_constraint(database, view.schema(), table, &name, None)
                         .into_iter()
                         .filter(|(child, _)| !child.eq_ignore_ascii_case(table))
                         .map(|(child, _)| (child, TableMode::AccessExclusive)),
