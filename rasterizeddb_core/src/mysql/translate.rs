@@ -3633,7 +3633,7 @@ fn with_mysql_catalog_views(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
     if !tokens.windows(3).any(|w| {
         named(&w[0], "information_schema")
             && w[1].is_op(".")
-            && ["statistics", "schemata", "keywords"].iter().any(|v| named(&w[2], v))
+            && ["statistics", "schemata", "keywords", "table_constraints", "key_column_usage"].iter().any(|v| named(&w[2], v))
     }) {
         return tokens;
     }
@@ -3696,6 +3696,23 @@ fn with_mysql_catalog_views(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
                     rows.join(", ")
                 ))
             }
+            // A primary key is PRIMARY in MySQL, whatever it was declared
+            // as; the engine names it `<table>_pkey`. Connector/J and
+            // Liquibase look it up by that name.
+            "table_constraints" => Some(
+                "(SELECT constraint_catalog, constraint_schema, \
+                 CASE WHEN constraint_type = 'PRIMARY KEY' THEN 'PRIMARY' ELSE constraint_name END AS constraint_name, \
+                 table_catalog, table_schema, table_name, constraint_type, is_deferrable, initially_deferred, enforced, \
+                 nulls_distinct FROM information_schema.table_constraints)"
+                    .to_string(),
+            ),
+            "key_column_usage" => Some(
+                "(SELECT constraint_catalog, constraint_schema, \
+                 CASE WHEN constraint_name = table_name || '_pkey' THEN 'PRIMARY' ELSE constraint_name END AS constraint_name, \
+                 table_catalog, table_schema, table_name, column_name, ordinal_position, position_in_unique_constraint \
+                 FROM information_schema.key_column_usage)"
+                    .to_string(),
+            ),
             "keywords" => {
                 let rows: Vec<String> = crate::core::sql_scan::RESERVED_WORDS.iter().map(|w| format!("({}, 1)", lit(w))).collect();
                 Some(format!("(SELECT * FROM (VALUES {}) AS v(word, reserved))", rows.join(", ")))

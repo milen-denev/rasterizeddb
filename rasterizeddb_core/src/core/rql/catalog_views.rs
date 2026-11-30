@@ -2333,8 +2333,14 @@ pub(crate) async fn sequence_rows(
 
 /// Tables the engine keeps for itself, which PostgreSQL's catalogue would not
 /// list as user tables.
+/// The engine's own relations, which no catalogue view lists: the `__`
+/// ones, JSON shadow tables, and the role table every database holds (a
+/// client listing a new database's tables found `rdb_roles`, a table it never
+/// made; xorm, Doctrine and Liquibase diff against that list).
 fn is_internal(name: &str) -> bool {
-    name.starts_with("__") || name.starts_with(crate::core::rql::json_map::SHADOW_TABLE_PREFIX)
+    name.starts_with("__")
+        || name.starts_with(crate::core::rql::json_map::SHADOW_TABLE_PREFIX)
+        || name.eq_ignore_ascii_case(crate::auth::ROLE_TABLE)
 }
 
 /// Microseconds as a millisecond literal a `DOUBLE PRECISION` column accepts.

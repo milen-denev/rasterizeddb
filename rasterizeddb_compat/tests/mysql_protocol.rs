@@ -1203,6 +1203,20 @@ async fn mysql_a_primary_key_is_named_primary() {
         assert!(create.contains("PRIMARY KEY ("), "{create}");
         assert!(!create.contains("UNIQUE KEY"), "{create}");
     }
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT constraint_name FROM information_schema.table_constraints WHERE table_schema = DATABASE() AND table_name = 'ed_pk2' AND constraint_type = 'PRIMARY KEY'",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(names, ["PRIMARY"]);
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT constraint_name FROM information_schema.key_column_usage WHERE table_schema = DATABASE() AND table_name = 'ed_pk3'",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(names, ["PRIMARY"]);
 }
 
 /// information_schema.STATISTICS, SCHEMATA and KEYWORDS, and a table's
