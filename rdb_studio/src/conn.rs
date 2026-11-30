@@ -1105,7 +1105,11 @@ pub async fn detect_flavor(session: &Session) -> Flavor {
     // an unknown server that speaks this protocol is far more likely to be
     // RasterizedDB — which is what this console is for — and the connection
     // screen lets the choice be overridden either way.
-    if version.contains("postgresql") {
+    // RasterizedDB's `version()` has PostgreSQL's form, for the drivers
+    // that read a version out of it, and names itself in it.
+    if version.contains("rasterizeddb") {
+        Flavor::Rasterized
+    } else if version.contains("postgresql") {
         Flavor::Postgres
     } else {
         Flavor::Rasterized

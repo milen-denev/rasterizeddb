@@ -240,3 +240,21 @@ async fn jsonb_table_functions_and_scalar_gaps() {
         ["3|2|1.23|0|0.7853981633974483|2"]
     );
 }
+
+/// `version()` has PostgreSQL's form, at the `server_version` the session
+/// reports, so drivers that read a version out of it can: Knex (Directus,
+/// Strapi) matches `^PostgreSQL (.*?)( |$)` and crashed on
+/// `rasterizeddb (pgwire) …`. RasterizedDB still names itself in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn version_has_postgresqls_form() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    for sql in ["SELECT version()", "SELECT upper(version())"] {
+        let v = rows(&c, sql).await.remove(0);
+        let v = v.to_ascii_lowercase();
+        assert!(v.starts_with("postgresql 16.3 "), "{sql}: {v}");
+        assert!(v.contains("rasterizeddb"), "{sql}: {v}");
+    }
+    let shown = rows(&c, "SHOW server_version").await.remove(0);
+    assert_eq!(shown, "16.3");
+}

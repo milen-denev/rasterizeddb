@@ -1613,9 +1613,13 @@ where
 }
 
 /// What `version()` answers, alone (`SELECT version()`, above the engine) or
-/// inside an expression (`ScalarFunc::Version`).
+/// inside an expression (`ScalarFunc::Version`): PostgreSQL's form, at the
+/// `server_version` this server reports (16.3), with RasterizedDB named in
+/// it. Drivers read the version out of it: Knex (Directus, Strapi) matched
+/// `^PostgreSQL (.*?)( |$)` against `rasterizeddb (pgwire) …`, got nothing,
+/// and crashed on connecting.
 pub(crate) const SERVER_VERSION_TEXT: &str =
-    concat!("rasterizeddb (pgwire) ", env!("CARGO_PKG_VERSION"));
+    concat!("PostgreSQL 16.3 (RasterizedDB ", env!("CARGO_PKG_VERSION"), ", pgwire), compiled by rustc, 64-bit");
 
 const SSL_REQUEST_CODE: i32 = 80877103; // 0x04D2162F (1234, 5679)
 const CANCEL_REQUEST_CODE: i32 = 80877102; // 0x04D2162E (1234, 5678)
