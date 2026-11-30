@@ -342,25 +342,6 @@ fn worker(
             let s = core.shared.clone();
             tokio::task::spawn_local(native::serve(s.clone(), addr, s.cfg.native_role.clone(), s.cfg.native_database.clone()));
         }
-        // The shared channels a waiting session watches, relayed to this
-        // core's own `wake` (`Core::wake`): the shutdown, the firewall.
-        {
-            let (core, mut stop) = (core.clone(), stop.clone());
-            tokio::task::spawn_local(async move {
-                while stop.changed().await.is_ok() {
-                    core.wake.notify_waiters();
-                }
-            });
-        }
-        #[cfg(feature = "firewall")]
-        {
-            let (core, mut rx) = (core.clone(), firewall::global().subscribe());
-            tokio::task::spawn_local(async move {
-                while rx.changed().await.is_ok() {
-                    core.wake.notify_waiters();
-                }
-            });
-        }
         // The LISTEN hub's poller, on the first core (B4.3).
         if id == 0 {
             let core = core.clone();

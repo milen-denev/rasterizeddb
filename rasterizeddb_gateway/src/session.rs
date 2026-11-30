@@ -516,6 +516,7 @@ impl Session {
         let route_rx = self.login.route.as_ref().map(|(_, rx)| rx.clone());
         // This core wakes the session on its route's changes while it lives.
         let _route_relay = self.login.route.as_ref().map(|(w, _)| self.core.watch_route(w));
+        self.core.ensure_relays(&shutdown);
         let core = self.core.clone();
         // The firewall's changes, likewise outside `self`.
         #[cfg(feature = "firewall")]

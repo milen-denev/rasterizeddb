@@ -376,6 +376,9 @@ pub struct Core {
     /// The routes this core's sessions watch: how many sessions each, and
     /// the task relaying its changes to [`Core::wake`].
     route_relays: RefCell<HashMap<usize, (usize, tokio::task::AbortHandle), foldhash::fast::RandomState>>,
+    /// The shutdown and firewall relays to `wake` run (started by the
+    /// core's first session: whoever made the core, a worker or a test).
+    relays: Cell<bool>,
 }
 
 /// A session's interest in its route's changes ([`Core::watch_route`]).
@@ -415,6 +418,30 @@ impl Core {
             idle_count: Cell::new(0),
             wake: tokio::sync::Notify::new(),
             route_relays: RefCell::new(HashMap::default()),
+            relays: Cell::new(false),
+        }
+    }
+
+    /// Relays the gateway-wide channels a waiting session watches (its
+    /// shutdown, the firewall's rules) to [`Core::wake`], once per core.
+    pub fn ensure_relays(self: &Rc<Self>, shutdown: &tokio::sync::watch::Receiver<bool>) {
+        if self.relays.replace(true) {
+            return;
+        }
+        let (core, mut stop) = (self.clone(), shutdown.clone());
+        tokio::task::spawn_local(async move {
+            while stop.changed().await.is_ok() {
+                core.wake.notify_waiters();
+            }
+        });
+        #[cfg(feature = "firewall")]
+        {
+            let (core, mut rx) = (self.clone(), crate::firewall::global().subscribe());
+            tokio::task::spawn_local(async move {
+                while rx.changed().await.is_ok() {
+                    core.wake.notify_waiters();
+                }
+            });
         }
     }
 
