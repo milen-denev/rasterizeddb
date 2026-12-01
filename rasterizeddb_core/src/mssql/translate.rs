@@ -646,9 +646,11 @@ pub(crate) fn map_type(tokens: &[Token]) -> Result<String, TsqlError> {
                 _ => base.into(),
             }
         }
-        // `datetime` keeps 1/300 s: three digits is the nearest.
-        "DATETIME" => "timestamp(3)".into(),
-        "SMALLDATETIME" => "timestamp(0)".into(),
+        // `datetime` keeps 1/300 s ticks, shown as whole milliseconds
+        // (`.138` is `.137`); `smalldatetime` the minute. Each rounds as SQL
+        // Server rounds a value assigned (`type_modifier::SQLSERVER_DATETIME`).
+        "DATETIME" => "timestamp(datetime)".into(),
+        "SMALLDATETIME" => "timestamp(smalldatetime)".into(),
         "CHAR" | "NCHAR" | "VARCHAR" | "NVARCHAR" | "CHARACTER" => {
             if max || arg(0).is_none() && matches!(name.as_str(), "VARCHAR" | "NVARCHAR") {
                 "text".into()
@@ -936,6 +938,8 @@ fn col_length(table: &str, column: &str, env: &dyn Env) -> Option<i64> {
             }
         }
         D::TIME => fraction(3),
+        D::TIMESTAMP | D::DATETIME if field.text_typmod().and_then(legacy_datetime_name) == Some("datetime") => 8,
+        D::TIMESTAMP | D::DATETIME if field.text_typmod().and_then(legacy_datetime_name) == Some("smalldatetime") => 4,
         D::TIMESTAMP => fraction(6),
         D::DATETIME if field.without_time_zone => fraction(6),
         D::DATETIME => fraction(8),
@@ -2364,6 +2368,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                 let ty = match (f.db_type == crate::core::db_type::DbType::STRING && !f.json_text, f.text_typmod()) {
                     (true, Some(crate::core::rql::type_modifier::TextTypmod::Varchar(n))) if n > 0 => format!("nvarchar({n})"),
                     (true, Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(n))) if n > 0 => format!("nchar({n})"),
+                    (_, Some(t)) if legacy_datetime_name(t).is_some() => legacy_datetime_name(t).unwrap_or_default().to_string(),
                     _ => tsql_type_name(&f.db_type, f.without_time_zone, f.json_text),
                 };
                 // Nullable when the column keeps a NULL flag (`__null_x`):
@@ -2752,7 +2757,9 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                             return 0;
                         }
                         match field.and_then(|f| f.text_typmod()) {
-                            Some(crate::core::rql::type_modifier::TextTypmod::Precision(p)) => i64::from(p),
+                            Some(crate::core::rql::type_modifier::TextTypmod::Precision(p)) => {
+                                i64::from(p & crate::core::rql::type_modifier::PRECISION_DIGITS)
+                            }
                             _ => 6,
                         }
                     });
@@ -2902,6 +2909,17 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
     Ok(Some(sql))
 }
 
+/// `datetime` or `smalldatetime`, for a column declared so over this
+/// protocol (`type_modifier::SQLSERVER_DATETIME`); `None` for any other.
+fn legacy_datetime_name(t: crate::core::rql::type_modifier::TextTypmod) -> Option<&'static str> {
+    use crate::core::rql::type_modifier::{TextTypmod, SQLSERVER_DATETIME, SQLSERVER_SMALLDATETIME};
+    match t {
+        TextTypmod::Precision(p) if p & SQLSERVER_DATETIME != 0 => Some("datetime"),
+        TextTypmod::Precision(p) if p & SQLSERVER_SMALLDATETIME != 0 => Some("smalldatetime"),
+        _ => None,
+    }
+}
+
 /// The SQL Server name of an engine column type.
 fn tsql_type_name(t: &crate::core::db_type::DbType, without_tz: bool, json: bool) -> String {
     use crate::core::db_type::DbType as D;
@@ -2937,6 +2955,8 @@ fn type_ids(ty: &str) -> (i32, i32) {
         "float" => (62, 8),
         "decimal" => (106, 17),
         "datetime2" => (42, 8),
+        "datetime" => (61, 8),
+        "smalldatetime" => (58, 4),
         "datetimeoffset" => (43, 10),
         "date" => (40, 3),
         "time" => (41, 5),

@@ -232,6 +232,15 @@ fn cast_typmod(target: &str, db_type: &DbType) -> Result<Option<CastTypmod>, Str
     let Some(open) = text.find('(') else { return Ok(None) };
     let Some(close) = text[open..].find(')').map(|c| c + open) else { return Ok(None) };
     let digits = text[open + 1..close].trim();
+    // The TDS front end's `timestamp(datetime)` / `timestamp(smalldatetime)`
+    // (`type_modifier::SQLSERVER_DATETIME`): rounded as SQL Server rounds.
+    if matches!(db_type, DbType::DATETIME | DbType::TIMESTAMP)
+        && let Some(Ok(crate::core::rql::type_modifier::TextTypmod::Precision(p))) =
+            crate::core::rql::type_modifier::parse_time_precision(text)
+        && p > crate::core::rql::type_modifier::PRECISION_DIGITS
+    {
+        return Ok(Some(CastTypmod::Timestamp(p)));
+    }
     let precision: i64 = digits
         .parse()
         .map_err(|_| format!("invalid type modifier '{}'", digits))?;

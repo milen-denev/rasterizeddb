@@ -10319,7 +10319,10 @@ async fn apply_conflict_update(
     // the UPDATE, naming the table bare, does not have: taken off as the
     // SET's are.
     let returning = crate::core::rql::join::find_keyword(insert_sql, "RETURNING", 0)
-        .map(|at| crate::core::sql_scan::strip_qualifiers(insert_sql[at..].trim(), &known));
+        .map(|at| crate::core::sql_scan::strip_qualifiers(insert_sql[at..].trim(), &known))
+        // `xmax` of a row the conflict updated is the transaction's id, not
+        // the inserted row's zero (`sql_scan::upsert_xmax`).
+        .map(|r| r.replace(crate::core::sql_scan::INSERTED_XMAX, &format!("CAST('{}' AS bigint)", tx.max(1))));
 
     // A key over a legacy `CHAR` column may match more than one row: an older
     // build stored one value as several cells (`'a'`, `'a '`), which a
@@ -17571,8 +17574,41 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
                 Err(e) => return ddl_error(&e),
             }
             if let Some(unique) = crate::core::rql::collation::primary_key_companion_unique(&plan.table_name, description, &view.schema().fields) {
+                // One left by an earlier key (a table made before its drop
+                // took it along) already holds the rule.
+                let held = crate::core::rql::unique_key::parse_clause(&unique, &plan.table_name)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|k| view.schema().unique_keys.iter().any(|u| !u.is_deleted && u.name.eq_ignore_ascii_case(&k.name)));
+                if !held {
+                    let mut extra = plan.clone();
+                    extra.action = lexer_alter::AlterAction::ConstraintClause { drop: false, description: unique };
+                    companion_keys.push((at + 1, (extra, *tag)));
+                }
+            }
+        }
+        // Dropping such a primary key drops the companions' key beside it,
+        // which re-adding the key would otherwise find (42710 "already
+        // exists": Keycloak's jpa-changelog-1.3.0 re-keys PROTOCOL_MAPPER_CONFIG).
+        if let lexer_alter::AlterAction::ConstraintClause { drop: true, description } = &plan.action
+            && let Some(view) = database.schema_view(&plan.table_name)
+            && let Some(name) = dropped_constraint_name(description)
+            && let Some(pk) = crate::core::rql::unique_key::primary_key_of_named(view.schema(), &plan.table_name)
+            && pk.name.eq_ignore_ascii_case(&name)
+        {
+            let stem = format!("{}_{}", plan.table_name, pk.columns.join("_"));
+            let companion = crate::core::rql::unique_key::name_with_label(&stem, "_ci_key");
+            if let Some(key) = view
+                .schema()
+                .unique_keys
+                .iter()
+                .find(|u| !u.is_deleted && !u.primary && u.name.eq_ignore_ascii_case(&companion))
+            {
                 let mut extra = plan.clone();
-                extra.action = lexer_alter::AlterAction::ConstraintClause { drop: false, description: unique };
+                extra.action = lexer_alter::AlterAction::ConstraintClause {
+                    drop: true,
+                    description: format!("CONSTRAINT {}", crate::core::rql::collation::ident(&key.name)),
+                };
                 companion_keys.push((at + 1, (extra, *tag)));
             }
         }

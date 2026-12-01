@@ -740,7 +740,7 @@ fn column_type(field: &SchemaField, schema: &TableSchema) -> (i64, i64, i64) {
         (
             DbType::DATETIME | DbType::TIMESTAMP | DbType::TIME | DbType::TIMETZ | DbType::INTERVAL,
             Some(TextTypmod::Precision(p)),
-        ) => (ty.pg_oid() as i64, p as i64),
+        ) => (ty.pg_oid() as i64, (p & crate::core::rql::type_modifier::PRECISION_DIGITS) as i64),
         _ => (ty.pg_oid() as i64, -1),
     };
     let len = BUILTIN_TYPES

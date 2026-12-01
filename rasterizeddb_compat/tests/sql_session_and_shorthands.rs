@@ -1285,3 +1285,50 @@ async fn comparing_two_conditions() {
     rows(&c, "ALTER TABLE ed_mq ADD CONSTRAINT ck_pair CHECK ((a IS NULL) = (b IS NULL))").await;
     assert!(c.simple_query("insert into ed_mq values (4, 'z', NULL)").await.is_err());
 }
+
+/// The upsert idiom `RETURNING (xmax = 0) AS inserted` (n8n's workflow
+/// statistics, Hasura, Prisma): true for a row the insert wrote, false for
+/// one ON CONFLICT updated. It was "RETURNING column '(xmax = 0) as
+/// inserted' not found in schema".
+#[tokio::test(flavor = "multi_thread")]
+async fn upsert_returning_xmax_tells_inserted_from_updated() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "create table ed_ws(name text, wid text, cnt int, primary key(name, wid))").await;
+    let upsert = "insert into ed_ws values ('a','w',1) on conflict (name, wid) do update set cnt = ed_ws.cnt + excluded.cnt returning name, (xmax = 0) as inserted";
+    assert_eq!(rows(&c, upsert).await, ["a|t"]);
+    assert_eq!(rows(&c, upsert).await, ["a|f"]);
+    assert_eq!(rows(&c, "select cnt from ed_ws").await, ["2"]);
+    // Inside a data-modifying CTE, as n8n sends it.
+    rows(&c, "create table ed_wq(name text, wid text, cnt int); insert into ed_wq values ('a','w',5),('b','w',1)").await;
+    let mut got = rows(
+        &c,
+        r#"WITH batch AS (DELETE FROM ed_wq RETURNING name, wid, cnt), upsert AS (INSERT INTO ed_ws SELECT name, wid, cnt FROM batch ON CONFLICT (name, wid) DO UPDATE SET cnt = ed_ws.cnt + excluded.cnt RETURNING "name", ("xmax" = 0) AS inserted) SELECT * FROM upsert"#,
+    )
+    .await;
+    got.sort();
+    assert_eq!(got, ["a|f", "b|t"]);
+    assert_eq!(rows(&c, "select name, cnt from ed_ws order by name").await, ["a|7", "b|1"]);
+}
+
+/// n8n #92: a table dropped in a block is gone to the block's catalogue
+/// reads (its drop deferred to COMMIT), and back after a ROLLBACK.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_drop_leaves_the_blocks_catalogue() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    let other = connect(&server).await;
+    rows(&c, "create table ed_gone(id int primary key)").await;
+    let listed = |sql: &'static str| sql;
+    let tables = listed("select count(*) from information_schema.tables where table_name = 'ed_gone'");
+    let classes = listed("select count(*) from pg_class where relname = 'ed_gone'");
+    rows(&c, "BEGIN").await;
+    rows(&c, "DROP TABLE ed_gone").await;
+    assert_eq!(rows(&c, tables).await, ["0"]);
+    assert_eq!(rows(&c, classes).await, ["0"]);
+    // Another session still sees it until the COMMIT.
+    assert_eq!(rows(&other, tables).await, ["1"]);
+    rows(&c, "ROLLBACK").await;
+    assert_eq!(rows(&c, tables).await, ["1"]);
+    assert_eq!(rows(&c, classes).await, ["1"]);
+}

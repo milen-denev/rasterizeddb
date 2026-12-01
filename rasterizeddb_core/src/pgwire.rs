@@ -5629,6 +5629,7 @@ pub(crate) async fn describe_query(
         crate::core::sql_scan::expand_array_calls,
         crate::core::sql_scan::vector_subscripts,
         crate::core::sql_scan::vector_outputs,
+        crate::core::sql_scan::upsert_xmax,
     ] {
         if let Some(text) = pass(&catalog) {
             catalog = text;
@@ -9333,6 +9334,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // `indkey[0]`: pg_index's vectors count from 0 (`sql_scan::vector_subscripts`).
     if let Some(text) = crate::core::sql_scan::vector_subscripts(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `INSERT … RETURNING (xmax = 0) AS inserted` (`sql_scan::upsert_xmax`).
+    if let Some(text) = crate::core::sql_scan::upsert_xmax(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `doc #>> ARRAY['a', '0']` as the path literal `doc #>> '{a,0}'`
