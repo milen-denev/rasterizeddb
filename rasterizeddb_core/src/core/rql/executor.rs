@@ -2061,7 +2061,10 @@ pub async fn substitute_in_subqueries(
     use crate::core::rql::subquery;
 
     crate::owner_probe!(crate::core::mvcc::owner::probe::Site::Subquery, tx, database);
-    const MAX_SUBQUERIES: usize = 8;
+    // A bound on the loops below, not a limit a statement should meet:
+    // Grafana's stats select twelve counts, and at 8 the ninth was left in
+    // place ("column \"(SELECT count(*) …)\" does not exist").
+    const MAX_SUBQUERIES: usize = 64;
 
     // An `INSERT … ON CONFLICT … DO UPDATE`'s clause is the conflict's own,
     // run per conflict over `excluded` and the row that conflicted

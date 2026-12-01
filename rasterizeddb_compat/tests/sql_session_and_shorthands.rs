@@ -1055,3 +1055,28 @@ async fn gitea_issue_search() {
         ["1"]
     );
 }
+
+/// Grafana's stats: twelve scalar subqueries in one select list. The ninth
+/// on was "column … does not exist" (#40).
+#[tokio::test(flavor = "multi_thread")]
+async fn many_scalar_subqueries_in_a_select_list() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE st (k int); INSERT INTO st VALUES (1), (2), (2), (9), (12), (12), (12)").await;
+    assert_eq!(rows(&c, "SELECT (SELECT COUNT(*) FROM st WHERE k = 1) AS c1, (SELECT COUNT(*) FROM st WHERE k = 2) AS c2, (SELECT COUNT(*) FROM st WHERE k = 3) AS c3, (SELECT COUNT(*) FROM st WHERE k = 4) AS c4, (SELECT COUNT(*) FROM st WHERE k = 5) AS c5, (SELECT COUNT(*) FROM st WHERE k = 6) AS c6, (SELECT COUNT(*) FROM st WHERE k = 7) AS c7, (SELECT COUNT(*) FROM st WHERE k = 8) AS c8, (SELECT COUNT(*) FROM st WHERE k = 9) AS c9, (SELECT COUNT(*) FROM st WHERE k = 10) AS c10, (SELECT COUNT(*) FROM st WHERE k = 11) AS c11, (SELECT COUNT(*) FROM st WHERE k = 12) AS c12").await, ["1|2|0|0|0|0|0|0|1|0|0|3"]);
+    let st = c.prepare("SELECT (SELECT COUNT(*) FROM st WHERE k = 1) AS c1, (SELECT COUNT(*) FROM st WHERE k = 2) AS c2, (SELECT COUNT(*) FROM st WHERE k = 3) AS c3, (SELECT COUNT(*) FROM st WHERE k = 4) AS c4, (SELECT COUNT(*) FROM st WHERE k = 5) AS c5, (SELECT COUNT(*) FROM st WHERE k = 6) AS c6, (SELECT COUNT(*) FROM st WHERE k = 7) AS c7, (SELECT COUNT(*) FROM st WHERE k = 8) AS c8, (SELECT COUNT(*) FROM st WHERE k = 9) AS c9, (SELECT COUNT(*) FROM st WHERE k = 10) AS c10, (SELECT COUNT(*) FROM st WHERE k = 11) AS c11, (SELECT COUNT(*) FROM st WHERE k = 12) AS c12").await.unwrap();
+    assert_eq!(st.columns().len(), 12);
+}
+
+/// Miniflux's ranking: `extract(epoch FROM now() - ts)`. The `FROM now()`
+/// inside the call was read as a function in a FROM list and became
+/// `(SELECT now() AS "now") AS "now"` (a regression).
+#[tokio::test(flavor = "multi_thread")]
+async fn extract_epoch_from_now_minus_a_column() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ex (id int, ts timestamptz); INSERT INTO ex VALUES (1, now() - interval '1 hour'), (2, now() - interval '2 hours')").await;
+    assert_eq!(rows(&c, "select id, round(extract(epoch from now() - ts) / 3600) from ex order by id").await, ["1|1", "2|2"]);
+    assert_eq!(rows(&c, "select id from ex order by extract(epoch from now() - ts) desc").await, ["2", "1"]);
+    assert_eq!(rows(&c, "SELECT * FROM now()").await.len(), 1);
+}
