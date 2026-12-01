@@ -11,6 +11,9 @@ name: Correctness
 #   fails the run.
 # - The filter's property and fuzz suites (rasterizeddb_filter_tests), seeded
 #   per run and printing RDB_FUZZ_SEED so a failure replays exactly. Gating.
+# - Mixed versions (tools/compat/mixed_version.py): the latest release's
+#   server and this build over one data directory (upgrade, crash upgrade,
+#   downgrade) and one replication link (a rolling upgrade). Gating.
 # - The PostgreSQL 17 differential (tools/pgdiff/run.sh, both protocols): the
 #   same generated SQL against postgres:17 and the server. Reported, not yet
 #   gating: open differences are being worked through (WRONG must reach 0
@@ -83,6 +86,23 @@ jobs:
           done
           exit $failed
 
+      - name: Mixed versions (the latest release against this build)
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName -q '[.[] | select(.tagName | test("^v[0-9]"))][0].tagName')
+          echo "previous release: $tag"
+          mkdir -p "$RUNNER_TEMP/old" && cd "$RUNNER_TEMP/old"
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p "rasterizeddb-server-*-linux-x86_64.tar.gz"
+          tar xzf rasterizeddb-server-*-linux-x86_64.tar.gz
+          old=$(find "$RUNNER_TEMP/old" -type f -name rasterizeddb -perm -u+x | head -1)
+          cd "$GITHUB_WORKSPACE"
+          python3 tools/compat/mixed_version.py --old "$old" --new "$PWD/target/release/rasterizeddb_core" \
+            --work "$RUNNER_TEMP/compat"
+
       - name: PostgreSQL 17 differential (report only)
         if: always()
         continue-on-error: true
@@ -115,4 +135,5 @@ jobs:
             ${{ runner.temp }}/oracle/**/server.log
             ${{ runner.temp }}/pgdiff/**/report.txt
             ${{ runner.temp }}/pgdiff/**/server.log
+            ${{ runner.temp }}/compat/**
           if-no-files-found: ignore
