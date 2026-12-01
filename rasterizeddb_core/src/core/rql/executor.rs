@@ -17543,17 +17543,42 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
     // A UNIQUE or FOREIGN KEY added over a column with a nondeterministic
     // collation keys its companion, as one declared in CREATE TABLE does
     // (`collation::constraint_on_keys`).
-    for (plan, _) in plans.iter_mut() {
+    // A PRIMARY KEY added over such a column stays on the column, as one
+    // declared in CREATE TABLE does, with the collation's uniqueness a key on
+    // the companions beside it (`<table>_<cols>_ci_key`): a foreign key over
+    // the column references that key (Keycloak's first SQL Server changeset).
+    let mut companion_keys: Vec<(usize, (lexer_alter::AlterTable, bool))> = Vec::new();
+    for (at, (plan, tag)) in plans.iter_mut().enumerate() {
         if let lexer_alter::AlterAction::ConstraintClause { drop: false, description } = &mut plan.action
             && let Some(view) = database.schema_view(&plan.table_name)
         {
             let fields_of = |table: &str| database.schema_view(table).map(|v| v.schema().fields.to_vec());
+            // `REFERENCES p` with no column list means p's primary key: named
+            // here, so a key over a case-insensitive column can be paired with
+            // the parent's companions (SQL Server's implicit form).
+            let primary_of = |table: &str| {
+                database
+                    .schema_view(table)
+                    .and_then(|v| crate::core::rql::unique_key::primary_key_of_named(v.schema(), table))
+                    .map(|k| k.columns)
+            };
+            if let Some(listed) = crate::core::rql::collation::with_referenced_primary_key(description, &primary_of) {
+                *description = listed;
+            }
             match crate::core::rql::collation::constraint_on_keys(description, &view.schema().fields, &fields_of) {
                 Ok(Some(rewritten)) => *description = rewritten,
                 Ok(None) => {}
                 Err(e) => return ddl_error(&e),
             }
+            if let Some(unique) = crate::core::rql::collation::primary_key_companion_unique(&plan.table_name, description, &view.schema().fields) {
+                let mut extra = plan.clone();
+                extra.action = lexer_alter::AlterAction::ConstraintClause { drop: false, description: unique };
+                companion_keys.push((at + 1, (extra, *tag)));
+            }
         }
+    }
+    for (at, extra) in companion_keys.into_iter().rev() {
+        plans.insert(at, extra);
     }
 
     // Retyping a column with a nondeterministic collation would rebuild it

@@ -2626,15 +2626,60 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                 values(rows, &cols, fallback)
             }
         }
+        // Each PRIMARY KEY and UNIQUE constraint, as `sys.indexes` lists it
+        // (`unique_index_id` is its `index_id` there): Liquibase and EF Core
+        // read a table's primary key from here. A key the engine keeps on a
+        // case-insensitive column's hidden companion is no constraint of its
+        // own.
+        ("sys", "key_constraints") => {
+            let cols = ["object_id", "name", "parent_object_id", "type", "type_desc", "unique_index_id", "schema_id", "is_system_named"];
+            let mut rows = Vec::new();
+            for t in &tables {
+                for (k, index) in indexes_of(t).iter().enumerate() {
+                    // `<table>_<cols>_ci_key` is the hidden key a primary key
+                    // over a case-insensitive column keeps on its companions
+                    // (`collation::primary_key_companion_unique`).
+                    if !(index.primary || index.constraint)
+                        || index.columns.iter().all(|c| crate::core::rql::collation::is_companion(c))
+                        || (!index.primary && index.name.ends_with("_ci_key"))
+                    {
+                        continue;
+                    }
+                    rows.push(format!(
+                        "({}, {}, {}, {}, {}, {}, 1, false)",
+                        object_id(&format!("{t}.{}", index.name)),
+                        sql_str(&index.name),
+                        object_id(t),
+                        if index.primary { "'PK'" } else { "'UQ'" },
+                        if index.primary { "'PRIMARY_KEY_CONSTRAINT'" } else { "'UNIQUE_CONSTRAINT'" },
+                        k + 1
+                    ));
+                }
+            }
+            let fallback = format!(
+                "(SELECT {} WHERE 1 = 0)",
+                cols.iter()
+                    .map(|c| {
+                        let ty = match *c {
+                            "name" | "type" | "type_desc" => "text",
+                            "is_system_named" => "boolean",
+                            _ => "integer",
+                        };
+                        format!("CAST(NULL AS {ty}) AS {}", ident_sql(c))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            values(rows, &cols, fallback)
+        }
         // No rows (the engine's defaults, checks and keys are not named
         // objects a script can drop one by one), but each with the columns
         // scripts read: EF Core's DropColumn / AlterColumn joins
         // `default_constraints` to `columns` on `parent_column_id`.
-        ("sys", view @ ("foreign_keys" | "key_constraints" | "check_constraints" | "default_constraints" | "foreign_key_columns" | "extended_properties")) => {
+        ("sys", view @ ("foreign_keys" | "check_constraints" | "default_constraints" | "foreign_key_columns" | "extended_properties")) => {
             let cols: &[&str] = match view {
                 "default_constraints" => &["object_id", "name", "parent_object_id", "parent_column_id", "definition", "type", "type_desc", "is_system_named", "schema_id"],
                 "check_constraints" => &["object_id", "name", "parent_object_id", "parent_column_id", "definition", "type", "type_desc", "is_disabled", "schema_id"],
-                "key_constraints" => &["object_id", "name", "parent_object_id", "type", "type_desc", "unique_index_id", "schema_id"],
                 "foreign_keys" => &["object_id", "name", "parent_object_id", "referenced_object_id", "key_index_id", "delete_referential_action", "update_referential_action", "type", "type_desc", "is_disabled", "schema_id"],
                 "foreign_key_columns" => &["constraint_object_id", "constraint_column_id", "parent_object_id", "parent_column_id", "referenced_object_id", "referenced_column_id"],
                 _ => &["class", "class_desc", "major_id", "minor_id", "name", "value"],

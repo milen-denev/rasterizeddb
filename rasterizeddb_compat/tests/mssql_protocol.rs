@@ -3445,3 +3445,31 @@ async fn tiberius_sys_columns_feature_flags() {
     assert_eq!(r[0][1].get::<&str, _>(4), Some("Latin1_General_BIN2"));
     assert_eq!(r[0][0].get::<&str, _>(4), None);
 }
+
+/// Keycloak's first SQL Server changeset: a PRIMARY KEY added by ALTER TABLE
+/// over a case-insensitive NVARCHAR, then a FOREIGN KEY referencing it (with
+/// and without its column list). It was 42830 "there is no unique
+/// constraint matching given keys"; the implicit form was XX000. The keys
+/// are listed in sys.key_constraints (it was always empty).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_foreign_key_to_an_added_case_insensitive_primary_key() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    for stmt in [
+        "CREATE TABLE ED_A (ID NVARCHAR(36) NOT NULL)",
+        "ALTER TABLE ED_A ADD CONSTRAINT ED_PK_A PRIMARY KEY (ID)",
+        "CREATE TABLE ED_B (A_ID NVARCHAR(36) NOT NULL)",
+        "ALTER TABLE ED_B ADD CONSTRAINT ED_FK_B1 FOREIGN KEY (A_ID) REFERENCES ED_A (ID)",
+        "CREATE TABLE ED_C (A_ID NVARCHAR(36) NOT NULL)",
+        "ALTER TABLE ED_C ADD CONSTRAINT ED_FK_C1 FOREIGN KEY (A_ID) REFERENCES ED_A",
+        "INSERT INTO ED_A VALUES ('abc')",
+        "INSERT INTO ED_B VALUES ('ABC')",
+    ] {
+        batch(&mut c, stmt).await.unwrap_or_else(|e| panic!("{stmt}: {e}"));
+    }
+    assert!(batch(&mut c, "INSERT INTO ED_A VALUES ('ABC')").await.is_err(), "the key compares case-insensitively");
+    assert!(batch(&mut c, "INSERT INTO ED_B VALUES ('zzz')").await.is_err(), "no such parent");
+    assert!(batch(&mut c, "INSERT INTO ED_C VALUES ('zzz')").await.is_err(), "no such parent (implicit form)");
+    let r = batch(&mut c, "SELECT name, type FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID('ED_A')").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("ED_PK_A".to_string())], "names");
+}

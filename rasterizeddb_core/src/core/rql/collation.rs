@@ -1345,6 +1345,97 @@ pub fn constraint_on_keys(
     Ok(None)
 }
 
+/// `FOREIGN KEY (…) REFERENCES p` with no referenced column list, with p's
+/// primary key columns written in (`primary_of`). `None` when the clause is
+/// no such foreign key or p has no primary key.
+pub fn with_referenced_primary_key(description: &str, primary_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+    let upper = description.to_ascii_uppercase();
+    let fk = crate::core::rql::join::find_keyword(&upper, "FOREIGN", 0)?;
+    let refs = crate::core::rql::join::find_keyword(&upper, "REFERENCES", fk)?;
+    let start = refs + "REFERENCES".len();
+    let after = &description[start..];
+    let lead = after.len() - after.trim_start().len();
+    // A name, qualified or quoted (`p`, `s.p`, `"P"`, `[s].[p]` as the TDS
+    // front end leaves it unbracketed).
+    let name_len = {
+        let b = after.trim_start().as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'"' => {
+                    let close = b[i + 1..].iter().position(|&c| c == b'"').map(|p| i + 1 + p);
+                    match close {
+                        Some(c) => i = c + 1,
+                        None => break,
+                    }
+                }
+                c if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c == b'.' || c >= 0x80 => i += 1,
+                _ => break,
+            }
+        }
+        i
+    };
+    if name_len == 0 {
+        return None;
+    }
+    let name_end = start + lead + name_len;
+    if description[name_end..].trim_start().starts_with('(') {
+        return None;
+    }
+    let parent = crate::core::sql_scan::bare_name(&description[start + lead..name_end]);
+    let columns = primary_of(&parent)?;
+    if columns.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} ({}){}",
+        &description[..name_end],
+        columns.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", "),
+        &description[name_end..]
+    ))
+}
+
+/// For an added `[CONSTRAINT n] PRIMARY KEY (…)` naming a column with a
+/// nondeterministic collation: the `CONSTRAINT <table>_<cols>_ci_key UNIQUE
+/// (…)` over the companions that gives it the collation's uniqueness, as
+/// [`declared`]'s CREATE TABLE path adds. `None` for any other clause.
+pub fn primary_key_companion_unique(table: &str, description: &str, fields: &[SchemaField]) -> Option<String> {
+    let upper = description.to_ascii_uppercase();
+    let find = |kw: &str| crate::core::rql::join::find_keyword(&upper, kw, 0);
+    let p = find("PRIMARY")?;
+    if find("FOREIGN").is_some() || find("USING").is_some() {
+        return None;
+    }
+    let open = p + description[p..].find('(')?;
+    let close = crate::core::rql::expr::matching_paren(description, open)?;
+    let columns: Vec<String> = crate::core::sql_scan::split_top_level(&description[open + 1..close], b',')
+        .iter()
+        .map(|c| crate::core::sql_scan::bare_name(c.split_whitespace().next().unwrap_or("")))
+        .collect();
+    let mut any = false;
+    let keyed: Vec<String> = columns
+        .iter()
+        .map(|c| {
+            let strength = of(c, fields);
+            if strength.is_binary() {
+                c.clone()
+            } else {
+                any = true;
+                companion_name(c, strength).expect("nondeterministic")
+            }
+        })
+        .collect();
+    if !any {
+        return None;
+    }
+    let name = crate::core::rql::unique_key::name_with_label(&format!("{}_{}", table, columns.join("_")), "_ci_key");
+    Some(format!(
+        "CONSTRAINT {} UNIQUE ({})",
+        ident(&name),
+        keyed.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ")
+    ))
+}
+
 /// Each output column's nondeterministic collation in a set operation
 /// (`UNION`, `INTERSECT`, `EXCEPT`), read from its branches: a column a
 /// branch selects (`t.c`, `c`, through the branch's relations and their
