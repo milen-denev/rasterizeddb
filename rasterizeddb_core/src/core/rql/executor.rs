@@ -7392,7 +7392,14 @@ async fn constant_select_insert(
     // The condition is constant by construction here; anything else would need a
     // row to evaluate against.
     if let Some(condition) = condition {
-        if !constant_condition_holds(condition)? {
+        let holds = match constant_condition_holds(condition) {
+            Ok(holds) => holds,
+            // `(SELECT …) IS NULL` folded to `NULL IS NULL` (Action Scheduler's
+            // insert-if-absent, WooCommerce): the FROM-less SELECT answers
+            // it as a query does.
+            Err(_) => !run_subquery(&format!("SELECT 1 WHERE {condition}"), database, tx).await?.is_empty(),
+        };
+        if !holds {
             // No row, but RETURNING still owes the client its description.
             if returning_tail.is_some() {
                 return Ok(vec![2u8]);

@@ -749,3 +749,18 @@ async fn a_nested_join_without_parentheses() {
     let names: Vec<&str> = st.columns().iter().map(|c| c.name()).collect();
     assert_eq!(names, ["id", "id", "pub"]);
 }
+
+/// Action Scheduler's insert-if-absent (WooCommerce on MySQL): `INSERT …
+/// SELECT consts WHERE (SELECT … LIMIT 1) IS NULL`. It was "the SELECT has
+/// no FROM clause, so its condition 'NULL IS NULL' must be constant".
+#[tokio::test(flavor = "multi_thread")]
+async fn insert_select_without_from_under_a_subquery_condition() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ia (id int PRIMARY KEY, hook text)").await;
+    let insert = "INSERT INTO ia (id, hook) SELECT 7, 'h' WHERE (SELECT id FROM ia WHERE hook = 'h' LIMIT 1) IS NULL RETURNING id";
+    assert_eq!(rows(&c, insert).await, ["7"]);
+    assert_eq!(rows(&c, &insert.replace("7, 'h'", "8, 'h'")).await, Vec::<String>::new());
+    assert_eq!(rows(&c, "INSERT INTO ia (id, hook) SELECT 9, 'k' WHERE NOT EXISTS (SELECT 1 FROM ia WHERE hook = 'k') AND 1 < 2").await, Vec::<String>::new());
+    assert_eq!(rows(&c, "SELECT id FROM ia ORDER BY id").await, ["7", "9"]);
+}
