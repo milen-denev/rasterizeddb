@@ -1169,7 +1169,12 @@ impl Session {
         }
         // Spellings are read for a `*` and for STATISTICS, which shows an
         // index's declared name.
-        if !tokens.iter().any(|t| t.is_op("*") || t.ident().is_some_and(|w| w.eq_ignore_ascii_case("statistics"))) {
+        if !tokens.iter().any(|t| {
+            t.is_op("*")
+                || t.ident().is_some_and(|w| {
+                    ["statistics", "key_column_usage", "referential_constraints"].iter().any(|v| w.eq_ignore_ascii_case(v))
+                })
+        }) {
             return;
         }
         let database = self.database_name().to_string();
@@ -1864,7 +1869,23 @@ impl Session {
                 self.ok_more(more);
                 Ok(true)
             }
-            Action::Savepoint(sql) => self.control(&sql, more).await,
+            Action::Savepoint(sql) => {
+                // With autocommit off a transaction is always open in MySQL:
+                // a SAVEPOINT right after COMMIT, a DDL statement or a SHOW
+                // opens it, as any other statement would (Connector/J's
+                // setSavepoint in Keycloak's migration was 25P01).
+                if sql.trim_start().get(..9).is_some_and(|w| w.eq_ignore_ascii_case("SAVEPOINT"))
+                    && !self.autocommit()
+                    && !self.bridge().in_block()
+                {
+                    let begin = self.begin_sql(None, None);
+                    if let Err(e) = self.silent(&begin).await {
+                        self.err(&results::error_from_engine(&e));
+                        return Ok(false);
+                    }
+                }
+                self.control(&sql, more).await
+            }
             Action::Set(assignments) => self.set(assignments, more).await,
             Action::SetTransaction {
                 session,
@@ -2157,14 +2178,19 @@ impl Session {
                             .map_err(engine_error)?;
                         self.vars.insert(name, Value::Int(s as i64));
                     }
+                    // A cap on a SELECT's rows, applied where the statement
+                    // has no LIMIT of its own (`translate`). MySqlConnector
+                    // sets it to 1 around every CommandBehavior.SingleRow
+                    // read and back to DEFAULT after.
                     "sql_select_limit" => {
                         let text = value.text().unwrap_or_default();
-                        if text != "18446744073709551615" && !text.is_empty() {
-                            return Err(MyError::unsupported(
-                                "sql_select_limit (add LIMIT to the query)",
-                            ));
-                        }
-                        self.vars.insert(name, value);
+                        let text = text.trim();
+                        let limit = if text.is_empty() || text.eq_ignore_ascii_case("default") {
+                            "18446744073709551615".to_string()
+                        } else {
+                            text.parse::<u64>().map_err(|_| wrong_value(&name, &value))?.to_string()
+                        };
+                        self.vars.insert(name, Value::Str(limit));
                     }
                     _ => {
                         // Stored, read back by SELECT @@name; no other effect.

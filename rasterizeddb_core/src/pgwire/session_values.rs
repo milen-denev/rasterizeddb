@@ -139,7 +139,8 @@ pub(crate) fn rewrite(sql: &str, session: &Session) -> Result<Option<String>, (&
 
 /// The run-time parameters `pg_settings` lists: the ones `SHOW` answers.
 const SETTINGS: &[&str] = &[
-    "application_name", "authentication_timeout", "client_encoding", "datestyle", "default_transaction_isolation",
+    "application_name", "authentication_timeout", "block_size", "client_encoding", "data_checksums", "datestyle",
+    "default_transaction_isolation", "max_function_args", "max_index_keys", "segment_size", "wal_block_size",
     "default_transaction_read_only", "idle_in_transaction_session_timeout", "idle_session_timeout",
     "integer_datetimes", "intervalstyle", "is_superuser", "lc_collate", "lc_ctype", "lock_timeout", "log_timezone",
     "max_connections", "max_identifier_length", "search_path", "server_encoding", "server_version",

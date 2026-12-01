@@ -753,6 +753,7 @@ const STRING_FUNCTIONS: &[&str] = &[
     "NCHAR",
     "SPACE",
     "OBJECT_NAME",
+    "OBJECT_SCHEMA_NAME",
     "SCHEMA_NAME",
     "NEWID",
 ];
@@ -2020,24 +2021,48 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                 _ => Token::raw("CAST(NULL AS integer)"),
             }]
         }
-        "OBJECT_NAME" => {
+        // The object an id names, by name (OBJECT_NAME) or by schema
+        // (OBJECT_SCHEMA_NAME, `dbo` for every object here); NULL for an id
+        // no object has. A literal id is answered now; any other argument
+        // (`o.object_id`, `OBJECT_ID('dbo.t')`) as a CASE over this
+        // database's objects. It was NULL for every non-literal argument,
+        // silently (Liquibase, EF Core and SSMS scripts read it per row).
+        "OBJECT_NAME" | "OBJECT_SCHEMA_NAME" => {
+            let objects: Vec<(i64, String)> = cx
+                .env
+                .database()
+                .table_names()
+                .into_iter()
+                .filter(|n| !n.starts_with("__") || cx.env.shown(n, None).is_some())
+                .map(|n| (object_id(&n), cx.env.shown(&n, None).unwrap_or(n)))
+                .chain(cx.env.routines().into_iter().map(|(n, _)| (object_id(&n), n)))
+                .collect();
+            let schema = upper == "OBJECT_SCHEMA_NAME";
+            let answer = |name: &str| if schema { literal_str("dbo") } else { literal_str(name) };
             let r = raw();
-            let id: Option<i64> = r
-                .first()
-                .and_then(|a| text_arg(a))
-                .and_then(|t| t.parse().ok());
-            let name = id.and_then(|id| {
-                cx.env
-                    .database()
-                    .table_names()
-                    .into_iter()
-                    .chain(cx.env.routines().into_iter().map(|(n, _)| n))
-                    .find(|n| object_id(n) == id)
-            });
-            vec![match name {
-                Some(n) => literal_str(&n),
-                None => Token::raw("CAST(NULL AS text)"),
-            }]
+            let literal: Option<i64> = r.first().and_then(|a| text_arg(a)).and_then(|t| t.parse().ok());
+            if let Some(id) = literal {
+                return Ok(Some(vec![match objects.iter().find(|(o, _)| *o == id) {
+                    Some((_, n)) => answer(n),
+                    None => Token::raw("CAST(NULL AS text)"),
+                }]));
+            }
+            let a = args(cx)?;
+            let Some(arg) = a.into_iter().next() else {
+                return Err(TsqlError::syntax(format!("{name} takes an object id")));
+            };
+            if objects.is_empty() {
+                return Ok(Some(vec![Token::raw("CAST(NULL AS text)")]));
+            }
+            let mut out = vec![Token::raw("(CASE (")];
+            out.extend(arg);
+            out.push(Token::raw(")"));
+            for (id, n) in &objects {
+                out.push(Token::raw(format!("WHEN {id} THEN")));
+                out.push(answer(n));
+            }
+            out.push(Token::raw("ELSE CAST(NULL AS text) END)"));
+            out
         }
         "SCHEMA_ID" => {
             let r = raw();
@@ -6758,6 +6783,82 @@ fn rewrite_merge_insert(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
 }
 
 /// Translates one data statement.
+/// `LIKE` with a literal pattern holding T-SQL's bracket wildcards (`[abc]`,
+/// `[^a-c]`, and the escapes `[%]`, `[_]`, `[[]`) as the `SIMILAR TO` it
+/// means: the sets kept, `%` and `_` as they are, every other regular
+/// expression metacharacter escaped. The engine's LIKE reads `[` as itself,
+/// so `N'%post 1[123] %'` matched nothing (Orchard's search) and EF Core's
+/// escaped `[%]` / `[_]` missed every row with the character. A pattern with
+/// an `ESCAPE` clause, or without a bracket, is left as written.
+fn bracket_like_patterns(tokens: Vec<Token>) -> Vec<Token> {
+    let brackets = |b: &[u8]| b.contains(&b'[');
+    if !tokens.windows(2).any(|w| w[0].is_word("LIKE") && matches!(&w[1].tok, Tok::Str(b) if brackets(b))) {
+        return tokens;
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if t.is_word("LIKE")
+            && let Some(Tok::Str(pattern)) = tokens.get(i + 1).map(|p| &p.tok)
+            && brackets(pattern)
+            && !tokens.get(i + 2).is_some_and(|e| e.is_word("ESCAPE"))
+            && let Some(similar) = similar_from_tsql(pattern)
+        {
+            out.push(Token { tok: Tok::Raw("SIMILAR TO".into()), ..t.clone() });
+            out.push(Token { tok: Tok::Str(similar), ..tokens[i + 1].clone() });
+            i += 2;
+            continue;
+        }
+        out.push(t.clone());
+        i += 1;
+    }
+    out
+}
+
+/// A T-SQL LIKE pattern as a SIMILAR TO pattern; `None` for an unclosed
+/// bracket, which SQL Server reads as no match and is left as written.
+fn similar_from_tsql(pattern: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(pattern.len() + 8);
+    let mut i = 0;
+    while i < pattern.len() {
+        let c = pattern[i];
+        match c {
+            b'[' => {
+                // The set runs to the next `]` after its first character
+                // (`[]]` is a set holding `]`, as in SQL Server).
+                let close = pattern[i + 2.min(pattern.len() - i)..].iter().position(|&b| b == b']').map(|p| p + i + 2)?;
+                let set = &pattern[i + 1..close];
+                // One character alone is that character (`[%]`, `[_]`, `[[]`).
+                if set.len() == 1 && set[0] != b'^' {
+                    if matches!(set[0], b'%' | b'_' | b'\\' | b'|' | b'*' | b'+' | b'?' | b'{' | b'}' | b'(' | b')' | b'[' | b']') {
+                        out.push(b'\\');
+                    }
+                    out.push(set[0]);
+                } else {
+                    out.push(b'[');
+                    for &b in set {
+                        if b == b'\\' {
+                            out.push(b'\\');
+                        }
+                        out.push(b);
+                    }
+                    out.push(b']');
+                }
+                i = close + 1;
+                continue;
+            }
+            b'|' | b'*' | b'+' | b'?' | b'{' | b'}' | b'(' | b')' | b'\\' => {
+                out.push(b'\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
 pub(crate) fn translate(
     sql: &str,
     tokens: Vec<Token>,
@@ -6793,7 +6894,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
     // FROM list (`openjson`). Not in a definition, whose body is translated
     // when it runs, with its parameters.
     let tokens = if matches!(head.as_str(), "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "WITH") {
-        super::openjson::pass(tokens, cx.env)?
+        bracket_like_patterns(super::openjson::pass(tokens, cx.env)?)
     } else {
         tokens
     };
@@ -7569,3 +7670,4 @@ mod tests {
         assert_eq!(fails("SELECT t.a FROM t WHERE 'x' NOT IN (SELECT o.value FROM OPENJSON(t.j) WITH (value int '$') AS o)"), 40000);
     }
 }
+

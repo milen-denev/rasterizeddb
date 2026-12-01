@@ -3404,6 +3404,138 @@ pub fn fold_core_statement(sql: &str) -> Cow<'_, str> {
     if core { fold_unquoted_identifiers(sql) } else { Cow::Borrowed(sql) }
 }
 
+/// A scalar subquery in a LEFT or INNER join's ON condition (`LEFT JOIN
+/// user_auth ON user_auth.id = (SELECT id FROM user_auth WHERE user_id = u.id
+/// ORDER BY created DESC LIMIT 1)`, Grafana's user search; TypeORM's column
+/// introspection) as a `LEFT JOIN LATERAL (SELECT (subquery) AS __v) AS
+/// __latN ON TRUE` placed just before that join, the condition reading
+/// `__latN.__v`. The lateral row is there for every row before it, its value
+/// NULL where the subquery finds nothing, so the join keeps its meaning. It
+/// was refused ("a correlated scalar subquery … is not supported"). Only a
+/// subquery compared with something (`= (SELECT …)`, `< (SELECT …)`): an
+/// `IN (SELECT …)` or `EXISTS (SELECT …)` is left as written. `None` when
+/// nothing changed.
+pub(crate) fn scalar_subqueries_in_join_conditions(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    if !contains_ignore_ascii_case(sql, b"join") || !contains_ignore_ascii_case(sql, b"(select") {
+        return None;
+    }
+    const ENDS: [&str; 12] = ["JOIN", "WHERE", "GROUP", "ORDER", "LIMIT", "HAVING", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "OFFSET", "FOR"];
+    let mut text = sql.to_string();
+    let mut counter = 0usize;
+    let mut search = 0usize;
+    let mut changed = false;
+    while let Some(join_at) = find_keyword(&text, "JOIN", search) {
+        search = join_at + 4;
+        // The join's own words before JOIN: refused for RIGHT, FULL, CROSS.
+        let before = text[..join_at].trim_end();
+        let mut start = before.len();
+        let mut kind_ok = true;
+        loop {
+            let head = text[..start].trim_end();
+            let word_start = head.rfind(|c: char| !(c.is_ascii_alphabetic())).map_or(0, |p| p + 1);
+            let word = &head[word_start..];
+            match word.to_ascii_uppercase().as_str() {
+                "LEFT" | "INNER" | "OUTER" => start = word_start,
+                "RIGHT" | "FULL" | "CROSS" | "NATURAL" => {
+                    kind_ok = false;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if !kind_ok {
+            continue;
+        }
+        let Some(on_at) = find_keyword(&text, "ON", join_at + 4) else { continue };
+        let end = ENDS.iter().filter_map(|k| find_keyword(&text, k, on_at + 2)).min().unwrap_or(text.len());
+        let mut cond = text[on_at + 2..end].to_string();
+        let mut laterals: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < cond.len() {
+            let bytes = cond.as_bytes();
+            if let Some(q) = skip_quoted(bytes, i) {
+                i = q.max(i + 1);
+                continue;
+            }
+            if bytes[i] == b'(' && cond[i + 1..].trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+                let compared = cond[..i].trim_end().ends_with(|c: char| matches!(c, '=' | '<' | '>'));
+                let Some(close) = matching_close(&cond, i) else { break };
+                if compared {
+                    counter += 1;
+                    let name = format!("__lat{counter}");
+                    laterals.push(format!("LEFT JOIN LATERAL (SELECT {} AS __v) AS {name} ON TRUE ", &cond[i..=close]));
+                    cond = format!("{}{name}.__v{}", &cond[..i], &cond[close + 1..]);
+                    i += name.len() + 4;
+                    continue;
+                }
+                i = close + 1;
+                continue;
+            }
+            i += 1;
+        }
+        if laterals.is_empty() {
+            continue;
+        }
+        changed = true;
+        let inserted: String = format!(" {}", laterals.concat());
+        text = format!("{}{}{} ON{}{}", &text[..start], inserted, &text[start..on_at], cond, &text[end..]);
+        search = start + inserted.len() + (on_at - start) + 2;
+    }
+    changed.then_some(text)
+}
+
+/// Two spellings read as the forms the engine knows, outside quoted text:
+/// `DISTINCT(` as `DISTINCT (` — TypeORM writes `COUNT(DISTINCT("t"."id"))`,
+/// where `DISTINCT` is the keyword and `("t"."id")` its operand; read as one
+/// name or a call, it was "Column 'distinct(id)' not found" or "function
+/// DISTINCT" — and `pg_stat_all_tables` as `pg_stat_user_tables`, which
+/// holds the same rows here (there are no system tables to add). `None`
+/// when neither occurs.
+pub(crate) fn keyword_spellings(sql: &str) -> Option<String> {
+    let has_distinct = contains_ignore_ascii_case(sql, b"distinct(");
+    let has_stat = contains_ignore_ascii_case(sql, b"pg_stat_all_tables");
+    if !has_distinct && !has_stat {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = String::with_capacity(sql.len() + 4);
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let boundary = i == 0 || !word(bytes[i - 1]);
+        if boundary && bytes.len() - i >= 9 && bytes[i..i + 9].eq_ignore_ascii_case(b"distinct(") {
+            out.push_str(&sql[copied..i + 8]);
+            out.push(' ');
+            copied = i + 8;
+            i += 8;
+            continue;
+        }
+        if boundary
+            && bytes.len() - i >= 18
+            && bytes[i..i + 18].eq_ignore_ascii_case(b"pg_stat_all_tables")
+            && bytes.get(i + 18).is_none_or(|&b| !word(b))
+        {
+            out.push_str(&sql[copied..i]);
+            out.push_str("pg_stat_user_tables");
+            copied = i + 18;
+            i += 18;
+            continue;
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
 /// `SELECT <constants> FROM t [WHERE w] HAVING h` (or that SELECT under an
 /// `INSERT … SELECT`), with no GROUP BY: the filtered table is one group,
 /// so the row is produced once when `h` holds over it and not at all

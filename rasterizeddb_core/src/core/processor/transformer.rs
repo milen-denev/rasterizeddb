@@ -373,7 +373,7 @@ impl ColumnTransformer {
                 }
             },
             None => match (&self.column_1_path, &self.column_1_cast) {
-                (Some(path), _) => match path.extract(left_mb.into_slice()) {
+                (Some(path), _) => match path.extract_strict(left_mb.into_slice()).map_err(|e| EvalError::from_expression(&e))? {
                     Some(found) => {
                         left_owned = found;
                         left_owned.into_slice()
@@ -403,7 +403,7 @@ impl ColumnTransformer {
                 }
             },
             None => match (&self.column_2_path, &self.column_2_cast) {
-                (Some(path), _) => match path.extract(right_mb.into_slice()) {
+                (Some(path), _) => match path.extract_strict(right_mb.into_slice()).map_err(|e| EvalError::from_expression(&e))? {
                     Some(found) => {
                         right_owned = found;
                         right_owned.into_slice()
@@ -850,28 +850,29 @@ impl JsonPathRef {
     /// [`Self::extract`] over a `json` column's text: the member's own text
     /// under `->`, a string unescaped under `->>` (a JSON `null` then SQL
     /// NULL), then the cast if one is written.
-    fn extract_text(&self, document: &[u8]) -> Option<MemoryBlock> {
-        let text = std::str::from_utf8(document).ok()?;
-        let span = crate::core::json_text::get_path(text, &self.steps).ok()??;
+    fn extract_text(&self, document: &[u8]) -> Result<Option<MemoryBlock>, String> {
+        let Ok(text) = std::str::from_utf8(document) else { return Ok(None) };
+        let Ok(Some(span)) = crate::core::json_text::get_path(text, &self.steps) else { return Ok(None) };
         let found = if self.as_text {
-            crate::core::json_text::as_text(text, span).ok()??
+            match crate::core::json_text::as_text(text, span) {
+                Ok(Some(found)) => found,
+                _ => return Ok(None),
+            }
         } else {
             text[span].to_string()
         };
         let bytes = match &self.cast {
             None => found.into_bytes(),
-            Some(target) => {
-                let value = crate::core::rql::expr::Value::Data {
-                    bytes: found.into_bytes(),
-                    db_type: crate::core::db_type::DbType::STRING,
-                };
-                match crate::core::rql::expr::coerce_to_public(value, target) {
-                    crate::core::rql::expr::Value::Data { bytes, db_type } if db_type == *target => bytes,
-                    _ => return None,
-                }
-            }
+            Some(target) => cast_found(found.into_bytes(), target)?,
         };
-        Some(pooled_copy(&bytes))
+        Ok(Some(pooled_copy(&bytes)))
+    }
+
+    /// [`Self::extract_strict`], a value that does not take the cast read as
+    /// NULL: for the readers that only look (index probes, prefilters), never
+    /// for a comparison that answers a WHERE.
+    pub fn extract(&self, document: &[u8]) -> Option<MemoryBlock> {
+        self.extract_strict(document).ok().flatten()
     }
 
     /// The value this path reaches in `document`, as the bytes a comparison
@@ -884,20 +885,26 @@ impl JsonPathRef {
     /// `{"a":""}` must still match `doc->>'a' = ''` while `{}` must not.
     /// `->` yields NULL only for an absent path; a JSON `null` there is the
     /// document `null`, a value like any other.
-    pub fn extract(&self, document: &[u8]) -> Option<MemoryBlock> {
+    ///
+    /// A value that is there and does not read as the cast's type is
+    /// PostgreSQL's input error (`(doc->>'k')::numeric <> 2` over `{"k":
+    /// "x"}`), as the evaluator raises it. It was NULL here, so the plain
+    /// WHERE dropped the row and answered where the same predicate under
+    /// `IS NULL`, or in the select list, failed.
+    pub fn extract_strict(&self, document: &[u8]) -> Result<Option<MemoryBlock>, String> {
         if self.json_text {
             return self.extract_text(document);
         }
-        let found = crate::core::jsonb::get_path(document, &self.steps)?;
+        let Some(found) = crate::core::jsonb::get_path(document, &self.steps) else { return Ok(None) };
         // The uncast forms run once per row of a `doc->>'k' = 'v'` scan, so
         // they copy once, from the document (or the rendered text) straight
         // into the pooled block. They used to build a `Vec` — or a `String`
         // for `->>` — and then copy that again.
         if self.cast.is_none() {
             if !self.as_text {
-                return Some(pooled_copy(found));
+                return Ok(Some(pooled_copy(found)));
             }
-            return EXTRACT_SCRATCH.with(|scratch| {
+            return Ok(EXTRACT_SCRATCH.with(|scratch| {
                 let mut scratch = scratch.borrow_mut();
                 // JSON `null` under `->>` is SQL NULL.
                 let block = crate::core::jsonb::as_text_into(found, &mut scratch).map(pooled_copy);
@@ -907,37 +914,38 @@ impl JsonPathRef {
                     *scratch = Vec::new();
                 }
                 block
-            });
+            }));
         }
+        // JSON `null` under `->>` is SQL NULL, cast or not.
         let bytes: Vec<u8> = if self.as_text {
-            crate::core::jsonb::as_text(found)?.into_bytes()
+            match crate::core::jsonb::as_text(found) {
+                Some(text) => text.into_bytes(),
+                None => return Ok(None),
+            }
         } else {
             found.to_vec()
         };
         // Re-read as the cast's type, so the comparison happens in it.
-        //
-        // A value that does not read as that type is NULL as well — so
-        // `(doc->>'k')::bigint = 3` on a `k` that is not a number is false
-        // rather than an error. PostgreSQL raises an error there; failing a
-        // whole scan over one row's value was judged the worse divergence.
         let bytes = match &self.cast {
             None => bytes,
-            Some(target) => {
-                let value = crate::core::rql::expr::Value::Data {
-                    bytes,
-                    db_type: crate::core::db_type::DbType::STRING,
-                };
-                match crate::core::rql::expr::coerce_to_public(value, target) {
-                    crate::core::rql::expr::Value::Data { bytes, db_type }
-                        if db_type == *target =>
-                    {
-                        bytes
-                    }
-                    _ => return None,
-                }
-            }
+            Some(target) => cast_found(bytes, target)?,
         };
-        Some(pooled_copy(&bytes))
+        Ok(Some(pooled_copy(&bytes)))
+    }
+}
+
+/// The text a path reached, read as `target`: PostgreSQL's input error when
+/// it is no such value.
+fn cast_found(bytes: Vec<u8>, target: &crate::core::db_type::DbType) -> Result<Vec<u8>, String> {
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let value = crate::core::rql::expr::Value::Data { bytes, db_type: crate::core::db_type::DbType::STRING };
+    match crate::core::rql::expr::coerce_to_public(value, target) {
+        crate::core::rql::expr::Value::Data { bytes, db_type } if db_type == *target => Ok(bytes),
+        _ => Err(format!(
+            "invalid input syntax for type {}: \"{}\"",
+            crate::core::value_codec::pg_input_type_name(target),
+            text
+        )),
     }
 }
 

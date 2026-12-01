@@ -1179,6 +1179,24 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             "({}::bigint)",
             cx.env.row_count().to_string()
         ))],
+        // `TIMESTAMP('2026-11-30 20:34:46.016215')`: the value as a
+        // datetime; with a second argument, that time added. MySqlConnector
+        // writes every DateTime parameter this way in the text protocol.
+        "TIMESTAMP" => {
+            let a = args(cx)?;
+            arity(&a, &[1, 2])?;
+            let mut it = a.into_iter();
+            let mut out = vec![Token::raw("(CAST(")];
+            out.extend(it.next().unwrap_or_default());
+            out.push(Token::raw("AS timestamp)"));
+            if let Some(add) = it.next() {
+                out.push(Token::raw("+ CAST("));
+                out.extend(add);
+                out.push(Token::raw("AS interval)"));
+            }
+            out.push(Token::raw(")"));
+            out
+        }
         // `CHAR(47)`, `CHAR(65, 66 USING utf8mb4)`: each code's character,
         // joined (Grafana builds every unified-storage key path with it).
         "CHAR" => {
@@ -1201,6 +1219,18 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                 out.push(Token::raw(")::int)"));
             }
             out.push(Token::raw(")"));
+            out
+        }
+        // HEX(n) of a number is its hexadecimal digits; of a string, its
+        // bytes as hex (MySQL's two meanings).
+        "HEX" => {
+            let a = args(cx)?;
+            arity(&a, &[1])?;
+            let arg = a.into_iter().next().unwrap_or_default();
+            let number = matches!(arg.as_slice(), [t] if matches!(t.tok, Tok::Num(_)));
+            let mut out = vec![Token::raw(if number { "upper(to_hex((" } else { "upper(encode(convert_to(((" })];
+            out.extend(arg);
+            out.push(Token::raw(if number { ")::bigint))" } else { "))::text, 'UTF8'), 'hex'))" }));
             out
         }
         "LCASE" => call("lower", args(cx)?),
@@ -1953,6 +1983,60 @@ fn table_name_at(tokens: &[Token], i: usize) -> Option<(String, usize)> {
     Some((first.to_lowercase(), i + 1))
 }
 
+/// A string literal in a VALUES row bound for a BLOB column (`bytea`) as its
+/// bytes, in bytea's hex form: MySQL stores a string's bytes there as they
+/// are, where the engine reads text into bytea as PostgreSQL's escape format,
+/// so a backslash (`'a\\b'`, an ICS or vCard body) was "invalid input
+/// syntax for type bytea" (Nextcloud's calendars).
+fn blob_literals(rows: Vec<Token>, table: &str, columns: Option<&[String]>, cx: &Cx) -> Vec<Token> {
+    if !rows.iter().any(|t| matches!(&t.tok, Tok::Str(b) if b.contains(&b'\\'))) {
+        return rows;
+    }
+    let Some(view) = cx.env.database().schema_view(&table.to_lowercase()) else { return rows };
+    let schema = view.schema();
+    let visible: Vec<&crate::core::row::schema::SchemaField> = schema
+        .fields
+        .iter()
+        .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name) && crate::core::rql::collation::companion_of(&f.name).is_none())
+        .collect();
+    let is_blob = |k: usize| -> bool {
+        let field = match columns {
+            Some(cols) => cols.get(k).and_then(|c| visible.iter().find(|f| f.name.eq_ignore_ascii_case(c))).copied(),
+            None => visible.get(k).copied(),
+        };
+        field.is_some_and(|f| f.db_type == crate::core::db_type::DbType::BYTEA)
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    let mut depth = 0i32;
+    let mut item = 0usize;
+    let mut i = 0;
+    while i < rows.len() {
+        let t = &rows[i];
+        if t.is_op("(") {
+            depth += 1;
+            if depth == 1 {
+                item = 0;
+            }
+        } else if t.is_op(")") {
+            depth -= 1;
+        } else if depth == 1 && t.is_op(",") {
+            item += 1;
+        } else if depth == 1
+            && let Tok::Str(bytes) = &t.tok
+            && rows.get(i.wrapping_sub(1)).is_some_and(|p| p.is_op("(") || p.is_op(","))
+            && rows.get(i + 1).is_some_and(|n| n.is_op(")") || n.is_op(","))
+            && is_blob(item)
+        {
+            out.push(Token { tok: Tok::Raw(crate::sqlcompat::bytea_sql(bytes)), ..t.clone() });
+            i += 1;
+            continue;
+        }
+        out.push(t.clone());
+        i += 1;
+    }
+    out
+}
+
 fn rewrite_insert(
     sql: &[u8],
     tokens: Vec<Token>,
@@ -2082,6 +2166,7 @@ fn rewrite_insert(
                 .filter(|t| !t.is_word("ROW"))
                 .cloned()
                 .collect();
+            let rows = blob_literals(rows, &table, columns.as_deref(), cx);
             out.extend(rewrite_expr(rows, cx)?);
         } else {
             let mut found = false;
@@ -2292,8 +2377,14 @@ fn limited_by_key(
         "{key} IN (SELECT {key} FROM {}",
         ident_sql(table)
     ))];
+    // `where_at` is the condition's first token, past its WHERE: the keyword
+    // is written here. Left out, the subquery read `FROM t (a = 1) ORDER BY
+    // …`, a syntax error on every UPDATE/DELETE with WHERE, ORDER BY and
+    // LIMIT (Grafana's alertmanager, WordPress).
     if let Some(w) = where_at {
-        sub.extend(rewrite_expr(tokens[w..tail_at].to_vec(), cx)?);
+        let start = if tokens.get(w).is_some_and(|t| t.is_word("WHERE")) { w + 1 } else { w };
+        sub.push(Token::word("WHERE"));
+        sub.extend(rewrite_expr(tokens[start..tail_at].to_vec(), cx)?);
     }
     let mut tail = tokens[tail_at..].to_vec();
     if let Some(l) = find_top(&tail, 0, &["LIMIT"]) {
@@ -3619,6 +3710,68 @@ pub(crate) fn zero_date_stand_in(text: &[u8]) -> Option<&'static str> {
 pub(crate) const ZERO_DATE_STAND_IN: &str = "0001-01-01 00:00:00";
 pub(crate) const ZERO_DATE_STAND_IN_DATE: &str = "0001-01-01";
 
+/// `SELECT … FROM … HAVING cond` with no GROUP BY and no aggregate: in MySQL a
+/// filter on the rows the select list makes, which may name its aliases
+/// (Connector/J's getTables: `… AS TABLE_TYPE … HAVING TABLE_TYPE IN
+/// ('TABLE', …)`, where the alias hides a base column of the same name). As
+/// `SELECT * FROM (the query, its ORDER BY and LIMIT kept) AS __having WHERE
+/// cond`, so the condition reads the output. It was "HAVING term … tests no
+/// aggregate, and the query has no GROUP BY" (Keycloak on MySQL).
+fn having_as_filter(tokens: Vec<Token>) -> Vec<Token> {
+    if !tokens.first().is_some_and(|t| t.is_word("SELECT")) {
+        return tokens;
+    }
+    let top = |word: &str| {
+        let mut depth = 0i32;
+        tokens.iter().position(|t| {
+            if t.is_op("(") {
+                depth += 1;
+            } else if t.is_op(")") {
+                depth -= 1;
+            }
+            depth == 0 && t.is_word(word)
+        })
+    };
+    let (Some(having), None, Some(from)) = (top("HAVING"), top("GROUP"), top("FROM")) else {
+        return tokens;
+    };
+    if top("UNION").is_some() {
+        return tokens;
+    }
+    const AGGREGATES: [&str; 9] = ["COUNT", "SUM", "MIN", "MAX", "AVG", "GROUP_CONCAT", "STDDEV", "VARIANCE", "BIT_OR"];
+    if tokens[..from]
+        .windows(2)
+        .any(|w| w[1].is_op("(") && AGGREGATES.iter().any(|a| w[0].is_word(a)))
+        || tokens[having..]
+            .windows(2)
+            .any(|w| w[1].is_op("(") && AGGREGATES.iter().any(|a| w[0].is_word(a)))
+    {
+        return tokens;
+    }
+    let mut depth = 0i32;
+    let end = tokens[having + 1..]
+        .iter()
+        .position(|t| {
+            if t.is_op("(") {
+                depth += 1;
+            } else if t.is_op(")") {
+                depth -= 1;
+            }
+            depth == 0 && (t.is_word("ORDER") || t.is_word("LIMIT"))
+        })
+        .map_or(tokens.len(), |p| having + 1 + p);
+    let mut inner: Vec<Token> = tokens[..having].to_vec();
+    inner.extend(tokens[end..].iter().cloned());
+    let mut out = vec![Token::word("SELECT"), Token::op("*"), Token::word("FROM"), Token::op("(")];
+    out.extend(inner);
+    out.push(Token::op(")"));
+    out.push(Token::word("AS"));
+    out.push(Token::word("__having"));
+    out.push(Token::word("WHERE"));
+    out.extend(tokens[having + 1..end].iter().cloned());
+    out
+}
+
 /// `db.table` and `db.table.column` naming the current database, as the
 /// names without it: Liquibase qualifies every statement on MySQL, and
 /// `UPDATE keycloak_my.t` / `DELETE FROM keycloak_my.t` were "Table not
@@ -3710,7 +3863,10 @@ fn with_mysql_catalog_views(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
     if !tokens.windows(3).any(|w| {
         named(&w[0], "information_schema")
             && w[1].is_op(".")
-            && ["statistics", "schemata", "keywords", "table_constraints", "key_column_usage", "columns"].iter().any(|v| named(&w[2], v))
+            && ["statistics", "schemata", "keywords", "table_constraints", "key_column_usage", "referential_constraints", "columns",
+                "collation_character_set_applicability"]
+                .iter()
+                .any(|v| named(&w[2], v))
     }) {
         return tokens;
     }
@@ -3783,14 +3939,114 @@ fn with_mysql_catalog_views(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
                  nulls_distinct FROM information_schema.table_constraints)"
                     .to_string(),
             ),
-            "key_column_usage" => Some(
-                "(SELECT constraint_catalog, constraint_schema, \
-                 CASE WHEN constraint_name = table_name || '_pkey' THEN 'PRIMARY' ELSE constraint_name END AS constraint_name, \
-                 table_catalog, table_schema, table_name, column_name, ordinal_position, position_in_unique_constraint \
-                 FROM information_schema.key_column_usage)"
+            // Every key's columns, a foreign key's with what it references
+            // (REFERENCED_TABLE_NAME / _COLUMN_NAME, which Doctrine's foreign
+            // key reader asks for), and REFERENTIAL_CONSTRAINTS with MySQL's
+            // TABLE_NAME and REFERENCED_TABLE_NAME. Built from the schemas.
+            "key_column_usage" | "referential_constraints" => {
+                use crate::core::rql::foreign_key::ReferentialAction as A;
+                let rule = |a: &A| match a {
+                    A::NoAction => "NO ACTION",
+                    A::Restrict => "RESTRICT",
+                    A::Cascade => "CASCADE",
+                    A::SetNull => "SET NULL",
+                    A::SetDefault => "SET DEFAULT",
+                };
+                let mut tables: Vec<String> = database
+                    .table_names()
+                    .into_iter()
+                    .filter(|n| !n.starts_with("__") && n != crate::auth::ROLE_TABLE)
+                    .collect();
+                tables.sort();
+                let shown_table = |t: &str| {
+                    env.declared_columns(t).and_then(|d| d.get("")).cloned().unwrap_or_else(|| t.to_string())
+                };
+                let shown_column = |t: &str, c: &str| {
+                    env.declared_columns(t).and_then(|d| d.get(c)).cloned().unwrap_or_else(|| c.to_string())
+                };
+                let mut usage: Vec<String> = Vec::new();
+                let mut referential: Vec<String> = Vec::new();
+                let d = lit(&db);
+                for t in &tables {
+                    let Some(view) = database.schema_view(t) else { continue };
+                    let schema = view.schema();
+                    // The primary key, then the unique keys, as SHOW INDEX
+                    // names them.
+                    for r in super::conn::index_rows_of(database, t).unwrap_or_default() {
+                        let get = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+                        if get(1) != "0" {
+                            continue;
+                        }
+                        usage.push(format!(
+                            "('def', {d}, {}, {d}, {d}, {}, {}, {}, CAST(NULL AS BIGINT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT))",
+                            lit(&get(2)),
+                            lit(&shown_table(t)),
+                            lit(&shown_column(t, &get(4))),
+                            get(3).parse::<i64>().unwrap_or(1)
+                        ));
+                    }
+                    for fk in schema.foreign_keys.iter().filter(|k| !k.is_deleted) {
+                        for (k, (column, parent_column)) in fk.columns.iter().zip(fk.parent_columns.iter()).enumerate() {
+                            usage.push(format!(
+                                "('def', {d}, {}, {d}, {d}, {}, {}, {}, {}, {d}, {}, {})",
+                                lit(&fk.name),
+                                lit(&shown_table(t)),
+                                lit(&shown_column(t, column)),
+                                k + 1,
+                                k + 1,
+                                lit(&shown_table(&fk.parent_table)),
+                                lit(&shown_column(&fk.parent_table, parent_column))
+                            ));
+                        }
+                        referential.push(format!(
+                            "('def', {d}, {}, {d}, {d}, 'PRIMARY', 'NONE', '{}', '{}', {}, {})",
+                            lit(&fk.name),
+                            rule(&fk.on_update),
+                            rule(&fk.on_delete),
+                            lit(&shown_table(t)),
+                            lit(&shown_table(&fk.parent_table))
+                        ));
+                    }
+                }
+                Some(if view == "key_column_usage" {
+                    let cols = "constraint_catalog, constraint_schema, constraint_name, table_catalog, table_schema, \
+                                table_name, column_name, ordinal_position, position_in_unique_constraint, \
+                                referenced_table_schema, referenced_table_name, referenced_column_name";
+                    if usage.is_empty() {
+                        usage.push("(CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT))".to_string());
+                        format!("(SELECT * FROM (VALUES {}) AS v({cols}) WHERE 1 = 0)", usage.join(", "))
+                    } else {
+                        format!("(SELECT * FROM (VALUES {}) AS v({cols}))", usage.join(", "))
+                    }
+                } else {
+                    let cols = "constraint_catalog, constraint_schema, constraint_name, unique_constraint_catalog, \
+                                unique_constraint_schema, unique_constraint_name, match_option, update_rule, delete_rule, \
+                                table_name, referenced_table_name";
+                    if referential.is_empty() {
+                        referential.push("(CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT))".to_string());
+                        format!("(SELECT * FROM (VALUES {}) AS v({cols}) WHERE 1 = 0)", referential.join(", "))
+                    } else {
+                        format!("(SELECT * FROM (VALUES {}) AS v({cols}))", referential.join(", "))
+                    }
+                })
+            }
+            "columns" => env.mysql_columns_view().map(str::to_string),
+            // Every collation this front end reports a table or column in
+            // (Doctrine joins TABLES.TABLE_COLLATION to it; an inner join
+            // over a missing one dropped every table).
+            "collation_character_set_applicability" => Some(
+                "(SELECT * FROM (VALUES ('utf8mb4_bin', 'utf8mb4', 'utf8mb4_bin', 46, ''), \
+                 ('utf8mb4_0900_ai_ci', 'utf8mb4', 'utf8mb4_0900_ai_ci', 255, 'Yes'), \
+                 ('utf8mb4_0900_as_ci', 'utf8mb4', 'utf8mb4_0900_as_ci', 305, ''), \
+                 ('utf8mb4_0900_as_cs', 'utf8mb4', 'utf8mb4_0900_as_cs', 278, ''), \
+                 ('utf8mb4_general_ci', 'utf8mb4', 'utf8mb4_general_ci', 45, ''), \
+                 ('utf8mb4_unicode_ci', 'utf8mb4', 'utf8mb4_unicode_ci', 224, ''), \
+                 ('utf8mb3_general_ci', 'utf8mb3', 'utf8mb3_general_ci', 33, 'Yes'), \
+                 ('latin1_swedish_ci', 'latin1', 'latin1_swedish_ci', 8, 'Yes'), \
+                 ('binary', 'binary', 'binary', 63, 'Yes')) \
+                 AS v(collation_name, character_set_name, full_collation_name, id, is_default))"
                     .to_string(),
             ),
-            "columns" => env.mysql_columns_view().map(str::to_string),
             "keywords" => {
                 let rows: Vec<String> = crate::core::sql_scan::RESERVED_WORDS.iter().map(|w| format!("({}, 1)", lit(w))).collect();
                 Some(format!("(SELECT * FROM (VALUES {}) AS v(word, reserved))", rows.join(", ")))
@@ -3971,6 +4227,7 @@ pub(crate) fn translate(
         tokens
     };
     let tokens = current_database_unqualified(tokens, env.database_name());
+    let tokens = having_as_filter(tokens);
     let tokens = with_mysql_table_columns(tokens);
     let tokens = with_mysql_catalog_views(tokens, env);
     let tokens = signed_numbers(tokens);
@@ -3979,6 +4236,28 @@ pub(crate) fn translate(
         .filter(|t| matches!(t.tok, Tok::Param(_)))
         .count();
     let head = tokens.first().and_then(|t| t.upper()).unwrap_or_default();
+    // `sql_select_limit`: a cap on a top-level SELECT with no LIMIT (or FOR
+    // UPDATE / INTO, after which a LIMIT may not follow) of its own.
+    // Text-protocol statements only: a prepared one's translation is cached
+    // and outlives the setting (MySqlConnector sets it around a text-protocol
+    // SingleRow read).
+    let select_cap: Option<u64> = (head == "SELECT" && !placeholders)
+        .then(|| env.system_variable("sql_select_limit"))
+        .flatten()
+        .and_then(|v| v.text())
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .filter(|n| *n < u64::MAX)
+        .filter(|_| {
+            let mut depth = 0i32;
+            !tokens.iter().any(|t| {
+                if t.is_op("(") {
+                    depth += 1;
+                } else if t.is_op(")") {
+                    depth -= 1;
+                }
+                depth == 0 && (t.is_word("LIMIT") || t.is_word("FOR") || t.is_word("INTO") || t.is_word("UNION"))
+            })
+        });
     let mut forward = match head.as_str() {
         _ if tokens.first().is_some_and(|t| t.is_op("(")) => select_forward(sql, tokens, &mut cx)?,
         "SELECT" => select_forward(sql, tokens, &mut cx)?,
@@ -4142,6 +4421,11 @@ pub(crate) fn translate(
     };
     forward.system = meta_statements(&cx);
     forward.params = params;
+    if let (Some(cap), [only]) = (select_cap, forward.statements.as_mut_slice()) {
+        if matches!(forward.kind, Kind::Query) {
+            only.push_str(&format!(" LIMIT {cap}"));
+        }
+    }
     Ok(forward)
 }
 

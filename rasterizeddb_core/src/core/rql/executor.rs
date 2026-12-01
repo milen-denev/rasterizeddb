@@ -11358,9 +11358,23 @@ async fn refuse_write_to_locked_rows(
         key
     };
 
+    // A key over a case-insensitive column is over its hidden companion
+    // (`__cia_name`), which a query does not read: its value is the key
+    // function of the column, as the collation rewrite computes it, the
+    // same bytes the locker recorded. Selected by name, an UPDATE after
+    // `SELECT … FOR UPDATE` on such a key failed "Column '__cia_…' not
+    // found" (Grafana's every folder and dashboard save on MySQL).
+    let cells: Vec<String> = key
+        .names()
+        .map(|name| match crate::core::rql::collation::companion_of(name) {
+            Some((base, crate::core::rql::collation::Strength::CaseAccentInsensitive)) => format!("__rdb_ci_ai_key({base})"),
+            Some((base, _)) => format!("__rdb_ci_key({base})"),
+            None => name.to_string(),
+        })
+        .collect();
     let select = format!(
         "SELECT {} FROM {}{}{}",
-        key.names().collect::<Vec<_>>().join(", "),
+        cells.join(", "),
         table_name,
         if where_clause.trim().is_empty() {
             ""

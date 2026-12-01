@@ -1351,3 +1351,183 @@ async fn mysql_information_schema_columns_in_mysql_terms() {
     assert_eq!(got[1], ("name".into(), "varchar(20)".into(), "".into(), Some("x".into()), "".into(), "varchar".into()), "{got:?}");
     assert_eq!(got[2].1, "decimal(10,2)", "{got:?}");
 }
+
+/// MySqlConnector's text protocol: TIMESTAMP('…') for every DateTime, and
+/// `SET sql_select_limit=1; <query>; SET sql_select_limit=default` around a
+/// SingleRow read (Orchard Core, every .NET app on MySQL).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_timestamp_function_and_sql_select_limit() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_ts (id INT PRIMARY KEY, d DATETIME(6))").await.unwrap();
+    c.execute("INSERT INTO ed_ts VALUES (1, timestamp('2026-11-30 20:34:46.016215')), (2, TIMESTAMP('2026-11-30'))").await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ed_ts WHERE d > timestamp('2026-11-30 00:00:00')").fetch_one(&mut c).await.unwrap();
+    assert_eq!(n, 1);
+    let t: String = sqlx::query_scalar("SELECT CAST(TIMESTAMP('2026-11-30 10:00:00', '01:30:00') AS CHAR)").fetch_one(&mut c).await.unwrap();
+    assert!(t.starts_with("2026-11-30 11:30:00"), "{t}");
+    // Over the text protocol, as MySqlConnector sends a SingleRow read.
+    c.execute("SET sql_select_limit=1").await.unwrap();
+    let rows = sqlx::raw_sql("SELECT id FROM ed_ts ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let rows = sqlx::raw_sql("SELECT id FROM ed_ts ORDER BY id LIMIT 1").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows.len(), 1, "its own LIMIT, once");
+    c.execute("SET sql_select_limit=default").await.unwrap();
+    let rows = sqlx::raw_sql("SELECT id FROM ed_ts ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    let _ = rows[0].get::<i32, _>(0);
+}
+
+/// Doctrine's foreign key reader (Nextcloud on MySQL): KEY_COLUMN_USAGE's
+/// REFERENCED_* columns joined to REFERENTIAL_CONSTRAINTS by TABLE_NAME.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_foreign_keys_in_information_schema() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_kp (id INT PRIMARY KEY)").await.unwrap();
+    c.execute("CREATE TABLE ed_kc (id INT PRIMARY KEY, p INT, CONSTRAINT ed_kc_fk FOREIGN KEY (p) REFERENCES ed_kp (id) ON DELETE CASCADE)").await.unwrap();
+    let rows = sqlx::query(
+        "SELECT DISTINCT k.TABLE_NAME, k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, k.ORDINAL_POSITION, c.UPDATE_RULE, c.DELETE_RULE \
+         FROM information_schema.key_column_usage k INNER JOIN information_schema.referential_constraints c ON c.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND c.TABLE_NAME = k.TABLE_NAME \
+         WHERE k.TABLE_SCHEMA = DATABASE() AND k.REFERENCED_COLUMN_NAME IS NOT NULL AND c.CONSTRAINT_SCHEMA = DATABASE() ORDER BY k.ORDINAL_POSITION",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    let got: (String, String, String, String, String, String) =
+        (rows[0].get(0), rows[0].get(2), rows[0].get(3), rows[0].get(4), rows[0].get(6), rows[0].get(7));
+    assert_eq!(got, ("ed_kc".into(), "p".into(), "ed_kp".into(), "id".into(), "NO ACTION".into(), "CASCADE".into()));
+    let pk: Vec<String> = sqlx::query_scalar("SELECT constraint_name FROM information_schema.key_column_usage WHERE table_name = 'ed_kc' AND referenced_table_name IS NULL")
+        .fetch_all(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(pk, ["PRIMARY"]);
+    // Doctrine's table options read.
+    let rows = sqlx::query(
+        "SELECT t.TABLE_NAME, t.ENGINE, t.AUTO_INCREMENT, t.TABLE_COMMENT, t.CREATE_OPTIONS, t.TABLE_COLLATION, ccsa.CHARACTER_SET_NAME \
+         FROM information_schema.TABLES t INNER JOIN information_schema.COLLATION_CHARACTER_SET_APPLICABILITY ccsa ON ccsa.COLLATION_NAME = t.TABLE_COLLATION \
+         WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE' ORDER BY t.TABLE_NAME",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].get::<String, _>(6), "utf8mb4");
+}
+
+/// UPDATE / DELETE … WHERE … ORDER BY … LIMIT n (Grafana's alertmanager,
+/// queues): the WHERE was lost inside the key subquery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_update_and_delete_with_order_by_and_limit() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    for sql in [
+        "CREATE TABLE ach (id INT AUTO_INCREMENT PRIMARY KEY, org_id INT, h VARCHAR(10), last_applied INT DEFAULT 0)",
+        "INSERT INTO ach (org_id, h) VALUES (1,'x'),(1,'x'),(2,'x')",
+        "UPDATE ach SET last_applied = 99 WHERE (org_id = 1 AND h = 'x') ORDER BY id DESC LIMIT 1",
+        "UPDATE ach SET last_applied = 97 ORDER BY id DESC LIMIT 1",
+        "DELETE FROM ach WHERE (org_id = 1) ORDER BY id LIMIT 1",
+    ] {
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let rows: Vec<(i32, i32)> = sqlx::query_as("SELECT id, last_applied FROM ach ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows, [(2, 99), (3, 97)]);
+    // An empty IN (subquery) over a case-insensitive collation column
+    // (Grafana's pruning on _ci guids).
+    for sql in [
+        "CREATE TABLE r4 (guid VARCHAR(36) COLLATE utf8mb4_0900_ai_ci NOT NULL PRIMARY KEY, rv BIGINT)",
+        "INSERT INTO r4 VALUES ('a',1),('b',2)",
+        "DELETE FROM r4 WHERE guid IN (SELECT guid FROM r4 WHERE rv > 100)",
+        "UPDATE r4 SET rv = 5 WHERE guid NOT IN (SELECT guid FROM r4 WHERE rv > 100)",
+    ] {
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM r4 WHERE rv = 5").fetch_one(&mut c).await.unwrap();
+    assert_eq!(n, 2);
+    // FOR UPDATE then UPDATE in a block, over a composite _ci key (Grafana's
+    // resource_version on every save).
+    for sql in [
+        "CREATE TABLE c1 (a VARCHAR(20) COLLATE utf8mb4_0900_ai_ci NOT NULL, b VARCHAR(20) COLLATE utf8mb4_0900_ai_ci NOT NULL, v INT, PRIMARY KEY (a,b))",
+        "INSERT INTO c1 VALUES ('x','y',1)",
+        "START TRANSACTION",
+        "SELECT v FROM c1 WHERE a = 'x' FOR UPDATE",
+        "UPDATE c1 SET v = 2 WHERE a = 'x'",
+        "COMMIT",
+    ] {
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let v: i32 = sqlx::query_scalar("SELECT v FROM c1").fetch_one(&mut c).await.unwrap();
+    assert_eq!(v, 2);
+}
+
+/// With autocommit off a transaction is always open: SAVEPOINT right after a
+/// COMMIT or a DDL statement opens it (Connector/J's setSavepoint, Keycloak).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_savepoint_with_autocommit_off() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    for sql in [
+        "SET autocommit = 0",
+        "CREATE TABLE ed_sp (id INT PRIMARY KEY)",
+        "SAVEPOINT a1",
+        "COMMIT",
+        "SAVEPOINT a3",
+        "INSERT INTO ed_sp VALUES (1)",
+        "SAVEPOINT a4",
+        "INSERT INTO ed_sp VALUES (2)",
+        "ROLLBACK TO SAVEPOINT a4",
+        "COMMIT",
+    ] {
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ed_sp").fetch_one(&mut c).await.unwrap();
+    assert_eq!(n, 1);
+}
+
+/// A string with a backslash stored into a BLOB is its bytes (Nextcloud's
+/// ICS and vCard bodies).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_blob_takes_a_string_with_a_backslash() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_bl (id INT PRIMARY KEY, d LONGBLOB, t TEXT)").await.unwrap();
+    c.execute(r"INSERT INTO ed_bl VALUES (2, 'a\\b', 'y')").await.unwrap();
+    c.execute(r"INSERT INTO ed_bl (t, id, d) VALUES ('z', 3, 'DESCRIPTION:x\\,y\\nz')").await.unwrap();
+    let d: Vec<u8> = sqlx::query_scalar("SELECT d FROM ed_bl WHERE id = 2").fetch_one(&mut c).await.unwrap();
+    assert_eq!(d, b"a\\b");
+    let d: Vec<u8> = sqlx::query_scalar("SELECT d FROM ed_bl WHERE id = 3").fetch_one(&mut c).await.unwrap();
+    assert_eq!(d, b"DESCRIPTION:x\\,y\\nz");
+    let h: String = sqlx::query_scalar("SELECT HEX(t) FROM ed_bl WHERE id = 2").fetch_one(&mut c).await.unwrap();
+    assert_eq!(h, "79");
+    let h: String = sqlx::query_scalar("SELECT HEX(255)").fetch_one(&mut c).await.unwrap();
+    assert_eq!(h, "FF");
+}
+
+/// HAVING with no GROUP BY, on a select-list alias that hides a base column
+/// (Connector/J's getTables, Keycloak).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_having_without_group_by_filters_the_output() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_t1 (id INT PRIMARY KEY)").await.unwrap();
+    let rows = sqlx::query(
+        "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE='BASE TABLE' THEN CASE WHEN TABLE_SCHEMA = 'mysql' OR TABLE_SCHEMA = 'performance_schema' OR TABLE_SCHEMA = 'sys' THEN 'SYSTEM TABLE' ELSE 'TABLE' END WHEN TABLE_TYPE='TEMPORARY' THEN 'LOCAL_TEMPORARY' ELSE TABLE_TYPE END AS TABLE_TYPE, TABLE_COMMENT AS REMARKS \
+         FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ed_t1' HAVING TABLE_TYPE IN ('TABLE',null,null,null,null) ORDER BY TABLE_TYPE, TABLE_SCHEMA, TABLE_NAME",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<String, _>(3), "TABLE");
+    let n: Vec<String> = sqlx::query_scalar("SELECT TABLE_NAME AS tn FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() HAVING tn = 'ed_t1'")
+        .fetch_all(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(n, ["ed_t1"]);
+}

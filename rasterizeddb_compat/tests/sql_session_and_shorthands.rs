@@ -311,6 +311,8 @@ async fn what_drivers_and_migrators_ask_at_startup() {
     assert_eq!(rows(&c, "SELECT setting FROM pg_settings WHERE name='default_transaction_isolation'").await, ["read committed"]);
     assert!(rows(&c, "select setting from pg_settings where name = 'edb_redwood_date'").await.is_empty());
     assert_eq!(rows(&c, "SELECT count(*) > 10 FROM pg_catalog.pg_settings s").await, ["t"]);
+    assert_eq!(rows(&c, "SELECT setting FROM pg_catalog.pg_settings WHERE name='max_index_keys'").await, ["32"]);
+    assert_eq!(rows(&c, "SHOW max_index_keys").await, ["32"]);
     let kw = rows(&c, "select string_agg(word, ',') from pg_get_keywords() where word <> ALL ('{a,abs}')").await;
     assert!(kw[0].split(',').any(|w| w == "select"), "{kw:?}");
     assert_eq!(rows(&c, "SELECT * FROM current_schema()").await, ["public"]);
@@ -603,4 +605,76 @@ async fn an_empty_in_subquery() {
     assert_eq!(rows(&c, "SELECT count(*) FROM rh WHERE rv < 9").await, ["2"]);
     assert!(rows(&c, "SELECT 1 WHERE 5 IN (SELECT rv FROM e2)").await.is_empty());
     assert_eq!(rows(&c, "SELECT 1 WHERE 5 NOT IN (SELECT rv FROM e2)").await, ["1"]);
+}
+
+/// A JSON value that does not take its cast is PostgreSQL's input error in a
+/// plain WHERE, as under IS NULL and in the select list; an absent key and
+/// JSON null are NULL (the metamorphic oracle's find).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_cast_error_is_not_swallowed_by_where() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE r (id INT PRIMARY KEY, a INT, j JSONB)").await;
+    rows(&c, "INSERT INTO r VALUES (1, 1, '{\"k\": 2}'), (2, NULL, '{\"k\": \"x\"}'), (3, 5, NULL), (4, 0, '{\"k\": null}'), (5, 0, '{}')").await;
+    for q in [
+        "SELECT COUNT(*) FROM r WHERE (j->>'k')::numeric <> 2",
+        "SELECT COUNT(*) FROM r WHERE (j->>'k')::numeric = 2",
+        "SELECT id FROM r WHERE (j->>'k')::int > 0",
+    ] {
+        let e = c.simple_query(q).await.unwrap_err();
+        assert_eq!(e.as_db_error().map(|d| d.code().code()), Some("22P02"), "{q}: {e:?}");
+    }
+    // A containment or key test under IS NULL (the oracle's second find).
+    assert_eq!(rows(&c, "SELECT COUNT(*) FROM r WHERE (j @> '{\"k\": 2}') IS NULL").await, ["1"]);
+    assert_eq!(rows(&c, "SELECT COUNT(*) FROM r WHERE (j ? 'k') IS NULL").await, ["1"]);
+    assert_eq!(rows(&c, "SELECT COUNT(*) FROM r WHERE (j ? 'k') IS NOT NULL").await, ["4"]);
+    rows(&c, "DELETE FROM r WHERE id = 2").await;
+    assert_eq!(rows(&c, "SELECT COUNT(*) FROM r WHERE (j->>'k')::numeric <> 2").await, ["0"]);
+    assert_eq!(rows(&c, "SELECT COUNT(*) FROM r WHERE (j->>'k')::numeric = 2").await, ["1"]);
+}
+
+/// TypeORM's COUNT(DISTINCT("t"."id")), alone and over a join; and
+/// pg_stat_all_tables (n8n).
+#[tokio::test(flavor = "multi_thread")]
+async fn count_distinct_with_a_parenthesised_operand() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_cd (id int PRIMARY KEY, g int)").await;
+    rows(&c, "INSERT INTO ed_cd VALUES (1, 1), (2, 1), (3, 2)").await;
+    assert_eq!(rows(&c, "SELECT count(distinct(id)) FROM ed_cd").await, ["3"]);
+    assert_eq!(rows(&c, "SELECT COUNT(DISTINCT(\"a\".\"g\")) AS cnt FROM ed_cd a LEFT JOIN ed_cd b ON b.id = a.id").await, ["2"]);
+    assert_eq!(rows(&c, "SELECT n_live_tup AS result FROM pg_stat_all_tables WHERE relname = 'ed_cd' AND schemaname = 'public'").await.len(), 1);
+}
+
+/// DEFAULT takes any variable-free expression, evaluated per inserted row:
+/// n8n's random-uuid idiom, arithmetic, random(), and pg_dump's
+/// 'x'::character varying.
+#[tokio::test(flavor = "multi_thread")]
+async fn general_default_expressions() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE \"user\" (\"id\" UUID NOT NULL DEFAULT uuid_in(overlay(overlay(md5(random()::text || ':' || clock_timestamp()::text) placing '4' from 13) placing to_hex(floor(random()*(11-8+1) + 8)::int)::text from 17)::cstring), \"n\" int DEFAULT (1+2), \"s\" varchar(20) DEFAULT 'pending'::character varying NOT NULL, \"f\" float8 DEFAULT random(), \"createdAt\" timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP)").await;
+    rows(&c, "INSERT INTO \"user\" (\"createdAt\") VALUES (now())").await;
+    rows(&c, "INSERT INTO \"user\" (\"createdAt\") VALUES (now())").await;
+    assert_eq!(rows(&c, "SELECT count(DISTINCT id), min(n), min(s), bool_and(f >= 0 AND f < 1) FROM \"user\"").await, ["2|3|pending|t"]);
+}
+
+/// A correlated scalar subquery in a LEFT JOIN's ON (Grafana's user search:
+/// each user with their latest auth module).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scalar_subquery_in_a_join_condition() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE uu (id int PRIMARY KEY, login text)").await;
+    rows(&c, "CREATE TABLE ua (id int PRIMARY KEY, user_id int, auth_module text, created timestamp)").await;
+    rows(&c, "INSERT INTO uu VALUES (1, 'a'), (2, 'b'), (3, 'c')").await;
+    rows(&c, "INSERT INTO ua VALUES (10, 1, 'ldap', '2026-01-01'), (11, 1, 'oauth', '2026-02-01'), (12, 2, 'saml', '2026-01-01')").await;
+    assert_eq!(
+        rows(&c, "SELECT u.id, u.login, ua.auth_module FROM uu AS u LEFT JOIN ua ON ua.id = (SELECT id FROM ua WHERE ua.user_id = u.id ORDER BY ua.created DESC LIMIT 1) ORDER BY u.login").await,
+        ["1|a|oauth", "2|b|saml", "3|c|NULL"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT u.login FROM uu AS u JOIN ua ON ua.id = (SELECT id FROM ua WHERE ua.user_id = u.id ORDER BY ua.created DESC LIMIT 1) WHERE u.id < 3 ORDER BY u.login").await,
+        ["a", "b"]
+    );
 }

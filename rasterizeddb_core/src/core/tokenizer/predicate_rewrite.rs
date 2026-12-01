@@ -393,6 +393,12 @@ fn predicate_group(toks: &[Tok], open: usize, close: usize) -> bool {
             Tok::LPar => depth += 1,
             Tok::RPar => depth -= 1,
             Tok::Sym(sym) if depth == 0 && COMPARISONS.contains(&sym.as_str()) => return true,
+            // A containment or key test (`j @> '{…}'`, `j ? 'k'`) is a
+            // condition too: `(j @> '{…}') IS NULL` was "syntax error at or
+            // near IS" where `(a > 1) IS NULL` answered.
+            Tok::Sym(sym) if depth == 0 && PG_OPERATORS.contains(&sym.as_str()) && !matches!(sym.as_str(), "<<" | ">>") => {
+                return true
+            }
             _ if depth == 0 && WORDS.iter().any(|k| t.is_keyword(k)) => return true,
             _ => {}
         }

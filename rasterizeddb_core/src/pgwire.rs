@@ -9221,6 +9221,15 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::having_without_group(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // A scalar subquery in a join's ON, as a lateral join before it
+    // (`sql_scan::scalar_subqueries_in_join_conditions`).
+    if let Some(text) = crate::core::sql_scan::scalar_subqueries_in_join_conditions(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `COUNT(DISTINCT(x))` and `pg_stat_all_tables` (`sql_scan::keyword_spellings`).
+    if let Some(text) = crate::core::sql_scan::keyword_spellings(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `doc #>> ARRAY['a', '0']` as the path literal `doc #>> '{a,0}'`
     // (`sql_scan::json_path_arrays`), with bound values already in it.
     if let Cow::Owned(text) = crate::core::sql_scan::json_path_arrays(&stmt) {
@@ -15722,6 +15731,14 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
         "search_path" => "\"$user\", public".to_string(),
         "application_name" => String::new(),
         "max_identifier_length" => "63".to_string(),
+        // The read-only presets drivers ask for: pgjdbc's getImportedKeys
+        // reads max_index_keys and fails without it (Liquibase's foreign key
+        // preconditions, Keycloak).
+        "max_index_keys" => "32".to_string(),
+        "max_function_args" => "100".to_string(),
+        "block_size" | "wal_block_size" => "8192".to_string(),
+        "segment_size" => "131072".to_string(),
+        "data_checksums" => "on".to_string(),
         "lc_collate" | "lc_ctype" => "C".to_string(),
         "is_superuser" => on_off(state.principal.may_administer()).to_string(),
         "session_authorization" | "role" => state.principal.name.clone(),

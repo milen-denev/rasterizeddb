@@ -650,11 +650,57 @@ fn evaluate_in(
         );
     }
 
-    Err(format!(
-        "DEFAULT {} is not supported: literals, TRUE/FALSE, NULL, CURRENT_TIMESTAMP, now(), \
-         clock_timestamp(), CURRENT_DATE, CURRENT_TIME, gen_random_uuid() and uuidv7() are understood",
+    general_default(text, db_type, database)
+}
+
+/// Any other variable-free expression (`(1 + 2)`, `random()`, n8n's
+/// `uuid_in(overlay(md5(…)…)::cstring)`), as PostgreSQL takes it: checked
+/// when the column is declared, evaluated by the expression evaluator for
+/// each row an insert gives it (a volatile function per row), and written as
+/// the literal the insert reads. It was refused ("DEFAULT … is not
+/// supported"), and the table with it.
+fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Result<String, String> {
+    let refused = |why: &str| {
+        format!(
+            "DEFAULT {} is not supported: {why}; literals, constant expressions, CURRENT_TIMESTAMP, now(), \
+             clock_timestamp(), CURRENT_DATE, CURRENT_TIME, gen_random_uuid() and uuidv7() are understood",
+            text
+        )
+    };
+    let spelled = cstring_free(text);
+    let expr = crate::core::rql::expr::parse(&spelled, &[]).map_err(|e| refused(&e))?;
+    // Declared, not yet inserted: the expression reads, and that is all a
+    // declaration asks (a constant's range is checked by `validate`'s caller
+    // when the value is known).
+    if database.is_none() {
+        return Ok(String::new());
+    }
+    let value = crate::core::rql::expr::eval(&expr, &crate::core::row::row::Row::default(), &[])?;
+    let crate::core::rql::expr::Value::Data { .. } = &value else {
+        return Ok("NULL".to_string());
+    };
+    let text = match crate::core::rql::expr::coerce_to_public(value, &DbType::STRING) {
+        crate::core::rql::expr::Value::Data { bytes, .. } => String::from_utf8_lossy(&bytes).into_owned(),
+        crate::core::rql::expr::Value::Null => return Ok("NULL".to_string()),
+    };
+    Ok(if is_integer_type(db_type) || matches!(db_type, DbType::F32 | DbType::F64 | DbType::DECIMAL | DbType::BOOL) {
         text
-    ))
+    } else {
+        format!("'{}'", text.replace('\'', "''"))
+    })
+}
+
+/// `uuid_in(x)` and `x::cstring`, PostgreSQL's input function and its C
+/// string type, as the cast to uuid and text they amount to here.
+fn cstring_free(text: &str) -> String {
+    let mut out = text.replace("::cstring", "::text").replace("::CSTRING", "::text");
+    while let Some(at) = out.to_ascii_lowercase().find("uuid_in(") {
+        let open = at + "uuid_in".len();
+        let Some(close) = crate::core::sql_scan::matching_close(&out, open) else { break };
+        let inner = out[open + 1..close].to_string();
+        out = format!("{}(({inner})::uuid){}", &out[..at], &out[close + 1..]);
+    }
+    out
 }
 
 /// The transaction's start, in microseconds since the Unix epoch: what

@@ -3342,4 +3342,30 @@ async fn tiberius_constraint_views_sysobjects_and_default_object_id() {
     assert_eq!(int(&r[0]), [2]);
     let r = batch(&mut c, "SELECT delayed_durability_desc FROM sys.databases WHERE name = DB_NAME()").await.unwrap();
     assert_eq!(texts(&r[0]), [Some("DISABLED".to_string())]);
+    // OBJECT_NAME / OBJECT_SCHEMA_NAME of a column, as Liquibase reads them.
+    let r = batch(&mut c, "SELECT object_name(o.object_id), object_schema_name(o.object_id, db_id()), object_name(object_id('dbo.umbracoNode')) FROM sys.objects o WHERE o.name = 'umbracoNode'").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>(0), Some("umbracoNode"));
+    assert_eq!(r[0][0].get::<&str, _>(1), Some("dbo"));
+    assert_eq!(r[0][0].get::<&str, _>(2), Some("umbracoNode"));
+}
+
+/// T-SQL LIKE bracket wildcards (Orchard's search, EF Core's escapes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_like_bracket_wildcards() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    let r = batch(
+        &mut c,
+        "SELECT CASE WHEN N'a2' LIKE N'a[123]' THEN 1 ELSE 0 END, CASE WHEN N'a5' LIKE N'a[^123]' THEN 1 ELSE 0 END, \
+         CASE WHEN N'ab' LIKE N'a[a-c]' THEN 1 ELSE 0 END, CASE WHEN N'50%' LIKE N'50[%]' THEN 1 ELSE 0 END, \
+         CASE WHEN N'a[1]' LIKE N'a[[]1]' THEN 1 ELSE 0 END, CASE WHEN N'a_b' LIKE N'a[_]b' THEN 1 ELSE 0 END, \
+         CASE WHEN N'axb' LIKE N'a[_]b' THEN 1 ELSE 0 END, CASE WHEN N'a.b' LIKE N'a.b' THEN 1 ELSE 0 END",
+    )
+    .await
+    .unwrap();
+    let got: Vec<i32> = (0..8).map(|k| r[0][0].get::<i32, _>(k).unwrap()).collect();
+    assert_eq!(got, [1, 1, 1, 1, 1, 1, 0, 1]);
+    batch(&mut c, "CREATE TABLE posts (id int PRIMARY KEY, t nvarchar(40)); INSERT INTO posts VALUES (1, N'post 11 x'), (2, N'post 12 y'), (3, N'post 14 z')").await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM posts WHERE t LIKE N'%post 1[123] %'").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
 }
