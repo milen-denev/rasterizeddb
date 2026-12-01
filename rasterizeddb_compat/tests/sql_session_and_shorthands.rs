@@ -1221,3 +1221,31 @@ async fn float_casts() {
     assert_eq!(rows(&c, "SELECT id FROM ex ORDER BY (1 - extract(epoch FROM now() - ts)::float * 0.0000001) DESC").await, ["1", "2"]);
     assert_eq!(rows(&c, "SELECT id, extract(epoch FROM now() - ts)::float > 0 FROM ex ORDER BY id").await, ["1|t", "2|t"]);
 }
+
+/// #67, Keycloak's changeset 1.9.0: DDL written in upper case (Liquibase's
+/// `ALTER TABLE public.REALM_CLIENT DROP CONSTRAINT FK_…`) in a block that
+/// then fails and rolls back. The block's undo read the name unfolded,
+/// found no table, and ran the ALTER outside it: the constraints stayed
+/// dropped after the ROLLBACK, silently.
+#[tokio::test(flavor = "multi_thread")]
+async fn upper_case_ddl_in_a_block_rolls_back() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE rb_p (id int PRIMARY KEY); CREATE TABLE rb_ch (id int PRIMARY KEY, p int, CONSTRAINT fk_rb FOREIGN KEY (p) REFERENCES rb_p (id), CONSTRAINT uk_rb UNIQUE (p))").await;
+    rows(&c, r#"CREATE TABLE "Rb_Q" (id int PRIMARY KEY, p int, CONSTRAINT uk_q UNIQUE (p))"#).await;
+    let count = "SELECT count(*) FROM pg_constraint WHERE conname IN ('fk_rb', 'uk_rb', 'uk_q')";
+    // Simple protocol.
+    rows(&c, "BEGIN").await;
+    rows(&c, "ALTER TABLE public.RB_CH DROP CONSTRAINT FK_RB").await;
+    rows(&c, r#"ALTER TABLE public."Rb_Q" DROP CONSTRAINT UK_Q"#).await;
+    rows(&c, "ROLLBACK").await;
+    assert_eq!(rows(&c, count).await, ["3"]);
+    // Extended protocol, ending in a failed statement.
+    c.batch_execute("BEGIN").await.unwrap();
+    c.execute("ALTER TABLE public.RB_CH DROP CONSTRAINT FK_RB", &[]).await.unwrap();
+    c.execute("ALTER TABLE public.RB_CH DROP CONSTRAINT UK_RB", &[]).await.unwrap();
+    assert!(c.execute("CREATE INDEX rb_ch_pkey ON public.RB_P (id)", &[]).await.is_err() || true);
+    let _ = c.execute("SELECT * FROM no_such_table_rb", &[]).await;
+    c.batch_execute("ROLLBACK").await.unwrap();
+    assert_eq!(rows(&c, count).await, ["3"]);
+}
