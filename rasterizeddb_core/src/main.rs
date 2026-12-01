@@ -1601,6 +1601,8 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "query-stats" => continue,
             "wal-writer-delay-ms" => args.wal_writer_delay_ms.map(|v| v.to_string()),
             "data-checksums" => args.data_checksums.clone(),
+            #[cfg(feature = "sharding_raft")]
+            "raft-mode" => (args.shard.raft_mode != "leader").then(|| args.shard.raft_mode.clone()),
             #[cfg(feature = "s3_backup")]
             "s3-verify-hours" => (args.backup.verify_hours != 0).then(|| args.backup.verify_hours.to_string()),
             #[cfg(not(feature = "s3_backup"))]
@@ -1643,6 +1645,8 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "query-stats" => args.query_stats = Some(value.to_string()),
             "wal-writer-delay-ms" => args.wal_writer_delay_ms = value.parse().ok(),
             "data-checksums" => args.data_checksums = Some(value.to_string()),
+            #[cfg(feature = "sharding_raft")]
+            "raft-mode" => args.shard.raft_mode = value.to_string(),
             #[cfg(feature = "s3_backup")]
             "s3-verify-hours" => args.backup.verify_hours = value.parse().unwrap_or(0),
             _ => continue,
@@ -2299,6 +2303,27 @@ fn main() -> std::io::Result<()> {
                     std::sync::Arc::new(raft_net::Sender(raft_net::RastcpTransport::new(net.clone()))),
                 );
                 raft_apply::install(group.clone(), id, catalog.clone());
+                // Certified multi-primary: every member takes writes, and
+                // sequences interleave by this member's place among the
+                // voters (docs/certified-replication.md).
+                if args.shard.raft_mode == "certified" {
+                    if args.replication || !args.peer.is_empty() {
+                        eprintln!(
+                            "--raft-mode certified replicates every write itself: leave out --replication and --peer \
+                             (one replication path per node)"
+                        );
+                        std::process::exit(2);
+                    }
+                    let mut voters: Vec<u64> = std::iter::once(id).chain(net.peers.keys().copied()).collect();
+                    voters.sort_unstable();
+                    let slot = voters.iter().position(|v| *v == id).unwrap_or(0) as u64;
+                    rasterizeddb_core::core::shard::certified::activate(args.shard.raft_seq_stride, slot);
+                    println!(
+                        "Certified multi-primary replication: member {id} of {} (sequence class {slot} of {})",
+                        voters.len(),
+                        args.shard.raft_seq_stride
+                    );
+                }
                 tokio::spawn(async move {
                     if let Err(e) = raft_net::serve(net, group).await {
                         log::error!("the raft listener stopped: {e}");

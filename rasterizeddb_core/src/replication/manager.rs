@@ -1008,6 +1008,12 @@ impl Replication {
         LOCAL_ONLY.scope((), work).await
     }
 
+    /// Whether the current task runs under [`Self::local_only`]: certified
+    /// replication's capture skips it too.
+    pub fn is_local_only() -> bool {
+        LOCAL_ONLY.try_with(|_| ()).is_ok()
+    }
+
     /// A write statement succeeded inside `tx`.
     ///
     /// Costs one relaxed load when replication is off, which is the point: this

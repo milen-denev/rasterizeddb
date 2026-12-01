@@ -243,6 +243,21 @@ pub fn encode_message(m: &Message) -> Vec<u8> {
             w.u64(*ctx);
             w.u64(*index);
         }
+        Message::Propose { term, from, ctx, data } => {
+            w.u8(10);
+            w.u64(*term);
+            w.u64(*from);
+            w.u64(*ctx);
+            w.bytes(data);
+        }
+        Message::ProposeResp { term, from, ctx, index, entry_term } => {
+            w.u8(11);
+            w.u64(*term);
+            w.u64(*from);
+            w.u64(*ctx);
+            w.u64(*index);
+            w.u64(*entry_term);
+        }
     }
     w.0
 }
@@ -281,6 +296,8 @@ pub fn decode_message(b: &[u8]) -> Result<Message, String> {
         7 => Message::TimeoutNow { term: r.u64()?, from: r.u64()? },
         8 => Message::ReadIndex { term: r.u64()?, from: r.u64()?, ctx: r.u64()? },
         9 => Message::ReadIndexResp { term: r.u64()?, from: r.u64()?, ctx: r.u64()?, index: r.u64()? },
+        10 => Message::Propose { term: r.u64()?, from: r.u64()?, ctx: r.u64()?, data: r.bytes()? },
+        11 => Message::ProposeResp { term: r.u64()?, from: r.u64()?, ctx: r.u64()?, index: r.u64()?, entry_term: r.u64()? },
         t => return Err(format!("raft: message tag {t}")),
     };
     r.done()?;

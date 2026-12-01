@@ -885,13 +885,31 @@ fn run(
     if !sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
         cache::wrote(database.id, tx);
     }
+    // A spawned task does not inherit the caller's task-local scopes, so the
+    // ones that keep a write on this node (statement replication's
+    // local-only, certified replication's uncaptured) are taken along.
+    let local_only = crate::replication::Replication::is_local_only();
+    #[cfg(feature = "sharding_raft")]
+    let uncaptured = crate::core::shard::certified::is_uncaptured();
     Box::pin(async move {
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
             Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
-            None => tokio::spawn(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database))
-                .await
-                .map_err(|e| format!("the privilege catalogue statement did not finish: {e}"))?,
+            None => {
+                let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database);
+                #[cfg(feature = "sharding_raft")]
+                let work: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> = if uncaptured {
+                    Box::pin(crate::core::shard::certified::uncaptured(work))
+                } else {
+                    Box::pin(work)
+                };
+                let work: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> = if local_only {
+                    Box::pin(crate::replication::Replication::local_only(work))
+                } else {
+                    Box::pin(work)
+                };
+                tokio::spawn(work).await.map_err(|e| format!("the privilege catalogue statement did not finish: {e}"))?
+            }
         };
         if response.first() == Some(&3) {
             return Err(String::from_utf8_lossy(&response[1..]).to_string());

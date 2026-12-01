@@ -123,6 +123,20 @@ impl InsertRowData {
     /// again. `query` alone is the clause-less `INSERT`, and a peer that
     /// already held the key failed it and stalled its stream.
     pub fn statement_text(&self) -> String {
+        self.statement_text_ref().into_owned()
+    }
+
+    /// [`Self::statement_text`] borrowed when there is no clause to put
+    /// back: what every INSERT's write note uses, so the common one costs
+    /// no copy.
+    pub fn statement_text_ref(&self) -> std::borrow::Cow<'_, str> {
+        if self.on_conflict_update.is_none() && !self.on_conflict_do_nothing {
+            return std::borrow::Cow::Borrowed(&self.query);
+        }
+        std::borrow::Cow::Owned(self.statement_text_with_clause())
+    }
+
+    fn statement_text_with_clause(&self) -> String {
         let clause = self.conflict_clause();
         if clause.is_empty() {
             return self.query.clone();

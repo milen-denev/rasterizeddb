@@ -37,7 +37,7 @@ rclite = "0.4.2"
 tempfile = "3"
 
 [features]
-default = ["enterprise", "memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http"]
+default = ["enterprise", "memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified"]
 enterprise = ["dep:rasterizeddb_enterprise", "sharding"]
 memory_pool_reuse = ["rasterizeddb_core/memory_pool_reuse"]
 replication_compression = ["rasterizeddb_core/replication_compression"]
@@ -71,3 +71,4 @@ broker_amqp = ["rasterizeddb_core/broker_amqp"]
 broker_mqtt = ["rasterizeddb_core/broker_mqtt"]
 # /livez, /readyz, /metrics (`--ops-listen`), as rasterizeddb_core has it.
 ops_http = ["rasterizeddb_core/ops_http"]
+replication_certified = ["sharding_raft", "rasterizeddb_core/replication_certified"]

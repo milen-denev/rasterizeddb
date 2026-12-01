@@ -216,6 +216,21 @@ pub fn next(database: u64, name: &str) -> i64 {
     let entry = SEQUENCES
         .entry(key(database, name))
         .or_insert_with(|| AtomicI64::new(0));
+    // Certified multi-primary: each node takes only its own class of values
+    // (docs/certified-replication.md §7), so two nodes never hand out one.
+    #[cfg(feature = "sharding_raft")]
+    if let Some((stride, slot)) = crate::core::shard::certified::interleave() {
+        let mut out = 0;
+        let _ = entry.value().try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            // The smallest value above `cur` whose class is ours (values
+            // start at 1: value v is step v - 1).
+            let next = cur + 1;
+            let step = next - 1;
+            out = next + (slot - step.rem_euclid(stride)).rem_euclid(stride);
+            Some(out)
+        });
+        return out;
+    }
     entry.value().fetch_add(1, Ordering::SeqCst) + 1
 }
 
@@ -684,6 +699,18 @@ fn next_explicit(name: &str, sequence: &ExplicitSequence) -> Result<i64, String>
                 }
             }
         };
+        // Certified multi-primary: a value of another node's class is
+        // stepped over (as if handed out there).
+        #[cfg(feature = "sharding_raft")]
+        if sequence.increment != 0 && !crate::core::shard::certified::owns_step((candidate - sequence.start) / sequence.increment) {
+            let moved = if !called {
+                sequence.called.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+            } else {
+                sequence.last.compare_exchange(last, candidate, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+            };
+            let _ = moved;
+            continue;
+        }
         if !called {
             if sequence.called.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
                 sequence.log_cnt.store(log_cnt_after_next(0, false), Ordering::Relaxed);

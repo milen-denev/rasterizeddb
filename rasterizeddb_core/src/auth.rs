@@ -889,6 +889,18 @@ pub async fn remove_roles(
 /// is logged, not a reason not to start: the relations stay unowned, which
 /// refuses every role but a superuser (fails closed).
 pub async fn prepare_owners(database: &rclite::Arc<crate::core::database::Database>, bootstrap_user: &str) {
+    // Certified replication: every node derives these rows for itself, as
+    // statement replication's peers converge on them; proposed, each node's
+    // copy would conflict with the others'.
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::certified::enabled() && !crate::core::shard::certified::is_uncaptured() {
+        let database = database.clone();
+        let bootstrap_user = bootstrap_user.to_string();
+        return Box::pin(crate::core::shard::certified::uncaptured(async move {
+            prepare_owners(&database, &bootstrap_user).await
+        }))
+        .await;
+    }
     let owner = database_owner(database, bootstrap_user).await;
     if let Err(e) = crate::core::rql::privileges::assign_owners(database, &owner).await {
         log::warn!(

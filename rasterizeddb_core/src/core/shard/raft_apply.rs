@@ -48,6 +48,11 @@ pub fn install(group: super::raft_group::Group, node: u64, catalog: Arc<Database
     capture::activate();
 }
 
+/// The running group and this replica's id, when there is one.
+pub fn group() -> Option<(&'static super::raft_group::Group, u64)> {
+    RAFT.get().map(|(g, n, _)| (g, *n))
+}
+
 /// `Err` when this replica must not serve sessions: it runs a Raft group
 /// and is not its leader, so what it holds may lag what a quorum committed.
 /// Sessions go to the leader, whose reads see every committed write (and
@@ -56,6 +61,13 @@ pub fn serving() -> Result<(), String> {
     let Some((group, _, _)) = RAFT.get() else {
         return Ok(());
     };
+    // Certified multi-primary: every member serves (its own halt aside).
+    if super::certified::enabled() {
+        return match group.status().halted {
+            Some(why) => Err(format!("57P03: this replica halted: {why}")),
+            None => Ok(()),
+        };
+    }
     let s = group.status();
     if let Some(why) = s.halted {
         return Err(format!("57P03: this shard replica halted: {why}"));
@@ -77,6 +89,9 @@ pub fn admits_session() -> Result<(), String> {
     let Some((group, _, _)) = RAFT.get() else {
         return Ok(());
     };
+    if super::certified::enabled() {
+        return serving();
+    }
     let s = group.status();
     if let Some(why) = s.halted {
         return Err(format!("57P03: this shard replica halted: {why}"));
@@ -101,6 +116,10 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
     let Some((group, _, _)) = RAFT.get() else {
         return Ok(());
     };
+    // Certified multi-primary: every member takes reads and writes.
+    if super::certified::enabled() {
+        return Ok(());
+    }
     let s = group.status();
     if s.role == Some(rasterizeddb_raft::Role::Leader) {
         return Ok(());
@@ -142,7 +161,7 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
     if ops.is_empty() {
         return Ok(());
     }
-    let command = Command { origin_node: *node, origin_tx: tx, database: database.name.clone(), ops };
+    let command = Command { origin_node: *node, origin_tx: tx, database: database.name.clone(), ops, cert: None };
     register_origin(*node, &database.name, tx);
     let proposed = run_block(group.propose(capture::encode(&command)));
     let index = match proposed {
@@ -157,19 +176,17 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
             }));
         }
     };
-    let db = catalog
-        .connect(&database.name)
-        .ok_or_else(|| std::io::Error::other(format!("database {} is gone", database.name)))?
-        .database()
-        .clone();
-    run_block(async {
-        if !db.has_table(APPLIED_TABLE) {
-            exec(&db, &format!("CREATE TABLE {APPLIED_TABLE} (idx BIGINT NOT NULL)"), None).await?;
-        }
-        exec(&db, &format!("INSERT INTO {APPLIED_TABLE} (idx) VALUES ({index})"), Some(tx)).await
-    })
-    .map_err(|e| std::io::Error::other(format!("XX000: recording applied index {index}: {e}")))?;
+    // Nothing more is written into `tx`: a statement run inside a commit in
+    // progress (its own CREATE TABLE holding the schema lock, among others)
+    // waited for that commit for ever. A restart tells this replica's own
+    // entries apart by their transaction's outcome (`apply_command`).
+    let _ = (catalog, index);
     Ok(())
+}
+
+/// The catalogue the group was installed with.
+pub fn catalog() -> Option<&'static Arc<DatabaseCatalog>> {
+    RAFT.get().map(|(_, _, c)| c)
 }
 
 /// The leader registers its committing transaction before proposing.
@@ -191,12 +208,23 @@ pub struct ShardMachine {
     node: u64,
     /// Highest index applied, per database, loaded on first use.
     applied: HashMap<String, u64>,
+    /// Certified replication's window (docs/certified-replication.md §4),
+    /// fed every certified entry in log order, replayed ones included.
+    certifier: super::certify::Certifier,
 }
 
 impl ShardMachine {
     pub fn new(catalog: Arc<DatabaseCatalog>, node: u64) -> ShardMachine {
-        ShardMachine { catalog, node, applied: HashMap::new() }
+        ShardMachine { catalog, node, applied: HashMap::new(), certifier: super::certify::Certifier::new() }
     }
+}
+
+/// The transaction a write conflict names ("… (transaction 89 got there
+/// first)").
+fn blocking_transaction(message: &str) -> Option<TxId> {
+    let at = message.find("(transaction ")? + "(transaction ".len();
+    let digits: String = message[at..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
 }
 
 fn run_block<F: std::future::Future>(f: F) -> F::Output {
@@ -316,8 +344,30 @@ async fn delete(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Resul
 
 impl ShardMachine {
     async fn apply_command(&mut self, index: Index, c: Command) -> Result<(), String> {
+        // Certified: the verdict first, on every node, for every entry
+        // (replayed ones too, so the window is the one every node holds).
+        let mut foreign_keys: Option<Vec<super::certify::Key>> = None;
+        if let Some(cert) = &c.cert {
+            let verdict = self.certifier.certify(index, cert);
+            log::debug!(
+                "certified: entry {index} from {}/{} of {}: {verdict:?} ({} op(s))",
+                c.origin_node,
+                c.origin_tx,
+                c.database,
+                c.ops.len()
+            );
+            // Ours, and its commit path still waiting: it takes the verdict
+            // (and on a pass commits the rows it holds).
+            if c.origin_node == self.node && super::certified::claim(&c.database, c.origin_tx, index, &verdict) {
+                return Ok(());
+            }
+            if verdict != super::certify::Verdict::Pass {
+                return Ok(());
+            }
+            foreign_keys = Some(cert.keys.clone());
+        }
         // The leader's own, still waiting: its transaction commits the rows.
-        if ORIGINS.remove(&(c.origin_node, c.database.clone(), c.origin_tx)).is_some() && c.origin_node == self.node {
+        if c.cert.is_none() && ORIGINS.remove(&(c.origin_node, c.database.clone(), c.origin_tx)).is_some() && c.origin_node == self.node {
             return Ok(());
         }
         let guard = self.catalog.connect(&c.database).ok_or_else(|| format!("database {} does not exist here", c.database))?;
@@ -330,34 +380,118 @@ impl ShardMachine {
             self.applied.insert(c.database.clone(), done);
             return Ok(());
         }
-        let tx = db.transactions.begin();
-        APPLYING.insert((db.id, tx));
-        let result = async {
-            for op in &c.ops {
-                match op {
-                    Op::Insert { table, row } => insert(&db, table, row, tx).await?,
-                    Op::Delete { table, old } => delete(&db, table, old, tx).await?,
-                    Op::Update { table, old, new } => {
-                        delete(&db, table, old, tx).await?;
-                        insert(&db, table, new, tx).await?;
-                    }
-                    Op::Ddl { sql } => {
-                        exec(&db, sql, Some(tx)).await?;
-                    }
+        // This node's own entry, met again after a restart (or after its
+        // commit path gave up): its rows are here if its transaction
+        // committed, and are written now if it did not.
+        if c.origin_node == self.node
+            && db.transactions.outcome(c.origin_tx) == crate::core::mvcc::TxOutcome::Committed
+        {
+            log::debug!("certified: entry {index} is this node's own transaction {}, committed here already", c.origin_tx);
+            return Ok(());
+        }
+        if let Some(keys) = &foreign_keys {
+            // This node's own passed entries before this one commit first:
+            // this entry may build on their rows.
+            let mut waited = 0u32;
+            while super::certified::pending_own(index) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                waited += 1;
+                if waited % 5000 == 0 {
+                    log::warn!("certified replication: entry {index} still waits for this node's earlier commits");
                 }
             }
-            exec(&db, &format!("INSERT INTO {APPLIED_TABLE} (idx) VALUES ({index})"), Some(tx)).await?;
-            db.commit_written_transaction(tx).map_err(|e| e.to_string())?;
-            db.sync_own_location().map_err(|e| e.to_string())
+            // Local transactions it overlaps can never commit; their rows
+            // would block it.
+            let tables: Vec<&str> = c
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } => Some(table.as_str()),
+                    Op::Ddl { .. } => None,
+                })
+                .collect();
+            log::debug!("certified: entry {index} applies here after {waited} ms of waiting for own commits");
+            let schema_change = c.ops.iter().any(|op| matches!(op, Op::Ddl { .. }));
+            super::certified::doom_conflicting(&db, keys, if schema_change { None } else { Some(&tables) });
         }
-        .await;
-        APPLYING.remove(&(db.id, tx));
-        if let Err(e) = result {
-            db.transactions.abort(tx);
+        // A certified entry passed on every node, so it must apply: a write
+        // conflict with a local transaction (one dooming did not find, or
+        // one that wrote since) dooms again and retries, rather than halting
+        // the replica.
+        let attempts = if foreign_keys.is_some() { 2000 } else { 1 };
+        let mut attempt = 0;
+        let (tx, owner) = loop {
+            attempt += 1;
+            let tx = db.transactions.begin();
+            // The apply's lock owner, released when it is done, committed or
+            // not: a schema change takes its table's ACCESS EXCLUSIVE lock
+            // under it, and without this every read of that table waited for
+            // ever.
+            let owner = crate::core::mvcc::owner::OwnerRelease::for_root(&db.row_locks, tx);
+            APPLYING.insert((db.id, tx));
+            let result = async {
+                for op in &c.ops {
+                    match op {
+                        Op::Insert { table, row } => insert(&db, table, row, tx).await?,
+                        Op::Delete { table, old } => delete(&db, table, old, tx).await?,
+                        Op::Update { table, old, new } => {
+                            delete(&db, table, old, tx).await?;
+                            insert(&db, table, new, tx).await?;
+                        }
+                        Op::Ddl { sql } => {
+                            exec(&db, sql, Some(tx)).await?;
+                        }
+                    }
+                }
+                exec(&db, &format!("INSERT INTO {APPLIED_TABLE} (idx) VALUES ({index})"), Some(tx)).await?;
+                db.commit_written_transaction(tx).map_err(|e| e.to_string())?;
+                db.sync_own_location().map_err(|e| e.to_string())
+            }
+            .await;
+            APPLYING.remove(&(db.id, tx));
+            let Err(e) = result else { break (tx, owner) };
+            db.abort_transaction(tx);
+            owner.release();
             capture::discard(db.id, tx);
-            return Err(format!("entry {index} of {}: {e}", c.database));
-        }
+            // A passed entry meets only local transactions that cannot commit
+            // (their snapshot is older): whichever of them holds a row it
+            // writes, as an uncommitted version or a unique value, is the
+            // obstacle, and loses.
+            let retryable = e.contains("[retryable]")
+                || e.contains("could not serialize")
+                || e.contains("40001")
+                || e.contains("40P01")
+                || (foreign_keys.is_some() && (e.contains("duplicate key") || e.contains("being written by another transaction")));
+            if !retryable || attempt >= attempts {
+                return Err(format!("entry {index} of {}: {e}", c.database));
+            }
+            if attempt % 100 == 1 {
+                log::debug!("certified: entry {index} met a local writer ({e}); dooming it and retrying (attempt {attempt})");
+            }
+            if foreign_keys.is_some()
+                && let Some(blocker) = blocking_transaction(&e)
+                && blocker != tx
+            {
+                super::certified::doom_transaction(&db, blocker);
+            }
+            if let Some(keys) = &foreign_keys {
+                let tables: Vec<&str> = c
+                    .ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } => Some(table.as_str()),
+                        Op::Ddl { .. } => None,
+                    })
+                    .collect();
+                let schema_change = c.ops.iter().any(|op| matches!(op, Op::Ddl { .. }));
+                super::certified::doom_conflicting(&db, keys, if schema_change { None } else { Some(&tables) });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        };
+        let _ = tx;
+        owner.release();
         self.applied.insert(c.database.clone(), index);
+        log::debug!("certified: entry {index} of {} written", c.database);
         Ok(())
     }
 }
@@ -365,7 +499,15 @@ impl ShardMachine {
 impl StateMachine for ShardMachine {
     fn apply(&mut self, index: Index, command: &[u8]) -> Result<(), String> {
         let c = capture::decode(command)?;
-        run_block(self.apply_command(index, c))
+        let certified = c.cert.is_some();
+        run_block(self.apply_command(index, c))?;
+        // Only now, with the entry's rows committed here (or, for this
+        // node's own, held back by `visible_through` until its commit): a
+        // snapshot noted from here on has seen it.
+        if certified {
+            super::certified::set_applied(index);
+        }
+        Ok(())
     }
 
     fn snapshot(&mut self) -> Result<Vec<u8>, String> {

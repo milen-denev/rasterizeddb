@@ -107,6 +107,19 @@ pub fn readiness(catalog: &DatabaseCatalog) -> Vec<String> {
             }
         }
     }
+    // Certified replication: a halted replica, or one with no leader to
+    // order its commits, cannot take a write.
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::certified::enabled()
+        && let Some((group, _)) = crate::core::shard::raft_apply::group()
+    {
+        let st = group.status();
+        if let Some(why) = st.halted {
+            problems.push(format!("certified replication halted: {why}"));
+        } else if st.leader.is_none() {
+            problems.push("certified replication: no Raft leader known; commits wait for an election".to_string());
+        }
+    }
     problems
 }
 
@@ -205,6 +218,26 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
     if !repl_rows.is_empty() {
         family(&mut out, "rdb_replication_max_lag_records", "gauge", "records the furthest-behind peer has yet to take");
         out.push_str(&repl_rows);
+    }
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::certified::enabled() {
+        use crate::core::shard::certified::{DOOMS, FAILED, PASSED};
+        use std::sync::atomic::Ordering::Relaxed;
+        family(&mut out, "rdb_certified_passed_total", "counter", "this node's commits that passed certification");
+        let _ = writeln!(out, "rdb_certified_passed_total {}", PASSED.load(Relaxed));
+        family(&mut out, "rdb_certified_failed_total", "counter", "this node's commits that failed certification (40001)");
+        let _ = writeln!(out, "rdb_certified_failed_total {}", FAILED.load(Relaxed));
+        family(&mut out, "rdb_certified_doomed_total", "counter", "local transactions aborted for a foreign write to the same rows");
+        let _ = writeln!(out, "rdb_certified_doomed_total {}", DOOMS.load(Relaxed));
+        family(&mut out, "rdb_certified_applied_index", "gauge", "the replication log index applied here");
+        let _ = writeln!(out, "rdb_certified_applied_index {}", crate::core::shard::certified::applied());
+        if let Some((group, _)) = crate::core::shard::raft_apply::group() {
+            let st = group.status();
+            family(&mut out, "rdb_certified_commit_index", "gauge", "the replication log index committed by a majority");
+            let _ = writeln!(out, "rdb_certified_commit_index {}", st.committed);
+            family(&mut out, "rdb_certified_halted", "gauge", "1 when this node's replica halted");
+            let _ = writeln!(out, "rdb_certified_halted {}", st.halted.is_some() as u8);
+        }
     }
     out
 }

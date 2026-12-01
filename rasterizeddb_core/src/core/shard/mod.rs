@@ -15,6 +15,10 @@ pub mod reference;
 #[cfg(feature = "sharding_raft")]
 pub mod capture;
 #[cfg(feature = "sharding_raft")]
+pub mod certified;
+#[cfg(feature = "sharding_raft")]
+pub mod certify;
+#[cfg(feature = "sharding_raft")]
 pub mod raft_apply;
 #[cfg(feature = "sharding_raft")]
 pub mod raft_group;

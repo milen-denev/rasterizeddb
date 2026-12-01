@@ -84,6 +84,22 @@ pub const PROFILES: &[Profile] = &[
         ],
     },
     Profile {
+        name: "multi-primary",
+        title: "Multi-primary (certified)",
+        summary: "Every node of a Raft cluster takes writes, and none can silently diverge: a transaction \
+                  that overlaps one committed concurrently on another node fails with 40001 before its \
+                  client hears it committed. Needs --raft-id, --raft-listen, --raft-peer and certificates.",
+        tradeoff: "Every commit waits for a round trip to the Raft leader and a majority; concurrent writers \
+                   of the same rows retry on 40001; only tables with a primary key or unique column can be \
+                   written; sequences hand out interleaved values per node (gaps, never duplicates).",
+        settings: &[
+            hard("raft-mode", "certified", "the Raft group orders every commit and certifies it on every node"),
+            hard("synchronous-commit", "on", "a certified commit is also on this node's disk"),
+            s("statement-timeout-ms", "30000", "a runaway statement cannot hold rows others are waiting to certify"),
+            s("idle-in-transaction-session-timeout", "60000", "an abandoned transaction does not hold rows a foreign write needs"),
+        ],
+    },
+    Profile {
         name: "throughput",
         title: "Throughput",
         summary: "The most writes per second a node can take, for data that can be rebuilt or replayed \

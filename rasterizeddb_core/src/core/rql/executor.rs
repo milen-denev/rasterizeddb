@@ -23239,6 +23239,11 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
         return strip_conflict_marker(response);
     }
 
+    if database.certified_doomed(tx) {
+        crate::core::mvcc::owner::outlive(tx);
+        database.abort_transaction(tx);
+        return ddl_error("40001: could not serialize access: a transaction committed on another node wrote the same rows; retry");
+    }
     if !wrote {
         // Nothing durable refers to this transaction, so there is nothing to
         // make durable. The outcome bits stay in memory and are folded into the
@@ -23456,6 +23461,17 @@ pub(crate) async fn insert_loaded_row(
 
 #[inline]
 fn note_write(database: &Arc<Database>, tx: TxId, depth: usize, sql: &str, table: Option<&str>) {
+    // A write that is this node's alone (its first-start catalogues, a
+    // sequence's reservation): certified replication's capture, which runs
+    // at the storage layer and may be on another task, drops what the
+    // statement captured. The scopes are seen here, at statement level.
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::capture::active()
+        && (crate::core::shard::certified::is_uncaptured() || crate::replication::Replication::is_local_only())
+    {
+        crate::core::shard::capture::drop_ops(database.id, tx);
+        return;
+    }
     if table.is_some_and(|t| t == crate::core::rql::privileges::ACL_TABLE) {
         crate::core::rql::privileges::note_catalogue_write(database.id, tx);
     }
@@ -23470,6 +23486,10 @@ fn note_write(database: &Arc<Database>, tx: TxId, depth: usize, sql: &str, table
                 tx,
                 crate::core::shard::capture::Op::Ddl { sql: sql.to_string() },
             );
+            // A schema change stamps no row, so nothing marked the
+            // transaction as writing, and its commit took the read-only
+            // path, which proposes nothing: the change stayed on this node.
+            database.transactions.mark_wrote(tx);
         }
     }
 }
@@ -24133,7 +24153,7 @@ async fn insert_row_resolved(
             // this point a JSON rewrite has already happened and its
             // generated identifiers are literals in the text, so a
             // replica writes the same values rather than new ones.
-            note_write(&database, tx, depth, &row_data.statement_text(), Some(table_name));
+            note_write(&database, tx, depth, &row_data.statement_text_ref(), Some(table_name));
             if let Some(row) = returned_row {
                 // JSON columns still hold the reference the rewrite put
                 // there; the builder hydrates them into documents.
