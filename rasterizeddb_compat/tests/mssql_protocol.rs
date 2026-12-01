@@ -3432,3 +3432,16 @@ async fn tiberius_legacy_datetime_parameter_equals_its_stored_value() {
     let after = c.query("SELECT id FROM ed_dt WHERE at > @P1", &[&p]).await.unwrap().into_first_result().await.unwrap();
     assert_eq!(int(&after), [2]);
 }
+
+/// Liquibase's SQL Server column snapshot (Keycloak) reads sys.columns'
+/// feature flags; `is_filestream` was "does not exist".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_sys_columns_feature_flags() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_sc (id int PRIMARY KEY, n nvarchar(20))").await.unwrap();
+    let r = batch(&mut c, "SELECT c.name, CAST(c.is_filestream AS int), CAST(c.is_sparse AS int), c.generated_always_type, c.collation_name FROM sys.columns c WHERE c.object_id = OBJECT_ID('ed_sc') ORDER BY c.column_id").await.unwrap();
+    assert_eq!(r[0].len(), 2);
+    assert_eq!(r[0][1].get::<&str, _>(4), Some("Latin1_General_BIN2"));
+    assert_eq!(r[0][0].get::<&str, _>(4), None);
+}

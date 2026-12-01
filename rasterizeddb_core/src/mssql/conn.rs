@@ -2479,6 +2479,11 @@ impl Session {
                 if let Some(p) = params {
                     p.used.lock().clear();
                 }
+                // The statement itself, for the error log: the batch's text
+                // named another statement of it (ed: a failure logged against
+                // the next one).
+                self.current_text.clear();
+                self.current_text.push_str(text);
                 let translated =
                     translate::translate(text, tokens.to_vec(), &Scope { s: self, params });
                 match &translated {
