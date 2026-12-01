@@ -1653,3 +1653,24 @@ async fn mysql_drop_primary_key() {
         .unwrap();
     assert_eq!(keys, ["c", "b"]);
 }
+
+/// Nextcloud's systemtag cleanup: a varchar column compared with a number
+/// and joined to a bigint column, compared as numbers as MySQL does ('x' is
+/// 0). Both were "operator does not exist".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_string_column_compared_with_a_number() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_sm (objectid VARCHAR(64), objecttype VARCHAR(64))").await.unwrap();
+    c.execute("CREATE TABLE ed_fc (fileid BIGINT PRIMARY KEY)").await.unwrap();
+    c.execute("INSERT INTO ed_sm VALUES ('1','files'),('2','files'),('x','files')").await.unwrap();
+    c.execute("INSERT INTO ed_fc VALUES (1)").await.unwrap();
+    let one: Vec<String> = sqlx::query_scalar("SELECT objectid FROM ed_sm WHERE objectid = 1").fetch_all(&mut c).await.unwrap();
+    assert_eq!(one, ["1"]);
+    let orphans: Vec<String> = sqlx::query_scalar("SELECT t1.objectid FROM ed_sm t1 LEFT JOIN ed_fc t2 ON t1.objectid = t2.fileid WHERE (objecttype = 'files') AND (t2.fileid IS NULL) GROUP BY t1.objectid ORDER BY 1")
+        .fetch_all(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(orphans, ["2", "x"]);
+}

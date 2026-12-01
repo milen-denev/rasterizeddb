@@ -3926,6 +3926,115 @@ fn having_as_filter(tokens: Vec<Token>) -> Vec<Token> {
     out
 }
 
+/// A string column compared with a number, or with a numeric column, as
+/// MySQL compares them: as numbers, the string read as its leading number
+/// (`rdb_mysql_number`). Nextcloud's systemtag cleanup joins
+/// `t1.objectid = t2.fileid` (varchar and bigint) and other statements
+/// compare `objectid = 1`; both were "operator does not exist: character
+/// varying = bigint". The columns are found by the relations the statement
+/// names (`FROM`, `JOIN`, `UPDATE`), by qualifier or, unqualified, in the one
+/// relation that has the name.
+fn string_number_comparisons(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
+    use crate::core::db_type::DbType;
+    const COMPARE: [&str; 7] = ["=", "<>", "!=", "<", ">", "<=", ">="];
+    if !tokens.iter().any(|t| COMPARE.iter().any(|c| t.is_op(c))) {
+        return tokens;
+    }
+    // label -> table, from every FROM / JOIN / UPDATE item.
+    let mut relations: Vec<(String, String)> = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        if !(t.is_word("FROM") || t.is_word("JOIN") || t.is_word("UPDATE") || t.is_op(",")) {
+            continue;
+        }
+        let Some((table, after)) = table_name_at(&tokens, i + 1) else { continue };
+        if env.database().schema_view(&table).is_none() {
+            continue;
+        }
+        let mut a = after;
+        if tokens.get(a).is_some_and(|t| t.is_word("AS")) {
+            a += 1;
+        }
+        let label = tokens
+            .get(a)
+            .and_then(|t| t.ident())
+            .filter(|w| !["WHERE", "ON", "JOIN", "LEFT", "RIGHT", "INNER", "CROSS", "SET", "GROUP", "ORDER", "LIMIT", "USING", "STRAIGHT_JOIN", "NATURAL", "HAVING", "UNION", "FOR"].iter().any(|k| w.eq_ignore_ascii_case(k)))
+            .map(str::to_lowercase)
+            .unwrap_or_else(|| table.clone());
+        relations.push((label, table));
+    }
+    if relations.is_empty() {
+        return tokens;
+    }
+    let type_in = |table: &str, column: &str| -> Option<DbType> {
+        let view = env.database().schema_view(table)?;
+        let schema = view.schema();
+        schema
+            .fields
+            .iter()
+            .find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))
+            .map(|f| f.db_type.clone())
+    };
+    // The column a reference at `i` names, its type, and its token span.
+    let column_at = |i: usize| -> Option<(DbType, usize, usize)> {
+        let first = tokens.get(i)?.ident()?;
+        if tokens.get(i + 1).is_some_and(|d| d.is_op(".")) {
+            let column = tokens.get(i + 2)?.ident()?;
+            let table = relations.iter().find(|(l, _)| l.eq_ignore_ascii_case(first)).map(|(_, t)| t)?;
+            return Some((type_in(table, column)?, i, i + 3));
+        }
+        if i > 0 && tokens[i - 1].is_op(".") {
+            return None;
+        }
+        let mut found = relations.iter().filter_map(|(_, t)| type_in(t, first));
+        let ty = found.next()?;
+        found.next().is_none().then_some((ty, i, i + 1))
+    };
+    let is_text = |t: &DbType| matches!(t, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_));
+    let is_number = |t: &DbType| {
+        matches!(t, DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64 | DbType::F32 | DbType::F64 | DbType::DECIMAL)
+    };
+    // Spans of text columns to wrap.
+    let mut wrap_spans: Vec<(usize, usize)> = Vec::new();
+    for (k, t) in tokens.iter().enumerate() {
+        if !COMPARE.iter().any(|c| t.is_op(c)) || k == 0 {
+            continue;
+        }
+        // The operand on the left: a column ending at k.
+        let left = (k.saturating_sub(3)..k).rev().find_map(|start| column_at(start).filter(|(_, _, end)| *end == k));
+        let right_number = tokens.get(k + 1).is_some_and(|n| matches!(n.tok, Tok::Num(_)))
+            && !tokens.get(k + 2).is_some_and(|n| n.is_op(".") || n.is_op("("));
+        let right = column_at(k + 1);
+        let left_number = matches!(tokens[k - 1].tok, Tok::Num(_)) && !(k >= 2 && tokens[k - 2].is_op("."));
+        match (&left, &right) {
+            (Some((lt, ls, le)), _) if is_text(lt) && right_number => wrap_spans.push((*ls, *le)),
+            (Some((lt, ls, le)), Some((rt, _, _))) if is_text(lt) && is_number(rt) => wrap_spans.push((*ls, *le)),
+            (Some((lt, _, _)), Some((rt, rs, re))) if is_number(lt) && is_text(rt) => wrap_spans.push((*rs, *re)),
+            (None, Some((rt, rs, re))) if is_text(rt) && left_number => wrap_spans.push((*rs, *re)),
+            _ => {}
+        }
+    }
+    if wrap_spans.is_empty() {
+        return tokens;
+    }
+    let mut out = Vec::with_capacity(tokens.len() + wrap_spans.len() * 2);
+    for (i, t) in tokens.into_iter().enumerate() {
+        if wrap_spans.iter().any(|(s, _)| *s == i) {
+            let mut open = Token::raw("rdb_mysql_number(");
+            open.space = t.space;
+            out.push(open);
+            let mut t = t;
+            t.space = false;
+            out.push(t);
+        } else {
+            out.push(t);
+        }
+        if wrap_spans.iter().any(|(_, e)| *e == i + 1) {
+            out.push(Token::raw(")"));
+        }
+    }
+    out
+}
+
 /// `SELECT COUNT(*) FROM … ORDER BY …` with no GROUP BY: one row in MySQL,
 /// whose ORDER BY sorts nothing and may name any column (WordPress's
 /// `wp comment list --format=count`). The ORDER BY is dropped; it was "ORDER
@@ -4425,6 +4534,7 @@ pub(crate) fn translate(
     let tokens = aggregate_order_dropped(tokens);
     let tokens = with_mysql_table_columns(tokens);
     let tokens = with_mysql_catalog_views(tokens, env);
+    let tokens = string_number_comparisons(tokens, env);
     let tokens = signed_numbers(tokens);
     let params = tokens
         .iter()
