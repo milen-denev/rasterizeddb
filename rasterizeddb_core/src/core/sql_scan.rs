@@ -3659,6 +3659,63 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
     Some(text)
 }
 
+/// A select item's alias written without `AS` after an expression that ends
+/// in `)`, `]`, a number or a string (`v + 1 n`, `v > 0 applied`, `count(*)
+/// total`), as `… AS n`: PostgreSQL's bare label. Read as part of the
+/// expression it was "Column 'v + 1 n' not found". Only the outermost
+/// SELECT's list, and never a reserved word (`… END`, `… IS NULL`). `None`
+/// when nothing changed.
+pub(crate) fn bare_select_aliases(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let t = sql.trim_start();
+    if !t.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+        return None;
+    }
+    let lead = sql.len() - t.len();
+    let list_start = lead + 6;
+    let list_end = find_keyword(sql, "FROM", list_start).unwrap_or_else(|| {
+        ["WHERE", "GROUP", "ORDER", "LIMIT", "UNION", "INTO"]
+            .iter()
+            .filter_map(|k| find_keyword(sql, k, list_start))
+            .min()
+            .unwrap_or(sql.len())
+    });
+    let list = &sql[list_start..list_end];
+    const RESERVED: &[&str] = &[
+        "END", "NULL", "TRUE", "FALSE", "ASC", "DESC", "AND", "OR", "NOT", "IS", "IN", "LIKE", "ILIKE", "BETWEEN",
+        "THEN", "ELSE", "WHEN", "AS", "FROM", "DISTINCT", "ALL", "UNKNOWN", "COLLATE", "ESCAPE", "OVER", "FILTER",
+        "WITHIN", "ZONE", "DAY", "HOUR", "MINUTE", "SECOND", "MONTH", "YEAR", "INTO", "ROWS", "ONLY", "SIMILAR",
+        "ISNULL", "NOTNULL", "SYMMETRIC", "PRECEDING", "FOLLOWING", "ROW", "CURRENT", "UNBOUNDED",
+    ];
+    let mut changed = false;
+    let mut out_items = Vec::new();
+    for item in crate::core::rql::join::split_top_level_commas(list) {
+        let trimmed = item.trim_end();
+        let word_start = trimmed
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(0, |p| p + 1);
+        let word = &trimmed[word_start..];
+        let before = trimmed[..word_start].trim_end();
+        let plain = !word.is_empty()
+            && word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && !RESERVED.iter().any(|r| word.eq_ignore_ascii_case(r));
+        let gap = word_start > 0 && trimmed[..word_start].ends_with(|c: char| c.is_whitespace());
+        let ends_expression = before.ends_with([')', ']', '\'']) || before.ends_with(|c: char| c.is_ascii_digit());
+        // `1e5`, `x::int4`: a number's own letters, and not after `::`.
+        let number_tail = before.ends_with(|c: char| c.is_ascii_digit()) && before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_')).next().is_some_and(|w| w.chars().any(|c| c.is_ascii_alphabetic()));
+        if plain && gap && ends_expression && !number_tail && !before.is_empty() {
+            changed = true;
+            out_items.push(format!("{} AS {}", before, word));
+        } else {
+            out_items.push(item.to_string());
+        }
+    }
+    if !changed {
+        return None;
+    }
+    Some(format!("{} {} {}", &sql[..list_start], out_items.iter().map(|i| i.trim()).collect::<Vec<_>>().join(", "), &sql[list_end..]).trim_end().to_string())
+}
+
 /// `pg_index`'s `int2vector` and `oidvector` columns (`indkey`, `indclass`,
 /// `indoption`, `indcollation`) subscripted from 0, as PostgreSQL's are:
 /// `indkey[0]` is the first key column. Stored as arrays, which count from
@@ -4494,6 +4551,25 @@ mod tests {
         assert!(reads_outer_labels("SELECT id FROM ua3 WHERE ua3.user_id = u.id ORDER BY ua3.created DESC LIMIT 1"));
         assert!(!reads_outer_labels("SELECT oid FROM pg_class WHERE relname = 'pg_class'"));
         assert!(!reads_outer_labels("SELECT c.oid FROM pg_catalog.pg_class c WHERE c.relname = 'x'"));
+    }
+
+    #[test]
+    fn a_bare_alias_after_an_expression() {
+        use super::bare_select_aliases;
+        assert_eq!(bare_select_aliases("select id, v > 0 applied from la order by id").as_deref(), Some("select id, v > 0 AS applied from la order by id"));
+        assert_eq!(bare_select_aliases("select 1 > 0 x").as_deref(), Some("select 1 > 0 AS x"));
+        assert_eq!(bare_select_aliases("SELECT count(*) total, max(x) FROM t").as_deref(), Some("SELECT count(*) AS total, max(x) FROM t"));
+        for kept in [
+            "SELECT a b FROM t",
+            "SELECT CASE WHEN a THEN 1 ELSE 2 END FROM t",
+            "SELECT a IS NULL FROM t",
+            "SELECT x AT TIME ZONE 'UTC' FROM t",
+            "SELECT 1e5 FROM t",
+            "SELECT count(*) OVER w FROM t",
+            "SELECT interval '1' day FROM t",
+        ] {
+            assert_eq!(bare_select_aliases(kept), None, "{kept}");
+        }
     }
 
 

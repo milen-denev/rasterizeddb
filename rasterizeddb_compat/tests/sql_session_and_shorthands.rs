@@ -945,3 +945,17 @@ async fn a_correlated_join_condition_naming_an_unaliased_catalog_view() {
         ["id", "p"]
     );
 }
+
+/// PostgreSQL's bare label: an alias without AS after an expression. It was
+/// "Column 'v > 0 applied' not found".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_alias_after_an_expression() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE la (id int, v int); INSERT INTO la VALUES (1, 5), (2, 0)").await;
+    assert_eq!(rows(&c, "select id, v > 0 applied from la order by id").await, ["1|t", "2|f"]);
+    assert_eq!(rows(&c, "select id, v + 1 n from la order by n").await, ["2|1", "1|6"]);
+    assert_eq!(rows(&c, "select 1 > 0 x").await, ["t"]);
+    let st = c.prepare("select id, v + 1 n from la where id = $1").await.unwrap();
+    assert_eq!(st.columns().iter().map(|c| c.name()).collect::<Vec<_>>(), ["id", "n"]);
+}
