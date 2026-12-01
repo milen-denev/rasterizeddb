@@ -3462,7 +3462,11 @@ pub(crate) fn scalar_subqueries_in_join_conditions(sql: &str) -> Option<String> 
                 continue;
             }
             if bytes[i] == b'(' && cond[i + 1..].trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
-                let compared = cond[..i].trim_end().ends_with(|c: char| matches!(c, '=' | '<' | '>'));
+                // `=`, `<`, `>` (MySQL's `<=>` among them) and `IS [NOT]
+                // DISTINCT FROM`, the null-safe comparison.
+                let head = cond[..i].trim_end();
+                let compared = head.ends_with(|c: char| matches!(c, '=' | '<' | '>'))
+                    || head.len() >= 13 && head[head.len() - 13..].eq_ignore_ascii_case("DISTINCT FROM");
                 let Some(close) = matching_close(&cond, i) else { break };
                 // Only a correlated one: an uncorrelated subquery is answered
                 // once and substituted, typed as its column (as a lateral

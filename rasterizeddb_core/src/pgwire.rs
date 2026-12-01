@@ -4733,7 +4733,16 @@ fn explicit_collations(database: &Database, sql: &str) -> Result<Option<String>,
             fields.iter().any(|f| !f.is_deleted && !crate::core::rql::collation::of(&f.name, fields).is_binary())
         })
     });
-    const AGGREGATES: &[&str] = &["MIN", "MAX", "COUNT", "SUM", "AVG", "STRING_AGG", "ARRAY_AGG", "GROUP_CONCAT"];
+    // A window's `OVER (…)` sorts and partitions under it as an aggregate
+    // compares under it: never a plain projection.
+    const AGGREGATES: &[&str] = &["MIN", "MAX", "COUNT", "SUM", "AVG", "STRING_AGG", "ARRAY_AGG", "GROUP_CONCAT", "OVER"];
+    // A view's column keeps what its definition says: its COLLATE is no
+    // projection to drop (the comparisons over the view would then run
+    // without it).
+    let defines_a_view = {
+        let head = sql.trim_start().to_ascii_uppercase();
+        head.starts_with("CREATE") && crate::core::rql::join::find_keyword(&head, "VIEW", 0).is_some_and(|v| v < 40)
+    };
     const CLAUSES: &[&str] = &["SELECT", "FROM", "WHERE", "ON", "GROUP", "HAVING", "ORDER", "SET", "RETURNING", "USING", "JOIN"];
     let mut out = String::with_capacity(sql.len());
     let mut copied = 0usize;
@@ -4847,12 +4856,33 @@ fn explicit_collations(database: &Database, sql: &str) -> Result<Option<String>,
             }
             k += 1;
         }
+        // On a bare projected item (`v COLLATE x AS g`, `v COLLATE x,`):
+        // the same value under any collation. Inside an expression (`CASE
+        // WHEN v COLLATE x < 'B'`) it decides a comparison.
+        let projects_a_column = {
+            let after = sql[end..].trim_start();
+            let next_ends_item = after.is_empty()
+                || after.starts_with(',')
+                || after.starts_with(')')
+                || ["AS ", "FROM "].iter().any(|w| after.get(..w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w)));
+            let before = sql[..i].trim_end();
+            let item_start = before
+                .rfind(|c: char| c == ',' || c == '(')
+                .map_or_else(|| before.rfind(char::is_whitespace).map_or(0, |p| p + 1), |p| p + 1);
+            let operand = before[item_start..].trim();
+            let operand = operand
+                .get(..8)
+                .filter(|w| w.eq_ignore_ascii_case("DISTINCT"))
+                .map_or(operand, |_| operand[8..].trim());
+            let operand = operand.strip_prefix("SELECT").map_or(operand, str::trim);
+            next_ends_item && crate::core::rql::window_join::is_bare_reference(operand.trim_matches('"'))
+        };
         let drop_it = match clause {
             // `collate_rewrite` answers it over a case-insensitive column;
             // over others the bytes already decide, and it goes.
             "WHERE" if case_insensitive => None,
             "WHERE" => Some(true),
-            "SELECT" if !in_aggregate && !distinct && !grouped && scope == 0 => Some(true),
+            "SELECT" if !in_aggregate && !distinct && !grouped && scope == 0 && projects_a_column && !defines_a_view => Some(true),
             _ if marker == CASE_SENSITIVE_NAME => Some(false),
             _ if case_insensitive => Some(false),
             _ => Some(true),
@@ -4885,6 +4915,72 @@ fn explicit_collations(database: &Database, sql: &str) -> Result<Option<String>,
     }
     out.push_str(&sql[copied..]);
     Ok(Some(out))
+}
+
+/// `sql` with each relation position (after `FROM`, `JOIN`, or a `FROM`
+/// list's comma) naming `name` written as `scratch`, `name` kept as its
+/// alias where it had none.
+fn relation_named_as(sql: &str, name: &str, scratch: &str) -> String {
+    let bytes = sql.as_bytes();
+    let word_at = |at: usize, w: &str| {
+        sql.get(at..at + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w))
+            && (at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_'))
+            && !bytes.get(at + w.len()).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    };
+    const NOT_ALIAS: &[&str] = &[
+        "WHERE", "JOIN", "LEFT", "RIGHT", "INNER", "FULL", "CROSS", "ON", "GROUP", "ORDER", "LIMIT", "HAVING", "UNION",
+        "INTERSECT", "EXCEPT", "OFFSET", "FOR", "WINDOW", "USING", "NATURAL",
+    ];
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut copied = 0usize;
+    let mut in_from = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            if bytes[i] != b'"' {
+                i = end.max(i + 1);
+                continue;
+            }
+        }
+        let after_keyword = ["FROM", "JOIN"].iter().find(|k| word_at(i, k)).map(|k| i + k.len());
+        let after_comma = (in_from && bytes[i] == b',').then_some(i + 1);
+        if let Some(next) = after_keyword.or(after_comma) {
+            if after_keyword.is_some() {
+                in_from = true;
+            }
+            let at = next + (sql[next..].len() - sql[next..].trim_start().len());
+            let quoted = sql[at..].starts_with('"');
+            let len = if quoted {
+                crate::core::sql_scan::quoted_end(bytes, at, b'"') - at
+            } else {
+                sql[at..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(sql.len() - at)
+            };
+            let written = crate::core::sql_scan::bare_name(&sql[at..at + len]);
+            if len > 0 && written.eq_ignore_ascii_case(name) && !sql[at + len..].starts_with('.') {
+                // Aliased already (`t2 x`, `t2 AS x`): the name alone goes.
+                let rest = sql[at + len..].trim_start();
+                let next_word: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                let aliased = !next_word.is_empty() && !NOT_ALIAS.iter().any(|w| w.eq_ignore_ascii_case(&next_word));
+                out.push_str(&sql[copied..at]);
+                if aliased {
+                    out.push_str(scratch);
+                } else {
+                    out.push_str(&format!("{scratch} {}", &sql[at..at + len]));
+                }
+                copied = at + len;
+                i = at + len;
+                continue;
+            }
+            i = next;
+            continue;
+        }
+        if matches!(bytes[i], b'(' | b')') || ["WHERE", "GROUP", "ORDER", "ON", "LIMIT", "HAVING"].iter().any(|k| word_at(i, k)) {
+            in_from = false;
+        }
+        i += 1;
+    }
+    out.push_str(&sql[copied..]);
+    out
 }
 
 /// `query`, a `WITH` with at least one data-modifying CTE, with each such
@@ -6051,7 +6147,19 @@ pub(crate) async fn describe_query(
     // accumulated in order so a later CTE may read an earlier one, which is
     // the order `WITH a AS (…), b AS (… FROM a)` is written in.
     if let Ok(Some((defs, outer))) = crate::core::rql::cte::split_with(stmt) {
-        let relations = Box::pin(cte_relations(database, &defs)).await?;
+        let mut relations = Box::pin(cte_relations(database, &defs)).await?;
+        // A CTE named like a real table (`WITH t2 AS (…) SELECT * FROM
+        // t2`): the outer statement reads it under a name of its own, its
+        // name kept as the alias, or it was described as the table (its
+        // columns' names, or nothing while rows came).
+        let mut outer = outer;
+        for (k, (name, _)) in relations.iter_mut().enumerate() {
+            if database.schema_view(name).is_some() || database.views.contains(name) {
+                let scratch = format!("__described_cte_{k}");
+                outer = relation_named_as(&outer, name, &scratch);
+                *name = scratch;
+            }
+        }
         if let Some((fields, true)) = Box::pin(describe_resolved(database, &outer, &relations)).await? {
             return Ok(Some((widen_union_fields(database, &outer, &relations, fields).await?, true)));
         }

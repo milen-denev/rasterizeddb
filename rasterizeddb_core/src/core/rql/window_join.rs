@@ -238,7 +238,52 @@ fn window_terms(text: &str, refs: &mut Vec<String>) -> Option<String> {
             return None;
         }
         let close = matching_paren(text, open)?;
-        out.push_str(&text[copied..open + 1]);
+        // The window function's own argument, when it is an expression
+        // (`SUM(CASE WHEN c.status = 'running' THEN 1 ELSE 0 END) OVER
+        // (PARTITION BY c.job)`, n8n's scheduler): computed by the inner
+        // query as a column too, as a term of the specification is. The
+        // scan's windows read a column; it was "Column 'CASE WHEN …' not
+        // found".
+        let call_close = text[..at].trim_end().len().checked_sub(1).filter(|&c| text.as_bytes()[c] == b')');
+        let call_open = call_close.and_then(|c| {
+            let bytes = text.as_bytes();
+            let mut depth = 0i32;
+            (copied..=c).rev().find(|&k| {
+                match bytes[k] {
+                    b')' => depth += 1,
+                    b'(' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            })
+        });
+        // `… FILTER (WHERE …) OVER`: that parenthesis is the filter's, not
+        // the call's.
+        let after_filter = call_open.is_some_and(|o| {
+            let before = text[..o].trim_end();
+            before.len() >= 6 && before[before.len() - 6..].eq_ignore_ascii_case("FILTER")
+        });
+        let lifted = match (call_open, call_close) {
+            (Some(o), Some(c)) if o < c && !after_filter => {
+                let argument = text[o + 1..c].trim();
+                let plain = argument.is_empty()
+                    || argument == "*"
+                    || is_bare_reference(argument)
+                    || argument.get(..9).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT "))
+                    || crate::core::sql_scan::split_top_level(argument, b',').len() > 1;
+                (!plain).then(|| (o, c, argument.to_string()))
+            }
+            _ => None,
+        };
+        match lifted {
+            Some((o, c, argument)) => {
+                let at_slot = slot(refs, argument);
+                out.push_str(&text[copied..o + 1]);
+                out.push_str(&format!("__w{at_slot}"));
+                out.push_str(&text[c..open + 1]);
+            }
+            None => out.push_str(&text[copied..open + 1]),
+        }
         out.push_str(&window_spec(&text[open + 1..close], refs)?);
         copied = close;
         from = close;

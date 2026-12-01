@@ -550,6 +550,7 @@ fn parse_update_row(
 
     // Every qualifier names the target or its alias; one naming no relation
     // was dropped, so `SET v = 5 WHERE nosuch.id = 2` updated t's row 2.
+    let mut own_qualifiers: Vec<String> = Vec::new();
     {
         let words: Vec<&str> = before_set.split_whitespace().collect();
         let mut allowed = crate::core::sql_scan::relation_qualifiers(table_name, None);
@@ -564,6 +565,7 @@ fn parse_update_row(
                 return None;
             }
         }
+        own_qualifiers = allowed.clone();
         let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
         for text in [set_clause, where_clause] {
             if let Some(q) = crate::core::sql_scan::unknown_qualifier(text, &allowed) {
@@ -598,7 +600,17 @@ fn parse_update_row(
 
         let mut kv = assignment.splitn(2, '=');
         let key = kv.next()?.trim().trim_matches('"');
-        let value = kv.next()?.trim();
+        // The UPDATE's own qualifier taken off the value (`SET "Lim" =
+        // j."Lim"` under `UPDATE t j`, n8n's job-row bump): left on, a quoted
+        // column under it was no name the tests below know, and it was
+        // stored as the text `j."Lim"`.
+        let unqualified;
+        let value = {
+            let raw = kv.next()?.trim();
+            let qualifiers: Vec<&str> = own_qualifiers.iter().map(String::as_str).collect();
+            unqualified = crate::core::sql_scan::strip_qualifiers(raw, &qualifiers);
+            unqualified.trim()
+        };
         if key.is_empty() {
             return None;
         }
