@@ -190,6 +190,28 @@ struct Args {
     #[arg(long = "statement-timeout-ms", value_name = "MS")]
     statement_timeout_ms: Option<u64>,
 
+    /// Named sets of defaults, comma-separated (default: none):
+    /// mission-critical, high-availability, throughput, analytics, hosted,
+    /// development. `--list-profiles` says what each sets and why
+    /// (docs/profiles.md). A flag given explicitly keeps its value, except
+    /// against a setting the profile requires, which refuses to start; two
+    /// profiles that disagree on a setting refuse to combine.
+    #[arg(long = "profile", value_name = "NAME")]
+    profile: Option<String>,
+
+    /// Shorthand for `--profile mission-critical`.
+    #[arg(long = "mission-critical", default_value_t = false)]
+    mission_critical: bool,
+
+    /// Print every profile, what it sets and why, and exit. With `--json`,
+    /// as JSON (what the hosted portal reads).
+    #[arg(long = "list-profiles", default_value_t = false)]
+    list_profiles: bool,
+
+    /// With `--list-profiles`: JSON instead of text.
+    #[arg(long = "json", default_value_t = false, requires = "list_profiles")]
+    json: bool,
+
     /// Serve `/livez`, `/readyz` and `/metrics` (Prometheus) over HTTP at
     /// this address (default: off). `/readyz` answers 503 while a log is
     /// poisoned or, under strict replication, too few peers stream. No
@@ -1512,6 +1534,120 @@ fn socket_permissions(args: &Args) -> (u32, Option<u32>) {
     (mode, group)
 }
 
+/// `--profile` / `--mission-critical` (`rasterizeddb_core::profiles`): fills
+/// every setting the profiles name that no flag or saved setting gave,
+/// refuses a combination that disagrees and an explicit flag that contradicts
+/// a required setting, and says what it did.
+fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
+    use rasterizeddb_core::profiles;
+    let mut names: Vec<String> = args
+        .profile
+        .as_deref()
+        .map(|p| p.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect())
+        .unwrap_or_default();
+    names.retain(|n| !matches!(n.to_ascii_lowercase().as_str(), "default" | "none"));
+    if args.mission_critical && !names.iter().any(|n| profiles::find(n).is_some_and(|p| p.name == "mission-critical")) {
+        names.push("mission-critical".to_string());
+    }
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let settings = profiles::combine(&refs)?;
+    let mut active: Vec<&'static str> = Vec::new();
+    for (p, _) in &settings {
+        if !active.contains(&p.name) {
+            active.push(p.name);
+        }
+    }
+
+    let on = |v: &str| matches!(v, "on" | "true");
+    let mut filled = Vec::new();
+    for (profile, setting) in &settings {
+        let (flag, value) = (setting.flag, setting.value);
+        // What the flag holds now: `None` when nothing gave it.
+        let current: Option<String> = match flag {
+            "synchronous-commit" => args
+                .synchronous_commit
+                .as_deref()
+                .map(|v| if rasterizeddb_core::parse_synchronous_commit(v) == Some(false) { "off" } else { "on" }.to_string()),
+            "wal-truncate-damaged" => args.wal_truncate_damaged.then(|| "on".to_string()),
+            "replication-strict" => args.replication_strict.then(|| "on".to_string()),
+            "replication-mode" => args.replication_mode.clone(),
+            "replication-ack-timeout-ms" => args.replication_ack_timeout_ms.map(|v| v.to_string()),
+            "statement-timeout-ms" => args.statement_timeout_ms.map(|v| v.to_string()),
+            "idle-in-transaction-session-timeout" => (!args.idle_in_transaction_session_timeout.is_zero())
+                .then(|| args.idle_in_transaction_session_timeout.as_millis().to_string()),
+            "idle-session-timeout" => {
+                (!args.idle_session_timeout.is_zero()).then(|| args.idle_session_timeout.as_millis().to_string())
+            }
+            "log-level" => args.log_level.map(|l| l.to_string().to_ascii_lowercase()),
+            "log-statement-values" => args.log_statement_values.clone(),
+            #[cfg(feature = "query_stats")]
+            "query-stats" => args.query_stats.clone(),
+            #[cfg(not(feature = "query_stats"))]
+            "query-stats" => continue,
+            "wal-writer-delay-ms" => args.wal_writer_delay_ms.map(|v| v.to_string()),
+            #[cfg(feature = "s3_backup")]
+            "s3-verify-hours" => (args.backup.verify_hours != 0).then(|| args.backup.verify_hours.to_string()),
+            #[cfg(not(feature = "s3_backup"))]
+            "s3-verify-hours" => continue,
+            other => return Err(format!("profile {}: setting --{other} is not known to this build", profile.name)),
+        };
+        if let Some(current) = current {
+            let same = current.eq_ignore_ascii_case(value) || (on(value) && on(&current.to_ascii_lowercase()));
+            if setting.hard && !same {
+                return Err(format!(
+                    "--profile {} requires --{flag} {value} ({}), and --{flag} {current} was given",
+                    profile.name, setting.why
+                ));
+            }
+            continue;
+        }
+        match flag {
+            "synchronous-commit" => args.synchronous_commit = Some(value.to_string()),
+            "wal-truncate-damaged" => args.wal_truncate_damaged = on(value),
+            "replication-strict" => args.replication_strict = on(value),
+            "replication-mode" if value == "majority" => {
+                // A majority of the cluster (this node and its peers) has the
+                // commit: half the peers, rounded up, must acknowledge it.
+                let acks = args.peer.len().div_ceil(2);
+                if acks == 0 {
+                    continue;
+                }
+                args.replication_mode = Some(format!("quorum:{acks}"));
+            }
+            "replication-mode" => args.replication_mode = Some(value.to_string()),
+            "replication-ack-timeout-ms" => args.replication_ack_timeout_ms = value.parse().ok(),
+            "statement-timeout-ms" => args.statement_timeout_ms = value.parse().ok(),
+            "idle-in-transaction-session-timeout" => {
+                args.idle_in_transaction_session_timeout = std::time::Duration::from_millis(value.parse().unwrap_or(0))
+            }
+            "idle-session-timeout" => args.idle_session_timeout = std::time::Duration::from_millis(value.parse().unwrap_or(0)),
+            "log-level" => args.log_level = value.parse().ok(),
+            "log-statement-values" => args.log_statement_values = Some(value.to_string()),
+            #[cfg(feature = "query_stats")]
+            "query-stats" => args.query_stats = Some(value.to_string()),
+            "wal-writer-delay-ms" => args.wal_writer_delay_ms = value.parse().ok(),
+            #[cfg(feature = "s3_backup")]
+            "s3-verify-hours" => args.backup.verify_hours = value.parse().unwrap_or(0),
+            _ => continue,
+        }
+        filled.push(format!("--{flag} {value}"));
+    }
+    profiles::set_active(active.clone());
+    #[cfg(feature = "ops_http")]
+    let probes = if args.ops_listen.is_none() { "; add --ops-listen for /readyz and /metrics" } else { "" };
+    #[cfg(not(feature = "ops_http"))]
+    let probes = "";
+    Ok(Some(format!(
+        "Profile {}: {}{}",
+        active.join(" + "),
+        if filled.is_empty() { "every setting already given".to_string() } else { filled.join(", ") },
+        probes
+    )))
+}
+
 fn main() -> std::io::Result<()> {
     // First, before anything compiled for x86-64-v3 has a chance to run: on a
     // CPU without AVX2 the alternative is a SIGILL with no explanation.
@@ -1537,6 +1673,14 @@ fn main() -> std::io::Result<()> {
 
     // Parse command line arguments with clap
     let mut args = Args::parse();
+    if args.list_profiles {
+        if args.json {
+            println!("{}", rasterizeddb_core::profiles::to_json());
+        } else {
+            print!("{}", rasterizeddb_core::profiles::to_text());
+        }
+        return Ok(());
+    }
     #[cfg(any(feature = "mysql_wire", feature = "mssql_wire"))]
     if let Some(gateway) = args.frontend_upstream.clone()
         && let Err(e) = rasterizeddb_core::pgwire::set_frontend_upstream(gateway)
@@ -1553,6 +1697,15 @@ fn main() -> std::io::Result<()> {
     // wins (configuration::saved). First, as `partition.max_open` sizes the
     // raise.
     let stored_settings = apply_saved_settings(&mut args);
+    // After the saved settings and the flags, so it fills only what neither set.
+    match apply_profile(&mut args) {
+        Ok(Some(summary)) => println!("{summary}"),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
     let max_open = args.partition_max_open.unwrap_or(rasterizeddb_core::core::partition::budget::DEFAULT_MAX_OPEN);
     if let Err(e) = rasterizeddb_core::core::introspect::startup_value("partition", "max_open", &max_open.to_string()) {
         eprintln!("--partition-max-open: {e}");
