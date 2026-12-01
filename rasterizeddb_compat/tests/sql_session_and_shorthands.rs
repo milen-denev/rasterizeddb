@@ -1249,3 +1249,22 @@ async fn upper_case_ddl_in_a_block_rolls_back() {
     c.batch_execute("ROLLBACK").await.unwrap();
     assert_eq!(rows(&c, count).await, ["3"]);
 }
+
+/// n8n's TypeORM user query: quoted mixed-case aliases ("User",
+/// "User__User_role") and a WHERE wrapped in parentheses and under OR. Kept
+/// whole, it reached the joined row's filter with the quoted qualifier
+/// ("'\"User\".disabled' is neither a column nor a value").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quoted_mixed_case_alias_in_a_wrapped_where() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, r#"create table ed_user(id int primary key, disabled boolean, "roleSlug" text); create table ed_rl(slug text primary key); insert into ed_rl values ('o'); insert into ed_user values (1,false,'o'),(2,true,'o')"#).await;
+    assert_eq!(
+        rows(&c, r#"SELECT "User"."id" FROM "public"."ed_user" "User" LEFT JOIN "public"."ed_rl" "User__User_role" ON "User__User_role"."slug"="User"."roleSlug" WHERE ((("User"."disabled" = false) AND (("User__User_role"."slug" IN ('o')))))"#).await,
+        ["1"]
+    );
+    assert_eq!(
+        rows(&c, r#"SELECT "User"."id" FROM "public"."ed_user" "User" LEFT JOIN "public"."ed_rl" "User__User_role" ON "User__User_role"."slug"="User"."roleSlug" WHERE (((("User"."disabled" = false) AND ((("User__User_role"."slug" IN ('o')))))) OR ((("User"."disabled" = true) AND ("User__User_role"."slug" = 'o')))) ORDER BY "User"."id""#).await,
+        ["1", "2"]
+    );
+}
