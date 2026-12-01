@@ -842,3 +842,19 @@ async fn count_distinct_parenthesised_is_described() {
     let n: i64 = c.query_one(&st, &[&0i32]).await.unwrap().get(0);
     assert_eq!(n, 2);
 }
+
+/// Grafana's user search on a fresh install: the correlated subquery in
+/// the ON reads an empty table, and its NULL keeps the column's type (it
+/// was text: "operator does not exist: text = integer").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scalar_subquery_in_a_join_condition_over_an_empty_table() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE u3 (id serial PRIMARY KEY, login text); CREATE TABLE ua3 (id serial PRIMARY KEY, user_id bigint NOT NULL, auth_module varchar(190), created timestamp)").await;
+    rows(&c, "INSERT INTO u3 (login) VALUES ('a'), ('b')").await;
+    assert_eq!(
+        rows(&c, "SELECT u.id, u.login, ua3.auth_module FROM u3 AS u LEFT JOIN ua3 ON ua3.id = (SELECT id FROM ua3 WHERE ua3.user_id = u.id ORDER BY ua3.created DESC LIMIT 1) ORDER BY u.login").await,
+        ["1|a|NULL", "2|b|NULL"]
+    );
+    assert_eq!(rows(&c, "SELECT pg_typeof((SELECT id FROM ua3 WHERE user_id = 9))").await, ["integer"]);
+}

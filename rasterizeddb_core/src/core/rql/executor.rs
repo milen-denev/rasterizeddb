@@ -2269,6 +2269,20 @@ pub async fn substitute_in_subqueries(
             .flatten();
         let zoned = zoned_item.unwrap_or(false);
         let literal = subquery::rows_to_scalar(&rows, document, exact, zoned)?;
+        // No row: NULL of the column's type, as PostgreSQL types it. Bare, it
+        // was text, and a lateral built over it (`LEFT JOIN ua ON ua.id =
+        // (SELECT id FROM ua WHERE …)` over an empty table, Grafana's user
+        // search on a fresh install) failed "text = integer".
+        let literal = if rows.is_empty() && literal == "NULL" {
+            crate::core::rql::cte::declared_item_types(&found.inner_sql, database)
+                .first()
+                .cloned()
+                .flatten()
+                .and_then(|t| crate::core::rql::cte::sql_type_name(&t))
+                .map_or(literal, |name| format!("CAST(NULL AS {name})"))
+        } else {
+            literal
+        };
         // A whole select item keeps the name PostgreSQL gives it: the inner
         // item's (`(SELECT max(x) …)` is `max`, `(SELECT x AS y …)` is `y`,
         // an expression `?column?`). The constant was named after itself
