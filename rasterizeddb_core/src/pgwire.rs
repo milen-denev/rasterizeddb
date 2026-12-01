@@ -9305,6 +9305,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::bare_select_aliases(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `UPDATE … FROM a JOIN b ON c` as the comma form (`sql_scan::write_from_inner_joins`).
+    if let Some(text) = crate::core::sql_scan::write_from_inner_joins(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `ORDER BY <a constant item>` sorts nothing (`sql_scan::constant_order_terms`).
     if let Some(text) = crate::core::sql_scan::constant_order_terms(&stmt) {
         stmt = Cow::Owned(text);

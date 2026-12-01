@@ -1177,3 +1177,15 @@ async fn partial_and_expression_indexes_are_listed() {
     rows(&c, "DROP INDEX IF EXISTS ed_ex_sub").await;
     assert_eq!(rows(&c, "SELECT indexname FROM pg_indexes WHERE tablename = 'ed_bj'").await, ["ed_bj_pkey"]);
 }
+
+/// n8n migration 276: UPDATE … FROM a m JOIN b u ON … WHERE …. It was
+/// "missing FROM-clause entry for table u"; PostgreSQL 18 updates row 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn update_from_an_inner_join() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, r#"create table ed_aet(id int primary key, "ownerId" text, "accessScope" text); create table ed_at(id int primary key, "resourceId" text); create table ed_u(id text primary key)"#).await;
+    rows(&c, r#"insert into ed_u values ('u1'),('u2'); insert into ed_at values (1,'draft-chat:u1'),(2,'draft-chat:u2'),(3,'other'); insert into ed_aet values (1,NULL,'user'),(2,NULL,'project'),(3,NULL,'user')"#).await;
+    rows(&c, r#"UPDATE "ed_aet" SET "ownerId" = u."id" FROM "ed_at" m JOIN "ed_u" u ON m."resourceId" = 'draft-chat:' || CAST(u."id" AS TEXT) WHERE m."id" = "ed_aet"."id" AND "ed_aet"."accessScope" = 'user'"#).await;
+    assert_eq!(rows(&c, r#"SELECT id, "ownerId" FROM ed_aet ORDER BY id"#).await, ["1|u1", "2|NULL", "3|NULL"]);
+}
