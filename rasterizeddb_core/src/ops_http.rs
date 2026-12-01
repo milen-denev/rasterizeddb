@@ -213,3 +213,52 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
 fn label(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_healthy_server_is_ready_and_its_metrics_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), "postgres").await.unwrap();
+        assert!(readiness(&catalog).is_empty(), "{:?}", readiness(&catalog));
+        let text = metrics(&catalog, Instant::now());
+        assert!(text.contains("\nrdb_up 1\n") || text.starts_with("# HELP rdb_up"), "{text}");
+        assert!(text.contains("rdb_sessions{database=\"postgres\"}"), "{text}");
+        assert!(text.contains("rdb_wal_poisoned{database=\"postgres\""), "{text}");
+        // Every sample line is `name{labels} value` or `name value`.
+        for line in text.lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
+            let value = line.rsplit(' ').next().unwrap();
+            assert!(value.parse::<f64>().is_ok(), "not a sample: {line}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_listener_answers_the_three_paths_and_nothing_else() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), "postgres").await.unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        spawn(addr, catalog).await.unwrap();
+        let get = |path: &'static str| async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        };
+        assert!(get("/livez").await.starts_with("HTTP/1.1 200"));
+        assert!(get("/readyz").await.starts_with("HTTP/1.1 200"));
+        let m = get("/metrics").await;
+        assert!(m.starts_with("HTTP/1.1 200") && m.contains("rdb_up 1"), "{m}");
+        assert!(get("/nope").await.starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn label_values_are_escaped() {
+        assert_eq!(label("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    }
+}

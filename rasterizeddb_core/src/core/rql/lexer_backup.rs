@@ -354,6 +354,26 @@ mod tests {
     }
 
     #[test]
+    fn verify_backup_takes_restore_targets_and_an_optional_scratch_directory() {
+        assert_eq!(
+            ok("VERIFY BACKUP"),
+            BackupStatement::VerifyBackup { scratch_dir: None, target: RecoveryTarget::Latest }
+        );
+        assert_eq!(
+            ok("verify backup at lsn 42 to '/var/tmp/v';"),
+            BackupStatement::VerifyBackup { scratch_dir: Some("/var/tmp/v".into()), target: RecoveryTarget::Lsn(42) }
+        );
+        assert_eq!(
+            ok("VERIFY BACKUP FROM SNAPSHOT 'snap-1'"),
+            BackupStatement::VerifyBackup { scratch_dir: None, target: RecoveryTarget::Snapshot("snap-1".into()) }
+        );
+        assert!(parse("VERIFY BACKUP AT LSN 1 AT LSN 2").is_err());
+        assert!(parse("VERIFY BACKUP sideways").unwrap_err().contains("VERIFY BACKUP"));
+        // VERIFY LEDGER is the ledger's, not this grammar's.
+        assert_eq!(parse("VERIFY LEDGER").unwrap(), None);
+    }
+
+    #[test]
     fn recognises_the_simple_forms() {
         assert_eq!(ok("BACKUP DATABASE"), BackupStatement::Snapshot);
         assert_eq!(ok("backup database to s3;"), BackupStatement::Snapshot);

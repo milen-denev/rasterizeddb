@@ -181,10 +181,10 @@ async fn table_digest(database: &Arc<Database>, name: &str) -> TableDigest {
     // primary key to slice by: `pk % K` buckets, each at most about
     // MAX_ROWS_READ rows, so memory stays bounded. The checksum is a sum, so
     // slices add up to the whole table's, and both nodes slice alike.
-    let slices: Vec<String> = if count > MAX_ROWS_READ {
+    let slices: Vec<String> = if count > max_rows_read() {
         match integer_primary_key(database, name) {
             Some(pk) => {
-                let k = count.div_ceil(MAX_ROWS_READ).max(2);
+                let k = count.div_ceil(max_rows_read()).max(2);
                 (0..k)
                     .map(|i| {
                         if i == 0 {
@@ -242,6 +242,21 @@ async fn table_digest(database: &Arc<Database>, name: &str) -> TableDigest {
         note: if slices.len() > 1 { format!("read in {} slices", slices.len()) } else { String::new() },
     }
 }
+
+/// [`MAX_ROWS_READ`], which a test lowers to slice a small table.
+fn max_rows_read() -> u64 {
+    #[cfg(test)]
+    {
+        let o = TEST_MAX_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        if o > 0 {
+            return o;
+        }
+    }
+    MAX_ROWS_READ
+}
+
+#[cfg(test)]
+static TEST_MAX_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `name`'s primary key column when it is a single integer column.
 fn integer_primary_key(database: &Arc<Database>, name: &str) -> Option<String> {
@@ -448,4 +463,38 @@ pub async fn check(
         lines.push(format!("not read   {line}"));
     }
     Ok((verdict, lines))
+}
+
+#[cfg(test)]
+mod slice_tests {
+    use super::*;
+
+    async fn run(database: &Arc<Database>, sql: &str) {
+        let purpose = recognize_query_purpose(sql).unwrap();
+        let r = crate::core::rql::executor::execute(purpose, database.clone()).await;
+        assert_ne!(r.first(), Some(&3), "`{sql}`: {}", String::from_utf8_lossy(&r[1..]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_read_in_slices_has_the_checksum_of_the_whole() {
+        let db = super::super::test_support::in_memory_database().await;
+        run(&db, "CREATE TABLE sl (id BIGINT PRIMARY KEY, v TEXT)").await;
+        run(&db, "CREATE TABLE nopk (id BIGINT, v TEXT)").await;
+        for i in -12..13 {
+            run(&db, &format!("INSERT INTO sl (id, v) VALUES ({i}, 'v{i}')")).await;
+            run(&db, &format!("INSERT INTO nopk (id, v) VALUES ({i}, 'v{i}')")).await;
+        }
+        assert_eq!(integer_primary_key(&db, "sl").as_deref(), Some("id"));
+        assert_eq!(integer_primary_key(&db, "nopk"), None);
+        let whole = table_digest(&db, "sl").await;
+        assert!(whole.note.is_empty(), "{}", whole.note);
+        TEST_MAX_ROWS.store(4, std::sync::atomic::Ordering::Relaxed);
+        let sliced = table_digest(&db, "sl").await;
+        let unsliceable = table_digest(&db, "nopk").await;
+        TEST_MAX_ROWS.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(sliced.note.contains("slices"), "{}", sliced.note);
+        assert_eq!(sliced.rows, 25, "negative keys are in a slice too");
+        assert_eq!(sliced.checksum, whole.checksum, "slices add up to the whole");
+        assert!(unsliceable.note.contains("no integer primary key"), "{}", unsliceable.note);
+    }
 }

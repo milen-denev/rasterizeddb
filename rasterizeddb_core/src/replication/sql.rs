@@ -716,6 +716,12 @@ async fn set(
     )])
 }
 
+/// [`apply_setting`], for tests.
+#[cfg(test)]
+pub(crate) fn apply_setting_for_tests(config: &mut ReplicationConfig, key: &str, value: &str) -> Result<(), String> {
+    apply_setting(config, key, value)
+}
+
 /// Writes one setting into a configuration.
 fn apply_setting(config: &mut ReplicationConfig, key: &str, value: &str) -> Result<(), String> {
     use std::time::Duration;

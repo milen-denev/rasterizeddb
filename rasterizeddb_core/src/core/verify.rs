@@ -207,3 +207,65 @@ async fn wait_released(dir: &std::path::Path) {
     #[cfg(not(target_os = "linux"))]
     let _ = dir;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn run(database: &Arc<Database>, sql: &str) {
+        let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(sql).unwrap();
+        let r = crate::core::rql::executor::execute(purpose, database.clone()).await;
+        assert_ne!(r.first(), Some(&3), "`{sql}`: {}", String::from_utf8_lossy(&r[1..]));
+    }
+
+    async fn on_disk(dir: &std::path::Path) -> Arc<Database> {
+        Arc::new(Database::try_new_named(&dir.to_string_lossy(), false, "verify_t").await.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_healthy_table_reads_back_whole_and_its_index_agrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = on_disk(dir.path()).await;
+        run(&db, "CREATE TABLE vt (id INT PRIMARY KEY, a INT, s TEXT, c NUMERIC(10,2), d DATE)").await;
+        run(&db, "CREATE INDEX vt_a ON vt (a)").await;
+        for i in 0..40 {
+            let s = if i % 7 == 0 { "NULL".to_string() } else { format!("'s{i}'") };
+            run(&db, &format!("INSERT INTO vt (id, a, s, c, d) VALUES ({i}, {}, {s}, {i}.25, '2024-01-{:02}')", i % 5, 1 + i % 28)).await;
+        }
+        let v = verify_table(&db, "vt", None).await;
+        assert!(v.ok(), "{:?}", v);
+        assert_eq!(v.rows_decoded, 40);
+        assert_eq!(v.columns, 5);
+        assert!(!v.index_result.is_empty());
+
+        let all = verify_database(&db, None).await;
+        assert!(all.iter().any(|t| t.table == "vt" && t.ok()), "{all:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unknown_table_is_a_problem_not_a_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = on_disk(dir.path()).await;
+        let v = verify_table(&db, "nope", None).await;
+        assert!(!v.ok());
+        assert!(v.result().starts_with("FAILED"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scratch_copy_is_verified_and_then_removed() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("copy");
+        {
+            let db = on_disk(&dir).await;
+            run(&db, "CREATE TABLE vs (id INT PRIMARY KEY, v TEXT)").await;
+            run(&db, "INSERT INTO vs (id, v) VALUES (1, 'a'), (2, 'b')").await;
+            db.stop_replication();
+        }
+        let _ = crate::core::wal::remove_for(&dir.to_string_lossy());
+        let verdicts = verify_scratch_directory(&dir).await.unwrap();
+        let vs = verdicts.iter().find(|v| v.table == "vs").expect("the table was verified");
+        assert!(vs.ok(), "{vs:?}");
+        assert_eq!(vs.rows_decoded, 2);
+        assert!(!dir.exists(), "the scratch directory is removed afterwards");
+    }
+}

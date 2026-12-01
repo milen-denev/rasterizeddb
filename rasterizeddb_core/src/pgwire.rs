@@ -19804,3 +19804,18 @@ pub mod client_cert {
         common_name(der).as_deref() == Some(role)
     }
 }
+
+#[cfg(test)]
+mod mission_critical_parse_tests {
+    use super::*;
+
+    #[test]
+    fn verify_calls_parse() {
+        assert_eq!(parse_verify("SELECT rdb_verify_database()"), Some(Ok(None)));
+        assert_eq!(parse_verify("select  RDB_VERIFY_DATABASE() ;"), Some(Ok(None)));
+        assert_eq!(parse_verify("SELECT rdb_verify_table('t')"), Some(Ok(Some("t".into()))));
+        assert!(matches!(parse_verify("SELECT rdb_verify_table(t)"), Some(Err(_))));
+        assert_eq!(parse_verify("SELECT rdb_verify_databases()"), None);
+        assert_eq!(parse_verify("SELECT 1"), None);
+    }
+}

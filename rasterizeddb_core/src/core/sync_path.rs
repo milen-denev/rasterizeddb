@@ -195,6 +195,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replace_durably_swaps_in_the_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("cfg");
+        let temp = dir.path().join("cfg.tmp");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::write(&temp, b"new").unwrap();
+        replace_durably("test.replace", &temp, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn replace_durably_stops_before_the_rename_when_the_flush_fails() {
+        // A temp file that is not there cannot be flushed: the error comes
+        // back and the target keeps what it had, rather than being renamed
+        // over by bytes nobody made durable.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("cfg");
+        std::fs::write(&target, b"old").unwrap();
+        assert!(replace_durably("test.replace", &dir.path().join("absent.tmp"), &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    }
+
+    #[test]
     fn a_file_and_its_directory_flush_by_path() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("f.db");
