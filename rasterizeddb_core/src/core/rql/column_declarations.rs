@@ -711,9 +711,13 @@ pub(crate) async fn drop_column(
     schema: &TableSchema,
     io_schema: &Arc<DbStorageProvider>,
     name: &str,
+    // Tables the statement's block has dropped (their drop runs at its
+    // commit): their keys are gone to it, and hold nothing back.
+    dropped: &[String],
 ) -> Result<Vec<String>, String> {
     let mut decl = Declarations::read(io_schema).await;
     let mut others = other_foreign_keys(database, table, &[name]).await;
+    others.retain(|(owner, _, _)| !dropped.iter().any(|d| d.eq_ignore_ascii_case(owner)));
 
     let depends = |fk: &foreign_key::ForeignKeyRecord| {
         !fk.is_deleted && named(&fk.parent_table, table) && named(&fk.parent_column, name)

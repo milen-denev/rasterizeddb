@@ -3258,3 +3258,142 @@ async fn tiberius_datepart_within_the_second() {
     assert_eq!(int(&r[2]), [1]);
     assert_eq!(int(&r[3]), [456]);
 }
+
+/// The catalogue views keep their columns' types with no rows: on an empty
+/// database `sys.tables` gave every column as text, and Umbraco's first boot
+/// (its index check, below as it sends it) failed with "operator does not
+/// exist: text = integer" joining `object_id` to `sys.indexes`'.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_catalogue_joins_on_an_empty_database() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    let umbraco = "select t.name AS TABLE_NAME, i.name AS INDEX_NAME, ac.name AS COLUMN_NAME, \
+                   CASE WHEN i.is_unique_constraint = 1 OR i.is_unique = 1 THEN 1 ELSE 0 END AS [UNIQUE] \
+                   from sys.tables t inner join sys.indexes i on t.object_id = i.object_id \
+                   inner join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id \
+                   inner join sys.all_columns ac on ic.object_id = ac.object_id and ic.column_id = ac.column_id \
+                   inner join sys.schemas s on t.schema_id = s.schema_id \
+                   WHERE s.name = (SELECT 'dbo') AND i.is_primary_key = 0 order by t.name, i.name";
+    let r = batch(&mut c, umbraco).await.expect("on an empty database");
+    assert!(r[0].is_empty());
+    // Gitea's start: whether readers wait for writers (they never do here).
+    // In the server's default database, which SQL Server's views call
+    // `master`: DB_NAME() agrees with DB_ID() and sys.databases.
+    let r = batch(&mut c, "SELECT DB_NAME(), DB_ID(), DB_NAME(DB_ID())").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>(0), Some("master"));
+    assert_eq!(r[0][0].get::<&str, _>(2), Some("master"));
+    let r = batch(&mut c, "SELECT is_read_committed_snapshot_on, snapshot_isolation_state FROM sys.databases WHERE name = DB_NAME()").await.unwrap();
+    assert_eq!(r[0][0].get::<bool, _>(0), Some(true));
+    assert_eq!(r[0][0].get::<i32, _>(1), Some(1));
+    let r = batch(&mut c, "SELECT COUNT(*) FROM sys.tables t JOIN sys.all_columns c ON c.object_id = t.object_id WHERE t.is_ms_shipped = 0").await.unwrap();
+    assert_eq!(int(&r[0]), [0]);
+    batch(&mut c, "CREATE TABLE [umbracoNode] ([id] int NOT NULL PRIMARY KEY, [uniqueId] uniqueidentifier NOT NULL); CREATE UNIQUE INDEX [IX_umbracoNode_UniqueId] ON [umbracoNode] ([uniqueId])").await.unwrap();
+    let r = batch(&mut c, umbraco).await.expect("with a table");
+    assert_eq!(r[0].len(), 1, "{:?}", r[0]);
+    assert_eq!(r[0][0].get::<&str, _>(1), Some("IX_umbracoNode_UniqueId"));
+    assert_eq!(r[0][0].get::<&str, _>(2), Some("uniqueId"));
+}
+
+/// The INFORMATION_SCHEMA constraint views carry the keys (Umbraco reads
+/// `CONSTRAINT_COLUMN_USAGE`), `sysobjects` is there (Gitea), and
+/// `sys.all_columns` has `default_object_id` (knex, under Directus).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_constraint_views_sysobjects_and_default_object_id() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    let r = batch(&mut c, "SELECT TABLE_NAME, COLUMN_NAME, CONSTRAINT_NAME FROM INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE").await.expect("empty");
+    assert!(r[0].is_empty());
+    batch(
+        &mut c,
+        "CREATE TABLE [umbracoNode] ([id] int NOT NULL, [code] nvarchar(20) NOT NULL, CONSTRAINT [PK_umbracoNode] PRIMARY KEY ([id]), CONSTRAINT [UQ_code] UNIQUE ([code])); \
+         CREATE TABLE [umbracoChild] ([id] int NOT NULL PRIMARY KEY, [nodeId] int NOT NULL CONSTRAINT [FK_child_node] REFERENCES [umbracoNode] ([id]) ON DELETE CASCADE, [note] nvarchar(10) NULL DEFAULT 'x')",
+    )
+    .await
+    .unwrap();
+    let r = batch(&mut c, "SELECT TABLE_NAME, COLUMN_NAME, CONSTRAINT_NAME FROM INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE ORDER BY CONSTRAINT_NAME").await.unwrap();
+    let got: Vec<(String, String, String)> = r[0]
+        .iter()
+        .map(|row| (row.get::<&str, _>(0).unwrap().into(), row.get::<&str, _>(1).unwrap().into(), row.get::<&str, _>(2).unwrap().into()))
+        .collect();
+    assert!(got.contains(&("umbracoNode".into(), "id".into(), "PK_umbracoNode".into())), "{got:?}");
+    assert!(got.contains(&("umbracoNode".into(), "code".into(), "UQ_code".into())), "{got:?}");
+    assert!(got.contains(&("umbracoChild".into(), "nodeId".into(), "FK_child_node".into())), "{got:?}");
+    let r = batch(&mut c, "SELECT CONSTRAINT_TYPE FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE TABLE_NAME = 'umbracoNode' ORDER BY CONSTRAINT_TYPE").await.unwrap();
+    let kinds: Vec<&str> = r[0].iter().map(|row| row.get::<&str, _>(0).unwrap()).collect();
+    assert_eq!(kinds, ["PRIMARY KEY", "UNIQUE"]);
+    let r = batch(&mut c, "SELECT UNIQUE_CONSTRAINT_NAME, DELETE_RULE FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_NAME = 'FK_child_node'").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>(0), Some("PK_umbracoNode"));
+    assert_eq!(r[0][0].get::<&str, _>(1), Some("CASCADE"));
+    let r = batch(&mut c, "select name from sysobjects where xtype = 'U' order by name").await.unwrap();
+    let names: Vec<&str> = r[0].iter().map(|row| row.get::<&str, _>(0).unwrap()).collect();
+    assert_eq!(names, ["umbracoChild", "umbracoNode"]);
+    let r = batch(&mut c, "SELECT dc.name FROM sys.all_columns c INNER JOIN sys.tables t ON c.object_id = t.object_id \
+                           INNER JOIN sys.default_constraints dc ON c.default_object_id = dc.object_id \
+                           WHERE t.name = 'umbracoChild' AND c.name = 'note'").await.unwrap();
+    assert!(r[0].is_empty());
+    let r = batch(&mut c, "SELECT MAX(default_object_id) FROM sys.columns").await.unwrap();
+    assert_eq!(int(&r[0]), [0]);
+    // Three-part names, as Liquibase and SSMS write them.
+    let r = batch(&mut c, "SELECT DB_NAME()").await.unwrap();
+    let db = r[0][0].get::<&str, _>(0).unwrap().to_string();
+    let r = batch(&mut c, &format!("SELECT o.name FROM [{db}].[sys].[all_objects] o WHERE o.type = 'U' ORDER BY o.name")).await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("umbracoChild".to_string()), Some("umbracoNode".to_string())]);
+    let r = batch(&mut c, &format!("SELECT COUNT(*) FROM {db}.INFORMATION_SCHEMA.TABLES")).await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+    let r = batch(&mut c, "SELECT delayed_durability_desc FROM sys.databases WHERE name = DB_NAME()").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("DISABLED".to_string())]);
+    // OBJECT_NAME / OBJECT_SCHEMA_NAME of a column, as Liquibase reads them.
+    let r = batch(&mut c, "SELECT object_name(o.object_id), object_schema_name(o.object_id, db_id()), object_name(object_id('dbo.umbracoNode')) FROM sys.objects o WHERE o.name = 'umbracoNode'").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>(0), Some("umbracoNode"));
+    assert_eq!(r[0][0].get::<&str, _>(1), Some("dbo"));
+    assert_eq!(r[0][0].get::<&str, _>(2), Some("umbracoNode"));
+}
+
+/// T-SQL LIKE bracket wildcards (Orchard's search, EF Core's escapes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_like_bracket_wildcards() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    let r = batch(
+        &mut c,
+        "SELECT CASE WHEN N'a2' LIKE N'a[123]' THEN 1 ELSE 0 END, CASE WHEN N'a5' LIKE N'a[^123]' THEN 1 ELSE 0 END, \
+         CASE WHEN N'ab' LIKE N'a[a-c]' THEN 1 ELSE 0 END, CASE WHEN N'50%' LIKE N'50[%]' THEN 1 ELSE 0 END, \
+         CASE WHEN N'a[1]' LIKE N'a[[]1]' THEN 1 ELSE 0 END, CASE WHEN N'a_b' LIKE N'a[_]b' THEN 1 ELSE 0 END, \
+         CASE WHEN N'axb' LIKE N'a[_]b' THEN 1 ELSE 0 END, CASE WHEN N'a.b' LIKE N'a.b' THEN 1 ELSE 0 END",
+    )
+    .await
+    .unwrap();
+    let got: Vec<i32> = (0..8).map(|k| r[0][0].get::<i32, _>(k).unwrap()).collect();
+    assert_eq!(got, [1, 1, 1, 1, 1, 1, 0, 1]);
+    batch(&mut c, "CREATE TABLE posts (id int PRIMARY KEY, t nvarchar(40)); INSERT INTO posts VALUES (1, N'post 11 x'), (2, N'post 12 y'), (3, N'post 14 z')").await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM posts WHERE t LIKE N'%post 1[123] %'").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+}
+
+/// Gitea's collation check: `sys.fn_helpcollations()` and the case-sensitive
+/// ones by a bracket pattern. It was "Invalid object name".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_fn_helpcollations() {
+    let s = start();
+    let mut c = connect(&s).await;
+    let r = batch(&mut c, "SELECT name FROM sys.fn_helpcollations() WHERE name LIKE '%[_]CS[_]AS%' ORDER BY name").await.unwrap();
+    let names: Vec<&str> = r[0].iter().map(|row| row.get::<&str, _>(0).unwrap()).collect();
+    assert_eq!(names, ["Latin1_General_100_CS_AS_SC_UTF8", "Latin1_General_CS_AS", "SQL_Latin1_General_CP1_CS_AS"]);
+    let r = batch(&mut c, "SELECT COUNT(*) FROM sys.fn_helpcollations() AS h WHERE h.name = 'Latin1_General_BIN2'").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+}
+
+/// mssql-jdbc's getSchemas (Keycloak): `sys.schemas.name` is a column of the
+/// FROM item `sys.schemas`, not the view in its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_three_part_column_of_a_catalog_view() {
+    let s = start();
+    let mut c = connect(&s).await;
+    let r = batch(&mut c, "SELECT sys.schemas.name AS TABLE_SCHEM FROM sys.schemas ORDER BY 1").await.unwrap();
+    let names: Vec<&str> = r[0].iter().map(|row| row.get::<&str, _>(0).unwrap()).collect();
+    // Binary order, as the database's Latin1_General_BIN2 sorts.
+    assert_eq!(names, ["INFORMATION_SCHEMA", "dbo", "sys"]);
+    batch(&mut c, "CREATE TABLE ed_t5 (id int PRIMARY KEY)").await.unwrap();
+    let r = batch(&mut c, "SELECT sys.objects.name FROM sys.objects WHERE sys.objects.type = 'U' AND sys.objects.name = 'ed_t5'").await.unwrap();
+    assert_eq!(r[0].len(), 1);
+}

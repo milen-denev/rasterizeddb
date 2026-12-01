@@ -173,3 +173,92 @@ async fn update_and_multirow_insert_read_bytea_the_same_way() {
     assert!(refused.is_err(), "a lone backslash must fail the update");
     assert_eq!(stored(&pool, 3).await, vec![1, 2], "a refused update changes nothing");
 }
+
+/// `bytea` compares by its bytes, as PostgreSQL does, and can be indexed.
+/// Every comparison was refused ("invalid input syntax for type bytea",
+/// though the literal was fine: the evaluator had no `bytea` order), so a
+/// lookup by a binary key could not be written, and `CREATE INDEX` on one
+/// failed Gitea's schema. Answers are checked against Rust's own byte order,
+/// with and without each kind of index, and again after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn bytea_compares_by_its_bytes_and_is_indexed() {
+    let root = std::env::temp_dir().join(format!("bytea_order_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let root_text = root.to_string_lossy().into_owned();
+    // Values with 0x00 and 0xFF, prefixes of one another, and the empty one.
+    let mut values: Vec<Vec<u8>> = vec![vec![], vec![0], vec![0, 0], vec![0, 1], vec![1], vec![1, 2], vec![1, 2, 0], vec![0xff], vec![0xff, 0], vec![0x61, 0x00, 0x62]];
+    let mut x: u64 = 0x9e37_79b9;
+    for _ in 0..150 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let n = (x % 5) as usize;
+        values.push((0..n).map(|k| [0u8, 1, 0x61, 0xfe, 0xff][((x >> (8 + 3 * k)) % 5) as usize]).collect());
+    }
+    let hex = |b: &[u8]| format!("'\\x{}'", b.iter().map(|x| format!("{x:02x}")).collect::<String>());
+    let ids = |pick: &dyn Fn(&[u8]) -> bool| -> Vec<i32> { values.iter().enumerate().filter(|(_, v)| pick(v)).map(|(i, _)| i as i32).collect() };
+    async fn query_ids(pool: &sqlx::PgPool, sql: String) -> Vec<i32> {
+        sqlx::query_scalar::<_, i32>(AssertSqlSafe(sql.clone())).fetch_all(pool).await.unwrap_or_else(|e| panic!("{sql}: {e}"))
+    }
+    let probe = vec![1u8, 2];
+    let low = vec![0u8, 1];
+    let check = |pool: sqlx::PgPool, stage: &'static str| {
+        let values = values.clone();
+        let (probe, low) = (probe.clone(), low.clone());
+        let want_eq = ids(&|v| v == probe.as_slice());
+        let want_gt = ids(&|v| v > probe.as_slice());
+        let want_range = ids(&|v| v >= low.as_slice() && v < probe.as_slice());
+        let want_in = ids(&|v| v == [0xffu8].as_slice() || v.is_empty());
+        let want_order: Vec<i32> = {
+            let mut o: Vec<(Vec<u8>, i32)> = values.iter().enumerate().map(|(i, v)| (v.clone(), i as i32)).collect();
+            o.sort();
+            o.into_iter().map(|(_, i)| i).collect()
+        };
+        async move {
+            assert_eq!(query_ids(&pool, format!("SELECT id FROM kb WHERE b = {} ORDER BY id", hex(&probe))).await, want_eq, "{stage}: =");
+            assert_eq!(query_ids(&pool, format!("SELECT id FROM kb WHERE b > {} ORDER BY id", hex(&probe))).await, want_gt, "{stage}: >");
+            assert_eq!(
+                query_ids(&pool, format!("SELECT id FROM kb WHERE b >= {} AND b < {} ORDER BY id", hex(&low), hex(&probe))).await,
+                want_range,
+                "{stage}: a range"
+            );
+            assert_eq!(query_ids(&pool, "SELECT id FROM kb WHERE b IN ('\\xff', '\\x') ORDER BY id".to_string()).await, want_in, "{stage}: IN");
+            let bound: Vec<i32> = sqlx::query_scalar("SELECT id FROM kb WHERE b = $1 ORDER BY id").bind(&probe).fetch_all(&pool).await.unwrap();
+            assert_eq!(bound, want_eq, "{stage}: bound");
+            assert_eq!(query_ids(&pool, "SELECT id FROM kb ORDER BY b, id".to_string()).await, want_order, "{stage}: ORDER BY");
+        }
+    };
+    {
+        let server = TestServer::start_file_backed(&root_text).await.expect("server");
+        let pool = server.connect_sqlx().await.unwrap();
+        pool.execute("CREATE TABLE kb (id INTEGER NOT NULL, b BYTEA NOT NULL)").await.unwrap();
+        for (i, v) in values.iter().enumerate() {
+            pool.execute(AssertSqlSafe(format!("INSERT INTO kb VALUES ({i}, {})", hex(v)))).await.unwrap();
+        }
+        check(pool.clone(), "no index").await;
+        pool.execute("CREATE INDEX kb_b ON kb (b)").await.expect("a B-tree on bytea");
+        check(pool.clone(), "B-tree").await;
+        pool.execute("DROP INDEX kb_b").await.unwrap();
+        pool.execute("CREATE INDEX kb_h ON kb USING hash (b)").await.expect("a hash index on bytea");
+        check(pool.clone(), "hash").await;
+        pool.execute("CREATE TABLE ku (k BYTEA NOT NULL)").await.unwrap();
+        pool.execute("CREATE UNIQUE INDEX ku_k ON ku (k)").await.expect("a unique index on bytea");
+        pool.execute("INSERT INTO ku VALUES ('\\x0102'), ('\\x01'), ('\\x010200')").await.unwrap();
+        let dup = pool.execute("INSERT INTO ku VALUES ('\\x0102')").await.expect_err("a duplicate key");
+        assert!(dup.to_string().contains("duplicate"), "{dup}");
+        pool.execute("CREATE INDEX kb_b ON kb (b)").await.unwrap();
+        pool.close().await;
+    }
+    let server = TestServer::start_file_backed(&root_text).await.expect("restart");
+    let pool = server.connect_sqlx().await.unwrap();
+    check(pool.clone(), "after a restart").await;
+    let dup = pool.execute("INSERT INTO ku VALUES ('\\x01')").await.expect_err("still unique after a restart");
+    assert!(dup.to_string().contains("duplicate"), "{dup}");
+}

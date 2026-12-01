@@ -375,7 +375,7 @@ async fn mysql_driver_end_to_end() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mysql_refuses_a_wrong_password_and_plain_first_login() {
+async fn mysql_refuses_a_wrong_password_and_takes_a_plain_first_login_by_rsa() {
     let s = start(MyAuth::Password);
     let wrong = format!(
         "mysql://rasterized:nope@127.0.0.1:{}/postgres?ssl-mode=required",
@@ -383,16 +383,19 @@ async fn mysql_refuses_a_wrong_password_and_plain_first_login() {
     );
     let e = sqlx::MySqlConnection::connect(&wrong).await.unwrap_err();
     assert_eq!(code(&e).0, Some(1045), "{e}");
-    // Without TLS, a first login has no way to send its password safely.
-    let e = sqlx::MySqlConnection::connect(&mysql_url(&s, "postgres", "disabled"))
+    // Without TLS, a first login (nothing cached: a full authentication)
+    // asks for the server's RSA key and sends its password encrypted to it,
+    // as with MySQL. It was refused: PHP applications without TLS could not
+    // log in after a restart.
+    let wrong_plain = format!("mysql://rasterized:nope@127.0.0.1:{}/postgres?ssl-mode=disabled", s.mysql_port);
+    let e = sqlx::MySqlConnection::connect(&wrong_plain).await.unwrap_err();
+    assert_eq!(code(&e).0, Some(1045), "a wrong password over RSA: {e}");
+    let mut c = sqlx::MySqlConnection::connect(&mysql_url(&s, "postgres", "disabled"))
         .await
-        .unwrap_err();
-    assert!(
-        e.to_string().to_lowercase().contains("secure")
-            || e.to_string().contains("RSA")
-            || code(&e).0.is_some(),
-        "{e}"
-    );
+        .expect("a plain first login, by RSA");
+    let one: i64 = sqlx::query_scalar("SELECT 1").fetch_one(&mut c).await.unwrap();
+    assert_eq!(one, 1);
+    c.close().await.unwrap();
     // An unknown database.
     let e = sqlx::MySqlConnection::connect(&mysql_url(&s, "nosuch", "required"))
         .await
@@ -1017,4 +1020,657 @@ async fn mysql_aggregates_over_a_boolean_still_answer() {
         (row.get::<i64, _>("a"), row.get::<i64, _>("d"), row.get::<i64, _>("m"), row.get::<i64, _>("n")),
         (2, 2, 1, 0)
     );
+}
+
+/// `SELECT *` names its columns as they were declared, as MySQL does: the
+/// engine's `*` gave `id` for a column declared `ID`, and WordPress's
+/// `$post->ID` found nothing (every page then looped in get_page_children).
+/// Per table, so two tables spelling one name differently each keep theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_select_star_names_columns_as_declared() {
+    use sqlx::{Column, Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    for sql in [
+        "CREATE TABLE wp_posts (ID bigint unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY, post_title text, postStatus varchar(20))",
+        "CREATE TABLE wc_orders (id bigint NOT NULL PRIMARY KEY, parent_order_id bigint)",
+        "CREATE TABLE plain (a int, b int)",
+        "INSERT INTO wp_posts (post_title, postStatus) VALUES ('Hello', 'publish')",
+        "INSERT INTO wc_orders VALUES (7, 1)",
+        "INSERT INTO plain VALUES (1, 2)",
+    ] {
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    async fn names(c: &mut sqlx::MySqlConnection, sql: &'static str) -> Vec<String> {
+        let row = sqlx::query(sql).fetch_one(&mut *c).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        row.columns().iter().map(|col| col.name().to_string()).collect()
+    }
+    assert_eq!(names(&mut c, "SELECT * FROM wp_posts").await, ["ID", "post_title", "postStatus"]);
+    assert_eq!(names(&mut c, "SELECT p.* FROM wp_posts p").await, ["ID", "post_title", "postStatus"]);
+    assert_eq!(names(&mut c, "SELECT wp_posts.* FROM wp_posts WHERE ID = 1").await, ["ID", "post_title", "postStatus"]);
+    assert_eq!(
+        names(&mut c, "SELECT * FROM wp_posts p JOIN wc_orders o ON o.parent_order_id = p.ID").await,
+        ["ID", "post_title", "postStatus", "id", "parent_order_id"],
+        "each table keeps its own spelling"
+    );
+    assert_eq!(names(&mut c, "SELECT o.*, p.ID FROM wc_orders o, wp_posts p").await, ["id", "parent_order_id", "ID"]);
+    assert_eq!(names(&mut c, "SELECT * FROM plain").await, ["a", "b"], "a table with none is as before");
+    // Not covered: `*` over a derived table (`FROM (SELECT ID …) d`) names
+    // its columns as the engine does (`id`); naming them as written would
+    // make them case-sensitive to the outer query's references.
+    let row = sqlx::query("SELECT * FROM wp_posts").fetch_one(&mut c).await.unwrap();
+    assert_eq!(row.try_get::<String, _>("postStatus").unwrap(), "publish");
+    // DDL keeps the spellings in step.
+    c.execute("ALTER TABLE wp_posts RENAME COLUMN postStatus TO PostState").await.unwrap();
+    c.execute("ALTER TABLE wp_posts ADD COLUMN menuOrder int DEFAULT 0").await.unwrap();
+    c.execute("ALTER TABLE wp_posts CHANGE post_title PostTitle text").await.unwrap();
+    assert_eq!(names(&mut c, "SELECT * FROM wp_posts").await, ["ID", "PostTitle", "PostState", "menuOrder"]);
+    c.execute("ALTER TABLE wp_posts DROP COLUMN menuOrder").await.unwrap();
+    assert_eq!(names(&mut c, "SELECT * FROM wp_posts").await, ["ID", "PostTitle", "PostState"]);
+    c.execute("DROP TABLE wp_posts").await.unwrap();
+    c.execute("CREATE TABLE wp_posts (id int, title text)").await.unwrap();
+    c.execute("INSERT INTO wp_posts VALUES (1, 'x')").await.unwrap();
+    assert_eq!(names(&mut c, "SELECT * FROM wp_posts").await, ["id", "title"], "a dropped table's spellings went with it");
+    // The record is the front end's own.
+    let tables: Vec<String> = sqlx::query_scalar("SHOW TABLES").fetch_all(&mut c).await.unwrap();
+    assert!(!tables.iter().any(|t| t.starts_with("__")), "{tables:?}");
+    c.close().await.unwrap();
+}
+
+/// AUTO_INCREMENT moves past a value an INSERT gives the column itself, as
+/// MySQL's does: WordPress's installer writes its first category as
+/// term_id 1, and the next category collided with it. And the zero date,
+/// which MySQL accepts where NO_ZERO_DATE is off (WordPress's drafts carry
+/// `post_date_gmt = '0000-00-00 00:00:00'`): stored, compared and shown back
+/// as written, over the text and the binary protocol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_auto_increment_after_explicit_ids_and_zero_dates() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE wp_terms (term_id bigint unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY, name varchar(200))").await.unwrap();
+    c.execute("INSERT INTO wp_terms (term_id, name) VALUES (1, 'Uncategorized')").await.unwrap();
+    let r = c.execute("INSERT INTO wp_terms (name) VALUES ('News')").await.expect("the counter moved past 1");
+    assert!(r.last_insert_id() > 1, "{}", r.last_insert_id());
+    c.execute("INSERT INTO wp_terms VALUES (50, 'Fifty')").await.unwrap();
+    let r = c.execute("INSERT INTO wp_terms (name) VALUES ('After')").await.unwrap();
+    assert!(r.last_insert_id() > 50, "{}", r.last_insert_id());
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wp_terms").fetch_one(&mut c).await.unwrap();
+    assert_eq!(n, 4);
+
+    c.execute("CREATE TABLE wp_posts (ID bigint NOT NULL AUTO_INCREMENT PRIMARY KEY, post_date_gmt datetime NOT NULL DEFAULT '0000-00-00 00:00:00', d date, note varchar(30))").await.unwrap();
+    c.execute("INSERT INTO wp_posts (post_date_gmt, d, note) VALUES ('0000-00-00 00:00:00', '0000-00-00', 'draft'), ('2026-11-30 10:00:00', '2026-11-30', 'published')").await.expect("a zero date is accepted");
+    sqlx::query("INSERT INTO wp_posts (post_date_gmt, note) VALUES (?, 'bound')").bind("0000-00-00 00:00:00").execute(&mut c).await.expect("a bound zero date");
+    // The text protocol.
+    let rows = c.fetch_all("SELECT note, CAST(post_date_gmt AS CHAR) FROM wp_posts WHERE post_date_gmt = '0000-00-00 00:00:00' ORDER BY ID").await.unwrap();
+    let notes: Vec<String> = rows.iter().map(|r| r.get::<String, _>(0)).collect();
+    assert_eq!(notes, ["draft", "bound"], "compared with the zero date");
+    let shown: Vec<(String, Option<String>)> = sqlx::raw_sql("SELECT post_date_gmt, d FROM wp_posts ORDER BY ID")
+        .fetch_all(&mut c)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.try_get_unchecked::<String, _>(0).unwrap(), r.try_get_unchecked::<Option<String>, _>(1).unwrap()))
+        .collect();
+    assert_eq!(shown[0], ("0000-00-00 00:00:00".to_string(), Some("0000-00-00".to_string())));
+    assert_eq!(shown[1].0, "2026-11-30 10:00:00");
+    // The binary protocol (a prepared statement): MySQL sends the zero date with no bytes.
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wp_posts WHERE post_date_gmt = ? AND note = ?")
+        .bind("0000-00-00 00:00:00")
+        .bind("draft")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    // MySQL's binary protocol sends the zero date as a temporal value of
+    // length 0: the one length byte, which sqlx hands back raw; a stand-in
+    // sent instead would carry year 1's seven bytes.
+    let r = sqlx::query("SELECT post_date_gmt FROM wp_posts WHERE note = ?").bind("draft").fetch_one(&mut c).await.unwrap();
+    assert_eq!(r.try_get_unchecked::<String, _>(0).unwrap(), "\0", "a zero date over the binary protocol");
+    let r = sqlx::query("SELECT post_date_gmt FROM wp_posts WHERE note = ?").bind("published").fetch_one(&mut c).await.unwrap();
+    assert_eq!(
+        r.try_get::<chrono::NaiveDateTime, _>(0).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap().and_hms_opt(10, 0, 0).unwrap()
+    );
+    c.close().await.unwrap();
+}
+
+/// MySQL's own `information_schema.tables` columns: Gitea and WordPress read
+/// ENGINE, Directus TABLE_COLLATION.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_information_schema_tables_has_engine_and_collation() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE board (id bigint NOT NULL AUTO_INCREMENT PRIMARY KEY, title text)").await.unwrap();
+    let row = sqlx::query(
+        "SELECT TABLE_NAME, ENGINE, AUTO_INCREMENT, TABLE_COMMENT, TABLE_COLLATION FROM information_schema.tables \
+         WHERE TABLE_SCHEMA = DATABASE() AND (ENGINE = 'MyISAM' OR ENGINE = 'InnoDB' OR ENGINE = 'TokuDB') AND TABLE_NAME = 'board'",
+    )
+    .fetch_one(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(row.try_get::<String, _>(1).unwrap(), "InnoDB");
+    assert_eq!(row.try_get::<String, _>(4).unwrap(), "utf8mb4_bin");
+    assert_eq!(row.try_get::<String, _>(3).unwrap(), "");
+    let row = sqlx::query("SELECT t.engine FROM information_schema.tables t WHERE t.table_name = 'board'").fetch_one(&mut c).await.unwrap();
+    assert_eq!(row.try_get::<String, _>(0).unwrap(), "InnoDB");
+}
+
+/// A negative number is a number: Grafana's first insert on MySQL is
+/// `VALUES (1,-1,-1,NULL,…)`, which was sent as `- 1` and refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_negative_numbers_are_numbers() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE acl (id BIGINT PRIMARY KEY, org_id BIGINT, d DECIMAL(5,2))").await.unwrap();
+    c.execute("INSERT INTO acl (id, org_id, d) VALUES (8,-1,-2.5),(9, -7, - 1.25)").await.unwrap();
+    let rows = sqlx::query("SELECT org_id, d, org_id -1, 3 - -1 FROM acl ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows[0].try_get::<i64, _>(0).unwrap(), -1);
+    assert_eq!(rows[0].try_get::<rust_decimal::Decimal, _>(1).unwrap().to_string(), "-2.50");
+    assert_eq!(rows[0].try_get::<i64, _>(2).unwrap(), -2);
+    assert_eq!(rows[1].try_get::<i64, _>(0).unwrap(), -7);
+    assert_eq!(rows[1].try_get::<i64, _>(3).unwrap(), 4);
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM acl WHERE org_id = -1").fetch_one(&mut c).await.unwrap();
+    assert_eq!(n, 1);
+}
+
+/// A primary key is PRIMARY in SHOW INDEX and SHOW CREATE TABLE, composite
+/// or added later (Connector/J's getPrimaryKeys reads Key_name = 'PRIMARY';
+/// Keycloak's Liquibase added it a second time when it found none).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_a_primary_key_is_named_primary() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_pk2 (id VARCHAR(20) NOT NULL, a VARCHAR(20) NOT NULL)").await.unwrap();
+    c.execute("ALTER TABLE ed_pk2 ADD PRIMARY KEY (id, a)").await.unwrap();
+    c.execute("CREATE TABLE ed_pk3 (id INT NOT NULL, b INT NOT NULL, PRIMARY KEY (id, b))").await.unwrap();
+    for (t, show, create) in [
+        ("ed_pk2", "SHOW INDEX FROM ed_pk2", "SHOW CREATE TABLE ed_pk2"),
+        ("ed_pk3", "SHOW INDEX FROM ed_pk3", "SHOW CREATE TABLE ed_pk3"),
+    ] {
+        let keys: Vec<String> = sqlx::query(show)
+            .fetch_all(&mut c)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.try_get::<String, _>("Key_name").unwrap())
+            .collect();
+        assert_eq!(keys, ["PRIMARY", "PRIMARY"], "{t}");
+        let create: String = sqlx::query(create).fetch_one(&mut c).await.unwrap().try_get(1).unwrap();
+        assert!(create.contains("PRIMARY KEY ("), "{create}");
+        assert!(!create.contains("UNIQUE KEY"), "{create}");
+    }
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT constraint_name FROM information_schema.table_constraints WHERE table_schema = DATABASE() AND table_name = 'ed_pk2' AND constraint_type = 'PRIMARY KEY'",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(names, ["PRIMARY"]);
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT constraint_name FROM information_schema.key_column_usage WHERE table_schema = DATABASE() AND table_name = 'ed_pk3'",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(names, ["PRIMARY"]);
+}
+
+/// information_schema.STATISTICS, SCHEMATA and KEYWORDS, and a table's
+/// TABLE_ROWS a number (Grafana, Keycloak's Liquibase, Connector/J, xorm).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_statistics_schemata_and_keywords() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE permission (id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, role_id BIGINT, scope VARCHAR(40))").await.unwrap();
+    c.execute("CREATE INDEX `IDX_permission_role_id_scope` ON `permission` (`role_id`, `scope`)").await.unwrap();
+    let rows = sqlx::query(
+        "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME FROM information_schema.statistics \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'permission' ORDER BY INDEX_NAME, SEQ_IN_INDEX",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    let got: Vec<(String, i64, String)> = rows
+        .iter()
+        .map(|r| (r.try_get::<String, _>(1).unwrap(), r.try_get::<i64, _>(2).unwrap(), r.try_get::<String, _>(4).unwrap()))
+        .collect();
+    assert!(got.contains(&("PRIMARY".into(), 0, "id".into())), "{got:?}");
+    assert!(got.iter().any(|(n, u, col)| n.eq_ignore_ascii_case("IDX_permission_role_id_scope") && *u == 1 && col == "scope"), "{got:?}");
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM `INFORMATION_SCHEMA`.`STATISTICS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'permission' AND `INDEX_NAME` = 'IDX_permission_role_id_scope'")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(n, 2, "the index as Grafana created it");
+    let cs: String = sqlx::query_scalar("SELECT default_character_set_name FROM information_schema.schemata WHERE schema_name = DATABASE()")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(cs, "utf8mb4");
+    let kw: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM INFORMATION_SCHEMA.KEYWORDS WHERE RESERVED=1 AND WORD = 'SELECT'").fetch_one(&mut c).await.unwrap();
+    assert_eq!(kw, 1);
+    let rows: i64 = sqlx::query_scalar("SELECT TABLE_ROWS FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'permission' AND ENGINE = 'InnoDB'")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+/// GET_LOCK / RELEASE_LOCK / IS_FREE_LOCK (Grafana's migration lock on
+/// MySQL, sent prepared with the timeout as a string).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_named_locks() {
+    let s = start(MyAuth::Password);
+    let mut a = mysql(&s).await;
+    let mut b = mysql(&s).await;
+    let got: i64 = sqlx::query_scalar("SELECT GET_LOCK(?, ?)").bind("1667824628").bind("0").fetch_one(&mut a).await.unwrap();
+    assert_eq!(got, 1);
+    let got: i64 = sqlx::query_scalar("SELECT GET_LOCK('1667824628', 0)").fetch_one(&mut b).await.unwrap();
+    assert_eq!(got, 0);
+    let free: i64 = sqlx::query_scalar("SELECT IS_FREE_LOCK('1667824628')").fetch_one(&mut b).await.unwrap();
+    assert_eq!(free, 0);
+    let released: Option<i64> = sqlx::query_scalar("SELECT RELEASE_LOCK('1667824628')").fetch_one(&mut b).await.unwrap();
+    assert_eq!(released, Some(0), "not b's");
+    let released: Option<i64> = sqlx::query_scalar("SELECT RELEASE_LOCK(?)").bind("1667824628").fetch_one(&mut a).await.unwrap();
+    assert_eq!(released, Some(1));
+    let got: i64 = sqlx::query_scalar("SELECT GET_LOCK('1667824628', 0)").fetch_one(&mut b).await.unwrap();
+    assert_eq!(got, 1);
+}
+
+/// `db.table` naming the current database, as Liquibase writes every
+/// statement on MySQL: UPDATE and DELETE were "Table not found".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_database_qualified_names() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    let db: String = sqlx::query_scalar("SELECT DATABASE()").fetch_one(&mut c).await.unwrap();
+    for sql in [
+        format!("CREATE TABLE {db}.ed_q (id INT PRIMARY KEY, v INT)"),
+        format!("INSERT INTO {db}.ed_q VALUES (1,10),(2,20),(3,30)"),
+        format!("UPDATE {db}.ed_q SET v = 99 WHERE {db}.ed_q.id = 3"),
+        format!("DELETE FROM `{db}`.`ed_q` WHERE id = 1"),
+    ] {
+        c.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let rows: Vec<(i32, i32)> = sqlx::query_as("SELECT id, v FROM ed_q ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows, [(2, 20), (3, 99)]);
+    // CHAR(n, …), as Grafana builds its key paths.
+    let x: String = sqlx::query_scalar("SELECT CONCAT('a', CHAR(47), 'b', CHAR(65,66), CHAR(126 USING utf8mb4))").fetch_one(&mut c).await.unwrap();
+    assert_eq!(x, "a/bAB~");
+}
+
+/// INSERT … SELECT * FROM (…) AS derived ON DUPLICATE KEY UPDATE title =
+/// derived.title (Grafana's folder backfill): the derived row is the row
+/// that would have been inserted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_upsert_from_a_derived_select() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    for sql in [
+        "CREATE TABLE db (id INT PRIMARY KEY, uid VARCHAR(10), org_id INT, is_folder TINYINT, title VARCHAR(20))",
+        "INSERT INTO db VALUES (1,'u1',5,1,'F1'),(2,'u2',5,0,'D2')",
+        "CREATE TABLE fo (id INT AUTO_INCREMENT PRIMARY KEY, uid VARCHAR(10), org_id INT, title VARCHAR(20), UNIQUE KEY (uid, org_id))",
+        "INSERT INTO fo (uid, org_id, title) SELECT * FROM (SELECT uid, org_id, title FROM db WHERE is_folder = 1) AS derived ON DUPLICATE KEY UPDATE title = derived.title",
+        "UPDATE db SET title = 'F1b' WHERE id = 1",
+        "INSERT INTO fo (uid, org_id, title) SELECT * FROM (SELECT uid, org_id, title FROM db WHERE is_folder = 1) AS derived ON DUPLICATE KEY UPDATE title = derived.title",
+    ] {
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let rows: Vec<(String, i32, String)> = sqlx::query_as("SELECT uid, org_id, title FROM fo").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows, [("u1".to_string(), 5, "F1b".to_string())]);
+}
+
+/// information_schema.columns in MySQL's words (Doctrine's MySQL schema
+/// reader, Nextcloud's install): COLUMN_TYPE, COLUMN_KEY, EXTRA, MySQL type
+/// names and unquoted defaults.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_information_schema_columns_in_mysql_terms() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_c (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(20) NOT NULL DEFAULT 'x', amt DECIMAL(10,2), flag TINYINT(1))").await.unwrap();
+    let rows = sqlx::query(
+        "SELECT c.column_name AS field, c.column_type AS type, c.is_nullable AS `null`, c.column_key AS `key`, c.column_default AS `default`, c.extra AS EXTRA, c.data_type \
+         FROM information_schema.COLUMNS c INNER JOIN information_schema.TABLES t ON t.TABLE_NAME = c.TABLE_NAME \
+         WHERE c.TABLE_SCHEMA = DATABASE() AND t.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE' AND c.TABLE_NAME = 'ed_c' ORDER BY ORDINAL_POSITION",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    let got: Vec<(String, String, String, Option<String>, String, String)> = rows
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(3), r.get(4), r.get(5), r.get(6)))
+        .collect();
+    assert_eq!(got[0], ("id".into(), "int".into(), "PRI".into(), None, "auto_increment".into(), "int".into()), "{got:?}");
+    assert_eq!(got[1], ("name".into(), "varchar(20)".into(), "".into(), Some("x".into()), "".into(), "varchar".into()), "{got:?}");
+    assert_eq!(got[2].1, "decimal(10,2)", "{got:?}");
+}
+
+/// MySqlConnector's text protocol: TIMESTAMP('…') for every DateTime, and
+/// `SET sql_select_limit=1; <query>; SET sql_select_limit=default` around a
+/// SingleRow read (Orchard Core, every .NET app on MySQL).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_timestamp_function_and_sql_select_limit() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_ts (id INT PRIMARY KEY, d DATETIME(6))").await.unwrap();
+    c.execute("INSERT INTO ed_ts VALUES (1, timestamp('2026-11-30 20:34:46.016215')), (2, TIMESTAMP('2026-11-30'))").await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ed_ts WHERE d > timestamp('2026-11-30 00:00:00')").fetch_one(&mut c).await.unwrap();
+    assert_eq!(n, 1);
+    let t: String = sqlx::query_scalar("SELECT CAST(TIMESTAMP('2026-11-30 10:00:00', '01:30:00') AS CHAR)").fetch_one(&mut c).await.unwrap();
+    assert!(t.starts_with("2026-11-30 11:30:00"), "{t}");
+    // Over the text protocol, as MySqlConnector sends a SingleRow read.
+    c.execute("SET sql_select_limit=1").await.unwrap();
+    let rows = sqlx::raw_sql("SELECT id FROM ed_ts ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let rows = sqlx::raw_sql("SELECT id FROM ed_ts ORDER BY id LIMIT 1").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows.len(), 1, "its own LIMIT, once");
+    c.execute("SET sql_select_limit=default").await.unwrap();
+    let rows = sqlx::raw_sql("SELECT id FROM ed_ts ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    let _ = rows[0].get::<i32, _>(0);
+}
+
+/// Doctrine's foreign key reader (Nextcloud on MySQL): KEY_COLUMN_USAGE's
+/// REFERENCED_* columns joined to REFERENTIAL_CONSTRAINTS by TABLE_NAME.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_foreign_keys_in_information_schema() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_kp (id INT PRIMARY KEY)").await.unwrap();
+    c.execute("CREATE TABLE ed_kc (id INT PRIMARY KEY, p INT, CONSTRAINT ed_kc_fk FOREIGN KEY (p) REFERENCES ed_kp (id) ON DELETE CASCADE)").await.unwrap();
+    let rows = sqlx::query(
+        "SELECT DISTINCT k.TABLE_NAME, k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, k.ORDINAL_POSITION, c.UPDATE_RULE, c.DELETE_RULE \
+         FROM information_schema.key_column_usage k INNER JOIN information_schema.referential_constraints c ON c.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND c.TABLE_NAME = k.TABLE_NAME \
+         WHERE k.TABLE_SCHEMA = DATABASE() AND k.REFERENCED_COLUMN_NAME IS NOT NULL AND c.CONSTRAINT_SCHEMA = DATABASE() ORDER BY k.ORDINAL_POSITION",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    let got: (String, String, String, String, String, String) =
+        (rows[0].get(0), rows[0].get(2), rows[0].get(3), rows[0].get(4), rows[0].get(6), rows[0].get(7));
+    assert_eq!(got, ("ed_kc".into(), "p".into(), "ed_kp".into(), "id".into(), "NO ACTION".into(), "CASCADE".into()));
+    let pk: Vec<String> = sqlx::query_scalar("SELECT constraint_name FROM information_schema.key_column_usage WHERE table_name = 'ed_kc' AND referenced_table_name IS NULL")
+        .fetch_all(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(pk, ["PRIMARY"]);
+    // Doctrine's table options read.
+    let rows = sqlx::query(
+        "SELECT t.TABLE_NAME, t.ENGINE, t.AUTO_INCREMENT, t.TABLE_COMMENT, t.CREATE_OPTIONS, t.TABLE_COLLATION, ccsa.CHARACTER_SET_NAME \
+         FROM information_schema.TABLES t INNER JOIN information_schema.COLLATION_CHARACTER_SET_APPLICABILITY ccsa ON ccsa.COLLATION_NAME = t.TABLE_COLLATION \
+         WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE' ORDER BY t.TABLE_NAME",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].get::<String, _>(6), "utf8mb4");
+}
+
+/// UPDATE / DELETE … WHERE … ORDER BY … LIMIT n (Grafana's alertmanager,
+/// queues): the WHERE was lost inside the key subquery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_update_and_delete_with_order_by_and_limit() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    for sql in [
+        "CREATE TABLE ach (id INT AUTO_INCREMENT PRIMARY KEY, org_id INT, h VARCHAR(10), last_applied INT DEFAULT 0)",
+        "INSERT INTO ach (org_id, h) VALUES (1,'x'),(1,'x'),(2,'x')",
+        "UPDATE ach SET last_applied = 99 WHERE (org_id = 1 AND h = 'x') ORDER BY id DESC LIMIT 1",
+        "UPDATE ach SET last_applied = 97 ORDER BY id DESC LIMIT 1",
+        "DELETE FROM ach WHERE (org_id = 1) ORDER BY id LIMIT 1",
+    ] {
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let rows: Vec<(i32, i32)> = sqlx::query_as("SELECT id, last_applied FROM ach ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows, [(2, 99), (3, 97)]);
+    // An empty IN (subquery) over a case-insensitive collation column
+    // (Grafana's pruning on _ci guids).
+    for sql in [
+        "CREATE TABLE r4 (guid VARCHAR(36) COLLATE utf8mb4_0900_ai_ci NOT NULL PRIMARY KEY, rv BIGINT)",
+        "INSERT INTO r4 VALUES ('a',1),('b',2)",
+        "DELETE FROM r4 WHERE guid IN (SELECT guid FROM r4 WHERE rv > 100)",
+        "UPDATE r4 SET rv = 5 WHERE guid NOT IN (SELECT guid FROM r4 WHERE rv > 100)",
+    ] {
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM r4 WHERE rv = 5").fetch_one(&mut c).await.unwrap();
+    assert_eq!(n, 2);
+    // FOR UPDATE then UPDATE in a block, over a composite _ci key (Grafana's
+    // resource_version on every save).
+    for sql in [
+        "CREATE TABLE c1 (a VARCHAR(20) COLLATE utf8mb4_0900_ai_ci NOT NULL, b VARCHAR(20) COLLATE utf8mb4_0900_ai_ci NOT NULL, v INT, PRIMARY KEY (a,b))",
+        "INSERT INTO c1 VALUES ('x','y',1)",
+        "START TRANSACTION",
+        "SELECT v FROM c1 WHERE a = 'x' FOR UPDATE",
+        "UPDATE c1 SET v = 2 WHERE a = 'x'",
+        "COMMIT",
+    ] {
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let v: i32 = sqlx::query_scalar("SELECT v FROM c1").fetch_one(&mut c).await.unwrap();
+    assert_eq!(v, 2);
+}
+
+/// With autocommit off a transaction is always open: SAVEPOINT right after a
+/// COMMIT or a DDL statement opens it (Connector/J's setSavepoint, Keycloak).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_savepoint_with_autocommit_off() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    for sql in [
+        "SET autocommit = 0",
+        "CREATE TABLE ed_sp (id INT PRIMARY KEY)",
+        "SAVEPOINT a1",
+        "COMMIT",
+        "SAVEPOINT a3",
+        "INSERT INTO ed_sp VALUES (1)",
+        "SAVEPOINT a4",
+        "INSERT INTO ed_sp VALUES (2)",
+        "ROLLBACK TO SAVEPOINT a4",
+        "COMMIT",
+    ] {
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ed_sp").fetch_one(&mut c).await.unwrap();
+    assert_eq!(n, 1);
+}
+
+/// A string with a backslash stored into a BLOB is its bytes (Nextcloud's
+/// ICS and vCard bodies).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_blob_takes_a_string_with_a_backslash() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_bl (id INT PRIMARY KEY, d LONGBLOB, t TEXT)").await.unwrap();
+    c.execute(r"INSERT INTO ed_bl VALUES (2, 'a\\b', 'y')").await.unwrap();
+    c.execute(r"INSERT INTO ed_bl (t, id, d) VALUES ('z', 3, 'DESCRIPTION:x\\,y\\nz')").await.unwrap();
+    let d: Vec<u8> = sqlx::query_scalar("SELECT d FROM ed_bl WHERE id = 2").fetch_one(&mut c).await.unwrap();
+    assert_eq!(d, b"a\\b");
+    let d: Vec<u8> = sqlx::query_scalar("SELECT d FROM ed_bl WHERE id = 3").fetch_one(&mut c).await.unwrap();
+    assert_eq!(d, b"DESCRIPTION:x\\,y\\nz");
+    let h: String = sqlx::query_scalar("SELECT HEX(t) FROM ed_bl WHERE id = 2").fetch_one(&mut c).await.unwrap();
+    assert_eq!(h, "79");
+    let h: String = sqlx::query_scalar("SELECT HEX(255)").fetch_one(&mut c).await.unwrap();
+    assert_eq!(h, "FF");
+}
+
+/// HAVING with no GROUP BY, on a select-list alias that hides a base column
+/// (Connector/J's getTables, Keycloak).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_having_without_group_by_filters_the_output() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_t1 (id INT PRIMARY KEY)").await.unwrap();
+    let rows = sqlx::query(
+        "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE='BASE TABLE' THEN CASE WHEN TABLE_SCHEMA = 'mysql' OR TABLE_SCHEMA = 'performance_schema' OR TABLE_SCHEMA = 'sys' THEN 'SYSTEM TABLE' ELSE 'TABLE' END WHEN TABLE_TYPE='TEMPORARY' THEN 'LOCAL_TEMPORARY' ELSE TABLE_TYPE END AS TABLE_TYPE, TABLE_COMMENT AS REMARKS \
+         FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ed_t1' HAVING TABLE_TYPE IN ('TABLE',null,null,null,null) ORDER BY TABLE_TYPE, TABLE_SCHEMA, TABLE_NAME",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<String, _>(3), "TABLE");
+    let n: Vec<String> = sqlx::query_scalar("SELECT TABLE_NAME AS tn FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() HAVING tn = 'ed_t1'")
+        .fetch_all(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(n, ["ed_t1"]);
+}
+
+/// xorm's column query (Gitea on MySQL): `SUBSTRING_INDEX`, `&&` and `||` as
+/// logical operators over `VERSION()`. It was "function '' is not supported yet".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_xorm_column_query_with_substring_index() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_xo (id BIGINT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(255) NOT NULL)").await.unwrap();
+    let parts: (String, String, String) = sqlx::query_as("SELECT SUBSTRING_INDEX('www.mysql.com', '.', 2), SUBSTRING_INDEX('www.mysql.com', '.', -2), SUBSTRING_INDEX(SUBSTRING_INDEX('10.2.7-x', '.', 2), '.', -1)")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(parts, ("www.mysql".into(), "mysql.com".into(), "2".into()));
+    // sqlx adds PIPES_AS_CONCAT as it connects; Gitea's driver does not,
+    // and xorm's `||` is OR.
+    c.execute("SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'").await.unwrap();
+    let quoted = "(INSTR(VERSION(), 'maria') > 0 && (SUBSTRING_INDEX(VERSION(), '.', 1) > 10 || (SUBSTRING_INDEX(VERSION(), '.', 1) = 10 && (SUBSTRING_INDEX(SUBSTRING_INDEX(VERSION(), '.', 2), '.', -1) > 2 || (SUBSTRING_INDEX(SUBSTRING_INDEX(VERSION(), '.', 2), '.', -1) = 2 && SUBSTRING_INDEX(SUBSTRING_INDEX(VERSION(), '.', 3), '.', -1) >= 7)))))";
+    let sql = format!(
+        "SELECT `COLUMN_NAME`, `IS_NULLABLE`, `DATA_TYPE`, `COLUMN_TYPE`, `COLUMN_KEY`, `EXTRA`, `COLUMN_COMMENT`, `CHARACTER_MAXIMUM_LENGTH`, {quoted} AS NEEDS_QUOTE \
+         FROM `INFORMATION_SCHEMA`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = ? ORDER BY `COLUMNS`.ORDINAL_POSITION"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).bind("ed_xo").fetch_all(&mut c).await.unwrap();
+    let names: Vec<String> = rows.iter().map(|r| r.get::<String, _>(0)).collect();
+    assert_eq!(names, ["id", "name"]);
+}
+
+/// WordPress's count queries keep their ORDER BY (`wp comment list
+/// --format=count`): one row, the sort over nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_count_with_order_by() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_cm (comment_ID BIGINT PRIMARY KEY AUTO_INCREMENT, comment_post_ID BIGINT, comment_approved VARCHAR(20), comment_date_gmt DATETIME)").await.unwrap();
+    c.execute("INSERT INTO ed_cm (comment_post_ID, comment_approved, comment_date_gmt) VALUES (1, '1', '2026-01-01 00:00:00'), (2, '1', '2026-01-02 00:00:00'), (2, '0', '2026-01-03 00:00:00'), (2, 'spam', '2026-01-04 00:00:00')").await.unwrap();
+    let sql = "SELECT COUNT(*) FROM ed_cm WHERE ( ( comment_approved = '0' OR comment_approved = '1' ) ) ORDER BY ed_cm.comment_date_gmt DESC, ed_cm.comment_ID DESC";
+    let n: i64 = sqlx::query_scalar(sql).fetch_one(&mut c).await.unwrap();
+    assert_eq!(n, 3);
+}
+
+/// WordPress's search sorts by whether the title matches
+/// (`ORDER BY wp_posts.post_title LIKE '%k%' DESC, wp_posts.post_date DESC`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_order_by_a_like_expression() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_po (ID BIGINT PRIMARY KEY, post_title TEXT, post_content TEXT, post_type VARCHAR(20), post_status VARCHAR(20), post_date DATETIME)").await.unwrap();
+    c.execute("INSERT INTO ed_po VALUES (1, 'Post 1', 'body Keyword-3', 'post', 'publish', '2026-01-03 00:00:00'), (2, 'Post Keyword-3', 'body', 'post', 'publish', '2026-01-01 00:00:00'), (3, 'Other', 'none', 'post', 'publish', '2026-01-02 00:00:00')").await.unwrap();
+    let sql = "SELECT ed_po.ID FROM ed_po WHERE 1=1 AND (((ed_po.post_title LIKE '%Keyword-3%') OR (ed_po.post_content LIKE '%Keyword-3%'))) AND ((ed_po.post_type = 'post' AND (ed_po.post_status = 'publish'))) ORDER BY ed_po.post_title LIKE '%Keyword-3%' DESC, ed_po.post_date DESC LIMIT 0, 10";
+    let ids: Vec<i64> = sqlx::query_scalar(sql).fetch_all(&mut c).await.unwrap();
+    assert_eq!(ids, [2, 1]);
+}
+
+/// Grafana's star migration: `UPDATE star LEFT JOIN dashboard ON … SET …`.
+/// The rows with a match take its values, those without take NULL. `LEFT`
+/// was read as the alias of `star`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_update_left_join() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_dash (id BIGINT PRIMARY KEY, uid VARCHAR(40), org_id BIGINT)").await.unwrap();
+    c.execute("CREATE TABLE ed_star (id BIGINT PRIMARY KEY, dashboard_id BIGINT, dashboard_uid VARCHAR(40), org_id BIGINT, updated DATETIME)").await.unwrap();
+    c.execute("INSERT INTO ed_dash VALUES (1, 'u1', 7), (2, 'u2', 8)").await.unwrap();
+    c.execute("INSERT INTO ed_star VALUES (10, 1, NULL, NULL, NULL), (11, 2, 'x', 3, NULL), (12, 99, NULL, 5, NULL)").await.unwrap();
+    let done = c
+        .execute("UPDATE ed_star LEFT JOIN ed_dash ON ed_star.dashboard_id = ed_dash.id SET ed_star.dashboard_uid = ed_dash.uid, ed_star.org_id = ed_dash.org_id, ed_star.updated = NOW() WHERE ed_star.dashboard_uid IS NULL OR ed_star.org_id IS NULL")
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 2);
+    let rows: Vec<(i64, Option<String>, Option<i64>, bool)> =
+        sqlx::query_as("SELECT id, dashboard_uid, org_id, updated IS NOT NULL FROM ed_star ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(
+        rows,
+        [(10, Some("u1".into()), Some(7), true), (11, Some("x".into()), Some(3), false), (12, None, None, true)]
+    );
+}
+
+/// Grafana's provenance upsert: ON DUPLICATE KEY UPDATE whose conflicting
+/// unique key has `_ci` columns. It was "ON CONFLICT DO UPDATE could not
+/// tell which row conflicted".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_odku_on_a_ci_unique_key() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_pt (id BIGINT AUTO_INCREMENT PRIMARY KEY, record_key VARCHAR(190) COLLATE utf8mb4_0900_ai_ci NOT NULL, record_type VARCHAR(190) COLLATE utf8mb4_0900_ai_ci NOT NULL, org_id BIGINT NOT NULL, provenance VARCHAR(190) COLLATE utf8mb4_0900_ai_ci NOT NULL, UNIQUE KEY uq_pt (record_type, record_key, org_id))").await.unwrap();
+    let upsert = |p: &str| format!("INSERT INTO ed_pt (record_key, record_type, org_id, provenance) VALUES ('k1','alertRule',1,'{p}') ON DUPLICATE KEY UPDATE record_key=VALUES(record_key), record_type=VALUES(record_type), org_id=VALUES(org_id), provenance=VALUES(provenance)");
+    assert_eq!(c.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(upsert("api")))).await.unwrap().rows_affected(), 1);
+    // MySQL counts the update as 2 rows; here it is 1 (open).
+    c.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(upsert("file")))).await.unwrap();
+    let rows: Vec<(i64, String, String)> = sqlx::query_as("SELECT id, record_key, provenance FROM ed_pt").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows, [(1, "k1".to_string(), "file".to_string())]);
+    // The key compares without case: 'K1' is the same row.
+    c.execute("INSERT INTO ed_pt (record_key, record_type, org_id, provenance) VALUES ('K1','alertrule',1,'x') ON DUPLICATE KEY UPDATE provenance=VALUES(provenance)").await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ed_pt").fetch_one(&mut c).await.unwrap();
+    assert_eq!(n, 1);
+}
+
+/// Keycloak's changeset 1.3.0 re-keys a table: DROP PRIMARY KEY, then ADD
+/// PRIMARY KEY over other columns. It was "doesn't yet support 'DROP
+/// PRIMARY KEY'".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_drop_primary_key() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_pkx (a INT NOT NULL, b VARCHAR(36) NOT NULL, c VARCHAR(255) NOT NULL DEFAULT ' ', PRIMARY KEY (a, b))").await.unwrap();
+    c.execute("INSERT INTO ed_pkx VALUES (1,'u1','x'),(2,'u1','y')").await.unwrap();
+    c.execute("ALTER TABLE ed_pkx DROP PRIMARY KEY").await.unwrap();
+    c.execute("INSERT INTO ed_pkx VALUES (1,'u1','z')").await.unwrap();
+    c.execute("DELETE FROM ed_pkx WHERE c = 'z'").await.unwrap();
+    c.execute("ALTER TABLE ed_pkx ADD PRIMARY KEY (c, b)").await.unwrap();
+    assert!(c.execute("INSERT INTO ed_pkx VALUES (9,'u1','x')").await.is_err(), "(c, b) is the key now");
+    let keys: Vec<String> = sqlx::query_scalar("SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ed_pkx' AND CONSTRAINT_NAME = 'PRIMARY' ORDER BY ORDINAL_POSITION")
+        .fetch_all(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(keys, ["c", "b"]);
+}
+
+/// Nextcloud's systemtag cleanup: a varchar column compared with a number
+/// and joined to a bigint column, compared as numbers as MySQL does ('x' is
+/// 0). Both were "operator does not exist".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_string_column_compared_with_a_number() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_sm (objectid VARCHAR(64), objecttype VARCHAR(64))").await.unwrap();
+    c.execute("CREATE TABLE ed_fc (fileid BIGINT PRIMARY KEY)").await.unwrap();
+    c.execute("INSERT INTO ed_sm VALUES ('1','files'),('2','files'),('x','files')").await.unwrap();
+    c.execute("INSERT INTO ed_fc VALUES (1)").await.unwrap();
+    let one: Vec<String> = sqlx::query_scalar("SELECT objectid FROM ed_sm WHERE objectid = 1").fetch_all(&mut c).await.unwrap();
+    assert_eq!(one, ["1"]);
+    let orphans: Vec<String> = sqlx::query_scalar("SELECT t1.objectid FROM ed_sm t1 LEFT JOIN ed_fc t2 ON t1.objectid = t2.fileid WHERE (objecttype = 'files') AND (t2.fileid IS NULL) GROUP BY t1.objectid ORDER BY 1")
+        .fetch_all(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(orphans, ["2", "x"]);
 }

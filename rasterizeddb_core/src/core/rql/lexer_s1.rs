@@ -493,6 +493,12 @@ pub fn recognize_query_purpose(query: &str) -> Option<QueryPurpose> {
     } else {
         query_trimmed
     };
+    // The opening keywords one space apart: every reader below compares the
+    // start with `DELETE FROM`, `INSERT INTO`, `CREATE TABLE`…, and a
+    // template that writes `DELETE\n    FROM` (Grafana's prune and delete
+    // statements) was "syntax error or unsupported query".
+    let spaced = opening_keywords_spaced(query_trimmed);
+    let query_trimmed = spaced.as_deref().unwrap_or(query_trimmed);
     let query_upper = query_trimmed.to_ascii_uppercase();
     let query_bytes = query_upper.as_bytes();
 
@@ -585,6 +591,43 @@ fn recognize_surface_statement(query_trimmed: &str) -> Option<QueryPurpose> {
 }
 
 /// SQL's own statements, by their opening keywords.
+/// `query` with the whitespace between its first three words (letters only)
+/// made one space; `None` when it already is.
+fn opening_keywords_spaced(query: &str) -> Option<String> {
+    let bytes = query.as_bytes();
+    let mut i = 0usize;
+    let mut words = 0;
+    let mut out = String::new();
+    let mut changed = false;
+    while words < 3 {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if i == start {
+            break;
+        }
+        out.push_str(&query[start..i]);
+        words += 1;
+        let gap = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i == gap || i == bytes.len() {
+            break;
+        }
+        if &query[gap..i] != " " {
+            changed = true;
+        }
+        out.push(' ');
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&query[i..]);
+    Some(out)
+}
+
 fn recognize_core_statement(query_trimmed: &str, query_bytes: &[u8]) -> Option<QueryPurpose> {
     use ComparerOperation::StartsWith;
     use QueryPurpose::*;

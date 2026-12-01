@@ -22,6 +22,8 @@ sqlx = { version = "0.9", default-features = false, features = [
     "postgres",
     # The MySQL protocol's suite (`tests/mysql_protocol.rs`).
     "mysql",
+    # caching_sha2_password's RSA exchange, as a client on plain TCP logs in.
+    "mysql-rsa",
     # 0.9 split the old `runtime-tokio-rustls` into the runtime and the TLS
     # provider. `ring` is named explicitly to match what the rest of the
     # workspace links, so one provider is built rather than two.

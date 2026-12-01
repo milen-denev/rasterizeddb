@@ -138,7 +138,13 @@ pub fn perform_comparison_operation(
         | DbType::NUMRANGE
         | DbType::TSRANGE
         | DbType::TSTZRANGE
-        | DbType::DATERANGE => ordered_comparison(input1, input2, db_type, operation),
+        | DbType::DATERANGE
+        // By its bytes, shorter first on a common prefix: PostgreSQL's
+        // `bytea` order, the one `ORDER BY` already sorted by. Without it
+        // every `WHERE b = '\x…'` failed (reported as the literal's syntax),
+        // so a lookup by a binary key (Gitea's WebAuthn credentials) could
+        // not be written at all.
+        | DbType::BYTEA => ordered_comparison(input1, input2, db_type, operation),
         // NULL / START / END / UNKNOWN are markers, not values. Returning an
         // error rather than panicking keeps a malformed query from taking a
         // worker down with it.

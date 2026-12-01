@@ -2269,6 +2269,20 @@ pub async fn substitute_in_subqueries(
             .flatten();
         let zoned = zoned_item.unwrap_or(false);
         let literal = subquery::rows_to_scalar(&rows, document, exact, zoned)?;
+        // No row: NULL of the column's type, as PostgreSQL types it. Bare, it
+        // was text, and a lateral built over it (`LEFT JOIN ua ON ua.id =
+        // (SELECT id FROM ua WHERE …)` over an empty table, Grafana's user
+        // search on a fresh install) failed "text = integer".
+        let literal = if rows.is_empty() && literal == "NULL" {
+            crate::core::rql::cte::declared_item_types(&found.inner_sql, database)
+                .first()
+                .cloned()
+                .flatten()
+                .and_then(|t| crate::core::rql::cte::sql_type_name(&t))
+                .map_or(literal, |name| format!("CAST(NULL AS {name})"))
+        } else {
+            literal
+        };
         // A whole select item keeps the name PostgreSQL gives it: the inner
         // item's (`(SELECT max(x) …)` is `max`, `(SELECT x AS y …)` is `y`,
         // an expression `?column?`). The constant was named after itself
@@ -6468,7 +6482,9 @@ fn retype_value(source: &RetypeSource, target: &RetypeTarget) -> Result<Vec<u8>,
 fn retype_null_bytes(target: &RetypeTarget) -> Vec<u8> {
     use crate::core::db_type::DbType;
     match target {
-        RetypeTarget::Raw(t) => vec![0; if *t == DbType::BOOL { 1 } else { 16 }],
+        // A document is stored as its bytes, as text is: nothing for NULL.
+        RetypeTarget::Raw(t) if t.physical() == DbType::STRING => Vec::new(),
+        RetypeTarget::Raw(t) => vec![0; t.get_size() as usize],
         RetypeTarget::Int(DbType::I16) => vec![0; 2],
         RetypeTarget::Int(DbType::I32) | RetypeTarget::Float(DbType::F32) | RetypeTarget::Date => vec![0; 4],
         RetypeTarget::Int(_) | RetypeTarget::Float(_) | RetypeTarget::Timestamp => vec![0; 8],
@@ -6535,9 +6551,11 @@ async fn retype_by_cast(
         }
         _ => {
             return Err(format!(
-                "column \"{}\" cannot be cast automatically to type {}; a USING clause is not supported here",
+                "column \"{}\" cannot be cast automatically to type {} (HINT: you might need to specify \"USING {}::{}\")",
                 field.name,
-                crate::core::value_codec::pg_input_type_name(&target_type)
+                crate::core::value_codec::pg_input_type_name(&target_type),
+                field.name,
+                declared
             ))
         }
     };
@@ -6736,6 +6754,14 @@ async fn retype_using(
         DbType::DATE => (RetypeTarget::Date, "date"),
         DbType::BOOL => (RetypeTarget::Raw(DbType::BOOL), "bool"),
         DbType::UUID => (RetypeTarget::Raw(DbType::UUID), "uuid"),
+        // Cast by the evaluator and stored as it gives them (Directus's
+        // timestamptz, Miniflux's inet).
+        DbType::DATETIME => (RetypeTarget::Raw(DbType::DATETIME), "timestamptz"),
+        DbType::INET => (RetypeTarget::Raw(DbType::INET), "inet"),
+        // n8n's json and jsonb: the document as the cast gives it, jsonb
+        // encoded, json as its text.
+        DbType::JSONB => (RetypeTarget::Raw(DbType::JSONB), "jsonb"),
+        DbType::JSONTEXT => (RetypeTarget::Raw(DbType::JSONTEXT), "json"),
         other => {
             return Err(format!(
                 "ALTER COLUMN {} TYPE {} USING: rewriting into {} is not supported yet",
@@ -6864,6 +6890,21 @@ async fn retype_using(
             let value = expr::eval_output(&evaluated, &row, &source_fields)?;
             let converted = match (&value, &target) {
                 (Value::Null, _) => None,
+                // A document from its text (`j::json`, `to_jsonb(x)::json`):
+                // json keeps the text once it reads as JSON, jsonb encodes it.
+                (Value::Data { bytes, db_type }, RetypeTarget::Raw(t @ (DbType::JSONTEXT | DbType::JSONB)))
+                    if db_type != t && matches!(db_type, DbType::STRING | DbType::JSONTEXT | DbType::JSONB) =>
+                {
+                    let text = if *db_type == DbType::JSONB {
+                        crate::core::jsonb::decode(bytes)?.to_string()
+                    } else {
+                        String::from_utf8(bytes.clone())
+                            .map_err(|_| format!("the USING value for column \"{column}\" could not be read"))?
+                    };
+                    let encoded = crate::core::jsonb::encode_text(&text)
+                        .map_err(|e| format!("invalid input syntax for type json: {e}"))?;
+                    Some(if *t == DbType::JSONB { encoded } else { text.into_bytes() })
+                }
                 (Value::Data { bytes, db_type }, RetypeTarget::Raw(t)) => {
                     if db_type != t {
                         return Err(format!(
@@ -7365,7 +7406,14 @@ async fn constant_select_insert(
     // The condition is constant by construction here; anything else would need a
     // row to evaluate against.
     if let Some(condition) = condition {
-        if !constant_condition_holds(condition)? {
+        let holds = match constant_condition_holds(condition) {
+            Ok(holds) => holds,
+            // `(SELECT …) IS NULL` folded to `NULL IS NULL` (Action Scheduler's
+            // insert-if-absent, WooCommerce): the FROM-less SELECT answers
+            // it as a query does.
+            Err(_) => !run_subquery(&format!("SELECT 1 WHERE {condition}"), database, tx).await?.is_empty(),
+        };
+        if !holds {
             // No row, but RETURNING still owes the client its description.
             if returning_tail.is_some() {
                 return Ok(vec![2u8]);
@@ -7699,13 +7747,20 @@ fn keys_depending_on_constraint(
     schema: &crate::core::row::schema::TableSchema,
     table: &str,
     name: &str,
+    tx: Option<TxId>,
 ) -> Vec<(String, String)> {
     let Some(columns) = columns_losing_their_key(schema, table, name) else {
         return Vec::new();
     };
+    // A child this statement's block has dropped is gone to the block, as
+    // in PostgreSQL (its drop runs at the commit, `Undo::DropAtCommit`): n8n
+    // drops credential_usage and, later in the same transaction, the key
+    // it referenced, and was refused over a table it had dropped.
+    let dropped = tx.map(|tx| database.block_drops_pending(database.transactions.top_level(tx))).unwrap_or_default();
     let mut dependents: Vec<(String, String)> = database
         .referencing_keys(table)
         .into_iter()
+        .filter(|(child, _)| !dropped.iter().any(|d| d.eq_ignore_ascii_case(child)))
         .filter(|(_, fk)| {
             !fk.is_deleted
                 && fk.parent_columns.len() == columns.len()
@@ -11351,9 +11406,23 @@ async fn refuse_write_to_locked_rows(
         key
     };
 
+    // A key over a case-insensitive column is over its hidden companion
+    // (`__cia_name`), which a query does not read: its value is the key
+    // function of the column, as the collation rewrite computes it, the
+    // same bytes the locker recorded. Selected by name, an UPDATE after
+    // `SELECT … FOR UPDATE` on such a key failed "Column '__cia_…' not
+    // found" (Grafana's every folder and dashboard save on MySQL).
+    let cells: Vec<String> = key
+        .names()
+        .map(|name| match crate::core::rql::collation::companion_of(name) {
+            Some((base, crate::core::rql::collation::Strength::CaseAccentInsensitive)) => format!("__rdb_ci_ai_key({base})"),
+            Some((base, _)) => format!("__rdb_ci_key({base})"),
+            None => name.to_string(),
+        })
+        .collect();
     let select = format!(
         "SELECT {} FROM {}{}{}",
-        key.names().collect::<Vec<_>>().join(", "),
+        cells.join(", "),
         table_name,
         if where_clause.trim().is_empty() {
             ""
@@ -19475,9 +19544,31 @@ async fn execute_alter_table_action(
             let table_name = plan.table_name.clone();
             // The FK children whose keys reference the column: their sidecars
             // change with it, so they are held aside with it (one intent).
-            let children = database.fk_children_on(&plan.table_name, Some(&[name.as_str()]));
+            let dropped_by_block = database.block_drops_pending(database.transactions.top_level(tx));
+            let children: Vec<String> = database
+                .fk_children_on(&plan.table_name, Some(&[name.as_str()]))
+                .into_iter()
+                .filter(|c| !dropped_by_block.iter().any(|d| d.eq_ignore_ascii_case(c)))
+                .collect();
+            // Every index over the column goes with it, as in PostgreSQL. Left
+            // declared, it was built no more ("names a column that no longer
+            // exists") yet kept its name: Keycloak's re-created
+            // IDX_RES_SERV_POL_RES_SERV was "already exists" and its migration
+            // stopped.
+            let dropped_indexes: Vec<crate::core::index::decl::IndexDecl> = schema
+                .secondary_indexes
+                .iter()
+                .filter(|x| !x.is_deleted && x.columns.iter().any(|c| u64::from(*c) == field.write_order))
+                .map(|x| crate::core::index::decl::IndexDecl { is_deleted: true, ..x.clone() })
+                .collect();
             let others = match database
                 .reload_atomic_with(&plan.table_name, children, |old| async move {
+                    for tombstone in &dropped_indexes {
+                        crate::core::index::decl::append(old.io_schema.clone(), tombstone)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        info!("index {} dropped with column {}", tombstone.name, field.name);
+                    }
                     // A partial unique index whose predicate reads the column
                     // goes with it, as in PostgreSQL.
                     for key in dropped_keys {
@@ -19501,6 +19592,7 @@ async fn execute_alter_table_action(
                         &schema,
                         &old.io_schema,
                         &name,
+                        &dropped_by_block,
                     )
                     .await
                 })
@@ -19690,6 +19782,33 @@ async fn execute_alter_table_action(
                     Ok((name, if_exists)) => (Some(name), if_exists),
                     Err(e) => return ddl_error(&e),
                 };
+                // A quoted name is that spelling only: `DROP CONSTRAINT IF
+                // EXISTS "fk_edcj"` dropped "FK_EdCj" (n8n), as the matching
+                // below finds a name in any case for the unquoted names of
+                // older databases.
+                if let Some(name) = dropped.as_deref() {
+                    let quoted = description.contains(&format!("\"{}\"", name.replace('"', "\"\"")));
+                    let pk = primary_key_constraint(&schema, &plan.table_name).map(|p| p.name);
+                    let names = || {
+                        schema
+                            .foreign_keys
+                            .iter()
+                            .filter(|fk| !fk.is_deleted)
+                            .map(|fk| fk.name.as_str())
+                            .chain(schema.unique_keys.iter().filter(|k| !k.is_deleted).map(|k| k.name.as_str()))
+                            .chain(schema.checks.iter().filter(|c| !c.is_deleted).map(|c| c.name.as_str()))
+                            .chain(pk.as_deref())
+                    };
+                    if quoted && !names().any(|n| n == name) && names().any(|n| n.eq_ignore_ascii_case(name)) {
+                        if if_exists {
+                            return ddl_ok(0);
+                        }
+                        return ddl_error(&format!(
+                            "constraint \"{}\" of relation \"{}\" does not exist",
+                            name, plan.table_name
+                        ));
+                    }
+                }
                 // A key `CREATE UNIQUE INDEX` made is an index, which
                 // PostgreSQL's DROP CONSTRAINT does not know (42704, or a
                 // no-op under IF EXISTS); `DROP INDEX` drops it. Before
@@ -19742,7 +19861,7 @@ async fn execute_alter_table_action(
                     // PostgreSQL. The drop used to succeed and leave them:
                     // keys enforced against a column nothing kept unique,
                     // which no dump of the schema could be restored from.
-                    let dependents = keys_depending_on_constraint(&database, &schema, &plan.table_name, &name);
+                    let dependents = keys_depending_on_constraint(&database, &schema, &plan.table_name, &name, Some(tx));
                     if let Some((child, key)) = dependents.first()
                         && !crate::core::rql::unique_key::dropped_constraint_cascades(&description)
                     {
@@ -20667,6 +20786,12 @@ struct PrimaryKeyConstraint {
     inline: bool,
 }
 
+/// The name of `table`'s primary key constraint, as `DROP CONSTRAINT` finds
+/// it (the MySQL front end's `DROP PRIMARY KEY`).
+pub(crate) fn primary_key_name(schema: &crate::core::row::schema::TableSchema, table: &str) -> Option<String> {
+    primary_key_constraint(schema, table).map(|p| p.name)
+}
+
 fn primary_key_constraint(schema: &crate::core::row::schema::TableSchema, table: &str) -> Option<PrimaryKeyConstraint> {
     // The one rule (`unique_key::primary_key_of`), with the header's column
     // beside it, which this file's DDL arms rewrite.
@@ -21003,7 +21128,7 @@ async fn execute_drop_unique_index(sql: &str, database: &Arc<Database>, tx: TxId
             return Some(row_locks_in_use(&table_name, "change the key that identifies its rows"));
         }
     }
-    let dependents = keys_depending_on_constraint(database, &schema, &table_name, &name);
+    let dependents = keys_depending_on_constraint(database, &schema, &table_name, &name, Some(tx));
     if let Some((child, key)) = dependents.first() {
         if !cascade {
             return Some(ddl_error(&format!(
@@ -22621,7 +22746,7 @@ pub(crate) fn alter_lock_set(
             // those keys: each such table is reloaded, ACCESS EXCLUSIVE.
             if crate::core::rql::unique_key::dropped_constraint_cascades(description) {
                 set.extend(
-                    keys_depending_on_constraint(database, view.schema(), table, &name)
+                    keys_depending_on_constraint(database, view.schema(), table, &name, None)
                         .into_iter()
                         .filter(|(child, _)| !child.eq_ignore_ascii_case(table))
                         .map(|(child, _)| (child, TableMode::AccessExclusive)),
@@ -24555,11 +24680,15 @@ async fn execute_with_need_inner(
                     return result.to_vec();
                 }
             } else {
-                error!("Table already exists");
+                // Reached only when the statement could not be read (an
+                // existing table is answered above, by `add_table`). It said
+                // "Table already exists", which sent Gitea's users looking
+                // for a table that was never made.
+                error!("Cannot create table: the statement could not be read");
                 let mut result: [u8; 1] = [1u8; 1];
                 result[0] = 3;
                 let mut result = result.to_vec();
-                let error_message = "Table already exists";
+                let error_message = "42601: syntax error: this CREATE TABLE could not be read";
                 let mut error_message_bytes = Vec::with_capacity(error_message.len());
                 error_message_bytes.extend_from_slice(error_message.as_bytes());
                 result.extend_from_slice(&mut error_message_bytes);
@@ -25467,7 +25596,20 @@ async fn execute_with_need_inner(
 
             if !table_name.is_empty() {
                 if let QueryPurpose::DeleteRow(sql) = &query {
-                    let condition = predicate_of(sql, None);
+                    // `DELETE FROM t AS a WHERE a.x = …`, as Hibernate writes
+                    // it: the lookup selects from the table itself, so the
+                    // alias comes off the predicate, as it does for UPDATE.
+                    // Kept, a delete after `SELECT … FOR UPDATE` failed
+                    // "missing FROM-clause entry for table a" (Keycloak's
+                    // user delete).
+                    let mut words = sql.split_whitespace().skip(3);
+                    let alias = match words.next() {
+                        Some(w) if w.eq_ignore_ascii_case("AS") => words.next(),
+                        Some(w) if !["WHERE", "USING", "RETURNING"].iter().any(|k| w.eq_ignore_ascii_case(k)) => Some(w),
+                        _ => None,
+                    }
+                    .map(|a| a.trim_matches('"').trim_end_matches(';').to_string());
+                    let condition = predicate_of(sql, alias.as_deref());
                     if let Err(e) = Box::pin(refuse_write_to_locked_rows(
                         &database,
                         &table_name,

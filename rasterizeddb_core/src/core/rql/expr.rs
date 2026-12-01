@@ -1228,7 +1228,11 @@ fn parse_subscript(text: &str, schema: &[SchemaField]) -> Result<Option<Expr>, S
         return Err("syntax error at or near \"[\"".to_string());
     }
     let base = parse(base_text, schema)?;
-    if static_type(&base) != DbType::ARRAY {
+    // `ARRAYOF(code)`: an array whose element type is known, as a catalogue
+    // column (`pg_index.indoption`) or a described derived table's column
+    // has it. Refused, `SELECT a.v[1] FROM (SELECT t.k AS v …) a` was
+    // described as no columns (pgjdbc's getIndexInfo).
+    if !matches!(static_type(&base), DbType::ARRAY | DbType::ARRAYOF(_)) {
         return Err(format!("cannot subscript type {} because it does not support subscripting", pg_operand_type_name(&base)));
     }
     // One `:` at the top (not `::`): a slice.
@@ -1271,6 +1275,10 @@ fn parse_subscript(text: &str, schema: &[SchemaField]) -> Result<Option<Expr>, S
 fn subscript_element(base: &Expr) -> Option<DbType> {
     use crate::core::rql::type_modifier::TextTypmod;
     match base {
+        Expr::Column(f) if matches!(f.db_type, DbType::ARRAYOF(_)) => match f.db_type {
+            DbType::ARRAYOF(code) => crate::core::value_codec::element_read_type(&DbType::from_byte(code)),
+            _ => None,
+        },
         Expr::Column(f) => match f.text_typmod() {
             Some(TextTypmod::Element(code)) => crate::core::rql::type_modifier::described_element(code)
                 .map(DbType::from_byte)
@@ -1675,6 +1683,8 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 return Err(format!("'{}' has no right operand", op.symbol()));
             }
             let (l, r) = (date_operand(parse(lhs, schema)?), date_operand(parse(rhs, schema)?));
+            let l = untyped_as_number(l, &r)?;
+            let r = untyped_as_number(r, &l)?;
             if let Some(exact) = exact_literal_arith(&l, op, &r, text) {
                 return exact;
             }
@@ -2867,8 +2877,11 @@ fn in_or_between(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, Str
                 return Err(format!("condition '{}' with IN (SELECT …) is not supported here yet", text));
             }
             let items = crate::core::rql::lexer_ct::split_definitions(inside);
+            // `IN ()` is what a subquery that found nothing leaves: never
+            // true, and `NOT IN ()` always, whatever the operand.
             if items.iter().all(|i| i.trim().is_empty()) {
-                return Err(format!("condition '{}' has an empty IN list", text));
+                let constant = if negated { "1 = 1" } else { "1 = 0" };
+                return Ok(Some(Cond::Cmp(parse_condition(constant, schema)?)));
             }
             let mut parts = Vec::with_capacity(items.len());
             for item in items {
@@ -7591,6 +7604,28 @@ fn instant_of(db_type: &DbType, bytes: &[u8]) -> Option<i64> {
 /// `CURRENT_DATE` is evaluated as a timestamp at midnight. As an operand of
 /// arithmetic it is the date it names, so `CURRENT_DATE + 1` is tomorrow and
 /// not one microsecond past midnight.
+/// A quoted literal beside a number is that number's type, as PostgreSQL
+/// reads an untyped literal: `"lock" - '1'` (Nextcloud binds every amount as
+/// a string) was "'-' needs numeric operands", and its file locks were never
+/// released. Anything else is left as it is.
+fn untyped_as_number(expr: Expr, other: &Expr) -> Result<Expr, String> {
+    let Expr::Literal { db_type: DbType::STRING, .. } = &expr else {
+        return Ok(expr);
+    };
+    if matches!(other, Expr::Literal { db_type: DbType::STRING, .. }) {
+        return Ok(expr);
+    }
+    let target = match static_type(other) {
+        DbType::I8 | DbType::I16 | DbType::U8 => "smallint",
+        DbType::I32 | DbType::U16 => "integer",
+        DbType::I64 | DbType::U32 | DbType::U64 => "bigint",
+        DbType::F32 | DbType::F64 => "double precision",
+        DbType::DECIMAL | DbType::I128 | DbType::U128 => "numeric",
+        _ => return Ok(expr),
+    };
+    cast_to(expr, target)
+}
+
 fn date_operand(expr: Expr) -> Expr {
     match expr {
         Expr::Scalar(crate::core::rql::aggregate::ScalarFunc::CurrentDate) => {

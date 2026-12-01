@@ -670,7 +670,11 @@ fn comparison(toks: &[Tok], schema: &dyn Columns, touched: &Cell<bool>) -> Resul
         if !matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "between") {
             return Ok(render(toks));
         }
-    } else if op == "~" || op == "similar" {
+    } else if op == "~" || (op == "similar" && !(l.is_some() && literal_pattern(right))) {
+        // `col SIMILAR TO 'p'` with a literal pattern is matched as LIKE is:
+        // the column's key against the pattern folded the same way, which
+        // matches without case (or accents) as the collation does (T-SQL's
+        // bracket LIKE, `SIMILAR TO` here). Any other form is refused.
         return Err(regex_refused());
     }
     touched.set(true);
@@ -747,6 +751,15 @@ fn other_side(right: &[Tok], op: &str, strength: Strength) -> Result<Vec<String>
                 out.extend(render(&right[close + 1..]));
                 return Ok(out);
             }
+            // `IN ()`, a subquery that found nothing: left empty, for the
+            // fold that answers it (false, NOT IN true). Its one empty item
+            // went through the key function, `__rdb_ci_ai_key()`, which
+            // nothing after reads ("unknown column or unsupported keyword").
+            if inner.is_empty() {
+                let mut out = vec!["(".to_string(), ")".to_string()];
+                out.extend(render(&right[close + 1..]));
+                return Ok(out);
+            }
             let mut out = vec!["(".to_string()];
             for (k, (s, e)) in depth_split(inner, &|t, _, _| matches!(t, Tok::Comma)).into_iter().enumerate() {
                 if k > 0 {
@@ -789,6 +802,12 @@ fn other_side(right: &[Tok], op: &str, strength: Strength) -> Result<Vec<String>
         }
         _ => Ok(folded(right, strength)),
     }
+}
+
+/// Whether `toks` is one string literal (a pattern, possibly `ESCAPE`d).
+fn literal_pattern(toks: &[Tok]) -> bool {
+    let head = toks.iter().position(|t| t.is_keyword("escape")).map_or(toks, |at| &toks[..at]);
+    matches!(head, [Tok::Str(_)]) || matches!(head, [t] if t.render().starts_with('\''))
 }
 
 fn regex_refused() -> String {

@@ -50,6 +50,7 @@ pub(crate) mod notify;
 mod explain;
 mod temp_tables;
 mod session_values;
+mod advisory;
 mod pg_dump;
 mod sql_prepare;
 mod privilege_statements;
@@ -1613,9 +1614,13 @@ where
 }
 
 /// What `version()` answers, alone (`SELECT version()`, above the engine) or
-/// inside an expression (`ScalarFunc::Version`).
+/// inside an expression (`ScalarFunc::Version`): PostgreSQL's form, at the
+/// `server_version` this server reports (16.3), with RasterizedDB named in
+/// it. Drivers read the version out of it: Knex (Directus, Strapi) matched
+/// `^PostgreSQL (.*?)( |$)` against `rasterizeddb (pgwire) …`, got nothing,
+/// and crashed on connecting.
 pub(crate) const SERVER_VERSION_TEXT: &str =
-    concat!("rasterizeddb (pgwire) ", env!("CARGO_PKG_VERSION"));
+    concat!("PostgreSQL 16.3 (RasterizedDB ", env!("CARGO_PKG_VERSION"), ", pgwire), compiled by rustc, 64-bit");
 
 const SSL_REQUEST_CODE: i32 = 80877103; // 0x04D2162F (1234, 5679)
 const CANCEL_REQUEST_CODE: i32 = 80877102; // 0x04D2162E (1234, 5678)
@@ -3363,6 +3368,9 @@ struct SessionState {
     /// The channels this session listens on and its notifications' queue
     /// (`notify`), from its first `LISTEN`.
     listener: Option<notify::Listener>,
+    /// The advisory locks this session holds (`advisory`), let go when it
+    /// ends.
+    advisory: advisory::Held,
     /// The process id the session was given in `BackendKeyData`, which a
     /// notification it raises carries.
     backend_pid: i32,
@@ -3766,6 +3774,7 @@ impl SessionState {
             error_text: String::new(),
             error_base: Some(0),
             listener: None,
+            advisory: advisory::Held::new(),
             backend_pid: 0,
             shape_change: ShapeChangeMode::default(),
             stale_plan: false,
@@ -3823,6 +3832,8 @@ impl SessionState {
     /// opposite of what `LOCAL` asked for, and for `synchronous_commit` that
     /// means silently running later transactions at a durability nobody chose.
     fn end_block_settings(&mut self, t: &SessionTransaction) {
+        // The block's `pg_advisory_xact_lock`s go with it.
+        self.advisory.end_block();
         if let Some(previous) = t.local_synchronous_commit {
             self.synchronous_commit = previous;
         }
@@ -5584,6 +5595,11 @@ pub(crate) async fn describe_query(
     if stmt.is_empty() {
         return Ok(None);
     }
+    // An advisory lock call, as the constant it answers (`advisory::shape`):
+    // described, it takes nothing.
+    if let Some(answer) = advisory::shape(stmt) {
+        return Box::pin(describe_query(database, &answer)).await;
+    }
     // The text-only passes `rewrite_statement_text` opens with, so what is
     // described is the statement that runs: a statement laid out over lines,
     // catalogue syntax, `ARRAY(SELECT …)` and the shorthands.
@@ -5607,6 +5623,22 @@ pub(crate) async fn describe_query(
     }
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::within_group(&catalog) {
         catalog = text;
+    }
+    // As `rewrite_statement_text` reads them: a HAVING with no GROUP BY, a
+    // scalar subquery in a join's ON, `COUNT(DISTINCT(x))`. Left out, the
+    // statement ran but described as NoData, and node-pg failed on the rows
+    // (n8n's executions count).
+    for pass in [
+        crate::core::sql_scan::having_without_group as fn(&str) -> Option<String>,
+        crate::core::sql_scan::scalar_subqueries_in_join_conditions,
+        crate::core::sql_scan::keyword_spellings,
+        crate::core::sql_scan::bare_select_aliases,
+        crate::core::sql_scan::expand_array_calls,
+        crate::core::sql_scan::vector_subscripts,
+    ] {
+        if let Some(text) = pass(&catalog) {
+            catalog = text;
+        }
     }
     // `'t'::regclass` and the like, as `rewrite_statement_text` reads them.
     if let Ok(Some(text)) = crate::core::rql::reg_casts::rewrite(
@@ -5634,6 +5666,12 @@ pub(crate) async fn describe_query(
     // Enum types in their stored form, as the statement runs (`user_types`).
     if let Ok(Some(text)) = crate::core::rql::user_types::rewrite(database, &shorthands, None).await {
         shorthands = text;
+    }
+    if crate::core::sql_scan::contains_ignore_ascii_case(&shorthands, b"_description") {
+        let comments = crate::core::rql::comments::load(database, None).await;
+        if let Some(text) = crate::core::rql::comments::rewrite_calls(&shorthands, database, &comments) {
+            shorthands = text;
+        }
     }
     let stmt = shorthands.trim();
     // Folded as it runs (`execute_single_statement`).
@@ -5720,6 +5758,8 @@ pub(crate) async fn describe_query(
     let stmt = typed_literals.as_deref().unwrap_or(stmt);
     let quantified = crate::core::sql_scan::quantified_subqueries(stmt).ok().flatten();
     let stmt = quantified.as_deref().unwrap_or(stmt);
+    let unwrapped = crate::core::rql::nested_join::unwrap_leading_group(stmt);
+    let stmt = unwrapped.as_deref().unwrap_or(stmt);
     let join_using = match crate::core::rql::join_using::rewrite_statement(stmt, &|name| relation_column_names(database, name)) {
         Some(Ok(text)) => Some(text),
         _ => None,
@@ -5732,6 +5772,8 @@ pub(crate) async fn describe_query(
     let stmt = grouping_sets.as_deref().unwrap_or(stmt);
     let window_join = crate::core::rql::window_join::rewrite_statement(stmt, &|name| relation_column_names(database, name));
     let stmt = window_join.as_deref().unwrap_or(stmt);
+    let nested_join = crate::core::rql::nested_join::rewrite_statement(stmt, &|name| relation_column_names(database, name));
+    let stmt = nested_join.as_deref().unwrap_or(stmt);
     let join_on = crate::core::rql::join_on::rewrite_statement(stmt, &|name| relation_column_names_carried(database, name));
     let stmt = join_on.as_deref().unwrap_or(stmt);
     let distinct_on = crate::core::rql::distinct_on::rewrite_statement(stmt);
@@ -6437,7 +6479,14 @@ async fn describe_resolved(
         )
         .await
     {
-        let described = Box::pin(describe_query(database, &built.rewritten)).await;
+        // Never again over a text that still names a view: that built it
+        // again, and again, until the stack overflowed and the server
+        // aborted for every session.
+        let described = if crate::core::rql::catalog_views::view_of_statement(&built.rewritten).is_some() {
+            Ok(None)
+        } else {
+            Box::pin(describe_query(database, &built.rewritten)).await
+        };
         crate::core::rql::cte::drop_temps(database, &built.temps, crate::core::mvcc::transaction::FROZEN_TX).await;
         if let Ok(Some(described)) = described {
             return Ok(Some(described));
@@ -9219,6 +9268,32 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Cow::Owned(text) = crate::core::sql_scan::source_query_parentheses(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `SELECT 'a', 'b' FROM t WHERE … HAVING count(*) = 0`: the HAVING over
+    // the filtered table as one group (`sql_scan::having_without_group`).
+    if let Some(text) = crate::core::sql_scan::having_without_group(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // A scalar subquery in a join's ON, as a lateral join before it
+    // (`sql_scan::scalar_subqueries_in_join_conditions`).
+    if let Some(text) = crate::core::sql_scan::scalar_subqueries_in_join_conditions(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `COUNT(DISTINCT(x))` and `pg_stat_all_tables` (`sql_scan::keyword_spellings`).
+    if let Some(text) = crate::core::sql_scan::keyword_spellings(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `v > 0 applied`: a bare alias after an expression (`sql_scan::bare_select_aliases`).
+    if let Some(text) = crate::core::sql_scan::bare_select_aliases(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `(information_schema._pg_expandarray(a)).n` (`sql_scan::expand_array_calls`).
+    if let Some(text) = crate::core::sql_scan::expand_array_calls(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `indkey[0]`: pg_index's vectors count from 0 (`sql_scan::vector_subscripts`).
+    if let Some(text) = crate::core::sql_scan::vector_subscripts(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `doc #>> ARRAY['a', '0']` as the path literal `doc #>> '{a,0}'`
     // (`sql_scan::json_path_arrays`), with bound values already in it.
     if let Cow::Owned(text) = crate::core::sql_scan::json_path_arrays(&stmt) {
@@ -9305,6 +9380,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `JOIN … USING` and `NATURAL JOIN` as the ON joins they mean, with their
     // merged columns (`core::rql::join_using`). First: every join pass below
     // reads ON conditions.
+    // `FROM (a JOIN b USING (id)) JOIN c …`: the join without its leading
+    // parentheses (`core::rql::nested_join::unwrap_leading_group`).
+    let unwrapped = crate::core::rql::nested_join::unwrap_leading_group(&stmt);
+    take(&mut stmt, unwrapped);
     match crate::core::rql::join_using::rewrite_statement(&stmt, &|name| relation_column_names(database, name)) {
         Some(Ok(text)) => take(&mut stmt, Some(text)),
         Some(Err(refusal)) => return Err(refusal),
@@ -9323,6 +9402,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     // A join operand that is an expression (`ON a.g = b.id::text`), computed
     // by a derived table standing in for its relation (`core::rql::join_on`).
     // After the window rewrite, whose inner query may hold the join.
+    // A JOIN whose right side is a join (`LEFT JOIN a x INNER JOIN b y ON …
+    // ON …`, NPoco's): the group as a derived table (`core::rql::nested_join`).
+    let nested_join = crate::core::rql::nested_join::rewrite_statement(&stmt, &|name| relation_column_names(database, name));
+    take(&mut stmt, nested_join);
     let join_on = crate::core::rql::join_on::rewrite_statement(&stmt, &|name| relation_column_names_carried(database, name));
     take(&mut stmt, join_on);
     // `DISTINCT ON` over a join or with an aggregate or a window: the same
@@ -9587,6 +9670,79 @@ where
             }
         };
     }
+    // `pg_advisory_lock` and its family (`advisory`): taken here, as the
+    // statement runs, and answered as the constant it returns.
+    if let Some(call) = advisory::call(stmt) {
+        let value = match call {
+            Ok(call) => advisory::run(&state.advisory, database.id, call, state.transaction.is_some()).await,
+            Err(e) => Err(e),
+        };
+        return match value {
+            Ok(value) => {
+                let answer = advisory::shape(stmt)
+                    .unwrap_or_default()
+                    .replacen("SELECT TRUE ", &format!("SELECT {value} "), 1)
+                    .replacen("SELECT '' ", &format!("SELECT {value} "), 1)
+                    .replacen("SELECT 1 ", &format!("SELECT {value} "), 1);
+                Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await
+            }
+            Err(message) => fail_statement(state, stream, "42883", &message).await,
+        };
+    }
+    // A table this block has dropped is gone to the block (its drop runs at
+    // the commit): read, written or altered, it does not exist, as in
+    // PostgreSQL. It was still readable, and n8n's later migrations in the
+    // same transaction saw it.
+    if let Some(root) = state.transaction.as_ref().map(|t| t.id) {
+        let pending = database.block_drops_pending(root);
+        if !pending.is_empty()
+            && let Some(name) = names_a_dropped_relation(stmt, &pending)
+        {
+            return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await;
+        }
+    }
+    // `ALTER TABLE t ADD COLUMN c SERIAL`: its sequence, then the column
+    // defaulting to it (`lexer_alter::serial_add_column`). Both as the
+    // block's own DDL, so a ROLLBACK takes them back together.
+    if let Some((sequence, alter)) = crate::core::rql::lexer_alter::serial_add_column(stmt) {
+        for sql in [sequence.as_str(), alter.as_str()] {
+            if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, sql)).await? {
+                let code = sqlstate_for(&message);
+                return fail_statement(state, stream, code, &message).await;
+            }
+        }
+        return send_command_complete(stream, "ALTER TABLE").await;
+    }
+    // `ADD CONSTRAINT c PRIMARY KEY USING INDEX i` (n8n, pg_dump): the
+    // constraint over the unique index's columns, the index it supersedes
+    // dropped first, both as the block's own DDL.
+    if let Some((table, name, kind, index)) = crate::core::rql::lexer_alter::using_index_constraint(stmt) {
+        let columns = database.schema_view(&table).and_then(|view| {
+            view.schema()
+                .unique_keys
+                .iter()
+                .find(|k| !k.is_deleted && k.from_index && k.name.eq_ignore_ascii_case(&index))
+                .map(|k| {
+                    k.columns
+                        .iter()
+                        .map(|c| crate::core::rql::collation::companion_of(c).map_or_else(|| c.clone(), |(base, _)| base.to_string()))
+                        .collect::<Vec<_>>()
+                })
+        });
+        let Some(columns) = columns else {
+            return fail_statement(state, stream, "42704", &format!("index \"{index}\" does not exist")).await;
+        };
+        let quote = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+        let cols = columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
+        let add = format!("ALTER TABLE {} ADD CONSTRAINT {} {kind} ({cols})", quote(&table), quote(&name));
+        for sql in [format!("DROP INDEX {}", quote(&index)), add] {
+            if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, &sql)).await? {
+                let code = sqlstate_for(&message);
+                return fail_statement(state, stream, code, &message).await;
+            }
+        }
+        return send_command_complete(stream, "ALTER TABLE").await;
+    }
     // `DO $$ … $$`: a PL/pgSQL block run once (`trigger_exec::run_do`).
     if let Some(parsed) = trigger_exec::parse_do(stmt) {
         let outcome = match parsed {
@@ -9640,6 +9796,14 @@ where
         }
     };
     let stmt = with_types.as_deref().unwrap_or(stmt);
+    // `obj_description` / `col_description` from the stored comments.
+    let with_comments = if crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"_description") {
+        let comments = crate::core::rql::comments::load(database, state.current_tx()).await;
+        crate::core::rql::comments::rewrite_calls(stmt, database, &comments)
+    } else {
+        None
+    };
+    let stmt = with_comments.as_deref().unwrap_or(stmt);
 
     // Temporary tables (`temp_tables`): created here, and every reference to
     // one written as its real name before anything else reads the text.
@@ -10392,7 +10556,15 @@ where
     // nothing on this side naming the statement that produced it — which is the
     // position several days of debugging started from. Off at the default
     // level; `--log-level debug` turns it on.
-    log::debug!("Statement: {}", crate::core::redact::for_log(stmt.trim()));
+    // The session and whether it is in a block: a pooled client's
+    // statements interleave in the log, and which connection ran a DDL, in
+    // or out of a block, decides whether a ROLLBACK can undo it.
+    log::debug!(
+        "Statement [pid {}{}]: {}",
+        state.backend_pid,
+        if state.transaction.is_some() { ", in block" } else { "" },
+        crate::core::redact::for_log(stmt.trim())
+    );
 
     if handle_transaction_control(database, state, stream, stmt).await? {
         return Ok(());
@@ -14247,6 +14419,56 @@ where
     }
 }
 
+/// The first of `dropped` that `stmt` names as a relation (after FROM, JOIN,
+/// INTO, UPDATE or TABLE, a schema qualifier aside, outside quoted text), or
+/// `None`. A DROP of it again is left to the drop's own check.
+fn names_a_dropped_relation(stmt: &str, dropped: &[String]) -> Option<String> {
+    let head = stmt.split_whitespace().next().unwrap_or("");
+    if head.eq_ignore_ascii_case("DROP") {
+        return None;
+    }
+    let bytes = stmt.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut previous = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len()).max(i + 1);
+            previous.clear();
+            continue;
+        }
+        let quoted = bytes[i] == b'"';
+        if !(word(bytes[i]) || quoted) {
+            if !bytes[i].is_ascii_whitespace() && bytes[i] != b'.' {
+                previous.clear();
+            }
+            i += 1;
+            continue;
+        }
+        let (name, end) = if quoted {
+            let end = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len());
+            (stmt[i + 1..end.saturating_sub(1).max(i + 1)].to_string(), end)
+        } else {
+            let mut j = i;
+            while j < bytes.len() && word(bytes[j]) {
+                j += 1;
+            }
+            (stmt[i..j].to_ascii_lowercase(), j)
+        };
+        // `public.t`: the name after the dot is the relation.
+        let qualified = bytes.get(end) == Some(&b'.');
+        let relation_position = matches!(previous.as_str(), "from" | "join" | "into" | "update" | "table");
+        if relation_position && !qualified && dropped.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
+            return Some(name);
+        }
+        if !qualified {
+            previous = name.to_ascii_lowercase();
+        }
+        i = end.max(i + 1);
+    }
+    None
+}
+
 /// Whether `stmt` starts with a schema-changing verb (`CREATE`, `ALTER`,
 /// `DROP`, `COMMENT`): what `branch_ddl` keeps, so a `DO` loop of writes
 /// collects nothing. `branch::is_recorded_ddl` decides the rest.
@@ -15280,6 +15502,26 @@ where
         }
     }
 
+    // `COMMENT ON TABLE | VIEW | COLUMN`: stored (`rql::comments`). A comment
+    // on another kind of object is still accepted below without acting.
+    if let Some(parsed) = crate::core::rql::comments::parse(s) {
+        let comment = match parsed {
+            Ok(comment) => comment,
+            Err(message) => {
+                fail_statement(state, stream, "42601", &message).await?;
+                return Ok(true);
+            }
+        };
+        if let Some(database) = state.catalog.get(&state.database_name) {
+            if let Err((code, message)) = crate::core::rql::comments::store(&database, &comment, state.current_tx()).await {
+                fail_statement(state, stream, code, &message).await?;
+                return Ok(true);
+            }
+        }
+        send_command_complete(stream, "COMMENT").await?;
+        return Ok(true);
+    }
+
     if let Some(reason) = crate::core::rql::lexer_alter::no_op_reason(s) {
         log::info!(
             "accepted without acting: {} ({})",
@@ -15383,6 +15625,15 @@ where
 
     if s_lower.starts_with("show ") {
         let key = s_lower[5..].trim();
+        // The grammar's multi-word forms, each another name for a parameter
+        // (and labelled by it): pgjdbc's getTransactionIsolation() sends the
+        // first, and Keycloak could not open a connection without it.
+        let key = match key.split_whitespace().collect::<Vec<_>>().join(" ").as_str() {
+            "transaction isolation level" => "transaction_isolation",
+            "time zone" => "timezone",
+            "session authorization" => "session_authorization",
+            _ => key,
+        };
         // A parameter this server does not have is an error, as it is in
         // PostgreSQL. It used to be answered with an empty string under a
         // success tag, so `SHOW transaction_isolation` — which JDBC and psql
@@ -15703,6 +15954,14 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
         "search_path" => "\"$user\", public".to_string(),
         "application_name" => String::new(),
         "max_identifier_length" => "63".to_string(),
+        // The read-only presets drivers ask for: pgjdbc's getImportedKeys
+        // reads max_index_keys and fails without it (Liquibase's foreign key
+        // preconditions, Keycloak).
+        "max_index_keys" => "32".to_string(),
+        "max_function_args" => "100".to_string(),
+        "block_size" | "wal_block_size" => "8192".to_string(),
+        "segment_size" => "131072".to_string(),
+        "data_checksums" => "on".to_string(),
         "lc_collate" | "lc_ctype" => "C".to_string(),
         "is_superuser" => on_off(state.principal.may_administer()).to_string(),
         "session_authorization" | "role" => state.principal.name.clone(),
@@ -15842,6 +16101,12 @@ fn join_output_columns(
         // single-relation path describes it (`expr::bpchar_width`).
         if let Some(n) = item.expr.as_ref().and_then(crate::core::rql::expr::bpchar_width) {
             return DbType::bpchar(n);
+        }
+        // A `timestamp` an expression yields (`ts AT TIME ZONE u.tz`) is
+        // one, not a timestamptz (`JoinSelectItem::field` is marked when the
+        // expression is parsed).
+        if item.expr.is_some() && fallback == DbType::DATETIME && item.field.without_time_zone {
+            return DbType::TIMESTAMP;
         }
         if item.scalar.is_some() || item.literal.is_some() || item.expr.is_some() {
             return fallback;

@@ -4432,8 +4432,35 @@ pub fn plan(
     // fold needs is added to `items` in time to be fetched.
     let mut expr_arguments: Vec<String> = Vec::new();
     let mut deferred_computed: Vec<(usize, String)> = Vec::new();
+    // `p.*` in a grouped join (WordPress: `SELECT wp_posts.* … GROUP BY
+    // wp_posts.ID`): the relation's columns, each then an item the fold reads
+    // like any other (and allowed when grouped by the relation's key). It was
+    // read as an expression, "'*' has no right operand".
+    let expanded_select: String;
+    let select_for_fold = if group_by_clause.is_some()
+        && split_top_level_commas(select_list).iter().any(|i| i.trim().ends_with(".*"))
+    {
+        let mut parts: Vec<String> = Vec::new();
+        for raw in split_top_level_commas(select_list) {
+            let item = raw.trim();
+            match (item.strip_suffix(".*"), star_relations(item)) {
+                (Some(qualifier), Some(rels)) => {
+                    for rel in rels? {
+                        for f in crate::core::rql::nullable::visible_fields(&schemas[rel]) {
+                            parts.push(format!("{}.{}", qualifier.trim(), crate::sqlcompat::quote_ident(&f.name)));
+                        }
+                    }
+                }
+                _ => parts.push(item.to_string()),
+            }
+        }
+        expanded_select = parts.join(", ");
+        expanded_select.as_str()
+    } else {
+        select_list
+    };
     let mut aggregate = build_aggregate_stage(
-        select_list,
+        select_for_fold,
         group_by_clause,
         having_clause,
         &order_by,
@@ -4863,9 +4890,15 @@ pub fn plan(
             // The declared type comes from the expression itself, so the row
             // description and the bytes that follow it agree.
             let db_type = crate::core::rql::expr::static_type(&parsed);
+            // A `timestamp` (without time zone) is said to be one: `ts AT
+            // TIME ZONE u.tz` over a join was sent as a timestamptz with
+            // `+00`, and a client applied the user's offset a second time
+            // (Miniflux showed every date shifted).
+            let without_zone = db_type == DbType::DATETIME && crate::core::rql::expr::yields_timestamp(&parsed);
             if let Some(item) = items.get_mut(*position) {
                 item.field.db_type = db_type.clone();
                 item.field.size = db_type.get_size();
+                item.field.without_time_zone = without_zone;
                 item.expr = Some(parsed);
                 item.pending_expression = false;
             }
@@ -6777,7 +6810,10 @@ fn plan_statement_now(
     {
         let mut allowed: Vec<String> = Vec::new();
         for r in &relations {
-            let alias = (!r.label.eq_ignore_ascii_case(&r.table)).then_some(r.label.as_str());
+            // An alias differing from its table only in case is an alias
+            // (TypeORM names each by its entity: `FROM "role" "Role"`);
+            // dropped, `"Role".slug` matched nothing (42P01).
+            let alias = (r.label != r.table).then_some(r.label.as_str());
             allowed.extend(crate::core::sql_scan::relation_qualifiers(&r.table, alias));
         }
         let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
@@ -6839,6 +6875,20 @@ fn qualify_bare(conjunct: &str, relations: &[RelationRef], schemas: &[SmallVec<[
         let c = bytes[i];
         if c == b'\'' || c == b'"' {
             let end = crate::core::sql_scan::quoted_end(bytes, i, c).min(bytes.len());
+            // A quoted name standing alone (`"file_id" = 96`, Nextcloud's
+            // joins) is qualified as a bare one is, matched exactly. Left
+            // unqualified it was "neither a column nor a value".
+            if c == b'"' && end > i + 1 && (i == 0 || bytes[i - 1] != b'.') && bytes.get(end) != Some(&b'.') {
+                let name = conjunct[i + 1..end - 1].replace("\"\"", "\"");
+                let owners: Vec<usize> = (0..relations.len())
+                    .filter(|&r| schemas[r].iter().any(|f| !f.is_deleted && f.name == name))
+                    .collect();
+                if owners.len() == 1 && !follows_as(&conjunct[..i]) {
+                    out.push_str(&format!("{}.{}", relations[owners[0]].label, &conjunct[i..end]));
+                    i = end;
+                    continue;
+                }
+            }
             out.push_str(&conjunct[i..end]);
             i = end.max(i + 1);
             continue;

@@ -753,6 +753,7 @@ const STRING_FUNCTIONS: &[&str] = &[
     "NCHAR",
     "SPACE",
     "OBJECT_NAME",
+    "OBJECT_SCHEMA_NAME",
     "SCHEMA_NAME",
     "NEWID",
 ];
@@ -1084,10 +1085,66 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                     i += 4;
                     continue;
                 }
+                // `db.sys.objects`, `[db].[INFORMATION_SCHEMA].[TABLES]`: the
+                // view in that database, which here is this one (Liquibase,
+                // EF Core and SSMS qualify every catalogue read this way).
+                if let (Some(schema), true, Some(view)) = (
+                    tokens.get(i + 2).and_then(|x| x.ident()),
+                    tokens.get(i + 3).is_some_and(|d| d.is_op(".")),
+                    tokens.get(i + 4).and_then(|x| x.ident()),
+                ) {
+                    if (schema.eq_ignore_ascii_case("sys") || schema.eq_ignore_ascii_case("information_schema"))
+                        && !tokens.get(i + 5).is_some_and(|d| d.is_op("."))
+                    {
+                        if let Some(sql) = catalog_view(schema, view, cx)? {
+                            out.push(Token::raw(sql));
+                            let alias_given = tokens.get(i + 5).is_some_and(|a| {
+                                a.is_word("AS") || (matches!(a.tok, Tok::Word(_) | Tok::Quoted(_)) && !is_clause_word(a))
+                            });
+                            if !alias_given {
+                                out.push(Token::raw(quote_ident(&view.to_lowercase())));
+                            }
+                            i += 5;
+                            continue;
+                        }
+                    }
+                }
                 if tokens.get(i + 2).is_some_and(|d| d.is_op(".")) {
                     // `db..t`
                     i += 3;
                     continue;
+                }
+                // `sys.schemas.name`: a column of the FROM item `sys.schemas`,
+                // which is aliased by its view's name, so read as
+                // `schemas.name` (mssql-jdbc's getSchemas). The view's body
+                // was put in its place ("a subquery used as a value returned
+                // 2 rows").
+                if (name.eq_ignore_ascii_case("sys") || name.eq_ignore_ascii_case("information_schema"))
+                    && tokens.get(i + 2).is_some_and(|x| x.ident().is_some())
+                    && tokens.get(i + 3).is_some_and(|d| d.is_op("."))
+                    && tokens.get(i + 4).is_some_and(|x| x.ident().is_some() || x.is_op("*"))
+                {
+                    i += 2;
+                    continue;
+                }
+                // `sys.fn_helpcollations()`: the collations, a table-valued
+                // function (Gitea checks for a case-sensitive one).
+                if name.eq_ignore_ascii_case("sys")
+                    && tokens.get(i + 2).and_then(|x| x.ident()).is_some_and(|v| v.eq_ignore_ascii_case("fn_helpcollations"))
+                    && tokens.get(i + 3).is_some_and(|p| p.is_op("("))
+                    && tokens.get(i + 4).is_some_and(|p| p.is_op(")"))
+                {
+                    if let Some(sql) = catalog_view("sys", "fn_helpcollations", cx)? {
+                        out.push(Token::raw(sql));
+                        let alias_given = tokens.get(i + 5).is_some_and(|a| {
+                            a.is_word("AS") || (matches!(a.tok, Tok::Word(_) | Tok::Quoted(_)) && !is_clause_word(a))
+                        });
+                        if !alias_given {
+                            out.push(Token::raw(quote_ident("fn_helpcollations")));
+                        }
+                        i += 5;
+                        continue;
+                    }
                 }
                 // sys.tables, INFORMATION_SCHEMA.COLUMNS: views of the
                 // catalogue.
@@ -1106,6 +1163,25 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                         continue;
                     }
                 }
+            }
+        }
+        // `sysobjects`, bare or under `dbo.` (cut above): the old catalogue,
+        // unless a table of the database has that name.
+        if t.ident().is_some_and(|w| w.eq_ignore_ascii_case("sysobjects"))
+            && !tokens.get(i + 1).is_some_and(|d| d.is_op(".") || d.is_op("("))
+            && out.last().is_some_and(|p| p.is_word("FROM") || p.is_word("JOIN") || p.is_op(","))
+            && cx.env.database().schema_view("sysobjects").is_none()
+        {
+            if let Some(sql) = catalog_view("sys", "sysobjects", cx)? {
+                out.push(Token::raw(sql));
+                let alias_given = tokens.get(i + 1).is_some_and(|a| {
+                    a.is_word("AS") || (matches!(a.tok, Tok::Word(_) | Tok::Quoted(_)) && !is_clause_word(a))
+                });
+                if !alias_given {
+                    out.push(Token::raw(quote_ident("sysobjects")));
+                }
+                i += 1;
+                continue;
             }
         }
         // A subquery: a query of its own (TOP, FOR JSON, …).
@@ -1977,24 +2053,48 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                 _ => Token::raw("CAST(NULL AS integer)"),
             }]
         }
-        "OBJECT_NAME" => {
+        // The object an id names, by name (OBJECT_NAME) or by schema
+        // (OBJECT_SCHEMA_NAME, `dbo` for every object here); NULL for an id
+        // no object has. A literal id is answered now; any other argument
+        // (`o.object_id`, `OBJECT_ID('dbo.t')`) as a CASE over this
+        // database's objects. It was NULL for every non-literal argument,
+        // silently (Liquibase, EF Core and SSMS scripts read it per row).
+        "OBJECT_NAME" | "OBJECT_SCHEMA_NAME" => {
+            let objects: Vec<(i64, String)> = cx
+                .env
+                .database()
+                .table_names()
+                .into_iter()
+                .filter(|n| !n.starts_with("__") || cx.env.shown(n, None).is_some())
+                .map(|n| (object_id(&n), cx.env.shown(&n, None).unwrap_or(n)))
+                .chain(cx.env.routines().into_iter().map(|(n, _)| (object_id(&n), n)))
+                .collect();
+            let schema = upper == "OBJECT_SCHEMA_NAME";
+            let answer = |name: &str| if schema { literal_str("dbo") } else { literal_str(name) };
             let r = raw();
-            let id: Option<i64> = r
-                .first()
-                .and_then(|a| text_arg(a))
-                .and_then(|t| t.parse().ok());
-            let name = id.and_then(|id| {
-                cx.env
-                    .database()
-                    .table_names()
-                    .into_iter()
-                    .chain(cx.env.routines().into_iter().map(|(n, _)| n))
-                    .find(|n| object_id(n) == id)
-            });
-            vec![match name {
-                Some(n) => literal_str(&n),
-                None => Token::raw("CAST(NULL AS text)"),
-            }]
+            let literal: Option<i64> = r.first().and_then(|a| text_arg(a)).and_then(|t| t.parse().ok());
+            if let Some(id) = literal {
+                return Ok(Some(vec![match objects.iter().find(|(o, _)| *o == id) {
+                    Some((_, n)) => answer(n),
+                    None => Token::raw("CAST(NULL AS text)"),
+                }]));
+            }
+            let a = args(cx)?;
+            let Some(arg) = a.into_iter().next() else {
+                return Err(TsqlError::syntax(format!("{name} takes an object id")));
+            };
+            if objects.is_empty() {
+                return Ok(Some(vec![Token::raw("CAST(NULL AS text)")]));
+            }
+            let mut out = vec![Token::raw("(CASE (")];
+            out.extend(arg);
+            out.push(Token::raw(")"));
+            for (id, n) in &objects {
+                out.push(Token::raw(format!("WHEN {id} THEN")));
+                out.push(answer(n));
+            }
+            out.push(Token::raw("ELSE CAST(NULL AS text) END)"));
+            out
         }
         "SCHEMA_ID" => {
             let r = raw();
@@ -2019,7 +2119,14 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                 .collect();
             vec![Token::raw(format!("CAST(CASE ({id}){arms} END AS text)"))]
         }
-        "DB_NAME" => vec![literal_str(cx.env.database_name())],
+        // As DB_ID() and sys.databases name it: the server's default
+        // database is `master` (id 1) there, so `WHERE name = DB_NAME()`
+        // found no row in it.
+        "DB_NAME" => {
+            let current = cx.env.database_name();
+            let shown = if database_id(current, cx.env.default_database().as_deref()) == 1 { "master" } else { current };
+            vec![literal_str(shown)]
+        }
         "DB_ID" if !inner.is_empty() => {
             let name = render_text(&rewrite_expr(inner.to_vec(), cx)?);
             let arms: String = database_ids(cx.env)
@@ -2187,11 +2294,31 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             });
         }
     }
+    // A view with no rows still has its columns' types: an empty database's
+    // `sys.tables` gave every column as text, and Umbraco's first boot joined
+    // its `object_id` to `sys.indexes`' integer one ("operator does not
+    // exist: text = integer").
     let empty = |cols: &[&str]| -> String {
         format!(
             "(SELECT {} WHERE 1 = 0)",
             cols.iter()
-                .map(|c| format!("CAST(NULL AS text) AS {}", ident_sql(c)))
+                .map(|c| {
+                    let ty = match *c {
+                        c if c.starts_with("is_") || c.starts_with("uses_") => "boolean",
+                        "create_date" | "modify_date" | "crdate" => "timestamp",
+                        "id" | "uid" | "parent_obj" | "ordinal_position" => "integer",
+                        c if c.ends_with("_id")
+                            || matches!(
+                                c,
+                                "column_id" | "max_length" | "precision" | "scale" | "key_ordinal" | "index_column_id" | "state" | "compatibility_level"
+                            ) =>
+                        {
+                            "integer"
+                        }
+                        _ => "text",
+                    };
+                    format!("CAST(NULL AS {ty}) AS {}", ident_sql(c))
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         )
@@ -2247,6 +2374,87 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             })
             .collect()
     };
+    // A table's keys and indexes, in one order: the primary key first, then
+    // the unique keys and the indexes. `sys.indexes` numbers them by it, and
+    // the INFORMATION_SCHEMA constraint views read the keys from it.
+    struct Index {
+        name: String,
+        columns: Vec<String>,
+        unique: bool,
+        primary: bool,
+        constraint: bool,
+        filter: Option<String>,
+    }
+    let indexes_of = |t: &str| -> Vec<Index> {
+        let Some(view) = database.schema_view(t) else { return Vec::new() };
+        let schema = view.schema();
+        let named = |engine: &str| {
+            cx.env
+                .shown_object(&name_key(engine))
+                .unwrap_or_else(|| super::lex::decode_dots(crate::sqlcompat::plain_index_name(t, engine)).into_owned())
+        };
+        // A key over a column's collation key (`__ci_name`) is the
+        // column's, to a reader of the catalogue.
+        let base = |column: &str| -> String {
+            match crate::core::rql::collation::companion_of(column) {
+                Some((base, _)) => base.to_string(),
+                None => column.to_string(),
+            }
+        };
+        let mut out: Vec<Index> = Vec::new();
+        let primary = schema.unique_keys.iter().find(|k| !k.is_deleted && k.primary);
+        match (primary, schema.primary_key.as_deref()) {
+            (Some(k), _) => out.push(Index {
+                name: named(&k.name),
+                columns: k.columns.iter().map(|c| base(c)).collect(),
+                unique: true,
+                primary: true,
+                constraint: false,
+                filter: None,
+            }),
+            (None, Some(column)) => out.push(Index {
+                name: cx.env.shown_object(&name_key(&format!("pk_{t}"))).unwrap_or_else(|| format!("PK_{}", shown_table(t))),
+                columns: vec![column.to_string()],
+                unique: true,
+                primary: true,
+                constraint: false,
+                filter: None,
+            }),
+            (None, None) => {}
+        }
+        let key_columns: Option<Vec<String>> = out.first().map(|k| k.columns.clone());
+        for k in schema.unique_keys.iter().filter(|k| !k.is_deleted && !k.primary) {
+            let columns: Vec<String> = k.columns.iter().map(|c| base(c)).collect();
+            // The primary key's own record under another mark (a
+            // table made before the mark was kept): once.
+            if key_columns.as_ref().is_some_and(|pk| *pk == columns)
+                && (k.name.eq_ignore_ascii_case(&format!("pk_{t}")) || k.name.eq_ignore_ascii_case(&format!("{t}_pkey")))
+            {
+                continue;
+            }
+            out.push(Index {
+                name: named(&k.name),
+                columns,
+                unique: true,
+                primary: false,
+                constraint: !k.from_index,
+                filter: k.predicate.as_ref().map(|p| format!("({p})")),
+            });
+        }
+        for x in schema.secondary_indexes.iter().filter(|x| !x.is_deleted) {
+            let columns: Vec<String> = x
+                .columns
+                .iter()
+                .filter_map(|wo| schema.fields.iter().find(|f| !f.is_deleted && f.write_order == u64::from(*wo)).map(|f| base(&f.name)))
+                .collect();
+            // An index the engine keeps for a key listed above.
+            if out.iter().any(|i| i.unique && x.unique && i.columns == columns) {
+                continue;
+            }
+            out.push(Index { name: named(&x.name), columns, unique: x.unique, primary: false, constraint: false, filter: None });
+        }
+        out
+    };
     let sql = match (schema.as_str(), view.as_str()) {
         ("sys", "tables") | ("sys", "objects") | ("sys", "all_objects") | ("sys", "procedures") => {
             let cols = ["name", "object_id", "principal_id", "schema_id", "parent_object_id", "type", "type_desc", "create_date", "modify_date", "is_ms_shipped"];
@@ -2264,19 +2472,48 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             let rows = cx.env.routines().iter().map(|(n, d)| format!("({}, {}, true, true, false)", object_id(n), sql_str(d))).collect();
             values(rows, &cols, empty(&cols))
         }
+        ("sys", "fn_helpcollations") => {
+            const COLLATIONS: &[(&str, &str)] = &[
+                ("Latin1_General_BIN2", "Latin1-General, binary code point comparison sort"),
+                ("Latin1_General_CI_AS", "Latin1-General, case-insensitive, accent-sensitive"),
+                ("Latin1_General_CS_AS", "Latin1-General, case-sensitive, accent-sensitive"),
+                ("Latin1_General_CI_AI", "Latin1-General, case-insensitive, accent-insensitive"),
+                ("Latin1_General_100_CI_AS_SC_UTF8", "Latin1-General-100, case-insensitive, accent-sensitive, UTF-8"),
+                ("Latin1_General_100_CS_AS_SC_UTF8", "Latin1-General-100, case-sensitive, accent-sensitive, UTF-8"),
+                ("SQL_Latin1_General_CP1_CI_AS", "Latin1-General, case-insensitive, accent-sensitive, SQL Server Sort Order 52"),
+                ("SQL_Latin1_General_CP1_CS_AS", "Latin1-General, case-sensitive, accent-sensitive, SQL Server Sort Order 51"),
+            ];
+            let rows: Vec<String> = COLLATIONS.iter().map(|(n, d)| format!("({}, {})", sql_str(n), sql_str(d))).collect();
+            format!("(SELECT * FROM (VALUES {}) AS v(name, description))", rows.join(", "))
+        }
         ("sys", "views") | ("sys", "triggers") | ("sys", "sequences") | ("sys", "synonyms") => {
             empty(&["name", "object_id", "schema_id", "type", "type_desc"])
         }
         ("sys", "schemas") => "(SELECT * FROM (VALUES ('dbo', 1, 1), ('sys', 4, 4), ('INFORMATION_SCHEMA', 3, 4)) AS v(name, schema_id, principal_id))".into(),
         ("sys", "databases") => {
             let mut rows = Vec::new();
+            // Readers take a snapshot and never wait for writers: what SQL
+            // Server calls READ_COMMITTED_SNAPSHOT and snapshot isolation,
+            // both on (Gitea reads the first and turns it on when it is off).
             for (name, id) in database_ids(cx.env) {
-                rows.push(format!("({}, {id}, 'Latin1_General_BIN2', 0, 'ONLINE', 160)", sql_str(&name)));
+                rows.push(format!(
+                    "({}, {id}, 'Latin1_General_BIN2', 0, 'ONLINE', 160, true, 1, 'ON', 'FULL', 'MULTI_USER', false, false, 0, 'DISABLED')",
+                    sql_str(&name)
+                ));
             }
-            format!("(SELECT * FROM (VALUES {}) AS v(name, database_id, collation_name, state, state_desc, compatibility_level))", rows.join(", "))
+            format!(
+                "(SELECT * FROM (VALUES {}) AS v(name, database_id, collation_name, state, state_desc, compatibility_level, \
+                 is_read_committed_snapshot_on, snapshot_isolation_state, snapshot_isolation_state_desc, recovery_model_desc, \
+                 user_access_desc, is_auto_close_on, is_read_only, containment, delayed_durability_desc))",
+                rows.join(", ")
+            )
         }
         ("sys", "columns") | ("sys", "all_columns") => {
-            let cols = ["object_id", "name", "column_id", "system_type_id", "user_type_id", "max_length", "precision", "scale", "is_nullable", "is_identity", "is_computed"];
+            // `default_object_id` 0: no default is a named object here
+            // (`default_constraints` has no rows), which is what SQL Server
+            // says of a column without one. knex reads it to find the
+            // constraint to drop before it alters a column.
+            let cols = ["object_id", "name", "column_id", "system_type_id", "user_type_id", "max_length", "precision", "scale", "is_nullable", "is_identity", "is_computed", "default_object_id"];
             let mut rows = Vec::new();
             for t in &tables {
                 for (k, (name, ty, nullable, _, identity)) in columns_of(t).into_iter().enumerate() {
@@ -2288,7 +2525,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                         .and_then(|(_, r)| r.trim_end_matches(')').parse::<i32>().ok())
                         .map_or(max_len, |n| n * 2);
                     rows.push(format!(
-                        "({}, {}, {}, {type_id}, {type_id}, {max_len}, 0, 0, {nullable}, {identity}, false)",
+                        "({}, {}, {}, {type_id}, {type_id}, {max_len}, 0, 0, {nullable}, {identity}, false, 0)",
                         object_id(t),
                         sql_str(&shown_column(t, &name)),
                         k + 1
@@ -2314,84 +2551,6 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
         // the indexes. Names as declared (`shown_object`), else without the
         // table prefix this front end gives an index.
         ("sys", view @ ("indexes" | "index_columns")) => {
-            struct Index {
-                name: String,
-                columns: Vec<String>,
-                unique: bool,
-                primary: bool,
-                constraint: bool,
-                filter: Option<String>,
-            }
-            let indexes_of = |t: &str| -> Vec<Index> {
-                let Some(view) = database.schema_view(t) else { return Vec::new() };
-                let schema = view.schema();
-                let named = |engine: &str| {
-                    cx.env
-                        .shown_object(&name_key(engine))
-                        .unwrap_or_else(|| super::lex::decode_dots(crate::sqlcompat::plain_index_name(t, engine)).into_owned())
-                };
-                // A key over a column's collation key (`__ci_name`) is the
-                // column's, to a reader of the catalogue.
-                let base = |column: &str| -> String {
-                    match crate::core::rql::collation::companion_of(column) {
-                        Some((base, _)) => base.to_string(),
-                        None => column.to_string(),
-                    }
-                };
-                let mut out: Vec<Index> = Vec::new();
-                let primary = schema.unique_keys.iter().find(|k| !k.is_deleted && k.primary);
-                match (primary, schema.primary_key.as_deref()) {
-                    (Some(k), _) => out.push(Index {
-                        name: named(&k.name),
-                        columns: k.columns.iter().map(|c| base(c)).collect(),
-                        unique: true,
-                        primary: true,
-                        constraint: false,
-                        filter: None,
-                    }),
-                    (None, Some(column)) => out.push(Index {
-                        name: cx.env.shown_object(&name_key(&format!("pk_{t}"))).unwrap_or_else(|| format!("PK_{}", shown_table(t))),
-                        columns: vec![column.to_string()],
-                        unique: true,
-                        primary: true,
-                        constraint: false,
-                        filter: None,
-                    }),
-                    (None, None) => {}
-                }
-                let key_columns: Option<Vec<String>> = out.first().map(|k| k.columns.clone());
-                for k in schema.unique_keys.iter().filter(|k| !k.is_deleted && !k.primary) {
-                    let columns: Vec<String> = k.columns.iter().map(|c| base(c)).collect();
-                    // The primary key's own record under another mark (a
-                    // table made before the mark was kept): once.
-                    if key_columns.as_ref().is_some_and(|pk| *pk == columns)
-                        && (k.name.eq_ignore_ascii_case(&format!("pk_{t}")) || k.name.eq_ignore_ascii_case(&format!("{t}_pkey")))
-                    {
-                        continue;
-                    }
-                    out.push(Index {
-                        name: named(&k.name),
-                        columns,
-                        unique: true,
-                        primary: false,
-                        constraint: !k.from_index,
-                        filter: k.predicate.as_ref().map(|p| format!("({p})")),
-                    });
-                }
-                for x in schema.secondary_indexes.iter().filter(|x| !x.is_deleted) {
-                    let columns: Vec<String> = x
-                        .columns
-                        .iter()
-                        .filter_map(|wo| schema.fields.iter().find(|f| !f.is_deleted && f.write_order == u64::from(*wo)).map(|f| base(&f.name)))
-                        .collect();
-                    // An index the engine keeps for a key listed above.
-                    if out.iter().any(|i| i.unique && x.unique && i.columns == columns) {
-                        continue;
-                    }
-                    out.push(Index { name: named(&x.name), columns, unique: x.unique, primary: false, constraint: false, filter: None });
-                }
-                out
-            };
             if view == "indexes" {
                 let cols = ["object_id", "name", "index_id", "type", "type_desc", "is_unique", "is_primary_key", "is_unique_constraint", "has_filter", "filter_definition"];
                 let mut rows = Vec::new();
@@ -2575,8 +2734,107 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             let rows = cx.env.routines().iter().map(|(n, d)| format!("({db}, 'dbo', {n}, {db}, 'dbo', {n}, 'PROCEDURE', {d}, localtimestamp, localtimestamp)", db = sql_str(&db), n = sql_str(n), d = sql_str(d))).collect();
             values(rows, &cols, empty(&cols))
         }
-        ("information_schema", "views") | ("information_schema", "table_constraints") | ("information_schema", "key_column_usage") | ("information_schema", "referential_constraints") => {
-            empty(&["table_catalog", "table_schema", "table_name"])
+        ("information_schema", "views") => empty(&["table_catalog", "table_schema", "table_name"]),
+        // The primary key, the UNIQUE constraints (not unique indexes, as in
+        // SQL Server) and the foreign keys. Umbraco reads
+        // `CONSTRAINT_COLUMN_USAGE` before its first table is made, and
+        // validates its schema by these afterwards.
+        ("information_schema", view @ ("table_constraints" | "key_column_usage" | "constraint_column_usage" | "referential_constraints")) => {
+            struct Constraint {
+                table: String,
+                name: String,
+                kind: &'static str,
+                columns: Vec<String>,
+                // A foreign key's: the key it references, and its rules.
+                references: Option<(String, &'static str, &'static str)>,
+            }
+            let rule = |a: &crate::core::rql::foreign_key::ReferentialAction| {
+                use crate::core::rql::foreign_key::ReferentialAction as R;
+                match a {
+                    R::NoAction | R::Restrict => "NO ACTION",
+                    R::Cascade => "CASCADE",
+                    R::SetNull => "SET NULL",
+                    R::SetDefault => "SET DEFAULT",
+                }
+            };
+            let mut constraints: Vec<Constraint> = Vec::new();
+            for t in &tables {
+                for index in indexes_of(t).into_iter().filter(|i| i.primary || i.constraint) {
+                    constraints.push(Constraint {
+                        table: t.clone(),
+                        name: index.name,
+                        kind: if index.primary { "PRIMARY KEY" } else { "UNIQUE" },
+                        columns: index.columns,
+                        references: None,
+                    });
+                }
+                let Some(sv) = database.schema_view(t) else { continue };
+                for fk in sv.schema().foreign_keys.iter().filter(|k| !k.is_deleted) {
+                    let parent_key = indexes_of(&fk.parent_table)
+                        .into_iter()
+                        .find(|i| (i.primary || i.unique) && i.columns.iter().map(|c| c.to_ascii_lowercase()).eq(fk.parent_columns.iter().map(|c| c.to_ascii_lowercase())))
+                        .map(|i| i.name)
+                        .unwrap_or_default();
+                    constraints.push(Constraint {
+                        table: t.clone(),
+                        name: cx.env.shown_object(&name_key(&fk.name)).unwrap_or_else(|| fk.name.clone()),
+                        kind: "FOREIGN KEY",
+                        columns: fk.columns.clone(),
+                        references: Some((parent_key, rule(&fk.on_update), rule(&fk.on_delete))),
+                    });
+                }
+            }
+            let d = sql_str(&db);
+            let (cols, rows): (&[&str], Vec<String>) = match view {
+                "table_constraints" => (
+                    &["constraint_catalog", "constraint_schema", "constraint_name", "table_catalog", "table_schema", "table_name", "constraint_type", "is_deferrable", "initially_deferred"],
+                    constraints
+                        .iter()
+                        .map(|c| format!("({d}, 'dbo', {}, {d}, 'dbo', {}, '{}', 'NO', 'NO')", sql_str(&c.name), sql_str(&shown_table(&c.table)), c.kind))
+                        .collect(),
+                ),
+                "key_column_usage" => (
+                    &["constraint_catalog", "constraint_schema", "constraint_name", "table_catalog", "table_schema", "table_name", "column_name", "ordinal_position"],
+                    constraints
+                        .iter()
+                        .flat_map(|c| {
+                            c.columns.iter().enumerate().map(move |(k, col)| {
+                                (c, k, col)
+                            })
+                        })
+                        .map(|(c, k, col)| format!("({d}, 'dbo', {}, {d}, 'dbo', {}, {}, {})", sql_str(&c.name), sql_str(&shown_table(&c.table)), sql_str(&shown_column(&c.table, col)), k + 1))
+                        .collect(),
+                ),
+                "constraint_column_usage" => (
+                    &["table_catalog", "table_schema", "table_name", "column_name", "constraint_catalog", "constraint_schema", "constraint_name"],
+                    constraints
+                        .iter()
+                        .flat_map(|c| c.columns.iter().map(move |col| (c, col)))
+                        .map(|(c, col)| format!("({d}, 'dbo', {}, {}, {d}, 'dbo', {})", sql_str(&shown_table(&c.table)), sql_str(&shown_column(&c.table, col)), sql_str(&c.name)))
+                        .collect(),
+                ),
+                _ => (
+                    &["constraint_catalog", "constraint_schema", "constraint_name", "unique_constraint_catalog", "unique_constraint_schema", "unique_constraint_name", "match_option", "update_rule", "delete_rule"],
+                    constraints
+                        .iter()
+                        .filter_map(|c| c.references.as_ref().map(|r| (c, r)))
+                        .map(|(c, (key, update, delete))| format!("({d}, 'dbo', {}, {d}, 'dbo', {}, 'SIMPLE', '{update}', '{delete}')", sql_str(&c.name), sql_str(key)))
+                        .collect(),
+                ),
+            };
+            values(rows, cols, empty(cols))
+        }
+        // The SQL Server 2000 catalogue, which Gitea still reads
+        // (`select name from sysobjects where xtype = 'U'`): the tables and
+        // the procedures, as `sys.objects` has them.
+        ("sys", "sysobjects") => {
+            let cols = ["name", "id", "xtype", "type", "uid", "parent_obj", "crdate"];
+            let mut rows: Vec<String> = tables
+                .iter()
+                .map(|t| format!("({}, {}, 'U', 'U', 1, 0, localtimestamp)", sql_str(&shown_table(t)), object_id(t)))
+                .collect();
+            rows.extend(cx.env.routines().iter().map(|(n, _)| format!("({}, {}, 'P', 'P', 1, 0, localtimestamp)", sql_str(n), object_id(n))));
+            values(rows, &cols, empty(&cols))
         }
         _ => return Err(TsqlError::new(208, format!("Invalid object name '{schema}.{view}'."))),
     };
@@ -5404,7 +5662,18 @@ fn column_definition(def: &[Token], cx: &mut Cx) -> Result<String, TsqlError> {
                 attrs.push("NULL".into());
                 k += 1;
             }
-            "CONSTRAINT" => k += 2,
+            // A key's or check's name is kept: `[nodeId] int CONSTRAINT
+            // [FK_child_node] REFERENCES …` made the engine's own name, so
+            // the catalogue views and a later DROP CONSTRAINT missed it. A
+            // DEFAULT's is not an object here, and goes.
+            "CONSTRAINT" => {
+                let name = def.get(k + 1).and_then(|t| t.ident());
+                let keyed = def.get(k + 2).is_some_and(|t| ["PRIMARY", "UNIQUE", "REFERENCES", "CHECK", "FOREIGN"].iter().any(|w| t.is_word(w)));
+                if let (Some(name), true) = (name, keyed) {
+                    attrs.push(format!("CONSTRAINT {}", ident_sql(name)));
+                }
+                k += 2;
+            }
             "DEFAULT" => {
                 let mut e = k + 1;
                 if def.get(e).is_some_and(|t| t.is_op("(")) {
@@ -5953,6 +6222,14 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
             if let Some(name) = part.first().and_then(|t| t.ident()) {
                 declared.push(name.to_string());
             }
+            // A column's named key or check, as a table's.
+            objects.extend(
+                part.iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.is_word("CONSTRAINT"))
+                    .filter(|(at, _)| !kw(&part, at + 2, "DEFAULT"))
+                    .filter_map(|(at, _)| constraint_object(&part[at..], &table)),
+            );
             defs.push(column_definition(&part, cx)?);
             // SQL Server's seventh fractional digit, beside the column.
             if !temporary && part.len() > 1 && keeps_ticks(&part[1..]) {
@@ -6552,6 +6829,82 @@ fn rewrite_merge_insert(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
 }
 
 /// Translates one data statement.
+/// `LIKE` with a literal pattern holding T-SQL's bracket wildcards (`[abc]`,
+/// `[^a-c]`, and the escapes `[%]`, `[_]`, `[[]`) as the `SIMILAR TO` it
+/// means: the sets kept, `%` and `_` as they are, every other regular
+/// expression metacharacter escaped. The engine's LIKE reads `[` as itself,
+/// so `N'%post 1[123] %'` matched nothing (Orchard's search) and EF Core's
+/// escaped `[%]` / `[_]` missed every row with the character. A pattern with
+/// an `ESCAPE` clause, or without a bracket, is left as written.
+fn bracket_like_patterns(tokens: Vec<Token>) -> Vec<Token> {
+    let brackets = |b: &[u8]| b.contains(&b'[');
+    if !tokens.windows(2).any(|w| w[0].is_word("LIKE") && matches!(&w[1].tok, Tok::Str(b) if brackets(b))) {
+        return tokens;
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if t.is_word("LIKE")
+            && let Some(Tok::Str(pattern)) = tokens.get(i + 1).map(|p| &p.tok)
+            && brackets(pattern)
+            && !tokens.get(i + 2).is_some_and(|e| e.is_word("ESCAPE"))
+            && let Some(similar) = similar_from_tsql(pattern)
+        {
+            out.push(Token { tok: Tok::Raw("SIMILAR TO".into()), ..t.clone() });
+            out.push(Token { tok: Tok::Str(similar), ..tokens[i + 1].clone() });
+            i += 2;
+            continue;
+        }
+        out.push(t.clone());
+        i += 1;
+    }
+    out
+}
+
+/// A T-SQL LIKE pattern as a SIMILAR TO pattern; `None` for an unclosed
+/// bracket, which SQL Server reads as no match and is left as written.
+fn similar_from_tsql(pattern: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(pattern.len() + 8);
+    let mut i = 0;
+    while i < pattern.len() {
+        let c = pattern[i];
+        match c {
+            b'[' => {
+                // The set runs to the next `]` after its first character
+                // (`[]]` is a set holding `]`, as in SQL Server).
+                let close = pattern[i + 2.min(pattern.len() - i)..].iter().position(|&b| b == b']').map(|p| p + i + 2)?;
+                let set = &pattern[i + 1..close];
+                // One character alone is that character (`[%]`, `[_]`, `[[]`).
+                if set.len() == 1 && set[0] != b'^' {
+                    if matches!(set[0], b'%' | b'_' | b'\\' | b'|' | b'*' | b'+' | b'?' | b'{' | b'}' | b'(' | b')' | b'[' | b']') {
+                        out.push(b'\\');
+                    }
+                    out.push(set[0]);
+                } else {
+                    out.push(b'[');
+                    for &b in set {
+                        if b == b'\\' {
+                            out.push(b'\\');
+                        }
+                        out.push(b);
+                    }
+                    out.push(b']');
+                }
+                i = close + 1;
+                continue;
+            }
+            b'|' | b'*' | b'+' | b'?' | b'{' | b'}' | b'(' | b')' | b'\\' => {
+                out.push(b'\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
 pub(crate) fn translate(
     sql: &str,
     tokens: Vec<Token>,
@@ -6562,6 +6915,38 @@ pub(crate) fn translate(
     forward.aliases = std::mem::take(&mut cx.top_aliases);
     forward.ticks = std::mem::take(&mut cx.tick_outputs);
     Ok(forward)
+}
+
+/// `sys.schemas.name`, `INFORMATION_SCHEMA.COLUMNS.COLUMN_NAME`: a column of
+/// a catalogue view named in the FROM list, read as `schemas.name`. The view
+/// is aliased by its own name there, and with the schema left on, the view's
+/// body was put in the column's place (mssql-jdbc's getSchemas: "a subquery
+/// used as a value returned 2 rows") or a comparison read `sys.lower(…)`.
+fn catalog_column_references(tokens: Vec<Token>) -> Vec<Token> {
+    let n = tokens.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        let t = &tokens[i];
+        let catalogue = t.ident().is_some_and(|w| w.eq_ignore_ascii_case("sys") || w.eq_ignore_ascii_case("information_schema"));
+        if catalogue
+            && !out.last().is_some_and(|p: &Token| p.is_op("."))
+            && tokens.get(i + 1).is_some_and(|d| d.is_op("."))
+            && tokens.get(i + 2).is_some_and(|x| x.ident().is_some())
+            && tokens.get(i + 3).is_some_and(|d| d.is_op("."))
+            && tokens.get(i + 4).is_some_and(|x| x.ident().is_some() || x.is_op("*"))
+            && !tokens.get(i + 5).is_some_and(|p| p.is_op("("))
+        {
+            let mut view = tokens[i + 2].clone();
+            view.space = t.space;
+            out.push(view);
+            i += 3;
+            continue;
+        }
+        out.push(t.clone());
+        i += 1;
+    }
+    out
 }
 
 fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError> {
@@ -6587,7 +6972,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
     // FROM list (`openjson`). Not in a definition, whose body is translated
     // when it runs, with its parameters.
     let tokens = if matches!(head.as_str(), "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "WITH") {
-        super::openjson::pass(tokens, cx.env)?
+        catalog_column_references(bracket_like_patterns(super::openjson::pass(tokens, cx.env)?))
     } else {
         tokens
     };
@@ -7363,3 +7748,4 @@ mod tests {
         assert_eq!(fails("SELECT t.a FROM t WHERE 'x' NOT IN (SELECT o.value FROM OPENJSON(t.j) WITH (value int '$') AS o)"), 40000);
     }
 }
+

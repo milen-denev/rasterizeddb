@@ -240,3 +240,764 @@ async fn jsonb_table_functions_and_scalar_gaps() {
         ["3|2|1.23|0|0.7853981633974483|2"]
     );
 }
+
+/// `version()` has PostgreSQL's form, at the `server_version` the session
+/// reports, so drivers that read a version out of it can: Knex (Directus,
+/// Strapi) matches `^PostgreSQL (.*?)( |$)` and crashed on
+/// `rasterizeddb (pgwire) …`. RasterizedDB still names itself in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn version_has_postgresqls_form() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    for sql in ["SELECT version()", "SELECT upper(version())"] {
+        let v = rows(&c, sql).await.remove(0);
+        let v = v.to_ascii_lowercase();
+        assert!(v.starts_with("postgresql 16.3 "), "{sql}: {v}");
+        assert!(v.contains("rasterizeddb"), "{sql}: {v}");
+    }
+    let shown = rows(&c, "SHOW server_version").await.remove(0);
+    assert_eq!(shown, "16.3");
+}
+
+/// Gitea's `project_board` has a column named `"default"`: a name, not the
+/// DEFAULT clause (the CREATE failed, reported as "Table already exists").
+/// Directus asks for `'public'::regnamespace`, the schema's oid.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_named_default_and_a_regnamespace_literal() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE IF NOT EXISTS \"public\".\"project_board\" (\"id\" bigserial PRIMARY key NOT NULL, \"default\" bool DEFAULT false NOT NULL, \"sorting\" integer DEFAULT 0 NOT NULL)").await;
+    rows(&c, "INSERT INTO project_board (sorting) VALUES (3)").await;
+    assert_eq!(rows(&c, "SELECT \"default\", sorting FROM project_board").await, ["f|3"]);
+    rows(&c, "CREATE TABLE IF NOT EXISTS \"public\".\"project_board\" (\"id\" bigserial PRIMARY key NOT NULL, \"default\" bool DEFAULT false NOT NULL)").await;
+    assert_eq!(
+        rows(&c, "SELECT rel.relname FROM pg_class rel WHERE rel.relnamespace IN ('public'::regnamespace) AND rel.relkind = 'r' AND rel.relname = 'project_board'").await,
+        ["project_board"]
+    );
+}
+
+/// Grouped by a table-level single-column PRIMARY KEY (`PRIMARY KEY (id)`,
+/// as WordPress writes every table), the table's other columns may be
+/// selected and ordered by, as with a column-level one; over a join too.
+#[tokio::test(flavor = "multi_thread")]
+async fn grouped_by_a_table_level_key_selects_the_other_columns() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE p (id bigint NOT NULL, d int, t text, PRIMARY KEY (id))").await;
+    rows(&c, "CREATE TABLE m (mid bigint NOT NULL, pid bigint NOT NULL, k text, PRIMARY KEY (mid))").await;
+    rows(&c, "INSERT INTO p VALUES (1, 20, 'a'), (2, 10, 'b')").await;
+    rows(&c, "INSERT INTO m VALUES (1, 1, 'x'), (2, 1, 'y'), (3, 2, 'x')").await;
+    assert_eq!(rows(&c, "SELECT t FROM p GROUP BY id ORDER BY d").await, ["b", "a"]);
+    assert_eq!(rows(&c, "SELECT id FROM p GROUP BY id ORDER BY d DESC").await, ["1", "2"]);
+    assert_eq!(rows(&c, "SELECT p.* FROM p JOIN m ON p.id = m.pid GROUP BY p.id ORDER BY p.d DESC").await, ["1|20|a", "2|10|b"]);
+    assert_eq!(rows(&c, "SELECT p.id FROM p JOIN m ON p.id = m.pid WHERE m.k = 'x' GROUP BY p.id ORDER BY p.d DESC").await, ["1", "2"]);
+    assert_eq!(rows(&c, "SELECT p.*, count(*) AS n FROM p JOIN m ON p.id = m.pid GROUP BY p.id ORDER BY n DESC").await, ["1|20|a|2", "2|10|b|1"]);
+    // A column that is no key still has to be grouped.
+    let e = c.simple_query("SELECT t FROM p GROUP BY d").await.unwrap_err();
+    let message = e.as_db_error().map(|d| d.message().to_string()).unwrap_or_default();
+    assert!(message.contains("GROUP BY"), "{message}");
+}
+
+/// What pgjdbc, Hibernate, Liquibase, TypeORM and Grafana ask as they start:
+/// SHOW's multi-word forms, pg_settings, pg_get_keywords(), a scalar function
+/// used as a relation, quoted catalogue names, and a keyword glued to a
+/// quoted name.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_drivers_and_migrators_ask_at_startup() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    assert_eq!(rows(&c, "SHOW TRANSACTION ISOLATION LEVEL").await, ["read committed"]);
+    assert_eq!(rows(&c, "show  transaction  isolation  level").await, ["read committed"]);
+    assert_eq!(rows(&c, "SELECT setting FROM pg_settings WHERE name='default_transaction_isolation'").await, ["read committed"]);
+    assert!(rows(&c, "select setting from pg_settings where name = 'edb_redwood_date'").await.is_empty());
+    assert_eq!(rows(&c, "SELECT count(*) > 10 FROM pg_catalog.pg_settings s").await, ["t"]);
+    assert_eq!(rows(&c, "SELECT setting FROM pg_catalog.pg_settings WHERE name='max_index_keys'").await, ["32"]);
+    assert_eq!(rows(&c, "SHOW max_index_keys").await, ["32"]);
+    let kw = rows(&c, "select string_agg(word, ',') from pg_get_keywords() where word <> ALL ('{a,abs}')").await;
+    assert!(kw[0].split(',').any(|w| w == "select"), "{kw:?}");
+    assert_eq!(rows(&c, "SELECT * FROM current_schema()").await, ["public"]);
+    assert_eq!(rows(&c, "SELECT current_schema FROM current_schema()").await, ["public"]);
+    // Bare, as Keycloak's Liquibase changeset 1.9.0 writes it.
+    assert_eq!(rows(&c, "SELECT current_schema").await, ["public"]);
+    assert_eq!(
+        rows(&c, "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema AND upper(c.relname) = 'OFFLINE_CLIENT_SESSION'").await,
+        ["0"]
+    );
+    rows(&c, "CREATE TABLE t1 (id int, active boolean)").await;
+    rows(&c, "INSERT INTO t1 VALUES (1, true), (2, false)").await;
+    assert_eq!(rows(&c, "SELECT count(*) FROM \"information_schema\".\"tables\" WHERE \"table_name\" = 't1'").await, ["1"]);
+    // Doctrine's schema list (Nextcloud's install), quoted as TypeORM does.
+    assert_eq!(
+        rows(&c, "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT LIKE 'pg\\_%' AND schema_name != 'information_schema'").await,
+        ["public"]
+    );
+    assert_eq!(rows(&c, "SELECT count(*) FROM \"information_schema\".\"schemata\" WHERE \"schema_name\" = 'public'").await, ["1"]);
+    // The role table is the engine's own, listed nowhere.
+    assert_eq!(rows(&c, "SELECT count(*) FROM information_schema.tables WHERE table_name = 'rdb_roles'").await, ["0"]);
+    assert_eq!(rows(&c, "SELECT count(*) FROM pg_class WHERE relname = 'rdb_roles'").await, ["0"]);
+    assert_eq!(rows(&c, "SELECT count(*) FROM information_schema.\"columns\" WHERE table_name = 't1'").await, ["2"]);
+    assert_eq!(rows(&c, "SELECT 1 FROM \"t1\" WHERE\"id\"=1 AND \"active\"=true").await, ["1"]);
+    assert_eq!(rows(&c, "SELECT count(*) FROM \"t1\"WHERE active = true").await, ["1"]);
+    // Keycloak's CLUSTER_EVENT: an oid column.
+    rows(&c, "CREATE TABLE public.CLUSTER_EVENT (ID VARCHAR(36) NOT NULL, EVENT_DATA OID NOT NULL, CREATED_AT BIGINT NOT NULL)").await;
+    rows(&c, "INSERT INTO cluster_event VALUES ('a', 4294967295, 1)").await;
+    assert_eq!(rows(&c, "SELECT event_data FROM cluster_event").await, ["4294967295"]);
+    // pg_dump 18 names every NOT NULL, after the DEFAULT.
+    rows(&c, "CREATE TABLE dn (a int DEFAULT 0 CONSTRAINT dn_a_not_null NOT NULL, b int DEFAULT 1 CONSTRAINT dn_b_not_null1 NOT NULL, c int)").await;
+    rows(&c, "INSERT INTO dn (c) VALUES (5)").await;
+    assert_eq!(rows(&c, "SELECT a, b, c FROM dn").await, ["0|1|5"]);
+    // Templates that break lines after the opening keyword (Grafana).
+    rows(&c, "INSERT\n    INTO dn (c) VALUES (6)").await;
+    rows(&c, "UPDATE\n    dn SET a = 9 WHERE c = 6").await;
+    rows(&c, "DELETE\n    FROM dn\n    WHERE c = 5").await;
+    assert_eq!(rows(&c, "SELECT\n    a, c FROM dn").await, ["9|6"]);
+}
+
+/// pg_dump writes an identity column as the table, then ALTER COLUMN … ADD
+/// GENERATED BY DEFAULT AS IDENTITY (SEQUENCE NAME …). Every insert after it
+/// was given id 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_added_by_alter_counts() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_id (id integer NOT NULL, v text)").await;
+    rows(&c, "ALTER TABLE public.ed_id ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (SEQUENCE NAME public.ed_id_id_seq START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1)").await;
+    assert_eq!(rows(&c, "INSERT INTO ed_id (v) VALUES ('a') RETURNING id").await, ["1"]);
+    assert_eq!(rows(&c, "INSERT INTO ed_id (v) VALUES ('b') RETURNING id").await, ["2"]);
+    assert_eq!(rows(&c, "SELECT pg_get_serial_sequence('ed_id', 'id')").await, ["public.ed_id_id_seq"]);
+    rows(&c, "SELECT setval('public.ed_id_id_seq', 41, true)").await;
+    assert_eq!(rows(&c, "INSERT INTO ed_id (v) VALUES ('c') RETURNING id").await, ["42"]);
+    // BY DEFAULT: an id given is taken.
+    assert_eq!(rows(&c, "INSERT INTO ed_id (id, v) VALUES (100, 'd') RETURNING id").await, ["100"]);
+}
+
+/// A quoted literal beside a number is that number (Nextcloud's file locks:
+/// `"lock" = "lock" - '1'`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quoted_literal_in_arithmetic_takes_the_other_type() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_l (key varchar(64) PRIMARY KEY, lock int NOT NULL DEFAULT 0, f float8, n numeric(6,2))").await;
+    rows(&c, "INSERT INTO ed_l VALUES ('a', 2, 1.5, 2.25), ('b', 1, 0, 0)").await;
+    rows(&c, "UPDATE ed_l SET \"lock\" = \"lock\" - '1' WHERE (\"key\" IN ('a', 'b')) AND (\"lock\" > 0)").await;
+    assert_eq!(rows(&c, "SELECT key, lock FROM ed_l ORDER BY key").await, ["a|1", "b|0"]);
+    assert_eq!(rows(&c, "SELECT lock * '2', '3' + lock, f + '0.5', n - '0.25' FROM ed_l WHERE key = 'a'").await, ["2|4|2|2.00"]);
+    let e = c.simple_query("SELECT lock + 'x' FROM ed_l").await.unwrap_err();
+    assert!(e.as_db_error().is_some_and(|d| d.code().code() == "22P02"), "{e:?}");
+}
+
+/// pg_dump's `CREATE UNIQUE INDEX "x" ON public."user" …` (Grafana's user
+/// table): the index is made and enforced. It failed as relation '"user'.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unique_index_on_a_qualified_quoted_table() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE public.\"user\" (id int, email text, login text)").await;
+    rows(&c, "CREATE UNIQUE INDEX \"UQE_user_email\" ON public.\"user\" USING btree (email)").await;
+    rows(&c, "CREATE UNIQUE INDEX u5 ON public.\"user\" (login)").await;
+    rows(&c, "INSERT INTO \"user\" VALUES (1, 'a@x', 'a')").await;
+    let e = c.simple_query("INSERT INTO \"user\" VALUES (2, 'a@x', 'b')").await.unwrap_err();
+    assert_eq!(e.as_db_error().map(|d| d.code().code()), Some("23505"), "{e:?}");
+    let e = c.simple_query("INSERT INTO \"user\" VALUES (3, 'c@x', 'a')").await.unwrap_err();
+    assert_eq!(e.as_db_error().map(|d| d.code().code()), Some("23505"), "{e:?}");
+}
+
+/// A LIKE pattern built with || from a column (Grafana's migration: `login
+/// NOT LIKE 'sa-' || org_id::text || '-%'`), in a WHERE and an UPDATE.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_like_pattern_built_from_a_column() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE lk (id int, org_id int, login text)").await;
+    rows(&c, "INSERT INTO lk VALUES (1, 2, 'bob'), (2, 2, 'sa-2-x'), (3, 3, 'sa-old'), (4, 2, NULL)").await;
+    assert_eq!(rows(&c, "SELECT id FROM lk WHERE login NOT LIKE 'sa-' || org_id::text || '-%' ORDER BY id").await, ["1", "3"]);
+    assert_eq!(rows(&c, "SELECT id FROM lk WHERE login LIKE ('sa-' || org_id::text || '-%') ORDER BY id").await, ["2"]);
+    rows(&c, "UPDATE lk SET login = 'sa-' || org_id::text || '-' || login WHERE login IS NOT NULL AND login NOT LIKE 'sa-' || org_id::text || '-%'").await;
+    assert_eq!(rows(&c, "SELECT login FROM lk WHERE login IS NOT NULL ORDER BY id").await, ["sa-2-bob", "sa-2-x", "sa-3-sa-old"]);
+}
+
+/// ALTER TABLE … ADD COLUMN … SERIAL (Gitea's and Grafana's migrations): the
+/// rows there are numbered, later inserts continue, and PRIMARY KEY holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_serial_column_added_to_a_table() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE sa (role_name text, action text)").await;
+    rows(&c, "INSERT INTO sa VALUES ('r', 'a'), ('r2', 'b')").await;
+    rows(&c, "alter TABLE sa add COLUMN id serial PRIMARY key").await;
+    rows(&c, "ALTER TABLE sa ADD COLUMN big bigserial").await;
+    rows(&c, "INSERT INTO sa (role_name, action) VALUES ('r3', 'c')").await;
+    assert_eq!(rows(&c, "SELECT role_name, id, big FROM sa ORDER BY id").await, ["r|1|1", "r2|2|2", "r3|3|3"]);
+    let e = c.simple_query("INSERT INTO sa (role_name, action, id) VALUES ('dup', 'x', 1)").await.unwrap_err();
+    assert_eq!(e.as_db_error().map(|d| d.code().code()), Some("23505"), "{e:?}");
+}
+
+/// JOIN … USING inside a derived table (WooCommerce's product counts:
+/// `INNER JOIN (SELECT object_id FROM r INNER JOIN t using( term_taxonomy_id
+/// ) WHERE …) AS include_join ON …`).
+#[tokio::test(flavor = "multi_thread")]
+async fn join_using_inside_a_derived_table() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE jp (id int, status text)").await;
+    rows(&c, "CREATE TABLE jr (object_id int, term_taxonomy_id int)").await;
+    rows(&c, "CREATE TABLE jt (term_taxonomy_id int, term_id int)").await;
+    rows(&c, "INSERT INTO jp VALUES (1, 'publish'), (2, 'publish'), (3, 'draft')").await;
+    rows(&c, "INSERT INTO jr VALUES (1, 10), (2, 11), (3, 10)").await;
+    rows(&c, "INSERT INTO jt VALUES (10, 23), (11, 24)").await;
+    assert_eq!(
+        rows(&c, "SELECT x.object_id FROM (SELECT object_id FROM jr INNER JOIN jt using( term_taxonomy_id ) WHERE term_id IN ( 23 )) AS x ORDER BY 1").await,
+        ["1", "3"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT COUNT( DISTINCT id ) FROM jp p INNER JOIN ( SELECT object_id FROM jr INNER JOIN jt USING (term_taxonomy_id) WHERE term_id IN ( 23 ) ) AS include_join ON include_join.object_id = p.id WHERE p.status = 'publish'").await,
+        ["1"]
+    );
+}
+
+/// An index over a dropped column goes with it, name and all (Keycloak's
+/// changeset authz-3.4.0.CR1: drop the column, rename another onto its name,
+/// create the index again under the same name).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_goes_with_its_column() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_rsp (id varchar(36) PRIMARY KEY, name varchar(50), rs_id varchar(36), rs_client_id varchar(36))").await;
+    rows(&c, "CREATE INDEX ed_ix_rs ON ed_rsp (rs_id)").await;
+    rows(&c, "CREATE INDEX ed_ix_two ON ed_rsp (name, rs_id)").await;
+    rows(&c, "CREATE INDEX ed_ix_name ON ed_rsp (name)").await;
+    rows(&c, "ALTER TABLE ed_rsp DROP COLUMN rs_id").await;
+    assert_eq!(
+        rows(&c, "SELECT indexname FROM pg_indexes WHERE tablename = 'ed_rsp' ORDER BY 1").await,
+        ["ed_ix_name", "ed_rsp_pkey"]
+    );
+    rows(&c, "ALTER TABLE ed_rsp RENAME COLUMN rs_client_id TO rs_id").await;
+    rows(&c, "CREATE INDEX ed_ix_rs ON ed_rsp (rs_id)").await;
+    rows(&c, "CREATE INDEX ed_ix_two ON ed_rsp (name, rs_id)").await;
+    rows(&c, "INSERT INTO ed_rsp VALUES ('1', 'n', 'r')").await;
+    assert_eq!(rows(&c, "SELECT id FROM ed_rsp WHERE rs_id = 'r'").await, ["1"]);
+}
+
+/// A table dropped in a block is gone to the block: unreadable, and its
+/// foreign keys no longer hold its parent's key (n8n's migrations run in one
+/// transaction). A ROLLBACK brings it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_dropped_in_a_block_is_gone_to_it() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_we (id int NOT NULL, CONSTRAINT \"PK_edwe1\" PRIMARY KEY (\"id\"))").await;
+    rows(&c, "CREATE TABLE ed_cu (w int, CONSTRAINT \"FK_edcu_w\" FOREIGN KEY (w) REFERENCES ed_we (id))").await;
+    rows(&c, "BEGIN").await;
+    rows(&c, "DROP TABLE ed_cu").await;
+    let e = c.simple_query("SELECT count(*) FROM ed_cu").await.unwrap_err();
+    assert_eq!(e.as_db_error().map(|d| d.code().code()), Some("42P01"), "{e:?}");
+    rows(&c, "ROLLBACK").await;
+    rows(&c, "BEGIN").await;
+    rows(&c, "DROP TABLE ed_cu").await;
+    rows(&c, "ALTER TABLE ed_we DROP CONSTRAINT \"PK_edwe1\"").await;
+    rows(&c, "ROLLBACK").await;
+    assert_eq!(rows(&c, "SELECT count(*) FROM ed_cu").await, ["0"]);
+    let e = c.simple_query("ALTER TABLE ed_we DROP CONSTRAINT \"PK_edwe1\"").await.unwrap_err();
+    assert_eq!(e.as_db_error().map(|d| d.code().code()), Some("2BP01"), "{e:?}");
+    // n8n's next steps in the same block: the parent's key column, then the
+    // parent itself.
+    rows(&c, "CREATE TABLE ed_we2 (id int PRIMARY KEY, x int)").await;
+    rows(&c, "CREATE TABLE ed_cu2 (w int REFERENCES ed_we2 (id))").await;
+    rows(&c, "BEGIN").await;
+    rows(&c, "DROP TABLE ed_cu2").await;
+    rows(&c, "ALTER TABLE ed_we2 DROP CONSTRAINT ed_we2_pkey").await;
+    rows(&c, "ALTER TABLE ed_we2 DROP COLUMN id").await;
+    rows(&c, "COMMIT").await;
+    assert_eq!(rows(&c, "SELECT column_name FROM information_schema.columns WHERE table_name = 'ed_we2'").await, ["x"]);
+    rows(&c, "CREATE TABLE ed_p3 (id int PRIMARY KEY)").await;
+    rows(&c, "CREATE TABLE ed_c3 (w int REFERENCES ed_p3 (id))").await;
+    rows(&c, "BEGIN").await;
+    rows(&c, "DROP TABLE ed_c3").await;
+    rows(&c, "DROP TABLE ed_p3").await;
+    rows(&c, "COMMIT").await;
+}
+
+/// Nextcloud's insert-if-not-exists: `INSERT … SELECT 'a', 'b' FROM t WHERE …
+/// HAVING count(*) = 0`, the filtered table as one group.
+#[tokio::test(flavor = "multi_thread")]
+async fn having_without_group_by_is_one_group() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_m (app varchar(255), version varchar(255), PRIMARY KEY (app, version))").await;
+    assert_eq!(rows(&c, "SELECT 'core', 'v1' FROM ed_m WHERE app = 'core' AND version = 'v1' HAVING count(*) = 0").await, ["core|v1"]);
+    let insert = "insert INTO \"ed_m\" (\"app\",\"version\") SELECT 'core', 'v1' FROM \"ed_m\" WHERE \"app\" = 'core' AND \"version\" = 'v1' HAVING count(*) = 0";
+    rows(&c, insert).await;
+    rows(&c, insert).await;
+    assert_eq!(rows(&c, "SELECT app, version FROM ed_m").await, ["core|v1"]);
+    assert!(rows(&c, "SELECT 'core', 'v1' FROM ed_m WHERE app = 'core' HAVING count(*) = 0").await.is_empty());
+}
+
+/// Advisory locks: Grafana's `pg_try_advisory_lock` / `pg_advisory_unlock`,
+/// n8n's `pg_advisory_xact_lock($1, $2)` in a block, across two sessions.
+#[tokio::test(flavor = "multi_thread")]
+async fn advisory_locks_across_sessions() {
+    let server = TestServer::start().await.expect("server");
+    let a = connect(&server).await;
+    let b = connect(&server).await;
+    assert_eq!(rows(&a, "SELECT pg_try_advisory_lock(12345)").await, ["t"]);
+    assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(12345)").await, ["f"]);
+    assert_eq!(rows(&b, "SELECT pg_advisory_unlock(12345)").await, ["f"]);
+    assert_eq!(rows(&a, "SELECT pg_advisory_unlock(12345)").await, ["t"]);
+    assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(12345)").await, ["t"]);
+    // Bound, over the extended protocol, as Grafana and n8n send them (their
+    // drivers send the keys as text).
+    let got: bool = a.query_one("SELECT pg_try_advisory_lock($1)", &[&"12345"]).await.unwrap().get(0);
+    assert!(!got);
+    drop(b);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let got: bool = a.query_one("SELECT pg_try_advisory_lock($1)", &[&"12345"]).await.unwrap().get(0);
+    assert!(got, "a session's locks go with it");
+    let c = connect(&server).await;
+    rows(&a, "BEGIN").await;
+    a.execute("SELECT pg_advisory_xact_lock($1, $2)", &[&"1005", &"349025233"]).await.unwrap();
+    assert_eq!(rows(&c, "SELECT pg_try_advisory_xact_lock(1005, 349025233)").await, ["f"]);
+    rows(&a, "COMMIT").await;
+    assert_eq!(rows(&c, "SELECT pg_try_advisory_lock(1005, 349025233)").await, ["t"]);
+}
+
+/// A quoted name standing alone in a join's ON and WHERE (Nextcloud's user
+/// list and files:scan).
+#[tokio::test(flavor = "multi_thread")]
+async fn quoted_bare_names_in_a_join() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_u (uid varchar(64) PRIMARY KEY)").await;
+    rows(&c, "CREATE TABLE ed_p (userid varchar(64), configvalue text)").await;
+    rows(&c, "INSERT INTO ed_u VALUES ('bob'), ('zoe')").await;
+    rows(&c, "INSERT INTO ed_p VALUES ('bob', 'bob@x')").await;
+    assert_eq!(
+        rows(&c, "SELECT uid, configvalue FROM ed_u u LEFT JOIN ed_p p ON (\"userid\" = \"uid\") ORDER BY uid").await,
+        ["bob|bob@x", "zoe|NULL"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT u.uid FROM ed_u u LEFT JOIN ed_p p ON u.uid = p.userid WHERE \"configvalue\" = 'bob@x'").await,
+        ["bob"]
+    );
+    // TypeORM's alias, its table's name in another case.
+    rows(&c, "CREATE TABLE role (slug text PRIMARY KEY)").await;
+    rows(&c, "CREATE TABLE role_scope (\"roleSlug\" text, \"scopeSlug\" text)").await;
+    rows(&c, "INSERT INTO role VALUES ('a')").await;
+    rows(&c, "INSERT INTO role_scope VALUES ('a', 's')").await;
+    assert_eq!(
+        rows(&c, "SELECT \"Role\".\"slug\", \"x\".\"scopeSlug\" FROM \"public\".\"role\" \"Role\" LEFT JOIN \"role_scope\" \"x\" ON \"x\".\"roleSlug\"=\"Role\".\"slug\"").await,
+        ["a|s"]
+    );
+}
+
+/// IN (subquery) that finds nothing, over a varchar(n) key (Grafana's
+/// pruning on empty tables): IN is false and NOT IN true for every row.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_in_subquery() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE rh (guid varchar(40) PRIMARY KEY, rv bigint)").await;
+    rows(&c, "CREATE TABLE e2 (guid varchar(10), rv int)").await;
+    rows(&c, "INSERT INTO rh VALUES ('a', 1), ('b', 2)").await;
+    assert!(rows(&c, "SELECT guid FROM rh WHERE guid IN (SELECT guid FROM e2)").await.is_empty());
+    assert_eq!(rows(&c, "SELECT count(*) FROM rh WHERE guid NOT IN (SELECT guid FROM e2)").await, ["2"]);
+    rows(&c, "DELETE FROM rh WHERE guid IN (SELECT guid FROM rh WHERE rv > 100)").await;
+    rows(&c, "UPDATE rh SET rv = 9 WHERE guid IN (SELECT guid FROM rh WHERE rv > 100)").await;
+    assert_eq!(rows(&c, "SELECT count(*) FROM rh WHERE rv < 9").await, ["2"]);
+    assert!(rows(&c, "SELECT 1 WHERE 5 IN (SELECT rv FROM e2)").await.is_empty());
+    assert_eq!(rows(&c, "SELECT 1 WHERE 5 NOT IN (SELECT rv FROM e2)").await, ["1"]);
+}
+
+/// A JSON value that does not take its cast is PostgreSQL's input error in a
+/// plain WHERE, as under IS NULL and in the select list; an absent key and
+/// JSON null are NULL (the metamorphic oracle's find).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_cast_error_is_not_swallowed_by_where() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE r (id INT PRIMARY KEY, a INT, j JSONB)").await;
+    rows(&c, "INSERT INTO r VALUES (1, 1, '{\"k\": 2}'), (2, NULL, '{\"k\": \"x\"}'), (3, 5, NULL), (4, 0, '{\"k\": null}'), (5, 0, '{}')").await;
+    for q in [
+        "SELECT COUNT(*) FROM r WHERE (j->>'k')::numeric <> 2",
+        "SELECT COUNT(*) FROM r WHERE (j->>'k')::numeric = 2",
+        "SELECT id FROM r WHERE (j->>'k')::int > 0",
+    ] {
+        let e = c.simple_query(q).await.unwrap_err();
+        assert_eq!(e.as_db_error().map(|d| d.code().code()), Some("22P02"), "{q}: {e:?}");
+    }
+    // A containment or key test under IS NULL (the oracle's second find).
+    assert_eq!(rows(&c, "SELECT COUNT(*) FROM r WHERE (j @> '{\"k\": 2}') IS NULL").await, ["1"]);
+    assert_eq!(rows(&c, "SELECT COUNT(*) FROM r WHERE (j ? 'k') IS NULL").await, ["1"]);
+    assert_eq!(rows(&c, "SELECT COUNT(*) FROM r WHERE (j ? 'k') IS NOT NULL").await, ["4"]);
+    rows(&c, "DELETE FROM r WHERE id = 2").await;
+    assert_eq!(rows(&c, "SELECT COUNT(*) FROM r WHERE (j->>'k')::numeric <> 2").await, ["0"]);
+    assert_eq!(rows(&c, "SELECT COUNT(*) FROM r WHERE (j->>'k')::numeric = 2").await, ["1"]);
+}
+
+/// TypeORM's COUNT(DISTINCT("t"."id")), alone and over a join; and
+/// pg_stat_all_tables (n8n).
+#[tokio::test(flavor = "multi_thread")]
+async fn count_distinct_with_a_parenthesised_operand() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_cd (id int PRIMARY KEY, g int)").await;
+    rows(&c, "INSERT INTO ed_cd VALUES (1, 1), (2, 1), (3, 2)").await;
+    assert_eq!(rows(&c, "SELECT count(distinct(id)) FROM ed_cd").await, ["3"]);
+    assert_eq!(rows(&c, "SELECT COUNT(DISTINCT(\"a\".\"g\")) AS cnt FROM ed_cd a LEFT JOIN ed_cd b ON b.id = a.id").await, ["2"]);
+    assert_eq!(rows(&c, "SELECT n_live_tup AS result FROM pg_stat_all_tables WHERE relname = 'ed_cd' AND schemaname = 'public'").await.len(), 1);
+}
+
+/// DEFAULT takes any variable-free expression, evaluated per inserted row:
+/// n8n's random-uuid idiom, arithmetic, random(), and pg_dump's
+/// 'x'::character varying.
+#[tokio::test(flavor = "multi_thread")]
+async fn general_default_expressions() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE \"user\" (\"id\" UUID NOT NULL DEFAULT uuid_in(overlay(overlay(md5(random()::text || ':' || clock_timestamp()::text) placing '4' from 13) placing to_hex(floor(random()*(11-8+1) + 8)::int)::text from 17)::cstring), \"n\" int DEFAULT (1+2), \"s\" varchar(20) DEFAULT 'pending'::character varying NOT NULL, \"f\" float8 DEFAULT random(), \"createdAt\" timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP)").await;
+    rows(&c, "INSERT INTO \"user\" (\"createdAt\") VALUES (now())").await;
+    rows(&c, "INSERT INTO \"user\" (\"createdAt\") VALUES (now())").await;
+    assert_eq!(rows(&c, "SELECT count(DISTINCT id), min(n), min(s), bool_and(f >= 0 AND f < 1) FROM \"user\"").await, ["2|3|pending|t"]);
+}
+
+/// A correlated scalar subquery in a LEFT JOIN's ON (Grafana's user search:
+/// each user with their latest auth module).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scalar_subquery_in_a_join_condition() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE uu (id int PRIMARY KEY, login text)").await;
+    rows(&c, "CREATE TABLE ua (id int PRIMARY KEY, user_id int, auth_module text, created timestamp)").await;
+    rows(&c, "INSERT INTO uu VALUES (1, 'a'), (2, 'b'), (3, 'c')").await;
+    rows(&c, "INSERT INTO ua VALUES (10, 1, 'ldap', '2026-01-01'), (11, 1, 'oauth', '2026-02-01'), (12, 2, 'saml', '2026-01-01')").await;
+    assert_eq!(
+        rows(&c, "SELECT u.id, u.login, ua.auth_module FROM uu AS u LEFT JOIN ua ON ua.id = (SELECT id FROM ua WHERE ua.user_id = u.id ORDER BY ua.created DESC LIMIT 1) ORDER BY u.login").await,
+        ["1|a|oauth", "2|b|saml", "3|c|NULL"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT u.login FROM uu AS u JOIN ua ON ua.id = (SELECT id FROM ua WHERE ua.user_id = u.id ORDER BY ua.created DESC LIMIT 1) WHERE u.id < 3 ORDER BY u.login").await,
+        ["a", "b"]
+    );
+    // As Grafana sends it: the subquery on its own lines after the `(`.
+    assert_eq!(
+        rows(&c, "SELECT u.login FROM uu AS u LEFT JOIN ua ON ua.id=(\n\t\tSELECT id FROM ua\n\t\t\tWHERE ua.user_id = u.id\n\t\t\tORDER BY ua.created DESC  LIMIT 1) WHERE u.id = 1").await,
+        ["a"]
+    );
+}
+
+/// xorm's column query (Gitea's start), prepared: a join whose ON holds
+/// `f.attnum = ANY (p.conkey)`. Described, it had no columns; the rows came
+/// without a RowDescription and lib/pq read none of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_on_any_over_a_catalogue_array_is_described() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE xo (id bigint PRIMARY KEY, name text NOT NULL)").await;
+    let sql = "SELECT column_name, column_default, is_nullable, data_type, character_maximum_length, \
+        CASE WHEN p.contype = 'p' THEN true ELSE false END AS primarykey, \
+        CASE WHEN p.contype = 'u' THEN true ELSE false END AS uniquekey \
+        FROM pg_attribute f JOIN pg_class c ON c.oid = f.attrelid JOIN pg_type t ON t.oid = f.atttypid \
+        LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = f.attnum \
+        LEFT JOIN pg_namespace n ON n.oid = c.relnamespace \
+        LEFT JOIN pg_constraint p ON p.conrelid = c.oid AND f.attnum = ANY (p.conkey) \
+        LEFT JOIN pg_class AS g ON p.confrelid = g.oid \
+        LEFT JOIN INFORMATION_SCHEMA.COLUMNS s ON s.column_name=f.attname AND c.relname=s.table_name \
+        WHERE n.nspname= s.table_schema AND c.relkind = 'r' AND c.relname = $1 AND s.table_schema = $2 AND f.attnum > 0 ORDER BY f.attnum";
+    let st = c.prepare(sql).await.unwrap_or_else(|e| panic!("prepare: {e}"));
+    assert_eq!(st.columns().len(), 7, "described columns");
+    let got = c.query(&st, &[&"xo", &"public"]).await.expect("query");
+    let names: Vec<String> = got.iter().map(|r| r.get::<_, String>(0)).collect();
+    assert_eq!(names, ["id", "name"]);
+    assert!(got[0].get::<_, bool>(5), "id is the key");
+}
+
+/// `x = ANY (b.arr)` in a join's ON, over user tables: the join_on pass read
+/// it as an equality with `ANY (b.arr)` to compute ("function 'ANY' is not
+/// supported yet").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_on_any_over_an_array_column() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE pa (n int); CREATE TABLE pb (j int, k int[])").await;
+    rows(&c, "INSERT INTO pa VALUES (1), (2), (3); INSERT INTO pb VALUES (7, '{1,3}'), (8, '{3}')").await;
+    assert_eq!(
+        rows(&c, "SELECT pa.n, pb.j FROM pa LEFT JOIN pb ON pa.n = ANY (pb.k) ORDER BY pa.n, pb.j").await,
+        ["1|7", "2|NULL", "3|7", "3|8"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT pa.n, pb.j FROM pa JOIN pb ON pb.j = 7 AND pa.n = ANY (pb.k) ORDER BY pa.n").await,
+        ["1|7", "3|7"]
+    );
+}
+
+/// A JOIN whose right side is a join, each ON the nearest JOIN's (NPoco,
+/// Umbraco's content queries), and its parenthesised form. It was "JOIN of
+/// 'cv' is missing its ON condition".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_join_without_parentheses() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE nd (id int PRIMARY KEY); CREATE TABLE ncv (id int PRIMARY KEY, nid int); CREATE TABLE ndv (id int PRIMARY KEY, pub int)").await;
+    rows(&c, "INSERT INTO nd VALUES (1), (2), (3); INSERT INTO ncv VALUES (10, 1), (11, 2), (12, 1); INSERT INTO ndv VALUES (10, 1), (11, 0), (12, 0)").await;
+    let want = ["1|10|1", "2|NULL|NULL", "3|NULL|NULL"];
+    assert_eq!(
+        rows(&c, "SELECT nd.id, pcv.id, pdv.pub FROM nd LEFT JOIN ncv pcv INNER JOIN ndv pdv ON ((pcv.id = pdv.id) AND pdv.pub = 1) ON (nd.id = pcv.nid) ORDER BY nd.id").await,
+        want
+    );
+    assert_eq!(
+        rows(&c, "SELECT nd.id, pcv.id, pdv.pub FROM nd LEFT JOIN (ncv pcv INNER JOIN ndv pdv ON ((pcv.id = pdv.id) AND pdv.pub = 1)) ON (nd.id = pcv.nid) ORDER BY nd.id").await,
+        want
+    );
+    let st = c
+        .prepare("SELECT nd.id, pcv.id, pdv.pub FROM nd LEFT JOIN ncv pcv INNER JOIN ndv pdv ON pcv.id = pdv.id AND pdv.pub = 1 ON nd.id = pcv.nid WHERE nd.id = $1")
+        .await
+        .expect("prepare");
+    let names: Vec<&str> = st.columns().iter().map(|c| c.name()).collect();
+    assert_eq!(names, ["id", "id", "pub"]);
+}
+
+/// Action Scheduler's insert-if-absent (WooCommerce on MySQL): `INSERT …
+/// SELECT consts WHERE (SELECT … LIMIT 1) IS NULL`. It was "the SELECT has
+/// no FROM clause, so its condition 'NULL IS NULL' must be constant".
+#[tokio::test(flavor = "multi_thread")]
+async fn insert_select_without_from_under_a_subquery_condition() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ia (id int PRIMARY KEY, hook text)").await;
+    let insert = "INSERT INTO ia (id, hook) SELECT 7, 'h' WHERE (SELECT id FROM ia WHERE hook = 'h' LIMIT 1) IS NULL RETURNING id";
+    assert_eq!(rows(&c, insert).await, ["7"]);
+    assert_eq!(rows(&c, &insert.replace("7, 'h'", "8, 'h'")).await, Vec::<String>::new());
+    assert_eq!(rows(&c, "INSERT INTO ia (id, hook) SELECT 9, 'k' WHERE NOT EXISTS (SELECT 1 FROM ia WHERE hook = 'k') AND 1 < 2").await, Vec::<String>::new());
+    assert_eq!(rows(&c, "SELECT id FROM ia ORDER BY id").await, ["7", "9"]);
+}
+
+/// A quoted constraint name is that spelling only (n8n): `DROP CONSTRAINT IF
+/// EXISTS "fk_edcj"` dropped the foreign key "FK_EdCj", silently.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quoted_constraint_name_is_matched_exactly() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE qp (id int PRIMARY KEY)").await;
+    rows(&c, "CREATE TABLE qc (id int PRIMARY KEY, p int, CONSTRAINT \"FK_EdCj\" FOREIGN KEY (p) REFERENCES qp (id))").await;
+    rows(&c, "ALTER TABLE qc DROP CONSTRAINT IF EXISTS \"fk_edcj\"").await;
+    let e = c.simple_query("ALTER TABLE qc DROP CONSTRAINT \"fk_edcj\"").await.expect_err("no such constraint");
+    assert_eq!(e.code().map(|s| s.code()), Some("42704"));
+    assert_eq!(
+        rows(&c, "SELECT conname FROM pg_constraint WHERE conrelid = 'qc'::regclass AND contype = 'f'").await,
+        ["FK_EdCj"]
+    );
+    assert!(c.simple_query("INSERT INTO qc VALUES (1, 5)").await.is_err(), "the key still refuses an orphan");
+    rows(&c, "ALTER TABLE qc DROP CONSTRAINT \"FK_EdCj\"").await;
+    rows(&c, "INSERT INTO qc VALUES (1, 5)").await;
+}
+
+/// `COMMENT ON TABLE | COLUMN` is stored and read back (n8n, Doctrine): it
+/// was accepted and dropped, `obj_description` NULL.
+#[tokio::test(flavor = "multi_thread")]
+async fn comments_are_stored_and_read_back() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE cm (id int PRIMARY KEY, \"Name\" text, note text)").await;
+    rows(&c, "COMMENT ON TABLE cm IS 'the table''s comment'").await;
+    rows(&c, "COMMENT ON COLUMN public.cm.\"Name\" IS 'a name'").await;
+    rows(&c, "COMMENT ON COLUMN cm.note IS 'gone soon'").await;
+    rows(&c, "COMMENT ON COLUMN cm.note IS NULL").await;
+    assert_eq!(rows(&c, "SELECT obj_description('cm'::regclass, 'pg_class')").await, ["the table's comment"]);
+    assert_eq!(rows(&c, "SELECT col_description('cm'::regclass, 2), col_description('cm'::regclass, 3)").await, ["a name|NULL"]);
+    assert_eq!(
+        rows(&c, "SELECT c.relname, obj_description(c.oid, 'pg_class') FROM pg_class c WHERE c.relname = 'cm'").await,
+        ["cm|the table's comment"]
+    );
+    assert_eq!(rows(&c, "SELECT objsubid, description FROM pg_description WHERE objoid = 'cm'::regclass ORDER BY objsubid").await, ["0|the table's comment", "2|a name"]);
+    let e = c.simple_query("COMMENT ON TABLE nope IS 'x'").await.expect_err("no such table");
+    assert_eq!(e.code().map(|s| s.code()), Some("42P01"));
+    let e = c.simple_query("COMMENT ON COLUMN cm.nope IS 'x'").await.expect_err("no such column");
+    assert_eq!(e.code().map(|s| s.code()), Some("42703"));
+    rows(&c, "COMMENT ON INDEX cm_pkey IS 'still accepted'").await;
+}
+
+/// Doctrine's column reader (Nextcloud): an uncorrelated scalar subquery
+/// in a LEFT JOIN's ON over the catalogue, typed as its column ("bigint =
+/// text" once it was a lateral), and `indkey[0]` the first key column, as
+/// PostgreSQL counts an int2vector (it was NULL: no primary key found).
+#[tokio::test(flavor = "multi_thread")]
+async fn doctrine_column_reader() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_r5 (id bigint PRIMARY KEY, nm text)").await;
+    assert_eq!(
+        rows(&c, "SELECT c.relname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid LEFT JOIN pg_depend d ON d.objid = c.oid AND d.deptype = 'e' AND d.classid = (SELECT oid FROM pg_class WHERE relname = 'pg_class') WHERE a.attnum > 0 AND c.relname = 'ed_r5' AND d.refobjid IS NULL").await,
+        ["ed_r5", "ed_r5"]
+    );
+    assert_eq!(rows(&c, "SELECT indkey[0], indisprimary FROM pg_index WHERE indrelid = 'ed_r5'::regclass").await, ["1|t"]);
+    assert_eq!(
+        rows(&c, "SELECT a.attname, (SELECT 't' FROM pg_index WHERE c.oid = pg_index.indrelid AND pg_index.indkey[0] = a.attnum AND pg_index.indisprimary = 't') AS pri FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'ed_r5' AND a.attnum > 0 ORDER BY 1").await,
+        ["id|t", "nm|NULL"]
+    );
+}
+
+/// TypeORM's getManyAndCount over a bound statement (n8n's executions):
+/// `COUNT(DISTINCT("a"."g"))` over a join is described, not NoData.
+#[tokio::test(flavor = "multi_thread")]
+async fn count_distinct_parenthesised_is_described() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_cd (id int PRIMARY KEY, g int); INSERT INTO ed_cd VALUES (1, 1), (2, 1), (3, 2)").await;
+    let st = c.prepare("SELECT COUNT(DISTINCT(\"a\".\"g\")) AS cnt FROM ed_cd a LEFT JOIN ed_cd b ON b.id = a.id WHERE a.id > $1").await.unwrap();
+    assert_eq!(st.columns().len(), 1);
+    let n: i64 = c.query_one(&st, &[&0i32]).await.unwrap().get(0);
+    assert_eq!(n, 2);
+}
+
+/// Grafana's user search on a fresh install: the correlated subquery in
+/// the ON reads an empty table, and its NULL keeps the column's type (it
+/// was text: "operator does not exist: text = integer").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scalar_subquery_in_a_join_condition_over_an_empty_table() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE u3 (id serial PRIMARY KEY, login text); CREATE TABLE ua3 (id serial PRIMARY KEY, user_id bigint NOT NULL, auth_module varchar(190), created timestamp)").await;
+    rows(&c, "INSERT INTO u3 (login) VALUES ('a'), ('b')").await;
+    assert_eq!(
+        rows(&c, "SELECT u.id, u.login, ua3.auth_module FROM u3 AS u LEFT JOIN ua3 ON ua3.id = (SELECT id FROM ua3 WHERE ua3.user_id = u.id ORDER BY ua3.created DESC LIMIT 1) ORDER BY u.login").await,
+        ["1|a|NULL", "2|b|NULL"]
+    );
+    assert_eq!(rows(&c, "SELECT pg_typeof((SELECT id FROM ua3 WHERE user_id = 9))").await, ["integer"]);
+}
+
+/// xorm 1.4.3's column read (Gitea): grouped, ordered by a key it does not
+/// select, over a LEFT JOIN of pg_description. Made a derived table by the
+/// ORDER BY, it was read as driven by the always-empty pg_description and
+/// answered no rows, no error: Gitea added every column again.
+#[tokio::test(flavor = "multi_thread")]
+async fn xorm_grouped_column_read() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE version (id bigserial PRIMARY KEY, version bigint)").await;
+    let sql = "SELECT column_name, column_default, is_nullable, data_type, character_maximum_length, numeric_precision, numeric_scale, description, \
+        COALESCE(bool_or(p.contype = 'p'), false) AS primarykey, COALESCE(bool_or(p.contype = 'u'), false) AS uniquekey \
+        FROM pg_attribute f JOIN pg_class c ON c.oid = f.attrelid JOIN pg_type t ON t.oid = f.atttypid \
+        LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = f.attnum \
+        LEFT JOIN pg_description de ON f.attrelid=de.objoid AND f.attnum=de.objsubid \
+        LEFT JOIN pg_namespace n ON n.oid = c.relnamespace \
+        LEFT JOIN pg_constraint p ON p.conrelid = c.oid AND f.attnum = ANY (p.conkey) \
+        LEFT JOIN pg_class AS g ON p.confrelid = g.oid \
+        LEFT JOIN INFORMATION_SCHEMA.COLUMNS s ON s.column_name=f.attname AND c.relname=s.table_name AND n.nspname = s.table_schema \
+        WHERE n.nspname = s.table_schema AND c.relkind = 'r' AND c.relname = $1 AND s.table_schema = $2 AND f.attnum > 0 \
+        GROUP BY s.column_name, s.column_default, s.is_nullable, s.data_type, s.character_maximum_length, s.numeric_precision, s.numeric_scale, de.description, f.attnum \
+        ORDER BY f.attnum";
+    let st = c.prepare(sql).await.unwrap();
+    let got = c.query(&st, &[&"version", &"public"]).await.unwrap();
+    let names: Vec<String> = got.iter().map(|r| r.get::<_, String>(0)).collect();
+    assert_eq!(names, ["id", "version"]);
+    assert!(got[0].get::<_, bool>(8), "id is the key");
+    assert!(!got[1].get::<_, bool>(8));
+}
+
+/// pgjdbc's DatabaseMetaData.getIndexInfo, as 42.7 sends it (Keycloak's
+/// Liquibase index preconditions): `(information_schema._pg_expandarray(
+/// i.indkey)).n`, one row per index column. It was no rows and no error.
+#[tokio::test(flavor = "multi_thread")]
+async fn pgjdbc_get_index_info() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_gi (id varchar(36) PRIMARY KEY, realm_id varchar(36), created_on int); CREATE INDEX ed_ix_gi ON ed_gi (realm_id, created_on)").await;
+    let sql = r#"SELECT tmp.TABLE_CAT AS "TABLE_CAT", tmp.TABLE_SCHEM AS "TABLE_SCHEM", tmp.TABLE_NAME AS "TABLE_NAME", tmp.NON_UNIQUE AS "NON_UNIQUE", tmp.INDEX_QUALIFIER AS "INDEX_QUALIFIER", tmp.INDEX_NAME AS "INDEX_NAME", tmp.TYPE AS "TYPE", tmp.ORDINAL_POSITION AS "ORDINAL_POSITION", trim(both '"' from pg_catalog.pg_get_indexdef(tmp.CI_OID, tmp.ORDINAL_POSITION, false)) AS "COLUMN_NAME", CASE tmp.AM_NAME WHEN 'btree' THEN CASE tmp.I_INDOPTION[tmp.ORDINAL_POSITION - 1] & 1::smallint WHEN 1 THEN 'D' ELSE 'A' END ELSE NULL END AS "ASC_OR_DESC", tmp.CARDINALITY AS "CARDINALITY", tmp.PAGES AS "PAGES", tmp.FILTER_CONDITION AS "FILTER_CONDITION", tmp.REMARKS AS "REMARKS" FROM (SELECT current_database() AS TABLE_CAT, n.nspname AS TABLE_SCHEM, ct.relname AS TABLE_NAME, NOT i.indisunique AS NON_UNIQUE, NULL AS INDEX_QUALIFIER, ci.relname AS INDEX_NAME, CASE i.indisclustered WHEN true THEN 1 ELSE CASE am.amname WHEN 'hash' THEN 2 ELSE 3 END END AS TYPE, (information_schema._pg_expandarray(i.indkey)).n AS ORDINAL_POSITION, ci.reltuples AS CARDINALITY, ci.relpages AS PAGES, pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS FILTER_CONDITION, ci.oid AS CI_OID, i.indoption AS I_INDOPTION, am.amname AS AM_NAME, d.description AS REMARKS FROM pg_catalog.pg_class ct JOIN pg_catalog.pg_namespace n ON (ct.relnamespace = n.oid) JOIN pg_catalog.pg_index i ON (ct.oid = i.indrelid) JOIN pg_catalog.pg_class ci ON (ci.oid = i.indexrelid) JOIN pg_catalog.pg_am am ON (ci.relam = am.oid) LEFT JOIN pg_catalog.pg_description d ON (ci.oid = d.objoid) WHERE true AND ct.relname = $1) AS tmp ORDER BY "NON_UNIQUE", "TYPE", "INDEX_NAME", "ORDINAL_POSITION""#;
+    let st = c.prepare(sql).await.unwrap();
+    assert_eq!(st.columns().len(), 14);
+    let got: Vec<String> = c
+        .query(&st, &[&"ed_gi"])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| format!("{}|{}|{}|{}", r.get::<_, bool>(3), r.get::<_, String>(5), r.get::<_, i32>(7), r.get::<_, String>(8)))
+        .collect();
+    assert_eq!(got, ["false|ed_gi_pkey|1|id", "true|ed_ix_gi|1|realm_id", "true|ed_ix_gi|2|created_on"]);
+}
+
+/// Keycloak's user delete: in a block that holds a row lock (`SELECT … FOR
+/// NO KEY UPDATE OF a`), an aliased DELETE of another table failed "missing
+/// FROM-clause entry for table urme1_0".
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aliased_delete_after_a_row_lock() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_ue3 (id varchar(36) PRIMARY KEY, name text); CREATE TABLE ed_urm3 (role_id varchar(255) NOT NULL, user_id varchar(36) NOT NULL, PRIMARY KEY (role_id, user_id))").await;
+    rows(&c, "INSERT INTO ed_ue3 VALUES ('u1', 'a'), ('u2', 'b'); INSERT INTO ed_urm3 VALUES ('r1', 'u1'), ('r2', 'u1'), ('r1', 'u2')").await;
+    rows(&c, "BEGIN").await;
+    assert_eq!(rows(&c, "SELECT ue1_0.id FROM ed_ue3 ue1_0 WHERE ue1_0.id = 'u2' FOR NO KEY UPDATE OF ue1_0").await, ["u2"]);
+    rows(&c, "DELETE FROM ed_urm3 urme1_0 WHERE urme1_0.user_id = 'u2'").await;
+    rows(&c, "DELETE FROM ed_ue3 AS ue1_0 WHERE ue1_0.id = 'u2'").await;
+    rows(&c, "COMMIT").await;
+    assert_eq!(rows(&c, "SELECT role_id, user_id FROM ed_urm3 ORDER BY 1, 2").await, ["r1|u1", "r2|u1"]);
+    assert_eq!(rows(&c, "SELECT id FROM ed_ue3").await, ["u1"]);
+}
+
+/// TypeORM's loadTables (n8n): the correlated subquery in a LEFT JOIN's ON
+/// names the outer `"information_schema"."columns"` by its bare name, the
+/// view having no alias. It was "a correlated scalar subquery … is not
+/// supported".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correlated_join_condition_naming_an_unaliased_catalog_view() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_tc (id int PRIMARY KEY, p int)").await;
+    assert_eq!(
+        rows(&c, r#"SELECT "columns".column_name, "col_attr".attnum FROM "information_schema"."columns" LEFT JOIN "pg_catalog"."pg_attribute" AS "col_attr" ON "col_attr"."attname" = "columns"."column_name" AND "col_attr"."attrelid" = ( SELECT "cls"."oid" FROM "pg_catalog"."pg_class" AS "cls" WHERE "cls"."relname" = "columns"."table_name" ) WHERE ("table_schema" = 'public' AND "table_name" = 'ed_tc') ORDER BY 2"#).await,
+        ["id|1", "p|2"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT columns.column_name FROM information_schema.columns WHERE columns.table_name = 'ed_tc' ORDER BY 1").await,
+        ["id", "p"]
+    );
+}
+
+/// PostgreSQL's bare label: an alias without AS after an expression. It was
+/// "Column 'v > 0 applied' not found".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_alias_after_an_expression() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE la (id int, v int); INSERT INTO la VALUES (1, 5), (2, 0)").await;
+    assert_eq!(rows(&c, "select id, v > 0 applied from la order by id").await, ["1|t", "2|f"]);
+    assert_eq!(rows(&c, "select id, v + 1 n from la order by n").await, ["2|1", "1|6"]);
+    assert_eq!(rows(&c, "select 1 > 0 x").await, ["t"]);
+    let st = c.prepare("select id, v + 1 n from la where id = $1").await.unwrap();
+    assert_eq!(st.columns().iter().map(|c| c.name()).collect::<Vec<_>>(), ["id", "n"]);
+}
+
+/// A FROM that is wholly a parenthesised join (Hibernate, SQLAlchemy). It
+/// was `relation "" does not exist`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_from_that_is_a_parenthesised_join() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE pa (id int, x int); CREATE TABLE pb (id int, y int); CREATE TABLE pc (id int, z int)").await;
+    rows(&c, "INSERT INTO pa VALUES (1, 10), (2, 20), (3, 30); INSERT INTO pb VALUES (1, 100), (2, 200); INSERT INTO pc VALUES (1, 7), (3, 9)").await;
+    assert_eq!(rows(&c, "select count(*) from (pa join pb on pa.id = pb.id)").await, ["2"]);
+    assert_eq!(rows(&c, "select * from ((pa join pb using (id)) join pc using (id))").await, ["1|10|100|7"]);
+    assert_eq!(
+        rows(&c, "select pa.id, pb.y, pc.z from (pa left join pb on pa.id = pb.id) left join pc on pc.id = pa.id order by 1").await,
+        ["1|100|7", "2|200|NULL", "3|NULL|9"]
+    );
+}
+
+/// n8n and pg_dump: a constraint made from a unique index already there.
+/// It was refused with a misleading message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_constraint_using_an_index() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ui (id int NOT NULL, a int, b int); INSERT INTO ui VALUES (1, 1, 1), (2, 1, 2)").await;
+    rows(&c, "CREATE UNIQUE INDEX \"PK_ui\" ON ui (id)").await;
+    rows(&c, "ALTER TABLE ui ADD CONSTRAINT \"PK_ui\" PRIMARY KEY USING INDEX \"PK_ui\"").await;
+    rows(&c, "CREATE UNIQUE INDEX ui_ab ON ui (a, b)").await;
+    rows(&c, "ALTER TABLE ui ADD CONSTRAINT ui_ab UNIQUE USING INDEX ui_ab").await;
+    assert_eq!(
+        rows(&c, "SELECT conname, contype FROM pg_constraint WHERE conrelid = 'ui'::regclass ORDER BY 1").await,
+        ["PK_ui|p", "ui_ab|u"]
+    );
+    assert!(c.simple_query("INSERT INTO ui VALUES (1, 9, 9)").await.is_err(), "the key refuses a duplicate id");
+    assert!(c.simple_query("INSERT INTO ui VALUES (3, 1, 2)").await.is_err(), "and a duplicate (a, b)");
+    let e = c.simple_query("ALTER TABLE ui ADD CONSTRAINT x UNIQUE USING INDEX nope").await.expect_err("no index");
+    assert_eq!(e.code().map(|s| s.code()), Some("42704"));
+}

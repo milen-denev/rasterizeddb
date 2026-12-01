@@ -84,6 +84,7 @@ const VIEWS: &[&str] = &[
     "role_table_grants",
     "usage_privileges",
     "routine_privileges",
+    "schemata",
 ];
 
 /// The relations built from [`crate::core::rql::catalog_model::Model`].
@@ -236,6 +237,15 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("table_name", STRING),
             ("table_type", STRING),
         ],
+        "schemata" => &[
+            ("catalog_name", STRING),
+            ("schema_name", STRING),
+            ("schema_owner", STRING),
+            ("default_character_set_catalog", STRING),
+            ("default_character_set_schema", STRING),
+            ("default_character_set_name", STRING),
+            ("sql_path", STRING),
+        ],
         "pg_inherits" => &[("inhrelid", I64), ("inhparent", I64), ("inhseqno", I64), ("inhdetachpending", BOOL)],
         // `information_schema.views`: views here are not updatable and take
         // no check option.
@@ -313,7 +323,7 @@ fn may_name_a_view(sql: &str) -> bool {
         memchr::memchr2_iter(word[0], word[0].to_ascii_uppercase(), b)
             .any(|i| b.len() - i >= word.len() && b[i..i + word.len()].eq_ignore_ascii_case(word))
     };
-    at(b"pg_") || at(b"information_schema.")
+    at(b"pg_") || at(b"information_schema.") || at(b"information_schema\"")
 }
 
 /// A schema equivalent to the one the materialised view will have, for
@@ -348,7 +358,8 @@ const SCHEMA: &str = "public";
 /// COLUMNS FROM "rdb_roles"` became `SHOW __cat_columns_… FROM "rdb_roles"`,
 /// which returned one empty column and left every client that asks a table for
 /// its columns believing it had none.
-const QUALIFIED_ONLY: [&str; 11] = [
+const QUALIFIED_ONLY: [&str; 12] = [
+    "schemata",
     "columns",
     "tables",
     "views",
@@ -399,6 +410,8 @@ pub async fn materialize(
     if !may_name_a_view(sql) {
         return Ok(None);
     }
+    let unquoted = unquote_catalog_names(sql);
+    let sql = unquoted.as_deref().unwrap_or(sql);
     let shortcut = empty_answer(sql);
     let sql = shortcut.as_deref().unwrap_or(sql);
     let mut wanted: Vec<String> = Vec::new();
@@ -523,6 +536,41 @@ fn rewrite_reg_casts(sql: &str) -> String {
         };
         let class = *cast == "::regclass";
         let trimmed = out.trim_end().len();
+        if *cast == "::regnamespace" && out[..trimmed].ends_with('\'') {
+            // A literal is the input direction: the schema it names, as its
+            // oid (Directus: `rel.relnamespace IN ('public'::regnamespace)`).
+            // It was taken for a column, and the CASE went after the quote.
+            let ob = out[..trimmed].as_bytes();
+            let mut k = ob.len() - 1;
+            let start = loop {
+                match ob[..k].iter().rposition(|&b| b == b'\'') {
+                    Some(q) if q > 0 && ob[q - 1] == b'\'' => k = q - 1,
+                    found => break found,
+                }
+            };
+            if let Some(start) = start {
+                let text = out[start + 1..trimmed - 1].replace("''", "'");
+                let text = text.trim();
+                let name = if text.starts_with('"') { text.trim_matches('"').to_string() } else { text.to_ascii_lowercase() };
+                let oid = match name.as_str() {
+                    "pg_catalog" => Some(crate::core::rql::catalog_model::NS_CATALOG),
+                    "public" => Some(crate::core::rql::catalog_model::NS_PUBLIC),
+                    "information_schema" => Some(crate::core::rql::catalog_model::NS_INFORMATION_SCHEMA),
+                    n => n.parse::<i64>().ok(),
+                };
+                // A schema this engine does not have stays as written, and
+                // is refused, as PostgreSQL refuses it.
+                if let Some(oid) = oid {
+                    out.truncate(start);
+                    out.push_str(&oid.to_string());
+                    i += cast.len();
+                    continue;
+                }
+            }
+            out.push_str(cast);
+            i += cast.len();
+            continue;
+        }
         if matches!(*cast, "::regnamespace" | "::regrole") {
             // A column's: the schema's or the role's name.
             let ob = out[..trimmed].as_bytes();
@@ -615,7 +663,7 @@ const ALWAYS_EMPTY: &[&str] = &[
     "pg_rewrite",
     "pg_depend",
     "pg_extension",
-    "pg_description",
+    // Not `pg_description`: it holds the stored comments (`rql::comments`).
     // Not `pg_enum`: it holds the enum types' labels (`user_types`).
 ];
 
@@ -674,6 +722,15 @@ fn empty_answer(sql: &str) -> Option<String> {
             .unwrap_or(rest.len());
         let from_list = &rest[..end];
         if find_keyword(from_list, "RIGHT", 0).is_some() || find_keyword(from_list, "FULL", 0).is_some() {
+            return None;
+        }
+        // A derived table or a parenthesised join: its words are not this
+        // FROM list's. Read as if they were, `FROM (SELECT … FROM a LEFT
+        // JOIN pg_description …) t` was "inner only", driven by the empty
+        // relation, and answered with no rows and no error (pgjdbc's
+        // getIndexInfo, so Liquibase found no index; xorm's grouped column
+        // query, so Gitea found no column).
+        if from_list.contains('(') {
             return None;
         }
         // The driving relation; or, when every join is inner, any relation.
@@ -760,6 +817,69 @@ fn outside_subqueries(text: &str) -> String {
     out
 }
 
+/// `"information_schema"."tables"`: a quoted lower-case name is the same
+/// name, and TypeORM quotes every part (`SELECT * FROM
+/// "information_schema"."tables" WHERE …`, its check for its migrations
+/// table). The quotes come off a catalogue schema, and off the name after
+/// one, so the views are matched as when written bare. `None` when there is
+/// nothing to unquote.
+fn unquote_catalog_names(sql: &str) -> Option<String> {
+    if !sql.contains("\"information_schema\"") && !sql.contains("\"pg_catalog\"") && !sql.contains("information_schema.\"") && !sql.contains("pg_catalog.\"") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let plain = |name: &str| !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') && !name.as_bytes()[0].is_ascii_digit();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0usize;
+    let mut after_schema = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            let end = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len());
+            out.push_str(&sql[i..end]);
+            i = end.max(i + 1);
+            after_schema = false;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let end = sql[i + 1..].find('"').map(|e| i + 1 + e);
+            if let Some(end) = end {
+                let name = &sql[i + 1..end];
+                let schema = matches!(name, "information_schema" | "pg_catalog") && bytes.get(end + 1) == Some(&b'.');
+                if (schema || after_schema) && plain(name) {
+                    out.push_str(name);
+                    i = end + 1;
+                    after_schema = schema;
+                    if schema {
+                        out.push('.');
+                        i += 1;
+                    }
+                    continue;
+                }
+                out.push_str(&sql[i..=end]);
+                i = end + 1;
+                after_schema = false;
+                continue;
+            }
+        }
+        // A bare schema, then a quoted name: `information_schema."tables"`.
+        let rest = &sql[i..];
+        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if boundary {
+            if let Some(schema) = ["information_schema.", "pg_catalog."].iter().find(|s| rest.len() >= s.len() && rest[..s.len()].eq_ignore_ascii_case(s)) {
+                out.push_str(&rest[..schema.len()]);
+                i += schema.len();
+                after_schema = true;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().expect("in bounds");
+        out.push(ch);
+        after_schema = false;
+        i += ch.len_utf8();
+    }
+    (out != sql).then_some(out)
+}
+
 /// Whether `sql` uses `view` as a relation, rather than merely containing the
 /// word.
 fn names_relation(sql: &str, view: &str) -> bool {
@@ -769,10 +889,34 @@ fn names_relation(sql: &str, view: &str) -> bool {
             || names_relation(sql, &format!("pg_catalog.{}", view));
     }
     let lower = sql.to_ascii_lowercase();
+    // Where string literals are: `dc.relname = 'pg_class'` and
+    // `obj_description(x, 'pg_class')` compare with the *name*, as
+    // `replace_relation` reads them. Matched here, a statement still named
+    // the view after it had been built, and describing it built it again,
+    // until the stack ran out and the server aborted (pgjdbc getColumns).
+    let bytes = lower.as_bytes();
+    let mut literal: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                let end = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len());
+                literal.push((i, end));
+                i = end.max(i + 1);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    let in_literal = |at: usize| literal.iter().any(|&(a, b)| at > a && at < b);
     let mut from = 0usize;
     while let Some(at) = lower[from..].find(view) {
         let start = from + at;
         let end = start + view.len();
+        if in_literal(start) {
+            from = end;
+            continue;
+        }
         let before_ok = start == 0 || {
             let b = lower.as_bytes()[start - 1];
             // A `pg_catalog.` qualifier is part of the name, not a different one.
@@ -788,6 +932,24 @@ fn names_relation(sql: &str, view: &str) -> bool {
         from = end;
     }
     false
+}
+
+/// Whether the text after a FROM item gives it an alias (`AS x`, or a name
+/// that is no clause keyword) or continues a qualified name (`.col`).
+fn aliased_after(rest: &str) -> bool {
+    let t = rest.trim_start();
+    if t.starts_with('.') || t.starts_with('"') {
+        return true;
+    }
+    let word: String = t.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    if word.is_empty() {
+        return false;
+    }
+    const CLAUSE: &[&str] = &[
+        "WHERE", "LEFT", "RIGHT", "FULL", "INNER", "CROSS", "NATURAL", "JOIN", "ON", "USING", "GROUP", "ORDER", "LIMIT",
+        "OFFSET", "FETCH", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT", "FOR", "RETURNING", "SET",
+    ];
+    !CLAUSE.iter().any(|k| word.eq_ignore_ascii_case(k))
 }
 
 /// Points every reference to `view` at `temp`, qualifier included.
@@ -850,6 +1012,14 @@ fn replace_relation(sql: &str, view: &str, temp: &str) -> String {
             };
             if before_ok && after_ok {
                 out.push_str(temp);
+                // A view read only under its schema (`information_schema.
+                // columns`) and given no alias is still named by its own name
+                // (`columns.table_name`, TypeORM's correlated subquery), which
+                // is not rewritten: the relation keeps that name as its alias.
+                if len > view.len() && needs_qualifier(view) && !aliased_after(&sql[end..]) {
+                    out.push_str(" AS ");
+                    out.push_str(view);
+                }
                 i = end;
                 continue;
             }
@@ -1566,6 +1736,39 @@ async fn build(
         // are omitted rather than filled with plausible constants: a tool that
         // needs one should fail on its absence instead of reading an invented
         // answer.
+        // The schemas this engine has, as PostgreSQL lists them in a new
+        // database (Doctrine lists the schemas before anything else, and
+        // Nextcloud's install stopped there; TypeORM reads it too).
+        "schemata" => {
+            let rows = [
+                ("information_schema", "pg_database_owner"),
+                ("pg_catalog", "pg_database_owner"),
+                ("pg_toast", "pg_database_owner"),
+                ("public", "pg_database_owner"),
+            ]
+            .iter()
+            .map(|(schema, owner)| {
+                format!(
+                    "INSERT INTO {} (catalog_name, schema_name, schema_owner, default_character_set_catalog, \
+                     default_character_set_schema, default_character_set_name, sql_path) \
+                     VALUES ('{}', '{}', '{}', NULL, NULL, NULL, NULL)",
+                    temp,
+                    escape(&database.name),
+                    schema,
+                    owner
+                )
+            })
+            .collect();
+            (
+                format!(
+                    "CREATE TABLE {} (catalog_name TEXT, schema_name TEXT, schema_owner TEXT, \
+                     default_character_set_catalog TEXT, default_character_set_schema TEXT, \
+                     default_character_set_name TEXT, sql_path TEXT)",
+                    temp
+                ),
+                rows,
+            )
+        }
         "tables" => {
             let mut rows = Vec::with_capacity(tables.len());
             let listed = tables.iter().map(|n| (n.as_str(), "BASE TABLE")).chain(
@@ -2209,8 +2412,14 @@ pub(crate) async fn sequence_rows(
 
 /// Tables the engine keeps for itself, which PostgreSQL's catalogue would not
 /// list as user tables.
+/// The engine's own relations, which no catalogue view lists: the `__`
+/// ones, JSON shadow tables, and the role table every database holds (a
+/// client listing a new database's tables found `rdb_roles`, a table it never
+/// made; xorm, Doctrine and Liquibase diff against that list).
 fn is_internal(name: &str) -> bool {
-    name.starts_with("__") || name.starts_with(crate::core::rql::json_map::SHADOW_TABLE_PREFIX)
+    name.starts_with("__")
+        || name.starts_with(crate::core::rql::json_map::SHADOW_TABLE_PREFIX)
+        || name.eq_ignore_ascii_case(crate::auth::ROLE_TABLE)
 }
 
 /// Microseconds as a millisecond literal a `DOUBLE PRECISION` column accepts.
@@ -2239,6 +2448,37 @@ mod unique_index_origin_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A literal cast to `regnamespace` is the schema's oid; a column cast
+    /// to it is the schema's name.
+    #[test]
+    fn quoted_catalogue_names_are_the_names() {
+        for sql in [
+            "SELECT * FROM \"information_schema\".\"tables\" WHERE \"table_schema\" = $1",
+            "SELECT * FROM information_schema.\"tables\" WHERE \"table_schema\" = $1",
+            "SELECT * FROM \"information_schema\".tables WHERE \"table_schema\" = $1",
+        ] {
+            assert_eq!(
+                unquote_catalog_names(sql).as_deref(),
+                Some("SELECT * FROM information_schema.tables WHERE \"table_schema\" = $1"),
+                "{sql}"
+            );
+        }
+        // A mixed-case quoted name is another name; a literal is data.
+        assert_eq!(unquote_catalog_names("SELECT \"Tables\" FROM information_schema.\"Tables\""), None);
+        assert_eq!(unquote_catalog_names("SELECT 'é \"pg_catalog\".x' FROM t"), None);
+    }
+
+    #[test]
+    fn a_regnamespace_literal_is_its_oid() {
+        assert_eq!(
+            rewrite_reg_casts("SELECT 1 FROM c WHERE c.relnamespace IN ('public'::regnamespace)"),
+            "SELECT 1 FROM c WHERE c.relnamespace IN (2200)"
+        );
+        assert_eq!(rewrite_reg_casts("SELECT 'pg_catalog'::regnamespace"), "SELECT 11");
+        assert_eq!(rewrite_reg_casts("SELECT 'nowhere'::regnamespace"), "SELECT 'nowhere'::regnamespace");
+        assert!(rewrite_reg_casts("SELECT c.relnamespace::regnamespace FROM c").contains("CASE c.relnamespace WHEN 11"));
+    }
 
     #[test]
     fn only_a_statement_naming_a_view_is_recognised() {

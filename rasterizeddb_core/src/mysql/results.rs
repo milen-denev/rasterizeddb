@@ -72,6 +72,9 @@ pub(crate) enum Conv {
     Bytea,
     /// A time with a zone offset to drop.
     Zoned,
+    /// A date or a time without a zone: the zero date's stand-in
+    /// (`translate::ZERO_DATE_STAND_IN`) is shown as the zero date.
+    When,
 }
 
 #[derive(Clone, Debug)]
@@ -162,8 +165,8 @@ pub(crate) fn column_for(field: &PgField) -> MyColumn {
                 Conv::Plain,
             )
         }
-        1082 => (T_DATE, CHARSET_BINARY, 10, F_BINARY, 0, Conv::Plain),
-        1114 => (T_DATETIME, CHARSET_BINARY, 26, F_BINARY, 6, Conv::Plain),
+        1082 => (T_DATE, CHARSET_BINARY, 10, F_BINARY, 0, Conv::When),
+        1114 => (T_DATETIME, CHARSET_BINARY, 26, F_BINARY, 6, Conv::When),
         1184 => (
             T_TIMESTAMP,
             CHARSET_BINARY,
@@ -254,7 +257,22 @@ pub(crate) fn text_value<'a>(conv: Conv, value: &'a [u8]) -> std::borrow::Cow<'a
             Some(hex) => Cow::Owned(decode_hex(hex)),
             None => Cow::Borrowed(value),
         },
-        Conv::Zoned => Cow::Borrowed(strip_zone(value)),
+        Conv::Zoned => Cow::Borrowed(zero_date(strip_zone(value))),
+        Conv::When => Cow::Borrowed(zero_date(value)),
+    }
+}
+
+/// The zero date where the engine holds its stand-in, else `value`.
+fn zero_date(value: &[u8]) -> &[u8] {
+    use super::translate::{ZERO_DATE_STAND_IN, ZERO_DATE_STAND_IN_DATE};
+    if value == ZERO_DATE_STAND_IN_DATE.as_bytes() {
+        b"0000-00-00"
+    } else if value.starts_with(ZERO_DATE_STAND_IN.as_bytes())
+        && value[ZERO_DATE_STAND_IN.len()..].iter().all(|b| *b == b'.' || *b == b'0')
+    {
+        b"0000-00-00 00:00:00"
+    } else {
+        value
     }
 }
 
@@ -380,6 +398,8 @@ fn put_binary_value(out: &mut Vec<u8>, column: &MyColumn, value: &[u8]) -> Resul
                 .ok_or_else(|| bad("the number"))?
                 .to_le_bytes(),
         ),
+        // The zero date: MySQL's binary protocol sends it with no bytes.
+        T_DATE | T_DATETIME | T_TIMESTAMP if zero_date(strip_zone(value)).starts_with(b"0000-00-00") => out.push(0),
         T_DATE => {
             let (y, m, d) = parse_date(text()?).ok_or_else(|| bad("the date"))?;
             out.push(4);
@@ -560,6 +580,10 @@ mod tests {
 
     #[test]
     fn text_values() {
+        assert_eq!(text_value(Conv::When, b"0001-01-01 00:00:00").as_ref(), b"0000-00-00 00:00:00");
+        assert_eq!(text_value(Conv::When, b"0001-01-01").as_ref(), b"0000-00-00");
+        assert_eq!(text_value(Conv::When, b"0001-01-01 00:00:01").as_ref(), b"0001-01-01 00:00:01");
+        assert_eq!(text_value(Conv::Plain, b"0001-01-01 00:00:00").as_ref(), b"0001-01-01 00:00:00", "text stays text");
         assert_eq!(text_value(Conv::Bool, b"t").as_ref(), b"1");
         assert_eq!(text_value(Conv::Bytea, b"\\x00ff").as_ref(), &[0u8, 0xff]);
         assert_eq!(

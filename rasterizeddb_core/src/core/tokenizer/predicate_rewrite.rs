@@ -393,6 +393,12 @@ fn predicate_group(toks: &[Tok], open: usize, close: usize) -> bool {
             Tok::LPar => depth += 1,
             Tok::RPar => depth -= 1,
             Tok::Sym(sym) if depth == 0 && COMPARISONS.contains(&sym.as_str()) => return true,
+            // A containment or key test (`j @> '{…}'`, `j ? 'k'`) is a
+            // condition too: `(j @> '{…}') IS NULL` was "syntax error at or
+            // near IS" where `(a > 1) IS NULL` answered.
+            Tok::Sym(sym) if depth == 0 && PG_OPERATORS.contains(&sym.as_str()) && !matches!(sym.as_str(), "<<" | ">>") => {
+                return true
+            }
             _ if depth == 0 && WORDS.iter().any(|k| t.is_keyword(k)) => return true,
             _ => {}
         }
@@ -4277,6 +4283,11 @@ fn padded_and_varying_columns(schema: &SmallVec<[SchemaField; 20]>) -> bool {
 }
 
 /// Whether `rest`, a comparison from its operator on, is a pattern match.
+/// Whether a pattern match names an `ESCAPE` at the top level.
+fn mentions_escape(rest: &str) -> bool {
+    top_level_words(rest).iter().any(|&(s, e)| rest[s..e].eq_ignore_ascii_case("ESCAPE"))
+}
+
 fn is_pattern_operator(rest: &str) -> bool {
     let mut words = rest.split_whitespace();
     let mut first = words.next().unwrap_or("");
@@ -5021,6 +5032,13 @@ fn lift_comparison(
                 return Ok(spelled);
             }
         }
+        // A pattern only the evaluator computes, `login NOT LIKE 'sa-' ||
+        // org_id::text || '-%'` (Grafana's migrations): the whole match is
+        // the evaluator's, tested for true. The pattern lexer reads no `||`
+        // and refused it ("unexpected character '|'").
+        if is_pattern_operator(rest) && evaluated(rest, schema) && !mentions_escape(rest) {
+            return Ok(format!("{} = true", lift_side(&format!("({})", body.trim()), schema)?));
+        }
         return Ok(body.to_string());
     }
     // `(n % 2 = 0) IS NOT TRUE` tests a condition, not a value: the lift goes
@@ -5142,6 +5160,14 @@ fn spell_out_list_or_range(
         let open = after_not.len() - after_not[2..].trim_start().len();
         if matching_paren_at(after_not, open) == Some(after_not.len() - 1) {
             let items = split_row_items(&after_not[open + 1..after_not.len() - 1]);
+            // `IN ()`, a subquery that found nothing: never holds, and `NOT
+            // IN ()` always does, whatever the operand (a NULL one too), as
+            // the column form folds it. Left as written after a lifted
+            // operand (`rtrim(c)` for a `varchar(n)` column) it reached the
+            // plan as `( … = )`, "unexpected factor: RPar".
+            if items.iter().all(|i| i.trim().is_empty()) {
+                return Ok(Some(if negated { CONSTANT_TRUE } else { CONSTANT_FALSE }.to_string()));
+            }
             if !items.is_empty()
                 && !items.iter().any(|item| crate::core::sql_scan::starts_with_keyword(item, "SELECT"))
             {
@@ -9143,3 +9169,5 @@ mod where_shape_multibyte_tests {
         assert_eq!(normalize_where_shapes("a = 'Δ' AND b IN (b / 10, 2)", &schema()), "a = 'Δ' AND (b = b / 10 OR b = 2)");
     }
 }
+
+

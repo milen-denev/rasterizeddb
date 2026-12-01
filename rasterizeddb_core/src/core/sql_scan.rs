@@ -3404,6 +3404,484 @@ pub fn fold_core_statement(sql: &str) -> Cow<'_, str> {
     if core { fold_unquoted_identifiers(sql) } else { Cow::Borrowed(sql) }
 }
 
+/// A scalar subquery in a LEFT or INNER join's ON condition (`LEFT JOIN
+/// user_auth ON user_auth.id = (SELECT id FROM user_auth WHERE user_id = u.id
+/// ORDER BY created DESC LIMIT 1)`, Grafana's user search; TypeORM's column
+/// introspection) as a `LEFT JOIN LATERAL (SELECT (subquery) AS __v) AS
+/// __latN ON TRUE` placed just before that join, the condition reading
+/// `__latN.__v`. The lateral row is there for every row before it, its value
+/// NULL where the subquery finds nothing, so the join keeps its meaning. It
+/// was refused ("a correlated scalar subquery … is not supported"). Only a
+/// subquery compared with something (`= (SELECT …)`, `< (SELECT …)`): an
+/// `IN (SELECT …)` or `EXISTS (SELECT …)` is left as written. `None` when
+/// nothing changed.
+pub(crate) fn scalar_subqueries_in_join_conditions(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    // `( SELECT` too, as TypeORM spaces it.
+    if !contains_ignore_ascii_case(sql, b"join") || !contains_ignore_ascii_case(sql, b"select") || !sql.contains('(') {
+        return None;
+    }
+    const ENDS: [&str; 12] = ["JOIN", "WHERE", "GROUP", "ORDER", "LIMIT", "HAVING", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "OFFSET", "FOR"];
+    let mut text = sql.to_string();
+    let mut counter = 0usize;
+    let mut search = 0usize;
+    let mut changed = false;
+    while let Some(join_at) = find_keyword(&text, "JOIN", search) {
+        search = join_at + 4;
+        // The join's own words before JOIN: refused for RIGHT, FULL, CROSS.
+        let before = text[..join_at].trim_end();
+        let mut start = before.len();
+        let mut kind_ok = true;
+        loop {
+            let head = text[..start].trim_end();
+            let word_start = head.rfind(|c: char| !(c.is_ascii_alphabetic())).map_or(0, |p| p + 1);
+            let word = &head[word_start..];
+            match word.to_ascii_uppercase().as_str() {
+                "LEFT" | "INNER" | "OUTER" => start = word_start,
+                "RIGHT" | "FULL" | "CROSS" | "NATURAL" => {
+                    kind_ok = false;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if !kind_ok {
+            continue;
+        }
+        let Some(on_at) = find_keyword(&text, "ON", join_at + 4) else { continue };
+        let end = ENDS.iter().filter_map(|k| find_keyword(&text, k, on_at + 2)).min().unwrap_or(text.len());
+        let mut cond = text[on_at + 2..end].to_string();
+        let mut laterals: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < cond.len() {
+            let bytes = cond.as_bytes();
+            if let Some(q) = skip_quoted(bytes, i) {
+                i = q.max(i + 1);
+                continue;
+            }
+            if bytes[i] == b'(' && cond[i + 1..].trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+                let compared = cond[..i].trim_end().ends_with(|c: char| matches!(c, '=' | '<' | '>'));
+                let Some(close) = matching_close(&cond, i) else { break };
+                // Only a correlated one: an uncorrelated subquery is answered
+                // once and substituted, typed as its column (as a lateral
+                // column over no row it was text, and Doctrine's `d.classid =
+                // (SELECT oid FROM pg_class …)` was "bigint = text").
+                if compared && reads_outer_labels(&cond[i + 1..close]) {
+                    counter += 1;
+                    let name = format!("__lat{counter}");
+                    laterals.push(format!("LEFT JOIN LATERAL (SELECT {} AS __v) AS {name} ON TRUE ", &cond[i..=close]));
+                    cond = format!("{}{name}.__v{}", &cond[..i], &cond[close + 1..]);
+                    i += name.len() + 4;
+                    continue;
+                }
+                i = close + 1;
+                continue;
+            }
+            i += 1;
+        }
+        if laterals.is_empty() {
+            continue;
+        }
+        changed = true;
+        let inserted: String = format!(" {}", laterals.concat());
+        text = format!("{}{}{} ON{}{}", &text[..start], inserted, &text[start..on_at], cond, &text[end..]);
+        search = start + inserted.len() + (on_at - start) + 2;
+    }
+    changed.then_some(text)
+}
+
+/// Whether a subquery's text qualifies a column by a name it does not
+/// define itself (in its FROM or a JOIN, as a table or an alias): a
+/// reference to an outer relation.
+fn reads_outer_labels(sub: &str) -> bool {
+    let bytes = sub.as_bytes();
+    let mut defined: Vec<String> = Vec::new();
+    let mut qualifiers: Vec<String> = Vec::new();
+    let mut words: Vec<(String, bool)> = Vec::new(); // (word, followed by '.')
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(q) = skip_quoted(bytes, i) {
+            if bytes[i] == b'"' {
+                let name = sub[i + 1..q.saturating_sub(1).max(i + 1)].to_string();
+                words.push((name.to_ascii_lowercase(), bytes.get(q) == Some(&b'.')));
+            }
+            i = q.max(i + 1);
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                i += 1;
+            }
+            words.push((sub[start..i].to_ascii_lowercase(), bytes.get(i) == Some(&b'.')));
+            continue;
+        }
+        i += 1;
+    }
+    const NOT_ALIAS: &[&str] = &["where", "join", "left", "right", "inner", "full", "cross", "on", "group", "order", "limit", "having", "union", "as", "lateral"];
+    for k in 0..words.len() {
+        let (w, dotted) = &words[k];
+        if *dotted {
+            qualifiers.push(w.clone());
+        }
+        if (w == "from" || w == "join") && k + 1 < words.len() {
+            // `FROM s.t a`: the schema is skipped, the table and alias kept.
+            let mut j = k + 1;
+            while j < words.len() && words[j].1 && j + 1 < words.len() {
+                j += 1;
+            }
+            defined.push(words[j].0.clone());
+            let mut a = j + 1;
+            if words.get(a).is_some_and(|(w, _)| w == "as") {
+                a += 1;
+            }
+            if let Some((alias, _)) = words.get(a) {
+                if !NOT_ALIAS.contains(&alias.as_str()) {
+                    defined.push(alias.clone());
+                }
+            }
+        }
+    }
+    // A schema qualifier (`pg_catalog.pg_class`) is not a relation.
+    qualifiers.iter().any(|q| !defined.contains(q) && q != "pg_catalog" && q != "public" && q != "information_schema")
+}
+
+/// `(information_schema._pg_expandarray(a)).n` and `.x` in a select list,
+/// one row per element of `a` with its position `n` and value `x` (pgjdbc's
+/// getIndexInfo, over `pg_index.indkey`): the SELECT gains `CROSS JOIN
+/// LATERAL generate_series(1, array_length(a, 1)) AS __eaN(n)` at the end of
+/// its FROM list, `.n` reads `__eaN.n` and `.x` reads `(a)[__eaN.n]`. It was
+/// "neither a column nor a value", and the query failed. `None` when the
+/// statement has no such call, or one this cannot place.
+pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b"_pg_expandarray") {
+        return None;
+    }
+    let mut text = sql.to_string();
+    let mut counter = 0usize;
+    let mut expanded: Vec<(String, String)> = Vec::new();
+    for _ in 0..8 {
+        let lower = text.to_ascii_lowercase();
+        let Some(name_at) = lower.find("_pg_expandarray") else { break };
+        // `(information_schema._pg_expandarray(a)).n`: the opening paren of
+        // the whole, before the optional schema.
+        let head = lower[..name_at].trim_end_matches("information_schema.").trim_end();
+        if !head.ends_with('(') {
+            return None;
+        }
+        let outer_open = head.len() - 1;
+        let call_open = name_at + "_pg_expandarray".len();
+        if text.as_bytes().get(call_open) != Some(&b'(') {
+            return None;
+        }
+        let call_close = matching_close(&text, call_open)?;
+        let outer_close = matching_close(&text, outer_open)?;
+        if text[call_close + 1..outer_close].trim() != "" {
+            return None;
+        }
+        let rest = &text[outer_close + 1..];
+        let field = if rest.starts_with(".n") || rest.starts_with(".N") {
+            "n"
+        } else if rest.starts_with(".x") || rest.starts_with(".X") {
+            "x"
+        } else {
+            return None;
+        };
+        let array = text[call_open + 1..call_close].trim().to_string();
+        // The SELECT the call is in: the FROM at its depth after it, and
+        // where that FROM list ends.
+        let bytes = text.as_bytes();
+        let mut depth = 0i32;
+        let mut i = outer_close + 3;
+        let mut from_at = None;
+        let mut list_end = text.len();
+        while i < bytes.len() {
+            if let Some(q) = skip_quoted(bytes, i) {
+                i = q.max(i + 1);
+                continue;
+            }
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    if depth == 0 {
+                        list_end = i;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ if depth == 0 && (i == 0 || !is_identifier_byte(bytes[i - 1])) => {
+                    let word_end = i + text[i..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(text.len() - i);
+                    let word = &text[i..word_end];
+                    if from_at.is_none() && word.eq_ignore_ascii_case("FROM") {
+                        from_at = Some(word_end);
+                    } else if from_at.is_some()
+                        && ["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "WINDOW", "FOR"]
+                            .iter()
+                            .any(|k| word.eq_ignore_ascii_case(k))
+                    {
+                        list_end = i;
+                        break;
+                    }
+                    if word_end > i {
+                        i = word_end;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        from_at?;
+        // The same array again (`.x` beside `.n`): its one expansion.
+        let known = expanded.iter().find(|(a, _)| *a == array).map(|(_, alias)| alias.clone());
+        let alias = known.clone().unwrap_or_else(|| {
+            counter += 1;
+            format!("__ea{counter}")
+        });
+        let replacement = if field == "n" { format!("{alias}.n") } else { format!("({array})[{alias}.n]") };
+        let join = if known.is_some() {
+            String::new()
+        } else {
+            format!(" CROSS JOIN LATERAL generate_series(1, array_length({array}, 1)) AS {alias}(n) ")
+        };
+        text = format!(
+            "{}{}{}{}{}",
+            &text[..outer_open],
+            replacement,
+            &text[outer_close + 3..list_end].trim_end(),
+            join,
+            &text[list_end..]
+        );
+        if known.is_none() {
+            expanded.push((array, alias));
+        }
+    }
+    Some(text)
+}
+
+/// A select item's alias written without `AS` after an expression that ends
+/// in `)`, `]`, a number or a string (`v + 1 n`, `v > 0 applied`, `count(*)
+/// total`), as `… AS n`: PostgreSQL's bare label. Read as part of the
+/// expression it was "Column 'v + 1 n' not found". Only the outermost
+/// SELECT's list, and never a reserved word (`… END`, `… IS NULL`). `None`
+/// when nothing changed.
+pub(crate) fn bare_select_aliases(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let t = sql.trim_start();
+    if !t.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+        return None;
+    }
+    let lead = sql.len() - t.len();
+    let list_start = lead + 6;
+    let list_end = find_keyword(sql, "FROM", list_start).unwrap_or_else(|| {
+        ["WHERE", "GROUP", "ORDER", "LIMIT", "UNION", "INTO"]
+            .iter()
+            .filter_map(|k| find_keyword(sql, k, list_start))
+            .min()
+            .unwrap_or(sql.len())
+    });
+    let list = &sql[list_start..list_end];
+    const RESERVED: &[&str] = &[
+        "END", "NULL", "TRUE", "FALSE", "ASC", "DESC", "AND", "OR", "NOT", "IS", "IN", "LIKE", "ILIKE", "BETWEEN",
+        "THEN", "ELSE", "WHEN", "AS", "FROM", "DISTINCT", "ALL", "UNKNOWN", "COLLATE", "ESCAPE", "OVER", "FILTER",
+        "WITHIN", "ZONE", "DAY", "HOUR", "MINUTE", "SECOND", "MONTH", "YEAR", "INTO", "ROWS", "ONLY", "SIMILAR",
+        "ISNULL", "NOTNULL", "SYMMETRIC", "PRECEDING", "FOLLOWING", "ROW", "CURRENT", "UNBOUNDED",
+    ];
+    let mut changed = false;
+    let mut out_items = Vec::new();
+    for item in crate::core::rql::join::split_top_level_commas(list) {
+        let trimmed = item.trim_end();
+        let word_start = trimmed
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(0, |p| p + 1);
+        let word = &trimmed[word_start..];
+        let before = trimmed[..word_start].trim_end();
+        let plain = !word.is_empty()
+            && word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && !RESERVED.iter().any(|r| word.eq_ignore_ascii_case(r));
+        let gap = word_start > 0 && trimmed[..word_start].ends_with(|c: char| c.is_whitespace());
+        let ends_expression = before.ends_with([')', ']', '\'']) || before.ends_with(|c: char| c.is_ascii_digit());
+        // `1e5`, `x::int4`: a number's own letters, and not after `::`.
+        let number_tail = before.ends_with(|c: char| c.is_ascii_digit()) && before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_')).next().is_some_and(|w| w.chars().any(|c| c.is_ascii_alphabetic()));
+        if plain && gap && ends_expression && !number_tail && !before.is_empty() {
+            changed = true;
+            out_items.push(format!("{} AS {}", before, word));
+        } else {
+            out_items.push(item.to_string());
+        }
+    }
+    if !changed {
+        return None;
+    }
+    Some(format!("{} {} {}", &sql[..list_start], out_items.iter().map(|i| i.trim()).collect::<Vec<_>>().join(", "), &sql[list_end..]).trim_end().to_string())
+}
+
+/// `pg_index`'s `int2vector` and `oidvector` columns (`indkey`, `indclass`,
+/// `indoption`, `indcollation`) subscripted from 0, as PostgreSQL's are:
+/// `indkey[0]` is the first key column. Stored as arrays, which count from
+/// 1, `indkey[0]` was NULL and Doctrine found no primary key column, with no
+/// error. `indkey[i]` is read as `indkey[(i) + 1]`; a slice is left alone.
+/// `None` when the statement has none.
+pub(crate) fn vector_subscripts(sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b"pg_index") {
+        return None;
+    }
+    const VECTORS: [&str; 4] = ["indkey", "indclass", "indoption", "indcollation"];
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        if let Some(q) = skip_quoted(bytes, i) {
+            i = q.max(i + 1);
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() && (i == 0 || !is_identifier_byte(bytes[i - 1])) {
+            let start = i;
+            while i < bytes.len() && is_identifier_byte(bytes[i]) {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if VECTORS.iter().any(|v| word.eq_ignore_ascii_case(v)) && bytes.get(i) == Some(&b'[') {
+                let open = i;
+                let Some(close) = sql[open..].find(']').map(|p| open + p) else { return None };
+                let index = &sql[open + 1..close];
+                if !index.contains(':') && !index.contains('[') {
+                    out.push_str(&sql[copied..open]);
+                    out.push_str(&format!("[({}) + 1]", index.trim()));
+                    copied = close + 1;
+                    changed = true;
+                }
+                i = close + 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
+/// Two spellings read as the forms the engine knows, outside quoted text:
+/// `DISTINCT(` as `DISTINCT (` — TypeORM writes `COUNT(DISTINCT("t"."id"))`,
+/// where `DISTINCT` is the keyword and `("t"."id")` its operand; read as one
+/// name or a call, it was "Column 'distinct(id)' not found" or "function
+/// DISTINCT" — and `pg_stat_all_tables` as `pg_stat_user_tables`, which
+/// holds the same rows here (there are no system tables to add). `None`
+/// when neither occurs.
+pub(crate) fn keyword_spellings(sql: &str) -> Option<String> {
+    let has_distinct = contains_ignore_ascii_case(sql, b"distinct(");
+    let has_stat = contains_ignore_ascii_case(sql, b"pg_stat_all_tables");
+    if !has_distinct && !has_stat {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = String::with_capacity(sql.len() + 4);
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let boundary = i == 0 || !word(bytes[i - 1]);
+        if boundary && bytes.len() - i >= 9 && bytes[i..i + 9].eq_ignore_ascii_case(b"distinct(") {
+            out.push_str(&sql[copied..i + 8]);
+            out.push(' ');
+            copied = i + 8;
+            i += 8;
+            continue;
+        }
+        if boundary
+            && bytes.len() - i >= 18
+            && bytes[i..i + 18].eq_ignore_ascii_case(b"pg_stat_all_tables")
+            && bytes.get(i + 18).is_none_or(|&b| !word(b))
+        {
+            out.push_str(&sql[copied..i]);
+            out.push_str("pg_stat_user_tables");
+            copied = i + 18;
+            i += 18;
+            continue;
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
+/// `SELECT <constants> FROM t [WHERE w] HAVING h` (or that SELECT under an
+/// `INSERT … SELECT`), with no GROUP BY: the filtered table is one group,
+/// so the row is produced once when `h` holds over it and not at all
+/// otherwise. As `SELECT <constants> FROM (SELECT (h) AS __keep FROM t
+/// [WHERE w]) AS __having WHERE __keep`, one aggregate row the engine reads.
+/// Nextcloud's insert-if-not-exists (`… HAVING count(*) = 0`) on every
+/// migration row stopped its install ("HAVING requires an aggregate in the
+/// SELECT list"). Only a select list of constants: a column there would need
+/// the group's value. `None` for anything else.
+pub(crate) fn having_without_group(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    if !contains_ignore_ascii_case(sql, b"having") {
+        return None;
+    }
+    let trimmed = sql.trim().trim_end_matches(';').trim_end();
+    let select_at = if trimmed.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+        0
+    } else if trimmed.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("INSERT")) {
+        find_keyword(trimmed, "SELECT", 0)?
+    } else {
+        return None;
+    };
+    let query = &trimmed[select_at..];
+    let from = find_keyword(query, "FROM", 0)?;
+    let having = find_keyword(query, "HAVING", from)?;
+    if find_keyword(query, "GROUP", from).is_some() {
+        return None;
+    }
+    let tail_at = ["ORDER", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "FOR", "RETURNING", "ON"]
+        .iter()
+        .filter_map(|k| find_keyword(query, k, having))
+        .min()
+        .unwrap_or(query.len());
+    let list = query[6..from].trim();
+    let constant = |item: &str| {
+        let item = item.trim();
+        let value = match find_keyword(item, "AS", 0) {
+            Some(at) => item[..at].trim(),
+            None => item,
+        };
+        let v = value.as_bytes();
+        (v.first() == Some(&b'\'') && v.last() == Some(&b'\'') && v.len() >= 2)
+            || value.parse::<f64>().is_ok()
+            || ["NULL", "TRUE", "FALSE"].iter().any(|k| value.eq_ignore_ascii_case(k))
+            || (value.starts_with('$') && value[1..].bytes().all(|b| b.is_ascii_digit()) && value.len() > 1)
+    };
+    if list.is_empty() || !split_top_level(list, b',').iter().all(|i| constant(i)) {
+        return None;
+    }
+    let source = query[from + 4..having].trim();
+    let condition = query[having + 6..tail_at].trim();
+    if condition.is_empty() || source.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}SELECT {} FROM (SELECT ({}) AS __keep FROM {}) AS __having WHERE __keep{}{}",
+        &trimmed[..select_at],
+        list,
+        condition,
+        source,
+        if tail_at < query.len() { " " } else { "" },
+        query[tail_at..].trim()
+    ))
+}
+
 /// PostgreSQL's reserved keywords (and the operator words among its
 /// type-or-function ones): words that can never be an unquoted identifier,
 /// so [`fold_unquoted_identifiers`] leaves them as written. Folding them
@@ -3488,13 +3966,67 @@ pub fn fold_unquoted_identifiers(sql: &str) -> Cow<'_, str> {
 /// a `\u` that names no character — is an error, as it is in PostgreSQL.
 pub fn normalize_string_literals(sql: &str) -> Result<Cow<'_, str>, String> {
     let bytes = sql.as_bytes();
-    if !needs_normalizing(bytes) {
-        return Ok(zone_free_timestamp_literals(sql));
-    }
-    escapes_resolved(sql).map(|out| match zone_free_timestamp_literals(&out) {
-        Cow::Borrowed(_) => Cow::Owned(out),
-        Cow::Owned(rewritten) => Cow::Owned(rewritten),
+    let text: Cow<'_, str> = if !needs_normalizing(bytes) {
+        zone_free_timestamp_literals(sql)
+    } else {
+        escapes_resolved(sql).map(|out| match zone_free_timestamp_literals(&out) {
+            Cow::Borrowed(_) => Cow::Owned(out),
+            Cow::Owned(rewritten) => Cow::Owned(rewritten),
+        })?
+    };
+    Ok(match glued_quoted_names_spaced(&text) {
+        Some(spaced) => Cow::Owned(spaced),
+        None => text,
     })
+}
+
+/// A word glued to a quoted name, `WHERE"tablename"=$1` (Grafana's index
+/// check), or a quoted name glued to a word, `"a"AND`: two tokens to
+/// PostgreSQL's lexer, one run of text to every scanner here that looks for
+/// ` WHERE `, which made it a syntax error. A space between them changes
+/// nothing PostgreSQL reads. `U&"…"` is left alone (the `&` is no word), and
+/// nothing inside a string, quoted name or comment is touched. `None` when
+/// there is nothing to space.
+fn glued_quoted_names_spaced(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    if memchr::memchr(b'"', bytes).is_none() {
+        return None;
+    }
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_comment(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if let Some(end) = skip_quoted(bytes, i) {
+            let end = end.max(i + 1);
+            if bytes[i] == b'"' {
+                let glued_before = i > 0 && word(bytes[i - 1]);
+                let glued_after = end < bytes.len() && word(bytes[end]) && bytes[end - 1] == b'"';
+                if glued_before || glued_after {
+                    let o = out.get_or_insert_with(|| String::with_capacity(sql.len() + 8));
+                    o.push_str(&sql[copied..i]);
+                    if glued_before {
+                        o.push(' ');
+                    }
+                    o.push_str(&sql[i..end]);
+                    if glued_after {
+                        o.push(' ');
+                    }
+                    copied = end;
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    let mut o = out?;
+    o.push_str(&sql[copied..]);
+    Some(o)
 }
 
 /// [`normalize_string_literals`]'s escape and dollar-quote rewrite.
@@ -4012,6 +4544,49 @@ fn read_hex(body: &[u8], at: usize, width: usize) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_subquery_reading_an_outer_relation_is_correlated() {
+        use super::reads_outer_labels;
+        assert!(reads_outer_labels(r#" SELECT "cls"."oid" FROM "pg_catalog"."pg_class" AS "cls" WHERE "cls"."relname" = "columns"."table_name" "#));
+        assert!(reads_outer_labels("SELECT id FROM ua3 WHERE ua3.user_id = u.id ORDER BY ua3.created DESC LIMIT 1"));
+        assert!(!reads_outer_labels("SELECT oid FROM pg_class WHERE relname = 'pg_class'"));
+        assert!(!reads_outer_labels("SELECT c.oid FROM pg_catalog.pg_class c WHERE c.relname = 'x'"));
+    }
+
+    #[test]
+    fn a_bare_alias_after_an_expression() {
+        use super::bare_select_aliases;
+        assert_eq!(bare_select_aliases("select id, v > 0 applied from la order by id").as_deref(), Some("select id, v > 0 AS applied from la order by id"));
+        assert_eq!(bare_select_aliases("select 1 > 0 x").as_deref(), Some("select 1 > 0 AS x"));
+        assert_eq!(bare_select_aliases("SELECT count(*) total, max(x) FROM t").as_deref(), Some("SELECT count(*) AS total, max(x) FROM t"));
+        for kept in [
+            "SELECT a b FROM t",
+            "SELECT CASE WHEN a THEN 1 ELSE 2 END FROM t",
+            "SELECT a IS NULL FROM t",
+            "SELECT x AT TIME ZONE 'UTC' FROM t",
+            "SELECT 1e5 FROM t",
+            "SELECT count(*) OVER w FROM t",
+            "SELECT interval '1' day FROM t",
+        ] {
+            assert_eq!(bare_select_aliases(kept), None, "{kept}");
+        }
+    }
+
+
+    /// `WHERE"tablename"=$1` is `WHERE "tablename"=$1`; quoted text and
+    /// `U&"…"` are left as they are.
+    #[test]
+    fn a_word_glued_to_a_quoted_name_is_two_tokens() {
+        let n = |s: &str| normalize_string_literals(s).unwrap().into_owned();
+        assert_eq!(
+            n("SELECT 1 FROM \"pg_indexes\" WHERE\"tablename\"=$1 AND \"indexname\"=$2"),
+            "SELECT 1 FROM \"pg_indexes\" WHERE \"tablename\"=$1 AND \"indexname\"=$2"
+        );
+        assert_eq!(n("SELECT\"a\"FROM q"), "SELECT \"a\" FROM q");
+        assert_eq!(n("SELECT 'x\"y' FROM \"q\""), "SELECT 'x\"y' FROM \"q\"");
+        assert_eq!(n("SELECT U&\"d\\0061t\" FROM q"), "SELECT U&\"d\\0061t\" FROM q");
+        assert_eq!(n("SELECT 1 -- WHERE\"x\"\nFROM q"), "SELECT 1 -- WHERE\"x\"\nFROM q");
+    }
 
     #[test]
     fn starts_with_operator_is_the_function() {

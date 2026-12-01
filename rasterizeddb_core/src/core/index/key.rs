@@ -30,7 +30,8 @@
 //!   so only the sign bit needs flipping.
 //! - `UUID`, `INET`, `MACADDR`, `MACADDR8`: already big-endian, already `memcmp`
 //!   order.
-//! - `STRING`: its bytes. A string that is not the last component is escaped
+//! - `STRING` and `BYTEA`: their bytes (the evaluator orders both so). A
+//!   string that is not the last component is escaped
 //!   (`0x00` → `0x00 0xFF`) and terminated with `0x00 0x00`, so a shorter
 //!   string sorts before its extensions and the next component cannot leak
 //!   into the comparison.
@@ -91,6 +92,7 @@ pub fn btree_supported(t: &DbType) -> bool {
             | DbType::MACADDR
             | DbType::MACADDR8
             | DbType::STRING
+            | DbType::BYTEA
     )
 }
 
@@ -252,7 +254,7 @@ pub fn encode_ordered(t: &DbType, v: &[u8], last: bool, out: &mut Vec<u8>) -> Op
             out[start] ^= 0x80;
         }
         DbType::UUID | DbType::INET | DbType::MACADDR | DbType::MACADDR8 => out.extend_from_slice(v),
-        DbType::STRING => {
+        DbType::STRING | DbType::BYTEA => {
             if last {
                 out.extend_from_slice(v);
             } else {
@@ -429,7 +431,7 @@ mod tests {
                     fixed(4, r)
                 }
             }
-            DbType::STRING => {
+            DbType::STRING | DbType::BYTEA => {
                 // Short strings over a tiny alphabet with 0x00 and 0xFF in it,
                 // so prefixes, equal values and escapes all occur often.
                 let n = (r.next() % 5) as usize;
@@ -462,6 +464,7 @@ mod tests {
         DbType::MACADDR,
         DbType::MACADDR8,
         DbType::STRING,
+        DbType::BYTEA,
     ];
 
     /// Hash-only types, property-tested by

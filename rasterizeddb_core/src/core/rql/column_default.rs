@@ -650,11 +650,57 @@ fn evaluate_in(
         );
     }
 
-    Err(format!(
-        "DEFAULT {} is not supported: literals, TRUE/FALSE, NULL, CURRENT_TIMESTAMP, now(), \
-         clock_timestamp(), CURRENT_DATE, CURRENT_TIME, gen_random_uuid() and uuidv7() are understood",
+    general_default(text, db_type, database)
+}
+
+/// Any other variable-free expression (`(1 + 2)`, `random()`, n8n's
+/// `uuid_in(overlay(md5(…)…)::cstring)`), as PostgreSQL takes it: checked
+/// when the column is declared, evaluated by the expression evaluator for
+/// each row an insert gives it (a volatile function per row), and written as
+/// the literal the insert reads. It was refused ("DEFAULT … is not
+/// supported"), and the table with it.
+fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Result<String, String> {
+    let refused = |why: &str| {
+        format!(
+            "DEFAULT {} is not supported: {why}; literals, constant expressions, CURRENT_TIMESTAMP, now(), \
+             clock_timestamp(), CURRENT_DATE, CURRENT_TIME, gen_random_uuid() and uuidv7() are understood",
+            text
+        )
+    };
+    let spelled = cstring_free(text);
+    let expr = crate::core::rql::expr::parse(&spelled, &[]).map_err(|e| refused(&e))?;
+    // Declared, not yet inserted: the expression reads, and that is all a
+    // declaration asks (a constant's range is checked by `validate`'s caller
+    // when the value is known).
+    if database.is_none() {
+        return Ok(String::new());
+    }
+    let value = crate::core::rql::expr::eval(&expr, &crate::core::row::row::Row::default(), &[])?;
+    let crate::core::rql::expr::Value::Data { .. } = &value else {
+        return Ok("NULL".to_string());
+    };
+    let text = match crate::core::rql::expr::coerce_to_public(value, &DbType::STRING) {
+        crate::core::rql::expr::Value::Data { bytes, .. } => String::from_utf8_lossy(&bytes).into_owned(),
+        crate::core::rql::expr::Value::Null => return Ok("NULL".to_string()),
+    };
+    Ok(if is_integer_type(db_type) || matches!(db_type, DbType::F32 | DbType::F64 | DbType::DECIMAL | DbType::BOOL) {
         text
-    ))
+    } else {
+        format!("'{}'", text.replace('\'', "''"))
+    })
+}
+
+/// `uuid_in(x)` and `x::cstring`, PostgreSQL's input function and its C
+/// string type, as the cast to uuid and text they amount to here.
+fn cstring_free(text: &str) -> String {
+    let mut out = text.replace("::cstring", "::text").replace("::CSTRING", "::text");
+    while let Some(at) = out.to_ascii_lowercase().find("uuid_in(") {
+        let open = at + "uuid_in".len();
+        let Some(close) = crate::core::sql_scan::matching_close(&out, open) else { break };
+        let inner = out[open + 1..close].to_string();
+        out = format!("{}(({inner})::uuid){}", &out[..at], &out[close + 1..]);
+    }
+    out
 }
 
 /// The transaction's start, in microseconds since the Unix epoch: what
@@ -707,7 +753,11 @@ pub fn split_clause(definition: &str) -> (String, Option<String>) {
     // Where the expression ends: the next constraint keyword at the top level.
     // `COMPRESSION`, which may follow a DEFAULT in either order: it was read
     // as part of the expression (`DEFAULT '' COMPRESSION zstd`).
-    const TERMINATORS: [&str; 8] = [
+    // `CONSTRAINT`: pg_dump 18 names each NOT NULL (`DEFAULT 0 CONSTRAINT
+    // t_a_not_null NOT NULL`), and the name and keyword were read as part of
+    // the expression.
+    const TERMINATORS: [&str; 9] = [
+        "CONSTRAINT",
         "NOT NULL",
         "NULL",
         "PRIMARY KEY",
@@ -720,9 +770,12 @@ pub fn split_clause(definition: &str) -> (String, Option<String>) {
     let mut end = after.len();
     let mut depth = 0usize;
     let mut quoted = false;
+    let mut named = false;
     for (i, c) in after.char_indices() {
         match c {
-            '\'' => quoted = !quoted,
+            '\'' if !named => quoted = !quoted,
+            '"' if !quoted => named = !named,
+            _ if named => {}
             '(' if !quoted => depth += 1,
             ')' if !quoted => depth = depth.saturating_sub(1),
             _ if !quoted && depth == 0 => {
@@ -730,9 +783,12 @@ pub fn split_clause(definition: &str) -> (String, Option<String>) {
                     .iter()
                     .find(|t| after_upper.as_bytes()[i..].starts_with(t.as_bytes()))
                 {
-                    // Only at a word boundary, so `NULLABLE` is not `NULL`.
-                    let before_ok = i == 0 || !after.as_bytes()[i - 1].is_ascii_alphanumeric();
-                    if before_ok {
+                    // Only a whole word: `NULLABLE` is not `NULL`, and
+                    // neither is the end of a name (`t_a_not_null`).
+                    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+                    let before_ok = i == 0 || !word(after.as_bytes()[i - 1]);
+                    let after_ok = after.as_bytes().get(i + t.len()).is_none_or(|&b| !word(b));
+                    if before_ok && after_ok {
                         let _ = t;
                         end = i;
                         break;
@@ -765,14 +821,24 @@ fn find_keyword(upper: &str, keyword: &str) -> Option<usize> {
 
     let bytes = upper.as_bytes();
     let mut quoted = false;
+    // Inside a quoted identifier: a column named `"default"` (Gitea's
+    // `project_board` has one) is a name, not the clause. It was read as
+    // the keyword, the column definition fell apart and the CREATE failed.
+    let mut named = false;
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'\'' {
+        if bytes[i] == b'\'' && !named {
             quoted = !quoted;
             i += 1;
             continue;
         }
+        if bytes[i] == b'"' && !quoted {
+            named = !named;
+            i += 1;
+            continue;
+        }
         if !quoted
+            && !named
             && upper.as_bytes()[i..].starts_with(keyword.as_bytes())
             && (i == 0 || !is_word_byte(bytes[i - 1]))
             && (i + keyword.len() == bytes.len() || !is_word_byte(bytes[i + keyword.len()]))
@@ -938,5 +1004,34 @@ mod tests {
             identity: None,
         };
         assert!(entry.expression.len() > MAX_EXPRESSION_LEN);
+    }
+
+    /// pg_dump 18 names a NOT NULL after a DEFAULT; a name ending in `null`
+    /// is a name.
+    #[test]
+    fn a_default_ends_at_a_named_constraint() {
+        assert_eq!(
+            split_clause("a int DEFAULT 0 CONSTRAINT dn4_a_not_null NOT NULL"),
+            ("a int CONSTRAINT dn4_a_not_null NOT NULL".to_string(), Some("0".to_string()))
+        );
+        assert_eq!(
+            split_clause("b boolean DEFAULT false CONSTRAINT \"x_nn1\" NOT NULL"),
+            ("b boolean CONSTRAINT \"x_nn1\" NOT NULL".to_string(), Some("false".to_string()))
+        );
+    }
+
+    /// A column named `"default"` is a name: Gitea's `project_board` has
+    /// one, and its CREATE failed (as "Table already exists").
+    #[test]
+    fn a_quoted_default_is_a_name() {
+        assert_eq!(
+            split_clause("\"default\" bool DEFAULT false NOT NULL"),
+            ("\"default\" bool NOT NULL".to_string(), Some("false".to_string()))
+        );
+        assert_eq!(split_clause("\"default\" bool NOT NULL"), ("\"default\" bool NOT NULL".to_string(), None));
+        assert_eq!(
+            split_clause("s TEXT DEFAULT 'x' REFERENCES \"null\"(id)"),
+            ("s TEXT REFERENCES \"null\"(id)".to_string(), Some("'x'".to_string()))
+        );
     }
 }

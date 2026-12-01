@@ -3476,6 +3476,7 @@ impl<S: StorageIO> Table<S> {
     /// inserts would each look, each find nothing, and each write.
     pub fn register_unique_key(&mut self, key: crate::core::rql::unique_key::UniqueKey) {
         self.schema.unique_keys.push(key);
+        self.schema.refresh_key_marks();
         self.has_unique = true;
     }
 

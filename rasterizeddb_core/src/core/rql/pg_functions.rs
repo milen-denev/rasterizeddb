@@ -65,6 +65,7 @@ pub enum PgFunc {
     Concat,
     ConcatWs,
     SplitPart,
+    SubstringIndex,
     Translate,
     Ascii,
     Chr,
@@ -80,6 +81,7 @@ pub enum PgFunc {
     /// value, so every comparison that ignores the digit still reads it as
     /// before; [`TickText`](Self::TickText) puts them back together.
     TickDigit,
+    MysqlNumber,
     /// `__rdb_t7_text(t, d)`: the time `t` moved `d` 100 ns, as text with
     /// seven fractional digits.
     TickText,
@@ -308,12 +310,12 @@ fn range_bound_type(range: &DbType) -> DbType {
 /// evaluator from a select list or a `WHERE` (`expr::is_function`).
 pub const NAMES: &[&str] = &[
     "LEFT", "RIGHT", "SUBSTR", "SUBSTRING", "STRPOS", "POSITION", "REVERSE", "REPEAT", "CONCAT", "CONCAT_WS",
-    "SPLIT_PART", "TRANSLATE", "ASCII", "CHR", "STARTS_WITH", "INITCAP", "MD5", "TO_HEX", "RDB_ROUTE_BLOCK", "RDB_ROUTE_POINT", "RDB_SHARD_OF", "QUOTE_LITERAL",
+    "SPLIT_PART", "SUBSTRING_INDEX", "TRANSLATE", "ASCII", "CHR", "STARTS_WITH", "INITCAP", "MD5", "TO_HEX", "RDB_ROUTE_BLOCK", "RDB_ROUTE_POINT", "RDB_SHARD_OF", "QUOTE_LITERAL",
     "FORMAT", "REGEXP_REPLACE", "CEIL", "CEILING", "FLOOR", "SIGN", "POWER", "POW", "SQRT", "CBRT", "EXP", "LN",
     "LOG", "LOG10", "PI", "DEGREES", "RADIANS", "RANDOM", "DIV", "GCD", "LCM", "WIDTH_BUCKET", "FACTORIAL", "JUSTIFY_HOURS", "JUSTIFY_DAYS", "JUSTIFY_INTERVAL", "MAKE_DATE", "MAKE_TIMESTAMP",
     "TO_TIMESTAMP", "TO_DATE", "TO_CHAR", "AGE", "ENCODE", "DECODE", "JSON_BUILD_OBJECT", "JSONB_BUILD_OBJECT",
     "JSON_BUILD_ARRAY", "JSONB_BUILD_ARRAY", "TO_JSON", "TO_JSONB", "JSONB_ARRAY_LENGTH", "JSON_ARRAY_LENGTH",
-    "NUM_NONNULLS", "NUM_NULLS", "STRING_TO_ARRAY", "ARRAY_TO_STRING", "CARDINALITY", "TRIM", "PG_TYPEOF", "PG_INPUT_IS_VALID", "__RDB_T7_DIGIT", "__RDB_T7_TEXT", "__RDB_T7_FLOOR",
+    "NUM_NONNULLS", "NUM_NULLS", "STRING_TO_ARRAY", "ARRAY_TO_STRING", "CARDINALITY", "TRIM", "PG_TYPEOF", "PG_INPUT_IS_VALID", "__RDB_T7_DIGIT", "RDB_MYSQL_NUMBER", "__RDB_T7_TEXT", "__RDB_T7_FLOOR",
     "ARRAY_APPEND", "ARRAY_PREPEND", "ARRAY_CAT", "JSONB_SET", "JSONB_STRIP_NULLS", "NEXTVAL", "CURRVAL", "SETVAL",
     "LASTVAL", "PG_GET_USERBYID", "FORMAT_TYPE", "PG_GET_INDEXDEF", "PG_GET_CONSTRAINTDEF", "PG_GET_PARTKEYDEF",
     "PG_GET_FUNCTION_RESULT", "PG_GET_FUNCTION_ARGUMENTS", "PG_GET_FUNCTION_IDENTITY_ARGUMENTS", "PG_GET_EXPR",
@@ -389,12 +391,14 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "CONCAT" => (Concat, &[]),
         "CONCAT_WS" => (ConcatWs, &[]),
         "SPLIT_PART" => (SplitPart, &[3]),
+        "SUBSTRING_INDEX" => (SubstringIndex, &[3]),
         "TRANSLATE" => (Translate, &[3]),
         "ASCII" => (Ascii, &[1]),
         "CHR" => (Chr, &[1]),
         "STARTS_WITH" => (StartsWith, &[2]),
         "PG_INPUT_IS_VALID" => (PgInputIsValid, &[2]),
         "__RDB_T7_DIGIT" => (TickDigit, &[1]),
+        "RDB_MYSQL_NUMBER" => (MysqlNumber, &[1]),
         "__RDB_T7_TEXT" => (TickText, &[2]),
         "__RDB_T7_FLOOR" => (TickFloor, &[2]),
         "INITCAP" => (Initcap, &[1]),
@@ -603,6 +607,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         Factorial => DbType::DECIMAL,
         StartsWith | PgInputIsValid => DbType::BOOL,
         TickDigit => DbType::I32,
+        MysqlNumber => DbType::F64,
         TickText => DbType::STRING,
         TickFloor => first(),
         RdbRouteBlock | RdbShardOf => DbType::I64,
@@ -1288,6 +1293,36 @@ fn bytea_argument(v: &Value) -> Vec<u8> {
     }
 }
 
+/// A string compared with a number, as MySQL reads it: its leading number
+/// (`'36-rasterizeddb'` is 36, `'x'` is 0), never an error.
+fn mysql_leading_number(text: &str) -> f64 {
+    let t = text.trim_start();
+    let b = t.as_bytes();
+    let mut end = 0usize;
+    if b.first().is_some_and(|c| *c == b'+' || *c == b'-') {
+        end = 1;
+    }
+    let digits = |from: usize| from + b[from..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let int_end = digits(end);
+    let mut last = int_end;
+    if b.get(int_end) == Some(&b'.') {
+        last = digits(int_end + 1);
+    }
+    let mantissa_end = if last > end + 1 || (last == end + 1 && b.get(end).is_some_and(u8::is_ascii_digit)) { last } else { int_end };
+    let mut stop = mantissa_end;
+    if stop > end && b.get(stop).is_some_and(|c| *c == b'e' || *c == b'E') {
+        let mut e = stop + 1;
+        if b.get(e).is_some_and(|c| *c == b'+' || *c == b'-') {
+            e += 1;
+        }
+        let exp_end = digits(e);
+        if exp_end > e {
+            stop = exp_end;
+        }
+    }
+    t[..stop].parse::<f64>().unwrap_or(0.0)
+}
+
 fn text_value(text: String) -> Value {
     data(text.into_bytes(), DbType::STRING)
 }
@@ -1588,6 +1623,19 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             let at = if n > 0 { n - 1 } else { parts.len() as i64 + n };
             text_value(if (0..parts.len() as i64).contains(&at) { parts[at as usize].to_string() } else { String::new() })
         }
+        // MySQL's: the text before the `n`th delimiter, or after the `n`th
+        // from the end for a negative `n`; all of it when there are fewer.
+        SubstringIndex => {
+            let (text, delim) = (s(0), s(1));
+            let n = int_of(&args[2], "the count")?;
+            if n == 0 || delim.is_empty() {
+                return Ok(text_value(String::new()));
+            }
+            let parts: Vec<&str> = text.split(delim.as_str()).collect();
+            let k = n.unsigned_abs().min(parts.len() as u64) as usize;
+            let kept = if n > 0 { &parts[..k] } else { &parts[parts.len() - k..] };
+            text_value(kept.join(delim.as_str()))
+        }
         Translate => {
             let (from, to): (Vec<char>, Vec<char>) = (s(1).chars().collect(), s(2).chars().collect());
             text_value(
@@ -1612,6 +1660,7 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         StartsWith => data(vec![u8::from(s(0).starts_with(&s(1)))], DbType::BOOL),
         PgInputIsValid => data(vec![u8::from(crate::core::rql::expr::input_is_valid(&s(0), &s(1))?)], DbType::BOOL),
         TickDigit => int_value(tick_offset(&s(0))),
+        MysqlNumber => float_value(mysql_leading_number(&s(0))),
         TickFloor => {
             let offset = int_of(&args[1], "the 100 ns offset")?;
             tick_floor(&args[0], offset).unwrap_or_else(|| args[0].clone())
@@ -3495,6 +3544,13 @@ mod tests {
         assert_eq!(shown(call(PgFunc::Right, &[t("Hello World"), i(-2)]).unwrap()), "llo World");
         assert_eq!(shown(call(PgFunc::Substr, &[t("Hello World"), i(-1), i(4)]).unwrap()), "He");
         assert_eq!(shown(call(PgFunc::SplitPart, &[t("a,b,c"), t(","), i(-1)]).unwrap()), "c");
+        assert_eq!(shown(call(PgFunc::SubstringIndex, &[t("www.mysql.com"), t("."), i(2)]).unwrap()), "www.mysql");
+        assert_eq!(shown(call(PgFunc::SubstringIndex, &[t("www.mysql.com"), t("."), i(-2)]).unwrap()), "mysql.com");
+        assert_eq!(shown(call(PgFunc::SubstringIndex, &[t("a.b"), t("."), i(5)]).unwrap()), "a.b");
+        assert_eq!(shown(call(PgFunc::SubstringIndex, &[t("a.b"), t("."), i(0)]).unwrap()), "");
+        for (text, want) in [("36-rasterizeddb", 36.0), ("x", 0.0), (" -2.5e1y", -25.0), ("7.", 7.0), (".5", 0.5), ("-", 0.0), ("1e", 1.0)] {
+            assert_eq!(super::mysql_leading_number(text), want, "{text}");
+        }
         assert_eq!(shown(call(PgFunc::Translate, &[t("abcabc"), t("ab"), t("x")]).unwrap()), "xcxc");
         assert_eq!(shown(call(PgFunc::Initcap, &[t("hello wORLD foo-bar 3rd")]).unwrap()), "Hello World Foo-Bar 3rd");
         assert_eq!(shown(call(PgFunc::Md5, &[t("")]).unwrap()), "d41d8cd98f00b204e9800998ecf8427e");

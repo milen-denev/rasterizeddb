@@ -131,6 +131,156 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
 /// `sql` with each session value replaced; `None` when it names none, an
 /// error for `current_setting` of a parameter that does not exist.
 pub(crate) fn rewrite(sql: &str, session: &Session) -> Result<Option<String>, (&'static str, String)> {
+    match from_session_relations(sql, session) {
+        Some(relations) => Ok(Some(rewrite_values(&relations, session)?.unwrap_or(relations))),
+        None => rewrite_values(sql, session),
+    }
+}
+
+/// The run-time parameters `pg_settings` lists: the ones `SHOW` answers.
+const SETTINGS: &[&str] = &[
+    "application_name", "authentication_timeout", "block_size", "client_encoding", "data_checksums", "datestyle",
+    "default_transaction_isolation", "max_function_args", "max_index_keys", "segment_size", "wal_block_size",
+    "default_transaction_read_only", "idle_in_transaction_session_timeout", "idle_session_timeout",
+    "integer_datetimes", "intervalstyle", "is_superuser", "lc_collate", "lc_ctype", "lock_timeout", "log_timezone",
+    "max_connections", "max_identifier_length", "search_path", "server_encoding", "server_version",
+    "server_version_num", "session_authorization", "standard_conforming_strings", "statement_timeout",
+    "synchronous_commit", "timezone", "transaction_isolation", "transaction_read_only", "wal_writer_delay",
+];
+
+/// Functions that answer one value, which PostgreSQL also takes as a
+/// one-row relation named after the function (`SELECT * FROM
+/// current_schema()`, TypeORM's first statement).
+const SCALAR_RELATIONS: &[&str] = &[
+    "current_schema", "current_database", "current_user", "session_user", "current_catalog", "version", "now",
+    "pg_backend_pid", "current_setting",
+];
+
+/// Relations that read the session, in a FROM or JOIN: `pg_settings`
+/// (Hibernate and Liquibase read it, and a failing read aborted Keycloak's
+/// validation transaction), `pg_get_keywords()` (pgjdbc's getSQLKeywords)
+/// and a scalar function used as a relation. Each is made a derived table
+/// with PostgreSQL's columns; `None` when the statement names none.
+fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
+    if !(contains_ignore_ascii_case(sql, b"pg_settings")
+        || contains_ignore_ascii_case(sql, b"pg_get_keywords")
+        || SCALAR_RELATIONS.iter().any(|f| contains_ignore_ascii_case(sql, f.as_bytes())))
+    {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 64);
+    let mut copied = 0usize;
+    let mut previous: Option<String> = None;
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            previous = Some(String::new());
+            i = end.max(i + 1);
+            continue;
+        }
+        if !is_identifier_byte(bytes[i]) || bytes[i].is_ascii_digit() {
+            if !bytes[i].is_ascii_whitespace() {
+                previous = Some(String::new());
+            }
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < bytes.len() && is_identifier_byte(bytes[j]) {
+            j += 1;
+        }
+        let word = sql[i..j].to_ascii_lowercase();
+        let in_from = previous.as_deref().is_some_and(|p| p == "from" || p == "join");
+        if !in_from {
+            previous = Some(word);
+            i = j;
+            continue;
+        }
+        // `pg_catalog.` in front.
+        let (name_start, mut name_end, name) = if word == "pg_catalog" && bytes.get(j) == Some(&b'.') {
+            let mut k = j + 1;
+            while k < bytes.len() && is_identifier_byte(bytes[k]) {
+                k += 1;
+            }
+            (i, k, sql[j + 1..k].to_ascii_lowercase())
+        } else {
+            (i, j, word.clone())
+        };
+        let rest = &sql[name_end..];
+        let call = rest.trim_start().starts_with('(');
+        let derived = if name == "pg_settings" && !call {
+            let rows: Vec<String> = SETTINGS
+                .iter()
+                .filter_map(|n| (session.setting)(n).map(|v| (n, v)))
+                .map(|(n, v)| {
+                    format!(
+                        "({n}, {v}, NULL::text, 'Ungrouped', '', NULL::text, 'user', 'string', 'default', NULL::text, NULL::text, NULL::text[], {v}, {v}, NULL::text, NULL::integer, false)",
+                        n = literal(n),
+                        v = literal(&v)
+                    )
+                })
+                .collect();
+            Some(format!(
+                "(SELECT * FROM (VALUES {}) AS v(name, setting, unit, category, short_desc, extra_desc, context, vartype, source, \
+                 min_val, max_val, enumvals, boot_val, reset_val, sourcefile, sourceline, pending_restart))",
+                rows.join(", ")
+            ))
+        } else if call && (name == "pg_get_keywords" || SCALAR_RELATIONS.contains(&name.as_str())) {
+            let open = name_end + (rest.len() - rest.trim_start().len());
+            let close = matching_close(sql, open)?;
+            let args = &sql[open..=close];
+            name_end = close + 1;
+            if name == "pg_get_keywords" {
+                let rows: Vec<String> = crate::core::sql_scan::RESERVED_WORDS
+                    .iter()
+                    .map(|w| format!("({}, 'R', false, 'reserved', 'requires AS')", literal(&w.to_ascii_lowercase())))
+                    .collect();
+                Some(format!(
+                    "(SELECT * FROM (VALUES {}) AS v(word, catcode, barelabel, catdesc, baredesc))",
+                    rows.join(", ")
+                ))
+            } else {
+                Some(format!("(SELECT {name}{args} AS \"{name}\")"))
+            }
+        } else {
+            None
+        };
+        let Some(derived) = derived else {
+            previous = Some(word);
+            i = j;
+            continue;
+        };
+        out.push_str(&sql[copied..name_start]);
+        out.push_str(&derived);
+        // Named as the relation was, unless the statement names it itself.
+        let after = sql[name_end..].trim_start();
+        let next_word: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>().to_ascii_lowercase();
+        let aliased = after.starts_with('"')
+            || (!next_word.is_empty()
+                && !matches!(
+                    next_word.as_str(),
+                    "where" | "join" | "left" | "right" | "inner" | "full" | "cross" | "natural" | "on" | "using" | "group"
+                        | "order" | "limit" | "offset" | "union" | "intersect" | "except" | "having" | "window" | "for"
+                        | "fetch" | "returning"
+                ));
+        if !aliased {
+            out.push_str(&format!(" AS \"{name}\""));
+        }
+        copied = name_end;
+        changed = true;
+        previous = Some(String::new());
+        i = name_end;
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
+fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'static str, String)> {
     // Only a statement that runs now: a `DEFAULT current_user`, a view's or
     // a function's body is evaluated later, by whoever runs it, and a
     // literal there would keep the creator's name for everyone.
@@ -204,6 +354,11 @@ pub(crate) fn rewrite(sql: &str, session: &Session) -> Result<Option<String>, (&
                 privilege_answer(f, sql[open + 1..close].trim(), session).map(|v| (v, close + 1))
             }
             ("current_catalog", false) => Some((literal(session.database), j)),
+            // `current_schema` without parentheses is the same keyword
+            // function as with them, as in PostgreSQL (Keycloak's changeset
+            // 1.9.0: `WHERE n.nspname = current_schema`). This engine has the
+            // one schema.
+            ("current_schema", false) => Some((literal("public"), j)),
             ("current_database" | "pg_backend_pid" | "pg_is_in_recovery" | "current_schemas" | "current_setting", true) => {
                 let open = j + gap;
                 let Some(close) = matching_close(sql, open) else {

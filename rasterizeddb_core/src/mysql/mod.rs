@@ -12,8 +12,9 @@
 //! against the same role catalogue the PostgreSQL listener uses: the first
 //! login of a role sends its password once over TLS (or the unix socket) and
 //! is checked against the stored SCRAM verifier; later ones prove it with a
-//! scramble against a hash kept in memory, as MySQL does. There is no RSA
-//! exchange, so a client on plain TCP must use TLS for its first login.
+//! scramble against a hash kept in memory, as MySQL does. A client on plain
+//! TCP asks for the server's RSA key and sends the password encrypted to it
+//! (RSA-OAEP), as with MySQL.
 //!
 //! **What MySQL does that the engine does differently** is translated where
 //! the answer can be made the same, and refused where it cannot — never
