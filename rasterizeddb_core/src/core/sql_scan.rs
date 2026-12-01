@@ -3741,6 +3741,69 @@ pub(crate) fn computed_reg_casts(sql: &str) -> Option<String> {
     changed.then_some(text)
 }
 
+/// `COLLATE rdb_binary` (the SQL Server and MySQL front ends' explicit
+/// by-the-bytes collation, `collation::BINARY_NAME`) taken out where it is
+/// no comparison's: a select list, `GROUP BY` and `ORDER BY`, as those
+/// collations always were there. A condition keeps it for `collate_rewrite`.
+/// `None` when nothing changed.
+pub(crate) fn binary_collations_outside_conditions(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let marker = crate::core::rql::collation::BINARY_NAME;
+    if !contains_ignore_ascii_case(sql, marker.as_bytes()) {
+        return None;
+    }
+    // The spans where it goes: the select list, and from GROUP BY / ORDER BY
+    // to the end of their clause (the statement's top level only).
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    if let Some(select) = find_keyword(sql, "SELECT", 0) {
+        let from = find_keyword(sql, "FROM", select).unwrap_or(sql.len());
+        spans.push((select, from));
+    }
+    for clause in ["GROUP BY", "ORDER BY"] {
+        if let Some(at) = find_keyword(sql, clause, 0) {
+            let end = ["HAVING", "ORDER BY", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"]
+                .iter()
+                .filter_map(|k| find_keyword(sql, k, at + clause.len()))
+                .min()
+                .unwrap_or(sql.len());
+            spans.push((at, end));
+        }
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let word = sql.get(i..i + 7).is_some_and(|w| w.eq_ignore_ascii_case("COLLATE"))
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'));
+        if word {
+            let rest = &sql[i + 7..];
+            let lead = rest.len() - rest.trim_start().len();
+            let name_at = i + 7 + lead;
+            let end = name_at + marker.len();
+            if sql.get(name_at..end).is_some_and(|n| n.eq_ignore_ascii_case(marker))
+                && !bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                && spans.iter().any(|&(a, b)| i >= a && i < b)
+            {
+                out.push_str(&sql[copied..i]);
+                copied = end;
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
 /// What an `INSERT`'s `RETURNING` reads for `xmax` (`upsert_xmax`): zero, for
 /// a row the insert wrote. `apply_conflict_update` makes it the
 /// transaction's id for a row an `ON CONFLICT … DO UPDATE` updated.

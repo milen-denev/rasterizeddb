@@ -21065,6 +21065,13 @@ async fn execute_create_path_index(sql: &str, database: &Arc<Database>) -> Vec<u
 fn index_name_taken(database: &Arc<Database>, name: &str) -> Option<String> {
     let mut taken = None;
     database.each_schema(|table, schema| {
+        // A table a block dropped and set aside for a new one of its name
+        // (`block_ddl::set_aside`) takes its indexes with it at COMMIT, or
+        // back at ROLLBACK, when the new table's are gone: its names are
+        // free for the new table (n8n's "re-create a table" migrations).
+        if table.starts_with(crate::core::database::block_ddl::ASIDE_PREFIX) {
+            return;
+        }
         if taken.is_none()
             && (schema.path_indexes.iter().any(|i| i.name.eq_ignore_ascii_case(name))
                 || schema

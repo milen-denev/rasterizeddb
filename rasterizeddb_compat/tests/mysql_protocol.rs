@@ -1792,3 +1792,29 @@ async fn mysql_grafana_role_counts_over_a_case_insensitive_group() {
     got.sort();
     assert_eq!(got, ["1|1|1", "3|0|1", "4|1|1"]);
 }
+
+/// `BINARY x` and `COLLATE utf8mb4_bin` compare the bytes, over a `_ci`
+/// column too: both were dropped, so `DELETE … WHERE name = 'X' COLLATE
+/// utf8mb4_bin` deleted 'x' as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_binary_and_bin_collate_over_a_ci_column() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_mc (id INT PRIMARY KEY, a VARCHAR(10) COLLATE utf8mb4_0900_ai_ci)").await.unwrap();
+    c.execute("INSERT INTO ed_mc VALUES (1,'x'),(2,'X'),(3,'y')").await.unwrap();
+    let n = |sql: &'static str| sql;
+    for (sql, want) in [
+        (n("SELECT COUNT(*) FROM ed_mc WHERE a = 'X'"), 2i64),
+        (n("SELECT COUNT(*) FROM ed_mc WHERE a = 'X' COLLATE utf8mb4_bin"), 1),
+        (n("SELECT COUNT(*) FROM ed_mc WHERE BINARY a = 'X'"), 1),
+        (n("SELECT COUNT(*) FROM ed_mc WHERE a COLLATE utf8mb4_0900_as_cs = 'X'"), 1),
+    ] {
+        let got: i64 = sqlx::query_scalar(sql).fetch_one(&mut c).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(got, want, "{sql}");
+    }
+    let r = sqlx::query("SELECT BINARY a FROM ed_mc WHERE id = 2").fetch_all(&mut c).await.expect("a select-list BINARY");
+    assert_eq!(r.len(), 1);
+    c.execute("DELETE FROM ed_mc WHERE a = 'X' COLLATE utf8mb4_bin").await.unwrap();
+    let ids: Vec<i32> = sqlx::query_scalar("SELECT id FROM ed_mc ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(ids, [1, 3]);
+}

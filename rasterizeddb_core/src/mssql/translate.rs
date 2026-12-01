@@ -756,6 +756,7 @@ const STRING_FUNCTIONS: &[&str] = &[
     "SPACE",
     "OBJECT_NAME",
     "OBJECT_SCHEMA_NAME",
+    "COL_NAME",
     "SCHEMA_NAME",
     "NEWID",
 ];
@@ -1321,7 +1322,18 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
             Tok::Word(w) => {
                 let upper = w.to_ascii_uppercase();
                 match upper.as_str() {
+                    // A case- or accent-sensitive collation (`_CS_`, `_AS`
+                    // without `_CI`, `_BIN`, `_BIN2`) compares by the bytes:
+                    // `COLLATE "C"`, which outranks a case-insensitive
+                    // column's own (`collate_rewrite`). A case-insensitive
+                    // one is the column's default here, and dropped.
                     "COLLATE" => {
+                        let name = tokens.get(i + 1).and_then(|n| n.ident().map(str::to_ascii_uppercase)).unwrap_or_default();
+                        if name.contains("_BIN") || (name.contains("_CS") && !name.contains("_CI")) {
+                            let mut c = Token::raw(format!("COLLATE {}", crate::core::rql::collation::BINARY_NAME));
+                            c.space = true;
+                            out.push(c);
+                        }
                         i += 2;
                         continue;
                     }
@@ -2100,6 +2112,45 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             out.push(Token::raw("ELSE CAST(NULL AS text) END)"));
             out
         }
+        // A column's name by its table's object id and its `column_id`
+        // (its place among the table's columns, as sys.columns and
+        // sys.index_columns number them); NULL for any other pair.
+        // Liquibase's index snapshot reads it per index column.
+        "COL_NAME" => {
+            let a = args(cx)?;
+            let [object, column] = <[Vec<Token>; 2]>::try_from(a)
+                .map_err(|_| TsqlError::syntax("COL_NAME takes a table's object id and a column id"))?;
+            let database = cx.env.database();
+            let mut out = vec![Token::raw("(CASE")];
+            let mut any = false;
+            for t in database.table_names() {
+                if t.starts_with("__") && cx.env.shown(&t, None).is_none() {
+                    continue;
+                }
+                let Some(view) = database.schema_view(&t) else { continue };
+                let visible: Vec<String> = view
+                    .schema()
+                    .fields
+                    .iter()
+                    .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
+                    .map(|f| cx.env.shown(&t, Some(&f.name)).unwrap_or_else(|| f.name.clone()))
+                    .collect();
+                for (k, name) in visible.iter().enumerate() {
+                    any = true;
+                    out.push(Token::raw("WHEN ("));
+                    out.extend(object.clone());
+                    out.push(Token::raw(format!(") = {} AND (", object_id(&t))));
+                    out.extend(column.clone());
+                    out.push(Token::raw(format!(") = {} THEN", k + 1)));
+                    out.push(literal_str(name));
+                }
+            }
+            if !any {
+                return Ok(Some(vec![Token::raw("CAST(NULL AS text)")]));
+            }
+            out.push(Token::raw("ELSE CAST(NULL AS text) END)"));
+            out
+        }
         "SCHEMA_ID" => {
             let r = raw();
             let name = r
@@ -2571,6 +2622,45 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
         // each: the primary key first (clustered), then the unique keys and
         // the indexes. Names as declared (`shown_object`), else without the
         // table prefix this front end gives an index.
+        // One statistics object per index, as SQL Server keeps one
+        // (`stats_id` is the index's `index_id`): Liquibase's index snapshot
+        // joins sys.stats to sys.indexes on the name (Keycloak's
+        // indexExists preconditions). Column statistics are not kept.
+        ("sys", "stats") => {
+            let cols = [
+                "object_id", "name", "stats_id", "auto_created", "user_created", "no_recompute", "has_filter",
+                "filter_definition", "is_temporary", "is_incremental", "has_persisted_sample", "stats_generation_method",
+                "stats_generation_method_desc", "auto_drop",
+            ];
+            let mut rows = Vec::new();
+            for t in &tables {
+                for (k, index) in indexes_of(t).iter().enumerate() {
+                    rows.push(format!(
+                        "({}, {}, {}, false, false, false, {}, {}, false, false, false, 0, 'Stats created by internal statistics generator', false)",
+                        object_id(t),
+                        sql_str(&index.name),
+                        k + 1,
+                        index.filter.is_some(),
+                        index.filter.as_deref().map_or_else(|| "NULL::text".to_string(), sql_str)
+                    ));
+                }
+            }
+            let fallback = format!(
+                "(SELECT {} WHERE 1 = 0)",
+                cols.iter()
+                    .map(|c| {
+                        let ty = match *c {
+                            "name" | "filter_definition" | "stats_generation_method_desc" => "text",
+                            "object_id" | "stats_id" | "stats_generation_method" => "integer",
+                            _ => "boolean",
+                        };
+                        format!("CAST(NULL AS {ty}) AS {}", ident_sql(c))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            values(rows, &cols, fallback)
+        }
         ("sys", view @ ("indexes" | "index_columns")) => {
             if view == "indexes" {
                 let cols = ["object_id", "name", "index_id", "type", "type_desc", "is_unique", "is_primary_key", "is_unique_constraint", "has_filter", "filter_definition"];
@@ -2752,9 +2842,13 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                     };
                     // The fractional digits the column keeps: a declared
                     // precision, else the engine's microseconds.
-                    let datetime = matches!(base.as_str(), "datetime2" | "datetimeoffset" | "time" | "date").then(|| {
-                        if base == "date" {
-                            return 0;
+                    let datetime = matches!(base.as_str(), "datetime2" | "datetimeoffset" | "time" | "date" | "datetime" | "smalldatetime").then(|| {
+                        // `datetime` shows three digits, `smalldatetime` none,
+                        // as SQL Server reports them.
+                        match base.as_str() {
+                            "date" | "smalldatetime" => return 0,
+                            "datetime" => return 3,
+                            _ => {}
                         }
                         match field.and_then(|f| f.text_typmod()) {
                             Some(crate::core::rql::type_modifier::TextTypmod::Precision(p)) => {

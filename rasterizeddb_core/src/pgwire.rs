@@ -4725,6 +4725,59 @@ async fn description_now(
     Ok(description)
 }
 
+/// `query`, a `WITH` with at least one data-modifying CTE, with each such
+/// body as `SELECT <its RETURNING list> FROM <its table> WHERE false` (one
+/// with no `RETURNING`, which nothing can read, as `SELECT 1 WHERE false`).
+/// `None` for any other statement.
+fn dml_ctes_as_reads(query: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    // `RETURNING (xmax = 0)` read as it runs, before its INSERT is a SELECT.
+    let xmax = crate::core::sql_scan::upsert_xmax(query);
+    let query = xmax.as_deref().unwrap_or(query);
+    let (defs, outer) = crate::core::rql::cte::split_with(query.trim()).ok()??;
+    let mut changed = false;
+    let mut parts = Vec::with_capacity(defs.len());
+    for def in &defs {
+        let body = def.body.trim();
+        let head = body.get(..6).unwrap_or("").to_ascii_uppercase();
+        let read = if matches!(head.as_str(), "INSERT" | "UPDATE" | "DELETE") {
+            changed = true;
+            let words: Vec<&str> = body.split_whitespace().collect();
+            let is = |i: usize, w: &str| words.get(i).is_some_and(|x| x.eq_ignore_ascii_case(w));
+            // The table and an alias: `DELETE FROM t [AS] a`, `UPDATE t [AS]
+            // a SET`, `INSERT INTO t [AS a] …`.
+            let at = if head == "UPDATE" { 1 } else { 2 };
+            let table = words.get(at).map(|t| t.split('(').next().unwrap_or(t).to_string()).unwrap_or_default();
+            let next = at + 1;
+            let alias = if is(next, "AS") {
+                words.get(next + 1).map(|a| a.split('(').next().unwrap_or(a).to_string())
+            } else if head != "INSERT"
+                && words.get(next).is_some_and(|w| {
+                    !["SET", "WHERE", "USING", "RETURNING"].iter().any(|k| w.eq_ignore_ascii_case(k))
+                })
+            {
+                words.get(next).map(|a| a.to_string())
+            } else {
+                None
+            };
+            match find_keyword(body, "RETURNING", 0) {
+                Some(r) if !table.is_empty() => format!(
+                    "SELECT {} FROM {}{} WHERE false",
+                    body[r + "RETURNING".len()..].trim(),
+                    table,
+                    alias.map(|a| format!(" {a}")).unwrap_or_default()
+                ),
+                _ => "SELECT 1 WHERE false".to_string(),
+            }
+        } else {
+            body.to_string()
+        };
+        let columns = def.columns.as_ref().map(|c| format!(" ({})", c.join(", "))).unwrap_or_default();
+        parts.push(format!("{}{} AS ({})", def.name, columns, read));
+    }
+    changed.then(|| format!("WITH {} {}", parts.join(", "), outer))
+}
+
 /// Describes `query` the way a `Describe` message must: with its unbound
 /// placeholders replaced by a stand-in that parses.
 ///
@@ -4734,6 +4787,20 @@ async fn describe_for_wire(
     database: &Arc<Database>,
     query: &str,
 ) -> io::Result<Option<(Vec<(String, DbType)>, bool)>> {
+    // A `WITH` whose CTEs write (`batch AS (DELETE … RETURNING …)`, `upsert
+    // AS (INSERT … ON CONFLICT … RETURNING …)`) is described with each such
+    // body as the read of its `RETURNING` list it stands for: the outer
+    // statement reads relations that exist only once those run, and it was
+    // described as returning nothing while its rows came anyway (node-pg:
+    // "Cannot read properties of undefined (reading 'name')", n8n's
+    // statistics flush and scheduler).
+    if let Some(stand_in) = dml_ctes_as_reads(query) {
+        if let Some(described) = Box::pin(describe_for_wire(database, &stand_in)).await?
+            && described.1
+        {
+            return Ok(Some(described));
+        }
+    }
     // A statement describe has no bound values to inline, so its placeholders
     // are replaced with a stand-in that parses. See `substitute_placeholders`.
     if has_placeholder(query) {
@@ -5653,6 +5720,7 @@ pub(crate) async fn describe_query(
         crate::core::sql_scan::vector_subscripts,
         crate::core::sql_scan::vector_outputs,
         crate::core::sql_scan::upsert_xmax,
+        crate::core::sql_scan::binary_collations_outside_conditions,
     ] {
         if let Some(text) = pass(&catalog) {
             catalog = text;
@@ -5819,6 +5887,28 @@ pub(crate) async fn describe_query(
         }
         if let Some((fields, true)) = Box::pin(describe_over_derived(database, &outer, &relations)).await? {
             return Ok(Some((fields, true)));
+        }
+        // A scalar subquery reading a CTE (`(SELECT COUNT(*) FROM batch)`,
+        // n8n's statistics flush): typed against the CTEs as a NULL of its
+        // type. Run to substitute its answer, it found no relation of that
+        // name, and the statement was described as returning nothing.
+        let mut typed = outer.clone();
+        let mut changed = false;
+        for _ in 0..16 {
+            let Some(found) = crate::core::rql::subquery::find_scalar_subquery(&typed) else { break };
+            let end = if typed[..found.end].ends_with(')') { found.end } else { found.end + 1 };
+            let ty = match Box::pin(describe_resolved(database, &found.inner_sql, &relations)).await? {
+                Some((fields, true)) if fields.len() == 1 => crate::core::rql::cte::sql_type_name(&fields[0].1),
+                _ => None,
+            };
+            let Some(name) = ty else { break };
+            typed = format!("{}CAST(NULL AS {name}){}", &typed[..found.start], &typed[end..]);
+            changed = true;
+        }
+        if changed {
+            if let Some((fields, true)) = Box::pin(describe_resolved(database, &typed, &relations)).await? {
+                return Ok(Some((widen_union_fields(database, &typed, &relations, fields).await?, true)));
+            }
         }
     }
 
@@ -9368,6 +9458,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // `INSERT … RETURNING (xmax = 0) AS inserted` (`sql_scan::upsert_xmax`).
     if let Some(text) = crate::core::sql_scan::upsert_xmax(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // An explicit by-the-bytes collation outside a condition
+    // (`sql_scan::binary_collations_outside_conditions`).
+    if let Some(text) = crate::core::sql_scan::binary_collations_outside_conditions(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `doc #>> ARRAY['a', '0']` as the path literal `doc #>> '{a,0}'`
