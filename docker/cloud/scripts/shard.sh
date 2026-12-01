@@ -160,6 +160,10 @@ sizing=(--concurrent-threads "$threads" --max-connections "${SHARD_MAX_CONNECTIO
 #    docs/profiles.md. --log-statement-values off above is explicit, so it
 #    holds under every profile (development's "on" does not override it).
 [ -n "${PROFILE:-}" ] && sizing+=(--profile "$PROFILE")
+#  - OPS_PORT [9187]: /livez, /readyz and /metrics on loopback, which the
+#    host's rdb-agent polls and reports to the portal's watchdog. Explicit,
+#    so a profile's own --ops-listen (the same address) cannot disagree.
+sizing+=(--ops-listen "127.0.0.1:${OPS_PORT:-9187}")
 if [ "${LOW_MEMORY:-0}" = 1 ]; then
   icache=$(( mem_mib / 32 )); [ "$icache" -ge 32 ] || icache=32
   sizing+=(--malloc-arenas "${SHARD_MALLOC_ARENAS:-$cores}" --index-residency disk --index-cache-mb "$icache" --index-delta-mb 16)

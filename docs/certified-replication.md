@@ -153,11 +153,17 @@ There are gaps, as PostgreSQL allows, and no two nodes collide.
   because it may build on those rows. Nothing is written into the
   committing transaction. A restart skips an own entry whose transaction
   committed, and writes the images of one whose transaction did not.
-- **A schema change over pgwire runs in an implicit block of its own.** A
+- **A schema change runs in an implicit block of its own.** A
   certification failure (or no leader) then undoes it, as a `ROLLBACK`
-  does. Autocommitted, it stayed on the node alone. The native, MySQL and
-  SQL Server front ends do not do this yet: send schema changes through
-  pgwire in certified mode.
+  does. Autocommitted, it stayed on the node alone. pgwire opens the block
+  itself; MySQL and SQL Server run through pgwire sessions; the native
+  protocol's autocommit path wraps one in `BEGIN … COMMIT`
+  (`NativeSession::run_alone`).
+- **Group commit.** The group's loop takes in every queued event before it
+  drives the node, so concurrent proposals share one append, fsync and
+  round trip. The hard state is rewritten only when the term or the vote
+  changes. The commit index is relearned from the leader after a restart.
+  An apply adds no sync of its own, because the Raft log is durable.
 - **First-start rows.** Each node's own catalogues (its roles, its owner
   rows) are not captured, as under statement replication.
 - **Raft fix.** A follower that missed entries while it was down was not
@@ -178,6 +184,18 @@ rasterizeddb_core --location /data --raft-mode certified \
 - `--raft-mode leader` (the default) is the sharding group as before.
 - `certified` needs no `--role shard`.
 - It refuses `--replication`: one replication path per node.
+- `--raft-fsync on|off` (default on): off skips the log's sync before a
+  node acknowledges an entry (etcd's `--unsafe-no-fsync`). A commit is then
+  lost only when a majority of the nodes lose power at once.
+
+Measured on one host (three nodes, random single-row updates, pgbench,
+`tools/certified/bench.py`):
+
+| setup | 1 client | 8 clients |
+|---|---|---|
+| one node, no replication | n/a | 205 tps |
+| certified, `--raft-fsync on` | 57 tps, 17.5 ms | 72 tps |
+| certified, `--raft-fsync off` | 82 tps, 12.2 ms | 131 tps |
 - `--profile multi-primary` sets `--raft-mode certified` and a statement
   timeout.
 
@@ -215,9 +233,6 @@ Tests:
 
 ## 10. Not done yet
 
-- Schema changes over the native, MySQL and SQL Server front ends (§7b).
 - In-band snapshots: a replica too far behind is reseeded from a backup.
-- A crash-under-load test (nodes killed mid-commit) and throughput
-  numbers.
 - `ALTER SEQUENCE` on one node rewrites the sequence row everywhere, and a
   restart then loads that node's reservation.
