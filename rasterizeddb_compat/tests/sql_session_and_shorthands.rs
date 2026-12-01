@@ -336,6 +336,10 @@ async fn what_drivers_and_migrators_ask_at_startup() {
     assert_eq!(rows(&c, "SELECT count(*) FROM information_schema.\"columns\" WHERE table_name = 't1'").await, ["2"]);
     assert_eq!(rows(&c, "SELECT 1 FROM \"t1\" WHERE\"id\"=1 AND \"active\"=true").await, ["1"]);
     assert_eq!(rows(&c, "SELECT count(*) FROM \"t1\"WHERE active = true").await, ["1"]);
+    // Keycloak's CLUSTER_EVENT: an oid column.
+    rows(&c, "CREATE TABLE public.CLUSTER_EVENT (ID VARCHAR(36) NOT NULL, EVENT_DATA OID NOT NULL, CREATED_AT BIGINT NOT NULL)").await;
+    rows(&c, "INSERT INTO cluster_event VALUES ('a', 4294967295, 1)").await;
+    assert_eq!(rows(&c, "SELECT event_data FROM cluster_event").await, ["4294967295"]);
     // pg_dump 18 names every NOT NULL, after the DEFAULT.
     rows(&c, "CREATE TABLE dn (a int DEFAULT 0 CONSTRAINT dn_a_not_null NOT NULL, b int DEFAULT 1 CONSTRAINT dn_b_not_null1 NOT NULL, c int)").await;
     rows(&c, "INSERT INTO dn (c) VALUES (5)").await;
@@ -493,6 +497,22 @@ async fn a_table_dropped_in_a_block_is_gone_to_it() {
     assert_eq!(rows(&c, "SELECT count(*) FROM ed_cu").await, ["0"]);
     let e = c.simple_query("ALTER TABLE ed_we DROP CONSTRAINT \"PK_edwe1\"").await.unwrap_err();
     assert_eq!(e.as_db_error().map(|d| d.code().code()), Some("2BP01"), "{e:?}");
+    // n8n's next steps in the same block: the parent's key column, then the
+    // parent itself.
+    rows(&c, "CREATE TABLE ed_we2 (id int PRIMARY KEY, x int)").await;
+    rows(&c, "CREATE TABLE ed_cu2 (w int REFERENCES ed_we2 (id))").await;
+    rows(&c, "BEGIN").await;
+    rows(&c, "DROP TABLE ed_cu2").await;
+    rows(&c, "ALTER TABLE ed_we2 DROP CONSTRAINT ed_we2_pkey").await;
+    rows(&c, "ALTER TABLE ed_we2 DROP COLUMN id").await;
+    rows(&c, "COMMIT").await;
+    assert_eq!(rows(&c, "SELECT column_name FROM information_schema.columns WHERE table_name = 'ed_we2'").await, ["x"]);
+    rows(&c, "CREATE TABLE ed_p3 (id int PRIMARY KEY)").await;
+    rows(&c, "CREATE TABLE ed_c3 (w int REFERENCES ed_p3 (id))").await;
+    rows(&c, "BEGIN").await;
+    rows(&c, "DROP TABLE ed_c3").await;
+    rows(&c, "DROP TABLE ed_p3").await;
+    rows(&c, "COMMIT").await;
 }
 
 /// Nextcloud's insert-if-not-exists: `INSERT … SELECT 'a', 'b' FROM t WHERE …
@@ -536,4 +556,51 @@ async fn advisory_locks_across_sessions() {
     assert_eq!(rows(&c, "SELECT pg_try_advisory_xact_lock(1005, 349025233)").await, ["f"]);
     rows(&a, "COMMIT").await;
     assert_eq!(rows(&c, "SELECT pg_try_advisory_lock(1005, 349025233)").await, ["t"]);
+}
+
+/// A quoted name standing alone in a join's ON and WHERE (Nextcloud's user
+/// list and files:scan).
+#[tokio::test(flavor = "multi_thread")]
+async fn quoted_bare_names_in_a_join() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_u (uid varchar(64) PRIMARY KEY)").await;
+    rows(&c, "CREATE TABLE ed_p (userid varchar(64), configvalue text)").await;
+    rows(&c, "INSERT INTO ed_u VALUES ('bob'), ('zoe')").await;
+    rows(&c, "INSERT INTO ed_p VALUES ('bob', 'bob@x')").await;
+    assert_eq!(
+        rows(&c, "SELECT uid, configvalue FROM ed_u u LEFT JOIN ed_p p ON (\"userid\" = \"uid\") ORDER BY uid").await,
+        ["bob|bob@x", "zoe|NULL"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT u.uid FROM ed_u u LEFT JOIN ed_p p ON u.uid = p.userid WHERE \"configvalue\" = 'bob@x'").await,
+        ["bob"]
+    );
+    // TypeORM's alias, its table's name in another case.
+    rows(&c, "CREATE TABLE role (slug text PRIMARY KEY)").await;
+    rows(&c, "CREATE TABLE role_scope (\"roleSlug\" text, \"scopeSlug\" text)").await;
+    rows(&c, "INSERT INTO role VALUES ('a')").await;
+    rows(&c, "INSERT INTO role_scope VALUES ('a', 's')").await;
+    assert_eq!(
+        rows(&c, "SELECT \"Role\".\"slug\", \"x\".\"scopeSlug\" FROM \"public\".\"role\" \"Role\" LEFT JOIN \"role_scope\" \"x\" ON \"x\".\"roleSlug\"=\"Role\".\"slug\"").await,
+        ["a|s"]
+    );
+}
+
+/// IN (subquery) that finds nothing, over a varchar(n) key (Grafana's
+/// pruning on empty tables): IN is false and NOT IN true for every row.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_in_subquery() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE rh (guid varchar(40) PRIMARY KEY, rv bigint)").await;
+    rows(&c, "CREATE TABLE e2 (guid varchar(10), rv int)").await;
+    rows(&c, "INSERT INTO rh VALUES ('a', 1), ('b', 2)").await;
+    assert!(rows(&c, "SELECT guid FROM rh WHERE guid IN (SELECT guid FROM e2)").await.is_empty());
+    assert_eq!(rows(&c, "SELECT count(*) FROM rh WHERE guid NOT IN (SELECT guid FROM e2)").await, ["2"]);
+    rows(&c, "DELETE FROM rh WHERE guid IN (SELECT guid FROM rh WHERE rv > 100)").await;
+    rows(&c, "UPDATE rh SET rv = 9 WHERE guid IN (SELECT guid FROM rh WHERE rv > 100)").await;
+    assert_eq!(rows(&c, "SELECT count(*) FROM rh WHERE rv < 9").await, ["2"]);
+    assert!(rows(&c, "SELECT 1 WHERE 5 IN (SELECT rv FROM e2)").await.is_empty());
+    assert_eq!(rows(&c, "SELECT 1 WHERE 5 NOT IN (SELECT rv FROM e2)").await, ["1"]);
 }

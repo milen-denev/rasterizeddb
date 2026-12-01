@@ -185,6 +185,9 @@ pub(crate) struct Session {
     /// engine name → as declared. Read for a statement with a `*`, again
     /// after DDL here or once `NAMES_TTL` has passed (another session's DDL).
     names: HashMap<String, HashMap<String, String>>,
+    /// MySQL's `information_schema.columns` for this statement, built when it
+    /// reads that view (`load_columns_view`), for the translator.
+    columns_view: Option<String>,
     names_read: Option<(String, std::time::Instant)>,
     /// TEMPORARY tables: their name → the table that holds them (the engine
     /// has no temporary tables; see [`crate::sqlcompat::TEMP_PREFIX`]).
@@ -289,6 +292,7 @@ pub(crate) async fn serve_connection(
         warnings: Vec::new(),
         on_update: HashMap::new(),
         names: HashMap::new(),
+        columns_view: None,
         names_read: None,
         temp_tables: HashMap::new(),
         temp_prefix: crate::sqlcompat::temp_table_prefix(
@@ -732,6 +736,9 @@ impl Env for Session {
     }
     fn declared_columns(&self, table: &str) -> Option<&HashMap<String, String>> {
         self.names.get(table)
+    }
+    fn mysql_columns_view(&self) -> Option<&str> {
+        self.columns_view.as_deref()
     }
     fn mode(&self) -> Mode {
         Mode::from_sql_mode(
@@ -1761,6 +1768,7 @@ impl Session {
             Action::Data => {
                 self.load_on_update(&tokens).await;
                 self.load_names(&tokens).await;
+                self.load_columns_view(&tokens).await;
                 let translated = translate::translate(sql, tokens, self, false);
                 match translated {
                     Ok(mut forward) => {
@@ -2828,6 +2836,115 @@ impl Session {
             .fetch(&sql)
             .await
             .map_err(|e| results::error_from_engine(&e))?;
+        Ok(described_from(&schema, rows))
+    }
+
+    /// MySQL's `information_schema.columns`, as a derived table, when the
+    /// statement reads it: SHOW COLUMNS' answers (`described_from`) for
+    /// every table, in MySQL's columns. The engine's view has PostgreSQL's
+    /// (`integer`, `nextval(…)` defaults) and none of COLUMN_TYPE,
+    /// COLUMN_KEY, EXTRA; Doctrine's MySQL schema reader (Nextcloud's
+    /// install) and Liquibase read them.
+    async fn load_columns_view(&mut self, tokens: &[Token]) {
+        self.columns_view = None;
+        let named = |w: &str| tokens.iter().any(|t| t.ident().is_some_and(|i| i.eq_ignore_ascii_case(w)));
+        if !named("information_schema") || !named("columns") {
+            return;
+        }
+        let guard = self.bridge().in_block();
+        if guard {
+            let _ = self.silent("SAVEPOINT rdb_mysql_columns").await;
+        }
+        let read = self
+            .fetch_system(
+                "SELECT table_name, column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, is_nullable \
+                 FROM information_schema.columns ORDER BY table_name, ordinal_position",
+            )
+            .await;
+        if guard {
+            if read.is_err() {
+                let _ = self.silent("ROLLBACK TO SAVEPOINT rdb_mysql_columns").await;
+            }
+            let _ = self.silent("RELEASE SAVEPOINT rdb_mysql_columns").await;
+        }
+        let Ok((_, rows)) = read else { return };
+        let database = self.database().clone();
+        let db = self.database_name().to_string();
+        let lit = |v: Option<&str>| v.map_or_else(|| "NULL".to_string(), |v| translate::string_sql(v.as_bytes()));
+        let num = |v: Option<i64>| v.map_or_else(|| "CAST(NULL AS BIGINT)".to_string(), |v| v.to_string());
+        let mut out: Vec<String> = Vec::new();
+        let mut at = 0;
+        while at < rows.len() {
+            let table = rows[at].first().cloned().flatten().unwrap_or_default();
+            let mut end = at;
+            while end < rows.len() && rows[end].first().cloned().flatten().unwrap_or_default() == table {
+                end += 1;
+            }
+            let group: Vec<Vec<Option<String>>> = rows[at..end].iter().map(|r| r[1..].to_vec()).collect();
+            at = end;
+            if table.starts_with("__") || table == crate::auth::ROLE_TABLE {
+                continue;
+            }
+            let Some(view) = database.schema_view(&table) else { continue };
+            let declared = self.names.get(&table);
+            let shown_table = declared.and_then(|d| d.get("")).cloned().unwrap_or_else(|| table.clone());
+            for (k, d) in described_from(view.schema(), group).into_iter().enumerate() {
+                let base = d.mysql_type.split('(').next().unwrap_or(&d.mysql_type).trim().to_string();
+                let inner = d.mysql_type.split_once('(').map(|(_, r)| r.trim_end_matches(')').to_string());
+                let (length, precision, scale) = match (d.text, inner.as_deref()) {
+                    (true, Some(n)) => (n.trim().parse::<i64>().ok(), None, None),
+                    (true, None) => (Some(65535), None, None),
+                    (false, Some(ps)) if base == "decimal" => {
+                        let mut it = ps.split(',').map(|x| x.trim().parse::<i64>().ok());
+                        (None, it.next().flatten(), it.next().flatten())
+                    }
+                    _ => (None, None, None),
+                };
+                let shown = declared.and_then(|m| m.get(&d.name)).cloned().unwrap_or_else(|| d.name.clone());
+                out.push(format!(
+                    "({db}, {db}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 'select,insert,update,references', '', '')",
+                    lit(Some(&shown_table)),
+                    lit(Some(&shown)),
+                    k + 1,
+                    lit(d.default.as_deref()),
+                    lit(Some(if d.nullable { "YES" } else { "NO" })),
+                    lit(Some(&base)),
+                    num(length),
+                    num(length.map(|n| n * 4)),
+                    num(precision),
+                    num(scale),
+                    lit(d.text.then_some("utf8mb4")),
+                    lit(d.text.then_some(d.collation)),
+                    lit(Some(&d.mysql_type)),
+                    lit(Some(&d.key)),
+                    lit(Some(&d.extra)),
+                    db = lit(Some(&db)),
+                ));
+            }
+        }
+        let cols = "table_catalog, table_schema, table_name, column_name, ordinal_position, column_default, is_nullable, \
+                    data_type, character_maximum_length, character_octet_length, numeric_precision, numeric_scale, \
+                    character_set_name, collation_name, column_type, column_key, extra, privileges, column_comment, \
+                    generation_expression";
+        self.columns_view = Some(if out.is_empty() {
+            format!(
+                "(SELECT * FROM (VALUES (CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), \
+                 CAST(NULL AS BIGINT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS BIGINT), \
+                 CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), \
+                 CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), \
+                 CAST(NULL AS TEXT))) AS v({cols}) WHERE 1 = 0)"
+            )
+        } else {
+            format!("(SELECT * FROM (VALUES {}) AS v({cols}))", out.join(", "))
+        });
+    }
+}
+
+/// SHOW COLUMNS' description of a table's columns from the engine's
+/// `information_schema.columns` rows (column_name, data_type,
+/// character_maximum_length, numeric_precision, numeric_scale, is_nullable).
+fn described_from(schema: &crate::core::row::schema::TableSchema, rows: Vec<Vec<Option<String>>>) -> Vec<Described> {
+    {
         let primary: Vec<String> = schema.primary_key.iter().cloned().collect();
         let unique: Vec<String> = schema
             .unique_keys
@@ -2929,8 +3046,11 @@ impl Session {
                 auto,
             });
         }
-        Ok(out)
+        out
     }
+}
+
+impl Session {
 
     fn index_rows(&mut self, table: &str) -> Result<Vec<Vec<Option<String>>>, MyError> {
         index_rows_of(self.database(), table).ok_or_else(|| {
@@ -3172,6 +3292,7 @@ impl Session {
         if matches!(action, Action::Data) {
             self.load_on_update(&tokens).await;
             self.load_names(&tokens).await;
+            self.load_columns_view(&tokens).await;
             // A `*` over a table with declared spellings is spelled out by
             // the translation, which DDL can make stale (a renamed column):
             // translated again at each execute, as MySQL re-prepares.

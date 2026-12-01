@@ -116,6 +116,11 @@ pub(crate) trait Env {
     }
     /// A table's columns declared with another spelling than the engine's
     /// lower-case name ([`NAMES_TABLE`]): engine name → as declared.
+    /// MySQL's `information_schema.columns` as a derived table, when the
+    /// connection built it for this statement.
+    fn mysql_columns_view(&self) -> Option<&str> {
+        None
+    }
     fn declared_columns(&self, _table: &str) -> Option<&std::collections::HashMap<String, String>> {
         None
     }
@@ -1174,6 +1179,30 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             "({}::bigint)",
             cx.env.row_count().to_string()
         ))],
+        // `CHAR(47)`, `CHAR(65, 66 USING utf8mb4)`: each code's character,
+        // joined (Grafana builds every unified-storage key path with it).
+        "CHAR" => {
+            let mut parts = raw_args();
+            if let Some(last) = parts.last_mut() {
+                if let Some(at) = last.iter().position(|t| t.is_word("USING")) {
+                    last.truncate(at);
+                }
+            }
+            if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+                return Err(MyError::syntax("CHAR() needs a character code"));
+            }
+            let mut out = vec![Token::raw("(")];
+            for (k, part) in parts.into_iter().enumerate() {
+                if k > 0 {
+                    out.push(Token::raw("||"));
+                }
+                out.push(Token::raw("chr(("));
+                out.extend(rewrite_expr(part.to_vec(), cx)?);
+                out.push(Token::raw(")::int)"));
+            }
+            out.push(Token::raw(")"));
+            out
+        }
         "LCASE" => call("lower", args(cx)?),
         "UCASE" => call("upper", args(cx)?),
         "LENGTH" | "OCTET_LENGTH" => call("octet_length", args(cx)?),
@@ -2097,6 +2126,20 @@ fn rewrite_insert(
                 if name.eq_ignore_ascii_case(alias)
                     && tokens.get(k + 1).is_some_and(|d| d.is_op("."))
                 {
+                    assignments.push(Token::raw("excluded"));
+                    k += 1;
+                    continue;
+                }
+            }
+            // Another relation's qualifier (`derived.title` after `INSERT …
+            // SELECT * FROM (…) AS derived`, Grafana's folder backfill): the
+            // row the statement would have inserted, which is `excluded`.
+            // Only the target and `excluded` are in scope in the engine's
+            // DO UPDATE ("missing FROM-clause entry for table derived").
+            if let Some(name) = t.ident() {
+                let qualifier = tokens.get(k + 1).is_some_and(|d| d.is_op("."))
+                    && !assignments.last().is_some_and(|p: &Token| p.is_op("."));
+                if qualifier && !name.eq_ignore_ascii_case(&table) && !name.eq_ignore_ascii_case("excluded") {
                     assignments.push(Token::raw("excluded"));
                     k += 1;
                     continue;
@@ -3576,6 +3619,40 @@ pub(crate) fn zero_date_stand_in(text: &[u8]) -> Option<&'static str> {
 pub(crate) const ZERO_DATE_STAND_IN: &str = "0001-01-01 00:00:00";
 pub(crate) const ZERO_DATE_STAND_IN_DATE: &str = "0001-01-01";
 
+/// `db.table` and `db.table.column` naming the current database, as the
+/// names without it: Liquibase qualifies every statement on MySQL, and
+/// `UPDATE keycloak_my.t` / `DELETE FROM keycloak_my.t` were "Table not
+/// found" (the engine knows its tables by name alone). Another database's
+/// name is left as written.
+fn current_database_unqualified(tokens: Vec<Token>, database: &str) -> Vec<Token> {
+    if database.is_empty()
+        || !tokens.windows(3).any(|w| {
+            w[0].ident().is_some_and(|d| d.eq_ignore_ascii_case(database)) && w[1].is_op(".") && w[2].ident().is_some()
+        })
+    {
+        return tokens;
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let qualifier = tokens[i].ident().is_some_and(|d| d.eq_ignore_ascii_case(database))
+            && tokens.get(i + 1).is_some_and(|t| t.is_op("."))
+            && tokens.get(i + 2).is_some_and(|t| t.ident().is_some())
+            && !out.last().is_some_and(|p: &Token| p.is_op("."));
+        if qualifier {
+            // The table keeps the qualifier's spacing: `FROM db.t`.
+            let mut table = tokens[i + 2].clone();
+            table.space = tokens[i].space;
+            out.push(table);
+            i += 3;
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
 /// A unary minus on a number, as one literal: `VALUES (8,-1)` was sent as
 /// `(8, - 1)`, and the engine's VALUES reader took `- 1` as one value
 /// ("invalid input syntax for type bigint: \"- 1\""; Grafana's first insert
@@ -3633,7 +3710,7 @@ fn with_mysql_catalog_views(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
     if !tokens.windows(3).any(|w| {
         named(&w[0], "information_schema")
             && w[1].is_op(".")
-            && ["statistics", "schemata", "keywords", "table_constraints", "key_column_usage"].iter().any(|v| named(&w[2], v))
+            && ["statistics", "schemata", "keywords", "table_constraints", "key_column_usage", "columns"].iter().any(|v| named(&w[2], v))
     }) {
         return tokens;
     }
@@ -3713,6 +3790,7 @@ fn with_mysql_catalog_views(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
                  FROM information_schema.key_column_usage)"
                     .to_string(),
             ),
+            "columns" => env.mysql_columns_view().map(str::to_string),
             "keywords" => {
                 let rows: Vec<String> = crate::core::sql_scan::RESERVED_WORDS.iter().map(|w| format!("({}, 1)", lit(w))).collect();
                 Some(format!("(SELECT * FROM (VALUES {}) AS v(word, reserved))", rows.join(", ")))
@@ -3892,6 +3970,7 @@ pub(crate) fn translate(
     } else {
         tokens
     };
+    let tokens = current_database_unqualified(tokens, env.database_name());
     let tokens = with_mysql_table_columns(tokens);
     let tokens = with_mysql_catalog_views(tokens, env);
     let tokens = signed_numbers(tokens);
@@ -4261,6 +4340,8 @@ mod tests {
             ),
             "SELECT table_name FROM information_schema.tables WHERE table_catalog = 'app'"
         );
+        assert!(tr(&e, "SELECT CONCAT('a', CHAR(47), 'b')").contains("chr(( 47 )::int)"), "{}", tr(&e, "SELECT CONCAT('a', CHAR(47), 'b')"));
+        assert!(tr(&e, "SELECT CAST(x AS CHAR) FROM t").contains("AS text") || !tr(&e, "SELECT CAST(x AS CHAR) FROM t").contains("chr("));
         // A negative number is one literal.
         assert_eq!(tr(&e, "INSERT INTO t (a, b) VALUES (8,-1)"), "INSERT INTO t (a, b) VALUES (8, -1)");
         assert!(tr(&e, "SELECT a -1 FROM t").starts_with("SELECT a - 1 "));

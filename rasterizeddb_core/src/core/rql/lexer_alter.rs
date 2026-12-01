@@ -891,6 +891,10 @@ pub fn parse_column_type(tokens: &[&str]) -> Result<(DbType, usize), String> {
         // types and the explicit bit widths are not Postgres-native; they are
         // kept because the engine has always accepted them.
         "BIGINT" | "INT8" | "INT64" | "BIGSERIAL" | "SERIAL8" => DbType::I64,
+        // An object id, PostgreSQL's unsigned 32-bit integer: held in a
+        // bigint, which every value fits. Liquibase maps a BLOB to it on
+        // PostgreSQL (Keycloak's CLUSTER_EVENT.EVENT_DATA).
+        "OID" => DbType::I64,
         "INT" | "INTEGER" | "INT4" | "INT32" | "SERIAL" | "SERIAL4" => DbType::I32,
         "SMALLINT" | "INT2" | "INT16" | "SMALLSERIAL" | "SERIAL2" => DbType::I16,
         "TINYINT" | "INT1" | "INT8S" => DbType::I8,

@@ -5154,6 +5154,14 @@ fn spell_out_list_or_range(
         let open = after_not.len() - after_not[2..].trim_start().len();
         if matching_paren_at(after_not, open) == Some(after_not.len() - 1) {
             let items = split_row_items(&after_not[open + 1..after_not.len() - 1]);
+            // `IN ()`, a subquery that found nothing: never holds, and `NOT
+            // IN ()` always does, whatever the operand (a NULL one too), as
+            // the column form folds it. Left as written after a lifted
+            // operand (`rtrim(c)` for a `varchar(n)` column) it reached the
+            // plan as `( … = )`, "unexpected factor: RPar".
+            if items.iter().all(|i| i.trim().is_empty()) {
+                return Ok(Some(if negated { CONSTANT_TRUE } else { CONSTANT_FALSE }.to_string()));
+            }
             if !items.is_empty()
                 && !items.iter().any(|item| crate::core::sql_scan::starts_with_keyword(item, "SELECT"))
             {
@@ -9155,4 +9163,5 @@ mod where_shape_multibyte_tests {
         assert_eq!(normalize_where_shapes("a = 'Δ' AND b IN (b / 10, 2)", &schema()), "a = 'Δ' AND (b = b / 10 OR b = 2)");
     }
 }
+
 

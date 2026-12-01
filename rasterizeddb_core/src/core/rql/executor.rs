@@ -19482,7 +19482,12 @@ async fn execute_alter_table_action(
             let table_name = plan.table_name.clone();
             // The FK children whose keys reference the column: their sidecars
             // change with it, so they are held aside with it (one intent).
-            let children = database.fk_children_on(&plan.table_name, Some(&[name.as_str()]));
+            let dropped_by_block = database.block_drops_pending(database.transactions.top_level(tx));
+            let children: Vec<String> = database
+                .fk_children_on(&plan.table_name, Some(&[name.as_str()]))
+                .into_iter()
+                .filter(|c| !dropped_by_block.iter().any(|d| d.eq_ignore_ascii_case(c)))
+                .collect();
             // Every index over the column goes with it, as in PostgreSQL. Left
             // declared, it was built no more ("names a column that no longer
             // exists") yet kept its name: Keycloak's re-created
@@ -19525,6 +19530,7 @@ async fn execute_alter_table_action(
                         &schema,
                         &old.io_schema,
                         &name,
+                        &dropped_by_block,
                     )
                     .await
                 })

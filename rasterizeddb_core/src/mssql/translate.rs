@@ -1084,6 +1084,30 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                     i += 4;
                     continue;
                 }
+                // `db.sys.objects`, `[db].[INFORMATION_SCHEMA].[TABLES]`: the
+                // view in that database, which here is this one (Liquibase,
+                // EF Core and SSMS qualify every catalogue read this way).
+                if let (Some(schema), true, Some(view)) = (
+                    tokens.get(i + 2).and_then(|x| x.ident()),
+                    tokens.get(i + 3).is_some_and(|d| d.is_op(".")),
+                    tokens.get(i + 4).and_then(|x| x.ident()),
+                ) {
+                    if (schema.eq_ignore_ascii_case("sys") || schema.eq_ignore_ascii_case("information_schema"))
+                        && !tokens.get(i + 5).is_some_and(|d| d.is_op("."))
+                    {
+                        if let Some(sql) = catalog_view(schema, view, cx)? {
+                            out.push(Token::raw(sql));
+                            let alias_given = tokens.get(i + 5).is_some_and(|a| {
+                                a.is_word("AS") || (matches!(a.tok, Tok::Word(_) | Tok::Quoted(_)) && !is_clause_word(a))
+                            });
+                            if !alias_given {
+                                out.push(Token::raw(quote_ident(&view.to_lowercase())));
+                            }
+                            i += 5;
+                            continue;
+                        }
+                    }
+                }
                 if tokens.get(i + 2).is_some_and(|d| d.is_op(".")) {
                     // `db..t`
                     i += 3;
@@ -2402,14 +2426,14 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             // both on (Gitea reads the first and turns it on when it is off).
             for (name, id) in database_ids(cx.env) {
                 rows.push(format!(
-                    "({}, {id}, 'Latin1_General_BIN2', 0, 'ONLINE', 160, true, 1, 'ON', 'FULL', 'MULTI_USER', false, false, 0)",
+                    "({}, {id}, 'Latin1_General_BIN2', 0, 'ONLINE', 160, true, 1, 'ON', 'FULL', 'MULTI_USER', false, false, 0, 'DISABLED')",
                     sql_str(&name)
                 ));
             }
             format!(
                 "(SELECT * FROM (VALUES {}) AS v(name, database_id, collation_name, state, state_desc, compatibility_level, \
                  is_read_committed_snapshot_on, snapshot_isolation_state, snapshot_isolation_state_desc, recovery_model_desc, \
-                 user_access_desc, is_auto_close_on, is_read_only, containment))",
+                 user_access_desc, is_auto_close_on, is_read_only, containment, delayed_durability_desc))",
                 rows.join(", ")
             )
         }

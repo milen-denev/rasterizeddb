@@ -1280,3 +1280,74 @@ async fn mysql_named_locks() {
     let got: i64 = sqlx::query_scalar("SELECT GET_LOCK('1667824628', 0)").fetch_one(&mut b).await.unwrap();
     assert_eq!(got, 1);
 }
+
+/// `db.table` naming the current database, as Liquibase writes every
+/// statement on MySQL: UPDATE and DELETE were "Table not found".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_database_qualified_names() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    let db: String = sqlx::query_scalar("SELECT DATABASE()").fetch_one(&mut c).await.unwrap();
+    for sql in [
+        format!("CREATE TABLE {db}.ed_q (id INT PRIMARY KEY, v INT)"),
+        format!("INSERT INTO {db}.ed_q VALUES (1,10),(2,20),(3,30)"),
+        format!("UPDATE {db}.ed_q SET v = 99 WHERE {db}.ed_q.id = 3"),
+        format!("DELETE FROM `{db}`.`ed_q` WHERE id = 1"),
+    ] {
+        c.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let rows: Vec<(i32, i32)> = sqlx::query_as("SELECT id, v FROM ed_q ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows, [(2, 20), (3, 99)]);
+    // CHAR(n, …), as Grafana builds its key paths.
+    let x: String = sqlx::query_scalar("SELECT CONCAT('a', CHAR(47), 'b', CHAR(65,66), CHAR(126 USING utf8mb4))").fetch_one(&mut c).await.unwrap();
+    assert_eq!(x, "a/bAB~");
+}
+
+/// INSERT … SELECT * FROM (…) AS derived ON DUPLICATE KEY UPDATE title =
+/// derived.title (Grafana's folder backfill): the derived row is the row
+/// that would have been inserted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_upsert_from_a_derived_select() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    for sql in [
+        "CREATE TABLE db (id INT PRIMARY KEY, uid VARCHAR(10), org_id INT, is_folder TINYINT, title VARCHAR(20))",
+        "INSERT INTO db VALUES (1,'u1',5,1,'F1'),(2,'u2',5,0,'D2')",
+        "CREATE TABLE fo (id INT AUTO_INCREMENT PRIMARY KEY, uid VARCHAR(10), org_id INT, title VARCHAR(20), UNIQUE KEY (uid, org_id))",
+        "INSERT INTO fo (uid, org_id, title) SELECT * FROM (SELECT uid, org_id, title FROM db WHERE is_folder = 1) AS derived ON DUPLICATE KEY UPDATE title = derived.title",
+        "UPDATE db SET title = 'F1b' WHERE id = 1",
+        "INSERT INTO fo (uid, org_id, title) SELECT * FROM (SELECT uid, org_id, title FROM db WHERE is_folder = 1) AS derived ON DUPLICATE KEY UPDATE title = derived.title",
+    ] {
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let rows: Vec<(String, i32, String)> = sqlx::query_as("SELECT uid, org_id, title FROM fo").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows, [("u1".to_string(), 5, "F1b".to_string())]);
+}
+
+/// information_schema.columns in MySQL's words (Doctrine's MySQL schema
+/// reader, Nextcloud's install): COLUMN_TYPE, COLUMN_KEY, EXTRA, MySQL type
+/// names and unquoted defaults.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_information_schema_columns_in_mysql_terms() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_c (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(20) NOT NULL DEFAULT 'x', amt DECIMAL(10,2), flag TINYINT(1))").await.unwrap();
+    let rows = sqlx::query(
+        "SELECT c.column_name AS field, c.column_type AS type, c.is_nullable AS `null`, c.column_key AS `key`, c.column_default AS `default`, c.extra AS EXTRA, c.data_type \
+         FROM information_schema.COLUMNS c INNER JOIN information_schema.TABLES t ON t.TABLE_NAME = c.TABLE_NAME \
+         WHERE c.TABLE_SCHEMA = DATABASE() AND t.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE' AND c.TABLE_NAME = 'ed_c' ORDER BY ORDINAL_POSITION",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    let got: Vec<(String, String, String, Option<String>, String, String)> = rows
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(3), r.get(4), r.get(5), r.get(6)))
+        .collect();
+    assert_eq!(got[0], ("id".into(), "int".into(), "PRI".into(), None, "auto_increment".into(), "int".into()), "{got:?}");
+    assert_eq!(got[1], ("name".into(), "varchar(20)".into(), "".into(), Some("x".into()), "".into(), "varchar".into()), "{got:?}");
+    assert_eq!(got[2].1, "decimal(10,2)", "{got:?}");
+}

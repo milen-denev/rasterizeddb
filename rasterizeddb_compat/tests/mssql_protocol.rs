@@ -3333,4 +3333,13 @@ async fn tiberius_constraint_views_sysobjects_and_default_object_id() {
     assert!(r[0].is_empty());
     let r = batch(&mut c, "SELECT MAX(default_object_id) FROM sys.columns").await.unwrap();
     assert_eq!(int(&r[0]), [0]);
+    // Three-part names, as Liquibase and SSMS write them.
+    let r = batch(&mut c, "SELECT DB_NAME()").await.unwrap();
+    let db = r[0][0].get::<&str, _>(0).unwrap().to_string();
+    let r = batch(&mut c, &format!("SELECT o.name FROM [{db}].[sys].[all_objects] o WHERE o.type = 'U' ORDER BY o.name")).await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("umbracoChild".to_string()), Some("umbracoNode".to_string())]);
+    let r = batch(&mut c, &format!("SELECT COUNT(*) FROM {db}.INFORMATION_SCHEMA.TABLES")).await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+    let r = batch(&mut c, "SELECT delayed_durability_desc FROM sys.databases WHERE name = DB_NAME()").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("DISABLED".to_string())]);
 }

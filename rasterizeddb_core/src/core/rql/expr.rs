@@ -2869,8 +2869,11 @@ fn in_or_between(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, Str
                 return Err(format!("condition '{}' with IN (SELECT …) is not supported here yet", text));
             }
             let items = crate::core::rql::lexer_ct::split_definitions(inside);
+            // `IN ()` is what a subquery that found nothing leaves: never
+            // true, and `NOT IN ()` always, whatever the operand.
             if items.iter().all(|i| i.trim().is_empty()) {
-                return Err(format!("condition '{}' has an empty IN list", text));
+                let constant = if negated { "1 = 1" } else { "1 = 0" };
+                return Ok(Some(Cond::Cmp(parse_condition(constant, schema)?)));
             }
             let mut parts = Vec::with_capacity(items.len());
             for item in items {

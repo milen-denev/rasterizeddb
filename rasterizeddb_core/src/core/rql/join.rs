@@ -6810,7 +6810,10 @@ fn plan_statement_now(
     {
         let mut allowed: Vec<String> = Vec::new();
         for r in &relations {
-            let alias = (!r.label.eq_ignore_ascii_case(&r.table)).then_some(r.label.as_str());
+            // An alias differing from its table only in case is an alias
+            // (TypeORM names each by its entity: `FROM "role" "Role"`);
+            // dropped, `"Role".slug` matched nothing (42P01).
+            let alias = (r.label != r.table).then_some(r.label.as_str());
             allowed.extend(crate::core::sql_scan::relation_qualifiers(&r.table, alias));
         }
         let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
@@ -6872,6 +6875,20 @@ fn qualify_bare(conjunct: &str, relations: &[RelationRef], schemas: &[SmallVec<[
         let c = bytes[i];
         if c == b'\'' || c == b'"' {
             let end = crate::core::sql_scan::quoted_end(bytes, i, c).min(bytes.len());
+            // A quoted name standing alone (`"file_id" = 96`, Nextcloud's
+            // joins) is qualified as a bare one is, matched exactly. Left
+            // unqualified it was "neither a column nor a value".
+            if c == b'"' && end > i + 1 && (i == 0 || bytes[i - 1] != b'.') && bytes.get(end) != Some(&b'.') {
+                let name = conjunct[i + 1..end - 1].replace("\"\"", "\"");
+                let owners: Vec<usize> = (0..relations.len())
+                    .filter(|&r| schemas[r].iter().any(|f| !f.is_deleted && f.name == name))
+                    .collect();
+                if owners.len() == 1 && !follows_as(&conjunct[..i]) {
+                    out.push_str(&format!("{}.{}", relations[owners[0]].label, &conjunct[i..end]));
+                    i = end;
+                    continue;
+                }
+            }
             out.push_str(&conjunct[i..end]);
             i = end.max(i + 1);
             continue;
