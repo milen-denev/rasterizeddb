@@ -6444,6 +6444,15 @@ pub(super) async fn copy_files_between(
     // copied, not once per file.
     let _definition = to.hold_definition();
     for suffix in suffixes {
+        // A file that is not there is not opened: opening creates it, and
+        // an empty `_crc.db` left behind turns row checksums on for a table
+        // that never had them (`row_checksums::attach`), whose entries then
+        // go out through a handle the next discard fences.
+        if let Some(dir) = from.get_location() {
+            if !std::path::Path::new(&dir).join(format!("{}{}", old_name, suffix)).exists() {
+                continue;
+            }
+        }
         let source = from.create_new(format!("{}{}", old_name, suffix)).await;
         let len = source.get_len().await;
         if len == 0 {
