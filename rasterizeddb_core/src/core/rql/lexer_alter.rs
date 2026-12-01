@@ -1078,6 +1078,54 @@ pub fn parse_drop_table(sql: &str) -> Result<(String, bool), String> {
 /// the rows already there in order (as PostgreSQL does) and every later one.
 /// `None` for any other statement, and for an action list (one ALTER, one
 /// action). The refusal in the ALTER parser stays for what this does not take.
+/// `ALTER TABLE t ADD [CONSTRAINT c] {PRIMARY KEY | UNIQUE} USING INDEX i`
+/// (n8n, pg_dump): the table, the constraint's name (the index's when none
+/// is written), its kind (`PRIMARY KEY` or `UNIQUE`) and the index. `None`
+/// for any other statement.
+pub fn using_index_constraint(sql: &str) -> Option<(String, String, &'static str, String)> {
+    let words: Vec<&str> = sql.trim().trim_end_matches(';').split_whitespace().collect();
+    let is = |i: usize, w: &str| words.get(i).is_some_and(|x| x.eq_ignore_ascii_case(w));
+    if !(is(0, "ALTER") && is(1, "TABLE")) {
+        return None;
+    }
+    let mut i = 2;
+    if is(i, "ONLY") {
+        i += 1;
+    }
+    if is(i, "IF") && is(i + 1, "EXISTS") {
+        i += 2;
+    }
+    let unquote = |w: &str| -> String {
+        let last = w.rsplit('.').next().unwrap_or(w);
+        if last.starts_with('"') { last.trim_matches('"').to_string() } else { last.to_ascii_lowercase() }
+    };
+    let table = unquote(words.get(i)?);
+    i += 1;
+    if !is(i, "ADD") {
+        return None;
+    }
+    i += 1;
+    let mut name = None;
+    if is(i, "CONSTRAINT") {
+        name = Some(unquote(words.get(i + 1)?));
+        i += 2;
+    }
+    let kind = if is(i, "PRIMARY") && is(i + 1, "KEY") {
+        i += 2;
+        "PRIMARY KEY"
+    } else if is(i, "UNIQUE") {
+        i += 1;
+        "UNIQUE"
+    } else {
+        return None;
+    };
+    if !(is(i, "USING") && is(i + 1, "INDEX")) {
+        return None;
+    }
+    let index = unquote(words.get(i + 2)?);
+    Some((table, name.unwrap_or_else(|| index.clone()), kind, index))
+}
+
 pub fn serial_add_column(sql: &str) -> Option<(String, String)> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
     let words: Vec<&str> = trimmed.split_whitespace().collect();

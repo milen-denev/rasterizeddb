@@ -9687,6 +9687,36 @@ where
         }
         return send_command_complete(stream, "ALTER TABLE").await;
     }
+    // `ADD CONSTRAINT c PRIMARY KEY USING INDEX i` (n8n, pg_dump): the
+    // constraint over the unique index's columns, the index it supersedes
+    // dropped first, both as the block's own DDL.
+    if let Some((table, name, kind, index)) = crate::core::rql::lexer_alter::using_index_constraint(stmt) {
+        let columns = database.schema_view(&table).and_then(|view| {
+            view.schema()
+                .unique_keys
+                .iter()
+                .find(|k| !k.is_deleted && k.from_index && k.name.eq_ignore_ascii_case(&index))
+                .map(|k| {
+                    k.columns
+                        .iter()
+                        .map(|c| crate::core::rql::collation::companion_of(c).map_or_else(|| c.clone(), |(base, _)| base.to_string()))
+                        .collect::<Vec<_>>()
+                })
+        });
+        let Some(columns) = columns else {
+            return fail_statement(state, stream, "42704", &format!("index \"{index}\" does not exist")).await;
+        };
+        let quote = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+        let cols = columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
+        let add = format!("ALTER TABLE {} ADD CONSTRAINT {} {kind} ({cols})", quote(&table), quote(&name));
+        for sql in [format!("DROP INDEX {}", quote(&index)), add] {
+            if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, &sql)).await? {
+                let code = sqlstate_for(&message);
+                return fail_statement(state, stream, code, &message).await;
+            }
+        }
+        return send_command_complete(stream, "ALTER TABLE").await;
+    }
     // `DO $$ … $$`: a PL/pgSQL block run once (`trigger_exec::run_do`).
     if let Some(parsed) = trigger_exec::parse_do(stmt) {
         let outcome = match parsed {

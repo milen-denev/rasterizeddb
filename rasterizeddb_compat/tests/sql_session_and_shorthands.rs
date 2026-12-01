@@ -980,3 +980,24 @@ async fn a_from_that_is_a_parenthesised_join() {
         ["1|100|7", "2|200|NULL", "3|NULL|9"]
     );
 }
+
+/// n8n and pg_dump: a constraint made from a unique index already there.
+/// It was refused with a misleading message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_constraint_using_an_index() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ui (id int NOT NULL, a int, b int); INSERT INTO ui VALUES (1, 1, 1), (2, 1, 2)").await;
+    rows(&c, "CREATE UNIQUE INDEX \"PK_ui\" ON ui (id)").await;
+    rows(&c, "ALTER TABLE ui ADD CONSTRAINT \"PK_ui\" PRIMARY KEY USING INDEX \"PK_ui\"").await;
+    rows(&c, "CREATE UNIQUE INDEX ui_ab ON ui (a, b)").await;
+    rows(&c, "ALTER TABLE ui ADD CONSTRAINT ui_ab UNIQUE USING INDEX ui_ab").await;
+    assert_eq!(
+        rows(&c, "SELECT conname, contype FROM pg_constraint WHERE conrelid = 'ui'::regclass ORDER BY 1").await,
+        ["PK_ui|p", "ui_ab|u"]
+    );
+    assert!(c.simple_query("INSERT INTO ui VALUES (1, 9, 9)").await.is_err(), "the key refuses a duplicate id");
+    assert!(c.simple_query("INSERT INTO ui VALUES (3, 1, 2)").await.is_err(), "and a duplicate (a, b)");
+    let e = c.simple_query("ALTER TABLE ui ADD CONSTRAINT x UNIQUE USING INDEX nope").await.expect_err("no index");
+    assert_eq!(e.code().map(|s| s.code()), Some("42704"));
+}
