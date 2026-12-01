@@ -14,9 +14,12 @@ Rules:
 - Except a **required** setting: one the profile cannot keep its promise
   without (synchronous commit under `mission-critical`). A flag that
   contradicts it refuses to start, with a message saying which.
-- Profiles combine with commas. Two that set the same flag to different values
+- Profiles combine with commas. Two limits on the same thing (a timeout)
+  combine to the stricter one: `hosted,mission-critical` runs with a 30 s
+  statement timeout. Otherwise two that set the same flag to different values
   refuse to start together (`mission-critical,throughput` disagree on
-  synchronous commit; `analytics,hosted` on the statement timeout).
+  synchronous commit; `analytics,hosted` on whether statements have a limit
+  at all).
 - The server prints one line at start naming the profiles and every setting
   they filled.
 
@@ -35,7 +38,7 @@ What each sets, exactly (`--list-profiles`):
 mission-critical   --synchronous-commit on (required), --wal-truncate-damaged off (required),
                    --replication-strict on, --statement-timeout-ms 30000,
                    --idle-in-transaction-session-timeout 60000, --log-level warn,
-                   --s3-verify-hours 24
+                   --data-checksums on, --s3-verify-hours 24
 high-availability  --replication-mode majority (quorum of half the peers, rounded up),
                    --replication-strict on, --replication-ack-timeout-ms 2000,
                    --synchronous-commit on (required)

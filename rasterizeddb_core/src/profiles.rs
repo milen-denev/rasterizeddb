@@ -65,6 +65,7 @@ pub const PROFILES: &[Profile] = &[
             s("statement-timeout-ms", "30000", "a runaway statement fails instead of holding locks and memory"),
             s("idle-in-transaction-session-timeout", "60000", "an abandoned transaction does not hold its locks for ever"),
             s("log-level", "warn", "warnings reach the log"),
+            s("data-checksums", "on", "new tables keep a CRC of every row, so damage on disk is found by rdb_verify and VERIFY BACKUP"),
             s("s3-verify-hours", "24", "the backup is restored and read back every day (with S3 backups)"),
         ],
     },
@@ -158,6 +159,17 @@ pub fn combine(names: &[&str]) -> Result<Vec<(&'static Profile, Setting)>, Strin
         };
         for setting in profile.settings {
             match out.iter_mut().find(|(_, s)| s.flag == setting.flag) {
+                // Two limits on the same thing: the stricter one serves both
+                // profiles. "No limit" (0) against a limit is a real
+                // disagreement.
+                Some((_, existing))
+                    if setting.flag.contains("timeout")
+                        && existing.value != setting.value
+                        && stricter(existing.value, setting.value).is_some() =>
+                {
+                    existing.value = stricter(existing.value, setting.value).unwrap_or(existing.value);
+                    existing.hard |= setting.hard;
+                }
                 Some((other, existing)) if existing.value != setting.value => {
                     return Err(format!(
                         "profiles {} and {} disagree on --{} ({} vs {})",
@@ -170,6 +182,12 @@ pub fn combine(names: &[&str]) -> Result<Vec<(&'static Profile, Setting)>, Strin
         }
     }
     Ok(out)
+}
+
+/// The smaller of two non-zero limits; `None` when either is 0 (none).
+fn stricter(a: &'static str, b: &'static str) -> Option<&'static str> {
+    let (x, y) = (a.parse::<u64>().ok()?, b.parse::<u64>().ok()?);
+    (x != 0 && y != 0).then_some(if x <= y { a } else { b })
 }
 
 /// The profiles this server started with, for `SHOW PROFILES`.
@@ -244,6 +262,8 @@ mod tests {
         let merged = combine(&["hosted", "mission-critical"]).unwrap();
         let sc: Vec<_> = merged.iter().filter(|(_, s)| s.flag == "synchronous-commit").collect();
         assert_eq!(sc.len(), 1, "a flag set by both appears once");
+        let timeout = merged.iter().find(|(_, s)| s.flag == "statement-timeout-ms").unwrap();
+        assert_eq!(timeout.1.value, "30000", "two limits combine to the stricter");
         let err = combine(&["mission-critical", "throughput"]).unwrap_err();
         assert!(err.contains("synchronous-commit"), "{err}");
         let err = combine(&["analytics", "hosted"]).unwrap_err();
