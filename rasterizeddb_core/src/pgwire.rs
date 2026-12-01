@@ -5739,6 +5739,8 @@ pub(crate) async fn describe_query(
     let stmt = typed_literals.as_deref().unwrap_or(stmt);
     let quantified = crate::core::sql_scan::quantified_subqueries(stmt).ok().flatten();
     let stmt = quantified.as_deref().unwrap_or(stmt);
+    let unwrapped = crate::core::rql::nested_join::unwrap_leading_group(stmt);
+    let stmt = unwrapped.as_deref().unwrap_or(stmt);
     let join_using = match crate::core::rql::join_using::rewrite_statement(stmt, &|name| relation_column_names(database, name)) {
         Some(Ok(text)) => Some(text),
         _ => None,
@@ -9352,6 +9354,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `JOIN … USING` and `NATURAL JOIN` as the ON joins they mean, with their
     // merged columns (`core::rql::join_using`). First: every join pass below
     // reads ON conditions.
+    // `FROM (a JOIN b USING (id)) JOIN c …`: the join without its leading
+    // parentheses (`core::rql::nested_join::unwrap_leading_group`).
+    let unwrapped = crate::core::rql::nested_join::unwrap_leading_group(&stmt);
+    take(&mut stmt, unwrapped);
     match crate::core::rql::join_using::rewrite_statement(&stmt, &|name| relation_column_names(database, name)) {
         Some(Ok(text)) => take(&mut stmt, Some(text)),
         Some(Err(refusal)) => return Err(refusal),

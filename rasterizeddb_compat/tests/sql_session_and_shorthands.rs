@@ -677,6 +677,11 @@ async fn a_scalar_subquery_in_a_join_condition() {
         rows(&c, "SELECT u.login FROM uu AS u JOIN ua ON ua.id = (SELECT id FROM ua WHERE ua.user_id = u.id ORDER BY ua.created DESC LIMIT 1) WHERE u.id < 3 ORDER BY u.login").await,
         ["a", "b"]
     );
+    // As Grafana sends it: the subquery on its own lines after the `(`.
+    assert_eq!(
+        rows(&c, "SELECT u.login FROM uu AS u LEFT JOIN ua ON ua.id=(\n\t\tSELECT id FROM ua\n\t\t\tWHERE ua.user_id = u.id\n\t\t\tORDER BY ua.created DESC  LIMIT 1) WHERE u.id = 1").await,
+        ["a"]
+    );
 }
 
 /// xorm's column query (Gitea's start), prepared: a join whose ON holds
@@ -958,4 +963,20 @@ async fn a_bare_alias_after_an_expression() {
     assert_eq!(rows(&c, "select 1 > 0 x").await, ["t"]);
     let st = c.prepare("select id, v + 1 n from la where id = $1").await.unwrap();
     assert_eq!(st.columns().iter().map(|c| c.name()).collect::<Vec<_>>(), ["id", "n"]);
+}
+
+/// A FROM that is wholly a parenthesised join (Hibernate, SQLAlchemy). It
+/// was `relation "" does not exist`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_from_that_is_a_parenthesised_join() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE pa (id int, x int); CREATE TABLE pb (id int, y int); CREATE TABLE pc (id int, z int)").await;
+    rows(&c, "INSERT INTO pa VALUES (1, 10), (2, 20), (3, 30); INSERT INTO pb VALUES (1, 100), (2, 200); INSERT INTO pc VALUES (1, 7), (3, 9)").await;
+    assert_eq!(rows(&c, "select count(*) from (pa join pb on pa.id = pb.id)").await, ["2"]);
+    assert_eq!(rows(&c, "select * from ((pa join pb using (id)) join pc using (id))").await, ["1|10|100|7"]);
+    assert_eq!(
+        rows(&c, "select pa.id, pb.y, pc.z from (pa left join pb on pa.id = pb.id) left join pc on pc.id = pa.id order by 1").await,
+        ["1|100|7", "2|200|NULL", "3|NULL|9"]
+    );
 }

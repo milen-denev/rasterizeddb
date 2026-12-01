@@ -33,6 +33,58 @@ const JOIN_WORDS: &[&str] = &["LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS"
 
 /// The rewritten statement, or `None` when it has no nested join to rewrite.
 pub(crate) fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+    match unwrap_leading_group(sql) {
+        Some(unwrapped) => Some(nested(&unwrapped, columns_of).unwrap_or(unwrapped)),
+        None => nested(sql, columns_of),
+    }
+    // (`unwrap_leading_group` also runs before `join_using`, so a USING
+    // inside the group is read as a flat one's.)
+}
+
+/// A join source that starts with a parenthesised join, `FROM (a JOIN b ON
+/// …) JOIN c …` or the whole `FROM ((a JOIN b USING (id)) JOIN c USING (id))`:
+/// joins group from the left, so it is the same join without those
+/// parentheses (Hibernate and SQLAlchemy write them). It was `relation ""
+/// does not exist`. `None` when the source starts otherwise.
+pub(crate) fn unwrap_leading_group(sql: &str) -> Option<String> {
+    if !sql.to_ascii_uppercase().contains("JOIN") {
+        return None;
+    }
+    let trimmed = sql.trim().trim_end_matches(';').trim_end();
+    if crate::core::rql::cte::has_with_clause(trimmed) || !starts_with_word(trimmed, "SELECT") {
+        return None;
+    }
+    let select_at = trimmed.len() - trimmed.trim_start().len() + "SELECT".len();
+    let from_at = find_keyword(trimmed, "FROM", select_at)? + "FROM".len();
+    let mut text = trimmed.to_string();
+    let mut changed = false;
+    for _ in 0..8 {
+        let rest = &text[from_at..];
+        let open = from_at + rest.len() - rest.trim_start().len();
+        if text.as_bytes().get(open) != Some(&b'(') {
+            break;
+        }
+        let close = matching_paren(&text, open)?;
+        let inner = &text[open + 1..close];
+        if starts_with_word(inner.trim_start(), "SELECT") || starts_with_word(inner.trim_start(), "VALUES") || find_keyword(inner, "JOIN", 0).is_none() {
+            break;
+        }
+        // Not when the group has an alias: `(a JOIN b) AS j` names it.
+        let after = text[close + 1..].trim_start();
+        let word: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        let joins_next = ["", "JOIN", "LEFT", "RIGHT", "INNER", "FULL", "CROSS", "NATURAL", "WHERE", "GROUP", "ORDER", "LIMIT", "HAVING", "UNION", "OFFSET", "FOR", "WINDOW"]
+            .iter()
+            .any(|k| word.eq_ignore_ascii_case(k));
+        if word.eq_ignore_ascii_case("AS") || !joins_next || after.starts_with('"') {
+            break;
+        }
+        text = format!("{} {} {}", &text[..open], inner.trim(), &text[close + 1..]);
+        changed = true;
+    }
+    changed.then_some(text)
+}
+
+fn nested(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
     let upper = sql.to_ascii_uppercase();
     if upper.matches("JOIN").count() < 2 {
         return None;
@@ -414,6 +466,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parenthesised, got);
+    }
+
+    #[test]
+    fn a_leading_parenthesised_join_is_the_join() {
+        assert_eq!(
+            unwrap_leading_group("select count(*) from (pa join pb on pa.id = pb.id)").as_deref(),
+            Some("select count(*) from  pa join pb on pa.id = pb.id ")
+        );
+        assert_eq!(
+            unwrap_leading_group("select * from ((pa join pb using (id)) join pc using (id))").as_deref(),
+            Some("select * from   pa join pb using (id)  join pc using (id) ")
+        );
+        assert_eq!(unwrap_leading_group("select * from (select 1) s join t on true"), None);
+        assert_eq!(unwrap_leading_group("select * from (a join b on a.i = b.i) as j"), None);
     }
 
     #[test]
