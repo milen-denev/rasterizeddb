@@ -1465,6 +1465,16 @@ impl TransactionManager {
     }
 
     pub fn commit(&self, tx: TxId) {
+        // An aborted transaction never becomes committed: its versions were
+        // given up (and others may have written over them), and recording a
+        // commit over the abort brought them back beside the rows that
+        // replaced them. A caller that gets here has a bug; the abort stands.
+        if self.status.outcome(tx) == TxOutcome::Aborted {
+            log::error!("transaction {tx} was asked to commit after it aborted; it stays aborted");
+            self.retire_family(tx);
+            self.signal_ended();
+            return;
+        }
         self.status.record(tx, TxOutcome::Committed);
         #[cfg(test)]
         commit_test_hooks::recorded(self, tx);
