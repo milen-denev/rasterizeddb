@@ -1000,6 +1000,14 @@ async fn a_constraint_using_an_index() {
     assert!(c.simple_query("INSERT INTO ui VALUES (3, 1, 2)").await.is_err(), "and a duplicate (a, b)");
     let e = c.simple_query("ALTER TABLE ui ADD CONSTRAINT x UNIQUE USING INDEX nope").await.expect_err("no index");
     assert_eq!(e.code().map(|s| s.code()), Some("42704"));
+    // n8n's form: among other actions, the old key dropped first.
+    rows(&c, r#"CREATE TABLE ed_wt ("workflowId" int NOT NULL, "tagId" int NOT NULL, CONSTRAINT "PK_a60" PRIMARY KEY ("workflowId", "tagId"))"#).await;
+    rows(&c, r#"CREATE UNIQUE INDEX "pk_workflows_tags" ON ed_wt ("workflowId", "tagId")"#).await;
+    let e = c.simple_query(r#"ALTER TABLE ed_wt DROP CONSTRAINT IF EXISTS "PK_a60", ADD CONSTRAINT "x" PRIMARY KEY USING INDEX "nope""#).await.expect_err("no index");
+    assert_eq!(e.code().map(|s| s.code()), Some("42704"));
+    assert_eq!(rows(&c, "SELECT conname FROM pg_constraint WHERE conrelid = 'ed_wt'::regclass AND contype = 'p'").await, ["PK_a60"], "nothing applied");
+    rows(&c, r#"ALTER TABLE ed_wt DROP CONSTRAINT IF EXISTS "PK_a60", ADD CONSTRAINT "pk_workflows_tags" PRIMARY KEY USING INDEX "pk_workflows_tags""#).await;
+    assert_eq!(rows(&c, "SELECT conname FROM pg_constraint WHERE conrelid = 'ed_wt'::regclass AND contype = 'p'").await, ["pk_workflows_tags"]);
 }
 
 /// TypeORM's loadTables (n8n): a computed name cast to regclass and to

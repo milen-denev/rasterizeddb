@@ -9712,27 +9712,33 @@ where
     // `ADD CONSTRAINT c PRIMARY KEY USING INDEX i` (n8n, pg_dump): the
     // constraint over the unique index's columns, the index it supersedes
     // dropped first, both as the block's own DDL.
-    if let Some((table, name, kind, index)) = crate::core::rql::lexer_alter::using_index_constraint(stmt) {
-        let columns = database.schema_view(&table).and_then(|view| {
-            view.schema()
-                .unique_keys
-                .iter()
-                .find(|k| !k.is_deleted && k.from_index && k.name.eq_ignore_ascii_case(&index))
-                .map(|k| {
-                    k.columns
-                        .iter()
-                        .map(|c| crate::core::rql::collation::companion_of(c).map_or_else(|| c.clone(), |(base, _)| base.to_string()))
-                        .collect::<Vec<_>>()
-                })
-        });
-        let Some(columns) = columns else {
-            return fail_statement(state, stream, "42704", &format!("index \"{index}\" does not exist")).await;
-        };
+    if let Some((table, others, constraints)) = crate::core::rql::lexer_alter::using_index_constraint(stmt) {
         let quote = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
-        let cols = columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
-        let add = format!("ALTER TABLE {} ADD CONSTRAINT {} {kind} ({cols})", quote(&table), quote(&name));
-        for sql in [format!("DROP INDEX {}", quote(&index)), add] {
-            if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, &sql)).await? {
+        // Every index named, read before anything runs: a missing one fails
+        // the statement before any of its actions is applied.
+        let mut statements: Vec<String> = others.into_iter().collect();
+        for (name, kind, index) in &constraints {
+            let columns = database.schema_view(&table).and_then(|view| {
+                view.schema()
+                    .unique_keys
+                    .iter()
+                    .find(|k| !k.is_deleted && k.from_index && k.name.eq_ignore_ascii_case(index))
+                    .map(|k| {
+                        k.columns
+                            .iter()
+                            .map(|c| crate::core::rql::collation::companion_of(c).map_or_else(|| c.clone(), |(base, _)| base.to_string()))
+                            .collect::<Vec<_>>()
+                    })
+            });
+            let Some(columns) = columns else {
+                return fail_statement(state, stream, "42704", &format!("index \"{index}\" does not exist")).await;
+            };
+            let cols = columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
+            statements.push(format!("DROP INDEX {}", quote(index)));
+            statements.push(format!("ALTER TABLE {} ADD CONSTRAINT {} {kind} ({cols})", quote(&table), quote(name)));
+        }
+        for sql in &statements {
+            if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, sql)).await? {
                 let code = sqlstate_for(&message);
                 return fail_statement(state, stream, code, &message).await;
             }

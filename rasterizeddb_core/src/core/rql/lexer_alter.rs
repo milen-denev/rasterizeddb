@@ -1079,13 +1079,17 @@ pub fn parse_drop_table(sql: &str) -> Result<(String, bool), String> {
 /// `None` for any other statement, and for an action list (one ALTER, one
 /// action). The refusal in the ALTER parser stays for what this does not take.
 /// `ALTER TABLE t ADD [CONSTRAINT c] {PRIMARY KEY | UNIQUE} USING INDEX i`
-/// (n8n, pg_dump): the table, the constraint's name (the index's when none
-/// is written), its kind (`PRIMARY KEY` or `UNIQUE`) and the index. `None`
-/// for any other statement.
-pub fn using_index_constraint(sql: &str) -> Option<(String, String, &'static str, String)> {
-    let words: Vec<&str> = sql.trim().trim_end_matches(';').split_whitespace().collect();
+/// (n8n, pg_dump), alone or among other actions (`DROP CONSTRAINT IF EXISTS
+/// old, ADD CONSTRAINT new PRIMARY KEY USING INDEX new`): the table, the
+/// statement of the other actions (`ALTER TABLE t …`, when there are any),
+/// and each constraint: its name (the index's when none is written), kind
+/// (`PRIMARY KEY` or `UNIQUE`) and index. `None` when no action is one.
+#[allow(clippy::type_complexity)]
+pub fn using_index_constraint(sql: &str) -> Option<(String, Option<String>, Vec<(String, &'static str, String)>)> {
+    let text = sql.trim().trim_end_matches(';').trim_end();
+    let words: Vec<&str> = text.split_whitespace().collect();
     let is = |i: usize, w: &str| words.get(i).is_some_and(|x| x.eq_ignore_ascii_case(w));
-    if !(is(0, "ALTER") && is(1, "TABLE")) {
+    if !(is(0, "ALTER") && is(1, "TABLE")) || !crate::core::sql_scan::contains_ignore_ascii_case(text, b"USING INDEX") {
         return None;
     }
     let mut i = 2;
@@ -1099,31 +1103,52 @@ pub fn using_index_constraint(sql: &str) -> Option<(String, String, &'static str
         let last = w.rsplit('.').next().unwrap_or(w);
         if last.starts_with('"') { last.trim_matches('"').to_string() } else { last.to_ascii_lowercase() }
     };
-    let table = unquote(words.get(i)?);
-    i += 1;
-    if !is(i, "ADD") {
+    let table_word = *words.get(i)?;
+    let table = unquote(table_word);
+    // The actions: the text after the table's name.
+    let at = text.find(table_word)? + table_word.len();
+    let head = &text[..at];
+    let mut others = Vec::new();
+    let mut constraints = Vec::new();
+    for action in crate::core::rql::join::split_top_level_commas(&text[at..]) {
+        let a: Vec<&str> = action.split_whitespace().collect();
+        let ai = |k: usize, w: &str| a.get(k).is_some_and(|x| x.eq_ignore_ascii_case(w));
+        let mut k = 0;
+        let parsed = (|| {
+            if !ai(k, "ADD") {
+                return None;
+            }
+            k += 1;
+            let mut name = None;
+            if ai(k, "CONSTRAINT") {
+                name = Some(unquote(a.get(k + 1)?));
+                k += 2;
+            }
+            let kind = if ai(k, "PRIMARY") && ai(k + 1, "KEY") {
+                k += 2;
+                "PRIMARY KEY"
+            } else if ai(k, "UNIQUE") {
+                k += 1;
+                "UNIQUE"
+            } else {
+                return None;
+            };
+            if !(ai(k, "USING") && ai(k + 1, "INDEX")) {
+                return None;
+            }
+            let index = unquote(a.get(k + 2)?);
+            Some((name.unwrap_or_else(|| index.clone()), kind, index))
+        })();
+        match parsed {
+            Some(c) => constraints.push(c),
+            None => others.push(action.trim().to_string()),
+        }
+    }
+    if constraints.is_empty() {
         return None;
     }
-    i += 1;
-    let mut name = None;
-    if is(i, "CONSTRAINT") {
-        name = Some(unquote(words.get(i + 1)?));
-        i += 2;
-    }
-    let kind = if is(i, "PRIMARY") && is(i + 1, "KEY") {
-        i += 2;
-        "PRIMARY KEY"
-    } else if is(i, "UNIQUE") {
-        i += 1;
-        "UNIQUE"
-    } else {
-        return None;
-    };
-    if !(is(i, "USING") && is(i + 1, "INDEX")) {
-        return None;
-    }
-    let index = unquote(words.get(i + 2)?);
-    Some((table, name.unwrap_or_else(|| index.clone()), kind, index))
+    let rest = (!others.is_empty()).then(|| format!("{head} {}", others.join(", ")));
+    Some((table, rest, constraints))
 }
 
 pub fn serial_add_column(sql: &str) -> Option<(String, String)> {
