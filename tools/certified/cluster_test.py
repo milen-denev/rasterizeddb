@@ -20,6 +20,9 @@ Scenarios (one cluster per scenario, every server killed when it ends):
                  no 40001, every row on every node.
   restart        a follower restarts and catches up; then the leader is
                  killed, a new one is elected, and writes go on.
+  crash-under-load  writers on every node while a random node is SIGKILLed
+                 and restarted every few seconds: every acknowledged insert
+                 is on every node exactly once, and the nodes agree.
 
 Needs psql, pg_isready and openssl.
 """
@@ -149,6 +152,13 @@ class Session:
             self.p.wait(5)
         except Exception:
             self.p.kill()
+        # A session to a node that died: its pipes are broken, and closing
+        # them at exit only prints noise.
+        for f in (self.p.stdin, self.p.stdout):
+            try:
+                f.close()
+            except Exception:
+                pass
 
 
 class Cluster:
@@ -383,8 +393,89 @@ def restart(c):
         c.same("SELECT count(*), sum(v) FROM r;")
 
 
+def crash_under_load(c, seconds=60, writers_per_node=2):
+    """Writers on every node insert unique rows while a random node is
+    SIGKILLed and restarted every few seconds. Every acknowledged insert
+    must be on every node exactly once; one whose outcome was unknown
+    (08007, or the connection lost) may be there or not; and the nodes
+    must hold the same rows."""
+    a = c.nodes[0]
+    a.sql("CREATE TABLE crash (id BIGINT PRIMARY KEY, node INT NOT NULL, payload TEXT);")
+    c.same("SELECT count(*) FROM crash;")
+    acked, unknown, refused = set(), set(), [0]
+    lock = threading.Lock()
+    stop = time.time() + seconds
+    next_id = [0]
+
+    def writer(node, w):
+        s = None
+        while time.time() < stop:
+            with lock:
+                next_id[0] += 1
+                i = next_id[0]
+            try:
+                if s is None:
+                    if not node.proc or node.proc.poll() is not None:
+                        time.sleep(0.2)
+                        continue
+                    s = node.session()
+                _, e = s.run(f"INSERT INTO crash VALUES ({i}, {node.nid}, 'w{w}-{i}')", timeout=20)
+            except Exception:
+                # The node died under the statement: its outcome is unknown.
+                with lock:
+                    unknown.add(i)
+                try:
+                    s.close()
+                except Exception:
+                    pass
+                s = None
+                time.sleep(0.2)
+                continue
+            with lock:
+                if e is None:
+                    acked.add(i)
+                elif "08007" in e or "57P" in e or "terminat" in e or "connection" in e.lower():
+                    unknown.add(i)
+                else:
+                    refused[0] += 1
+        if s:
+            s.close()
+
+    def chaos():
+        rng = random.Random(7)
+        while time.time() < stop - 5:
+            time.sleep(rng.uniform(3, 6))
+            victim = rng.choice(c.nodes)
+            victim.stop(signal.SIGKILL)
+            time.sleep(rng.uniform(0.5, 2))
+            try:
+                victim.start()
+            except Exception as e:
+                print(f"     restart of node {victim.nid} failed: {e}")
+
+    threads = [threading.Thread(target=writer, args=(n, w)) for n in c.nodes for w in range(writers_per_node)]
+    threads.append(threading.Thread(target=chaos))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(seconds + 120)
+    for n in c.nodes:
+        if not n.proc or n.proc.poll() is not None:
+            n.start()
+    rows = c.same("SELECT id FROM crash ORDER BY id;", timeout=120)
+    present = [int(x) for x in rows.split()]
+    assert len(present) == len(set(present)), "a row appears twice"
+    present = set(present)
+    lost = acked - present
+    assert not lost, f"{len(lost)} acknowledged inserts are missing, e.g. {sorted(lost)[:5]}"
+    extra = present - acked - unknown
+    assert not extra, f"{len(extra)} rows were never acknowledged nor in doubt, e.g. {sorted(extra)[:5]}"
+    print(f"     {len(acked)} acknowledged, {len(unknown)} in doubt ({len(present & unknown)} of them committed), {refused[0]} refused")
+
+
 SCENARIOS = [("converge", converge), ("overlap", overlap), ("no-lost-update", no_lost_update), ("doomed", doomed),
-             ("parent-child", parent_child), ("serial", serial), ("restart", restart)]
+             ("parent-child", parent_child), ("serial", serial), ("restart", restart),
+             ("crash-under-load", crash_under_load)]
 
 
 def main():
@@ -415,7 +506,7 @@ def main():
         finally:
             if c:
                 c.stop()
-            subprocess.run(["pkill", "-KILL", "-f", "--", f"--location {work}/"], capture_output=True)
+            subprocess.run(["pkill", "-KILL", "-f", "--", f"--location {work}/n"], capture_output=True)
         if problem:
             failed += 1
             print(f"FAIL {name} ({time.time() - t:.0f}s): {problem}\n     kept: {work}")

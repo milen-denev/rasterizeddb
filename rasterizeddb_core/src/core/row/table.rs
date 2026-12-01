@@ -2478,6 +2478,17 @@ impl<S: StorageIO> Table<S> {
         if pointer.deleted || creator == TxOutcome::Aborted {
             return None;
         }
+        // "In progress" from a transaction this process is not running is one
+        // that died with an earlier process (a crash leaves its outcome bits
+        // unset): aborted, never in flight. Read as in flight, it held its
+        // unique value for ever, and every later write of the value was
+        // replayed on 40001 without end.
+        if creator == TxOutcome::InProgress
+            && !manager.is_running(pointer.xmin)
+            && !manager.is_running(manager.top_level(pointer.xmin))
+        {
+            return None;
+        }
         if pointer.xmax != NO_TX && !visibility.deleted_by_reader(pointer.xmax) {
             if manager.outcome(pointer.xmax) == TxOutcome::Committed {
                 // Deleted, unless the delete's commit is recorded and not yet
