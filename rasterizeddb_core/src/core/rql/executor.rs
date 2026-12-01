@@ -24494,6 +24494,20 @@ async fn execute_with_need_inner(
             return response;
         }
         QueryPurpose::DropIndex(sql) => {
+            // A partial or expression index accepted without being built
+            // (`declared_indexes`): dropped from its record, whatever path
+            // the statement came by. Qualified (`"public"."IDX_x"`, as TypeORM
+            // writes it) it reached the engine's drops, found no index there,
+            // and answered success with the index still listed.
+            if let Some((names, _)) = crate::core::rql::declared_indexes::parse_drop(sql) {
+                let held = Box::pin(crate::core::rql::declared_indexes::load(&database, Some(tx))).await;
+                if !held.is_empty() && names.iter().all(|n| crate::core::rql::declared_indexes::resolve(&held, n).is_some()) {
+                    return match Box::pin(crate::core::rql::declared_indexes::drop(&database, &names, Some(tx))).await {
+                        Ok(_) => ddl_ok(0),
+                        Err(e) => ddl_error(&e),
+                    };
+                }
+            }
             let response = match Box::pin(execute_drop_index(sql, &database)).await {
                 Some(response) => response,
                 None => match Box::pin(execute_drop_unique_index(sql, &database, tx)).await {

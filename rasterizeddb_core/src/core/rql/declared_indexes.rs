@@ -214,16 +214,28 @@ pub async fn store(database: &Arc<Database>, declared: &Declared, tx: Option<TxI
     Ok(true)
 }
 
+/// The declared index `name` names: by its spelling, else by the one
+/// declared name it matches in any case (a qualified `"public"."IDX_x"`
+/// reaches the drop folded, as the engine's own index drop reads it).
+pub fn resolve<'a>(declared: &'a [Declared], name: &str) -> Option<&'a Declared> {
+    declared.iter().find(|d| d.name == name).or_else(|| {
+        let mut matches = declared.iter().filter(|d| d.name.eq_ignore_ascii_case(name));
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    })
+}
+
 /// Drops the declared indexes among `names`; the names it did not hold.
 pub async fn drop(database: &Arc<Database>, names: &[String], tx: Option<TxId>) -> Result<Vec<String>, String> {
     use crate::auth::quote;
     let declared = load(database, tx).await;
     let mut others = Vec::new();
     for name in names {
-        if declared.iter().any(|d| d.name == *name) {
-            run(database, &format!("DELETE FROM {DECL_TABLE} WHERE name = {}", quote(name)), tx).await?;
-        } else {
-            others.push(name.clone());
+        match resolve(&declared, name) {
+            Some(d) => {
+                run(database, &format!("DELETE FROM {DECL_TABLE} WHERE name = {}", quote(&d.name)), tx).await?;
+            }
+            None => others.push(name.clone()),
         }
     }
     Ok(others)

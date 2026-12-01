@@ -1175,6 +1175,9 @@ async fn partial_and_expression_indexes_are_listed() {
     assert_eq!(rows(&c, "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'ed_p1' AND i.indpred IS NOT NULL").await, ["1"]);
     rows(&c, "DROP INDEX ed_p1").await;
     rows(&c, "DROP INDEX IF EXISTS ed_ex_sub").await;
+    // TypeORM's schema-qualified form, quoted and mixed case.
+    rows(&c, r#"CREATE INDEX "IDX_ed_bj_timeoutAt" ON "ed_bj" ("t") WHERE "status" = 'running'"#).await;
+    rows(&c, r#"DROP INDEX "public"."IDX_ed_bj_timeoutAt""#).await;
     assert_eq!(rows(&c, "SELECT indexname FROM pg_indexes WHERE tablename = 'ed_bj'").await, ["ed_bj_pkey"]);
 }
 
