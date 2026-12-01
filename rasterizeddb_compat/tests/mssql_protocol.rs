@@ -3369,3 +3369,16 @@ async fn tiberius_like_bracket_wildcards() {
     let r = batch(&mut c, "SELECT COUNT(*) FROM posts WHERE t LIKE N'%post 1[123] %'").await.unwrap();
     assert_eq!(int(&r[0]), [2]);
 }
+
+/// Gitea's collation check: `sys.fn_helpcollations()` and the case-sensitive
+/// ones by a bracket pattern. It was "Invalid object name".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_fn_helpcollations() {
+    let s = start();
+    let mut c = connect(&s).await;
+    let r = batch(&mut c, "SELECT name FROM sys.fn_helpcollations() WHERE name LIKE '%[_]CS[_]AS%' ORDER BY name").await.unwrap();
+    let names: Vec<&str> = r[0].iter().map(|row| row.get::<&str, _>(0).unwrap()).collect();
+    assert_eq!(names, ["Latin1_General_100_CS_AS_SC_UTF8", "Latin1_General_CS_AS", "SQL_Latin1_General_CP1_CS_AS"]);
+    let r = batch(&mut c, "SELECT COUNT(*) FROM sys.fn_helpcollations() AS h WHERE h.name = 'Latin1_General_BIN2'").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+}

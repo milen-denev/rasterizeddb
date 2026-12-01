@@ -1114,6 +1114,25 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                     i += 3;
                     continue;
                 }
+                // `sys.fn_helpcollations()`: the collations, a table-valued
+                // function (Gitea checks for a case-sensitive one).
+                if name.eq_ignore_ascii_case("sys")
+                    && tokens.get(i + 2).and_then(|x| x.ident()).is_some_and(|v| v.eq_ignore_ascii_case("fn_helpcollations"))
+                    && tokens.get(i + 3).is_some_and(|p| p.is_op("("))
+                    && tokens.get(i + 4).is_some_and(|p| p.is_op(")"))
+                {
+                    if let Some(sql) = catalog_view("sys", "fn_helpcollations", cx)? {
+                        out.push(Token::raw(sql));
+                        let alias_given = tokens.get(i + 5).is_some_and(|a| {
+                            a.is_word("AS") || (matches!(a.tok, Tok::Word(_) | Tok::Quoted(_)) && !is_clause_word(a))
+                        });
+                        if !alias_given {
+                            out.push(Token::raw(quote_ident("fn_helpcollations")));
+                        }
+                        i += 5;
+                        continue;
+                    }
+                }
                 // sys.tables, INFORMATION_SCHEMA.COLUMNS: views of the
                 // catalogue.
                 if let Some(view) = tokens.get(i + 2).and_then(|x| x.ident()) {
@@ -2439,6 +2458,20 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             let cols = ["object_id", "definition", "uses_ansi_nulls", "uses_quoted_identifier", "is_schema_bound"];
             let rows = cx.env.routines().iter().map(|(n, d)| format!("({}, {}, true, true, false)", object_id(n), sql_str(d))).collect();
             values(rows, &cols, empty(&cols))
+        }
+        ("sys", "fn_helpcollations") => {
+            const COLLATIONS: &[(&str, &str)] = &[
+                ("Latin1_General_BIN2", "Latin1-General, binary code point comparison sort"),
+                ("Latin1_General_CI_AS", "Latin1-General, case-insensitive, accent-sensitive"),
+                ("Latin1_General_CS_AS", "Latin1-General, case-sensitive, accent-sensitive"),
+                ("Latin1_General_CI_AI", "Latin1-General, case-insensitive, accent-insensitive"),
+                ("Latin1_General_100_CI_AS_SC_UTF8", "Latin1-General-100, case-insensitive, accent-sensitive, UTF-8"),
+                ("Latin1_General_100_CS_AS_SC_UTF8", "Latin1-General-100, case-sensitive, accent-sensitive, UTF-8"),
+                ("SQL_Latin1_General_CP1_CI_AS", "Latin1-General, case-insensitive, accent-sensitive, SQL Server Sort Order 52"),
+                ("SQL_Latin1_General_CP1_CS_AS", "Latin1-General, case-sensitive, accent-sensitive, SQL Server Sort Order 51"),
+            ];
+            let rows: Vec<String> = COLLATIONS.iter().map(|(n, d)| format!("({}, {})", sql_str(n), sql_str(d))).collect();
+            format!("(SELECT * FROM (VALUES {}) AS v(name, description))", rows.join(", "))
         }
         ("sys", "views") | ("sys", "triggers") | ("sys", "sequences") | ("sys", "synonyms") => {
             empty(&["name", "object_id", "schema_id", "type", "type_desc"])
