@@ -5919,6 +5919,7 @@ pub(crate) async fn describe_query(
                 break;
             };
             rewritten = format!("{}{} {}{}", &rewritten[..start], alias, alias, &rewritten[end..]);
+            let columns = with_collation_companions(database, &inner, columns);
             relations.push((alias, scratch_fields(&columns)));
         }
         if !relations.is_empty() {
@@ -5938,6 +5939,35 @@ pub(crate) async fn describe_query(
         Some((fields, is_select)) => Ok(Some((widen_union_fields(database, stmt, &[], fields).await?, is_select))),
         None => Ok(None),
     }
+}
+
+/// `columns` (a derived table's, described) with the hidden collation
+/// companion (`__cia_name`) of each that is a case-insensitive column of a
+/// table `inner` reads, as the materialised derived table carries it. Left
+/// out, a join of such a column to the derived table's could not tell which
+/// collation to use, and the prepared statement was described as no columns
+/// (Grafana's alert rule delete on MySQL: 0 columns, then "busy buffer").
+fn with_collation_companions(database: &Arc<Database>, inner: &str, mut columns: Vec<(String, DbType)>) -> Vec<(String, DbType)> {
+    let lower = inner.to_ascii_lowercase();
+    let tables: Vec<String> = database.table_names().into_iter().filter(|t| lower.contains(&t.to_ascii_lowercase())).collect();
+    let mut extra = Vec::new();
+    for (name, _) in &columns {
+        for table in &tables {
+            let Some(view) = database.schema_view(table) else { continue };
+            let companion = view.schema().fields.iter().find(|f| {
+                !f.is_deleted
+                    && crate::core::rql::collation::companion_of(&f.name).is_some_and(|(base, _)| base.eq_ignore_ascii_case(name))
+            });
+            if let Some(f) = companion {
+                if !extra.iter().any(|(n, _): &(String, DbType)| n == &f.name) {
+                    extra.push((f.name.clone(), f.db_type.clone()));
+                }
+                break;
+            }
+        }
+    }
+    columns.extend(extra);
+    columns
 }
 
 /// `text` with each derived table in it described and named as a relation, then
@@ -5970,6 +6000,7 @@ async fn describe_over_derived(
             return Ok(None);
         };
         rewritten = format!("{}{} {}{}", &rewritten[..start], alias, alias, &rewritten[end..]);
+        let columns = with_collation_companions(database, &inner, columns);
         all.push((alias, scratch_fields(&columns)));
         found = true;
     }
@@ -6100,6 +6131,7 @@ fn derived_relations<'a>(
             let name = format!("__param_derived_{budget}");
             let inner = derived_relations(database, inner, relations, found, budget).await;
             if let Ok(Some((columns, _))) = Box::pin(describe_resolved(database, &inner, relations)).await {
+                let columns = with_collation_companions(database, &inner, columns);
                 let fields = scratch_fields(&columns);
                 add_scratch(found, &alias, &fields);
                 relations.push((name.clone(), fields));
