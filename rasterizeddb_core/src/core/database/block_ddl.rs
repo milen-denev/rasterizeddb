@@ -982,8 +982,51 @@ impl Database {
 
     /// Undoes `steps`, newest first; returns those that failed, oldest first.
     async fn undo_steps(&self, root: TxId, steps: Vec<Step>) -> Vec<Step> {
+        // A table's files held aside more than once in the block, with no
+        // other step touching it between: undone in reverse, the earliest
+        // copy is what the table ends as, and each later one was restored
+        // (a reload, its indexes rebuilt) only to be replaced. An n8n
+        // migration block held some tables aside 40 times, and its undo at
+        // open took four minutes. A later copy is discarded instead.
+        fn names(undo: &Undo) -> Vec<&str> {
+            match undo {
+                Undo::Restore { table, stem, .. } => vec![table.as_str(), stem.as_str()],
+                Undo::Drop { table } | Undo::DropAtCommit { table, .. } | Undo::Swapped { table, .. } => vec![table.as_str()],
+                Undo::Renamed { from, to } => vec![from.as_str(), to.as_str()],
+            }
+        }
+        let mut superseded = vec![false; steps.len()];
+        for i in 0..steps.len() {
+            let Undo::Restore { table, set, stem, .. } = &steps[i].undo else { continue };
+            for j in (0..i).rev() {
+                let earlier = &steps[j].undo;
+                if let Undo::Restore { table: t, set: s, stem: st, .. } = earlier
+                    && t == table
+                    && st == stem
+                    && s.tag() == set.tag()
+                {
+                    superseded[i] = true;
+                    break;
+                }
+                if names(earlier).iter().any(|n| *n == table.as_str() || *n == stem.as_str()) {
+                    break;
+                }
+            }
+        }
         let mut failed = Vec::new();
-        for step in steps.into_iter().rev() {
+        for (index, step) in steps.into_iter().enumerate().rev() {
+            if superseded[index] {
+                if let Undo::Restore { copy, .. } = &step.undo {
+                    let seed = self.seed_of(copy).await;
+                    if discard_files_in(&seed, &self.storage, self.location.as_deref(), copy, RENAMED_SUFFIXES).await {
+                        super::pool_forget(&self.storage, copy);
+                    }
+                }
+                if let Some(path) = &step.intent {
+                    let _ = super::rewrite::remove_intent(path);
+                }
+                continue;
+            }
             let done = match &step.undo {
                 Undo::Restore { table, copy, set, stem } => {
                     let (stem_c, copy_c, set_c) = (stem.clone(), copy.clone(), *set);
