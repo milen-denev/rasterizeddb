@@ -324,6 +324,12 @@ async fn what_drivers_and_migrators_ask_at_startup() {
     rows(&c, "CREATE TABLE t1 (id int, active boolean)").await;
     rows(&c, "INSERT INTO t1 VALUES (1, true), (2, false)").await;
     assert_eq!(rows(&c, "SELECT count(*) FROM \"information_schema\".\"tables\" WHERE \"table_name\" = 't1'").await, ["1"]);
+    // Doctrine's schema list (Nextcloud's install), quoted as TypeORM does.
+    assert_eq!(
+        rows(&c, "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT LIKE 'pg\\_%' AND schema_name != 'information_schema'").await,
+        ["public"]
+    );
+    assert_eq!(rows(&c, "SELECT count(*) FROM \"information_schema\".\"schemata\" WHERE \"schema_name\" = 'public'").await, ["1"]);
     // The role table is the engine's own, listed nowhere.
     assert_eq!(rows(&c, "SELECT count(*) FROM information_schema.tables WHERE table_name = 'rdb_roles'").await, ["0"]);
     assert_eq!(rows(&c, "SELECT count(*) FROM pg_class WHERE relname = 'rdb_roles'").await, ["0"]);
@@ -487,4 +493,47 @@ async fn a_table_dropped_in_a_block_is_gone_to_it() {
     assert_eq!(rows(&c, "SELECT count(*) FROM ed_cu").await, ["0"]);
     let e = c.simple_query("ALTER TABLE ed_we DROP CONSTRAINT \"PK_edwe1\"").await.unwrap_err();
     assert_eq!(e.as_db_error().map(|d| d.code().code()), Some("2BP01"), "{e:?}");
+}
+
+/// Nextcloud's insert-if-not-exists: `INSERT … SELECT 'a', 'b' FROM t WHERE …
+/// HAVING count(*) = 0`, the filtered table as one group.
+#[tokio::test(flavor = "multi_thread")]
+async fn having_without_group_by_is_one_group() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_m (app varchar(255), version varchar(255), PRIMARY KEY (app, version))").await;
+    assert_eq!(rows(&c, "SELECT 'core', 'v1' FROM ed_m WHERE app = 'core' AND version = 'v1' HAVING count(*) = 0").await, ["core|v1"]);
+    let insert = "insert INTO \"ed_m\" (\"app\",\"version\") SELECT 'core', 'v1' FROM \"ed_m\" WHERE \"app\" = 'core' AND \"version\" = 'v1' HAVING count(*) = 0";
+    rows(&c, insert).await;
+    rows(&c, insert).await;
+    assert_eq!(rows(&c, "SELECT app, version FROM ed_m").await, ["core|v1"]);
+    assert!(rows(&c, "SELECT 'core', 'v1' FROM ed_m WHERE app = 'core' HAVING count(*) = 0").await.is_empty());
+}
+
+/// Advisory locks: Grafana's `pg_try_advisory_lock` / `pg_advisory_unlock`,
+/// n8n's `pg_advisory_xact_lock($1, $2)` in a block, across two sessions.
+#[tokio::test(flavor = "multi_thread")]
+async fn advisory_locks_across_sessions() {
+    let server = TestServer::start().await.expect("server");
+    let a = connect(&server).await;
+    let b = connect(&server).await;
+    assert_eq!(rows(&a, "SELECT pg_try_advisory_lock(12345)").await, ["t"]);
+    assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(12345)").await, ["f"]);
+    assert_eq!(rows(&b, "SELECT pg_advisory_unlock(12345)").await, ["f"]);
+    assert_eq!(rows(&a, "SELECT pg_advisory_unlock(12345)").await, ["t"]);
+    assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(12345)").await, ["t"]);
+    // Bound, over the extended protocol, as Grafana and n8n send them (their
+    // drivers send the keys as text).
+    let got: bool = a.query_one("SELECT pg_try_advisory_lock($1)", &[&"12345"]).await.unwrap().get(0);
+    assert!(!got);
+    drop(b);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let got: bool = a.query_one("SELECT pg_try_advisory_lock($1)", &[&"12345"]).await.unwrap().get(0);
+    assert!(got, "a session's locks go with it");
+    let c = connect(&server).await;
+    rows(&a, "BEGIN").await;
+    a.execute("SELECT pg_advisory_xact_lock($1, $2)", &[&"1005", &"349025233"]).await.unwrap();
+    assert_eq!(rows(&c, "SELECT pg_try_advisory_xact_lock(1005, 349025233)").await, ["f"]);
+    rows(&a, "COMMIT").await;
+    assert_eq!(rows(&c, "SELECT pg_try_advisory_lock(1005, 349025233)").await, ["t"]);
 }

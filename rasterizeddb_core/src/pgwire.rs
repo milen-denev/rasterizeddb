@@ -50,6 +50,7 @@ pub(crate) mod notify;
 mod explain;
 mod temp_tables;
 mod session_values;
+mod advisory;
 mod pg_dump;
 mod sql_prepare;
 mod privilege_statements;
@@ -3348,6 +3349,9 @@ struct SessionState {
     /// The channels this session listens on and its notifications' queue
     /// (`notify`), from its first `LISTEN`.
     listener: Option<notify::Listener>,
+    /// The advisory locks this session holds (`advisory`), let go when it
+    /// ends.
+    advisory: advisory::Held,
     /// The process id the session was given in `BackendKeyData`, which a
     /// notification it raises carries.
     backend_pid: i32,
@@ -3751,6 +3755,7 @@ impl SessionState {
             error_text: String::new(),
             error_base: Some(0),
             listener: None,
+            advisory: advisory::Held::new(),
             backend_pid: 0,
             shape_change: ShapeChangeMode::default(),
             stale_plan: false,
@@ -3808,6 +3813,8 @@ impl SessionState {
     /// opposite of what `LOCAL` asked for, and for `synchronous_commit` that
     /// means silently running later transactions at a durability nobody chose.
     fn end_block_settings(&mut self, t: &SessionTransaction) {
+        // The block's `pg_advisory_xact_lock`s go with it.
+        self.advisory.end_block();
         if let Some(previous) = t.local_synchronous_commit {
             self.synchronous_commit = previous;
         }
@@ -5568,6 +5575,11 @@ pub(crate) async fn describe_query(
     let stmt = query.trim();
     if stmt.is_empty() {
         return Ok(None);
+    }
+    // An advisory lock call, as the constant it answers (`advisory::shape`):
+    // described, it takes nothing.
+    if let Some(answer) = advisory::shape(stmt) {
+        return Box::pin(describe_query(database, &answer)).await;
     }
     // The text-only passes `rewrite_statement_text` opens with, so what is
     // described is the statement that runs: a statement laid out over lines,
@@ -9204,6 +9216,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Cow::Owned(text) = crate::core::sql_scan::source_query_parentheses(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `SELECT 'a', 'b' FROM t WHERE … HAVING count(*) = 0`: the HAVING over
+    // the filtered table as one group (`sql_scan::having_without_group`).
+    if let Some(text) = crate::core::sql_scan::having_without_group(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `doc #>> ARRAY['a', '0']` as the path literal `doc #>> '{a,0}'`
     // (`sql_scan::json_path_arrays`), with bound values already in it.
     if let Cow::Owned(text) = crate::core::sql_scan::json_path_arrays(&stmt) {
@@ -9570,6 +9587,25 @@ where
                 let code = sqlstate_for(&message);
                 fail_statement(state, stream, code, &message).await
             }
+        };
+    }
+    // `pg_advisory_lock` and its family (`advisory`): taken here, as the
+    // statement runs, and answered as the constant it returns.
+    if let Some(call) = advisory::call(stmt) {
+        let value = match call {
+            Ok(call) => advisory::run(&state.advisory, database.id, call, state.transaction.is_some()).await,
+            Err(e) => Err(e),
+        };
+        return match value {
+            Ok(value) => {
+                let answer = advisory::shape(stmt)
+                    .unwrap_or_default()
+                    .replacen("SELECT TRUE ", &format!("SELECT {value} "), 1)
+                    .replacen("SELECT '' ", &format!("SELECT {value} "), 1)
+                    .replacen("SELECT 1 ", &format!("SELECT {value} "), 1);
+                Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await
+            }
+            Err(message) => fail_statement(state, stream, "42883", &message).await,
         };
     }
     // A table this block has dropped is gone to the block (its drop runs at

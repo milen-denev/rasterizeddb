@@ -84,6 +84,7 @@ const VIEWS: &[&str] = &[
     "role_table_grants",
     "usage_privileges",
     "routine_privileges",
+    "schemata",
 ];
 
 /// The relations built from [`crate::core::rql::catalog_model::Model`].
@@ -236,6 +237,15 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("table_name", STRING),
             ("table_type", STRING),
         ],
+        "schemata" => &[
+            ("catalog_name", STRING),
+            ("schema_name", STRING),
+            ("schema_owner", STRING),
+            ("default_character_set_catalog", STRING),
+            ("default_character_set_schema", STRING),
+            ("default_character_set_name", STRING),
+            ("sql_path", STRING),
+        ],
         "pg_inherits" => &[("inhrelid", I64), ("inhparent", I64), ("inhseqno", I64), ("inhdetachpending", BOOL)],
         // `information_schema.views`: views here are not updatable and take
         // no check option.
@@ -348,7 +358,8 @@ const SCHEMA: &str = "public";
 /// COLUMNS FROM "rdb_roles"` became `SHOW __cat_columns_… FROM "rdb_roles"`,
 /// which returned one empty column and left every client that asks a table for
 /// its columns believing it had none.
-const QUALIFIED_ONLY: [&str; 11] = [
+const QUALIFIED_ONLY: [&str; 12] = [
+    "schemata",
     "columns",
     "tables",
     "views",
@@ -1690,6 +1701,39 @@ async fn build(
         // are omitted rather than filled with plausible constants: a tool that
         // needs one should fail on its absence instead of reading an invented
         // answer.
+        // The schemas this engine has, as PostgreSQL lists them in a new
+        // database (Doctrine lists the schemas before anything else, and
+        // Nextcloud's install stopped there; TypeORM reads it too).
+        "schemata" => {
+            let rows = [
+                ("information_schema", "pg_database_owner"),
+                ("pg_catalog", "pg_database_owner"),
+                ("pg_toast", "pg_database_owner"),
+                ("public", "pg_database_owner"),
+            ]
+            .iter()
+            .map(|(schema, owner)| {
+                format!(
+                    "INSERT INTO {} (catalog_name, schema_name, schema_owner, default_character_set_catalog, \
+                     default_character_set_schema, default_character_set_name, sql_path) \
+                     VALUES ('{}', '{}', '{}', NULL, NULL, NULL, NULL)",
+                    temp,
+                    escape(&database.name),
+                    schema,
+                    owner
+                )
+            })
+            .collect();
+            (
+                format!(
+                    "CREATE TABLE {} (catalog_name TEXT, schema_name TEXT, schema_owner TEXT, \
+                     default_character_set_catalog TEXT, default_character_set_schema TEXT, \
+                     default_character_set_name TEXT, sql_path TEXT)",
+                    temp
+                ),
+                rows,
+            )
+        }
         "tables" => {
             let mut rows = Vec::with_capacity(tables.len());
             let listed = tables.iter().map(|n| (n.as_str(), "BASE TABLE")).chain(

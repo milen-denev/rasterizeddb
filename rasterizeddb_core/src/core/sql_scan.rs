@@ -3404,6 +3404,71 @@ pub fn fold_core_statement(sql: &str) -> Cow<'_, str> {
     if core { fold_unquoted_identifiers(sql) } else { Cow::Borrowed(sql) }
 }
 
+/// `SELECT <constants> FROM t [WHERE w] HAVING h` (or that SELECT under an
+/// `INSERT … SELECT`), with no GROUP BY: the filtered table is one group,
+/// so the row is produced once when `h` holds over it and not at all
+/// otherwise. As `SELECT <constants> FROM (SELECT (h) AS __keep FROM t
+/// [WHERE w]) AS __having WHERE __keep`, one aggregate row the engine reads.
+/// Nextcloud's insert-if-not-exists (`… HAVING count(*) = 0`) on every
+/// migration row stopped its install ("HAVING requires an aggregate in the
+/// SELECT list"). Only a select list of constants: a column there would need
+/// the group's value. `None` for anything else.
+pub(crate) fn having_without_group(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    if !contains_ignore_ascii_case(sql, b"having") {
+        return None;
+    }
+    let trimmed = sql.trim().trim_end_matches(';').trim_end();
+    let select_at = if trimmed.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+        0
+    } else if trimmed.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("INSERT")) {
+        find_keyword(trimmed, "SELECT", 0)?
+    } else {
+        return None;
+    };
+    let query = &trimmed[select_at..];
+    let from = find_keyword(query, "FROM", 0)?;
+    let having = find_keyword(query, "HAVING", from)?;
+    if find_keyword(query, "GROUP", from).is_some() {
+        return None;
+    }
+    let tail_at = ["ORDER", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "FOR", "RETURNING", "ON"]
+        .iter()
+        .filter_map(|k| find_keyword(query, k, having))
+        .min()
+        .unwrap_or(query.len());
+    let list = query[6..from].trim();
+    let constant = |item: &str| {
+        let item = item.trim();
+        let value = match find_keyword(item, "AS", 0) {
+            Some(at) => item[..at].trim(),
+            None => item,
+        };
+        let v = value.as_bytes();
+        (v.first() == Some(&b'\'') && v.last() == Some(&b'\'') && v.len() >= 2)
+            || value.parse::<f64>().is_ok()
+            || ["NULL", "TRUE", "FALSE"].iter().any(|k| value.eq_ignore_ascii_case(k))
+            || (value.starts_with('$') && value[1..].bytes().all(|b| b.is_ascii_digit()) && value.len() > 1)
+    };
+    if list.is_empty() || !split_top_level(list, b',').iter().all(|i| constant(i)) {
+        return None;
+    }
+    let source = query[from + 4..having].trim();
+    let condition = query[having + 6..tail_at].trim();
+    if condition.is_empty() || source.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}SELECT {} FROM (SELECT ({}) AS __keep FROM {}) AS __having WHERE __keep{}{}",
+        &trimmed[..select_at],
+        list,
+        condition,
+        source,
+        if tail_at < query.len() { " " } else { "" },
+        query[tail_at..].trim()
+    ))
+}
+
 /// PostgreSQL's reserved keywords (and the operator words among its
 /// type-or-function ones): words that can never be an unquoted identifier,
 /// so [`fold_unquoted_identifiers`] leaves them as written. Folding them

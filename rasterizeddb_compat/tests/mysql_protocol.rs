@@ -1259,3 +1259,24 @@ async fn mysql_statistics_schemata_and_keywords() {
         .unwrap();
     assert_eq!(rows, 0);
 }
+
+/// GET_LOCK / RELEASE_LOCK / IS_FREE_LOCK (Grafana's migration lock on
+/// MySQL, sent prepared with the timeout as a string).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_named_locks() {
+    let s = start(MyAuth::Password);
+    let mut a = mysql(&s).await;
+    let mut b = mysql(&s).await;
+    let got: i64 = sqlx::query_scalar("SELECT GET_LOCK(?, ?)").bind("1667824628").bind("0").fetch_one(&mut a).await.unwrap();
+    assert_eq!(got, 1);
+    let got: i64 = sqlx::query_scalar("SELECT GET_LOCK('1667824628', 0)").fetch_one(&mut b).await.unwrap();
+    assert_eq!(got, 0);
+    let free: i64 = sqlx::query_scalar("SELECT IS_FREE_LOCK('1667824628')").fetch_one(&mut b).await.unwrap();
+    assert_eq!(free, 0);
+    let released: Option<i64> = sqlx::query_scalar("SELECT RELEASE_LOCK('1667824628')").fetch_one(&mut b).await.unwrap();
+    assert_eq!(released, Some(0), "not b's");
+    let released: Option<i64> = sqlx::query_scalar("SELECT RELEASE_LOCK(?)").bind("1667824628").fetch_one(&mut a).await.unwrap();
+    assert_eq!(released, Some(1));
+    let got: i64 = sqlx::query_scalar("SELECT GET_LOCK('1667824628', 0)").fetch_one(&mut b).await.unwrap();
+    assert_eq!(got, 1);
+}
