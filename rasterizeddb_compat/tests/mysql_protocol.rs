@@ -1531,3 +1531,29 @@ async fn mysql_having_without_group_by_filters_the_output() {
         .unwrap();
     assert_eq!(n, ["ed_t1"]);
 }
+
+/// xorm's column query (Gitea on MySQL): `SUBSTRING_INDEX`, `&&` and `||` as
+/// logical operators over `VERSION()`. It was "function '' is not supported yet".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_xorm_column_query_with_substring_index() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_xo (id BIGINT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(255) NOT NULL)").await.unwrap();
+    let parts: (String, String, String) = sqlx::query_as("SELECT SUBSTRING_INDEX('www.mysql.com', '.', 2), SUBSTRING_INDEX('www.mysql.com', '.', -2), SUBSTRING_INDEX(SUBSTRING_INDEX('10.2.7-x', '.', 2), '.', -1)")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(parts, ("www.mysql".into(), "mysql.com".into(), "2".into()));
+    // sqlx adds PIPES_AS_CONCAT as it connects; Gitea's driver does not,
+    // and xorm's `||` is OR.
+    c.execute("SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'").await.unwrap();
+    let quoted = "(INSTR(VERSION(), 'maria') > 0 && (SUBSTRING_INDEX(VERSION(), '.', 1) > 10 || (SUBSTRING_INDEX(VERSION(), '.', 1) = 10 && (SUBSTRING_INDEX(SUBSTRING_INDEX(VERSION(), '.', 2), '.', -1) > 2 || (SUBSTRING_INDEX(SUBSTRING_INDEX(VERSION(), '.', 2), '.', -1) = 2 && SUBSTRING_INDEX(SUBSTRING_INDEX(VERSION(), '.', 3), '.', -1) >= 7)))))";
+    let sql = format!(
+        "SELECT `COLUMN_NAME`, `IS_NULLABLE`, `DATA_TYPE`, `COLUMN_TYPE`, `COLUMN_KEY`, `EXTRA`, `COLUMN_COMMENT`, `CHARACTER_MAXIMUM_LENGTH`, {quoted} AS NEEDS_QUOTE \
+         FROM `INFORMATION_SCHEMA`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = ? ORDER BY `COLUMNS`.ORDINAL_POSITION"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).bind("ed_xo").fetch_all(&mut c).await.unwrap();
+    let names: Vec<String> = rows.iter().map(|r| r.get::<String, _>(0)).collect();
+    assert_eq!(names, ["id", "name"]);
+}

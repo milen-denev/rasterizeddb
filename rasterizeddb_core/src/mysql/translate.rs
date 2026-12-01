@@ -759,6 +759,29 @@ pub(crate) fn map_type(tokens: &[Token], for_cast: bool) -> Result<String, MyErr
     })
 }
 
+/// MySQL functions whose value is a string (what [`compared_with_number`]
+/// reads as a number beside a numeric literal).
+fn is_string_call(name: &str) -> bool {
+    [
+        "SUBSTRING_INDEX", "SUBSTRING", "SUBSTR", "MID", "LEFT", "RIGHT", "VERSION", "CONCAT", "CONCAT_WS", "TRIM",
+        "LTRIM", "RTRIM", "REPLACE", "LPAD", "RPAD", "REVERSE", "LOWER", "UPPER", "LCASE", "UCASE",
+    ]
+    .iter()
+    .any(|f| name.eq_ignore_ascii_case(f))
+}
+
+const COMPARISONS: &[&str] = &["=", "<", ">", "<=", ">=", "<>", "!=", "<=>"];
+
+/// Whether a value between `before` (already rewritten) and `after` (still
+/// to come) is compared with a number literal on either side.
+fn compared_with_number(before: &[Token], after: &[Token]) -> bool {
+    let number = |t: Option<&Token>| t.is_some_and(|t| matches!(t.tok, Tok::Num(_)));
+    let cmp = |t: Option<&Token>| t.is_some_and(|t| COMPARISONS.iter().any(|c| t.is_op(c)));
+    let next = after.get(1).filter(|t| t.is_op("-")).map_or(after.get(1), |_| after.get(2));
+    (cmp(after.first()) && number(next))
+        || (before.len() >= 2 && cmp(before.last()) && number(before.get(before.len() - 2)))
+}
+
 /// Rewrites one expression-level token list.
 pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>, MyError> {
     let mut out: Vec<Token> = Vec::with_capacity(tokens.len() + 4);
@@ -787,12 +810,25 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                 let replacement = rewrite_call(word, &tokens[i + 2..close], cx);
                 cx.relevance = condition;
                 if let Some(replacement) = replacement? {
-                    out.extend(replacement);
+                    // A string compared with a number is MySQL's leading
+                    // number of it (`SUBSTRING_INDEX(VERSION(), '.', 1) > 10`,
+                    // xorm): it was "operator does not exist: text = integer".
+                    if is_string_call(word) && compared_with_number(&out, &tokens[close + 1..]) {
+                        out.push(Token::raw("rdb_mysql_number("));
+                        out.extend(replacement);
+                        out.push(Token::raw(")"));
+                    } else {
+                        out.extend(replacement);
+                    }
                     i = close + 1;
                     continue;
                 }
                 // Not one of ours: the name stays, the arguments are
                 // rewritten.
+                let as_number = is_string_call(word) && compared_with_number(&out, &tokens[close + 1..]);
+                if as_number {
+                    out.push(Token::raw("rdb_mysql_number("));
+                }
                 out.push(t.clone());
                 let mut open = tokens[i + 1].clone();
                 open.space = false;
@@ -802,6 +838,9 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                 cx.relevance = condition;
                 out.extend(inner?);
                 out.push(tokens[close].clone());
+                if as_number {
+                    out.push(Token::raw(")"));
+                }
                 i = close + 1;
                 continue;
             }
@@ -4531,6 +4570,14 @@ mod tests {
     fn err(env: &TestEnv, sql: &str) -> MyError {
         let tokens = lex(sql.as_bytes(), Mode::default()).unwrap();
         translate(sql.as_bytes(), tokens, env, true).unwrap_err()
+    }
+
+    #[test]
+    fn a_string_call_compared_with_a_number_is_its_leading_number() {
+        let e = env();
+        let got = tr(&e, "SELECT (INSTR(VERSION(), 'maria') > 0 && (SUBSTRING_INDEX(VERSION(), '.', 1) > 10 || SUBSTRING_INDEX(SUBSTRING_INDEX(VERSION(), '.', 2), '.', -1) = 2)) AS q FROM t");
+        assert!(got.contains("rdb_mysql_number( SUBSTRING_INDEX('"), "{got}");
+        assert!(got.contains("rdb_mysql_number( SUBSTRING_INDEX(SUBSTRING_INDEX("), "{got}");
     }
 
     #[test]
