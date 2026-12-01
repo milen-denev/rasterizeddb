@@ -764,3 +764,23 @@ async fn insert_select_without_from_under_a_subquery_condition() {
     assert_eq!(rows(&c, "INSERT INTO ia (id, hook) SELECT 9, 'k' WHERE NOT EXISTS (SELECT 1 FROM ia WHERE hook = 'k') AND 1 < 2").await, Vec::<String>::new());
     assert_eq!(rows(&c, "SELECT id FROM ia ORDER BY id").await, ["7", "9"]);
 }
+
+/// A quoted constraint name is that spelling only (n8n): `DROP CONSTRAINT IF
+/// EXISTS "fk_edcj"` dropped the foreign key "FK_EdCj", silently.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quoted_constraint_name_is_matched_exactly() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE qp (id int PRIMARY KEY)").await;
+    rows(&c, "CREATE TABLE qc (id int PRIMARY KEY, p int, CONSTRAINT \"FK_EdCj\" FOREIGN KEY (p) REFERENCES qp (id))").await;
+    rows(&c, "ALTER TABLE qc DROP CONSTRAINT IF EXISTS \"fk_edcj\"").await;
+    let e = c.simple_query("ALTER TABLE qc DROP CONSTRAINT \"fk_edcj\"").await.expect_err("no such constraint");
+    assert_eq!(e.code().map(|s| s.code()), Some("42704"));
+    assert_eq!(
+        rows(&c, "SELECT conname FROM pg_constraint WHERE conrelid = 'qc'::regclass AND contype = 'f'").await,
+        ["FK_EdCj"]
+    );
+    assert!(c.simple_query("INSERT INTO qc VALUES (1, 5)").await.is_err(), "the key still refuses an orphan");
+    rows(&c, "ALTER TABLE qc DROP CONSTRAINT \"FK_EdCj\"").await;
+    rows(&c, "INSERT INTO qc VALUES (1, 5)").await;
+}

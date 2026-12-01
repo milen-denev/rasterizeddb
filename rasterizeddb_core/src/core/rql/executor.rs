@@ -19768,6 +19768,33 @@ async fn execute_alter_table_action(
                     Ok((name, if_exists)) => (Some(name), if_exists),
                     Err(e) => return ddl_error(&e),
                 };
+                // A quoted name is that spelling only: `DROP CONSTRAINT IF
+                // EXISTS "fk_edcj"` dropped "FK_EdCj" (n8n), as the matching
+                // below finds a name in any case for the unquoted names of
+                // older databases.
+                if let Some(name) = dropped.as_deref() {
+                    let quoted = description.contains(&format!("\"{}\"", name.replace('"', "\"\"")));
+                    let pk = primary_key_constraint(&schema, &plan.table_name).map(|p| p.name);
+                    let names = || {
+                        schema
+                            .foreign_keys
+                            .iter()
+                            .filter(|fk| !fk.is_deleted)
+                            .map(|fk| fk.name.as_str())
+                            .chain(schema.unique_keys.iter().filter(|k| !k.is_deleted).map(|k| k.name.as_str()))
+                            .chain(schema.checks.iter().filter(|c| !c.is_deleted).map(|c| c.name.as_str()))
+                            .chain(pk.as_deref())
+                    };
+                    if quoted && !names().any(|n| n == name) && names().any(|n| n.eq_ignore_ascii_case(name)) {
+                        if if_exists {
+                            return ddl_ok(0);
+                        }
+                        return ddl_error(&format!(
+                            "constraint \"{}\" of relation \"{}\" does not exist",
+                            name, plan.table_name
+                        ));
+                    }
+                }
                 // A key `CREATE UNIQUE INDEX` made is an index, which
                 // PostgreSQL's DROP CONSTRAINT does not know (42704, or a
                 // no-op under IF EXISTS); `DROP INDEX` drops it. Before
