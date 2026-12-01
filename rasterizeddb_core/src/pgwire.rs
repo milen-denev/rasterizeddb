@@ -9274,10 +9274,6 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::vector_subscripts(&stmt) {
         stmt = Cow::Owned(text);
     }
-    // `SELECT i.indkey`: printed as an int2vector (`sql_scan::vector_outputs`).
-    if let Some(text) = crate::core::sql_scan::vector_outputs(&stmt) {
-        stmt = Cow::Owned(text);
-    }
     // `doc #>> ARRAY['a', '0']` as the path literal `doc #>> '{a,0}'`
     // (`sql_scan::json_path_arrays`), with bound values already in it.
     if let Cow::Owned(text) = crate::core::sql_scan::json_path_arrays(&stmt) {
@@ -9739,6 +9735,11 @@ where
         };
     }
 
+    // `SELECT i.indkey`: printed as an int2vector (`sql_scan::vector_outputs`).
+    // The client's statement only: the engine's own reruns of a statement
+    // (a lateral's outer rows) read the column as the array it is.
+    let vector_text = crate::core::sql_scan::vector_outputs(stmt);
+    let stmt = vector_text.as_deref().unwrap_or(stmt);
     // The text-only rewrites, shared with the native protocol
     // (`rewrite_statement_text`).
     let rewritten = match rewrite_statement_text(database, stmt) {

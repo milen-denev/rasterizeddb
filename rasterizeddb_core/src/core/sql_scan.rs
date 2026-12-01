@@ -3864,6 +3864,11 @@ pub(crate) fn vector_outputs(sql: &str) -> Option<String> {
     if !contains_ignore_ascii_case(sql, b"pg_index") {
         return None;
     }
+    // `pg_index` itself, as a word: the engine's own reruns read its copy,
+    // `__cat_pg_index_…`, and must see the array.
+    if crate::core::rql::join::find_keyword(sql, "PG_INDEX", 0).is_none_or(|at| at > 0 && is_identifier_byte(sql.as_bytes()[at - 1])) {
+        return None;
+    }
     const VECTORS: [&str; 4] = ["indkey", "indclass", "indoption", "indcollation"];
     let t = sql.trim_start();
     if !t.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
