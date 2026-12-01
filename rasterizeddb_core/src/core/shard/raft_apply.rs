@@ -444,8 +444,12 @@ impl ShardMachine {
                     }
                 }
                 exec(&db, &format!("INSERT INTO {APPLIED_TABLE} (idx) VALUES ({index})"), Some(tx)).await?;
-                db.commit_written_transaction(tx).map_err(|e| e.to_string())?;
-                db.sync_own_location().map_err(|e| e.to_string())
+                // No sync of its own: the entry is durable in the Raft log
+                // already, and the applied index commits with the rows, so a
+                // crash before the next sync loses an apply that replays.
+                // A sync per entry capped the serial apply, and with it every
+                // commit, at a few dozen a second.
+                db.commit_written_transaction(tx).map(|_| ()).map_err(|e| e.to_string())
             }
             .await;
             APPLYING.remove(&(db.id, tx));

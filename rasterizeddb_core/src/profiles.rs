@@ -54,19 +54,28 @@ pub const PROFILES: &[Profile] = &[
         name: "mission-critical",
         title: "Mission-critical",
         summary: "No silent loss and no silent wrong answer: every best effort becomes a guarantee or a \
-                  loud failure. For data whose loss or corruption would be unacceptable.",
-        tradeoff: "One log fsync per commit; with replication, writes stop on a node that cannot reach \
-                   enough peers; runaway statements and abandoned transactions are cut off; a daily \
-                   backup restore costs a snapshot's download.",
+                  loud failure. For data whose loss or corruption would be unacceptable. Everything this \
+                  server offers for that is on, except checking row checksums on every read.",
+        tradeoff: "One log fsync per commit; with replication, a commit waits for a majority and writes \
+                   stop on a node that cannot reach enough peers; runaway statements, abandoned \
+                   transactions and idle sessions are cut off; every new table keeps row checksums; a \
+                   daily backup restore costs a snapshot's download.",
         settings: &[
             hard("synchronous-commit", "on", "an acknowledged commit survives a power loss"),
             hard("wal-truncate-damaged", "off", "a damaged log refuses to open instead of dropping committed history"),
+            hard("raft-fsync", "on", "a replication entry is on this node's disk before it acknowledges it (Raft modes)"),
+            s("replication-mode", "majority", "with peers, a commit waits for a majority of the cluster (quorum of half the peers, rounded up)"),
             s("replication-strict", "on", "a commit its peers miss fails (08007) and an isolated node refuses writes (25006)"),
+            s("replication-ack-timeout-ms", "2000", "a commit gives up on a slow majority in 2 s and says so (08007)"),
             s("statement-timeout-ms", "30000", "a runaway statement fails instead of holding locks and memory"),
             s("idle-in-transaction-session-timeout", "60000", "an abandoned transaction does not hold its locks for ever"),
-            s("log-level", "warn", "warnings reach the log"),
-            s("data-checksums", "on", "new tables keep a CRC of every row, so damage on disk is found by rdb_verify and VERIFY BACKUP"),
+            s("idle-session-timeout", "1800000", "a connection idle for 30 minutes is closed"),
+            s("data-checksums", "on", "new tables keep a CRC of every row, so damage on disk is found by rdb_verify, VACUUM FULL and VERIFY BACKUP"),
             s("s3-verify-hours", "24", "the backup is restored and read back every day (with S3 backups)"),
+            s("log-level", "warn", "warnings reach the log"),
+            s("log-statement-values", "off", "a failed statement is logged with its literals blanked: the log never holds the data"),
+            s("query-stats", "on", "pg_stat_statements and SHOW QUERY STATS show what runs, for audit and tuning"),
+            s("ops-listen", "127.0.0.1:9187", "/livez, /readyz and /metrics for a monitor on this host (loopback only)"),
         ],
     },
     Profile {
