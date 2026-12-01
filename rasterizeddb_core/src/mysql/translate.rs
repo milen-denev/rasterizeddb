@@ -2725,6 +2725,23 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         }
         let where_at = find_top(&tokens, from_at, &["WHERE"]);
         let sources = &tokens[from_at + 1..where_at.unwrap_or(tokens.len())];
+        // `DELETE a FROM t a WHERE …` (and `DELETE t FROM t WHERE …`): one
+        // table under the multi-table syntax, Hibernate 6's form for every
+        // bulk delete on MySQL (Keycloak's user update and delete). The plain
+        // DELETE of that table.
+        if find_top(sources, 0, &["JOIN", "INNER"]).is_none() && split_commas(sources).len() == 1 {
+            let target = targets[0].last().and_then(|t| t.ident()).unwrap_or("").to_lowercase();
+            let names: Vec<String> = sources.iter().filter_map(|t| t.ident().map(|s| s.to_lowercase())).collect();
+            if !names.contains(&target) {
+                return Err(MyError::unsupported("a multi-table DELETE whose target is not the table it reads"));
+            }
+            let mut plain = vec![tokens[0].clone(), Token::word("FROM")];
+            plain.extend(sources.iter().cloned());
+            if let Some(w) = where_at {
+                plain.extend(tokens[w..].iter().cloned());
+            }
+            return rewrite_delete(plain, cx);
+        }
         let join_at = find_top(sources, 0, &["JOIN", "INNER"])
             .ok_or_else(|| MyError::unsupported("this form of multi-table DELETE"))?;
         let mut k = join_at;
@@ -4242,6 +4259,82 @@ fn names_compared_without_case(tokens: Vec<Token>) -> Vec<Token> {
     out
 }
 
+/// MySQL's NULL order on each `ORDER BY` term that names none: NULLs first
+/// ascending and last descending, where the engine (PostgreSQL's rule) puts
+/// them last ascending. Every page of a nullable sort column held other rows
+/// than MySQL's. A statement's, a subquery's and a window's `ORDER BY`;
+/// one inside a function call (`GROUP_CONCAT(… ORDER BY …)`) is left.
+fn mysql_null_order(tokens: Vec<Token>) -> Vec<Token> {
+    if !tokens.iter().any(|t| t.is_word("ORDER")) {
+        return tokens;
+    }
+    const ENDS: &[&str] = &["LIMIT", "OFFSET", "FOR", "LOCK", "UNION", "INTERSECT", "EXCEPT", "INTO", "SEPARATOR", "ROWS", "RANGE", "GROUPS", "FETCH"];
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len() + 8);
+    // For each open parenthesis: whether an ORDER BY in it is one this
+    // rewrites (a subquery's or a window's).
+    let mut opens: Vec<bool> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if t.is_op("(") {
+            let prev_word = out.last().and_then(|p| p.upper());
+            let next_select = tokens.get(i + 1).is_some_and(|n| n.is_word("SELECT"));
+            let function = prev_word.as_deref().is_some_and(|w| w != "OVER" && w != "IN" && w != "FROM" && w != "JOIN" && w != "AS" && w != "EXISTS");
+            opens.push(next_select || prev_word.as_deref() == Some("OVER") || !function);
+        } else if t.is_op(")") {
+            opens.pop();
+        }
+        let applies = opens.last().copied().unwrap_or(true);
+        if applies && t.is_word("ORDER") && tokens.get(i + 1).is_some_and(|n| n.is_word("BY")) {
+            out.push(t.clone());
+            out.push(tokens[i + 1].clone());
+            i += 2;
+            // The terms, to the clause's end at this depth.
+            let mut depth = 0i32;
+            let mut term: Vec<Token> = Vec::new();
+            let flush = |term: &mut Vec<Token>, out: &mut Vec<Token>| {
+                if term.is_empty() {
+                    return;
+                }
+                let named = term.iter().any(|x| x.is_word("NULLS"));
+                let descending = term.last().is_some_and(|x| x.is_word("DESC"));
+                out.append(term);
+                if !named {
+                    let mut n = Token::word("NULLS");
+                    n.space = true;
+                    let mut w = Token::word(if descending { "LAST" } else { "FIRST" });
+                    w.space = true;
+                    out.push(n);
+                    out.push(w);
+                }
+            };
+            while i < tokens.len() {
+                let x = &tokens[i];
+                if depth == 0 && (x.is_op(")") || x.is_op(";") || ENDS.iter().any(|e| x.is_word(e))) {
+                    break;
+                }
+                if x.is_op("(") {
+                    depth += 1;
+                } else if x.is_op(")") {
+                    depth -= 1;
+                }
+                if depth == 0 && x.is_op(",") {
+                    flush(&mut term, &mut out);
+                    out.push(x.clone());
+                } else {
+                    term.push(x.clone());
+                }
+                i += 1;
+            }
+            flush(&mut term, &mut out);
+            continue;
+        }
+        out.push(t.clone());
+        i += 1;
+    }
+    out
+}
+
 /// MySQL's `information_schema` views the engine has none of, built here
 /// from the database: `STATISTICS` (one row per index column, as SHOW INDEX
 /// lists them: Grafana checks each index's existence by it, Prisma and
@@ -4625,6 +4718,7 @@ pub(crate) fn translate(
     let tokens = with_mysql_catalog_views(tokens, env);
     let tokens = string_number_comparisons(tokens, env);
     let tokens = signed_numbers(tokens);
+    let tokens = mysql_null_order(tokens);
     let params = tokens
         .iter()
         .filter(|t| matches!(t.tok, Tok::Param(_)))

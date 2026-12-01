@@ -3555,6 +3555,10 @@ async fn tiberius_explicit_case_sensitive_collate() {
         "SELECT ID FROM ED_COL WHERE A COLLATE Latin1_General_CS_AS > N'X'",
         "SELECT ID FROM ED_COL WHERE A COLLATE Latin1_General_CS_AS BETWEEN N'a' AND N'B'",
         "SELECT a.ID FROM ED_COL a JOIN ED_COL b ON a.A COLLATE Latin1_General_BIN2 = b.A",
+        // Inside an expression, a window, or a view's column.
+        "SELECT ID, CASE WHEN A COLLATE Latin1_General_CS_AS < N'B' THEN 1 ELSE 0 END FROM ED_COL",
+        "SELECT ID, ROW_NUMBER() OVER (ORDER BY A COLLATE Latin1_General_BIN2, ID) AS rn FROM ED_COL",
+        "CREATE VIEW ED_COLV AS SELECT ID, A COLLATE Latin1_General_CS_AS AS cv FROM ED_COL",
     ] {
         let e = batch(&mut c, refused).await.expect_err(refused);
         assert!(e.to_string().contains("not supported yet"), "{refused}: {e}");

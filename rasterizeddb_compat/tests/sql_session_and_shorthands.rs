@@ -1435,7 +1435,6 @@ async fn xmin_tells_a_changed_row() {
 /// …)` is not answered yet ("Column 'CASE WHEN …' not found"); `xmin` in it
 /// is ([`xmin_tells_a_changed_row`]).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "a window aggregate over a CASE (SUM(CASE … END) OVER (…)) is not supported yet"]
 async fn n8n_scheduler_claim() {
     let server = TestServer::start().await.expect("server");
     let c = connect(&server).await;
@@ -1512,4 +1511,121 @@ async fn a_parameter_over_a_grouped_derived_table() {
         let shown: Vec<String> = got.iter().map(|r| format!("{}|{}|{}", r.get::<_, i32>(0), r.get::<_, bool>(1), r.get::<_, i64>(2))).collect();
         assert_eq!(shown, ["1|true|4", "2|false|3", "3|true|1"], "{q}");
     }
+}
+
+/// A window aggregate over an expression, over a join (n8n's scheduler:
+/// `SUM(CASE WHEN … END) OVER (PARTITION BY …)`). It was "Column 'CASE WHEN
+/// …' not found in schema".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_aggregate_over_an_expression() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "create table wj(id int primary key, lim int); create table wt(id int primary key, job int, status text);
+        insert into wj values (1, 2), (2, 1); insert into wt values (1,1,'running'),(2,1,'pending'),(3,2,'pending'),(4,1,'running')").await;
+    assert_eq!(
+        rows(&c, "SELECT c.id, cj.lim - SUM(CASE WHEN c.status = 'running' THEN 1 ELSE 0 END) OVER (PARTITION BY c.job) AS free FROM wt c JOIN wj cj ON cj.id = c.job ORDER BY c.id").await,
+        ["1|0", "2|0", "3|1", "4|0"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT id, SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) OVER (PARTITION BY job) AS r FROM wt ORDER BY id").await,
+        ["1|2", "2|2", "3|0", "4|2"]
+    );
+}
+
+/// `UPDATE t a SET "C" = a."C"`: a quoted column under the UPDATE's alias on
+/// the right of a SET (n8n's claim bumps its job row so). It was stored as
+/// the text `a."C"` ("invalid input syntax for type integer").
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_reads_its_alias_quoted_column() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, r#"create table ua(id int primary key, "Lim" int); insert into ua values (1, 5), (2, NULL)"#).await;
+    rows(&c, r#"UPDATE "ua" j SET "Lim" = j."Lim" WHERE j."id" IN (1, 2)"#).await;
+    rows(&c, r#"UPDATE ua j SET "Lim" = j."Lim" + 1 WHERE j.id = 1"#).await;
+    assert_eq!(rows(&c, r#"select id, "Lim" from ua order by id"#).await, ["1|6", "2|NULL"]);
+}
+
+/// A correlated scalar subquery compared null-safely in a JOIN ON (`IS NOT
+/// DISTINCT FROM`, MySQL's `<=>`): an empty or NULL MAX matches t2's NULL
+/// row (PostgreSQL 18 and MySQL 8). It was refused ("a correlated scalar
+/// subquery … is not supported").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correlated_subquery_compared_null_safely_in_on() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE nt1 (id INT, k INT); CREATE TABLE nt2 (id INT, v INT); CREATE TABLE nt3 (k INT, v INT);
+        INSERT INTO nt1 VALUES (1,1),(2,2),(3,3),(4,NULL);
+        INSERT INTO nt2 VALUES (10,5),(11,7),(12,NULL),(13,9);
+        INSERT INTO nt3 VALUES (1,5),(1,7),(3,NULL)").await;
+    assert_eq!(
+        rows(&c, "SELECT nt1.id, nt2.id AS t2id FROM nt1 JOIN nt2 ON nt2.v IS NOT DISTINCT FROM (SELECT MAX(v) FROM nt3 WHERE nt3.k = nt1.k) ORDER BY 1, 2").await,
+        ["1|11", "2|12", "3|12", "4|12"]
+    );
+}
+
+/// A CTE named like a real table, with a bound parameter: described from
+/// the CTE, as PostgreSQL does (it was the table's column names, or no
+/// description while rows came).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cte_named_like_a_table_is_described_as_the_cte() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "create table t2 (id int, v int); create table d2 (id int primary key, grp text, val int); insert into d2 values (1,'g1',5),(2,'g1',15),(3,'g2',25)").await;
+    let s1 = c.prepare("WITH t2 AS (SELECT id, val FROM d2 WHERE val > $1) SELECT * FROM t2 ORDER BY 1").await.unwrap();
+    assert_eq!(s1.columns().iter().map(|c| c.name()).collect::<Vec<_>>(), ["id", "val"]);
+    let s2 = c.prepare("WITH t2 AS (SELECT id, val, grp FROM d2 WHERE val > $1) SELECT t2.val, t2.grp FROM t2 ORDER BY 1").await.unwrap();
+    assert_eq!(s2.columns().iter().map(|c| c.name()).collect::<Vec<_>>(), ["val", "grp"]);
+    let got = c.query(&s2, &[&10i32]).await.unwrap();
+    assert_eq!(got.iter().map(|r| format!("{}|{}", r.get::<_, i32>(0), r.get::<_, String>(1))).collect::<Vec<_>>(), ["15|g1", "25|g2"]);
+}
+
+/// n8n's table rebuild in a block (create the new table, copy, drop the
+/// old, rename the new onto its name), ended by ROLLBACK and by COMMIT, and
+/// both seen again after a restart: the ROLLBACK brings the old table back
+/// with its row; nothing is left for the next open to undo.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_in_a_block_rolls_back_and_commits_across_a_restart() {
+    for ending in ["ROLLBACK", "COMMIT"] {
+        let root = std::env::temp_dir().join(format!("rebuild_block_{ending}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let root_text = root.to_string_lossy().into_owned();
+        let server = TestServer::start_file_backed(&root_text).await.expect("server");
+        let c = connect(&server).await;
+        rows(&c, "create table ed_sc(a int primary key, b text); insert into ed_sc values (1, 'x')").await;
+        rows(&c, "BEGIN").await;
+        rows(&c, "create table ed_sc_2(a int primary key, b text)").await;
+        rows(&c, "insert into ed_sc_2 select * from ed_sc").await;
+        rows(&c, "insert into ed_sc_2 values (2, 'new')").await;
+        rows(&c, "DROP TABLE ed_sc").await;
+        rows(&c, "ALTER TABLE ed_sc_2 RENAME TO ed_sc").await;
+        rows(&c, ending).await;
+        let want: &[&str] = if ending == "ROLLBACK" { &["1|x"] } else { &["1|x", "2|new"] };
+        assert_eq!(rows(&c, "select a, b from ed_sc order by a").await, want, "{ending}");
+        assert_eq!(rows(&c, "select count(*) from pg_class where relname = 'ed_sc_2'").await, ["0"], "{ending}");
+        drop(c);
+        drop(server);
+        let server = TestServer::start_file_backed(&root_text).await.expect("restart");
+        let c = connect(&server).await;
+        assert_eq!(rows(&c, "select a, b from ed_sc order by a").await, want, "{ending} after a restart");
+        let intents: Vec<String> = walk(&root).into_iter().filter(|p| p.ends_with(".intent")).collect();
+        assert!(intents.is_empty(), "{ending}: undo steps left for the next open: {intents:?}");
+        drop(c);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+fn walk(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else {
+                out.push(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    out
 }

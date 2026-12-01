@@ -1842,3 +1842,51 @@ async fn mysql_statistics_names_compare_without_case() {
         .unwrap();
     assert_eq!(n, 2);
 }
+
+/// MySQL sorts NULLs first ascending and last descending (the engine's own
+/// rule is PostgreSQL's, the other way round): pages of a nullable sort
+/// column held other rows than MySQL's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_nulls_sort_first_ascending() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE eo (id int, v varchar(10))").await.unwrap();
+    c.execute("INSERT INTO eo VALUES (1,'x'),(2,'X'),(3,'y'),(4,'a'),(8,NULL),(9,NULL)").await.unwrap();
+    let ids = |sql: &'static str| sql;
+    for (sql, want) in [
+        // A plain varchar here compares by its bytes: 'X' < 'a' < 'x' < 'y'.
+        (ids("SELECT id FROM eo ORDER BY v, id"), vec![8, 9, 2, 4, 1, 3]),
+        (ids("SELECT id FROM eo ORDER BY v DESC, id"), vec![3, 1, 4, 2, 8, 9]),
+        (ids("SELECT id FROM eo ORDER BY v, id LIMIT 3"), vec![8, 9, 2]),
+        (ids("SELECT id FROM (SELECT id, v FROM eo ORDER BY v LIMIT 2) d ORDER BY id"), vec![8, 9]),
+        (ids("SELECT id FROM eo ORDER BY v IS NULL, v, id"), vec![2, 4, 1, 3, 8, 9]),
+    ] {
+        let got: Vec<i32> = sqlx::query_scalar(sql).fetch_all(&mut c).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(got, want, "{sql}");
+    }
+}
+
+/// `DELETE a FROM t a WHERE …`: Hibernate 6's MySQL form of every bulk
+/// delete (Keycloak's user update and delete). It was 1235 "this form of
+/// multi-table DELETE".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_single_table_delete_in_multi_table_form() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_u (id VARCHAR(36) PRIMARY KEY, realm_id VARCHAR(36))").await.unwrap();
+    c.execute("CREATE TABLE ed_ua (id VARCHAR(36) PRIMARY KEY, user_id VARCHAR(36), name VARCHAR(255), value TEXT)").await.unwrap();
+    c.execute("INSERT INTO ed_u VALUES ('u1','r1'),('u2','r1'),('u3','r2')").await.unwrap();
+    c.execute("INSERT INTO ed_ua VALUES ('a1','u1','note','x'),('a2','u1','amount','1'),('a3','u2','note','y')").await.unwrap();
+    let n = sqlx::query("delete uae1_0 from ed_ua uae1_0 where uae1_0.user_id=? and uae1_0.name=?")
+        .bind("u1")
+        .bind("note")
+        .execute(&mut c)
+        .await
+        .unwrap()
+        .rows_affected();
+    assert_eq!(n, 1);
+    c.execute("DELETE ua FROM ed_ua ua JOIN ed_u u ON u.id = ua.user_id WHERE u.realm_id = 'r1' AND ua.name = 'amount'").await.unwrap();
+    c.execute("DELETE ed_ua FROM ed_ua WHERE id = 'a3'").await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ed_ua").fetch_one(&mut c).await.unwrap();
+    assert_eq!(left, 0);
+}

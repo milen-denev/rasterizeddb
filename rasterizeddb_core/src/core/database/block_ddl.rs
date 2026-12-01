@@ -1083,10 +1083,17 @@ impl Database {
     /// is there.
     async fn rename_back(&self, root: TxId, from: &str, to: &str) -> io::Result<()> {
         if self.relation(to).is_none() {
-            return match self.relation(from) {
-                Some(_) => Ok(()),
-                None => Err(io::Error::other(format!("neither \"{from}\" nor \"{to}\" is a table"))),
-            };
+            // Neither name is a table: nothing a rename could bring back,
+            // now or at any later open (a table the block created and the
+            // block's other undo steps dropped, or one dropped outside a
+            // block since). Kept, the step was retried and failed at every
+            // open, from a block of days before. Settled, and said.
+            if self.relation(from).is_none() {
+                log::warn!(
+                    "A block's rename of \"{from}\" to \"{to}\" had nothing left to undo: neither is a table any more"
+                );
+            }
+            return Ok(());
         }
         // A sequence another table's default names is shared, and stays.
         let owned = |name: &str| -> Vec<String> {
