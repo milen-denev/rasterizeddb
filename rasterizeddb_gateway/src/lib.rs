@@ -32,6 +32,7 @@ pub mod fanout;
 #[cfg(feature = "firewall")]
 pub mod firewall;
 pub mod hooks;
+pub mod limits;
 pub mod meter;
 mod kv;
 #[cfg(feature = "native")]
@@ -159,6 +160,7 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     let workers = cfg.worker_count();
     #[cfg(feature = "tls")]
     let tls = client_tls(&cfg)?;
+    hooks.limits.set_defaults(cfg.database_limits());
     let shared = Arc::new(Shared {
         map: MapHolder::new(map, epoch_file)?,
         templates: SharedTemplates::new(cfg.template_cache_shared),

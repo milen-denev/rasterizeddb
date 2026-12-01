@@ -29,6 +29,11 @@ unrouted = refuse
 # A paused route's logins wait this long for it to open again.
 route_pause_wait_secs = 30
 session_pool = 8
+# Per-database fair use: defaults for a database the portal set no limits
+# for (0 = unlimited); each database's own come from the configuration API.
+database_max_sessions = 0
+database_max_in_flight = 0
+database_in_flight_wait_ms = 5000
 
 # The operator's endpoints. compose.yaml publishes them on the host's
 # loopback only.

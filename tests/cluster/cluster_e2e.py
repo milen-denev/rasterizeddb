@@ -219,6 +219,11 @@ def start_shard(n, tls, cmap, extra=()):
 
 
 API = BASE + 50                                # the gateway's configuration API
+API_M = BASE + 51                              # a second enterprise gateway's (database_limits)
+GW_M = BASE + 33                               # and its pgwire
+# rdb-cloud (rasterizeddb_cloud), for its route sync: the database_limits
+# phase copies a database's limits to a second gateway with it.
+RDB_CLOUD = os.environ.get("CLUSTER_RDB_CLOUD")
 API_TOKEN = "e2e-" + base64.b16encode(os.urandom(16)).decode().lower()
 
 
@@ -1049,6 +1054,7 @@ def main():
     if ENTERPRISE:
         client_stats()
     config_api(tls, cmap)
+    database_limits(tls, cmap)
     if TENANTS:
         tenant_roles()
     cluster_roles()
@@ -1428,6 +1434,184 @@ def config_api(tls, cmap):
     check("  ...a route removed", code == 200, (code, body))
     code, body = api("DELETE", "/v1/shards/1/hosted/acme/acme_app")
     check("  ...no longer hosted", code == 200 and body.get("hosted") is False, (code, body))
+
+
+def database_limits(tls, cmap):
+    """Per-database fair use (the gateway's limits.rs): a database's session
+    cap refuses its next login and no other database's; its statement cap
+    makes statements wait their turn, and refuses one that waited too long
+    (53400) while another database goes on; and the limits reach a second
+    gateway through the route sync (rdb-cloud sync-routes)."""
+    if not (ENTERPRISE and ENTERPRISE_CORE):
+        print("SKIP  database limits: set CLUSTER_ENTERPRISE and CLUSTER_ENTERPRISE_CORE", flush=True)
+        return
+    import json, select, threading
+    def on(n, db, sql):
+        r = subprocess.run(["psql", "-h", "127.0.0.1", "-p", str(PG[n]), "-U", "rasterized", "-d", db, "-At", "-v", "ON_ERROR_STOP=1",
+                            "-c", sql], env=ENV, capture_output=True, text=True, timeout=30)
+        return r.returncode, (r.stdout.strip() if r.returncode == 0 else r.stderr.strip())
+    pw = {"quota": "quota-password-123", "other": "other-password-123"}
+    for db in pw:
+        made = [on(1, "postgres", f"CREATE DATABASE {db}"),
+                on(1, db, f"CREATE ROLE {db}_app LOGIN PASSWORD '{pw[db]}'"),
+                on(1, db, f"GRANT ALL ON DATABASE {db} TO {db}_app")]
+        hosted = api("PUT", f"/v1/shards/1/hosted/{db}/{db}_app")
+        routed = api("PUT", f"/v1/shards/1/routes/{db}/{db}_app", {"state": "open"})
+        check(f"database limits: customer {db} made, hosted and routed", all(c == 0 for c, _ in made) and hosted[0] == 200 and routed[0] == 200, (made, hosted, routed))
+    def run(db, sql, port=GW, timeout=60):
+        r = subprocess.run(["psql", "-h", "127.0.0.1", "-p", str(port), "-U", f"{db}_app", "-d", db, "-At", "-v", "ON_ERROR_STOP=1", "-c", sql],
+                           env=dict(ENV, PGPASSWORD=pw[db]), capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout.strip() if r.returncode == 0 else r.stderr.strip())
+    def hold(db):
+        """A session of db kept open (psql reading its stdin): the process, once it answered."""
+        p = subprocess.Popen(["psql", "-h", "127.0.0.1", "-p", str(GW), "-U", f"{db}_app", "-d", db, "-At"], env=dict(ENV, PGPASSWORD=pw[db]),
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p.stdin.write("SELECT 41 + 1;\n")
+        p.stdin.flush()
+        ready, _, _ = select.select([p.stdout], [], [], 20)
+        return p, (p.stdout.readline().strip() if ready else None)
+    def release(ps):
+        for p in ps:
+            try:
+                p.stdin.close()
+                p.wait(timeout=10)
+            except Exception:
+                p.kill()
+    def limits(db, port=API):
+        global API
+        saved, API = API, port
+        try:
+            return api("GET", f"/v1/databases/{db}/limits")
+        finally:
+            API = saved
+
+    # The API: defaults (unlimited), a body checked, a value kept.
+    code, body = limits("quota")
+    check("  ...with no limits of its own, the defaults: unlimited", code == 200 and body["max_sessions"] == 0 and body["max_in_flight"] == 0 and body["own"] is None, (code, body))
+    code, body = api("PUT", "/v1/databases/quota/limits", {"max_sessions": "two"})
+    check("  ...a limit that is not a number is refused", code == 400, (code, body))
+    code, body = api("PUT", "/v1/databases/quota/limits", {"sessions": 2})
+    check("  ...an unknown limit is refused", code == 400, (code, body))
+    code, body = api("PUT", "/v1/databases/quota/limits", {"max_sessions": 2})
+    check("  ...two sessions for quota", code == 200 and body["max_sessions"] == 2 and body["own"]["max_sessions"] == 2, (code, body))
+
+    # Sessions: the third login of quota is refused, other's is not.
+    held = [hold("quota"), hold("quota")]
+    check("  ...two quota sessions open", all(a == "42" for _, a in held), [a for _, a in held])
+    code, out = run("quota", "SELECT 1")
+    check("  ...a third is refused: too many connections for database", code != 0 and "too many connections for database" in out, (code, out))
+    check("  ...another database logs in meanwhile", run("other", "SELECT 1") == (0, "1"), run("other", "SELECT 1"))
+    code, body = limits("quota")
+    check("  ...the API counts 2 sessions and the refused login", code == 200 and body["sessions"] == 2 and body["refused_logins"] >= 1, body)
+    release([p for p, _ in held[:1]])
+    end = time.time() + 10
+    while time.time() < end and limits("quota")[1]["sessions"] != 1:
+        time.sleep(0.2)
+    check("  ...one closed: a login gets in again", run("quota", "SELECT 1") == (0, "1"), run("quota", "SELECT 1"))
+    release([p for p, _ in held[1:]])
+
+    # Statements: under a cap of 1, four half-second statements take their
+    # turns; with the cap off they run together.
+    def together(db, n, sql):
+        outs = [None] * n
+        def one(i):
+            outs[i] = run(db, sql)
+        threads = [threading.Thread(target=one, args=(i,)) for i in range(n)]
+        t0 = time.time()
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return time.time() - t0, outs
+    api("PUT", "/v1/databases/quota/limits", {"max_sessions": 20, "max_in_flight": 0})
+    free, outs = together("quota", 4, "SELECT pg_sleep(0.5)")
+    check("  ...with no statement cap, four half-second statements run together", all(c == 0 for c, _ in outs) and free < 1.5, (free, outs))
+    api("PUT", "/v1/databases/quota/limits", {"max_sessions": 20, "max_in_flight": 1, "wait_ms": 10000})
+    before = limits("quota")[1]["waited"]
+    capped, outs = together("quota", 4, "SELECT pg_sleep(0.5)")
+    waited = limits("quota")[1]["waited"] - before
+    check("  ...under a cap of 1 they take turns, none refused", all(c == 0 for c, _ in outs) and capped >= 1.9 and waited >= 3, (capped, waited, outs))
+
+    # A statement that waits longer than its database's wait is refused
+    # (53400) and had no effect; another database is not held up.
+    api("PUT", "/v1/databases/quota/limits", {"max_sessions": 20, "max_in_flight": 1, "wait_ms": 300})
+    long = threading.Thread(target=lambda: run("quota", "SELECT pg_sleep(2)"))
+    long.start()
+    time.sleep(0.5)
+    t0 = time.time()
+    code, out = run("quota", "SELECT 7")
+    took = time.time() - t0
+    check("  ...a statement that waited past wait_ms is refused: too many statements in flight", code != 0 and "too many statements in flight" in out and took < 1.8, (code, out, took))
+    t0 = time.time()
+    other = run("other", "SELECT 8")
+    check("  ...while quota is at its cap, another database answers at once", other == (0, "8") and time.time() - t0 < 1.5, (other, time.time() - t0))
+    long.join()
+    code, body = limits("quota")
+    check("  ...the API counts the refused statement", code == 200 and body["refused_statements"] >= 1 and body["in_flight"] == 0, body)
+
+    # Kept in the store: back after a restart.
+    restart_gateway(tls, cmap)
+    code, body = limits("quota")
+    check("  ...kept across a restart", code == 200 and body["own"] == {"max_sessions": 20, "max_in_flight": 1, "wait_ms": 300}, (code, body))
+    code, body = api("GET", "/v1/databases/limits")
+    check("  ...and listed", code == 200 and any(d["database"] == "quota" and d["max_in_flight"] == 1 for d in body["databases"]), body)
+
+    # A second gateway: the route sync copies quota's limits there.
+    if not RDB_CLOUD:
+        print("SKIP  database limits on a second gateway: set CLUSTER_RDB_CLOUD to rdb-cloud", flush=True)
+    else:
+        conf = f"{WORK}/gateway_m.conf"
+        with open(conf, "w") as f:
+            f.write(f"""listen = 127.0.0.1:{GW_M}
+workers = 2
+map = {cmap}
+home_shard = 0
+shard_trust = ca:{tls}/ca.pem
+shard_cert = {tls}/gateway.pem
+shard_key = {tls}/gateway.key
+auth = scram
+unrouted = fan_out
+two_phase = on
+api_listen = 127.0.0.1:{API_M}
+api_token_file = {WORK}/api.token
+config_dir = {WORK}/gateway_m_config
+user_routing = prefer
+""")
+        procs["gateway_m"] = subprocess.Popen([ENTERPRISE, "--config", conf], stdout=open(f"{WORK}/gateway_m.log", "ab"), stderr=subprocess.STDOUT)
+        up(GW_M, "the second gateway")
+        end = time.time() + 30
+        while time.time() < end and limits("quota", API_M)[0] != 200:
+            time.sleep(0.3)
+        code, body = limits("quota", API_M)
+        check("database limits: the second gateway starts with quota at the defaults", code == 200 and body["own"] is None, (code, body))
+        def sync():
+            r = subprocess.run([RDB_CLOUD, "--api", f"http://127.0.0.1:{API}", "sync-routes", f"http://127.0.0.1:{API_M}"],
+                               env=dict(os.environ, RDB_CLOUD_TOKEN=API_TOKEN), capture_output=True, text=True, timeout=120)
+            try:
+                return r.returncode, json.loads(r.stdout)
+            except ValueError:
+                return r.returncode, (r.stdout + r.stderr).strip()
+        code, out = sync()
+        check("  ...the route sync puts quota's limits there", code == 0 and "quota" in out.get("limits_put", []), (code, out))
+        code, body = limits("quota", API_M)
+        check("  ...the same limits on the second gateway", code == 200 and body["own"] == {"max_sessions": 20, "max_in_flight": 1, "wait_ms": 300}, (code, body))
+        r = subprocess.run(["psql", "-h", "127.0.0.1", "-p", str(GW_M), "-U", "quota_app", "-d", "quota", "-At", "-c", "SELECT 9"],
+                           env=dict(ENV, PGPASSWORD=pw["quota"]), capture_output=True, text=True, timeout=60)
+        check("  ...quota logs in through it (its route came too)", r.returncode == 0 and r.stdout.strip() == "9", (r.returncode, r.stdout, r.stderr))
+        api("DELETE", "/v1/databases/quota/limits")
+        code, out = sync()
+        check("  ...a removal reaches it at the next sync", code == 0 and "quota" in out.get("limits_deleted", []) and limits("quota", API_M)[1]["own"] is None, (code, out, limits("quota", API_M)))
+        procs["gateway_m"].terminate()
+        try:
+            procs["gateway_m"].wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            procs["gateway_m"].kill()
+    # Back to the defaults; the customers' routes go.
+    code, body = api("DELETE", "/v1/databases/quota/limits")
+    check("database limits: DELETE puts quota back on the defaults", code == 200 and body["own"] is None and body["max_in_flight"] == 0, (code, body))
+    for db in pw:
+        api("DELETE", f"/v1/shards/1/routes/{db}/{db}_app")
+        api("DELETE", f"/v1/shards/1/hosted/{db}/{db}_app")
 
 
 def tenant_roles():

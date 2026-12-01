@@ -28,6 +28,10 @@
 //! | GET | `/v1/shards/{id}/compression` | the shard's link compression: its own `level` (or `null`), the gateway's `default` (`shard_compression`) and the `effective` one, `"off"` or a zstd level |
 //! | PUT | `/v1/shards/{id}/compression` | `{"level": 1..19}` or `{"level": "off"}` (`0` is off too): the shard's own link compression, on every core's link at its next call, without a reconnect. On a dedicated shard, the customer's own setting |
 //! | DELETE | `/v1/shards/{id}/compression` | back to the gateway's default |
+//! | GET | `/v1/databases/limits` | the gateway's per-database defaults and every database's own fair-use limits |
+//! | GET | `/v1/databases/{db}/limits` | what `db` is held to (sessions, statements in flight, wait) and its counts now |
+//! | PUT | `/v1/databases/{db}/limits` | `{"max_sessions": N, "max_in_flight": N, "wait_ms": N}` (0 = unlimited, null or absent = the default) |
+//! | DELETE | `/v1/databases/{db}/limits` | back to the defaults |
 //!
 //! **Editing a route touches that route only.** Its open sessions end once
 //! idle (each finishes the transaction it is in), and while it is
@@ -73,6 +77,56 @@ pub struct EnterpriseApi {
     /// Per-shard link compression: the same holder as the gateway's
     /// (`Hooks::link_compression`), loaded from [`COMPRESSION_TABLE`].
     pub link_compression: Arc<rasterizeddb_gateway::state::LinkCompression>,
+    /// Per-database fair use: the gateway's own holder
+    /// (`Hooks::limits`), each database's values kept in [`LIMITS_TABLE`].
+    pub limits: Arc<rasterizeddb_gateway::limits::Limits>,
+}
+
+/// Each database's own fair-use limits on this gateway; a NULL column takes
+/// the gateway's default (`database_max_sessions`, …). Copied to the other
+/// gateways with the routes (rasterizeddb_cloud route_sync).
+const LIMITS_TABLE: &str =
+    "CREATE TABLE IF NOT EXISTS database_limits (database TEXT PRIMARY KEY, max_sessions BIGINT, max_in_flight BIGINT, wait_ms BIGINT)";
+
+/// The longest a statement may be told to wait for its turn: ten minutes.
+const MAX_WAIT_MS: u64 = 600_000;
+
+/// A `PUT /v1/databases/{db}/limits` body: each of `max_sessions`,
+/// `max_in_flight` (0 = unlimited) and `wait_ms`, a whole number or null
+/// (the gateway's default); fields not named are the default too.
+fn limits_of_body(v: &Value) -> Result<rasterizeddb_gateway::limits::Override, String> {
+    let Some(o) = v.as_object() else { return Err("the body is a JSON object".into()) };
+    if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "max_sessions" | "max_in_flight" | "wait_ms")) {
+        return Err(format!("{k:?} is not a limit (max_sessions, max_in_flight, wait_ms)"));
+    }
+    let n = |k: &str, max: u64| -> Result<Option<u64>, String> {
+        match o.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => match v.as_u64() {
+                Some(n) if n <= max => Ok(Some(n)),
+                _ => Err(format!("{k} is a whole number from 0 to {max}, or null")),
+            },
+        }
+    };
+    Ok(rasterizeddb_gateway::limits::Override {
+        max_sessions: n("max_sessions", 1_000_000)?.map(|v| v as usize),
+        max_in_flight: n("max_in_flight", 1_000_000)?.map(|v| v as usize),
+        wait_ms: n("wait_ms", MAX_WAIT_MS)?,
+    })
+}
+
+fn sql_opt(v: Option<u64>) -> String {
+    v.map_or_else(|| "NULL".to_string(), |v| v.to_string())
+}
+
+fn limits_json(database: &str, r: &rasterizeddb_gateway::limits::Report) -> Value {
+    json!({
+        "database": database,
+        "max_sessions": r.max_sessions, "max_in_flight": r.max_in_flight, "wait_ms": r.wait_ms,
+        "own": r.own.map(|o| json!({ "max_sessions": o.max_sessions, "max_in_flight": o.max_in_flight, "wait_ms": o.wait_ms })),
+        "sessions": r.sessions, "in_flight": r.in_flight, "waited": r.waited,
+        "refused_statements": r.refused_statements, "refused_logins": r.refused_logins,
+    })
 }
 
 /// Each shard's own link compression (0: off; 1 to 19: zstd); a shard
@@ -919,7 +973,7 @@ impl EnterpriseApi {
 
 impl ApiExtension for EnterpriseApi {
     fn schema(&self) -> Vec<String> {
-        let mut s = vec![STANDBYS_TABLE.to_string(), ROUTES_TABLE.to_string(), COMPRESSION_TABLE.to_string()];
+        let mut s = vec![STANDBYS_TABLE.to_string(), ROUTES_TABLE.to_string(), COMPRESSION_TABLE.to_string(), LIMITS_TABLE.to_string()];
         #[cfg(feature = "traffic_ledger")]
         s.push(crate::traffic::TRAFFIC_TABLE.to_string());
         s
@@ -960,6 +1014,19 @@ impl ApiExtension for EnterpriseApi {
                 log::info!("{} shard(s) with their own link compression", levels.len());
             }
             self.link_compression.set_all(levels);
+            let rows = store.run("SELECT database, max_sessions, max_in_flight, wait_ms FROM database_limits").await.map_err(|e| e.to_string())?;
+            let mut own = std::collections::HashMap::new();
+            for r in rows.iter() {
+                let n = |i: usize| r.get::<Option<i64>>(i).ok().flatten().map(|v| v.max(0) as u64);
+                own.insert(
+                    r.get::<String>(0).map_err(|e| e.to_string())?,
+                    rasterizeddb_gateway::limits::Override { max_sessions: n(1).map(|v| v as usize), max_in_flight: n(2).map(|v| v as usize), wait_ms: n(3) },
+                );
+            }
+            if !own.is_empty() {
+                log::info!("{} database(s) with their own fair-use limits", own.len());
+            }
+            self.limits.set_all(own);
             if self.routes.from_file() {
                 return Ok(());
             }
@@ -1331,6 +1398,54 @@ impl ApiExtension for EnterpriseApi {
             ("GET", ["v1", "traffic", db]) => {
                 let db = db.to_string();
                 Box::pin(async move { traffic_month(ctx, &db).await })
+            }
+            ("GET", ["v1", "databases", "limits"]) => Box::pin(async move {
+                let d = self.limits.defaults();
+                let mut own: Vec<_> = self.limits.overrides().into_iter().collect();
+                own.sort_by(|a, b| a.0.cmp(&b.0));
+                (200, json!({
+                    "defaults": { "max_sessions": d.max_sessions, "max_in_flight": d.max_in_flight, "wait_ms": d.wait_ms },
+                    "databases": own.iter().map(|(db, o)| json!({ "database": db, "max_sessions": o.max_sessions, "max_in_flight": o.max_in_flight, "wait_ms": o.wait_ms })).collect::<Vec<_>>(),
+                }))
+            }),
+            (method @ ("GET" | "PUT" | "DELETE"), ["v1", "databases", db, "limits"]) => {
+                let db = db.to_string();
+                Box::pin(async move {
+                    if !plain_name(&db) {
+                        return (400, json!({ "error": format!("{db:?} is not a database name") }));
+                    }
+                    match method {
+                        "GET" => (200, limits_json(&db, &self.limits.report(&db))),
+                        "PUT" => {
+                            let o = match limits_of_body(body) {
+                                Ok(o) => o,
+                                Err(e) => return (400, json!({ "error": e })),
+                            };
+                            let sql = format!(
+                                "INSERT INTO database_limits (database, max_sessions, max_in_flight, wait_ms) VALUES ({}, {}, {}, {}) ON CONFLICT (database) DO UPDATE SET max_sessions = EXCLUDED.max_sessions, max_in_flight = EXCLUDED.max_in_flight, wait_ms = EXCLUDED.wait_ms",
+                                sql_text(&db),
+                                sql_opt(o.max_sessions.map(|v| v as u64)),
+                                sql_opt(o.max_in_flight.map(|v| v as u64)),
+                                sql_opt(o.wait_ms)
+                            );
+                            if let Err(e) = ctx.store.run(&sql).await {
+                                return (500, json!({ "error": e.to_string() }));
+                            }
+                            self.limits.set(&db, Some(o));
+                            (200, limits_json(&db, &self.limits.report(&db)))
+                        }
+                        _ => {
+                            let had = self.limits.override_of(&db).is_some();
+                            if let Err(e) = ctx.store.run(&format!("DELETE FROM database_limits WHERE database = {}", sql_text(&db))).await {
+                                return (500, json!({ "error": e.to_string() }));
+                            }
+                            self.limits.set(&db, None);
+                            let mut v = limits_json(&db, &self.limits.report(&db));
+                            v["removed"] = json!(had);
+                            (200, v)
+                        }
+                    }
+                })
             }
             (method @ ("GET" | "PUT" | "DELETE"), ["v1", "shards", id, "compression"]) => {
                 let (id, method) = (id.to_string(), method.to_string());
