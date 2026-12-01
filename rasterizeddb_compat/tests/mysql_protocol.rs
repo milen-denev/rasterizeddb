@@ -1711,3 +1711,84 @@ async fn mysql_prepared_join_on_a_grouped_derived_table_over_ci_columns() {
     assert_eq!(rows[0].columns().len(), 5);
     assert_eq!(rows[0].get::<String, _>("title"), "v2");
 }
+
+/// Any cell as text, whatever integer, decimal or boolean type it came as.
+fn cell(row: &sqlx::mysql::MySqlRow, i: usize) -> String {
+    use sqlx::Row;
+    if let Ok(v) = row.try_get::<i64, _>(i) {
+        return v.to_string();
+    }
+    if let Ok(v) = row.try_get::<i32, _>(i) {
+        return v.to_string();
+    }
+    if let Ok(v) = row.try_get::<i8, _>(i) {
+        return v.to_string();
+    }
+    if let Ok(v) = row.try_get::<bool, _>(i) {
+        return (v as i32).to_string();
+    }
+    if let Ok(v) = row.try_get::<String, _>(i) {
+        return v.trim_end_matches(".0").to_string();
+    }
+    if let Ok(v) = row.try_get::<f64, _>(i) {
+        return v.to_string();
+    }
+    panic!("cell {i}: undecodable")
+}
+
+/// Grafana's role counts (stats.go updateUserRoleCounts), over its org_user
+/// whose `role` is utf8mb4_0900_ai_ci with no unique key: `CASE role …` and
+/// `UPPER(role)` with `GROUP BY role` were 42803 "column must appear in the
+/// GROUP BY clause", so Grafana's stats showed 0 admins and 0 editors.
+/// Answers are real MySQL 8's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_grafana_role_counts_over_a_case_insensitive_group() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    for sql in [
+        "CREATE TABLE `user` (`id` bigint NOT NULL AUTO_INCREMENT, `version` int NOT NULL, `login` varchar(190) COLLATE utf8mb4_0900_ai_ci NOT NULL, `email` varchar(190) COLLATE utf8mb4_0900_ai_ci NOT NULL, `name` varchar(255) COLLATE utf8mb4_0900_ai_ci DEFAULT NULL, `org_id` bigint NOT NULL, `is_admin` tinyint(1) NOT NULL, `created` datetime(6) NOT NULL, `updated` datetime(6) NOT NULL, `last_seen_at` datetime(6) DEFAULT NULL, `is_service_account` tinyint(1) DEFAULT 0, PRIMARY KEY (`id`), UNIQUE KEY `uqe_user_login` (`login`), UNIQUE KEY `uqe_user_email` (`email`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
+        "CREATE TABLE `org_user` (`id` bigint NOT NULL AUTO_INCREMENT, `org_id` bigint NOT NULL, `user_id` bigint NOT NULL, `role` varchar(20) COLLATE utf8mb4_0900_ai_ci NOT NULL, `created` datetime(6) NOT NULL, `updated` datetime(6) NOT NULL, PRIMARY KEY (`id`), UNIQUE KEY `uqe_org_user_org_id_user_id` (`org_id`,`user_id`), KEY `idx_org_user_org_id` (`org_id`), KEY `idx_org_user_user_id` (`user_id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
+        "INSERT INTO `user` (version, login, email, name, org_id, is_admin, created, updated, last_seen_at) VALUES (0,'admin','admin@localhost','',1,1,'2026-12-01 10:00:00','2026-12-01 10:00:00','2026-12-01 15:30:00'), (0,'zoe','zoe@ex.com','Zoe',1,0,'2026-12-01 10:00:00','2026-12-01 10:00:00','2016-12-01 10:00:00'), (0,'vic','vic@ex.com','Vic',1,0,'2026-12-01 10:00:00','2026-12-01 10:00:00','2026-11-20 10:00:00')",
+        "INSERT INTO org_user (org_id, user_id, role, created, updated) VALUES (1,1,'Admin','2026-12-01 10:00:00','2026-12-01 10:00:00'), (2,1,'Admin','2026-12-01 10:00:00','2026-12-01 10:00:00'), (1,2,'Viewer','2026-12-01 10:00:00','2026-12-01 10:00:00'), (2,2,'Editor','2026-12-01 10:00:00','2026-12-01 10:00:00'), (1,3,'Viewer','2026-12-01 10:00:00','2026-12-01 10:00:00')",
+    ] {
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let table = |rows: Vec<sqlx::mysql::MySqlRow>, n: usize| -> Vec<String> {
+        rows.iter().map(|r| (0..n).map(|i| cell(r, i)).collect::<Vec<_>>().join("|")).collect()
+    };
+    let r = sqlx::query("SELECT CASE role WHEN 'Admin' THEN 4 WHEN 'Editor' THEN 2 ELSE 1 END AS r, COUNT(*) AS n FROM org_user GROUP BY role ORDER BY r")
+        .fetch_all(&mut c)
+        .await
+        .expect("CASE over the grouped column");
+    assert_eq!(table(r, 2), ["1|2", "2|1", "4|2"]);
+    let r = sqlx::query("SELECT UPPER(role) AS r, COUNT(*) AS n FROM org_user GROUP BY role ORDER BY r")
+        .fetch_all(&mut c)
+        .await
+        .expect("UPPER over the grouped column");
+    assert_eq!(table(r, 2), ["ADMIN|2", "EDITOR|1", "VIEWER|2"]);
+
+    let grafana = "SELECT role AS bitrole, active, COUNT(role) AS count FROM \
+          (SELECT last_seen_at>? AS active, last_seen_at>? AS daily_active, SUM(role) AS role \
+           FROM (SELECT \
+              u.id, \
+              CASE org_user.role \
+                WHEN 'Admin' THEN 4 \
+                WHEN 'Editor' THEN 2 \
+                ELSE 1 \
+              END AS role, \
+              u.last_seen_at \
+            FROM `user` AS u INNER JOIN org_user ON org_user.user_id = u.id \
+            GROUP BY u.id, u.last_seen_at, org_user.role) AS t2 \
+          GROUP BY id, last_seen_at) AS t1 \
+        GROUP BY active, daily_active, role";
+    let at = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap();
+    let r = sqlx::query(grafana)
+        .bind(at("2026-11-01 15:00:00"))
+        .bind(at("2026-11-30 15:00:00"))
+        .fetch_all(&mut c)
+        .await
+        .expect("Grafana's role counts");
+    let mut got = table(r, 3);
+    got.sort();
+    assert_eq!(got, ["1|1|1", "3|0|1", "4|1|1"]);
+}

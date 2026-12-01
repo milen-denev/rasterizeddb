@@ -1252,7 +1252,7 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
     use crate::core::rql::type_modifier::TextTypmod;
     let typmod = field.text_typmod();
     let precision = |default: u32| match typmod {
-        Some(TextTypmod::Precision(p)) => Some(p),
+        Some(TextTypmod::Precision(p)) => Some(p & crate::core::rql::type_modifier::PRECISION_DIGITS),
         _ => Some(default),
     };
     let info = |data_type, udt_name| ColumnInfo {
@@ -1398,10 +1398,18 @@ pub(crate) async fn model_for(
         .filter(|v| v.kind == crate::core::rql::views::ViewKind::Materialized)
         .map(|v| v.name.clone())
         .collect();
+    // A table this block has dropped is gone to the block, its drop only
+    // deferred to COMMIT (`block_ddl`): n8n's migrations ask
+    // information_schema / pg_class whether the table they just dropped
+    // is still there.
+    let dropped = view_tx
+        .map(|tx| database.block_drops_pending(database.transactions.top_level(tx)))
+        .unwrap_or_default();
     let tables: Vec<String> = database
         .relation_names()
         .into_iter()
         .filter(|name| !is_internal(name) && !materialized.contains(name))
+        .filter(|name| !dropped.iter().any(|d| d.eq_ignore_ascii_case(name)))
         .collect();
     let mut sizes = std::collections::HashMap::new();
     for name in tables.iter().chain(materialized.iter()) {
@@ -1448,11 +1456,16 @@ async fn build(
     let is_view_of = |name: &str, kind: crate::core::rql::views::ViewKind| {
         view_defs.iter().any(|v| v.kind == kind && v.name == name)
     };
+    // Less what this block has dropped (as `model_for` leaves them out).
+    let dropped = view_tx
+        .map(|tx| database.block_drops_pending(database.transactions.top_level(tx)))
+        .unwrap_or_default();
     let tables: Vec<String> = database
         .relation_names()
         .into_iter()
         .filter(|name| !is_internal(name))
         .filter(|name| !is_view_of(name, crate::core::rql::views::ViewKind::Materialized))
+        .filter(|name| !dropped.iter().any(|d| d.eq_ignore_ascii_case(name)))
         .collect();
     // Every sequence: those `CREATE SEQUENCE` made, and those a column's
     // default reads (a `SERIAL`'s, an identity column's), as PostgreSQL

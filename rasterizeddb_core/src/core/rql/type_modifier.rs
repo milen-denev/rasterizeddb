@@ -727,7 +727,8 @@ pub fn round_time_bytes(db_type: &crate::core::db_type::DbType, bytes: &[u8], pr
             let raw = <[u8; 8]>::try_from(bytes).ok()?;
             let offset = crate::core::value_codec::PG_EPOCH_OFFSET_US;
             let pg = i64::from_le_bytes(raw).wrapping_sub(offset);
-            Some(round_micros(pg, precision & PRECISION_DIGITS).wrapping_add(offset).to_le_bytes().to_vec())
+            let rounded = round_sqlserver_micros(pg, precision).unwrap_or_else(|| round_micros(pg, precision & PRECISION_DIGITS));
+            Some(rounded.wrapping_add(offset).to_le_bytes().to_vec())
         }
         DbType::TIME => {
             let raw = <[u8; 8]>::try_from(bytes).ok()?;
@@ -756,6 +757,35 @@ pub const PRECISION_DIGITS: u32 = 0xFF;
 /// (`interval hour to minute`): one of PostgreSQL's ranges, numbered as
 /// [`parse_interval_fields`] numbers them, 0 for none.
 pub const INTERVAL_FIELDS_SHIFT: u32 = 8;
+/// A [`TextTypmod::Precision`] flag above the digits and interval fields:
+/// SQL Server's `datetime` (the TDS front end's `timestamp(datetime)`),
+/// whose values are 1/300 s ticks, kept as the whole milliseconds SQL Server
+/// shows (`.138` is `.137`). Its digits are 3.
+pub const SQLSERVER_DATETIME: u32 = 1 << 16;
+/// SQL Server's `smalldatetime` (`timestamp(smalldatetime)`): rounded to the
+/// minute, up from 29.999 seconds. Its digits are 0.
+pub const SQLSERVER_SMALLDATETIME: u32 = 2 << 16;
+
+/// A timestamp's microseconds (on any epoch a whole minute apart from the
+/// Unix one) as SQL Server's `datetime` or `smalldatetime` keeps them, per
+/// the [`SQLSERVER_DATETIME`] / [`SQLSERVER_SMALLDATETIME`] flag in
+/// `precision`; `None` when it has neither.
+pub fn round_sqlserver_micros(micros: i64, precision: u32) -> Option<i64> {
+    if precision & SQLSERVER_DATETIME != 0 {
+        let (second, fraction) = (micros.div_euclid(1_000_000), micros.rem_euclid(1_000_000));
+        // To the nearest 1/300 s tick, then the tick's whole milliseconds as
+        // the parameter path keeps them (`pgwire::tds`): .xx0, .xx3, .xx7.
+        let ticks = (fraction * 300 + 500_000) / 1_000_000;
+        let millis = (ticks * 10_000 + 1_500) / 3_000;
+        return Some(second * 1_000_000 + millis * 1_000);
+    }
+    if precision & SQLSERVER_SMALLDATETIME != 0 {
+        let (minute, rest) = (micros.div_euclid(60_000_000), micros.rem_euclid(60_000_000));
+        let minute = if rest >= 29_999_000 { minute + 1 } else { minute };
+        return Some(minute * 60_000_000);
+    }
+    None
+}
 
 /// `interval <fields> [(p)]` and `interval <fields> second(p)`: the column's
 /// precision with its field restriction above it. `None` for anything else,
@@ -850,6 +880,16 @@ pub fn parse_time_precision(declared: &str) -> Option<Result<TextTypmod, String>
         return None;
     }
     let digits = text[open + 1..close].trim();
+    // The TDS front end's `datetime` and `smalldatetime` (no PostgreSQL
+    // spelling: a word there is PostgreSQL's "invalid type modifier").
+    if base == "timestamp" && text[close + 1..].trim().is_empty() {
+        if digits.eq_ignore_ascii_case("datetime") {
+            return Some(Ok(TextTypmod::Precision(3 | SQLSERVER_DATETIME)));
+        }
+        if digits.eq_ignore_ascii_case("smalldatetime") {
+            return Some(Ok(TextTypmod::Precision(SQLSERVER_SMALLDATETIME)));
+        }
+    }
     match digits.parse::<i64>() {
         Ok(p) if p < 0 => Some(Err(format!("{base}({p}) precision must not be negative"))),
         Ok(p) if p >= 6 => None,

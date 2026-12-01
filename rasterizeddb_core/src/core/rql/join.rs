@@ -5937,8 +5937,13 @@ fn build_aggregate_stage(
                 let Ok((rel, field)) = resolve(&name) else {
                     continue;
                 };
+                // A column with a case-insensitive collation is grouped by its
+                // companion (`ci_keys`): the expression over it is a key of
+                // its own, as on one relation (Grafana's role counts).
+                let ci_keyed = ci_keys.contains(&(rel, field.write_order));
                 let positioned = positional(rel, field, items);
                 let keyed = group_by.iter().any(|g| g.write_order == positioned.write_order)
+                    || ci_keyed
                     || determined.get(rel).copied().unwrap_or(false);
                 if !keyed {
                     return Err(format!(

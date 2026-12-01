@@ -2744,8 +2744,15 @@ fn parse_select_query(
                 continue;
             }
             let reads = crate::core::rql::expr::columns_of(expr);
+            // A column with a case-insensitive collation is grouped by its
+            // companion (`CASE role WHEN 'Admin' …`, `upper(role)` with
+            // `GROUP BY role`: Grafana's role counts on MySQL). The
+            // expression becomes a key of its own, so spellings it tells
+            // apart are two groups, never one group's rows mixed.
             let grouped = |f: &SchemaField| {
                 group_by.iter().any(|g| g.write_order == f.write_order || g.name.eq_ignore_ascii_case(&f.name))
+                    || crate::core::rql::collation::companion(&f.name, &schema[..])
+                        .is_some_and(|(c, _)| group_by.iter().any(|g| g.write_order == c.write_order))
             };
             if reads.is_empty() || !(reads.iter().all(grouped) || determined_by_key) {
                 continue;

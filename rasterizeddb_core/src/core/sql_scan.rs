@@ -3741,6 +3741,157 @@ pub(crate) fn computed_reg_casts(sql: &str) -> Option<String> {
     changed.then_some(text)
 }
 
+/// What an `INSERT`'s `RETURNING` reads for `xmax` (`upsert_xmax`): zero, for
+/// a row the insert wrote. `apply_conflict_update` makes it the
+/// transaction's id for a row an `ON CONFLICT … DO UPDATE` updated.
+pub(crate) const INSERTED_XMAX: &str = "CAST('0' AS bigint)";
+
+/// `xmax` in an `INSERT`'s `RETURNING` (`RETURNING (xmax = 0) AS inserted`,
+/// the upsert idiom n8n, Hasura and Prisma use to tell an inserted row from
+/// an updated one) as [`INSERTED_XMAX`]; the engine keeps no system column of
+/// that name ("RETURNING column '(xmax = 0) AS inserted' not found"). In a
+/// data-modifying CTE too. `None` when there is none.
+pub(crate) fn upsert_xmax(sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b"xmax") || !contains_ignore_ascii_case(sql, b"RETURNING") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    // Each whole word `kw` outside quotes, at any depth (a CTE's body is
+    // inside parentheses, where `find_keyword` does not look).
+    let words = |kw: &str| -> Vec<usize> {
+        let mut found = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' || bytes[i] == b'"' {
+                i = skip_quoted(bytes, i).unwrap_or(bytes.len()).max(i + 1);
+                continue;
+            }
+            let boundary = |c: Option<&u8>| !c.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+            if sql.get(i..i + kw.len()).is_some_and(|w| w.eq_ignore_ascii_case(kw))
+                && (i == 0 || boundary(bytes.get(i - 1)))
+                && boundary(bytes.get(i + kw.len()))
+            {
+                found.push(i);
+                i += kw.len();
+                continue;
+            }
+            i += 1;
+        }
+        found
+    };
+    let (inserts, updates, deletes) = (words("INSERT"), words("UPDATE"), words("DELETE"));
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut copied = 0usize;
+    for ret in words("RETURNING") {
+        let from = ret + "RETURNING".len();
+        // The statement it ends: the nearest INSERT / UPDATE / DELETE before
+        // it. `DO UPDATE` (the conflict's action) and `FOR UPDATE` start none.
+        let last = |at: &[usize]| {
+            at.iter()
+                .copied()
+                .filter(|&p| p < ret)
+                .filter(|&p| {
+                    let before = sql[..p].trim_end().to_ascii_uppercase();
+                    !(before.ends_with("DO") || before.ends_with("FOR"))
+                })
+                .max()
+        };
+        let insert = last(&inserts);
+        let other = last(&updates).max(last(&deletes));
+        if insert.is_none() || other.is_some_and(|o| o > insert.unwrap()) {
+            continue;
+        }
+        // To the end of the RETURNING list: the parenthesis closing its CTE,
+        // or the statement's end.
+        let mut depth = 0i32;
+        let mut end = bytes.len();
+        let mut i = from;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\'' => {
+                    i = skip_quoted(bytes, i).unwrap_or(bytes.len()).max(i + 1);
+                    continue;
+                }
+                b'(' => depth += 1,
+                b')' => {
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b';' if depth == 0 => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let mut i = from;
+        while i < end {
+            if bytes[i] == b'\'' {
+                i = skip_quoted(bytes, i).unwrap_or(end).max(i + 1);
+                continue;
+            }
+            let quoted = sql[i..end].starts_with("\"xmax\"");
+            let word = sql.get(i..i + 4).is_some_and(|w| w.eq_ignore_ascii_case("xmax"))
+                && !bytes.get(i + 4).is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'"');
+            let starts = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'"');
+            if starts && (quoted || word) {
+                // A qualifier before it (`t.xmax`) goes with it.
+                let mut s = i;
+                if s > 0 && bytes[s - 1] == b'.' {
+                    let mut q = s - 1;
+                    if q > 0 && bytes[q - 1] == b'"' {
+                        q -= 1;
+                        while q > 0 && bytes[q - 1] != b'"' {
+                            q -= 1;
+                        }
+                        q = q.saturating_sub(1);
+                    } else {
+                        while q > 0 && (bytes[q - 1].is_ascii_alphanumeric() || bytes[q - 1] == b'_') {
+                            q -= 1;
+                        }
+                    }
+                    s = q;
+                }
+                out.push_str(&sql[copied..s]);
+                out.push_str(INSERTED_XMAX);
+                i += if quoted { 6 } else { 4 };
+                copied = i;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
+#[cfg(test)]
+mod upsert_xmax_tests {
+    use super::{upsert_xmax as x, INSERTED_XMAX as Z};
+
+    #[test]
+    fn an_inserts_returning_reads_xmax_as_zero() {
+        assert_eq!(
+            x("INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET n = 1 RETURNING id, (xmax = 0) AS inserted").as_deref(),
+            Some(format!("INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET n = 1 RETURNING id, ({Z} = 0) AS inserted").as_str())
+        );
+        assert_eq!(
+            x(r#"WITH b AS (DELETE FROM s RETURNING *), u AS (INSERT INTO t SELECT * FROM b ON CONFLICT (id) DO UPDATE SET n = 1 RETURNING "id", ("xmax" = 0) AS inserted) SELECT * FROM u"#).as_deref(),
+            Some(format!(r#"WITH b AS (DELETE FROM s RETURNING *), u AS (INSERT INTO t SELECT * FROM b ON CONFLICT (id) DO UPDATE SET n = 1 RETURNING "id", ({Z} = 0) AS inserted) SELECT * FROM u"#).as_str())
+        );
+        assert_eq!(x("UPDATE t SET n = 1 RETURNING xmax"), None);
+        assert_eq!(x("SELECT xmax_total FROM t"), None);
+        assert_eq!(x("INSERT INTO t VALUES ('xmax') RETURNING id"), None);
+    }
+}
+
 /// Whether `sql` is an `ALTER TABLE` with more than one action (a comma at
 /// its top level): one statement that must apply all of them or none.
 pub(crate) fn is_multi_action_alter(sql: &str) -> bool {

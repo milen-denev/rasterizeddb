@@ -3473,3 +3473,60 @@ async fn tiberius_foreign_key_to_an_added_case_insensitive_primary_key() {
     let r = batch(&mut c, "SELECT name, type FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID('ED_A')").await.unwrap();
     assert_eq!(texts(&r[0]), [Some("ED_PK_A".to_string())], "names");
 }
+
+/// A string literal into `datetime` is rounded to SQL Server's 1/300 s
+/// ticks (`.138` is `.137`, `.135` is `.137`, `.139` is `.140`), into
+/// `smalldatetime` to the minute (up from 29.999 s), and INFORMATION_SCHEMA
+/// names both as declared. Both were kept as written and shown as datetime2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_datetime_literals_round_as_sql_server() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_lt (id int PRIMARY KEY, a DATETIME NULL, s SMALLDATETIME NULL)").await.unwrap();
+    batch(
+        &mut c,
+        "INSERT INTO ed_lt VALUES (1, '2026-01-02 03:04:52.138', '2026-01-02 03:04:29.998'), \
+         (2, '2026-01-02 03:04:52.135', '2026-01-02 03:04:30.000'), \
+         (3, '2026-01-02 03:04:52.139', '2026-01-02 03:04:59.999'), \
+         (4, '2026-01-02 03:04:52.131', '2026-01-02 23:59:45')",
+    )
+    .await
+    .unwrap();
+    let r = batch(&mut c, "SELECT DATEPART(millisecond, a), DATEPART(minute, s), DATEPART(second, s), DATEPART(day, s) FROM ed_lt ORDER BY id").await.unwrap();
+    let got: Vec<[i32; 4]> = r[0].iter().map(|row| [0, 1, 2, 3].map(|i| row.get::<i32, _>(i).unwrap())).collect();
+    assert_eq!(got, [[137, 4, 0, 2], [137, 5, 0, 2], [140, 5, 0, 2], [130, 0, 0, 3]]);
+    let r = batch(&mut c, "UPDATE ed_lt SET a = '2026-01-02 03:04:52.002' WHERE id = 1; SELECT DATEPART(millisecond, a) FROM ed_lt WHERE id = 1").await.unwrap();
+    assert_eq!(int(r.last().unwrap()), [3]);
+    // An existing column re-declared DATETIME takes the rule, its stored
+    // values rounded (a table made before the rule kept `.138`).
+    batch(&mut c, "CREATE TABLE ed_lt2 (id int PRIMARY KEY, a DATETIME2(3) NULL); INSERT INTO ed_lt2 VALUES (1, '2026-01-02 03:04:52.138')").await.unwrap();
+    batch(&mut c, "ALTER TABLE ed_lt2 ALTER COLUMN a DATETIME NULL").await.unwrap();
+    let r = batch(&mut c, "SELECT DATEPART(millisecond, a) FROM ed_lt2").await.unwrap();
+    assert_eq!(int(&r[0]), [137]);
+    let r = batch(&mut c, "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'ed_lt' ORDER BY ORDINAL_POSITION").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("int".into()), Some("datetime".into()), Some("smalldatetime".into())]);
+}
+
+/// Keycloak's jpa-changelog-1.3.0: a primary key over case-insensitive
+/// NVARCHAR columns dropped and added back. The drop left its companion key
+/// (`<table>_<cols>_ci_key`), and the re-add was 42710 "already exists".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_rekeying_a_case_insensitive_primary_key() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    for stmt in [
+        "CREATE TABLE ED_PM (ID NVARCHAR(36) NOT NULL, CONSTRAINT ED_PM_PK PRIMARY KEY (ID))",
+        "CREATE TABLE ED_PMC (PROTOCOL_MAPPER_ID NVARCHAR(36) NOT NULL, VALUE NVARCHAR(255), NAME NVARCHAR(255) NOT NULL)",
+        "ALTER TABLE ED_PMC ADD CONSTRAINT ED_CONSTRAINT_PMConfig PRIMARY KEY (PROTOCOL_MAPPER_ID, NAME)",
+        "ALTER TABLE ED_PMC ADD CONSTRAINT ED_FK_PMConfig FOREIGN KEY (PROTOCOL_MAPPER_ID) REFERENCES ED_PM (ID)",
+        "ALTER TABLE ED_PMC DROP CONSTRAINT ED_FK_PMConfig",
+        "ALTER TABLE ED_PMC DROP CONSTRAINT ED_CONSTRAINT_PMConfig",
+        "ALTER TABLE ED_PMC ADD CONSTRAINT ED_CONSTRAINT_PMCONFIG PRIMARY KEY (PROTOCOL_MAPPER_ID, NAME)",
+        "INSERT INTO ED_PMC VALUES ('m1','v','n1')",
+    ] {
+        batch(&mut c, stmt).await.unwrap_or_else(|e| panic!("{stmt}: {e}"));
+    }
+    assert!(batch(&mut c, "INSERT INTO ED_PMC VALUES ('M1','v','N1')").await.is_err(), "the key compares case-insensitively");
+    let r = batch(&mut c, "SELECT name FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID('ED_PMC')").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("ED_CONSTRAINT_PMCONFIG".to_string())]);
+}
