@@ -216,9 +216,13 @@ struct Args {
     #[arg(long = "list-profiles", default_value_t = false)]
     list_profiles: bool,
 
-    /// With `--list-profiles`: JSON instead of text.
-    #[arg(long = "json", default_value_t = false, requires = "list_profiles")]
-    json: bool,
+    /// With `--list-profiles`: JSON instead of text (alone, nothing).
+    ///
+    /// Not a field named `json`: clap names an argument by its field, and the
+    /// flattened `--pg-import-json` is `json` already; sharing the id made
+    /// every start without `--list-profiles` fail.
+    #[arg(long = "json", default_value_t = false)]
+    list_profiles_json: bool,
 
     /// Serve `/livez`, `/readyz` and `/metrics` (Prometheus) over HTTP at
     /// this address (default: off). `/readyz` answers 503 while a log is
@@ -1684,7 +1688,7 @@ fn main() -> std::io::Result<()> {
     // Parse command line arguments with clap
     let mut args = Args::parse();
     if args.list_profiles {
-        if args.json {
+        if args.list_profiles_json {
             println!("{}", rasterizeddb_core::profiles::to_json());
         } else {
             print!("{}", rasterizeddb_core::profiles::to_text());
@@ -3098,5 +3102,28 @@ mod storage_flag_tests {
         for dir in [&root_s, &disk_s] {
             let _ = rasterizeddb_core::core::wal::remove_for(dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod args_tests {
+    use super::Args;
+    use clap::Parser;
+
+    /// A plain start parses. `--list-profiles --json` once shared the id
+    /// `json` with `--pg-import-json` (flattened), and every start failed
+    /// with "the following required argument was not provided: json".
+    #[test]
+    fn a_plain_start_and_the_profile_flags_parse() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["rasterizeddb_core", "--location", "/tmp/x"];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv).map_err(|e| e.to_string())
+        };
+        parse(&[]).expect("a plain start");
+        parse(&["--profile", "mission-critical", "--data-checksums", "on"]).expect("a profile");
+        assert!(parse(&["--list-profiles", "--json"]).unwrap().list_profiles_json);
+        assert_eq!(parse(&["--pg-import-json", "text"]).unwrap().pg_import.json, "text");
+        <Args as clap::CommandFactory>::command().debug_assert();
     }
 }
