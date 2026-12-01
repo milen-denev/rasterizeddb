@@ -3409,3 +3409,26 @@ async fn tiberius_negative_default() {
     let r = batch(&mut c, "SELECT [max_repo_creation] FROM [ed_u]").await.unwrap();
     assert_eq!(int(&r[0]), [-1]);
 }
+
+/// A legacy `datetime` parameter (1/300 s ticks, what SqlClient sends for a
+/// DateTime column): 283 ticks is .943, as the column keeps it. Decoded as
+/// .943333 it equalled nothing (Orchard's pager showed a post twice, #60).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_legacy_datetime_parameter_equals_its_stored_value() {
+    struct Legacy(tiberius::time::DateTime);
+    impl tiberius::ToSql for Legacy {
+        fn to_sql(&self) -> tiberius::ColumnData<'_> {
+            tiberius::ColumnData::DateTime(Some(self.0))
+        }
+    }
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_dt (id int PRIMARY KEY, at DATETIME NOT NULL); INSERT INTO ed_dt VALUES (1, '2026-01-02 03:04:05.943'), (2, '2026-01-02 03:04:06.000')").await.unwrap();
+    let days = (chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap() - chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap()).num_days() as i32;
+    let ticks = (3 * 3600 + 4 * 60 + 5) * 300 + 283;
+    let p = Legacy(tiberius::time::DateTime::new(days, ticks));
+    let eq = c.query("SELECT id FROM ed_dt WHERE at = @P1", &[&p]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!(int(&eq), [1]);
+    let after = c.query("SELECT id FROM ed_dt WHERE at > @P1", &[&p]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!(int(&after), [2]);
+}
