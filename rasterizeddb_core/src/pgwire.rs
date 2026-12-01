@@ -13439,6 +13439,20 @@ fn created_over_pending_drop(database: &Database, root: crate::core::mvcc::TxId,
     let is = |i: usize, w: &str| words.get(i).is_some_and(|x| x.eq_ignore_ascii_case(w));
     // `CREATE TABLE`, `CREATE LEDGER TABLE`, `CREATE VAULT`: each makes a
     // table under its name.
+    // `ALTER TABLE t2 RENAME TO t` over a block's pending drop of `t` (n8n's
+    // "rebuild a table" migrations): the new name is taken the same way.
+    if is(0, "ALTER") && is(1, "TABLE") {
+        let all: Vec<&str> = stmt.trim().trim_end_matches(';').split_whitespace().collect();
+        let n = all.len();
+        if n >= 6 && all[n - 3].eq_ignore_ascii_case("RENAME") && all[n - 2].eq_ignore_ascii_case("TO") {
+            let target = crate::core::sql_scan::bare_name(all[n - 1]);
+            return database
+                .block_drops_pending(root)
+                .into_iter()
+                .find(|d| d.eq_ignore_ascii_case(&target));
+        }
+        return None;
+    }
     let name_at = if !is(0, "CREATE") {
         return None;
     } else if is(1, "TABLE") || is(1, "VAULT") {

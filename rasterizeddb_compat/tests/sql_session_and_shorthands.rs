@@ -1100,3 +1100,24 @@ async fn order_by_a_constant_item() {
     assert_eq!(rows(&c, "SELECT 'after' AS step, v FROM (VALUES (2), (1)) t(v) ORDER BY 1, 2").await, ["after|1", "after|2"]);
     assert_eq!(rows(&c, "SELECT 'x' AS c, v FROM (VALUES (2), (1)) t(v) ORDER BY c, v DESC").await, ["x|2", "x|1"]);
 }
+
+/// n8n's table rebuild: in a block, a copy is renamed to the name of the
+/// table the block dropped. It was "relation … already exists"; a ROLLBACK
+/// still brings the old table back.
+#[tokio::test(flavor = "multi_thread")]
+async fn rename_onto_a_name_dropped_in_the_block() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_sc (a int PRIMARY KEY, b text); INSERT INTO ed_sc VALUES (1, 'x')").await;
+    for (end, want) in [("ROLLBACK", "1|x"), ("COMMIT", "1|y")] {
+        rows(&c, "BEGIN").await;
+        rows(&c, "CREATE TABLE ed_sc_2 (a int PRIMARY KEY, b text)").await;
+        rows(&c, "INSERT INTO ed_sc_2 SELECT a, 'y' FROM ed_sc").await;
+        rows(&c, "DROP TABLE ed_sc").await;
+        rows(&c, "ALTER TABLE ed_sc_2 RENAME TO ed_sc").await;
+        assert_eq!(rows(&c, "SELECT a, b FROM ed_sc").await, ["1|y"]);
+        rows(&c, end).await;
+        assert_eq!(rows(&c, "SELECT a, b FROM ed_sc").await, [want], "after {end}");
+        assert_eq!(rows(&c, "SELECT count(*) FROM pg_class WHERE relname = 'ed_sc_2'").await, ["0"], "after {end}");
+    }
+}
