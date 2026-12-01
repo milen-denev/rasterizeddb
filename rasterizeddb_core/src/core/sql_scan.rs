@@ -3829,10 +3829,14 @@ fn unnest_items(sql: &str) -> Option<String> {
             match word {
                 "select" => *last.last_mut().expect("depth") = Some(true),
                 "from" => *last.last_mut().expect("depth") = Some(false),
-                "unnest" if last.last().copied().flatten() == Some(true) && bytes.get(end) == Some(&b'(') => {
-                    let close = matching_close(sql, end)?;
+                // `UNNEST ("con1"."conkey")`, as TypeORM spaces it, too.
+                "unnest" if last.last().copied().flatten() == Some(true)
+                    && bytes.get(end + sql[end..].len() - sql[end..].trim_start().len()) == Some(&b'(') =>
+                {
+                    let open = end + sql[end..].len() - sql[end..].trim_start().len();
+                    let close = matching_close(sql, open)?;
                     out.push_str(&sql[copied..i]);
-                    out.push_str(&format!("(information_schema._pg_expandarray({})).x", &sql[end + 1..close]));
+                    out.push_str(&format!("(information_schema._pg_expandarray({})).x", &sql[open + 1..close]));
                     copied = close + 1;
                     changed = true;
                     i = close + 1;

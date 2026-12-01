@@ -1026,6 +1026,7 @@ async fn computed_reg_casts_and_unnest_items() {
     );
     assert_eq!(rows(&c, r#"SELECT unnest(i.indkey) FROM pg_index i WHERE i.indrelid = '"user"'::regclass"#).await, ["1"]);
     assert_eq!(rows(&c, "SELECT u FROM unnest(ARRAY[1,2]) AS u").await, ["1", "2"]);
+    assert_eq!(rows(&c, r#"SELECT UNNEST ("i"."indkey") AS "k" FROM pg_index "i" WHERE "i".indrelid = '"user"'::regclass"#).await, ["1"]);
 }
 
 /// Doctrine's index reader (Nextcloud's `occ db:add-missing-indices`): `=
