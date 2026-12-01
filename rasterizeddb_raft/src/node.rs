@@ -61,6 +61,8 @@ pub struct Ready {
     pub messages: Vec<(NodeId, Message)>,
     pub committed: Vec<Entry>,
     pub reads: Vec<ReadState>,
+    /// This follower's forwarded proposals, as its leader answered them.
+    pub proposed: Vec<ProposedState>,
     /// Peers that need a snapshot: the caller builds one and hands it to
     /// [`RaftNode::send_snapshot`].
     pub snapshot_wanted: Vec<NodeId>,
@@ -77,6 +79,7 @@ impl Ready {
             && self.messages.is_empty()
             && self.committed.is_empty()
             && self.reads.is_empty()
+            && self.proposed.is_empty()
             && self.snapshot_wanted.is_empty()
             && self.role_changed.is_none()
     }
@@ -135,6 +138,7 @@ pub struct RaftNode {
     read_round: u64,
     reads_pending: VecDeque<PendingRead>,
     reads_ready: Vec<ReadState>,
+    proposed_ready: Vec<ProposedState>,
     /// Leadership transfer target, and the ticks since it began.
     transferee: Option<(NodeId, u32)>,
     rng: u64,
@@ -170,6 +174,7 @@ impl RaftNode {
             read_round: 0,
             reads_pending: VecDeque::new(),
             reads_ready: Vec::new(),
+            proposed_ready: Vec::new(),
             transferee: None,
             rng: seed | 1,
         };
@@ -459,6 +464,19 @@ impl RaftNode {
                     self.reads_ready.push(ReadState { ctx, index });
                 }
             }
+            Message::Propose { from, ctx, data, .. } => {
+                // The leader appends it and says where; anything else
+                // refuses (index 0), and the proposer learns who leads from
+                // the next heartbeat.
+                let t = self.hard.term;
+                let index = if self.role == Role::Leader { self.propose(data).unwrap_or(0) } else { 0 };
+                self.send(from, Message::ProposeResp { term: t, from: self.id, ctx, index, entry_term: t });
+            }
+            Message::ProposeResp { ctx, index, entry_term, .. } => {
+                if self.role != Role::Leader {
+                    self.proposed_ready.push(ProposedState { ctx, index, term: entry_term });
+                }
+            }
             Message::TimeoutNow { from, term } => {
                 if term == self.hard.term && (self.leader == Some(from) || self.leader.is_none()) {
                     self.campaign_as(false, true);
@@ -565,10 +583,19 @@ impl RaftNode {
         p.active = true;
         p.read_ack = p.read_ack.max(read);
         if success {
-            if index > p.matched {
+            let advanced = index > p.matched;
+            if advanced {
                 p.matched = index;
             }
             p.next = p.next.max(index + 1);
+            // A reply that confirms nothing new (a heartbeat's) from a
+            // follower still behind: what was sent past its match was lost
+            // (it was down, or the messages were), and `next` must not stay
+            // past them, or nothing is resent until a new entry arrives and
+            // an idle cluster leaves the follower behind for good.
+            if !advanced && p.matched < self.log.last_index() {
+                p.next = p.matched + 1;
+            }
             let caught_up_transferee = self.transferee.map(|(t, _)| t) == Some(from) && p.matched == self.log.last_index();
             self.maybe_commit();
             if caught_up_transferee {
@@ -761,6 +788,27 @@ impl RaftNode {
         Ok(index)
     }
 
+    /// A follower's proposal, forwarded to the leader it knows (certified
+    /// replication). The leader's answer arrives in a later ready's
+    /// `proposed`, tagged `ctx`; a lost one is the caller's timeout. On the
+    /// leader itself this is [`Self::propose`], answered the same way.
+    pub fn propose_forwarded(&mut self, ctx: u64, data: Vec<u8>) -> Result<(), ProposeError> {
+        if self.role == Role::Leader {
+            let index = self.propose(data)?;
+            let term = self.hard.term;
+            self.proposed_ready.push(ProposedState { ctx, index, term });
+            return Ok(());
+        }
+        match (self.role, self.leader) {
+            (Role::Follower | Role::Learner, Some(leader)) => {
+                let t = self.hard.term;
+                self.send(leader, Message::Propose { term: t, from: self.id, ctx, data });
+                Ok(())
+            }
+            _ => Err(ProposeError::NotLeader { leader: self.leader }),
+        }
+    }
+
     /// Changes membership by one server at a time: add or remove one voter,
     /// or add, promote or remove one learner. Leader only, one at a time.
     pub fn change_config(&mut self, next: Config) -> Result<Index, ProposeError> {
@@ -892,6 +940,7 @@ impl RaftNode {
             messages: std::mem::take(&mut self.msgs),
             committed: self.log.to_apply(usize::MAX),
             reads: std::mem::take(&mut self.reads_ready),
+            proposed: std::mem::take(&mut self.proposed_ready),
             snapshot_wanted: std::mem::take(&mut self.snapshot_wanted),
             role_changed: self.role_changed.take(),
         }

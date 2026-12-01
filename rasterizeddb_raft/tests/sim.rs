@@ -85,6 +85,12 @@ struct Sim {
     granted: Vec<(NodeId, u64, Index)>,
     next_ctx: u64,
     reads_served: u64,
+    /// Forwarded proposals in flight: ctx → command.
+    forwarded: BTreeMap<u64, u64>,
+    /// Forwarded proposals the leader placed: (index, term) → command. An
+    /// entry applied at that index in that term must be that command.
+    placed: BTreeMap<(Index, Term), u64>,
+    forwarded_applied: u64,
 }
 
 impl Sim {
@@ -107,6 +113,9 @@ impl Sim {
             granted: Vec::new(),
             next_ctx: 1,
             reads_served: 0,
+            forwarded: BTreeMap::new(),
+            placed: BTreeMap::new(),
+            forwarded_applied: 0,
         };
         for id in 1..=n {
             sim.nodes.insert(id, Node { raft: None, disk: Disk::default(), applied: Vec::new() });
@@ -180,6 +189,21 @@ impl Sim {
                 if let EntryData::Command(c) = &e.data {
                     let v = u64::from_le_bytes(c[..8].try_into().unwrap());
                     node.applied.push(v);
+                    if let Some(&want) = self.placed.get(&(e.index, e.term)) {
+                        assert_eq!(v, want, "node {id}: entry {} term {} is not the forwarded proposal placed there", e.index, e.term);
+                        self.forwarded_applied += 1;
+                    }
+                }
+            }
+            // Forwarded proposals the leader answered.
+            for p in &ready.proposed {
+                if let Some(c) = self.forwarded.remove(&p.ctx)
+                    && p.index != 0
+                {
+                    if let Some(&other) = self.placed.get(&(p.index, p.term)) {
+                        assert_eq!(other, c, "two proposals placed at entry {} term {}", p.index, p.term);
+                    }
+                    self.placed.insert((p.index, p.term), c);
                 }
             }
             // Read points granted here (a leader's own, or a follower's
@@ -326,6 +350,18 @@ impl Sim {
                 self.next_command += 1;
             }
         }
+        // A proposal forwarded from a random node, leader or not.
+        if propose && self.rng.chance(15) {
+            let pick = ids[self.rng.below(ids.len() as u64) as usize];
+            let (ctx, c) = (self.next_ctx, self.next_command);
+            if let Some(r) = self.nodes.get_mut(&pick).unwrap().raft.as_mut()
+                && r.propose_forwarded(ctx, c.to_le_bytes().to_vec()).is_ok()
+            {
+                self.next_ctx += 1;
+                self.next_command += 1;
+                self.forwarded.insert(ctx, c);
+            }
+        }
         // A read on a random live node, leader or not.
         if self.rng.chance(20) {
             let pick = ids[self.rng.below(ids.len() as u64) as usize];
@@ -422,6 +458,9 @@ fn run(seed: u64, nodes: u64, steps: u64) {
     }
     assert!(sim.committed.len() > before, "seed {seed}: no progress after healing");
     assert!(sim.reads_served > 0, "seed {seed}: no read was ever served");
+    if nodes > 1 {
+        assert!(sim.forwarded_applied > 0, "seed {seed}: no forwarded proposal was ever applied");
+    }
 }
 
 #[test]
@@ -435,6 +474,37 @@ fn raft_sim_three_nodes_many_seeds() {
 fn raft_sim_five_nodes_many_seeds() {
     for seed in 1_000..1_150 {
         run(seed, 5, 3_000);
+    }
+}
+
+/// A follower down while entries commit, back up in an idle cluster: the
+/// leader resends what it missed without any new proposal.
+#[test]
+fn raft_sim_a_restarted_follower_catches_up_while_idle() {
+    for seed in 0..50 {
+        let mut sim = Sim::new(seed, 3);
+        for _ in 0..300 {
+            sim.tick_with(false, false);
+        }
+        let leader = sim.leader().expect("a leader");
+        let follower = (1..=3).find(|&n| n != leader).unwrap();
+        sim.crash(follower);
+        for c in 0..20u64 {
+            let _ = sim.nodes.get_mut(&leader).unwrap().raft.as_mut().unwrap().propose((10_000 + c).to_le_bytes().to_vec());
+            for _ in 0..3 {
+                sim.tick_with(false, false);
+            }
+        }
+        for _ in 0..50 {
+            sim.tick_with(false, false);
+        }
+        sim.start(follower);
+        // Idle from here: no proposals.
+        for _ in 0..500 {
+            sim.tick_with(false, false);
+        }
+        let want = sim.nodes[&leader].applied.len();
+        assert_eq!(sim.nodes[&follower].applied.len(), want, "seed {seed}: the restarted follower stayed behind");
     }
 }
 
@@ -464,6 +534,8 @@ fn raft_codec_round_trips_every_message() {
         Message::TimeoutNow { term: 6, from: 1 },
         Message::ReadIndex { term: 6, from: 2, ctx: 77 },
         Message::ReadIndexResp { term: 6, from: 1, ctx: 77, index: 41 },
+        Message::Propose { term: 6, from: 3, ctx: 9, data: vec![1, 2, 3, 4] },
+        Message::ProposeResp { term: 6, from: 1, ctx: 9, index: 42, entry_term: 6 },
     ];
     for m in messages {
         let bytes = rasterizeddb_raft::codec::encode_message(&m);

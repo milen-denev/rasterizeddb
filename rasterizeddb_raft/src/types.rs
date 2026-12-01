@@ -99,6 +99,13 @@ pub enum Message {
     /// The leader's answer, once a quorum confirmed it leads: the follower
     /// may serve `ctx` when it has applied through `index`.
     ReadIndexResp { term: Term, from: NodeId, ctx: u64, index: Index },
+    /// A follower forwards a proposal to its leader (certified replication:
+    /// every node takes writes). `ctx` is the follower's own.
+    Propose { term: Term, from: NodeId, ctx: u64, data: Vec<u8> },
+    /// The leader's answer: the entry's index and the term it was appended
+    /// in, or `index` 0 when it did not take it (not the leader any more,
+    /// or transferring).
+    ProposeResp { term: Term, from: NodeId, ctx: u64, index: Index, entry_term: Term },
 }
 
 impl Message {
@@ -112,7 +119,9 @@ impl Message {
             | Message::SnapshotResponse { term, .. }
             | Message::TimeoutNow { term, .. }
             | Message::ReadIndex { term, .. }
-            | Message::ReadIndexResp { term, .. } => *term,
+            | Message::ReadIndexResp { term, .. }
+            | Message::Propose { term, .. }
+            | Message::ProposeResp { term, .. } => *term,
         }
     }
 
@@ -126,7 +135,9 @@ impl Message {
             | Message::SnapshotResponse { from, .. }
             | Message::TimeoutNow { from, .. }
             | Message::ReadIndex { from, .. }
-            | Message::ReadIndexResp { from, .. } => *from,
+            | Message::ReadIndexResp { from, .. }
+            | Message::Propose { from, .. }
+            | Message::ProposeResp { from, .. } => *from,
         }
     }
 }
@@ -147,6 +158,16 @@ pub enum Role {
 pub struct ReadState {
     pub ctx: u64,
     pub index: Index,
+}
+
+/// A forwarded proposal's outcome at the leader: appended as `index` in
+/// `term`, or refused (`index` 0). Appended is not committed: the proposer
+/// waits for that entry, at that term, to apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProposedState {
+    pub ctx: u64,
+    pub index: Index,
+    pub term: Term,
 }
 
 /// Why a proposal was refused.
