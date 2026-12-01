@@ -570,6 +570,8 @@ impl DatabaseCatalog {
         {
             #[cfg(feature = "s3_backup")]
             let _gate = crate::core::backup::relocation_permit().await;
+            #[cfg(any(test, feature = "index_store_failpoints"))]
+            crate::core::sync_audit::dir_op(crate::core::sync_audit::DirOp::Rename { from: staged, to: &final_dir });
             std::fs::rename(staged, &final_dir)
                 .map_err(|e| format!("could not move {} into place: {e}", staged.display()))?;
             crate::core::wal::sync_parent_dir(&final_dir)

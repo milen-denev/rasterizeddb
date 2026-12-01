@@ -828,7 +828,10 @@ impl StatusLog {
             let file = inner.file.as_mut().expect("checked above");
             file.seek(SeekFrom::Start(low as u64))?;
             file.write_all(&bytes)?;
-            file.sync_data()?;
+            {
+                let _synced = crate::core::sync_audit::note_file("mvcc.status", file);
+                file.sync_data()?;
+            }
             inner.dirty = None;
             inner.captured = None;
             self.dirty_bytes.store(0, Ordering::Relaxed);
@@ -1254,7 +1257,10 @@ impl IdReservation {
                 .truncate(false)
                 .open(path)?;
             if !existed {
-                file.sync_all()?;
+                {
+                    let _synced = crate::core::sync_audit::note("mvcc.status", path);
+                    file.sync_all()?;
+                }
                 crate::core::wal::sync_parent_dir(path)?;
             }
             wal.register_file(file_id, path)?;
@@ -1872,13 +1878,8 @@ fn write_sidecar(path: &Path, file: &mut File, settled: &Settled) -> io::Result<
     {
         let mut f = File::create(&temp)?;
         f.write_all(&body)?;
-        f.sync_all()?;
     }
-    std::fs::rename(&temp, &target)?;
-    if let Some(dir) = target.parent() {
-        crate::core::sync_path::sync_dir(dir)?;
-    }
-    Ok(())
+    crate::core::sync_path::replace_durably("mvcc.sidecar", &temp, &target)
 }
 
 impl StatusLog {

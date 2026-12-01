@@ -201,7 +201,7 @@ mod tests {
         let temp = dir.path().join("cfg.tmp");
         std::fs::write(&target, b"old").unwrap();
         std::fs::write(&temp, b"new").unwrap();
-        replace_durably("test.replace", &temp, &target).unwrap();
+        replace_durably("storage.pool_config", &temp, &target).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         assert!(!temp.exists());
     }
@@ -214,7 +214,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("cfg");
         std::fs::write(&target, b"old").unwrap();
-        assert!(replace_durably("test.replace", &dir.path().join("absent.tmp"), &target).is_err());
+        assert!(replace_durably("storage.pool_config", &dir.path().join("absent.tmp"), &target).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"old");
     }
 
