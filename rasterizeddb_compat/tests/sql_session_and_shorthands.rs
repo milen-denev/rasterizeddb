@@ -723,3 +723,29 @@ async fn a_join_on_any_over_an_array_column() {
         ["1|7", "3|7"]
     );
 }
+
+/// A JOIN whose right side is a join, each ON the nearest JOIN's (NPoco,
+/// Umbraco's content queries), and its parenthesised form. It was "JOIN of
+/// 'cv' is missing its ON condition".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_join_without_parentheses() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE nd (id int PRIMARY KEY); CREATE TABLE ncv (id int PRIMARY KEY, nid int); CREATE TABLE ndv (id int PRIMARY KEY, pub int)").await;
+    rows(&c, "INSERT INTO nd VALUES (1), (2), (3); INSERT INTO ncv VALUES (10, 1), (11, 2), (12, 1); INSERT INTO ndv VALUES (10, 1), (11, 0), (12, 0)").await;
+    let want = ["1|10|1", "2|NULL|NULL", "3|NULL|NULL"];
+    assert_eq!(
+        rows(&c, "SELECT nd.id, pcv.id, pdv.pub FROM nd LEFT JOIN ncv pcv INNER JOIN ndv pdv ON ((pcv.id = pdv.id) AND pdv.pub = 1) ON (nd.id = pcv.nid) ORDER BY nd.id").await,
+        want
+    );
+    assert_eq!(
+        rows(&c, "SELECT nd.id, pcv.id, pdv.pub FROM nd LEFT JOIN (ncv pcv INNER JOIN ndv pdv ON ((pcv.id = pdv.id) AND pdv.pub = 1)) ON (nd.id = pcv.nid) ORDER BY nd.id").await,
+        want
+    );
+    let st = c
+        .prepare("SELECT nd.id, pcv.id, pdv.pub FROM nd LEFT JOIN ncv pcv INNER JOIN ndv pdv ON pcv.id = pdv.id AND pdv.pub = 1 ON nd.id = pcv.nid WHERE nd.id = $1")
+        .await
+        .expect("prepare");
+    let names: Vec<&str> = st.columns().iter().map(|c| c.name()).collect();
+    assert_eq!(names, ["id", "id", "pub"]);
+}
