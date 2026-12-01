@@ -5681,6 +5681,14 @@ fn column_definition(def: &[Token], cx: &mut Cx) -> Result<String, TsqlError> {
                         .ok_or_else(|| TsqlError::syntax("unbalanced DEFAULT"))?
                         + 1;
                 } else {
+                    // `DEFAULT -1`, `DEFAULT +2.5`: the sign and its number
+                    // (Gitea's `max_repo_creation INT DEFAULT -1`; the `1`
+                    // was left behind, "Incorrect syntax near '1'").
+                    if def.get(e).is_some_and(|t| t.is_op("-") || t.is_op("+"))
+                        && def.get(e + 1).is_some_and(|t| matches!(t.tok, Tok::Num(_)))
+                    {
+                        e += 1;
+                    }
                     e += 1;
                     if def.get(e).is_some_and(|t| t.is_op("(")) {
                         e = matching_paren(def, e)

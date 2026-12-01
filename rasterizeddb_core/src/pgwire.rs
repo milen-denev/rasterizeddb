@@ -5628,13 +5628,22 @@ pub(crate) async fn describe_query(
     // scalar subquery in a join's ON, `COUNT(DISTINCT(x))`. Left out, the
     // statement ran but described as NoData, and node-pg failed on the rows
     // (n8n's executions count).
+    {
+        let unquoted = crate::core::rql::lateral::unquote_plain_qualified(&catalog);
+        if unquoted != catalog {
+            catalog = unquoted;
+        }
+    }
     for pass in [
         crate::core::sql_scan::having_without_group as fn(&str) -> Option<String>,
         crate::core::sql_scan::scalar_subqueries_in_join_conditions,
         crate::core::sql_scan::keyword_spellings,
+        crate::core::sql_scan::computed_reg_casts,
         crate::core::sql_scan::bare_select_aliases,
+        crate::core::sql_scan::constant_order_terms,
         crate::core::sql_scan::expand_array_calls,
         crate::core::sql_scan::vector_subscripts,
+        crate::core::sql_scan::vector_outputs,
     ] {
         if let Some(text) = pass(&catalog) {
             catalog = text;
@@ -9282,13 +9291,31 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::keyword_spellings(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `(…)::regclass` of a computed name (`sql_scan::computed_reg_casts`).
+    if let Some(text) = crate::core::sql_scan::computed_reg_casts(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `v > 0 applied`: a bare alias after an expression (`sql_scan::bare_select_aliases`).
     if let Some(text) = crate::core::sql_scan::bare_select_aliases(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `ORDER BY <a constant item>` sorts nothing (`sql_scan::constant_order_terms`).
+    if let Some(text) = crate::core::sql_scan::constant_order_terms(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `(information_schema._pg_expandarray(a)).n` (`sql_scan::expand_array_calls`).
     if let Some(text) = crate::core::sql_scan::expand_array_calls(&stmt) {
         stmt = Cow::Owned(text);
+    }
+    // `"repository".is_private` read as `repository.is_private`: a quoted
+    // qualifier that a plain name spells the same (`lateral::
+    // unquote_plain_qualified`). Kept quoted, the correlated-EXISTS-in-OR
+    // path did not find it (Gitea's issue search on MySQL).
+    {
+        let unquoted = crate::core::rql::lateral::unquote_plain_qualified(&stmt);
+        if unquoted != stmt.as_ref() {
+            stmt = Cow::Owned(unquoted);
+        }
     }
     // `indkey[0]`: pg_index's vectors count from 0 (`sql_scan::vector_subscripts`).
     if let Some(text) = crate::core::sql_scan::vector_subscripts(&stmt) {
@@ -9716,27 +9743,33 @@ where
     // `ADD CONSTRAINT c PRIMARY KEY USING INDEX i` (n8n, pg_dump): the
     // constraint over the unique index's columns, the index it supersedes
     // dropped first, both as the block's own DDL.
-    if let Some((table, name, kind, index)) = crate::core::rql::lexer_alter::using_index_constraint(stmt) {
-        let columns = database.schema_view(&table).and_then(|view| {
-            view.schema()
-                .unique_keys
-                .iter()
-                .find(|k| !k.is_deleted && k.from_index && k.name.eq_ignore_ascii_case(&index))
-                .map(|k| {
-                    k.columns
-                        .iter()
-                        .map(|c| crate::core::rql::collation::companion_of(c).map_or_else(|| c.clone(), |(base, _)| base.to_string()))
-                        .collect::<Vec<_>>()
-                })
-        });
-        let Some(columns) = columns else {
-            return fail_statement(state, stream, "42704", &format!("index \"{index}\" does not exist")).await;
-        };
+    if let Some((table, others, constraints)) = crate::core::rql::lexer_alter::using_index_constraint(stmt) {
         let quote = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
-        let cols = columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
-        let add = format!("ALTER TABLE {} ADD CONSTRAINT {} {kind} ({cols})", quote(&table), quote(&name));
-        for sql in [format!("DROP INDEX {}", quote(&index)), add] {
-            if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, &sql)).await? {
+        // Every index named, read before anything runs: a missing one fails
+        // the statement before any of its actions is applied.
+        let mut statements: Vec<String> = others.into_iter().collect();
+        for (name, kind, index) in &constraints {
+            let columns = database.schema_view(&table).and_then(|view| {
+                view.schema()
+                    .unique_keys
+                    .iter()
+                    .find(|k| !k.is_deleted && k.from_index && k.name.eq_ignore_ascii_case(index))
+                    .map(|k| {
+                        k.columns
+                            .iter()
+                            .map(|c| crate::core::rql::collation::companion_of(c).map_or_else(|| c.clone(), |(base, _)| base.to_string()))
+                            .collect::<Vec<_>>()
+                    })
+            });
+            let Some(columns) = columns else {
+                return fail_statement(state, stream, "42704", &format!("index \"{index}\" does not exist")).await;
+            };
+            let cols = columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
+            statements.push(format!("DROP INDEX {}", quote(index)));
+            statements.push(format!("ALTER TABLE {} ADD CONSTRAINT {} {kind} ({cols})", quote(&table), quote(name)));
+        }
+        for sql in &statements {
+            if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, sql)).await? {
                 let code = sqlstate_for(&message);
                 return fail_statement(state, stream, code, &message).await;
             }
@@ -9755,6 +9788,11 @@ where
         };
     }
 
+    // `SELECT i.indkey`: printed as an int2vector (`sql_scan::vector_outputs`).
+    // The client's statement only: the engine's own reruns of a statement
+    // (a lateral's outer rows) read the column as the array it is.
+    let vector_text = crate::core::sql_scan::vector_outputs(stmt);
+    let stmt = vector_text.as_deref().unwrap_or(stmt);
     // The text-only rewrites, shared with the native protocol
     // (`rewrite_statement_text`).
     let rewritten = match rewrite_statement_text(database, stmt) {
@@ -13446,6 +13484,20 @@ fn created_over_pending_drop(database: &Database, root: crate::core::mvcc::TxId,
     let is = |i: usize, w: &str| words.get(i).is_some_and(|x| x.eq_ignore_ascii_case(w));
     // `CREATE TABLE`, `CREATE LEDGER TABLE`, `CREATE VAULT`: each makes a
     // table under its name.
+    // `ALTER TABLE t2 RENAME TO t` over a block's pending drop of `t` (n8n's
+    // "rebuild a table" migrations): the new name is taken the same way.
+    if is(0, "ALTER") && is(1, "TABLE") {
+        let all: Vec<&str> = stmt.trim().trim_end_matches(';').split_whitespace().collect();
+        let n = all.len();
+        if n >= 6 && all[n - 3].eq_ignore_ascii_case("RENAME") && all[n - 2].eq_ignore_ascii_case("TO") {
+            let target = crate::core::sql_scan::bare_name(all[n - 1]);
+            return database
+                .block_drops_pending(root)
+                .into_iter()
+                .find(|d| d.eq_ignore_ascii_case(&target));
+        }
+        return None;
+    }
     let name_at = if !is(0, "CREATE") {
         return None;
     } else if is(1, "TABLE") || is(1, "VAULT") {
@@ -15502,6 +15554,39 @@ where
         }
     }
 
+    // A partial or expression index, accepted without being built, is
+    // recorded so the catalogue lists it and its name is taken; DROP INDEX
+    // removes it (`rql::declared_indexes`).
+    // Only what the engine would otherwise accept without acting: a GIN
+    // over `to_tsvector`, a document path or plain columns is built.
+    if let Some(declared) = crate::core::rql::declared_indexes::parse_create(s)
+        .filter(|_| crate::core::rql::lexer_alter::no_op_reason(s).is_some())
+    {
+        if let Some(database) = state.catalog.get(&state.database_name) {
+            if let Err((code, message)) = crate::core::rql::declared_indexes::store(&database, &declared, state.current_tx()).await {
+                fail_statement(state, stream, code, &message).await?;
+                return Ok(true);
+            }
+        }
+        send_command_complete(stream, "CREATE INDEX").await?;
+        return Ok(true);
+    }
+    if let Some((names, if_exists)) = crate::core::rql::declared_indexes::parse_drop(s) {
+        if let Some(database) = state.catalog.get(&state.database_name) {
+            let held = crate::core::rql::declared_indexes::load(&database, state.current_tx()).await;
+            // Only a statement whose every name is declared is answered here;
+            // any other goes on to the engine's DROP INDEX.
+            if !held.is_empty() && names.iter().all(|n| held.iter().any(|d| d.name == *n)) {
+                if let Err(e) = crate::core::rql::declared_indexes::drop(&database, &names, state.current_tx()).await {
+                    fail_statement(state, stream, "XX000", &e).await?;
+                    return Ok(true);
+                }
+                let _ = if_exists;
+                send_command_complete(stream, "DROP INDEX").await?;
+                return Ok(true);
+            }
+        }
+    }
     // `COMMENT ON TABLE | VIEW | COLUMN`: stored (`rql::comments`). A comment
     // on another kind of object is still accepted below without acting.
     if let Some(parsed) = crate::core::rql::comments::parse(s) {

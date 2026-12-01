@@ -3397,3 +3397,15 @@ async fn tiberius_three_part_column_of_a_catalog_view() {
     let r = batch(&mut c, "SELECT sys.objects.name FROM sys.objects WHERE sys.objects.type = 'U' AND sys.objects.name = 'ed_t5'").await.unwrap();
     assert_eq!(r[0].len(), 1);
 }
+
+/// Gitea's `user` table on SQL Server: a negative default (`INT DEFAULT -1
+/// NOT NULL`). It was "Incorrect syntax near '1'".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_negative_default() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "IF NOT EXISTS (SELECT [name] FROM sys.tables WHERE [name] = '[ed_u]' ) CREATE TABLE [ed_u] ([id] BIGINT PRIMARY KEY IDENTITY NOT NULL, [max_repo_creation] INT DEFAULT -1 NOT NULL, [allow] BIT DEFAULT 1 NULL, [f] FLOAT DEFAULT -2.5 NULL)").await.unwrap();
+    batch(&mut c, "INSERT INTO [ed_u] ([allow]) VALUES (0)").await.unwrap();
+    let r = batch(&mut c, "SELECT [max_repo_creation] FROM [ed_u]").await.unwrap();
+    assert_eq!(int(&r[0]), [-1]);
+}

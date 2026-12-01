@@ -3434,7 +3434,9 @@ pub(crate) fn scalar_subqueries_in_join_conditions(sql: &str) -> Option<String> 
         let mut kind_ok = true;
         loop {
             let head = text[..start].trim_end();
-            let word_start = head.rfind(|c: char| !(c.is_ascii_alphabetic())).map_or(0, |p| p + 1);
+            // By characters: a name before JOIN may hold non-ASCII letters, and a
+            // byte offset inside one panicked (`utf8_wide_live`).
+            let word_start = head.char_indices().rev().find(|(_, c)| !c.is_ascii_alphabetic()).map_or(0, |(p, c)| p + c.len_utf8());
             let word = &head[word_start..];
             match word.to_ascii_uppercase().as_str() {
                 "LEFT" | "INNER" | "OUTER" => start = word_start,
@@ -3554,6 +3556,8 @@ fn reads_outer_labels(sub: &str) -> bool {
 /// "neither a column nor a value", and the query failed. `None` when the
 /// statement has no such call, or one this cannot place.
 pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
+    let respelled = unnest_items(sql);
+    let sql = respelled.as_deref().unwrap_or(sql);
     if !contains_ignore_ascii_case(sql, b"_pg_expandarray") {
         return None;
     }
@@ -3659,6 +3663,140 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
     Some(text)
 }
 
+/// A cast to `regclass` or `regtype` of a computed operand — a parenthesised
+/// expression or a call (`('"' || schema || '"."' || name || '"')::regclass`,
+/// TypeORM's loadTables) — as `rdb_regclass(…)` / `rdb_regtype(…)`: the
+/// relation's oid, the type's printed name. A literal's and a column's cast
+/// are the catalogue rewrite's (`catalog_views::rewrite_reg_casts`). It was
+/// "cast to 'regclass' is not supported yet". `None` when there is none.
+pub(crate) fn computed_reg_casts(sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b"::reg") && !contains_ignore_ascii_case(sql, b"::\"reg") {
+        return None;
+    }
+    let mut text = sql.to_string();
+    let mut changed = false;
+    for _ in 0..16 {
+        let lower = text.to_ascii_lowercase();
+        let bytes = text.as_bytes();
+        // The first `)::regclass` / `)::"regtype"` outside quotes.
+        let mut found = None;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if let Some(q) = skip_quoted(bytes, i) {
+                    i = q.max(i + 1);
+                    continue;
+                }
+            }
+            if bytes[i] == b')' && lower[i + 1..].starts_with("::") {
+                let rest = &lower[i + 3..];
+                let target = ["regclass", "\"regclass\"", "regtype", "\"regtype\""].into_iter().find(|t| {
+                    rest.starts_with(t) && !rest[t.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                });
+                if let Some(t) = target {
+                    found = Some((i, t));
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let Some((close, target)) = found else { break };
+        // Back to the matching `(`, and a function name before it.
+        let mut depth = 0i32;
+        let mut open = None;
+        for k in (0..=close).rev() {
+            match bytes[k] {
+                b')' => depth += 1,
+                b'(' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let open = open?;
+        let mut start = open;
+        while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_' || bytes[start - 1] == b'.') {
+            start -= 1;
+        }
+        let function = if target.contains("regclass") { "rdb_regclass" } else { "rdb_regtype" };
+        let operand = &text[start..=close];
+        let replacement = format!("{function}({operand})");
+        text = format!("{}{}{}", &text[..start], replacement, &text[close + 3 + target.len()..]);
+        changed = true;
+    }
+    changed.then_some(text)
+}
+
+/// An ORDER BY term naming a select item that is a constant — by its alias
+/// or its position (`'keycloak' AS TABLE_CATALOG … ORDER BY TABLE_CATALOG,
+/// TABLE_SCHEM`, mssql-jdbc's getSchemas) — sorts nothing, and is dropped.
+/// It was "ORDER BY 'table_catalog' cannot be sorted here". The outermost
+/// SELECT only, without UNION. `None` when nothing changed.
+pub(crate) fn constant_order_terms(sql: &str) -> Option<String> {
+    use crate::core::rql::join::{find_keyword, split_top_level_commas};
+    let t = sql.trim_start();
+    if !t.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+        return None;
+    }
+    if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|k| find_keyword(sql, k, 0).is_some()) {
+        return None;
+    }
+    let order_at = find_keyword(sql, "ORDER", 0)?;
+    let by_at = find_keyword(sql, "BY", order_at)?;
+    let terms_start = by_at + 2;
+    let terms_end = ["LIMIT", "OFFSET", "FETCH", "FOR"].iter().filter_map(|k| find_keyword(sql, k, terms_start)).min().unwrap_or(sql.len());
+    let list_start = sql.len() - t.len() + 6;
+    let list_end = find_keyword(sql, "FROM", list_start).unwrap_or(order_at);
+    let items = split_top_level_commas(&sql[list_start..list_end]);
+    let constant = |e: &str| {
+        let e = e.trim();
+        let string = e.starts_with('\'') && e.ends_with('\'') && e.len() >= 2 && !e[1..e.len() - 1].replace("''", "").contains('\'');
+        let number = !e.is_empty() && e.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-');
+        string || number || e.eq_ignore_ascii_case("NULL")
+    };
+    // Each item's alias and whether its expression is a constant.
+    let described: Vec<(Option<String>, bool)> = items
+        .iter()
+        .map(|item| {
+            let item = item.trim();
+            match find_keyword(item, "AS", 0) {
+                Some(at) => (Some(item[at + 2..].trim().trim_matches('"').to_ascii_lowercase()), constant(&item[..at])),
+                None => (None, constant(item)),
+            }
+        })
+        .collect();
+    if !described.iter().any(|(_, c)| *c) {
+        return None;
+    }
+    let terms = split_top_level_commas(&sql[terms_start..terms_end]);
+    let mut kept = Vec::new();
+    let mut dropped = false;
+    for term in &terms {
+        let key = term.split_whitespace().next().unwrap_or("").trim_matches('"').to_ascii_lowercase();
+        let by_position = key.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|k| described.get(k));
+        let by_alias = described.iter().find(|(a, _)| a.as_deref() == Some(key.as_str()));
+        if by_position.or(by_alias).is_some_and(|(_, c)| *c) {
+            dropped = true;
+            continue;
+        }
+        // A position past a dropped one still names the same item.
+        kept.push(term.trim().to_string());
+    }
+    if !dropped {
+        return None;
+    }
+    let tail = &sql[terms_end..];
+    Some(if kept.is_empty() {
+        format!("{}{}", sql[..order_at].trim_end(), if tail.is_empty() { String::new() } else { format!(" {}", tail.trim_start()) })
+    } else {
+        format!("{}{} {}", &sql[..terms_start], format!(" {}", kept.join(", ")), tail.trim_start()).trim_end().to_string()
+    })
+}
+
 /// A select item's alias written without `AS` after an expression that ends
 /// in `)`, `]`, a number or a string (`v + 1 n`, `v > 0 applied`, `count(*)
 /// total`), as `… AS n`: PostgreSQL's bare label. Read as part of the
@@ -3689,15 +3827,25 @@ pub(crate) fn bare_select_aliases(sql: &str) -> Option<String> {
     ];
     let mut changed = false;
     let mut out_items = Vec::new();
-    for item in crate::core::rql::join::split_top_level_commas(list) {
+    for (k, item) in crate::core::rql::join::split_top_level_commas(list).into_iter().enumerate() {
         let trimmed = item.trim_end();
+        // `DISTINCT ON (a, b) a`: the first item's `DISTINCT ON (…)` is the
+        // clause's, not an expression with an alias.
+        if k == 0 && trimmed.trim_start().get(..8).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT")) {
+            out_items.push(item.to_string());
+            continue;
+        }
+        // The last word, by characters: an identifier may hold non-ASCII
+        // letters (`naïve`), and a byte offset inside one panicked.
         let word_start = trimmed
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(0, |p| p + 1);
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
+            .map_or(0, |(p, c)| p + c.len_utf8());
         let word = &trimmed[word_start..];
         let before = trimmed[..word_start].trim_end();
         let plain = !word.is_empty()
-            && word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && word.starts_with(|c: char| c.is_alphabetic() || c == '_')
             && !RESERVED.iter().any(|r| word.eq_ignore_ascii_case(r));
         let gap = word_start > 0 && trimmed[..word_start].ends_with(|c: char| c.is_whitespace());
         let ends_expression = before.ends_with([')', ']', '\'']) || before.ends_with(|c: char| c.is_ascii_digit());
@@ -3714,6 +3862,125 @@ pub(crate) fn bare_select_aliases(sql: &str) -> Option<String> {
         return None;
     }
     Some(format!("{} {} {}", &sql[..list_start], out_items.iter().map(|i| i.trim()).collect::<Vec<_>>().join(", "), &sql[list_end..]).trim_end().to_string())
+}
+
+/// `unnest(a)` as a select-list item (a set-returning call there: one row
+/// per element), as `(information_schema._pg_expandarray(a)).x`, which
+/// [`expand_array_calls`] answers. In a FROM list it is a table function,
+/// left alone. It was "function 'unnest' is not supported yet" (TypeORM's
+/// reads of catalogue arrays). `None` when there is none.
+fn unnest_items(sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b"unnest") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let lower = sql.to_ascii_lowercase();
+    // For each depth, the last of SELECT / FROM seen at it.
+    let mut last: Vec<Option<bool>> = vec![None];
+    let mut out = String::with_capacity(sql.len() + 64);
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        if let Some(q) = skip_quoted(bytes, i) {
+            i = q.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                last.push(None);
+                i += 1;
+                continue;
+            }
+            b')' => {
+                if last.len() > 1 {
+                    last.pop();
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if bytes[i].is_ascii_alphabetic() && (i == 0 || !is_identifier_byte(bytes[i - 1]) && bytes[i - 1] != b'.') {
+            let end = i + lower[i..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(lower.len() - i);
+            let word = &lower[i..end];
+            match word {
+                "select" => *last.last_mut().expect("depth") = Some(true),
+                "from" => *last.last_mut().expect("depth") = Some(false),
+                // `UNNEST ("con1"."conkey")`, as TypeORM spaces it, too.
+                "unnest" if last.last().copied().flatten() == Some(true)
+                    && bytes.get(end + sql[end..].len() - sql[end..].trim_start().len()) == Some(&b'(') =>
+                {
+                    let open = end + sql[end..].len() - sql[end..].trim_start().len();
+                    let close = matching_close(sql, open)?;
+                    out.push_str(&sql[copied..i]);
+                    out.push_str(&format!("(information_schema._pg_expandarray({})).x", &sql[open + 1..close]));
+                    copied = close + 1;
+                    changed = true;
+                    i = close + 1;
+                    continue;
+                }
+                _ => {}
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
+/// `pg_index.indkey` and the other vectors selected as they are, printed as
+/// PostgreSQL prints an `int2vector`: the numbers separated by spaces
+/// (`3 12`), not an array (`{3,12}`). Doctrine splits the text on spaces to
+/// find an index's columns; read as `{3,12}` every multi-column index
+/// looked new, and `occ db:add-missing-indices` re-created them all. Only
+/// an item of the outermost select list that is the column alone (it keeps
+/// its name); anywhere else it stays an array, subscripted or under `ANY`.
+pub(crate) fn vector_outputs(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    if !contains_ignore_ascii_case(sql, b"pg_index") {
+        return None;
+    }
+    // `pg_index` itself, as a word: the engine's own reruns read its copy,
+    // `__cat_pg_index_…`, and must see the array.
+    if crate::core::rql::join::find_keyword(sql, "PG_INDEX", 0).is_none_or(|at| at > 0 && is_identifier_byte(sql.as_bytes()[at - 1])) {
+        return None;
+    }
+    const VECTORS: [&str; 4] = ["indkey", "indclass", "indoption", "indcollation"];
+    let t = sql.trim_start();
+    if !t.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+        return None;
+    }
+    let list_start = sql.len() - t.len() + 6;
+    let list_end = find_keyword(sql, "FROM", list_start)?;
+    let mut changed = false;
+    let items: Vec<String> = crate::core::rql::join::split_top_level_commas(&sql[list_start..list_end])
+        .into_iter()
+        .map(|item| {
+            let trimmed = item.trim();
+            let (expr, alias) = match find_keyword(trimmed, "AS", 0) {
+                Some(at) => (trimmed[..at].trim(), Some(trimmed[at + 2..].trim())),
+                None => (trimmed, None),
+            };
+            let column = expr.rsplit('.').next().unwrap_or(expr).trim_matches('"');
+            let plain = expr.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '"');
+            if plain && VECTORS.iter().any(|v| column.eq_ignore_ascii_case(v)) {
+                changed = true;
+                format!("array_to_string({expr}, ' ') AS {}", alias.unwrap_or(column))
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .collect();
+    if !changed {
+        return None;
+    }
+    Some(format!("{} {} {}", &sql[..list_start], items.join(", "), &sql[list_end..]))
 }
 
 /// `pg_index`'s `int2vector` and `oidvector` columns (`indkey`, `indclass`,
@@ -4554,12 +4821,39 @@ mod tests {
     }
 
     #[test]
+    fn a_constant_order_term_is_dropped() {
+        use super::constant_order_terms;
+        assert_eq!(
+            constant_order_terms("SELECT s.name AS TABLE_SCHEM, 'kc' AS TABLE_CATALOG FROM s ORDER BY TABLE_CATALOG, TABLE_SCHEM").as_deref(),
+            Some("SELECT s.name AS TABLE_SCHEM, 'kc' AS TABLE_CATALOG FROM s ORDER BY TABLE_SCHEM")
+        );
+        assert_eq!(constant_order_terms("SELECT 'after' AS step, v FROM t ORDER BY 1, 2").as_deref(), Some("SELECT 'after' AS step, v FROM t ORDER BY 2"));
+        assert_eq!(constant_order_terms("SELECT 'x' AS c FROM t ORDER BY c LIMIT 3").as_deref(), Some("SELECT 'x' AS c FROM t LIMIT 3"));
+        assert_eq!(constant_order_terms("SELECT a, b FROM t ORDER BY 1"), None);
+    }
+
+    #[test]
+    fn a_computed_reg_cast() {
+        use super::computed_reg_casts;
+        assert_eq!(
+            computed_reg_casts(r#"SELECT ('"' || s || '"."' || n || '"')::"regtype" AS t, x::regclass FROM v"#).as_deref(),
+            Some(r#"SELECT rdb_regtype(('"' || s || '"."' || n || '"')) AS t, x::regclass FROM v"#)
+        );
+        assert_eq!(computed_reg_casts("SELECT 1 WHERE c.oid = quote_ident(n)::regclass").as_deref(), Some("SELECT 1 WHERE c.oid = rdb_regclass(quote_ident(n))"));
+        assert_eq!(computed_reg_casts("SELECT 'x'::regclass, ')::regclass'"), None);
+    }
+
+    #[test]
     fn a_bare_alias_after_an_expression() {
         use super::bare_select_aliases;
         assert_eq!(bare_select_aliases("select id, v > 0 applied from la order by id").as_deref(), Some("select id, v > 0 AS applied from la order by id"));
         assert_eq!(bare_select_aliases("select 1 > 0 x").as_deref(), Some("select 1 > 0 AS x"));
         assert_eq!(bare_select_aliases("SELECT count(*) total, max(x) FROM t").as_deref(), Some("SELECT count(*) AS total, max(x) FROM t"));
         for kept in [
+            "SELECT id, naïve FROM tëst2",
+            "SELECT DISTINCT ON (id, v) id FROM ue",
+            "SELECT DISTINCT ON (a) a, b FROM t",
+            "SELECT EXTRACT(YEAR FROM now()) > 2000",
             "SELECT a b FROM t",
             "SELECT CASE WHEN a THEN 1 ELSE 2 END FROM t",
             "SELECT a IS NULL FROM t",

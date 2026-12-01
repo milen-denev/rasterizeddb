@@ -2061,7 +2061,10 @@ pub async fn substitute_in_subqueries(
     use crate::core::rql::subquery;
 
     crate::owner_probe!(crate::core::mvcc::owner::probe::Site::Subquery, tx, database);
-    const MAX_SUBQUERIES: usize = 8;
+    // A bound on the loops below, not a limit a statement should meet:
+    // Grafana's stats select twelve counts, and at 8 the ninth was left in
+    // place ("column \"(SELECT count(*) …)\" does not exist").
+    const MAX_SUBQUERIES: usize = 64;
 
     // An `INSERT … ON CONFLICT … DO UPDATE`'s clause is the conflict's own,
     // run per conflict over `excluded` and the row that conflicted
@@ -2273,7 +2276,9 @@ pub async fn substitute_in_subqueries(
         // was text, and a lateral built over it (`LEFT JOIN ua ON ua.id =
         // (SELECT id FROM ua WHERE …)` over an empty table, Grafana's user
         // search on a fresh install) failed "text = integer".
-        let literal = if rows.is_empty() && literal == "NULL" {
+        // In a select list only (a lateral's `SELECT (…) AS __v` is one): in
+        // a WHERE a typed JSONB NULL is a comparison the filter cannot make.
+        let literal = if rows.is_empty() && literal == "NULL" && in_select_list(&current, found.start) {
             crate::core::rql::cte::declared_item_types(&found.inner_sql, database)
                 .first()
                 .cloned()
@@ -16600,7 +16605,25 @@ pub(crate) fn compile_check(
                 .to_string(),
         ));
     }
-    let compiled = compile_check_lowered(expression, &fields_sv, fields);
+    let mut compiled = compile_check_lowered(expression, &fields_sv, fields);
+    // A check that is a CASE as a whole (n8n's `CHECK (CASE WHEN status =
+    // 'new' THEN n IS NULL ELSE n >= 0 END)`): read as the logic it is
+    // (`case_as_logic`), which is false for exactly the rows the CASE makes
+    // false, NULL passing as it does. As written it was "IS FALSE over this expression is not
+    // supported: 'CASE' cannot be evaluated here".
+    if compiled.is_err() {
+        let bare = expression.trim();
+        let inner = bare.strip_prefix('(').and_then(|b| b.strip_suffix(')')).map(str::trim).unwrap_or(bare);
+        let whole_case = inner.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("CASE"))
+            && inner.get(inner.len().saturating_sub(3)..).is_some_and(|w| w.eq_ignore_ascii_case("END"));
+        if whole_case {
+            if let Some(logic) = case_as_logic(inner) {
+                if let Ok(c) = compile_check_lowered(&logic, &fields_sv, fields) {
+                    compiled = Ok(c);
+                }
+            }
+        }
+    }
     match compiled {
         // What none of the readers takes, around a regular expression, is
         // kept unenforced too: refusing the CREATE loses the table and its
@@ -16611,6 +16634,57 @@ pub(crate) fn compile_check(
         Ok(compiled) if regex_calls_are_monotone(expression) => Ok(CompiledCheck::Monotone(Box::new(compiled))),
         other => other,
     }
+}
+
+/// A searched `CASE WHEN c1 THEN v1 … [ELSE e] END` whose values are
+/// conditions, as the logic it is: `(c1 IS TRUE AND (v1)) OR (c1 IS NOT TRUE
+/// AND c2 IS TRUE AND (v2)) … OR (every ci IS NOT TRUE AND (e))`. It is false
+/// exactly where the CASE is false and never false where the CASE is NULL
+/// (a branch's NULL, or no ELSE), which is all a CHECK asks. `None` for a
+/// simple CASE (`CASE x WHEN …`) or one with a CASE inside it.
+fn case_as_logic(case: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let body = case.trim();
+    let body = &body[4..body.len() - 3];
+    if find_keyword(body, "CASE", 0).is_some() || !body.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("WHEN")) {
+        return None;
+    }
+    let (arms_text, otherwise) = match find_keyword(body, "ELSE", 0) {
+        Some(at) => (&body[..at], Some(body[at + 4..].trim())),
+        None => (body, None),
+    };
+    let mut arms = Vec::new();
+    let mut at = find_keyword(arms_text, "WHEN", 0)?;
+    loop {
+        let then = find_keyword(arms_text, "THEN", at)?;
+        let next = find_keyword(arms_text, "WHEN", then);
+        let condition = arms_text[at + 4..then].trim();
+        let value = arms_text[then + 4..next.unwrap_or(arms_text.len())].trim();
+        arms.push((condition, value));
+        match next {
+            Some(n) => at = n,
+            None => break,
+        }
+    }
+    let mut disjuncts = Vec::new();
+    let mut not_before: Vec<String> = Vec::new();
+    for (condition, value) in &arms {
+        let mut parts = not_before.clone();
+        parts.push(format!("({condition}) IS TRUE"));
+        parts.push(format!("({value})"));
+        disjuncts.push(format!("({})", parts.join(" AND ")));
+        not_before.push(format!("({condition}) IS NOT TRUE"));
+    }
+    match otherwise {
+        Some(e) => {
+            let mut parts = not_before.clone();
+            parts.push(format!("({e})"));
+            disjuncts.push(format!("({})", parts.join(" AND ")));
+        }
+        // No ELSE: NULL, which a CHECK lets pass.
+        None => disjuncts.push(format!("({})", not_before.join(" AND "))),
+    }
+    Some(disjuncts.join(" OR "))
 }
 
 /// Whether `text` (as written) casts to `bpchar` or `character` — not
@@ -18691,6 +18765,19 @@ async fn add_check_constraint(
     // judged with it UNKNOWN, any other is not judged for the row; either
     // way the rows not judged are said, once, as a WARNING (they were not).
     let normalized = crate::core::rql::check::normalize_expression(&expression);
+    // A check that is a CASE as a whole, as the row checks read it
+    // (`case_as_logic`): in a WHERE as written it was "'m IS NULL' is
+    // neither a column nor a value".
+    let normalized = {
+        let bare = normalized.trim();
+        let inner = bare.strip_prefix('(').and_then(|b| b.strip_suffix(')')).map(str::trim).unwrap_or(bare);
+        let whole_case = inner.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("CASE"))
+            && inner.get(inner.len().saturating_sub(3)..).is_some_and(|w| w.eq_ignore_ascii_case("END"));
+        match whole_case.then(|| case_as_logic(inner)).flatten() {
+            Some(logic) => logic,
+            None => normalized,
+        }
+    };
     let uncertain = crate::core::rql::check::regex_uncertainty_predicate(&normalized);
     let probe = match (&uncertain, regex_calls_are_monotone(&normalized)) {
         (Some(u), false) => format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) AND NOT ({u}) LIMIT 1"),

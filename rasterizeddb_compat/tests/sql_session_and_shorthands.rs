@@ -1000,4 +1000,180 @@ async fn a_constraint_using_an_index() {
     assert!(c.simple_query("INSERT INTO ui VALUES (3, 1, 2)").await.is_err(), "and a duplicate (a, b)");
     let e = c.simple_query("ALTER TABLE ui ADD CONSTRAINT x UNIQUE USING INDEX nope").await.expect_err("no index");
     assert_eq!(e.code().map(|s| s.code()), Some("42704"));
+    // n8n's form: among other actions, the old key dropped first.
+    rows(&c, r#"CREATE TABLE ed_wt ("workflowId" int NOT NULL, "tagId" int NOT NULL, CONSTRAINT "PK_a60" PRIMARY KEY ("workflowId", "tagId"))"#).await;
+    rows(&c, r#"CREATE UNIQUE INDEX "pk_workflows_tags" ON ed_wt ("workflowId", "tagId")"#).await;
+    let e = c.simple_query(r#"ALTER TABLE ed_wt DROP CONSTRAINT IF EXISTS "PK_a60", ADD CONSTRAINT "x" PRIMARY KEY USING INDEX "nope""#).await.expect_err("no index");
+    assert_eq!(e.code().map(|s| s.code()), Some("42704"));
+    assert_eq!(rows(&c, "SELECT conname FROM pg_constraint WHERE conrelid = 'ed_wt'::regclass AND contype = 'p'").await, ["PK_a60"], "nothing applied");
+    rows(&c, r#"ALTER TABLE ed_wt DROP CONSTRAINT IF EXISTS "PK_a60", ADD CONSTRAINT "pk_workflows_tags" PRIMARY KEY USING INDEX "pk_workflows_tags""#).await;
+    assert_eq!(rows(&c, "SELECT conname FROM pg_constraint WHERE conrelid = 'ed_wt'::regclass AND contype = 'p'").await, ["pk_workflows_tags"]);
+}
+
+/// TypeORM's loadTables (n8n): a computed name cast to regclass and to
+/// "regtype", and unnest over a catalogue array as a select item. They were
+/// "cast to 'regclass' is not supported yet", "function '' is not
+/// supported yet" and "function 'unnest' is not supported yet".
+#[tokio::test(flavor = "multi_thread")]
+async fn computed_reg_casts_and_unnest_items() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE \"user\" (id int PRIMARY KEY, tags text[], n numeric(5,2))").await;
+    assert_eq!(rows(&c, r#"SELECT c.relname FROM pg_class c WHERE c.oid = ('"' || 'public' || '"."' || 'user' || '"')::regclass"#).await, ["user"]);
+    assert_eq!(
+        rows(&c, r#"SELECT ('"' || "udt_schema" || '"."' || "udt_name" || '"')::"regtype" AS "regtype", column_name FROM information_schema.columns WHERE table_name = 'user' ORDER BY ordinal_position"#).await,
+        ["integer|id", "text[]|tags", "numeric|n"]
+    );
+    assert_eq!(rows(&c, r#"SELECT unnest(i.indkey) FROM pg_index i WHERE i.indrelid = '"user"'::regclass"#).await, ["1"]);
+    assert_eq!(rows(&c, "SELECT u FROM unnest(ARRAY[1,2]) AS u").await, ["1", "2"]);
+    assert_eq!(rows(&c, r#"SELECT UNNEST ("i"."indkey") AS "k" FROM pg_index "i" WHERE "i".indrelid = '"user"'::regclass"#).await, ["1"]);
+}
+
+/// Doctrine's index reader (Nextcloud's `occ db:add-missing-indices`): `=
+/// ANY(current_schemas(false))`, and indkey printed as an int2vector, space
+/// separated. Each made every index look missing, and the tool re-created
+/// them.
+#[tokio::test(flavor = "multi_thread")]
+async fn doctrine_index_reader() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE oc_share (id int PRIMARY KEY, a int, b text); CREATE INDEX share_ab ON oc_share (a, b)").await;
+    assert_eq!(rows(&c, "select 1 where 'public' = ANY(current_schemas(false))").await, ["1"]);
+    assert_eq!(rows(&c, "select current_schemas(false)").await, ["{public}"]);
+    assert_eq!(
+        rows(&c, "SELECT quote_ident(ic.relname) AS relname, i.indisunique, i.indisprimary, i.indkey, i.indrelid, pg_get_expr(indpred, indrelid) AS \"where\" FROM pg_index i JOIN pg_class AS tc ON tc.oid = i.indrelid JOIN pg_namespace tn ON tn.oid = tc.relnamespace JOIN pg_class AS ic ON ic.oid = i.indexrelid WHERE ic.oid IN (SELECT indexrelid FROM pg_index i, pg_class c, pg_namespace n WHERE c.oid = i.indrelid AND c.relnamespace = n.oid AND n.nspname = ANY(current_schemas(false)) AND c.relname = 'oc_share' AND n.nspname NOT IN ('pg_catalog','information_schema','pg_toast')) ORDER BY quote_ident(ic.relname)")
+            .await
+            .iter()
+            .map(|r| r.split('|').take(4).collect::<Vec<_>>().join("|"))
+            .collect::<Vec<_>>(),
+        ["oc_share_pkey|t|t|1", "share_ab|f|f|2 3"]
+    );
+}
+
+/// Gitea's issue search: a quoted qualifier with a bare column
+/// (`"repository".is_private`) beside a correlated EXISTS under OR. It was
+/// "'\"repository\".is_private' is neither a column nor a value".
+#[tokio::test(flavor = "multi_thread")]
+async fn gitea_issue_search() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE issue (id int PRIMARY KEY, repo_id int, name text, content text, is_closed int, created_unix bigint); CREATE TABLE repository (id int PRIMARY KEY, owner_id int, is_private int); CREATE TABLE \"user\" (id int PRIMARY KEY, visibility int); CREATE TABLE comment (id int PRIMARY KEY, issue_id int, type int, content text)").await;
+    rows(&c, "INSERT INTO \"user\" VALUES (1, 0); INSERT INTO repository VALUES (5, 1, 0); INSERT INTO issue VALUES (1, 5, 'Issue 1', 'x', 0, 10), (2, 5, 'other', 'y', 0, 20)").await;
+    assert_eq!(
+        rows(&c, r#"SELECT "issue".id FROM "issue" INNER JOIN "repository" ON "issue".repo_id = "repository".id WHERE (issue.repo_id=0 OR ("repository".is_private=0 AND EXISTS (SELECT 1 FROM "user" repo_owner WHERE (repo_owner.id = "repository".owner_id) AND repo_owner.visibility=0))) AND (issue.is_closed=0) AND (lower(issue.name) LIKE '%issue 1%' OR lower(issue.content) LIKE '%issue 1%' OR issue.id IN (SELECT issue_id FROM comment WHERE type=0 AND issue_id IN (SELECT id FROM issue WHERE repo_id=0) AND lower(content) LIKE '%issue 1%')) ORDER BY "issue"."created_unix" DESC, "issue"."id" DESC LIMIT 30"#).await,
+        ["1"]
+    );
+}
+
+/// Grafana's stats: twelve scalar subqueries in one select list. The ninth
+/// on was "column … does not exist" (#40).
+#[tokio::test(flavor = "multi_thread")]
+async fn many_scalar_subqueries_in_a_select_list() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE st (k int); INSERT INTO st VALUES (1), (2), (2), (9), (12), (12), (12)").await;
+    assert_eq!(rows(&c, "SELECT (SELECT COUNT(*) FROM st WHERE k = 1) AS c1, (SELECT COUNT(*) FROM st WHERE k = 2) AS c2, (SELECT COUNT(*) FROM st WHERE k = 3) AS c3, (SELECT COUNT(*) FROM st WHERE k = 4) AS c4, (SELECT COUNT(*) FROM st WHERE k = 5) AS c5, (SELECT COUNT(*) FROM st WHERE k = 6) AS c6, (SELECT COUNT(*) FROM st WHERE k = 7) AS c7, (SELECT COUNT(*) FROM st WHERE k = 8) AS c8, (SELECT COUNT(*) FROM st WHERE k = 9) AS c9, (SELECT COUNT(*) FROM st WHERE k = 10) AS c10, (SELECT COUNT(*) FROM st WHERE k = 11) AS c11, (SELECT COUNT(*) FROM st WHERE k = 12) AS c12").await, ["1|2|0|0|0|0|0|0|1|0|0|3"]);
+    let st = c.prepare("SELECT (SELECT COUNT(*) FROM st WHERE k = 1) AS c1, (SELECT COUNT(*) FROM st WHERE k = 2) AS c2, (SELECT COUNT(*) FROM st WHERE k = 3) AS c3, (SELECT COUNT(*) FROM st WHERE k = 4) AS c4, (SELECT COUNT(*) FROM st WHERE k = 5) AS c5, (SELECT COUNT(*) FROM st WHERE k = 6) AS c6, (SELECT COUNT(*) FROM st WHERE k = 7) AS c7, (SELECT COUNT(*) FROM st WHERE k = 8) AS c8, (SELECT COUNT(*) FROM st WHERE k = 9) AS c9, (SELECT COUNT(*) FROM st WHERE k = 10) AS c10, (SELECT COUNT(*) FROM st WHERE k = 11) AS c11, (SELECT COUNT(*) FROM st WHERE k = 12) AS c12").await.unwrap();
+    assert_eq!(st.columns().len(), 12);
+}
+
+/// Miniflux's ranking: `extract(epoch FROM now() - ts)`. The `FROM now()`
+/// inside the call was read as a function in a FROM list and became
+/// `(SELECT now() AS "now") AS "now"` (a regression).
+#[tokio::test(flavor = "multi_thread")]
+async fn extract_epoch_from_now_minus_a_column() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ex (id int, ts timestamptz); INSERT INTO ex VALUES (1, now() - interval '1 hour'), (2, now() - interval '2 hours')").await;
+    assert_eq!(rows(&c, "select id, round(extract(epoch from now() - ts) / 3600) from ex order by id").await, ["1|1", "2|2"]);
+    assert_eq!(rows(&c, "select id from ex order by extract(epoch from now() - ts) desc").await, ["2", "1"]);
+    assert_eq!(rows(&c, "SELECT * FROM now()").await.len(), 1);
+}
+
+/// ORDER BY a constant select item, by alias or position (mssql-jdbc's
+/// getSchemas, Keycloak on SQL Server): it sorts nothing. It was "ORDER BY
+/// 'step' cannot be sorted here".
+#[tokio::test(flavor = "multi_thread")]
+async fn order_by_a_constant_item() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    assert_eq!(rows(&c, "SELECT 'after' AS step, v FROM (VALUES (2), (1)) t(v) ORDER BY 1, 2").await, ["after|1", "after|2"]);
+    assert_eq!(rows(&c, "SELECT 'x' AS c, v FROM (VALUES (2), (1)) t(v) ORDER BY c, v DESC").await, ["x|2", "x|1"]);
+}
+
+/// n8n's table rebuild: in a block, a copy is renamed to the name of the
+/// table the block dropped. It was "relation … already exists"; a ROLLBACK
+/// still brings the old table back.
+#[tokio::test(flavor = "multi_thread")]
+async fn rename_onto_a_name_dropped_in_the_block() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_sc (a int PRIMARY KEY, b text); INSERT INTO ed_sc VALUES (1, 'x')").await;
+    for (end, want) in [("ROLLBACK", "1|x"), ("COMMIT", "1|y")] {
+        rows(&c, "BEGIN").await;
+        rows(&c, "CREATE TABLE ed_sc_2 (a int PRIMARY KEY, b text)").await;
+        rows(&c, "INSERT INTO ed_sc_2 SELECT a, 'y' FROM ed_sc").await;
+        rows(&c, "DROP TABLE ed_sc").await;
+        rows(&c, "ALTER TABLE ed_sc_2 RENAME TO ed_sc").await;
+        assert_eq!(rows(&c, "SELECT a, b FROM ed_sc").await, ["1|y"]);
+        rows(&c, end).await;
+        assert_eq!(rows(&c, "SELECT a, b FROM ed_sc").await, [want], "after {end}");
+        assert_eq!(rows(&c, "SELECT count(*) FROM pg_class WHERE relname = 'ed_sc_2'").await, ["0"], "after {end}");
+    }
+}
+
+/// n8n's test_run stats columns: a CHECK that is a CASE, NULL passing.
+/// It was refused ("'CASE' cannot be evaluated here").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_is_a_case() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_tr2 (id int PRIMARY KEY, s text, n int CHECK (CASE WHEN s = 'new' THEN n IS NULL WHEN s IN ('cancelled', 'error') THEN n IS NULL OR n >= 0 ELSE n >= 0 END))").await;
+    rows(&c, "INSERT INTO ed_tr2 VALUES (1, 'new', NULL), (2, 'run', 3), (3, 'error', NULL), (4, 'run', NULL)").await;
+    let e = c.simple_query("INSERT INTO ed_tr2 VALUES (5, 'new', 5)").await.expect_err("the check refuses it");
+    assert_eq!(e.code().map(|s| s.code()), Some("23514"));
+    assert!(c.simple_query("INSERT INTO ed_tr2 VALUES (6, 'run', -1)").await.is_err());
+    if let Err(e) = c.simple_query("ALTER TABLE ed_tr2 ADD COLUMN m int CHECK (CASE WHEN s = 'new' THEN m IS NULL ELSE m >= 0 END)").await { panic!("ALTER: {:?}", e.as_db_error().map(|d| d.message().to_string())); }
+    assert_eq!(rows(&c, "SELECT count(*) FROM ed_tr2").await, ["4"]);
+}
+
+/// n8n migration 93: an outer column named unqualified and quoted
+/// ("roleSlug") inside an UPDATE's NOT EXISTS. It was 'column ""roleSlug""
+/// does not exist'.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quoted_outer_column_in_a_correlated_subquery() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "create table ed_role(slug text primary key); create table ed_usr(id int primary key, \"roleSlug\" text)").await;
+    rows(&c, "insert into ed_role values ('global:member'),('global:owner'); insert into ed_usr values (1,'global:owner'),(2,'bogus'),(3,NULL)").await;
+    assert_eq!(rows(&c, r#"SELECT id FROM ed_usr WHERE NOT EXISTS (SELECT 1 FROM ed_role WHERE "slug" = "roleSlug") ORDER BY id"#).await, ["2", "3"]);
+    rows(&c, r#"UPDATE ed_usr SET "roleSlug" = 'global:member' WHERE NOT EXISTS (SELECT 1 FROM ed_role WHERE "slug" = "roleSlug")"#).await;
+    assert_eq!(rows(&c, r#"SELECT id, "roleSlug" FROM ed_usr ORDER BY id"#).await, ["1|global:owner", "2|global:member", "3|global:member"]);
+}
+
+/// Partial and expression indexes, accepted without being built, are listed
+/// and their names taken (Keycloak's index checker, TypeORM's dropIndex).
+/// They were invisible, and a second CREATE of the name succeeded.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_and_expression_indexes_are_listed() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_bj (id int PRIMARY KEY, status varchar(20), t int, name text, value text)").await;
+    rows(&c, "CREATE INDEX ed_p1 ON ed_bj (t) WHERE status = 'running'").await;
+    rows(&c, "CREATE INDEX ed_ex_sub ON ed_bj (name, substr(value, 1, 255))").await;
+    let e = c.simple_query("CREATE INDEX ed_p1 ON ed_bj (t) WHERE status = 'running'").await.expect_err("taken");
+    assert_eq!(e.code().map(|s| s.code()), Some("42P07"));
+    rows(&c, "CREATE INDEX IF NOT EXISTS ed_p1 ON ed_bj (t) WHERE status = 'running'").await;
+    assert_eq!(
+        rows(&c, "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'ed_bj' ORDER BY 1").await,
+        [
+            "ed_bj_pkey|CREATE UNIQUE INDEX ed_bj_pkey ON public.ed_bj USING btree (id)",
+            "ed_ex_sub|CREATE INDEX ed_ex_sub ON public.ed_bj USING btree (name, substr(value, 1, 255))",
+            "ed_p1|CREATE INDEX ed_p1 ON public.ed_bj USING btree (t) WHERE (status = 'running')",
+        ]
+    );
+    assert_eq!(rows(&c, "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'ed_p1' AND i.indpred IS NOT NULL").await, ["1"]);
+    rows(&c, "DROP INDEX ed_p1").await;
+    rows(&c, "DROP INDEX IF EXISTS ed_ex_sub").await;
+    assert_eq!(rows(&c, "SELECT indexname FROM pg_indexes WHERE tablename = 'ed_bj'").await, ["ed_bj_pkey"]);
 }

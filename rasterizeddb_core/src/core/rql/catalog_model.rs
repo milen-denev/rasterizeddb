@@ -418,6 +418,8 @@ pub(crate) struct Index {
     pub keys: Vec<i64>,
     pub method: &'static str,
     pub definition: String,
+    /// A partial index's predicate (`pg_index.indpred`), as written.
+    pub predicate: Option<String>,
 }
 
 /// A constraint, as `pg_constraint` lists it.
@@ -688,6 +690,13 @@ pub fn oid_of(name: &str) -> i64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     ((hash % 2_000_000_000) + 16_384) as i64
+}
+
+/// The names of every index the catalogue lists (`declared_indexes` asks,
+/// before it takes a name).
+pub(crate) async fn index_names(database: &Arc<Database>, tx: Option<crate::core::mvcc::transaction::TxId>) -> Option<Vec<String>> {
+    let model = Box::pin(crate::core::rql::catalog_views::model_for(database, tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX))).await.ok()?;
+    Some(model.rels.iter().flat_map(|r| r.indexes.iter().map(|i| i.name.clone())).collect())
 }
 
 /// The oid of an index of `table`.
@@ -1057,6 +1066,7 @@ fn table_indexes(
                     .map(|p| format!(" WHERE ({p})"))
                     .unwrap_or_default()
             ),
+            predicate: predicate.as_ref().map(|p| format!("({p})")),
         });
         // A unique index under a predicate is an index, not a constraint, and
         // so is one `CREATE UNIQUE INDEX` made: PostgreSQL gives either no
@@ -1124,6 +1134,7 @@ fn table_indexes(
                     .join(", "),
                 class
             ),
+            predicate: None,
         });
     }
     for fk in schema.foreign_keys.iter().filter(|f| !f.is_deleted) {
@@ -1396,6 +1407,36 @@ pub(crate) async fn build_model(
     let memberships = memberships(&acl, &roles);
     let grants = grants(&acl, &rels);
     let default_acls = default_acls(&acl, &roles);
+    // Partial and expression indexes accepted without being built
+    // (`declared_indexes`), each with its relation.
+    let declared = Box::pin(crate::core::rql::declared_indexes::load(database, tx)).await;
+    for d in declared {
+        let Some(rel) = rels.iter_mut().find(|r| r.name == d.table) else { continue };
+        let keys: Vec<i64> = crate::core::rql::join::split_top_level_commas(&d.items)
+            .iter()
+            .map(|item| {
+                let word = item.split_whitespace().next().unwrap_or("").trim_matches('"');
+                rel.columns.iter().find(|c| c.name == word || c.name.eq_ignore_ascii_case(word)).map_or(0, |c| c.attnum)
+            })
+            .collect();
+        rel.indexes.push(Index {
+            oid: index_oid(&d.table, &d.name),
+            name: d.name.clone(),
+            unique: false,
+            primary: false,
+            ready: true,
+            keys,
+            method: "btree",
+            definition: format!(
+                "CREATE INDEX {} ON public.{} USING btree ({}){}",
+                quote_ident(&d.name),
+                quote_ident(&d.table),
+                d.items,
+                d.predicate.as_ref().map(|p| format!(" WHERE ({p})")).unwrap_or_default()
+            ),
+            predicate: d.predicate.as_ref().map(|p| format!("({p})")),
+        });
+    }
     let comments = Box::pin(crate::core::rql::comments::load(database, tx)).await;
     let descriptions = crate::core::rql::comments::description_rows(database, &comments);
     Model { database: database.name.clone(), rels, roles, memberships, grants, default_acls, policies, procs, enums, descriptions }
@@ -2812,11 +2853,10 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::B(true),
                         V::B(i.ready),
                         V::B(true),
-                        // No index here is partial or over an expression
-                        // (a partial unique index is a constraint): NULL, as
-                        // PostgreSQL has it, where the empty string made
-                        // `indpred IS NOT NULL` true of every index.
-                        V::N,
+                        // A partial index's predicate; NULL for any other,
+                        // as PostgreSQL has it (the empty string made
+                        // `indpred IS NOT NULL` true of every index).
+                        i.predicate.as_ref().map_or(V::N, t),
                         V::N,
                         V::I(i.keys.len() as i64),
                         V::B(false),

@@ -131,17 +131,18 @@ async fn identity_columns_number_rows_and_guard_always() {
 /// `ADD COLUMN … SERIAL` used to add a plain column: every row, old and new,
 /// read NULL. Refused until an added column can be numbered.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_added_serial_column_is_refused_not_left_null() {
+async fn an_added_serial_column_numbers_the_rows_already_there() {
+    // Now added as PostgreSQL adds it (its sequence, then the column
+    // defaulting to it): the rows already there are numbered, never NULL.
     let server = TestServer::start().await.expect("server");
     let pool = server.connect_sqlx().await.expect("connect");
     pool.execute("CREATE TABLE s (v TEXT); INSERT INTO s VALUES ('a'), ('b')").await.expect("setup");
-    for sql in ["ALTER TABLE s ADD COLUMN id SERIAL", "ALTER TABLE s ADD COLUMN id bigserial PRIMARY KEY"] {
-        assert_eq!(refused(&pool, sql).await, "0A000", "{sql}");
-    }
-    let n: i64 = sqlx::query("SELECT count(*) FROM information_schema.columns WHERE table_name = 's'")
-        .fetch_one(&pool)
-        .await
-        .expect("columns")
-        .get(0);
-    assert_eq!(n, 1, "the refused column was added anyway");
+    pool.execute("ALTER TABLE s ADD COLUMN id SERIAL").await.expect("add serial");
+    let got: Vec<(String, i32)> = sqlx::query_as("SELECT v, id FROM s ORDER BY v").fetch_all(&pool).await.expect("select");
+    let mut numbers: Vec<i32> = got.iter().map(|(_, n)| *n).collect();
+    numbers.sort();
+    assert_eq!(numbers, [1, 2], "{got:?}");
+    pool.execute("INSERT INTO s (v) VALUES ('c')").await.expect("insert");
+    let next: i32 = sqlx::query("SELECT id FROM s WHERE v = 'c'").fetch_one(&pool).await.expect("next").get(0);
+    assert_eq!(next, 3);
 }

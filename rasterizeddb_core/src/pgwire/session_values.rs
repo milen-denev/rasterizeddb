@@ -174,6 +174,7 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
     let mut previous: Option<String> = None;
     let mut i = 0usize;
     let mut changed = false;
+    let mut opens: Vec<String> = Vec::new();
     while i < bytes.len() {
         if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
             previous = Some(String::new());
@@ -181,6 +182,13 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
             continue;
         }
         if !is_identifier_byte(bytes[i]) || bytes[i].is_ascii_digit() {
+            // The call each open parenthesis belongs to: a FROM inside
+            // `extract(epoch FROM now() - ts)` is the function's own word.
+            if bytes[i] == b'(' {
+                opens.push(previous.clone().unwrap_or_default());
+            } else if bytes[i] == b')' {
+                opens.pop();
+            }
             if !bytes[i].is_ascii_whitespace() {
                 previous = Some(String::new());
             }
@@ -192,7 +200,10 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
             j += 1;
         }
         let word = sql[i..j].to_ascii_lowercase();
-        let in_from = previous.as_deref().is_some_and(|p| p == "from" || p == "join");
+        let in_call = opens
+            .last()
+            .is_some_and(|f| matches!(f.as_str(), "extract" | "substring" | "trim" | "overlay" | "position" | "date_part"));
+        let in_from = !in_call && previous.as_deref().is_some_and(|p| p == "from" || p == "join");
         if !in_from {
             previous = Some(word);
             i = j;
@@ -393,6 +404,11 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
         let segment_start = opens.last().map_or(0, |p| p + 1);
         if stands_alone_as_select_item(sql, segment_start, i, end, !opens.is_empty()) {
             out.push_str(&format!("{value} AS \"{word}\""));
+        } else if word.eq_ignore_ascii_case("current_schemas") {
+            // Inside an expression, the constructor form, which `= ANY (…)`
+            // reads (Doctrine: `n.nspname = ANY(current_schemas(false))`; the
+            // cast literal was "function 'ANY' is not supported yet").
+            out.push_str(if value.contains("pg_catalog") { "ARRAY['pg_catalog', 'public']" } else { "ARRAY['public']" });
         } else {
             out.push_str(&value);
         }
