@@ -3431,7 +3431,15 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyErr
                             ident_sql(name)
                         ));
                     }
-                    "PRIMARY" => return Err(MyError::unsupported("DROP PRIMARY KEY")),
+                    // The key by its constraint's name (Liquibase's
+                    // dropPrimaryKey, re-keying a table: Keycloak 1.3.0).
+                    "PRIMARY" => {
+                        let name = database
+                            .schema_view(&table)
+                            .and_then(|v| crate::core::rql::executor::primary_key_name(v.schema(), &table))
+                            .ok_or_else(|| MyError::new(1091, "42000", "Can't DROP 'PRIMARY'; check that column/key exists"))?;
+                        statements.push(format!("ALTER TABLE {t} DROP CONSTRAINT {}", ident_sql(&name)));
+                    }
                     _ => {
                         let at = if what == "COLUMN" { 2 } else { 1 };
                         let name = spec

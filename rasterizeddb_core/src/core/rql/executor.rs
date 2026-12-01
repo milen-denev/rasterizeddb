@@ -20786,6 +20786,12 @@ struct PrimaryKeyConstraint {
     inline: bool,
 }
 
+/// The name of `table`'s primary key constraint, as `DROP CONSTRAINT` finds
+/// it (the MySQL front end's `DROP PRIMARY KEY`).
+pub(crate) fn primary_key_name(schema: &crate::core::row::schema::TableSchema, table: &str) -> Option<String> {
+    primary_key_constraint(schema, table).map(|p| p.name)
+}
+
 fn primary_key_constraint(schema: &crate::core::row::schema::TableSchema, table: &str) -> Option<PrimaryKeyConstraint> {
     // The one rule (`unique_key::primary_key_of`), with the header's column
     // beside it, which this file's DDL arms rewrite.

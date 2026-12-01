@@ -1631,3 +1631,25 @@ async fn mysql_odku_on_a_ci_unique_key() {
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ed_pt").fetch_one(&mut c).await.unwrap();
     assert_eq!(n, 1);
 }
+
+/// Keycloak's changeset 1.3.0 re-keys a table: DROP PRIMARY KEY, then ADD
+/// PRIMARY KEY over other columns. It was "doesn't yet support 'DROP
+/// PRIMARY KEY'".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_drop_primary_key() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_pkx (a INT NOT NULL, b VARCHAR(36) NOT NULL, c VARCHAR(255) NOT NULL DEFAULT ' ', PRIMARY KEY (a, b))").await.unwrap();
+    c.execute("INSERT INTO ed_pkx VALUES (1,'u1','x'),(2,'u1','y')").await.unwrap();
+    c.execute("ALTER TABLE ed_pkx DROP PRIMARY KEY").await.unwrap();
+    c.execute("INSERT INTO ed_pkx VALUES (1,'u1','z')").await.unwrap();
+    c.execute("DELETE FROM ed_pkx WHERE c = 'z'").await.unwrap();
+    c.execute("ALTER TABLE ed_pkx ADD PRIMARY KEY (c, b)").await.unwrap();
+    assert!(c.execute("INSERT INTO ed_pkx VALUES (9,'u1','x')").await.is_err(), "(c, b) is the key now");
+    let keys: Vec<String> = sqlx::query_scalar("SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ed_pkx' AND CONSTRAINT_NAME = 'PRIMARY' ORDER BY ORDINAL_POSITION")
+        .fetch_all(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(keys, ["c", "b"]);
+}
