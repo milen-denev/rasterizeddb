@@ -809,3 +809,36 @@ async fn comments_are_stored_and_read_back() {
     assert_eq!(e.code().map(|s| s.code()), Some("42703"));
     rows(&c, "COMMENT ON INDEX cm_pkey IS 'still accepted'").await;
 }
+
+/// Doctrine's column reader (Nextcloud): an uncorrelated scalar subquery
+/// in a LEFT JOIN's ON over the catalogue, typed as its column ("bigint =
+/// text" once it was a lateral), and `indkey[0]` the first key column, as
+/// PostgreSQL counts an int2vector (it was NULL: no primary key found).
+#[tokio::test(flavor = "multi_thread")]
+async fn doctrine_column_reader() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_r5 (id bigint PRIMARY KEY, nm text)").await;
+    assert_eq!(
+        rows(&c, "SELECT c.relname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid LEFT JOIN pg_depend d ON d.objid = c.oid AND d.deptype = 'e' AND d.classid = (SELECT oid FROM pg_class WHERE relname = 'pg_class') WHERE a.attnum > 0 AND c.relname = 'ed_r5' AND d.refobjid IS NULL").await,
+        ["ed_r5", "ed_r5"]
+    );
+    assert_eq!(rows(&c, "SELECT indkey[0], indisprimary FROM pg_index WHERE indrelid = 'ed_r5'::regclass").await, ["1|t"]);
+    assert_eq!(
+        rows(&c, "SELECT a.attname, (SELECT 't' FROM pg_index WHERE c.oid = pg_index.indrelid AND pg_index.indkey[0] = a.attnum AND pg_index.indisprimary = 't') AS pri FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'ed_r5' AND a.attnum > 0 ORDER BY 1").await,
+        ["id|t", "nm|NULL"]
+    );
+}
+
+/// TypeORM's getManyAndCount over a bound statement (n8n's executions):
+/// `COUNT(DISTINCT("a"."g"))` over a join is described, not NoData.
+#[tokio::test(flavor = "multi_thread")]
+async fn count_distinct_parenthesised_is_described() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_cd (id int PRIMARY KEY, g int); INSERT INTO ed_cd VALUES (1, 1), (2, 1), (3, 2)").await;
+    let st = c.prepare("SELECT COUNT(DISTINCT(\"a\".\"g\")) AS cnt FROM ed_cd a LEFT JOIN ed_cd b ON b.id = a.id WHERE a.id > $1").await.unwrap();
+    assert_eq!(st.columns().len(), 1);
+    let n: i64 = c.query_one(&st, &[&0i32]).await.unwrap().get(0);
+    assert_eq!(n, 2);
+}

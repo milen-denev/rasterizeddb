@@ -3461,7 +3461,11 @@ pub(crate) fn scalar_subqueries_in_join_conditions(sql: &str) -> Option<String> 
             if bytes[i] == b'(' && cond[i + 1..].trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
                 let compared = cond[..i].trim_end().ends_with(|c: char| matches!(c, '=' | '<' | '>'));
                 let Some(close) = matching_close(&cond, i) else { break };
-                if compared {
+                // Only a correlated one: an uncorrelated subquery is answered
+                // once and substituted, typed as its column (as a lateral
+                // column over no row it was text, and Doctrine's `d.classid =
+                // (SELECT oid FROM pg_class …)` was "bigint = text").
+                if compared && reads_outer_labels(&cond[i + 1..close]) {
                     counter += 1;
                     let name = format!("__lat{counter}");
                     laterals.push(format!("LEFT JOIN LATERAL (SELECT {} AS __v) AS {name} ON TRUE ", &cond[i..=close]));
@@ -3483,6 +3487,112 @@ pub(crate) fn scalar_subqueries_in_join_conditions(sql: &str) -> Option<String> 
         search = start + inserted.len() + (on_at - start) + 2;
     }
     changed.then_some(text)
+}
+
+/// Whether a subquery's text qualifies a column by a name it does not
+/// define itself (in its FROM or a JOIN, as a table or an alias): a
+/// reference to an outer relation.
+fn reads_outer_labels(sub: &str) -> bool {
+    let bytes = sub.as_bytes();
+    let mut defined: Vec<String> = Vec::new();
+    let mut qualifiers: Vec<String> = Vec::new();
+    let mut words: Vec<(String, bool)> = Vec::new(); // (word, followed by '.')
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(q) = skip_quoted(bytes, i) {
+            if bytes[i] == b'"' {
+                let name = sub[i + 1..q.saturating_sub(1).max(i + 1)].to_string();
+                words.push((name.to_ascii_lowercase(), bytes.get(q) == Some(&b'.')));
+            }
+            i = q.max(i + 1);
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                i += 1;
+            }
+            words.push((sub[start..i].to_ascii_lowercase(), bytes.get(i) == Some(&b'.')));
+            continue;
+        }
+        i += 1;
+    }
+    const NOT_ALIAS: &[&str] = &["where", "join", "left", "right", "inner", "full", "cross", "on", "group", "order", "limit", "having", "union", "as", "lateral"];
+    for k in 0..words.len() {
+        let (w, dotted) = &words[k];
+        if *dotted {
+            qualifiers.push(w.clone());
+        }
+        if (w == "from" || w == "join") && k + 1 < words.len() {
+            // `FROM s.t a`: the schema is skipped, the table and alias kept.
+            let mut j = k + 1;
+            while j < words.len() && words[j].1 && j + 1 < words.len() {
+                j += 1;
+            }
+            defined.push(words[j].0.clone());
+            let mut a = j + 1;
+            if words.get(a).is_some_and(|(w, _)| w == "as") {
+                a += 1;
+            }
+            if let Some((alias, _)) = words.get(a) {
+                if !NOT_ALIAS.contains(&alias.as_str()) {
+                    defined.push(alias.clone());
+                }
+            }
+        }
+    }
+    // A schema qualifier (`pg_catalog.pg_class`) is not a relation.
+    qualifiers.iter().any(|q| !defined.contains(q) && q != "pg_catalog" && q != "public" && q != "information_schema")
+}
+
+/// `pg_index`'s `int2vector` and `oidvector` columns (`indkey`, `indclass`,
+/// `indoption`, `indcollation`) subscripted from 0, as PostgreSQL's are:
+/// `indkey[0]` is the first key column. Stored as arrays, which count from
+/// 1, `indkey[0]` was NULL and Doctrine found no primary key column, with no
+/// error. `indkey[i]` is read as `indkey[(i) + 1]`; a slice is left alone.
+/// `None` when the statement has none.
+pub(crate) fn vector_subscripts(sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b"pg_index") {
+        return None;
+    }
+    const VECTORS: [&str; 4] = ["indkey", "indclass", "indoption", "indcollation"];
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        if let Some(q) = skip_quoted(bytes, i) {
+            i = q.max(i + 1);
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() && (i == 0 || !is_identifier_byte(bytes[i - 1])) {
+            let start = i;
+            while i < bytes.len() && is_identifier_byte(bytes[i]) {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if VECTORS.iter().any(|v| word.eq_ignore_ascii_case(v)) && bytes.get(i) == Some(&b'[') {
+                let open = i;
+                let Some(close) = sql[open..].find(']').map(|p| open + p) else { return None };
+                let index = &sql[open + 1..close];
+                if !index.contains(':') && !index.contains('[') {
+                    out.push_str(&sql[copied..open]);
+                    out.push_str(&format!("[({}) + 1]", index.trim()));
+                    copied = close + 1;
+                    changed = true;
+                }
+                i = close + 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
 }
 
 /// Two spellings read as the forms the engine knows, outside quoted text:

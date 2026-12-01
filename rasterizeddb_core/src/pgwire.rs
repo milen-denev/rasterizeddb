@@ -5605,6 +5605,20 @@ pub(crate) async fn describe_query(
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::within_group(&catalog) {
         catalog = text;
     }
+    // As `rewrite_statement_text` reads them: a HAVING with no GROUP BY, a
+    // scalar subquery in a join's ON, `COUNT(DISTINCT(x))`. Left out, the
+    // statement ran but described as NoData, and node-pg failed on the rows
+    // (n8n's executions count).
+    for pass in [
+        crate::core::sql_scan::having_without_group as fn(&str) -> Option<String>,
+        crate::core::sql_scan::scalar_subqueries_in_join_conditions,
+        crate::core::sql_scan::keyword_spellings,
+        crate::core::sql_scan::vector_subscripts,
+    ] {
+        if let Some(text) = pass(&catalog) {
+            catalog = text;
+        }
+    }
     // `'t'::regclass` and the like, as `rewrite_statement_text` reads them.
     if let Ok(Some(text)) = crate::core::rql::reg_casts::rewrite(
         &catalog,
@@ -9236,6 +9250,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // `COUNT(DISTINCT(x))` and `pg_stat_all_tables` (`sql_scan::keyword_spellings`).
     if let Some(text) = crate::core::sql_scan::keyword_spellings(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `indkey[0]`: pg_index's vectors count from 0 (`sql_scan::vector_subscripts`).
+    if let Some(text) = crate::core::sql_scan::vector_subscripts(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `doc #>> ARRAY['a', '0']` as the path literal `doc #>> '{a,0}'`
