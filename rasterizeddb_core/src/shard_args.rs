@@ -88,6 +88,20 @@ pub struct ShardArgs {
     #[arg(long = "raft-fsync", value_name = "on|off", default_value = "on")]
     pub raft_fsync: String,
 
+    /// A member of the group that votes and keeps the log but holds no data
+    /// (this replica's id or a peer's); repeatable. It breaks the tie between
+    /// two data nodes in a third place: it leads only to bring a data node
+    /// up to date and hands over, and serves no sessions. Every member must
+    /// be given the same list. Data nodes must stay a majority.
+    #[arg(long = "raft-witness", value_name = "ID")]
+    pub raft_witness: Vec<u64>,
+
+    /// The data member that leads whenever it is up and caught up: a leader
+    /// elsewhere hands leadership back to it after it recovers (the primary
+    /// of a primary + standby pair). Every member must be given the same.
+    #[arg(long = "raft-preferred-leader", value_name = "ID")]
+    pub raft_preferred_leader: Option<u64>,
+
     /// A gateway certificate's SHA-256 fingerprint; repeatable.
     #[arg(long = "gateway-pin", value_name = "SHA256")]
     pub gateway_pin: Vec<String>,
@@ -223,6 +237,36 @@ impl ShardArgs {
                 ca: self.peer_ca.clone().or_else(|| self.gateway_ca.clone()).ok_or("--raft-id needs --peer-ca")?,
             },
         )))
+    }
+
+    /// Who may keep the group's leadership: `--raft-witness` and
+    /// `--raft-preferred-leader`, checked against the members.
+    #[cfg(feature = "sharding_raft")]
+    pub fn raft_leadership(&self, id: u64, peers: &[u64]) -> Result<rasterizeddb_core::core::shard::raft_group::Leadership, String> {
+        let members: Vec<u64> = std::iter::once(id).chain(peers.iter().copied()).collect();
+        let mut witnesses = self.raft_witness.clone();
+        witnesses.sort_unstable();
+        witnesses.dedup();
+        if let Some(w) = witnesses.iter().find(|w| !members.contains(w)) {
+            return Err(format!("--raft-witness {w}: not a member of the group (this replica or a --raft-peer)"));
+        }
+        if witnesses.len() * 2 >= members.len() {
+            return Err(format!(
+                "--raft-witness: {} of {} members hold no data; data members must be a majority, or a commit \
+                 could be on one data node only",
+                witnesses.len(),
+                members.len()
+            ));
+        }
+        if let Some(p) = self.raft_preferred_leader {
+            if !members.contains(&p) {
+                return Err(format!("--raft-preferred-leader {p}: not a member of the group"));
+            }
+            if witnesses.contains(&p) {
+                return Err(format!("--raft-preferred-leader {p}: a witness holds no data and cannot lead"));
+            }
+        }
+        Ok(rasterizeddb_core::core::shard::raft_group::Leadership { witnesses, preferred: self.raft_preferred_leader })
     }
 
     /// Without the feature: any shard flag is refused.

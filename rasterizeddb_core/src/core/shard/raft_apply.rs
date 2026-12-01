@@ -63,7 +63,11 @@ pub fn serving() -> Result<(), String> {
     };
     // Certified multi-primary: every member serves (its own halt aside).
     if super::certified::enabled() {
-        return match group.status().halted {
+        let s = group.status();
+        if s.witness {
+            return Err(witness_refusal(s.leader));
+        }
+        return match s.halted {
             Some(why) => Err(format!("57P03: this replica halted: {why}")),
             None => Ok(()),
         };
@@ -72,12 +76,41 @@ pub fn serving() -> Result<(), String> {
     if let Some(why) = s.halted {
         return Err(format!("57P03: this shard replica halted: {why}"));
     }
+    if s.witness {
+        return Err(witness_refusal(s.leader));
+    }
     match s.role {
-        Some(rasterizeddb_raft::Role::Leader) => Ok(()),
+        Some(rasterizeddb_raft::Role::Leader) if s.serves => Ok(()),
         _ => Err(format!(
             "57P03: this shard replica is a follower of its Raft group (leader: {}); connect to the leader",
             s.leader.map_or("unknown".to_string(), |l| l.to_string())
         )),
+    }
+}
+
+fn witness_refusal(leader: Option<u64>) -> String {
+    format!(
+        "57P03: this node is a witness of its Raft group: it votes and keeps the log but holds no data \
+         (leader: {}); connect to a data node",
+        leader.map_or("unknown".to_string(), |l| l.to_string())
+    )
+}
+
+/// A witness's state machine: nothing to apply, nothing to snapshot. The
+/// leader sends a witness that fell behind its position only.
+pub struct WitnessMachine;
+
+impl StateMachine for WitnessMachine {
+    fn apply(&mut self, _index: Index, _command: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+        Err("a witness holds no data to snapshot".to_string())
+    }
+
+    fn restore(&mut self, _meta: &SnapshotMeta, _data: &[u8]) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -95,6 +128,9 @@ pub fn admits_session() -> Result<(), String> {
     let s = group.status();
     if let Some(why) = s.halted {
         return Err(format!("57P03: this shard replica halted: {why}"));
+    }
+    if s.witness {
+        return Err(witness_refusal(s.leader));
     }
     match (s.role, s.leader) {
         (Some(rasterizeddb_raft::Role::Leader), _) => Ok(()),
@@ -121,7 +157,7 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
         return Ok(());
     }
     let s = group.status();
-    if s.role == Some(rasterizeddb_raft::Role::Leader) {
+    if s.serves {
         return Ok(());
     }
     let head = stmt.trim_start().split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("").to_ascii_uppercase();

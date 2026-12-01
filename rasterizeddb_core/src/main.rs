@@ -2312,6 +2312,21 @@ fn main() -> std::io::Result<()> {
                         std::process::exit(2);
                     }
                 };
+                let peer_ids: Vec<u64> = net.peers.keys().copied().collect();
+                let leadership = match args.shard.raft_leadership(id, &peer_ids) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                };
+                let witness = leadership.witnesses.contains(&id);
+                let machine: Box<dyn raft_group::StateMachine> = if witness {
+                    println!("Raft witness {id}: votes and keeps the log, holds no data and serves no sessions");
+                    Box::new(raft_apply::WitnessMachine)
+                } else {
+                    Box::new(raft_apply::ShardMachine::new(catalog.clone(), id))
+                };
                 let voters = std::iter::once(id).chain(net.peers.keys().copied());
                 let group = raft_group::Group::start(
                     id,
@@ -2319,8 +2334,9 @@ fn main() -> std::io::Result<()> {
                     restored,
                     rasterizeddb_raft::Config::new(voters),
                     rasterizeddb_raft::Timing::default(),
-                    Box::new(raft_apply::ShardMachine::new(catalog.clone(), id)),
+                    machine,
                     std::sync::Arc::new(raft_net::Sender(raft_net::RastcpTransport::new(net.clone()))),
+                    leadership,
                 );
                 raft_apply::install(group.clone(), id, catalog.clone());
                 // Certified multi-primary: every member takes writes, and

@@ -74,6 +74,21 @@ pub struct Status {
     pub voters: Vec<NodeId>,
     pub learners: Vec<NodeId>,
     pub halted: Option<String>,
+    /// This node is a witness: it votes and keeps the log, holds no data.
+    pub witness: bool,
+    /// This node leads and takes proposals and reads (a witness leading
+    /// only to hand over does not).
+    pub serves: bool,
+}
+
+/// Who may keep leadership (`RaftNode::set_leadership`): every member must
+/// be started with the same.
+#[derive(Clone, Debug, Default)]
+pub struct Leadership {
+    /// Voters that hold no data.
+    pub witnesses: Vec<NodeId>,
+    /// The voter that leads whenever it is up and caught up.
+    pub preferred: Option<NodeId>,
 }
 
 enum Event {
@@ -118,12 +133,14 @@ impl Group {
         timing: Timing,
         machine: Box<dyn StateMachine>,
         transport: Arc<dyn Transport>,
+        leadership: Leadership,
     ) -> Group {
         let machine: Arc<std::sync::Mutex<Box<dyn StateMachine>>> = Arc::new(std::sync::Mutex::new(machine));
         let config = restored.snapshot.as_ref().map_or(initial, |(m, _)| m.config.clone());
         let restored_applied = restored.snapshot.as_ref().map_or(0, |(m, _)| m.index);
         let seed = id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ std::process::id() as u64;
-        let node = RaftNode::new(id, restored.hard, restored.log, config, timing, seed);
+        let mut node = RaftNode::new(id, restored.hard, restored.log, config, timing, seed);
+        node.set_leadership(leadership.witnesses.iter().copied(), leadership.preferred);
         let (tx, rx) = mpsc::channel(4096);
         // Committed entries are applied on a task of their own, in order, so
         // a slow apply (a schema change, a large entry, one waiting for this
@@ -172,8 +189,14 @@ impl Group {
             ticks: 0,
             status: status.clone(),
             halted: None,
+            witnesses: leadership.witnesses.clone(),
         };
-        log::info!("raft group {id}: starting with voters {:?}", runner.node.config().voters);
+        log::info!(
+            "raft group {id}: starting with voters {:?}{}{}",
+            runner.node.config().voters,
+            if leadership.witnesses.is_empty() { String::new() } else { format!(", witnesses {:?}", leadership.witnesses) },
+            leadership.preferred.map_or(String::new(), |p| format!(", preferred leader {p}"))
+        );
         tokio::spawn(runner.run(rx, tx.clone()));
         Group { events: tx, status }
     }
@@ -247,11 +270,16 @@ struct Runner {
     ticks: u64,
     status: Arc<std::sync::Mutex<Status>>,
     halted: Option<String>,
+    /// Members that hold no data: a snapshot for one is its position only.
+    witnesses: Vec<NodeId>,
 }
 
 fn not_leader(e: rasterizeddb_raft::ProposeError) -> GroupError {
     match e {
         rasterizeddb_raft::ProposeError::NotLeader { leader } => GroupError::NotLeader { leader },
+        // Nothing was appended: a leader handing over (a witness, or a
+        // transfer to the preferred voter) is about to be another node.
+        rasterizeddb_raft::ProposeError::Transferring => GroupError::NotLeader { leader: None },
         other => GroupError::Other(format!("{other:?}")),
     }
 }
@@ -478,6 +506,14 @@ impl Runner {
         }
         // Snapshots peers asked for.
         for to in &ready.snapshot_wanted {
+            // A witness holds no data: its snapshot is the position alone.
+            if self.witnesses.contains(to) {
+                let index = self.machine_applied;
+                let term = self.node.log().term(index).unwrap_or(self.node.log().snapshot_term());
+                let meta = SnapshotMeta { index, term, config: self.node.config().clone() };
+                self.node.send_snapshot(*to, meta, Vec::new());
+                continue;
+            }
             // A machine that cannot snapshot leaves the follower to be
             // relocated from a backup; the leader goes on.
             let data = match self.machine.lock().unwrap().snapshot() {
@@ -542,5 +578,7 @@ impl Runner {
         s.voters = self.node.config().voters.iter().copied().collect();
         s.learners = self.node.config().learners.iter().copied().collect();
         s.halted = self.halted.clone();
+        s.witness = self.node.is_witness();
+        s.serves = self.node.serves();
     }
 }
