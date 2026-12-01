@@ -646,6 +646,8 @@ pub(crate) struct Model {
     pub procs: Vec<ProcRow>,
     /// The enum types (`user_types`).
     pub enums: Vec<crate::core::rql::user_types::EnumType>,
+    /// `pg_description`: (objoid, classoid, objsubid, description).
+    pub descriptions: Vec<(i64, i64, i32, String)>,
 }
 
 impl Model {
@@ -1394,7 +1396,9 @@ pub(crate) async fn build_model(
     let memberships = memberships(&acl, &roles);
     let grants = grants(&acl, &rels);
     let default_acls = default_acls(&acl, &roles);
-    Model { database: database.name.clone(), rels, roles, memberships, grants, default_acls, policies, procs, enums }
+    let comments = Box::pin(crate::core::rql::comments::load(database, tx)).await;
+    let descriptions = crate::core::rql::comments::description_rows(database, &comments);
+    Model { database: database.name.clone(), rels, roles, memberships, grants, default_acls, policies, procs, enums, descriptions }
 }
 
 /// PostgreSQL's letter for a privilege in an aclitem.
@@ -2887,8 +2891,12 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 ]
             })
             .collect(),
-        "pg_description"
-        | "pg_statistic_ext"
+        "pg_description" => model
+            .descriptions
+            .iter()
+            .map(|(objoid, classoid, sub, text)| vec![V::I(*objoid), V::I(*classoid), V::I(i64::from(*sub)), t(text)])
+            .collect(),
+        "pg_statistic_ext"
         | "pg_publication"
         | "pg_publication_rel"
         | "pg_publication_namespace"

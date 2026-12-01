@@ -5632,6 +5632,12 @@ pub(crate) async fn describe_query(
     if let Ok(Some(text)) = crate::core::rql::user_types::rewrite(database, &shorthands, None).await {
         shorthands = text;
     }
+    if crate::core::sql_scan::contains_ignore_ascii_case(&shorthands, b"_description") {
+        let comments = crate::core::rql::comments::load(database, None).await;
+        if let Some(text) = crate::core::rql::comments::rewrite_calls(&shorthands, database, &comments) {
+            shorthands = text;
+        }
+    }
     let stmt = shorthands.trim();
     // Folded as it runs (`execute_single_statement`).
     let folded = crate::core::sql_scan::fold_core_statement(stmt);
@@ -9700,6 +9706,14 @@ where
         }
     };
     let stmt = with_types.as_deref().unwrap_or(stmt);
+    // `obj_description` / `col_description` from the stored comments.
+    let with_comments = if crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"_description") {
+        let comments = crate::core::rql::comments::load(database, state.current_tx()).await;
+        crate::core::rql::comments::rewrite_calls(stmt, database, &comments)
+    } else {
+        None
+    };
+    let stmt = with_comments.as_deref().unwrap_or(stmt);
 
     // Temporary tables (`temp_tables`): created here, and every reference to
     // one written as its real name before anything else reads the text.
@@ -15377,6 +15391,26 @@ where
                 }
             }
         }
+    }
+
+    // `COMMENT ON TABLE | VIEW | COLUMN`: stored (`rql::comments`). A comment
+    // on another kind of object is still accepted below without acting.
+    if let Some(parsed) = crate::core::rql::comments::parse(s) {
+        let comment = match parsed {
+            Ok(comment) => comment,
+            Err(message) => {
+                fail_statement(state, stream, "42601", &message).await?;
+                return Ok(true);
+            }
+        };
+        if let Some(database) = state.catalog.get(&state.database_name) {
+            if let Err((code, message)) = crate::core::rql::comments::store(&database, &comment, state.current_tx()).await {
+                fail_statement(state, stream, code, &message).await?;
+                return Ok(true);
+            }
+        }
+        send_command_complete(stream, "COMMENT").await?;
+        return Ok(true);
     }
 
     if let Some(reason) = crate::core::rql::lexer_alter::no_op_reason(s) {

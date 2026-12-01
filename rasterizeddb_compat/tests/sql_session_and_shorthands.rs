@@ -784,3 +784,28 @@ async fn a_quoted_constraint_name_is_matched_exactly() {
     rows(&c, "ALTER TABLE qc DROP CONSTRAINT \"FK_EdCj\"").await;
     rows(&c, "INSERT INTO qc VALUES (1, 5)").await;
 }
+
+/// `COMMENT ON TABLE | COLUMN` is stored and read back (n8n, Doctrine): it
+/// was accepted and dropped, `obj_description` NULL.
+#[tokio::test(flavor = "multi_thread")]
+async fn comments_are_stored_and_read_back() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE cm (id int PRIMARY KEY, \"Name\" text, note text)").await;
+    rows(&c, "COMMENT ON TABLE cm IS 'the table''s comment'").await;
+    rows(&c, "COMMENT ON COLUMN public.cm.\"Name\" IS 'a name'").await;
+    rows(&c, "COMMENT ON COLUMN cm.note IS 'gone soon'").await;
+    rows(&c, "COMMENT ON COLUMN cm.note IS NULL").await;
+    assert_eq!(rows(&c, "SELECT obj_description('cm'::regclass, 'pg_class')").await, ["the table's comment"]);
+    assert_eq!(rows(&c, "SELECT col_description('cm'::regclass, 2), col_description('cm'::regclass, 3)").await, ["a name|NULL"]);
+    assert_eq!(
+        rows(&c, "SELECT c.relname, obj_description(c.oid, 'pg_class') FROM pg_class c WHERE c.relname = 'cm'").await,
+        ["cm|the table's comment"]
+    );
+    assert_eq!(rows(&c, "SELECT objsubid, description FROM pg_description WHERE objoid = 'cm'::regclass ORDER BY objsubid").await, ["0|the table's comment", "2|a name"]);
+    let e = c.simple_query("COMMENT ON TABLE nope IS 'x'").await.expect_err("no such table");
+    assert_eq!(e.code().map(|s| s.code()), Some("42P01"));
+    let e = c.simple_query("COMMENT ON COLUMN cm.nope IS 'x'").await.expect_err("no such column");
+    assert_eq!(e.code().map(|s| s.code()), Some("42703"));
+    rows(&c, "COMMENT ON INDEX cm_pkey IS 'still accepted'").await;
+}
