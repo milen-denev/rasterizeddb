@@ -5609,6 +5609,12 @@ pub(crate) async fn describe_query(
     // scalar subquery in a join's ON, `COUNT(DISTINCT(x))`. Left out, the
     // statement ran but described as NoData, and node-pg failed on the rows
     // (n8n's executions count).
+    {
+        let unquoted = crate::core::rql::lateral::unquote_plain_qualified(&catalog);
+        if unquoted != catalog {
+            catalog = unquoted;
+        }
+    }
     for pass in [
         crate::core::sql_scan::having_without_group as fn(&str) -> Option<String>,
         crate::core::sql_scan::scalar_subqueries_in_join_conditions,
@@ -9269,6 +9275,16 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `(information_schema._pg_expandarray(a)).n` (`sql_scan::expand_array_calls`).
     if let Some(text) = crate::core::sql_scan::expand_array_calls(&stmt) {
         stmt = Cow::Owned(text);
+    }
+    // `"repository".is_private` read as `repository.is_private`: a quoted
+    // qualifier that a plain name spells the same (`lateral::
+    // unquote_plain_qualified`). Kept quoted, the correlated-EXISTS-in-OR
+    // path did not find it (Gitea's issue search on MySQL).
+    {
+        let unquoted = crate::core::rql::lateral::unquote_plain_qualified(&stmt);
+        if unquoted != stmt.as_ref() {
+            stmt = Cow::Owned(unquoted);
+        }
     }
     // `indkey[0]`: pg_index's vectors count from 0 (`sql_scan::vector_subscripts`).
     if let Some(text) = crate::core::sql_scan::vector_subscripts(&stmt) {

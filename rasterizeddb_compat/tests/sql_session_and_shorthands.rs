@@ -1040,3 +1040,18 @@ async fn doctrine_index_reader() {
         ["oc_share_pkey|t|t|1", "share_ab|f|f|2 3"]
     );
 }
+
+/// Gitea's issue search: a quoted qualifier with a bare column
+/// (`"repository".is_private`) beside a correlated EXISTS under OR. It was
+/// "'\"repository\".is_private' is neither a column nor a value".
+#[tokio::test(flavor = "multi_thread")]
+async fn gitea_issue_search() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE issue (id int PRIMARY KEY, repo_id int, name text, content text, is_closed int, created_unix bigint); CREATE TABLE repository (id int PRIMARY KEY, owner_id int, is_private int); CREATE TABLE \"user\" (id int PRIMARY KEY, visibility int); CREATE TABLE comment (id int PRIMARY KEY, issue_id int, type int, content text)").await;
+    rows(&c, "INSERT INTO \"user\" VALUES (1, 0); INSERT INTO repository VALUES (5, 1, 0); INSERT INTO issue VALUES (1, 5, 'Issue 1', 'x', 0, 10), (2, 5, 'other', 'y', 0, 20)").await;
+    assert_eq!(
+        rows(&c, r#"SELECT "issue".id FROM "issue" INNER JOIN "repository" ON "issue".repo_id = "repository".id WHERE (issue.repo_id=0 OR ("repository".is_private=0 AND EXISTS (SELECT 1 FROM "user" repo_owner WHERE (repo_owner.id = "repository".owner_id) AND repo_owner.visibility=0))) AND (issue.is_closed=0) AND (lower(issue.name) LIKE '%issue 1%' OR lower(issue.content) LIKE '%issue 1%' OR issue.id IN (SELECT issue_id FROM comment WHERE type=0 AND issue_id IN (SELECT id FROM issue WHERE repo_id=0) AND lower(content) LIKE '%issue 1%')) ORDER BY "issue"."created_unix" DESC, "issue"."id" DESC LIMIT 30"#).await,
+        ["1"]
+    );
+}
