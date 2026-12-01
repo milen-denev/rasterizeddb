@@ -23,7 +23,7 @@ async fn rows(c: &tokio_postgres::Client, sql: &str) -> Vec<String> {
 }
 
 async fn run(c: &tokio_postgres::Client, sql: &str) {
-    c.simple_query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    c.simple_query(sql).await.unwrap_or_else(|e| panic!("{sql}: {:?}", e.as_db_error().map(|d| d.message())));
 }
 
 async fn code(c: &tokio_postgres::Client, sql: &str) -> String {
@@ -171,4 +171,29 @@ async fn a_partitioned_table_rewrites_every_partition() {
     run(&c, "ALTER TABLE pu ALTER COLUMN id TYPE BIGINT USING id * 2").await;
     assert_eq!(rows(&c, "SELECT k, id, v FROM pu WHERE k = 2 AND id = 14").await, ["2|14|23"]);
     assert_eq!(rows(&c, "SELECT count(*) FROM pu WHERE k = 2").await, ["12"]);
+}
+
+/// Into timestamptz (Directus), inet (Miniflux), json and jsonb (n8n): each
+/// was "rewriting into … is not supported yet".
+#[tokio::test(flavor = "multi_thread")]
+async fn into_timestamptz_inet_and_json() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    run(&c, "SET TIME ZONE 'UTC'").await;
+    run(&c, "CREATE TABLE ax (id INT PRIMARY KEY, \"timestamp\" TIMESTAMP, ip TEXT, j TEXT, k TEXT)").await;
+    run(&c, "INSERT INTO ax VALUES (1, '2026-01-02 03:04:05', '10.0.0.1', '{\"a\": 1}', '[1, 2]'), (2, NULL, NULL, NULL, NULL)").await;
+    run(&c, "ALTER TABLE ax ALTER COLUMN \"timestamp\" TYPE timestamp with time zone USING \"timestamp\" AT TIME ZONE 'UTC'").await;
+    run(&c, "ALTER TABLE ax ALTER COLUMN ip SET DATA TYPE inet USING ip::inet").await;
+    run(&c, "ALTER TABLE ax ALTER COLUMN j TYPE json USING j::json").await;
+    run(&c, "ALTER TABLE ax ALTER COLUMN k TYPE jsonb USING k::jsonb").await;
+    assert_eq!(
+        rows(&c, "SELECT id, \"timestamp\", ip, j, k, j->>'a', jsonb_array_length(k) FROM ax ORDER BY id").await,
+        ["1|2026-01-02 03:04:05+00|10.0.0.1|{\"a\": 1}|[1, 2]|1|2", "2|NULL|NULL|NULL|NULL|NULL|NULL"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT data_type FROM information_schema.columns WHERE table_name = 'ax' ORDER BY ordinal_position").await,
+        ["integer", "timestamp with time zone", "inet", "json", "jsonb"]
+    );
+    run(&c, "INSERT INTO ax VALUES (3, '2026-05-06 07:08:09+00', '::1', '{}', '{\"b\": true}')").await;
+    assert_eq!(rows(&c, "SELECT id FROM ax WHERE ip = '::1'::inet AND k ? 'b'").await, ["3"]);
 }

@@ -6468,7 +6468,9 @@ fn retype_value(source: &RetypeSource, target: &RetypeTarget) -> Result<Vec<u8>,
 fn retype_null_bytes(target: &RetypeTarget) -> Vec<u8> {
     use crate::core::db_type::DbType;
     match target {
-        RetypeTarget::Raw(t) => vec![0; if *t == DbType::BOOL { 1 } else { 16 }],
+        // A document is stored as its bytes, as text is: nothing for NULL.
+        RetypeTarget::Raw(t) if t.physical() == DbType::STRING => Vec::new(),
+        RetypeTarget::Raw(t) => vec![0; t.get_size() as usize],
         RetypeTarget::Int(DbType::I16) => vec![0; 2],
         RetypeTarget::Int(DbType::I32) | RetypeTarget::Float(DbType::F32) | RetypeTarget::Date => vec![0; 4],
         RetypeTarget::Int(_) | RetypeTarget::Float(_) | RetypeTarget::Timestamp => vec![0; 8],
@@ -6535,9 +6537,11 @@ async fn retype_by_cast(
         }
         _ => {
             return Err(format!(
-                "column \"{}\" cannot be cast automatically to type {}; a USING clause is not supported here",
+                "column \"{}\" cannot be cast automatically to type {} (HINT: you might need to specify \"USING {}::{}\")",
                 field.name,
-                crate::core::value_codec::pg_input_type_name(&target_type)
+                crate::core::value_codec::pg_input_type_name(&target_type),
+                field.name,
+                declared
             ))
         }
     };
@@ -6736,6 +6740,14 @@ async fn retype_using(
         DbType::DATE => (RetypeTarget::Date, "date"),
         DbType::BOOL => (RetypeTarget::Raw(DbType::BOOL), "bool"),
         DbType::UUID => (RetypeTarget::Raw(DbType::UUID), "uuid"),
+        // Cast by the evaluator and stored as it gives them (Directus's
+        // timestamptz, Miniflux's inet).
+        DbType::DATETIME => (RetypeTarget::Raw(DbType::DATETIME), "timestamptz"),
+        DbType::INET => (RetypeTarget::Raw(DbType::INET), "inet"),
+        // n8n's json and jsonb: the document as the cast gives it, jsonb
+        // encoded, json as its text.
+        DbType::JSONB => (RetypeTarget::Raw(DbType::JSONB), "jsonb"),
+        DbType::JSONTEXT => (RetypeTarget::Raw(DbType::JSONTEXT), "json"),
         other => {
             return Err(format!(
                 "ALTER COLUMN {} TYPE {} USING: rewriting into {} is not supported yet",
@@ -6864,6 +6876,21 @@ async fn retype_using(
             let value = expr::eval_output(&evaluated, &row, &source_fields)?;
             let converted = match (&value, &target) {
                 (Value::Null, _) => None,
+                // A document from its text (`j::json`, `to_jsonb(x)::json`):
+                // json keeps the text once it reads as JSON, jsonb encodes it.
+                (Value::Data { bytes, db_type }, RetypeTarget::Raw(t @ (DbType::JSONTEXT | DbType::JSONB)))
+                    if db_type != t && matches!(db_type, DbType::STRING | DbType::JSONTEXT | DbType::JSONB) =>
+                {
+                    let text = if *db_type == DbType::JSONB {
+                        crate::core::jsonb::decode(bytes)?.to_string()
+                    } else {
+                        String::from_utf8(bytes.clone())
+                            .map_err(|_| format!("the USING value for column \"{column}\" could not be read"))?
+                    };
+                    let encoded = crate::core::jsonb::encode_text(&text)
+                        .map_err(|e| format!("invalid input syntax for type json: {e}"))?;
+                    Some(if *t == DbType::JSONB { encoded } else { text.into_bytes() })
+                }
                 (Value::Data { bytes, db_type }, RetypeTarget::Raw(t)) => {
                     if db_type != t {
                         return Err(format!(
