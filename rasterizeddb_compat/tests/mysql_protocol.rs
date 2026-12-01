@@ -1585,3 +1585,28 @@ async fn mysql_order_by_a_like_expression() {
     let ids: Vec<i64> = sqlx::query_scalar(sql).fetch_all(&mut c).await.unwrap();
     assert_eq!(ids, [2, 1]);
 }
+
+/// Grafana's star migration: `UPDATE star LEFT JOIN dashboard ON … SET …`.
+/// The rows with a match take its values, those without take NULL. `LEFT`
+/// was read as the alias of `star`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_update_left_join() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_dash (id BIGINT PRIMARY KEY, uid VARCHAR(40), org_id BIGINT)").await.unwrap();
+    c.execute("CREATE TABLE ed_star (id BIGINT PRIMARY KEY, dashboard_id BIGINT, dashboard_uid VARCHAR(40), org_id BIGINT, updated DATETIME)").await.unwrap();
+    c.execute("INSERT INTO ed_dash VALUES (1, 'u1', 7), (2, 'u2', 8)").await.unwrap();
+    c.execute("INSERT INTO ed_star VALUES (10, 1, NULL, NULL, NULL), (11, 2, 'x', 3, NULL), (12, 99, NULL, 5, NULL)").await.unwrap();
+    let done = c
+        .execute("UPDATE ed_star LEFT JOIN ed_dash ON ed_star.dashboard_id = ed_dash.id SET ed_star.dashboard_uid = ed_dash.uid, ed_star.org_id = ed_dash.org_id, ed_star.updated = NOW() WHERE ed_star.dashboard_uid IS NULL OR ed_star.org_id IS NULL")
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 2);
+    let rows: Vec<(i64, Option<String>, Option<i64>, bool)> =
+        sqlx::query_as("SELECT id, dashboard_uid, org_id, updated IS NOT NULL FROM ed_star ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(
+        rows,
+        [(10, Some("u1".into()), Some(7), true), (11, Some("x".into()), Some(3), false), (12, None, None, true)]
+    );
+}

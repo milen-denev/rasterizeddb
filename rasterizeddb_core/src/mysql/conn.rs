@@ -1618,6 +1618,10 @@ impl Session {
                     returned
                 } else if ddl {
                     0
+                } else if forward.kind == Kind::Write && forward.statements.iter().filter(|s| !s.is_empty()).count() > 1 {
+                    // A write answered by several statements (an UPDATE over
+                    // a LEFT JOIN): the rows of all of them.
+                    affected_total
                 } else {
                     tag_count(&tag).unwrap_or(affected_total)
                 };

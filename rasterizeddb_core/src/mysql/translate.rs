@@ -2453,6 +2453,13 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
     let tail_at = find_top(&tokens, set_at, &["ORDER", "LIMIT"]);
     let assign_end = where_at.or(tail_at).unwrap_or(tokens.len());
 
+    // `UPDATE a LEFT JOIN b ON c SET … WHERE w` (Grafana's star migration):
+    // the rows with a match as the inner join updates them, and those
+    // without, with b's columns NULL. `LEFT` was read as a's alias.
+    if let Some(left) = find_top(target, 0, &["LEFT"]) {
+        return update_left_join(&tokens, i, set_at, left, cx);
+    }
+
     // `UPDATE a JOIN b ON c SET …`: the engine's `UPDATE a SET … FROM b
     // WHERE c`.
     let join_at = find_top(target, 0, &["JOIN", "INNER"]);
@@ -2571,6 +2578,97 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         deferred: Vec::new(),
         system: Vec::new(),
     })
+}
+
+/// `UPDATE a LEFT [OUTER] JOIN b ON c SET … [WHERE w]` as two updates: the
+/// inner join's (`UPDATE a SET … FROM b WHERE c AND w`) and the rows without
+/// a match (`UPDATE a SET …[b.x := NULL] WHERE NOT EXISTS (SELECT 1 FROM b
+/// WHERE c) AND w[b.x := NULL]`). An assignment that changes what `c` reads
+/// would move a row between the two, and is refused.
+fn update_left_join(tokens: &[Token], i: usize, set_at: usize, left: usize, cx: &mut Cx) -> Result<Forward, MyError> {
+    let target = &tokens[i..set_at];
+    let mut k = left + 1;
+    if target.get(k).is_some_and(|t| t.is_word("OUTER")) {
+        k += 1;
+    }
+    if !target.get(k).is_some_and(|t| t.is_word("JOIN")) {
+        return Err(MyError::unsupported("this form of multi-table UPDATE"));
+    }
+    let on_at = find_top(target, k, &["ON"]).ok_or_else(|| MyError::unsupported("a multi-table UPDATE without ON"))?;
+    if find_top(target, k + 1, &["JOIN"]).is_some() {
+        return Err(MyError::unsupported("UPDATE across more than two tables"));
+    }
+    let main = &target[..left];
+    let joined = &target[k + 1..on_at];
+    let condition = &target[on_at + 1..];
+    let (joined_table, after) = table_name_at(joined, 0).ok_or_else(|| MyError::syntax("JOIN needs a table"))?;
+    let mut a = after;
+    if kw(joined, a, "AS") {
+        a += 1;
+    }
+    let label = joined.get(a).and_then(|t| t.ident()).map(str::to_string).unwrap_or(joined_table);
+    let where_at = find_top(tokens, set_at, &["WHERE"]);
+    if find_top(tokens, set_at, &["ORDER", "LIMIT"]).is_some() {
+        return Err(MyError::unsupported("ORDER BY or LIMIT on a multi-table UPDATE"));
+    }
+    let assignments = &tokens[set_at + 1..where_at.unwrap_or(tokens.len())];
+    for part in split_commas(assignments) {
+        let assigned = part.iter().position(|t| t.is_op("=")).and_then(|eq| part[..eq].last()).and_then(|t| t.ident());
+        if assigned.is_some_and(|name| condition.iter().any(|t| t.ident().is_some_and(|w| w.eq_ignore_ascii_case(name)))) {
+            return Err(MyError::unsupported("a LEFT JOIN UPDATE that assigns a column its ON condition reads"));
+        }
+    }
+    // The joined relation's columns, as NULL.
+    let nulled = |part: &[Token]| -> Vec<Token> {
+        let mut out = Vec::with_capacity(part.len());
+        let mut j = 0;
+        while j < part.len() {
+            if part[j].ident().is_some_and(|w| w.eq_ignore_ascii_case(&label))
+                && part.get(j + 1).is_some_and(|d| d.is_op("."))
+                && part.get(j + 2).is_some_and(|c| c.ident().is_some())
+            {
+                let mut null = Token::word("NULL");
+                null.space = part[j].space;
+                out.push(null);
+                j += 3;
+                continue;
+            }
+            out.push(part[j].clone());
+            j += 1;
+        }
+        out
+    };
+    // The rows with a match: the same statement as an inner join.
+    let mut inner: Vec<Token> = tokens[..i + left].to_vec();
+    inner.push(Token::word("JOIN"));
+    inner.extend(tokens[i + k + 1..].iter().cloned());
+    let matched = rewrite_update(inner, cx)?;
+    // The rows without one.
+    let mut alone: Vec<Token> = tokens[..i].to_vec();
+    alone.extend(main.iter().cloned());
+    alone.push(Token::word("SET"));
+    alone.extend(nulled(assignments));
+    alone.push(Token::word("WHERE"));
+    alone.push(Token::word("NOT"));
+    alone.push(Token::word("EXISTS"));
+    alone.push(Token::op("("));
+    alone.push(Token::word("SELECT"));
+    alone.push(Token::new(Tok::Num("1".into())));
+    alone.push(Token::word("FROM"));
+    alone.extend(joined.iter().cloned());
+    alone.push(Token::word("WHERE"));
+    alone.extend(condition.iter().cloned());
+    alone.push(Token::op(")"));
+    if let Some(w) = where_at {
+        alone.push(Token::word("AND"));
+        alone.push(Token::op("("));
+        alone.extend(nulled(&tokens[w + 1..]));
+        alone.push(Token::op(")"));
+    }
+    let unmatched = rewrite_update(alone, cx)?;
+    let mut forward = matched;
+    forward.statements.extend(unmatched.statements);
+    Ok(forward)
 }
 
 fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
