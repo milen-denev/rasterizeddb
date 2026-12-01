@@ -1430,7 +1430,7 @@ impl Replication {
         }
         let streaming = peers
             .iter()
-            .filter(|peer| peer.is_connected() && !peer.is_paused())
+            .filter(|peer| peer.is_connected() && !peer.is_paused() && !peer.is_stopping())
             .filter(|peer| peer.state() == super::peer::PeerState::Streaming)
             .count();
         if streaming >= required {
