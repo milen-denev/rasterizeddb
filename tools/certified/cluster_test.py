@@ -67,16 +67,18 @@ def certificates(d):
 
 
 class Node:
-    def __init__(self, binary, work, nid, raft_ports, certs, log):
+    def __init__(self, binary, work, nid, raft_ports, certs, log, mode="certified", cluster_map=None):
         self.binary, self.nid, self.log = binary, nid, log
         self.location = os.path.join(work, f"n{nid}")
         self.port = free_port()
         cert, key, ca = certs
         peers = [f"--raft-peer={i}=127.0.0.1:{p}" for i, p in raft_ports.items() if i != nid]
+        role = (["--profile", "multi-primary"] if mode == "certified"
+                else ["--role", "shard", "--cluster-map", cluster_map, "--shard-id", "0", "--synchronous-commit", "on"])
         self.args = [binary, "--location", self.location, "--protocol", "pgwire", "--pg-addr", "127.0.0.1",
                      "--pg-port", str(self.port), "--pg-auth", "trust", "--pg-user", USER, "--log-level", os.environ.get("RDB_LOG", "warn"),
-                     "--profile", "multi-primary", "--raft-id", str(nid), f"--raft-listen=127.0.0.1:{raft_ports[nid]}",
-                     "--shard-cert", cert, "--shard-key", key, "--peer-ca", ca] + peers
+                     "--raft-id", str(nid), f"--raft-listen=127.0.0.1:{raft_ports[nid]}",
+                     "--shard-cert", cert, "--shard-key", key, "--peer-ca", ca] + role + peers
         self.proc = None
 
     def start(self, timeout=60):
@@ -162,16 +164,30 @@ class Session:
 
 
 class Cluster:
-    def __init__(self, binary, work, n=3):
+    def __init__(self, binary, work, n=3, mode="certified"):
         self.work = work
+        self.mode = mode
         self.log = os.path.join(work, "server.log")
         certs = certificates(os.path.join(work, "pki"))
         raft_ports = {i: free_port() for i in range(1, n + 1)}
-        self.nodes = [Node(binary, work, i, raft_ports, certs, self.log) for i in range(1, n + 1)]
+        cluster_map = None
+        if mode == "leader":
+            # One shard owning every range, its three replicas a Raft group.
+            cluster_map = os.path.join(work, "cluster.map")
+            with open(cluster_map, "w") as f:
+                f.write("rasterizeddb shard map\nformat 1\ncluster 0000000000000000000000000000c0de\n"
+                        "epoch 1\nroute_v 1\nshard 0\nrange 0x0 0\n")
+        # One log per node (RDB_SPLIT_LOGS=1), so a line can be told by node.
+        logs = [os.path.join(work, f"n{i}.log") if os.environ.get("RDB_SPLIT_LOGS") else self.log for i in range(1, n + 1)]
+        self.nodes = [Node(binary, work, i, raft_ports, certs, logs[i - 1], mode, cluster_map) for i in range(1, n + 1)]
 
     def start(self):
         for node in self.nodes:
             node.start()
+        if self.mode == "leader":
+            # Only the leader takes writes: wait until one does.
+            wait_for(lambda: self.leader() is not None, 60)
+            return
         # A leader, and every node able to commit through it.
         wait_for(lambda: all(n.sql("SELECT 1;", check=False).strip() == "1" for n in self.nodes), 30)
         wait_for(lambda: self.nodes[0].sql("CREATE TABLE IF NOT EXISTS __probe (id INT PRIMARY KEY);", check=False).startswith("ERROR") is False, 30)
@@ -179,6 +195,13 @@ class Cluster:
     def stop(self):
         for node in self.nodes:
             node.stop(signal.SIGKILL)
+
+    def leader(self):
+        """The node that takes a write now (leader mode), or None."""
+        for n in self.nodes:
+            if n.proc and n.proc.poll() is None and not n.sql("CREATE TABLE IF NOT EXISTS __probe (id INT PRIMARY KEY);", check=False).startswith("ERROR"):
+                return n
+        return None
 
     def same(self, query, timeout=60):
         """Waits until every node answers `query` the same; returns that."""
@@ -262,7 +285,8 @@ def no_lost_update(c, clients=4, rounds=15):
     c.same("SELECT count(*) FROM counter;")
     a.sql("INSERT INTO counter VALUES (1, 0);")
     c.same("SELECT n FROM counter;")
-    commits, retries, errors = [0], [0], []
+    commits, retries, errors, empty = [0], [0], [], [0]
+    seen = []
     lock = threading.Lock()
 
     def client(node):
@@ -270,7 +294,14 @@ def no_lost_update(c, clients=4, rounds=15):
         for _ in range(rounds):
             for _attempt in range(50):
                 s.run("BEGIN")
-                _, e = s.run("UPDATE counter SET n = n + 1 WHERE id = 1")
+                rows, e = s.run("UPDATE counter SET n = n + 1 WHERE id = 1 RETURNING n")
+                if e is None and not rows:
+                    # The row was not there to update: a statement that
+                    # silently did nothing, not an increment.
+                    with lock:
+                        empty[0] += 1
+                    s.run("ROLLBACK")
+                    continue
                 if e is None:
                     _, e = s.run("COMMIT")
                 else:
@@ -278,6 +309,7 @@ def no_lost_update(c, clients=4, rounds=15):
                 if e is None:
                     with lock:
                         commits[0] += 1
+                        seen.append((int(rows[0]), node.nid, time.time()))
                     break
                 if not serialization_failure(e):
                     with lock:
@@ -294,8 +326,12 @@ def no_lost_update(c, clients=4, rounds=15):
     for t in threads:
         t.join(600)
     assert not errors, errors[:3]
+    assert empty[0] == 0, f"{empty[0]} UPDATEs of the one row found no row to update (a concurrent foreign write hid it)"
     n = int(c.same("SELECT n FROM counter;").strip())
-    assert n == commits[0], f"counter {n} != {commits[0]} commits ({retries[0]} retries): an update was lost"
+    values = [v for v, _, _ in seen]
+    dupes = sorted({v for v in values if values.count(v) > 1})
+    detail = "; ".join(f"value {v} committed by nodes {[x[1] for x in seen if x[0] == v]}" for v in dupes[:5])
+    assert n == commits[0], f"counter {n} != {commits[0]} commits ({retries[0]} retries): an update was lost. {detail}"
     print(f"     {commits[0]} commits, {retries[0]} retried on 40001")
 
 
@@ -473,9 +509,64 @@ def crash_under_load(c, seconds=60, writers_per_node=2):
     print(f"     {len(acked)} acknowledged, {len(unknown)} in doubt ({len(present & unknown)} of them committed), {refused[0]} refused")
 
 
+def leader_replicates(c):
+    """Leader mode (a shard's Raft group): writes on the leader reach every
+    replica; a follower refuses a write (25006) and serves a read after the
+    leader's read point."""
+    lead = c.leader()
+    assert lead, "no leader"
+    lead.sql("CREATE TABLE lr (id BIGINT PRIMARY KEY, v TEXT);")
+    lead.sql("INSERT INTO lr VALUES " + ",".join(f"({i}, 'v{i}')" for i in range(1, 301)) + ";")
+    lead.sql("UPDATE lr SET v = 'u' WHERE id <= 50; DELETE FROM lr WHERE id > 290;")
+    want = lead.sql("SELECT count(*), min(v), max(v) FROM lr;")
+    assert want.startswith("290|"), want
+    for f in [n for n in c.nodes if n is not lead]:
+        got = f.sql("SELECT count(*), min(v), max(v) FROM lr;", check=False)
+        assert got == want, f"follower {f.nid} answered {got!r}, the leader {want!r}"
+        err = f.sql("INSERT INTO lr VALUES (999, 'x');", check=False)
+        assert err.startswith("ERROR") and "25006" in err or "follower" in err, f"a follower took a write: {err!r}"
+
+
+def leader_failover(c):
+    """The leader is killed: another is elected and takes writes; the old
+    one rejoins as a follower and catches up; a restart duplicates nothing
+    (its own committed entries are skipped on replay)."""
+    lead = c.leader()
+    lead.sql("CREATE TABLE lf (id BIGINT PRIMARY KEY, n INT);")
+    lead.sql("INSERT INTO lf SELECT g, g FROM generate_series(1, 200) g;")
+    lead.stop(signal.SIGKILL)
+    new = None
+    deadline = time.time() + 60
+    while time.time() < deadline and new is None:
+        for n in c.nodes:
+            if n is not lead and not n.sql("INSERT INTO lf VALUES (1000, 1);", check=False).startswith("ERROR"):
+                new = n
+                break
+        time.sleep(0.5)
+    assert new, "no new leader took a write after the leader was killed"
+    new.sql("INSERT INTO lf SELECT g, g FROM generate_series(201, 300) g;")
+    lead.start()
+    want = new.sql("SELECT count(*), sum(n) FROM lf;")
+    assert want.startswith("301|"), want
+    assert wait_for(lambda: lead.sql("SELECT count(*), sum(n) FROM lf;", check=False) == want, 60), \
+        f"the old leader did not catch up: {lead.sql('SELECT count(*), sum(n) FROM lf;', check=False)!r} vs {want!r}"
+    # Every node restarted: nothing applied twice.
+    for n in c.nodes:
+        n.stop(signal.SIGKILL)
+    for n in c.nodes:
+        n.start()
+    assert wait_for(lambda: c.leader() is not None, 60), "no leader after a full restart"
+    for n in c.nodes:
+        assert wait_for(lambda: n.sql("SELECT count(*), sum(n) FROM lf;", check=False) == want, 60), \
+            f"node {n.nid} after a full restart: {n.sql('SELECT count(*), sum(n) FROM lf;', check=False)!r}"
+
+
+LEADER_SCENARIOS = {"leader-replicates", "leader-failover"}
+
 SCENARIOS = [("converge", converge), ("overlap", overlap), ("no-lost-update", no_lost_update), ("doomed", doomed),
              ("parent-child", parent_child), ("serial", serial), ("restart", restart),
-             ("crash-under-load", crash_under_load)]
+             ("crash-under-load", crash_under_load),
+             ("leader-replicates", leader_replicates), ("leader-failover", leader_failover)]
 
 
 def main():
@@ -496,7 +587,7 @@ def main():
         t = time.time()
         c = None
         try:
-            c = Cluster(os.path.abspath(o.bin), work)
+            c = Cluster(os.path.abspath(o.bin), work, mode="leader" if name in LEADER_SCENARIOS else "certified")
             c.start()
             run(c)
             problem = None
