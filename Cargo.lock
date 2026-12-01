@@ -5332,6 +5332,7 @@ name = "rasterizeddb_gateway"
 version = "1.0.0"
 dependencies = [
  "env_logger",
+ "foldhash 0.2.0",
  "getrandom 0.3.4",
  "log",
  "rastcp",
@@ -5353,6 +5354,7 @@ name = "rasterizeddb_gateway_enterprise"
 version = "1.0.0"
 dependencies = [
  "env_logger",
+ "foldhash 0.2.0",
  "log",
  "rasterizeddb_client",
  "rasterizeddb_embedded",

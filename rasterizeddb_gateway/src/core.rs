@@ -351,7 +351,7 @@ impl CoreTemplates {
 pub struct Core {
     pub id: usize,
     pub shared: Arc<Shared>,
-    links: RefCell<HashMap<u32, Rc<Link>>>,
+    links: RefCell<HashMap<u32, Rc<Link>, foldhash::fast::RandomState>>,
     map: RefCell<Arc<ShardMap>>,
     pub templates: RefCell<CoreTemplates>,
     pub counters: RefCell<Counters>,
@@ -366,15 +366,47 @@ pub struct Core {
     /// template kept with a prepared statement is valid only under the
     /// count it was taken at.
     pub refuted: Cell<u64>,
+    /// Wakes this core's sessions that wait for their client when something
+    /// they watch changed: the gateway's shutdown, a firewall rule, a route.
+    /// A session checks those itself (`watch::Receiver::has_changed`, one
+    /// load of a line nobody writes until a change), and waits here, on its
+    /// own core, rather than on the shared channels, whose waiter lists
+    /// every core's sessions took locks on, twice per wait.
+    pub wake: tokio::sync::Notify,
+    /// The routes this core's sessions watch: how many sessions each, and
+    /// the task relaying its changes to [`Core::wake`].
+    route_relays: RefCell<HashMap<usize, (usize, tokio::task::AbortHandle), foldhash::fast::RandomState>>,
+    /// The shutdown and firewall relays to `wake` run (started by the
+    /// core's first session: whoever made the core, a worker or a test).
+    relays: Cell<bool>,
+}
+
+/// A session's interest in its route's changes ([`Core::watch_route`]).
+pub struct RouteRelay {
+    core: Rc<Core>,
+    key: usize,
+}
+
+impl Drop for RouteRelay {
+    fn drop(&mut self) {
+        let mut relays = self.core.route_relays.borrow_mut();
+        if let Some((n, task)) = relays.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                task.abort();
+                relays.remove(&self.key);
+            }
+        }
+    }
 }
 
 impl Core {
     pub fn new(id: usize, shared: Arc<Shared>) -> Core {
-        let map = shared.map.get();
+        let map = shared.map.own();
         Core {
             id,
             shared,
-            links: RefCell::new(HashMap::new()),
+            links: RefCell::new(HashMap::default()),
             map: RefCell::new(map),
             templates: RefCell::new(CoreTemplates::default()),
             counters: RefCell::new(Counters::default()),
@@ -384,7 +416,53 @@ impl Core {
             refuted: Cell::new(0),
             idle: RefCell::new(HashMap::new()),
             idle_count: Cell::new(0),
+            wake: tokio::sync::Notify::new(),
+            route_relays: RefCell::new(HashMap::default()),
+            relays: Cell::new(false),
         }
+    }
+
+    /// Relays the gateway-wide channels a waiting session watches (its
+    /// shutdown, the firewall's rules) to [`Core::wake`], once per core.
+    pub fn ensure_relays(self: &Rc<Self>, shutdown: &tokio::sync::watch::Receiver<bool>) {
+        if self.relays.replace(true) {
+            return;
+        }
+        let (core, mut stop) = (self.clone(), shutdown.clone());
+        tokio::task::spawn_local(async move {
+            while stop.changed().await.is_ok() {
+                core.wake.notify_waiters();
+            }
+        });
+        #[cfg(feature = "firewall")]
+        {
+            let (core, mut rx) = (self.clone(), crate::firewall::global().subscribe());
+            tokio::task::spawn_local(async move {
+                while rx.changed().await.is_ok() {
+                    core.wake.notify_waiters();
+                }
+            });
+        }
+    }
+
+    /// Wakes this core's waiting sessions on every change of `route`, while
+    /// the returned guard lives (one relay task per route per core).
+    pub fn watch_route(self: &Rc<Self>, route: &Arc<crate::hooks::RouteWatch>) -> RouteRelay {
+        let key = Arc::as_ptr(route) as usize;
+        let mut relays = self.route_relays.borrow_mut();
+        match relays.get_mut(&key) {
+            Some((n, _)) => *n += 1,
+            None => {
+                let (core, mut rx) = (self.clone(), route.subscribe());
+                let task = tokio::task::spawn_local(async move {
+                    while rx.changed().await.is_ok() {
+                        core.wake.notify_waiters();
+                    }
+                });
+                relays.insert(key, (1, task.abort_handle()));
+            }
+        }
+        RouteRelay { core: self.clone(), key }
     }
 
     /// The current map: this core's `Arc`, refreshed when the shared epoch
@@ -392,7 +470,7 @@ impl Core {
     pub fn map(&self) -> Arc<ShardMap> {
         let epoch = self.shared.map.epoch();
         if self.map.borrow().epoch() != epoch {
-            *self.map.borrow_mut() = self.shared.map.get();
+            *self.map.borrow_mut() = self.shared.map.own();
             // A new map can move a shard's address: links are rebuilt.
             let map = self.map.borrow().clone();
             self.links.borrow_mut().retain(|id, l| map.shard(*id).is_some_and(|s| s.addr == l.addr));

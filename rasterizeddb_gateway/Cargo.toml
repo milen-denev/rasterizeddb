@@ -28,6 +28,10 @@ sha2 = "0.11"
 socket2 = { version = "0.6", features = ["all"] }
 log = "0.4"
 env_logger = "0.11"
+# A fast hasher for the maps keyed by the gateway's own small integers
+# (shard ids, session ids), looked up several times a statement; maps keyed
+# by what a client sends keep the standard, flood-resistant one.
+foldhash = "0.2"
 # The links to the shards, compressed when `shard_compression` says so.
 zstd = { version = "0.14", optional = true }
 # The configuration API's local store (an embedded RasterizedDB, low-memory)

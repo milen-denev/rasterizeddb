@@ -52,6 +52,38 @@ impl MapHolder {
         self.map.read().map(|m| m.clone()).unwrap_or_else(|e| e.into_inner().clone())
     }
 
+    /// A copy of the map of the caller's own, not shared with any other
+    /// thread: cloning and dropping its `Arc` touches a count no other core
+    /// writes. [`MapHolder::get`]'s `Arc` is every core's, and a core that
+    /// clones it per statement bounces that count's cache line between
+    /// cores.
+    pub fn own(&self) -> Arc<ShardMap> {
+        Arc::new((*self.get()).clone())
+    }
+
+    /// This thread's own copy of the current map ([`MapHolder::own`]),
+    /// kept per thread and replaced when the epoch moves: one load per
+    /// call otherwise, no lock. For the front ends that run outside the
+    /// cores (native, KV, forwards).
+    pub fn local(&self) -> Arc<ShardMap> {
+        thread_local! {
+            static LOCAL: std::cell::RefCell<Option<(usize, Arc<ShardMap>)>> = const { std::cell::RefCell::new(None) };
+        }
+        let me = self as *const MapHolder as usize;
+        let epoch = self.epoch();
+        LOCAL.with(|l| {
+            if let Some((holder, m)) = &*l.borrow()
+                && *holder == me
+                && m.epoch() == epoch
+            {
+                return m.clone();
+            }
+            let m = self.own();
+            *l.borrow_mut() = Some((me, m.clone()));
+            m
+        })
+    }
+
     /// Installs `m` when it is of this cluster and newer. `Ok(true)` when it
     /// replaced the map.
     pub fn install(&self, m: ShardMap) -> Result<bool, String> {

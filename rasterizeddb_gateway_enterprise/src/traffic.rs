@@ -34,8 +34,10 @@
 //! the bound; past that, new keys of the hour are booked under
 //! `(overflow)` (the bytes are kept, their database is not).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rasterizeddb_gateway::hooks::{ClientInfo, GATEWAY_TRAFFIC, Observer, StatementStats};
@@ -108,8 +110,30 @@ fn sql_text(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// One thread's counts not yet drained into the ledger: by hour, then by
+/// database, so adding to a known one allocates nothing.
+#[derive(Default)]
+struct Partial {
+    by_hour: HashMap<i64, HashMap<String, Counts>>,
+    entries: usize,
+}
+
+static NEXT_LEDGER: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// This thread's partial of each ledger (by the ledger's id).
+    static PARTIALS: RefCell<Vec<(usize, Arc<Mutex<Partial>>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Every statement adds to its own core's [`Partial`] under that core's own
+/// lock, which only a reader ever contends for: no lock shared by the
+/// cores, no allocation once a database has been seen in the hour. Every
+/// reader drains the partials into `pending` first, so what is read, kept
+/// and written is exactly what was added.
 pub struct Ledger {
     pending: Mutex<HashMap<Key, Counts>>,
+    id: usize,
+    partials: Mutex<Vec<Arc<Mutex<Partial>>>>,
     max_entries: usize,
     /// One flush at a time: the scheduled one, an eviction's, shutdown's.
     flushing: tokio::sync::Mutex<()>,
@@ -131,6 +155,8 @@ impl Ledger {
     fn with_bound(flush_every: std::time::Duration, max_entries: usize, take_unmetered: bool) -> Ledger {
         Ledger {
             pending: Mutex::new(HashMap::new()),
+            id: NEXT_LEDGER.fetch_add(1, Ordering::Relaxed),
+            partials: Mutex::new(Vec::new()),
             max_entries,
             flushing: tokio::sync::Mutex::new(()),
             evict: tokio::sync::Notify::new(),
@@ -146,23 +172,72 @@ impl Ledger {
             return;
         }
         let hour = hour_of(at);
-        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (hour, database.to_string());
-        let key = if p.len() >= self.max_entries * 10 && !p.contains_key(&key) { (hour, OVERFLOW.to_string()) } else { key };
-        p.entry(key).or_default().add(c);
-        if p.len() > self.max_entries {
-            drop(p);
+        let part = self.partial();
+        let mut p = part.lock().unwrap_or_else(|e| e.into_inner());
+        let bound = self.max_entries * 10;
+        let Partial { by_hour, entries } = &mut *p;
+        let dbs = by_hour.entry(hour).or_default();
+        match dbs.get_mut(database) {
+            Some(cur) => cur.add(c),
+            None => {
+                let name = if *entries >= bound { OVERFLOW } else { database };
+                match dbs.get_mut(name) {
+                    Some(cur) => cur.add(c),
+                    None => {
+                        dbs.insert(name.to_string(), *c);
+                        *entries += 1;
+                    }
+                }
+            }
+        }
+        let over = *entries > self.max_entries;
+        drop(p);
+        if over {
             self.evict.notify_one();
         }
     }
 
+    /// This thread's partial, registered with the ledger at first use.
+    fn partial(&self) -> Arc<Mutex<Partial>> {
+        PARTIALS.with(|ps| {
+            if let Some((_, p)) = ps.borrow().iter().find(|(id, _)| *id == self.id) {
+                return p.clone();
+            }
+            let p = Arc::new(Mutex::new(Partial::default()));
+            self.partials.lock().unwrap_or_else(|e| e.into_inner()).push(p.clone());
+            ps.borrow_mut().push((self.id, p.clone()));
+            p
+        })
+    }
+
+    /// Moves every thread's partial into `pending` (under its lock): the
+    /// same bound applies as to an add, so no byte is dropped.
+    fn drain(&self) -> std::sync::MutexGuard<'_, HashMap<Key, Counts>> {
+        let parts: Vec<Arc<Mutex<Partial>>> = self.partials.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for part in parts {
+            let taken = std::mem::take(&mut *part.lock().unwrap_or_else(|e| e.into_inner()));
+            for (hour, dbs) in taken.by_hour {
+                // A database's own entries before the overflow row, as they
+                // were added: the overflow row takes only what found no room.
+                let (overflow, own): (Vec<_>, Vec<_>) = dbs.into_iter().partition(|(db, _)| db == OVERFLOW);
+                for (db, c) in own.into_iter().chain(overflow) {
+                    let key = (hour, db);
+                    let key = if pending.len() >= self.max_entries * 10 && !pending.contains_key(&key) { (hour, OVERFLOW.to_string()) } else { key };
+                    pending.entry(key).or_default().add(&c);
+                }
+            }
+        }
+        pending
+    }
+
     /// What is in memory, not written yet.
     pub fn pending(&self) -> HashMap<Key, Counts> {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.drain().clone()
     }
 
     fn over_bound(&self) -> bool {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len() > self.max_entries
+        self.drain().len() > self.max_entries
     }
 
     /// Writes what is in memory through `run` (one statement per chunk),
@@ -395,6 +470,50 @@ mod tests {
         let (_, a) = p.iter().next().unwrap();
         assert_eq!(p.len(), 1);
         assert_eq!((a.in_wire, a.in_plain, a.out_wire, a.out_plain, a.statements), (59, 509, 31, 61, 1), "COPY data and closes add bytes, not statements");
+    }
+
+    #[tokio::test]
+    async fn ledger_counts_from_every_core_are_exact_through_flushes() {
+        let l = Arc::new(ledger(1_000));
+        let written = Arc::new(Mutex::new(Vec::<String>::new()));
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let l = l.clone();
+                std::thread::spawn(move || {
+                    for i in 0..5_000u64 {
+                        l.add(3600 * (i % 2) as i64, ["acme", "globex", "initech"][(i % 3) as usize], &c(1 + t, 2));
+                    }
+                })
+            })
+            .collect();
+        // Flushes while the cores add: nothing counted twice, nothing lost.
+        let mut flushed = Counts::default();
+        for _ in 0..20 {
+            let w = written.clone();
+            l.flush_with(move |sql| {
+                w.lock().unwrap().push(sql);
+                async { Ok(()) }
+            })
+            .await
+            .unwrap();
+            tokio::task::yield_now().await;
+        }
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        let rest: Counts = l.pending().values().fold(Counts::default(), |mut a, c| {
+            a.add(c);
+            a
+        });
+        for sql in written.lock().unwrap().iter() {
+            for row in sql.split("VALUES ").nth(1).unwrap().split(" ON CONFLICT").next().unwrap().split("), (") {
+                let n: Vec<u64> = row.trim_matches(['(', ')']).split(", ").skip(2).map(|v| v.parse().unwrap()).collect();
+                flushed.add(&Counts { in_wire: n[0], in_plain: n[1], out_wire: n[2], out_plain: n[3], statements: n[4] });
+            }
+        }
+        flushed.add(&rest);
+        // 8 threads x 5 000 adds; in_wire is 1 + thread number.
+        assert_eq!(flushed.statements, 40_000);
+        assert_eq!(flushed.in_wire, (1..=8).map(|t| t * 5_000).sum::<u64>());
+        assert_eq!((flushed.in_plain, flushed.out_wire, flushed.out_plain), (80_000, 400_000, 800_000));
     }
 
     #[test]

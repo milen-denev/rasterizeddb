@@ -77,6 +77,17 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
+    // The front ends that do not run on the cores (KV, the forwards and
+    // their TLS) get a runtime of their own as wide as the cores: on the
+    // side runtime's one thread they shared a single core between them.
+    let fronts = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cfg.worker_count().max(1))
+        .thread_name("gw-front")
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    #[cfg(feature = "config_api")]
+    forward::set_runtime(fronts.handle().clone());
     // The local configuration store: its settings are applied over the
     // config file's, before anything reads them.
     #[cfg(feature = "config_api")]
@@ -177,14 +188,16 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     }
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (balance, mut inboxes) = Balance::new(workers);
     let mut threads = Vec::new();
     for (id, mine) in listeners.into_iter().enumerate() {
         let shared = shared.clone();
         let stop = stop_rx.clone();
+        let (balance, inbox) = (balance.clone(), inboxes.remove(0));
         threads.push(
             std::thread::Builder::new()
                 .name(format!("gw-core-{id}"))
-                .spawn(move || worker(id, shared, mine, stop))
+                .spawn(move || worker(id, shared, mine, stop, balance, inbox))
                 .map_err(|e| e.to_string())?,
         );
     }
@@ -198,11 +211,7 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         side.spawn(admin::serve(shared.clone(), addr));
     }
     if let Some(addr) = shared.cfg.kv_listen {
-        side.spawn(kv::serve(shared.clone(), addr, shared.cfg.kv_shards.clone()));
-    }
-    #[cfg(feature = "native")]
-    if let Some(addr) = shared.cfg.native_listen {
-        side.spawn(native::serve(shared.clone(), addr, shared.cfg.native_role.clone(), shared.cfg.native_database.clone()));
+        fronts.spawn(kv::serve(shared.clone(), addr, shared.cfg.kv_shards.clone()));
     }
     side.block_on(async {
         wait_for_signal().await;
@@ -253,8 +262,67 @@ async fn wait_for_signal() {
     }
 }
 
+/// A count only its core writes, on a cache line of its own: the other
+/// cores read it at each accept, and a shared line would bounce.
+#[repr(align(128))]
+#[derive(Default)]
+struct CoreLoad(AtomicUsize);
+
+/// Connections spread over the cores by how many each holds. `SO_REUSEPORT`
+/// picks a core by a hash of the client's address and port, which for a
+/// handful of long-lived connections (a client's pool) left some cores
+/// idle and one saturated (measured: 48/31/17/3 % of the work for 8
+/// connections on 4 cores). The core that accepts keeps a connection unless
+/// it holds more than one more than the least loaded one, which gets it
+/// instead (the socket moves, nothing else does).
+struct Balance {
+    load: Vec<CoreLoad>,
+    inbox: Vec<tokio::sync::mpsc::UnboundedSender<std::net::TcpStream>>,
+}
+
+impl Balance {
+    fn new(cores: usize) -> (Arc<Balance>, Vec<tokio::sync::mpsc::UnboundedReceiver<std::net::TcpStream>>) {
+        let (inbox, rxs) = (0..cores).map(|_| tokio::sync::mpsc::unbounded_channel()).unzip();
+        (Arc::new(Balance { load: (0..cores).map(|_| CoreLoad::default()).collect(), inbox }), rxs)
+    }
+
+    /// The core a connection accepted on `me` goes to, its count taken now
+    /// (so a burst of accepts does not all pick the same one).
+    fn assign(&self, me: usize, balance: bool) -> usize {
+        if !balance {
+            self.load[me].0.fetch_add(1, Ordering::Relaxed);
+            return me;
+        }
+        let load = |i: usize| self.load[i].0.load(Ordering::Relaxed);
+        let (least, least_load) = (0..self.load.len()).map(|i| (i, load(i))).min_by_key(|&(_, l)| l).unwrap_or((me, 0));
+        let to = if load(me) > least_load + 1 { least } else { me };
+        self.load[to].0.fetch_add(1, Ordering::Relaxed);
+        to
+    }
+
+    fn done(&self, core: usize) {
+        self.load[core].0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// One connection on core `id`, counted there until it ends.
+fn serve_here(core: &Rc<core::Core>, balance: &Arc<Balance>, id: usize, stream: tokio::net::TcpStream, stop: tokio::sync::watch::Receiver<bool>) {
+    let (core, balance) = (core.clone(), balance.clone());
+    tokio::task::spawn_local(async move {
+        conn::handle(core, stream, stop).await;
+        balance.done(id);
+    });
+}
+
 /// One core: its runtime, its listeners and its sessions.
-fn worker(id: usize, shared: Arc<Shared>, listeners: Vec<std::net::TcpListener>, stop: tokio::sync::watch::Receiver<bool>) {
+fn worker(
+    id: usize,
+    shared: Arc<Shared>,
+    listeners: Vec<std::net::TcpListener>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    balance: Arc<Balance>,
+    mut inbox: tokio::sync::mpsc::UnboundedReceiver<std::net::TcpStream>,
+) {
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -265,6 +333,15 @@ fn worker(id: usize, shared: Arc<Shared>, listeners: Vec<std::net::TcpListener>,
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let core = Rc::new(core::Core::new(id, shared));
+        // The native front end on every core, as the PostgreSQL one: its
+        // own listener (SO_REUSEPORT), its own links and mux connections, and
+        // its sessions never leave the core. On the side runtime it was one
+        // thread for every native client.
+        #[cfg(feature = "native")]
+        if let Some(addr) = core.shared.cfg.native_listen {
+            let s = core.shared.clone();
+            tokio::task::spawn_local(native::serve(s.clone(), addr, s.cfg.native_role.clone(), s.cfg.native_database.clone()));
+        }
         // The LISTEN hub's poller, on the first core (B4.3).
         if id == 0 {
             let core = core.clone();
@@ -309,6 +386,25 @@ fn worker(id: usize, shared: Arc<Shared>, listeners: Vec<std::net::TcpListener>,
             });
         }
         let mut accepts = Vec::new();
+        // Connections other cores accepted and gave this one.
+        {
+            let (core, balance, mut stop) = (core.clone(), balance.clone(), stop.clone());
+            accepts.push(tokio::task::spawn_local(async move {
+                loop {
+                    tokio::select! {
+                        s = inbox.recv() => match s.map(tokio::net::TcpStream::from_std) {
+                            Some(Ok(stream)) => serve_here(&core, &balance, id, stream, stop.clone()),
+                            Some(Err(e)) => {
+                                log::warn!("core {id}: a connection handed over: {e}");
+                                balance.done(id);
+                            }
+                            None => break,
+                        },
+                        _ = stop.changed() => break,
+                    }
+                }
+            }));
+        }
         for l in listeners {
             let listener = match tokio::net::TcpListener::from_std(l) {
                 Ok(l) => l,
@@ -318,15 +414,35 @@ fn worker(id: usize, shared: Arc<Shared>, listeners: Vec<std::net::TcpListener>,
                 }
             };
             let core = core.clone();
+            let balance = balance.clone();
             let mut stop = stop.clone();
             accepts.push(tokio::task::spawn_local(async move {
                 loop {
                     tokio::select! {
                         r = listener.accept() => match r {
                             Ok((stream, _)) => {
-                                let core = core.clone();
-                                let stop = stop.clone();
-                                tokio::task::spawn_local(conn::handle(core, stream, stop));
+                                let to = balance.assign(id, core.shared.cfg.balance_cores);
+                                if to == id {
+                                    serve_here(&core, &balance, id, stream, stop.clone());
+                                } else {
+                                    // Off this core's reactor, onto the other's.
+                                    match stream.into_std() {
+                                        Ok(s) => {
+                                            if let Err(back) = balance.inbox[to].send(s) {
+                                                balance.done(to);
+                                                balance.load[id].0.fetch_add(1, Ordering::Relaxed);
+                                                match tokio::net::TcpStream::from_std(back.0) {
+                                                    Ok(stream) => serve_here(&core, &balance, id, stream, stop.clone()),
+                                                    Err(_) => balance.done(id),
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            log::warn!("accept: {e}");
+                                            balance.done(to);
+                                        }
+                                    }
+                                }
                             }
                             Err(e) => {
                                 // Out of descriptors and the like: back off

@@ -219,7 +219,7 @@ fn terminator(shared: &Shared, target: &str) -> Result<Terminator, String> {
 /// A listener on every address, IPv4 and IPv6, on `port`. Dual stack is
 /// asked for explicitly: Linux gives it to `[::]` by default, Windows does
 /// not (IPV6_V6ONLY is on there), and its IPv4 clients were refused.
-fn bind_dual_stack(port: u16) -> std::io::Result<tokio::net::TcpListener> {
+fn bind_dual_stack(port: u16) -> std::io::Result<std::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_only_v6(false)?;
@@ -229,7 +229,20 @@ fn bind_dual_stack(port: u16) -> std::io::Result<tokio::net::TcpListener> {
     socket.bind(&std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
     socket.listen(1024)?;
     socket.set_nonblocking(true)?;
-    tokio::net::TcpListener::from_std(socket.into())
+    Ok(socket.into())
+}
+
+static FRONTS: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+
+/// The runtime forwards run on: the front ends' own, sized to the cores
+/// (`run_with`). Not the side runtime's one thread, which every forward's
+/// connections (their TLS included) would otherwise share.
+pub fn set_runtime(h: tokio::runtime::Handle) {
+    let _ = FRONTS.set(h);
+}
+
+fn runtime() -> tokio::runtime::Handle {
+    FRONTS.get().cloned().unwrap_or_else(tokio::runtime::Handle::current)
 }
 
 /// Opens (or re-targets, or re-labels, or changes the mode of) the forward
@@ -274,7 +287,16 @@ pub async fn start(shared: &Shared, port: u16, target: String, label: String, tl
     // may be accepted before it is), then the table's.
     #[cfg(feature = "firewall")]
     let initial = label.clone();
-    let task = tokio::spawn(async move {
+    // Registered on the front ends' runtime, from inside it: a listener
+    // (and what it accepts) is driven by the runtime it was made on.
+    let task = runtime().spawn(async move {
+        let listener = match tokio::net::TcpListener::from_std(listener) {
+            Ok(l) => l,
+            Err(e) => {
+                log::error!("forward: port {port}: {e}");
+                return;
+            }
+        };
         loop {
             let Ok((client, from)) = listener.accept().await else { continue };
             #[cfg(feature = "firewall")]
