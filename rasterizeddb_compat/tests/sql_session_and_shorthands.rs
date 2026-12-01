@@ -1332,3 +1332,73 @@ async fn a_block_drop_leaves_the_blocks_catalogue() {
     assert_eq!(rows(&c, tables).await, ["1"]);
     assert_eq!(rows(&c, classes).await, ["1"]);
 }
+
+/// n8n migration 348 on a fresh install: a correlated `MAX(int)` in a JOIN
+/// ON over empty tables was typed text ("operator does not exist: integer
+/// = text"); PostgreSQL answers no rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_correlated_max_in_join_on_keeps_its_type() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, r#"create table ed_skill(id varchar(36) primary key, "agentId" varchar(36), "createdAt" timestamptz default now());
+        create table ed_sv(id varchar(36) primary key, "skillId" varchar(36), version int, name text);
+        create table ed_ag(id varchar(36) primary key, "projectId" varchar(36), name text)"#).await;
+    let q = r#"SELECT s.id, v.version, v.name FROM ed_skill s JOIN ed_sv v ON v."skillId" = s.id AND v.version = (SELECT MAX(v2.version) FROM ed_sv v2 WHERE v2."skillId" = s.id) JOIN ed_ag a ON a.id = s."agentId" WHERE s."agentId" IS NOT NULL ORDER BY s."createdAt", s.id LIMIT 100 OFFSET 0"#;
+    assert!(rows(&c, q).await.is_empty());
+    rows(&c, r#"insert into ed_ag values ('a1','p1','A');
+        insert into ed_skill(id, "agentId", "createdAt") values ('s1','a1','2026-01-01'),('s2','a1','2026-01-02');
+        insert into ed_sv values ('v1','s1',1,'one'),('v2','s1',2,'two'),('v3','s2',1,'uno')"#).await;
+    assert_eq!(rows(&c, q).await, ["s1|2|two", "s2|1|uno"]);
+}
+
+/// n8n #188: a table dropped and re-created in one block, with an index of
+/// the old one's name ("relation … already exists"); ROLLBACK brings the
+/// old table and its index back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_recreates_a_dropped_table_and_its_index() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, r#"create table ed_obs(id int primary key, "parentId" int); CREATE INDEX "IDX_ed_obs_parent" ON ed_obs ("parentId"); insert into ed_obs values (1, 7)"#).await;
+    rows(&c, "BEGIN").await;
+    rows(&c, "DROP TABLE IF EXISTS ed_obs CASCADE").await;
+    rows(&c, r#"create table ed_obs(id varchar(36) primary key, "parentId" varchar(36), kind text)"#).await;
+    rows(&c, r#"CREATE INDEX "IDX_ed_obs_parent" ON ed_obs ("parentId")"#).await;
+    rows(&c, "ROLLBACK").await;
+    assert_eq!(rows(&c, r#"select id, "parentId" from ed_obs"#).await, ["1|7"]);
+    assert_eq!(rows(&c, "select count(*) from pg_indexes where indexname = 'IDX_ed_obs_parent'").await, ["1"]);
+    rows(&c, "BEGIN").await;
+    rows(&c, "DROP TABLE IF EXISTS ed_obs CASCADE").await;
+    rows(&c, r#"create table ed_obs(id varchar(36) primary key, "parentId" varchar(36), kind text)"#).await;
+    rows(&c, r#"CREATE INDEX "IDX_ed_obs_parent" ON ed_obs ("parentId")"#).await;
+    rows(&c, "insert into ed_obs values ('a', 'p', 'k')").await;
+    rows(&c, "COMMIT").await;
+    assert_eq!(rows(&c, r#"select id, "parentId", kind from ed_obs"#).await, ["a|p|k"]);
+    assert_eq!(rows(&c, "select count(*) from pg_indexes where indexname = 'IDX_ed_obs_parent'").await, ["1"]);
+}
+
+/// n8n's statistics flush over the extended protocol: a WITH whose CTEs
+/// delete and upsert, ending in a SELECT, was described as returning
+/// nothing while its rows came (node-pg: "Cannot read properties of
+/// undefined (reading 'name')").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_data_modifying_with_is_described_by_its_select() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, r#"create table ed_delta(id serial primary key, wid text, name text, d int, "createdAt" timestamptz default now());
+        create table ed_stats(wid text, name text, cnt int, primary key(wid, name));
+        insert into ed_delta(wid, name, d) values ('w','a',1),('w','a',2),('w','b',5)"#).await;
+    let q = r#"WITH batch AS (DELETE FROM ed_delta WHERE id IN (SELECT id FROM ed_delta ORDER BY id LIMIT $1) RETURNING wid, name, d, "createdAt"),
+  agg AS (SELECT wid, name, SUM(d) AS s, MIN("createdAt") AS first FROM batch GROUP BY wid, name),
+  upsert AS (INSERT INTO ed_stats SELECT wid, name, s FROM agg ON CONFLICT (wid, name) DO UPDATE SET cnt = ed_stats.cnt + EXCLUDED.cnt RETURNING wid, name, (xmax = 0) AS inserted)
+  SELECT (SELECT COUNT(*) FROM batch)::int AS delta_rows, u.wid, u.name, u.inserted, a.first IS NOT NULL AS has_first FROM upsert u JOIN agg a ON a.wid = u.wid AND a.name = u.name ORDER BY u.name"#;
+    let statement = c.prepare(q).await.expect("described");
+    let names: Vec<&str> = statement.columns().iter().map(|c| c.name()).collect();
+    assert_eq!(names, ["delta_rows", "wid", "name", "inserted", "has_first"]);
+    let got = c.query(&statement, &[&5000i64]).await.expect("ran");
+    let shown: Vec<String> = got
+        .iter()
+        .map(|r| format!("{}|{}|{}|{}|{}", r.get::<_, i32>(0), r.get::<_, String>(1), r.get::<_, String>(2), r.get::<_, bool>(3), r.get::<_, bool>(4)))
+        .collect();
+    assert_eq!(shown, ["3|w|a|true|true", "3|w|b|true|true"]);
+    assert_eq!(rows(&c, "select wid, name, cnt from ed_stats order by name").await, ["w|a|3", "w|b|5"]);
+}

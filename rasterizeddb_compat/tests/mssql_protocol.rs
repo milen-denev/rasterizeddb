@@ -3530,3 +3530,48 @@ async fn tiberius_rekeying_a_case_insensitive_primary_key() {
     let r = batch(&mut c, "SELECT name FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID('ED_PMC')").await.unwrap();
     assert_eq!(texts(&r[0]), [Some("ED_CONSTRAINT_PMCONFIG".to_string())]);
 }
+
+/// An explicit case-sensitive or binary COLLATE outranks a case-insensitive
+/// column's: it was dropped, and `DELETE … WHERE a = 'X' COLLATE …_CS_AS`
+/// deleted `'x'` too. INFORMATION_SCHEMA's DATETIME_PRECISION for datetime
+/// and smalldatetime is 3 and 0 (it was NULL).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_explicit_case_sensitive_collate() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ED_COL (ID INT PRIMARY KEY, A NVARCHAR(10)); INSERT INTO ED_COL VALUES (1,'x'),(2,'X'),(3,'y')").await.unwrap();
+    let count = |r: &Vec<Vec<tiberius::Row>>| r.last().unwrap()[0].get::<i32, _>(0).unwrap();
+    assert_eq!(count(&batch(&mut c, "SELECT COUNT(*) FROM ED_COL WHERE A = 'X'").await.unwrap()), 2);
+    assert_eq!(count(&batch(&mut c, "SELECT COUNT(*) FROM ED_COL WHERE A = 'X' COLLATE Latin1_General_CS_AS").await.unwrap()), 1);
+    assert_eq!(count(&batch(&mut c, "SELECT COUNT(*) FROM ED_COL WHERE A COLLATE Latin1_General_BIN2 = 'X'").await.unwrap()), 1);
+    let r = batch(&mut c, "SELECT ID FROM ED_COL WHERE A = N'X' COLLATE SQL_Latin1_General_CP1_CS_AS").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+    // Outside a condition it orders as it did (it was dropped there before).
+    let r = batch(&mut c, "SELECT ID FROM ED_COL ORDER BY A COLLATE Latin1_General_BIN2, ID").await.unwrap();
+    assert_eq!(r[0].len(), 3);
+    batch(&mut c, "DELETE FROM ED_COL WHERE A = 'X' COLLATE Latin1_General_CS_AS").await.unwrap();
+    let r = batch(&mut c, "SELECT ID FROM ED_COL ORDER BY ID").await.unwrap();
+    assert_eq!(int(&r[0]), [1, 3]);
+    batch(&mut c, "CREATE TABLE ed_dp (a DATETIME, d SMALLDATETIME, e DATE)").await.unwrap();
+    let r = batch(&mut c, "SELECT CAST(DATETIME_PRECISION AS int) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = N'ed_dp' ORDER BY ORDINAL_POSITION").await.unwrap();
+    assert_eq!(int(&r[0]), [3, 0, 0]);
+}
+
+/// Liquibase's SQL Server index snapshot (Keycloak's indexExists at
+/// 14.0.0): sys.stats joined to sys.indexes by name, and COL_NAME per index
+/// column. sys.stats was Msg 208, COL_NAME unsupported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_liquibase_index_snapshot() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE CLIENT_ATTRIBUTES (CLIENT_ID NVARCHAR(36) NOT NULL, NAME NVARCHAR(255) NOT NULL, VALUE NVARCHAR(255) NULL)").await.unwrap();
+    batch(&mut c, "CREATE INDEX IDX_CLIENT_ATT_BY_NAME_VALUE ON CLIENT_ATTRIBUTES (NAME, VALUE)").await.unwrap();
+    let q = "SELECT db_name() as TABLE_CAT, object_schema_name(i.object_id) as TABLE_SCHEM, object_name(i.object_id) as TABLE_NAME, CASE is_unique WHEN 1 then 0 else 1 end as NON_UNIQUE, object_name(i.object_id) as INDEX_QUALIFIER, i.name as INDEX_NAME, case i.type when 1 then 1 ELSE 3 end as TYPE, key_ordinal as ORDINAL_POSITION, COL_NAME(c.object_id,c.column_id) AS COLUMN_NAME, case is_descending_key when 0 then 'A' else 'D' end as ASC_OR_DESC, null as CARDINALITY, null as PAGES, i.filter_definition as FILTER_CONDITION, o.type AS INTERNAL_OBJECT_TYPE, i.*, c.*, s.* FROM sys.indexes i join sys.index_columns c on i.object_id=c.object_id and i.index_id=c.index_id join sys.stats s on i.object_id=s.object_id and i.name=s.name join sys.objects o on i.object_id=o.object_id WHERE object_schema_name(i.object_id)='dbo' AND object_name(i.object_id)='CLIENT_ATTRIBUTES' AND i.name='IDX_CLIENT_ATT_BY_NAME_VALUE'ORDER BY i.object_id, i.index_id, c.key_ordinal";
+    let r = batch(&mut c, q).await.unwrap();
+    let cols: Vec<Option<String>> = r[0].iter().map(|row| row.get::<&str, _>("COLUMN_NAME").map(str::to_string)).collect();
+    assert_eq!(cols, [Some("NAME".to_string()), Some("VALUE".to_string())]);
+    let r = batch(&mut c, "SELECT COUNT(*) FROM sys.stats s JOIN sys.indexes i ON i.object_id = s.object_id AND i.name = s.name WHERE s.name = 'IDX_CLIENT_ATT_BY_NAME_VALUE'").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+    let r = batch(&mut c, "SELECT COL_NAME(OBJECT_ID('CLIENT_ATTRIBUTES'), 99)").await.unwrap();
+    assert_eq!(texts(&r[0]), [None]);
+}

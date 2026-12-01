@@ -936,13 +936,33 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                             out.push(Token::op("~"));
                         }
                     }
+                    // `BINARY x`: x compared by its bytes, which outranks a
+                    // `_ci` column's collation (`collate_rewrite`): it was
+                    // dropped, and `WHERE BINARY name = 'X'` matched 'x'.
                     "BINARY"
                         if tokens
                             .get(i + 1)
-                            .is_some_and(|p| !p.is_op("(") && !p.is_op(",") && !p.is_op(")")) => {}
+                            .is_some_and(|p| !p.is_op("(") && !p.is_op(",") && !p.is_op(")")) =>
+                    {
+                        if let Some(end) = operand_end(&tokens, i + 1) {
+                            out.extend(rewrite_expr(tokens[i + 1..=end].to_vec(), cx)?);
+                            let mut c = Token::raw(format!("COLLATE {}", crate::core::rql::collation::BINARY_NAME));
+                            c.space = true;
+                            out.push(c);
+                            i = end + 1;
+                            continue;
+                        }
+                    }
+                    // A binary or case-sensitive collation (`utf8mb4_bin`,
+                    // `…_as_cs`) compares the bytes; a `_ci` one is a `_ci`
+                    // column's own, and goes.
                     "COLLATE" => {
-                        // The collation name goes too: comparisons here are
-                        // binary whatever is asked.
+                        let name = tokens.get(i + 1).and_then(|n| n.ident().map(str::to_ascii_lowercase)).unwrap_or_default();
+                        if name.ends_with("_bin") || name == "binary" || name.ends_with("_cs") {
+                            let mut c = Token::raw(format!("COLLATE {}", crate::core::rql::collation::BINARY_NAME));
+                            c.space = true;
+                            out.push(c);
+                        }
                         i += 2;
                         continue;
                     }

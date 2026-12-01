@@ -234,6 +234,11 @@ pub fn companion_name(column: &str, strength: Strength) -> Option<String> {
 }
 
 /// Whether `name` is a collation companion.
+/// An explicit by-the-bytes collation the SQL Server front end writes for
+/// `COLLATE …_CS_AS` / `_BIN2` in a condition (`collate_rewrite`): kept past
+/// `sql_scan::catalog_syntax`, which drops `"C"` as the default order.
+pub const BINARY_NAME: &str = "rdb_binary";
+
 pub fn is_companion(name: &str) -> bool {
     starts_with_ignore_case(name, CI_PREFIX) || starts_with_ignore_case(name, CIA_PREFIX) || starts_with_ignore_case(name, GUID_PREFIX)
 }

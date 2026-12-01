@@ -63,6 +63,16 @@ pub(crate) fn rewrite_with(clause: &str, columns: &dyn Columns) -> Result<String
         // WHERE of a table with such a column, which for the SQL Server
         // front end is every table. Carried through as words and written
         // back.
+        // An explicit deterministic collation (`a = 'X' COLLATE "C"`, the
+        // SQL Server front end's `COLLATE Latin1_General_CS_AS` / `_BIN2`)
+        // outranks the column's: compared by its bytes, as PostgreSQL and
+        // SQL Server compare it. It was dropped, and the comparison stayed
+        // case-insensitive (`DELETE … WHERE a = 'X' COLLATE …_CS_AS`
+        // deleted `'x'` too).
+        if let Some(bare) = without_binary_collations(piece, columns)? {
+            out.push_str(&bare);
+            continue;
+        }
         let masked = mask_operators(piece);
         let toks = lex(masked.as_deref().unwrap_or(piece))?;
         let touched = Cell::new(false);
@@ -76,6 +86,108 @@ pub(crate) fn rewrite_with(clause: &str, columns: &dyn Columns) -> Result<String
         }
     }
     Ok(out)
+}
+
+/// `term` with each `COLLATE "C"` (or `POSIX`, `ucs_basic`) taken out, when
+/// it has one: such a term compares the bytes it reads. `None` when it has
+/// none. A term that also holds an `OR` is refused: its other branches may
+/// still need a column's key, which this does not tell apart.
+fn without_binary_collations(term: &str, columns: &dyn Columns) -> Result<Option<String>, String> {
+    let bytes = term.as_bytes();
+    let word = |at: usize, w: &str| {
+        term.get(at..at + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w))
+            && (at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_'))
+            && bytes.get(at + w.len()).is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+    };
+    let mut spans = Vec::new();
+    let mut has_or = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len()).max(i + 1);
+            continue;
+        }
+        if word(i, "OR") {
+            has_or = true;
+        }
+        if word(i, "COLLATE") {
+            let rest = &term[i + "COLLATE".len()..];
+            let lead = rest.len() - rest.trim_start().len();
+            let name_start = i + "COLLATE".len() + lead;
+            let tail = &term[name_start..];
+            let (name, len) = if let Some(q) = tail.strip_prefix('"') {
+                match q.find('"') {
+                    Some(e) => (&q[..e], e + 2),
+                    None => break,
+                }
+            } else {
+                let e = tail.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(tail.len());
+                (&tail[..e], e)
+            };
+            if ["C", "POSIX", "ucs_basic", crate::core::rql::collation::BINARY_NAME].iter().any(|b| name.eq_ignore_ascii_case(b)) {
+                spans.push((i, name_start + len));
+            }
+            i = name_start + len;
+            continue;
+        }
+        i += 1;
+    }
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    if has_or {
+        return Err(
+            "an explicit COLLATE \"C\" in a condition with OR over a case-insensitive column is not supported yet; \
+             write the OR's branches as separate conditions"
+                .to_string(),
+        );
+    }
+    let mut bare = String::with_capacity(term.len());
+    let mut copied = 0;
+    for (a, b) in spans {
+        bare.push_str(&term[copied..a]);
+        copied = b;
+    }
+    bare.push_str(&term[copied..]);
+    // Each such column as `(CASE WHEN TRUE THEN c END)`: its value, NULL
+    // kept, in a form no pass reads as the column (a bare one is moved onto
+    // its key again when the clause is rewritten a second time) nor as text
+    // under its collation ([`TEXT_CALLS`]): compared by its bytes.
+    let b = bare.as_bytes();
+    let mut out = String::with_capacity(bare.len() + 32);
+    let mut i = 0usize;
+    let mut copied = 0usize;
+    while i < b.len() {
+        if b[i] == b'\'' {
+            i = crate::core::sql_scan::skip_quoted(b, i).unwrap_or(b.len()).max(i + 1);
+            continue;
+        }
+        let starts = (b[i].is_ascii_alphabetic() || b[i] == b'_' || b[i] == b'"')
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'.'));
+        if !starts {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < b.len() {
+            if b[j] == b'"' {
+                j = crate::core::sql_scan::quoted_end(b, j, b'"');
+            } else if b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'.' {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let word = &bare[i..j];
+        if !bare[j..].trim_start().starts_with('(') && columns.ci(word).is_some() {
+            out.push_str(&bare[copied..i]);
+            out.push_str(&format!("(CASE WHEN TRUE THEN {word} END)"));
+            copied = j;
+        }
+        i = j.max(i + 1);
+    }
+    out.push_str(&bare[copied..]);
+    Ok(Some(out))
 }
 
 /// `clause` at its top-level `AND`s: not one inside parentheses, a quoted
