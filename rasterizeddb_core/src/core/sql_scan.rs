@@ -3724,10 +3724,20 @@ pub(crate) fn computed_reg_casts(sql: &str) -> Option<String> {
         }
         let function = if target.contains("regclass") { "rdb_regclass" } else { "rdb_regtype" };
         let operand = &text[start..=close];
+        // A regtype of a number (an oid: `(t - 2)::regtype`) is the
+        // catalogue rewrite's (`reg_casts`), shown by name and sorted by oid;
+        // only a type name built as text (`'"' || s || …`) comes here.
+        if function == "rdb_regtype" && !operand.contains('\'') && !operand.contains("||") {
+            // Past this cast, to the next one: marked so the scan moves on.
+            let marked = format!("{}{}\u{1}{}", &text[..close + 1], "", &text[close + 1..]);
+            text = marked;
+            continue;
+        }
         let replacement = format!("{function}({operand})");
         text = format!("{}{}{}", &text[..start], replacement, &text[close + 3 + target.len()..]);
         changed = true;
     }
+    let text = text.replace('\u{1}', "");
     changed.then_some(text)
 }
 

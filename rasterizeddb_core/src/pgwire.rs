@@ -5614,7 +5614,7 @@ pub(crate) async fn describe_query(
     // statement ran but described as NoData, and node-pg failed on the rows
     // (n8n's executions count).
     {
-        let unquoted = crate::core::rql::lateral::unquote_plain_qualified(&catalog);
+        let unquoted = crate::core::rql::lateral::unquote_lowercase_qualified(&catalog);
         if unquoted != catalog {
             catalog = unquoted;
         }
@@ -9326,7 +9326,7 @@ pub(crate) fn rewrite_statement_text<'a>(
     // unquote_plain_qualified`). Kept quoted, the correlated-EXISTS-in-OR
     // path did not find it (Gitea's issue search on MySQL).
     {
-        let unquoted = crate::core::rql::lateral::unquote_plain_qualified(&stmt);
+        let unquoted = crate::core::rql::lateral::unquote_lowercase_qualified(&stmt);
         if unquoted != stmt.as_ref() {
             stmt = Cow::Owned(unquoted);
         }
