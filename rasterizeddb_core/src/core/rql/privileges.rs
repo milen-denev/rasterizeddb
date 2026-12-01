@@ -30,7 +30,9 @@ use crate::core::mvcc::TxId;
 /// The system table owners, grants, memberships and defaults are kept in.
 pub const ACL_TABLE: &str = "__rdb_acl";
 
-const ACL_TABLE_DDL: &str = "CREATE TABLE __rdb_acl (id TEXT PRIMARY KEY, relation TEXT NOT NULL, \
+/// `IF NOT EXISTS`: every node makes it at its first start, and replicated,
+/// a peer's create of it must find this node's in place, not fail.
+const ACL_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_acl (id TEXT PRIMARY KEY, relation TEXT NOT NULL, \
      grantee TEXT NOT NULL, privilege TEXT NOT NULL, grantor TEXT NOT NULL, grantable BOOLEAN NOT NULL)";
 
 pub type Refusal = (&'static str, String);
@@ -971,9 +973,14 @@ pub async fn put(database: &Arc<Database>, row: &AclRow, tx: Option<TxId>) -> Re
     if !database.has_table(ACL_TABLE) {
         run(database, ACL_TABLE_DDL, None).await?;
     }
-    run(database, &format!("DELETE FROM {ACL_TABLE} WHERE id = {}", quote(&id_of(row))), tx).await?;
+    // One statement, an upsert: two nodes that each write the same row (as
+    // every node does for its owners at its first start) converge in any
+    // order their streams apply in. A DELETE and an INSERT apiece could
+    // interleave with a peer's pair and fail on the key.
     let sql = format!(
-        "INSERT INTO {ACL_TABLE} (id, relation, grantee, privilege, grantor, grantable) VALUES ({}, {}, {}, {}, {}, {})",
+        "INSERT INTO {ACL_TABLE} (id, relation, grantee, privilege, grantor, grantable) VALUES ({}, {}, {}, {}, {}, {}) \
+         ON CONFLICT (id) DO UPDATE SET relation = EXCLUDED.relation, grantee = EXCLUDED.grantee, \
+         privilege = EXCLUDED.privilege, grantor = EXCLUDED.grantor, grantable = EXCLUDED.grantable",
         quote(&id_of(row)),
         quote(&row.relation),
         quote(&row.grantee),

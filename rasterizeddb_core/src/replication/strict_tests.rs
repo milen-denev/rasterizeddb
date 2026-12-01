@@ -221,3 +221,36 @@ async fn under_strict_majority_a_node_writes_through_one_lost_peer_and_refuses_w
     assert_eq!(count(&a).await, 2, "the refused write left nothing");
     drop((b, c));
 }
+
+/// What an upsert puts in the stream: the statement whole, `ON CONFLICT`
+/// included, whichever way it went here. A plain `INSERT` there fails on a
+/// peer that already holds the key, and stalls its stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_travels_with_its_conflict_clause() {
+    let one = isolated(false, SyncMode::Async).await;
+    let r = run(&one, "CREATE TABLE up_t (id TEXT PRIMARY KEY, v TEXT)").await;
+    assert_ne!(r.first(), Some(&3), "{}", String::from_utf8_lossy(&r[1..]));
+    for (round, sql) in [
+        (1, "INSERT INTO up_t (id, v) VALUES ('k', 'v1') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v"),
+        (2, "INSERT INTO up_t (id, v) VALUES ('k', 'v2') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v"),
+        (3, "INSERT INTO up_t (id, v) VALUES ('n', 'v3') ON CONFLICT (id) DO NOTHING"),
+        (4, "INSERT INTO up_t (id, v) VALUES ('m1', 'a'), ('m2', 'b') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v"),
+        (5, "INSERT INTO up_t (id, v) VALUES ('m1', 'c'), ('m3', 'd') ON CONFLICT DO NOTHING"),
+    ] {
+        let how = format!("round {round}");
+        let tx = one.transactions.begin();
+        let sql = sql.to_string();
+        let r = crate::core::rql::executor::execute_in_txn(recognize_query_purpose(&sql).unwrap(), one.clone(), tx).await;
+        assert_ne!(r.first(), Some(&3), "{}", String::from_utf8_lossy(&r[1..]));
+        let record = one.replication.commit_record(tx).expect("the upsert is captured");
+        let _ = one.commit_transaction(tx);
+        let text = record.statements.join(" ; ");
+        // Whole when it inserted; when it met the row, as the UPDATE it
+        // resolved to (EXCLUDED's values as literals), which a peer holding
+        // the row applies the same.
+        assert!(
+            text.contains("ON CONFLICT") || (round == 2 && text.starts_with("UPDATE ")),
+            "the {how} upsert travels as: {text}"
+        );
+    }
+}

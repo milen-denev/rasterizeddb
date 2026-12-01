@@ -761,7 +761,14 @@ holds nothing of an origin whose log no longer starts at its first transaction
 is not sent anything: the link reports `needs reseed`.
 
 What every node does for itself at first start — its role catalogue and its
-first role — is not replicated.
+first role — is not replicated. Its privileges table (`__rdb_acl`) and the
+owner rows in it are: they are made with `CREATE TABLE IF NOT EXISTS` and one
+upsert per row, so every node's copy arrives at the others as already in
+place. A peer's create of any `__rdb_*` catalogue that this node already
+holds is taken as applied. Releases up to 1.1.1 sent a plain `CREATE TABLE
+__rdb_acl`, and two empty nodes started together stalled each other's streams
+at the first transaction. Start such a node alone once before it joins, so
+its catalogues exist first (tools/compat).
 
 ### 9.6 Conflict granularity
 

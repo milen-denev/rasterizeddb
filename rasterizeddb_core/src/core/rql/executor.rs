@@ -21323,7 +21323,8 @@ fn query_sql(query: &QueryPurpose) -> String {
         QueryPurpose::LockTable(_) => String::new(),
         // A replica runs the TRUNCATE itself, not the deletes it is made of.
         QueryPurpose::Truncate(s) => s.clone(),
-        QueryPurpose::InsertRow(d) => d.query.clone(),
+        // With its `ON CONFLICT` clause, which `query` no longer holds.
+        QueryPurpose::InsertRow(d) => d.statement_text(),
         QueryPurpose::QueryRows(d) => d.query.clone(),
         // A read: nothing to retry or replicate.
         QueryPurpose::PreparedRows(_) => String::new(),
@@ -24045,7 +24046,7 @@ async fn insert_row_resolved(
             // this point a JSON rewrite has already happened and its
             // generated identifiers are literals in the text, so a
             // replica writes the same values rather than new ones.
-            note_write(&database, tx, depth, &row_data.query, Some(table_name));
+            note_write(&database, tx, depth, &row_data.statement_text(), Some(table_name));
             if let Some(row) = returned_row {
                 // JSON columns still hold the reference the rewrite put
                 // there; the builder hydrates them into documents.
