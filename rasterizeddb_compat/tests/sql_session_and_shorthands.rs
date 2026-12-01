@@ -1121,3 +1121,32 @@ async fn rename_onto_a_name_dropped_in_the_block() {
         assert_eq!(rows(&c, "SELECT count(*) FROM pg_class WHERE relname = 'ed_sc_2'").await, ["0"], "after {end}");
     }
 }
+
+/// n8n's test_run stats columns: a CHECK that is a CASE, NULL passing.
+/// It was refused ("'CASE' cannot be evaluated here").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_is_a_case() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_tr2 (id int PRIMARY KEY, s text, n int CHECK (CASE WHEN s = 'new' THEN n IS NULL WHEN s IN ('cancelled', 'error') THEN n IS NULL OR n >= 0 ELSE n >= 0 END))").await;
+    rows(&c, "INSERT INTO ed_tr2 VALUES (1, 'new', NULL), (2, 'run', 3), (3, 'error', NULL), (4, 'run', NULL)").await;
+    let e = c.simple_query("INSERT INTO ed_tr2 VALUES (5, 'new', 5)").await.expect_err("the check refuses it");
+    assert_eq!(e.code().map(|s| s.code()), Some("23514"));
+    assert!(c.simple_query("INSERT INTO ed_tr2 VALUES (6, 'run', -1)").await.is_err());
+    if let Err(e) = c.simple_query("ALTER TABLE ed_tr2 ADD COLUMN m int CHECK (CASE WHEN s = 'new' THEN m IS NULL ELSE m >= 0 END)").await { panic!("ALTER: {:?}", e.as_db_error().map(|d| d.message().to_string())); }
+    assert_eq!(rows(&c, "SELECT count(*) FROM ed_tr2").await, ["4"]);
+}
+
+/// n8n migration 93: an outer column named unqualified and quoted
+/// ("roleSlug") inside an UPDATE's NOT EXISTS. It was 'column ""roleSlug""
+/// does not exist'.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quoted_outer_column_in_a_correlated_subquery() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "create table ed_role(slug text primary key); create table ed_usr(id int primary key, \"roleSlug\" text)").await;
+    rows(&c, "insert into ed_role values ('global:member'),('global:owner'); insert into ed_usr values (1,'global:owner'),(2,'bogus'),(3,NULL)").await;
+    assert_eq!(rows(&c, r#"SELECT id FROM ed_usr WHERE NOT EXISTS (SELECT 1 FROM ed_role WHERE "slug" = "roleSlug") ORDER BY id"#).await, ["2", "3"]);
+    rows(&c, r#"UPDATE ed_usr SET "roleSlug" = 'global:member' WHERE NOT EXISTS (SELECT 1 FROM ed_role WHERE "slug" = "roleSlug")"#).await;
+    assert_eq!(rows(&c, r#"SELECT id, "roleSlug" FROM ed_usr ORDER BY id"#).await, ["1|global:owner", "2|global:member", "3|global:member"]);
+}

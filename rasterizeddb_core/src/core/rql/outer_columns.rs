@@ -14,7 +14,8 @@
 //! that does not exist) or a set operation is left as it is written, and so
 //! is a name two relations of one level have (PostgreSQL's 42702), a name in
 //! a keyword's place (`EXTRACT(year FROM …)`, `NULLS first`) and anything
-//! qualified, called or quoted. What is left behind fails as it did.
+//! qualified or called. A quoted name is matched by its exact spelling. What
+//! is left behind fails as it did.
 
 use crate::core::rql::join::find_keyword;
 use crate::core::sql_scan::{is_identifier_byte, matching_close, skip_comment, skip_quoted, split_top_level};
@@ -411,6 +412,18 @@ impl Ctx<'_, '_> {
         let bytes = sql.as_bytes();
         let mut i = start;
         while i < end {
+            // A quoted name (`"roleSlug"`, n8n's migrations): an outer column
+            // by its exact spelling, qualified as it is written.
+            if bytes[i] == b'"' && !outers.is_empty() && (i == 0 || bytes[i - 1] != b'.') {
+                let close = crate::core::sql_scan::quoted_end(bytes, i, b'"');
+                if close > i + 1 && close <= end {
+                    if let Some(edit) = self.resolve_quoted(i, close, scope, outers) {
+                        self.edits.push((i, close, edit));
+                    }
+                }
+                i = close.max(i + 1);
+                continue;
+            }
             if let Some(next) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
                 i = next.max(i + 1);
                 continue;
@@ -449,6 +462,35 @@ impl Ctx<'_, '_> {
             }
             i = j;
         }
+    }
+
+    /// `sql[start..end]`, a quoted name, qualified when it is an outer
+    /// level's column for certain: matched as written, case and all.
+    fn resolve_quoted(&self, start: usize, end: usize, scope: &Scope, outers: &[&Scope]) -> Option<String> {
+        let sql = self.sql;
+        let quoted = &sql[start..end];
+        let after = sql[end..].trim_start();
+        if after.starts_with('.') || after.starts_with('(') {
+            return None;
+        }
+        let before = sql[..start].trim_end();
+        let previous: String = before.bytes().rev().take_while(|b| is_identifier_byte(*b)).collect::<Vec<u8>>().into_iter().rev().map(|b| b as char).collect();
+        if ["AS", "OVER", "WINDOW", "FROM", "JOIN", "UPDATE", "INTO", "TABLE"].iter().any(|k| previous.eq_ignore_ascii_case(k)) {
+            return None;
+        }
+        let name = folded(quoted);
+        if scope.has(&name) || !scope.complete {
+            return None;
+        }
+        for outer in outers.iter().rev() {
+            let holding: Vec<&Relation> = outer.relations.iter().filter(|r| r.columns.iter().any(|c| *c == name)).collect();
+            match holding.len() {
+                0 if outer.complete => continue,
+                1 => return Some(format!("{}.{}", holding[0].qualifier, quoted)),
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// `sql[start..end]`, a name read where `scope` is, qualified when it is
@@ -592,7 +634,6 @@ mod tests {
             "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM generate_series(1, 3) g WHERE g = id)",
             // Qualified, called, typed, quoted, a keyword's place.
             "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM ord WHERE ord.customer_id = cu.id)",
-            "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM item WHERE sku = \"id\")",
             "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM item WHERE sku = 'id')",
             // A set operation.
             "SELECT 1 FROM cu WHERE id IN (SELECT customer_id FROM ord UNION SELECT id FROM other)",
@@ -613,5 +654,11 @@ mod tests {
             }
         };
         assert_eq!(qualify("SELECT 1 FROM a WHERE EXISTS (SELECT 1 FROM b WHERE extract(year FROM d) = 1)", &columns), None);
+        // A quoted name is resolved too, by its exact spelling (n8n's
+        // `"roleSlug"`).
+        assert_eq!(
+            run("SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM item WHERE sku = \"id\")").as_deref(),
+            Some("SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM item WHERE sku = cu.\"id\")")
+        );
     }
 }
