@@ -3731,6 +3731,15 @@ pub(crate) fn computed_reg_casts(sql: &str) -> Option<String> {
     changed.then_some(text)
 }
 
+/// Whether `sql` is an `ALTER TABLE` with more than one action (a comma at
+/// its top level): one statement that must apply all of them or none.
+pub(crate) fn is_multi_action_alter(sql: &str) -> bool {
+    let t = sql.trim_start();
+    t.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("ALTER"))
+        && t[5..].trim_start().get(..5).is_some_and(|w| w.eq_ignore_ascii_case("TABLE"))
+        && crate::core::rql::join::split_top_level_commas(t).len() > 1
+}
+
 /// `UPDATE t SET … FROM a m [INNER] JOIN b u ON c WHERE w` (and DELETE's
 /// `USING`) as `… FROM a m, b u WHERE (c) AND (w)`: for inner joins the
 /// same rows, in the comma form the engine's UPDATE … FROM reads. It was

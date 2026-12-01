@@ -718,6 +718,17 @@ fn cast_target(name: &str) -> Option<DbType> {
     {
         return Some(DbType::INTERVAL);
     }
+    // `float` is double precision; `float(p)` is real for p up to 24 and
+    // double above, as PostgreSQL reads them (SQLAlchemy writes CAST(x AS
+    // FLOAT); Miniflux's ranking `…::float`). It was "not supported".
+    let base = name.trim().split('(').next()?.trim();
+    if base.eq_ignore_ascii_case("FLOAT") {
+        let precision = name.trim().split_once('(').and_then(|(_, r)| r.trim_end().strip_suffix(')')).and_then(|p| p.trim().parse::<u32>().ok());
+        return Some(match precision {
+            Some(p) if p <= 24 => DbType::F32,
+            _ => DbType::F64,
+        });
+    }
     Some(
         match name
             .trim()

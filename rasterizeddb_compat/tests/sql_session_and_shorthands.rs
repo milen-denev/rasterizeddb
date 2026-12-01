@@ -1189,3 +1189,32 @@ async fn update_from_an_inner_join() {
     rows(&c, r#"UPDATE "ed_aet" SET "ownerId" = u."id" FROM "ed_at" m JOIN "ed_u" u ON m."resourceId" = 'draft-chat:' || CAST(u."id" AS TEXT) WHERE m."id" = "ed_aet"."id" AND "ed_aet"."accessScope" = 'user'"#).await;
     assert_eq!(rows(&c, r#"SELECT id, "ownerId" FROM ed_aet ORDER BY id"#).await, ["1|u1", "2|NULL", "3|NULL"]);
 }
+
+/// A multi-action ALTER TABLE is one statement: when one action fails none
+/// apply. A column was added, or dropped with its data, under the error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_multi_action_alter_applies_nothing() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_at2 (a int PRIMARY KEY, b int); INSERT INTO ed_at2 VALUES (1, 10)").await;
+    assert!(c.simple_query("ALTER TABLE ed_at2 ADD COLUMN c int, ADD COLUMN b int").await.is_err());
+    assert!(c.simple_query("ALTER TABLE ed_at2 DROP COLUMN b, ALTER COLUMN zz TYPE text").await.is_err());
+    // Over the extended protocol too (a lone Execute).
+    assert!(c.execute("ALTER TABLE ed_at2 DROP COLUMN b, ALTER COLUMN zz TYPE text", &[]).await.is_err());
+    assert_eq!(rows(&c, "SELECT column_name FROM information_schema.columns WHERE table_name = 'ed_at2' ORDER BY ordinal_position").await, ["a", "b"]);
+    assert_eq!(rows(&c, "SELECT a, b FROM ed_at2").await, ["1|10"]);
+    rows(&c, "ALTER TABLE ed_at2 ADD COLUMN c int, ADD COLUMN d text").await;
+    assert_eq!(rows(&c, "SELECT column_name FROM information_schema.columns WHERE table_name = 'ed_at2' ORDER BY ordinal_position").await, ["a", "b", "c", "d"]);
+}
+
+/// `float` is double precision and `float(p)` real for p up to 24
+/// (Miniflux's `…::float * 0.0000001`, SQLAlchemy's CAST(x AS FLOAT)).
+#[tokio::test(flavor = "multi_thread")]
+async fn float_casts() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    assert_eq!(rows(&c, "SELECT 1::float, CAST(2.5 AS float), 2.5::float(10), pg_typeof(1::float), pg_typeof(1::float(10))").await, ["1|2.5|2.5|double precision|real"]);
+    rows(&c, "CREATE TABLE ex (id int, ts timestamptz); INSERT INTO ex VALUES (1, now() - interval '1 hour'), (2, now() - interval '2 hours')").await;
+    assert_eq!(rows(&c, "SELECT id FROM ex ORDER BY (1 - extract(epoch FROM now() - ts)::float * 0.0000001) DESC").await, ["1", "2"]);
+    assert_eq!(rows(&c, "SELECT id, extract(epoch FROM now() - ts)::float > 0 FROM ex ORDER BY id").await, ["1|t", "2|t"]);
+}

@@ -3038,10 +3038,14 @@ where
                 // statement runs in the implicit block the session's end
                 // then rolls back. Autocommitted, it would have kept the
                 // first statement of a batch cut off after it.
+                let batch = matches!(read_ahead(stream, &mut pending).await?, Some(b'E') | None);
                 if state.transaction.is_none()
                     && !state.error_in_batch
-                    && matches!(read_ahead(stream, &mut pending).await?, Some(b'E') | None)
-                    && portal_sql(state, &payload).is_some_and(|sql| opens_an_implicit_block(&sql))
+                    && portal_sql(state, &payload).is_some_and(|sql| {
+                        // A multi-action ALTER TABLE is one statement: all of
+                        // its actions or none, even alone.
+                        (batch && opens_an_implicit_block(&sql)) || crate::core::sql_scan::is_multi_action_alter(&sql)
+                    })
                 {
                     open_implicit_block(database, state);
                 }
@@ -12992,9 +12996,12 @@ where
     // statement failed kept its first two. A string holding transaction
     // control, or a statement that refuses a block, runs statement by
     // statement as before (`opens_an_implicit_block`).
-    if statements.len() > 1
+    // A multi-action ALTER TABLE alone too: one statement, all of its
+    // actions or none. Run action by action, a failure left the earlier ones
+    // applied (a column dropped, its data gone, under an error).
+    if ((statements.len() > 1 && statements.iter().all(|stmt| opens_an_implicit_block(stmt)))
+        || (statements.len() == 1 && crate::core::sql_scan::is_multi_action_alter(&statements[0])))
         && state.transaction.is_none()
-        && statements.iter().all(|stmt| opens_an_implicit_block(stmt))
     {
         open_implicit_block(database, state);
     }
