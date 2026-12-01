@@ -5613,6 +5613,7 @@ pub(crate) async fn describe_query(
         crate::core::sql_scan::having_without_group as fn(&str) -> Option<String>,
         crate::core::sql_scan::scalar_subqueries_in_join_conditions,
         crate::core::sql_scan::keyword_spellings,
+        crate::core::sql_scan::expand_array_calls,
         crate::core::sql_scan::vector_subscripts,
     ] {
         if let Some(text) = pass(&catalog) {
@@ -9250,6 +9251,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // `COUNT(DISTINCT(x))` and `pg_stat_all_tables` (`sql_scan::keyword_spellings`).
     if let Some(text) = crate::core::sql_scan::keyword_spellings(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `(information_schema._pg_expandarray(a)).n` (`sql_scan::expand_array_calls`).
+    if let Some(text) = crate::core::sql_scan::expand_array_calls(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `indkey[0]`: pg_index's vectors count from 0 (`sql_scan::vector_subscripts`).

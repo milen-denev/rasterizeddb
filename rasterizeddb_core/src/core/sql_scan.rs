@@ -3545,6 +3545,119 @@ fn reads_outer_labels(sub: &str) -> bool {
     qualifiers.iter().any(|q| !defined.contains(q) && q != "pg_catalog" && q != "public" && q != "information_schema")
 }
 
+/// `(information_schema._pg_expandarray(a)).n` and `.x` in a select list,
+/// one row per element of `a` with its position `n` and value `x` (pgjdbc's
+/// getIndexInfo, over `pg_index.indkey`): the SELECT gains `CROSS JOIN
+/// LATERAL generate_series(1, array_length(a, 1)) AS __eaN(n)` at the end of
+/// its FROM list, `.n` reads `__eaN.n` and `.x` reads `(a)[__eaN.n]`. It was
+/// "neither a column nor a value", and the query failed. `None` when the
+/// statement has no such call, or one this cannot place.
+pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b"_pg_expandarray") {
+        return None;
+    }
+    let mut text = sql.to_string();
+    let mut counter = 0usize;
+    let mut expanded: Vec<(String, String)> = Vec::new();
+    for _ in 0..8 {
+        let lower = text.to_ascii_lowercase();
+        let Some(name_at) = lower.find("_pg_expandarray") else { break };
+        // `(information_schema._pg_expandarray(a)).n`: the opening paren of
+        // the whole, before the optional schema.
+        let head = lower[..name_at].trim_end_matches("information_schema.").trim_end();
+        if !head.ends_with('(') {
+            return None;
+        }
+        let outer_open = head.len() - 1;
+        let call_open = name_at + "_pg_expandarray".len();
+        if text.as_bytes().get(call_open) != Some(&b'(') {
+            return None;
+        }
+        let call_close = matching_close(&text, call_open)?;
+        let outer_close = matching_close(&text, outer_open)?;
+        if text[call_close + 1..outer_close].trim() != "" {
+            return None;
+        }
+        let rest = &text[outer_close + 1..];
+        let field = if rest.starts_with(".n") || rest.starts_with(".N") {
+            "n"
+        } else if rest.starts_with(".x") || rest.starts_with(".X") {
+            "x"
+        } else {
+            return None;
+        };
+        let array = text[call_open + 1..call_close].trim().to_string();
+        // The SELECT the call is in: the FROM at its depth after it, and
+        // where that FROM list ends.
+        let bytes = text.as_bytes();
+        let mut depth = 0i32;
+        let mut i = outer_close + 3;
+        let mut from_at = None;
+        let mut list_end = text.len();
+        while i < bytes.len() {
+            if let Some(q) = skip_quoted(bytes, i) {
+                i = q.max(i + 1);
+                continue;
+            }
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    if depth == 0 {
+                        list_end = i;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ if depth == 0 && (i == 0 || !is_identifier_byte(bytes[i - 1])) => {
+                    let word_end = i + text[i..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(text.len() - i);
+                    let word = &text[i..word_end];
+                    if from_at.is_none() && word.eq_ignore_ascii_case("FROM") {
+                        from_at = Some(word_end);
+                    } else if from_at.is_some()
+                        && ["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "WINDOW", "FOR"]
+                            .iter()
+                            .any(|k| word.eq_ignore_ascii_case(k))
+                    {
+                        list_end = i;
+                        break;
+                    }
+                    if word_end > i {
+                        i = word_end;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        from_at?;
+        // The same array again (`.x` beside `.n`): its one expansion.
+        let known = expanded.iter().find(|(a, _)| *a == array).map(|(_, alias)| alias.clone());
+        let alias = known.clone().unwrap_or_else(|| {
+            counter += 1;
+            format!("__ea{counter}")
+        });
+        let replacement = if field == "n" { format!("{alias}.n") } else { format!("({array})[{alias}.n]") };
+        let join = if known.is_some() {
+            String::new()
+        } else {
+            format!(" CROSS JOIN LATERAL generate_series(1, array_length({array}, 1)) AS {alias}(n) ")
+        };
+        text = format!(
+            "{}{}{}{}{}",
+            &text[..outer_open],
+            replacement,
+            &text[outer_close + 3..list_end].trim_end(),
+            join,
+            &text[list_end..]
+        );
+        if known.is_none() {
+            expanded.push((array, alias));
+        }
+    }
+    Some(text)
+}
+
 /// `pg_index`'s `int2vector` and `oidvector` columns (`indkey`, `indclass`,
 /// `indoption`, `indcollation`) subscripted from 0, as PostgreSQL's are:
 /// `indkey[0]` is the first key column. Stored as arrays, which count from

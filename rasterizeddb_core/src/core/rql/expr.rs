@@ -1228,7 +1228,11 @@ fn parse_subscript(text: &str, schema: &[SchemaField]) -> Result<Option<Expr>, S
         return Err("syntax error at or near \"[\"".to_string());
     }
     let base = parse(base_text, schema)?;
-    if static_type(&base) != DbType::ARRAY {
+    // `ARRAYOF(code)`: an array whose element type is known, as a catalogue
+    // column (`pg_index.indoption`) or a described derived table's column
+    // has it. Refused, `SELECT a.v[1] FROM (SELECT t.k AS v …) a` was
+    // described as no columns (pgjdbc's getIndexInfo).
+    if !matches!(static_type(&base), DbType::ARRAY | DbType::ARRAYOF(_)) {
         return Err(format!("cannot subscript type {} because it does not support subscripting", pg_operand_type_name(&base)));
     }
     // One `:` at the top (not `::`): a slice.
@@ -1271,6 +1275,10 @@ fn parse_subscript(text: &str, schema: &[SchemaField]) -> Result<Option<Expr>, S
 fn subscript_element(base: &Expr) -> Option<DbType> {
     use crate::core::rql::type_modifier::TextTypmod;
     match base {
+        Expr::Column(f) if matches!(f.db_type, DbType::ARRAYOF(_)) => match f.db_type {
+            DbType::ARRAYOF(code) => crate::core::value_codec::element_read_type(&DbType::from_byte(code)),
+            _ => None,
+        },
         Expr::Column(f) => match f.text_typmod() {
             Some(TextTypmod::Element(code)) => crate::core::rql::type_modifier::described_element(code)
                 .map(DbType::from_byte)

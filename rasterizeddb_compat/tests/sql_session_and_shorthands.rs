@@ -887,3 +887,24 @@ async fn xorm_grouped_column_read() {
     assert!(got[0].get::<_, bool>(8), "id is the key");
     assert!(!got[1].get::<_, bool>(8));
 }
+
+/// pgjdbc's DatabaseMetaData.getIndexInfo, as 42.7 sends it (Keycloak's
+/// Liquibase index preconditions): `(information_schema._pg_expandarray(
+/// i.indkey)).n`, one row per index column. It was no rows and no error.
+#[tokio::test(flavor = "multi_thread")]
+async fn pgjdbc_get_index_info() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_gi (id varchar(36) PRIMARY KEY, realm_id varchar(36), created_on int); CREATE INDEX ed_ix_gi ON ed_gi (realm_id, created_on)").await;
+    let sql = r#"SELECT tmp.TABLE_CAT AS "TABLE_CAT", tmp.TABLE_SCHEM AS "TABLE_SCHEM", tmp.TABLE_NAME AS "TABLE_NAME", tmp.NON_UNIQUE AS "NON_UNIQUE", tmp.INDEX_QUALIFIER AS "INDEX_QUALIFIER", tmp.INDEX_NAME AS "INDEX_NAME", tmp.TYPE AS "TYPE", tmp.ORDINAL_POSITION AS "ORDINAL_POSITION", trim(both '"' from pg_catalog.pg_get_indexdef(tmp.CI_OID, tmp.ORDINAL_POSITION, false)) AS "COLUMN_NAME", CASE tmp.AM_NAME WHEN 'btree' THEN CASE tmp.I_INDOPTION[tmp.ORDINAL_POSITION - 1] & 1::smallint WHEN 1 THEN 'D' ELSE 'A' END ELSE NULL END AS "ASC_OR_DESC", tmp.CARDINALITY AS "CARDINALITY", tmp.PAGES AS "PAGES", tmp.FILTER_CONDITION AS "FILTER_CONDITION", tmp.REMARKS AS "REMARKS" FROM (SELECT current_database() AS TABLE_CAT, n.nspname AS TABLE_SCHEM, ct.relname AS TABLE_NAME, NOT i.indisunique AS NON_UNIQUE, NULL AS INDEX_QUALIFIER, ci.relname AS INDEX_NAME, CASE i.indisclustered WHEN true THEN 1 ELSE CASE am.amname WHEN 'hash' THEN 2 ELSE 3 END END AS TYPE, (information_schema._pg_expandarray(i.indkey)).n AS ORDINAL_POSITION, ci.reltuples AS CARDINALITY, ci.relpages AS PAGES, pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS FILTER_CONDITION, ci.oid AS CI_OID, i.indoption AS I_INDOPTION, am.amname AS AM_NAME, d.description AS REMARKS FROM pg_catalog.pg_class ct JOIN pg_catalog.pg_namespace n ON (ct.relnamespace = n.oid) JOIN pg_catalog.pg_index i ON (ct.oid = i.indrelid) JOIN pg_catalog.pg_class ci ON (ci.oid = i.indexrelid) JOIN pg_catalog.pg_am am ON (ci.relam = am.oid) LEFT JOIN pg_catalog.pg_description d ON (ci.oid = d.objoid) WHERE true AND ct.relname = $1) AS tmp ORDER BY "NON_UNIQUE", "TYPE", "INDEX_NAME", "ORDINAL_POSITION""#;
+    let st = c.prepare(sql).await.unwrap();
+    assert_eq!(st.columns().len(), 14);
+    let got: Vec<String> = c
+        .query(&st, &[&"ed_gi"])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| format!("{}|{}|{}|{}", r.get::<_, bool>(3), r.get::<_, String>(5), r.get::<_, i32>(7), r.get::<_, String>(8)))
+        .collect();
+    assert_eq!(got, ["false|ed_gi_pkey|1|id", "true|ed_ix_gi|1|realm_id", "true|ed_ix_gi|2|created_on"]);
+}
