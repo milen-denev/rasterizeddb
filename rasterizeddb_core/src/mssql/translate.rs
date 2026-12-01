@@ -1114,6 +1114,19 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                     i += 3;
                     continue;
                 }
+                // `sys.schemas.name`: a column of the FROM item `sys.schemas`,
+                // which is aliased by its view's name, so read as
+                // `schemas.name` (mssql-jdbc's getSchemas). The view's body
+                // was put in its place ("a subquery used as a value returned
+                // 2 rows").
+                if (name.eq_ignore_ascii_case("sys") || name.eq_ignore_ascii_case("information_schema"))
+                    && tokens.get(i + 2).is_some_and(|x| x.ident().is_some())
+                    && tokens.get(i + 3).is_some_and(|d| d.is_op("."))
+                    && tokens.get(i + 4).is_some_and(|x| x.ident().is_some() || x.is_op("*"))
+                {
+                    i += 2;
+                    continue;
+                }
                 // `sys.fn_helpcollations()`: the collations, a table-valued
                 // function (Gitea checks for a case-sensitive one).
                 if name.eq_ignore_ascii_case("sys")
@@ -6904,6 +6917,38 @@ pub(crate) fn translate(
     Ok(forward)
 }
 
+/// `sys.schemas.name`, `INFORMATION_SCHEMA.COLUMNS.COLUMN_NAME`: a column of
+/// a catalogue view named in the FROM list, read as `schemas.name`. The view
+/// is aliased by its own name there, and with the schema left on, the view's
+/// body was put in the column's place (mssql-jdbc's getSchemas: "a subquery
+/// used as a value returned 2 rows") or a comparison read `sys.lower(…)`.
+fn catalog_column_references(tokens: Vec<Token>) -> Vec<Token> {
+    let n = tokens.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        let t = &tokens[i];
+        let catalogue = t.ident().is_some_and(|w| w.eq_ignore_ascii_case("sys") || w.eq_ignore_ascii_case("information_schema"));
+        if catalogue
+            && !out.last().is_some_and(|p: &Token| p.is_op("."))
+            && tokens.get(i + 1).is_some_and(|d| d.is_op("."))
+            && tokens.get(i + 2).is_some_and(|x| x.ident().is_some())
+            && tokens.get(i + 3).is_some_and(|d| d.is_op("."))
+            && tokens.get(i + 4).is_some_and(|x| x.ident().is_some() || x.is_op("*"))
+            && !tokens.get(i + 5).is_some_and(|p| p.is_op("("))
+        {
+            let mut view = tokens[i + 2].clone();
+            view.space = t.space;
+            out.push(view);
+            i += 3;
+            continue;
+        }
+        out.push(t.clone());
+        i += 1;
+    }
+    out
+}
+
 fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError> {
     // A vault or ledger statement (`ledger_hooks`) is the engine's own, as it
     // was written: none of the T-SQL rewrites apply, and `ALTER LEDGER
@@ -6927,7 +6972,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
     // FROM list (`openjson`). Not in a definition, whose body is translated
     // when it runs, with its parameters.
     let tokens = if matches!(head.as_str(), "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "WITH") {
-        bracket_like_patterns(super::openjson::pass(tokens, cx.env)?)
+        catalog_column_references(bracket_like_patterns(super::openjson::pass(tokens, cx.env)?))
     } else {
         tokens
     };

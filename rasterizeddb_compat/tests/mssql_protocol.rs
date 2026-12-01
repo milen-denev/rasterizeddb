@@ -3382,3 +3382,18 @@ async fn tiberius_fn_helpcollations() {
     let r = batch(&mut c, "SELECT COUNT(*) FROM sys.fn_helpcollations() AS h WHERE h.name = 'Latin1_General_BIN2'").await.unwrap();
     assert_eq!(int(&r[0]), [1]);
 }
+
+/// mssql-jdbc's getSchemas (Keycloak): `sys.schemas.name` is a column of the
+/// FROM item `sys.schemas`, not the view in its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_three_part_column_of_a_catalog_view() {
+    let s = start();
+    let mut c = connect(&s).await;
+    let r = batch(&mut c, "SELECT sys.schemas.name AS TABLE_SCHEM FROM sys.schemas ORDER BY 1").await.unwrap();
+    let names: Vec<&str> = r[0].iter().map(|row| row.get::<&str, _>(0).unwrap()).collect();
+    // Binary order, as the database's Latin1_General_BIN2 sorts.
+    assert_eq!(names, ["INFORMATION_SCHEMA", "dbo", "sys"]);
+    batch(&mut c, "CREATE TABLE ed_t5 (id int PRIMARY KEY)").await.unwrap();
+    let r = batch(&mut c, "SELECT sys.objects.name FROM sys.objects WHERE sys.objects.type = 'U' AND sys.objects.name = 'ed_t5'").await.unwrap();
+    assert_eq!(r[0].len(), 1);
+}
