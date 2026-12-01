@@ -3417,7 +3417,8 @@ pub fn fold_core_statement(sql: &str) -> Cow<'_, str> {
 /// nothing changed.
 pub(crate) fn scalar_subqueries_in_join_conditions(sql: &str) -> Option<String> {
     use crate::core::rql::join::find_keyword;
-    if !contains_ignore_ascii_case(sql, b"join") || !contains_ignore_ascii_case(sql, b"(select") {
+    // `( SELECT` too, as TypeORM spaces it.
+    if !contains_ignore_ascii_case(sql, b"join") || !contains_ignore_ascii_case(sql, b"select") || !sql.contains('(') {
         return None;
     }
     const ENDS: [&str; 12] = ["JOIN", "WHERE", "GROUP", "ORDER", "LIMIT", "HAVING", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "OFFSET", "FOR"];
@@ -4486,6 +4487,15 @@ fn read_hex(body: &[u8], at: usize, width: usize) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_subquery_reading_an_outer_relation_is_correlated() {
+        use super::reads_outer_labels;
+        assert!(reads_outer_labels(r#" SELECT "cls"."oid" FROM "pg_catalog"."pg_class" AS "cls" WHERE "cls"."relname" = "columns"."table_name" "#));
+        assert!(reads_outer_labels("SELECT id FROM ua3 WHERE ua3.user_id = u.id ORDER BY ua3.created DESC LIMIT 1"));
+        assert!(!reads_outer_labels("SELECT oid FROM pg_class WHERE relname = 'pg_class'"));
+        assert!(!reads_outer_labels("SELECT c.oid FROM pg_catalog.pg_class c WHERE c.relname = 'x'"));
+    }
+
 
     /// `WHERE"tablename"=$1` is `WHERE "tablename"=$1`; quoted text and
     /// `U&"…"` are left as they are.

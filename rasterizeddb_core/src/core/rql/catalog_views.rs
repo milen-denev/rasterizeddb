@@ -934,6 +934,24 @@ fn names_relation(sql: &str, view: &str) -> bool {
     false
 }
 
+/// Whether the text after a FROM item gives it an alias (`AS x`, or a name
+/// that is no clause keyword) or continues a qualified name (`.col`).
+fn aliased_after(rest: &str) -> bool {
+    let t = rest.trim_start();
+    if t.starts_with('.') || t.starts_with('"') {
+        return true;
+    }
+    let word: String = t.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    if word.is_empty() {
+        return false;
+    }
+    const CLAUSE: &[&str] = &[
+        "WHERE", "LEFT", "RIGHT", "FULL", "INNER", "CROSS", "NATURAL", "JOIN", "ON", "USING", "GROUP", "ORDER", "LIMIT",
+        "OFFSET", "FETCH", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT", "FOR", "RETURNING", "SET",
+    ];
+    !CLAUSE.iter().any(|k| word.eq_ignore_ascii_case(k))
+}
+
 /// Points every reference to `view` at `temp`, qualifier included.
 ///
 /// Skips string literals: `WHERE relname = 'pg_class'` compares against the
@@ -994,6 +1012,14 @@ fn replace_relation(sql: &str, view: &str, temp: &str) -> String {
             };
             if before_ok && after_ok {
                 out.push_str(temp);
+                // A view read only under its schema (`information_schema.
+                // columns`) and given no alias is still named by its own name
+                // (`columns.table_name`, TypeORM's correlated subquery), which
+                // is not rewritten: the relation keeps that name as its alias.
+                if len > view.len() && needs_qualifier(view) && !aliased_after(&sql[end..]) {
+                    out.push_str(" AS ");
+                    out.push_str(view);
+                }
                 i = end;
                 continue;
             }

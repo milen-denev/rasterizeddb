@@ -926,3 +926,22 @@ async fn an_aliased_delete_after_a_row_lock() {
     assert_eq!(rows(&c, "SELECT role_id, user_id FROM ed_urm3 ORDER BY 1, 2").await, ["r1|u1", "r2|u1"]);
     assert_eq!(rows(&c, "SELECT id FROM ed_ue3").await, ["u1"]);
 }
+
+/// TypeORM's loadTables (n8n): the correlated subquery in a LEFT JOIN's ON
+/// names the outer `"information_schema"."columns"` by its bare name, the
+/// view having no alias. It was "a correlated scalar subquery … is not
+/// supported".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correlated_join_condition_naming_an_unaliased_catalog_view() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_tc (id int PRIMARY KEY, p int)").await;
+    assert_eq!(
+        rows(&c, r#"SELECT "columns".column_name, "col_attr".attnum FROM "information_schema"."columns" LEFT JOIN "pg_catalog"."pg_attribute" AS "col_attr" ON "col_attr"."attname" = "columns"."column_name" AND "col_attr"."attrelid" = ( SELECT "cls"."oid" FROM "pg_catalog"."pg_class" AS "cls" WHERE "cls"."relname" = "columns"."table_name" ) WHERE ("table_schema" = 'public' AND "table_name" = 'ed_tc') ORDER BY 2"#).await,
+        ["id|1", "p|2"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT columns.column_name FROM information_schema.columns WHERE columns.table_name = 'ed_tc' ORDER BY 1").await,
+        ["id", "p"]
+    );
+}
