@@ -3487,8 +3487,24 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyErr
                 // `name type attrs…` → TYPE, then NULL-ness and default.
                 let without_name = column.splitn(2, ' ').nth(1).unwrap_or("").to_string();
                 let (pg_type, attrs) = split_type_attrs(&without_name);
+                // MySQL converts the stored values implicitly; across text
+                // and a non-text type the engine wants the cast written
+                // (Keycloak 21.1.0: `MODIFY DECISION_STRATEGY TINYINT` over
+                // a VARCHAR was "cannot be cast automatically").
+                let old_type = database.schema_view(&table).and_then(|v| {
+                    v.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&old)).map(|f| f.db_type.clone())
+                });
+                let text = |t: &crate::core::db_type::DbType| {
+                    matches!(t, crate::core::db_type::DbType::STRING | crate::core::db_type::DbType::CHAR | crate::core::db_type::DbType::BPCHAR(_))
+                };
+                let new_text = {
+                    let l = pg_type.to_ascii_lowercase();
+                    l.starts_with("text") || l.starts_with("varchar") || l.starts_with("character") || l.starts_with("char") || l.starts_with("bpchar")
+                };
+                let crosses = old_type.as_ref().is_some_and(|t| text(t) != new_text && !matches!(t, crate::core::db_type::DbType::BYTEA));
+                let using = if crosses { format!(" USING {}::{pg_type}", ident_sql(&new)) } else { String::new() };
                 statements.push(format!(
-                    "ALTER TABLE {t} ALTER COLUMN {} TYPE {pg_type}",
+                    "ALTER TABLE {t} ALTER COLUMN {} TYPE {pg_type}{using}",
                     ident_sql(&new)
                 ));
                 if attrs.contains("NOT NULL") {

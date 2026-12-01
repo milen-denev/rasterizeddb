@@ -1674,3 +1674,19 @@ async fn mysql_string_column_compared_with_a_number() {
         .unwrap();
     assert_eq!(orphans, ["2", "x"]);
 }
+
+/// Keycloak 21.1.0: MODIFY a VARCHAR column to a number, which MySQL
+/// converts implicitly. It was "cannot be cast automatically".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_modify_converts_the_values() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_mod (id VARCHAR(36) PRIMARY KEY, decision_strategy INT, s VARCHAR(10), n INT)").await.unwrap();
+    c.execute("INSERT INTO ed_mod VALUES ('a', 1, '7', 5), ('b', NULL, '-3', 6)").await.unwrap();
+    c.execute("ALTER TABLE ed_mod MODIFY decision_strategy TINYINT").await.unwrap();
+    c.execute("ALTER TABLE ed_mod MODIFY s INT").await.unwrap();
+    c.execute("ALTER TABLE ed_mod CHANGE n n_text VARCHAR(20)").await.unwrap();
+    let rows: Vec<(String, i32, String)> = sqlx::query_as("SELECT id, s + 1, n_text FROM ed_mod ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows, [("a".to_string(), 8, "5".to_string()), ("b".to_string(), -2, "6".to_string())]);
+}
