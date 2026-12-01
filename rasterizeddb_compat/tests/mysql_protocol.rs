@@ -1610,3 +1610,24 @@ async fn mysql_update_left_join() {
         [(10, Some("u1".into()), Some(7), true), (11, Some("x".into()), Some(3), false), (12, None, None, true)]
     );
 }
+
+/// Grafana's provenance upsert: ON DUPLICATE KEY UPDATE whose conflicting
+/// unique key has `_ci` columns. It was "ON CONFLICT DO UPDATE could not
+/// tell which row conflicted".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_odku_on_a_ci_unique_key() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_pt (id BIGINT AUTO_INCREMENT PRIMARY KEY, record_key VARCHAR(190) COLLATE utf8mb4_0900_ai_ci NOT NULL, record_type VARCHAR(190) COLLATE utf8mb4_0900_ai_ci NOT NULL, org_id BIGINT NOT NULL, provenance VARCHAR(190) COLLATE utf8mb4_0900_ai_ci NOT NULL, UNIQUE KEY uq_pt (record_type, record_key, org_id))").await.unwrap();
+    let upsert = |p: &str| format!("INSERT INTO ed_pt (record_key, record_type, org_id, provenance) VALUES ('k1','alertRule',1,'{p}') ON DUPLICATE KEY UPDATE record_key=VALUES(record_key), record_type=VALUES(record_type), org_id=VALUES(org_id), provenance=VALUES(provenance)");
+    assert_eq!(c.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(upsert("api")))).await.unwrap().rows_affected(), 1);
+    // MySQL counts the update as 2 rows; here it is 1 (open).
+    c.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(upsert("file")))).await.unwrap();
+    let rows: Vec<(i64, String, String)> = sqlx::query_as("SELECT id, record_key, provenance FROM ed_pt").fetch_all(&mut c).await.unwrap();
+    assert_eq!(rows, [(1, "k1".to_string(), "file".to_string())]);
+    // The key compares without case: 'K1' is the same row.
+    c.execute("INSERT INTO ed_pt (record_key, record_type, org_id, provenance) VALUES ('K1','alertrule',1,'x') ON DUPLICATE KEY UPDATE provenance=VALUES(provenance)").await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ed_pt").fetch_one(&mut c).await.unwrap();
+    assert_eq!(n, 1);
+}

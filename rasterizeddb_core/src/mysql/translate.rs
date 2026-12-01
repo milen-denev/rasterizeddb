@@ -2364,12 +2364,21 @@ pub(crate) fn conflict_target(
     if let Some(pk) = &schema.primary_key {
         keys.push(vec![pk.clone()]);
     }
+    // A key over a `_ci` column is over its hidden companion (`__cia_name`),
+    // which no statement names: the key is named by the column itself (it
+    // was no key at all, and Grafana's provenance upsert failed "could not
+    // tell which row conflicted").
     for key in schema
         .unique_keys
         .iter()
         .filter(|k| !k.is_deleted && k.predicate.is_none())
     {
-        keys.push(key.columns.clone());
+        keys.push(
+            key.columns
+                .iter()
+                .map(|c| crate::core::rql::collation::companion_of(c).map_or_else(|| c.clone(), |(base, _)| base.to_string()))
+                .collect(),
+        );
     }
     for field in schema
         .fields
