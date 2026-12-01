@@ -2463,7 +2463,7 @@ impl Database {
         // A shard's Raft group: the write is proposed and applied by a
         // quorum before it becomes visible here (sharding-plan.md B3).
         #[cfg(feature = "sharding_raft")]
-        if crate::core::shard::capture::active() {
+        if crate::core::shard::capture::active() && !crate::core::shard::certified::enabled() {
             use crate::core::mvcc::TxOutcome;
             let members: Vec<(crate::core::mvcc::TxId, bool)> = self
                 .transactions
@@ -2476,10 +2476,65 @@ impl Database {
         // A ledger table's chain entry, ahead of the commit and of the
         // replication record: on failure nothing has been committed.
         self.ledger_prepare(tx)?;
+        // Certified multi-primary (docs/certified-replication.md): proposed
+        // after the ledger's rows, which travel in the entry, and certified
+        // by every node; a pass commits here, a failure is 40001. Nothing
+        // after it may fail: every other node applies a passed entry.
+        #[cfg(feature = "sharding_raft")]
+        let certified = self.certify_commit(tx)?;
         // The replication record, ahead of the commit: on failure nothing
         // has been committed, and the caller aborts.
         self.prepare_replication(tx, &mut family)?;
-        Ok(self.commit_family(tx, family))
+        let committed = self.commit_family(tx, family);
+        #[cfg(feature = "sharding_raft")]
+        if let Some(index) = certified {
+            crate::core::shard::certified::own_settled(index);
+        }
+        Ok(committed)
+    }
+
+    /// Certified replication: whether `tx`'s transaction was doomed by a
+    /// foreign write to its rows (already aborted; its COMMIT must fail with
+    /// 40001 whichever path it takes, the read-only one included).
+    pub fn certified_doomed(&self, tx: crate::core::mvcc::TxId) -> bool {
+        #[cfg(feature = "sharding_raft")]
+        {
+            crate::core::shard::certified::enabled()
+                && crate::core::shard::certified::is_doomed(self.id, self.transactions.top_level(tx))
+        }
+        #[cfg(not(feature = "sharding_raft"))]
+        {
+            let _ = tx;
+            false
+        }
+    }
+
+    /// Certified replication's half of the commit: `Some(index)` when an
+    /// entry passed and this commit must settle it.
+    #[cfg(feature = "sharding_raft")]
+    fn certify_commit(&self, tx: crate::core::mvcc::TxId) -> std::io::Result<Option<u64>> {
+        use crate::core::shard::{certified, raft_apply};
+        if !certified::enabled() {
+            return Ok(None);
+        }
+        let Some((group, node)) = raft_apply::group() else {
+            return Ok(None);
+        };
+        let members: Vec<(crate::core::mvcc::TxId, bool)> = self
+            .transactions
+            .family_of(tx)
+            .into_iter()
+            .map(|id| (id, self.transactions.outcome(id) != crate::core::mvcc::TxOutcome::Aborted))
+            .collect();
+        // Nothing more is written into `tx` here: a statement run inside a
+        // commit in progress waited on that commit for ever. A restart tells
+        // this node's own entries apart by their transaction's outcome
+        // (`ShardMachine::apply_command`).
+        let index = certified::propose_commit(self, group, node, &members, tx)?;
+        if let Some(index) = index {
+            log::debug!("certified: tx {tx} passed as entry {index}; committing");
+        }
+        Ok(index)
     }
 
     /// Where this database's ledger lives, as the ledger hooks key it: its

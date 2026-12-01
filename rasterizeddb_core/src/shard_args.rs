@@ -69,6 +69,19 @@ pub struct ShardArgs {
     #[arg(long = "raft-peer", value_name = "ID=ADDR")]
     pub raft_peer: Vec<String>,
 
+    /// What the Raft group is for: `leader` (a shard's group: only the
+    /// leader serves; the default) or `certified` (multi-primary: every
+    /// member takes writes, and overlapping concurrent ones fail with 40001;
+    /// docs/certified-replication.md). `certified` needs no `--role shard`.
+    #[arg(long = "raft-mode", value_name = "leader|certified", default_value = "leader")]
+    pub raft_mode: String,
+
+    /// Certified mode: how many classes sequences are cut into, one per node
+    /// at most (each node hands out every `N`th value). At least the number
+    /// of members, and fixed for the life of the cluster.
+    #[arg(long = "raft-seq-stride", value_name = "N", default_value_t = 16)]
+    pub raft_seq_stride: u64,
+
     /// A gateway certificate's SHA-256 fingerprint; repeatable.
     #[arg(long = "gateway-pin", value_name = "SHA256")]
     pub gateway_pin: Vec<String>,
@@ -165,8 +178,20 @@ impl ShardArgs {
         if id == 0 {
             return Err("--raft-id must not be 0".to_string());
         }
-        if self.role.as_deref() != Some("shard") {
-            return Err("--raft-id needs --role shard".to_string());
+        let certified = match self.raft_mode.as_str() {
+            "leader" => false,
+            "certified" => true,
+            other => return Err(format!("--raft-mode {other}: write leader or certified")),
+        };
+        if !certified && self.role.as_deref() != Some("shard") {
+            return Err("--raft-id needs --role shard (or --raft-mode certified)".to_string());
+        }
+        if certified && (self.raft_seq_stride as usize) < self.raft_peer.len() + 1 {
+            return Err(format!(
+                "--raft-seq-stride {} is smaller than the {} members: two would share sequence values",
+                self.raft_seq_stride,
+                self.raft_peer.len() + 1
+            ));
         }
         let listen = self.raft_listen.as_deref().ok_or("--raft-id needs --raft-listen")?;
         let (addr, port) = listen

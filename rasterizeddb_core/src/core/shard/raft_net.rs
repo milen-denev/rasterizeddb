@@ -57,6 +57,9 @@ impl RastcpTransport {
     }
 }
 
+/// How long one message may take to reach a peer.
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// The transport handed to the group: sends never block the group's loop.
 pub struct Sender(pub Arc<RastcpTransport>);
 
@@ -65,13 +68,17 @@ impl Transport for Sender {
         let t = self.0.clone();
         tokio::spawn(async move {
             let bytes = encode_message(&message);
-            match t.client(to).await {
-                Ok(c) => {
-                    if c.send(&bytes).await.is_err() {
-                        t.clients.lock().unwrap().remove(&to);
-                    }
-                }
-                Err(e) => log::debug!("raft: no client for peer {to}: {e}"),
+            // Bounded: a peer that never answers must not hold a send (and
+            // its cached client) for ever; the next send dials again.
+            let sent = tokio::time::timeout(SEND_TIMEOUT, async {
+                let c = t.client(to).await?;
+                c.send(&bytes).await.map(|_| ()).map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|_| Err("timed out".to_string()));
+            if let Err(e) = sent {
+                t.clients.lock().unwrap().remove(&to);
+                log::debug!("raft: a message to peer {to} was not delivered: {e}");
             }
         });
     }

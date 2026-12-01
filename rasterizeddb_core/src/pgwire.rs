@@ -3059,7 +3059,8 @@ where
                 // first statement of a batch cut off after it.
                 if state.transaction.is_none()
                     && !state.error_in_batch
-                    && matches!(read_ahead(stream, &mut pending).await?, Some(b'E') | None)
+                    && (portal_sql(state, &payload).is_some_and(|sql| certified_ddl(&sql))
+                        || matches!(read_ahead(stream, &mut pending).await?, Some(b'E') | None))
                     && portal_sql(state, &payload).is_some_and(|sql| opens_an_implicit_block(&sql))
                 {
                     open_implicit_block(database, state);
@@ -12962,7 +12963,7 @@ where
     // statement failed kept its first two. A string holding transaction
     // control, or a statement that refuses a block, runs statement by
     // statement as before (`opens_an_implicit_block`).
-    if statements.len() > 1
+    if (statements.len() > 1 || statements.first().is_some_and(|stmt| certified_ddl(stmt)))
         && state.transaction.is_none()
         && statements.iter().all(|stmt| opens_an_implicit_block(stmt))
     {
@@ -13152,6 +13153,22 @@ fn open_block(
     });
 }
 
+/// Whether `sql` is a schema change that runs in an implicit block of its
+/// own under certified replication: its commit can fail certification (or
+/// find no leader), and only a block undoes a schema change that does not
+/// commit (`block_ddl`). Autocommitted, it stayed on this node alone.
+fn certified_ddl(sql: &str) -> bool {
+    #[cfg(feature = "sharding_raft")]
+    {
+        crate::core::shard::certified::enabled() && crate::core::shard::capture::is_ddl(sql)
+    }
+    #[cfg(not(feature = "sharding_raft"))]
+    {
+        let _ = sql;
+        false
+    }
+}
+
 /// Opens the implicit block a batch's statements share (see
 /// `SessionTransaction::implicit`), with the session's characteristics.
 fn open_implicit_block(database: &Arc<Database>, state: &mut SessionState) {
@@ -13237,6 +13254,17 @@ async fn commit_block_inner(
     // without touching the disk at all. This is the runtime answer, not the
     // `READ ONLY` the session may have declared — a block that declared
     // nothing and wrote nothing gets the same saving.
+    // Certified replication doomed it (a foreign write to its rows): it is
+    // aborted already, and its COMMIT fails, written or not.
+    if database.certified_doomed(t.id) {
+        database.block_ddl_abort(t.id).await;
+        database.abort_transaction(t.id);
+        t.owner.release();
+        return Err((
+            "40001",
+            "could not serialize access: a transaction committed on another node wrote the same rows; retry".to_string(),
+        ));
+    }
     let wrote = database.transactions.wrote_family(t.id);
 
     if !wrote {

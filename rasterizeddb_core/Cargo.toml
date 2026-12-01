@@ -200,7 +200,7 @@ name = "kv_table_bench"
 required-features = ["kv_storage"]
 
 [features]
-default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http"]
+default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified"]
 enable_long_row = []
 
 # Liveness, readiness and Prometheus metrics over HTTP (src/ops_http.rs) for
@@ -230,6 +230,9 @@ fips = ["dep:aws-lc-rs", "aws-lc-rs/fips", "rustls/fips"]
 # replicated group with automatic failover. Off until phase 3 meets its
 # gate (the deterministic simulation and the power-loss harness).
 sharding_raft = ["sharding", "dep:rasterizeddb_raft"]
+# Certified multi-primary replication over Raft (docs/certified-replication.md):
+# dormant until --raft-mode certified.
+replication_certified = ["sharding_raft"]
 
 # Two-phase commit across shards (sharding-plan.md B5): PREPARE TRANSACTION /
 # COMMIT PREPARED / ROLLBACK PREPARED, status code 0b11 kept across restarts,
