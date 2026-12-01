@@ -3064,8 +3064,10 @@ where
                         // A multi-action ALTER TABLE is one statement: all of
                         // its actions or none, even alone. Certified DDL runs
                         // in a block even alone.
-                        ((batch || certified_ddl(&sql)) && opens_an_implicit_block(&sql))
-                            || crate::core::sql_scan::is_multi_action_alter(&sql)
+                        // Never one a block refuses (a partition restructure's
+                        // `FOR (…), FOR (…)` is commas, not actions).
+                        opens_an_implicit_block(&sql)
+                            && (batch || certified_ddl(&sql) || crate::core::sql_scan::is_multi_action_alter(&sql))
                     })
                 {
                     open_implicit_block(database, state);
@@ -13045,9 +13047,12 @@ where
     // A multi-action ALTER TABLE alone too: one statement, all of its
     // actions or none. Run action by action, a failure left the earlier ones
     // applied (a column dropped, its data gone, under an error).
-    if (((statements.len() > 1 || statements.first().is_some_and(|stmt| certified_ddl(stmt)))
-        && statements.iter().all(|stmt| opens_an_implicit_block(stmt)))
+    // Never one a block refuses: a partition restructure's `FOR (…), FOR (…)`
+    // is commas, not actions.
+    if (statements.len() > 1
+        || statements.first().is_some_and(|stmt| certified_ddl(stmt))
         || (statements.len() == 1 && crate::core::sql_scan::is_multi_action_alter(&statements[0])))
+        && statements.iter().all(|stmt| opens_an_implicit_block(stmt))
         && state.transaction.is_none()
     {
         open_implicit_block(database, state);
