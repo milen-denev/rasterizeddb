@@ -246,9 +246,12 @@ async fn exec(db: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Vec<u8>
 
 /// The highest index applied to `db` (0 for none); makes the table.
 async fn applied_of(db: &Arc<Database>) -> Result<u64, String> {
+    // IF NOT EXISTS, and read back either way: at a restart the table can be
+    // there before `has_table` says so, and a plain CREATE halted the
+    // replica on "Table already exists" (`leader-failover`), while taking
+    // "made it" for "nothing applied" would apply every entry again.
     if !db.has_table(APPLIED_TABLE) {
-        exec(db, &format!("CREATE TABLE {APPLIED_TABLE} (idx BIGINT NOT NULL)"), None).await?;
-        return Ok(0);
+        exec(db, &format!("CREATE TABLE IF NOT EXISTS {APPLIED_TABLE} (idx BIGINT NOT NULL)"), None).await?;
     }
     let out = exec(db, &format!("SELECT MAX(idx) FROM {APPLIED_TABLE}"), None).await?;
     let rows = crate::core::row::row::vec_into_rows(&out[1..]).map_err(|e| e.to_string())?;
@@ -350,11 +353,18 @@ impl ShardMachine {
         if let Some(cert) = &c.cert {
             let verdict = self.certifier.certify(index, cert);
             log::debug!(
-                "certified: entry {index} from {}/{} of {}: {verdict:?} ({} op(s))",
+                "certified: entry {index} from {}/{} of {}: {verdict:?} ({} op(s)), snapshot {}, applied here {}, visible {}{}",
                 c.origin_node,
                 c.origin_tx,
                 c.database,
-                c.ops.len()
+                c.ops.len(),
+                cert.snapshot,
+                super::certified::applied(),
+                super::certified::visible_through(),
+                match c.ops.first() {
+                    Some(Op::Update { new, .. }) => format!(", new image {:?}", new.iter().map(|(_, _, b)| b.clone()).collect::<Vec<_>>()),
+                    _ => String::new(),
+                }
             );
             // Ours, and its commit path still waiting: it takes the verdict
             // (and on a pass commits the rows it holds).
@@ -376,6 +386,14 @@ impl ShardMachine {
             Some(n) => *n,
             None => applied_of(&db).await?,
         };
+        log::debug!(
+            "raft apply: entry {index} of {} from {}/{} ({} op(s){}), applied through {done}",
+            c.database,
+            c.origin_node,
+            c.origin_tx,
+            c.ops.len(),
+            if c.ops.iter().any(|op| matches!(op, Op::Ddl { .. })) { ", schema" } else { "" }
+        );
         if index <= done {
             self.applied.insert(c.database.clone(), done);
             return Ok(());
@@ -444,12 +462,28 @@ impl ShardMachine {
                     }
                 }
                 exec(&db, &format!("INSERT INTO {APPLIED_TABLE} (idx) VALUES ({index})"), Some(tx)).await?;
-                // No sync of its own: the entry is durable in the Raft log
-                // already, and the applied index commits with the rows, so a
-                // crash before the next sync loses an apply that replays.
-                // A sync per entry capped the serial apply, and with it every
-                // commit, at a few dozen a second.
-                db.commit_written_transaction(tx).map(|_| ()).map_err(|e| e.to_string())
+                // Rows only: no sync of its own. The entry is durable in the
+                // Raft log already and the applied index commits with the
+                // rows, so a crash before the next sync loses both, and the
+                // entry replays. A sync per entry capped the serial apply, and
+                // with it every commit, at a few dozen a second.
+                //
+                // A schema change is different: it makes itself durable as it
+                // runs, so its applied index must be too. Unsynced, a crash
+                // kept the table and lost the index, the replay ran the
+                // CREATE again and the replica halted on "already exists"
+                // (`leader-failover`, tools/certified/cluster_test.py).
+                db.commit_written_transaction(tx).map_err(|e| e.to_string())?;
+                // The outcome record into the log, as the autocommit path
+                // writes it (`flush_deferred`): without it the commit lived
+                // only in memory, a SIGKILL took it, and every row and applied
+                // index of the entry read as aborted at the restart, while a
+                // schema change it made had reached the disk on its own.
+                db.transactions.flush_deferred().map_err(|e| e.to_string())?;
+                if c.ops.iter().any(|op| matches!(op, Op::Ddl { .. })) {
+                    db.sync_own_location().map_err(|e| e.to_string())?;
+                }
+                Ok::<(), String>(())
             }
             .await;
             APPLYING.remove(&(db.id, tx));

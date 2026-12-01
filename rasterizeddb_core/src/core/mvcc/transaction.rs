@@ -325,6 +325,11 @@ impl Snapshot {
 #[derive(Debug)]
 pub struct TransactionManager {
     inner: RwLock<Inner>,
+    /// Certified replication: the replication index this node had made
+    /// visible when each running transaction began, which is before any
+    /// snapshot it reads with (docs/certified-replication.md §4). Empty
+    /// unless certified mode is on.
+    cert_points: parking_lot::Mutex<std::collections::HashMap<TxId, u64>>,
     /// Read without the lock by callers that only need a bound, e.g. deciding
     /// whether a version predates every possible snapshot.
     ///
@@ -742,6 +747,7 @@ impl TransactionManager {
         let wrote_prepared: BTreeSet<TxId> = BTreeSet::new();
 
         TransactionManager {
+            cert_points: parking_lot::Mutex::new(std::collections::HashMap::new()),
             inner: RwLock::new(Inner {
                 next_id,
                 running,
@@ -1128,6 +1134,7 @@ impl TransactionManager {
     /// Their *outcomes* need no record: a sub-transaction resolves through its
     /// parent, whose outcome was just written.
     fn retire_family(&self, tx: TxId) {
+        self.cert_points_forget(tx);
         let mut inner = self.inner.write();
         // The usual transaction opened no savepoint: its family is itself,
         // with no sub-transaction outcome to write down. Retired here without
@@ -1385,6 +1392,15 @@ impl TransactionManager {
         }
         self.next_id.store(inner.next_id, Ordering::Release);
         self.status.record(id, TxOutcome::InProgress);
+        // Noted at the begin, before any snapshot the transaction reads
+        // with: a block's snapshot is taken at BEGIN, and a point noted at a
+        // later statement (or at the first write) claimed entries its reads
+        // did not include, and two nodes committed the same increment.
+        // A statement's lock owner holds no snapshot and writes nothing.
+        #[cfg(feature = "sharding_raft")]
+        if !owner_only && crate::core::shard::certified::enabled() {
+            self.cert_points.lock().insert(id, crate::core::shard::certified::visible_through());
+        }
         (id, early)
     }
 
@@ -1618,6 +1634,22 @@ impl TransactionManager {
             self.settle_now();
         }
         self.settling.store(false, Ordering::Release);
+    }
+
+    /// Certified replication: the index `tx` began at ([`Self::cert_points`]).
+    pub fn cert_point(&self, tx: TxId) -> Option<u64> {
+        let points = self.cert_points.lock();
+        if points.is_empty() {
+            return None;
+        }
+        points.get(&tx).copied()
+    }
+
+    fn cert_points_forget(&self, tx: TxId) {
+        let mut points = self.cert_points.lock();
+        if !points.is_empty() {
+            points.remove(&tx);
+        }
     }
 
     /// How `tx` ended.

@@ -2496,15 +2496,23 @@ impl Database {
     /// Certified replication: whether `tx`'s transaction was doomed by a
     /// foreign write to its rows (already aborted; its COMMIT must fail with
     /// 40001 whichever path it takes, the read-only one included).
+    ///
+    /// Also true for any transaction already aborted underneath its
+    /// session, whatever aborted it: a COMMIT of one must fail, never report
+    /// success for writes the abort discarded.
     pub fn certified_doomed(&self, tx: crate::core::mvcc::TxId) -> bool {
+        let root = self.transactions.top_level(tx);
+        if self.transactions.outcome(root) == crate::core::mvcc::TxOutcome::Aborted {
+            #[cfg(feature = "sharding_raft")]
+            crate::core::shard::certified::take_doom(self.id, root);
+            return true;
+        }
         #[cfg(feature = "sharding_raft")]
         {
-            crate::core::shard::certified::enabled()
-                && crate::core::shard::certified::is_doomed(self.id, self.transactions.top_level(tx))
+            crate::core::shard::certified::enabled() && crate::core::shard::certified::take_doom(self.id, root)
         }
         #[cfg(not(feature = "sharding_raft"))]
         {
-            let _ = tx;
             false
         }
     }

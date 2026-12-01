@@ -139,14 +139,30 @@ pub fn note_first(db: u64, tx: TxId) {
     FIRST.entry((db, tx)).or_insert_with(visible_through);
 }
 
-fn snapshot_of(db: u64, members: &[(TxId, bool)]) -> Option<u64> {
-    members.iter().filter_map(|(tx, _)| FIRST.remove(&(db, *tx)).map(|(_, s)| s)).min()
+/// The earliest point any member of the family noted: its begin
+/// (`TransactionManager::cert_point`), or its first capture.
+fn snapshot_of(database: &Database, members: &[(TxId, bool)]) -> Option<u64> {
+    members
+        .iter()
+        .flat_map(|(tx, _)| {
+            [FIRST.remove(&(database.id, *tx)).map(|(_, s)| s), database.transactions.cert_point(*tx)]
+        })
+        .flatten()
+        .min()
 }
 
-/// Forgets what was noted for an aborted transaction.
+/// Forgets what was noted for an aborted transaction. Not its doom: that
+/// is consumed by the commit check that refuses it ([`take_doom`]); cleared
+/// by the doom's own abort, it left a window in which the session's COMMIT
+/// saw no doom and reported success for writes the abort had discarded.
 pub fn forget(db: u64, tx: TxId) {
     FIRST.remove(&(db, tx));
-    DOOMED.remove(&(db, tx));
+}
+
+/// Whether `tx` was doomed, forgetting it: what a commit that refuses it
+/// calls.
+pub fn take_doom(db: u64, tx: TxId) -> bool {
+    !DOOMED.is_empty() && DOOMED.remove(&(db, tx)).is_some()
 }
 
 /// Whether `tx` was doomed by a foreign entry.
@@ -236,11 +252,11 @@ pub fn doom_conflicting(db: &Database, keys: &[Key], tables: Option<&[&str]>) {
         }
         DOOMS.fetch_add(1, Ordering::Relaxed);
         log::info!("certified replication: transaction {root} of {} conflicts with a committed foreign write; aborted", db.name);
-        // The abort first (it forgets what was noted for the transaction),
-        // then the mark its session's commit finds; that session's own
-        // ROLLBACK or failed COMMIT clears it.
-        db.abort_transaction(root);
+        // The mark first, then the abort: a COMMIT arriving in between finds
+        // the mark (it used to find neither, after the abort had cleared the
+        // transaction's "wrote" mark, and reported success).
         DOOMED.insert((db.id, root));
+        db.abort_transaction(root);
         // The abort cleared its "wrote" mark, and a COMMIT of a transaction
         // that wrote nothing takes the read-only path, which certifies
         // nothing: the client was told its discarded writes committed.
@@ -259,8 +275,8 @@ pub fn doom_transaction(db: &Database, tx: TxId) {
     }
     DOOMS.fetch_add(1, Ordering::Relaxed);
     log::info!("certified replication: transaction {root} of {} holds a row a committed foreign write needs; aborted", db.name);
-    db.abort_transaction(root);
     DOOMED.insert((db.id, root));
+    db.abort_transaction(root);
     db.transactions.mark_wrote(root);
 }
 
@@ -278,16 +294,19 @@ pub fn propose_commit(
     members: &[(TxId, bool)],
     tx: TxId,
 ) -> std::io::Result<Option<u64>> {
-    if is_doomed(database.id, database.transactions.top_level(tx)) {
+    if take_doom(database.id, database.transactions.top_level(tx)) {
         return Err(doom_error());
     }
     let ops = super::capture::take_family(database.id, members);
-    let snapshot = snapshot_of(database.id, members);
+    let snapshot = snapshot_of(database, members);
     if ops.is_empty() {
         return Ok(None);
     }
     let keys = certify::write_set(&database.name, &ops, |t| table_keys(database, t)).map_err(std::io::Error::other)?;
-    let cert = Cert { snapshot: snapshot.unwrap_or_else(visible_through), keys };
+    // No point noted at all (none is expected): 0, which fails any overlap
+    // safely, never "now", which passed a write against entries its reads
+    // had not seen.
+    let cert = Cert { snapshot: snapshot.unwrap_or(0), keys };
     let command = super::capture::Command { origin_node: node, origin_tx: tx, database: database.name.clone(), ops, cert: Some(cert) };
     let key = (database.name.clone(), tx);
     ORIGINS.insert(
