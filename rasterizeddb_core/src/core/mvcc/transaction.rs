@@ -698,13 +698,21 @@ impl TransactionManager {
         // ids (plus read-only ids whose outcome was never flushed), recorded a
         // byte at a time, and made durable here once rather than left to ride
         // on the first commit.
-        if reservation.is_durable() && next_id > recorded {
-            status.record_unfinished_as_aborted(recorded, next_id);
+        // From the first unsettled id, not from the highest recorded one: a
+        // transaction in flight when the previous run crashed, with later
+        // ones committing past it, sits below that and stayed "in progress"
+        // for good. Unique checks read its rows as a live writer's (every
+        // later write of the value replayed on 40001 without end), waits
+        // waited on it, and vacuum never took them. Prepared two-phase
+        // transactions have a code of their own and are left alone.
+        let from = status.settled_below().max(FIRST_TX);
+        if reservation.is_durable() && next_id > from {
+            status.record_unfinished_as_aborted(from, next_id);
             if let Err(e) = status.flush() {
                 // Liveness only, as above: the next flush writes them.
                 log::warn!(
                     "Could not record ids {}..{} of the previous run as aborted: {}",
-                    recorded,
+                    from,
                     next_id,
                     e
                 );
@@ -2467,6 +2475,47 @@ mod savepoint_durability {
     /// ended, then after a restart `outcome(sub)` finds no record and reports
     /// not-committed — so every row written inside a savepoint of a committed
     /// transaction silently disappears.
+    /// A transaction in flight when the process died, with a later one
+    /// committed past it, reads as aborted after the restart (not "in
+    /// progress" for good, which made its unique values look like a live
+    /// writer's: every later write of one retried on 40001 without end), and
+    /// is not running.
+    #[test]
+    fn a_transaction_in_flight_at_a_crash_reads_aborted_after_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("status");
+        let (dead, done) = {
+            let m = TransactionManager::new(StatusLog::open(&path).expect("open"));
+            let dead = m.begin();
+            m.mark_wrote(dead);
+            let done = m.begin();
+            m.mark_wrote(done);
+            m.commit(done);
+            m.flush().expect("flush");
+            assert_eq!(m.outcome(dead), TxOutcome::InProgress);
+            // The process dies here: `dead` never ends.
+            (dead, done)
+        };
+        let m = TransactionManager::new(StatusLog::open(&path).expect("reopen"));
+        assert_eq!(m.outcome(done), TxOutcome::Committed);
+        assert_eq!(m.outcome(dead), TxOutcome::Aborted, "a crashed transaction stayed in progress");
+        assert!(!m.unfinished(dead), "a wait would wait for a transaction that no longer exists");
+        // And the same after a second restart.
+        drop(m);
+        let m = TransactionManager::new(StatusLog::open(&path).expect("reopen again"));
+        assert_eq!(m.outcome(dead), TxOutcome::Aborted);
+    }
+
+    /// An aborted transaction is never recorded as committed afterwards.
+    #[test]
+    fn an_aborted_transaction_does_not_commit() {
+        let m = TransactionManager::new(StatusLog::in_memory());
+        let tx = m.begin();
+        m.abort(tx);
+        m.commit(tx);
+        assert_eq!(m.outcome(tx), TxOutcome::Aborted);
+    }
+
     #[test]
     fn a_savepoints_outcome_survives_a_restart() {
         let dir = tempfile::tempdir().expect("tempdir");
