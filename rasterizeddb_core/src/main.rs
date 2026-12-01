@@ -3123,6 +3123,7 @@ mod args_tests {
         parse(&[]).expect("a plain start");
         parse(&["--profile", "mission-critical", "--data-checksums", "on"]).expect("a profile");
         assert!(parse(&["--list-profiles", "--json"]).unwrap().list_profiles_json);
+        #[cfg(feature = "pg_import")]
         assert_eq!(parse(&["--pg-import-json", "text"]).unwrap().pg_import.json, "text");
         <Args as clap::CommandFactory>::command().debug_assert();
     }
