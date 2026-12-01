@@ -3729,6 +3729,72 @@ pub(crate) fn computed_reg_casts(sql: &str) -> Option<String> {
     changed.then_some(text)
 }
 
+/// An ORDER BY term naming a select item that is a constant — by its alias
+/// or its position (`'keycloak' AS TABLE_CATALOG … ORDER BY TABLE_CATALOG,
+/// TABLE_SCHEM`, mssql-jdbc's getSchemas) — sorts nothing, and is dropped.
+/// It was "ORDER BY 'table_catalog' cannot be sorted here". The outermost
+/// SELECT only, without UNION. `None` when nothing changed.
+pub(crate) fn constant_order_terms(sql: &str) -> Option<String> {
+    use crate::core::rql::join::{find_keyword, split_top_level_commas};
+    let t = sql.trim_start();
+    if !t.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+        return None;
+    }
+    if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|k| find_keyword(sql, k, 0).is_some()) {
+        return None;
+    }
+    let order_at = find_keyword(sql, "ORDER", 0)?;
+    let by_at = find_keyword(sql, "BY", order_at)?;
+    let terms_start = by_at + 2;
+    let terms_end = ["LIMIT", "OFFSET", "FETCH", "FOR"].iter().filter_map(|k| find_keyword(sql, k, terms_start)).min().unwrap_or(sql.len());
+    let list_start = sql.len() - t.len() + 6;
+    let list_end = find_keyword(sql, "FROM", list_start).unwrap_or(order_at);
+    let items = split_top_level_commas(&sql[list_start..list_end]);
+    let constant = |e: &str| {
+        let e = e.trim();
+        let string = e.starts_with('\'') && e.ends_with('\'') && e.len() >= 2 && !e[1..e.len() - 1].replace("''", "").contains('\'');
+        let number = !e.is_empty() && e.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-');
+        string || number || e.eq_ignore_ascii_case("NULL")
+    };
+    // Each item's alias and whether its expression is a constant.
+    let described: Vec<(Option<String>, bool)> = items
+        .iter()
+        .map(|item| {
+            let item = item.trim();
+            match find_keyword(item, "AS", 0) {
+                Some(at) => (Some(item[at + 2..].trim().trim_matches('"').to_ascii_lowercase()), constant(&item[..at])),
+                None => (None, constant(item)),
+            }
+        })
+        .collect();
+    if !described.iter().any(|(_, c)| *c) {
+        return None;
+    }
+    let terms = split_top_level_commas(&sql[terms_start..terms_end]);
+    let mut kept = Vec::new();
+    let mut dropped = false;
+    for term in &terms {
+        let key = term.split_whitespace().next().unwrap_or("").trim_matches('"').to_ascii_lowercase();
+        let by_position = key.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|k| described.get(k));
+        let by_alias = described.iter().find(|(a, _)| a.as_deref() == Some(key.as_str()));
+        if by_position.or(by_alias).is_some_and(|(_, c)| *c) {
+            dropped = true;
+            continue;
+        }
+        // A position past a dropped one still names the same item.
+        kept.push(term.trim().to_string());
+    }
+    if !dropped {
+        return None;
+    }
+    let tail = &sql[terms_end..];
+    Some(if kept.is_empty() {
+        format!("{}{}", sql[..order_at].trim_end(), if tail.is_empty() { String::new() } else { format!(" {}", tail.trim_start()) })
+    } else {
+        format!("{}{} {}", &sql[..terms_start], format!(" {}", kept.join(", ")), tail.trim_start()).trim_end().to_string()
+    })
+}
+
 /// A select item's alias written without `AS` after an expression that ends
 /// in `)`, `]`, a number or a string (`v + 1 n`, `v > 0 applied`, `count(*)
 /// total`), as `… AS n`: PostgreSQL's bare label. Read as part of the
@@ -4740,6 +4806,18 @@ mod tests {
         assert!(reads_outer_labels("SELECT id FROM ua3 WHERE ua3.user_id = u.id ORDER BY ua3.created DESC LIMIT 1"));
         assert!(!reads_outer_labels("SELECT oid FROM pg_class WHERE relname = 'pg_class'"));
         assert!(!reads_outer_labels("SELECT c.oid FROM pg_catalog.pg_class c WHERE c.relname = 'x'"));
+    }
+
+    #[test]
+    fn a_constant_order_term_is_dropped() {
+        use super::constant_order_terms;
+        assert_eq!(
+            constant_order_terms("SELECT s.name AS TABLE_SCHEM, 'kc' AS TABLE_CATALOG FROM s ORDER BY TABLE_CATALOG, TABLE_SCHEM").as_deref(),
+            Some("SELECT s.name AS TABLE_SCHEM, 'kc' AS TABLE_CATALOG FROM s ORDER BY TABLE_SCHEM")
+        );
+        assert_eq!(constant_order_terms("SELECT 'after' AS step, v FROM t ORDER BY 1, 2").as_deref(), Some("SELECT 'after' AS step, v FROM t ORDER BY 2"));
+        assert_eq!(constant_order_terms("SELECT 'x' AS c FROM t ORDER BY c LIMIT 3").as_deref(), Some("SELECT 'x' AS c FROM t LIMIT 3"));
+        assert_eq!(constant_order_terms("SELECT a, b FROM t ORDER BY 1"), None);
     }
 
     #[test]

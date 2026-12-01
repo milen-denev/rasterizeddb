@@ -5621,6 +5621,7 @@ pub(crate) async fn describe_query(
         crate::core::sql_scan::keyword_spellings,
         crate::core::sql_scan::computed_reg_casts,
         crate::core::sql_scan::bare_select_aliases,
+        crate::core::sql_scan::constant_order_terms,
         crate::core::sql_scan::expand_array_calls,
         crate::core::sql_scan::vector_subscripts,
         crate::core::sql_scan::vector_outputs,
@@ -9270,6 +9271,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // `v > 0 applied`: a bare alias after an expression (`sql_scan::bare_select_aliases`).
     if let Some(text) = crate::core::sql_scan::bare_select_aliases(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `ORDER BY <a constant item>` sorts nothing (`sql_scan::constant_order_terms`).
+    if let Some(text) = crate::core::sql_scan::constant_order_terms(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `(information_schema._pg_expandarray(a)).n` (`sql_scan::expand_array_calls`).

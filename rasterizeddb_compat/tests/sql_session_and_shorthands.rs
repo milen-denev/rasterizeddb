@@ -1089,3 +1089,14 @@ async fn extract_epoch_from_now_minus_a_column() {
     assert_eq!(rows(&c, "select id from ex order by extract(epoch from now() - ts) desc").await, ["2", "1"]);
     assert_eq!(rows(&c, "SELECT * FROM now()").await.len(), 1);
 }
+
+/// ORDER BY a constant select item, by alias or position (mssql-jdbc's
+/// getSchemas, Keycloak on SQL Server): it sorts nothing. It was "ORDER BY
+/// 'step' cannot be sorted here".
+#[tokio::test(flavor = "multi_thread")]
+async fn order_by_a_constant_item() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    assert_eq!(rows(&c, "SELECT 'after' AS step, v FROM (VALUES (2), (1)) t(v) ORDER BY 1, 2").await, ["after|1", "after|2"]);
+    assert_eq!(rows(&c, "SELECT 'x' AS c, v FROM (VALUES (2), (1)) t(v) ORDER BY c, v DESC").await, ["x|2", "x|1"]);
+}
