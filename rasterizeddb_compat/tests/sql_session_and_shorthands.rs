@@ -1150,3 +1150,30 @@ async fn a_quoted_outer_column_in_a_correlated_subquery() {
     rows(&c, r#"UPDATE ed_usr SET "roleSlug" = 'global:member' WHERE NOT EXISTS (SELECT 1 FROM ed_role WHERE "slug" = "roleSlug")"#).await;
     assert_eq!(rows(&c, r#"SELECT id, "roleSlug" FROM ed_usr ORDER BY id"#).await, ["1|global:owner", "2|global:member", "3|global:member"]);
 }
+
+/// Partial and expression indexes, accepted without being built, are listed
+/// and their names taken (Keycloak's index checker, TypeORM's dropIndex).
+/// They were invisible, and a second CREATE of the name succeeded.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_and_expression_indexes_are_listed() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_bj (id int PRIMARY KEY, status varchar(20), t int, name text, value text)").await;
+    rows(&c, "CREATE INDEX ed_p1 ON ed_bj (t) WHERE status = 'running'").await;
+    rows(&c, "CREATE INDEX ed_ex_sub ON ed_bj (name, substr(value, 1, 255))").await;
+    let e = c.simple_query("CREATE INDEX ed_p1 ON ed_bj (t) WHERE status = 'running'").await.expect_err("taken");
+    assert_eq!(e.code().map(|s| s.code()), Some("42P07"));
+    rows(&c, "CREATE INDEX IF NOT EXISTS ed_p1 ON ed_bj (t) WHERE status = 'running'").await;
+    assert_eq!(
+        rows(&c, "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'ed_bj' ORDER BY 1").await,
+        [
+            "ed_bj_pkey|CREATE UNIQUE INDEX ed_bj_pkey ON public.ed_bj USING btree (id)",
+            "ed_ex_sub|CREATE INDEX ed_ex_sub ON public.ed_bj USING btree (name, substr(value, 1, 255))",
+            "ed_p1|CREATE INDEX ed_p1 ON public.ed_bj USING btree (t) WHERE (status = 'running')",
+        ]
+    );
+    assert_eq!(rows(&c, "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'ed_p1' AND i.indpred IS NOT NULL").await, ["1"]);
+    rows(&c, "DROP INDEX ed_p1").await;
+    rows(&c, "DROP INDEX IF EXISTS ed_ex_sub").await;
+    assert_eq!(rows(&c, "SELECT indexname FROM pg_indexes WHERE tablename = 'ed_bj'").await, ["ed_bj_pkey"]);
+}

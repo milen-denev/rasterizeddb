@@ -1899,6 +1899,13 @@ async fn build(
         // already exists.
         "pg_indexes" => {
             let mut rows = Vec::new();
+            // Partial and expression indexes accepted without being built
+            // (`declared_indexes`), each listed under its table.
+            let declared = Box::pin(crate::core::rql::declared_indexes::load(
+                database,
+                (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx),
+            ))
+            .await;
             for name in &tables {
                 let Some(relation) = database.relation(name) else {
                     continue;
@@ -2021,6 +2028,19 @@ async fn build(
                             name,
                             column_name(g.column).unwrap_or_default(),
                             class
+                        ),
+                    ));
+                }
+                for d in declared.iter().filter(|d| d.table == *name) {
+                    defs.push((
+                        d.name.clone(),
+                        format!(
+                            "CREATE INDEX {} ON {}.{} USING btree ({}){}",
+                            d.name,
+                            SCHEMA,
+                            name,
+                            d.items,
+                            d.predicate.as_ref().map(|p| format!(" WHERE ({p})")).unwrap_or_default()
                         ),
                     ));
                 }

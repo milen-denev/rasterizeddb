@@ -15509,6 +15509,39 @@ where
         }
     }
 
+    // A partial or expression index, accepted without being built, is
+    // recorded so the catalogue lists it and its name is taken; DROP INDEX
+    // removes it (`rql::declared_indexes`).
+    // Only what the engine would otherwise accept without acting: a GIN
+    // over `to_tsvector`, a document path or plain columns is built.
+    if let Some(declared) = crate::core::rql::declared_indexes::parse_create(s)
+        .filter(|_| crate::core::rql::lexer_alter::no_op_reason(s).is_some())
+    {
+        if let Some(database) = state.catalog.get(&state.database_name) {
+            if let Err((code, message)) = crate::core::rql::declared_indexes::store(&database, &declared, state.current_tx()).await {
+                fail_statement(state, stream, code, &message).await?;
+                return Ok(true);
+            }
+        }
+        send_command_complete(stream, "CREATE INDEX").await?;
+        return Ok(true);
+    }
+    if let Some((names, if_exists)) = crate::core::rql::declared_indexes::parse_drop(s) {
+        if let Some(database) = state.catalog.get(&state.database_name) {
+            let held = crate::core::rql::declared_indexes::load(&database, state.current_tx()).await;
+            // Only a statement whose every name is declared is answered here;
+            // any other goes on to the engine's DROP INDEX.
+            if !held.is_empty() && names.iter().all(|n| held.iter().any(|d| d.name == *n)) {
+                if let Err(e) = crate::core::rql::declared_indexes::drop(&database, &names, state.current_tx()).await {
+                    fail_statement(state, stream, "XX000", &e).await?;
+                    return Ok(true);
+                }
+                let _ = if_exists;
+                send_command_complete(stream, "DROP INDEX").await?;
+                return Ok(true);
+            }
+        }
+    }
     // `COMMENT ON TABLE | VIEW | COLUMN`: stored (`rql::comments`). A comment
     // on another kind of object is still accepted below without acting.
     if let Some(parsed) = crate::core::rql::comments::parse(s) {
