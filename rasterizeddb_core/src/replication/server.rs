@@ -1087,7 +1087,7 @@ async fn apply_one(
                     transient = true;
                     break;
                 }
-                if resumed && already_done(&message) {
+                if (resumed || creates_system_catalogue(statement)) && already_done(&message) {
                     info!(
                         "Transaction {}:{} was being applied when this node last stopped; `{}` is \
                          already in place ({}), and is taken as done",
@@ -1354,6 +1354,25 @@ fn already_done(message: &str) -> bool {
     )
 }
 
+/// Whether `statement` creates one of the engine's own `__rdb_*` catalogues.
+/// Every node makes those for itself at its first start (the role
+/// catalogue, the privileges table), and a node of a release that
+/// replicated that `CREATE TABLE` sends it to peers that already hold their
+/// own: there it is in place, not a conflict, or a fresh cluster's streams
+/// stall at their first transaction.
+fn creates_system_catalogue(statement: &str) -> bool {
+    let s = statement.trim_start();
+    let Some(head) = s.get(..13) else { return false };
+    if !head.eq_ignore_ascii_case("CREATE TABLE ") {
+        return false;
+    }
+    let mut rest = s[13..].trim_start();
+    if rest.get(..14).is_some_and(|h| h.eq_ignore_ascii_case("IF NOT EXISTS ")) {
+        rest = rest[14..].trim_start();
+    }
+    rest.starts_with("__rdb_")
+}
+
 /// Keeps a statement short enough for a log line.
 fn truncate(statement: &str) -> String {
     const LIMIT: usize = 120;
@@ -1394,6 +1413,20 @@ pub async fn apply_pulled(
 mod tests {
     use super::*;
     use crate::replication::config::ReplicationConfig;
+
+    #[test]
+    fn a_peers_create_of_a_system_catalogue_is_recognised() {
+        for yes in [
+            "CREATE TABLE __rdb_acl (id TEXT PRIMARY KEY)",
+            "  create table IF NOT EXISTS __rdb_acl (id TEXT)",
+            "CREATE TABLE __rdb_roles (name TEXT)",
+        ] {
+            assert!(creates_system_catalogue(yes), "{yes}");
+        }
+        for no in ["CREATE TABLE accounts (id INT)", "CREATE TABLE rdb_acl (id INT)", "INSERT INTO __rdb_acl VALUES (1)", "CREATE"] {
+            assert!(!creates_system_catalogue(no), "{no}");
+        }
+    }
 
     async fn database() -> Arc<Database> {
         let database = crate::replication::test_support::in_memory_database().await;
