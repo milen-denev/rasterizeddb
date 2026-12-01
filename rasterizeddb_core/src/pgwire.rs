@@ -13240,7 +13240,7 @@ fn open_block(
 /// own under certified replication: its commit can fail certification (or
 /// find no leader), and only a block undoes a schema change that does not
 /// commit (`block_ddl`). Autocommitted, it stayed on this node alone.
-fn certified_ddl(sql: &str) -> bool {
+pub(crate) fn certified_ddl(sql: &str) -> bool {
     #[cfg(feature = "sharding_raft")]
     {
         crate::core::shard::certified::enabled() && crate::core::shard::capture::is_ddl(sql)

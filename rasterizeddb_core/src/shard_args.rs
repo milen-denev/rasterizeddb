@@ -82,6 +82,12 @@ pub struct ShardArgs {
     #[arg(long = "raft-seq-stride", value_name = "N", default_value_t = 16)]
     pub raft_seq_stride: u64,
 
+    /// Whether the Raft log is synced before this node acknowledges an entry
+    /// (default on). Off is faster on a slow disk; an acknowledged commit is
+    /// then lost only if a majority of the nodes lose power at once.
+    #[arg(long = "raft-fsync", value_name = "on|off", default_value = "on")]
+    pub raft_fsync: String,
+
     /// A gateway certificate's SHA-256 fingerprint; repeatable.
     #[arg(long = "gateway-pin", value_name = "SHA256")]
     pub gateway_pin: Vec<String>,

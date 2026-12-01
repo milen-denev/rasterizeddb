@@ -183,7 +183,15 @@ fn a_cut_at_any_raft_store_sync_keeps_every_finished_step() {
                     "{} (seed {seed}): restored {got:?}, not one of {candidates:?}",
                     point.label
                 );
-                assert!(got_hard == hard || got_hard == new_hard, "{} (seed {seed}): hard state {got_hard:?}", point.label);
+                // Term and vote are what must survive; the commit index is
+                // written only with them (`RaftStore::persist_parts`), and an
+                // older one is relearned from the leader, never a newer one.
+                assert!(
+                    [(hard.term, hard.vote), (new_hard.term, new_hard.vote)].contains(&(got_hard.term, got_hard.vote))
+                        && got_hard.commit <= new_hard.commit.max(hard.commit),
+                    "{} (seed {seed}): hard state {got_hard:?}",
+                    point.label
+                );
                 checked += 1;
             }
         }
@@ -196,7 +204,8 @@ fn a_cut_at_any_raft_store_sync_keeps_every_finished_step() {
         // And with no cut, the store holds exactly that.
         let (got, got_hard, _) = restored(dir.path()).unwrap();
         assert_eq!(got, log.with_snapshot_file(snap_file), "step {n} as left");
-        assert_eq!(got_hard, hard);
+        assert_eq!((got_hard.term, got_hard.vote), (hard.term, hard.vote));
+        assert!(got_hard.commit <= hard.commit, "a restored commit index ahead of the log's");
     }
     assert!(checked > 40, "only {checked} images were checked: the cuts did not fire");
 }

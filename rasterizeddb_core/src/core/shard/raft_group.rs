@@ -99,6 +99,9 @@ pub struct Group {
     status: Arc<std::sync::Mutex<Status>>,
 }
 
+/// How many queued events one turn of the loop takes in before driving.
+const BATCH_EVENTS: usize = 1024;
+
 /// How many ticks a forwarded proposal waits for its leader's answer.
 const FORWARD_TICKS: u64 = 50;
 
@@ -272,6 +275,18 @@ impl Runner {
                 continue;
             }
             self.on_event(event);
+            // Everything already queued joins this turn before the node is
+            // driven: concurrent proposals then share one append, one fsync
+            // and one round trip. One event per turn gave each its own, and
+            // commits from many sessions ran one after another.
+            for _ in 0..BATCH_EVENTS {
+                let Ok(more) = rx.try_recv() else { break };
+                if let Some(why) = &self.halted {
+                    self.refuse(more, why.clone());
+                    continue;
+                }
+                self.on_event(more);
+            }
             if let Err(e) = self.drive().await {
                 log::error!("raft group {} halted: {e}", self.node.id());
                 self.halted = Some(e.clone());

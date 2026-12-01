@@ -1603,6 +1603,14 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "data-checksums" => args.data_checksums.clone(),
             #[cfg(feature = "sharding_raft")]
             "raft-mode" => (args.shard.raft_mode != "leader").then(|| args.shard.raft_mode.clone()),
+            #[cfg(feature = "sharding_raft")]
+            "raft-fsync" => (!args.shard.raft_fsync.eq_ignore_ascii_case("on")).then(|| args.shard.raft_fsync.clone()),
+            #[cfg(not(feature = "sharding_raft"))]
+            "raft-mode" | "raft-fsync" => continue,
+            #[cfg(feature = "ops_http")]
+            "ops-listen" => args.ops_listen.map(|a| a.to_string()),
+            #[cfg(not(feature = "ops_http"))]
+            "ops-listen" => continue,
             #[cfg(feature = "s3_backup")]
             "s3-verify-hours" => (args.backup.verify_hours != 0).then(|| args.backup.verify_hours.to_string()),
             #[cfg(not(feature = "s3_backup"))]
@@ -1647,6 +1655,10 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "data-checksums" => args.data_checksums = Some(value.to_string()),
             #[cfg(feature = "sharding_raft")]
             "raft-mode" => args.shard.raft_mode = value.to_string(),
+            #[cfg(feature = "sharding_raft")]
+            "raft-fsync" => args.shard.raft_fsync = value.to_string(),
+            #[cfg(feature = "ops_http")]
+            "ops-listen" => args.ops_listen = value.parse().ok(),
             #[cfg(feature = "s3_backup")]
             "s3-verify-hours" => args.backup.verify_hours = value.parse().unwrap_or(0),
             _ => continue,
@@ -2284,6 +2296,14 @@ fn main() -> std::io::Result<()> {
         match args.shard.raft() {
             Ok(Some((id, net))) => {
                 use rasterizeddb_core::core::shard::{raft_apply, raft_group, raft_net, raft_store};
+                match args.shard.raft_fsync.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => raft_store::set_sync(true),
+                    "off" | "false" | "0" => raft_store::set_sync(false),
+                    other => {
+                        eprintln!("--raft-fsync {other}: write on or off");
+                        std::process::exit(2);
+                    }
+                }
                 let dir = std::path::Path::new(args.location.as_deref().unwrap_or(".")).join("raft");
                 let (store, restored) = match raft_store::RaftStore::open(&dir) {
                     Ok(s) => s,

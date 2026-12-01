@@ -825,6 +825,11 @@ impl NativeSession {
     pub(crate) async fn needs_session_path(&self, query: &str) -> bool {
         let database = &self.database;
         let stmt = query.trim();
+        // Certified replication: a schema change runs in a block of its own
+        // (`run_alone`), so a certification it fails is undone.
+        if super::certified_ddl(stmt) {
+            return true;
+        }
         // Ledger and vault statements: the session path says who runs them
         // (`ledger_hooks::with_session`), which their privileges and a
         // vault's audit need.
@@ -1026,7 +1031,22 @@ impl NativeSession {
     pub(crate) async fn run_alone(&self, query: &str) -> Vec<u8> {
         self.resolve_admin().await;
         let mut state = self.new_state();
-        let answer = Box::pin(self.run_in(&mut state, query)).await;
+        // Certified replication: a schema change in a block of its own, as
+        // pgwire runs one (`open_implicit_block`). Its commit is certified;
+        // one that fails (40001, or no leader) undoes the change, which an
+        // autocommitted one left on this node alone.
+        let block = super::certified_ddl(query.trim());
+        if block {
+            let _ = Box::pin(self.run_in(&mut state, "BEGIN")).await;
+        }
+        let mut answer = Box::pin(self.run_in(&mut state, query)).await;
+        if block && state.transaction.is_some() {
+            let failed = answer.first() == Some(&3) || state.transaction.as_ref().is_some_and(|t| t.failed);
+            let end = Box::pin(self.run_in(&mut state, if failed { "ROLLBACK" } else { "COMMIT" })).await;
+            if !failed && end.first() == Some(&3) {
+                answer = end;
+            }
+        }
         self.keep_temp_tables(&state);
         // Not reachable for a statement that is not transaction control, but
         // a block left open here would hold its locks with no client to end
