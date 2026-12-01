@@ -122,7 +122,6 @@ async fn a_number_default_the_column_cannot_hold_is_never_a_zero() {
     let server = TestServer::start().await.expect("server");
     let c = client(&server).await;
     for (i, decl) in [
-        "INT DEFAULT 1.5e0",
         "INT DEFAULT 1e10",
         "SMALLINT DEFAULT 1e5",
         "SMALLINT DEFAULT 100000",
@@ -191,4 +190,15 @@ async fn set_to_default_stores_what_an_insert_would() {
         pairs(&c, "SELECT v, s FROM r ORDER BY k").await,
         [("2".to_string(), "7".to_string()), ("2".to_string(), "x".to_string())]
     );
+}
+
+/// `1.5e0` is a numeric literal in PostgreSQL, as `1.5` is: an integer
+/// column defaulting to it is rounded on assignment (2), not refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exponent_fraction_default_is_rounded_as_a_fraction_is() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    run(&c, "CREATE TABLE dze (k INT, a INT DEFAULT 1.5e0)").await;
+    run(&c, "INSERT INTO dze (k) VALUES (1)").await;
+    assert_eq!(pairs(&c, "SELECT k, a FROM dze").await, [("1".to_string(), "2".to_string())]);
 }

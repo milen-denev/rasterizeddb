@@ -417,11 +417,12 @@ async fn a_redundant_cast_in_a_default_is_dropped() {
     let row = sqlx::query("SELECT s FROM dc2").fetch_one(&pool).await.expect("select");
     assert_eq!(row.try_get::<String, _>("s").unwrap(), "a::b");
 
-    // And a cast over a function call is not redundant in the same way, so it
-    // is still refused rather than quietly reinterpreted.
-    run(&pool, "CREATE TABLE dc3 (id INT NOT NULL, n INT DEFAULT LEAST(1,2)::smallint)")
-        .await
-        .expect_err("a cast over a call is not a redundant cast");
+    // A cast over a function call is a general expression, evaluated as
+    // PostgreSQL evaluates it: LEAST(1, 2)::smallint is 1.
+    run(&pool, "CREATE TABLE dc3 (id INT NOT NULL, n INT DEFAULT LEAST(1,2)::smallint)").await.expect("a general default");
+    run(&pool, "INSERT INTO dc3 (id) VALUES (1)").await.expect("insert");
+    let row = sqlx::query("SELECT n FROM dc3").fetch_one(&pool).await.expect("select");
+    assert_eq!(row.try_get::<i32, _>("n").unwrap(), 1);
 }
 
 /// A JSON column's `DEFAULT` must be storable, and must be judged the same way

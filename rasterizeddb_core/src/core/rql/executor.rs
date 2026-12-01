@@ -2276,7 +2276,9 @@ pub async fn substitute_in_subqueries(
         // was text, and a lateral built over it (`LEFT JOIN ua ON ua.id =
         // (SELECT id FROM ua WHERE …)` over an empty table, Grafana's user
         // search on a fresh install) failed "text = integer".
-        let literal = if rows.is_empty() && literal == "NULL" {
+        // In a select list only (a lateral's `SELECT (…) AS __v` is one): in
+        // a WHERE a typed JSONB NULL is a comparison the filter cannot make.
+        let literal = if rows.is_empty() && literal == "NULL" && in_select_list(&current, found.start) {
             crate::core::rql::cte::declared_item_types(&found.inner_sql, database)
                 .first()
                 .cloned()

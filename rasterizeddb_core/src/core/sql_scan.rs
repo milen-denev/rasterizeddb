@@ -3434,7 +3434,9 @@ pub(crate) fn scalar_subqueries_in_join_conditions(sql: &str) -> Option<String> 
         let mut kind_ok = true;
         loop {
             let head = text[..start].trim_end();
-            let word_start = head.rfind(|c: char| !(c.is_ascii_alphabetic())).map_or(0, |p| p + 1);
+            // By characters: a name before JOIN may hold non-ASCII letters, and a
+            // byte offset inside one panicked (`utf8_wide_live`).
+            let word_start = head.char_indices().rev().find(|(_, c)| !c.is_ascii_alphabetic()).map_or(0, |(p, c)| p + c.len_utf8());
             let word = &head[word_start..];
             match word.to_ascii_uppercase().as_str() {
                 "LEFT" | "INNER" | "OUTER" => start = word_start,
@@ -3825,15 +3827,25 @@ pub(crate) fn bare_select_aliases(sql: &str) -> Option<String> {
     ];
     let mut changed = false;
     let mut out_items = Vec::new();
-    for item in crate::core::rql::join::split_top_level_commas(list) {
+    for (k, item) in crate::core::rql::join::split_top_level_commas(list).into_iter().enumerate() {
         let trimmed = item.trim_end();
+        // `DISTINCT ON (a, b) a`: the first item's `DISTINCT ON (…)` is the
+        // clause's, not an expression with an alias.
+        if k == 0 && trimmed.trim_start().get(..8).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT")) {
+            out_items.push(item.to_string());
+            continue;
+        }
+        // The last word, by characters: an identifier may hold non-ASCII
+        // letters (`naïve`), and a byte offset inside one panicked.
         let word_start = trimmed
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(0, |p| p + 1);
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
+            .map_or(0, |(p, c)| p + c.len_utf8());
         let word = &trimmed[word_start..];
         let before = trimmed[..word_start].trim_end();
         let plain = !word.is_empty()
-            && word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && word.starts_with(|c: char| c.is_alphabetic() || c == '_')
             && !RESERVED.iter().any(|r| word.eq_ignore_ascii_case(r));
         let gap = word_start > 0 && trimmed[..word_start].ends_with(|c: char| c.is_whitespace());
         let ends_expression = before.ends_with([')', ']', '\'']) || before.ends_with(|c: char| c.is_ascii_digit());
@@ -4838,6 +4850,10 @@ mod tests {
         assert_eq!(bare_select_aliases("select 1 > 0 x").as_deref(), Some("select 1 > 0 AS x"));
         assert_eq!(bare_select_aliases("SELECT count(*) total, max(x) FROM t").as_deref(), Some("SELECT count(*) AS total, max(x) FROM t"));
         for kept in [
+            "SELECT id, naïve FROM tëst2",
+            "SELECT DISTINCT ON (id, v) id FROM ue",
+            "SELECT DISTINCT ON (a) a, b FROM t",
+            "SELECT EXTRACT(YEAR FROM now()) > 2000",
             "SELECT a b FROM t",
             "SELECT CASE WHEN a THEN 1 ELSE 2 END FROM t",
             "SELECT a IS NULL FROM t",
