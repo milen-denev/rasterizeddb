@@ -1019,3 +1019,24 @@ async fn computed_reg_casts_and_unnest_items() {
     assert_eq!(rows(&c, r#"SELECT unnest(i.indkey) FROM pg_index i WHERE i.indrelid = '"user"'::regclass"#).await, ["1"]);
     assert_eq!(rows(&c, "SELECT u FROM unnest(ARRAY[1,2]) AS u").await, ["1", "2"]);
 }
+
+/// Doctrine's index reader (Nextcloud's `occ db:add-missing-indices`): `=
+/// ANY(current_schemas(false))`, and indkey printed as an int2vector, space
+/// separated. Each made every index look missing, and the tool re-created
+/// them.
+#[tokio::test(flavor = "multi_thread")]
+async fn doctrine_index_reader() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE oc_share (id int PRIMARY KEY, a int, b text); CREATE INDEX share_ab ON oc_share (a, b)").await;
+    assert_eq!(rows(&c, "select 1 where 'public' = ANY(current_schemas(false))").await, ["1"]);
+    assert_eq!(rows(&c, "select current_schemas(false)").await, ["{public}"]);
+    assert_eq!(
+        rows(&c, "SELECT quote_ident(ic.relname) AS relname, i.indisunique, i.indisprimary, i.indkey, i.indrelid, pg_get_expr(indpred, indrelid) AS \"where\" FROM pg_index i JOIN pg_class AS tc ON tc.oid = i.indrelid JOIN pg_namespace tn ON tn.oid = tc.relnamespace JOIN pg_class AS ic ON ic.oid = i.indexrelid WHERE ic.oid IN (SELECT indexrelid FROM pg_index i, pg_class c, pg_namespace n WHERE c.oid = i.indrelid AND c.relnamespace = n.oid AND n.nspname = ANY(current_schemas(false)) AND c.relname = 'oc_share' AND n.nspname NOT IN ('pg_catalog','information_schema','pg_toast')) ORDER BY quote_ident(ic.relname)")
+            .await
+            .iter()
+            .map(|r| r.split('|').take(4).collect::<Vec<_>>().join("|"))
+            .collect::<Vec<_>>(),
+        ["oc_share_pkey|t|t|1", "share_ab|f|f|2 3"]
+    );
+}

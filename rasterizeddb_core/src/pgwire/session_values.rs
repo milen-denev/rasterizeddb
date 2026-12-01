@@ -393,6 +393,11 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
         let segment_start = opens.last().map_or(0, |p| p + 1);
         if stands_alone_as_select_item(sql, segment_start, i, end, !opens.is_empty()) {
             out.push_str(&format!("{value} AS \"{word}\""));
+        } else if word.eq_ignore_ascii_case("current_schemas") {
+            // Inside an expression, the constructor form, which `= ANY (…)`
+            // reads (Doctrine: `n.nspname = ANY(current_schemas(false))`; the
+            // cast literal was "function 'ANY' is not supported yet").
+            out.push_str(if value.contains("pg_catalog") { "ARRAY['pg_catalog', 'public']" } else { "ARRAY['public']" });
         } else {
             out.push_str(&value);
         }

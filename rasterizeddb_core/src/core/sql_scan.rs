@@ -3852,6 +3852,50 @@ fn unnest_items(sql: &str) -> Option<String> {
     Some(out)
 }
 
+/// `pg_index.indkey` and the other vectors selected as they are, printed as
+/// PostgreSQL prints an `int2vector`: the numbers separated by spaces
+/// (`3 12`), not an array (`{3,12}`). Doctrine splits the text on spaces to
+/// find an index's columns; read as `{3,12}` every multi-column index
+/// looked new, and `occ db:add-missing-indices` re-created them all. Only
+/// an item of the outermost select list that is the column alone (it keeps
+/// its name); anywhere else it stays an array, subscripted or under `ANY`.
+pub(crate) fn vector_outputs(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    if !contains_ignore_ascii_case(sql, b"pg_index") {
+        return None;
+    }
+    const VECTORS: [&str; 4] = ["indkey", "indclass", "indoption", "indcollation"];
+    let t = sql.trim_start();
+    if !t.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+        return None;
+    }
+    let list_start = sql.len() - t.len() + 6;
+    let list_end = find_keyword(sql, "FROM", list_start)?;
+    let mut changed = false;
+    let items: Vec<String> = crate::core::rql::join::split_top_level_commas(&sql[list_start..list_end])
+        .into_iter()
+        .map(|item| {
+            let trimmed = item.trim();
+            let (expr, alias) = match find_keyword(trimmed, "AS", 0) {
+                Some(at) => (trimmed[..at].trim(), Some(trimmed[at + 2..].trim())),
+                None => (trimmed, None),
+            };
+            let column = expr.rsplit('.').next().unwrap_or(expr).trim_matches('"');
+            let plain = expr.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '"');
+            if plain && VECTORS.iter().any(|v| column.eq_ignore_ascii_case(v)) {
+                changed = true;
+                format!("array_to_string({expr}, ' ') AS {}", alias.unwrap_or(column))
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .collect();
+    if !changed {
+        return None;
+    }
+    Some(format!("{} {} {}", &sql[..list_start], items.join(", "), &sql[list_end..]))
+}
+
 /// `pg_index`'s `int2vector` and `oidvector` columns (`indkey`, `indclass`,
 /// `indoption`, `indcollation`) subscripted from 0, as PostgreSQL's are:
 /// `indkey[0]` is the first key column. Stored as arrays, which count from
