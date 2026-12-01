@@ -1268,3 +1268,20 @@ async fn a_quoted_mixed_case_alias_in_a_wrapped_where() {
         ["1", "2"]
     );
 }
+
+/// n8n migration 296: `(a IS NULL) = (b IS NULL)` in a WHERE and in a CHECK
+/// added to a table with rows. It was "unexpected Op(\"=\") after the end of
+/// the expression".
+#[tokio::test(flavor = "multi_thread")]
+async fn comparing_two_conditions() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "create table ed_mq(id int primary key, a text, b int); insert into ed_mq values (1,NULL,NULL),(2,'x',1),(3,'y',NULL)").await;
+    assert_eq!(rows(&c, "select id from ed_mq where NOT ((a IS NULL) = (b IS NULL))").await, ["3"]);
+    assert_eq!(rows(&c, "select id from ed_mq where (a IS NULL) = (b IS NULL) order by id").await, ["1", "2"]);
+    assert_eq!(rows(&c, "select id from ed_mq where (a IS NULL) <> (b IS NULL) order by id").await, ["3"]);
+    assert!(c.simple_query("ALTER TABLE ed_mq ADD CONSTRAINT ck_pair CHECK ((a IS NULL) = (b IS NULL))").await.is_err(), "row 3 breaks it");
+    rows(&c, "delete from ed_mq where id = 3").await;
+    rows(&c, "ALTER TABLE ed_mq ADD CONSTRAINT ck_pair CHECK ((a IS NULL) = (b IS NULL))").await;
+    assert!(c.simple_query("insert into ed_mq values (4, 'z', NULL)").await.is_err());
+}
