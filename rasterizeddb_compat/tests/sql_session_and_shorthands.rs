@@ -908,3 +908,21 @@ async fn pgjdbc_get_index_info() {
         .collect();
     assert_eq!(got, ["false|ed_gi_pkey|1|id", "true|ed_ix_gi|1|realm_id", "true|ed_ix_gi|2|created_on"]);
 }
+
+/// Keycloak's user delete: in a block that holds a row lock (`SELECT … FOR
+/// NO KEY UPDATE OF a`), an aliased DELETE of another table failed "missing
+/// FROM-clause entry for table urme1_0".
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aliased_delete_after_a_row_lock() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_ue3 (id varchar(36) PRIMARY KEY, name text); CREATE TABLE ed_urm3 (role_id varchar(255) NOT NULL, user_id varchar(36) NOT NULL, PRIMARY KEY (role_id, user_id))").await;
+    rows(&c, "INSERT INTO ed_ue3 VALUES ('u1', 'a'), ('u2', 'b'); INSERT INTO ed_urm3 VALUES ('r1', 'u1'), ('r2', 'u1'), ('r1', 'u2')").await;
+    rows(&c, "BEGIN").await;
+    assert_eq!(rows(&c, "SELECT ue1_0.id FROM ed_ue3 ue1_0 WHERE ue1_0.id = 'u2' FOR NO KEY UPDATE OF ue1_0").await, ["u2"]);
+    rows(&c, "DELETE FROM ed_urm3 urme1_0 WHERE urme1_0.user_id = 'u2'").await;
+    rows(&c, "DELETE FROM ed_ue3 AS ue1_0 WHERE ue1_0.id = 'u2'").await;
+    rows(&c, "COMMIT").await;
+    assert_eq!(rows(&c, "SELECT role_id, user_id FROM ed_urm3 ORDER BY 1, 2").await, ["r1|u1", "r2|u1"]);
+    assert_eq!(rows(&c, "SELECT id FROM ed_ue3").await, ["u1"]);
+}

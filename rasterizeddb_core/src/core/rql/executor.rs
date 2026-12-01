@@ -25577,7 +25577,20 @@ async fn execute_with_need_inner(
 
             if !table_name.is_empty() {
                 if let QueryPurpose::DeleteRow(sql) = &query {
-                    let condition = predicate_of(sql, None);
+                    // `DELETE FROM t AS a WHERE a.x = …`, as Hibernate writes
+                    // it: the lookup selects from the table itself, so the
+                    // alias comes off the predicate, as it does for UPDATE.
+                    // Kept, a delete after `SELECT … FOR UPDATE` failed
+                    // "missing FROM-clause entry for table a" (Keycloak's
+                    // user delete).
+                    let mut words = sql.split_whitespace().skip(3);
+                    let alias = match words.next() {
+                        Some(w) if w.eq_ignore_ascii_case("AS") => words.next(),
+                        Some(w) if !["WHERE", "USING", "RETURNING"].iter().any(|k| w.eq_ignore_ascii_case(k)) => Some(w),
+                        _ => None,
+                    }
+                    .map(|a| a.trim_matches('"').trim_end_matches(';').to_string());
+                    let condition = predicate_of(sql, alias.as_deref());
                     if let Err(e) = Box::pin(refuse_write_to_locked_rows(
                         &database,
                         &table_name,
