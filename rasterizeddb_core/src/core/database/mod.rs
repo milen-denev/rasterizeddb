@@ -488,6 +488,9 @@ pub(crate) const RENAMED_SUFFIXES: &[&str] = &[
     // copied anyway because copying is cheaper than rebuilding.
     "_flt.db",
     "_seq.db",
+    // Row checksums (`core::row_checksums`). Not derivable: a copy without
+    // it leaves the copy's rows unchecked (never reported as damaged).
+    "_crc.db",
 ];
 
 /// Whether `file` is one of table `table`'s: a name [`table_file_names`]

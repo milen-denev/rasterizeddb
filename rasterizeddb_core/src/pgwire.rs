@@ -15488,6 +15488,7 @@ where
             v.rows_decoded.to_string(),
             v.columns.to_string(),
             v.index_result.clone(),
+            v.checksum_result.clone(),
             v.result(),
         ];
         let cells: Vec<Option<&[u8]>> = values.iter().map(|x| Some(x.as_bytes())).collect();

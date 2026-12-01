@@ -41,6 +41,8 @@ pub struct TableVerdict {
     pub columns: usize,
     /// `rdb_index_check`'s one-line result.
     pub index_result: String,
+    /// The row checksums' one-line result (`core::row_checksums`).
+    pub checksum_result: String,
     /// What is wrong, one line each; empty when nothing is.
     pub problems: Vec<String>,
     /// Remarks that are not problems (what was not compared, and why).
@@ -63,7 +65,7 @@ impl TableVerdict {
 
 /// The columns of a verify row, as `run_verify` sends them and the describe
 /// arm announces them.
-pub const COLUMNS: [&str; 5] = ["table", "rows_decoded", "columns", "indexes", "result"];
+pub const COLUMNS: [&str; 6] = ["table", "rows_decoded", "columns", "indexes", "checksums", "result"];
 
 /// Verifies `name`. `block` is the caller's open transaction, if any.
 pub async fn verify_table(database: &Arc<Database>, name: &str, block: Option<TxId>) -> TableVerdict {
@@ -139,6 +141,38 @@ pub async fn verify_table(database: &Arc<Database>, name: &str, block: Option<Tx
         }
         Err(CheckRefusal::NotFound(e)) | Err(CheckRefusal::NotATable(e)) | Err(CheckRefusal::Other(e)) => {
             verdict.problems.push(format!("index check: {e}"));
+        }
+    }
+    // Row checksums, where the table keeps them.
+    match database.checksum_check(name, block).await {
+        Ok(reports) => {
+            let (mut enabled, mut matched, mut unchecked, mut bad, mut unreadable) = (false, 0, 0, 0, 0);
+            for (label, r) in &reports {
+                enabled |= r.enabled;
+                matched += r.matched;
+                unchecked += r.unchecked;
+                bad += r.mismatched;
+                unreadable += r.unreadable;
+                for e in &r.examples {
+                    verdict.notes.push(format!("{label}: {e}"));
+                }
+            }
+            verdict.checksum_result = if !enabled {
+                "not kept".to_string()
+            } else {
+                format!("{matched} matched, {unchecked} unchecked, {bad} mismatched")
+            };
+            if bad > 0 {
+                verdict
+                    .problems
+                    .push(format!("{bad} row(s) differ from the bytes written (checksum mismatch): the data file is damaged"));
+            }
+            if unreadable > 0 {
+                verdict.problems.push(format!("{unreadable} row(s) could not be read for their checksum"));
+            }
+        }
+        Err(CheckRefusal::NotFound(e)) | Err(CheckRefusal::NotATable(e)) | Err(CheckRefusal::Other(e)) => {
+            verdict.checksum_result = format!("not checked: {e}");
         }
     }
     verdict
@@ -240,6 +274,86 @@ mod tests {
 
         let all = verify_database(&db, None).await;
         assert!(all.iter().any(|t| t.table == "vt" && t.ok()), "{all:?}");
+    }
+
+    async fn checksummed(dir: &std::path::Path) -> Arc<Database> {
+        crate::core::row_checksums::TEST_DIRS.lock().push(dir.to_path_buf());
+        on_disk(dir).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checksummed_table_matches_through_inserts_updates_and_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = checksummed(dir.path()).await;
+        run(&db, "CREATE TABLE ck (id INT PRIMARY KEY, n INT, s TEXT)").await;
+        assert!(dir.path().join("ck_crc.db").is_file(), "a new table under checksums gets its file");
+        for i in 0..30 {
+            run(&db, &format!("INSERT INTO ck (id, n, s) VALUES ({i}, {i}, 'row {i}')")).await;
+        }
+        run(&db, "UPDATE ck SET n = n + 100 WHERE id < 10").await;
+        run(&db, "UPDATE ck SET s = 'a much longer value that relocates the row' WHERE id = 20").await;
+        run(&db, "DELETE FROM ck WHERE id >= 25").await;
+        let v = verify_table(&db, "ck", None).await;
+        assert!(v.ok(), "{v:?}");
+        assert!(v.checksum_result.starts_with("25 matched, 0 unchecked, 0 mismatched"), "{}", v.checksum_result);
+        run(&db, "VACUUM FULL ck").await;
+        let v = verify_table(&db, "ck", None).await;
+        assert!(v.ok(), "{v:?}");
+        assert!(v.checksum_result.starts_with("25 matched, 0 unchecked, 0 mismatched"), "after compaction: {}", v.checksum_result);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_that_no_longer_matches_its_checksum_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = checksummed(dir.path()).await;
+        run(&db, "CREATE TABLE ck (id INT PRIMARY KEY, s TEXT)").await;
+        run(&db, "INSERT INTO ck (id, s) VALUES (1, 'one'), (2, 'two')").await;
+        // Forge slot 0's entry: same row, another CRC, as damage to the
+        // row's bytes would look.
+        let path = dir.path().join("ck_crc.db");
+        let mut bytes = std::fs::read(&path).unwrap();
+        let entry = crate::core::row_checksums::Entry::decode(&bytes[..16]).expect("slot 0 has an entry");
+        bytes[..16].copy_from_slice(&crate::core::row_checksums::Entry { crc: entry.crc ^ 1, ..entry }.encode());
+        std::fs::write(&path, &bytes).unwrap();
+        let v = verify_table(&db, "ck", None).await;
+        assert!(!v.ok(), "{v:?}");
+        assert!(v.result().contains("checksum mismatch"), "{}", v.result());
+        assert!(v.checksum_result.contains("1 mismatched"), "{}", v.checksum_result);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flipped_byte_in_the_rows_file_is_found_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = checksummed(dir.path()).await;
+            run(&db, "CREATE TABLE ck (id INT PRIMARY KEY, s TEXT)").await;
+            run(&db, "INSERT INTO ck (id, s) VALUES (1, 'needle-in-the-row'), (2, 'other')").await;
+            let wal = crate::core::wal::wal_for(&dir.path().to_string_lossy()).expect("a log");
+            assert!(matches!(wal.checkpoint(), Ok(true)), "the rows are in the data file, the log cut");
+            db.stop_replication();
+        }
+        let _ = crate::core::wal::remove_for(&dir.path().to_string_lossy());
+        let rows = dir.path().join("ck.db");
+        let mut bytes = std::fs::read(&rows).unwrap();
+        let at = bytes.windows(6).position(|w| w == b"needle").expect("the value is in the rows file");
+        bytes[at] ^= 0x20; // 'n' -> 'N': still valid text, so only a checksum can tell
+        std::fs::write(&rows, &bytes).unwrap();
+        let db = checksummed(dir.path()).await;
+        let v = verify_table(&db, "ck", None).await;
+        assert!(v.checksum_result.contains("1 mismatched"), "{}; {:?}", v.checksum_result, v.problems);
+        assert!(!v.ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_without_checksums_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = on_disk(dir.path()).await;
+        run(&db, "CREATE TABLE plain (id INT PRIMARY KEY)").await;
+        run(&db, "INSERT INTO plain (id) VALUES (1)").await;
+        assert!(!dir.path().join("plain_crc.db").exists());
+        let v = verify_table(&db, "plain", None).await;
+        assert!(v.ok(), "{v:?}");
+        assert_eq!(v.checksum_result, "not kept");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

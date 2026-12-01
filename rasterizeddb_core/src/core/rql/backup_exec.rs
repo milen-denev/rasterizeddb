@@ -302,6 +302,7 @@ async fn verify_backup(
                             Cell::Text(t.rows_decoded.to_string()),
                             Cell::Text(t.columns.to_string()),
                             Cell::Text(t.index_result.clone()),
+                            Cell::Text(t.checksum_result.clone()),
                             Cell::Text(t.result()),
                             Cell::Text(v.snapshot_id.clone()),
                         ])

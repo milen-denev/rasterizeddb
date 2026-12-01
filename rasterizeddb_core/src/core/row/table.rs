@@ -316,6 +316,10 @@ pub(crate) struct TableData<S: StorageIO> {
     pub(crate) vacuum_stats: StdArc<VacuumStats>,
     /// What a seal of this instance reads (`table_seal`, B13).
     pub(crate) seal: StdArc<table_seal::SealParts<S>>,
+    /// The row checksum file (`core::row_checksums`), when this table keeps
+    /// one. Owned here so it goes with the instance; the write paths find it
+    /// through the registry by the rows file.
+    pub(crate) checksums: Option<StdArc<crate::core::row_checksums::Sidecar<S>>>,
 }
 
 /// A row-id sequence: the counter ids are drawn from and its reservation on
@@ -1576,6 +1580,7 @@ impl<S: StorageIO> Table<S> {
             load_if_proven,
         } = a;
 
+        let checksums = crate::core::row_checksums::attach(&*io_rows).await;
         let existing_slots = io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
         // Before anything is built from rows: a revocation after this point
         // may have removed a version the structures below never saw come
@@ -2097,6 +2102,7 @@ impl<S: StorageIO> Table<S> {
                 free_space,
                 readers,
                 vacuum_stats,
+                checksums,
             }),
             versions,
             max_writer: StdArc::new(AtomicU64::new(0)),
@@ -2900,6 +2906,28 @@ impl<S: StorageIO> Table<S> {
                 continue;
             }
 
+            // The row's checksum entry moves with it. Checked first: a row
+            // whose bytes no longer match keeps its old CRC, so the move does
+            // not bless the damage (`core::row_checksums`).
+            if let Some(sums) = d.checksums.as_ref() {
+                use crate::core::row_checksums::{Entry, Verdict, check, crc};
+                let carried = match check(sums, record.slot, record.pointer.position, &buffer) {
+                    Verdict::Match => Some(crc(&buffer)),
+                    Verdict::Mismatch { stored, found } => {
+                        error!(
+                            "Compaction: the row in slot {} at {} does not match its checksum (stored {stored:08x}, \
+                             read {found:08x}); moved as it is, still marked",
+                            record.slot, record.pointer.position
+                        );
+                        Some(stored)
+                    }
+                    // Not checksummed before: from here it is.
+                    Verdict::Unchecked => Some(crc(&buffer)),
+                };
+                if let (Some(c), Ok(length)) = (carried, u32::try_from(length)) {
+                    sums.write(txn, record.slot, Entry { position: target, length, crc: c }).await;
+                }
+            }
             // Bytes and pointer in one transaction: a pointer that survived
             // without its bytes would name someone else's row.
             let _ = d.io_rows.write_data_txn(txn, target, &buffer).await;
@@ -2989,6 +3017,14 @@ impl<S: StorageIO> Table<S> {
                     .await,
                 txn
             );
+
+            // Its checksum entry follows it to the new slot.
+            if let Some(sums) = d.checksums.as_ref() {
+                if let Some(entry) = sums.read(record.slot) {
+                    sums.write(txn, target_slot, entry).await;
+                }
+                sums.clear(txn, record.slot).await;
+            }
 
             record.slot = target_slot;
             target_slot += 1;
@@ -3311,6 +3347,11 @@ impl<S: StorageIO> Table<S> {
         // path does not have the bytes to recompute. Rewriting the row is what
         // keeps that field honest, so leave it to the general path.
         if cfg!(feature = "enable_long_row") {
+            return false;
+        }
+        // Nor a table that keeps row checksums: the entry covers the whole
+        // row, and the general path writes the row and its entry together.
+        if d.checksums.is_some() {
             return false;
         }
 
@@ -8652,6 +8693,8 @@ pub(crate) mod table_seal;
 
 #[path = "table_audit.rs"]
 pub(crate) mod table_audit;
+#[path = "table_checksums.rs"]
+pub(crate) mod table_checksums;
 
 /// A version's standing in a uniqueness check, before the running set is
 /// asked about it ([`Table::occupancy`], [`Table::settle_occupancy`]).

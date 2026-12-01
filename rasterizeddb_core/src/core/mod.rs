@@ -93,5 +93,7 @@ pub mod tokenizer;
 pub mod vacuum;
 /// `rdb_verify_table` / `rdb_verify_database`: read back and cross-check.
 pub mod verify;
+/// Per-row CRCs in `<table>_crc.db` (`--data-checksums`).
+pub mod row_checksums;
 pub mod value_codec;
 pub mod wal;

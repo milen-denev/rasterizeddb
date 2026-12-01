@@ -190,6 +190,14 @@ struct Args {
     #[arg(long = "statement-timeout-ms", value_name = "MS")]
     statement_timeout_ms: Option<u64>,
 
+    /// Whether a new table keeps a CRC of every row it writes, in
+    /// `<table>_crc.db`, which `rdb_verify_*` and `VERIFY BACKUP` check
+    /// (default: off; docs/data-checksums.md). Costs a 16-byte logged write
+    /// per row written, and turns off the in-place column update for those
+    /// tables. Tables created before keep none.
+    #[arg(long = "data-checksums", value_name = "on|off")]
+    data_checksums: Option<String>,
+
     /// Named sets of defaults, comma-separated (default: none):
     /// mission-critical, high-availability, throughput, analytics, hosted,
     /// development. `--list-profiles` says what each sets and why
@@ -1588,6 +1596,7 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             #[cfg(not(feature = "query_stats"))]
             "query-stats" => continue,
             "wal-writer-delay-ms" => args.wal_writer_delay_ms.map(|v| v.to_string()),
+            "data-checksums" => args.data_checksums.clone(),
             #[cfg(feature = "s3_backup")]
             "s3-verify-hours" => (args.backup.verify_hours != 0).then(|| args.backup.verify_hours.to_string()),
             #[cfg(not(feature = "s3_backup"))]
@@ -1629,6 +1638,7 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             #[cfg(feature = "query_stats")]
             "query-stats" => args.query_stats = Some(value.to_string()),
             "wal-writer-delay-ms" => args.wal_writer_delay_ms = value.parse().ok(),
+            "data-checksums" => args.data_checksums = Some(value.to_string()),
             #[cfg(feature = "s3_backup")]
             "s3-verify-hours" => args.backup.verify_hours = value.parse().unwrap_or(0),
             _ => continue,
@@ -1927,6 +1937,12 @@ fn main() -> std::io::Result<()> {
     }
     if let Some(ms) = args.statement_timeout_ms {
         rasterizeddb_core::pgwire::set_default_statement_timeout_ms(ms);
+    }
+    if let Some(spec) = args.data_checksums.as_deref() {
+        match rasterizeddb_core::core::introspect::parse_bool(spec) {
+            Ok(on) => rasterizeddb_core::core::row_checksums::set_enabled(on),
+            Err(e) => return Err(std::io::Error::other(format!("--data-checksums: {}", e))),
+        }
     }
     if let Some(spec) = args.auto_compact.as_deref() {
         match rasterizeddb_core::core::introspect::parse_bool(spec) {

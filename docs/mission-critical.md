@@ -51,6 +51,8 @@ lenient by default because the default suits development and single nodes.
 | `--s3-verify-hours 24` | the backup is restored, opened and read back every day | a full snapshot download a day, and its size free on disk |
 | `--ops-listen 127.0.0.1:9187` | probes and metrics for the orchestrator and the pager | none until scraped; bind it to a management network |
 | `--log-level warn` | warnings reach the log (the default is `error`) | log volume |
+| `--data-checksums on` | new tables keep a CRC per row; damage on disk is found by `rdb_verify_*` and `VERIFY BACKUP` | a 16-byte logged write per row written; no in-place column updates on those tables |
+| `--profile mission-critical` | all of the above at once, where not given explicitly (docs/profiles.md) | the sum of the above |
 
 Example:
 
@@ -102,11 +104,12 @@ Liveness probe: `/livez`. Readiness for write traffic: `/readyz`.
 
 Stated plainly so nobody discovers it in production:
 
-1. **Table data pages carry no checksum.** The log is checksummed, and so are
-   index snapshots, the MVCC sidecar, backups and the replication stream, but
-   a bit flipped inside a row on disk, where the value still decodes, is not
-   detected by `rdb_verify_*`. Use a filesystem or storage layer that
-   checksums (ZFS, btrfs, or checksummed block storage) for now.
+1. **Row checksums cover new tables only, and are checked by verification,
+   not by every read.** `--data-checksums on` (in the profile) gives each new
+   table a CRC per row (docs/data-checksums.md), checked by `rdb_verify_*`,
+   `VERIFY BACKUP` and `VACUUM FULL`. Tables created before it keep none
+   until rewritten, and memory or key/value tables keep none. A checksumming
+   filesystem (ZFS, btrfs) still adds read-time detection.
 2. **Multi-primary replication is not consensus.** Strict mode stops a
    minority from writing, but a commit that returned `08007` on one side is
    not undone. A single serialisable history across nodes is the sharded
