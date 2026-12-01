@@ -3740,6 +3740,44 @@ fn rewrite_relation_size(
 ///
 /// `schema_of` looks a relation's schema up by table name; the caller supplies
 /// it so this module does not depend on `Database`.
+/// `text` with each `"label".` of the given labels read as `label.`,
+/// outside string literals. `None` when there is none.
+fn unquote_labels<'a>(text: &str, labels: impl Iterator<Item = &'a str>) -> Option<String> {
+    let labels: Vec<&str> = labels.filter(|l| !l.is_empty() && !l.contains('"')).collect();
+    if !text.contains('"') || labels.is_empty() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, b'\'').max(i + 1);
+            }
+            b'"' => {
+                let end = crate::core::sql_scan::quoted_end(bytes, i, b'"');
+                let inner = text.get(i + 1..end.saturating_sub(1)).unwrap_or("");
+                if bytes.get(end) == Some(&b'.') && labels.iter().any(|l| *l == inner) {
+                    out.push_str(&text[copied..i]);
+                    out.push_str(inner);
+                    copied = end;
+                    changed = true;
+                }
+                i = end.max(i + 1);
+            }
+            _ => i += 1,
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
 pub fn plan(
     relations: Vec<RelationRef>,
     select_list: &str,
@@ -3780,7 +3818,13 @@ pub fn plan(
     let ci_group: String;
     let ci_select: String;
     let ci_windows: String;
-    let mut where_clause = where_clause;
+    // `"User".disabled`: a quoted qualifier that spells a relation's label
+    // exactly is that label. Left quoted, a WHERE kept whole (wrapped in
+    // parentheses, or under OR) reached the joined row's filter as
+    // `"User".disabled`, which matched no column ("neither a column nor a
+    // value", n8n's TypeORM user and permission queries).
+    let unquoted_where = unquote_labels(where_clause, relations.iter().map(|r| r.label.as_str()));
+    let mut where_clause: &str = unquoted_where.as_deref().unwrap_or(where_clause);
     let mut group_by_clause = group_by_clause;
     let mut select_list = select_list;
     let mut order_by = order_by;

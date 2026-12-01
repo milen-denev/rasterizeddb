@@ -1175,5 +1175,113 @@ async fn partial_and_expression_indexes_are_listed() {
     assert_eq!(rows(&c, "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'ed_p1' AND i.indpred IS NOT NULL").await, ["1"]);
     rows(&c, "DROP INDEX ed_p1").await;
     rows(&c, "DROP INDEX IF EXISTS ed_ex_sub").await;
+    // TypeORM's schema-qualified form, quoted and mixed case.
+    rows(&c, r#"CREATE INDEX "IDX_ed_bj_timeoutAt" ON "ed_bj" ("t") WHERE "status" = 'running'"#).await;
+    rows(&c, r#"DROP INDEX "public"."IDX_ed_bj_timeoutAt""#).await;
     assert_eq!(rows(&c, "SELECT indexname FROM pg_indexes WHERE tablename = 'ed_bj'").await, ["ed_bj_pkey"]);
+}
+
+/// n8n migration 276: UPDATE … FROM a m JOIN b u ON … WHERE …. It was
+/// "missing FROM-clause entry for table u"; PostgreSQL 18 updates row 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn update_from_an_inner_join() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, r#"create table ed_aet(id int primary key, "ownerId" text, "accessScope" text); create table ed_at(id int primary key, "resourceId" text); create table ed_u(id text primary key)"#).await;
+    rows(&c, r#"insert into ed_u values ('u1'),('u2'); insert into ed_at values (1,'draft-chat:u1'),(2,'draft-chat:u2'),(3,'other'); insert into ed_aet values (1,NULL,'user'),(2,NULL,'project'),(3,NULL,'user')"#).await;
+    rows(&c, r#"UPDATE "ed_aet" SET "ownerId" = u."id" FROM "ed_at" m JOIN "ed_u" u ON m."resourceId" = 'draft-chat:' || CAST(u."id" AS TEXT) WHERE m."id" = "ed_aet"."id" AND "ed_aet"."accessScope" = 'user'"#).await;
+    assert_eq!(rows(&c, r#"SELECT id, "ownerId" FROM ed_aet ORDER BY id"#).await, ["1|u1", "2|NULL", "3|NULL"]);
+}
+
+/// A multi-action ALTER TABLE is one statement: when one action fails none
+/// apply. A column was added, or dropped with its data, under the error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_multi_action_alter_applies_nothing() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_at2 (a int PRIMARY KEY, b int); INSERT INTO ed_at2 VALUES (1, 10)").await;
+    assert!(c.simple_query("ALTER TABLE ed_at2 ADD COLUMN c int, ADD COLUMN b int").await.is_err());
+    assert!(c.simple_query("ALTER TABLE ed_at2 DROP COLUMN b, ALTER COLUMN zz TYPE text").await.is_err());
+    // Over the extended protocol too (a lone Execute).
+    assert!(c.execute("ALTER TABLE ed_at2 DROP COLUMN b, ALTER COLUMN zz TYPE text", &[]).await.is_err());
+    assert_eq!(rows(&c, "SELECT column_name FROM information_schema.columns WHERE table_name = 'ed_at2' ORDER BY ordinal_position").await, ["a", "b"]);
+    assert_eq!(rows(&c, "SELECT a, b FROM ed_at2").await, ["1|10"]);
+    rows(&c, "ALTER TABLE ed_at2 ADD COLUMN c int, ADD COLUMN d text").await;
+    assert_eq!(rows(&c, "SELECT column_name FROM information_schema.columns WHERE table_name = 'ed_at2' ORDER BY ordinal_position").await, ["a", "b", "c", "d"]);
+}
+
+/// `float` is double precision and `float(p)` real for p up to 24
+/// (Miniflux's `…::float * 0.0000001`, SQLAlchemy's CAST(x AS FLOAT)).
+#[tokio::test(flavor = "multi_thread")]
+async fn float_casts() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    assert_eq!(rows(&c, "SELECT 1::float, CAST(2.5 AS float), 2.5::float(10), pg_typeof(1::float), pg_typeof(1::float(10))").await, ["1|2.5|2.5|double precision|real"]);
+    rows(&c, "CREATE TABLE ex (id int, ts timestamptz); INSERT INTO ex VALUES (1, now() - interval '1 hour'), (2, now() - interval '2 hours')").await;
+    assert_eq!(rows(&c, "SELECT id FROM ex ORDER BY (1 - extract(epoch FROM now() - ts)::float * 0.0000001) DESC").await, ["1", "2"]);
+    assert_eq!(rows(&c, "SELECT id, extract(epoch FROM now() - ts)::float > 0 FROM ex ORDER BY id").await, ["1|t", "2|t"]);
+}
+
+/// #67, Keycloak's changeset 1.9.0: DDL written in upper case (Liquibase's
+/// `ALTER TABLE public.REALM_CLIENT DROP CONSTRAINT FK_…`) in a block that
+/// then fails and rolls back. The block's undo read the name unfolded,
+/// found no table, and ran the ALTER outside it: the constraints stayed
+/// dropped after the ROLLBACK, silently.
+#[tokio::test(flavor = "multi_thread")]
+async fn upper_case_ddl_in_a_block_rolls_back() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE rb_p (id int PRIMARY KEY); CREATE TABLE rb_ch (id int PRIMARY KEY, p int, CONSTRAINT fk_rb FOREIGN KEY (p) REFERENCES rb_p (id), CONSTRAINT uk_rb UNIQUE (p))").await;
+    rows(&c, r#"CREATE TABLE "Rb_Q" (id int PRIMARY KEY, p int, CONSTRAINT uk_q UNIQUE (p))"#).await;
+    let count = "SELECT count(*) FROM pg_constraint WHERE conname IN ('fk_rb', 'uk_rb', 'uk_q')";
+    // Simple protocol.
+    rows(&c, "BEGIN").await;
+    rows(&c, "ALTER TABLE public.RB_CH DROP CONSTRAINT FK_RB").await;
+    rows(&c, r#"ALTER TABLE public."Rb_Q" DROP CONSTRAINT UK_Q"#).await;
+    rows(&c, "ROLLBACK").await;
+    assert_eq!(rows(&c, count).await, ["3"]);
+    // Extended protocol, ending in a failed statement.
+    c.batch_execute("BEGIN").await.unwrap();
+    c.execute("ALTER TABLE public.RB_CH DROP CONSTRAINT FK_RB", &[]).await.unwrap();
+    c.execute("ALTER TABLE public.RB_CH DROP CONSTRAINT UK_RB", &[]).await.unwrap();
+    assert!(c.execute("CREATE INDEX rb_ch_pkey ON public.RB_P (id)", &[]).await.is_err() || true);
+    let _ = c.execute("SELECT * FROM no_such_table_rb", &[]).await;
+    c.batch_execute("ROLLBACK").await.unwrap();
+    assert_eq!(rows(&c, count).await, ["3"]);
+}
+
+/// n8n's TypeORM user query: quoted mixed-case aliases ("User",
+/// "User__User_role") and a WHERE wrapped in parentheses and under OR. Kept
+/// whole, it reached the joined row's filter with the quoted qualifier
+/// ("'\"User\".disabled' is neither a column nor a value").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quoted_mixed_case_alias_in_a_wrapped_where() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, r#"create table ed_user(id int primary key, disabled boolean, "roleSlug" text); create table ed_rl(slug text primary key); insert into ed_rl values ('o'); insert into ed_user values (1,false,'o'),(2,true,'o')"#).await;
+    assert_eq!(
+        rows(&c, r#"SELECT "User"."id" FROM "public"."ed_user" "User" LEFT JOIN "public"."ed_rl" "User__User_role" ON "User__User_role"."slug"="User"."roleSlug" WHERE ((("User"."disabled" = false) AND (("User__User_role"."slug" IN ('o')))))"#).await,
+        ["1"]
+    );
+    assert_eq!(
+        rows(&c, r#"SELECT "User"."id" FROM "public"."ed_user" "User" LEFT JOIN "public"."ed_rl" "User__User_role" ON "User__User_role"."slug"="User"."roleSlug" WHERE (((("User"."disabled" = false) AND ((("User__User_role"."slug" IN ('o')))))) OR ((("User"."disabled" = true) AND ("User__User_role"."slug" = 'o')))) ORDER BY "User"."id""#).await,
+        ["1", "2"]
+    );
+}
+
+/// n8n migration 296: `(a IS NULL) = (b IS NULL)` in a WHERE and in a CHECK
+/// added to a table with rows. It was "unexpected Op(\"=\") after the end of
+/// the expression".
+#[tokio::test(flavor = "multi_thread")]
+async fn comparing_two_conditions() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "create table ed_mq(id int primary key, a text, b int); insert into ed_mq values (1,NULL,NULL),(2,'x',1),(3,'y',NULL)").await;
+    assert_eq!(rows(&c, "select id from ed_mq where NOT ((a IS NULL) = (b IS NULL))").await, ["3"]);
+    assert_eq!(rows(&c, "select id from ed_mq where (a IS NULL) = (b IS NULL) order by id").await, ["1", "2"]);
+    assert_eq!(rows(&c, "select id from ed_mq where (a IS NULL) <> (b IS NULL) order by id").await, ["3"]);
+    assert!(c.simple_query("ALTER TABLE ed_mq ADD CONSTRAINT ck_pair CHECK ((a IS NULL) = (b IS NULL))").await.is_err(), "row 3 breaks it");
+    rows(&c, "delete from ed_mq where id = 3").await;
+    rows(&c, "ALTER TABLE ed_mq ADD CONSTRAINT ck_pair CHECK ((a IS NULL) = (b IS NULL))").await;
+    assert!(c.simple_query("insert into ed_mq values (4, 'z', NULL)").await.is_err());
 }

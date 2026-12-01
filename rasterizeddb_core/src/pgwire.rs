@@ -3057,11 +3057,16 @@ where
                 // statement runs in the implicit block the session's end
                 // then rolls back. Autocommitted, it would have kept the
                 // first statement of a batch cut off after it.
+                let batch = matches!(read_ahead(stream, &mut pending).await?, Some(b'E') | None);
                 if state.transaction.is_none()
                     && !state.error_in_batch
-                    && (portal_sql(state, &payload).is_some_and(|sql| certified_ddl(&sql))
-                        || matches!(read_ahead(stream, &mut pending).await?, Some(b'E') | None))
-                    && portal_sql(state, &payload).is_some_and(|sql| opens_an_implicit_block(&sql))
+                    && portal_sql(state, &payload).is_some_and(|sql| {
+                        // A multi-action ALTER TABLE is one statement: all of
+                        // its actions or none, even alone. Certified DDL runs
+                        // in a block even alone.
+                        ((batch || certified_ddl(&sql)) && opens_an_implicit_block(&sql))
+                            || crate::core::sql_scan::is_multi_action_alter(&sql)
+                    })
                 {
                     open_implicit_block(database, state);
                 }
@@ -5630,7 +5635,7 @@ pub(crate) async fn describe_query(
     // statement ran but described as NoData, and node-pg failed on the rows
     // (n8n's executions count).
     {
-        let unquoted = crate::core::rql::lateral::unquote_plain_qualified(&catalog);
+        let unquoted = crate::core::rql::lateral::unquote_lowercase_qualified(&catalog);
         if unquoted != catalog {
             catalog = unquoted;
         }
@@ -5939,6 +5944,7 @@ pub(crate) async fn describe_query(
                 break;
             };
             rewritten = format!("{}{} {}{}", &rewritten[..start], alias, alias, &rewritten[end..]);
+            let columns = with_collation_companions(database, &inner, columns);
             relations.push((alias, scratch_fields(&columns)));
         }
         if !relations.is_empty() {
@@ -5958,6 +5964,35 @@ pub(crate) async fn describe_query(
         Some((fields, is_select)) => Ok(Some((widen_union_fields(database, stmt, &[], fields).await?, is_select))),
         None => Ok(None),
     }
+}
+
+/// `columns` (a derived table's, described) with the hidden collation
+/// companion (`__cia_name`) of each that is a case-insensitive column of a
+/// table `inner` reads, as the materialised derived table carries it. Left
+/// out, a join of such a column to the derived table's could not tell which
+/// collation to use, and the prepared statement was described as no columns
+/// (Grafana's alert rule delete on MySQL: 0 columns, then "busy buffer").
+fn with_collation_companions(database: &Arc<Database>, inner: &str, mut columns: Vec<(String, DbType)>) -> Vec<(String, DbType)> {
+    let lower = inner.to_ascii_lowercase();
+    let tables: Vec<String> = database.table_names().into_iter().filter(|t| lower.contains(&t.to_ascii_lowercase())).collect();
+    let mut extra = Vec::new();
+    for (name, _) in &columns {
+        for table in &tables {
+            let Some(view) = database.schema_view(table) else { continue };
+            let companion = view.schema().fields.iter().find(|f| {
+                !f.is_deleted
+                    && crate::core::rql::collation::companion_of(&f.name).is_some_and(|(base, _)| base.eq_ignore_ascii_case(name))
+            });
+            if let Some(f) = companion {
+                if !extra.iter().any(|(n, _): &(String, DbType)| n == &f.name) {
+                    extra.push((f.name.clone(), f.db_type.clone()));
+                }
+                break;
+            }
+        }
+    }
+    columns.extend(extra);
+    columns
 }
 
 /// `text` with each derived table in it described and named as a relation, then
@@ -5990,6 +6025,7 @@ async fn describe_over_derived(
             return Ok(None);
         };
         rewritten = format!("{}{} {}{}", &rewritten[..start], alias, alias, &rewritten[end..]);
+        let columns = with_collation_companions(database, &inner, columns);
         all.push((alias, scratch_fields(&columns)));
         found = true;
     }
@@ -6120,6 +6156,7 @@ fn derived_relations<'a>(
             let name = format!("__param_derived_{budget}");
             let inner = derived_relations(database, inner, relations, found, budget).await;
             if let Ok(Some((columns, _))) = Box::pin(describe_resolved(database, &inner, relations)).await {
+                let columns = with_collation_companions(database, &inner, columns);
                 let fields = scratch_fields(&columns);
                 add_scratch(found, &alias, &fields);
                 relations.push((name.clone(), fields));
@@ -9300,6 +9337,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::bare_select_aliases(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `UPDATE … FROM a JOIN b ON c` as the comma form (`sql_scan::write_from_inner_joins`).
+    if let Some(text) = crate::core::sql_scan::write_from_inner_joins(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `ORDER BY <a constant item>` sorts nothing (`sql_scan::constant_order_terms`).
     if let Some(text) = crate::core::sql_scan::constant_order_terms(&stmt) {
         stmt = Cow::Owned(text);
@@ -9313,7 +9354,7 @@ pub(crate) fn rewrite_statement_text<'a>(
     // unquote_plain_qualified`). Kept quoted, the correlated-EXISTS-in-OR
     // path did not find it (Gitea's issue search on MySQL).
     {
-        let unquoted = crate::core::rql::lateral::unquote_plain_qualified(&stmt);
+        let unquoted = crate::core::rql::lateral::unquote_lowercase_qualified(&stmt);
         if unquoted != stmt.as_ref() {
             stmt = Cow::Owned(unquoted);
         }
@@ -13001,9 +13042,13 @@ where
     // statement failed kept its first two. A string holding transaction
     // control, or a statement that refuses a block, runs statement by
     // statement as before (`opens_an_implicit_block`).
-    if (statements.len() > 1 || statements.first().is_some_and(|stmt| certified_ddl(stmt)))
+    // A multi-action ALTER TABLE alone too: one statement, all of its
+    // actions or none. Run action by action, a failure left the earlier ones
+    // applied (a column dropped, its data gone, under an error).
+    if (((statements.len() > 1 || statements.first().is_some_and(|stmt| certified_ddl(stmt)))
+        && statements.iter().all(|stmt| opens_an_implicit_block(stmt)))
+        || (statements.len() == 1 && crate::core::sql_scan::is_multi_action_alter(&statements[0])))
         && state.transaction.is_none()
-        && statements.iter().all(|stmt| opens_an_implicit_block(stmt))
     {
         open_implicit_block(database, state);
     }
@@ -15531,6 +15576,41 @@ where
     // work over the native protocol and do nothing over this one. The list no
     // longer names such a statement; this makes a future one that does fail
     // safe rather than silently.
+    // A partial or expression index, accepted without being built, is
+    // recorded so the catalogue lists it and its name is taken; DROP INDEX
+    // removes it (`rql::declared_indexes`). Before the engine is handed a
+    // statement it recognises: a schema-qualified DROP INDEX of a declared
+    // index went to the engine, which found no index and answered success.
+    // Only what the engine would otherwise accept without acting: a GIN
+    // over `to_tsvector`, a document path or plain columns is built.
+    if let Some(declared) = crate::core::rql::declared_indexes::parse_create(s)
+        .filter(|_| crate::core::rql::lexer_alter::no_op_reason(s).is_some())
+    {
+        if let Some(database) = state.catalog.get(&state.database_name) {
+            if let Err((code, message)) = crate::core::rql::declared_indexes::store(&database, &declared, state.current_tx()).await {
+                fail_statement(state, stream, code, &message).await?;
+                return Ok(true);
+            }
+        }
+        send_command_complete(stream, "CREATE INDEX").await?;
+        return Ok(true);
+    }
+    if let Some((names, if_exists)) = crate::core::rql::declared_indexes::parse_drop(s) {
+        if let Some(database) = state.catalog.get(&state.database_name) {
+            let held = crate::core::rql::declared_indexes::load(&database, state.current_tx()).await;
+            // Only a statement whose every name is declared is answered here;
+            // any other goes on to the engine's DROP INDEX.
+            if !held.is_empty() && names.iter().all(|n| crate::core::rql::declared_indexes::resolve(&held, n).is_some()) {
+                if let Err(e) = crate::core::rql::declared_indexes::drop(&database, &names, state.current_tx()).await {
+                    fail_statement(state, stream, "XX000", &e).await?;
+                    return Ok(true);
+                }
+                let _ = if_exists;
+                send_command_complete(stream, "DROP INDEX").await?;
+                return Ok(true);
+            }
+        }
+    }
     if crate::core::rql::lexer_alter::no_op_reason(s).is_some()
         && recognize_query_purpose(s).is_some()
     {
@@ -15582,39 +15662,6 @@ where
         }
     }
 
-    // A partial or expression index, accepted without being built, is
-    // recorded so the catalogue lists it and its name is taken; DROP INDEX
-    // removes it (`rql::declared_indexes`).
-    // Only what the engine would otherwise accept without acting: a GIN
-    // over `to_tsvector`, a document path or plain columns is built.
-    if let Some(declared) = crate::core::rql::declared_indexes::parse_create(s)
-        .filter(|_| crate::core::rql::lexer_alter::no_op_reason(s).is_some())
-    {
-        if let Some(database) = state.catalog.get(&state.database_name) {
-            if let Err((code, message)) = crate::core::rql::declared_indexes::store(&database, &declared, state.current_tx()).await {
-                fail_statement(state, stream, code, &message).await?;
-                return Ok(true);
-            }
-        }
-        send_command_complete(stream, "CREATE INDEX").await?;
-        return Ok(true);
-    }
-    if let Some((names, if_exists)) = crate::core::rql::declared_indexes::parse_drop(s) {
-        if let Some(database) = state.catalog.get(&state.database_name) {
-            let held = crate::core::rql::declared_indexes::load(&database, state.current_tx()).await;
-            // Only a statement whose every name is declared is answered here;
-            // any other goes on to the engine's DROP INDEX.
-            if !held.is_empty() && names.iter().all(|n| held.iter().any(|d| d.name == *n)) {
-                if let Err(e) = crate::core::rql::declared_indexes::drop(&database, &names, state.current_tx()).await {
-                    fail_statement(state, stream, "XX000", &e).await?;
-                    return Ok(true);
-                }
-                let _ = if_exists;
-                send_command_complete(stream, "DROP INDEX").await?;
-                return Ok(true);
-            }
-        }
-    }
     // `COMMENT ON TABLE | VIEW | COLUMN`: stored (`rql::comments`). A comment
     // on another kind of object is still accepted below without acting.
     if let Some(parsed) = crate::core::rql::comments::parse(s) {

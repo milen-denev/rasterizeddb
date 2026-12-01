@@ -3724,11 +3724,91 @@ pub(crate) fn computed_reg_casts(sql: &str) -> Option<String> {
         }
         let function = if target.contains("regclass") { "rdb_regclass" } else { "rdb_regtype" };
         let operand = &text[start..=close];
+        // A regtype of a number (an oid: `(t - 2)::regtype`) is the
+        // catalogue rewrite's (`reg_casts`), shown by name and sorted by oid;
+        // only a type name built as text (`'"' || s || …`) comes here.
+        if function == "rdb_regtype" && !operand.contains('\'') && !operand.contains("||") {
+            // Past this cast, to the next one: marked so the scan moves on.
+            let marked = format!("{}{}\u{1}{}", &text[..close + 1], "", &text[close + 1..]);
+            text = marked;
+            continue;
+        }
         let replacement = format!("{function}({operand})");
         text = format!("{}{}{}", &text[..start], replacement, &text[close + 3 + target.len()..]);
         changed = true;
     }
+    let text = text.replace('\u{1}', "");
     changed.then_some(text)
+}
+
+/// Whether `sql` is an `ALTER TABLE` with more than one action (a comma at
+/// its top level): one statement that must apply all of them or none.
+pub(crate) fn is_multi_action_alter(sql: &str) -> bool {
+    let t = sql.trim_start();
+    t.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("ALTER"))
+        && t[5..].trim_start().get(..5).is_some_and(|w| w.eq_ignore_ascii_case("TABLE"))
+        && crate::core::rql::join::split_top_level_commas(t).len() > 1
+}
+
+/// `UPDATE t SET … FROM a m [INNER] JOIN b u ON c WHERE w` (and DELETE's
+/// `USING`) as `… FROM a m, b u WHERE (c) AND (w)`: for inner joins the
+/// same rows, in the comma form the engine's UPDATE … FROM reads. It was
+/// "missing FROM-clause entry for table u" (n8n migration 276). Any other
+/// join kind, a derived table or a LATERAL is left as written. `None` when
+/// nothing changed.
+pub(crate) fn write_from_inner_joins(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let t = sql.trim_start();
+    let (is_update, is_delete) = (
+        t.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("UPDATE")),
+        t.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("DELETE")),
+    );
+    if !(is_update || is_delete) || find_keyword(sql, "JOIN", 0).is_none() {
+        return None;
+    }
+    let from_at = if is_update { find_keyword(sql, "FROM", 0)? } else { find_keyword(sql, "USING", 0)? };
+    let list_start = from_at + if is_update { 4 } else { 5 };
+    let list_end = ["WHERE", "RETURNING"].iter().filter_map(|k| find_keyword(sql, k, list_start)).min().unwrap_or(sql.len());
+    let list = &sql[list_start..list_end];
+    if ["LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "LATERAL", "USING", "OUTER"].iter().any(|k| find_keyword(list, k, 0).is_some())
+        || list.contains('(') && find_keyword(list, "SELECT", 0).is_some()
+    {
+        return None;
+    }
+    // Split at each JOIN: the first item, then `item ON condition` pieces.
+    let mut items: Vec<String> = Vec::new();
+    let mut conditions: Vec<String> = Vec::new();
+    let mut rest = list;
+    let first_join = find_keyword(rest, "JOIN", 0)?;
+    let head = rest[..first_join].trim();
+    let head = head.strip_suffix("INNER").or_else(|| head.strip_suffix("inner")).unwrap_or(head).trim();
+    items.push(head.to_string());
+    rest = &rest[first_join + 4..];
+    loop {
+        let next = find_keyword(rest, "JOIN", 0);
+        let piece = &rest[..next.unwrap_or(rest.len())];
+        let piece = piece.trim();
+        let piece = piece.strip_suffix("INNER").or_else(|| piece.strip_suffix("inner")).unwrap_or(piece).trim();
+        let on = find_keyword(piece, "ON", 0)?;
+        items.push(piece[..on].trim().to_string());
+        conditions.push(format!("({})", piece[on + 2..].trim()));
+        match next {
+            Some(n) => rest = &rest[n + 4..],
+            None => break,
+        }
+    }
+    let tail = &sql[list_end..];
+    let where_at = find_keyword(tail, "WHERE", 0);
+    let joined = conditions.join(" AND ");
+    let new_tail = match where_at {
+        Some(w) => {
+            let after = &tail[w + 5..];
+            let end = find_keyword(after, "RETURNING", 0).unwrap_or(after.len());
+            format!("{}WHERE {joined} AND ({}){}{}", &tail[..w], after[..end].trim(), if end < after.len() { " " } else { "" }, &after[end..])
+        }
+        None => format!(" WHERE {joined} {}", tail.trim_start()),
+    };
+    Some(format!("{} {} {}", &sql[..list_start], items.join(", "), new_tail.trim_start()).trim_end().to_string())
 }
 
 /// An ORDER BY term naming a select item that is a constant — by its alias
@@ -4818,6 +4898,17 @@ mod tests {
         assert!(reads_outer_labels("SELECT id FROM ua3 WHERE ua3.user_id = u.id ORDER BY ua3.created DESC LIMIT 1"));
         assert!(!reads_outer_labels("SELECT oid FROM pg_class WHERE relname = 'pg_class'"));
         assert!(!reads_outer_labels("SELECT c.oid FROM pg_catalog.pg_class c WHERE c.relname = 'x'"));
+    }
+
+    #[test]
+    fn an_update_from_an_inner_join_is_the_comma_form() {
+        use super::write_from_inner_joins;
+        assert_eq!(
+            write_from_inner_joins(r#"UPDATE "t" SET "o" = u."id" FROM "a" m JOIN "u" u ON m."r" = 'x:' || u."id" WHERE m."id" = "t"."id" AND "t"."s" = 'user'"#).as_deref(),
+            Some(r#"UPDATE "t" SET "o" = u."id" FROM "a" m, "u" u WHERE (m."r" = 'x:' || u."id") AND (m."id" = "t"."id" AND "t"."s" = 'user')"#)
+        );
+        assert_eq!(write_from_inner_joins("UPDATE t SET x = 1 FROM a LEFT JOIN b ON a.i = b.i WHERE t.i = a.i"), None);
+        assert_eq!(write_from_inner_joins("UPDATE t SET x = 1 FROM a WHERE t.i = a.i"), None);
     }
 
     #[test]

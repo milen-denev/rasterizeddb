@@ -898,14 +898,29 @@ pub(crate) fn clause_end_of_from(body: &str) -> usize {
 /// as the keyword. Names that then differ only in case are told apart
 /// nowhere below, so `outer_references` refuses them.
 pub(crate) fn unquote_plain_qualified(sql: &str) -> String {
+    unquote_qualified(sql, true)
+}
+
+/// [`unquote_plain_qualified`] for lower-case parts only (`"repository".
+/// is_private`), which read exactly as their bare spelling: what may run
+/// on every statement. A mixed-case part keeps its quotes there, since
+/// bare it resolved case-insensitively (`SELECT "T".id FROM t` answered,
+/// and `"X".v` beside an `AS "X"` was folded to a missing `x`).
+pub(crate) fn unquote_lowercase_qualified(sql: &str) -> String {
+    unquote_qualified(sql, false)
+}
+
+fn unquote_qualified(sql: &str, mixed: bool) -> String {
     let bytes = sql.as_bytes();
     let plain = |name: &str| {
         let lower = |c: char| c.is_ascii_lowercase() || c == '_';
         let mut chars = name.chars();
         if chars.clone().all(|c| lower(c) || c.is_ascii_digit()) {
-            return chars.next().is_some_and(lower);
+            return chars.next().is_some_and(lower)
+                && (mixed || !crate::core::sql_scan::RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name)));
         }
-        chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        mixed
+            && chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
             && !crate::core::sql_scan::RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name))
     };
@@ -954,7 +969,11 @@ pub(crate) fn unquote_plain_qualified(sql: &str) -> String {
             continue;
         };
         let third = matches!(bytes.get(c_end), Some(b'.'));
-        if (q_unquoted || c_unquoted) && !third {
+        // Statement-wide, a qualifier that keeps its quotes (`"case"`, a
+        // reserved word) keeps its column's too: `"case".updated_at` is read
+        // by neither spelling's path.
+        let qualifier_kept = !mixed && bytes[i] == b'"' && !q_unquoted;
+        if (q_unquoted || c_unquoted) && !third && !qualifier_kept {
             out.push_str(&sql[copied..i]);
             out.push_str(&q_text);
             out.push('.');

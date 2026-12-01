@@ -2513,7 +2513,17 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             // (`default_constraints` has no rows), which is what SQL Server
             // says of a column without one. knex reads it to find the
             // constraint to drop before it alters a column.
-            let cols = ["object_id", "name", "column_id", "system_type_id", "user_type_id", "max_length", "precision", "scale", "is_nullable", "is_identity", "is_computed", "default_object_id"];
+            // And the flags Liquibase's column snapshot, EF Core and SSMS
+            // read (Keycloak on SQL Server stopped on `is_filestream`): none
+            // of those features exists here, so each is off; a character
+            // column has the database's collation.
+            let cols = [
+                "object_id", "name", "column_id", "system_type_id", "user_type_id", "max_length", "precision", "scale", "is_nullable",
+                "is_identity", "is_computed", "default_object_id", "collation_name", "is_filestream", "is_rowguidcol", "is_sparse",
+                "is_column_set", "generated_always_type", "generated_always_type_desc", "is_hidden", "is_masked", "is_xml_document",
+                "xml_collection_id", "rule_object_id", "is_ansi_padded", "is_replicated", "is_non_sql_subscribed", "is_merge_published",
+                "is_dts_replicated", "encryption_type", "is_dropped_ledger_column",
+            ];
             let mut rows = Vec::new();
             for t in &tables {
                 for (k, (name, ty, nullable, _, identity)) in columns_of(t).into_iter().enumerate() {
@@ -2524,8 +2534,14 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                         .split_once('(')
                         .and_then(|(_, r)| r.trim_end_matches(')').parse::<i32>().ok())
                         .map_or(max_len, |n| n * 2);
+                    let collation = if matches!(type_id, 35 | 99 | 167 | 175 | 231 | 239) {
+                        "'Latin1_General_BIN2'"
+                    } else {
+                        "CAST(NULL AS text)"
+                    };
                     rows.push(format!(
-                        "({}, {}, {}, {type_id}, {type_id}, {max_len}, 0, 0, {nullable}, {identity}, false, 0)",
+                        "({}, {}, {}, {type_id}, {type_id}, {max_len}, 0, 0, {nullable}, {identity}, false, 0, {collation}, false, false, false, \
+                         false, 0, 'NOT_APPLICABLE', false, false, false, 0, 0, true, false, false, false, false, CAST(NULL AS integer), false)",
                         object_id(t),
                         sql_str(&shown_column(t, &name)),
                         k + 1
@@ -2610,15 +2626,60 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                 values(rows, &cols, fallback)
             }
         }
+        // Each PRIMARY KEY and UNIQUE constraint, as `sys.indexes` lists it
+        // (`unique_index_id` is its `index_id` there): Liquibase and EF Core
+        // read a table's primary key from here. A key the engine keeps on a
+        // case-insensitive column's hidden companion is no constraint of its
+        // own.
+        ("sys", "key_constraints") => {
+            let cols = ["object_id", "name", "parent_object_id", "type", "type_desc", "unique_index_id", "schema_id", "is_system_named"];
+            let mut rows = Vec::new();
+            for t in &tables {
+                for (k, index) in indexes_of(t).iter().enumerate() {
+                    // `<table>_<cols>_ci_key` is the hidden key a primary key
+                    // over a case-insensitive column keeps on its companions
+                    // (`collation::primary_key_companion_unique`).
+                    if !(index.primary || index.constraint)
+                        || index.columns.iter().all(|c| crate::core::rql::collation::is_companion(c))
+                        || (!index.primary && index.name.ends_with("_ci_key"))
+                    {
+                        continue;
+                    }
+                    rows.push(format!(
+                        "({}, {}, {}, {}, {}, {}, 1, false)",
+                        object_id(&format!("{t}.{}", index.name)),
+                        sql_str(&index.name),
+                        object_id(t),
+                        if index.primary { "'PK'" } else { "'UQ'" },
+                        if index.primary { "'PRIMARY_KEY_CONSTRAINT'" } else { "'UNIQUE_CONSTRAINT'" },
+                        k + 1
+                    ));
+                }
+            }
+            let fallback = format!(
+                "(SELECT {} WHERE 1 = 0)",
+                cols.iter()
+                    .map(|c| {
+                        let ty = match *c {
+                            "name" | "type" | "type_desc" => "text",
+                            "is_system_named" => "boolean",
+                            _ => "integer",
+                        };
+                        format!("CAST(NULL AS {ty}) AS {}", ident_sql(c))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            values(rows, &cols, fallback)
+        }
         // No rows (the engine's defaults, checks and keys are not named
         // objects a script can drop one by one), but each with the columns
         // scripts read: EF Core's DropColumn / AlterColumn joins
         // `default_constraints` to `columns` on `parent_column_id`.
-        ("sys", view @ ("foreign_keys" | "key_constraints" | "check_constraints" | "default_constraints" | "foreign_key_columns" | "extended_properties")) => {
+        ("sys", view @ ("foreign_keys" | "check_constraints" | "default_constraints" | "foreign_key_columns" | "extended_properties")) => {
             let cols: &[&str] = match view {
                 "default_constraints" => &["object_id", "name", "parent_object_id", "parent_column_id", "definition", "type", "type_desc", "is_system_named", "schema_id"],
                 "check_constraints" => &["object_id", "name", "parent_object_id", "parent_column_id", "definition", "type", "type_desc", "is_disabled", "schema_id"],
-                "key_constraints" => &["object_id", "name", "parent_object_id", "type", "type_desc", "unique_index_id", "schema_id"],
                 "foreign_keys" => &["object_id", "name", "parent_object_id", "referenced_object_id", "key_index_id", "delete_referential_action", "update_referential_action", "type", "type_desc", "is_disabled", "schema_id"],
                 "foreign_key_columns" => &["constraint_object_id", "constraint_column_id", "parent_object_id", "parent_column_id", "referenced_object_id", "referenced_column_id"],
                 _ => &["class", "class_desc", "major_id", "minor_id", "name", "value"],

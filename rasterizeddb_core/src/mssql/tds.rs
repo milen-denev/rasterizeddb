@@ -1727,7 +1727,11 @@ pub(crate) fn read_typed_value(r: &mut Reader<'_>) -> io::Result<(ParamValue, u3
             } else {
                 (r.u32()? as i32 as i64, r.u32()? as u64)
             };
-            let micros = ticks * 10_000 / 3;
+            // 1/300 s ticks as the whole milliseconds SQL Server shows them
+            // (283 ticks is .943), as a `datetime` column keeps them: as
+            // .943333 a parameter never equalled the value it was stored
+            // from, and Orchard's pager showed a post twice.
+            let micros = (ticks * 10_000 + 1_500) / 3_000 * 1_000;
             let days = days + tds_days(1900, 1, 1);
             (
                 ParamValue::Text(format!("{} {}", date_text(days), time_text(micros, 6))),
@@ -1802,7 +1806,8 @@ pub(crate) fn read_typed_value(r: &mut Reader<'_>) -> io::Result<(ParamValue, u3
                             u32::from_le_bytes(b[4..8].try_into().unwrap()) as u64,
                         )
                     };
-                    let micros = ticks * 10_000 / 3;
+                    // As above: whole milliseconds, as SQL Server shows them.
+                    let micros = (ticks * 10_000 + 1_500) / 3_000 * 1_000;
                     let days = days + tds_days(1900, 1, 1);
                     (
                         ParamValue::Text(format!("{} {}", date_text(days), time_text(micros, 6))),

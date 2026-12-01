@@ -466,6 +466,9 @@ impl Database {
     /// [`Database::block_ddl_prepare`] would take on), for the warning about
     /// the DDL that does not.
     pub(crate) fn block_ddl_covers(&self, sql: &str) -> bool {
+        // Folded, as `block_ddl_prepare` reads it.
+        let folded = crate::core::sql_scan::fold_core_statement(sql);
+        let sql = folded.as_ref();
         // A DROP TABLE is deferred to the commit (`pgwire::deferred_drops`),
         // whatever kind of table it names.
         let mut words = sql.split_whitespace();
@@ -486,6 +489,13 @@ impl Database {
     /// the statement is not one phase 1 makes transactional (it then runs as
     /// before); `Ok(true)` when it is, and the block must keep its lock.
     pub(crate) async fn block_ddl_prepare(&self, root: TxId, sql: &str) -> Result<bool, String> {
+        // Folded as PostgreSQL folds a name (bare is lower case): an
+        // unfolded `ALTER TABLE public.REALM_CLIENT …` (Liquibase writes
+        // upper case, over pgjdbc's extended protocol) named no table here,
+        // so the statement ran outside the block's undo, and a ROLLBACK left
+        // its dropped constraints dropped (Keycloak, #67).
+        let folded = crate::core::sql_scan::fold_core_statement(sql);
+        let sql = folded.as_ref();
         if let Some((from, to)) = rename_target(sql) {
             return self.block_rename_prepare(root, &from, &to).await;
         }

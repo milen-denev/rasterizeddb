@@ -1690,3 +1690,24 @@ async fn mysql_modify_converts_the_values() {
     let rows: Vec<(String, i32, String)> = sqlx::query_as("SELECT id, s + 1, n_text FROM ed_mod ORDER BY id").fetch_all(&mut c).await.unwrap();
     assert_eq!(rows, [("a".to_string(), 8, "5".to_string()), ("b".to_string(), -2, "6".to_string())]);
 }
+
+/// Grafana's alert rule delete: a prepared SELECT joining a grouped derived
+/// table on `_ci` columns. Described as no columns, the rows came without
+/// metadata (0 columns, 0 rows for the Go driver, then "busy buffer").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_prepared_join_on_a_grouped_derived_table_over_ci_columns() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE arv2 (id INT AUTO_INCREMENT PRIMARY KEY, rule_org_id INT, rule_uid VARCHAR(40) COLLATE utf8mb4_0900_ai_ci, rule_guid VARCHAR(40) COLLATE utf8mb4_0900_ai_ci, title VARCHAR(40))").await.unwrap();
+    c.execute("INSERT INTO arv2 (rule_org_id, rule_uid, rule_guid, title) VALUES (1,'u1','g1','v1'),(1,'u1','g1','v2'),(1,'u2','g2','w1')").await.unwrap();
+    let rows = sqlx::query("SELECT v1.* FROM arv2 AS v1 INNER JOIN (SELECT rule_guid, MAX(id) AS id FROM arv2 WHERE rule_org_id = ? AND rule_uid IN (?) GROUP BY rule_guid) AS v2 ON v1.rule_guid = v2.rule_guid AND v1.id = v2.id")
+        .bind(1)
+        .bind("u1")
+        .fetch_all(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].columns().len(), 5);
+    assert_eq!(rows[0].get::<String, _>("title"), "v2");
+}
