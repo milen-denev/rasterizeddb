@@ -876,7 +876,9 @@ fn parse_select_items(
         // name is reported bare; anything else stays whole, as text the
         // parser could not read.
         let missing = if alias.is_some() && is_one_name(expr) { expr } else { item };
-        if crate::core::rql::nullable::is_hidden(name) {
+        // A table's row version is read by name where `xmin` is
+        // (`row_version`), a correlated read's key among them.
+        if crate::core::rql::nullable::is_hidden(name) && name != crate::core::rql::row_version::COLUMN {
             return Err(format!("Column '{}' not found in schema", missing));
         }
         let field = schema

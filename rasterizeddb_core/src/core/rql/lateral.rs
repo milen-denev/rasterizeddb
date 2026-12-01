@@ -1253,6 +1253,22 @@ async fn column_types(
     relation: &str,
     columns: &[String],
 ) -> Result<Vec<String>, String> {
+    // A table's row version (`row_version::COLUMN`, what `xmin` reads) is a
+    // bigint, and hidden from the describe below.
+    let version = crate::core::rql::row_version::COLUMN;
+    if columns.iter().any(|c| c.trim_matches('"') == version) {
+        let others: Vec<String> = columns.iter().filter(|c| c.trim_matches('"') != version).cloned().collect();
+        let mut typed = if others.is_empty() {
+            Vec::new()
+        } else {
+            Box::pin(column_types(database, alias, relation, &others)).await?
+        }
+        .into_iter();
+        return Ok(columns
+            .iter()
+            .map(|c| if c.trim_matches('"') == version { "BIGINT".to_string() } else { typed.next().unwrap_or_default() })
+            .collect());
+    }
     let probe = format!(
         "SELECT {} FROM {relation} {alias}",
         columns.iter().map(|c| format!("{alias}.{c}")).collect::<Vec<_>>().join(", ")

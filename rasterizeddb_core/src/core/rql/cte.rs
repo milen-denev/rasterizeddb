@@ -1189,7 +1189,18 @@ pub(crate) fn carried_hidden_columns(relation: &str, database: &Database) -> Vec
         return Vec::new();
     };
     let mut fields: Vec<_> =
-        view.schema().fields.iter().filter(|f| !f.is_deleted && crate::core::rql::nullable::is_tick_digit(&f.name)).cloned().collect();
+        view.schema()
+            .fields
+            .iter()
+            .filter(|f| {
+                !f.is_deleted
+                    && (crate::core::rql::nullable::is_tick_digit(&f.name)
+                        // A row's version, which `xmin` reads over a copy too
+                        // (n8n's guard inside a materialised CTE).
+                        || f.name == crate::core::rql::row_version::COLUMN)
+            })
+            .cloned()
+            .collect();
     fields.sort_by_key(|f| f.write_order);
     fields.into_iter().map(|f| f.name).collect()
 }

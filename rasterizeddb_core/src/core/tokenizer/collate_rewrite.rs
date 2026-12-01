@@ -101,6 +101,7 @@ fn without_binary_collations(term: &str, columns: &dyn Columns) -> Result<Option
     };
     let mut spans = Vec::new();
     let mut has_or = false;
+    let mut dictionary = false;
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'\'' {
@@ -124,7 +125,13 @@ fn without_binary_collations(term: &str, columns: &dyn Columns) -> Result<Option
                 let e = tail.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(tail.len());
                 (&tail[..e], e)
             };
-            if ["C", "POSIX", "ucs_basic", crate::core::rql::collation::BINARY_NAME].iter().any(|b| name.eq_ignore_ascii_case(b)) {
+            if name.eq_ignore_ascii_case(crate::core::rql::collation::CASE_SENSITIVE_NAME) {
+                dictionary = true;
+            }
+            if ["C", "POSIX", "ucs_basic", crate::core::rql::collation::BINARY_NAME, crate::core::rql::collation::CASE_SENSITIVE_NAME]
+                .iter()
+                .any(|b| name.eq_ignore_ascii_case(b))
+            {
                 spans.push((i, name_start + len));
             }
             i = name_start + len;
@@ -134,6 +141,22 @@ fn without_binary_collations(term: &str, columns: &dyn Columns) -> Result<Option
     }
     if spans.is_empty() {
         return Ok(None);
+    }
+    if dictionary {
+        // Equality is the bytes'; an order is the dictionary's, which this
+        // does not have (byte order put 'A' before 'a' and 'B' before 'a').
+        let upper = term.to_ascii_uppercase();
+        let ordered = upper.contains(" BETWEEN ")
+            || term.bytes().enumerate().any(|(k, b)| {
+                (b == b'<' && term.as_bytes().get(k + 1) != Some(&b'>')) || (b == b'>' && k > 0 && term.as_bytes()[k - 1] != b'<')
+            });
+        if ordered {
+            return Err(
+                "a range comparison under a case-sensitive dictionary collation (…_CS_AS, …_as_cs) is not supported yet; \
+                 only = and <> are, or a binary collation (_BIN2, utf8mb4_bin) for the byte order"
+                    .to_string(),
+            );
+        }
     }
     if has_or {
         return Err(

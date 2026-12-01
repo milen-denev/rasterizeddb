@@ -611,7 +611,12 @@ fn parse_update_row(
         // to it directly, and doing so would desynchronise it from its column.
         // A time column's 100 ns digit is the SQL Server front end's to
         // write, beside its column (no other companion depends on it).
-        if crate::core::rql::nullable::is_hidden(key) && !crate::core::rql::nullable::is_tick_digit(key) {
+        // So is a table's row version (`row_version::COLUMN`), which the
+        // `xmin` rewrite writes with every UPDATE of the table.
+        if crate::core::rql::nullable::is_hidden(key)
+            && !crate::core::rql::nullable::is_tick_digit(key)
+            && key != crate::core::rql::row_version::COLUMN
+        {
             return None;
         }
 

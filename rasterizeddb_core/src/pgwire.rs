@@ -4725,6 +4725,191 @@ async fn description_now(
     Ok(description)
 }
 
+/// The SQL Server and MySQL front ends' explicit case-sensitive collations
+/// (`COLLATE rdb_binary` for `_BIN2` / `utf8mb4_bin` / `BINARY`, `COLLATE
+/// rdb_cs` for `_CS_AS` / `_as_cs`) outside the `WHERE` conditions that
+/// `collate_rewrite` answers by the bytes:
+///
+/// - a plain select-list item of a query with no `DISTINCT` or `GROUP BY`
+///   projects the same value under any collation: the clause is dropped;
+/// - in a `GROUP BY`, an `ORDER BY`, an aggregate (`COUNT(DISTINCT …)`,
+///   `MIN`), a join's `ON`, a derived table's list or a `DISTINCT` one, a
+///   dictionary `_CS_AS` order is refused (nothing here sorts by it), and a
+///   binary one is refused over a statement reading a case-insensitive
+///   column (where it was ignored: `COUNT(DISTINCT v COLLATE …_CS_AS)`
+///   counted 4 of 7, `ORDER BY v COLLATE _BIN2` sorted without case) and
+///   dropped elsewhere, where the bytes already decide.
+fn explicit_collations(database: &Database, sql: &str) -> Result<Option<String>, String> {
+    use crate::core::rql::collation::{BINARY_NAME, CASE_SENSITIVE_NAME};
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"COLLATE rdb_") {
+        return Ok(None);
+    }
+    let bytes = sql.as_bytes();
+    let word_at = |at: usize, w: &str| {
+        sql.get(at..at + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w))
+            && (at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_'))
+            && !bytes.get(at + w.len()).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    };
+    let case_insensitive = crate::core::rql::row_version::relations_named(sql).iter().any(|t| {
+        database.schema_view(t).is_some_and(|v| {
+            let fields = &v.schema().fields;
+            fields.iter().any(|f| !f.is_deleted && !crate::core::rql::collation::of(&f.name, fields).is_binary())
+        })
+    });
+    const AGGREGATES: &[&str] = &["MIN", "MAX", "COUNT", "SUM", "AVG", "STRING_AGG", "ARRAY_AGG", "GROUP_CONCAT"];
+    const CLAUSES: &[&str] = &["SELECT", "FROM", "WHERE", "ON", "GROUP", "HAVING", "ORDER", "SET", "RETURNING", "USING", "JOIN"];
+    let mut out = String::with_capacity(sql.len());
+    let mut copied = 0usize;
+    // Open parentheses: where each opened, and the word before it.
+    let mut stack: Vec<(usize, Option<String>)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                let before = sql[..i].trim_end();
+                let start = before.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(0, |k| k + 1);
+                let word = (start < before.len()).then(|| before[start..].to_ascii_uppercase());
+                stack.push((i, word));
+                i += 1;
+                continue;
+            }
+            b')' => {
+                stack.pop();
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if !word_at(i, "COLLATE") {
+            i += 1;
+            continue;
+        }
+        let rest = &sql[i + 7..];
+        let name_at = i + 7 + (rest.len() - rest.trim_start().len());
+        let marker = [BINARY_NAME, CASE_SENSITIVE_NAME].into_iter().find(|m| word_at(name_at, m));
+        let Some(marker) = marker else {
+            i += 7;
+            continue;
+        };
+        let end = name_at + marker.len();
+        // The query this sits in: the innermost `(` that opens a SELECT, or
+        // the statement; an aggregate call between it and here.
+        let mut scope = 0usize;
+        let mut in_aggregate = false;
+        for (open, word) in stack.iter().rev() {
+            if sql[open + 1..].trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+                scope = open + 1;
+                break;
+            }
+            if word.as_deref().is_some_and(|w| AGGREGATES.contains(&w)) {
+                in_aggregate = true;
+            }
+        }
+        let scope_depth = stack.iter().filter(|(open, _)| *open < scope).count();
+        // The clause: the last clause word at the scope's own depth.
+        let mut clause = "";
+        let mut distinct = false;
+        let mut grouped = false;
+        let mut depth = scope_depth;
+        let mut k = scope;
+        let scope_end = {
+            // The scope's closing parenthesis (or the end).
+            let mut d = 0i32;
+            let mut j = scope;
+            let mut close = bytes.len();
+            while j < bytes.len() {
+                if let Some(e) = crate::core::sql_scan::skip_quoted(bytes, j) {
+                    j = e.max(j + 1);
+                    continue;
+                }
+                match bytes[j] {
+                    b'(' => d += 1,
+                    b')' => {
+                        if d == 0 && scope > 0 {
+                            close = j;
+                            break;
+                        }
+                        d -= 1;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            close
+        };
+        while k < scope_end {
+            if let Some(e) = crate::core::sql_scan::skip_quoted(bytes, k) {
+                k = e.max(k + 1);
+                continue;
+            }
+            match bytes[k] {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ => {
+                    if depth == scope_depth {
+                        if let Some(w) = CLAUSES.iter().find(|w| word_at(k, w)) {
+                            if k < i {
+                                clause = w;
+                            }
+                            if *w == "GROUP" {
+                                grouped = true;
+                            }
+                            if *w == "SELECT" {
+                                let after = &sql[k + 6..];
+                                if word_at(k + 6 + (after.len() - after.trim_start().len()), "DISTINCT") {
+                                    distinct = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            k += 1;
+        }
+        let drop_it = match clause {
+            // `collate_rewrite` answers it over a case-insensitive column;
+            // over others the bytes already decide, and it goes.
+            "WHERE" if case_insensitive => None,
+            "WHERE" => Some(true),
+            "SELECT" if !in_aggregate && !distinct && !grouped && scope == 0 => Some(true),
+            _ if marker == CASE_SENSITIVE_NAME => Some(false),
+            _ if case_insensitive => Some(false),
+            _ => Some(true),
+        };
+        match drop_it {
+            None => {}
+            Some(true) => {
+                out.push_str(&sql[copied..i]);
+                copied = end;
+            }
+            Some(false) => {
+                let place = if in_aggregate { "an aggregate".to_string() } else { format!("a {clause} clause") };
+                return Err(if marker == CASE_SENSITIVE_NAME {
+                    format!(
+                        "a case-sensitive dictionary collation (…_CS_AS, …_as_cs) in {place} is not supported yet; \
+                         it applies only in a WHERE equality"
+                    )
+                } else {
+                    format!(
+                        "an explicit binary COLLATE in {place} over a case-insensitive column is not supported yet; \
+                         it applies only in a WHERE condition"
+                    )
+                });
+            }
+        }
+        i = end;
+    }
+    if copied == 0 {
+        return Ok(None);
+    }
+    out.push_str(&sql[copied..]);
+    Ok(Some(out))
+}
+
 /// `query`, a `WITH` with at least one data-modifying CTE, with each such
 /// body as `SELECT <its RETURNING list> FROM <its table> WHERE false` (one
 /// with no `RETURNING`, which nothing can read, as `SELECT 1 WHERE false`).
@@ -4794,6 +4979,14 @@ async fn describe_for_wire(
     // described as returning nothing while its rows came anyway (node-pg:
     // "Cannot read properties of undefined (reading 'name')", n8n's
     // statistics flush and scheduler).
+    // `xmin` (`rql::row_version`), as the statement will run.
+    if crate::core::rql::row_version::mentions_xmin(query) {
+        if crate::core::rql::row_version::ensure(database, query).await.is_ok()
+            && let Some(read) = crate::core::rql::row_version::rewrite_reads(database, query)
+        {
+            return Box::pin(describe_for_wire(database, &read)).await;
+        }
+    }
     if let Some(stand_in) = dml_ctes_as_reads(query) {
         if let Some(described) = Box::pin(describe_for_wire(database, &stand_in)).await?
             && described.1
@@ -6036,9 +6229,12 @@ pub(crate) async fn describe_query(
             let Some((columns, _)) = Box::pin(describe_query(database, &inner)).await? else {
                 break;
             };
-            rewritten = format!("{}{} {}{}", &rewritten[..start], alias, alias, &rewritten[end..]);
+            // Under a name of its own (`describe_over_derived`): as `t2 t2`
+            // it was the real table `t2` where one exists.
+            let scratch = format!("__described_derived_{}", relations.len());
+            rewritten = format!("{}{} {}{}", &rewritten[..start], scratch, alias, &rewritten[end..]);
             let columns = with_collation_companions(database, &inner, columns);
-            relations.push((alias, scratch_fields(&columns)));
+            relations.push((scratch, scratch_fields(&columns)));
         }
         if !relations.is_empty() {
             if let Some((fields, is_select)) = Box::pin(describe_resolved(database, &rewritten, &relations)).await? {
@@ -6117,9 +6313,15 @@ async fn describe_over_derived(
         let Some(columns) = columns else {
             return Ok(None);
         };
-        rewritten = format!("{}{} {}{}", &rewritten[..start], alias, alias, &rewritten[end..]);
+        // Under a name of its own, with the alias kept: described as `t2 t2`
+        // it was the real table `t2` where one exists (Grafana names its
+        // derived table t2), whose columns the statement does not read, and
+        // the statement was described as returning nothing while its rows
+        // came.
+        let scratch = format!("__described_derived_{}", all.len());
+        rewritten = format!("{}{} {}{}", &rewritten[..start], scratch, alias, &rewritten[end..]);
         let columns = with_collation_companions(database, &inner, columns);
-        all.push((alias, scratch_fields(&columns)));
+        all.push((scratch, scratch_fields(&columns)));
         found = true;
     }
     if !found {
@@ -9460,9 +9662,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::upsert_xmax(&stmt) {
         stmt = Cow::Owned(text);
     }
-    // An explicit by-the-bytes collation outside a condition
-    // (`sql_scan::binary_collations_outside_conditions`).
-    if let Some(text) = crate::core::sql_scan::binary_collations_outside_conditions(&stmt) {
+    // An explicit case-sensitive collation where it is no condition's
+    // (`explicit_collations`): dropped where it changes nothing, refused
+    // where the answer would silently ignore it.
+    if let Some(text) = explicit_collations(database, &stmt).map_err(|e| ("0A000", e))? {
         stmt = Cow::Owned(text);
     }
     // `doc #>> ARRAY['a', '0']` as the path literal `doc #>> '{a,0}'`
@@ -9937,6 +10140,19 @@ where
     // (a lateral's outer rows) read the column as the array it is.
     let vector_text = crate::core::sql_scan::vector_outputs(stmt);
     let stmt = vector_text.as_deref().unwrap_or(stmt);
+    // `xmin` (`rql::row_version`): the tables read get their hidden version
+    // column, `xmin` reads it, and each UPDATE of such a table moves it.
+    if let Err(e) = crate::core::rql::row_version::ensure(database, stmt).await {
+        return fail_statement(state, stream, "XX000", &e).await;
+    }
+    let versioned_reads = crate::core::rql::row_version::rewrite_reads(database, stmt);
+    let stmt = versioned_reads.as_deref().unwrap_or(stmt);
+    let versioned_writes = crate::core::rql::row_version::rewrite_updates(database, stmt);
+    let stmt = versioned_writes.as_deref().unwrap_or(stmt);
+    // A row lock inside an `EXISTS` read as an aggregate
+    // (`sql_scan::subquery_lock_clauses`), when `xmin` guards the row.
+    let unlocked = if versioned_reads.is_some() { crate::core::sql_scan::subquery_lock_clauses(stmt) } else { None };
+    let stmt = unlocked.as_deref().unwrap_or(stmt);
     // The text-only rewrites, shared with the native protocol
     // (`rewrite_statement_text`).
     let rewritten = match rewrite_statement_text(database, stmt) {

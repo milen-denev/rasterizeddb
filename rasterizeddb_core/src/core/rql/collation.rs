@@ -239,6 +239,13 @@ pub fn companion_name(column: &str, strength: Strength) -> Option<String> {
 /// `sql_scan::catalog_syntax`, which drops `"C"` as the default order.
 pub const BINARY_NAME: &str = "rdb_binary";
 
+/// A case- and accent-sensitive dictionary collation (SQL Server's
+/// `…_CS_AS`, MySQL's `…_as_cs`): equal exactly when the bytes are, so a
+/// condition's `=` / `<>` / `IN` compares them; but ordered alphabetically
+/// first and by case after (`a < A < b`), which nothing here sorts by, so a
+/// range, an ordering or a grouping under it is refused.
+pub const CASE_SENSITIVE_NAME: &str = "rdb_cs";
+
 pub fn is_companion(name: &str) -> bool {
     starts_with_ignore_case(name, CI_PREFIX) || starts_with_ignore_case(name, CIA_PREFIX) || starts_with_ignore_case(name, GUID_PREFIX)
 }
@@ -777,6 +784,7 @@ pub fn plan_single(
             .and_then(|f| companion(&f.name, fields).map(|(c, _)| c.name.clone()))
     };
     let mut out = Vec::with_capacity(order_terms.len());
+    let mut deferred = Vec::new();
     for term in order_terms {
         if let Some(key) = guid(&term.token).filter(|_| !distinct && !grouped) {
             out.push(crate::core::rql::order_by::SortTerm {
@@ -806,8 +814,14 @@ pub fn plan_single(
             descending: term.descending,
             nulls_first: term.nulls_first,
         });
-        out.push(term);
+        // The value itself only after every term written: values that
+        // compare equal are ties the next term breaks (`ORDER BY name, id`:
+        // 'a' and 'A' by their ids, as SQL Server and MySQL order them, and
+        // as a keyset continuation `name = ? AND id > ?` reads them). It
+        // came right after its key, and the next term never decided.
+        deferred.push(term);
     }
+    out.extend(deferred);
     Ok(out)
 }
 
