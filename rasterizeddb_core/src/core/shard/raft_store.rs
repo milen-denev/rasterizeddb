@@ -160,8 +160,12 @@ impl RaftStore {
         })?;
         if let Some(torn) = &end.torn {
             log::warn!("{}: torn tail at byte {} ({}); cut", path.display(), torn.offset, torn.reason);
-            file.set_len(end.valid_len as u64).map_err(io(&path))?;
-            file.sync_all().map_err(io(&path))?;
+            // Through a handle of its own opened for writing: the log's is
+            // opened to append, and on Windows an append-only handle may not
+            // change the length ("Access is denied"; Unix allows it).
+            let cut = OpenOptions::new().write(true).open(&path).map_err(io(&path))?;
+            cut.set_len(end.valid_len as u64).map_err(io(&path))?;
+            cut.sync_all().map_err(io(&path))?;
         }
         // A snapshot newer than the log's reset point covers what it says.
         if let Some((m, _)) = &snapshot
