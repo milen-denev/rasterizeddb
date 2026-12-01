@@ -2460,10 +2460,18 @@ impl Database {
         self.transactions.check_ids_reserved(tx)?;
         self.sync_other_locations()?;
         let mut family = self.family_of(tx);
+        // A ledger table's chain entry, ahead of the commit and of the
+        // replication record: on failure nothing has been committed.
+        self.ledger_prepare(tx)?;
         // A shard's Raft group: the write is proposed and applied by a
         // quorum before it becomes visible here (sharding-plan.md B3).
+        // After the ledger's rows, which travel in the entry, and with
+        // nothing after it that may fail: every replica applies what a
+        // quorum committed, so this commit must follow. Proposed before the
+        // ledger step, a failure there rolled back here what the followers
+        // had written, and the ledger's rows never reached them.
         #[cfg(feature = "sharding_raft")]
-        if crate::core::shard::capture::active() && !crate::core::shard::certified::enabled() {
+        let proposed = if crate::core::shard::capture::active() && !crate::core::shard::certified::enabled() {
             use crate::core::mvcc::TxOutcome;
             let members: Vec<(crate::core::mvcc::TxId, bool)> = self
                 .transactions
@@ -2471,11 +2479,10 @@ impl Database {
                 .into_iter()
                 .map(|id| (id, self.transactions.outcome(id) != TxOutcome::Aborted))
                 .collect();
-            crate::core::shard::raft_apply::propose_commit(self, &members, tx)?;
-        }
-        // A ledger table's chain entry, ahead of the commit and of the
-        // replication record: on failure nothing has been committed.
-        self.ledger_prepare(tx)?;
+            crate::core::shard::raft_apply::propose_commit(self, &members, tx)?
+        } else {
+            None
+        };
         // Certified multi-primary (docs/certified-replication.md): proposed
         // after the ledger's rows, which travel in the entry, and certified
         // by every node; a pass commits here, a failure is 40001. Nothing
@@ -2489,6 +2496,10 @@ impl Database {
         #[cfg(feature = "sharding_raft")]
         if let Some(index) = certified {
             crate::core::shard::certified::own_settled(index);
+        }
+        #[cfg(feature = "sharding_raft")]
+        if let Some(index) = proposed {
+            crate::core::shard::raft_apply::own_settled(index);
         }
         Ok(committed)
     }

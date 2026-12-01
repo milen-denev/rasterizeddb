@@ -34,7 +34,11 @@ const APPLIED_TABLE: &str = "__rdb_shard_applied";
 
 /// `(origin node, database, origin transaction)` of the leader's commits
 /// waiting for their entry.
-static ORIGINS: std::sync::LazyLock<DashSet<(u64, String, u64)>> = std::sync::LazyLock::new(DashSet::new);
+/// `Some(index)` once the apply let the entry through: from then on the
+/// entry is committed and the transaction must commit, whatever its
+/// proposal reports.
+static ORIGINS: std::sync::LazyLock<dashmap::DashMap<(u64, String, u64), Option<Index>>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
 /// Apply transactions, whose writes capture must not record.
 static APPLYING: std::sync::LazyLock<DashSet<(u64, TxId)>> = std::sync::LazyLock::new(DashSet::new);
 
@@ -189,21 +193,26 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
 /// apply). An `Err` means the caller aborts: the write is not visible
 /// anywhere unless a later leader commits the entry, in which case every
 /// replica writes its images then.
-pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -> std::io::Result<()> {
+pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -> std::io::Result<Option<Index>> {
     let Some((group, node, catalog)) = RAFT.get() else {
-        return Ok(());
+        return Ok(None);
     };
     let ops = capture::take_family(database.id, members);
     if ops.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let command = Command { origin_node: *node, origin_tx: tx, database: database.name.clone(), ops, cert: None };
     register_origin(*node, &database.name, tx);
     let proposed = run_block(group.propose(capture::encode(&command)));
-    let index = match proposed {
-        Ok(i) => i,
-        Err(e) => {
-            unregister_origin(*node, &database.name, tx);
+    // Applied here means committed by a quorum: the apply claimed the
+    // origin, and this commit goes ahead even if the answer that came back
+    // is a step-down's `Lost` (it raced the apply). Rolled back, the rows
+    // would be on every follower and missing here.
+    let claimed = ORIGINS.remove(&(*node, database.name.clone(), tx)).and_then(|(_, at)| at);
+    let index = match (proposed, claimed) {
+        (Ok(i), _) => i,
+        (Err(_), Some(i)) => i,
+        (Err(e), None) => {
             return Err(std::io::Error::other(match e {
                 super::raft_group::GroupError::NotLeader { leader } => {
                     format!("57P03: this shard replica is not its group's leader (leader: {leader:?}); retry on the leader")
@@ -216,8 +225,26 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
     // progress (its own CREATE TABLE holding the schema lock, among others)
     // waited for that commit for ever. A restart tells this replica's own
     // entries apart by their transaction's outcome (`apply_command`).
-    let _ = (catalog, index);
-    Ok(())
+    let _ = catalog;
+    Ok(Some(index))
+}
+
+/// This node's own entries the apply let through (their transaction holds
+/// the rows) whose local commit has not finished yet. A snapshot or a log
+/// compaction through such an index would claim rows the data does not
+/// hold yet ([`settled_through`]).
+static UNSETTLED: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<Index>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeSet::new()));
+
+/// The commit of this node's own entry `index` finished.
+pub fn own_settled(index: Index) {
+    UNSETTLED.lock().unwrap().remove(&index);
+}
+
+/// Whether every own entry at or below `index` has committed here (leader
+/// mode and certified mode both).
+pub fn settled_through(index: Index) -> bool {
+    UNSETTLED.lock().unwrap().range(..=index).next().is_none() && !super::certified::pending_own(index + 1)
 }
 
 /// The catalogue the group was installed with.
@@ -227,7 +254,7 @@ pub fn catalog() -> Option<&'static Arc<DatabaseCatalog>> {
 
 /// The leader registers its committing transaction before proposing.
 pub fn register_origin(node: u64, database: &str, tx: u64) {
-    ORIGINS.insert((node, database.to_string(), tx));
+    ORIGINS.insert((node, database.to_string(), tx), None);
 }
 
 pub fn unregister_origin(node: u64, database: &str, tx: u64) {
@@ -413,7 +440,13 @@ impl ShardMachine {
             foreign_keys = Some(cert.keys.clone());
         }
         // The leader's own, still waiting: its transaction commits the rows.
-        if c.cert.is_none() && ORIGINS.remove(&(c.origin_node, c.database.clone(), c.origin_tx)).is_some() && c.origin_node == self.node {
+        if c.cert.is_none()
+            && c.origin_node == self.node
+            && let Some(mut slot) = ORIGINS.get_mut(&(c.origin_node, c.database.clone(), c.origin_tx))
+            && slot.is_none()
+        {
+            *slot = Some(index);
+            UNSETTLED.lock().unwrap().insert(index);
             return Ok(());
         }
         let guard = self.catalog.connect(&c.database).ok_or_else(|| format!("database {} does not exist here", c.database))?;
@@ -472,7 +505,10 @@ impl ShardMachine {
         // conflict with a local transaction (one dooming did not find, or
         // one that wrote since) dooms again and retries, rather than halting
         // the replica.
-        let attempts = if foreign_keys.is_some() { 2000 } else { 1 };
+        // Leader mode: the only local writer an entry can meet is this
+        // node's own transaction whose proposal came back unknown, being
+        // rolled back as the entry applies: worth waiting out, briefly.
+        let attempts = if foreign_keys.is_some() { 2000 } else { 500 };
         let mut attempt = 0;
         let (tx, owner) = loop {
             attempt += 1;
@@ -535,7 +571,8 @@ impl ShardMachine {
                 || e.contains("could not serialize")
                 || e.contains("40001")
                 || e.contains("40P01")
-                || (foreign_keys.is_some() && (e.contains("duplicate key") || e.contains("being written by another transaction")));
+                || e.contains("duplicate key")
+                || e.contains("being written by another transaction");
             if !retryable || attempt >= attempts {
                 return Err(format!("entry {index} of {}: {e}", c.database));
             }
