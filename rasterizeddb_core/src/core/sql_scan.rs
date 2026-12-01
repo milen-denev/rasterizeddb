@@ -3554,6 +3554,8 @@ fn reads_outer_labels(sub: &str) -> bool {
 /// "neither a column nor a value", and the query failed. `None` when the
 /// statement has no such call, or one this cannot place.
 pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
+    let respelled = unnest_items(sql);
+    let sql = respelled.as_deref().unwrap_or(sql);
     if !contains_ignore_ascii_case(sql, b"_pg_expandarray") {
         return None;
     }
@@ -3659,6 +3661,74 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
     Some(text)
 }
 
+/// A cast to `regclass` or `regtype` of a computed operand — a parenthesised
+/// expression or a call (`('"' || schema || '"."' || name || '"')::regclass`,
+/// TypeORM's loadTables) — as `rdb_regclass(…)` / `rdb_regtype(…)`: the
+/// relation's oid, the type's printed name. A literal's and a column's cast
+/// are the catalogue rewrite's (`catalog_views::rewrite_reg_casts`). It was
+/// "cast to 'regclass' is not supported yet". `None` when there is none.
+pub(crate) fn computed_reg_casts(sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b"::reg") && !contains_ignore_ascii_case(sql, b"::\"reg") {
+        return None;
+    }
+    let mut text = sql.to_string();
+    let mut changed = false;
+    for _ in 0..16 {
+        let lower = text.to_ascii_lowercase();
+        let bytes = text.as_bytes();
+        // The first `)::regclass` / `)::"regtype"` outside quotes.
+        let mut found = None;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if let Some(q) = skip_quoted(bytes, i) {
+                    i = q.max(i + 1);
+                    continue;
+                }
+            }
+            if bytes[i] == b')' && lower[i + 1..].starts_with("::") {
+                let rest = &lower[i + 3..];
+                let target = ["regclass", "\"regclass\"", "regtype", "\"regtype\""].into_iter().find(|t| {
+                    rest.starts_with(t) && !rest[t.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                });
+                if let Some(t) = target {
+                    found = Some((i, t));
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let Some((close, target)) = found else { break };
+        // Back to the matching `(`, and a function name before it.
+        let mut depth = 0i32;
+        let mut open = None;
+        for k in (0..=close).rev() {
+            match bytes[k] {
+                b')' => depth += 1,
+                b'(' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let open = open?;
+        let mut start = open;
+        while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_' || bytes[start - 1] == b'.') {
+            start -= 1;
+        }
+        let function = if target.contains("regclass") { "rdb_regclass" } else { "rdb_regtype" };
+        let operand = &text[start..=close];
+        let replacement = format!("{function}({operand})");
+        text = format!("{}{}{}", &text[..start], replacement, &text[close + 3 + target.len()..]);
+        changed = true;
+    }
+    changed.then_some(text)
+}
+
 /// A select item's alias written without `AS` after an expression that ends
 /// in `)`, `]`, a number or a string (`v + 1 n`, `v > 0 applied`, `count(*)
 /// total`), as `… AS n`: PostgreSQL's bare label. Read as part of the
@@ -3714,6 +3784,72 @@ pub(crate) fn bare_select_aliases(sql: &str) -> Option<String> {
         return None;
     }
     Some(format!("{} {} {}", &sql[..list_start], out_items.iter().map(|i| i.trim()).collect::<Vec<_>>().join(", "), &sql[list_end..]).trim_end().to_string())
+}
+
+/// `unnest(a)` as a select-list item (a set-returning call there: one row
+/// per element), as `(information_schema._pg_expandarray(a)).x`, which
+/// [`expand_array_calls`] answers. In a FROM list it is a table function,
+/// left alone. It was "function 'unnest' is not supported yet" (TypeORM's
+/// reads of catalogue arrays). `None` when there is none.
+fn unnest_items(sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b"unnest") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let lower = sql.to_ascii_lowercase();
+    // For each depth, the last of SELECT / FROM seen at it.
+    let mut last: Vec<Option<bool>> = vec![None];
+    let mut out = String::with_capacity(sql.len() + 64);
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        if let Some(q) = skip_quoted(bytes, i) {
+            i = q.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                last.push(None);
+                i += 1;
+                continue;
+            }
+            b')' => {
+                if last.len() > 1 {
+                    last.pop();
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if bytes[i].is_ascii_alphabetic() && (i == 0 || !is_identifier_byte(bytes[i - 1]) && bytes[i - 1] != b'.') {
+            let end = i + lower[i..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(lower.len() - i);
+            let word = &lower[i..end];
+            match word {
+                "select" => *last.last_mut().expect("depth") = Some(true),
+                "from" => *last.last_mut().expect("depth") = Some(false),
+                "unnest" if last.last().copied().flatten() == Some(true) && bytes.get(end) == Some(&b'(') => {
+                    let close = matching_close(sql, end)?;
+                    out.push_str(&sql[copied..i]);
+                    out.push_str(&format!("(information_schema._pg_expandarray({})).x", &sql[end + 1..close]));
+                    copied = close + 1;
+                    changed = true;
+                    i = close + 1;
+                    continue;
+                }
+                _ => {}
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
 }
 
 /// `pg_index`'s `int2vector` and `oidvector` columns (`indkey`, `indclass`,
@@ -4551,6 +4687,17 @@ mod tests {
         assert!(reads_outer_labels("SELECT id FROM ua3 WHERE ua3.user_id = u.id ORDER BY ua3.created DESC LIMIT 1"));
         assert!(!reads_outer_labels("SELECT oid FROM pg_class WHERE relname = 'pg_class'"));
         assert!(!reads_outer_labels("SELECT c.oid FROM pg_catalog.pg_class c WHERE c.relname = 'x'"));
+    }
+
+    #[test]
+    fn a_computed_reg_cast() {
+        use super::computed_reg_casts;
+        assert_eq!(
+            computed_reg_casts(r#"SELECT ('"' || s || '"."' || n || '"')::"regtype" AS t, x::regclass FROM v"#).as_deref(),
+            Some(r#"SELECT rdb_regtype(('"' || s || '"."' || n || '"')) AS t, x::regclass FROM v"#)
+        );
+        assert_eq!(computed_reg_casts("SELECT 1 WHERE c.oid = quote_ident(n)::regclass").as_deref(), Some("SELECT 1 WHERE c.oid = rdb_regclass(quote_ident(n))"));
+        assert_eq!(computed_reg_casts("SELECT 'x'::regclass, ')::regclass'"), None);
     }
 
     #[test]

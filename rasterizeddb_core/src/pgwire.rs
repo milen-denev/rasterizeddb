@@ -5613,6 +5613,7 @@ pub(crate) async fn describe_query(
         crate::core::sql_scan::having_without_group as fn(&str) -> Option<String>,
         crate::core::sql_scan::scalar_subqueries_in_join_conditions,
         crate::core::sql_scan::keyword_spellings,
+        crate::core::sql_scan::computed_reg_casts,
         crate::core::sql_scan::bare_select_aliases,
         crate::core::sql_scan::expand_array_calls,
         crate::core::sql_scan::vector_subscripts,
@@ -9254,6 +9255,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // `COUNT(DISTINCT(x))` and `pg_stat_all_tables` (`sql_scan::keyword_spellings`).
     if let Some(text) = crate::core::sql_scan::keyword_spellings(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `(…)::regclass` of a computed name (`sql_scan::computed_reg_casts`).
+    if let Some(text) = crate::core::sql_scan::computed_reg_casts(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `v > 0 applied`: a bare alias after an expression (`sql_scan::bare_select_aliases`).

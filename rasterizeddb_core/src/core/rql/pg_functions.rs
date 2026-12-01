@@ -82,6 +82,8 @@ pub enum PgFunc {
     /// before; [`TickText`](Self::TickText) puts them back together.
     TickDigit,
     MysqlNumber,
+    RdbRegclass,
+    RdbRegtype,
     /// `__rdb_t7_text(t, d)`: the time `t` moved `d` 100 ns, as text with
     /// seven fractional digits.
     TickText,
@@ -315,7 +317,7 @@ pub const NAMES: &[&str] = &[
     "LOG", "LOG10", "PI", "DEGREES", "RADIANS", "RANDOM", "DIV", "GCD", "LCM", "WIDTH_BUCKET", "FACTORIAL", "JUSTIFY_HOURS", "JUSTIFY_DAYS", "JUSTIFY_INTERVAL", "MAKE_DATE", "MAKE_TIMESTAMP",
     "TO_TIMESTAMP", "TO_DATE", "TO_CHAR", "AGE", "ENCODE", "DECODE", "JSON_BUILD_OBJECT", "JSONB_BUILD_OBJECT",
     "JSON_BUILD_ARRAY", "JSONB_BUILD_ARRAY", "TO_JSON", "TO_JSONB", "JSONB_ARRAY_LENGTH", "JSON_ARRAY_LENGTH",
-    "NUM_NONNULLS", "NUM_NULLS", "STRING_TO_ARRAY", "ARRAY_TO_STRING", "CARDINALITY", "TRIM", "PG_TYPEOF", "PG_INPUT_IS_VALID", "__RDB_T7_DIGIT", "RDB_MYSQL_NUMBER", "__RDB_T7_TEXT", "__RDB_T7_FLOOR",
+    "NUM_NONNULLS", "NUM_NULLS", "STRING_TO_ARRAY", "ARRAY_TO_STRING", "CARDINALITY", "TRIM", "PG_TYPEOF", "PG_INPUT_IS_VALID", "__RDB_T7_DIGIT", "RDB_MYSQL_NUMBER", "RDB_REGCLASS", "RDB_REGTYPE", "__RDB_T7_TEXT", "__RDB_T7_FLOOR",
     "ARRAY_APPEND", "ARRAY_PREPEND", "ARRAY_CAT", "JSONB_SET", "JSONB_STRIP_NULLS", "NEXTVAL", "CURRVAL", "SETVAL",
     "LASTVAL", "PG_GET_USERBYID", "FORMAT_TYPE", "PG_GET_INDEXDEF", "PG_GET_CONSTRAINTDEF", "PG_GET_PARTKEYDEF",
     "PG_GET_FUNCTION_RESULT", "PG_GET_FUNCTION_ARGUMENTS", "PG_GET_FUNCTION_IDENTITY_ARGUMENTS", "PG_GET_EXPR",
@@ -399,6 +401,8 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "PG_INPUT_IS_VALID" => (PgInputIsValid, &[2]),
         "__RDB_T7_DIGIT" => (TickDigit, &[1]),
         "RDB_MYSQL_NUMBER" => (MysqlNumber, &[1]),
+        "RDB_REGCLASS" => (RdbRegclass, &[1]),
+        "RDB_REGTYPE" => (RdbRegtype, &[1]),
         "__RDB_T7_TEXT" => (TickText, &[2]),
         "__RDB_T7_FLOOR" => (TickFloor, &[2]),
         "INITCAP" => (Initcap, &[1]),
@@ -608,6 +612,8 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         StartsWith | PgInputIsValid => DbType::BOOL,
         TickDigit => DbType::I32,
         MysqlNumber => DbType::F64,
+        RdbRegclass => DbType::I64,
+        RdbRegtype => DbType::STRING,
         TickText => DbType::STRING,
         TickFloor => first(),
         RdbRouteBlock | RdbShardOf => DbType::I64,
@@ -1293,6 +1299,63 @@ fn bytea_argument(v: &Value) -> Vec<u8> {
     }
 }
 
+/// The object a `regclass` / `regtype` input names: its last dotted part
+/// (the schema is the one namespace), unquoted, folded to lower case unless
+/// it was quoted.
+fn reg_name(text: &str) -> String {
+    let t = text.trim();
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut was_quoted = false;
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                current.push('"');
+                chars.next();
+            }
+            '"' => {
+                quoted = !quoted;
+                was_quoted = true;
+            }
+            '.' if !quoted => {
+                parts.push((std::mem::take(&mut current), was_quoted));
+                was_quoted = false;
+            }
+            c => current.push(c),
+        }
+    }
+    parts.push((current, was_quoted));
+    let (name, quoted) = parts.pop().unwrap_or_default();
+    if quoted { name } else { name.to_lowercase() }
+}
+
+/// A type's name as `format_type` prints it (`int4` is `integer`, `_int4`
+/// `integer[]`).
+fn regtype_display(name: &str) -> String {
+    if let Some(element) = name.strip_prefix('_') {
+        return format!("{}[]", regtype_display(element));
+    }
+    match name {
+        "int2" => "smallint",
+        "int4" | "int" => "integer",
+        "int8" => "bigint",
+        "float4" => "real",
+        "float8" => "double precision",
+        "bool" => "boolean",
+        "varchar" => "character varying",
+        "bpchar" => "character",
+        "timestamp" => "timestamp without time zone",
+        "timestamptz" => "timestamp with time zone",
+        "time" => "time without time zone",
+        "timetz" => "time with time zone",
+        "varbit" => "bit varying",
+        other => other,
+    }
+    .to_string()
+}
+
 /// A string compared with a number, as MySQL reads it: its leading number
 /// (`'36-rasterizeddb'` is 36, `'x'` is 0), never an error.
 fn mysql_leading_number(text: &str) -> f64 {
@@ -1661,6 +1724,11 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         PgInputIsValid => data(vec![u8::from(crate::core::rql::expr::input_is_valid(&s(0), &s(1))?)], DbType::BOOL),
         TickDigit => int_value(tick_offset(&s(0))),
         MysqlNumber => float_value(mysql_leading_number(&s(0))),
+        // `('"' || schema || '"."' || name || '"')::regclass`: the oid the
+        // catalogue gives that relation (TypeORM).
+        RdbRegclass => int_value(crate::core::rql::catalog_model::oid_of(&reg_name(&s(0)))),
+        // `…::regtype` of a computed type name: as `format_type` prints it.
+        RdbRegtype => text_value(regtype_display(&reg_name(&s(0)))),
         TickFloor => {
             let offset = int_of(&args[1], "the 100 ns offset")?;
             tick_floor(&args[0], offset).unwrap_or_else(|| args[0].clone())

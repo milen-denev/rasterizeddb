@@ -1001,3 +1001,21 @@ async fn a_constraint_using_an_index() {
     let e = c.simple_query("ALTER TABLE ui ADD CONSTRAINT x UNIQUE USING INDEX nope").await.expect_err("no index");
     assert_eq!(e.code().map(|s| s.code()), Some("42704"));
 }
+
+/// TypeORM's loadTables (n8n): a computed name cast to regclass and to
+/// "regtype", and unnest over a catalogue array as a select item. They were
+/// "cast to 'regclass' is not supported yet", "function '' is not
+/// supported yet" and "function 'unnest' is not supported yet".
+#[tokio::test(flavor = "multi_thread")]
+async fn computed_reg_casts_and_unnest_items() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE \"user\" (id int PRIMARY KEY, tags text[], n numeric(5,2))").await;
+    assert_eq!(rows(&c, r#"SELECT c.relname FROM pg_class c WHERE c.oid = ('"' || 'public' || '"."' || 'user' || '"')::regclass"#).await, ["user"]);
+    assert_eq!(
+        rows(&c, r#"SELECT ('"' || "udt_schema" || '"."' || "udt_name" || '"')::"regtype" AS "regtype", column_name FROM information_schema.columns WHERE table_name = 'user' ORDER BY ordinal_position"#).await,
+        ["integer|id", "text[]|tags", "numeric|n"]
+    );
+    assert_eq!(rows(&c, r#"SELECT unnest(i.indkey) FROM pg_index i WHERE i.indrelid = '"user"'::regclass"#).await, ["1"]);
+    assert_eq!(rows(&c, "SELECT u FROM unnest(ARRAY[1,2]) AS u").await, ["1", "2"]);
+}
