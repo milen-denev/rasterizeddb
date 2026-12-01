@@ -15,7 +15,9 @@ python3 tools/pgdiff/oracle_check.py /tmp/or        # exit 1 on any violation
 Each case asks one question several ways (ternary logic partitioning,
 NoREC, partitioned MIN/MAX, a repeated SELECT through the query cache and
 learned paths) over `gen.py`'s tables with secondary indexes on them. No
-PostgreSQL. A seed replays exactly.
+PostgreSQL. A seed replays exactly. A `VIOLATION_*` (two answers differ) or
+`MISSING` (a panic) fails the check; `ERR_MISMATCH` (one spelling refused,
+another answered) is reported, and fails it too with `--strict`.
 
 ## PostgreSQL 17 differential
 

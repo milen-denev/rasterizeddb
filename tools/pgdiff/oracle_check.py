@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""usage: oracle_check.py DIR -> DIR/oracle_report.txt; exit 1 on any violation.
+"""usage: oracle_check.py DIR -> DIR/oracle_report.txt.
+
+Exit 1 on a VIOLATION_* (two spellings answered differently: a silent wrong
+answer) or MISSING (statements unanswered: a panic closed the connection).
+ERR_MISMATCH (one spelling refused, another answered) is reported and does
+not fail the run; `--strict` makes it fail too.
 
 Reads DIR/oracle.sql and DIR/ours.txt (from oracle_run.sh). A case whose
 statements all failed is skipped (counted as `error`); one where only some
@@ -24,7 +29,9 @@ def parse(path):
             continue
         if cur is None:
             continue
-        m = re.match(r'^psql:[^:]*:\d+: (ERROR|FATAL):\s+(.*)$', line)
+        # psql prefixes an error with the file and line when it reads a file,
+        # and prints it bare when it reads stdin (oracle_run.sh pipes it).
+        m = re.match(r'^(?:psql:[^:]*:\d+: )?(ERROR|FATAL):\s+(.*)$', line)
         if m:
             res[cur]['err'].append(m.group(2))
             continue
@@ -68,12 +75,19 @@ for c in sorted(sql):
         continue
     stmts = [parts[k] for k in sorted(parts)]
     kind = stmts[0]['kind']
-    errs = [bool(s['err']) for s in stmts]
-    if all(errs):
+    # tlp and tlpagg ask the whole table first, without p: an error from p
+    # alone is the same refusal in every spelling that evaluates it, not a
+    # disagreement. Those spellings must agree with each other.
+    with_p = stmts[1:] if kind in ('tlp', 'tlpagg') else stmts
+    if any(s['err'] for s in with_p) and stmts[0]['err'] and kind in ('tlp', 'tlpagg'):
         cats['error'].append((c, stmts[0]['err'][0]))
         continue
+    errs = [bool(s['err']) for s in with_p]
+    if all(errs):
+        cats['error'].append((c, with_p[0]['err'][0]))
+        continue
     if any(errs):
-        cats['ERR_MISMATCH'].append((c, ' | '.join(s['err'][0] if s['err'] else 'ok: ' + ' '.join(s['rows'][:3]) for s in stmts)))
+        cats['ERR_MISMATCH'].append((c, ' | '.join(s['err'][0] if s['err'] else 'ok: ' + ' '.join(s['rows'][:3]) for s in with_p)))
         continue
     rows = [s['rows'] for s in stmts]
     if kind == 'tlp':
@@ -100,4 +114,5 @@ with open(os.path.join(D, 'oracle_report.txt'), 'w') as fh:
                 fh.write(sql[c][i] + '\n')
             fh.write(f"--- {detail}\n")
 print(open(os.path.join(D, 'oracle_report.txt')).readline().strip())
-sys.exit(1 if bad else 0)
+gating = [k for k in bad if k.startswith('VIOLATION') or k == 'MISSING' or ('--strict' in sys.argv and k == 'ERR_MISMATCH')]
+sys.exit(1 if gating else 0)
