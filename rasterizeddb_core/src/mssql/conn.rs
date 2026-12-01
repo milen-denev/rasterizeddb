@@ -233,6 +233,8 @@ struct Session {
     last_identity: Option<i64>,
     rowcount: i64,
     last_error: Option<TsqlError>,
+    /// The batch or RPC text being run, for the error log.
+    current_text: String,
     error_number: i32,
     prepared: HashMap<i32, Prepared>,
     next_handle: i32,
@@ -359,6 +361,7 @@ pub(crate) async fn serve_connection(
         last_identity: None,
         rowcount: 0,
         last_error: None,
+        current_text: String::new(),
         error_number: 0,
         prepared: HashMap::new(),
         next_handle: 1,
@@ -1193,6 +1196,11 @@ impl Session {
             SERVER_NAME,
             1,
         );
+        // As the PostgreSQL front end logs a failed statement: the T-SQL
+        // text with it, so an application's failure can be found.
+        if e.class >= 16 {
+            log::error!("SQL Server statement failed ({}): {}", e.message, self.current_text);
+        }
         self.last_error = Some(e.clone());
         self.error_number = e.number;
     }
@@ -1960,6 +1968,8 @@ impl Session {
     /// Runs a batch's text. Errors are written as they happen; the batch
     /// goes on after a statement-level one.
     async fn batch(&mut self, text: &str, params: Option<&ParamCtx>) -> io::Result<Flow> {
+        self.current_text.clear();
+        self.current_text.push_str(text);
         let tokens = match lex::lex(text) {
             Ok(t) => t,
             Err(e) => {
