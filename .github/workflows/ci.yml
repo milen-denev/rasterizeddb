@@ -102,8 +102,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq softhsm2 opensc
+          # The archive mirrors answer 503 now and then: three tries.
+          for try in 1 2 3; do
+            sudo apt-get update -qq && sudo apt-get install -y -qq softhsm2 opensc && break
+            [ "$try" = 3 ] && exit 1
+            echo "apt failed (try $try), retrying in 20s"; sleep 20
+          done
           dir="$RUNNER_TEMP/softhsm"
           mkdir -p "$dir/tokens"
           printf 'directories.tokendir = %s\nobjectstore.backend = file\nlog.level = ERROR\n' "$dir/tokens" > "$dir/softhsm2.conf"
