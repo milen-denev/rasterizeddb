@@ -4190,6 +4190,53 @@ fn signed_numbers(tokens: Vec<Token>) -> Vec<Token> {
     out
 }
 
+/// `INDEX_NAME = 'x'` (and the other name columns) over MySQL's
+/// `information_schema`, as `lower(INDEX_NAME) = lower('x')`: those columns
+/// are `utf8mb3_general_ci` there, and Liquibase's indexExists looks an
+/// index created as `IDX_…` up as `idx_…` (Keycloak 26.8.0 then re-created
+/// it: "relation … already exists").
+fn names_compared_without_case(tokens: Vec<Token>) -> Vec<Token> {
+    const NAMES: &[&str] = &[
+        "index_name", "table_name", "column_name", "constraint_name", "referenced_table_name", "referenced_column_name",
+    ];
+    let is_name = |t: &Token| t.ident().is_some_and(|w| NAMES.iter().any(|n| w.eq_ignore_ascii_case(n)));
+    let is_value = |t: &Token| matches!(t.tok, Tok::Str(_) | Tok::Param(_));
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len() + 8);
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if is_name(&tokens[i]) && tokens.get(i + 1).is_some_and(|t| t.is_op("=")) && tokens.get(i + 2).is_some_and(is_value) {
+            // A qualifier before it (`s.INDEX_NAME`) goes inside too.
+            let mut column = vec![tokens[i].clone()];
+            if out.len() >= 2 && out[out.len() - 1].is_op(".") && out[out.len() - 2].ident().is_some() {
+                let dot = out.pop().expect("checked");
+                let qualifier = out.pop().expect("checked");
+                column = vec![qualifier, dot, tokens[i].clone()];
+            }
+            let mut open = Token::raw("lower(");
+            open.space = column[0].space;
+            out.push(open);
+            for mut t in column {
+                t.space = false;
+                out.push(t);
+            }
+            out.push(Token::raw(")"));
+            out.push(tokens[i + 1].clone());
+            let mut value_open = Token::raw("lower(");
+            value_open.space = true;
+            out.push(value_open);
+            let mut value = tokens[i + 2].clone();
+            value.space = false;
+            out.push(value);
+            out.push(Token::raw(")"));
+            i += 3;
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
 /// MySQL's `information_schema` views the engine has none of, built here
 /// from the database: `STATISTICS` (one row per index column, as SHOW INDEX
 /// lists them: Grafana checks each index's existence by it, Prisma and
@@ -4209,6 +4256,7 @@ fn with_mysql_catalog_views(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
     }) {
         return tokens;
     }
+    let tokens = names_compared_without_case(tokens);
     let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
     let database = env.database();
     let db = env.database_name().to_string();

@@ -1818,3 +1818,27 @@ async fn mysql_binary_and_bin_collate_over_a_ci_column() {
     let ids: Vec<i32> = sqlx::query_scalar("SELECT id FROM ed_mc ORDER BY id").fetch_all(&mut c).await.unwrap();
     assert_eq!(ids, [1, 3]);
 }
+
+/// Liquibase's indexExists over information_schema.STATISTICS looks an
+/// index created as `IDX_…` up as `idx_…`: the name columns compare without
+/// case, as MySQL's do (Keycloak 26.8.0 found none and re-created it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_statistics_names_compare_without_case() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_ous10 (id VARCHAR(36) PRIMARY KEY, realm_id VARCHAR(36), created_on INT)").await.unwrap();
+    c.execute("CREATE INDEX IDX_ED_OUS10 ON ed_ous10 (realm_id, created_on)").await.unwrap();
+    let cols: Vec<String> = sqlx::query_scalar(
+        "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ED_OUS10' AND INDEX_NAME='idx_ed_ous10'ORDER BY NON_UNIQUE, INDEX_NAME, SEQ_IN_INDEX",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(cols, ["realm_id", "created_on"]);
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.statistics s WHERE s.index_name = ?")
+        .bind("Idx_Ed_Ous10")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
+}
