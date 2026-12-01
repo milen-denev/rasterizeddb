@@ -4447,7 +4447,7 @@ pub fn plan(
                 (Some(qualifier), Some(rels)) => {
                     for rel in rels? {
                         for f in crate::core::rql::nullable::visible_fields(&schemas[rel]) {
-                            parts.push(format!("{}.{}", qualifier.trim(), crate::sqlcompat::quote_ident(&f.name)));
+                            parts.push(format!("{}.{}", qualifier.trim(), crate::core::rql::views::quote_ident(&f.name)));
                         }
                     }
                 }

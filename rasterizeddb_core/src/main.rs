@@ -218,7 +218,7 @@ struct Args {
 
     /// With `--list-profiles`: JSON instead of text.
     #[arg(long = "json", default_value_t = false, requires = "list_profiles")]
-    json: bool,
+    list_profiles_json: bool,
 
     /// Serve `/livez`, `/readyz` and `/metrics` (Prometheus) over HTTP at
     /// this address (default: off). `/readyz` answers 503 while a log is
@@ -1684,7 +1684,7 @@ fn main() -> std::io::Result<()> {
     // Parse command line arguments with clap
     let mut args = Args::parse();
     if args.list_profiles {
-        if args.json {
+        if args.list_profiles_json {
             println!("{}", rasterizeddb_core::profiles::to_json());
         } else {
             print!("{}", rasterizeddb_core::profiles::to_text());
