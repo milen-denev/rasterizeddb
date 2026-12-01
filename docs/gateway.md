@@ -57,6 +57,9 @@ the file. A dash in a key means the same as an underscore.
 | `session_pool` | `0` (off) | How many idle shard sessions each core keeps for its next clients (below). |
 | `session_pool_idle_secs` | `30` | How long an idle shard session is kept before it is closed. |
 | `route_pause_wait_secs` | `30` | Per-user shards: how long a login of a paused route (`PUT /v1/shards/{id}/routes/…` `{"state": "paused"}`) waits for it to open before it gets `57P03`. Only that route's logins wait. |
+| `database_max_sessions` | `0` (unlimited) | Per-database fair use: the client sessions one database may hold on this gateway. Over it, a login is refused with `53300` "too many connections for database". A database's own value (configuration API, `PUT /v1/databases/{db}/limits`) takes precedence. |
+| `database_max_in_flight` | `0` (unlimited) | The statements of one database in flight at once on this gateway. One over the cap waits its turn, in arrival order; statements inside an open transaction are not held. |
+| `database_in_flight_wait_ms` | `5000` | How long a statement waits for its turn before it is refused with `53400` (it had no effect, and is safe to retry). |
 | `api_shard_role`, `api_shard_database` | `rasterized`, `postgres` | Who the configuration API runs its shard statements as (`SHARD MAP INSTALL` for `/v1/shards` edits): a superuser of the shards' operator database. |
 
 ### Upgrading without downtime

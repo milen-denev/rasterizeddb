@@ -239,6 +239,9 @@ pub struct Hooks {
     /// Per-shard link compression, which a hook crate may set at run time
     /// (the enterprise API's `/v1/shards/{id}/compression`).
     pub link_compression: Arc<crate::state::LinkCompression>,
+    /// Per-database fair use (limits.rs): the gateway sets its configured
+    /// defaults at start, a hook crate each database's own values.
+    pub limits: Arc<crate::limits::Limits>,
 }
 
 impl Default for Hooks {
@@ -250,6 +253,7 @@ impl Default for Hooks {
             #[cfg(feature = "config_api")]
             api: None,
             link_compression: Arc::default(),
+            limits: Arc::new(crate::limits::Limits::new(crate::limits::Defaults { max_sessions: 0, max_in_flight: 0, wait_ms: 5_000 })),
         }
     }
 }

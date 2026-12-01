@@ -161,6 +161,7 @@ fn main() {
             #[cfg(feature = "traffic_ledger")]
             traffic,
             link_compression: hooks.link_compression.clone(),
+            limits: hooks.limits.clone(),
         }));
     }
     if let Err(e) = rasterizeddb_gateway::run_with(cfg, hooks) {

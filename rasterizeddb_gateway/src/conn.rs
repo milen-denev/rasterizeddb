@@ -244,6 +244,18 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
+    // The database's fair share of this gateway (limits.rs): counted only
+    // once the login is proven, so a client that cannot log in takes no
+    // slot. The slot goes with the session, however it ends.
+    let slot = match shared.hooks.limits.of(&database).session() {
+        Ok(slot) => slot,
+        Err(()) => {
+            out.clear();
+            pg::error(&mut out, "FATAL", "53300", &crate::limits::too_many_sessions(&database));
+            return pg::write_all(s, &out).await;
+        }
+    };
+
     for (k, v) in [
         ("server_version", shared.cfg.server_version.as_str()),
         ("server_encoding", "UTF8"),
@@ -284,6 +296,7 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
             route,
             #[cfg(feature = "firewall")]
             firewall,
+            slot,
         },
     );
     session.client = client;

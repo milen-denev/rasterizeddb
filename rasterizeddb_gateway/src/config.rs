@@ -137,6 +137,15 @@ pub struct Config {
     /// How long a login of a paused route waits for it to open again
     /// before it is refused (`57P03`, retry).
     pub route_pause_wait: Duration,
+    /// Per-database fair use (limits.rs), the defaults every database gets
+    /// unless the configuration API gave it its own: client sessions on
+    /// this gateway (`database_max_sessions`), statements in flight
+    /// (`database_max_in_flight`), and how long a statement over that cap
+    /// waits for a turn before it is refused (`database_in_flight_wait_ms`).
+    /// 0 = unlimited (the default).
+    pub database_max_sessions: usize,
+    pub database_max_in_flight: usize,
+    pub database_in_flight_wait_ms: u64,
     /// How often the client certificate files are checked for a renewal
     /// (`tls_reload_secs`, 0 = never): a new pair is taken by new
     /// handshakes, open sessions keep theirs.
@@ -216,6 +225,9 @@ impl Default for Config {
             server_version: "17.0".to_string(),
             retries: 3,
             route_pause_wait: Duration::from_secs(30),
+            database_max_sessions: 0,
+            database_max_in_flight: 0,
+            database_in_flight_wait_ms: 5_000,
             tls_reload: Duration::from_secs(60),
             api_shard_role: "rasterized".to_string(),
             api_shard_database: "postgres".to_string(),
@@ -404,6 +416,9 @@ impl Config {
             }
             "server_version" => self.server_version = v.to_string(),
             "route_pause_wait_secs" => self.route_pause_wait = Duration::from_secs(num(v)?),
+            "database_max_sessions" => self.database_max_sessions = num(v)? as usize,
+            "database_max_in_flight" => self.database_max_in_flight = num(v)? as usize,
+            "database_in_flight_wait_ms" => self.database_in_flight_wait_ms = num(v)?,
             "tls_reload_secs" => self.tls_reload = Duration::from_secs(num(v)?),
             "api_shard_role" => self.api_shard_role = v.trim().to_string(),
             "api_shard_database" => self.api_shard_database = v.trim().to_string(),
@@ -476,6 +491,15 @@ impl Config {
     }
 
     /// Worker threads: the configured count, or one per available core.
+    /// The per-database defaults (limits.rs).
+    pub fn database_limits(&self) -> crate::limits::Defaults {
+        crate::limits::Defaults {
+            max_sessions: self.database_max_sessions,
+            max_in_flight: self.database_max_in_flight,
+            wait_ms: self.database_in_flight_wait_ms,
+        }
+    }
+
     pub fn worker_count(&self) -> usize {
         if self.workers > 0 {
             return self.workers;

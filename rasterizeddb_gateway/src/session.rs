@@ -136,6 +136,9 @@ pub struct Login {
     /// longer admits it ends the session (firewall.rs).
     #[cfg(feature = "firewall")]
     pub firewall: Option<(tokio::sync::watch::Receiver<u64>, Option<std::net::IpAddr>)>,
+    /// The session's place in its database's count (limits.rs), and the
+    /// database's statement cap.
+    pub slot: crate::limits::SessionSlot,
 }
 
 /// Messages the gateway strips from a reply, in order.
@@ -446,6 +449,18 @@ impl Session {
         Ok(())
     }
 
+    /// A statement's turn under its database's cap (limits.rs). Only work
+    /// that starts outside a transaction waits for one: a statement inside
+    /// an admitted transaction goes on, since refusing it would fail a
+    /// transaction the shard still holds open, and waiting could deadlock
+    /// on the locks that transaction holds.
+    async fn turn(&self) -> Result<Option<crate::limits::InFlight>, crate::limits::Refused> {
+        if self.txn.status != b'I' {
+            return Ok(None);
+        }
+        self.login.slot.limit().statement().await
+    }
+
     pub(crate) fn error_ready(&mut self, sqlstate: &str, message: &str) {
         // A shard forgot one of this session's virtual sessions: outside a
         // transaction every one is reopened on next use, so the error is not
@@ -627,6 +642,16 @@ impl Session {
             }
             let flow = match t {
                 b'Q' => {
+                    // The database's statement cap (limits.rs): held to the
+                    // statement's end, dropped on every way out.
+                    let _turn = match self.turn().await {
+                        Ok(t) => t,
+                        Err(refused) => {
+                            self.error_ready(crate::limits::Refused::SQLSTATE, &refused.message(&self.login.database));
+                            self.flush(conn).await?;
+                            continue;
+                        }
+                    };
                     self.core.counters.borrow_mut().statements += 1;
                     let r = match &observer {
                         None => {
@@ -655,6 +680,25 @@ impl Session {
                     Outcome::Done { error: false }
                 }
                 b'S' | b'H' => {
+                    let _turn = match self.turn().await {
+                        Ok(t) => t,
+                        Err(refused) => {
+                            // The whole batch is refused, before any of it
+                            // ran: as an error in an extended batch, the
+                            // rest up to Sync is discarded.
+                            batch.clear();
+                            batch_started = None;
+                            let message = refused.message(&self.login.database);
+                            if t == b'S' {
+                                self.error_ready(crate::limits::Refused::SQLSTATE, &message);
+                            } else {
+                                pg::error(&mut self.out, "ERROR", crate::limits::Refused::SQLSTATE, &message);
+                                self.discard_until_sync = true;
+                            }
+                            self.flush(conn).await?;
+                            continue;
+                        }
+                    };
                     self.core.counters.borrow_mut().statements += 1;
                     let b = std::mem::take(&mut batch);
                     let r = match &observer {

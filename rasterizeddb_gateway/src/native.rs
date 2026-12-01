@@ -343,6 +343,9 @@ struct Inner {
     /// Ends the firewall's watch of this connection.
     #[cfg(feature = "firewall")]
     fw_stop: Arc<tokio::sync::Notify>,
+    /// The connection's place in its database's count (limits.rs); `None`
+    /// when the database held its cap (the connection is closed).
+    slot: Option<crate::limits::SessionSlot>,
 }
 
 /// One client connection (rastcp's `run_with_session`).
@@ -502,6 +505,16 @@ impl Inner {
     }
 
     async fn request(self: &Arc<Self>, req: Vec<u8>) -> Vec<u8> {
+        // The database's statement cap, for work that starts outside a
+        // block (as on the PostgreSQL front end: a statement inside an
+        // admitted block goes on).
+        let _turn = match &self.slot {
+            Some(slot) if !self.in_block.load(Ordering::Acquire) => match slot.limit().statement().await {
+                Ok(t) => t,
+                Err(refused) => return error(&format!("{}: {}", crate::limits::Refused::SQLSTATE, refused.message(&self.database))),
+            },
+            _ => None,
+        };
         let (shard, session) = {
             let mut phase = self.phase.lock().await;
             if let Phase::New = *phase {
@@ -636,6 +649,10 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
             let phase = if refused { Phase::Closed(format!("28000: {}", crate::firewall::refusal(&database))) } else { Phase::New };
             #[cfg(not(feature = "firewall"))]
             let phase = Phase::New;
+            // The database's fair share of this gateway (limits.rs).
+            let slot = shared.hooks.limits.of(&database).session().ok();
+            let over = slot.is_none();
+            let phase = if over { Phase::Closed(format!("53300: {}", crate::limits::too_many_sessions(&database))) } else { phase };
             let inner = Arc::new(Inner {
                 shared: shared.clone(),
                 links: links.clone(),
@@ -653,6 +670,7 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
                 closer,
                 #[cfg(feature = "firewall")]
                 fw_stop: Arc::new(tokio::sync::Notify::new()),
+                slot,
             });
             #[cfg(feature = "firewall")]
             if refused {
