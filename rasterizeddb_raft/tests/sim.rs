@@ -91,6 +91,9 @@ struct Sim {
     /// entry applied at that index in that term must be that command.
     placed: BTreeMap<(Index, Term), u64>,
     forwarded_applied: u64,
+    /// Leadership policy every node is given (`RaftNode::set_leadership`).
+    witnesses: Vec<NodeId>,
+    preferred: Option<NodeId>,
 }
 
 impl Sim {
@@ -116,6 +119,8 @@ impl Sim {
             forwarded: BTreeMap::new(),
             placed: BTreeMap::new(),
             forwarded_applied: 0,
+            witnesses: Vec::new(),
+            preferred: None,
         };
         for id in 1..=n {
             sim.nodes.insert(id, Node { raft: None, disk: Disk::default(), applied: Vec::new() });
@@ -133,7 +138,22 @@ impl Sim {
         let log = RaftLog::restore(d.snap_index, d.snap_term, d.entries.clone(), d.hard.commit.max(d.snap_index))
             .unwrap_or_else(|e| panic!("node {id} could not restore its log: {e}"));
         node.applied = d.snap_data.clone();
-        node.raft = Some(RaftNode::new(id, d.hard, log, self.config.clone(), self.timing.clone(), seed));
+        let mut raft = RaftNode::new(id, d.hard, log, self.config.clone(), self.timing.clone(), seed);
+        raft.set_leadership(self.witnesses.clone(), self.preferred);
+        node.raft = Some(raft);
+    }
+
+    /// A simulation whose nodes all run under this leadership policy.
+    fn with_leadership(seed: u64, n: u64, witnesses: &[NodeId], preferred: Option<NodeId>) -> Sim {
+        let mut sim = Sim::new(seed, n);
+        sim.witnesses = witnesses.to_vec();
+        sim.preferred = preferred;
+        for id in 1..=n {
+            if let Some(r) = sim.nodes.get_mut(&id).unwrap().raft.as_mut() {
+                r.set_leadership(witnesses.to_vec(), preferred);
+            }
+        }
+        sim
     }
 
     fn crash(&mut self, id: NodeId) {
@@ -411,7 +431,10 @@ impl Sim {
 }
 
 fn run(seed: u64, nodes: u64, steps: u64) {
-    let mut sim = Sim::new(seed, nodes);
+    run_with(Sim::new(seed, nodes), seed, nodes, steps);
+}
+
+fn run_with(mut sim: Sim, seed: u64, nodes: u64, steps: u64) {
     for _ in 0..steps {
         sim.tick(true);
     }
@@ -426,6 +449,10 @@ fn run(seed: u64, nodes: u64, steps: u64) {
         sim.tick_with(false, false);
     }
     assert!(sim.leader().is_some(), "seed {seed}: no leader after healing");
+    if let Some(p) = sim.preferred {
+        assert_eq!(sim.leader(), Some(p), "seed {seed}: the preferred node does not lead after healing");
+    }
+    assert!(!sim.witnesses.contains(&sim.leader().unwrap()), "seed {seed}: a witness kept leadership");
     let target = sim.committed.len();
     for (id, node) in &sim.nodes {
         if node.applied.len() < target {
@@ -545,5 +572,64 @@ fn raft_codec_round_trips_every_message() {
         for cut in 0..bytes.len() {
             assert!(rasterizeddb_raft::codec::decode_message(&bytes[..cut]).is_err(), "cut at {cut} of {m:?}");
         }
+    }
+}
+
+/// A witness (node 3) and a preferred leader (node 1): every safety check
+/// of the plain runs holds, the cluster heals and makes progress, and once
+/// healed it is led by the preferred node, never by the witness.
+#[test]
+fn raft_sim_witness_and_preferred_leader() {
+    for seed in 0..300 {
+        let mut sim = Sim::with_leadership(seed, 3, &[3], Some(1));
+        let mut witness_led = 0u64;
+        for _ in 0..3_000 {
+            sim.tick(true);
+            if sim.leader() == Some(3) {
+                witness_led += 1;
+            }
+        }
+        // A witness leads only to hand over: never for long stretches.
+        assert!(witness_led < 1_500, "seed {seed}: the witness led for {witness_led} of 3000 steps");
+        run_with(sim, seed, 3, 0);
+        // `run_with` healed and settled it; the preferred node leads again.
+    }
+}
+
+/// Data node 1 has entries node 2 lacks (2 was cut off), with the witness
+/// (3) holding them too; then 1 dies. Node 2 cannot win against the
+/// witness's longer log, so the witness must win, bring 2 up to date and
+/// hand over: without that the cluster stalls until 1 returns.
+#[test]
+fn raft_sim_a_witness_hands_over_to_the_data_node_that_was_behind() {
+    for seed in 0..50 {
+        let mut sim = Sim::with_leadership(seed, 3, &[3], Some(1));
+        sim.drop_percent = 0;
+        for _ in 0..300 {
+            sim.tick(false);
+        }
+        assert_eq!(sim.leader(), Some(1), "seed {seed}: the preferred node leads a healthy cluster");
+        sim.cut.push((1, 2));
+        sim.cut.push((2, 3));
+        for _ in 0..300 {
+            sim.tick(false);
+        }
+        let ahead = sim.committed.len();
+        sim.crash(1);
+        sim.cut.clear();
+        let mut handed = false;
+        for _ in 0..2_000 {
+            sim.tick(false);
+            if sim.leader() == Some(2) && sim.nodes[&2].applied.len() >= ahead {
+                handed = true;
+                break;
+            }
+        }
+        assert!(handed, "seed {seed}: node 2 never took over with every committed command");
+        let before = sim.committed.len();
+        for _ in 0..300 {
+            sim.tick(false);
+        }
+        assert!(sim.committed.len() > before, "seed {seed}: no progress under node 2");
     }
 }
