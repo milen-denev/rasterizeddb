@@ -120,6 +120,13 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
                 continue;
             };
             let sides = [term[..eq].trim(), term[eq + 1..].trim()];
+            // `x = ANY (b.arr)` is a quantified comparison, not an equality
+            // with an operand to compute: as `b.__j0 = ANY (b.arr)` its
+            // derived table failed ("function 'ANY' is not supported yet").
+            if sides.iter().any(|side| ["ANY", "SOME", "ALL"].iter().any(|q| starts_with_word(side, q))) {
+                terms.push(term.to_string());
+                continue;
+            }
             let owners = sides.map(|side| owner(side, &all_known));
             let mut rewritten = [sides[0].to_string(), sides[1].to_string()];
             for k in 0..2 {

@@ -1,0 +1,11 @@
+test result: ok. 65 passed; 0 failed; 0 ignored; 0 measured; 4358 filtered out; finished in 8.64s
+test tiberius_constraint_views_sysobjects_and_default_object_id ... FAILED
+test tiberius_catalogue_joins_on_an_empty_database ... ok
+test tiberius_catalogue_lookup_for_one_table ... ok
+thread 'tiberius_constraint_views_sysobjects_and_default_object_id' (1102730) panicked at rasterizeddb_compat/tests/mssql_protocol.rs:3320:5:
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 40 filtered out; finished in 2.24s
+error: test failed, to rerun pass `-p rasterizeddb_compat --test mssql_protocol`
+test mysql_information_schema_tables_has_engine_and_collation ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.20s
+test a_column_named_default_and_a_regnamespace_literal ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.04s

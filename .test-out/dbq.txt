@@ -1,0 +1,8 @@
+rdb-heavy: waiting for: cloud-main pid 1606296 since 02:24:01: bash -c cargo test -q -p rasterizeddb_gateway --all-features --lib 2>&1 | grep -aE "test result|FAILED|panicked|^error" -A3; cargo test -q -p rasterizeddb_gateway_enterprise --all-features --lib 2>&1 | grep -aE "test result|FAILED|panicked|^error" -A3
+   Compiling rasterizeddb_core v1.1.1 (/mnt/Volume4/Projects/Rust/rasterizeddb/.claude/worktrees/castmod/rasterizeddb_core)
+error[E0308]: mismatched types
+    --> rasterizeddb_core/src/mysql/translate.rs:1183:29
+     |
+1183 |                     *last = &last[..at];
+--
+error: could not compile `rasterizeddb_core` (lib) due to 1 previous error

@@ -678,3 +678,48 @@ async fn a_scalar_subquery_in_a_join_condition() {
         ["a", "b"]
     );
 }
+
+/// xorm's column query (Gitea's start), prepared: a join whose ON holds
+/// `f.attnum = ANY (p.conkey)`. Described, it had no columns; the rows came
+/// without a RowDescription and lib/pq read none of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_on_any_over_a_catalogue_array_is_described() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE xo (id bigint PRIMARY KEY, name text NOT NULL)").await;
+    let sql = "SELECT column_name, column_default, is_nullable, data_type, character_maximum_length, \
+        CASE WHEN p.contype = 'p' THEN true ELSE false END AS primarykey, \
+        CASE WHEN p.contype = 'u' THEN true ELSE false END AS uniquekey \
+        FROM pg_attribute f JOIN pg_class c ON c.oid = f.attrelid JOIN pg_type t ON t.oid = f.atttypid \
+        LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = f.attnum \
+        LEFT JOIN pg_namespace n ON n.oid = c.relnamespace \
+        LEFT JOIN pg_constraint p ON p.conrelid = c.oid AND f.attnum = ANY (p.conkey) \
+        LEFT JOIN pg_class AS g ON p.confrelid = g.oid \
+        LEFT JOIN INFORMATION_SCHEMA.COLUMNS s ON s.column_name=f.attname AND c.relname=s.table_name \
+        WHERE n.nspname= s.table_schema AND c.relkind = 'r' AND c.relname = $1 AND s.table_schema = $2 AND f.attnum > 0 ORDER BY f.attnum";
+    let st = c.prepare(sql).await.unwrap_or_else(|e| panic!("prepare: {e}"));
+    assert_eq!(st.columns().len(), 7, "described columns");
+    let got = c.query(&st, &[&"xo", &"public"]).await.expect("query");
+    let names: Vec<String> = got.iter().map(|r| r.get::<_, String>(0)).collect();
+    assert_eq!(names, ["id", "name"]);
+    assert!(got[0].get::<_, bool>(5), "id is the key");
+}
+
+/// `x = ANY (b.arr)` in a join's ON, over user tables: the join_on pass read
+/// it as an equality with `ANY (b.arr)` to compute ("function 'ANY' is not
+/// supported yet").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_on_any_over_an_array_column() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE pa (n int); CREATE TABLE pb (j int, k int[])").await;
+    rows(&c, "INSERT INTO pa VALUES (1), (2), (3); INSERT INTO pb VALUES (7, '{1,3}'), (8, '{3}')").await;
+    assert_eq!(
+        rows(&c, "SELECT pa.n, pb.j FROM pa LEFT JOIN pb ON pa.n = ANY (pb.k) ORDER BY pa.n, pb.j").await,
+        ["1|7", "2|NULL", "3|7", "3|8"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT pa.n, pb.j FROM pa JOIN pb ON pb.j = 7 AND pa.n = ANY (pb.k) ORDER BY pa.n").await,
+        ["1|7", "3|7"]
+    );
+}
