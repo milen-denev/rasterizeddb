@@ -1557,3 +1557,31 @@ async fn mysql_xorm_column_query_with_substring_index() {
     let names: Vec<String> = rows.iter().map(|r| r.get::<String, _>(0)).collect();
     assert_eq!(names, ["id", "name"]);
 }
+
+/// WordPress's count queries keep their ORDER BY (`wp comment list
+/// --format=count`): one row, the sort over nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_count_with_order_by() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_cm (comment_ID BIGINT PRIMARY KEY AUTO_INCREMENT, comment_post_ID BIGINT, comment_approved VARCHAR(20), comment_date_gmt DATETIME)").await.unwrap();
+    c.execute("INSERT INTO ed_cm (comment_post_ID, comment_approved, comment_date_gmt) VALUES (1, '1', '2026-01-01 00:00:00'), (2, '1', '2026-01-02 00:00:00'), (2, '0', '2026-01-03 00:00:00'), (2, 'spam', '2026-01-04 00:00:00')").await.unwrap();
+    let sql = "SELECT COUNT(*) FROM ed_cm WHERE ( ( comment_approved = '0' OR comment_approved = '1' ) ) ORDER BY ed_cm.comment_date_gmt DESC, ed_cm.comment_ID DESC";
+    let n: i64 = sqlx::query_scalar(sql).fetch_one(&mut c).await.unwrap();
+    assert_eq!(n, 3);
+}
+
+/// WordPress's search sorts by whether the title matches
+/// (`ORDER BY wp_posts.post_title LIKE '%k%' DESC, wp_posts.post_date DESC`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_order_by_a_like_expression() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_po (ID BIGINT PRIMARY KEY, post_title TEXT, post_content TEXT, post_type VARCHAR(20), post_status VARCHAR(20), post_date DATETIME)").await.unwrap();
+    c.execute("INSERT INTO ed_po VALUES (1, 'Post 1', 'body Keyword-3', 'post', 'publish', '2026-01-03 00:00:00'), (2, 'Post Keyword-3', 'body', 'post', 'publish', '2026-01-01 00:00:00'), (3, 'Other', 'none', 'post', 'publish', '2026-01-02 00:00:00')").await.unwrap();
+    let sql = "SELECT ed_po.ID FROM ed_po WHERE 1=1 AND (((ed_po.post_title LIKE '%Keyword-3%') OR (ed_po.post_content LIKE '%Keyword-3%'))) AND ((ed_po.post_type = 'post' AND (ed_po.post_status = 'publish'))) ORDER BY ed_po.post_title LIKE '%Keyword-3%' DESC, ed_po.post_date DESC LIMIT 0, 10";
+    let ids: Vec<i64> = sqlx::query_scalar(sql).fetch_all(&mut c).await.unwrap();
+    assert_eq!(ids, [2, 1]);
+}

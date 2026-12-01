@@ -123,7 +123,11 @@ fn unparenthesised_expression<'a>(raw: &'a str, first: &str, rest: &str) -> Opti
     // Comparisons too: `DISTINCT ON (a > 0) … ORDER BY a > 0, id` sorts by
     // the boolean `a > 0`.
     const OPERATORS: &[char] = &['+', '-', '*', '/', '%', '^', '|', '<', '>', '=', '!', '&', '#'];
-    if !(rest.starts_with(OPERATORS) || first.ends_with(OPERATORS)) {
+    // And a keyword operator: `post_title LIKE '%k%' DESC` (WordPress's
+    // search) sorts by whether the title matches.
+    const KEYWORDS: &[&str] = &["LIKE", "ILIKE", "NOT", "IS", "IN", "BETWEEN", "SIMILAR", "REGEXP", "RLIKE"];
+    let keyword = rest.split(|c: char| c.is_whitespace() || c == '(').next().is_some_and(|w| KEYWORDS.iter().any(|k| w.eq_ignore_ascii_case(k)));
+    if !(rest.starts_with(OPERATORS) || first.ends_with(OPERATORS) || keyword) {
         return None;
     }
     // Top-level words and where each starts, outside quotes and parentheses.

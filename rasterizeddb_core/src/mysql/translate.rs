@@ -3811,6 +3811,46 @@ fn having_as_filter(tokens: Vec<Token>) -> Vec<Token> {
     out
 }
 
+/// `SELECT COUNT(*) FROM … ORDER BY …` with no GROUP BY: one row in MySQL,
+/// whose ORDER BY sorts nothing and may name any column (WordPress's
+/// `wp comment list --format=count`). The ORDER BY is dropped; it was "ORDER
+/// BY term … is not in the SELECT list".
+fn aggregate_order_dropped(tokens: Vec<Token>) -> Vec<Token> {
+    if !tokens.first().is_some_and(|t| t.is_word("SELECT")) {
+        return tokens;
+    }
+    let mut depth = 0i32;
+    let mut at_top = Vec::with_capacity(tokens.len());
+    for t in &tokens {
+        if t.is_op("(") {
+            depth += 1;
+        } else if t.is_op(")") {
+            depth -= 1;
+        }
+        at_top.push(depth == 0 || (depth == 1 && t.is_op("(")));
+    }
+    let top = |word: &str| (0..tokens.len()).find(|&i| at_top[i] && tokens[i].is_word(word));
+    let (Some(from), Some(order), None) = (top("FROM"), top("ORDER"), top("GROUP")) else {
+        return tokens;
+    };
+    if top("UNION").is_some() || tokens.iter().any(|t| t.is_word("OVER")) || order < from {
+        return tokens;
+    }
+    const AGGREGATES: [&str; 9] = ["COUNT", "SUM", "MIN", "MAX", "AVG", "GROUP_CONCAT", "STDDEV", "VARIANCE", "BIT_OR"];
+    let aggregate = (1..from).any(|i| {
+        at_top[i] && AGGREGATES.iter().any(|a| tokens[i].is_word(a)) && tokens.get(i + 1).is_some_and(|p| p.is_op("("))
+    });
+    if !aggregate {
+        return tokens;
+    }
+    let end = (order + 1..tokens.len())
+        .find(|&i| at_top[i] && (tokens[i].is_word("LIMIT") || tokens[i].is_word("FOR") || tokens[i].is_word("LOCK")))
+        .unwrap_or(tokens.len());
+    let mut out = tokens[..order].to_vec();
+    out.extend(tokens[end..].iter().cloned());
+    out
+}
+
 /// `db.table` and `db.table.column` naming the current database, as the
 /// names without it: Liquibase qualifies every statement on MySQL, and
 /// `UPDATE keycloak_my.t` / `DELETE FROM keycloak_my.t` were "Table not
@@ -4267,6 +4307,7 @@ pub(crate) fn translate(
     };
     let tokens = current_database_unqualified(tokens, env.database_name());
     let tokens = having_as_filter(tokens);
+    let tokens = aggregate_order_dropped(tokens);
     let tokens = with_mysql_table_columns(tokens);
     let tokens = with_mysql_catalog_views(tokens, env);
     let tokens = signed_numbers(tokens);
