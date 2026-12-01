@@ -3804,6 +3804,94 @@ pub(crate) fn binary_collations_outside_conditions(sql: &str) -> Option<String> 
     Some(out)
 }
 
+/// A row-locking clause (`FOR [NO KEY] UPDATE | SHARE [OF …] [SKIP LOCKED |
+/// NOWAIT]`) inside a subquery, taken out: n8n's scheduler guards a job with
+/// `EXISTS (SELECT 1 FROM scheduled_job guard WHERE … FOR NO KEY UPDATE OF
+/// guard SKIP LOCKED)`, which the engine answers as an aggregate ("FOR NO
+/// KEY UPDATE is not allowed with aggregate functions"). The statement's
+/// own locking clause is kept; the job's change is still seen through its
+/// `xmin` (`row_version`) and the UPDATE the statement makes of it. `None`
+/// when there is none.
+pub(crate) fn subquery_lock_clauses(sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b" FOR ") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let word_at = |at: usize, w: &str| {
+        sql.get(at..at + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w))
+            && (at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_'))
+            && !bytes.get(at + w.len()).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    };
+    let skip_ws = |mut at: usize| {
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        at
+    };
+    let mut out = String::with_capacity(sql.len());
+    let mut copied = 0usize;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth > 0 && word_at(i, "FOR") {
+            let mut j = skip_ws(i + 3);
+            if word_at(j, "NO") {
+                j = skip_ws(j + 2);
+                if !word_at(j, "KEY") {
+                    i += 1;
+                    continue;
+                }
+                j = skip_ws(j + 3);
+            } else if word_at(j, "KEY") {
+                j = skip_ws(j + 3);
+            }
+            if !(word_at(j, "UPDATE") || word_at(j, "SHARE")) {
+                i += 1;
+                continue;
+            }
+            j += 6.min(bytes.len() - j);
+            // `OF a, b`, `SKIP LOCKED`, `NOWAIT`: to the closing parenthesis.
+            let mut k = j;
+            let mut d = 0i32;
+            while k < bytes.len() {
+                match bytes[k] {
+                    b'(' => d += 1,
+                    b')' if d == 0 => break,
+                    b')' => d -= 1,
+                    _ => {}
+                }
+                k += 1;
+            }
+            let tail = sql[j..k].trim().to_ascii_uppercase();
+            let plain = tail.is_empty()
+                || tail.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()).all(|w| {
+                    matches!(w, "OF" | "SKIP" | "LOCKED" | "NOWAIT") || w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '"' || c == '.')
+                });
+            if plain {
+                out.push_str(&sql[copied..i]);
+                copied = k;
+                i = k;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
 /// What an `INSERT`'s `RETURNING` reads for `xmax` (`upsert_xmax`): zero, for
 /// a row the insert wrote. `apply_conflict_update` makes it the
 /// transaction's id for a row an `ON CONFLICT … DO UPDATE` updated.

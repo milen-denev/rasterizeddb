@@ -1330,7 +1330,12 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                     "COLLATE" => {
                         let name = tokens.get(i + 1).and_then(|n| n.ident().map(str::to_ascii_uppercase)).unwrap_or_default();
                         if name.contains("_BIN") || (name.contains("_CS") && !name.contains("_CI")) {
-                            let mut c = Token::raw(format!("COLLATE {}", crate::core::rql::collation::BINARY_NAME));
+                            let marker = if name.contains("_BIN") {
+                                crate::core::rql::collation::BINARY_NAME
+                            } else {
+                                crate::core::rql::collation::CASE_SENSITIVE_NAME
+                            };
+                            let mut c = Token::raw(format!("COLLATE {marker}"));
                             c.space = true;
                             out.push(c);
                         }
@@ -2606,17 +2611,45 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             }
             values(rows, &cols, empty(&cols))
         }
+        // SQL Server 2022's built-in types as it lists them: `sysname` is
+        // its own user type (256) over nvarchar's system type, so the usual
+        // join `sys.columns c JOIN sys.types t ON t.user_type_id =
+        // c.user_type_id` names each column once (with 231 for both, every
+        // nvarchar column came back twice).
         ("sys", "types") => {
-            let rows: Vec<String> = [
-                ("bit", 104), ("tinyint", 48), ("smallint", 52), ("int", 56), ("bigint", 127), ("decimal", 106), ("numeric", 108),
-                ("money", 60), ("float", 62), ("real", 59), ("date", 40), ("time", 41), ("datetime2", 42), ("datetimeoffset", 43),
-                ("datetime", 61), ("char", 175), ("varchar", 167), ("nchar", 239), ("nvarchar", 231), ("text", 35), ("ntext", 99),
-                ("binary", 173), ("varbinary", 165), ("image", 34), ("uniqueidentifier", 36), ("xml", 241), ("sysname", 231),
-            ]
-            .iter()
-            .map(|(n, id)| format!("({}, {id}, {id}, 4, false)", sql_str(n)))
-            .collect();
-            values(rows, &["name", "system_type_id", "user_type_id", "schema_id", "is_user_defined"], String::new())
+            // (name, system_type_id, user_type_id, max_length, precision, scale, text)
+            let types: &[(&str, i32, i32, i32, i32, i32, bool)] = &[
+                ("bit", 104, 104, 1, 1, 0, false), ("tinyint", 48, 48, 1, 3, 0, false), ("smallint", 52, 52, 2, 5, 0, false),
+                ("int", 56, 56, 4, 10, 0, false), ("bigint", 127, 127, 8, 19, 0, false), ("decimal", 106, 106, 17, 38, 38, false),
+                ("numeric", 108, 108, 17, 38, 38, false), ("money", 60, 60, 8, 19, 4, false), ("float", 62, 62, 8, 53, 0, false),
+                ("real", 59, 59, 4, 24, 0, false), ("date", 40, 40, 3, 10, 0, false), ("time", 41, 41, 5, 16, 7, false),
+                ("datetime2", 42, 42, 8, 27, 7, false), ("datetimeoffset", 43, 43, 10, 34, 7, false), ("datetime", 61, 61, 8, 23, 3, false),
+                ("smalldatetime", 58, 58, 4, 16, 0, false), ("char", 175, 175, 8000, 0, 0, true), ("varchar", 167, 167, 8000, 0, 0, true),
+                ("nchar", 239, 239, 8000, 0, 0, true), ("nvarchar", 231, 231, 8000, 0, 0, true), ("text", 35, 35, 16, 0, 0, true),
+                ("ntext", 99, 99, 16, 0, 0, true), ("binary", 173, 173, 8000, 0, 0, false), ("varbinary", 165, 165, 8000, 0, 0, false),
+                ("image", 34, 34, 16, 0, 0, false), ("uniqueidentifier", 36, 36, 16, 0, 0, false), ("xml", 241, 241, -1, 0, 0, false),
+                ("sysname", 231, 256, 256, 0, 0, true),
+            ];
+            let rows: Vec<String> = types
+                .iter()
+                .map(|(n, sys, user, len, prec, scale, text)| {
+                    format!(
+                        "({}, {sys}, {user}, 4, NULL::integer, {len}, {prec}, {scale}, {}, {}, false, false, 0, 0, false, false)",
+                        sql_str(n),
+                        if *text { "'SQL_Latin1_General_CP1_CI_AS'" } else { "NULL::text" },
+                        *n != "sysname"
+                    )
+                })
+                .collect();
+            values(
+                rows,
+                &[
+                    "name", "system_type_id", "user_type_id", "schema_id", "principal_id", "max_length", "precision", "scale",
+                    "collation_name", "is_nullable", "is_user_defined", "is_assembly_type", "default_object_id",
+                    "rule_object_id", "is_table_type", "is_memory_optimized",
+                ],
+                String::new(),
+            )
         }
         // One list for both views, so an index has the same `index_id` in
         // each: the primary key first (clustered), then the unique keys and
@@ -6555,8 +6588,13 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlE
                 .position(|x| x.is_word("NULL") || x.is_word("NOT") || x.is_word("COLLATE"))
                 .unwrap_or(def.len());
             let ty = map_type(&def[1..null_at])?;
+            // SQL Server converts the values implicitly (`nvarchar` to
+            // `tinyint`, Keycloak 21.1.0); PostgreSQL wants the USING it
+            // means. A text target keeps the column's own path.
+            let text = ["text", "varchar", "char", "character", "bpchar"].iter().any(|p| ty.to_ascii_lowercase().starts_with(p));
+            let using = if text { String::new() } else { format!(" USING {}::{ty}", ident_sql(name)) };
             statements.push(format!(
-                "ALTER TABLE {t} ALTER COLUMN {} TYPE {ty}",
+                "ALTER TABLE {t} ALTER COLUMN {} TYPE {ty}{using}",
                 ident_sql(name)
             ));
             if def[null_at..].iter().any(|x| x.is_word("NOT")) {

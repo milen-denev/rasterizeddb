@@ -6415,8 +6415,13 @@ fn retype_value(source: &RetypeSource, target: &RetypeTarget) -> Result<Vec<u8>,
                 RetypeSource::Text(_) => return Err("internal error: text has no integer conversion here".to_string()),
             };
             match db_type {
+                DbType::I8 => i8::try_from(value).map(|v| v.to_le_bytes().to_vec()).map_err(|_| out_of_range()),
+                DbType::U8 => u8::try_from(value).map(|v| v.to_le_bytes().to_vec()).map_err(|_| out_of_range()),
                 DbType::I16 => i16::try_from(value).map(|v| v.to_le_bytes().to_vec()).map_err(|_| out_of_range()),
+                DbType::U16 => u16::try_from(value).map(|v| v.to_le_bytes().to_vec()).map_err(|_| out_of_range()),
                 DbType::I32 => i32::try_from(value).map(|v| v.to_le_bytes().to_vec()).map_err(|_| out_of_range()),
+                DbType::U32 => u32::try_from(value).map(|v| v.to_le_bytes().to_vec()).map_err(|_| out_of_range()),
+                DbType::U64 => u64::try_from(value).map(|v| v.to_le_bytes().to_vec()).map_err(|_| out_of_range()),
                 _ => i64::try_from(value).map(|v| v.to_le_bytes().to_vec()).map_err(|_| out_of_range()),
             }
         }
@@ -6490,8 +6495,9 @@ fn retype_null_bytes(target: &RetypeTarget) -> Vec<u8> {
         // A document is stored as its bytes, as text is: nothing for NULL.
         RetypeTarget::Raw(t) if t.physical() == DbType::STRING => Vec::new(),
         RetypeTarget::Raw(t) => vec![0; t.get_size() as usize],
-        RetypeTarget::Int(DbType::I16) => vec![0; 2],
-        RetypeTarget::Int(DbType::I32) | RetypeTarget::Float(DbType::F32) | RetypeTarget::Date => vec![0; 4],
+        RetypeTarget::Int(DbType::I8 | DbType::U8) => vec![0; 1],
+        RetypeTarget::Int(DbType::I16 | DbType::U16) => vec![0; 2],
+        RetypeTarget::Int(DbType::I32 | DbType::U32) | RetypeTarget::Float(DbType::F32) | RetypeTarget::Date => vec![0; 4],
         RetypeTarget::Int(_) | RetypeTarget::Float(_) | RetypeTarget::Timestamp => vec![0; 8],
         RetypeTarget::Numeric(NumericForm::Own) => crate::core::rql::pg_numeric::PgNum::int(0).to_cell(),
         RetypeTarget::Numeric(NumericForm::Scaled { .. }) => vec![0; 16],
@@ -6737,6 +6743,10 @@ async fn retype_using(
         DbType::I16 => (RetypeTarget::Int(DbType::I16), "int2"),
         DbType::I32 => (RetypeTarget::Int(DbType::I32), "int4"),
         DbType::I64 => (RetypeTarget::Int(DbType::I64), "int8"),
+        // The SQL Server and MySQL front ends' tinyint and unsigned widths
+        // (Keycloak 21.1.0: an nvarchar column retyped to tinyint), each
+        // held to its range.
+        t @ (DbType::I8 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64) => (RetypeTarget::Int(t.clone()), "int8"),
         DbType::F32 => (RetypeTarget::Float(DbType::F32), "float4"),
         DbType::F64 => (RetypeTarget::Float(DbType::F64), "float8"),
         DbType::DECIMAL => (
@@ -17618,7 +17628,9 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
     }
 
     // Retyping a column with a nondeterministic collation would rebuild it
-    // without its key companion, comparing by its bytes after: refused.
+    // without its key companion, comparing by its bytes after: refused. (A
+    // type with no collation, SQL Server's `ALTER COLUMN c tinyint`, needs
+    // the companion dropped first, which the retype does not do yet.)
     for (plan, _) in &plans {
         if let lexer_alter::AlterAction::AlterColumn { name, detail } = &plan.action
             && detail.to_ascii_uppercase().contains("TYPE")
@@ -19293,7 +19305,11 @@ async fn execute_alter_table_action(
                         .is_some_and(|e| e.eq_ignore_ascii_case(g.trim()))
                 })
             });
-            if nullable::is_hidden(&name) && !companion && !nullable::is_tick_digit(&name) {
+            if nullable::is_hidden(&name)
+                && !companion
+                && !nullable::is_tick_digit(&name)
+                && name != crate::core::rql::row_version::COLUMN
+            {
                 return ddl_error("column names beginning with __null_ are reserved");
             }
             // A dropped column keeps its slot in the row layout but is no

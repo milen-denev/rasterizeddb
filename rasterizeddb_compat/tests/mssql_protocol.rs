@@ -3546,9 +3546,22 @@ async fn tiberius_explicit_case_sensitive_collate() {
     assert_eq!(count(&batch(&mut c, "SELECT COUNT(*) FROM ED_COL WHERE A COLLATE Latin1_General_BIN2 = 'X'").await.unwrap()), 1);
     let r = batch(&mut c, "SELECT ID FROM ED_COL WHERE A = N'X' COLLATE SQL_Latin1_General_CP1_CS_AS").await.unwrap();
     assert_eq!(int(&r[0]), [2]);
-    // Outside a condition it orders as it did (it was dropped there before).
-    let r = batch(&mut c, "SELECT ID FROM ED_COL ORDER BY A COLLATE Latin1_General_BIN2, ID").await.unwrap();
-    assert_eq!(r[0].len(), 3);
+    // Where it is no condition's, and would be ignored, it is refused rather
+    // than answered without it (SQL Server answers each of these).
+    for refused in [
+        "SELECT ID FROM ED_COL ORDER BY A COLLATE Latin1_General_BIN2, ID",
+        "SELECT COUNT(DISTINCT A COLLATE Latin1_General_CS_AS) FROM ED_COL",
+        "SELECT A COLLATE Latin1_General_CS_AS AS g, COUNT(*) FROM ED_COL GROUP BY A COLLATE Latin1_General_CS_AS",
+        "SELECT ID FROM ED_COL WHERE A COLLATE Latin1_General_CS_AS > N'X'",
+        "SELECT ID FROM ED_COL WHERE A COLLATE Latin1_General_CS_AS BETWEEN N'a' AND N'B'",
+        "SELECT a.ID FROM ED_COL a JOIN ED_COL b ON a.A COLLATE Latin1_General_BIN2 = b.A",
+    ] {
+        let e = batch(&mut c, refused).await.expect_err(refused);
+        assert!(e.to_string().contains("not supported yet"), "{refused}: {e}");
+    }
+    // A plain projection is the same value under any collation.
+    let r = batch(&mut c, "SELECT A COLLATE Latin1_General_CS_AS FROM ED_COL WHERE ID = 2").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("X".to_string())]);
     batch(&mut c, "DELETE FROM ED_COL WHERE A = 'X' COLLATE Latin1_General_CS_AS").await.unwrap();
     let r = batch(&mut c, "SELECT ID FROM ED_COL ORDER BY ID").await.unwrap();
     assert_eq!(int(&r[0]), [1, 3]);
@@ -3574,4 +3587,43 @@ async fn tiberius_liquibase_index_snapshot() {
     assert_eq!(int(&r[0]), [1]);
     let r = batch(&mut c, "SELECT COL_NAME(OBJECT_ID('CLIENT_ATTRIBUTES'), 99)").await.unwrap();
     assert_eq!(texts(&r[0]), [None]);
+}
+
+/// ORDER BY a case-insensitive column, then another: case variants are ties
+/// the next key breaks (SQL Server: a(4), A(7), B(5), b(6), x(1), X(2), y(3)).
+/// They were ordered by their bytes first, and the id never decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_case_variants_tie_in_order_by() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ec (id int, v nvarchar(10)); INSERT INTO ec VALUES (1,N'x'),(2,N'X'),(3,N'y'),(4,N'a'),(5,N'B'),(6,N'b'),(7,N'A')").await.unwrap();
+    let r = batch(&mut c, "SELECT id FROM ec ORDER BY v, id").await.unwrap();
+    assert_eq!(int(&r[0]), [4, 7, 5, 6, 1, 2, 3]);
+}
+
+/// sys.types as SQL Server lists it: sysname is user type 256, so joining
+/// sys.columns to sys.types on user_type_id names each column once (every
+/// nvarchar column came back twice); max_length is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_sys_types_names_each_column_once() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ED_RSP (ID NVARCHAR(36) NOT NULL PRIMARY KEY, NAME NVARCHAR(255))").await.unwrap();
+    let r = batch(&mut c, "SELECT t.name FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id WHERE c.object_id = OBJECT_ID('ED_RSP') ORDER BY c.column_id").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("nvarchar".to_string()), Some("nvarchar".to_string())]);
+    let r = batch(&mut c, "SELECT CAST(user_type_id AS int) FROM sys.types WHERE name = 'sysname'").await.unwrap();
+    assert_eq!(int(&r[0]), [256]);
+    let r = batch(&mut c, "SELECT CAST(max_length AS int) FROM sys.types WHERE name = 'nvarchar'").await.unwrap();
+    assert_eq!(int(&r[0]), [8000]);
+}
+
+/// An explicit case-sensitive COLLATE over a table with no case-insensitive
+/// column compares as it always did there (by the bytes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_explicit_collate_over_a_binary_table() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_bt (id int PRIMARY KEY, a nvarchar(10)); INSERT INTO ed_bt VALUES (1,'x'),(2,'X')").await.unwrap();
+    let r = batch(&mut c, "SELECT id FROM ed_bt WHERE a = 'X' COLLATE Latin1_General_CS_AS ORDER BY a COLLATE Latin1_General_BIN2").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
 }

@@ -959,7 +959,12 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                     "COLLATE" => {
                         let name = tokens.get(i + 1).and_then(|n| n.ident().map(str::to_ascii_lowercase)).unwrap_or_default();
                         if name.ends_with("_bin") || name == "binary" || name.ends_with("_cs") {
-                            let mut c = Token::raw(format!("COLLATE {}", crate::core::rql::collation::BINARY_NAME));
+                            let marker = if name.ends_with("_cs") {
+                                crate::core::rql::collation::CASE_SENSITIVE_NAME
+                            } else {
+                                crate::core::rql::collation::BINARY_NAME
+                            };
+                            let mut c = Token::raw(format!("COLLATE {marker}"));
                             c.space = true;
                             out.push(c);
                         }
