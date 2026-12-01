@@ -49,6 +49,35 @@ pub fn sync_file(path: &Path) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Reports a failed flush that its caller has no error path for. A flush
+/// that fails may already have lost bytes (the kernel drops the pages it
+/// could not write), so it is logged as an error, never swallowed.
+pub fn report_failed_sync<T>(what: &str, path: &Path, result: io::Result<T>) {
+    if let Err(e) = result {
+        log::error!(
+            "flushing {what} for {} failed: {e}; it may not survive a power loss",
+            path.display()
+        );
+    }
+}
+
+/// Makes `temp` the file at `target`, durably: flushes `temp`'s bytes,
+/// renames it over `target`, and flushes the directory entry. Every step's
+/// error is returned. Renaming a file whose bytes are still only in the page
+/// cache can survive a power loss as an empty or partial `target`, so a
+/// failed flush must stop the rename, never be ignored. The sync and the
+/// rename are announced to the power-loss harness under `tag`.
+pub fn replace_durably(tag: &'static str, temp: &Path, target: &Path) -> io::Result<()> {
+    {
+        let _synced = crate::core::sync_audit::note(tag, temp);
+        sync_file(temp)?;
+    }
+    #[cfg(any(test, feature = "index_store_failpoints"))]
+    crate::core::sync_audit::dir_op(crate::core::sync_audit::DirOp::Rename { from: temp, to: target });
+    std::fs::rename(temp, target)?;
+    crate::core::wal::sync_parent_dir(target)
+}
+
 /// A handle `dir` can be flushed through, or `None` where this platform or
 /// volume cannot flush a directory.
 pub fn open_dir(dir: &Path) -> io::Result<Option<File>> {
@@ -164,6 +193,30 @@ fn unsupported(e: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_durably_swaps_in_the_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("cfg");
+        let temp = dir.path().join("cfg.tmp");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::write(&temp, b"new").unwrap();
+        replace_durably("storage.pool_config", &temp, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn replace_durably_stops_before_the_rename_when_the_flush_fails() {
+        // A temp file that is not there cannot be flushed: the error comes
+        // back and the target keeps what it had, rather than being renamed
+        // over by bytes nobody made durable.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("cfg");
+        std::fs::write(&target, b"old").unwrap();
+        assert!(replace_durably("storage.pool_config", &dir.path().join("absent.tmp"), &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    }
 
     #[test]
     fn a_file_and_its_directory_flush_by_path() {

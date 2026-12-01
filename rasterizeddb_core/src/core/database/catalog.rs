@@ -570,9 +570,12 @@ impl DatabaseCatalog {
         {
             #[cfg(feature = "s3_backup")]
             let _gate = crate::core::backup::relocation_permit().await;
+            #[cfg(any(test, feature = "index_store_failpoints"))]
+            crate::core::sync_audit::dir_op(crate::core::sync_audit::DirOp::Rename { from: staged, to: &final_dir });
             std::fs::rename(staged, &final_dir)
                 .map_err(|e| format!("could not move {} into place: {e}", staged.display()))?;
-            let _ = crate::core::wal::sync_parent_dir(&final_dir);
+            crate::core::wal::sync_parent_dir(&final_dir)
+                .map_err(|e| format!("could not make {} durable: {e}", final_dir.display()))?;
         }
 
         match Database::try_new_named(&final_dir.to_string_lossy(), false, name).await {
@@ -699,7 +702,9 @@ impl DatabaseCatalog {
         let tx = default.transactions.begin();
         default.replication.note_statement(tx, &op.statement(), None);
         let family = default.commit_transaction(tx);
-        default.publish_transaction(family).await;
+        if let Err(e) = default.publish_transaction(family).await {
+            log::error!("{} ran, but its record did not reach the peers in time: {e}", op.statement());
+        }
         // Durable before the caller lets its marker go.
         if let Err(e) = default.sync_own_log() {
             log::error!("The record of {} could not be made durable: {}", op.statement(), e);

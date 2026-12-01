@@ -165,6 +165,7 @@ fn an_interrupted_promote_is_finished_from_any_point() {
         base_generation: 0,
         via: Vec::new(),
         id: String::new(),
+        ddl_merged: 0,
     };
     // (renames done before the crash, step recorded)
     for (done, recorded) in [(0u8, 0u8), (1, 0), (1, 1), (2, 1), (2, 2), (3, 2), (3, 3)] {
@@ -222,4 +223,60 @@ fn an_interrupted_promote_is_finished_from_any_point() {
             Some("prod".to_string())
         );
     }
+}
+
+#[test]
+fn a_damaged_ddl_line_is_an_error_not_a_skipped_statement() {
+    let dir = tempfile::tempdir().unwrap();
+    append_ddl(dir.path(), &["ALTER TABLE t ADD COLUMN a INT".to_string()]);
+    // A torn append: half a JSON string, no newline.
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(dir.path().join(DDL_FILE)).unwrap();
+        f.write_all(b"\"ALTER TABLE t ADD CO").unwrap();
+    }
+    // The next record starts a line of its own instead of joining the
+    // fragment, and the fragment makes the read refuse.
+    append_ddl(dir.path(), &["ALTER TABLE t ADD COLUMN b INT".to_string()]);
+    let text = std::fs::read_to_string(dir.path().join(DDL_FILE)).unwrap();
+    assert_eq!(text.lines().count(), 3, "{text}");
+    let err = read_ddl(dir.path()).unwrap_err();
+    assert!(err.contains("line 2"), "{err}");
+}
+
+#[test]
+fn an_intact_ddl_log_reads_back_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(read_ddl(dir.path()).unwrap(), Vec::<String>::new(), "no log is no statements");
+    append_ddl(dir.path(), &["CREATE TABLE a (x INT)".to_string(), "DROP TABLE b".to_string()]);
+    append_ddl(dir.path(), &["it's \"quoted\"".to_string()]);
+    assert_eq!(
+        read_ddl(dir.path()).unwrap(),
+        vec!["CREATE TABLE a (x INT)".to_string(), "DROP TABLE b".to_string(), "it's \"quoted\"".to_string()]
+    );
+}
+
+#[test]
+fn ddl_merged_survives_the_metadata_round_trip_and_defaults_to_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = BranchMeta {
+        parent: "p".into(),
+        created_at: 1,
+        parent_lsn: 0,
+        method: "copy".into(),
+        point: "now".into(),
+        has_base: true,
+        bytes: 0,
+        merged_at: None,
+        base_generation: 0,
+        via: Vec::new(),
+        id: "x".into(),
+        ddl_merged: 3,
+    };
+    meta.write(dir.path()).unwrap();
+    assert_eq!(BranchMeta::read(dir.path()).unwrap().ddl_merged, 3);
+    // Metadata written before the field existed reads as nothing merged.
+    let old = r#"{"parent":"p","created_at":1,"parent_lsn":0,"method":"copy","point":"now","has_base":true,"bytes":0}"#;
+    std::fs::write(dir.path().join(META_FILE), old).unwrap();
+    assert_eq!(BranchMeta::read(dir.path()).unwrap().ddl_merged, 0);
 }

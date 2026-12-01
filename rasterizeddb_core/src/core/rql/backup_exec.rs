@@ -40,6 +40,13 @@ pub fn result_fields(statement: &BackupStatement) -> Option<Vec<(String, DbType)
             ("records_applied".to_string(), DbType::I64),
             ("records_discarded".to_string(), DbType::I64),
         ]),
+        BackupStatement::VerifyBackup { .. } => Some(
+            crate::core::verify::COLUMNS
+                .iter()
+                .map(|c| (c.to_string(), DbType::STRING))
+                .chain([("snapshot_id".to_string(), DbType::STRING)])
+                .collect(),
+        ),
         BackupStatement::StandbyStatus
         | BackupStatement::StandbyFollow { .. }
         | BackupStatement::StandbyReseed(_) => Some(standby_fields()),
@@ -128,6 +135,11 @@ pub async fn execute(statement: BackupStatement) -> Vec<u8> {
         BackupStatement::Restore { target_dir, target } => match require_service() {
             Err(response) => response,
             Ok(service) => restore(&service, &target_dir, target).await,
+        },
+
+        BackupStatement::VerifyBackup { scratch_dir, target } => match require_service() {
+            Err(response) => response,
+            Ok(service) => verify_backup(&service, scratch_dir, target).await,
         },
 
         BackupStatement::StandbyFollow { name, prefix } => match require_standby() {
@@ -260,6 +272,47 @@ async fn restore(
         Err(e) => {
             error!("RESTORE failed: {e}");
             failure(&format!("RESTORE failed: {e}"))
+        }
+    }
+}
+
+/// `VERIFY BACKUP` (`BackupService::verify_now`): one row per table, and the
+/// statement fails if the restore or any table did, so a scheduled job only
+/// has to check that it succeeded.
+async fn verify_backup(
+    service: &Arc<BackupService>,
+    scratch_dir: Option<String>,
+    target: RecoveryTarget,
+) -> Vec<u8> {
+    match service.verify_now(scratch_dir.map(std::path::PathBuf::from), target).await {
+        Ok(v) => {
+            info!(
+                "VERIFY BACKUP: snapshot {} restored ({} files, {} log records applied) and {} table(s) verified",
+                v.snapshot_id,
+                v.files_restored,
+                v.records_applied,
+                v.verdicts.len()
+            );
+            rows(
+                v.verdicts
+                    .iter()
+                    .map(|t| {
+                        row(&[
+                            Cell::Text(t.table.clone()),
+                            Cell::Text(t.rows_decoded.to_string()),
+                            Cell::Text(t.columns.to_string()),
+                            Cell::Text(t.index_result.clone()),
+                            Cell::Text(t.checksum_result.clone()),
+                            Cell::Text(t.result()),
+                            Cell::Text(v.snapshot_id.clone()),
+                        ])
+                    })
+                    .collect(),
+            )
+        }
+        Err(e) => {
+            error!("VERIFY BACKUP failed: {e}");
+            failure(&format!("VERIFY BACKUP failed: {e}"))
         }
     }
 }

@@ -31,7 +31,8 @@
 //!
 //! What the model trusts and does not see:
 //! - a sync is what `sync_audit::note` names. A site that syncs without
-//!   noting (`mvcc/status.rs`'s sidecar, `bulk_load.rs`) is invisible, so a
+//!   noting (the catalogue's and branches' copies, which their own intents
+//!   recover) is invisible, so a
 //!   file **created** during a scenario that no recorded sync or hooked
 //!   operation touched is taken whole, as an image read from the directory
 //!   would show it. A file that existed at the baseline, or that some
@@ -167,4 +168,16 @@ pub(crate) const SYNC_TAGS: &[(&str, bool)] = &[
     ("broker.file", true),
     // `broker::sync_dir`: a directory sync that notes the directory itself.
     ("broker.dir", false),
+    // `sync_path::replace_durably`: the temporary file itself, then a rename
+    // over the target and a directory sync. Its callers: the storage pool
+    // file, the key/value store registry and its secrets, a local-directory
+    // key/value store's objects, a branch's metadata, the MVCC sidecar.
+    ("storage.pool_config", true),
+    ("kv.registry", true),
+    ("kv.local_put", true),
+    ("branch.meta", true),
+    ("mvcc.sidecar", true),
+    // `mvcc::status`: the status bitmap written in place where there is no
+    // log, and a reservation file created before a log record names it.
+    ("mvcc.status", true),
 ];

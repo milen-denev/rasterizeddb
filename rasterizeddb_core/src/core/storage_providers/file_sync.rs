@@ -349,7 +349,7 @@ impl LocalStorageProvider {
             let _synced = crate::core::sync_audit::note("file.data", Path::new(&self.file_str));
             file.sync_all()?;
         }
-        let _ = crate::core::wal::sync_parent_dir(Path::new(&self.file_str));
+        crate::core::wal::sync_parent_dir(Path::new(&self.file_str))?;
         if let Err(e) =
             crate::core::wal::lower_floor_for(&self.location, Path::new(&self.file_str), len)
         {
@@ -1250,11 +1250,11 @@ impl LocalStorageProvider {
 
             if !file_path.exists() && !file_path.is_file() {
                 _ = std::fs::File::create(&file_str).unwrap();
-                let _ = crate::core::wal::sync_parent_dir(std::path::Path::new(&file_str));
+                crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&file_str)));
                 // Creating a file writes a directory entry, which is only
                 // durable once the directory itself is flushed. Without this a
                 // crash can lose the file even though its contents were synced.
-                let _ = crate::core::wal::sync_parent_dir(file_path);
+                crate::core::sync_path::report_failed_sync("the directory entry", file_path, crate::core::wal::sync_parent_dir(file_path));
             }
 
             let file_append = std::fs::File::options()
@@ -1283,7 +1283,7 @@ impl LocalStorageProvider {
 
             if !Path::new(&temp_file_str).exists() {
                 _ = std::fs::File::create(&temp_file_str).unwrap();
-                let _ = crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str));
+                crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&temp_file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str)));
             }
 
             let temp_file = std::fs::File::options()
@@ -1393,7 +1393,7 @@ impl LocalStorageProvider {
             let file_str = format!("{}{}{}", location_str, delimiter, "CONFIG_TABLE.db");
 
             _ = std::fs::File::create(&file_str).unwrap();
-            let _ = crate::core::wal::sync_parent_dir(std::path::Path::new(&file_str));
+            crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&file_str)));
 
             let file_append = std::fs::File::options()
                 .read(true)
@@ -1420,7 +1420,7 @@ impl LocalStorageProvider {
             let temp_file_str = format!("{}.tmp", file_str);
             if !Path::new(&temp_file_str).exists() {
                 _ = std::fs::File::create(&temp_file_str).unwrap();
-                let _ = crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str));
+                crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&temp_file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str)));
             }
             let temp_file = std::fs::File::options()
                 .create(true)
@@ -1527,9 +1527,18 @@ impl LocalStorageProvider {
             .open(&self.file_str)
             .unwrap();
 
-        _ = file_read.sync_all();
-        _ = file_append.sync_all();
-        _ = file_write.sync_all();
+        // A failed flush here is data the kernel may already have dropped
+        // (it does not keep a page after reporting its write failed), so it
+        // is reported, never swallowed.
+        for (which, file) in [("read", &file_read), ("append", &file_append), ("write", &file_write)] {
+            if let Err(e) = file.sync_all() {
+                log::error!(
+                    "flushing {} on close ({which} handle) failed: {e}; bytes written since its last \
+                     successful flush may not be on disk",
+                    self.file_str
+                );
+            }
+        }
     }
 
     /// One round of the background landing (`start_service`'s loop, or the
@@ -2710,7 +2719,7 @@ impl StorageIO for LocalStorageProvider {
         let file_str = format!("{}{}{}", final_location, delimiter, "temp.db");
 
         _ = std::fs::File::create(&file_str).unwrap();
-        let _ = crate::core::wal::sync_parent_dir(std::path::Path::new(&file_str));
+        crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&file_str)));
 
         let file_append = std::fs::File::options()
             .read(true)
@@ -2739,7 +2748,7 @@ impl StorageIO for LocalStorageProvider {
         let temp_file_str = format!("{}.tmp", file_str);
         if !Path::new(&temp_file_str).exists() {
             _ = std::fs::File::create(&temp_file_str).unwrap();
-            let _ = crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str));
+            crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&temp_file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str)));
         }
         let temp_file = std::fs::File::options()
             .create(true)
@@ -2894,7 +2903,7 @@ impl StorageIO for LocalStorageProvider {
 
         if !file_path.exists() {
             std::fs::File::create(file_path)?;
-            let _ = crate::core::wal::sync_parent_dir(file_path);
+            crate::core::wal::sync_parent_dir(file_path)?;
         }
 
         let file_append = std::fs::File::options()
@@ -2922,7 +2931,7 @@ impl StorageIO for LocalStorageProvider {
 
         if !Path::new(&temp_file_str).exists() {
             std::fs::File::create(&temp_file_str)?;
-            let _ = crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str));
+            crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str))?;
         }
 
         let temp_file = std::fs::File::options()

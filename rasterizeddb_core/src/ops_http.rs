@@ -1,0 +1,264 @@
+//! Liveness, readiness and Prometheus metrics over plain HTTP, for the
+//! orchestrator and the pager rather than for clients.
+//!
+//! Dormant unless `--ops-listen ADDR:PORT` is given: no socket, no task. It
+//! answers three paths and nothing else, with a hand-rolled HTTP/1.1
+//! responder, as the rest of the server's protocols are hand-rolled; it adds
+//! no crate.
+//!
+//! - `GET /livez`: `200 ok` while the process can answer at all. A liveness
+//!   probe that restarts the process on failure should use this one only.
+//! - `GET /readyz`: `200` when this node can take writes: every database's
+//!   log is unpoisoned and, under strict replication, enough peers are
+//!   streaming. Otherwise `503` with one line per reason. A load balancer
+//!   sending writes here should use this one.
+//! - `GET /metrics`: Prometheus text format. Counts and states only: never a
+//!   statement, a value or a name a client chose other than a database's.
+//!
+//! What it reads is what `SHOW STATS` and `SHOW REPLICATION STATS` read, so the
+//! two never disagree. The listener binds where it is told; put it on a
+//! management interface or loopback, since it has no authentication.
+
+use std::fmt::Write as _;
+use std::net::SocketAddr;
+use rclite::Arc;
+use std::time::Instant;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::core::database::catalog::DatabaseCatalog;
+
+/// Starts the listener. An error only when the address cannot be bound, which
+/// the caller reports at start-up rather than running without the probes it
+/// was asked for.
+pub async fn spawn(addr: SocketAddr, catalog: Arc<DatabaseCatalog>) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let started = Instant::now();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                continue;
+            };
+            let catalog = catalog.clone();
+            tokio::spawn(async move {
+                // One request per connection, bounded in size and time: a
+                // probe never needs more, and a slow client cannot hold a task.
+                let mut buf = [0u8; 2048];
+                let read = tokio::time::timeout(std::time::Duration::from_secs(5), socket.read(&mut buf)).await;
+                let Ok(Ok(n)) = read else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| {
+                        let mut parts = line.split_whitespace();
+                        (parts.next() == Some("GET")).then(|| parts.next()).flatten()
+                    })
+                    .unwrap_or("");
+                let (status, content_type, body) = match path.split('?').next().unwrap_or("") {
+                    "/livez" | "/healthz" => ("200 OK", "text/plain", "ok\n".to_string()),
+                    "/readyz" => {
+                        let problems = readiness(&catalog);
+                        if problems.is_empty() {
+                            ("200 OK", "text/plain", "ready\n".to_string())
+                        } else {
+                            ("503 Service Unavailable", "text/plain", problems.join("\n") + "\n")
+                        }
+                    }
+                    "/metrics" => ("200 OK", "text/plain; version=0.0.4", metrics(&catalog, started)),
+                    _ => ("404 Not Found", "text/plain", "not found\n".to_string()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+                     Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    Ok(())
+}
+
+/// Why this node should not be sent writes; empty when it should.
+pub fn readiness(catalog: &DatabaseCatalog) -> Vec<String> {
+    let mut problems = Vec::new();
+    for name in catalog.names() {
+        let Some(database) = catalog.get(&name) else {
+            continue;
+        };
+        for location in crate::core::introspect::durability_locations(&database) {
+            if let Some(wal) = crate::core::wal::wal_for(&location) {
+                if wal.is_poisoned() {
+                    problems.push(format!(
+                        "database {name}: the log at {location} is poisoned ({}); commits there are refused until restart",
+                        wal.poison_reason().unwrap_or_default()
+                    ));
+                }
+            }
+        }
+        if database.replication.is_active() {
+            if let Err(e) = database.replication.admit_write() {
+                problems.push(format!("database {name}: {e}"));
+            }
+        }
+    }
+    problems
+}
+
+fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
+    let mut out = String::with_capacity(4096);
+    let family = |out: &mut String, name: &str, kind: &str, help: &str| {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+    };
+    family(&mut out, "rdb_up", "gauge", "1 while the server answers");
+    out.push_str("rdb_up 1\n");
+    family(&mut out, "rdb_uptime_seconds", "gauge", "seconds since the metrics listener started");
+    let _ = writeln!(out, "rdb_uptime_seconds {}", started.elapsed().as_secs());
+
+    let listing = catalog.listing();
+    family(&mut out, "rdb_sessions", "gauge", "open sessions per database");
+    for entry in &listing {
+        let _ = writeln!(out, "rdb_sessions{{database=\"{}\"}} {}", label(&entry.name), entry.sessions);
+    }
+    family(&mut out, "rdb_tables", "gauge", "tables per database");
+    for entry in &listing {
+        let _ = writeln!(out, "rdb_tables{{database=\"{}\"}} {}", label(&entry.name), entry.tables);
+    }
+
+    let mut wal_rows = String::new();
+    let mut checkpoint_rows = String::new();
+    let mut repl_rows = String::new();
+    for entry in &listing {
+        let Some(database) = catalog.get(&entry.name) else {
+            continue;
+        };
+        let db = label(&entry.name);
+        for location in crate::core::introspect::durability_locations(&database) {
+            let Some(wal) = crate::core::wal::wal_for(&location) else {
+                continue;
+            };
+            let loc = label(&location);
+            let _ = writeln!(
+                wal_rows,
+                "rdb_wal_poisoned{{database=\"{db}\",location=\"{loc}\"}} {}",
+                wal.is_poisoned() as u8
+            );
+            let (declined, failed) = wal.checkpoint_counts();
+            let _ = writeln!(
+                checkpoint_rows,
+                "rdb_wal_checkpoints_declined_total{{database=\"{db}\",location=\"{loc}\"}} {declined}\n\
+                 rdb_wal_checkpoints_failed_total{{database=\"{db}\",location=\"{loc}\"}} {failed}"
+            );
+        }
+        let replication = &database.replication;
+        if replication.is_active() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let local_seq = replication.local_seq();
+            let peers = replication.peers();
+            let snapshots: Vec<_> = peers.iter().map(|peer| peer.snapshot(local_seq)).collect();
+            let connected = snapshots.iter().filter(|s| s.connected).count();
+            let lag = snapshots.iter().map(|s| s.lag).max().unwrap_or(0);
+            let stats = replication.stats();
+            let _ = writeln!(
+                repl_rows,
+                "rdb_replication_peers{{database=\"{db}\"}} {}\n\
+                 rdb_replication_peers_connected{{database=\"{db}\"}} {connected}\n\
+                 rdb_replication_max_lag_records{{database=\"{db}\"}} {lag}\n\
+                 rdb_replication_ack_timeouts_total{{database=\"{db}\"}} {}\n\
+                 rdb_replication_strict_refusals_total{{database=\"{db}\"}} {}\n\
+                 rdb_replication_conflicts_total{{database=\"{db}\"}} {}\n\
+                 rdb_replication_failures_total{{database=\"{db}\"}} {}\n\
+                 rdb_replication_gaps_total{{database=\"{db}\"}} {}",
+                snapshots.len(),
+                stats.ack_timeouts.load(Relaxed),
+                stats.strict_refusals.load(Relaxed),
+                stats.conflicts.load(Relaxed),
+                stats.failures.load(Relaxed),
+                stats.gaps.load(Relaxed),
+            );
+        }
+    }
+    family(&mut out, "rdb_wal_poisoned", "gauge", "1 when a log refuses every commit until restart");
+    out.push_str(&wal_rows);
+    family(&mut out, "rdb_wal_checkpoints_declined_total", "counter", "checkpoints that declined to cut the log");
+    family(&mut out, "rdb_wal_checkpoints_failed_total", "counter", "checkpoints that failed");
+    out.push_str(&checkpoint_rows);
+    #[cfg(feature = "s3_backup")]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        use crate::core::backup::{VERIFY_FAILED, VERIFY_LAST_AT, VERIFY_LAST_OK, VERIFY_PASSED};
+        family(&mut out, "rdb_backup_verify_passed_total", "counter", "VERIFY BACKUP runs that restored and verified");
+        let _ = writeln!(out, "rdb_backup_verify_passed_total {}", VERIFY_PASSED.load(Relaxed));
+        family(&mut out, "rdb_backup_verify_failed_total", "counter", "VERIFY BACKUP runs that failed");
+        let _ = writeln!(out, "rdb_backup_verify_failed_total {}", VERIFY_FAILED.load(Relaxed));
+        family(&mut out, "rdb_backup_verify_last_timestamp_seconds", "gauge", "when the last VERIFY BACKUP finished, 0 for never");
+        let _ = writeln!(out, "rdb_backup_verify_last_timestamp_seconds {}", VERIFY_LAST_AT.load(Relaxed));
+        family(&mut out, "rdb_backup_verify_last_ok", "gauge", "1 when the last VERIFY BACKUP passed");
+        let _ = writeln!(out, "rdb_backup_verify_last_ok {}", VERIFY_LAST_OK.load(Relaxed) as u8);
+    }
+    if !repl_rows.is_empty() {
+        family(&mut out, "rdb_replication_max_lag_records", "gauge", "records the furthest-behind peer has yet to take");
+        out.push_str(&repl_rows);
+    }
+    out
+}
+
+/// A Prometheus label value: backslash, quote and newline escaped.
+fn label(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_healthy_server_is_ready_and_its_metrics_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), "postgres").await.unwrap();
+        assert!(readiness(&catalog).is_empty(), "{:?}", readiness(&catalog));
+        let text = metrics(&catalog, Instant::now());
+        assert!(text.contains("\nrdb_up 1\n") || text.starts_with("# HELP rdb_up"), "{text}");
+        assert!(text.contains("rdb_sessions{database=\"postgres\"}"), "{text}");
+        assert!(text.contains("rdb_wal_poisoned{database=\"postgres\""), "{text}");
+        // Every sample line is `name{labels} value` or `name value`.
+        for line in text.lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
+            let value = line.rsplit(' ').next().unwrap();
+            assert!(value.parse::<f64>().is_ok(), "not a sample: {line}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_listener_answers_the_three_paths_and_nothing_else() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), "postgres").await.unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        spawn(addr, catalog).await.unwrap();
+        let get = |path: &'static str| async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        };
+        assert!(get("/livez").await.starts_with("HTTP/1.1 200"));
+        assert!(get("/readyz").await.starts_with("HTTP/1.1 200"));
+        let m = get("/metrics").await;
+        assert!(m.starts_with("HTTP/1.1 200") && m.contains("rdb_up 1"), "{m}");
+        assert!(get("/nope").await.starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn label_values_are_escaped() {
+        assert_eq!(label("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    }
+}

@@ -1,0 +1,130 @@
+# Running RasterizedDB where data loss is not an option
+
+What the engine guarantees, the settings that turn its best efforts into
+guarantees, what to watch, and what it does **not** yet promise. Read the last
+section before you sign anything.
+
+The standard here: **no silent loss and no silent wrong answer**. A failure
+may stop writes, or fail a statement, or page someone; it may not return
+success for something that did not happen.
+
+## 1. What holds by default
+
+- **A commit that returned is on disk.** `synchronous_commit` is on: the
+  write-ahead log is fsynced before the client is told. Every log record
+  carries a CRC; replay stops at the first one it cannot read whole, so a
+  power loss can lose only the tail that was never acknowledged.
+- **A failed fsync stops commits.** The kernel drops pages whose write failed,
+  so retrying a failed fsync would report success for bytes that are gone. A
+  log whose sync fails is *poisoned*: it refuses every later commit until the
+  server restarts and replays (`wal_poisoned` in `SHOW STATS`, `/readyz` 503,
+  `rdb_wal_poisoned` in `/metrics`). Disk full during a commit is SQLSTATE
+  `53100`.
+- **Damage in the middle of the log refuses to open** rather than
+  truncating history. `--wal-truncate-damaged` exists for a human who has
+  decided otherwise.
+- **Crash ordering is tested against power loss, not process kills.** The
+  power-loss harness (`core/power_loss`) images a directory as a power cut
+  could leave it (each file at its last completed sync, unsynced pages kept
+  or dropped, directory operations reverted) at named points, and the suites
+  open every image.
+- **A panic loses one statement, not the server.** A statement that panics
+  is rolled back and reported; a background task's panic is caught and
+  logged with its backtrace.
+- **Backups verify their own checksums to the end** of every archive on
+  restore; point-in-time recovery to an LSN or a time.
+
+## 2. The mission-critical profile
+
+Each setting below trades something (named) for a guarantee. All are off or
+lenient by default because the default suits development and single nodes.
+
+| Setting | Guarantee | Cost |
+|---|---|---|
+| `--synchronous-commit on` (default) | an acknowledged commit survives power loss | one log fsync per commit |
+| `--replication-mode quorum:N` (N a majority of the other nodes) | a commit is applied on N peers before it returns | a round trip per commit |
+| `--replication-strict` | a commit its peers miss **fails** (`08007`) instead of succeeding with a warning; paused peers still count; a node that cannot see N peers refuses writes (`25006`), so a partition cannot fork history | write availability: the minority side of a partition stops writing |
+| `--replication-ack-timeout-ms 0` with strict | waits without bound, as PostgreSQL's synchronous replication does; the client never sees success before the peers have it | a lost peer blocks writes until it returns or the mode is changed |
+| `--statement-timeout-ms 30000` | a runaway query fails (`57014`) instead of holding locks and memory | long reports must `SET statement_timeout` |
+| `--idle-in-transaction-session-timeout 60000` | an abandoned transaction does not hold locks for ever | clients that idle in a transaction are disconnected |
+| `--s3-wal-flush-secs 60` | a lost host loses at most a minute of history (RPO) | two S3 requests a minute |
+| `--s3-verify-hours 24` | the backup is restored, opened and read back every day | a full snapshot download a day, and its size free on disk |
+| `--ops-listen 127.0.0.1:9187` | probes and metrics for the orchestrator and the pager | none until scraped; bind it to a management network |
+| `--log-level warn` | warnings reach the log (the default is `error`) | log volume |
+| `--data-checksums on` | new tables keep a CRC per row; damage on disk is found by `rdb_verify_*` and `VERIFY BACKUP` | a 16-byte logged write per row written; no in-place column updates on those tables |
+| `--profile mission-critical` | all of the above at once, where not given explicitly (docs/profiles.md) | the sum of the above |
+
+Example:
+
+```sh
+rasterizeddb_core --location /var/lib/rdb \
+  --synchronous-commit on \
+  --replication --node-id 1 --peer 'two@10.0.0.2:61171' --peer 'three@10.0.0.3:61171' \
+  --replication-mode quorum:1 --replication-strict \
+  --statement-timeout-ms 30000 --idle-in-transaction-session-timeout 60000 \
+  --s3-bucket rdb-backups --s3-wal-flush-secs 60 --s3-verify-hours 24 \
+  --ops-listen 127.0.0.1:9187 --log-level warn
+```
+
+With three nodes and `quorum:1` + strict, every acknowledged commit is on at
+least two machines, and a single node cut off from both others stops taking
+writes.
+
+## 3. What to watch
+
+| Signal | Where | Act when |
+|---|---|---|
+| a log is poisoned | `/readyz` 503, `rdb_wal_poisoned`, `SHOW STATS` | at once: check the disk, then restart (replay recovers) |
+| writes refused for missing peers | `/readyz` 503, `rdb_replication_strict_refusals_total` | a peer is down or partitioned |
+| commits whose peers missed them | `rdb_replication_ack_timeouts_total`, client `08007` | a peer is slow or gone; those commits are on this node |
+| replication lag | `rdb_replication_max_lag_records` | sustained growth |
+| apply failures and gaps | `rdb_replication_failures_total`, `_gaps_total` | any |
+| backup verification | `rdb_backup_verify_last_ok` = 0, `_last_timestamp_seconds` old | any failure, or none in 2 intervals |
+| checkpoints failing | `rdb_wal_checkpoints_failed_total` | sustained growth (the log is not shrinking) |
+| a panic | server log `panic at …` | any: report it with the backtrace |
+
+Liveness probe: `/livez`. Readiness for write traffic: `/readyz`.
+
+## 4. Checking the data itself
+
+- `SELECT rdb_verify_database()` (superuser): every value of every table read
+  back and decoded, every index and the filter checked against the visible
+  rows (a missing entry is rebuilt in place and reported). One row per table;
+  a failing table is also an `XX001` notice and an error in the log. Run it
+  after an incident, before a major upgrade, and on a schedule against a
+  restored copy (which is what `VERIFY BACKUP` does).
+- `VERIFY BACKUP` restores the newest snapshot and log into a scratch
+  directory, runs the same verification on it, and removes it; the statement
+  fails if anything did. `--s3-verify-hours` schedules it.
+- `REPLICATION CHECK` compares row counts and checksums of every table
+  between nodes, reading large tables in primary-key slices. Run it while the
+  nodes are quiet.
+
+## 5. What is not promised yet
+
+Stated plainly so nobody discovers it in production:
+
+1. **Row checksums cover new tables only, and are checked by verification,
+   not by every read.** `--data-checksums on` (in the profile) gives each new
+   table a CRC per row (docs/data-checksums.md), checked by `rdb_verify_*`,
+   `VERIFY BACKUP` and `VACUUM FULL`. Tables created before it keep none
+   until rewritten, and memory or key/value tables keep none. A checksumming
+   filesystem (ZFS, btrfs) still adds read-time detection.
+2. **Multi-primary replication is not consensus.** Strict mode stops a
+   minority from writing, but a commit that returned `08007` on one side is
+   not undone. A single serialisable history across nodes is the sharded
+   deployment with `sharding_raft`, which is not in the default build yet.
+3. **Rolling upgrades are untested.** The replication protocol has been at
+   version 1 since it shipped, so nodes on different releases do connect,
+   but replication carries statements, and a newer node can send SQL an
+   older one does not parse (that stops the stream, visibly, rather than
+   diverging). Until mixed-version runs are tested, upgrade a cluster by
+   stopping writes, upgrading every node, and starting them together.
+4. **Statements replicate, not row images.** A non-deterministic function in
+   a write (`now()`, `random()`) is warned about, not refused; keep them out of
+   replicated writes or pass values in from the client.
+5. **DDL that rewrites a partitioned table is not transactional**; the rest of
+   DDL is.
+6. **The PostgreSQL 17 differential is reported, not yet gating** in CI
+   (`.github/workflows/correctness.yml`). The metamorphic oracles and the
+   filter's property suites do gate.

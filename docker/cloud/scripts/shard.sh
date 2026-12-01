@@ -145,11 +145,21 @@ sizing=(--concurrent-threads "$threads" --max-connections "${SHARD_MAX_CONNECTIO
   --filter "$(onoff "${FILTER:-1}" true false)" --filter-bloom "$(onoff "${FILTER_BLOOM:-1}" true false)"
   --filter-zone-bounds true --filter-backfill true --scan-prefilter true
   --enable-cache "$(onoff "${QUERY_CACHE:-0}" true false)" --cache-size "$qcache"
-  --synchronous-commit "$(onoff "${SYNC_COMMIT:-on}" on off)" --wal-writer-delay-ms "${WAL_WRITER_DELAY_MS:-200}"
   --wal-checkpoint-bytes "$(( ckpt_mb * 1048576 ))" --wal-prealloc-kb 1024
   --auto-compact on --query-stats on --json-shadow-tables false
   # A customer's rows never reach the operator's log (a failed INSERT's text).
   --log-statement-values off)
+# Durability flags only when the customer chose them: a PROFILE fills what is
+# not given, and refuses a given flag that contradicts one it requires
+# (rasterizeddb_core --list-profiles), so a default passed here would stop a
+# shard under PROFILE=throughput from starting.
+[ -n "${SYNC_COMMIT:-}" ] && sizing+=(--synchronous-commit "$(onoff "$SYNC_COMMIT" on off)")
+[ -n "${WAL_WRITER_DELAY_MS:-}" ] && sizing+=(--wal-writer-delay-ms "$WAL_WRITER_DELAY_MS")
+#  - PROFILE: comma-separated server profiles (mission-critical,
+#    high-availability, throughput, analytics, hosted, development); see
+#    docs/profiles.md. --log-statement-values off above is explicit, so it
+#    holds under every profile (development's "on" does not override it).
+[ -n "${PROFILE:-}" ] && sizing+=(--profile "$PROFILE")
 if [ "${LOW_MEMORY:-0}" = 1 ]; then
   icache=$(( mem_mib / 32 )); [ "$icache" -ge 32 ] || icache=32
   sizing+=(--malloc-arenas "${SHARD_MALLOC_ARENAS:-$cores}" --index-residency disk --index-cache-mb "$icache" --index-delta-mb 16)

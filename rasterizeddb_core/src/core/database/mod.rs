@@ -488,6 +488,9 @@ pub(crate) const RENAMED_SUFFIXES: &[&str] = &[
     // copied anyway because copying is cheaper than rebuilding.
     "_flt.db",
     "_seq.db",
+    // Row checksums (`core::row_checksums`). Not derivable: a copy without
+    // it leaves the copy's rows unchecked (never reported as damaged).
+    "_crc.db",
 ];
 
 /// Whether `file` is one of table `table`'s: a name [`table_file_names`]
@@ -2558,6 +2561,12 @@ impl Database {
             return Ok(());
         }
         let wrote = self.transactions.wrote_family(tx);
+        // Under strict replication a node that cannot reach enough peers
+        // takes no writes. Asked here, before the commit, so a refusal
+        // leaves nothing committed and the caller aborts.
+        if wrote {
+            self.replication.admit_write().map_err(std::io::Error::other)?;
+        }
         if self
             .replication
             .prepare_family(&family.members, tx, wrote)?
@@ -2597,10 +2606,16 @@ impl Database {
     /// In the default asynchronous mode this is a channel send per peer, so a
     /// peer that is slow or gone cannot hold a commit up. Under a synchronous
     /// mode it waits for acknowledgements, bounded by `ack_timeout`.
-    pub async fn publish_transaction(&self, mut family: TransactionFamily) {
+    ///
+    /// An error only under strict replication (`ReplicationConfig::strict`):
+    /// the transaction committed here and its peers did not acknowledge it in
+    /// time. The message leads with SQLSTATE 08007, for the client.
+    #[must_use = "under strict replication a commit the peers missed must reach the client"]
+    pub async fn publish_transaction(&self, mut family: TransactionFamily) -> Result<(), String> {
         if let Some((root, replication, _)) = family.record.take() {
-            replication.publish_prepared(root).await;
+            return replication.publish_prepared(root).await;
         }
+        Ok(())
     }
 
     /// Every id a transaction turned out to consist of, paired with whether its

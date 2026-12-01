@@ -159,3 +159,11 @@ mod tests;
 mod hardening_tests;
 #[cfg(test)]
 mod catalog_tests;
+#[cfg(test)]
+mod strict_tests;
+
+/// For the strict tests: what `/readyz` would report about `database`.
+#[cfg(test)]
+pub(crate) fn ops_readiness_problem(database: &crate::core::database::Database) -> Option<String> {
+    database.replication.admit_write().err()
+}

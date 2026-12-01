@@ -23032,7 +23032,9 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
         // next writing statement's flush.
         let family = database.commit_transaction(tx);
         fold_outcomes_if_large(&database);
-        database.publish_transaction(family).await;
+        if let Err(e) = database.publish_transaction(family).await {
+            return replication_shortfall(e);
+        }
         return response;
     }
 
@@ -23122,9 +23124,20 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
     // the rest of the cluster is concerned. Publishing before the flush would
     // let peers apply a write that the branch above has just disowned.
     // Nothing happens here on a node that is not replicating.
-    database.publish_transaction(family).await;
+    if let Err(e) = database.publish_transaction(family).await {
+        return replication_shortfall(e);
+    }
 
     response
+}
+
+/// The response for a statement that committed here and that strict
+/// replication's peers did not acknowledge (SQLSTATE 08007, leading the
+/// message): an error, so the client does not take it as replicated.
+fn replication_shortfall(message: String) -> Vec<u8> {
+    let mut failed = vec![3u8];
+    failed.extend_from_slice(message.as_bytes());
+    failed
 }
 
 /// Records a statement that changed data, so replication can ship it.

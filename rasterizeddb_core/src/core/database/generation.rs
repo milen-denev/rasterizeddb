@@ -54,7 +54,7 @@ pub fn read(dir: &Path) -> Option<String> {
 pub fn forget(dir: &Path) {
     match std::fs::remove_file(dir.join(GENERATION_FILE)) {
         Ok(()) => {
-            let _ = crate::core::wal::sync_parent_dir(&dir.join(GENERATION_FILE));
+            crate::core::sync_path::report_failed_sync("the directory entry", dir, crate::core::wal::sync_parent_dir(&dir.join(GENERATION_FILE)));
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => log::warn!("could not remove the generation of {}: {e}", dir.display()),

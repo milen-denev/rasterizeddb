@@ -342,6 +342,7 @@ fn backup_config(prefix: &str) -> BackupConfig {
         wal_flush_secs: 0,
         wal_bundle_bytes: 0,
         rollover_interval_secs: 0,
+        verify_interval_secs: 0,
         retain_snapshots: 0,
         staging_max_bytes: 0,
         incremental_min_bytes: 0,

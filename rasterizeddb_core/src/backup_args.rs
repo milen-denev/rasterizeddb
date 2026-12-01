@@ -152,6 +152,15 @@ pub struct BackupArgs {
     #[arg(long = "s3-rollover-hours", value_name = "HOURS", default_value_t = 0)]
     pub rollover_hours: u64,
 
+    /// Hours between scheduled backup verifications, or 0 for none (default:
+    /// 0). Each one restores the newest snapshot and its log into a scratch
+    /// directory beside the data directory, reads every table back
+    /// (`rdb_verify_database`), and removes it: proof the backup restores,
+    /// at the cost of downloading a full snapshot and needing its size free.
+    /// A failure is logged as an error and counted in `/metrics`.
+    #[arg(long = "s3-verify-hours", value_name = "HOURS", default_value_t = 0)]
+    pub verify_hours: u64,
+
     /// Store files of at least this many MiB as objects of their own, so a
     /// later snapshot reuses any whose bytes have not changed instead of
     /// uploading them again (default: 0, off — every snapshot is one
@@ -334,6 +343,7 @@ impl BackupArgs {
             wal_bundle_bytes: self.wal_bundle_mb * 1024 * 1024,
             retain_snapshots: self.retain_snapshots,
             rollover_interval_secs: self.rollover_hours.saturating_mul(3600),
+            verify_interval_secs: self.verify_hours.saturating_mul(3600),
             staging_max_bytes: self.staging_max_mb * 1024 * 1024,
             incremental_min_bytes: self.incremental_min_mb.saturating_mul(1024 * 1024),
         })

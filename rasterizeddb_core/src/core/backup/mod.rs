@@ -298,6 +298,14 @@ pub struct BackupConfig {
     /// complete before anything old is removed. A rollover that deleted first
     /// would leave a window with no restorable backup at all.
     pub rollover_interval_secs: u64,
+    /// Seconds between scheduled `VERIFY BACKUP`s, or 0 for none (the
+    /// default): the newest snapshot and its log restored into a scratch
+    /// directory beside the data directory, every table read back and
+    /// cross-checked, and the directory removed. Each run downloads a full
+    /// snapshot (egress and requests) and needs its size free on disk, which
+    /// is why it is off unless asked for. Results: the server log,
+    /// `/metrics` (`rdb_backup_verify_*`).
+    pub verify_interval_secs: u64,
     /// Staged log bytes after which archiving is suspended. 0 is unlimited.
     ///
     /// The failure this exists for: uploads start failing — expired
@@ -3281,6 +3289,30 @@ impl BackupService {
             });
         }
 
+        if self.config.verify_interval_secs > 0 {
+            let service = self.clone();
+            let interval = Duration::from_secs(service.config.verify_interval_secs);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    if service.shutting_down.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match service.verify_now(None, manifest::RecoveryTarget::Latest).await {
+                        Ok(v) => info!(
+                            "Scheduled backup verification: snapshot {} restored ({} files, {} log records) \
+                             and {} table(s) verified",
+                            v.snapshot_id,
+                            v.files_restored,
+                            v.records_applied,
+                            v.verdicts.len()
+                        ),
+                        Err(e) => error!("Scheduled backup verification FAILED: {e}"),
+                    }
+                }
+            });
+        }
+
         if self.config.rollover_interval_secs > 0 {
             let service = self.clone();
             let interval = Duration::from_secs(service.config.rollover_interval_secs);
@@ -3708,6 +3740,104 @@ async fn read_catalogue(
             Ok(Manifest::new(instance_id.to_string()))
         }
         Err(e) => Err(CatalogueError::Unreachable(e)),
+    }
+}
+
+/// Scheduled and on-demand `VERIFY BACKUP`s that passed and failed, and when
+/// the last one finished (Unix seconds, 0 for never): what `/metrics` reports.
+pub static VERIFY_PASSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static VERIFY_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static VERIFY_LAST_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static VERIFY_LAST_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What a `VERIFY BACKUP` found: the snapshot restored and each table's
+/// verdict. An `Err` is a backup that did not restore, or a table that failed.
+pub struct VerifiedBackup {
+    pub snapshot_id: String,
+    pub files_restored: u32,
+    pub records_applied: u64,
+    pub verdicts: Vec<crate::core::verify::TableVerdict>,
+}
+
+impl BackupService {
+    /// Restores `target` into `scratch` (default: a fresh sibling of the
+    /// data directory), verifies every table, removes the directory. Counted
+    /// in [`VERIFY_PASSED`] / [`VERIFY_FAILED`].
+    pub async fn verify_now(
+        &self,
+        scratch: Option<std::path::PathBuf>,
+        target: manifest::RecoveryTarget,
+    ) -> Result<VerifiedBackup, String> {
+        let outcome = self.verify_inner(scratch, target).await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        VERIFY_LAST_AT.store(now, Ordering::Relaxed);
+        VERIFY_LAST_OK.store(outcome.is_ok(), Ordering::Relaxed);
+        match &outcome {
+            Ok(_) => VERIFY_PASSED.fetch_add(1, Ordering::Relaxed),
+            Err(_) => VERIFY_FAILED.fetch_add(1, Ordering::Relaxed),
+        };
+        outcome
+    }
+
+    async fn verify_inner(
+        &self,
+        scratch: Option<std::path::PathBuf>,
+        target: manifest::RecoveryTarget,
+    ) -> Result<VerifiedBackup, String> {
+        let live = Path::new(self.location());
+        let scratch = match scratch {
+            Some(dir) => dir,
+            None => {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let base = live
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "rdb".to_string());
+                live.parent()
+                    .unwrap_or(Path::new("."))
+                    .join(format!(".{base}.verify-backup-{nanos:x}"))
+            }
+        };
+        let resolved = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if resolved(&scratch).starts_with(resolved(live)) {
+            return Err("the scratch directory must be outside the one this server runs from".to_string());
+        }
+        let report = match restore_from(self.config(), &scratch, target).await {
+            Ok(report) => report,
+            Err(e) => {
+                crate::core::database::catalog::remove_eventually(&scratch);
+                return Err(format!("the restore failed: {e}"));
+            }
+        };
+        if report.records_unresolved > 0 {
+            crate::core::database::catalog::remove_eventually(&scratch);
+            return Err(format!(
+                "snapshot {} and the archived log disagree ({} log record(s) name a file the snapshot \
+                 does not have)",
+                report.snapshot_id, report.records_unresolved
+            ));
+        }
+        let verdicts = crate::core::verify::verify_scratch_directory(&scratch).await?;
+        let failed: Vec<String> = verdicts
+            .iter()
+            .filter(|v| !v.ok())
+            .map(|v| format!("{}: {}", v.table, v.result()))
+            .collect();
+        if !failed.is_empty() {
+            return Err(format!("snapshot {}: {}", report.snapshot_id, failed.join("; ")));
+        }
+        Ok(VerifiedBackup {
+            snapshot_id: report.snapshot_id,
+            files_restored: report.files_restored,
+            records_applied: report.records_applied,
+            verdicts,
+        })
     }
 }
 
@@ -4299,6 +4429,7 @@ mod tests {
             wal_bundle_bytes: 0,
             retain_snapshots: 7,
             rollover_interval_secs: 0,
+            verify_interval_secs: 0,
             staging_max_bytes: 4 * 1024 * 1024 * 1024,
             incremental_min_bytes: 0,
         }

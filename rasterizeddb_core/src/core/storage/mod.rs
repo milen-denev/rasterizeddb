@@ -1107,8 +1107,7 @@ impl StorageManager {
         // The bytes, then the directory entry. Renaming over a file whose
         // contents are still only in the page cache would survive a crash as an
         // empty configuration.
-        let _ = crate::core::sync_path::sync_file(&temp_path);
-        if let Err(e) = std::fs::rename(&temp_path, &final_path) {
+        if let Err(e) = crate::core::sync_path::replace_durably("storage.pool_config", &temp_path, &final_path) {
             error!(
                 "could not replace {}: {}. The placements this database is running with are \
                  newer than the ones on disk; tables outside its own directory may be \
@@ -1119,7 +1118,6 @@ impl StorageManager {
             let _ = std::fs::remove_file(&temp_path);
             return;
         }
-        let _ = crate::core::wal::sync_parent_dir(&final_path);
     }
 
     fn render(&self) -> String {
@@ -1231,9 +1229,7 @@ pub fn drop_kv_placements(written_in: &Path, tables: &[String]) -> io::Result<()
     // Through a temporary file and a rename, for the reason `persist` gives.
     let temp = written_in.join(format!("{}.tmp", POOL_FILE));
     std::fs::write(&temp, out.as_bytes())?;
-    let _ = crate::core::sync_path::sync_file(&temp);
-    std::fs::rename(&temp, &path)?;
-    let _ = crate::core::wal::sync_parent_dir(&path);
+    crate::core::sync_path::replace_durably("storage.pool_config", &temp, &path)?;
     Ok(())
 }
 
@@ -1372,9 +1368,7 @@ pub fn repoint_restored_pool(
     // Through a temporary file and a rename, for the reason `persist` gives.
     let temp = written_in.join(format!("{}.tmp", POOL_FILE));
     std::fs::write(&temp, out.as_bytes())?;
-    let _ = crate::core::sync_path::sync_file(&temp);
-    std::fs::rename(&temp, &path)?;
-    let _ = crate::core::wal::sync_parent_dir(&path);
+    crate::core::sync_path::replace_durably("storage.pool_config", &temp, &path)?;
 
     dropped.sort();
     dropped.dedup();

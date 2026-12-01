@@ -182,7 +182,7 @@ async fn a_transaction_that_saw_another_is_shipped_after_it() {
     one.transactions.flush().expect("flush");
 
     run_ok(&one, "UPDATE repl_race SET name = 'second' WHERE id = 1").await;
-    one.publish_transaction(family).await;
+    one.publish_transaction(family).await.unwrap();
 
     settled(&one, &two).await;
     assert_eq!(
@@ -622,6 +622,7 @@ async fn a_replicating_node_restores_with_its_whole_stream() {
         wal_flush_secs: 0,
         wal_bundle_bytes: 0,
         rollover_interval_secs: 0,
+        verify_interval_secs: 0,
         retain_snapshots: 0,
         staging_max_bytes: 0,
         incremental_min_bytes: 0,

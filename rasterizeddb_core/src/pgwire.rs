@@ -2389,7 +2389,7 @@ where
         match (startup_statement_timeout(parameters), tenant_timeout) {
             (Some(asked), Some(cap)) if asked > 0 => Some(asked.min(cap)),
             (_, Some(cap)) => Some(cap),
-            (asked, None) => asked,
+            (asked, None) => asked.or_else(default_statement_timeout),
         },
         startup_lock_timeout(parameters),
         startup_shape_change(parameters),
@@ -2477,6 +2477,23 @@ mod peer_watch_tests {
 ///
 /// Both spellings are accepted: the parameter on its own, which PostgreSQL
 /// allows for any GUC, and inside `options`.
+/// The server-wide default `statement_timeout`, in milliseconds; 0 is none
+/// (`--statement-timeout-ms`). A session that asks for its own (startup
+/// packet, role setting, `SET`) has that instead, and a tenant's cap still
+/// bounds both.
+static DEFAULT_STATEMENT_TIMEOUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_default_statement_timeout_ms(ms: u64) {
+    DEFAULT_STATEMENT_TIMEOUT_MS.store(ms, Ordering::Relaxed);
+}
+
+fn default_statement_timeout() -> Option<u64> {
+    match DEFAULT_STATEMENT_TIMEOUT_MS.load(Ordering::Relaxed) {
+        0 => None,
+        ms => Some(ms),
+    }
+}
+
 fn startup_statement_timeout(parameters: &HashMap<String, String>) -> Option<u64> {
     startup_time_setting(parameters, "statement_timeout")
 }
@@ -2687,6 +2704,8 @@ pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
         ("RESET", "QUERY") => Some("RESET QUERY STATS"),
         ("BACKUP", _) => Some("BACKUP"),
         ("RESTORE", _) => Some("RESTORE"),
+        // Restores the archive and reads every value back: superuser's.
+        ("VERIFY", "BACKUP") => Some("VERIFY BACKUP"),
         // A standby writes another server's database into this one's
         // location and can make it a database here. Its status is
         // administration's too, unlike the other `SHOW`s: it names the
@@ -6299,6 +6318,13 @@ async fn describe_resolved(
         if parse_index_check(stmt).is_some() {
             return Ok(Some((
                 INDEX_CHECK_COLUMNS.iter().map(|c| (c.to_string(), DbType::STRING)).collect(),
+                true,
+            )));
+        }
+        // One row per table (core/verify.rs), the columns `run_verify` sends.
+        if parse_verify(stmt).is_some() {
+            return Ok(Some((
+                crate::core::verify::COLUMNS.iter().map(|c| (c.to_string(), DbType::STRING)).collect(),
                 true,
             )));
         }
@@ -10293,7 +10319,9 @@ where
                 }
             } else if !wrote {
                 let family = database.commit_transaction(tx);
-                database.publish_transaction(family).await;
+                if let Err(e) = database.publish_transaction(family).await {
+                    return Err(io::Error::other(e));
+                }
             } else {
                 // Commit locally, make the outcome durable, and only then
                 // publish — the ordering the replication path depends on, so a
@@ -10338,7 +10366,9 @@ where
                         )));
                     }
                 }
-                database.publish_transaction(family).await;
+                if let Err(e) = database.publish_transaction(family).await {
+                    return Err(io::Error::other(e));
+                }
             }
         }
     }
@@ -10546,6 +10576,12 @@ where
     // B18): the audit's check on demand, answered above the engine.
     if let Some(name) = parse_index_check(stmt) {
         return run_index_check(database, state, stream, name, omit_description).await;
+    }
+
+    // `SELECT rdb_verify_table('t')` / `SELECT rdb_verify_database()`
+    // (core/verify.rs): every value read back, indexes and filter checked.
+    if let Some(target) = parse_verify(stmt) {
+        return run_verify(database, state, stream, target, omit_description).await;
     }
 
     if handle_builtin_query(state, stream, stmt, omit_description).await? {
@@ -12045,13 +12081,21 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // existing one 42710, a bad argument 22023, …), which matched no phrase.
     for code in [
         "RDB02", "RDB03", "57P03", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
-        "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001",
+        "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
     ] {
         if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
             && message[code.len()..].starts_with(':')
         {
             return code;
         }
+    }
+    // Strict replication's refusal and shortfall, wrapped by a commit's
+    // "could not commit: …".
+    if has("25006: this node refuses writes") {
+        return "25006";
+    }
+    if has("08007: transaction ") {
+        return "08007";
     }
     // Wrapped by a caller that names the table or partition first.
     if has("rdb02: ") {
@@ -12997,7 +13041,9 @@ async fn commit_block(
     // The block's notifications, sent once it has committed (`notify`).
     let notifies = std::mem::take(&mut t.notifies);
     let committed = Box::pin(commit_block_inner(database, state, t)).await;
-    if committed.is_ok() {
+    // 08007 is a block that committed here and whose peers did not
+    // acknowledge it in time: committed, so its notifications go.
+    if committed.is_ok() || matches!(committed, Err(("08007", _))) {
         for (channel, payload) in &notifies {
             notify::publish(database.id, state.backend_pid, channel, payload);
         }
@@ -13026,8 +13072,7 @@ async fn commit_block_inner(
         run_deferred_drops(database, t.id).await;
         database.block_ddl_commit(t.id).await;
         t.owner.release();
-        database.publish_transaction(family).await;
-        return Ok(());
+        return database.publish_transaction(family).await.map_err(|e| ("08007", e));
     }
 
     // The block's rows on the other storage locations are synced before the
@@ -13114,9 +13159,9 @@ async fn commit_block_inner(
     t.owner.release();
     // Durable, so the block's writes may now go to the other instances.
     // Before the flush they could have been published and then rolled back
-    // here.
-    database.publish_transaction(family).await;
-    Ok(())
+    // here. Under strict replication a block its peers missed is reported
+    // (08007): it committed here.
+    database.publish_transaction(family).await.map_err(|e| ("08007", e))
 }
 
 /// A committed block's deferred drops, each run under its locks. The
@@ -15376,6 +15421,80 @@ pub(crate) fn parse_index_checkpoint(stmt: &str) -> Option<Result<String, String
 /// as [`parse_index_checkpoint`] reads its argument (B18).
 fn parse_index_check(stmt: &str) -> Option<Result<String, String>> {
     parse_regclass_call(stmt, "rdb_index_check")
+}
+
+/// `SELECT rdb_verify_table('t')` (`Some(Ok(Some(t)))`) or `SELECT
+/// rdb_verify_database()` (`Some(Ok(None))`); `None` for anything else.
+fn parse_verify(stmt: &str) -> Option<Result<Option<String>, String>> {
+    if let Some(name) = parse_regclass_call(stmt, "rdb_verify_table") {
+        return Some(name.map(Some));
+    }
+    let s = stmt.trim();
+    if !matches!(s.as_bytes().first(), Some(b's' | b'S')) {
+        return None;
+    }
+    let s = s.trim_end_matches(';').trim_end();
+    let words: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    words.eq_ignore_ascii_case("select rdb_verify_database()").then_some(Ok(None))
+}
+
+/// `rdb_verify_table` / `rdb_verify_database` (core/verify.rs). Superuser
+/// only: it reads every value of every table. One row per table, a notice
+/// per remark, and an error-level notice (still a result) for each table
+/// that failed, so a script can read the `result` column.
+async fn run_verify<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    target: Result<Option<String>, String>,
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    if !state.principal.may_administer() {
+        return fail_statement(state, stream, "42501", "permission denied: rdb_verify requires superuser").await;
+    }
+    let target = match target {
+        Ok(target) => target,
+        Err(e) => return fail_statement(state, stream, "22023", &e).await,
+    };
+    let block = state.transaction.as_ref().map(|t| t.id);
+    let verdicts = match &target {
+        Some(name) => {
+            if database.relation(name).is_none() {
+                return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await;
+            }
+            vec![crate::core::verify::verify_table(database, name, block).await]
+        }
+        None => crate::core::verify::verify_database(database, block).await,
+    };
+    for v in &verdicts {
+        for note in &v.notes {
+            send_notice(stream, "01000", &format!("{}: {note}", v.table)).await?;
+        }
+        if !v.ok() {
+            log::error!("rdb_verify: table {} FAILED: {}", v.table, v.problems.join("; "));
+            send_notice(stream, "XX001", &format!("{}: {}", v.table, v.result())).await?;
+        }
+    }
+    if !omit_description {
+        let fields: Vec<(&str, DbType)> = crate::core::verify::COLUMNS.iter().map(|c| (*c, DbType::STRING)).collect();
+        send_row_description(stream, &fields, &[]).await?;
+    }
+    for v in &verdicts {
+        let values = [
+            v.table.clone(),
+            v.rows_decoded.to_string(),
+            v.columns.to_string(),
+            v.index_result.clone(),
+            v.checksum_result.clone(),
+            v.result(),
+        ];
+        let cells: Vec<Option<&[u8]>> = values.iter().map(|x| Some(x.as_bytes())).collect();
+        send_data_row(stream, &cells).await?;
+    }
+    send_command_complete(stream, &format!("SELECT {}", verdicts.len())).await
 }
 
 /// `SELECT <function>('t')`, `<function>` one of the index store's
@@ -19684,5 +19803,20 @@ pub mod client_cert {
             return mapped == role;
         }
         common_name(der).as_deref() == Some(role)
+    }
+}
+
+#[cfg(test)]
+mod mission_critical_parse_tests {
+    use super::*;
+
+    #[test]
+    fn verify_calls_parse() {
+        assert_eq!(parse_verify("SELECT rdb_verify_database()"), Some(Ok(None)));
+        assert_eq!(parse_verify("select  RDB_VERIFY_DATABASE() ;"), Some(Ok(None)));
+        assert_eq!(parse_verify("SELECT rdb_verify_table('t')"), Some(Ok(Some("t".into()))));
+        assert!(matches!(parse_verify("SELECT rdb_verify_table(t)"), Some(Err(_))));
+        assert_eq!(parse_verify("SELECT rdb_verify_databases()"), None);
+        assert_eq!(parse_verify("SELECT 1"), None);
     }
 }

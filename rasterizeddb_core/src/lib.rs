@@ -576,6 +576,11 @@ pub mod mssql;
 
 /// Multi-primary replication between instances, over `rastcp`.
 pub mod replication;
+/// `/livez`, `/readyz`, `/metrics` for orchestrators (`--ops-listen`).
+#[cfg(feature = "ops_http")]
+pub mod ops_http;
+/// Named start-up profiles (`--profile`), and their descriptions.
+pub mod profiles;
 pub mod shutdown;
 pub mod simds;
 

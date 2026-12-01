@@ -1,0 +1,284 @@
+//! Server profiles: named sets of start-up settings, each a deliberate trade.
+//!
+//! `--profile NAME[,NAME…]` (or `--mission-critical`) fills every setting a
+//! profile names that the operator did not give. Profiles combine: two that
+//! set the same flag to different values refuse to start together, and a
+//! *hard* setting (one a profile cannot keep its promise without, such as
+//! synchronous commit under `mission-critical`) also refuses an explicit flag
+//! that contradicts it. Every other explicit flag wins over a profile.
+//!
+//! This registry is the one description of them: `--list-profiles [--json]`,
+//! `SHOW PROFILES` and the hosted portal all render it, so the text an
+//! operator reads is the text the server applies.
+
+use std::sync::OnceLock;
+
+/// One setting a profile makes.
+#[derive(Debug, Clone, Copy)]
+pub struct Setting {
+    /// The command-line flag, without `--`.
+    pub flag: &'static str,
+    /// The value it is given. `majority` for `replication-mode` is resolved
+    /// at start-up from the number of peers.
+    pub value: &'static str,
+    /// Why the profile wants it.
+    pub why: &'static str,
+    /// Whether an explicit flag that contradicts it is refused rather than
+    /// winning.
+    pub hard: bool,
+}
+
+/// A named profile.
+#[derive(Debug, Clone, Copy)]
+pub struct Profile {
+    pub name: &'static str,
+    pub title: &'static str,
+    /// What it is for, in a sentence or two.
+    pub summary: &'static str,
+    /// What it costs.
+    pub tradeoff: &'static str,
+    pub settings: &'static [Setting],
+}
+
+const fn s(flag: &'static str, value: &'static str, why: &'static str) -> Setting {
+    Setting { flag, value, why, hard: false }
+}
+
+const fn hard(flag: &'static str, value: &'static str, why: &'static str) -> Setting {
+    Setting { flag, value, why, hard: true }
+}
+
+/// Every profile, in the order they are listed.
+pub const PROFILES: &[Profile] = &[
+    Profile {
+        name: "mission-critical",
+        title: "Mission-critical",
+        summary: "No silent loss and no silent wrong answer: every best effort becomes a guarantee or a \
+                  loud failure. For data whose loss or corruption would be unacceptable.",
+        tradeoff: "One log fsync per commit; with replication, writes stop on a node that cannot reach \
+                   enough peers; runaway statements and abandoned transactions are cut off; a daily \
+                   backup restore costs a snapshot's download.",
+        settings: &[
+            hard("synchronous-commit", "on", "an acknowledged commit survives a power loss"),
+            hard("wal-truncate-damaged", "off", "a damaged log refuses to open instead of dropping committed history"),
+            s("replication-strict", "on", "a commit its peers miss fails (08007) and an isolated node refuses writes (25006)"),
+            s("statement-timeout-ms", "30000", "a runaway statement fails instead of holding locks and memory"),
+            s("idle-in-transaction-session-timeout", "60000", "an abandoned transaction does not hold its locks for ever"),
+            s("log-level", "warn", "warnings reach the log"),
+            s("data-checksums", "on", "new tables keep a CRC of every row, so damage on disk is found by rdb_verify and VERIFY BACKUP"),
+            s("s3-verify-hours", "24", "the backup is restored and read back every day (with S3 backups)"),
+        ],
+    },
+    Profile {
+        name: "high-availability",
+        title: "High availability",
+        summary: "A replicated cluster that keeps writing through the loss of a minority of its nodes, \
+                  with every acknowledged commit on a majority.",
+        tradeoff: "A round trip to the nearest majority on every commit; the minority side of a \
+                   partition stops taking writes. Needs `--peer`s: with none it changes nothing.",
+        settings: &[
+            s("replication-mode", "majority", "a commit waits for a majority of the cluster (quorum of half the peers, rounded up)"),
+            s("replication-strict", "on", "the minority side of a partition refuses writes instead of forking history"),
+            s("replication-ack-timeout-ms", "2000", "a commit gives up on a slow majority in 2 s and says so (08007)"),
+            hard("synchronous-commit", "on", "a commit acknowledged by the majority is also on this node's disk"),
+        ],
+    },
+    Profile {
+        name: "throughput",
+        title: "Throughput",
+        summary: "The most writes per second a node can take, for data that can be rebuilt or replayed \
+                  (caches, staging, event ingestion).",
+        tradeoff: "An operating-system crash or power loss can lose the last 200 ms of acknowledged \
+                   commits (never part of one, and never corruption). A process crash loses nothing.",
+        settings: &[
+            hard("synchronous-commit", "off", "commits return before the log's fsync; the writer flushes every 200 ms"),
+            s("wal-writer-delay-ms", "200", "the most an OS crash can lose"),
+            s("replication-mode", "async", "a commit does not wait for peers"),
+        ],
+    },
+    Profile {
+        name: "analytics",
+        title: "Analytics",
+        summary: "Long reports and exploratory queries: no statement deadline, generous transaction \
+                  idling, statement statistics on.",
+        tradeoff: "A runaway query runs until cancelled; keep it off nodes that serve latency-sensitive \
+                   traffic.",
+        settings: &[
+            s("statement-timeout-ms", "0", "reports may run as long as they need"),
+            s("idle-in-transaction-session-timeout", "600000", "a notebook may hold a transaction open for ten minutes"),
+            s("query-stats", "on", "pg_stat_statements and SHOW QUERY STATS have data"),
+        ],
+    },
+    Profile {
+        name: "hosted",
+        title: "Hosted / multi-tenant",
+        summary: "A server run for someone else: the operator's log keeps no customer values, and no \
+                  session can hold resources indefinitely.",
+        tradeoff: "Failed statements are logged with their literals blanked, which makes some \
+                   debugging harder; idle sessions are closed after 30 minutes.",
+        settings: &[
+            s("log-statement-values", "off", "the operator's log never holds a customer's values"),
+            s("statement-timeout-ms", "60000", "one tenant's runaway query cannot hold the node"),
+            s("idle-in-transaction-session-timeout", "60000", "an abandoned transaction releases its locks"),
+            s("idle-session-timeout", "1800000", "idle connections are closed after 30 minutes"),
+            hard("synchronous-commit", "on", "a customer's acknowledged commit survives a power loss"),
+        ],
+    },
+    Profile {
+        name: "development",
+        title: "Development",
+        summary: "A local or CI server: the log says what happened, statement statistics are on, and \
+                  nothing is cut off.",
+        tradeoff: "The log is verbose and keeps statement values; not for production.",
+        settings: &[
+            s("log-level", "info", "the log says what the server did"),
+            s("query-stats", "on", "statement statistics for tuning"),
+            s("log-statement-values", "on", "failed statements are logged whole"),
+        ],
+    },
+];
+
+/// The profile named `name` (case and `_`/`-` insensitive).
+pub fn find(name: &str) -> Option<&'static Profile> {
+    let wanted = name.trim().to_ascii_lowercase().replace('_', "-");
+    PROFILES.iter().find(|p| p.name == wanted)
+}
+
+/// The settings of `names` combined, each with the profile that set it; an
+/// error naming the two profiles when they disagree on a flag, or naming an
+/// unknown profile.
+pub fn combine(names: &[&str]) -> Result<Vec<(&'static Profile, Setting)>, String> {
+    let mut out: Vec<(&'static Profile, Setting)> = Vec::new();
+    for name in names {
+        let Some(profile) = find(name) else {
+            return Err(format!(
+                "unknown profile \"{}\"; expected one of: {}",
+                name.trim(),
+                PROFILES.iter().map(|p| p.name).collect::<Vec<_>>().join(", ")
+            ));
+        };
+        for setting in profile.settings {
+            match out.iter_mut().find(|(_, s)| s.flag == setting.flag) {
+                // Two limits on the same thing: the stricter one serves both
+                // profiles. "No limit" (0) against a limit is a real
+                // disagreement.
+                Some((_, existing))
+                    if setting.flag.contains("timeout")
+                        && existing.value != setting.value
+                        && stricter(existing.value, setting.value).is_some() =>
+                {
+                    existing.value = stricter(existing.value, setting.value).unwrap_or(existing.value);
+                    existing.hard |= setting.hard;
+                }
+                Some((other, existing)) if existing.value != setting.value => {
+                    return Err(format!(
+                        "profiles {} and {} disagree on --{} ({} vs {})",
+                        other.name, profile.name, setting.flag, existing.value, setting.value
+                    ));
+                }
+                Some((_, existing)) => existing.hard |= setting.hard,
+                None => out.push((profile, *setting)),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The smaller of two non-zero limits; `None` when either is 0 (none).
+fn stricter(a: &'static str, b: &'static str) -> Option<&'static str> {
+    let (x, y) = (a.parse::<u64>().ok()?, b.parse::<u64>().ok()?);
+    (x != 0 && y != 0).then_some(if x <= y { a } else { b })
+}
+
+/// The profiles this server started with, for `SHOW PROFILES`.
+static ACTIVE: OnceLock<Vec<&'static str>> = OnceLock::new();
+
+pub fn set_active(names: Vec<&'static str>) {
+    let _ = ACTIVE.set(names);
+}
+
+pub fn active() -> &'static [&'static str] {
+    ACTIVE.get().map(Vec::as_slice).unwrap_or(&[])
+}
+
+/// The registry as JSON, for `--list-profiles --json` and the portal.
+pub fn to_json() -> String {
+    let profiles: Vec<serde_json::Value> = PROFILES
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "name": p.name,
+                "title": p.title,
+                "summary": p.summary,
+                "tradeoff": p.tradeoff,
+                "settings": p.settings.iter().map(|s| serde_json::json!({
+                    "flag": format!("--{}", s.flag),
+                    "value": s.value,
+                    "why": s.why,
+                    "hard": s.hard,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({ "profiles": profiles })).unwrap_or_default()
+}
+
+/// The registry as text, for `--list-profiles`.
+pub fn to_text() -> String {
+    let mut out = String::new();
+    for p in PROFILES {
+        out.push_str(&format!("{} ({})\n  {}\n  Trade-off: {}\n", p.name, p.title, p.summary, p.tradeoff));
+        for s in p.settings {
+            out.push_str(&format!(
+                "    --{} {}{}  {}\n",
+                s.flag,
+                s.value,
+                if s.hard { " (required)" } else { "" },
+                s.why
+            ));
+        }
+        out.push('\n');
+    }
+    out.push_str("Combine with commas: --profile hosted,mission-critical. A flag given explicitly wins,\n\
+                  except against a (required) setting, which refuses to start.\n");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_profile_is_found_by_its_name_and_its_spelling_variants() {
+        for p in PROFILES {
+            assert_eq!(find(p.name).map(|f| f.name), Some(p.name));
+            assert_eq!(find(&p.name.to_uppercase().replace('-', "_")).map(|f| f.name), Some(p.name));
+        }
+        assert!(find("nope").is_none());
+    }
+
+    #[test]
+    fn compatible_profiles_combine_and_conflicting_ones_refuse() {
+        let merged = combine(&["hosted", "mission-critical"]).unwrap();
+        let sc: Vec<_> = merged.iter().filter(|(_, s)| s.flag == "synchronous-commit").collect();
+        assert_eq!(sc.len(), 1, "a flag set by both appears once");
+        let timeout = merged.iter().find(|(_, s)| s.flag == "statement-timeout-ms").unwrap();
+        assert_eq!(timeout.1.value, "30000", "two limits combine to the stricter");
+        let err = combine(&["mission-critical", "throughput"]).unwrap_err();
+        assert!(err.contains("synchronous-commit"), "{err}");
+        let err = combine(&["analytics", "hosted"]).unwrap_err();
+        assert!(err.contains("statement-timeout-ms"), "{err}");
+        assert!(combine(&["mission-critical", "nope"]).unwrap_err().contains("unknown profile"));
+    }
+
+    #[test]
+    fn the_listing_names_every_profile() {
+        let json = to_json();
+        let text = to_text();
+        for p in PROFILES {
+            assert!(json.contains(&format!("\"name\": \"{}\"", p.name)), "{json}");
+            assert!(text.contains(p.name));
+        }
+        serde_json::from_str::<serde_json::Value>(&json).unwrap();
+    }
+}

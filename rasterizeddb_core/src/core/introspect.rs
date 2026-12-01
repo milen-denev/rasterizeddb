@@ -57,6 +57,9 @@ use crate::memory_pool::MEMORY_POOL;
 /// One parsed introspection statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Introspect {
+    /// `SHOW PROFILES`: every start-up profile (`crate::profiles`), each
+    /// setting a row, and whether this server started with it.
+    Profiles,
     DatabaseStats,
     Tables,
     TableStats(String),
@@ -323,6 +326,7 @@ pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
         }
         // `SHOW STATS` is the short spelling of `SHOW DATABASE STATS`.
         Some("STATS") if words.len() == 2 => Some(Ok(Introspect::DatabaseStats)),
+        Some("PROFILES") if words.len() == 2 => Some(Ok(Introspect::Profiles)),
         Some("DATABASE") if words.get(2).copied() == Some("STATS") => {
             if words.len() > 3 {
                 return Some(Err(format!(
@@ -488,6 +492,17 @@ pub fn result_fields(statement: &Introspect) -> Option<Vec<(String, DbType)>> {
         Introspect::DatabaseStats | Introspect::TableStats(_) | Introspect::BackupStatus => {
             vec![text("metric"), text("value"), text("detail")]
         }
+        Introspect::Profiles => vec![
+            text("profile"),
+            text("title"),
+            text("active"),
+            text("setting"),
+            text("value"),
+            text("required"),
+            text("why"),
+            text("summary"),
+            text("tradeoff"),
+        ],
         Introspect::Tables => vec![
             text("table_name"),
             // Second, not last: it is an identity, not a measurement, and a
@@ -693,6 +708,7 @@ pub async fn execute(statement: &Introspect, database: &Arc<Database>) -> Vec<u8
             Err(e) => failure(&e),
         },
         Introspect::BackupStatus => rows(backup_status(database).await),
+        Introspect::Profiles => rows(profile_rows()),
         Introspect::Config => rows(config(database)),
         Introspect::ConfigKeys => rows(config_keys()),
         Introspect::SetConfig { key, value } => match set_config(database, key, value).await {
@@ -700,6 +716,29 @@ pub async fn execute(statement: &Introspect, database: &Arc<Database>) -> Vec<u8
             Err(e) => failure(&e),
         },
     }
+}
+
+/// `SHOW PROFILES`: one row per setting of each profile.
+fn profile_rows() -> Vec<Row> {
+    let active = crate::profiles::active();
+    let mut out = Vec::new();
+    for p in crate::profiles::PROFILES {
+        let on = active.contains(&p.name);
+        for s in p.settings {
+            out.push(row(&[
+                Cell::Text(p.name.to_string()),
+                Cell::Text(p.title.to_string()),
+                Cell::Text(on.to_string()),
+                Cell::Text(format!("--{}", s.flag)),
+                Cell::Text(s.value.to_string()),
+                Cell::Text(s.hard.to_string()),
+                Cell::Text(s.why.to_string()),
+                Cell::Text(p.summary.to_string()),
+                Cell::Text(p.tradeoff.to_string()),
+            ]));
+        }
+    }
+    out
 }
 
 /// Every file a table owns, and how large each is.
@@ -1324,7 +1363,7 @@ async fn database_stats(database: &Arc<Database>) -> Result<Vec<Row>, String> {
 /// `StorageManager::prepare_locations`), and a commit that touched a table
 /// there is refused when *that* log is poisoned, so reading only the root's
 /// reported a healthy database whose second disk refused every commit.
-fn durability_locations(database: &Database) -> Vec<String> {
+pub(crate) fn durability_locations(database: &Database) -> Vec<String> {
     let mut locations: Vec<String> = database.location.iter().cloned().collect();
     #[cfg(feature = "storage_pools")]
     for path in database.storage.all_paths() {
