@@ -663,7 +663,7 @@ const ALWAYS_EMPTY: &[&str] = &[
     "pg_rewrite",
     "pg_depend",
     "pg_extension",
-    "pg_description",
+    // Not `pg_description`: it holds the stored comments (`rql::comments`).
     // Not `pg_enum`: it holds the enum types' labels (`user_types`).
 ];
 
@@ -722,6 +722,15 @@ fn empty_answer(sql: &str) -> Option<String> {
             .unwrap_or(rest.len());
         let from_list = &rest[..end];
         if find_keyword(from_list, "RIGHT", 0).is_some() || find_keyword(from_list, "FULL", 0).is_some() {
+            return None;
+        }
+        // A derived table or a parenthesised join: its words are not this
+        // FROM list's. Read as if they were, `FROM (SELECT … FROM a LEFT
+        // JOIN pg_description …) t` was "inner only", driven by the empty
+        // relation, and answered with no rows and no error (pgjdbc's
+        // getIndexInfo, so Liquibase found no index; xorm's grouped column
+        // query, so Gitea found no column).
+        if from_list.contains('(') {
             return None;
         }
         // The driving relation; or, when every join is inner, any relation.

@@ -858,3 +858,32 @@ async fn a_scalar_subquery_in_a_join_condition_over_an_empty_table() {
     );
     assert_eq!(rows(&c, "SELECT pg_typeof((SELECT id FROM ua3 WHERE user_id = 9))").await, ["integer"]);
 }
+
+/// xorm 1.4.3's column read (Gitea): grouped, ordered by a key it does not
+/// select, over a LEFT JOIN of pg_description. Made a derived table by the
+/// ORDER BY, it was read as driven by the always-empty pg_description and
+/// answered no rows, no error: Gitea added every column again.
+#[tokio::test(flavor = "multi_thread")]
+async fn xorm_grouped_column_read() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE version (id bigserial PRIMARY KEY, version bigint)").await;
+    let sql = "SELECT column_name, column_default, is_nullable, data_type, character_maximum_length, numeric_precision, numeric_scale, description, \
+        COALESCE(bool_or(p.contype = 'p'), false) AS primarykey, COALESCE(bool_or(p.contype = 'u'), false) AS uniquekey \
+        FROM pg_attribute f JOIN pg_class c ON c.oid = f.attrelid JOIN pg_type t ON t.oid = f.atttypid \
+        LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = f.attnum \
+        LEFT JOIN pg_description de ON f.attrelid=de.objoid AND f.attnum=de.objsubid \
+        LEFT JOIN pg_namespace n ON n.oid = c.relnamespace \
+        LEFT JOIN pg_constraint p ON p.conrelid = c.oid AND f.attnum = ANY (p.conkey) \
+        LEFT JOIN pg_class AS g ON p.confrelid = g.oid \
+        LEFT JOIN INFORMATION_SCHEMA.COLUMNS s ON s.column_name=f.attname AND c.relname=s.table_name AND n.nspname = s.table_schema \
+        WHERE n.nspname = s.table_schema AND c.relkind = 'r' AND c.relname = $1 AND s.table_schema = $2 AND f.attnum > 0 \
+        GROUP BY s.column_name, s.column_default, s.is_nullable, s.data_type, s.character_maximum_length, s.numeric_precision, s.numeric_scale, de.description, f.attnum \
+        ORDER BY f.attnum";
+    let st = c.prepare(sql).await.unwrap();
+    let got = c.query(&st, &[&"version", &"public"]).await.unwrap();
+    let names: Vec<String> = got.iter().map(|r| r.get::<_, String>(0)).collect();
+    assert_eq!(names, ["id", "version"]);
+    assert!(got[0].get::<_, bool>(8), "id is the key");
+    assert!(!got[1].get::<_, bool>(8));
+}
