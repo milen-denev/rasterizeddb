@@ -26,6 +26,8 @@ pub mod raft_group;
 pub mod raft_net;
 #[cfg(feature = "sharding_raft")]
 pub mod raft_store;
+#[cfg(feature = "sharding_raft")]
+pub mod raft_snapshot;
 pub mod rshard;
 pub mod signing;
 pub mod start;

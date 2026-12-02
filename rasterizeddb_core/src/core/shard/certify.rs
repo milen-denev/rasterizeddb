@@ -191,6 +191,43 @@ impl Certifier {
     pub fn keys_held(&self) -> usize {
         self.last.len()
     }
+
+    /// The window as a snapshot carries it: every passed entry it holds,
+    /// in order, with its keys (the per-key index is rebuilt from them).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&self.through.to_le_bytes());
+        b.extend_from_slice(&(self.order.len() as u64).to_le_bytes());
+        for (at, keys) in &self.order {
+            b.extend_from_slice(&at.to_le_bytes());
+            Cert { snapshot: 0, keys: keys.clone() }.encode(&mut b);
+        }
+        b
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Certifier, String> {
+        let mut at = 0usize;
+        let u64_at = |at: &mut usize| -> Result<u64, String> {
+            let s = b.get(*at..*at + 8).ok_or("a truncated certification window")?;
+            *at += 8;
+            Ok(u64::from_le_bytes(s.try_into().unwrap()))
+        };
+        let through = u64_at(&mut at)?;
+        let n = u64_at(&mut at)?;
+        let mut c = Certifier { through, ..Certifier::default() };
+        for _ in 0..n {
+            let index = u64_at(&mut at)?;
+            let keys = Cert::decode(b, &mut at)?.keys;
+            for k in &keys {
+                c.last.insert(*k, index);
+            }
+            c.order.push_back((index, keys));
+        }
+        if at != b.len() {
+            return Err("trailing bytes after a certification window".into());
+        }
+        Ok(c)
+    }
 }
 
 // ------------------------------------------------------------- write sets
@@ -336,6 +373,21 @@ pub fn write_set(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_window_round_trips_with_the_same_verdicts() {
+        let mut c = Certifier::new();
+        let k = |h| Key { kind: Kind::Excl, hash: h };
+        assert_eq!(c.certify(1, &Cert { snapshot: 0, keys: vec![k(1), k(2)] }), Verdict::Pass);
+        assert_eq!(c.certify(2, &Cert { snapshot: 1, keys: vec![k(3)] }), Verdict::Pass);
+        let mut d = Certifier::decode(&c.encode()).unwrap();
+        assert_eq!(d.through, 2);
+        for (i, keys, snap) in [(3, vec![k(1)], 0), (4, vec![k(3)], 2), (5, vec![k(9)], 0)] {
+            let cert = Cert { snapshot: snap, keys };
+            assert_eq!(c.certify(i, &cert), d.certify(i, &cert), "entry {i}");
+        }
+        assert!(Certifier::decode(&[1, 2, 3]).is_err());
+    }
+
     use super::*;
 
     fn keys(kind: Kind, hs: &[u64]) -> Vec<Key> {

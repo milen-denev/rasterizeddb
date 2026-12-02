@@ -38,11 +38,51 @@ pub trait StateMachine: Send + 'static {
     /// Applies one committed command. An error halts the replica: a state
     /// machine that cannot apply what a quorum committed has diverged.
     fn apply(&mut self, index: Index, command: &[u8]) -> Result<(), String>;
-    /// The whole state as of the last applied index, for a follower too far
-    /// behind for the log.
-    fn snapshot(&mut self) -> Result<Vec<u8>, String>;
-    /// Replaces the whole state with a snapshot's.
+    /// The last index applied and the machine's *point* there: what it
+    /// keeps besides the data (certified replication's window), which a
+    /// snapshot carries.
+    fn point(&mut self) -> (Index, Vec<u8>);
+    /// The newest point at or below `at_most` the machine could restart
+    /// from with the log cut there, if it has one.
+    fn checkpoint(&mut self, at_most: Index) -> Option<(Index, Vec<u8>)>;
+    /// Takes a snapshot a leader sent (fetched whole beforehand, through
+    /// [`Snapshots::fetch`]); the group restarts the process once it is
+    /// persisted ([`Snapshots::restart`]).
     fn restore(&mut self, meta: &SnapshotMeta, data: &[u8]) -> Result<(), String>;
+    /// At start, when the log begins after a snapshot: its point.
+    fn resume(&mut self, _meta: &SnapshotMeta, _data: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A boxed future, for the [`Snapshots`] seam.
+pub type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+/// What in-band snapshots and compaction need of the node around the
+/// group (`raft_snapshot`): the data's copy, its fetch, its durability,
+/// and the restart that installs a fetched copy.
+pub trait Snapshots: Send + Sync + 'static {
+    /// The data as of at least `index` (the machine's `point` there): the
+    /// descriptor a `Snapshot` message carries.
+    fn build(&self, index: Index, point: Vec<u8>) -> BoxFuture<Result<Vec<u8>, String>>;
+    /// Fetches what a descriptor names from `from`, verified.
+    fn fetch(&self, from: NodeId, data: Vec<u8>) -> BoxFuture<Result<(), String>>;
+    /// Makes everything applied so far durable, so the log may be cut.
+    fn make_durable(&self) -> BoxFuture<Result<(), String>>;
+    /// Restarts the process to install the snapshot just persisted.
+    fn restart(&self);
+}
+
+/// How a group runs, besides its members.
+#[derive(Clone, Default)]
+pub struct Options {
+    pub leadership: Leadership,
+    /// Entries kept behind a compaction point (and the log is cut once it
+    /// holds twice that); 0: the log is never cut.
+    pub log_keep: u64,
+    /// In-band snapshots; without, a follower the log no longer covers is
+    /// relocated by hand.
+    pub snapshots: Option<Arc<dyn Snapshots>>,
 }
 
 /// Delivers messages to peers; best effort (Raft retries).
@@ -70,6 +110,8 @@ pub struct Status {
     pub leader: Option<NodeId>,
     pub committed: Index,
     pub applied: Index,
+    /// Where the log begins: the last compaction or installed snapshot.
+    pub snapshot_index: Index,
     pub last_index: Index,
     pub voters: Vec<NodeId>,
     pub learners: Vec<NodeId>,
@@ -105,6 +147,12 @@ enum Event {
     Read(oneshot::Sender<Result<Index, GroupError>>),
     ChangeConfig(Config, oneshot::Sender<Result<Index, GroupError>>),
     Transfer(NodeId, oneshot::Sender<Result<(), GroupError>>),
+    /// A snapshot built for followers that need one.
+    SnapshotBuilt(Result<(Index, Vec<u8>), String>),
+    /// A leader's snapshot fetched whole (the message to hand Raft), or why not.
+    SnapshotFetched(Result<Message, String>),
+    /// A compaction point, synced and settled (or none this time).
+    Compact(Option<(Index, Vec<u8>)>),
 }
 
 /// A handle on a running group.
@@ -131,10 +179,17 @@ impl Group {
         restored: super::raft_store::Restored,
         initial: Config,
         timing: Timing,
-        machine: Box<dyn StateMachine>,
+        mut machine: Box<dyn StateMachine>,
         transport: Arc<dyn Transport>,
-        leadership: Leadership,
+        options: Options,
     ) -> Group {
+        let leadership = options.leadership.clone();
+        // The log begins after the restored snapshot: the machine's point
+        // there (certified replication's window) comes back first.
+        let resumed = match &restored.snapshot {
+            Some((meta, data)) => machine.resume(meta, data),
+            None => Ok(()),
+        };
         let machine: Arc<std::sync::Mutex<Box<dyn StateMachine>>> = Arc::new(std::sync::Mutex::new(machine));
         let config = restored.snapshot.as_ref().map_or(initial, |(m, _)| m.config.clone());
         let restored_applied = restored.snapshot.as_ref().map_or(0, |(m, _)| m.index);
@@ -188,8 +243,16 @@ impl Group {
             next_forward: 1,
             ticks: 0,
             status: status.clone(),
-            halted: None,
+            halted: resumed.err().map(|e| format!("could not resume from the raft snapshot: {e}")),
             witnesses: leadership.witnesses.clone(),
+            options,
+            events: tx.clone(),
+            built: None,
+            building: false,
+            build_failed_at: None,
+            snapshot_peers: std::collections::BTreeSet::new(),
+            fetching: None,
+            compacting: false,
         };
         log::info!(
             "raft group {id}: starting with voters {:?}{}{}",
@@ -272,6 +335,19 @@ struct Runner {
     halted: Option<String>,
     /// Members that hold no data: a snapshot for one is its position only.
     witnesses: Vec<NodeId>,
+    options: Options,
+    /// For tasks of the runner's own (builds, fetches, compactions).
+    events: mpsc::Sender<Event>,
+    /// The snapshot built last, offered to every follower that needs one.
+    built: Option<(SnapshotMeta, Vec<u8>)>,
+    building: bool,
+    /// The tick a build last failed at: the next waits a while.
+    build_failed_at: Option<u64>,
+    /// Followers waiting for a snapshot.
+    snapshot_peers: std::collections::BTreeSet<NodeId>,
+    /// The snapshot being fetched here, by its descriptor.
+    fetching: Option<Vec<u8>>,
+    compacting: bool,
 }
 
 fn not_leader(e: rasterizeddb_raft::ProposeError) -> GroupError {
@@ -378,6 +454,70 @@ impl Runner {
                         let _ = w.send(Err(GroupError::Lost));
                     }
                 }
+                if self.ticks % 50 == 0 {
+                    self.maybe_compact();
+                }
+            }
+            Event::SnapshotBuilt(result) => {
+                self.building = false;
+                match result {
+                    Ok((index, data)) => {
+                        let log = self.node.log();
+                        let term = if index == log.snapshot_index() { Some(log.snapshot_term()) } else { log.term(index) };
+                        match term {
+                            Some(term) => {
+                                let meta = SnapshotMeta { index, term, config: self.node.config().clone() };
+                                self.built = Some((meta, data));
+                                self.offer_snapshots();
+                            }
+                            None => log::warn!("raft group {}: a snapshot built at {index} is no longer in the log", self.node.id()),
+                        }
+                    }
+                    Err(e) => {
+                        self.build_failed_at = Some(self.ticks);
+                        log::warn!("raft group {}: followers {:?} need a snapshot, and it could not be built: {e}", self.node.id(), self.snapshot_peers);
+                    }
+                }
+            }
+            Event::SnapshotFetched(result) => {
+                self.fetching = None;
+                match result {
+                    Ok(m) => {
+                        if let Err(e) = self.node.step(m) {
+                            log::error!("raft group {}: {e}", self.node.id());
+                        }
+                    }
+                    Err(e) => log::warn!("raft group {}: fetching the leader's snapshot failed: {e}; it will be sent again", self.node.id()),
+                }
+            }
+            Event::Compact(point) => {
+                self.compacting = false;
+                if let Some((index, point)) = point
+                    && let Err(e) = self.compact(index, point)
+                {
+                    log::error!("raft group {} halted: compacting its log: {e}", self.node.id());
+                    self.halted = Some(e);
+                }
+            }
+            Event::Message(Message::Snapshot { term, from, meta, data })
+                if !data.is_empty() && !self.node.is_witness() && meta.index > self.node.log().committed() =>
+            {
+                // Fetched whole before Raft sees it: the core installs a
+                // snapshot the moment it steps one.
+                let Some(snapshots) = self.options.snapshots.clone() else {
+                    log::warn!("raft group {}: the leader sent a snapshot and this node cannot take one", self.node.id());
+                    return;
+                };
+                if self.fetching.is_some() {
+                    return;
+                }
+                self.fetching = Some(data.clone());
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let m = Message::Snapshot { term, from, meta, data: data.clone() };
+                    let result = snapshots.fetch(from, data).await.map(|()| m);
+                    let _ = events.send(Event::SnapshotFetched(result)).await;
+                });
             }
             Event::Message(m) => {
                 if let Err(e) = self.node.step(m) {
@@ -481,6 +621,15 @@ impl Runner {
         };
         self.store = Some(store);
         result?;
+        // A snapshot installed with data: the process restarts to swap it
+        // in (`raft_snapshot::finish_install`); nothing more is applied to
+        // the old data.
+        if ready.snapshot.as_ref().is_some_and(|(_, d)| !d.is_empty())
+            && !self.node.is_witness()
+            && let Some(snapshots) = &self.options.snapshots
+        {
+            snapshots.restart();
+        }
         // 2. Then the messages.
         for (to, m) in &ready.messages {
             self.transport.send(*to, m.clone());
@@ -514,19 +663,10 @@ impl Runner {
                 self.node.send_snapshot(*to, meta, Vec::new());
                 continue;
             }
-            // A machine that cannot snapshot leaves the follower to be
-            // relocated from a backup; the leader goes on.
-            let data = match self.machine.lock().unwrap().snapshot() {
-                Ok(d) => d,
-                Err(e) => {
-                    log::warn!("raft group {}: peer {to} needs a snapshot: {e}", self.node.id());
-                    continue;
-                }
-            };
-            let index = self.node.log().applied();
-            let term = self.node.log().term(index).unwrap_or(self.node.log().snapshot_term());
-            let meta = SnapshotMeta { index, term, config: self.node.config().clone() };
-            self.node.send_snapshot(*to, meta, data);
+            self.snapshot_peers.insert(*to);
+        }
+        if !ready.snapshot_wanted.is_empty() {
+            self.offer_snapshots();
         }
         // Reads: their index known now, answered once applied through it.
         for r in &ready.reads {
@@ -535,6 +675,131 @@ impl Runner {
             }
         }
         self.answer_reads();
+        Ok(())
+    }
+
+    /// Sends the built snapshot to every follower waiting for one, or
+    /// starts a build. A built snapshot serves while the log still holds
+    /// its index's entry (the follower goes on from there).
+    fn offer_snapshots(&mut self) {
+        if self.snapshot_peers.is_empty() {
+            return;
+        }
+        if let Some((meta, data)) = &self.built {
+            let log = self.node.log();
+            let usable = meta.index == log.snapshot_index() || (meta.index > log.snapshot_index() && log.term(meta.index) == Some(meta.term));
+            if usable {
+                let (meta, data) = (meta.clone(), data.clone());
+                for to in std::mem::take(&mut self.snapshot_peers) {
+                    self.node.send_snapshot(to, meta.clone(), data.clone());
+                }
+                return;
+            }
+            self.built = None;
+        }
+        // A witness has no data to copy: the follower waits for a data
+        // node to lead (the witness hands over as soon as one catches up).
+        if self.node.is_witness() {
+            log::warn!("raft group {}: followers {:?} need a snapshot, which a witness cannot build", self.node.id(), self.snapshot_peers);
+            self.snapshot_peers.clear();
+            return;
+        }
+        let Some(snapshots) = self.options.snapshots.clone() else {
+            log::warn!(
+                "raft group {}: followers {:?} need a snapshot, which this node cannot build; relocate them from a backup",
+                self.node.id(),
+                self.snapshot_peers
+            );
+            self.snapshot_peers.clear();
+            return;
+        };
+        // A failed build is retried after 30 s, not on every ask.
+        if self.building || self.build_failed_at.is_some_and(|at| self.ticks < at + 300) {
+            return;
+        }
+        self.building = true;
+        let (machine, events) = (self.machine.clone(), self.events.clone());
+        tokio::spawn(async move {
+            let (index, point) = tokio::task::block_in_place(|| machine.lock().unwrap().point());
+            let result = snapshots.build(index, point).await.map(|data| (index, data));
+            let _ = events.send(Event::SnapshotBuilt(result)).await;
+        });
+    }
+
+    /// Starts a compaction when the log holds more than twice what it
+    /// keeps: through a machine checkpoint at most `log_keep` entries
+    /// behind the end, never past what a follower still needs (unless it
+    /// is so far behind it will take a snapshot anyway) or past a snapshot
+    /// still being sent.
+    fn maybe_compact(&mut self) {
+        let keep = if self.node.is_witness() { self.options.log_keep.saturating_mul(4) } else { self.options.log_keep };
+        if keep == 0 || self.compacting || self.halted.is_some() {
+            return;
+        }
+        let (snap, last) = (self.node.log().snapshot_index(), self.node.log().last_index());
+        if last <= snap + 2 * keep {
+            return;
+        }
+        let mut target = self.machine_applied.min(last - keep);
+        for (_, matched) in self.node.followers_matched() {
+            if matched.saturating_add(10 * keep) >= last {
+                target = target.min(matched);
+            }
+        }
+        if let Some((meta, _)) = &self.built
+            && !self.snapshot_peers.is_empty()
+        {
+            target = target.min(meta.index);
+        }
+        if target <= snap {
+            return;
+        }
+        let Some(snapshots) = self.options.snapshots.clone() else {
+            return;
+        };
+        self.compacting = true;
+        let (machine, events) = (self.machine.clone(), self.events.clone());
+        tokio::spawn(async move {
+            let point = tokio::task::block_in_place(|| machine.lock().unwrap().checkpoint(target));
+            let point = match point {
+                Some((index, point)) => {
+                    let mut waited = 0;
+                    while !super::raft_apply::settled_through(index) && waited < 10_000 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        waited += 1;
+                    }
+                    match snapshots.make_durable().await {
+                        Ok(()) if waited < 10_000 => Some((index, point)),
+                        Ok(()) => None,
+                        Err(e) => {
+                            log::warn!("raft: the data could not be synced for a log compaction: {e}");
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
+            let _ = events.send(Event::Compact(point)).await;
+        });
+    }
+
+    /// Cuts the log through `index`, whose point the snapshot file keeps.
+    fn compact(&mut self, index: Index, point: Vec<u8>) -> Result<(), String> {
+        let log = self.node.log();
+        if index <= log.snapshot_index() {
+            return Ok(());
+        }
+        let term = log.term(index).ok_or_else(|| format!("entry {index} is not in the log"))?;
+        let meta = SnapshotMeta { index, term, config: self.node.config().clone() };
+        let kept = log.slice(index + 1, log.persisted(), usize::MAX);
+        let data = super::raft_snapshot::SnapData::Point { point }.encode();
+        let store = self.store.as_mut().ok_or("internal: the raft store is gone")?;
+        tokio::task::block_in_place(|| -> Result<(), String> {
+            store.write_snapshot(&meta, &data)?;
+            store.compact(index, term, &kept)
+        })?;
+        self.node.compact(index)?;
+        log::debug!("raft group {}: log compacted through {index} ({} entries kept)", self.node.id(), kept.len());
         Ok(())
     }
 
@@ -574,6 +839,7 @@ impl Runner {
         s.leader = self.node.leader();
         s.committed = self.node.log().committed();
         s.applied = self.machine_applied;
+        s.snapshot_index = self.node.log().snapshot_index();
         s.last_index = self.node.log().last_index();
         s.voters = self.node.config().voters.iter().copied().collect();
         s.learners = self.node.config().learners.iter().copied().collect();

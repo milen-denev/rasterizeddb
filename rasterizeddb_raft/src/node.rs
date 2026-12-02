@@ -241,6 +241,15 @@ impl RaftNode {
         self.preferred_ready = 0;
     }
 
+    /// The leader's view of how far each other member's log matches its
+    /// own (empty on any other node): what a compaction must keep.
+    pub fn followers_matched(&self) -> Vec<(NodeId, Index)> {
+        if self.role != Role::Leader {
+            return Vec::new();
+        }
+        self.progress.iter().filter(|(id, _)| **id != self.id).map(|(id, p)| (*id, p.matched)).collect()
+    }
+
     /// Whether this node is a witness (holds no state machine).
     pub fn is_witness(&self) -> bool {
         self.witnesses.contains(&self.id)

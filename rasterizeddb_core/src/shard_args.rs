@@ -88,6 +88,14 @@ pub struct ShardArgs {
     #[arg(long = "raft-fsync", value_name = "on|off", default_value = "on")]
     pub raft_fsync: String,
 
+    /// Raft log entries kept behind a compaction point; the log is cut once
+    /// it holds twice this many. A follower further behind than what is
+    /// kept catches up from a snapshot of the leader's data, fetched over
+    /// the group's link. 0 never cuts the log (it then grows for ever, and
+    /// a new or rebuilt member replays it from the start).
+    #[arg(long = "raft-log-keep", value_name = "N", default_value_t = 50_000)]
+    pub raft_log_keep: u64,
+
     /// A member of the group that votes and keeps the log but holds no data
     /// (this replica's id or a peer's); repeatable. It breaks the tie between
     /// two data nodes in a third place: it leads only to bring a data node

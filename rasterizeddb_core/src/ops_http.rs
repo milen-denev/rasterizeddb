@@ -245,6 +245,8 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
         let _ = writeln!(out, "rdb_raft_commit_index {}", st.committed);
         family(&mut out, "rdb_raft_applied_index", "gauge", "the log index applied here");
         let _ = writeln!(out, "rdb_raft_applied_index {}", st.applied);
+        family(&mut out, "rdb_raft_snapshot_index", "gauge", "where the log begins (its last compaction or installed snapshot)");
+        let _ = writeln!(out, "rdb_raft_snapshot_index {}", st.snapshot_index);
         family(&mut out, "rdb_raft_halted", "gauge", "1 when this node's replica halted");
         let _ = writeln!(out, "rdb_raft_halted {}", st.halted.is_some() as u8);
     }

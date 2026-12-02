@@ -706,6 +706,13 @@ impl TcpServerBuilder {
         let socket = Socket::new_raw(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
             .map_err(|e| RastcpError::SocketBindingError(e.to_string()))?;
 
+        // `new_raw` leaves out close-on-exec: without it the listener
+        // outlives an `exec` of the process (a Raft replica restarting in
+        // place to install a snapshot), and the new image cannot bind.
+        #[cfg(unix)]
+        socket
+            .set_cloexec(true)
+            .map_err(|e| RastcpError::SocketBindingError(e.to_string()))?;
         _ = socket.set_tcp_nodelay(true);
         _ = socket.set_nonblocking(true);
         // SO_REUSEADDR lets the listener rebind while sockets from a previous

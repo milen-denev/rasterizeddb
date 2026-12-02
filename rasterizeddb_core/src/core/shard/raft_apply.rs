@@ -102,18 +102,33 @@ fn witness_refusal(leader: Option<u64>) -> String {
 
 /// A witness's state machine: nothing to apply, nothing to snapshot. The
 /// leader sends a witness that fell behind its position only.
-pub struct WitnessMachine;
+#[derive(Default)]
+pub struct WitnessMachine {
+    last_index: Index,
+}
 
 impl StateMachine for WitnessMachine {
-    fn apply(&mut self, _index: Index, _command: &[u8]) -> Result<(), String> {
+    fn apply(&mut self, index: Index, _command: &[u8]) -> Result<(), String> {
+        self.last_index = index;
         Ok(())
     }
 
-    fn snapshot(&mut self) -> Result<Vec<u8>, String> {
-        Err("a witness holds no data to snapshot".to_string())
+    fn point(&mut self) -> (Index, Vec<u8>) {
+        (self.last_index, Vec::new())
     }
 
-    fn restore(&mut self, _meta: &SnapshotMeta, _data: &[u8]) -> Result<(), String> {
+    fn checkpoint(&mut self, at_most: Index) -> Option<(Index, Vec<u8>)> {
+        let at = self.last_index.min(at_most);
+        (at > 0).then(|| (at, Vec::new()))
+    }
+
+    fn restore(&mut self, meta: &SnapshotMeta, _data: &[u8]) -> Result<(), String> {
+        self.last_index = meta.index;
+        Ok(())
+    }
+
+    fn resume(&mut self, meta: &SnapshotMeta, _data: &[u8]) -> Result<(), String> {
+        self.last_index = meta.index;
         Ok(())
     }
 }
@@ -274,11 +289,44 @@ pub struct ShardMachine {
     /// Certified replication's window (docs/certified-replication.md §4),
     /// fed every certified entry in log order, replayed ones included.
     certifier: super::certify::Certifier,
+    /// The data directory's root (snapshots are installed under it).
+    root: std::path::PathBuf,
+    /// The last command index applied.
+    last_index: Index,
+    /// Certified replication: the window as of recent indexes, for a log
+    /// compaction to stand on (every `checkpoint_every` entries).
+    checkpoints: std::collections::VecDeque<(Index, Vec<u8>)>,
+    checkpoint_every: u64,
+    /// The last snapshot installed here, if any: whose copy the data is,
+    /// and below which transaction ids its outcomes are that copy's.
+    installed: Option<super::raft_snapshot::Installed>,
 }
 
 impl ShardMachine {
-    pub fn new(catalog: Arc<DatabaseCatalog>, node: u64) -> ShardMachine {
-        ShardMachine { catalog, node, applied: HashMap::new(), certifier: super::certify::Certifier::new() }
+    /// `log_keep`: the group's `--raft-log-keep` (checkpoints are taken a
+    /// quarter of it apart).
+    pub fn new(catalog: Arc<DatabaseCatalog>, node: u64, log_keep: u64) -> Result<ShardMachine, String> {
+        let root = catalog
+            .directory_of(catalog.default_name())
+            .ok_or("a raft group needs a catalogue on disk")?;
+        let installed = super::raft_snapshot::Installed::load(&root)?;
+        Ok(ShardMachine {
+            catalog,
+            node,
+            applied: HashMap::new(),
+            certifier: super::certify::Certifier::new(),
+            root,
+            last_index: 0,
+            checkpoints: std::collections::VecDeque::new(),
+            checkpoint_every: (log_keep / 4).max(1),
+            installed,
+        })
+    }
+
+    /// The machine's point: empty outside certified replication, else the
+    /// window.
+    fn point_bytes(&self) -> Vec<u8> {
+        if super::certified::enabled() { self.certifier.encode() } else { Vec::new() }
     }
 }
 
@@ -470,10 +518,24 @@ impl ShardMachine {
         // This node's own entry, met again after a restart (or after its
         // commit path gave up): its rows are here if its transaction
         // committed, and are written now if it did not.
-        if c.origin_node == self.node
-            && db.transactions.outcome(c.origin_tx) == crate::core::mvcc::TxOutcome::Committed
+        // After a snapshot's install, transaction ids below the database's
+        // horizon are the snapshot source's, and their outcomes are the
+        // copy's: one of the source's own entries is in the copy exactly
+        // when its transaction committed there; this node's own from before
+        // the install are not decided by those outcomes at all.
+        let horizon = self.installed.as_ref().and_then(|i| i.horizons.get(&c.database).copied());
+        let committed = || db.transactions.outcome(c.origin_tx) == crate::core::mvcc::TxOutcome::Committed;
+        if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) && committed() {
+            log::debug!("raft apply: entry {index} is this node's own transaction {}, committed here already", c.origin_tx);
+            return Ok(());
+        }
+        if let Some(i) = &self.installed
+            && i.source == c.origin_node
+            && i.source != self.node
+            && horizon.is_some_and(|h| c.origin_tx < h)
+            && committed()
         {
-            log::debug!("certified: entry {index} is this node's own transaction {}, committed here already", c.origin_tx);
+            log::debug!("raft apply: entry {index} is node {}'s transaction {}, in the snapshot installed here", i.source, c.origin_tx);
             return Ok(());
         }
         if let Some(keys) = &foreign_keys {
@@ -618,17 +680,49 @@ impl StateMachine for ShardMachine {
         if certified {
             super::certified::set_applied(index);
         }
+        self.last_index = index;
+        if certified && self.checkpoints.back().is_none_or(|(at, _)| index >= at + self.checkpoint_every) {
+            self.checkpoints.push_back((index, self.certifier.encode()));
+            while self.checkpoints.len() > 8 {
+                self.checkpoints.pop_front();
+            }
+        }
         Ok(())
     }
 
-    fn snapshot(&mut self) -> Result<Vec<u8>, String> {
-        // A follower too far behind is relocated through the backup
-        // snapshot routine (the plan's learner relocation), not shipped a
-        // snapshot in-band.
-        Err("in-band snapshots are not supported: relocate the replica from a backup snapshot".to_string())
+    fn point(&mut self) -> (Index, Vec<u8>) {
+        (self.last_index, self.point_bytes())
     }
 
-    fn restore(&mut self, _meta: &SnapshotMeta, _data: &[u8]) -> Result<(), String> {
-        Err("in-band snapshots are not supported: relocate the replica from a backup snapshot".to_string())
+    fn checkpoint(&mut self, at_most: Index) -> Option<(Index, Vec<u8>)> {
+        if !super::certified::enabled() {
+            // No point to keep: any applied index will do.
+            let at = self.last_index.min(at_most);
+            return (at > 0).then(|| (at, Vec::new()));
+        }
+        self.checkpoints.iter().rev().find(|(at, _)| *at <= at_most).cloned()
+    }
+
+    fn restore(&mut self, meta: &SnapshotMeta, data: &[u8]) -> Result<(), String> {
+        // Fetched whole already: recorded for the start that follows,
+        // where it replaces the data (`raft_snapshot::finish_install`).
+        super::raft_snapshot::record_install(&self.root, meta.index, data)
+    }
+
+    fn resume(&mut self, meta: &SnapshotMeta, data: &[u8]) -> Result<(), String> {
+        self.last_index = meta.index;
+        let point = super::raft_snapshot::SnapData::decode(data)?.map(|d| d.point().to_vec()).unwrap_or_default();
+        if super::certified::enabled() {
+            if point.is_empty() {
+                return Err(format!(
+                    "the log begins after index {}, and no certification window was kept there",
+                    meta.index
+                ));
+            }
+            self.certifier = super::certify::Certifier::decode(&point)?;
+            super::certified::set_applied(meta.index);
+            self.checkpoints.push_back((meta.index, point));
+        }
+        Ok(())
     }
 }
