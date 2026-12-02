@@ -885,3 +885,7 @@ mod joined_write_tests;
 #[cfg(test)]
 #[path = "correlated_write_exists_tests.rs"]
 mod correlated_write_exists_tests;
+
+#[cfg(test)]
+#[path = "cast_path_truth_test_tests.rs"]
+mod cast_path_truth_test_tests;
