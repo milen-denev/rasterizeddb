@@ -4733,6 +4733,67 @@ async fn description_now(
 /// locked relation with no single-column key, or one the FROM does not
 /// name.
 fn join_lock_split(database: &Database, stmt: &str) -> Option<(Vec<String>, String)> {
+    top_level_join_lock_split(database, stmt).or_else(|| derived_lock_split(database, stmt))
+}
+
+/// `SELECT … FROM (SELECT … FOR UPDATE [OF x]) d …` (TypeORM's pessimistic
+/// lock with relations, n8n at every start): the derived table's locks are
+/// taken first, as its own statement would take them, and the query runs
+/// with the derived table's clause gone. `None` when no derived table in
+/// the FROM carries a locking clause, or one cannot be split.
+fn derived_lock_split(database: &Database, stmt: &str) -> Option<(Vec<String>, String)> {
+    use crate::core::rql::join::find_keyword;
+    let trimmed = stmt.trim().trim_end_matches(';').trim_end();
+    if !trimmed.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) || find_keyword(trimmed, "FOR", 0).is_some() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut locks = Vec::new();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] != b'(' {
+            i += 1;
+            continue;
+        }
+        let close = crate::core::sql_scan::matching_close(trimmed, i)?;
+        let inner = trimmed[i + 1..close].trim();
+        let before = trimmed[..i].trim_end().to_ascii_uppercase();
+        let derived = before.ends_with("FROM") || before.ends_with("JOIN") || before.ends_with(',');
+        if derived
+            && inner.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
+            && let Some(for_at) = find_keyword(inner, "FOR", 0)
+        {
+            let plain = inner[..for_at].trim_end();
+            if crate::core::rql::join::statement_has_join(inner) {
+                let (inner_locks, inner_plain) = top_level_join_lock_split(database, inner)?;
+                locks.extend(inner_locks);
+                out.push_str(&trimmed[copied..i + 1]);
+                out.push_str(&inner_plain);
+            } else {
+                // One table: its own statement locks its rows.
+                locks.push(inner.to_string());
+                out.push_str(&trimmed[copied..i + 1]);
+                out.push_str(plain);
+            }
+            out.push(')');
+            copied = close + 1;
+        }
+        i += 1;
+    }
+    if locks.is_empty() {
+        return None;
+    }
+    out.push_str(&trimmed[copied..]);
+    Some((locks, out))
+}
+
+fn top_level_join_lock_split(database: &Database, stmt: &str) -> Option<(Vec<String>, String)> {
     use crate::core::rql::join::find_keyword;
     let trimmed = stmt.trim().trim_end_matches(';').trim_end();
     if !trimmed.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
@@ -4769,11 +4830,25 @@ fn join_lock_split(database: &Database, stmt: &str) -> Option<(Vec<String>, Stri
         None => relations.iter().map(|r| r.label.to_ascii_lowercase()).collect(),
     };
     let mut locks = Vec::new();
+    let named = of_list.is_some();
     for alias in wanted {
         let relation = relations.iter().find(|r| r.label.eq_ignore_ascii_case(&alias))?;
         let view = database.schema_view(&relation.table)?;
-        let key = crate::core::rql::unique_key::primary_key_of_named(view.schema(), &relation.table)?;
-        let [column] = key.columns.as_slice() else { return None };
+        // A bare `FOR UPDATE` locks every relation of the join; one with no
+        // key to name its rows by is passed over (named in an OF list it
+        // still refuses).
+        let Some(key) = crate::core::rql::unique_key::primary_key_of_named(view.schema(), &relation.table) else {
+            if named {
+                return None;
+            }
+            continue;
+        };
+        let [column] = key.columns.as_slice() else {
+            if named {
+                return None;
+            }
+            continue;
+        };
         let column = crate::core::rql::ctas::quote_ident(column);
         locks.push(format!(
             "SELECT 1 FROM {table} WHERE {column} IN (SELECT {label}.{column} FROM {reads}) FOR {strength}{wait}",
@@ -5148,6 +5223,13 @@ async fn describe_for_wire(
     // clause (`join_lock_split`).
     if let Some((_, plain)) = join_lock_split(database, query) {
         return Box::pin(describe_for_wire(database, &plain)).await;
+    }
+    // A derived table joined by a comma, as it runs (a CROSS JOIN,
+    // `subquery::comma_derived_tables`). Undescribed, a prepared one sent
+    // its rows without a RowDescription, and MySQL clients read none
+    // (Grafana's dashboard-version cleanup deleted nothing).
+    if let Some(joined) = crate::core::rql::subquery::comma_derived_tables(query) {
+        return Box::pin(describe_for_wire(database, &joined)).await;
     }
     // `xmin` (`rql::row_version`), as the statement will run.
     if crate::core::rql::row_version::mentions_xmin(query) {

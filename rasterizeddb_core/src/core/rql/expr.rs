@@ -1360,11 +1360,6 @@ pub(crate) fn array_constructor_body(text: &str) -> Option<&str> {
     (close == t.len() - 1).then(|| &t[open + 1..close])
 }
 
-thread_local! {
-    /// The predicates being read as values (`parse`'s last fallback), so the
-    /// CASE each becomes cannot come back to the same text.
-    static PREDICATE_AS_VALUE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-}
 
 /// Whether `text` has a comparison (`=`, `<>`, `!=`, `<`, `>`, `<=`, `>=`)
 /// outside parentheses and quotes.
@@ -2629,17 +2624,6 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
             // A predicate as a value, unparenthesised: a CASE arm's
             // `THEN x != ''` (Directus's schema reader over a join). The CASE
             // it means, as for one in parentheses above.
-            None if top_level_comparison(text) && !PREDICATE_AS_VALUE.with(|p| p.borrow().iter().any(|t| t == text)) => {
-                // Guarded: the CASE's condition reads its operands back
-                // through here, and a text that is no comparison after all
-                // must fail, not recurse.
-                PREDICATE_AS_VALUE.with(|p| p.borrow_mut().push(text.to_string()));
-                let parsed = parse(&format!("CASE WHEN {text} THEN TRUE WHEN NOT ({text}) THEN FALSE END"), schema);
-                PREDICATE_AS_VALUE.with(|p| {
-                    p.borrow_mut().pop();
-                });
-                parsed
-            }
             None => Err(format!("'{}' is neither a column nor a value", text)),
         },
     }
@@ -2750,6 +2734,17 @@ fn keyword_constant(text: &str) -> Option<Expr> {
 }
 
 /// `CASE WHEN <cond> THEN <expr> [WHEN …] [ELSE <expr>] END`
+/// A CASE arm's value: a comparison there is the boolean it yields
+/// (Directus's schema reader: `THEN pg_get_serial_sequence(…) != ''`), read
+/// as the CASE it means; anything else, an expression.
+fn arm_value(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
+    let t = text.trim();
+    if top_level_comparison(t) && !crate::core::sql_scan::starts_with_keyword(t, "CASE") {
+        return parse(&format!("CASE WHEN {t} THEN TRUE WHEN NOT ({t}) THEN FALSE END"), schema);
+    }
+    parse(text, schema)
+}
+
 fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     let end = case_block_end(text).ok_or_else(|| "CASE has no END".to_string())?;
     if text[end..].trim() != "" {
@@ -2792,7 +2787,7 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
             if k + 1 != keywords.len() {
                 return Err("CASE has text after its ELSE that is not part of it".to_string());
             }
-            otherwise = Some(Box::new(parse(&text[after..end_at], schema)?));
+            otherwise = Some(Box::new(arm_value(&text[after..end_at], schema)?));
             break;
         }
         if !word.eq_ignore_ascii_case("WHEN") {
@@ -2810,7 +2805,7 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 Cond::Cmp(parse_condition(&format!("({subject}) = ({})", text[after..then_at].trim()), schema)?)
             }
         };
-        whens.push((condition, parse(&text[then_end..until(k + 1)], schema)?));
+        whens.push((condition, arm_value(&text[then_end..until(k + 1)], schema)?));
         k += 2;
     }
 

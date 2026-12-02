@@ -935,8 +935,13 @@ fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Tok
         "AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "END", "CASE", "WHERE", "ON", "HAVING", "IF", "WHILE", "SET", "SELECT",
         "FROM", "ORDER", "GROUP", "UNION", "EXCEPT", "INTERSECT", "RETURN", "PRINT", "VALUES", "INTO", "BY", "DECLARE", "IS",
         "IN", "LIKE", "BETWEEN", "EXISTS", "TOP", "OUTPUT", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "APPLY",
+        "ESCAPE",
     ];
-    let is_cmp = |t: &Token| matches!(&t.tok, Tok::Op(o) if matches!(o.as_str(), "=" | "<>" | "!=" | "<" | ">" | "<=" | ">="));
+    // LIKE too: its pattern compares under the same collation (`N'ABCdef'
+    // LIKE N'abc%'` holds on a case-insensitive server).
+    let is_cmp = |t: &Token| {
+        matches!(&t.tok, Tok::Op(o) if matches!(o.as_str(), "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=")) || t.is_word("LIKE")
+    };
     let stops = |t: &Token| t.is_op(",") || t.is_op(";") || STOP.iter().any(|w| t.is_word(w));
     let ci_name = |n: &str| engine_collation(n).is_some() || (ci_default && (n.eq_ignore_ascii_case("database_default") || n.eq_ignore_ascii_case("catalog_default")));
     if !tokens.iter().any(is_cmp) {
@@ -945,12 +950,14 @@ fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Tok
     // (left start, op, right end exclusive, wrapped) of each comparison to
     // rewrite: wrapped in the key, or (literals under a byte collation) with
     // the COLLATE dropped, which the bytes already are.
-    let mut spans: Vec<(usize, usize, usize, bool)> = Vec::new();
+    let mut spans: Vec<(usize, usize, usize, usize, bool)> = Vec::new();
     for op in 0..tokens.len() {
-        if !is_cmp(&tokens[op]) || spans.iter().any(|&(a, _, b, _)| op >= a && op < b) {
+        if !is_cmp(&tokens[op]) || spans.iter().any(|&(a, _, _, b, _)| op >= a && op < b) {
             continue;
         }
-        let mut a = op;
+        // `x NOT LIKE p`: the operand is before the NOT.
+        let left_end = if tokens[op].is_word("LIKE") && op > 0 && tokens[op - 1].is_word("NOT") { op - 1 } else { op };
+        let mut a = left_end;
         let mut depth = 0i32;
         while a > 0 {
             let t = &tokens[a - 1];
@@ -982,7 +989,7 @@ fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Tok
             }
             b += 1;
         }
-        let (left, right) = (&tokens[a..op], &tokens[op + 1..b]);
+        let (left, right) = (&tokens[a..left_end], &tokens[op + 1..b]);
         if left.is_empty() || right.is_empty() {
             continue;
         }
@@ -1023,13 +1030,13 @@ fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Tok
         let both_columnless = columnless(left) && columnless(right);
         if (exact(left) || exact(right)) && !named {
             if both_columnless {
-                spans.push((a, op, b, false));
+                spans.push((a, left_end, op, b, false));
             }
             continue;
         }
         let literal = ci_default && both_columnless && (string(left) || string(right));
         if named || literal {
-            spans.push((a, op, b, true));
+            spans.push((a, left_end, op, b, true));
         }
     }
     if spans.is_empty() {
@@ -1069,15 +1076,18 @@ fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Tok
     };
     let mut out = Vec::with_capacity(tokens.len() + spans.len() * 6);
     let mut at = 0;
-    for (a, op, b, wrapped) in spans {
+    for (a, left_end, op, b, wrapped) in spans {
         out.extend_from_slice(&tokens[at..a]);
         if wrapped {
-            out.extend(wrap(&tokens[a..op]));
-            out.push(tokens[op].clone());
+            out.extend(wrap(&tokens[a..left_end]));
+        } else {
+            out.extend(bare(&tokens[a..left_end]));
+        }
+        // The operator, with the NOT of a NOT LIKE.
+        out.extend_from_slice(&tokens[left_end..=op]);
+        if wrapped {
             out.extend(wrap(&tokens[op + 1..b]));
         } else {
-            out.extend(bare(&tokens[a..op]));
-            out.push(tokens[op].clone());
             out.extend(bare(&tokens[op + 1..b]));
         }
         at = b;
@@ -1975,7 +1985,44 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             out.push(Token::op(")"));
             out
         }
-        "ISNULL" => call("coalesce", args(cx)?),
+        "ISNULL" => {
+            // A catalogue flag (bit, the engine's boolean) with a 0 / 1
+            // default: SQL Server converts the bit; here the literal is the
+            // boolean it means (xorm's `ISNULL(p.is_primary_key, 0)`, Gitea).
+            let mut a = args(cx)?;
+            // Not where some table has a column of the name that is no
+            // boolean (an int `is_active`): that one is SQL Server's own.
+            let flag = a.first().is_some_and(|x| {
+                x.iter().all(|t| t.ident().is_some() || t.is_op("."))
+                    && x.last().and_then(|t| t.ident()).is_some_and(|n| {
+                        let n = n.to_ascii_lowercase();
+                        (n.starts_with("is_") || n.starts_with("has_")) && {
+                            let database = cx.env.database();
+                            !database.table_names().iter().any(|t| {
+                                database.schema_view(t).is_some_and(|v| {
+                                    v.schema().fields.iter().any(|f| {
+                                        !f.is_deleted && f.name == n && f.db_type != crate::core::db_type::DbType::BOOL
+                                    })
+                                })
+                            })
+                        }
+                    })
+            });
+            if flag && a.len() == 2 {
+                let literal = match a[1].as_slice() {
+                    [t] => match &t.tok {
+                        Tok::Num(n) if n == "0" => Some("FALSE"),
+                        Tok::Num(n) if n == "1" => Some("TRUE"),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(l) = literal {
+                    a[1] = vec![Token::raw(l)];
+                }
+            }
+            call("coalesce", a)
+        }
         "LEN" => {
             let a = args(cx)?;
             arity(&a, &[1])?;
@@ -2827,6 +2874,24 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                 rows.extend(cx.env.routines().iter().map(|(n, _)| format!("({}, {}, NULL::integer, 1, 0, 'P', 'SQL_STORED_PROCEDURE', localtimestamp, localtimestamp, false)", sql_str(n), object_id(n))));
             }
             if matches!(view.as_str(), "objects" | "all_objects") {
+                // Primary keys and UNIQUE constraints, by the ids
+                // `sys.key_constraints` gives them.
+                for t in &tables {
+                    for index in indexes_of(t).iter().filter(|i| i.primary || i.constraint) {
+                        if index.columns.iter().all(|c| crate::core::rql::collation::is_companion(c))
+                            || (!index.primary && index.name.ends_with("_ci_key"))
+                        {
+                            continue;
+                        }
+                        let (kind, desc) = if index.primary { ("PK", "PRIMARY_KEY_CONSTRAINT") } else { ("UQ", "UNIQUE_CONSTRAINT") };
+                        rows.push(format!(
+                            "({}, {}, NULL::integer, 1, {}, '{kind}', '{desc}', localtimestamp, localtimestamp, false)",
+                            sql_str(&index.name),
+                            object_id(&format!("{t}.{}", index.name)),
+                            object_id(t)
+                        ));
+                    }
+                }
                 rows.extend(fk_objects(cx.env).iter().map(|(id, n, t)| format!("({}, {id}, NULL::integer, 1, {}, 'F', 'FOREIGN_KEY_CONSTRAINT', localtimestamp, localtimestamp, false)", sql_str(n), object_id(t))));
             }
             values(rows, &cols, empty(&cols))
@@ -4718,6 +4783,7 @@ fn sql_server_null_order(tokens: Vec<Token>, not_null: &dyn Fn(&[Token]) -> bool
             i += 1;
             continue;
         }
+        let order_at = out.len();
         out.push(tokens[i].clone());
         out.push(tokens[i + 1].clone());
         // The list: to a clause word or the closing parenthesis at its
@@ -4725,10 +4791,23 @@ fn sql_server_null_order(tokens: Vec<Token>, not_null: &dyn Fn(&[Token]) -> bool
         let mut j = i + 2;
         let mut depth = 0i32;
         let mut term: Vec<Token> = Vec::new();
-        let flush = |term: &mut Vec<Token>, out: &mut Vec<Token>| {
+        let mut emitted = 0usize;
+        let flush = |term: &mut Vec<Token>, out: &mut Vec<Token>, emitted: &mut usize| {
             if term.is_empty() {
                 return;
             }
+            // `ORDER BY (SELECT 0)`, `(SELECT NULL)`, `(SELECT CAST(0 AS
+            // integer))`: Hibernate's SQL Server paging idiom, a constant
+            // that sorts nothing. Kept, the engine read its value as a
+            // select-list position (42P10 "position 0").
+            if constant_sort_key(term) {
+                term.clear();
+                return;
+            }
+            if *emitted > 0 {
+                out.push(Token::op(","));
+            }
+            *emitted += 1;
             let named = term.iter().any(|t| t.is_word("NULLS"));
             let descending = term.last().is_some_and(|t| t.is_word("DESC"));
             // A key that cannot be NULL needs no placement, and keeps the
@@ -4758,21 +4837,58 @@ fn sql_server_null_order(tokens: Vec<Token>, not_null: &dyn Fn(&[Token]) -> bool
                     matches!(w.as_str(), "OFFSET" | "FETCH" | "FOR" | "OPTION" | "UNION" | "EXCEPT" | "INTERSECT" | "ROWS" | "RANGE" | "LIMIT")
                 }))
             {
-                flush(&mut term, &mut out);
+                flush(&mut term, &mut out, &mut emitted);
                 if !t.is_op(",") {
                     break;
                 }
-                out.push(t.clone());
                 j += 1;
                 continue;
             }
             term.push(t.clone());
             j += 1;
         }
-        flush(&mut term, &mut out);
+        flush(&mut term, &mut out, &mut emitted);
+        // Every term a constant: no ORDER BY at all.
+        if emitted == 0 {
+            out.truncate(order_at);
+        }
         i = j;
     }
     out
+}
+
+/// A sort term that is a constant scalar subquery (`(SELECT 0)`, `(SELECT
+/// NULL)`, `(SELECT CAST(0 AS integer))`, with ASC / DESC / NULLS): it puts
+/// every row level.
+fn constant_sort_key(term: &[Token]) -> bool {
+    let mut end = term.len();
+    while end > 0 && ["ASC", "DESC", "NULLS", "FIRST", "LAST"].iter().any(|w| term[end - 1].is_word(w)) {
+        end -= 1;
+    }
+    let key = &term[..end];
+    if key.len() < 4 || !key[0].is_op("(") || !key[key.len() - 1].is_op(")") || !key[1].is_word("SELECT") {
+        return false;
+    }
+    if matching_paren(key, 0) != Some(key.len() - 1) {
+        return false;
+    }
+    let inner = &key[2..key.len() - 1];
+    let literal = |t: &Token| matches!(t.tok, Tok::Num(_) | Tok::Str(_)) || t.is_word("NULL");
+    match inner {
+        [t] => literal(t),
+        [cast, open, rest @ ..] if (cast.is_word("CAST") || cast.is_word("CONVERT")) && open.is_op("(") => {
+            // Literals, the AS, and the type name right after it: no column.
+            rest.last().is_some_and(|t| t.is_op(")"))
+                && rest.iter().enumerate().all(|(k, t)| match &t.tok {
+                    Tok::Word(_) | Tok::Quoted(_) => {
+                        t.is_word("AS") || t.is_word("NULL") || k.checked_sub(1).is_some_and(|p| rest[p].is_word("AS"))
+                    }
+                    _ => true,
+                })
+                && rest.iter().any(literal)
+        }
+        _ => false,
+    }
 }
 
 /// SQL Server's decimal result type of an expression over decimals, by its
