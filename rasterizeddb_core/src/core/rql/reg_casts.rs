@@ -86,6 +86,50 @@ pub fn regclass_text(name: &str) -> String {
     if plain { name.to_string() } else { crate::core::rql::views::quote_ident(name) }
 }
 
+/// A function name as `to_regproc` reads its argument: `pg_catalog.now` and
+/// `now(timestamptz)` are `now`, `"Mixed"` is `Mixed`, an unquoted name is
+/// lowercased; `None` for a schema other than `public` or `pg_catalog`.
+fn function_name(text: &str) -> Option<String> {
+    let text = text.trim();
+    let text = match text.find('(') {
+        Some(at) => text[..at].trim_end(),
+        None => text,
+    };
+    // The last `.` outside double quotes separates the schema.
+    let mut dot = None;
+    let mut quoted = false;
+    for (k, b) in text.bytes().enumerate() {
+        match b {
+            b'"' => quoted = !quoted,
+            b'.' if !quoted => dot = Some(k),
+            _ => {}
+        }
+    }
+    let (schema, name) = match dot {
+        Some(at) => (Some(text[..at].trim()), text[at + 1..].trim()),
+        None => (None, text),
+    };
+    if let Some(schema) = schema
+        && !matches!(schema.trim_matches('"').to_ascii_lowercase().as_str(), "pg_catalog" | "public")
+    {
+        return None;
+    }
+    let name = match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+        Some(quoted) => quoted.replace("\"\"", "\""),
+        None => name.to_ascii_lowercase(),
+    };
+    (!name.is_empty()).then_some(name)
+}
+
+/// Whether PostgreSQL 17 has a `pg_catalog` function by this name.
+fn pg_catalog_function(name: &str) -> bool {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| include_str!("../../pgwire/pg17_function_names.txt").lines().collect())
+        .binary_search(&name)
+        .is_ok()
+}
+
 fn sql_literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
@@ -119,6 +163,17 @@ pub(crate) fn rewrite(
     relation_exists: &dyn Fn(&str) -> bool,
     user_type: &dyn Fn(&str) -> bool,
 ) -> Result<Option<String>, (&'static str, String)> {
+    rewrite_with_functions(sql, relation_exists, user_type, &|_| false)
+}
+
+/// [`rewrite`], with `user_function` answering for `to_regproc` and
+/// `to_regprocedure` beside PostgreSQL's own `pg_catalog` functions.
+pub(crate) fn rewrite_with_functions(
+    sql: &str,
+    relation_exists: &dyn Fn(&str) -> bool,
+    user_type: &dyn Fn(&str) -> bool,
+    user_function: &dyn Fn(&str) -> bool,
+) -> Result<Option<String>, (&'static str, String)> {
     let lower = sql.to_ascii_lowercase();
     if !lower.contains("reg") {
         return Ok(None);
@@ -130,7 +185,7 @@ pub(crate) fn rewrite(
     // `23::regtype`: an oid written as a number, read as the quoted form
     // below reads it. It was "cast to 'regtype' is not supported yet".
     let numbered = quote_numeric_operands(sql);
-    let rewritten = rewrite_literals(numbered.as_deref().unwrap_or(sql), relation_exists, user_type)?.or(numbered);
+    let rewritten = rewrite_literals(numbered.as_deref().unwrap_or(sql), relation_exists, user_type, user_function)?.or(numbered);
     // What is left is a cast of something other than a literal.
     let named = column_regtype_casts(rewritten.as_deref().unwrap_or(sql))?;
     Ok(named.or(rewritten))
@@ -584,11 +639,45 @@ fn rewrite_literals(
     sql: &str,
     relation_exists: &dyn Fn(&str) -> bool,
     user_type: &dyn Fn(&str) -> bool,
+    user_function: &dyn Fn(&str) -> bool,
 ) -> Result<Option<String>, (&'static str, String)> {
     let bytes = sql.as_bytes();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
+        // `to_regproc('name')`, `to_regprocedure('name(args)')`: the name
+        // when there is such a function, else NULL. Keycloak probes
+        // `to_regproc('pg_catalog.aurora_version') IS NOT NULL` at every
+        // start; refused ("trailing text"), it took the server for Aurora
+        // and turned its asynchronous-commit path off.
+        if (i == 0 || !is_identifier_byte(bytes[i - 1]))
+            && let Some(word_len) = ["to_regprocedure", "to_regproc"]
+                .iter()
+                .find(|w| {
+                    bytes.len() >= i + w.len()
+                        && bytes[i..i + w.len()].eq_ignore_ascii_case(w.as_bytes())
+                        && !bytes.get(i + w.len()).is_some_and(|b| is_identifier_byte(*b))
+                })
+                .map(|w| w.len())
+        {
+            let open = i + word_len + (sql[i + word_len..].len() - sql[i + word_len..].trim_start().len());
+            if bytes.get(open) == Some(&b'(')
+                && let Some(close) = matching_close(sql, open)
+            {
+                let inner = sql[open + 1..close].trim();
+                let inner_at = open + 1 + (sql[open + 1..close].len() - sql[open + 1..close].trim_start().len());
+                if inner.starts_with('\'') && quoted_end(bytes, inner_at, b'\'') == inner_at + inner.len() {
+                    let text = inner[1..inner.len() - 1].replace("''", "'");
+                    let value = match function_name(&text) {
+                        Some(name) if pg_catalog_function(&name) || user_function(&name) => sql_literal(&name),
+                        _ => "NULL".to_string(),
+                    };
+                    edits.push((i, close + 1, value));
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
         // `to_regclass('name')`.
         if (i == 0 || !is_identifier_byte(bytes[i - 1]))
             && bytes.len() >= i + 11
@@ -1020,6 +1109,18 @@ mod tests {
 
     fn r(sql: &str) -> Option<String> {
         rewrite(sql, &|name| name == "items" || name == "Items", &|name| name == "mood").unwrap()
+    }
+
+    #[test]
+    fn to_regproc_is_the_name_or_null() {
+        let f = |sql: &str| rewrite_with_functions(sql, &|_| false, &|_| false, &|n| n == "my_fn").unwrap();
+        assert_eq!(
+            f("SELECT to_regproc('pg_catalog.aurora_version') IS NOT NULL").as_deref(),
+            Some("SELECT NULL IS NOT NULL")
+        );
+        assert_eq!(f("SELECT to_regproc('pg_catalog.now')").as_deref(), Some("SELECT 'now'"));
+        assert_eq!(f("SELECT to_regprocedure('now()'), TO_REGPROC('my_fn')").as_deref(), Some("SELECT 'now', 'my_fn'"));
+        assert_eq!(f("SELECT to_regproc('other.now')").as_deref(), Some("SELECT NULL"));
     }
 
     #[test]

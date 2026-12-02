@@ -2286,9 +2286,24 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
         // column compared `= 0` or summed after).
         "ISNULL" | "COALESCE" => {
             let mut a = args(cx)?;
+            // The rest numbers, NULLs among them (`COALESCE(b, NULL, 5)`), and
+            // the first a bit column or a cast to bit (`COALESCE(CAST(NULL AS
+            // bit), 2)`): both were "COALESCE types boolean and integer
+            // cannot be matched", where SQL Server answers the int.
+            let number = |x: &Vec<Token>| matches!(x.as_slice(), [t] if matches!(t.tok, Tok::Num(_)));
+            let null = |x: &Vec<Token>| matches!(x.as_slice(), [t] if t.is_word("NULL"));
+            // Matched on the argument as rendered: by now it may be one raw
+            // token, and `bit` already spelled `boolean`.
+            let cast_to_bit = |x: &Vec<Token>| {
+                let text = render_text(x).to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+                (text.starts_with("cast") && (text.ends_with(" as bit)") || text.ends_with(" as boolean)")))
+                    || text.ends_with("::boolean")
+                    || text.ends_with("::bit")
+            };
             let bit_with_number = a.len() >= 2
-                && a[1..].iter().all(|x| matches!(x.as_slice(), [t] if matches!(t.tok, Tok::Num(_))))
-                && a.first().is_some_and(|x| bit_operand(x, cx.env));
+                && a[1..].iter().all(|x| number(x) || null(x))
+                && a[1..].iter().any(number)
+                && a.first().is_some_and(|x| bit_operand(x, cx.env) || cast_to_bit(x));
             if bit_with_number {
                 let mut cast = vec![Token::raw("CAST"), Token::op("(")];
                 cast[1].space = false;

@@ -1639,6 +1639,15 @@ impl ConcurrentProcessor {
                                     }
                                 }
                                 if let Err(e) = fetched {
+                                    // A scan with no snapshot (`Visibility::All`: the
+                                    // catalogue read at open, vacuum's own) skips it, as
+                                    // before: after a power cut the catalogue can hold the
+                                    // torn row of a CREATE that never committed, and
+                                    // failing there refused to open the database.
+                                    if matches!(visibility_ref, crate::core::mvcc::Visibility::All) {
+                                        log::warn!("Skipped an unreadable row, pointer {:?}: {}", pointer, e);
+                                        continue;
+                                    }
                                     if !visible_memo.judged(pointer.deleted, pointer.xmin, pointer.xmax, || {
                                         visibility_ref.visible(pointer.deleted, pointer.xmin, pointer.xmax)
                                     }) {

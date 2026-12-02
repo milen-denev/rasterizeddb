@@ -2061,6 +2061,50 @@ async fn a_clock_keyword_minus_make_interval_in_where() {
     assert_eq!(drained[0].get::<_, i32>("id"), 1);
 }
 
+/// `column - make_interval(…)` as a comparison's left side, in a table and
+/// in a derived table, by name and by position, and bound (ed, round 25: the
+/// call reached the predicate tokenizer, `column "secs" does not exist`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_minus_make_interval_in_where() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_mi (t timestamptz)").await;
+    rows(&c, "INSERT INTO ed_mi VALUES (now())").await;
+    for sql in [
+        "SELECT count(*) FROM ed_mi WHERE t - make_interval(secs => 120) < now()",
+        "SELECT count(*) FROM ed_mi WHERE t - make_interval(mins => 2) < now()",
+        "SELECT count(*) FROM (SELECT now() AS t) x WHERE x.t - make_interval(secs => 120) < now()",
+        "SELECT count(*) FROM (SELECT now() AS t) x WHERE x.t - make_interval(0,0,0,0,0,0,120) < now()",
+        "SELECT count(*) FROM (SELECT now() AS t) x WHERE (x.t - make_interval(secs => 120)) < now()",
+        "SELECT count(*) FROM ed_mi WHERE t - make_interval(secs => 120) > now()",
+    ] {
+        let want = if sql.ends_with("> now()") { "0" } else { "1" };
+        assert_eq!(rows(&c, sql).await, [want], "{sql}");
+    }
+    let n: i64 = c
+        .query_one(
+            "SELECT count(*) FROM (SELECT now() AS t) x WHERE x.t - make_interval(secs => $1) < now()",
+            &[&120f64],
+        )
+        .await
+        .expect("bound")
+        .get(0);
+    assert_eq!(n, 1);
+}
+
+/// Keycloak's start-up probes: `to_regproc` of a function PostgreSQL lacks
+/// is NULL and of one it has is the name (refused, Keycloak took the server
+/// for Aurora), and `SHOW wal_level` answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn keycloak_aurora_probe_and_wal_level() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    assert_eq!(rows(&c, "SELECT to_regproc('pg_catalog.aurora_version') IS NOT NULL").await, ["f"]);
+    assert_eq!(rows(&c, "SELECT to_regproc('pg_catalog.now')").await, ["now"]);
+    assert_eq!(rows(&c, "SELECT to_regproc('pg_catalog.now') IS NOT NULL").await, ["t"]);
+    assert_eq!(rows(&c, "SHOW wal_level").await, ["replica"]);
+}
+
 /// `FOR UPDATE SKIP LOCKED` inside a derived table skips what another
 /// transaction holds, as at the top level. The derived table was read again
 /// without its clause, so a row another worker had claimed came back (PG 18:
