@@ -340,6 +340,9 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
                             || (head == "WITH" && !main_verb)
                     }
                     "DROP" | "ALTER" => head == "ALTER",
+                    // `INSERT INTO @t [(…)] EXEC sp_fkeys …`: the rows the
+                    // procedure answers go into the table.
+                    "EXEC" | "EXECUTE" => head == "INSERT" && !insert_body,
                     "IF" => matches!(
                         prev.as_str(),
                         "TABLE"
@@ -916,6 +919,173 @@ pub(crate) fn object_id(name: &str) -> i64 {
     (h & 0x3fff_ffff) as i64 + 1000
 }
 
+/// Comparisons that compare text without case where SQL Server does and the
+/// engine would not: one naming a case-insensitive collation or
+/// `database_default` (on a case-insensitive server), and, on such a server,
+/// one between a string literal and an operand reading no column (`N'ABC' =
+/// N'abc'`, `@x = N'Admin'`), which takes the database's collation. Both
+/// operands go through the engine's key (`collation::CI_FUNCTION`); a column
+/// side is the column's own business (its companion) and left alone unless
+/// a collation is named. A variable assigned (`SET @x = N'a'`, `SELECT @a =
+/// …`) is no comparison.
+fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Token> {
+    const STOP: &[&str] = &[
+        "AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "END", "CASE", "WHERE", "ON", "HAVING", "IF", "WHILE", "SET", "SELECT",
+        "FROM", "ORDER", "GROUP", "UNION", "EXCEPT", "INTERSECT", "RETURN", "PRINT", "VALUES", "INTO", "BY", "DECLARE", "IS",
+        "IN", "LIKE", "BETWEEN", "EXISTS", "TOP", "OUTPUT", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "APPLY",
+    ];
+    let is_cmp = |t: &Token| matches!(&t.tok, Tok::Op(o) if matches!(o.as_str(), "=" | "<>" | "!=" | "<" | ">" | "<=" | ">="));
+    let stops = |t: &Token| t.is_op(",") || t.is_op(";") || STOP.iter().any(|w| t.is_word(w));
+    let ci_name = |n: &str| engine_collation(n).is_some() || (ci_default && (n.eq_ignore_ascii_case("database_default") || n.eq_ignore_ascii_case("catalog_default")));
+    if !tokens.iter().any(is_cmp) {
+        return tokens;
+    }
+    // (left start, op, right end exclusive) of each comparison to rewrite.
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    for op in 0..tokens.len() {
+        if !is_cmp(&tokens[op]) || spans.iter().any(|&(a, _, b)| op >= a && op < b) {
+            continue;
+        }
+        let mut a = op;
+        let mut depth = 0i32;
+        while a > 0 {
+            let t = &tokens[a - 1];
+            if t.is_op(")") {
+                depth += 1;
+            } else if t.is_op("(") {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            } else if depth == 0 && (stops(t) || is_cmp(t)) {
+                break;
+            }
+            a -= 1;
+        }
+        let mut b = op + 1;
+        depth = 0;
+        while b < tokens.len() {
+            let t = &tokens[b];
+            if t.is_op("(") {
+                depth += 1;
+            } else if t.is_op(")") {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            } else if depth == 0 && (stops(t) || is_cmp(t)) {
+                break;
+            }
+            b += 1;
+        }
+        let (left, right) = (&tokens[a..op], &tokens[op + 1..b]);
+        if left.is_empty() || right.is_empty() {
+            continue;
+        }
+        // A variable assigned, not compared.
+        let before = a.checked_sub(1).map(|k| &tokens[k]);
+        if matches!(left, [t] if matches!(t.tok, Tok::UserVar(_)))
+            && before.is_some_and(|t| t.is_word("SET") || t.is_word("SELECT") || t.is_word("DECLARE") || t.is_op(","))
+        {
+            continue;
+        }
+        let collated = |side: &[Token]| side.windows(2).any(|w| w[0].is_word("COLLATE") && w[1].ident().is_some_and(ci_name));
+        let named = collated(left) || collated(right);
+        // Reads no column: literals, variables, parameters, calls and casts.
+        let columnless = |side: &[Token]| {
+            side.iter().enumerate().all(|(k, t)| match &t.tok {
+                Tok::Quoted(_) => false,
+                Tok::Word(w) => {
+                    side.get(k + 1).is_some_and(|n| n.is_op("("))
+                        || w.eq_ignore_ascii_case("NULL")
+                        || w.eq_ignore_ascii_case("AS")
+                        || w.eq_ignore_ascii_case("COLLATE")
+                        || k.checked_sub(1).is_some_and(|p| side[p].is_word("AS") || side[p].is_word("COLLATE"))
+                }
+                _ => true,
+            })
+        };
+        let string = |side: &[Token]| side.iter().any(|t| matches!(t.tok, Tok::Str(_)));
+        // A collation named that compares by the bytes (`_BIN2`, `_CS_AS`)
+        // outranks the database's.
+        let exact = |side: &[Token]| side.windows(2).any(|w| w[0].is_word("COLLATE") && w[1].ident().is_some_and(|n| !ci_name(n)));
+        let literal = ci_default
+            && !exact(left)
+            && !exact(right)
+            && columnless(left)
+            && columnless(right)
+            && (string(left) || string(right));
+        if named || literal {
+            spans.push((a, op, b));
+        }
+    }
+    if spans.is_empty() {
+        return tokens;
+    }
+    let wrap = |side: &[Token]| -> Vec<Token> {
+        // The case-insensitive COLLATE it named is what the key does.
+        let mut inner: Vec<Token> = Vec::new();
+        let mut k = 0;
+        while k < side.len() {
+            if side[k].is_word("COLLATE") && side.get(k + 1).and_then(|n| n.ident()).is_some_and(ci_name) {
+                k += 2;
+                continue;
+            }
+            inner.push(side[k].clone());
+            k += 1;
+        }
+        let mut out = vec![Token::raw(crate::core::rql::collation::CI_FUNCTION), Token::op("(")];
+        out[0].space = side.first().is_none_or(|t| t.space);
+        out[1].space = false;
+        out.extend(inner);
+        out.push(Token::op(")"));
+        out
+    };
+    let mut out = Vec::with_capacity(tokens.len() + spans.len() * 6);
+    let mut at = 0;
+    for (a, op, b) in spans {
+        out.extend_from_slice(&tokens[at..a]);
+        out.extend(wrap(&tokens[a..op]));
+        out.push(tokens[op].clone());
+        out.extend(wrap(&tokens[op + 1..b]));
+        at = b;
+    }
+    out.extend_from_slice(&tokens[at..]);
+    out
+}
+
+/// `sp_fkeys`' rows as a T-SQL SELECT over `sys.rdb_fkeys`, from its
+/// arguments by name (`@pktable_name`, …) or position, each as T-SQL text
+/// (`NULL`, `N'x'`, `@P0`). Names compare without case, as SQL Server's do.
+pub(crate) fn sp_fkeys_select(args: &[(Option<String>, String)], ordered: bool) -> String {
+    const NAMES: [&str; 6] = ["pktable_name", "pktable_owner", "pktable_qualifier", "fktable_name", "fktable_owner", "fktable_qualifier"];
+    let mut by: [Option<String>; 6] = Default::default();
+    let mut position = 0;
+    for (name, value) in args {
+        let at = match name {
+            Some(n) => NAMES.iter().position(|x| x.eq_ignore_ascii_case(n.trim_start_matches('@'))),
+            None => {
+                position += 1;
+                Some(position - 1)
+            }
+        };
+        if let Some(at) = at.filter(|&a| a < 6) {
+            by[at] = Some(value.clone());
+        }
+    }
+    let mut conds = vec!["1 = 1".to_string()];
+    for (at, column) in [(0, "PKTABLE_NAME"), (3, "FKTABLE_NAME")] {
+        if let Some(v) = &by[at] {
+            conds.push(format!("({v} IS NULL OR LOWER({column}) = LOWER({v}))"));
+        }
+    }
+    format!(
+        "SELECT * FROM sys.rdb_fkeys WHERE {}{}",
+        conds.join(" AND "),
+        if ordered { " ORDER BY FKTABLE_NAME, KEY_SEQ" } else { "" }
+    )
+}
+
 /// The object id of `column`'s DEFAULT (`sys.default_constraints`).
 fn default_object_id(table: &str, column: &str) -> i64 {
     object_id(&format!("{table}\u{1}df\u{1}{column}"))
@@ -1105,6 +1275,7 @@ fn bit_not_as_comparison(tokens: Vec<Token>) -> Vec<Token> {
 
 pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>, TsqlError> {
     let tokens = super::openjson::pass(tokens, cx.env)?;
+    let tokens = case_insensitive_comparisons(tokens, cx.env.case_insensitive());
     let tokens = bit_not_as_comparison(apply_to_lateral(tokens)?);
     let mut out: Vec<Token> = Vec::with_capacity(tokens.len() + 4);
     let mut i = 0usize;
@@ -2274,7 +2445,12 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
         "SERVERPROPERTY" | "DATABASEPROPERTYEX" => {
             let r = raw();
             let prop = r.last().and_then(|a| text_arg(a)).unwrap_or_default();
-            let v = server_property(&prop);
+            let v = if prop.eq_ignore_ascii_case("collation") && cx.env.case_insensitive() {
+                // The collation text compares by when it names none.
+                Value::Str("SQL_Latin1_General_CP1_CI_AS".into())
+            } else {
+                server_property(&prop)
+            };
             vec![v.token()]
         }
         // HAS_PERMS_BY_NAME(securable, class, permission): the privilege
@@ -2887,11 +3063,114 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             );
             values(rows, &cols, fallback)
         }
-        ("sys", view @ ("foreign_keys" | "check_constraints" | "foreign_key_columns" | "extended_properties")) => {
+        // The foreign keys, as SQL Server lists them (EF Core, mssql-jdbc's
+        // getImportedKeys, SSMS): `foreign_keys` one row per key,
+        // `foreign_key_columns` one per column pair, and `rdb_fkeys` the
+        // rows `sp_fkeys` answers (its fourteen ODBC columns).
+        ("sys", view @ ("foreign_keys" | "foreign_key_columns" | "rdb_fkeys")) => {
+            use crate::core::rql::foreign_key::ReferentialAction as R;
+            // SQL Server's numbering of an action in sys.foreign_keys, and
+            // ODBC's in sp_fkeys.
+            let sys_action = |a: &R| match a {
+                R::NoAction | R::Restrict => (0, "NO_ACTION", 1),
+                R::Cascade => (1, "CASCADE", 0),
+                R::SetNull => (2, "SET_NULL", 2),
+                R::SetDefault => (3, "SET_DEFAULT", 3),
+            };
+            // A key over a case-insensitive column is kept on its
+            // companion (`__ci_x`): the column's, to the catalogue.
+            let plain_column = |c: &str| -> String {
+                let c = c.trim_matches('"');
+                crate::core::rql::collation::companion_of(c).map_or_else(|| c.to_string(), |(base, _)| base.to_string())
+            };
+            let column_id = |t: &str, c: &str| -> usize {
+                let c = plain_column(c);
+                columns_of(t).iter().position(|(n, ..)| n.eq_ignore_ascii_case(&c)).map_or(0, |k| k + 1)
+            };
+            let d = sql_str(&db);
+            let mut rows = Vec::new();
+            for t in &tables {
+                let Some(sv) = database.schema_view(t) else { continue };
+                for fk in sv.schema().foreign_keys.iter().filter(|k| !k.is_deleted) {
+                    let name = cx.env.shown_object(&name_key(&fk.name)).unwrap_or_else(|| fk.name.clone());
+                    let fk_id = object_id(&format!("{t}.{}", fk.name));
+                    let parent = fk.parent_table.to_lowercase();
+                    let parent_indexes = indexes_of(&parent);
+                    let key_at = parent_indexes.iter().position(|i| {
+                        (i.primary || i.unique)
+                            && i.columns.iter().map(|c| c.to_ascii_lowercase()).eq(fk.parent_columns.iter().map(|c| plain_column(c).to_ascii_lowercase()))
+                    });
+                    let pk_name = key_at.map(|k| parent_indexes[k].name.clone());
+                    let (del, del_desc, del_odbc) = sys_action(&fk.on_delete);
+                    let (upd, upd_desc, upd_odbc) = sys_action(&fk.on_update);
+                    match view {
+                        "foreign_keys" => rows.push(format!(
+                            "({fk_id}, {}, {}, {}, {}, {del}, '{del_desc}', {upd}, '{upd_desc}', 'F ', 'FOREIGN_KEY_CONSTRAINT', false, false, 1, false)",
+                            sql_str(&name),
+                            object_id(t),
+                            object_id(&parent),
+                            key_at.map_or(0, |k| k + 1),
+                        )),
+                        "foreign_key_columns" => {
+                            for (k, (c, pc)) in fk.columns.iter().zip(&fk.parent_columns).enumerate() {
+                                rows.push(format!(
+                                    "({fk_id}, {}, {}, {}, {}, {})",
+                                    k + 1,
+                                    object_id(t),
+                                    column_id(t, c),
+                                    object_id(&parent),
+                                    column_id(&parent, pc)
+                                ));
+                            }
+                        }
+                        _ => {
+                            for (k, (c, pc)) in fk.columns.iter().zip(&fk.parent_columns).enumerate() {
+                                rows.push(format!(
+                                    "({d}, 'dbo', {}, {}, {d}, 'dbo', {}, {}, {}, {upd_odbc}, {del_odbc}, {}, {}, 7)",
+                                    sql_str(&shown_table(&parent)),
+                                    sql_str(&shown_column(&parent, &plain_column(pc))),
+                                    sql_str(&shown_table(t)),
+                                    sql_str(&shown_column(t, &plain_column(c))),
+                                    k + 1,
+                                    sql_str(&name),
+                                    pk_name.as_deref().map(sql_str).unwrap_or_else(|| "CAST(NULL AS text)".into()),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            let cols: &[&str] = match view {
+                "foreign_keys" => &[
+                    "object_id", "name", "parent_object_id", "referenced_object_id", "key_index_id", "delete_referential_action",
+                    "delete_referential_action_desc", "update_referential_action", "update_referential_action_desc", "type", "type_desc",
+                    "is_disabled", "is_not_trusted", "schema_id", "is_system_named",
+                ],
+                "foreign_key_columns" => &[
+                    "constraint_object_id", "constraint_column_id", "parent_object_id", "parent_column_id", "referenced_object_id",
+                    "referenced_column_id",
+                ],
+                _ => &[
+                    "PKTABLE_QUALIFIER", "PKTABLE_OWNER", "PKTABLE_NAME", "PKCOLUMN_NAME", "FKTABLE_QUALIFIER", "FKTABLE_OWNER",
+                    "FKTABLE_NAME", "FKCOLUMN_NAME", "KEY_SEQ", "UPDATE_RULE", "DELETE_RULE", "FK_NAME", "PK_NAME", "DEFERRABILITY",
+                ],
+            };
+            let numeric = |c: &str| {
+                let c = c.to_ascii_lowercase();
+                c.ends_with("_id") || c.ends_with("_action") || c.starts_with("is_") || matches!(c.as_str(), "key_seq" | "update_rule" | "delete_rule" | "deferrability")
+            };
+            let fallback = format!(
+                "(SELECT {} WHERE 1 = 0)",
+                cols.iter()
+                    .map(|c| format!("CAST(NULL AS {}) AS {}", if numeric(c) { "integer" } else { "text" }, ident_sql(c)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            values(rows, cols, fallback)
+        }
+        ("sys", view @ ("check_constraints" | "extended_properties")) => {
             let cols: &[&str] = match view {
                 "check_constraints" => &["object_id", "name", "parent_object_id", "parent_column_id", "definition", "type", "type_desc", "is_disabled", "schema_id"],
-                "foreign_keys" => &["object_id", "name", "parent_object_id", "referenced_object_id", "key_index_id", "delete_referential_action", "update_referential_action", "type", "type_desc", "is_disabled", "schema_id"],
-                "foreign_key_columns" => &["constraint_object_id", "constraint_column_id", "parent_object_id", "parent_column_id", "referenced_object_id", "referenced_column_id"],
                 _ => &["class", "class_desc", "major_id", "minor_id", "name", "value"],
             };
             let numeric = |c: &str| {
@@ -5439,6 +5718,23 @@ fn rewrite_insert(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward,
         out.push(Token::word("VALUES"));
         out.extend(rewrite_expr(tokens[j + 1..].to_vec(), cx)?);
     } else if kw(&tokens, j, "EXEC") || kw(&tokens, j, "EXECUTE") {
+        // `INSERT INTO @t EXEC sp_fkeys @P0, …` (mssql-jdbc's
+        // getImportedKeys): the procedure's rows as a SELECT.
+        let (proc, next) = table_name_at(&tokens, j + 1).unwrap_or_default();
+        if proc.to_ascii_lowercase().rsplit('.').next() == Some("sp_fkeys") {
+            let mut args: Vec<(Option<String>, String)> = Vec::new();
+            for part in split_commas(&tokens[next.max(j + 2).min(tokens.len())..]) {
+                match (part.first().map(|t| &t.tok), part.get(1)) {
+                    (Some(Tok::UserVar(n)), Some(eq)) if eq.is_op("=") => args.push((Some(n.to_ascii_lowercase()), render_text(&part[2..]))),
+                    _ if !part.is_empty() => args.push((None, render_text(&part))),
+                    _ => {}
+                }
+            }
+            // One text, lexed whole: the rewrite reads spans of `sql`.
+            let text = format!("{} {}", render_text(&tokens[..j]), sp_fkeys_select(&args, false));
+            let again = super::lex::lex(&text).map_err(|e| TsqlError::syntax(e.0))?;
+            return rewrite_insert(&text, again, cx);
+        }
         return Err(TsqlError::unsupported("INSERT … EXEC"));
     } else {
         // INSERT … SELECT into a column keeping a 100 ns digit: its digit
