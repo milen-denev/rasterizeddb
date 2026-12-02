@@ -10048,10 +10048,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     take(&mut stmt, tree);
     // `'t'::regclass`, `'int4'::regtype` and `to_regclass('t')` as the name
     // or oid they stand for (`rql::reg_casts`).
-    let reg = crate::core::rql::reg_casts::rewrite(
+    let reg = crate::core::rql::reg_casts::rewrite_with_functions(
         &stmt,
         &|name: &str| database.schema_view(name).is_some() || database.views.contains(name),
         &|name: &str| database.types.contains(name) || database.domains.contains(name),
+        &|name: &str| database.functions.may_hold(name),
     )?;
     take(&mut stmt, reg);
     // `ARRAY(SELECT …)` as the aggregate it is (`sql_scan::array_subqueries`).
@@ -16948,6 +16949,9 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
         // server's otherwise.
         "synchronous_commit" => on_off(state.synchronous_commit()).to_string(),
         "wal_writer_delay" => format!("{}ms", crate::wal_writer_delay_ms()),
+        // PostgreSQL's default, and what physical replication needs; there
+        // is no logical decoding here. Keycloak reads it at every start.
+        "wal_level" => "replica".to_string(),
         // Reported as this session set it. It used to answer a hardcoded "0"
         // whatever had been set, which reads as "no timeout configured" — so a
         // client that set one, and an operator checking whether statements were

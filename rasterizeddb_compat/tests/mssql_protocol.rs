@@ -4088,6 +4088,12 @@ async fn tiberius_bit_isnull_key_objects_and_bracket_like() {
     assert_eq!(texts(&r[0]), ["1|1|1|1", "2|0|0|0", "3|0|1|0"].map(|v| Some(v.to_string())));
     let r = batch(&mut c, "SELECT id FROM bt WHERE ISNULL(b, 0) = 0 ORDER BY id").await.unwrap();
     assert_eq!(int(&r[0]), [2, 3]);
+    // A NULL among the rest, and a cast to bit first (ed, round 25: both
+    // "COALESCE types boolean and integer cannot be matched").
+    let r = batch(&mut c, "SELECT CONCAT(id, '|', COALESCE(b, NULL, 5)) FROM bt ORDER BY id").await.unwrap();
+    assert_eq!(texts(&r[0]), ["1|1", "2|0", "3|5"].map(|v| Some(v.to_string())));
+    let r = batch(&mut c, "SELECT COALESCE(CAST(NULL AS bit), 2)").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
 
     batch(&mut c, "CREATE TABLE pko (id int NOT NULL CONSTRAINT PK_pko PRIMARY KEY, v nvarchar(10) CONSTRAINT UQ_pko_v UNIQUE, w int UNIQUE)").await.unwrap();
     let r = batch(&mut c, "SELECT CONCAT(name, '|', type) FROM sys.objects WHERE parent_object_id = OBJECT_ID(N'pko') ORDER BY name").await.unwrap();

@@ -11661,6 +11661,61 @@ fn fold_on_clauses(sql: &str, refused: &mut Option<String>) -> String {
     out
 }
 
+/// Each `make_interval(…)` call in `text` (outside quotes) whose arguments
+/// are constants, replaced by `'…'::interval` with its value (the spelling
+/// `sql_scan::typed_literals_as_casts` gives `INTERVAL '…'`, which has run by
+/// now). A call with a
+/// column among its arguments, or one that does not evaluate, is left as
+/// written.
+fn fold_make_interval_calls(text: &str) -> String {
+    const NAME: &str = "make_interval";
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let (mut copied, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, bytes[i]);
+                continue;
+            }
+            _ => {}
+        }
+        let at_word = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'.');
+        if at_word && text.get(i..i + NAME.len()).is_some_and(|w| w.eq_ignore_ascii_case(NAME)) {
+            let after = i + NAME.len();
+            let open = after + (text[after..].len() - text[after..].trim_start().len());
+            if bytes.get(open) == Some(&b'(')
+                && let Some(close) = crate::core::rql::expr::matching_paren(text, open)
+            {
+                let call = &text[i..=close];
+                let empty = crate::core::row::row::Row { position: 0, length: 0, columns: smallvec::SmallVec::new() };
+                let literal = crate::core::rql::expr::parse(call, &[]).ok().and_then(|e| {
+                    match crate::core::rql::expr::eval_output(&e, &empty, &[]).ok()? {
+                        // NULL (a NULL argument) is left as written: the
+                        // predicate tokenizer has no `NULL::interval`.
+                        crate::core::rql::expr::Value::Null => None,
+                        crate::core::rql::expr::Value::Data { bytes, db_type } if db_type == crate::core::db_type::DbType::INTERVAL => {
+                            let shown = crate::core::pg_types::format_interval(&bytes)?;
+                            Some(format!("{}::interval", crate::core::value_codec::quote_sql(&shown)))
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some(literal) = literal {
+                    out.push_str(&text[copied..i]);
+                    out.push_str(&literal);
+                    copied = close + 1;
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 /// Evaluates the constant parts of a predicate, leaving the rest as written.
 ///
 /// The predicate tokenizer reads column names and literals, not calls, so
@@ -11681,6 +11736,17 @@ fn fold_constants_in_predicate(text: &str) -> String {
 /// `WHERE n < nextval('q') + 100000` over four rows drew one value, not four.
 /// Otherwise (the `SET` of one conflict's update) it is computed once here.
 fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, per_row: bool) -> String {
+    // A constant `make_interval(…)` anywhere in the text, as the interval
+    // it is. Only an operand that is constant as a whole is folded below, so
+    // `t - make_interval(secs => 120) < now()` reached the tokenizer with
+    // the call in it and failed as `column "secs" does not exist`.
+    let folded_intervals;
+    let text = if crate::core::sql_scan::contains_ignore_ascii_case(text, b"make_interval") {
+        folded_intervals = fold_make_interval_calls(text);
+        folded_intervals.as_str()
+    } else {
+        text
+    };
     fn fold_operand(operand: &str, refused: &mut Option<String>, per_row: bool) -> String {
         fold_operand_as(operand, refused, per_row, false)
     }
@@ -28447,6 +28513,25 @@ mod key_literal_tests {
         // A column named like the keyword's prefix is not a clock.
         let sql = "SELECT id FROM t WHERE current_timestamp_x < 5";
         assert_eq!(fold_where_constants_checked(sql).unwrap(), sql);
+    }
+
+    /// A constant `make_interval(…)` beside a column is folded to an interval
+    /// literal; one reading a column, or inside a string, is left alone.
+    #[test]
+    fn a_make_interval_beside_a_column_is_folded() {
+        for sql in [
+            "SELECT count(*) FROM t WHERE t - make_interval(secs => 120) < now()",
+            "SELECT count(*) FROM t WHERE (x.t - MAKE_INTERVAL(0, 0, 0, 0, 0, 0, 120)) < x.u",
+            "SELECT count(*) FROM t WHERE t - make_interval(mins => 2) < u",
+        ] {
+            let folded = fold_where_constants_checked(sql).unwrap();
+            assert!(!folded.to_ascii_lowercase().contains("make_interval"), "{sql} -> {folded}");
+            assert!(folded.contains("'00:02:00'::interval"), "{sql} -> {folded}");
+        }
+        assert_eq!(super::fold_make_interval_calls("t - make_interval(hours => h) < u"), "t - make_interval(hours => h) < u");
+        assert_eq!(super::fold_make_interval_calls("s = 'make_interval(secs => 1)'"), "s = 'make_interval(secs => 1)'");
+        assert_eq!(super::fold_make_interval_calls("my_make_interval(1) = 2"), "my_make_interval(1) = 2");
+        assert_eq!(super::fold_make_interval_calls("t > make_interval(days => 3)"), "t > '3 days'::interval");
     }
 
     /// `ON CONFLICT … DO UPDATE SET n = nextval('s')` is left for the

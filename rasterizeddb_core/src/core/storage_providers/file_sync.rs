@@ -1248,13 +1248,15 @@ impl LocalStorageProvider {
 
             let file_path = Path::new(&file_str);
 
-            if !file_path.exists() && !file_path.is_file() {
+            // Creating a file writes a directory entry, which is only durable
+            // once the directory itself is flushed. Without that a crash can
+            // lose the file even though its contents were synced. The flush
+            // comes once, after the staging file below is created too: it was
+            // three (this entry twice, then the staging file's), each a
+            // journal commit, ~30 for one CREATE TABLE.
+            let created_main = !file_path.exists() && !file_path.is_file();
+            if created_main {
                 _ = std::fs::File::create(&file_str).unwrap();
-                crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&file_str)));
-                // Creating a file writes a directory entry, which is only
-                // durable once the directory itself is flushed. Without this a
-                // crash can lose the file even though its contents were synced.
-                crate::core::sync_path::report_failed_sync("the directory entry", file_path, crate::core::wal::sync_parent_dir(file_path));
             }
 
             let file_append = std::fs::File::options()
@@ -1281,8 +1283,12 @@ impl LocalStorageProvider {
             // Ensure temp staging file exists next to main file
             let temp_file_str = format!("{}.tmp", file_str);
 
-            if !Path::new(&temp_file_str).exists() {
+            let created_temp = !Path::new(&temp_file_str).exists();
+            if created_temp {
                 _ = std::fs::File::create(&temp_file_str).unwrap();
+            }
+            if created_main || created_temp {
+                // Both entries are in one directory: one flush covers them.
                 crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&temp_file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str)));
             }
 
@@ -2901,9 +2907,11 @@ impl StorageIO for LocalStorageProvider {
         let new_table = format!("{}{}{}", final_location, delimiter, name);
         let file_path = Path::new(&new_table);
 
-        if !file_path.exists() {
+        // The directory is flushed once, after the staging file below is
+        // created too (see `new`).
+        let created_main = !file_path.exists();
+        if created_main {
             std::fs::File::create(file_path)?;
-            crate::core::wal::sync_parent_dir(file_path)?;
         }
 
         let file_append = std::fs::File::options()
@@ -2929,8 +2937,11 @@ impl StorageIO for LocalStorageProvider {
 
         let temp_file_str = format!("{}.tmp", new_table);
 
-        if !Path::new(&temp_file_str).exists() {
+        let created_temp = !Path::new(&temp_file_str).exists();
+        if created_temp {
             std::fs::File::create(&temp_file_str)?;
+        }
+        if created_main || created_temp {
             crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str))?;
         }
 
