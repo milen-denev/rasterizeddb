@@ -21439,6 +21439,24 @@ pub(crate) enum Replicated {
 /// `CREATE`/`DROP DATABASE` are local (replication is single-database, and
 /// `pgwire::handle_database_statement` says so on a replicating node), and
 /// role statements reach the executor as writes to the role catalogue.
+/// Whether `tx` is applying what was committed elsewhere (a replication peer,
+/// the Raft log, the broker's stream) or is the server's own local work:
+/// the write floor never refuses those.
+fn floor_exempt(database: &Database, tx: TxId) -> bool {
+    if database.replication.is_applying(tx) || crate::replication::Replication::is_local_only() {
+        return true;
+    }
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::raft_apply::is_applying(database.id, tx) {
+        return true;
+    }
+    #[cfg(feature = "broker")]
+    if crate::core::broker::repl::applying() {
+        return true;
+    }
+    false
+}
+
 pub(crate) fn replication_of(query: &QueryPurpose) -> Replicated {
     match query {
         QueryPurpose::CreateTable(_)
@@ -24580,6 +24598,26 @@ async fn execute_with_need_inner(
     }
     if let Some(why) = broken_relation_refusal(&query, &database) {
         return ddl_error(&why);
+    }
+    // Below the write floor (`core::write_floor`) a client's statement that
+    // adds rows or objects is refused before it writes. Only at the top: a
+    // DELETE's `ON DELETE SET NULL` is an UPDATE run inside it, and a DELETE
+    // is how space is given back. Never what a peer or the Raft log
+    // committed, nor the server's own start-up writes. One atomic load
+    // while the disk has room.
+    if depth == 0
+        && crate::core::write_floor::is_low()
+        && matches!(
+            query,
+            QueryPurpose::InsertRow(_)
+                | QueryPurpose::UpdateRow(_)
+                | QueryPurpose::CreateTable(_)
+                | QueryPurpose::CreateIndex(_)
+                | QueryPurpose::AddColumn(_)
+        )
+        && !floor_exempt(&database, tx)
+    {
+        return ddl_error(&crate::core::write_floor::refusal());
     }
     if database.replication.is_active() {
         if let Replicated::Local(why) = replication_of(&query) {

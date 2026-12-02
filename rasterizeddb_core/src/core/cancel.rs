@@ -43,6 +43,9 @@ pub enum CancelReason {
     /// The cluster found this transaction on a cycle of lock waits across
     /// shards and chose it to end (sharding-plan.md B4.2).
     Deadlock,
+    /// The server passed `--memory-limit` and chose this statement to end
+    /// (`core::memory_guard`).
+    OutOfMemory,
 }
 
 impl CancelReason {
@@ -53,6 +56,7 @@ impl CancelReason {
             CancelReason::ClientWentAway => EvalError::ClientWentAway,
             CancelReason::UserRequest => EvalError::UserCanceled,
             CancelReason::Deadlock => EvalError::DistributedDeadlock,
+            CancelReason::OutOfMemory => EvalError::OutOfMemory,
         }
     }
 }
@@ -94,6 +98,8 @@ pub struct StatementCancel {
     /// scoped to exactly the statement, and a scope of its own would wrap
     /// (and copy) the statement's future once more.
     notices: Option<parking_lot::Mutex<Vec<crate::core::notice::Notice>>>,
+    /// When the statement began: the memory guard ends the oldest first.
+    started: Instant,
 }
 
 /// Wire bytes a statement's reply ends with, kept back until the statement's
@@ -131,7 +137,13 @@ impl StatementCancel {
             lock_timeout_ms: 0,
             held_reply: None,
             notices: None,
+            started: Instant::now(),
         }
+    }
+
+    /// When this statement began.
+    pub fn started(&self) -> Instant {
+        self.started
     }
 
     /// Keeps the notices the statement raises outside any notice scope
@@ -212,6 +224,7 @@ impl StatementCancel {
             CancelReason::ClientWentAway => 2,
             CancelReason::UserRequest => 3,
             CancelReason::Deadlock => 4,
+            CancelReason::OutOfMemory => 5,
         };
         // First writer wins: the first reason is the true one, and a later
         // deadline should not relabel a client that had already gone.
@@ -230,6 +243,7 @@ impl StatementCancel {
             2 => return Some(CancelReason::ClientWentAway),
             3 => return Some(CancelReason::UserRequest),
             4 => return Some(CancelReason::Deadlock),
+            5 => return Some(CancelReason::OutOfMemory),
             _ => {}
         }
         if let Some(at) = self.deadline {
@@ -434,6 +448,26 @@ impl Drop for CancelRegistration {
 #[cfg(feature = "sharding")]
 pub fn session_by_pid(pid: i32) -> Option<Arc<SessionCancel>> {
     registry().lock().unwrap_or_else(|e| e.into_inner()).get(&pid).cloned()
+}
+
+/// Every client statement running now, from pgwire (and the protocols it
+/// fronts) and from native queries run under a token: what the memory guard
+/// chooses among. Internal work (replication and Raft apply, vacuum) is not
+/// here and is never chosen.
+pub fn running_statements() -> Vec<Arc<StatementCancel>> {
+    let mut out = Vec::new();
+    let mut take = |session: &Arc<SessionCancel>| {
+        if let Some(s) = session.current.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            out.push(s.clone());
+        }
+    };
+    for session in registry().lock().unwrap_or_else(|e| e.into_inner()).values() {
+        take(session);
+    }
+    for session in tokens().lock().unwrap_or_else(|e| e.into_inner()).values() {
+        take(session);
+    }
+    out
 }
 
 fn registry() -> &'static std::sync::Mutex<std::collections::HashMap<i32, Arc<SessionCancel>>> {

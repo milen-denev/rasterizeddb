@@ -59,7 +59,8 @@ pub const PROFILES: &[Profile] = &[
         tradeoff: "One log fsync per commit; with replication, a commit waits for a majority and writes \
                    stop on a node that cannot reach enough peers; runaway statements, abandoned \
                    transactions and idle sessions are cut off; every new table keeps row checksums; a \
-                   daily backup restore costs a snapshot's download.",
+                   daily backup restore costs a snapshot's download; writes stop while the data disk has \
+                   under 1 GiB free; past 90% of memory the longest-running statement is ended.",
         settings: &[
             hard("synchronous-commit", "on", "an acknowledged commit survives a power loss"),
             hard("wal-truncate-damaged", "off", "a damaged log refuses to open instead of dropping committed history"),
@@ -72,6 +73,8 @@ pub const PROFILES: &[Profile] = &[
             s("idle-session-timeout", "1800000", "a connection idle for 30 minutes is closed"),
             s("data-checksums", "on", "new tables keep a CRC of every row, so damage on disk is found by rdb_verify, VACUUM FULL and VERIFY BACKUP"),
             s("s3-verify-hours", "24", "the backup is restored and read back every day (with S3 backups)"),
+            s("write-min-free", "1GiB", "writes stop with 53100 while the data disk has under 1 GiB free, so the log and the statements that free space never meet a full disk"),
+            s("memory-limit", "90%", "past 90% of memory the longest-running statement fails with 53200, then the rest, before the kernel's out-of-memory killer ends the server"),
             s("log-level", "warn", "warnings reach the log"),
             s("log-statement-values", "off", "a failed statement is logged with its literals blanked: the log never holds the data"),
             s("query-stats", "on", "pg_stat_statements and SHOW QUERY STATS show what runs, for audit and tuning"),

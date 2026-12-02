@@ -1,0 +1,231 @@
+//! The memory guard (`--memory-limit`): a statement is ended with `53200
+//! out_of_memory` before the kernel ends the server.
+//!
+//! A join has its own budget; a large aggregate, sort or result does not, and
+//! one such statement can take the process to the out-of-memory killer. That
+//! ends every session, and on a primary it is a failover and a log replay.
+//! Ending the statement that is growing costs its one client.
+//!
+//! Which statement grows is not known (nothing counts memory per statement:
+//! that would be an atomic on every allocation), so the guard reads the
+//! process's resident size every 100 ms and, above the limit, ends the
+//! client statement that has run longest, the usual culprit. Still above the
+//! limit a second later, it ends every running client statement. Internal
+//! work (replication and Raft apply, vacuum, checkpoints) is never chosen.
+//! Before judging again it asks the allocator to hand freed pages back, so
+//! the memory an ended statement let go of counts as gone.
+//!
+//! Off unless set; one thread reading `/proc/self/statm` ten times a second
+//! when on. Linux only: elsewhere the flag is accepted and does nothing.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// The message a statement ended by the guard fails with.
+pub const CANCELLED: &str = "out of memory: the server passed its memory limit (--memory-limit) and ended this \
+                             statement to stay up; narrow it, or raise the limit";
+
+static LIMIT: AtomicU64 = AtomicU64::new(0);
+static RSS: AtomicU64 = AtomicU64::new(0);
+static CANCELS: AtomicU64 = AtomicU64::new(0);
+
+/// How often the resident size is read.
+const SAMPLE: Duration = Duration::from_millis(100);
+/// How long one ended statement is given to free its memory before the
+/// guard ends the rest.
+const GRACE: Duration = Duration::from_secs(1);
+/// How long the guard waits when it found nothing to end.
+const IDLE_BACKOFF: Duration = Duration::from_secs(9);
+
+/// Starts the guard at `limit` bytes; 0 does nothing.
+pub fn start(limit: u64) {
+    if limit == 0 || LIMIT.swap(limit, Ordering::Relaxed) != 0 {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("rdb-memory-guard".into()).spawn(move || {
+        // When the guard last ended a statement, and whether it then ended
+        // the rest.
+        let mut acted: Option<(Instant, bool)> = None;
+        loop {
+            std::thread::sleep(SAMPLE);
+            let Some(rss) = resident_bytes() else { continue };
+            RSS.store(rss, Ordering::Relaxed);
+            if rss <= limit {
+                if acted.take().is_some() {
+                    log::warn!("resident memory {} is under the limit {} again", human(rss), human(limit));
+                }
+                continue;
+            }
+            let now = Instant::now();
+            let everyone = match acted {
+                None => false,
+                Some((at, _)) if now.duration_since(at) < GRACE => continue,
+                Some(_) => {
+                    // What the ended statements freed, handed back before
+                    // the size is judged again.
+                    crate::release_freed_memory();
+                    match resident_bytes() {
+                        Some(rss) if rss <= limit => {
+                            RSS.store(rss, Ordering::Relaxed);
+                            acted = None;
+                            log::warn!("resident memory {} is under the limit {} again", human(rss), human(limit));
+                            continue;
+                        }
+                        _ => true,
+                    }
+                }
+            };
+            let ended = end_statements(everyone);
+            if ended > 0 {
+                CANCELS.fetch_add(ended as u64, Ordering::Relaxed);
+                log::error!(
+                    "resident memory {} is over the limit {} (--memory-limit): ended {}",
+                    human(rss),
+                    human(limit),
+                    if everyone { format!("all {ended} running statements") } else { "the longest-running statement".into() }
+                );
+            }
+            // Over the limit with no client statement to end (the caches, a
+            // limit under what the server holds at rest): looked at again in
+            // ten seconds rather than trimmed every second.
+            let next = if ended == 0 && everyone {
+                log::warn!(
+                    "resident memory {} is over the limit {} (--memory-limit) with no client statement running; \
+                     the limit may be below what this server holds at rest",
+                    human(rss),
+                    human(limit)
+                );
+                now + IDLE_BACKOFF
+            } else {
+                now
+            };
+            acted = Some((next, everyone));
+        }
+    });
+}
+
+/// Ends the longest-running client statement, or every one; how many.
+fn end_statements(everyone: bool) -> usize {
+    end_among(crate::core::cancel::running_statements(), everyone)
+}
+
+fn end_among(mut running: Vec<std::sync::Arc<crate::core::cancel::StatementCancel>>, everyone: bool) -> usize {
+    use crate::core::cancel::CancelReason;
+    running.retain(|s| s.tripped().is_none());
+    if everyone {
+        for s in &running {
+            s.flag(CancelReason::OutOfMemory);
+        }
+        return running.len();
+    }
+    match running.iter().min_by_key(|s| s.started()) {
+        Some(oldest) => {
+            oldest.flag(CancelReason::OutOfMemory);
+            1
+        }
+        None => 0,
+    }
+}
+
+/// `(limit, resident, statements ended)` for `/metrics`; `None` when off.
+pub fn stats() -> Option<(u64, u64, u64)> {
+    let limit = LIMIT.load(Ordering::Relaxed);
+    (limit > 0).then(|| (limit, RSS.load(Ordering::Relaxed), CANCELS.load(Ordering::Relaxed)))
+}
+
+/// `8GiB`, `512MB`, a byte count, or `N%` of the memory this process may
+/// use (its cgroup's limit when it has one, else the machine's).
+pub fn parse_limit(text: &str) -> Option<u64> {
+    let t = text.trim();
+    if let Some(percent) = t.strip_suffix('%') {
+        let p: f64 = percent.trim().parse().ok()?;
+        if !(p > 0.0 && p <= 100.0) {
+            return None;
+        }
+        return Some((available_memory()? as f64 * p / 100.0) as u64);
+    }
+    crate::core::write_floor::parse_size(t)
+}
+
+/// The memory this process may use: the cgroup v2 limit, else `MemTotal`.
+fn available_memory() -> Option<u64> {
+    let total = std::fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        .map(|kb| kb * 1024)?;
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("0::")).map(str::to_string))
+        .and_then(|path| std::fs::read_to_string(format!("/sys/fs/cgroup{}/memory.max", path.trim())).ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    Some(cgroup.map_or(total, |c| c.min(total)))
+}
+
+#[cfg(target_os = "linux")]
+fn resident_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: sysconf reads a constant.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    Some(pages * if page > 0 { page as u64 } else { 4096 })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resident_bytes() -> Option<u64> {
+    None
+}
+
+fn human(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::cancel::{CancelReason, StatementCancel};
+    use std::sync::Arc;
+
+    #[test]
+    fn limits_parse() {
+        assert_eq!(parse_limit("2GiB"), Some(2 << 30));
+        assert_eq!(parse_limit("0"), Some(0));
+        assert_eq!(parse_limit("lots"), None);
+        assert_eq!(parse_limit("0%"), None);
+        assert_eq!(parse_limit("101%"), None);
+        #[cfg(target_os = "linux")]
+        {
+            let half = parse_limit("50%").expect("meminfo");
+            let all = parse_limit("100%").expect("meminfo");
+            assert!(half > 0 && half <= all, "{half} {all}");
+            assert!(resident_bytes().is_some_and(|r| r > 0));
+        }
+    }
+
+    /// The oldest running statement is the one ended, then everyone; the
+    /// error is 53200's words.
+    #[test]
+    fn the_oldest_statement_is_ended_first() {
+        // Chosen among these two only: the process-wide list holds other
+        // tests' statements, which must not be ended.
+        let old = Arc::new(StatementCancel::new(None));
+        std::thread::sleep(Duration::from_millis(5));
+        let young = Arc::new(StatementCancel::new(None));
+        assert_eq!(end_among(vec![young.clone(), old.clone()], false), 1);
+        assert_eq!(old.tripped(), Some(CancelReason::OutOfMemory));
+        assert_eq!(young.tripped(), None, "only the oldest first");
+        // An ended statement is not counted again.
+        assert_eq!(end_among(vec![young.clone(), old.clone()], true), 1);
+        assert_eq!(young.tripped(), Some(CancelReason::OutOfMemory));
+        assert!(CancelReason::OutOfMemory.eval_error().as_str().starts_with("out of memory: the server passed its memory limit"));
+        // A published statement is listed while it runs.
+        let session = crate::core::cancel::register_session([7, 1, 1, 1]);
+        let mine = Arc::new(StatementCancel::new(None));
+        {
+            let _published = session.session.publish(mine.clone());
+            assert!(crate::core::cancel::running_statements().iter().any(|s| Arc::ptr_eq(s, &mine)));
+        }
+        assert!(!crate::core::cancel::running_statements().iter().any(|s| Arc::ptr_eq(s, &mine)));
+    }
+}

@@ -25,7 +25,7 @@ Rules:
 
 | Profile | For | What it costs |
 |---|---|---|
-| `mission-critical` | data whose loss or corruption is unacceptable: every best effort becomes a guarantee or a loud failure | an fsync per commit; with replication, an isolated node stops taking writes; 30 s statement and 60 s idle-transaction limits; a daily backup restore |
+| `mission-critical` | data whose loss or corruption is unacceptable: every best effort becomes a guarantee or a loud failure | an fsync per commit; with replication, an isolated node stops taking writes; 30 s statement and 60 s idle-transaction limits; a daily backup restore; writes stop under 1 GiB of free disk; statements are ended past 90% of memory |
 | `high-availability` | a replicated cluster that keeps writing through the loss of a minority, every commit on a majority | a round trip to a majority per commit; the minority side of a partition stops writing; needs `--peer`s |
 | `throughput` | the most writes per second, for data that can be rebuilt | an OS crash or power loss can lose the last 200 ms of acknowledged commits (never part of one, never corruption) |
 | `analytics` | long reports and exploration | no statement deadline; a runaway query runs until cancelled |
@@ -38,7 +38,8 @@ What each sets, exactly (`--list-profiles`):
 mission-critical   --synchronous-commit on (required), --wal-truncate-damaged off (required),
                    --replication-strict on, --statement-timeout-ms 30000,
                    --idle-in-transaction-session-timeout 60000, --log-level warn,
-                   --data-checksums on, --s3-verify-hours 24
+                   --data-checksums on, --s3-verify-hours 24,
+                   --write-min-free 1GiB, --memory-limit 90%
 high-availability  --replication-mode majority (quorum of half the peers, rounded up),
                    --replication-strict on, --replication-ack-timeout-ms 2000,
                    --synchronous-commit on (required)

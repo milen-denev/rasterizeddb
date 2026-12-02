@@ -52,6 +52,8 @@ lenient by default because the default suits development and single nodes.
 | `--ops-listen 127.0.0.1:9187` | probes and metrics for the orchestrator and the pager | none until scraped; bind it to a management network |
 | `--log-level warn` | warnings reach the log (the default is `error`) | log volume |
 | `--data-checksums on` | new tables keep a CRC per row; damage on disk is found by `rdb_verify_*` and `VERIFY BACKUP` | a 16-byte logged write per row written; no in-place column updates on those tables |
+| `--write-min-free 1GiB` | the disk never fills under the log: below the floor, INSERT, UPDATE, CREATE TABLE/INDEX and ADD COLUMN fail with `53100` before writing; reads continue, and DELETE, DROP TABLE, TRUNCATE and VACUUM still run to give space back; what peers or the Raft log committed is still applied | writes stop with that much disk left; the disk is read once a second, so a burst can pass the floor by a second of writes |
+| `--memory-limit 90%` | a runaway aggregate, sort or result fails (`53200`) instead of the kernel's out-of-memory killer ending the server and every session: past the limit the longest-running client statement is ended, and a second later every one if memory has not come down | the statement chosen is the oldest, not certainly the largest; one thread reads the resident size ten times a second |
 | `--profile mission-critical` | all of the above at once, where not given explicitly (docs/profiles.md) | the sum of the above |
 
 Example:
@@ -80,6 +82,8 @@ writes.
 | replication lag | `rdb_replication_max_lag_records` | sustained growth |
 | apply failures and gaps | `rdb_replication_failures_total`, `_gaps_total` | any |
 | backup verification | `rdb_backup_verify_last_ok` = 0, `_last_timestamp_seconds` old | any failure, or none in 2 intervals |
+| disk under the write floor | `/readyz` 503, `rdb_write_floor_low` = 1, `rdb_write_floor_free_bytes`, client `53100` | at once: free space or grow the disk; writes resume within a second |
+| statements ended for memory | `rdb_memory_guard_cancels_total`, `rdb_memory_resident_bytes` near `rdb_memory_limit_bytes`, client `53200` | any: find the statement in the log and narrow it |
 | checkpoints failing | `rdb_wal_checkpoints_failed_total` | sustained growth (the log is not shrinking) |
 | a panic | server log `panic at …` | any: report it with the backtrace |
 
