@@ -1804,6 +1804,20 @@ async fn a_comma_joined_derived_table_in_an_expression() {
         rows(&c, "SELECT id FROM ed_dv, (SELECT dashboard_id, min(version) as min FROM ed_dv GROUP BY dashboard_id) AS vtd WHERE ed_dv.dashboard_id = vtd.dashboard_id AND version < vtd.min + 2 ORDER BY id").await,
         ["1", "2", "5"]
     );
+    // Prepared, with parameters: described as it runs (it sent rows with
+    // no RowDescription).
+    let got: Vec<i32> = c
+        .query(
+            "SELECT id FROM ed_dv, (SELECT dashboard_id, count(version) as count, min(version) as min FROM ed_dv GROUP BY dashboard_id) AS vtd \
+             WHERE ed_dv.dashboard_id = vtd.dashboard_id AND version < vtd.min + vtd.count - $1 ORDER BY id LIMIT $2",
+            &[&"2", &100i64],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(got, [1, 2]);
 }
 
 
@@ -1827,4 +1841,49 @@ async fn serial_sequence_read_per_row_over_a_join() {
     )
     .await;
     assert_eq!(got, ["ed_plain|code|NULL", "ed_ser|id|t"]);
+}
+
+/// Row locks over a join, as n8n sends them at every start (TypeORM's
+/// pessimistic lock with relations wraps the locked join in a DISTINCT
+/// derived table), and a bare FOR UPDATE over a join with a keyless side.
+#[tokio::test(flavor = "multi_thread")]
+async fn join_row_locks_in_a_derived_table() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "create table ed_f(id int primary key, d boolean); create table ed_g(uid int, nm text)").await;
+    rows(&c, "insert into ed_f values (1,true),(2,false),(3,true); insert into ed_g values (1,'a')").await;
+    rows(&c, "BEGIN").await;
+    assert_eq!(
+        rows(&c, "SELECT DISTINCT x.id FROM (SELECT u.id, g.nm FROM ed_f u LEFT JOIN ed_g g ON g.uid = u.id WHERE u.d = true FOR UPDATE OF u) x ORDER BY x.id LIMIT 100").await,
+        ["1", "3"]
+    );
+    // The rows are held: another session's write waits, and times out.
+    let other = connect(&server).await;
+    rows(&other, "SET lock_timeout = '200ms'").await;
+    assert!(other.simple_query("UPDATE ed_f SET d = false WHERE id = 1").await.is_err());
+    assert_eq!(other.simple_query("UPDATE ed_f SET d = true WHERE id = 2").await.is_ok(), true);
+    rows(&c, "COMMIT").await;
+    assert_eq!(rows(&c, "SELECT u.id FROM ed_f u JOIN ed_g g ON g.uid = u.id FOR UPDATE").await, ["1"]);
+}
+
+/// n8n's execution pruning: a scalar subquery in an OR branch (read through
+/// a lateral) ordering by its own select-list alias. The alias was lost
+/// ("ORDER BY term 'execution_id' is not a column").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lateral_subquery_orders_by_its_alias() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, r#"create table ed_ex(id int primary key, "deletedAt" timestamptz, "stoppedAt" timestamptz, status text)"#).await;
+    rows(&c, r#"create table ed_ann(id int primary key, "executionId" int)"#).await;
+    rows(&c, "insert into ed_ex select g, NULL, now(), 'success' from generate_series(1,12) g").await;
+    rows(&c, "insert into ed_ann values (1, 2)").await;
+    let n = c
+        .execute(
+            r#"UPDATE ed_ex SET "deletedAt" = CURRENT_TIMESTAMP(3) WHERE ("deletedAt" IS NULL AND NOT("status" IN ('new','running','waiting'))) AND "id" NOT IN (SELECT "annotation"."executionId" FROM ed_ann "annotation") AND ("stoppedAt" <= CURRENT_TIMESTAMP(3) + (-1209600000 || ' milliseconds')::interval OR "id" <= (SELECT "execution"."id" AS "execution_id" FROM ed_ex "execution" WHERE ("execution"."id" NOT IN (SELECT "annotation"."executionId" FROM ed_ann "annotation")) AND ("execution"."deletedAt" IS NULL) ORDER BY "execution_id" DESC LIMIT 1 OFFSET 8))"#,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, 3);
+    assert_eq!(rows(&c, r#"SELECT id FROM ed_ex WHERE "deletedAt" IS NOT NULL ORDER BY id"#).await, ["1", "3", "4"]);
 }

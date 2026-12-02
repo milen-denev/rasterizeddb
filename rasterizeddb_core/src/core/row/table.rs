@@ -3525,6 +3525,12 @@ impl<S: StorageIO> Table<S> {
     /// table's `_pkey` when it is the primary key, its `_<column>_key`
     /// otherwise.
     fn column_constraint_name(&self, column: &str) -> String {
+        // The key a case-insensitive primary key keeps on its companion
+        // (`__ci_v`) is the primary key's, to whoever reads the error.
+        let column = match crate::core::rql::collation::companion_of(column) {
+            Some((base, _)) if self.schema.primary_key.as_deref().is_some_and(|pk| pk.eq_ignore_ascii_case(base)) => base,
+            _ => column,
+        };
         if self.schema.primary_key.as_deref().is_some_and(|pk| pk.eq_ignore_ascii_case(column)) {
             crate::core::rql::unique_key::primary_key_of(&self.schema)
                 .map_or_else(|| crate::core::rql::unique_key::pkey_name(&self.schema.name), |key| key.name)
@@ -3538,14 +3544,31 @@ impl<S: StorageIO> Table<S> {
     /// `__ci_x`, `collation::primary_key_companion_unique`), which a client
     /// never declared; else the key's.
     fn shown_key_name(&self, key: &crate::core::rql::unique_key::UniqueKey) -> String {
-        if key.name.ends_with("_ci_key")
-            && let Some(pk) = crate::core::rql::unique_key::primary_key_of(&self.schema)
-            && crate::core::rql::unique_key::name_with_label(&format!("{}_{}", self.schema.name, pk.columns.join("_")), "_ci_key")
-                .eq_ignore_ascii_case(&key.name)
-        {
-            return pk.name;
+        if key.primary || !key.columns.iter().any(|c| crate::core::rql::collation::is_companion(c)) {
+            return key.name.clone();
         }
-        key.name.clone()
+        // Its columns, each companion read as its column.
+        let base: Vec<String> = key
+            .columns
+            .iter()
+            .map(|c| crate::core::rql::collation::companion_of(c).map_or_else(|| c.clone(), |(b, _)| b.to_string()))
+            .collect();
+        let pk: Option<(Vec<String>, String)> = crate::core::rql::unique_key::primary_key_of(&self.schema)
+            .map(|k| (k.columns.clone(), k.name))
+            .or_else(|| {
+                self.schema
+                    .primary_key
+                    .as_deref()
+                    .map(|c| (vec![c.to_string()], crate::core::rql::unique_key::pkey_name(&self.schema.name)))
+            });
+        match pk {
+            Some((columns, name))
+                if columns.len() == base.len() && columns.iter().zip(&base).all(|(a, b)| a.eq_ignore_ascii_case(b)) =>
+            {
+                name
+            }
+            _ => key.name.clone(),
+        }
     }
 
     async fn check_unique(

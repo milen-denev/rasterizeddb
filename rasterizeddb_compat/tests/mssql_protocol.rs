@@ -4021,3 +4021,55 @@ async fn tiberius_bulk_copy_probe_and_syscomments() {
     .unwrap();
     assert_eq!(r[0][1].get::<&str, _>(1), Some("N'x'"));
 }
+
+/// Round 19: LIKE on literals under the server's collation (and a CS one
+/// named on it no refusal), 5074 naming the index as declared, primary keys
+/// in sys.objects, and a case-insensitive primary key's duplicate naming
+/// the primary key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_literal_like_5074_and_pk_objects() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    let r = batch(
+        &mut c,
+        "SELECT CASE WHEN N'ABCdef' LIKE N'abc%' THEN 'y' ELSE 'n' END, \
+                CASE WHEN N'ABCdef' NOT LIKE N'abc%' THEN 'y' ELSE 'n' END, \
+                CASE WHEN N'a' < N'B' COLLATE Latin1_General_BIN2 THEN 'y' ELSE 'n' END, \
+                CASE WHEN N'abc' LIKE N'A%' COLLATE Latin1_General_CS_AS THEN 'y' ELSE 'n' END",
+    )
+    .await
+    .unwrap();
+    let got: Vec<Option<&str>> = (0..4).map(|k| r[0][0].get::<&str, _>(k)).collect();
+    assert_eq!(got, [Some("y"), Some("n"), Some("n"), Some("n")]);
+
+    batch(&mut c, "CREATE TABLE ri (id int PRIMARY KEY, v nvarchar(10)); CREATE INDEX IX_Ri_V ON ri (v)").await.unwrap();
+    match batch(&mut c, "ALTER TABLE ri ALTER COLUMN v int").await {
+        Err(tiberius::error::Error::Server(t)) => {
+            assert_eq!(t.code(), 5074, "{t:?}");
+            assert!(t.message().starts_with("The index 'IX_Ri_V' is dependent on column 'v'."), "{t:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    batch(&mut c, "CREATE TABLE fp (id nvarchar(10) NOT NULL CONSTRAINT PK_fp PRIMARY KEY); INSERT INTO fp VALUES (N'a')").await.unwrap();
+    let r = batch(&mut c, "SELECT CONCAT(name, '|', type) FROM sys.objects WHERE parent_object_id = OBJECT_ID('fp')").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("PK_fp|PK".to_string())]);
+    let e = batch(&mut c, "INSERT INTO fp VALUES (N'A')").await.expect_err("a duplicate under the collation");
+    assert!(e.to_string().contains("PRIMARY KEY constraint 'PK_fp'"), "{e}");
+}
+
+/// Hibernate's SQL Server paging without a natural order: `ORDER BY (SELECT
+/// 0)` sorts nothing (it was read as position 0, 42P10; Keycloak's role
+/// members and group delete).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_order_by_a_constant_subquery() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ED_OB (ID INT PRIMARY KEY, NAME NVARCHAR(10)); INSERT INTO ED_OB VALUES (1,'a'),(2,'b'),(3,'c')").await.unwrap();
+    let r = batch(&mut c, "SELECT ID FROM ED_OB WHERE NAME <> 'zz' ORDER BY (SELECT 0) OFFSET 0 ROWS FETCH NEXT 2 ROWS ONLY").await.unwrap();
+    assert_eq!(r[0].len(), 2);
+    let r = batch(&mut c, "SELECT COUNT(*) FROM (SELECT ID FROM ED_OB ORDER BY (SELECT 0) OFFSET 0 ROWS FETCH NEXT 99 ROWS ONLY) x").await.unwrap();
+    assert_eq!(int(&r[0]), [3]);
+    let r = batch(&mut c, "SELECT ID FROM ED_OB ORDER BY (SELECT NULL), ID DESC OFFSET 0 ROWS FETCH NEXT 2 ROWS ONLY").await.unwrap();
+    assert_eq!(int(&r[0]), [3, 2]);
+}

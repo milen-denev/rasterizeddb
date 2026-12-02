@@ -576,8 +576,50 @@ fn value_body(inner: &str) -> Result<(String, String), String> {
         return Err("subquery must return only one column".to_string());
     }
     let (expr, alias) = crate::core::rql::lexer_query::split_alias(list);
-    let label = alias.map(|a| a.trim_matches('"').to_string()).unwrap_or_else(|| crate::core::rql::join::pg_column_name(expr));
-    let body = format!("{} {} AS {VALUE} {}", &inner[..list_start], expr.trim(), &inner[from..]);
+    let label = alias.clone().map(|a| a.trim_matches('"').to_string()).unwrap_or_else(|| crate::core::rql::join::pg_column_name(expr));
+    // Its ORDER BY may name the item by its alias (n8n's pruning: `SELECT
+    // "execution"."id" AS "execution_id" … ORDER BY "execution_id" DESC`):
+    // the alias is [`VALUE`] now.
+    let mut rest = inner[from..].to_string();
+    if let Some(alias) = alias.map(|a| a.trim().to_string())
+        && let Some(order) = find_keyword(&rest, "ORDER", 0)
+    {
+        let bare = alias.trim_matches('"').to_string();
+        let tail = &rest[order..];
+        let mut replaced = String::with_capacity(tail.len());
+        let bytes = tail.as_bytes();
+        let mut i = 0;
+        while i < tail.len() {
+            if bytes[i] == b'\'' {
+                let end = crate::core::sql_scan::quoted_end(bytes, i, b'\'');
+                replaced.push_str(&tail[i..end]);
+                i = end;
+                continue;
+            }
+            let quoted = format!("\"{bare}\"");
+            let word_start = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'.');
+            if tail[i..].starts_with(&quoted) && word_start {
+                replaced.push_str(VALUE);
+                i += quoted.len();
+                continue;
+            }
+            if word_start
+                && tail[i..].len() >= bare.len()
+                && tail[i..i + bare.len()].eq_ignore_ascii_case(&bare)
+                && !alias.starts_with('"')
+                && !tail.as_bytes().get(i + bare.len()).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.')
+            {
+                replaced.push_str(VALUE);
+                i += bare.len();
+                continue;
+            }
+            let ch = tail[i..].chars().next().expect("in bounds");
+            replaced.push(ch);
+            i += ch.len_utf8();
+        }
+        rest = format!("{}{}", &rest[..order], replaced);
+    }
+    let body = format!("{} {} AS {VALUE} {}", &inner[..list_start], expr.trim(), rest);
     Ok((body, label))
 }
 

@@ -4699,6 +4699,19 @@ impl Session {
             })
         };
         let message = match n.code.as_str() {
+            // The retype of a column an index depends on (5074): the index
+            // as it was declared (recorded under `<table>__<index>`).
+            _ if n.message.contains("\" depends on column \"") && quoted.len() >= 2 => {
+                let index = quoted[0];
+                let suffix = format!("__{}", index.to_lowercase());
+                let shown = names
+                    .objects
+                    .iter()
+                    .find(|(k, _)| k.ends_with(&suffix))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_else(|| index.to_string());
+                Some(format!("The index '{shown}' is dependent on column '{}'.", quoted[1]))
+            }
             "23503" if n.message.starts_with("insert or update on table") && quoted.len() >= 3 => {
                 let (child, fk, parent) = (quoted[0], quoted[1], quoted[quoted.len() - 1]);
                 let column = foreign_key(child, fk)
@@ -4749,12 +4762,25 @@ impl Session {
                                 names.object_shown(key)
                             )
                         }
-                        Some(primary) => format!(
-                            "Violation of {} constraint '{}'. Cannot insert duplicate key in object '{}'.{values}",
-                            if primary { "PRIMARY KEY" } else { "UNIQUE KEY" },
-                            names.object_shown(key),
-                            dbo(&table)
-                        ),
+                        Some(primary) => {
+                            // A one-column primary key's declared name is
+                            // recorded under `pk_<table>`, as sys.indexes reads it.
+                            let shown = match names.objects.get(key) {
+                                Some(s) => s.clone(),
+                                None if primary => names
+                                    .objects
+                                    .get(&crate::sqlcompat::fit_name(format!("pk_{table}")))
+                                    .cloned()
+                                    .unwrap_or_else(|| names.object_shown(key)),
+                                None => names.object_shown(key),
+                            };
+                            format!(
+                                "Violation of {} constraint '{}'. Cannot insert duplicate key in object '{}'.{values}",
+                                if primary { "PRIMARY KEY" } else { "UNIQUE KEY" },
+                                shown,
+                                dbo(&table)
+                            )
+                        }
                     }
                 })
             }
