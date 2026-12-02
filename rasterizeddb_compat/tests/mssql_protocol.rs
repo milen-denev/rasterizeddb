@@ -3684,12 +3684,27 @@ async fn tiberius_a_view_over_a_cte() {
 async fn tiberius_a_case_insensitive_column_retyped_to_a_number() {
     let s = start_with(true);
     let mut c = connect(&s).await;
-    batch(&mut c, "CREATE TABLE ED_RSP (ID NVARCHAR(36) NOT NULL PRIMARY KEY, DS NVARCHAR(20), NAME NVARCHAR(20)); INSERT INTO ED_RSP VALUES ('a','0','x')").await.unwrap();
+    batch(&mut c, "CREATE TABLE ED_RSP (ID NVARCHAR(36) NOT NULL PRIMARY KEY, DS NVARCHAR(20) DEFAULT '7', NAME NVARCHAR(20)); INSERT INTO ED_RSP VALUES ('a','0','x')").await.unwrap();
+    // A value that does not convert refuses it, nothing changed.
+    batch(&mut c, "INSERT INTO ED_RSP VALUES ('z','nope','q')").await.unwrap();
     assert!(batch(&mut c, "ALTER TABLE ED_RSP ALTER COLUMN DS tinyint").await.is_err());
+    let r = batch(&mut c, "SELECT COUNT(*) FROM ED_RSP WHERE DS = 'NOPE'").await.unwrap();
+    assert_eq!(int(&r[0]), [1], "still case-insensitive");
+    batch(&mut c, "DELETE FROM ED_RSP WHERE ID = 'z'").await.unwrap();
+    // Retyped where it stands (Keycloak 21.1.0), its DEFAULT kept.
+    batch(&mut c, "ALTER TABLE ED_RSP ALTER COLUMN DS tinyint").await.unwrap();
     assert!(batch(&mut c, "ALTER TABLE ED_RSP ALTER COLUMN NAME nvarchar(20) COLLATE Latin1_General_CS_AS").await.is_err());
-    batch(&mut c, "INSERT INTO ED_RSP VALUES ('b', '5', 'y')").await.unwrap();
+    batch(&mut c, "INSERT INTO ED_RSP VALUES ('b', 5, 'y')").await.unwrap();
+    batch(&mut c, "INSERT INTO ED_RSP (ID, NAME) VALUES ('c', 'w')").await.unwrap();
     let r = batch(&mut c, "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('ED_RSP') ORDER BY column_id").await.unwrap();
     assert_eq!(texts(&r[0]), [Some("ID".to_string()), Some("DS".to_string()), Some("NAME".to_string())]);
+    let r = batch(&mut c, "SELECT CONCAT(ID, '|', DS, '|', NAME) FROM ED_RSP ORDER BY ID").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("a|0|x".to_string()), Some("b|5|y".to_string()), Some("c|7|w".to_string())]);
+    let r = batch(&mut c, "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'ED_RSP' AND COLUMN_NAME = 'DS'").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("tinyint".to_string())]);
+    // The other text column keeps its collation.
+    let r = batch(&mut c, "SELECT COUNT(*) FROM ED_RSP WHERE NAME = 'X'").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
 }
 
 /// Keycloak 25.0.0 on SQL Server: `ADD c int CONSTRAINT df DEFAULT 0 WITH
@@ -3705,6 +3720,11 @@ async fn tiberius_add_column_default_with_values() {
     batch(&mut c, "ALTER TABLE ED_OUS ADD VERSION int CONSTRAINT DF_ED_OUS_VERSION DEFAULT 0 WITH VALUES;").await.unwrap();
     batch(&mut c, "ALTER TABLE ED_OUS ADD NOVAL int CONSTRAINT DF_ED_OUS_NOVAL DEFAULT 5").await.unwrap();
     batch(&mut c, "ALTER TABLE ED_OUS ADD NN int NOT NULL DEFAULT 7").await.unwrap();
+    // WITH VALUES before NOT NULL, as Keycloak 26.8.0 writes it.
+    batch(&mut c, "ALTER TABLE ED_OUS ADD LSRC bigint CONSTRAINT DF_ED_OUS_LSRC DEFAULT 0 WITH VALUES NOT NULL").await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM ED_OUS WHERE LSRC = 0").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+    batch(&mut c, "ALTER TABLE ED_OUS DROP CONSTRAINT DF_ED_OUS_LSRC; ALTER TABLE ED_OUS DROP COLUMN LSRC").await.unwrap();
     batch(&mut c, "INSERT INTO ED_OUS (ID, DATA) VALUES ('s3','c')").await.unwrap();
     let r = batch(&mut c, "SELECT CONCAT(ID, '|', VERSION, '|', NOVAL, '|', NN) FROM ED_OUS ORDER BY ID").await.unwrap();
     assert_eq!(

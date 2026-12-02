@@ -10486,6 +10486,13 @@ fn conflict_update_refusal(
 }
 
 tokio::task_local! {
+    /// Set while a case-insensitive column retyped to a type with no
+    /// collation drops its key companion: the one DROP COLUMN of a hidden
+    /// column there is (`execute_alter_table`).
+    static DROPPING_COMPANION: ();
+}
+
+tokio::task_local! {
     /// The depth of the `UPDATE` an `ON CONFLICT DO UPDATE` runs, while it
     /// runs (`apply_conflict_update`).
     static CONFLICT_UPDATE_DEPTH: usize;
@@ -17635,22 +17642,62 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         plans.insert(at, extra);
     }
 
-    // Retyping a column with a nondeterministic collation would rebuild it
-    // without its key companion, comparing by its bytes after: refused. (A
-    // type with no collation, SQL Server's `ALTER COLUMN c tinyint`, needs
-    // the companion dropped first, which the retype does not do yet.)
+    // Retyping a column with a nondeterministic collation to a type with
+    // none (SQL Server's `ALTER COLUMN c tinyint`, Keycloak 21.1.0): every
+    // value is converted first, so a value that does not convert refuses
+    // the statement with nothing changed; then the key companion goes, and
+    // the column, a plain one now, is retyped where it stands (its position
+    // and DEFAULT kept). A key or index over the companion refuses it: it
+    // would have to move onto the column.
+    let mut retyped_ci: Option<(String, String)> = None;
     for (plan, _) in &plans {
         if let lexer_alter::AlterAction::AlterColumn { name, detail } = &plan.action
             && detail.to_ascii_uppercase().contains("TYPE")
             && !retypes_to_text(detail)
-            && database
-                .schema_view(&plan.table_name)
-                .is_some_and(|v| !crate::core::rql::collation::of(name, &v.schema().fields).is_binary())
+            && let Some(view) = database.schema_view(&plan.table_name)
+            && !crate::core::rql::collation::of(name, &view.schema().fields).is_binary()
         {
-            return ddl_error(&format!(
-                "ALTER COLUMN {name} TYPE on a column which has a case-insensitive collation, is not supported yet"
-            ));
+            let schema = view.schema();
+            let companion = crate::core::rql::collation::companion(name, &schema.fields).map(|(c, _)| c.name.clone());
+            let keyed = companion.as_ref().is_some_and(|c| {
+                schema.unique_keys.iter().any(|k| !k.is_deleted && k.columns.iter().any(|k| k.eq_ignore_ascii_case(c)))
+                    || schema.fields.iter().any(|f| !f.is_deleted && f.is_unique && f.name.eq_ignore_ascii_case(c))
+                    || schema.primary_key.as_deref().is_some_and(|pk| pk.eq_ignore_ascii_case(name) || pk.eq_ignore_ascii_case(c))
+            });
+            match companion {
+                Some(companion) if plans.len() == 1 && !keyed => {
+                    retyped_ci = Some((name.clone(), companion));
+                }
+                _ => {
+                    return ddl_error(&format!(
+                        "ALTER COLUMN {name} TYPE on a column which has a case-insensitive collation, is not supported yet"
+                    ));
+                }
+            }
         }
+    }
+    if let Some((column, companion)) = retyped_ci {
+        let (plan, _) = &plans[0];
+        let lexer_alter::AlterAction::AlterColumn { detail, .. } = &plan.action else { unreachable!() };
+        let upper = detail.to_ascii_uppercase();
+        let after_type = upper.find("TYPE").map(|t| t + 4).unwrap_or(0);
+        let using_at = crate::core::rql::join::find_keyword(&upper, "USING", after_type);
+        let ty = detail[after_type..using_at.unwrap_or(detail.len())].trim();
+        let quoted = format!("\"{}\"", column.replace('"', "\"\""));
+        let value = match using_at {
+            Some(u) => detail[u + "USING".len()..].trim().to_string(),
+            None => format!("CAST({quoted} AS {ty})"),
+        };
+        let table = format!("\"{}\"", plan.table_name.replace('"', "\"\""));
+        if let Err(e) = run_subquery(&format!("SELECT ({value}) FROM {table}"), database, tx).await {
+            return ddl_error(&e);
+        }
+        let drop = format!("ALTER TABLE {table} DROP COLUMN \"{}\"", companion.replace('"', "\"\""));
+        let dropped = DROPPING_COMPANION.scope((), Box::pin(execute_alter_table(&drop, database, tx))).await;
+        if dropped.first() != Some(&0) {
+            return dropped;
+        }
+        return Box::pin(execute_alter_table(sql, database, tx)).await;
     }
 
     // Before `IF EXISTS`: a partitioned table that could not be opened is
@@ -19695,7 +19742,13 @@ async fn execute_alter_table_action(
                 .iter()
                 .find(|f| f.name.eq_ignore_ascii_case(&name) && !f.is_deleted)
             {
-                Some(field) if !nullable::is_hidden(&name) => field.clone(),
+                Some(field)
+                    if !nullable::is_hidden(&name)
+                        || (DROPPING_COMPANION.try_with(|_| ()).is_ok()
+                            && crate::core::rql::collation::is_companion(&name)) =>
+                {
+                    field.clone()
+                }
                 _ => {
                     return if if_exists {
                         ddl_ok(0)

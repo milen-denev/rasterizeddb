@@ -6715,9 +6715,12 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlE
                 }
                 // `… DEFAULT 0 WITH VALUES`: the existing rows take the
                 // default too (without it a NULL column leaves them NULL).
-                let with_values = part.len() >= 2 && kw(&part, part.len() - 2, "WITH") && kw(&part, part.len() - 1, "VALUES");
-                if with_values {
-                    part.truncate(part.len() - 2);
+                // It belongs to the DEFAULT, and other column constraints may
+                // follow it: `DEFAULT 0 WITH VALUES NOT NULL` (Keycloak 26.8.0).
+                let at_values = (1..part.len()).find(|&i| kw(&part, i - 1, "WITH") && kw(&part, i, "VALUES"));
+                let with_values = at_values.is_some();
+                if let Some(i) = at_values {
+                    part.drain(i - 1..=i);
                 }
                 // `ADD [CONSTRAINT df] DEFAULT expr FOR column`: the
                 // column's default, its name recorded.
