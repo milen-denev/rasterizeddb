@@ -2003,7 +2003,9 @@ impl ConcurrentProcessor {
             if run_inline {
                 inline_worker = Some(Box::pin(worker));
             } else {
-                worker_handles.push(task::spawn(worker));
+                // Boxed, as the batch tasks of `process_row_pointers` are:
+                // the stage of a spawned task is moved whole several times.
+                worker_handles.push(task::spawn(Box::pin(worker)));
             }
         }
 
@@ -3427,7 +3429,11 @@ impl ConcurrentProcessor {
             // batch needs its own so the task can own it.
             let visibility_ref = visibility.clone();
 
-            let batch_handle = task::spawn(crate::core::statement_clock::inherit(async move {
+            // Boxed before it is spawned: a task's stage is as large as its
+            // future, and tokio moves the stage whole when the task is
+            // made, when it finishes and when its output is read. Inline,
+            // this 7 KB future was copied eight times a batch.
+            let batch_handle = task::spawn(Box::pin(crate::core::statement_clock::inherit(async move {
                 // Owned permit acquired in the outer loop; held until task completion.
                 let _batch_permit = batch_permit;
 
@@ -3662,7 +3668,7 @@ impl ConcurrentProcessor {
                 let elapsed_ns = batch_read_start.elapsed().as_nanos() as u64;
                 reading_time_total_clone
                     .fetch_add(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
-            }));
+            })));
 
             batch_handles.push(batch_handle);
         }

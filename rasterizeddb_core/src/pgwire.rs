@@ -8541,7 +8541,13 @@ where
                                 // drop then takes, so a ROLLBACK can still
                                 // bring it back (`block_ddl::set_aside`).
                                 if let Some(name) = created_over_pending_drop(database, root, stmt) {
-                                    if let Err(e) = crate::core::database::block_ddl::set_aside(database, root, &name).await {
+                                    // Boxed: `set_aside` renames a table,
+                                    // and its future (12 KB) held inline
+                                    // made every statement's 13 KB, in a
+                                    // block or not, which is copied whole
+                                    // each time a layer above wraps it:
+                                    // about 40 KB of copying a statement.
+                                    if let Err(e) = Box::pin(crate::core::database::block_ddl::set_aside(database, root, &name)).await {
                                         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                                     }
                                 }
@@ -10696,10 +10702,14 @@ where
         return fail_statement(state, stream, code, &message).await;
     }
     if let Some(parsed) = crate::core::rql::user_types::parse_type_statement(stmt) {
-        return type_statements::handle_type_statement(database, state, stream, parsed).await;
+        // Boxed, as each rare statement's handler below and in
+        // `execute_single_statement_inner` is: held inline, the largest of
+        // them (14 to 24 KB) set the size of every text statement's future,
+        // which is allocated and copied whole several times a statement.
+        return Box::pin(type_statements::handle_type_statement(database, state, stream, parsed)).await;
     }
     if let Some(parsed) = crate::core::rql::domains::parse_domain_statement(stmt) {
-        return type_statements::handle_domain_statement(database, state, stream, parsed).await;
+        return Box::pin(type_statements::handle_domain_statement(database, state, stream, parsed)).await;
     }
     if let Some(parsed) = crate::core::rql::functions::parse_routine_statement(stmt) {
         return routine_statements::handle_routine_statement(database, state, stream, parsed).await;
@@ -11573,13 +11583,13 @@ where
     // `SELECT rdb_index_check('t')` (docs/persistent-indexes.md §4 Audit;
     // B18): the audit's check on demand, answered above the engine.
     if let Some(name) = parse_index_check(stmt) {
-        return run_index_check(database, state, stream, name, omit_description).await;
+        return Box::pin(run_index_check(database, state, stream, name, omit_description)).await;
     }
 
     // `SELECT rdb_verify_table('t')` / `SELECT rdb_verify_database()`
     // (core/verify.rs): every value read back, indexes and filter checked.
     if let Some(target) = parse_verify(stmt) {
-        return run_verify(database, state, stream, target, omit_description).await;
+        return Box::pin(run_verify(database, state, stream, target, omit_description)).await;
     }
 
     if handle_builtin_query(state, stream, stmt, omit_description).await? {
@@ -11649,7 +11659,7 @@ where
     // is handed one database and cannot see the catalogue.
     #[cfg(feature = "pg_import")]
     if crate::core::migrate::sql::is_import_statement(stmt) {
-        return handle_import_statement(state, stream, stmt, omit_description).await;
+        return Box::pin(handle_import_statement(state, stream, stmt, omit_description)).await;
     }
 
     // `CREATE`/`DROP DATABASE` act on the catalogue rather than on the database
@@ -11688,7 +11698,7 @@ where
         match parsed {
             Err(e) => fail_statement(state, stream, "42601", &e).await?,
             Ok(statement) => {
-                handle_database_statement(state, stream, statement, omit_description).await?
+                Box::pin(handle_database_statement(state, stream, statement, omit_description)).await?
             }
         }
         return Ok(());
@@ -17418,13 +17428,19 @@ where
             tokio::task::yield_now().await;
         }
 
-        frame.clear();
+        // Rows gather in `frame` and go to the stream a batch at a time:
+        // one write a row was a `write_all` future and a pass through every
+        // layer of the stream for each, for bytes that only move to the
+        // stream's own buffer.
+        if frame.len() >= ROW_BATCH_BYTES {
+            stream.write_all(&frame).await?;
+            frame.clear();
+        }
         let span = span.map_err(invalid)?;
         // All fixed-width numbers in binary, no NULL: one permute or one
         // MOVBE a value instead of a dispatch a cell. See `fixed_rows`.
         if let Some(shape) = fixed_shape.as_ref() {
             if shape.encode(span, &mut frame) {
-                stream.write_all(&frame).await?;
                 continue;
             }
         }
@@ -17453,12 +17469,18 @@ where
         let count: i16 = columns.try_into().unwrap_or(i16::MAX);
         frame[count_at..count_at + 2].copy_from_slice(&count.to_be_bytes());
         wire_out::finish_message(&mut frame, start)?;
+    }
+    if !frame.is_empty() {
         stream.write_all(&frame).await?;
     }
 
     send_command_complete(stream, command_tag).await?;
     Ok(())
 }
+
+/// How many bytes of DataRows [`send_serialized_query_result`] gathers
+/// before it writes them to the stream.
+const ROW_BATCH_BYTES: usize = 16 * 1024;
 
 #[cfg(test)]
 mod serialized_result_tests {

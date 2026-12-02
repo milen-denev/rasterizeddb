@@ -3386,8 +3386,13 @@ async fn referenced_values_now(
         }
         let query_fetch = crate::core::rql::join::fetch_for(&predicate_fields, schema);
 
+        // Each read here and in `relation_rows_as_of` is boxed: a table
+        // read's future is 8 to 10 KB, and inline it made every foreign-key
+        // helper's 11 KB and the statement dispatch's (`execute_with_need_inner`)
+        // 33 KB, which each statement allocates and copies whole. A statement
+        // on a table with no foreign key never reaches one.
         let rows = match &relation {
-            crate::core::database::Relation::Plain(table) => table
+            crate::core::database::Relation::Plain(table) => Box::pin(table
                 .query_row_with_visibility(
                     &rewritten,
                     &all_fields,
@@ -3396,7 +3401,7 @@ async fn referenced_values_now(
                     limit,
                     None,
                     table.visibility_now_for(tx),
-                )
+                ))
                 .await
                 .map_err(|e| e.to_string())?,
             crate::core::database::Relation::Partitioned(pt) => {
@@ -3440,10 +3445,12 @@ async fn referenced_values_now(
                         }
                     }
                 };
-                source
-                    .map_err(|e| e.to_string())?
-                    .query_rows(&rewritten, &all_fields, query_fetch, requested.clone(), limit, None, tx)
-                    .await
+                Box::pin(
+                    source
+                        .map_err(|e| e.to_string())?
+                        .query_rows(&rewritten, &all_fields, query_fetch, requested.clone(), limit, None, tx),
+                )
+                .await
                     .map_err(|e| e.to_string())?
             }
         };
@@ -3555,7 +3562,7 @@ async fn relation_rows_as_of(
     tx: TxId,
 ) -> Result<Vec<crate::core::row::row::Row>, String> {
     match target {
-        crate::core::database::Relation::Plain(table) => table
+        crate::core::database::Relation::Plain(table) => Box::pin(table
             .query_row_with_visibility(
                 where_clause,
                 all_fields,
@@ -3564,15 +3571,17 @@ async fn relation_rows_as_of(
                 None,
                 None,
                 visibility.clone(),
-            )
+            ))
             .await
             .map_err(|e| e.to_string()),
         crate::core::database::Relation::Partitioned(pt) => {
-            crate::core::rql::row_source::RowSource::partitioned_with(pt.clone(), where_clause, visibility.clone())
-                .map_err(|e| e.to_string())?
-                .query_rows(where_clause, all_fields, query_row_fetch, requested, None, None, tx)
-                .await
-                .map_err(|e| e.to_string())
+            Box::pin(
+                crate::core::rql::row_source::RowSource::partitioned_with(pt.clone(), where_clause, visibility.clone())
+                    .map_err(|e| e.to_string())?
+                    .query_rows(where_clause, all_fields, query_row_fetch, requested, None, None, tx),
+            )
+            .await
+            .map_err(|e| e.to_string())
         }
     }
 }
@@ -24984,7 +24993,7 @@ async fn execute_with_need_inner(
         // which the row-level machinery below has anything to say about.
         #[cfg(feature = "s3_backup")]
         QueryPurpose::Backup(statement) => {
-            return crate::core::rql::backup_exec::execute(statement.clone()).await;
+            return Box::pin(crate::core::rql::backup_exec::execute(statement.clone())).await;
         }
         #[cfg(feature = "s3_backup")]
         QueryPurpose::BackupError(message) => {
@@ -25017,7 +25026,7 @@ async fn execute_with_need_inner(
                     }
                 };
             }
-            return match crate::replication::sql::execute(sql, &database).await {
+            return match Box::pin(crate::replication::sql::execute(sql, &database)).await {
                 Ok(lines) => {
                     info!("replication: {}", lines.join("; "));
                     crate::replication::sql::text_result(&lines)
@@ -25045,7 +25054,7 @@ async fn execute_with_need_inner(
         // Introspection, like the surfaces above: no table, no transaction, and
         // a result set describing the database rather than rows of a relation.
         QueryPurpose::Introspect(statement) => {
-            return crate::core::introspect::execute(statement, &database).await;
+            return Box::pin(crate::core::introspect::execute(statement, &database)).await;
         }
         QueryPurpose::IntrospectError(message) => {
             error!("introspection statement rejected: {}", message);
@@ -25171,7 +25180,7 @@ async fn execute_with_need_inner(
                         }
                     };
                 let created_name = create_table.table_name.clone();
-                let added = database.add_table(create_table).await;
+                let added = Box::pin(database.add_table(create_table)).await;
                 // Past its commit point a CREATE whose last sync failed has
                 // installed the table and reports the error: replication is
                 // told all the same, or the replica would lack a table every
