@@ -9679,6 +9679,47 @@ fn has_subquery(sql: &str) -> bool {
             || crate::core::rql::subquery::find_scalar_subquery(sql).is_some())
 }
 
+/// `rewritten`, a write `rql::correlated` rewrote over a derived table
+/// (`UPDATE … FROM (…) __cu WHERE …`, `DELETE … USING (…) __cw WHERE …`),
+/// with the subqueries of its join condition folded into literals: the
+/// statement's own `EXISTS` or `IN (SELECT …)`, carried over beside the key
+/// join.
+///
+/// The joined write paths (`execute_update_from`, `execute_delete_using`)
+/// fold no subquery. Handed such a condition they matched no row, so
+/// `UPDATE p SET v = (SELECT max(a) FROM c WHERE c.p = p.id) WHERE EXISTS
+/// (SELECT 1 FROM c WHERE c.p = p.id)` wrote nothing and answered
+/// `UPDATE 0`.
+///
+/// Only the condition is folded, as the condition of a write to the target
+/// alone, and put back. The whole statement cannot go through
+/// [`execute_flattened`]: the derived table keeps its own subqueries, which
+/// are its to run, so the statement dispatched again still holds one and is
+/// flattened again without end.
+async fn fold_joined_condition(rewritten: String, delete: bool, database: &Arc<Database>, tx: TxId) -> Result<String, String> {
+    let Some(at) = [") __cu WHERE ", ") __cw WHERE "].iter().find_map(|mark| rewritten.rfind(mark).map(|at| at + mark.len()))
+    else {
+        return Ok(rewritten);
+    };
+    let (head, condition) = rewritten.split_at(at);
+    if !has_subquery(condition) {
+        return Ok(rewritten);
+    }
+    let unreadable = || "a correlated subquery in the write could not be read".to_string();
+    let (verb, target_end) = if delete {
+        ("DELETE FROM", crate::core::rql::join::find_keyword(head, "USING", 0))
+    } else {
+        ("UPDATE", crate::core::rql::join::find_keyword(head, "SET", 0))
+    };
+    let target = head.get(verb.len()..target_end.ok_or_else(unreadable)?).ok_or_else(unreadable)?.trim();
+    let alone = if delete { format!("DELETE FROM {target} WHERE ") } else { format!("UPDATE {target} SET __folded = 0 WHERE ") };
+    let folded = substitute_in_subqueries(&format!("{alone}{condition}"), database, tx).await?;
+    match folded.strip_prefix(alone.as_str()) {
+        Some(condition) => Ok(format!("{head}{condition}")),
+        None => Err(unreadable()),
+    }
+}
+
 /// Folds `sql`'s subqueries into literals and runs the statement that
 /// leaves, under the same transaction and depth.
 async fn execute_flattened(sql: &str, verb: &str, database: Arc<Database>, depth: usize, tx: TxId) -> Vec<u8> {
@@ -25405,6 +25446,10 @@ async fn execute_with_need_inner(
             if let QueryPurpose::UpdateRow(sql) = &query {
                 match correlated_write_where(sql, &database, false) {
                     Some(Ok(WriteWhere::Joined(rewritten))) => {
+                        let rewritten = match Box::pin(fold_joined_condition(rewritten, false, &database, tx)).await {
+                            Ok(folded) => folded,
+                            Err(e) => return ddl_error(&e),
+                        };
                         return Box::pin(execute_update_from(&rewritten, &database, depth, tx)).await;
                     }
                     Some(Ok(WriteWhere::Plain(rewritten))) => {
@@ -25458,7 +25503,10 @@ async fn execute_with_need_inner(
                         None => return ddl_error(&format!("relation \"{target}\" does not exist")),
                     };
                     return match crate::core::rql::correlated::rewrite_update(sql, &key) {
-                        Some(Ok(rewritten)) => Box::pin(execute_update_from(&rewritten, &database, depth, tx)).await,
+                        Some(Ok(rewritten)) => match Box::pin(fold_joined_condition(rewritten, false, &database, tx)).await {
+                            Ok(folded) => Box::pin(execute_update_from(&folded, &database, depth, tx)).await,
+                            Err(e) => ddl_error(&e),
+                        },
                         Some(Err(e)) => ddl_error(&e),
                         None => ddl_error("a correlated subquery in UPDATE could not be read"),
                     };
@@ -26045,6 +26093,10 @@ async fn execute_with_need_inner(
             if let QueryPurpose::DeleteRow(sql) = &query {
                 match correlated_write_where(sql, &database, true) {
                     Some(Ok(WriteWhere::Joined(rewritten))) => {
+                        let rewritten = match Box::pin(fold_joined_condition(rewritten, true, &database, tx)).await {
+                            Ok(folded) => folded,
+                            Err(e) => return ddl_error(&e),
+                        };
                         return Box::pin(execute_delete_using(&rewritten, &database, depth, tx)).await;
                     }
                     Some(Ok(WriteWhere::Plain(rewritten))) => {
