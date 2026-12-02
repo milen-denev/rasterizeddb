@@ -870,7 +870,7 @@ struct Args {
     /// memory passes this, then every running one if it stays above, before
     /// the kernel's out-of-memory killer ends the server. `8GiB`, bytes, or
     /// `N%` of the memory this process may use; `0` is off (default off; the
-    /// mission-critical profile sets 90%). Linux only.
+    /// mission-critical profile sets 90%). Linux and Windows.
     #[arg(long = "memory-limit", value_name = "SIZE|N%")]
     memory_limit: Option<String>,
 
@@ -2344,9 +2344,9 @@ fn main() -> std::io::Result<()> {
             match rasterizeddb_core::core::memory_guard::parse_limit(limit) {
                 Some(bytes) => rasterizeddb_core::core::memory_guard::start(bytes),
                 // A share of memory this platform cannot read (a profile's
-                // 90% off Linux) leaves the guard off rather than refusing
-                // the start.
-                None if limit.trim().ends_with('%') && !cfg!(target_os = "linux") => {
+                // 90% off Linux and Windows) leaves the guard off rather
+                // than refusing the start.
+                None if limit.trim().ends_with('%') && !cfg!(any(target_os = "linux", windows)) => {
                     eprintln!("WARNING: --memory-limit {limit}: this platform does not report memory; the guard is off")
                 }
                 None => {
