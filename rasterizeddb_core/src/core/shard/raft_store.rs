@@ -250,6 +250,18 @@ impl RaftStore {
         Ok(())
     }
 
+    /// Replaces the snapshot file: a local compaction's point, written
+    /// before the log is cut ([`Self::compact`]), so a crash between the
+    /// two reopens the log as the snapshot says (`open` drops what it
+    /// covers).
+    pub fn write_snapshot(&mut self, meta: &SnapshotMeta, data: &[u8]) -> Result<(), String> {
+        let mut w = Writer::default();
+        w.snapshot_meta(meta);
+        let mut bytes = w.0;
+        bytes.extend_from_slice(data);
+        replace(&self.dir, SNAPSHOT, &bytes)
+    }
+
     /// Rewrites the log as of a snapshot at `(index, term)`, keeping
     /// `entries` (those after it): written beside, synced, renamed over.
     pub fn compact(&mut self, index: Index, term: Term, entries: &[Entry]) -> Result<(), String> {

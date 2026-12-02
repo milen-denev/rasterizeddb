@@ -107,17 +107,26 @@ pub fn readiness(catalog: &DatabaseCatalog) -> Vec<String> {
             }
         }
     }
-    // Certified replication: a halted replica, or one with no leader to
-    // order its commits, cannot take a write.
+    // A Raft group: a witness never takes writes; under certified
+    // replication a halted member, or one with no leader to order its
+    // commits, cannot; under leader mode only the serving leader can (so a
+    // health check routes writes to the primary of a primary + standby).
     #[cfg(feature = "sharding_raft")]
-    if crate::core::shard::certified::enabled()
-        && let Some((group, _)) = crate::core::shard::raft_apply::group()
-    {
+    if let Some((group, _)) = crate::core::shard::raft_apply::group() {
         let st = group.status();
-        if let Some(why) = st.halted {
-            problems.push(format!("certified replication halted: {why}"));
-        } else if st.leader.is_none() {
-            problems.push("certified replication: no Raft leader known; commits wait for an election".to_string());
+        if let Some(why) = &st.halted {
+            problems.push(format!("raft replica halted: {why}"));
+        } else if st.witness {
+            problems.push("raft witness: holds no data and takes no writes".to_string());
+        } else if crate::core::shard::certified::enabled() {
+            if st.leader.is_none() {
+                problems.push("certified replication: no Raft leader known; commits wait for an election".to_string());
+            }
+        } else if !st.serves {
+            problems.push(format!(
+                "raft follower: writes go to the leader ({})",
+                st.leader.map_or("none known yet".to_string(), |l| l.to_string())
+            ));
         }
     }
     problems
@@ -218,6 +227,28 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
     if !repl_rows.is_empty() {
         family(&mut out, "rdb_replication_max_lag_records", "gauge", "records the furthest-behind peer has yet to take");
         out.push_str(&repl_rows);
+    }
+    #[cfg(feature = "sharding_raft")]
+    if let Some((group, id)) = crate::core::shard::raft_apply::group() {
+        let st = group.status();
+        family(&mut out, "rdb_raft_leader", "gauge", "1 while this node leads its Raft group and serves");
+        let _ = writeln!(out, "rdb_raft_leader {}", st.serves as u8);
+        family(&mut out, "rdb_raft_leader_id", "gauge", "the id of the leader this node knows (0: none)");
+        let _ = writeln!(out, "rdb_raft_leader_id {}", st.leader.unwrap_or(0));
+        family(&mut out, "rdb_raft_node_id", "gauge", "this node's id in its Raft group");
+        let _ = writeln!(out, "rdb_raft_node_id {id}");
+        family(&mut out, "rdb_raft_witness", "gauge", "1 when this node is a witness (no data)");
+        let _ = writeln!(out, "rdb_raft_witness {}", st.witness as u8);
+        family(&mut out, "rdb_raft_term", "gauge", "the Raft term (rises with every election)");
+        let _ = writeln!(out, "rdb_raft_term {}", st.term);
+        family(&mut out, "rdb_raft_commit_index", "gauge", "the log index a majority holds");
+        let _ = writeln!(out, "rdb_raft_commit_index {}", st.committed);
+        family(&mut out, "rdb_raft_applied_index", "gauge", "the log index applied here");
+        let _ = writeln!(out, "rdb_raft_applied_index {}", st.applied);
+        family(&mut out, "rdb_raft_snapshot_index", "gauge", "where the log begins (its last compaction or installed snapshot)");
+        let _ = writeln!(out, "rdb_raft_snapshot_index {}", st.snapshot_index);
+        family(&mut out, "rdb_raft_halted", "gauge", "1 when this node's replica halted");
+        let _ = writeln!(out, "rdb_raft_halted {}", st.halted.is_some() as u8);
     }
     #[cfg(feature = "sharding_raft")]
     if crate::core::shard::certified::enabled() {

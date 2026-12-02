@@ -141,6 +141,14 @@ pub struct RaftNode {
     proposed_ready: Vec<ProposedState>,
     /// Leadership transfer target, and the ticks since it began.
     transferee: Option<(NodeId, u32)>,
+    /// Voters that keep the log and vote but hold no state machine: they
+    /// lead only to bring a data voter up to date, then hand over
+    /// ([`Self::set_leadership`]).
+    witnesses: std::collections::BTreeSet<NodeId>,
+    /// The voter that should lead whenever it is up and caught up.
+    preferred: Option<NodeId>,
+    /// Consecutive ticks the preferred voter has been caught up (leader only).
+    preferred_ready: u32,
     rng: u64,
 }
 
@@ -176,6 +184,9 @@ impl RaftNode {
             reads_ready: Vec::new(),
             proposed_ready: Vec::new(),
             transferee: None,
+            witnesses: std::collections::BTreeSet::new(),
+            preferred: None,
+            preferred_ready: 0,
             rng: seed | 1,
         };
         // Config entries in the restored log take effect again.
@@ -212,6 +223,42 @@ impl RaftNode {
 
     pub fn log(&self) -> &RaftLog {
         &self.log
+    }
+
+    /// Who may keep leadership. `witnesses` vote and keep the log but hold
+    /// no state machine, so they serve nothing: one that wins an election
+    /// (it may be the only voter with the newest entries, and a data voter
+    /// whose log is behind cannot win against it) brings the most advanced
+    /// data voter up to date and transfers to it, refusing proposals and
+    /// reads meanwhile. `preferred`: a leader that is not it transfers to
+    /// it once it has been caught up for three election timeouts, so
+    /// leadership goes back to it after it recovers (and not on a blip).
+    ///
+    /// Local policy, not replicated: every node must be given the same.
+    pub fn set_leadership(&mut self, witnesses: impl IntoIterator<Item = NodeId>, preferred: Option<NodeId>) {
+        self.witnesses = witnesses.into_iter().collect();
+        self.preferred = preferred.filter(|p| !self.witnesses.contains(p));
+        self.preferred_ready = 0;
+    }
+
+    /// The leader's view of how far each other member's log matches its
+    /// own (empty on any other node): what a compaction must keep.
+    pub fn followers_matched(&self) -> Vec<(NodeId, Index)> {
+        if self.role != Role::Leader {
+            return Vec::new();
+        }
+        self.progress.iter().filter(|(id, _)| **id != self.id).map(|(id, p)| (*id, p.matched)).collect()
+    }
+
+    /// Whether this node is a witness (holds no state machine).
+    pub fn is_witness(&self) -> bool {
+        self.witnesses.contains(&self.id)
+    }
+
+    /// Whether this node leads and may take proposals and serve reads: a
+    /// witness leading only to hand over may not.
+    pub fn serves(&self) -> bool {
+        self.role == Role::Leader && !self.is_witness()
     }
 
     fn rand(&mut self) -> u64 {
@@ -311,6 +358,7 @@ impl RaftNode {
         self.set_role(Role::Leader);
         self.leader = Some(self.id);
         self.transferee = None;
+        self.preferred_ready = 0;
         self.progress.clear();
         let next = self.log.last_index() + 1;
         let members: Vec<NodeId> = self.config.members().collect();
@@ -346,6 +394,9 @@ impl RaftNode {
                         self.transferee = Some((t, waited + 1));
                     }
                 }
+                if self.role == Role::Leader {
+                    self.hand_over();
+                }
             }
             Role::Learner => {}
             _ => {
@@ -353,6 +404,45 @@ impl RaftNode {
                     self.campaign(true);
                 }
             }
+        }
+    }
+
+    /// A witness leading hands over to the most advanced data voter it has
+    /// heard from; any other leader, to the preferred voter once it has
+    /// stayed caught up long enough.
+    fn hand_over(&mut self) {
+        if self.transferee.is_some() {
+            return;
+        }
+        if self.is_witness() {
+            let best = self
+                .config
+                .voters
+                .iter()
+                .filter(|v| **v != self.id && !self.witnesses.contains(v))
+                .filter_map(|v| self.progress.get(v).filter(|p| p.matched > 0).map(|p| (p.matched, *v)))
+                .max();
+            if let Some((_, to)) = best {
+                let _ = self.transfer_leader(to);
+            }
+            return;
+        }
+        let Some(p) = self.preferred.filter(|p| *p != self.id && self.config.voters.contains(p)) else {
+            self.preferred_ready = 0;
+            return;
+        };
+        // Within one append of the leader: under steady writes an exact
+        // match is momentary. The transfer itself waits for the exact one
+        // (proposals pause meanwhile, at most an election timeout).
+        let slack = self.timing.max_append as u64;
+        let caught_up = self
+            .progress
+            .get(&p)
+            .is_some_and(|pr| pr.matched > 0 && pr.matched + slack >= self.log.last_index());
+        self.preferred_ready = if caught_up { self.preferred_ready + 1 } else { 0 };
+        if self.preferred_ready >= 3 * self.timing.election.max(1) {
+            self.preferred_ready = 0;
+            let _ = self.transfer_leader(p);
         }
     }
 
@@ -775,6 +865,10 @@ impl RaftNode {
         if self.role != Role::Leader {
             return Err(ProposeError::NotLeader { leader: self.leader });
         }
+        if self.is_witness() {
+            // Handing over: the data voter it picks takes them.
+            return Err(ProposeError::Transferring);
+        }
         if self.transferee.is_some() {
             return Err(ProposeError::Transferring);
         }
@@ -839,6 +933,9 @@ impl RaftNode {
         if !self.config.voters.contains(&to) || to == self.id {
             return Err(ProposeError::BadConfig(format!("{to} is not another voter")));
         }
+        if self.witnesses.contains(&to) {
+            return Err(ProposeError::BadConfig(format!("{to} is a witness, which cannot keep leadership")));
+        }
         self.transferee = Some((to, 0));
         if self.progress.get(&to).is_some_and(|p| p.matched == self.log.last_index()) {
             let t = self.hard.term;
@@ -871,6 +968,9 @@ impl RaftNode {
 
     /// Registers a read the leader confirms with a quorum round.
     fn start_read(&mut self, ctx: u64, origin: Option<NodeId>) -> Result<(), ProposeError> {
+        if self.is_witness() {
+            return Err(ProposeError::Transferring);
+        }
         // Not until this term has committed an entry: before that the commit
         // index may be behind entries earlier leaders committed.
         if self.log.term(self.log.committed()) != Some(self.hard.term) {

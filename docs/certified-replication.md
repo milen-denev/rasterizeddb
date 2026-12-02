@@ -172,6 +172,72 @@ There are gaps, as PostgreSQL allows, and no two nodes collide.
   behind for good. The leader now rewinds to the follower's match on such a
   reply (`raft_sim_a_restarted_follower_catches_up_while_idle`).
 
+## 7c. Snapshots, log compaction, witnesses and a preferred leader
+
+These apply to both modes (`leader` and `certified`).
+
+**Log compaction.** Every `--raft-log-keep` entries (default 50,000), once
+the log holds twice that many, it is cut through a *checkpoint*:
+- an index the data is synced through (every database's outcomes and
+  data);
+- every own commit at or below that index has landed;
+- in certified mode, the certification window as of that index, kept in
+  the Raft snapshot file so a restart resumes it;
+- on the leader, at or before every follower's match, unless a follower is
+  more than ten times the keep behind (it will take a snapshot).
+
+`--raft-log-keep 0` never cuts the log.
+
+**In-band snapshots.** A follower the log no longer covers gets one from
+the leader:
+1. The leader copies every database live (the branch copy: files, then the
+   log replayed over them, one consistent copy per database) under
+   `<location>/raft/snapshots/<id>/`.
+2. It sends a descriptor in the Raft `Snapshot` message: the id, its root,
+   the machine's point, and each file with its length and SHA-256.
+3. The follower fetches the files over the group's own mTLS link, in 4 MiB
+   chunks, verifying each and resuming a file it already holds whole. Only
+   then does Raft see the message.
+4. The install is a synced record, then a restart in place (`exec`, same
+   process id; elsewhere an exit for the supervisor).
+5. At the next start, before anything reads the directory, the old data
+   moves aside and the copy moves in, two phases each redone after a crash.
+   The node keeps its own `raft/` directory and `rasterizeddb.conf`.
+
+A copy may hold entries past its index, and replay sorts them out exactly
+once:
+- an apply's entries by `__rdb_shard_applied`, which the copy holds;
+- the leader's own commits by their transaction's outcome in the copy, for
+  ids below the first id the node issued after the install (recorded per
+  database in `raft/installed`).
+
+A customer-controlled (TDE) database cannot be copied this way, so that
+replica is relocated from a backup. A witness never builds one: a data
+node must lead.
+
+**Witnesses** (`--raft-witness ID`, repeatable, the same on every member).
+A witness votes and keeps the log, holds no data and refuses every
+session. It breaks the tie between two data nodes from a third place.
+
+A witness can win an election. After a data node dies, it may be the only
+voter with the newest entries, and a data node whose log is behind cannot
+win against it. It then brings the most advanced data node up to date and
+transfers leadership to it, refusing proposals and reads meanwhile.
+
+Data members must be a majority.
+
+**Preferred leader** (`--raft-preferred-leader ID`). A leader that is not
+the preferred member hands leadership back to it once it has stayed within
+one append of the log for three election timeouts (about 3 s). This is the
+primary of a primary + standby pair.
+
+**Serving and probes.** In leader mode, `/readyz` answers 200 on the leader
+only (a witness never), so a DNS or load-balancer health check finds the
+node that takes writes. `/metrics` reports `rdb_raft_leader`,
+`rdb_raft_leader_id`, `rdb_raft_node_id`, `rdb_raft_witness`,
+`rdb_raft_term`, `rdb_raft_commit_index`, `rdb_raft_applied_index`,
+`rdb_raft_snapshot_index` and `rdb_raft_halted`.
+
 ## 8. Configuration
 
 ```
@@ -187,6 +253,18 @@ rasterizeddb_core --location /data --raft-mode certified \
 - `--raft-fsync on|off` (default on): off skips the log's sync before a
   node acknowledges an entry (etcd's `--unsafe-no-fsync`). A commit is then
   lost only when a majority of the nodes lose power at once.
+- `--raft-log-keep N` (default 50000; 0 never cuts the log), `--raft-witness
+  ID`, `--raft-preferred-leader ID`: §7c.
+
+A primary + standby + witness across three places (leader mode):
+
+```
+# Frankfurt (primary), London (standby), Gravelines (witness): same flags
+# on each, its own --raft-id and --raft-listen.
+--role shard --cluster-map map --shard-id 0 \
+--raft-id 1 --raft-listen fra:7100 --raft-peer 2=lon:7100 --raft-peer 3=gra:7100 \
+--raft-witness 3 --raft-preferred-leader 1 --ops-listen 0.0.0.0:9187
+```
 
 Measured on one host (three nodes, random single-row updates, pgbench,
 `tools/certified/bench.py`):
@@ -229,10 +307,20 @@ Tests:
   - parent-child: no orphan;
   - serial: concurrent SERIAL inserts with no collision;
   - restart: a node restarts and catches up, and each node in turn is
-    killed while writes go on.
+    killed while writes go on;
+  - leader mode: leader-replicates, leader-failover;
+  - witness-failover: primary + standby + witness, failover in about 2 s
+    and handback in about 3.5 s, `/readyz` on the serving leader only;
+  - leader-snapshot and certified-snapshot: a follower down while the log
+    is cut far past it catches up from the leader's snapshot.
+- the Raft simulation for witnesses and a preferred leader, including a
+  witness handing over to a data node that was behind.
 
 ## 10. Not done yet
 
-- In-band snapshots: a replica too far behind is reseeded from a backup.
+- A witness cannot send a snapshot. A data node far behind waits for the
+  other data node to lead.
+- Snapshot copies of databases with storage locations outside the data
+  directory point those at the follower's same paths.
 - `ALTER SEQUENCE` on one node rewrites the sequence row everywhere, and a
   restart then loads that node's reservation.

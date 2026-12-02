@@ -330,6 +330,9 @@ pub struct TransactionManager {
     /// snapshot it reads with (docs/certified-replication.md §4). Empty
     /// unless certified mode is on.
     cert_points: parking_lot::Mutex<std::collections::HashMap<TxId, u64>>,
+    /// The first id this run could issue: every id below it was the
+    /// previous runs' (or, after a Raft snapshot's install, the copy's).
+    opened_at: TxId,
     /// Read without the lock by callers that only need a bound, e.g. deciding
     /// whether a version predates every possible snapshot.
     ///
@@ -748,6 +751,7 @@ impl TransactionManager {
 
         TransactionManager {
             cert_points: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            opened_at: next_id,
             inner: RwLock::new(Inner {
                 next_id,
                 running,
@@ -1637,6 +1641,11 @@ impl TransactionManager {
     }
 
     /// Certified replication: the index `tx` began at ([`Self::cert_points`]).
+    /// The first id this run could issue (`opened_at`).
+    pub fn opened_at(&self) -> TxId {
+        self.opened_at
+    }
+
     pub fn cert_point(&self, tx: TxId) -> Option<u64> {
         let points = self.cert_points.lock();
         if points.is_empty() {

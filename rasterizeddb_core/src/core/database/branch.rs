@@ -602,6 +602,20 @@ pub(super) async fn copy_live(
     Ok((lsns.first().copied().unwrap_or(0), stats))
 }
 
+/// A live, consistent copy of the database at `source` into `dest`, for a
+/// Raft snapshot (`core::shard::raft_snapshot`): the branch copy, its
+/// storage still naming `source` (the replica points it at its own
+/// directory with [`repoint_copy`]).
+pub(crate) async fn copy_for_snapshot(source: &Path, dest: &Path) -> io::Result<u64> {
+    copy_live(source, dest, source, 1).await.map(|(lsn, _)| lsn)
+}
+
+/// Points the storage of the copy in `dir`, made of the database at
+/// `from`, at `to`, where it is about to live.
+pub(crate) fn repoint_copy(dir: &Path, to: &Path, from: &Path) -> io::Result<()> {
+    repoint(dir, to, from, &[])
+}
+
 /// Refuses a database holding something a branch cannot copy: the partitions
 /// of a partitioned table placed on a key/value store (which a backup does
 /// not copy either, `backup::cold`). And says what a branch holds

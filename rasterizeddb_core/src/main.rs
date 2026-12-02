@@ -1550,6 +1550,46 @@ fn socket_permissions(args: &Args) -> (u32, Option<u32>) {
 /// every setting the profiles name that no flag or saved setting gave,
 /// refuses a combination that disagrees and an explicit flag that contradicts
 /// a required setting, and says what it did.
+/// What a mission-critical deployment is missing that no setting can give
+/// it: the profile promises no silent loss, and these break that promise
+/// whatever the flags. Warnings, not refusals (a test or a first install
+/// may run this way on purpose); nothing here costs anything at run time.
+fn profile_advisories(args: &Args) -> Vec<String> {
+    let mission_critical = args.mission_critical
+        || args.profile.as_deref().is_some_and(|p| p.split(',').any(|n| n.trim().eq_ignore_ascii_case("mission-critical")));
+    if !mission_critical {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let raft = args.shard.raft_id.is_some();
+    if !raft && !args.replication && args.peer.is_empty() {
+        out.push(
+            "this node replicates to no one (no --raft-id, --replication or --peer): losing its disk or machine \
+             loses every commit since the last backup"
+                .to_string(),
+        );
+    }
+    if args.pg_auth.eq_ignore_ascii_case("trust") {
+        out.push("--pg-auth trust: anyone who reaches the port is any user".to_string());
+    }
+    if !matches!(args.pg_tls, PgTlsMode::Require) {
+        out.push("--pg-tls is not require: clients may connect without encryption".to_string());
+    }
+    #[cfg(feature = "s3_backup")]
+    if args.backup.bucket.is_none() {
+        out.push("no backup target (--s3-bucket): nothing to restore from if every replica is lost".to_string());
+    }
+    #[cfg(not(feature = "s3_backup"))]
+    out.push("this build has no backups (s3_backup): nothing to restore from if every replica is lost".to_string());
+    if raft && args.shard.raft_log_keep == 0 {
+        out.push(
+            "--raft-log-keep 0: the Raft log is never cut, grows without bound, and a rebuilt member replays it whole"
+                .to_string(),
+        );
+    }
+    out
+}
+
 fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
     use rasterizeddb_core::profiles;
     let mut names: Vec<String> = args
@@ -1711,6 +1751,22 @@ fn main() -> std::io::Result<()> {
         }
         return Ok(());
     }
+    // A Raft snapshot fetched before the last restart: swapped in now,
+    // before anything reads the data directory (saved settings, the shard
+    // marker, the catalogue).
+    #[cfg(feature = "sharding_raft")]
+    if args.shard.raft_id.is_some()
+        && let Some(root) = args.location.as_deref()
+    {
+        match rasterizeddb_core::core::shard::raft_snapshot::finish_install(std::path::Path::new(root)) {
+            Ok(true) => println!("Installed the raft snapshot fetched before the restart"),
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("installing the fetched raft snapshot: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     #[cfg(any(feature = "mysql_wire", feature = "mssql_wire"))]
     if let Some(gateway) = args.frontend_upstream.clone()
         && let Err(e) = rasterizeddb_core::pgwire::set_frontend_upstream(gateway)
@@ -1729,7 +1785,12 @@ fn main() -> std::io::Result<()> {
     let stored_settings = apply_saved_settings(&mut args);
     // After the saved settings and the flags, so it fills only what neither set.
     match apply_profile(&mut args) {
-        Ok(Some(summary)) => println!("{summary}"),
+        Ok(Some(summary)) => {
+            println!("{summary}");
+            for warning in profile_advisories(&args) {
+                eprintln!("WARNING (mission-critical): {warning}");
+            }
+        }
         Ok(None) => {}
         Err(e) => {
             eprintln!("{e}");
@@ -2312,6 +2373,45 @@ fn main() -> std::io::Result<()> {
                         std::process::exit(2);
                     }
                 };
+                let peer_ids: Vec<u64> = net.peers.keys().copied().collect();
+                let leadership = match args.shard.raft_leadership(id, &peer_ids) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                };
+                let witness = leadership.witnesses.contains(&id);
+                // A snapshot installed before this start: each database's
+                // first transaction id from now on, before any is issued.
+                if let Some(root) = args.location.as_deref()
+                    && let Err(e) = rasterizeddb_core::core::shard::raft_snapshot::record_horizons(std::path::Path::new(root), &catalog)
+                {
+                    eprintln!("the raft snapshot just installed: {e}");
+                    std::process::exit(2);
+                }
+                let machine: Box<dyn raft_group::StateMachine> = if witness {
+                    println!("Raft witness {id}: votes and keeps the log, holds no data and serves no sessions");
+                    Box::new(raft_apply::WitnessMachine::default())
+                } else {
+                    match raft_apply::ShardMachine::new(catalog.clone(), id, args.shard.raft_log_keep) {
+                        Ok(m) => Box::new(m),
+                        Err(e) => {
+                            eprintln!("the raft state machine: {e}");
+                            std::process::exit(2);
+                        }
+                    }
+                };
+                let transport = raft_net::RastcpTransport::new(net.clone());
+                let ask: rasterizeddb_core::core::shard::raft_snapshot::ChunkFetcher = {
+                    let transport = transport.clone();
+                    std::sync::Arc::new(move |to, bytes| {
+                        let transport = transport.clone();
+                        Box::pin(async move { transport.request(to, bytes).await })
+                    })
+                };
+                let snapshots: std::sync::Arc<dyn raft_group::Snapshots> =
+                    std::sync::Arc::new(rasterizeddb_core::core::shard::raft_snapshot::NodeSnapshots { catalog: catalog.clone(), node: id, ask });
                 let voters = std::iter::once(id).chain(net.peers.keys().copied());
                 let group = raft_group::Group::start(
                     id,
@@ -2319,8 +2419,9 @@ fn main() -> std::io::Result<()> {
                     restored,
                     rasterizeddb_raft::Config::new(voters),
                     rasterizeddb_raft::Timing::default(),
-                    Box::new(raft_apply::ShardMachine::new(catalog.clone(), id)),
-                    std::sync::Arc::new(raft_net::Sender(raft_net::RastcpTransport::new(net.clone()))),
+                    machine,
+                    std::sync::Arc::new(raft_net::Sender(transport)),
+                    raft_group::Options { leadership, log_keep: args.shard.raft_log_keep, snapshots: Some(snapshots) },
                 );
                 raft_apply::install(group.clone(), id, catalog.clone());
                 // Certified multi-primary: every member takes writes, and
@@ -3171,5 +3272,29 @@ mod args_tests {
         #[cfg(feature = "pg_import")]
         assert_eq!(parse(&["--pg-import-json", "text"]).unwrap().pg_import.json, "text");
         <Args as clap::CommandFactory>::command().debug_assert();
+    }
+
+    /// Mission-critical on one unprotected node says what it is missing;
+    /// a replicated, authenticated, encrypted, backed-up one says nothing;
+    /// without the profile nothing is said at all.
+    #[test]
+    fn mission_critical_names_what_no_setting_can_give() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["rasterizeddb_core", "--location", "/tmp/x"];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv).unwrap()
+        };
+        let bare = super::profile_advisories(&parse(&["--mission-critical", "--pg-auth", "trust"]));
+        assert!(bare.iter().any(|w| w.contains("replicates to no one")), "{bare:?}");
+        assert!(bare.iter().any(|w| w.contains("trust")), "{bare:?}");
+        assert!(super::profile_advisories(&parse(&["--pg-auth", "trust"])).is_empty());
+        #[cfg(feature = "s3_backup")]
+        {
+            let good = parse(&[
+                "--profile", "mission-critical", "--pg-auth", "scram-sha-256", "--peer", "10.0.0.2:7000", "--replication",
+                "--s3-bucket", "b",
+            ]);
+            assert_eq!(super::profile_advisories(&good), Vec::<String>::new());
+        }
     }
 }

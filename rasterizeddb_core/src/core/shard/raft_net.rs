@@ -57,6 +57,22 @@ impl RastcpTransport {
     }
 }
 
+impl RastcpTransport {
+    /// One request to `to` and its answer (a snapshot chunk), bounded.
+    pub async fn request(self: &Arc<Self>, to: NodeId, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let c = self.client(to).await?;
+            c.send(&bytes).await.map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap_or_else(|_| Err("timed out".to_string()));
+        if answer.is_err() {
+            self.clients.lock().unwrap().remove(&to);
+        }
+        answer
+    }
+}
+
 /// How long one message may take to reach a peer.
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -99,6 +115,10 @@ pub async fn serve(net: RaftNet, group: Group) -> std::io::Result<()> {
     log::info!("raft listening on {}:{}", net.listen_addr, net.listen_port);
     server
         .run_with_context(group, |group: Group, data: Vec<u8>| async move {
+            // A peer fetching a snapshot this node built.
+            if data.starts_with(super::raft_snapshot::CHUNK_MAGIC) {
+                return tokio::task::spawn_blocking(move || super::raft_snapshot::serve_chunk(&data)).await.unwrap_or_default();
+            }
             match decode_message(&data) {
                 Ok(m) => group.deliver(m).await,
                 Err(e) => log::warn!("raft: a peer sent an unreadable message: {e}"),

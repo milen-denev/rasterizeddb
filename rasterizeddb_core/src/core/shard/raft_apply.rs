@@ -34,7 +34,11 @@ const APPLIED_TABLE: &str = "__rdb_shard_applied";
 
 /// `(origin node, database, origin transaction)` of the leader's commits
 /// waiting for their entry.
-static ORIGINS: std::sync::LazyLock<DashSet<(u64, String, u64)>> = std::sync::LazyLock::new(DashSet::new);
+/// `Some(index)` once the apply let the entry through: from then on the
+/// entry is committed and the transaction must commit, whatever its
+/// proposal reports.
+static ORIGINS: std::sync::LazyLock<dashmap::DashMap<(u64, String, u64), Option<Index>>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
 /// Apply transactions, whose writes capture must not record.
 static APPLYING: std::sync::LazyLock<DashSet<(u64, TxId)>> = std::sync::LazyLock::new(DashSet::new);
 
@@ -63,7 +67,11 @@ pub fn serving() -> Result<(), String> {
     };
     // Certified multi-primary: every member serves (its own halt aside).
     if super::certified::enabled() {
-        return match group.status().halted {
+        let s = group.status();
+        if s.witness {
+            return Err(witness_refusal(s.leader));
+        }
+        return match s.halted {
             Some(why) => Err(format!("57P03: this replica halted: {why}")),
             None => Ok(()),
         };
@@ -72,12 +80,56 @@ pub fn serving() -> Result<(), String> {
     if let Some(why) = s.halted {
         return Err(format!("57P03: this shard replica halted: {why}"));
     }
+    if s.witness {
+        return Err(witness_refusal(s.leader));
+    }
     match s.role {
-        Some(rasterizeddb_raft::Role::Leader) => Ok(()),
+        Some(rasterizeddb_raft::Role::Leader) if s.serves => Ok(()),
         _ => Err(format!(
             "57P03: this shard replica is a follower of its Raft group (leader: {}); connect to the leader",
             s.leader.map_or("unknown".to_string(), |l| l.to_string())
         )),
+    }
+}
+
+fn witness_refusal(leader: Option<u64>) -> String {
+    format!(
+        "57P03: this node is a witness of its Raft group: it votes and keeps the log but holds no data \
+         (leader: {}); connect to a data node",
+        leader.map_or("unknown".to_string(), |l| l.to_string())
+    )
+}
+
+/// A witness's state machine: nothing to apply, nothing to snapshot. The
+/// leader sends a witness that fell behind its position only.
+#[derive(Default)]
+pub struct WitnessMachine {
+    last_index: Index,
+}
+
+impl StateMachine for WitnessMachine {
+    fn apply(&mut self, index: Index, _command: &[u8]) -> Result<(), String> {
+        self.last_index = index;
+        Ok(())
+    }
+
+    fn point(&mut self) -> (Index, Vec<u8>) {
+        (self.last_index, Vec::new())
+    }
+
+    fn checkpoint(&mut self, at_most: Index) -> Option<(Index, Vec<u8>)> {
+        let at = self.last_index.min(at_most);
+        (at > 0).then(|| (at, Vec::new()))
+    }
+
+    fn restore(&mut self, meta: &SnapshotMeta, _data: &[u8]) -> Result<(), String> {
+        self.last_index = meta.index;
+        Ok(())
+    }
+
+    fn resume(&mut self, meta: &SnapshotMeta, _data: &[u8]) -> Result<(), String> {
+        self.last_index = meta.index;
+        Ok(())
     }
 }
 
@@ -95,6 +147,9 @@ pub fn admits_session() -> Result<(), String> {
     let s = group.status();
     if let Some(why) = s.halted {
         return Err(format!("57P03: this shard replica halted: {why}"));
+    }
+    if s.witness {
+        return Err(witness_refusal(s.leader));
     }
     match (s.role, s.leader) {
         (Some(rasterizeddb_raft::Role::Leader), _) => Ok(()),
@@ -121,7 +176,7 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
         return Ok(());
     }
     let s = group.status();
-    if s.role == Some(rasterizeddb_raft::Role::Leader) {
+    if s.serves {
         return Ok(());
     }
     let head = stmt.trim_start().split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("").to_ascii_uppercase();
@@ -153,21 +208,26 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
 /// apply). An `Err` means the caller aborts: the write is not visible
 /// anywhere unless a later leader commits the entry, in which case every
 /// replica writes its images then.
-pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -> std::io::Result<()> {
+pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -> std::io::Result<Option<Index>> {
     let Some((group, node, catalog)) = RAFT.get() else {
-        return Ok(());
+        return Ok(None);
     };
     let ops = capture::take_family(database.id, members);
     if ops.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let command = Command { origin_node: *node, origin_tx: tx, database: database.name.clone(), ops, cert: None };
     register_origin(*node, &database.name, tx);
     let proposed = run_block(group.propose(capture::encode(&command)));
-    let index = match proposed {
-        Ok(i) => i,
-        Err(e) => {
-            unregister_origin(*node, &database.name, tx);
+    // Applied here means committed by a quorum: the apply claimed the
+    // origin, and this commit goes ahead even if the answer that came back
+    // is a step-down's `Lost` (it raced the apply). Rolled back, the rows
+    // would be on every follower and missing here.
+    let claimed = ORIGINS.remove(&(*node, database.name.clone(), tx)).and_then(|(_, at)| at);
+    let index = match (proposed, claimed) {
+        (Ok(i), _) => i,
+        (Err(_), Some(i)) => i,
+        (Err(e), None) => {
             return Err(std::io::Error::other(match e {
                 super::raft_group::GroupError::NotLeader { leader } => {
                     format!("57P03: this shard replica is not its group's leader (leader: {leader:?}); retry on the leader")
@@ -180,8 +240,26 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
     // progress (its own CREATE TABLE holding the schema lock, among others)
     // waited for that commit for ever. A restart tells this replica's own
     // entries apart by their transaction's outcome (`apply_command`).
-    let _ = (catalog, index);
-    Ok(())
+    let _ = catalog;
+    Ok(Some(index))
+}
+
+/// This node's own entries the apply let through (their transaction holds
+/// the rows) whose local commit has not finished yet. A snapshot or a log
+/// compaction through such an index would claim rows the data does not
+/// hold yet ([`settled_through`]).
+static UNSETTLED: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<Index>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeSet::new()));
+
+/// The commit of this node's own entry `index` finished.
+pub fn own_settled(index: Index) {
+    UNSETTLED.lock().unwrap().remove(&index);
+}
+
+/// Whether every own entry at or below `index` has committed here (leader
+/// mode and certified mode both).
+pub fn settled_through(index: Index) -> bool {
+    UNSETTLED.lock().unwrap().range(..=index).next().is_none() && !super::certified::pending_own(index + 1)
 }
 
 /// The catalogue the group was installed with.
@@ -191,7 +269,7 @@ pub fn catalog() -> Option<&'static Arc<DatabaseCatalog>> {
 
 /// The leader registers its committing transaction before proposing.
 pub fn register_origin(node: u64, database: &str, tx: u64) {
-    ORIGINS.insert((node, database.to_string(), tx));
+    ORIGINS.insert((node, database.to_string(), tx), None);
 }
 
 pub fn unregister_origin(node: u64, database: &str, tx: u64) {
@@ -211,11 +289,44 @@ pub struct ShardMachine {
     /// Certified replication's window (docs/certified-replication.md §4),
     /// fed every certified entry in log order, replayed ones included.
     certifier: super::certify::Certifier,
+    /// The data directory's root (snapshots are installed under it).
+    root: std::path::PathBuf,
+    /// The last command index applied.
+    last_index: Index,
+    /// Certified replication: the window as of recent indexes, for a log
+    /// compaction to stand on (every `checkpoint_every` entries).
+    checkpoints: std::collections::VecDeque<(Index, Vec<u8>)>,
+    checkpoint_every: u64,
+    /// The last snapshot installed here, if any: whose copy the data is,
+    /// and below which transaction ids its outcomes are that copy's.
+    installed: Option<super::raft_snapshot::Installed>,
 }
 
 impl ShardMachine {
-    pub fn new(catalog: Arc<DatabaseCatalog>, node: u64) -> ShardMachine {
-        ShardMachine { catalog, node, applied: HashMap::new(), certifier: super::certify::Certifier::new() }
+    /// `log_keep`: the group's `--raft-log-keep` (checkpoints are taken a
+    /// quarter of it apart).
+    pub fn new(catalog: Arc<DatabaseCatalog>, node: u64, log_keep: u64) -> Result<ShardMachine, String> {
+        let root = catalog
+            .directory_of(catalog.default_name())
+            .ok_or("a raft group needs a catalogue on disk")?;
+        let installed = super::raft_snapshot::Installed::load(&root)?;
+        Ok(ShardMachine {
+            catalog,
+            node,
+            applied: HashMap::new(),
+            certifier: super::certify::Certifier::new(),
+            root,
+            last_index: 0,
+            checkpoints: std::collections::VecDeque::new(),
+            checkpoint_every: (log_keep / 4).max(1),
+            installed,
+        })
+    }
+
+    /// The machine's point: empty outside certified replication, else the
+    /// window.
+    fn point_bytes(&self) -> Vec<u8> {
+        if super::certified::enabled() { self.certifier.encode() } else { Vec::new() }
     }
 }
 
@@ -377,7 +488,13 @@ impl ShardMachine {
             foreign_keys = Some(cert.keys.clone());
         }
         // The leader's own, still waiting: its transaction commits the rows.
-        if c.cert.is_none() && ORIGINS.remove(&(c.origin_node, c.database.clone(), c.origin_tx)).is_some() && c.origin_node == self.node {
+        if c.cert.is_none()
+            && c.origin_node == self.node
+            && let Some(mut slot) = ORIGINS.get_mut(&(c.origin_node, c.database.clone(), c.origin_tx))
+            && slot.is_none()
+        {
+            *slot = Some(index);
+            UNSETTLED.lock().unwrap().insert(index);
             return Ok(());
         }
         let guard = self.catalog.connect(&c.database).ok_or_else(|| format!("database {} does not exist here", c.database))?;
@@ -401,10 +518,24 @@ impl ShardMachine {
         // This node's own entry, met again after a restart (or after its
         // commit path gave up): its rows are here if its transaction
         // committed, and are written now if it did not.
-        if c.origin_node == self.node
-            && db.transactions.outcome(c.origin_tx) == crate::core::mvcc::TxOutcome::Committed
+        // After a snapshot's install, transaction ids below the database's
+        // horizon are the snapshot source's, and their outcomes are the
+        // copy's: one of the source's own entries is in the copy exactly
+        // when its transaction committed there; this node's own from before
+        // the install are not decided by those outcomes at all.
+        let horizon = self.installed.as_ref().and_then(|i| i.horizons.get(&c.database).copied());
+        let committed = || db.transactions.outcome(c.origin_tx) == crate::core::mvcc::TxOutcome::Committed;
+        if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) && committed() {
+            log::debug!("raft apply: entry {index} is this node's own transaction {}, committed here already", c.origin_tx);
+            return Ok(());
+        }
+        if let Some(i) = &self.installed
+            && i.source == c.origin_node
+            && i.source != self.node
+            && horizon.is_some_and(|h| c.origin_tx < h)
+            && committed()
         {
-            log::debug!("certified: entry {index} is this node's own transaction {}, committed here already", c.origin_tx);
+            log::debug!("raft apply: entry {index} is node {}'s transaction {}, in the snapshot installed here", i.source, c.origin_tx);
             return Ok(());
         }
         if let Some(keys) = &foreign_keys {
@@ -436,7 +567,10 @@ impl ShardMachine {
         // conflict with a local transaction (one dooming did not find, or
         // one that wrote since) dooms again and retries, rather than halting
         // the replica.
-        let attempts = if foreign_keys.is_some() { 2000 } else { 1 };
+        // Leader mode: the only local writer an entry can meet is this
+        // node's own transaction whose proposal came back unknown, being
+        // rolled back as the entry applies: worth waiting out, briefly.
+        let attempts = if foreign_keys.is_some() { 2000 } else { 500 };
         let mut attempt = 0;
         let (tx, owner) = loop {
             attempt += 1;
@@ -499,7 +633,8 @@ impl ShardMachine {
                 || e.contains("could not serialize")
                 || e.contains("40001")
                 || e.contains("40P01")
-                || (foreign_keys.is_some() && (e.contains("duplicate key") || e.contains("being written by another transaction")));
+                || e.contains("duplicate key")
+                || e.contains("being written by another transaction");
             if !retryable || attempt >= attempts {
                 return Err(format!("entry {index} of {}: {e}", c.database));
             }
@@ -545,17 +680,49 @@ impl StateMachine for ShardMachine {
         if certified {
             super::certified::set_applied(index);
         }
+        self.last_index = index;
+        if certified && self.checkpoints.back().is_none_or(|(at, _)| index >= at + self.checkpoint_every) {
+            self.checkpoints.push_back((index, self.certifier.encode()));
+            while self.checkpoints.len() > 8 {
+                self.checkpoints.pop_front();
+            }
+        }
         Ok(())
     }
 
-    fn snapshot(&mut self) -> Result<Vec<u8>, String> {
-        // A follower too far behind is relocated through the backup
-        // snapshot routine (the plan's learner relocation), not shipped a
-        // snapshot in-band.
-        Err("in-band snapshots are not supported: relocate the replica from a backup snapshot".to_string())
+    fn point(&mut self) -> (Index, Vec<u8>) {
+        (self.last_index, self.point_bytes())
     }
 
-    fn restore(&mut self, _meta: &SnapshotMeta, _data: &[u8]) -> Result<(), String> {
-        Err("in-band snapshots are not supported: relocate the replica from a backup snapshot".to_string())
+    fn checkpoint(&mut self, at_most: Index) -> Option<(Index, Vec<u8>)> {
+        if !super::certified::enabled() {
+            // No point to keep: any applied index will do.
+            let at = self.last_index.min(at_most);
+            return (at > 0).then(|| (at, Vec::new()));
+        }
+        self.checkpoints.iter().rev().find(|(at, _)| *at <= at_most).cloned()
+    }
+
+    fn restore(&mut self, meta: &SnapshotMeta, data: &[u8]) -> Result<(), String> {
+        // Fetched whole already: recorded for the start that follows,
+        // where it replaces the data (`raft_snapshot::finish_install`).
+        super::raft_snapshot::record_install(&self.root, meta.index, data)
+    }
+
+    fn resume(&mut self, meta: &SnapshotMeta, data: &[u8]) -> Result<(), String> {
+        self.last_index = meta.index;
+        let point = super::raft_snapshot::SnapData::decode(data)?.map(|d| d.point().to_vec()).unwrap_or_default();
+        if super::certified::enabled() {
+            if point.is_empty() {
+                return Err(format!(
+                    "the log begins after index {}, and no certification window was kept there",
+                    meta.index
+                ));
+            }
+            self.certifier = super::certify::Certifier::decode(&point)?;
+            super::certified::set_applied(meta.index);
+            self.checkpoints.push_back((meta.index, point));
+        }
+        Ok(())
     }
 }

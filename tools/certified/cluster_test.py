@@ -24,6 +24,22 @@ Scenarios (one cluster per scenario, every server killed when it ends):
                  and restarted every few seconds: every acknowledged insert
                  is on every node exactly once, and the nodes agree.
 
+Leader mode (a shard's Raft group, only the leader serving):
+
+  leader-replicates  writes on the leader reach every replica; followers
+                 refuse writes and serve linearizable reads.
+  leader-failover  the leader is killed, another takes over; a full restart
+                 applies nothing twice.
+  witness-failover  primary + standby + witness: the preferred primary
+                 leads and alone is ready (/readyz), the witness takes no
+                 session; the primary dies, the standby takes over; the
+                 primary returns, catches up and leads again.
+  leader-snapshot  a follower down while the log is cut far past it
+                 (--raft-log-keep 50) catches up from the leader's
+                 snapshot, installed by a restart of its own.
+
+  certified-snapshot  the same, in certified mode.
+
 Needs psql, pg_isready and openssl.
 """
 
@@ -67,8 +83,11 @@ def certificates(d):
 
 
 class Node:
-    def __init__(self, binary, work, nid, raft_ports, certs, log, mode="certified", cluster_map=None):
+    def __init__(self, binary, work, nid, raft_ports, certs, log, mode="certified", cluster_map=None,
+                 witnesses=(), preferred=None, extra=()):
         self.binary, self.nid, self.log = binary, nid, log
+        self.witness = nid in witnesses
+        self.ops_port = free_port()
         self.location = os.path.join(work, f"n{nid}")
         self.port = free_port()
         cert, key, ca = certs
@@ -78,7 +97,12 @@ class Node:
         self.args = [binary, "--location", self.location, "--protocol", "pgwire", "--pg-addr", "127.0.0.1",
                      "--pg-port", str(self.port), "--pg-auth", "trust", "--pg-user", USER, "--log-level", os.environ.get("RDB_LOG", "warn"),
                      "--raft-id", str(nid), f"--raft-listen=127.0.0.1:{raft_ports[nid]}",
-                     "--shard-cert", cert, "--shard-key", key, "--peer-ca", ca] + role + peers
+                     "--shard-cert", cert, "--shard-key", key, "--peer-ca", ca,
+                     "--ops-listen", f"127.0.0.1:{self.ops_port}"] + role + peers
+        self.args += [f"--raft-witness={w}" for w in witnesses]
+        if preferred:
+            self.args += [f"--raft-preferred-leader={preferred}"]
+        self.args += list(extra)
         self.proc = None
 
     def start(self, timeout=60):
@@ -91,7 +115,10 @@ class Node:
         while time.time() < deadline:
             if self.proc.poll() is not None:
                 raise RuntimeError(f"node {self.nid} exited ({self.proc.returncode}); see {self.log}")
-            if subprocess.run(["pg_isready", "-q", "-h", "127.0.0.1", "-p", str(self.port)]).returncode == 0:
+            rc = subprocess.run(["pg_isready", "-q", "-h", "127.0.0.1", "-p", str(self.port)]).returncode
+            # A witness refuses every session (pg_isready: 1, rejecting):
+            # answering at all is up.
+            if rc == 0 or (self.witness and rc == 1):
                 return
             time.sleep(0.2)
         raise RuntimeError(f"node {self.nid} did not start; see {self.log}")
@@ -114,6 +141,30 @@ class Node:
 
     def session(self):
         return Session(self)
+
+    def metric(self, name):
+        """A gauge from /metrics, or None."""
+        import urllib.request
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.ops_port}/metrics", timeout=3) as r:
+                for line in r.read().decode().splitlines():
+                    if line.startswith(name + " "):
+                        return int(float(line.split()[1]))
+        except Exception:
+            return None
+        return None
+
+    def ready(self):
+        """The /readyz status code (0 when the endpoint does not answer)."""
+        import urllib.request
+        import urllib.error
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.ops_port}/readyz", timeout=3) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
+        except Exception:
+            return 0
 
 
 class Session:
@@ -164,7 +215,7 @@ class Session:
 
 
 class Cluster:
-    def __init__(self, binary, work, n=3, mode="certified"):
+    def __init__(self, binary, work, n=3, mode="certified", witnesses=(), preferred=None, extra=()):
         self.work = work
         self.mode = mode
         self.log = os.path.join(work, "server.log")
@@ -179,7 +230,8 @@ class Cluster:
                         "epoch 1\nroute_v 1\nshard 0\nrange 0x0 0\n")
         # One log per node (RDB_SPLIT_LOGS=1), so a line can be told by node.
         logs = [os.path.join(work, f"n{i}.log") if os.environ.get("RDB_SPLIT_LOGS") else self.log for i in range(1, n + 1)]
-        self.nodes = [Node(binary, work, i, raft_ports, certs, logs[i - 1], mode, cluster_map) for i in range(1, n + 1)]
+        self.nodes = [Node(binary, work, i, raft_ports, certs, logs[i - 1], mode, cluster_map, witnesses, preferred, extra)
+                      for i in range(1, n + 1)]
 
     def start(self):
         for node in self.nodes:
@@ -561,12 +613,108 @@ def leader_failover(c):
             f"node {n.nid} after a full restart: {n.sql('SELECT count(*), sum(n) FROM lf;', check=False)!r}"
 
 
-LEADER_SCENARIOS = {"leader-replicates", "leader-failover"}
+def witness_failover(c):
+    """Primary + standby + witness (leader mode): node 1 preferred, node 3
+    a witness. The primary leads and alone reports ready; the witness takes
+    no session. The primary is killed: the standby takes over and reports
+    ready. The primary returns: it catches up, leadership goes back to it,
+    and nothing written on the standby is lost."""
+    primary, standby, witness = c.nodes
+    assert wait_for(lambda: c.leader() is primary, 60), f"the preferred node does not lead: {c.leader() and c.leader().nid}"
+    assert wait_for(lambda: [n.ready() for n in c.nodes] == [200, 503, 503], 30), \
+        f"/readyz on primary, standby, witness: {[n.ready() for n in c.nodes]}"
+    err = witness.sql("SELECT 1;", check=False)
+    assert err.startswith("ERROR") and "witness" in err, f"the witness took a session: {err!r}"
+    primary.sql("CREATE TABLE wf (id BIGINT PRIMARY KEY, n INT);")
+    primary.sql("INSERT INTO wf SELECT g, g FROM generate_series(1, 200) g;")
+    primary.stop(signal.SIGKILL)
+    t = time.time()
+    assert wait_for(lambda: not standby.sql("INSERT INTO wf VALUES (1000, 1);", check=False).startswith("ERROR"), 60), \
+        "the standby never took a write after the primary died"
+    print(f"     standby took writes {time.time() - t:.1f}s after the primary died")
+    assert wait_for(lambda: standby.ready() == 200, 10), f"standby /readyz {standby.ready()} while it leads"
+    standby.sql("INSERT INTO wf SELECT g, g FROM generate_series(201, 300) g;")
+    want = standby.sql("SELECT count(*), sum(n) FROM wf;")
+    assert want.startswith("301|"), want
+    primary.start()
+    t = time.time()
+    assert wait_for(lambda: c.leader() is primary, 90), "leadership did not go back to the recovered primary"
+    print(f"     primary led again {time.time() - t:.1f}s after it restarted")
+    assert wait_for(lambda: [n.ready() for n in c.nodes] == [200, 503, 503], 30), \
+        f"/readyz after the handback: {[n.ready() for n in c.nodes]}"
+    assert primary.sql("SELECT count(*), sum(n) FROM wf;") == want, "the primary lost the standby's writes"
+    primary.sql("INSERT INTO wf VALUES (2000, 2);")
+    want = primary.sql("SELECT count(*), sum(n) FROM wf;")
+    assert wait_for(lambda: standby.sql("SELECT count(*), sum(n) FROM wf;", check=False) == want, 30), \
+        "the standby does not follow the primary after the handback"
+
+
+def snapshot_catch_up(c):
+    """A follower is down while the others write far past what the log
+    keeps (--raft-log-keep 50): the log is cut, so the follower can only
+    catch up from a snapshot. Restarted, it fetches the leader's, restarts
+    itself to install it, and ends up with exactly the others' rows; a full
+    restart afterwards applies nothing twice."""
+    if c.mode == "leader":
+        writer = c.leader()
+        assert writer, "no leader"
+    else:
+        writer = c.nodes[0]
+    lagging = next(n for n in c.nodes if n is not writer)
+    writer.sql("CREATE TABLE sc (id BIGINT PRIMARY KEY, n INT, pad TEXT);")
+    writer.sql("INSERT INTO sc SELECT g, g, 'early' FROM generate_series(1, 100) g;")
+    assert wait_for(lambda: lagging.sql("SELECT count(*) FROM sc;", check=False).strip() == "100", 30), "the follower never had the early rows"
+    lagging.stop(signal.SIGKILL)
+    # One entry per statement: far past 10 x keep, so the stopped follower
+    # is not waited for and the log is cut past it.
+    batch = "".join(f"INSERT INTO sc VALUES ({i}, {i}, 'late');\n" for i in range(1001, 1801))
+    batch += "UPDATE sc SET n = n + 1 WHERE id <= 50;\nDELETE FROM sc WHERE id BETWEEN 60 AND 69;\n"
+    writer.sql(batch, timeout=300)
+    assert wait_for(lambda: (writer.metric("rdb_raft_snapshot_index") or 0) > 200, 60), \
+        f"the log was never compacted (snapshot index {writer.metric('rdb_raft_snapshot_index')})"
+    want = writer.sql("SELECT count(*), sum(n), min(pad), max(pad) FROM sc;")
+    assert want.startswith("890|"), want
+    t = time.time()
+    lagging.start(timeout=120)
+
+    def caught_up():
+        # The node restarts itself once to install: answers in between fail.
+        return lagging.sql("SELECT count(*), sum(n), min(pad), max(pad) FROM sc;", check=False) == want
+
+    assert wait_for(caught_up, 180), \
+        f"the follower did not catch up from a snapshot: {lagging.sql('SELECT count(*), sum(n), min(pad), max(pad) FROM sc;', check=False)!r} vs {want!r}"
+    print(f"     follower caught up from a snapshot {time.time() - t:.1f}s after it started")
+    log = open(lagging.log, errors="replace").read()
+    assert "Installed the raft snapshot" in log, "the follower caught up without installing a snapshot (was the log cut?)"
+    # Writes go on, and reach it.
+    writer.sql("INSERT INTO sc VALUES (5000, 1, 'after');")
+    want = writer.sql("SELECT count(*), sum(n) FROM sc;")
+    assert wait_for(lambda: lagging.sql("SELECT count(*), sum(n) FROM sc;", check=False) == want, 60), "no write after the install reached it"
+    # A full restart: nothing applied twice anywhere.
+    for n in c.nodes:
+        n.stop(signal.SIGKILL)
+    for n in c.nodes:
+        n.start(timeout=120)
+    if c.mode == "leader":
+        assert wait_for(lambda: c.leader() is not None, 60), "no leader after a full restart"
+    for n in c.nodes:
+        assert wait_for(lambda: n.sql("SELECT count(*), sum(n) FROM sc;", check=False) == want, 90), \
+            f"node {n.nid} after a full restart: {n.sql('SELECT count(*), sum(n) FROM sc;', check=False)!r} vs {want!r}"
+
+
+LEADER_SCENARIOS = {"leader-replicates", "leader-failover", "witness-failover", "leader-snapshot"}
+CLUSTER_OPTIONS = {
+    "witness-failover": {"witnesses": (3,), "preferred": 1},
+    "leader-snapshot": {"extra": ("--raft-log-keep", "50")},
+    "certified-snapshot": {"extra": ("--raft-log-keep", "50")},
+}
 
 SCENARIOS = [("converge", converge), ("overlap", overlap), ("no-lost-update", no_lost_update), ("doomed", doomed),
              ("parent-child", parent_child), ("serial", serial), ("restart", restart),
              ("crash-under-load", crash_under_load),
-             ("leader-replicates", leader_replicates), ("leader-failover", leader_failover)]
+             ("leader-replicates", leader_replicates), ("leader-failover", leader_failover),
+             ("witness-failover", witness_failover),
+             ("leader-snapshot", snapshot_catch_up), ("certified-snapshot", snapshot_catch_up)]
 
 
 def main():
@@ -587,7 +735,8 @@ def main():
         t = time.time()
         c = None
         try:
-            c = Cluster(os.path.abspath(o.bin), work, mode="leader" if name in LEADER_SCENARIOS else "certified")
+            c = Cluster(os.path.abspath(o.bin), work, mode="leader" if name in LEADER_SCENARIOS else "certified",
+                        **CLUSTER_OPTIONS.get(name, {}))
             c.start()
             run(c)
             problem = None
