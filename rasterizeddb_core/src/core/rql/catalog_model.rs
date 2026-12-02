@@ -1324,6 +1324,45 @@ pub(crate) async fn build_model(
                 .unwrap_or_default();
         }
     }
+    // A foreign key's `conindid`: the parent's unique index over exactly the
+    // referenced columns, the primary key first, as PostgreSQL records the
+    // index the key depends on. It was 0, and pgjdbc's getImportedKeys joins
+    // `pkic.oid = con.conindid`, so every JDBC schema tool (Liquibase,
+    // Flyway, Hibernate validate) saw no foreign keys at all.
+    let unique_indexes: HashMap<i64, Vec<(Vec<i64>, i64, bool)>> = rels
+        .iter()
+        .map(|r| {
+            (
+                r.oid,
+                r.indexes
+                    .iter()
+                    .filter(|i| i.unique || i.primary)
+                    .map(|i| {
+                        let mut keys = i.keys.clone();
+                        keys.sort_unstable();
+                        (keys, i.oid, i.primary)
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    for rel in rels.iter_mut() {
+        for con in rel.constraints.iter_mut().filter(|c| c.contype == "f" && c.index == 0) {
+            let mut wanted = con.foreign_keys.clone();
+            wanted.sort_unstable();
+            if wanted.is_empty() {
+                continue;
+            }
+            if let Some(candidates) = unique_indexes.get(&con.foreign_table) {
+                con.index = candidates
+                    .iter()
+                    .filter(|(keys, _, _)| *keys == wanted)
+                    .max_by_key(|(_, _, primary)| *primary)
+                    .map(|(_, oid, _)| *oid)
+                    .unwrap_or(0);
+            }
+        }
+    }
     for view in gathered
         .views
         .iter()

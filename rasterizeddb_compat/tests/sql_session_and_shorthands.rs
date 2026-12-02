@@ -2128,6 +2128,60 @@ async fn a_cast_count_over_a_derived_table_is_its_cast_type() {
     assert_eq!(st.columns()[0].type_(), &tokio_postgres::types::Type::INT8);
 }
 
+/// A prepared catalogue lookup with an IN subquery over `pg_class`
+/// (Keycloak's, through pgjdbc) is described and answered. Its describe ran
+/// the subquery before `pg_class` was built and logged "Cannot plan join:
+/// relation 'pg_class' does not exist" each time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prepared_catalogue_in_subquery_is_answered() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE admin_event_entity (id int primary key)").await;
+    let sql = "SELECT relname FROM pg_class WHERE oid IN (SELECT pg_class.oid FROM pg_class JOIN pg_namespace ns \
+               ON ns.oid = pg_class.relnamespace WHERE lower(ns.nspname) = $1 AND lower(relname) = $2)";
+    let st = c.prepare(sql).await.expect("prepare");
+    assert_eq!(st.columns()[0].name(), "relname");
+    let got: Vec<String> = c.query(&st, &[&"public", &"admin_event_entity"]).await.expect(sql).iter().map(|r| r.get(0)).collect();
+    assert_eq!(got, ["admin_event_entity"]);
+}
+
+/// A foreign key's `pg_constraint.conindid` is the parent's unique index
+/// (PG 18: the oid of `pk_parent_t`). It was 0, so pgjdbc's getImportedKeys,
+/// which joins `pkic.oid = con.conindid`, found no foreign keys: Liquibase's
+/// snapshot of Keycloak saw none of its 78.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_foreign_key_names_the_index_it_references() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE PARENT_T (ID VARCHAR(36) NOT NULL, CODE INT, CONSTRAINT PK_PARENT_T PRIMARY KEY (ID), CONSTRAINT UK_PARENT_CODE UNIQUE (CODE))").await;
+    rows(&c, "CREATE TABLE CHILD_T (ID VARCHAR(36) NOT NULL, PARENT_ID VARCHAR(36), PARENT_CODE INT, CONSTRAINT PK_CHILD_T PRIMARY KEY (ID))").await;
+    rows(&c, "ALTER TABLE CHILD_T ADD CONSTRAINT FK_CHILD_PARENT FOREIGN KEY (PARENT_ID) REFERENCES PARENT_T (ID)").await;
+    rows(&c, "ALTER TABLE CHILD_T ADD CONSTRAINT FK_CHILD_CODE FOREIGN KEY (PARENT_CODE) REFERENCES PARENT_T (CODE)").await;
+    assert_eq!(
+        rows(&c, "SELECT con.conname, i.relname FROM pg_constraint con JOIN pg_class i ON i.oid = con.conindid WHERE con.contype = 'f' ORDER BY con.conname").await,
+        ["fk_child_code|uk_parent_code", "fk_child_parent|pk_parent_t"]
+    );
+    let imported = "SELECT NULL::text AS PKTABLE_CAT, pkn.nspname AS PKTABLE_SCHEM, pkc.relname AS PKTABLE_NAME, pka.attname AS PKCOLUMN_NAME, \
+        NULL::text AS FKTABLE_CAT, fkn.nspname AS FKTABLE_SCHEM, fkc.relname AS FKTABLE_NAME, fka.attname AS FKCOLUMN_NAME, pos.n AS KEY_SEQ, \
+        CASE con.confupdtype WHEN 'c' THEN 0 WHEN 'n' THEN 2 WHEN 'd' THEN 4 WHEN 'r' THEN 1 WHEN 'p' THEN 1 WHEN 'a' THEN 3 ELSE NULL END AS UPDATE_RULE, \
+        CASE con.confdeltype WHEN 'c' THEN 0 WHEN 'n' THEN 2 WHEN 'd' THEN 4 WHEN 'r' THEN 1 WHEN 'p' THEN 1 WHEN 'a' THEN 3 ELSE NULL END AS DELETE_RULE, \
+        con.conname AS FK_NAME, pkic.relname AS PK_NAME, \
+        CASE WHEN con.condeferrable AND con.condeferred THEN 5 WHEN con.condeferrable THEN 6 ELSE 7 END AS DEFERRABILITY \
+        FROM pg_catalog.pg_namespace pkn, pg_catalog.pg_class pkc, pg_catalog.pg_attribute pka, pg_catalog.pg_namespace fkn, pg_catalog.pg_class fkc, \
+        pg_catalog.pg_attribute fka, pg_catalog.pg_constraint con, pg_catalog.generate_series(1, 32) pos(n), pg_catalog.pg_class pkic \
+        WHERE pkn.oid = pkc.relnamespace AND pkc.oid = pka.attrelid AND pka.attnum = con.confkey[pos.n] AND con.confrelid = pkc.oid \
+        AND fkn.oid = fkc.relnamespace AND fkc.oid = fka.attrelid AND fka.attnum = con.conkey[pos.n] AND con.conrelid = fkc.oid \
+        AND con.contype = 'f' AND (pkic.relkind = 'i' OR pkic.relkind = 'I') AND pkic.oid = con.conindid \
+        AND fkn.nspname = 'public' AND fkc.relname = 'child_t' ORDER BY pkn.nspname, pkc.relname, con.conname, pos.n";
+    assert_eq!(
+        rows(&c, imported).await,
+        [
+            "NULL|public|parent_t|code|NULL|public|child_t|parent_code|1|3|3|fk_child_code|uk_parent_code|7",
+            "NULL|public|parent_t|id|NULL|public|child_t|parent_id|1|3|3|fk_child_parent|pk_parent_t|7",
+        ]
+    );
+}
+
 /// A timestamp shifted before 4714 BC is 22008 "timestamp out of range" in
 /// every shape (PG 18). In a WHERE over a derived table the scan workers'
 /// one-byte error code turned it into 22003 "integer out of range"; in the
