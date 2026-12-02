@@ -5259,6 +5259,7 @@ name = "rasterizeddb_core"
 version = "1.1.1"
 dependencies = [
  "ahash",
+ "aho-corasick",
  "arc-swap",
  "async-lazy",
  "aws-lc-rs",

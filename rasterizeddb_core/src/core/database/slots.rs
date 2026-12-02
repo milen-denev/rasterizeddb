@@ -384,6 +384,10 @@ const ENGINE_CATALOGUE_TABLES: &[&str] = &[
     crate::core::rql::views::VIEW_TABLE,
     "__rdb_routines",
     "__rdb_mysql_on_update",
+    // The front ends' name tables, asked after on every MySQL / TDS
+    // statement whether or not one was ever made.
+    "__rdb_mysql_names",
+    "__rdb_tds_names",
 ];
 
 const _: () = assert!(ENGINE_CATALOGUE_TABLES.len() <= 32);

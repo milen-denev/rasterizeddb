@@ -46,6 +46,9 @@ ahash = "0.8"
 hashbrown = { version = "0.17", default-features = false }
 # Bulk scanning of SQL text for the next quote/placeholder byte.
 memchr = "2"
+# One case-folding pass for many words (`pgwire::session_values`). Already in
+# the tree through `regex`.
+aho-corasick = "1"
 # Collation keys (`core::rql::collation`): canonical decomposition and
 # combining marks. Already in the tree through `url`/`idna`.
 unicode-normalization = "0.1"
