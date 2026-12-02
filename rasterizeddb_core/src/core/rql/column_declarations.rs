@@ -760,6 +760,12 @@ pub(crate) async fn drop_column(
     .collect();
     let mut dropped: Vec<usize> = live;
     dropped.extend(fields.find(&nullable::flag_column_name(name), false));
+    // The SQL Server front end's seventh fractional digit (`__t7_x`) and
+    // its NULL flag: left, a re-ADD of the column failed "column '__t7_x'
+    // already exists" (Directus over SQL Server).
+    let tick = format!("{}{}", nullable::TICK_DIGIT_PREFIX, name.to_lowercase());
+    dropped.extend(fields.find(&tick, false));
+    dropped.extend(fields.find(&nullable::flag_column_name(&tick), false));
     for companion in &companions {
         dropped.extend(fields.find(companion, false));
         dropped.extend(fields.find(&nullable::flag_column_name(companion), false));
