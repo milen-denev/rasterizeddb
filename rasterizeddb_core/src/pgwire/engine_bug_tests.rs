@@ -1493,10 +1493,10 @@ async fn composite_foreign_key_declarations_answer_as_postgres() {
             [
                 // PostgreSQL quotes a name only when it must; the engine's
                 // definitions always quote (as its one-column keys' do).
-                r#"c4_a_b_fkey|FOREIGN KEY ("a", "b") REFERENCES "p"("y", "x")"#,
-                r#"c4b_a_b_fkey|FOREIGN KEY ("a", "b") REFERENCES "pu"("x", "y")"#,
-                r#"c9_a_b_fkey1|FOREIGN KEY ("a", "b") REFERENCES "p"("x", "y")"#,
-                r#"fk2|FOREIGN KEY ("a", "b") REFERENCES "p"("x", "y")"#,
+                r#"c4_a_b_fkey|FOREIGN KEY (a, b) REFERENCES p(y, x)"#,
+                r#"c4b_a_b_fkey|FOREIGN KEY (a, b) REFERENCES pu(x, y)"#,
+                r#"c9_a_b_fkey1|FOREIGN KEY (a, b) REFERENCES p(x, y)"#,
+                r#"fk2|FOREIGN KEY (a, b) REFERENCES p(x, y)"#,
             ]
         );
         // The reversed list pairs a with y: (1, 2) needs p (x=2, y=1).
@@ -1571,7 +1571,7 @@ async fn composite_foreign_key_match_full() {
                 .await
                 .unwrap()
                 .0,
-            [r#"f|FOREIGN KEY ("a", "b") REFERENCES "p"("x", "y") MATCH FULL"#]
+            [r#"f|FOREIGN KEY (a, b) REFERENCES p(x, y) MATCH FULL"#]
         );
         ok(&db, &mut s, "CREATE TABLE c8f (a int, b int)").await;
         ok(&db, &mut s, "INSERT INTO c8f VALUES (1, NULL)").await;
@@ -1708,8 +1708,8 @@ async fn composite_foreign_key_actions_match_postgres() {
             .unwrap()
             .0,
             [
-                r#"cc_a_b_fkey|c|c|FOREIGN KEY ("a", "b") REFERENCES "p"("x", "y") ON UPDATE CASCADE ON DELETE CASCADE"#,
-                r#"cs_a_b_fkey|a|n|FOREIGN KEY ("a", "b") REFERENCES "p"("x", "y") ON DELETE SET NULL ("b")"#,
+                r#"cc_a_b_fkey|c|c|FOREIGN KEY (a, b) REFERENCES p(x, y) ON UPDATE CASCADE ON DELETE CASCADE"#,
+                r#"cs_a_b_fkey|a|n|FOREIGN KEY (a, b) REFERENCES p(x, y) ON DELETE SET NULL (b)"#,
             ]
         );
         assert_eq!(
@@ -1790,7 +1790,7 @@ async fn composite_foreign_key_dependencies() {
             ("ALTER TABLE pr RENAME TO pr2", at(&[], "ALTER TABLE")),
             (
                 "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'cr2'::regclass",
-                at(&[r#"FOREIGN KEY ("a", "bb") REFERENCES "pr2"("x", "yy")"#], "SELECT 1"),
+                at(&[r#"FOREIGN KEY (a, bb) REFERENCES pr2(x, yy)"#], "SELECT 1"),
             ),
             ("INSERT INTO cr2 VALUES (1, 2)", err("23503")),
             ("INSERT INTO cr2 VALUES (1, 1)", at(&[], "INSERT 0 1")),

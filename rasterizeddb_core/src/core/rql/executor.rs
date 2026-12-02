@@ -19501,11 +19501,10 @@ async fn execute_alter_table_action(
             };
             if row_count > 0 {
                 if !is_nullable && !fills_existing {
-                    // The existing rows have no value to put there. PostgreSQL
-                    // needs a DEFAULT for exactly this reason.
+                    // The existing rows have no value to put there:
+                    // PostgreSQL's 23502, as its rewrite finds the NULLs.
                     return ddl_error(&format!(
-                        "ADD COLUMN {} NOT NULL on '{}' is not supported because it already \
-                         holds rows and there is no DEFAULT to fill them with",
+                        "column \"{}\" of relation \"{}\" contains null values",
                         name, plan.table_name
                     ));
                 }

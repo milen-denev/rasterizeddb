@@ -236,8 +236,8 @@ async fn composite_keys_on_and_onto_partitioned_tables() {
         // Every name quoted, where PostgreSQL quotes only `"case"` (the
         // documented divergence of `pg_get_constraintdef`; the same text).
         [
-            "field|field_step_fk|{1,2,3}|{1,2,3}|s|a|a|FOREIGN KEY (\"domain_id\", \"case_id\", \"step_id\") REFERENCES \"step\"(\"domain_id\", \"case_id\", \"id\")",
-            "step|step_case_fk|{1,2}|{1,2}|s|a|a|FOREIGN KEY (\"domain_id\", \"case_id\") REFERENCES \"case\"(\"domain_id\", \"id\")",
+            "field|field_step_fk|{1,2,3}|{1,2,3}|s|a|a|FOREIGN KEY (domain_id, case_id, step_id) REFERENCES step(domain_id, case_id, id)",
+            "step|step_case_fk|{1,2}|{1,2}|s|a|a|FOREIGN KEY (domain_id, case_id) REFERENCES \"case\"(domain_id, id)",
         ]
     );
     assert_eq!(
