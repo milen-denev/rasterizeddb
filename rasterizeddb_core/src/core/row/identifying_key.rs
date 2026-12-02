@@ -23,6 +23,10 @@ pub(crate) struct IdentifyingKey {
     /// Each field's declared `NUMERIC` scale (`type_modifier::scale_of`),
     /// the scale every key cell this is given is at.
     pub(crate) scales: Vec<u32>,
+    /// The whole row standing in for a key ([`whole_row_key`]): a NULL cell
+    /// is a value it names (`IS NULL`), and every row equal in every column
+    /// is named at once.
+    pub(crate) whole_row: bool,
 }
 
 impl IdentifyingKey {
@@ -52,6 +56,21 @@ impl IdentifyingKey {
     /// its value: the unscaled integer with trailing zeros stripped, and the
     /// scale left (a seventeen-byte cell's own scale where it carries one).
     pub(crate) fn row_key(&self, cells: &[&crate::core::row::row::Column]) -> Result<Vec<u8>, String> {
+        if self.whole_row {
+            // Each cell framed, a NULL as its own mark (no length can be
+            // u32::MAX), so a NULL and an empty string differ.
+            let mut out = Vec::new();
+            for cell in cells {
+                if cell.column_type == crate::core::db_type::DbType::NULL {
+                    out.extend_from_slice(&u32::MAX.to_le_bytes());
+                } else {
+                    let bytes = cell.data.into_slice();
+                    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    out.extend_from_slice(bytes);
+                }
+            }
+            return Ok(out);
+        }
         if let Some((field, _)) =
             self.fields.iter().zip(cells).find(|(_, c)| c.column_type == crate::core::db_type::DbType::NULL)
         {
@@ -130,7 +149,7 @@ pub(crate) fn identifying_key(schema: &crate::core::row::schema::TableSchema) ->
             .iter()
             .map(|f| u32::from(crate::core::rql::type_modifier::scale_of(&f.name, &schema.type_modifiers)))
             .collect();
-        IdentifyingKey { fields, scales }
+        IdentifyingKey { fields, scales, whole_row: false }
     };
     if let Some(field) = schema.primary_key.as_deref().and_then(live) {
         return Some(key(vec![field]));
@@ -159,4 +178,37 @@ pub(crate) fn identifying_key(schema: &crate::core::row::schema::TableSchema) ->
         }
     }
     best.or_else(|| candidates().find(|fields| fields.len() == 1)).map(key)
+}
+
+/// For `UPDATE … FROM` and `DELETE … USING` on a table with no key: every
+/// column, so a joined row is written back by all its values (`IS NULL` for
+/// a NULL), and rows equal in every column, which the join matches alike,
+/// are written together, as PostgreSQL writes each of them. `None` when a
+/// column's values do not compare exactly as stored (a float, JSON, an
+/// array): a predicate over them could miss the row, silently.
+pub(crate) fn whole_row_key(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
+    use crate::core::db_type::DbType;
+    let fields: Vec<crate::core::row::schema::SchemaField> = schema
+        .fields
+        .iter()
+        .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
+        .cloned()
+        .collect();
+    let exact = |f: &crate::core::row::schema::SchemaField| {
+        !f.json_text
+            && matches!(
+                f.db_type,
+                DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::I128 | DbType::U8 | DbType::U16 | DbType::U32
+                    | DbType::U64 | DbType::U128 | DbType::DECIMAL | DbType::STRING | DbType::BOOL | DbType::DATE
+                    | DbType::TIMESTAMP | DbType::DATETIME | DbType::UUID
+            )
+    };
+    if fields.is_empty() || !fields.iter().all(exact) {
+        return None;
+    }
+    let scales = fields
+        .iter()
+        .map(|f| u32::from(crate::core::rql::type_modifier::scale_of(&f.name, &schema.type_modifiers)))
+        .collect();
+    Some(IdentifyingKey { fields, scales, whole_row: true })
 }

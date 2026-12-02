@@ -1755,3 +1755,29 @@ async fn n8n_retire_stale_occurrences_is_described() {
     let shown: Vec<String> = got.iter().map(|r| format!("{}|{}|{}", r.get::<_, i64>(0), r.get::<_, i32>(1), r.get::<_, bool>(3))).collect();
     assert_eq!(shown, ["10|1|false", "11|2|false"]);
 }
+
+/// UPDATE … FROM and DELETE … USING on a table with no key: each joined row
+/// is written back by all its values (a NULL by IS NULL), rows equal in
+/// every column together, as PostgreSQL writes each one. A float column
+/// still refuses (its values may not compare as stored).
+#[tokio::test(flavor = "multi_thread")]
+async fn joined_writes_on_a_table_with_no_key() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_nk (a int, b text, n int)").await;
+    rows(&c, "INSERT INTO ed_nk VALUES (1, 'x', 0), (1, 'x', 0), (2, NULL, 0), (3, 'z', 0)").await;
+    rows(&c, "CREATE TABLE ed_nk_s (a int, w int)").await;
+    rows(&c, "INSERT INTO ed_nk_s VALUES (1, 10), (2, 20)").await;
+    let n = c.execute("UPDATE ed_nk SET n = s.w FROM ed_nk_s s WHERE ed_nk.a = s.a", &[]).await.unwrap();
+    assert_eq!(n, 3);
+    assert_eq!(rows(&c, "SELECT a, b, n FROM ed_nk ORDER BY a, n").await, ["1|x|10", "1|x|10", "2|NULL|20", "3|z|0"]);
+    let n = c.execute("DELETE FROM ed_nk USING ed_nk_s s WHERE ed_nk.a = s.a AND s.w = 20", &[]).await.unwrap();
+    assert_eq!(n, 1);
+    let n = c.execute("DELETE FROM ed_nk USING ed_nk_s s WHERE ed_nk.a = s.a", &[]).await.unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(rows(&c, "SELECT a, b, n FROM ed_nk").await, ["3|z|0"]);
+    rows(&c, "CREATE TABLE ed_nk_f (a int, f float8)").await;
+    rows(&c, "INSERT INTO ed_nk_f VALUES (1, 0.1)").await;
+    let e = c.execute("DELETE FROM ed_nk_f USING ed_nk_s s WHERE ed_nk_f.a = s.a", &[]).await.expect_err("a float column");
+    assert!(format!("{e:?}").contains("needs a unique column"), "{e:?}");
+}
