@@ -427,6 +427,16 @@ fn parse_create(
     if query.is_empty() || !(starts("SELECT") || starts("WITH") || starts("VALUES") || starts("TABLE") || starts("(")) {
         return Err(refusal("42601", "syntax error in CREATE VIEW: expected a query after AS"));
     }
+    // A view whose query has its own `WITH` is not read back here (a
+    // derived table holding a `WITH` is not): refused at CREATE rather than
+    // made and then failing every read. A materialized view runs its query
+    // once, which a `WITH` does.
+    if starts("WITH") && kind == ViewKind::View {
+        return Err(refusal(
+            "0A000",
+            "a view whose query begins with WITH is not supported yet; write the CTE as a derived table in the view's FROM",
+        ));
+    }
     let query = crate::core::rql::ctas::table_as_select(query).unwrap_or_else(|| query.to_string());
     Ok(ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data })
 }

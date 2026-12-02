@@ -1370,10 +1370,41 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             out.push(Token::op("<"));
             out.extend(y.clone());
             out.push(Token::raw("THEN -1 WHEN"));
-            out.extend(x);
+            out.extend(x.clone());
             out.push(Token::op(">"));
+            out.extend(y.clone());
+            // Equal is 0; a NULL argument falls through to NULL, as MySQL
+            // answers it (it was 0, "equal").
+            out.push(Token::raw("THEN 1 WHEN"));
+            out.extend(x);
+            out.push(Token::op("="));
             out.extend(y);
-            out.push(Token::raw("THEN 1 ELSE 0 END)"));
+            out.push(Token::raw("THEN 0 END)"));
+            out
+        }
+        // MySQL's GREATEST and LEAST are NULL when any argument is; the
+        // engine's (PostgreSQL's) skip a NULL.
+        name @ ("GREATEST" | "LEAST") => {
+            let a = args(cx)?;
+            if a.is_empty() {
+                return Err(MyError::syntax(format!("{name} needs arguments")));
+            }
+            let mut out = vec![Token::raw("(CASE WHEN")];
+            for (k, arg) in a.iter().enumerate() {
+                if k > 0 {
+                    out.push(Token::raw("OR"));
+                }
+                out.extend(wrap(arg.clone()));
+                out.push(Token::raw("IS NULL"));
+            }
+            out.push(Token::raw(&format!("THEN NULL ELSE {}(", name.to_ascii_lowercase())));
+            for (k, arg) in a.into_iter().enumerate() {
+                if k > 0 {
+                    out.push(Token::op(","));
+                }
+                out.extend(arg);
+            }
+            out.push(Token::raw(") END)"));
             out
         }
         "GROUP_CONCAT" => {
@@ -2748,11 +2779,17 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         if sources[k].is_word("INNER") {
             k += 1;
         }
-        let on_at = find_top(sources, k, &["ON"])
-            .ok_or_else(|| MyError::unsupported("a multi-table DELETE without ON"))?;
-        if find_top(sources, on_at, &["JOIN"]).is_some() {
+        // `… JOIN u WHERE c.x = u.y AND …` (Hibernate 6's form, Keycloak's
+        // user and client delete): a JOIN without ON is a cross join, the
+        // WHERE carrying its condition; read as `ON TRUE`.
+        let on_at = find_top(sources, k, &["ON"]);
+        if find_top(sources, on_at.unwrap_or(k + 1), &["JOIN"]).is_some() {
             return Err(MyError::unsupported("DELETE across more than two tables"));
         }
+        let (joined_end, condition): (usize, Vec<Token>) = match on_at {
+            Some(at) => (at, sources[at + 1..].to_vec()),
+            None => (sources.len(), vec![Token::raw("TRUE")]),
+        };
         let main = &sources[..join_at];
         let target = targets[0]
             .last()
@@ -2771,9 +2808,9 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         out.push(Token::word("FROM"));
         out.extend(rewrite_expr(main.to_vec(), cx)?);
         out.push(Token::word("USING"));
-        out.extend(rewrite_expr(sources[k + 1..on_at].to_vec(), cx)?);
+        out.extend(rewrite_expr(sources[k + 1..joined_end].to_vec(), cx)?);
         out.push(Token::word("WHERE"));
-        out.extend(wrap(rewrite_expr(sources[on_at + 1..].to_vec(), cx)?));
+        out.extend(wrap(rewrite_expr(condition, cx)?));
         if let Some(w) = where_at {
             out.push(Token::word("AND"));
             out.extend(wrap(rewrite_expr(tokens[w + 1..].to_vec(), cx)?));
@@ -4280,7 +4317,9 @@ fn mysql_null_order(tokens: Vec<Token>) -> Vec<Token> {
             let prev_word = out.last().and_then(|p| p.upper());
             let next_select = tokens.get(i + 1).is_some_and(|n| n.is_word("SELECT"));
             let function = prev_word.as_deref().is_some_and(|w| w != "OVER" && w != "IN" && w != "FROM" && w != "JOIN" && w != "AS" && w != "EXISTS");
-            opens.push(next_select || prev_word.as_deref() == Some("OVER") || !function);
+            // An ordered aggregate's ORDER BY sorts its NULLs as MySQL does too.
+            let ordered_aggregate = prev_word.as_deref().is_some_and(|w| w == "GROUP_CONCAT" || w == "JSON_ARRAYAGG");
+            opens.push(next_select || prev_word.as_deref() == Some("OVER") || ordered_aggregate || !function);
         } else if t.is_op(")") {
             opens.pop();
         }
@@ -5042,7 +5081,8 @@ mod tests {
         );
         assert_eq!(
             tr(&e, "SELECT a AS Total FROM t ORDER BY total"),
-            r#"SELECT a AS "Total" FROM t ORDER BY "Total""#
+            // MySQL's NULL order, spelled out (`mysql_null_order`).
+            r#"SELECT a AS "Total" FROM t ORDER BY "Total" NULLS FIRST"#
         );
         assert_eq!(
             tr(&e, "SELECT * FROM t LIMIT 5, 10"),
@@ -5083,7 +5123,7 @@ mod tests {
                 &e,
                 "SELECT GROUP_CONCAT(DISTINCT name ORDER BY name SEPARATOR '; ') AS g FROM t"
             ),
-            r#"SELECT string_agg(DISTINCT (name)::text, '; ' ORDER BY name) AS "g" FROM t"#
+            r#"SELECT string_agg(DISTINCT (name)::text, '; ' ORDER BY name NULLS FIRST) AS "g" FROM t"#
         );
         assert_eq!(
             tr(&e, "SELECT * FROM t WHERE d > NOW() - INTERVAL 1 DAY"),
@@ -5148,7 +5188,7 @@ mod tests {
         let f = translate(b"", tokens, &e, false).unwrap();
         assert_eq!(
             f.statements[0],
-            "SELECT * FROM t WHERE a = 1 ORDER BY a LIMIT 10"
+            "SELECT * FROM t WHERE a = 1 ORDER BY a NULLS FIRST LIMIT 10"
         );
         assert_eq!(
             f.found_rows.as_deref(),

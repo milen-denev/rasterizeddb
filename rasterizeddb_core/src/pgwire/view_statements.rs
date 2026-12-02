@@ -281,7 +281,22 @@ where
         Ok(_) => {
             // Not describable without running: run it for no rows, which
             // reports the query's own error, or its columns.
-            let probe = format!("SELECT * FROM ({expanded}) AS __view_probe LIMIT 0");
+            // A `WITH` stays outside the derived table (`SELECT * FROM (WITH
+            // …)` is not read here): its definitions, then the outer query
+            // probed.
+            let probe = match crate::core::rql::cte::split_with(expanded.trim()) {
+                Ok(Some((defs, outer))) => {
+                    let defs: Vec<String> = defs
+                        .iter()
+                        .map(|d| {
+                            let columns = d.columns.as_ref().map(|c| format!(" ({})", c.join(", "))).unwrap_or_default();
+                            format!("{}{} AS ({})", d.name, columns, d.body)
+                        })
+                        .collect();
+                    format!("WITH {} SELECT * FROM ({outer}) AS __view_probe LIMIT 0", defs.join(", "))
+                }
+                _ => format!("SELECT * FROM ({expanded}) AS __view_probe LIMIT 0"),
+            };
             match run_for_view_described(database, state, &probe).await? {
                 Ok(columns) if !columns.is_empty() => columns,
                 Ok(_) => {

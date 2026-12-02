@@ -1864,6 +1864,11 @@ async fn mysql_nulls_sort_first_ascending() {
         let got: Vec<i32> = sqlx::query_scalar(sql).fetch_all(&mut c).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
         assert_eq!(got, want, "{sql}");
     }
+    // Inside GROUP_CONCAT's ORDER BY too.
+    let joined: String = sqlx::query_scalar("SELECT GROUP_CONCAT(id ORDER BY v, id) FROM eo").fetch_one(&mut c).await.unwrap();
+    assert_eq!(joined, "8,9,2,4,1,3");
+    let joined: String = sqlx::query_scalar("SELECT GROUP_CONCAT(id ORDER BY v DESC, id) FROM eo").fetch_one(&mut c).await.unwrap();
+    assert_eq!(joined, "3,1,4,2,8,9");
 }
 
 /// `DELETE a FROM t a WHERE …`: Hibernate 6's MySQL form of every bulk
@@ -1887,6 +1892,66 @@ async fn mysql_single_table_delete_in_multi_table_form() {
     assert_eq!(n, 1);
     c.execute("DELETE ua FROM ed_ua ua JOIN ed_u u ON u.id = ua.user_id WHERE u.realm_id = 'r1' AND ua.name = 'amount'").await.unwrap();
     c.execute("DELETE ed_ua FROM ed_ua WHERE id = 'a3'").await.unwrap();
+    // A JOIN with no ON, its condition in the WHERE (Keycloak's user and
+    // client delete).
+    c.execute("INSERT INTO ed_ua VALUES ('a4','u1','x','1'),('a5','u3','x','2')").await.unwrap();
+    let n = sqlx::query("delete c from ed_ua c join ed_u u where c.user_id = u.id and u.realm_id = ?")
+        .bind("r1")
+        .execute(&mut c)
+        .await
+        .unwrap()
+        .rows_affected();
+    assert_eq!(n, 1);
+    c.execute("DELETE FROM ed_ua WHERE id = 'a5'").await.unwrap();
     let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ed_ua").fetch_one(&mut c).await.unwrap();
     assert_eq!(left, 0);
+}
+
+/// STRCMP, GREATEST and LEAST as MySQL answers them: NULL for a NULL
+/// argument (STRCMP said 0, "equal"; GREATEST skipped the NULL), and an
+/// explicit case-sensitive collation inside them refused, not ignored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_strcmp_and_greatest_with_null() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    let row = sqlx::query("SELECT STRCMP(NULL,'x'), STRCMP('a',NULL), STRCMP('b','a'), STRCMP('a','a'), GREATEST('a',NULL), LEAST(1, 2, NULL), GREATEST(1, 3, 2)")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    use sqlx::Row;
+    assert_eq!(row.try_get::<Option<i64>, _>(0).ok().flatten(), None);
+    assert_eq!(row.try_get::<Option<i64>, _>(1).ok().flatten(), None);
+    assert_eq!(cell(&row, 2), "1");
+    assert_eq!(cell(&row, 3), "0");
+    assert!(row.try_get::<Option<String>, _>(4).unwrap().is_none());
+    assert!(row.try_get::<Option<i64>, _>(5).unwrap().is_none());
+    assert_eq!(cell(&row, 6), "3");
+    c.execute("CREATE TABLE eg (id int, v varchar(10) COLLATE utf8mb4_0900_ai_ci)").await.unwrap();
+    c.execute("INSERT INTO eg VALUES (1,'x'),(2,'B')").await.unwrap();
+    for refused in [
+        "SELECT id, STRCMP(v COLLATE utf8mb4_0900_as_cs, 'B') FROM eg",
+        "SELECT id, GREATEST(v COLLATE utf8mb4_0900_as_cs, 'B') FROM eg",
+    ] {
+        assert!(sqlx::query(refused).fetch_all(&mut c).await.is_err(), "{refused}");
+    }
+}
+
+/// Keycloak's realm delete on MySQL: a LEFT JOIN with FOR UPDATE OF its
+/// first table. It was 1064 "syntax error at or near FOR".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_for_update_of_over_a_join() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_re (id VARCHAR(36) PRIMARY KEY, name VARCHAR(50))").await.unwrap();
+    c.execute("CREATE TABLE ed_ra (realm_id VARCHAR(36), name VARCHAR(50), value VARCHAR(50))").await.unwrap();
+    c.execute("INSERT INTO ed_re VALUES ('r1','one'),('r2','two')").await.unwrap();
+    c.execute("INSERT INTO ed_ra VALUES ('r1','a','1'),('r1','b','2'),('r2','a','3')").await.unwrap();
+    c.execute("BEGIN").await.unwrap();
+    let names: Vec<String> = sqlx::query_scalar("SELECT a1_0.name FROM ed_re re1_0 LEFT JOIN ed_ra a1_0 ON re1_0.id = a1_0.realm_id WHERE re1_0.id = ? ORDER BY a1_0.name FOR UPDATE OF re1_0")
+        .bind("r1")
+        .fetch_all(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(names, ["a", "b"]);
+    c.execute("COMMIT").await.unwrap();
 }

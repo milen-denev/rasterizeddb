@@ -5932,6 +5932,25 @@ fn build_aggregate_stage(
         // only what the group is keyed on. The single-relation path reads it
         // the same way (`computed_keys`). Read as a call, it was "function
         // 'upper' is not supported yet"; as a column, "not found".
+        // A constant (`SELECT 'label', COUNT(*) … JOIN …`) reads no column:
+        // the same value in the one row an ungrouped aggregate answers. As a
+        // grouping key it made a group of its own, and over a join matching
+        // nothing there was then no group and no row (PostgreSQL and MySQL
+        // answer `label|0`).
+        if calls.is_empty() && resolve(expr).is_err() && column_references(expr).is_empty() {
+            if let Ok(parsed) = crate::core::rql::expr::parse(expr, &[]) {
+                let row = crate::core::row::row::Row::default();
+                if let Ok(value) = crate::core::rql::expr::eval(&parsed, &row, &[]) {
+                    let (bytes, db_type) = match value {
+                        crate::core::rql::expr::Value::Data { bytes, db_type } => (bytes, db_type),
+                        crate::core::rql::expr::Value::Null => (Vec::new(), crate::core::db_type::DbType::NULL),
+                    };
+                    let label = alias.clone().unwrap_or_else(|| pg_column_name(expr));
+                    fold_items.push(SelectItem::Literal { bytes, db_type, label });
+                    continue;
+                }
+            }
+        }
         if calls.is_empty() && resolve(expr).is_err() {
             for name in column_references(expr) {
                 let Ok((rel, field)) = resolve(&name) else {
