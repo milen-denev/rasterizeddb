@@ -1056,6 +1056,19 @@ fn is_operator_keyword(word: &str) -> bool {
 /// means the expression did not end where the caller cut it and the item has
 /// to be read whole.
 pub(crate) fn trailing_alias(rest: &str) -> Result<Option<String>, ()> {
+    // A quoted alias holding spaces (`AS "ROW_NUMBER() OVER (ORDER BY v)"`,
+    // the MySQL front end's name for an item by its text): one name.
+    let trimmed = rest.trim();
+    let quoted = match trimmed.get(..2) {
+        Some(w) if w.eq_ignore_ascii_case("AS") && trimmed[2..].starts_with(char::is_whitespace) => trimmed[2..].trim_start(),
+        _ => trimmed,
+    };
+    if quoted.len() >= 2
+        && quoted.starts_with('"')
+        && crate::core::sql_scan::quoted_end(quoted.as_bytes(), 0, b'"') == quoted.len()
+    {
+        return Ok(Some(quoted[1..quoted.len() - 1].replace("\"\"", "\"")));
+    }
     let words: Vec<&str> = rest.split_whitespace().collect();
     match words.as_slice() {
         [] => Ok(None),

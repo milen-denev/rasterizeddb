@@ -6603,11 +6603,44 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlE
             // `tinyint`, Keycloak 21.1.0); PostgreSQL wants the USING it
             // means. A text target keeps the column's own path.
             let text = ["text", "varchar", "char", "character", "bpchar"].iter().any(|p| ty.to_ascii_lowercase().starts_with(p));
-            let using = if text { String::new() } else { format!(" USING {}::{ty}", ident_sql(name)) };
-            statements.push(format!(
-                "ALTER TABLE {t} ALTER COLUMN {} TYPE {ty}{using}",
-                ident_sql(name)
-            ));
+            // A case-insensitive (nvarchar) column retyped to a type with no
+            // collation, with no key, index or foreign key over it (Keycloak
+            // 21.1.0: DECISION_STRATEGY to tinyint): rebuilt as a new column
+            // filled with the converted values, the old one dropped (its key
+            // companion with it) and the new one renamed to its name. The
+            // engine's own retype refuses a column with a key companion.
+            let rebuilt = (!text)
+                .then(|| {
+                    let view = cx.env.database().schema_view(&table)?;
+                    let schema = view.schema();
+                    let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name))?;
+                    let (companion, _) = crate::core::rql::collation::companion(&field.name, &schema.fields)?;
+                    let mentions = |c: &str| c.eq_ignore_ascii_case(&field.name) || c.eq_ignore_ascii_case(&companion.name);
+                    let keyed = schema.unique_keys.iter().any(|k| !k.is_deleted && k.columns.iter().any(|c| mentions(c)))
+                        || schema.foreign_keys.iter().any(|fk| !fk.is_deleted && fk.columns.iter().any(|c| mentions(c)))
+                        || schema.secondary_indexes.iter().any(|ix| {
+                            !ix.is_deleted
+                                && ix.columns.iter().any(|c| {
+                                    u64::from(*c) == field.write_order || u64::from(*c) == companion.write_order
+                                })
+                        });
+                    (!keyed).then(|| field.name.clone())
+                })
+                .flatten();
+            if let Some(column) = rebuilt {
+                let new = ident_sql(&format!("rdb_rt_{column}"));
+                let old = ident_sql(&column);
+                statements.push(format!("ALTER TABLE {t} ADD COLUMN {new} {ty}"));
+                statements.push(format!("UPDATE {t} SET {new} = CAST({old} AS {ty})"));
+                statements.push(format!("ALTER TABLE {t} DROP COLUMN {old}"));
+                statements.push(format!("ALTER TABLE {t} RENAME COLUMN {new} TO {old}"));
+            } else {
+                let using = if text { String::new() } else { format!(" USING {}::{ty}", ident_sql(name)) };
+                statements.push(format!(
+                    "ALTER TABLE {t} ALTER COLUMN {} TYPE {ty}{using}",
+                    ident_sql(name)
+                ));
+            }
             if def[null_at..].iter().any(|x| x.is_word("NOT")) {
                 statements.push(format!(
                     "ALTER TABLE {t} ALTER COLUMN {} SET NOT NULL",
