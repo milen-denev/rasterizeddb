@@ -4115,3 +4115,43 @@ async fn tiberius_nchar_and_unicode() {
     let r = batch(&mut c, "SELECT id FROM ed_nc WHERE LOWER(n) = LOWER(N'zo' + NCHAR(235) + N' 10')").await.unwrap();
     assert_eq!(int(&r[0]), [1]);
 }
+
+/// xorm's per-table catalogue reads (Gitea's start), built for the one
+/// table they name: the same answers, for that table only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_sys_reads_for_one_table() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ga (id BIGINT PRIMARY KEY IDENTITY NOT NULL, name NVARCHAR(50) DEFAULT 'x' NULL, flag BIT DEFAULT 1 NOT NULL); CREATE INDEX IDX_ga_name ON ga (name); \
+                   CREATE TABLE gb (id BIGINT PRIMARY KEY IDENTITY NOT NULL, other INT NULL)").await.unwrap();
+    let r = batch(
+        &mut c,
+        "select a.name as name, b.name as ctype, a.max_length, a.is_nullable as nullable, \
+           \"default_is_null\" = (CASE WHEN c.text is null THEN 1 ELSE 0 END), \
+           replace(replace(isnull(c.text,''),'(',''),')','') as vdefault, \
+           ISNULL(p.is_primary_key, 0), a.is_identity as is_identity \
+         from sys.columns a left join sys.types b on a.user_type_id=b.user_type_id \
+         left join sys.syscomments c on a.default_object_id=c.id \
+         LEFT OUTER JOIN (SELECT i.object_id, ic.column_id, i.is_primary_key FROM sys.indexes i \
+           LEFT JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id WHERE i.is_primary_key = 1) as p \
+           on p.object_id = a.object_id AND p.column_id = a.column_id \
+         where a.object_id=object_id('ga') order by a.column_id",
+    )
+    .await
+    .unwrap();
+    let names: Vec<&str> = r[0].iter().map(|row| row.get::<&str, _>(0).unwrap()).collect();
+    assert_eq!(names, ["id", "name", "flag"]);
+    let pk: Vec<i32> = r[0].iter().map(|row| row.get::<i32, _>(6).unwrap()).collect();
+    assert_eq!(pk, [1, 0, 0]);
+    assert_eq!(r[0][1].get::<&str, _>(5), Some("N'x'"));
+    let r = batch(
+        &mut c,
+        "SELECT IXS.NAME AS [INDEX_NAME], C.NAME AS [COLUMN_NAME], IXS.is_unique AS [IS_UNIQUE] FROM sys.indexes IXS \
+         INNER JOIN sys.index_columns IXCS ON IXS.OBJECT_ID=IXCS.OBJECT_ID AND IXS.INDEX_ID = IXCS.INDEX_ID \
+         INNER JOIN sys.columns C ON IXS.OBJECT_ID=C.OBJECT_ID AND IXCS.COLUMN_ID=C.COLUMN_ID \
+         WHERE IXS.TYPE_DESC='NONCLUSTERED' and OBJECT_NAME(IXS.OBJECT_ID) = N'ga'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(texts(&r[0]), [Some("IDX_ga_name".to_string())]);
+}

@@ -727,6 +727,10 @@ pub(crate) struct Cx<'a> {
     /// The one table an INFORMATION_SCHEMA view is read for (`WHERE
     /// TABLE_NAME = @t`, ANDed): only its rows are built.
     catalog_table: Option<String>,
+    /// The one table a `sys` read is for (`object_id = OBJECT_ID('t')`,
+    /// `OBJECT_NAME(object_id) = @p`), over views keyed by their table:
+    /// only its rows are built. A subquery inherits it.
+    sys_table: Option<String>,
     /// The FROM relations of the SELECT whose list is being rewritten
     /// (`from_relations`): what types an aggregate's column argument.
     relations: Vec<(String, Option<String>)>,
@@ -745,6 +749,7 @@ impl<'a> Cx<'a> {
             project_ticks: false,
             tick_outputs: Vec::new(),
             catalog_table: None,
+            sys_table: None,
             relations: Vec::new(),
         }
     }
@@ -2849,7 +2854,19 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
     // Names as they were declared over this protocol (`NAMES_TABLE`).
     let shown_table = |t: &str| cx.env.shown(t, None).unwrap_or_else(|| t.to_string());
     let shown_column = |t: &str, c: &str| cx.env.shown(t, Some(c)).unwrap_or_else(|| c.to_string());
-    // A read for one table builds only its rows (`catalog_table_named`).
+    // A read for one table builds only its rows (`catalog_table_named`,
+    // `sys_table_named`).
+    if schema == "sys"
+        && matches!(view.as_str(), "columns" | "all_columns" | "indexes" | "index_columns" | "syscomments")
+        && let Some(only) = cx.sys_table.as_deref()
+    {
+        // As OBJECT_ID names it: the engine's name (dots encoded), or as shown.
+        tables.retain(|t| {
+            t.eq_ignore_ascii_case(only)
+                || shown_table(t).eq_ignore_ascii_case(only)
+                || super::lex::decode_dots(t).eq_ignore_ascii_case(only)
+        });
+    }
     if schema == "information_schema" {
         if let Some(only) = cx.catalog_table.as_deref() {
             tables.retain(|t| {
@@ -4524,13 +4541,16 @@ fn rewrite_select_inner(
         }
     }
     let catalog_hint = if reads_catalog(&rest) { catalog_table_named(&rest, cx) } else { None };
+    let sys_hint = sys_table_named(&rest, cx).or_else(|| cx.sys_table.clone());
     let rest = if reads_catalog(&rest) { fold_catalog_names(rest) } else { rest };
     let env = cx.env;
     let rest = sql_server_null_order(rest, &|key: &[Token]| key_not_null(key, &relations, env));
     let outer = std::mem::replace(&mut cx.past_select_list, true);
     let outer_hint = std::mem::replace(&mut cx.catalog_table, catalog_hint);
+    let outer_sys = std::mem::replace(&mut cx.sys_table, sys_hint);
     let tail = rewrite_expr(rest, cx);
     cx.catalog_table = outer_hint;
+    cx.sys_table = outer_sys;
     cx.past_select_list = outer;
     out.extend(tail?);
     if let Some(l) = limit {
@@ -4627,6 +4647,64 @@ fn catalog_table_named(rest: &[Token], cx: &Cx) -> Option<String> {
                 .or_else(|| cx.env.variable(v).and_then(|x| x.text())),
             _ => None,
         };
+    }
+    None
+}
+
+/// The one table a `sys` read is for: its WHERE (no top-level OR) pins
+/// `[q.]object_id = OBJECT_ID('t')` or `OBJECT_NAME([q.]object_id) =
+/// <text, @variable or parameter>`, and every `sys` view the statement
+/// reads is one keyed by its table (columns, indexes, index_columns,
+/// syscomments; types, which no table keys). xorm (Gitea) reads each
+/// table's columns and indexes so at start, and every view was built for
+/// every table: a second a lookup, a hundred tables.
+fn sys_table_named(rest: &[Token], cx: &Cx) -> Option<String> {
+    const KEYED: &[&str] = &["columns", "all_columns", "indexes", "index_columns", "syscomments", "types"];
+    let mut any = false;
+    for w in rest.windows(3) {
+        if w[0].ident().is_some_and(|n| n.eq_ignore_ascii_case("sys")) && w[1].is_op(".") {
+            let view = w[2].ident()?.to_ascii_lowercase();
+            if !KEYED.contains(&view.as_str()) {
+                return None;
+            }
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let w = find_top(rest, 0, &["WHERE"])?;
+    let end = find_top(rest, w + 1, &["GROUP", "HAVING", "ORDER", "UNION", "EXCEPT", "INTERSECT", "OPTION", "FOR"]).unwrap_or(rest.len());
+    let cond = &rest[w + 1..end];
+    if find_top(cond, 0, &["OR"]).is_some() {
+        return None;
+    }
+    let value = |t: &Token| -> Option<String> {
+        match &t.tok {
+            Tok::Str(b) => Some(String::from_utf8_lossy(b).into_owned()),
+            Tok::UserVar(v) => cx.env.param_text(v).flatten().or_else(|| cx.env.variable(v).and_then(|x| x.text())),
+            _ => None,
+        }
+    };
+    let is_object_id = |k: usize| cond.get(k).and_then(|t| t.ident()).is_some_and(|n| n.eq_ignore_ascii_case("object_id"));
+    for k in 0..cond.len() {
+        // `[q.]object_id = OBJECT_ID('t')`
+        if is_object_id(k)
+            && !cond.get(k + 1).is_some_and(|t| t.is_op("("))
+            && cond.get(k + 1).is_some_and(|t| t.is_op("="))
+            && cond.get(k + 2).is_some_and(|t| t.is_word("OBJECT_ID"))
+            && cond.get(k + 3).is_some_and(|t| t.is_op("("))
+            && cond.get(k + 5).is_some_and(|t| t.is_op(")"))
+        {
+            return cond.get(k + 4).and_then(value).map(|n| object_name_in(&n));
+        }
+        // `OBJECT_NAME([q.]object_id) = v`
+        if cond[k].is_word("OBJECT_NAME") && cond.get(k + 1).is_some_and(|t| t.is_op("(")) {
+            let close = matching_paren(cond, k + 1)?;
+            if close > k + 1 && is_object_id(close - 1) && cond.get(close + 1).is_some_and(|t| t.is_op("=")) {
+                return cond.get(close + 2).and_then(value).map(|n| object_name_in(&n));
+            }
+        }
     }
     None
 }
