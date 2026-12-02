@@ -751,6 +751,8 @@ impl<'a> Cx<'a> {
 }
 
 const STRING_FUNCTIONS: &[&str] = &[
+    "NCHAR",
+    "CHAR",
     "CONCAT",
     "CONCAT_WS",
     "UPPER",
@@ -2027,6 +2029,18 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             out.extend(rewrite_expr(inner.to_vec(), cx)?);
             out.push(Token::op(")"));
             out
+        }
+        // NCHAR(n) / CHAR(n): the character of that code point; UNICODE(s) /
+        // ASCII(s): the first character's code point.
+        "NCHAR" | "CHAR" => {
+            let a = args(cx)?;
+            arity(&a, &[1])?;
+            call("chr", a)
+        }
+        "UNICODE" | "ASCII" => {
+            let a = args(cx)?;
+            arity(&a, &[1])?;
+            call("ascii", a)
         }
         // `ISNULL(b, 0)` / `COALESCE(b, 0)` over a bit (the engine's boolean)
         // with a number: SQL Server converts the bit, here it is read as

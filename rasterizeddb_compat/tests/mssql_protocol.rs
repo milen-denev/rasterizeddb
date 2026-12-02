@@ -4101,3 +4101,17 @@ async fn tiberius_bit_isnull_key_objects_and_bracket_like() {
     // A dictionary order is not the bytes': refused, not answered.
     assert!(batch(&mut c, "SELECT CASE WHEN N'a' < N'B' COLLATE Latin1_General_CS_AS THEN 1 ELSE 0 END").await.is_err());
 }
+
+/// NCHAR / CHAR / UNICODE / ASCII, and a string built with NCHAR in a
+/// WHERE (`+` read as concatenation).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_nchar_and_unicode() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    let r = batch(&mut c, "SELECT NCHAR(235), CHAR(65), UNICODE(N'\u{eb}'), ASCII('A')").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>(0), Some("\u{eb}"));
+    assert_eq!(r[0][0].get::<&str, _>(1), Some("A"));
+    batch(&mut c, "CREATE TABLE ed_nc (id int, n nvarchar(20)); INSERT INTO ed_nc VALUES (1, N'Zo\u{eb} 10')").await.unwrap();
+    let r = batch(&mut c, "SELECT id FROM ed_nc WHERE LOWER(n) = LOWER(N'zo' + NCHAR(235) + N' 10')").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+}
