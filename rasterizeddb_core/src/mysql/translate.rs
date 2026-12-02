@@ -4123,9 +4123,37 @@ fn string_number_comparisons(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
         return tokens;
     }
     // label -> table, from every FROM / JOIN / UPDATE item.
+    //
+    // A comma starts a relation only inside a FROM (or UPDATE) list, tracked
+    // per parenthesis depth. Every name looked up that is not a table costs
+    // a case-folding scan of the whole table map (`Database::folded_key`),
+    // and the select list's commas (`SELECT id, name, qty FROM t`) made that
+    // three scans a statement: +35% server instructions on a text-protocol
+    // point SELECT.
     let mut relations: Vec<(String, String)> = Vec::new();
+    let mut in_list: Vec<bool> = vec![false];
     for (i, t) in tokens.iter().enumerate() {
-        if !(t.is_word("FROM") || t.is_word("JOIN") || t.is_word("UPDATE") || t.is_op(",")) {
+        if t.is_op("(") {
+            in_list.push(false);
+            continue;
+        }
+        if t.is_op(")") {
+            if in_list.len() > 1 {
+                in_list.pop();
+            }
+            continue;
+        }
+        let starts = t.is_word("FROM") || t.is_word("JOIN") || t.is_word("UPDATE");
+        if starts {
+            *in_list.last_mut().expect("never empty") = true;
+        } else if ["SELECT", "WHERE", "ON", "USING", "SET", "GROUP", "ORDER", "HAVING", "LIMIT", "UNION", "FOR", "WINDOW", "INTO", "VALUES"]
+            .iter()
+            .any(|k| t.is_word(k))
+        {
+            *in_list.last_mut().expect("never empty") = false;
+        }
+        let comma = t.is_op(",") && *in_list.last().expect("never empty");
+        if !(starts || comma) {
             continue;
         }
         let Some((table, after)) = table_name_at(&tokens, i + 1) else { continue };
@@ -5145,6 +5173,36 @@ mod tests {
     fn err(env: &TestEnv, sql: &str) -> MyError {
         let tokens = lex(sql.as_bytes(), Mode::default()).unwrap();
         translate(sql.as_bytes(), tokens, env, true).unwrap_err()
+    }
+
+    /// A comma starts a relation in a FROM list only: a comma-joined
+    /// relation's string column is still compared as a number, and the
+    /// select list's commas are not taken for relations (each such name
+    /// looked up cost a scan of every table name).
+    #[test]
+    fn comma_joined_relations_are_found_and_select_list_commas_are_not_relations() {
+        let e = env();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for sql in ["CREATE TABLE sn_s (objectid TEXT, kind TEXT)", "CREATE TABLE sn_n (fileid BIGINT, qty BIGINT)"] {
+            let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(sql).unwrap();
+            let reply = rt.block_on(crate::core::rql::executor::execute(purpose, e.database.clone()));
+            assert_ne!(reply.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&reply));
+        }
+        // Comma-joined, with the string column on either side.
+        let got = tr(&e, "SELECT s.kind, n.qty FROM sn_n n, sn_s s WHERE s.objectid = n.fileid");
+        assert!(got.contains("rdb_mysql_number( s.objectid )"), "{got}");
+        let got = tr(&e, "SELECT kind FROM sn_n AS n , sn_s WHERE objectid = 1");
+        assert!(got.contains("rdb_mysql_number( objectid )"), "{got}");
+        // A derived table before the comma: the list continues after it.
+        let got = tr(&e, "SELECT kind FROM (SELECT fileid, qty FROM sn_n) d, sn_s WHERE objectid = 1");
+        assert!(got.contains("rdb_mysql_number( objectid )"), "{got}");
+        // Select-list and WHERE commas name no relation: a column named like
+        // a table there does not make one.
+        let got = tr(&e, "SELECT kind, sn_n FROM sn_s WHERE objectid IN (1, 2) AND kind = 'x'");
+        assert!(!got.contains("rdb_mysql_number( kind"), "{got}");
+        // Numbers compared with numbers are left alone.
+        let got = tr(&e, "SELECT fileid, qty FROM sn_n WHERE fileid = 5");
+        assert!(!got.contains("rdb_mysql_number"), "{got}");
     }
 
     #[test]

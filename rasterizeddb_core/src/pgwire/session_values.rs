@@ -131,11 +131,45 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
 /// `sql` with each session value replaced; `None` when it names none, an
 /// error for `current_setting` of a parameter that does not exist.
 pub(crate) fn rewrite(sql: &str, session: &Session) -> Result<Option<String>, (&'static str, String)> {
+    // Every statement comes through here, and almost none names a session
+    // value. The two passes below each scan the text once per word they look
+    // for (a dozen and more case-folding scans, ~1% of a native point
+    // SELECT); one pass for every word first answers the common case.
+    if !SESSION_WORDS.is_match(sql) {
+        return Ok(None);
+    }
     match from_session_relations(sql, session) {
         Some(relations) => Ok(Some(rewrite_values(&relations, session)?.unwrap_or(relations))),
         None => rewrite_values(sql, session),
     }
 }
+
+/// Every word [`from_session_relations`] or [`rewrite_values`] looks for, or
+/// a part of it: when none is in a statement, neither changes it. Keep in
+/// step with the words those two test.
+static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync::LazyLock::new(|| {
+    aho_corasick::AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build([
+            // from_session_relations: pg_settings, pg_get_keywords, SCALAR_RELATIONS
+            // (the current_* ones are covered by `current_`).
+            "pg_settings",
+            "pg_get_keywords",
+            "current_",
+            "session_user",
+            "version",
+            "now",
+            "pg_backend_pid",
+            // rewrite_values
+            "pg_is_in_recovery",
+            "_privilege",
+            "pg_has_role",
+        ])
+        .expect("fixed patterns build")
+});
+
+/// What [`rewrite_values`] looks for before it reads a statement.
+const VALUE_WORDS: &[&str] = &["current_", "session_user", "pg_backend_pid", "pg_is_in_recovery", "_privilege", "pg_has_role"];
 
 /// The run-time parameters `pg_settings` lists: the ones `SHOW` answers.
 const SETTINGS: &[&str] = &[
@@ -303,9 +337,7 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
     if !runs_now {
         return Ok(None);
     }
-    if ![&b"current_"[..], b"session_user", b"pg_backend_pid", b"pg_is_in_recovery", b"_privilege", b"pg_has_role"]
-        .iter()
-        .any(|w| contains_ignore_ascii_case(sql, w))
+    if !VALUE_WORDS.iter().any(|w| contains_ignore_ascii_case(sql, w.as_bytes()))
     {
         return Ok(None);
     }
@@ -514,6 +546,24 @@ mod tests {
             sql,
             &Session { user: "alice", session_user: "alice", superuser: false, acl: None, database: "shop", backend_pid: 42, setting: &setting },
         )
+    }
+
+    /// The one-pass prefilter in [`rewrite`] must find every word the two
+    /// passes behind it look for, or a statement naming one would pass
+    /// through unrewritten.
+    #[test]
+    fn the_prefilter_finds_every_word_the_rewrites_look_for() {
+        let words = ["pg_settings", "pg_get_keywords"]
+            .iter()
+            .chain(SCALAR_RELATIONS)
+            .chain(VALUE_WORDS);
+        for w in words {
+            assert!(SESSION_WORDS.is_match(w), "{w}");
+            assert!(SESSION_WORDS.is_match(&w.to_ascii_uppercase()), "{w} upper-case");
+        }
+        assert!(!SESSION_WORDS.is_match("SELECT id, name, score, qty FROM bench WHERE id = 5"));
+        assert_eq!(run("SELECT id, name FROM bench WHERE id = 5").unwrap(), None);
+        assert!(run("select CURRENT_USER").unwrap().is_some());
     }
 
     #[test]
