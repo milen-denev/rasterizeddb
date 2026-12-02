@@ -428,3 +428,39 @@ async fn a_prepared_statement_relearns_after_a_blocks_ddl_rolls_back() {
         assert_eq!(texts(found), [["1"]], "{outside} back after the ROLLBACK");
     }
 }
+
+/// An untyped value beside an expression that is text — a cast to text, a
+/// `COALESCE` or `NULLIF` over a text column, a `CASE` answering string
+/// literals — is text, as PostgreSQL resolves an unknown beside text. One
+/// that looks like a number was inlined as that number and refused:
+/// `operator does not exist: text = integer` (found against PostgreSQL 17,
+/// 2026-12-02).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_untyped_value_beside_a_text_expression_is_text() {
+    let server = TestServer::start().await.expect("server");
+    let mut c = Raw::connect(server.port()).await;
+    c.simple("CREATE TABLE xt (id INT NOT NULL, s TEXT, dt DATE, sm INT)").await;
+    c.simple("INSERT INTO xt VALUES (1, '12', '2024-01-01', 5), (2, NULL, NULL, -1), (3, 'none', '2024-02-02', 0)").await;
+    let cases: [(&str, &str, &[&str]); 9] = [
+        ("coalesce(s, 'none') = $1", "12", &["1"]),
+        ("coalesce(s, 'none') = $1", "none", &["2", "3"]),
+        ("(coalesce(s, 'none')) <> $1", "12", &["2", "3"]),
+        ("nullif(s, 'none') = $1", "12", &["1"]),
+        ("(dt::text) = $1", "0", &[]),
+        ("dt::text = $1", "2024-01-01", &["1"]),
+        ("(CASE WHEN sm > 0 THEN 'pos' WHEN sm < 0 THEN 'neg' ELSE 'zero' END) >= $1", "1", &["1", "2", "3"]),
+        ("CASE WHEN sm > 0 THEN 'pos' ELSE '7' END = $1", "7", &["2", "3"]),
+        // A cast to a number still takes a number.
+        ("s::int = $1", "12", &["1"]),
+    ];
+    for (condition, value, expected) in cases {
+        let sql = format!("SELECT id FROM xt WHERE {condition} ORDER BY id");
+        let found = match condition {
+            "s::int = $1" => c.run("", Some("SELECT id FROM xt WHERE s <> 'none' AND s::int = $1 ORDER BY id"), &[], &[Some(value)]).await,
+            _ => c.run("", Some(&sql), &[], &[Some(value)]).await,
+        }
+        .unwrap_or_else(|e| panic!("{condition} bound to {value}: {e}"));
+        let expected: Vec<Vec<&str>> = expected.iter().map(|id| vec![*id]).collect();
+        assert_eq!(texts(found), expected, "{condition} bound to {value}");
+    }
+}

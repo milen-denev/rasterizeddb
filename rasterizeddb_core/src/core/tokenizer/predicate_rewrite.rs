@@ -279,6 +279,11 @@ fn expand_truth_tests<'c>(
     }
     let (toks, grouped) = group_compared_truth_operands(lex(clause)?);
     let (toks, values) = predicate_group_values(toks);
+    // The text goes back to `lex`, which would read a cast path's cast as its
+    // key's and drop it (`rewrap_casts`): beside `(a < 0) IS NULL`,
+    // `(doc->>'k')::numeric < 1.5` was "operator does not exist: text <
+    // numeric".
+    let toks = rewrap_casts(toks);
     let mut out: Vec<String> = Vec::with_capacity(toks.len());
     let mut changed = grouped || values;
     let mut i = 0usize;
@@ -3111,7 +3116,12 @@ fn fold_null_operand_comparisons(clause: &str) -> String {
             end += 1;
         }
         let folds = match comparison {
-            Some(op) => null_operand(k) == Some(op) || (op + 1 < end && null_operand(op + 1) == Some(end)),
+            Some(op) => {
+                null_operand(k) == Some(op)
+                    || (op + 1 < end && null_operand(op + 1) == Some(end))
+                    || null_in_arithmetic(clause, &spans[k..op])
+                    || null_in_arithmetic(clause, &spans[op + 1..end])
+            }
             None => null_operand(k) == Some(end),
         };
         if folds {
@@ -3126,6 +3136,44 @@ fn fold_null_operand_comparisons(clause: &str) -> String {
     }
     out.push_str(&clause[cursor..]);
     out
+}
+
+/// Whether one side of a comparison is arithmetic over a NULL: `a + NULL`,
+/// `NULL::bigint * 2 - n`. Any of `+ - * / %` with a NULL operand is NULL,
+/// so the comparison is unknown for every row. It was refused instead
+/// ("unknown column 'null' is not defined in the schema"), which is what a
+/// NULL parameter in `WHERE a + $1 > 1` got.
+///
+/// Only a plain chain: operands, casts, calls and groups (not looked into)
+/// joined by those operators, the NULL among the chain's own operands. A side
+/// with a word that makes it something else — `CASE`, `IS`, `IN`, `BETWEEN`,
+/// a pattern match — or any other operator is left to the stages after.
+fn null_in_arithmetic(clause: &str, side: &[NullSpan]) -> bool {
+    const NOT_OPERANDS: [&str; 22] = [
+        "and", "or", "not", "is", "case", "when", "then", "else", "end", "in", "like", "ilike", "between", "distinct",
+        "similar", "collate", "isnull", "notnull", "any", "all", "some", "escape",
+    ];
+    let mut depth = 0usize;
+    let mut null = false;
+    let mut arithmetic = false;
+    for s in side {
+        let text = &clause[s.start..s.end];
+        match s.kind {
+            NullSpanKind::LPar => depth += 1,
+            NullSpanKind::RPar => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            _ if depth > 0 => {}
+            NullSpanKind::Word if text.eq_ignore_ascii_case("null") => null = true,
+            NullSpanKind::Word if NOT_OPERANDS.iter().any(|k| text.eq_ignore_ascii_case(k)) => return false,
+            NullSpanKind::Word | NullSpanKind::Str | NullSpanKind::Num | NullSpanKind::Cast | NullSpanKind::Opaque => {}
+            NullSpanKind::Other if matches!(text, "+" | "-" | "*" | "/" | "%") => arithmetic = true,
+            NullSpanKind::Other if text == "." => {}
+            _ => return false,
+        }
+    }
+    depth == 0 && null && arithmetic
 }
 
 fn fold_null_comparisons(clause: &str) -> String {
@@ -8543,6 +8591,31 @@ mod tests {
         assert_eq!(rd("'1' = doc->'n'"), format!("({flag} = 0 AND '1' = doc -> 'n')"));
     }
 
+    /// Arithmetic over a NULL is NULL, and a comparison with it holds for no
+    /// row; it was "unknown column 'null' is not defined in the schema". Only
+    /// a plain chain folds: a side that is anything else keeps its text.
+    #[test]
+    fn arithmetic_over_a_null_compares_as_unknown() {
+        let f = fold_null_operand_comparisons;
+        assert_eq!(f("a + NULL > 1"), "1 = 0");
+        assert_eq!(f("a + null::bigint > 1"), "1 = 0");
+        assert_eq!(f("1 < a * NULL"), "1 = 0");
+        assert_eq!(f("a = id + NULL - 2"), "1 = 0");
+        assert_eq!(f("t.a - NULL = 3 OR id = 1"), "1 = 0 OR id = 1");
+        assert_eq!(f("id = 1 AND abs(a) % NULL::int4 <> 0"), "id = 1 AND 1 = 0");
+        // Not the chain's own operand, or not a chain.
+        for kept in [
+            "a + coalesce(NULL, 1) > 1",
+            "CASE WHEN a > 0 THEN NULL + 1 ELSE 2 END > 1",
+            "a + 1 > 1",
+            "a + NULL IS NULL",
+            "doc -> 'a' = 'x'",
+            "a || NULL = 'x'",
+        ] {
+            assert_eq!(f(kept), kept);
+        }
+    }
+
     #[test]
     fn a_comparison_against_null_matches_nothing_rather_than_failing() {
         // This used to be refused with a message about NULL literals, on the
@@ -9052,6 +9125,25 @@ mod cast_path_under_not_tests {
             let again = lex(&once).unwrap_or_else(|e| panic!("{once}: {e}"));
             let casts = again.iter().filter(|t| matches!(t, Tok::Sym(s) if s.starts_with("::"))).count();
             assert!(casts >= 1, "{clause} -> {once}: the cast was lost");
+        }
+    }
+
+    /// The same beside a tested condition, the other pass that renders the
+    /// clause back: `(doc->>'k')::numeric < 1.5 AND (qty < 0) IS NULL` was
+    /// "operator does not exist: text < numeric".
+    #[test]
+    fn a_cast_path_keeps_its_cast_when_a_truth_test_is_rewritten() {
+        for clause in [
+            "(doc->>'tier')::numeric < 1.5 AND (qty < 0) IS NULL",
+            "(qty < 0) IS NOT TRUE OR (doc->>'tier')::int = 2",
+            "(doc->'a'->>'b')::int = 2 AND (qty = 5) = true",
+            "(doc #>> '{a,b}')::bigint > 1 AND true IS TRUE",
+        ] {
+            let once = expand_truth_tests(clause, &schema(), true).unwrap_or_else(|e| panic!("{clause}: {e}"));
+            assert!(matches!(once, std::borrow::Cow::Owned(_)), "{clause}: not rewritten");
+            let again = lex(&once).unwrap_or_else(|e| panic!("{once}: {e}"));
+            let casts = again.iter().filter(|t| matches!(t, Tok::Sym(s) if s.starts_with("::"))).count();
+            assert_eq!(casts, 1, "{clause} -> {once}: the cast was lost");
         }
     }
 }
