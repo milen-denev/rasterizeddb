@@ -2019,3 +2019,37 @@ async fn mysql_delete_across_three_tables() {
     let left: Vec<String> = sqlx::query_scalar("SELECT CONCAT(consent_id, '|', scope) FROM ed_t3cs").fetch_all(&mut c).await.unwrap();
     assert_eq!(left, ["c2|s1"]);
 }
+
+/// `GROUP_CONCAT(DISTINCT n ORDER BY n)` was 42P10 (PostgreSQL's DISTINCT
+/// aggregate orders only by its argument, the text it was cast to). Numbers
+/// in their own order, each once, NULLs left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_group_concat_distinct_ordered() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    for sql in [
+        "CREATE TABLE ed_gcd (g INT, n INT)",
+        "INSERT INTO ed_gcd VALUES (1, 10), (1, 9), (1, 10), (1, NULL), (1, 2), (2, NULL)",
+    ] {
+        c.execute(sql).await.unwrap();
+    }
+    let rows: Vec<(i32, Option<String>)> = sqlx::query_as(
+        "SELECT g, GROUP_CONCAT(DISTINCT n ORDER BY n SEPARATOR ',') FROM ed_gcd GROUP BY g ORDER BY g",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(rows, [(1, Some("2,9,10".to_string())), (2, None)]);
+    let desc: Option<String> = sqlx::query_scalar("SELECT GROUP_CONCAT(DISTINCT n ORDER BY n DESC) FROM ed_gcd")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(desc.as_deref(), Some("10,9,2"));
+    c.execute("CREATE TABLE ed_gct (name VARCHAR(10))").await.unwrap();
+    c.execute("INSERT INTO ed_gct VALUES ('b'), ('a'), ('b'), ('c')").await.unwrap();
+    let names: Option<String> = sqlx::query_scalar("SELECT GROUP_CONCAT(DISTINCT name ORDER BY name SEPARATOR '; ') FROM ed_gct")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(names.as_deref(), Some("a; b; c"));
+}

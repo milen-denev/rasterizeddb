@@ -109,7 +109,7 @@ pub(crate) fn encode_acc(acc: &Acc, out: &mut Vec<u8>) {
         }
         // Under a collation `seen` holds one spelling per key; the keys are
         // derived from it again on decode, so they are not sent.
-        Acc::Distinct { seen, template, ty, null, collation: _, keys: _ } => {
+        Acc::Distinct { seen, template, ty, null, collation: _, keys: _, numeric_text: _ } => {
             out.push(T_DISTINCT);
             out.push(ty.to_byte());
             out.push(*null as u8);
@@ -232,7 +232,7 @@ pub(crate) fn decode_acc(template: &Acc, r: &mut Reader<'_>) -> Result<Acc, Stri
             }
             *best = r.opt_bytes()?;
         }
-        Acc::Distinct { seen, template: _, ty, null, collation, keys } => {
+        Acc::Distinct { seen, template: _, ty, null, collation, keys, numeric_text: _ } => {
             expect(tag, T_DISTINCT)?;
             if r.u8()? != ty.to_byte() {
                 return Err(mismatch("a DISTINCT aggregate is over another type"));

@@ -550,7 +550,7 @@ fn parse_update_row(
 
     // Every qualifier names the target or its alias; one naming no relation
     // was dropped, so `SET v = 5 WHERE nosuch.id = 2` updated t's row 2.
-    let mut own_qualifiers: Vec<String> = Vec::new();
+    let own_qualifiers: Vec<String>;
     {
         let words: Vec<&str> = before_set.split_whitespace().collect();
         let mut allowed = crate::core::sql_scan::relation_qualifiers(table_name, None);

@@ -2633,9 +2633,9 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                     // column has the server's collation (every one read BIN2).
                     let binary = view.as_ref().is_none_or(|v| crate::core::rql::collation::of(&name, &v.schema().fields).is_binary());
                     let collation = if matches!(type_id, 35 | 99 | 167 | 175 | 231 | 239) {
-                        if binary { "'Latin1_General_BIN2'" } else { "'SQL_Latin1_General_CP1_CI_AS'" }
+                        sql_str(&shown_collation(cx.env, t, &name, binary))
                     } else {
-                        "CAST(NULL AS text)"
+                        "CAST(NULL AS text)".to_string()
                     };
                     rows.push(format!(
                         "({}, {}, {}, {type_id}, {type_id}, {max_len}, 0, 0, {nullable}, {identity}, false, {default_id}, {collation}, false, false, false, \
@@ -2957,7 +2957,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                     });
                     let collation = is_text.then(|| {
                         let binary = schema.is_some_and(|s| crate::core::rql::collation::of(&name, &s.fields).is_binary());
-                        if binary { "Latin1_General_BIN2" } else { "SQL_Latin1_General_CP1_CI_AS" }
+                        shown_collation(cx.env, t, &name, binary)
                     });
                     rows.push(format!(
                         "({}, 'dbo', {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
@@ -2979,7 +2979,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                         text(is_text.then_some("UNICODE")),
                         text(None),
                         text(None),
-                        text(collation),
+                        text(collation.as_deref()),
                         text(None),
                         text(None),
                         text(None),
@@ -5915,8 +5915,57 @@ pub(crate) const DEFAULT_MARK: &str = "\u{1}df:";
 /// The statements recording (or, with `None`, forgetting) the name of
 /// `column`'s DEFAULT. After `record_names`, which makes the table.
 fn default_records(relation: &str, column: &str, name: Option<&str>) -> Vec<String> {
+    marked_records(DEFAULT_MARK, relation, column, name)
+}
+
+/// Marks a column's declared collation name (`COLLATE Latin1_General_CS_AS`)
+/// in `NAMES_TABLE`: the catalogue shows it as declared.
+pub(crate) const COLLATION_MARK: &str = "\u{1}collate:";
+
+/// A column definition's `COLLATE` name, as written.
+fn declared_collation(def: &[Token]) -> Option<String> {
+    let at = def.iter().position(|t| t.is_word("COLLATE"))?;
+    def.get(at + 1)?.ident().map(str::to_string)
+}
+
+/// The collation `column` reports: the one declared, else the server's for a
+/// case-insensitive column and BIN2 for one compared by its bytes.
+fn shown_collation(env: &dyn Env, table: &str, column: &str, binary: bool) -> String {
+    env.shown(table, Some(&format!("{COLLATION_MARK}{}", name_key(column))))
+        .filter(|declared| engine_collation(declared).is_some() != binary)
+        .unwrap_or_else(|| if binary { "Latin1_General_BIN2".into() } else { "SQL_Latin1_General_CP1_CI_AS".into() })
+}
+
+/// Refuses a DEFAULT's name another constraint already has (Msg 2714):
+/// SQL Server's constraint names share one namespace per schema. A column's
+/// default and the keys, checks and indexes recorded by their declared
+/// names are compared; `except` is the column being redefined.
+fn refuse_taken_default_name(env: &dyn Env, name: &str, except: Option<(&str, &str)>) -> Result<(), TsqlError> {
+    let taken = || TsqlError::new(2714, format!("There is already an object named '{name}' in the database."));
+    if env.shown_object(&name_key(name)).is_some() {
+        return Err(taken());
+    }
+    let database = env.database();
+    for table in database.table_names() {
+        let Some(view) = database.schema_view(&table) else { continue };
+        let schema = view.schema();
+        for d in schema.defaults.iter().filter(|d| !d.is_deleted) {
+            if except.is_some_and(|(t, c)| t.eq_ignore_ascii_case(&table) && c.eq_ignore_ascii_case(&d.column)) {
+                continue;
+            }
+            if default_constraint_name(env, &table, &d.column).eq_ignore_ascii_case(name) {
+                return Err(taken());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The statements recording (or, with `None`, forgetting) a name under
+/// `mark` for `column`. After `record_names`, which makes the table.
+fn marked_records(mark: &str, relation: &str, column: &str, name: Option<&str>) -> Vec<String> {
     let rel = sql_str(&name_key(relation));
-    let col = sql_str(&format!("{DEFAULT_MARK}{}", name_key(column)));
+    let col = sql_str(&format!("{mark}{}", name_key(column)));
     let mut out = record_names(relation, None, &[], &[], false);
     match name {
         Some(name) => out.push(format!(
@@ -6553,6 +6602,8 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
     let mut declared: Vec<String> = Vec::new();
     // The columns' DEFAULT constraint names (`default_records`).
     let mut default_names: Vec<(String, String)> = Vec::new();
+    // And their declared collations (`COLLATION_MARK`).
+    let mut collation_names: Vec<(String, String)> = Vec::new();
     let mut objects: Vec<(String, String)> = Vec::new();
     for part in split_commas(&tokens[after + 1..close]) {
         if part.is_empty() {
@@ -6576,7 +6627,16 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
                     .filter_map(|(at, _)| constraint_object(&part[at..], &table)),
             );
             if let (Some((_, Some(name), _)), Some(column)) = (column_default(&part)?, part.first().and_then(|t| t.ident())) {
+                if !temporary {
+                    refuse_taken_default_name(cx.env, &name, None)?;
+                    if default_names.iter().any(|(_, n): &(String, String)| n.eq_ignore_ascii_case(&name)) {
+                        return Err(TsqlError::new(2714, format!("There is already an object named '{name}' in the database.")));
+                    }
+                }
                 default_names.push((column.to_string(), name));
+            }
+            if let (Some(collation), Some(column)) = (declared_collation(&part), part.first().and_then(|t| t.ident())) {
+                collation_names.push((column.to_string(), collation));
             }
             defs.push(column_definition(&part, cx)?);
             // SQL Server's seventh fractional digit, beside the column.
@@ -6607,6 +6667,9 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
         system.extend(record_names(&table, shown.as_deref(), &declared, &objects, true));
         for (column, name) in &default_names {
             system.extend(default_records(&table, column, Some(name)));
+        }
+        for (column, name) in &collation_names {
+            system.extend(marked_records(COLLATION_MARK, &table, column, Some(name)));
         }
     }
     Ok(Forward {
@@ -6665,6 +6728,9 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlE
                         return Err(TsqlError::syntax("a DEFAULT constraint needs FOR and a column"));
                     }
                     let column = part[e + 1].ident().ok_or_else(|| TsqlError::syntax("a column name was expected"))?;
+                    if let Some(name) = (at == 2).then(|| part[1].ident()).flatten() {
+                        refuse_taken_default_name(cx.env, name, None)?;
+                    }
                     statements.push(format!(
                         "ALTER TABLE {t} ALTER COLUMN {} SET DEFAULT {}",
                         ident_sql(column),
@@ -6697,6 +6763,9 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlE
                     // COLUMN, as PostgreSQL's, gives it them. So such a
                     // column is added bare and given its default after.
                     let default = column_default(&p)?;
+                    if let Some((_, Some(name), _)) = &default {
+                        refuse_taken_default_name(cx.env, name, None)?;
+                    }
                     let not_null = p.windows(2).any(|w| w[0].is_word("NOT") && w[1].is_word("NULL"));
                     let identity = p.iter().any(|x| x.is_word("IDENTITY"));
                     let mut later_default = None;
@@ -6716,6 +6785,9 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlE
                     if !table.starts_with('#') {
                         if let (Some((_, name, _)), Some(column)) = (&default, p.first().and_then(|x| x.ident())) {
                             system.extend(default_records(&table, column, name.as_deref()));
+                        }
+                        if let Some(column) = p.first().and_then(|x| x.ident()) {
+                            system.extend(marked_records(COLLATION_MARK, &table, column, declared_collation(&p).as_deref()));
                         }
                     }
                     if !table.starts_with('#') && p.len() > 1 && keeps_ticks(&p[1..]) {
@@ -6832,6 +6904,9 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlE
                 })
             });
             let using = if text || !from_text { String::new() } else { format!(" USING {}::{ty}", ident_sql(name)) };
+            if !table.starts_with('#') && text {
+                system.extend(marked_records(COLLATION_MARK, &table, name, declared_collation(def).as_deref()));
+            }
             statements.push(format!(
                 "ALTER TABLE {t} ALTER COLUMN {} TYPE {ty}{using}",
                 ident_sql(name)
@@ -6846,6 +6921,22 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlE
                     "ALTER TABLE {t} ALTER COLUMN {} DROP NOT NULL",
                     ident_sql(name)
                 ));
+            } else {
+                // Neither: SQL Server makes the column nullable again
+                // (ANSI_NULL_DFLT_ON, every SqlClient and ODBC session's),
+                // where it kept a NOT NULL here. A key column stays as it is.
+                let keyed = cx.env.database().schema_view(&table).is_some_and(|view| {
+                    let schema = view.schema();
+                    schema.primary_key.as_deref().is_some_and(|pk| pk.eq_ignore_ascii_case(name))
+                        || crate::core::rql::unique_key::primary_key_of(schema)
+                            .is_some_and(|pk| pk.columns.iter().any(|c| c.eq_ignore_ascii_case(name)))
+                });
+                if !keyed {
+                    statements.push(format!(
+                        "ALTER TABLE {t} ALTER COLUMN {} DROP NOT NULL",
+                        ident_sql(name)
+                    ));
+                }
             }
         }
         "CHECK" | "NOCHECK" | "ENABLE" | "DISABLE" | "SET" | "REBUILD" | "SWITCH" => {}

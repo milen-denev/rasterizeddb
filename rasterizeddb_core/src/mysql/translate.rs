@@ -1434,6 +1434,9 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             } else {
                 call("concat", parts)
             };
+            // `GROUP_CONCAT(DISTINCT n ORDER BY n)` keeps its ORDER BY on
+            // `n` though the argument is `(n)::text`: the engine orders a
+            // numeric n's distinct texts as numbers (`AggCall::numeric_text`).
             let mut arg = Vec::new();
             if distinct {
                 arg.push(Token::word("DISTINCT"));
