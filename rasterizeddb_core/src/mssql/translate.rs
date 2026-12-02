@@ -1124,6 +1124,59 @@ fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Tok
     out
 }
 
+/// The declared length of a CHAR(n) / NCHAR(n) column `x` names, when every
+/// column of the name has the same one.
+fn bpchar_width(x: &[Token], env: &dyn Env) -> Option<usize> {
+    if x.is_empty() || !x.iter().all(|t| t.ident().is_some() || t.is_op(".")) {
+        return None;
+    }
+    let n = x.last()?.ident()?.to_ascii_lowercase();
+    let database = env.database();
+    let mut found: Option<usize> = None;
+    for t in database.table_names() {
+        let Some(v) = database.schema_view(&t) else { continue };
+        for f in v.schema().fields.iter().filter(|f| !f.is_deleted && f.name == n) {
+            let w = match f.text_typmod() {
+                Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(w)) if w > 0 => w as usize,
+                _ => return None,
+            };
+            match found {
+                Some(prev) if prev != w => return None,
+                _ => found = Some(w),
+            }
+        }
+    }
+    found
+}
+
+/// Whether a string literal token was written `N'…'`: its source span is
+/// the value's bytes, its doubled quotes and the two quotes, and one more
+/// for the N.
+fn unicode_literal(t: &Token) -> bool {
+    let Tok::Str(v) = &t.tok else { return false };
+    let quotes = v.iter().filter(|&&b| b == b'\'').count();
+    let plain = v.len() + quotes + 2;
+    t.span.1.saturating_sub(t.span.0) > plain
+}
+
+/// Whether `x` names a column declared non-Unicode in every table that has
+/// a column of the name (`VARCHAR_MARK`).
+fn varchar_column(x: &[Token], env: &dyn Env) -> bool {
+    let Some(n) = x.last().and_then(|t| t.ident()).map(str::to_ascii_lowercase) else { return false };
+    let database = env.database();
+    let mut any = false;
+    for t in database.table_names() {
+        let Some(v) = database.schema_view(&t) else { continue };
+        if v.schema().fields.iter().any(|f| !f.is_deleted && f.name == n) {
+            if env.shown(&t, Some(&format!("{VARCHAR_MARK}{}", name_key(&n)))).is_none() {
+                return false;
+            }
+            any = true;
+        }
+    }
+    any
+}
+
 /// The type of `x` when it is a (qualified) column name every live column of
 /// which, in any table, has that one type; `None` otherwise.
 fn column_type(x: &[Token], env: &dyn Env) -> Option<crate::core::db_type::DbType> {
@@ -2242,8 +2295,10 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                 cast.extend(a[0].drain(..));
                 cast.push(Token::raw("AS integer)"));
                 a[0] = cast;
-                // The replacement is converted to bit: any number but 0 is 1.
-                for x in a.iter_mut().skip(1) {
+                // ISNULL converts the replacement to the first argument's
+                // type, bit: any number but 0 is 1. COALESCE takes the
+                // highest-precedence type (int), and keeps it.
+                for x in a.iter_mut().skip(1).filter(|_| upper == "ISNULL") {
                     if let [t] = x.as_slice()
                         && let Tok::Num(n) = &t.tok
                     {
@@ -2282,8 +2337,24 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                 out.push(Token::op(")"));
                 out
             };
+            // A column declared VARCHAR / CHAR / TEXT: a byte a character.
+            let bytes = || {
+                let mut cast = vec![Token::raw("CAST"), Token::op("(")];
+                cast[1].space = false;
+                cast.extend(arg.clone());
+                cast.push(Token::raw("AS text)"));
+                call("char_length", vec![cast])
+            };
+            // A CHAR(n) / NCHAR(n) column holds its declared width, padded.
+            if let Some(n) = bpchar_width(arg, cx.env) {
+                return Ok(Some(width(if varchar_column(arg, cx.env) { n } else { 2 * n })));
+            }
             match column_type(arg, cx.env) {
-                _ if matches!(arg.as_slice(), [t] if matches!(t.tok, Tok::Str(_))) => text(),
+                // N'…' two bytes a character, '…' (VARCHAR) one.
+                _ if matches!(arg.as_slice(), [t] if matches!(t.tok, Tok::Str(_))) => {
+                    if unicode_literal(&arg[0]) { text() } else { bytes() }
+                }
+                Some(crate::core::db_type::DbType::STRING) if varchar_column(arg, cx.env) => bytes(),
                 Some(crate::core::db_type::DbType::STRING) => text(),
                 Some(crate::core::db_type::DbType::I8 | crate::core::db_type::DbType::U8 | crate::core::db_type::DbType::BOOL) => width(1),
                 Some(crate::core::db_type::DbType::I16) => width(2),
@@ -6827,6 +6898,16 @@ fn default_records(relation: &str, column: &str, name: Option<&str>) -> Vec<Stri
 /// in `NAMES_TABLE`: the catalogue shows it as declared.
 pub(crate) const COLLATION_MARK: &str = "\u{1}collate:";
 
+/// Marks a column declared non-Unicode (VARCHAR / CHAR / TEXT) in
+/// `NAMES_TABLE`: the engine keeps one text type, and DATALENGTH counts such
+/// a column a byte a character, as SQL Server's single-byte code pages do.
+pub(crate) const VARCHAR_MARK: &str = "\u{1}varchar:";
+
+/// Whether a column definition declares a non-Unicode string type.
+fn declares_varchar(def: &[Token]) -> bool {
+    def.get(1).is_some_and(|t| t.is_word("VARCHAR") || t.is_word("CHAR") || t.is_word("TEXT") || t.is_word("CHARACTER"))
+}
+
 /// A column definition's `COLLATE` name, as written.
 fn declared_collation(def: &[Token]) -> Option<String> {
     let at = def.iter().position(|t| t.is_word("COLLATE"))?;
@@ -7513,6 +7594,8 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
     let mut default_names: Vec<(String, String)> = Vec::new();
     // And their declared collations (`COLLATION_MARK`).
     let mut collation_names: Vec<(String, String)> = Vec::new();
+    // And the columns declared non-Unicode (`VARCHAR_MARK`).
+    let mut varchar_columns: Vec<String> = Vec::new();
     let mut objects: Vec<(String, String)> = Vec::new();
     for part in split_commas(&tokens[after + 1..close]) {
         if part.is_empty() {
@@ -7560,6 +7643,9 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
             if let (Some(collation), Some(column)) = (declared_collation(&part), part.first().and_then(|t| t.ident())) {
                 collation_names.push((column.to_string(), collation));
             }
+            if declares_varchar(&part) && let Some(column) = part.first().and_then(|t| t.ident()) {
+                varchar_columns.push(column.to_string());
+            }
             defs.push(column_definition(&part, cx)?);
             // SQL Server's seventh fractional digit, beside the column.
             if !temporary && part.len() > 1 && keeps_ticks(&part[1..]) {
@@ -7592,6 +7678,9 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
         }
         for (column, name) in &collation_names {
             system.extend(marked_records(COLLATION_MARK, &table, column, Some(name)));
+        }
+        for column in &varchar_columns {
+            system.extend(marked_records(VARCHAR_MARK, &table, column, Some("1")));
         }
     }
     Ok(Forward {
@@ -7713,6 +7802,7 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlE
                         }
                         if let Some(column) = p.first().and_then(|x| x.ident()) {
                             system.extend(marked_records(COLLATION_MARK, &table, column, declared_collation(&p).as_deref()));
+                            system.extend(marked_records(VARCHAR_MARK, &table, column, declares_varchar(&p).then_some("1")));
                         }
                     }
                     if !table.starts_with('#') && p.len() > 1 && keeps_ticks(&p[1..]) {

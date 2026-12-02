@@ -33,12 +33,56 @@ const JOIN_WORDS: &[&str] = &["LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS"
 
 /// The rewritten statement, or `None` when it has no nested join to rewrite.
 pub(crate) fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
-    match unwrap_leading_group(sql) {
+    let top = match unwrap_leading_group(sql) {
         Some(unwrapped) => Some(nested(&unwrapped, columns_of).unwrap_or(unwrapped)),
         None => nested(sql, columns_of),
-    }
+    };
     // (`unwrap_leading_group` also runs before `join_using`, so a USING
     // inside the group is read as a flat one's.)
+    // And inside every subquery: NPoco counts a page as `SELECT COUNT(*)
+    // FROM (<the nested join>) npoco_tbl`, whose group the statement's own
+    // FROM (one derived table) never showed ("JOIN of … is missing its ON
+    // condition" from the subquery).
+    let base = top.clone().unwrap_or_else(|| sql.to_string());
+    subqueries(&base, columns_of).or(top)
+}
+
+/// `sql` with each parenthesised `SELECT` rewritten by [`rewrite_statement`]
+/// (which descends further); `None` when none changed.
+fn subqueries(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+    if sql.to_ascii_uppercase().matches("JOIN").count() < 2 {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'(' {
+            let inner_start = i + 1 + (sql[i + 1..].len() - sql[i + 1..].trim_start().len());
+            if starts_with_word(&sql[inner_start..], "SELECT")
+                && let Some(close) = matching_paren(sql, i)
+            {
+                if let Some(rewritten) = rewrite_statement(&sql[i + 1..close], columns_of) {
+                    out.push_str(&sql[copied..i + 1]);
+                    out.push_str(&rewritten);
+                    copied = close;
+                }
+                i = close;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
 }
 
 /// A join source that starts with a parenthesised join, `FROM (a JOIN b ON

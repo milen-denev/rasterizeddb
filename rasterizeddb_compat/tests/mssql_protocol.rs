@@ -4181,6 +4181,16 @@ async fn tiberius_datalength_and_char_edges() {
     assert_eq!(got, [Some(12), Some(4), Some(2), Some(8)]);
     let r = batch(&mut c, "SELECT CASE WHEN UNICODE(N'') IS NULL AND ASCII('') IS NULL AND CHAR(300) IS NULL THEN 'y' ELSE 'n' END").await.unwrap();
     assert_eq!(texts(&r[0]), [Some("y".to_string())]);
+    // VARCHAR: a byte a character (a single-byte code page); a literal
+    // written without N likewise.
+    batch(&mut c, "CREATE TABLE ed_dlv (vv varchar(20)); INSERT INTO ed_dlv VALUES ('Zo\u{eb} 10')").await.unwrap();
+    let r = batch(&mut c, "SELECT DATALENGTH(vv), DATALENGTH('Zo\u{eb}'), DATALENGTH(N'Zo\u{eb}'), DATALENGTH('it''s') FROM ed_dlv").await.unwrap();
+    let got: Vec<Option<i64>> = (0..4).map(|k| r[0][0].try_get::<i64, _>(k).ok().flatten().or_else(|| r[0][0].try_get::<i32, _>(k).ok().flatten().map(i64::from))).collect();
+    assert_eq!(got, [Some(6), Some(3), Some(6), Some(4)]);
+    // COALESCE keeps the higher-precedence int; ISNULL takes the bit's type.
+    batch(&mut c, "CREATE TABLE ed_bc (bitv bit); INSERT INTO ed_bc VALUES (NULL)").await.unwrap();
+    let r = batch(&mut c, "SELECT CONCAT(COALESCE(bitv, 2), '|', ISNULL(bitv, 2)) FROM ed_bc").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("2|1".to_string())]);
 }
 
 /// NPoco's joins nested without parentheses (Umbraco's content pages):
