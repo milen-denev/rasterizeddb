@@ -380,6 +380,10 @@ pub struct AggCall {
     /// its order and a DISTINCT keeps one value per key
     /// (`core::rql::collation::compare`).
     pub collation: Option<crate::core::rql::collation::Strength>,
+    /// `string_agg(DISTINCT (n)::text, … ORDER BY n)` over a numeric `n`
+    /// (MySQL's `GROUP_CONCAT(DISTINCT n ORDER BY n)`): the distinct texts
+    /// are numbers, ordered as numbers.
+    pub numeric_text: bool,
 }
 
 /// One key of an `ORDER BY` inside an aggregate call.
@@ -485,18 +489,47 @@ pub(crate) fn build_call(
         (_, None) => None,
     };
     let mut keys = Vec::new();
+    let mut numeric_text = false;
     if let Some(order) = order {
         for term in crate::core::rql::order_by::parse(order)? {
+            let mut parsed = None;
             if distinct && same_expression_text(&term.token) != same_expression_text(argument) {
-                return Err(
-                    "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list".to_string(),
-                );
+                // The one exception: the argument is the key as text, and
+                // the key a numeric column, whose texts order as its numbers,
+                // or a text one (beyond PostgreSQL, which refuses it; the
+                // MySQL front end writes it for GROUP_CONCAT).
+                let cast_of_key = text_cast_operand(argument)
+                    .is_some_and(|inner| same_expression_text(inner) == same_expression_text(&term.token));
+                // A text key is its own text: the order is the argument's.
+                let mut kind = None;
+                if cast_of_key && func == AggFunc::StringAgg {
+                    let (expr, schema) = parse_key(&term.token)?;
+                    let column = term.token.trim().rsplit('.').next().unwrap_or("").trim_matches('"').to_ascii_lowercase();
+                    kind = schema
+                        .iter()
+                        .find(|f| f.name.eq_ignore_ascii_case(&column))
+                        .map(|f| f.db_type.clone())
+                        .filter(|t| is_number_type(t) || *t == DbType::STRING);
+                    parsed = Some((expr, schema));
+                }
+                match kind {
+                    Some(t) if is_number_type(&t) => numeric_text = true,
+                    Some(_) => {}
+                    None => {
+                        return Err(
+                            "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list".to_string(),
+                        );
+                    }
+                }
             }
             // Only the aggregates that keep their values in order read it.
             if !func.collects() {
                 continue;
             }
-            let (expr, schema) = parse_key(&term.token)?;
+            let (expr, schema) = match parsed {
+                Some(p) => p,
+                None => parse_key(&term.token)?,
+            };
             keys.push(AggOrderKey {
                 expr,
                 schema,
@@ -508,7 +541,26 @@ pub(crate) fn build_call(
     if delimiter.is_none() && keys.is_empty() && !(func == AggFunc::StringAgg && second.is_some()) {
         return Ok(None);
     }
-    Ok(Some(Box::new(AggCall { delimiter, order: keys, collation: None })))
+    Ok(Some(Box::new(AggCall { delimiter, order: keys, collation: None, numeric_text })))
+}
+
+/// `X` of `(X)::text` / `X::text`, as written.
+fn text_cast_operand(argument: &str) -> Option<&str> {
+    let t = argument.trim();
+    let lower = t.to_ascii_lowercase();
+    let inner = t[..lower.strip_suffix("::text")?.len()].trim();
+    if inner.starts_with('(') && inner.ends_with(')') && closes_at_end(inner) {
+        return Some(inner[1..inner.len() - 1].trim());
+    }
+    inner.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '"').then_some(inner)
+}
+
+fn is_number_type(t: &DbType) -> bool {
+    matches!(
+        t,
+        DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::I128 | DbType::U8 | DbType::U16 | DbType::U32
+            | DbType::U64 | DbType::U128 | DbType::F32 | DbType::F64 | DbType::DECIMAL
+    )
 }
 
 /// The `FILTER (WHERE …)` attached to one aggregate.
@@ -1346,6 +1398,8 @@ pub(crate) enum Acc {
         /// keys seen kept here.
         collation: Option<crate::core::rql::collation::Strength>,
         keys: std::collections::HashSet<Vec<u8>>,
+        /// [`AggCall::numeric_text`]: the texts are numbers, sorted as such.
+        numeric_text: bool,
     },
     /// `string_agg`, `array_agg`, `json_agg`: every value of the group (NULL
     /// as `None`) with the keys of the call's `ORDER BY`, kept until the
@@ -1399,6 +1453,7 @@ impl Acc {
                 null: false,
                 collation,
                 keys: std::collections::HashSet::new(),
+                numeric_text: call.is_some_and(|c| c.numeric_text),
             },
             _ => plain,
         }
@@ -1407,7 +1462,7 @@ impl Acc {
     /// The function's own accumulator over the distinct values, for a
     /// [`Acc::Distinct`]; `None` for every other kind.
     fn resolve(&self) -> Option<Acc> {
-        let Acc::Distinct { seen, template, ty, null, collation, .. } = self else {
+        let Acc::Distinct { seen, template, ty, null, collation, numeric_text, .. } = self else {
             return None;
         };
         let mut acc = (**template).clone();
@@ -1416,6 +1471,13 @@ impl Acc {
         // PostgreSQL's sorted DISTINCT does.
         let mut values: Vec<&Vec<u8>> = seen.iter().collect();
         match collation {
+            _ if *numeric_text => {
+                let number = |v: &[u8]| std::str::from_utf8(v).ok().and_then(|s| s.trim().parse::<f64>().ok());
+                values.sort_by(|a, b| match (number(a), number(b)) {
+                    (Some(x), Some(y)) => x.total_cmp(&y).then_with(|| a.cmp(b)),
+                    _ => compare_values(a, b, ty),
+                })
+            }
             Some(strength) => values.sort_by(|a, b| crate::core::rql::collation::compare(a, b, *strength)),
             None => values.sort_by(|a, b| compare_values(a, b, ty)),
         }
@@ -1594,7 +1656,7 @@ impl Acc {
             }
             _ => {}
         }
-        if let Acc::Distinct { seen, ty: own, template, null, collation, keys } = self {
+        if let Acc::Distinct { seen, ty: own, template, null, collation, keys, .. } = self {
             if bytes.is_none() && matches!(**template, Acc::Collect { .. }) {
                 *null = true;
             }

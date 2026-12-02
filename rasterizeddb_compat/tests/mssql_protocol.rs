@@ -3732,3 +3732,74 @@ async fn tiberius_add_column_default_with_values() {
     let r = batch(&mut c, "SELECT name FROM sys.default_constraints WHERE parent_object_id = OBJECT_ID('ED_OUS') AND parent_column_id = 4").await.unwrap();
     assert_eq!(texts(&r[0]), [Some("DF_ED_OUS_NOVAL2".to_string())]);
 }
+
+/// `ALTER COLUMN v nvarchar(50)` with no NULL / NOT NULL makes the column
+/// nullable again, as SQL Server does under ANSI_NULL_DFLT_ON; a key column
+/// keeps its NOT NULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_alter_column_without_null_clause_is_nullable() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ax (id int NOT NULL PRIMARY KEY, v nvarchar(10), n int)").await.unwrap();
+    batch(&mut c, "ALTER TABLE ax ALTER COLUMN v nvarchar(10) NOT NULL").await.unwrap();
+    batch(&mut c, "ALTER TABLE ax ALTER COLUMN v nvarchar(50)").await.unwrap();
+    batch(&mut c, "ALTER TABLE ax ALTER COLUMN id int").await.unwrap();
+    let r = batch(&mut c, "SELECT IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = N'ax' ORDER BY ORDINAL_POSITION").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("NO".to_string()), Some("YES".to_string()), Some("YES".to_string())]);
+    batch(&mut c, "INSERT INTO ax (id, v) VALUES (1, NULL)").await.unwrap();
+}
+
+/// A duplicate on a composite key over a case-insensitive column names the
+/// primary key, not the hidden key over its collation companion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_composite_ci_key_duplicate_names_the_key() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_cpk (a nvarchar(10) NOT NULL, b int NOT NULL, CONSTRAINT PK_ed_cpk PRIMARY KEY (a, b)); INSERT INTO ed_cpk VALUES ('x', 1)").await.unwrap();
+    let e = batch(&mut c, "INSERT INTO ed_cpk VALUES ('X', 1)").await.expect_err("a duplicate under the collation");
+    assert!(e.to_string().contains("PK_ed_cpk"), "{e}");
+    assert!(!e.to_string().contains("_ci_key"), "{e}");
+}
+
+/// sys.columns and INFORMATION_SCHEMA name a column's collation as it was
+/// declared (`Latin1_General_CS_AS` read `Latin1_General_BIN2`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_declared_collation_names() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_cn (a nvarchar(10) COLLATE Latin1_General_CI_AS, b nvarchar(10) COLLATE Latin1_General_CS_AS, c nvarchar(10), d nvarchar(10) COLLATE Latin1_General_BIN2)").await.unwrap();
+    batch(&mut c, "ALTER TABLE ed_cn ADD e nvarchar(5) COLLATE Latin1_General_CI_AI").await.unwrap();
+    let r = batch(&mut c, "SELECT collation_name FROM sys.columns WHERE object_id = OBJECT_ID('ed_cn') ORDER BY column_id").await.unwrap();
+    let want = ["Latin1_General_CI_AS", "Latin1_General_CS_AS", "SQL_Latin1_General_CP1_CI_AS", "Latin1_General_BIN2", "Latin1_General_CI_AI"];
+    assert_eq!(texts(&r[0]), want.map(|w| Some(w.to_string())));
+    let r = batch(&mut c, "SELECT COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'ed_cn' ORDER BY ORDINAL_POSITION").await.unwrap();
+    assert_eq!(texts(&r[0]), want.map(|w| Some(w.to_string())));
+}
+
+/// A DEFAULT named inline in CREATE TABLE keeps its name, read in the same
+/// batch as the CREATE (the names were read once per batch), and drops by
+/// it; a name another constraint has is refused (Msg 2714), nothing added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_inline_named_default_and_taken_names() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    let r = batch(
+        &mut c,
+        "CREATE TABLE ED_DF5 (ID INT PRIMARY KEY, A INT CONSTRAINT DF_ED_INL DEFAULT 1, B INT DEFAULT 2); \
+         SELECT name FROM sys.default_constraints WHERE parent_object_id = OBJECT_ID('ED_DF5') ORDER BY parent_column_id",
+    )
+    .await
+    .unwrap();
+    let names = texts(r.last().unwrap());
+    assert_eq!(names[0].as_deref(), Some("DF_ED_INL"));
+    assert!(names[1].as_deref().is_some_and(|n| n.starts_with("DF__ED_DF5__B__")), "{names:?}");
+    batch(&mut c, "ALTER TABLE ED_DF5 DROP CONSTRAINT DF_ED_INL; INSERT INTO ED_DF5 (ID) VALUES (1)").await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM ED_DF5 WHERE A IS NULL AND B = 2").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+    batch(&mut c, "ALTER TABLE ED_DF5 ADD V int CONSTRAINT DF_ED_V DEFAULT 0 WITH VALUES").await.unwrap();
+    let e = batch(&mut c, "ALTER TABLE ED_DF5 ADD BAD2 int CONSTRAINT DF_ED_V DEFAULT 1 WITH VALUES").await.expect_err("a taken name");
+    assert!(e.to_string().contains("already an object named"), "{e}");
+    let r = batch(&mut c, "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID('ED_DF5') AND name = 'BAD2'").await.unwrap();
+    assert_eq!(int(&r[0]), [0]);
+    assert!(batch(&mut c, "CREATE TABLE ED_DF6 (X INT CONSTRAINT DF_ED_V DEFAULT 3)").await.is_err());
+}

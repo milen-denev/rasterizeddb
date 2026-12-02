@@ -3533,6 +3533,21 @@ impl<S: StorageIO> Table<S> {
         }
     }
 
+    /// The constraint a duplicate in `key` is reported against: the primary
+    /// key's own name for its case-insensitive companion (a key over
+    /// `__ci_x`, `collation::primary_key_companion_unique`), which a client
+    /// never declared; else the key's.
+    fn shown_key_name(&self, key: &crate::core::rql::unique_key::UniqueKey) -> String {
+        if key.name.ends_with("_ci_key")
+            && let Some(pk) = crate::core::rql::unique_key::primary_key_of(&self.schema)
+            && crate::core::rql::unique_key::name_with_label(&format!("{}_{}", self.schema.name, pk.columns.join("_")), "_ci_key")
+                .eq_ignore_ascii_case(&key.name)
+        {
+            return pk.name;
+        }
+        key.name.clone()
+    }
+
     async fn check_unique(
         &self,
         row_write: &RowWrite,
@@ -3759,7 +3774,7 @@ impl<S: StorageIO> Table<S> {
                     key.columns.clone(),
                     format!(
                         "duplicate key value violates unique constraint \"{}\" (row {} already holds it): {}{}",
-                        key.name,
+                        self.shown_key_name(key),
                         existing,
                         shown.join(", "),
                         updated
@@ -3774,7 +3789,7 @@ impl<S: StorageIO> Table<S> {
                     key.columns.clone(),
                     format!(
                         "duplicate key value violates unique constraint \"{}\" (an earlier row of this statement holds it)",
-                        key.name
+                        self.shown_key_name(key)
                     ),
                 );
             }

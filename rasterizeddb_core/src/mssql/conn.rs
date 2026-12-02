@@ -2476,6 +2476,12 @@ impl Session {
                 self.assignment_select(text, tokens, params).await
             }
             _ => {
+                // A DDL earlier in this batch recorded names (a CREATE
+                // TABLE's declared spellings, its defaults' names): read
+                // again, or the batch's next statement saw them missing.
+                if self.names.dirty {
+                    self.ensure_names().await;
+                }
                 if let Some(p) = params {
                     p.used.lock().clear();
                 }
