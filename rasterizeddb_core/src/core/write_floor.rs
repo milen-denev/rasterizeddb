@@ -185,9 +185,14 @@ mod tests {
     /// is what decides, and it is checked on its own.
     #[test]
     fn the_lowest_directory_decides() {
-        let dir = std::env::temp_dir().to_string_lossy().into_owned();
-        let free = available_bytes(&dir).expect("statvfs of the temp dir");
-        assert!(free > 0 && free < u64::MAX);
+        // Free space is read through statvfs, so only on Unix; elsewhere
+        // `available_bytes` answers `None` and the floor is not enforced.
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().to_string_lossy().into_owned();
+            let free = available_bytes(&dir).expect("statvfs of the temp dir");
+            assert!(free > 0 && free < u64::MAX);
+        }
         assert!(available_bytes("/no/such/dir/for/rdb").is_none());
         assert_eq!(human(3 << 30), "3.0 GiB");
         assert_eq!(human(u64::MAX), "unknown");

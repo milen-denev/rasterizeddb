@@ -165,7 +165,7 @@ async fn add_column_on_a_populated_table_rewrites_the_rows() {
 }
 
 /// There is no `DEFAULT` yet, so a `NOT NULL` column has nothing to fill the
-/// existing rows with.
+/// existing rows with: PostgreSQL's 23502, "column … contains null values".
 #[tokio::test(flavor = "multi_thread")]
 async fn add_not_null_column_on_a_populated_table_is_refused() {
     let (_s, pool) = server().await;
@@ -173,7 +173,7 @@ async fn add_not_null_column_on_a_populated_table_is_refused() {
     let err = run(&pool, "ALTER TABLE domain ADD COLUMN extra TEXT NOT NULL")
         .await
         .expect_err("should be refused");
-    assert!(err.contains("DEFAULT"), "{}", err);
+    assert!(err.contains("contains null values"), "{}", err);
 }
 
 #[tokio::test(flavor = "multi_thread")]
