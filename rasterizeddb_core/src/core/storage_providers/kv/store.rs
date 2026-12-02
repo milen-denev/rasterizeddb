@@ -313,9 +313,11 @@ impl KvStore for LocalDirStore {
                 }
                 // Written to a sibling and renamed, because the whole design
                 // rests on a put being all-or-nothing and a plain write is not.
+                // A put is acknowledged as durable, as an object store's is:
+                // the bytes, then the rename, then the directory entry.
                 let temp = path.with_extension("tmp");
                 std::fs::write(&temp, &body)?;
-                std::fs::rename(&temp, &path)
+                crate::core::sync_path::replace_durably("kv.local_put", &temp, &path)
             })
             .await
             .map_err(io::Error::other)?

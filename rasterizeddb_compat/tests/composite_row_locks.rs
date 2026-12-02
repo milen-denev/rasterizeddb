@@ -178,9 +178,11 @@ async fn a_held_row_refuses_a_writer_until_commit() {
                 .unwrap_or_else(|e| panic!("{t}: lock: {e}"));
 
             let mut b = connect(&server).await;
+            // A writer waits for the holder, as in PostgreSQL; its lock_timeout ends the wait.
+            exec(&mut b, "SET lock_timeout = '300ms'").await.unwrap();
             let started = Instant::now();
             let e = exec(&mut b, &writer).await.expect_err(&format!("{t} {what}: a writer ran past a held row"));
-            assert!(e.to_string().contains("is locked by transaction"), "{t} {what}: {e}");
+            assert!(held_off(&e), "{t} {what}: {e}");
             assert!(started.elapsed() < Duration::from_secs(2), "{t} {what}: the writer waited {:?}", started.elapsed());
             assert_eq!(states(&mut setup, &t).await, before, "{t} {what}: a refused writer wrote");
 
@@ -790,7 +792,7 @@ async fn update_from_never_writes_over_a_holders_commit() {
         let v = value_of(&mut setup, &t).await;
         match outcome {
             Err(e) => {
-                assert!(e.to_string().contains("is locked by transaction"), "{t}: {e}");
+                assert!(held_off(&e), "{t}: {e}");
                 assert_eq!(v, 5, "{t}: the refused writer changed the row");
             }
             Ok(n) => assert_eq!((n, v), (1, 105), "{t}: the writer's join values landed over the holder's commit"),
@@ -814,7 +816,7 @@ async fn update_from_keeps_its_recheck_when_the_row_is_locked() {
         let outcome = write_against_a_holder(&server, &t, writer, Duration::from_secs(13)).await;
         let v = value_of(&mut setup, &t).await;
         match outcome {
-            Err(e) => assert!(e.to_string().contains("is locked by transaction"), "{t}: {e}"),
+            Err(e) => assert!(held_off(&e), "{t}: {e}"),
             Ok(n) => assert_eq!(n, 0, "{t}: a write landed without its recheck"),
         }
         assert_eq!(v, 5, "{t}");
@@ -900,10 +902,12 @@ async fn every_key_type_is_locked_and_checked_by_the_same_bytes() {
         assert_eq!(got[0].len(), list.split(',').count(), "{t}: the key fetch reached the client");
 
         let mut b = connect(&server).await;
+        // A writer waits for the holder, as in PostgreSQL; its lock_timeout ends the wait.
+        exec(&mut b, "SET lock_timeout = '300ms'").await.unwrap();
         let e = exec(&mut b, &format!("UPDATE {t} SET n = 9 WHERE {held}"))
             .await
             .expect_err(&format!("{t}: a writer ran past the held row"));
-        assert!(e.to_string().contains("is locked by transaction"), "{t}: {e}");
+        assert!(held_off(&e), "{t}: {e}");
         exec(&mut b, "BEGIN").await.unwrap();
         let e = exec(&mut b, &format!("SELECT {list} FROM {t} WHERE {held} FOR UPDATE NOWAIT"))
             .await
@@ -956,8 +960,10 @@ async fn a_locking_read_need_not_select_the_key() {
         assert_eq!(got.len(), 1, "{t}");
         assert_eq!(got[0].len(), 1, "{t}: the key fetch reached the client");
         let mut b = connect(&server).await;
+        // A writer waits for the holder, as in PostgreSQL; its lock_timeout ends the wait.
+        exec(&mut b, "SET lock_timeout = '300ms'").await.unwrap();
         let e = exec(&mut b, held_write).await.expect_err(&format!("{t}: the row was not locked"));
-        assert!(e.to_string().contains("is locked by transaction"), "{t}: {e}");
+        assert!(held_off(&e), "{t}: {e}");
         assert_eq!(exec(&mut b, other_write).await.expect("other row"), 1, "{t}");
         exec(&mut a, "COMMIT").await.unwrap();
         assert_eq!(exec(&mut b, held_write).await.expect("released"), 1, "{t}");
@@ -1080,10 +1086,12 @@ async fn wide_decimal_keys_lock_and_write_back_exactly() {
                 .unwrap_or_else(|e| panic!("{t}: lock: {e}"));
             assert_eq!(got.len(), if addressable { 1 } else { 2 }, "{t}");
             let mut b = connect(&server).await;
+            // A writer waits for the holder, as in PostgreSQL; its lock_timeout ends the wait.
+            exec(&mut b, "SET lock_timeout = '300ms'").await.unwrap();
             let e = exec(&mut b, &format!("UPDATE {t} SET n = 9 WHERE {write_where}"))
                 .await
                 .expect_err(&format!("{t}: a writer ran past the held row"));
-            assert!(e.to_string().contains("is locked by transaction"), "{t}: {e}");
+            assert!(held_off(&e), "{t}: {e}");
             if addressable {
                 assert_eq!(exec(&mut b, &format!("UPDATE {t} SET n = 0 WHERE tag = 1 AND amt = {k2}")).await.expect("other"), 1, "{t}");
             }
@@ -1242,4 +1250,10 @@ async fn a_repeatable_read_locking_read_fails_on_a_row_changed_while_it_waited()
             exec(&mut setup, &format!("UPDATE {t} SET state = 'new' WHERE tenant_id = 2 AND id = 7")).await.unwrap();
         }
     }
+}
+
+/// A writer held off a locked row: it waited out its `lock_timeout` (55P03,
+/// as PostgreSQL), or, from a path that does not wait, was refused.
+fn held_off(e: &sqlx::Error) -> bool {
+    code(e).as_deref() == Some("55P03") || e.to_string().contains("is locked by transaction")
 }

@@ -595,7 +595,15 @@ impl Database {
             mirrored: self.mirrors_configured(),
             scheduler: &self.partition_maintenance,
             placement: self.partition_placement(),
+            whole: self.held_whole(),
         }
+    }
+
+    /// Whether this shard holds the database whole: a hosted tenant's,
+    /// whose every role the gateway pins here (`SHARD HOST ROLE 'db' '*'`).
+    /// Its tables are no cluster range's.
+    pub(crate) fn held_whole(&self) -> bool {
+        crate::core::policy_hooks::placement().hosts_pinned_role(&self.name, "*")
     }
 
     /// Where this database's partitions materialize (phase 4, §6.1).
@@ -898,7 +906,7 @@ impl Database {
         super::write_schema_sidecars(io_schema.clone(), &mut schema, ct).await?;
         // From the schema as written: the write orders are the file's.
         let spec = KeySpec::from_schema(&schema, key).map_err(unsupported)?;
-        PartitionedTable::create_files(&self.db_io_pointers, !pool_mirrors(&self.storage).is_empty(), uid, &spec, partitions)
+        PartitionedTable::create_files(&self.db_io_pointers, !pool_mirrors(&self.storage).is_empty(), uid, &spec, partitions, self.held_whole())
             .await?;
         // The sidecars' directory entries; their bytes and the schema's went
         // through the log.

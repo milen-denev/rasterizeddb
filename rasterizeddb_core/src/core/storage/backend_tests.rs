@@ -190,10 +190,12 @@ async fn a_table_placed_in_memory_writes_no_files() {
     insert(&db, "scratch", 2, "two").await;
 
     assert_eq!(row_count(&db, "scratch").await, 2);
+    // Its definition, and nothing of its rows: the table is there after a
+    // restart, empty (`database::memory_definition_tests`).
     assert_eq!(
         files_for(root.path(), "scratch"),
-        Vec::<String>::new(),
-        "an in-memory table put files in the database directory"
+        vec!["scratch.memdef".to_string()],
+        "an in-memory table put more than its definition in the database directory"
     );
 }
 
@@ -266,7 +268,8 @@ async fn one_database_holds_all_three_backends_at_once() {
         !files_for(root.path(), "kept").is_empty(),
         "the file table wrote nothing"
     );
-    assert!(files_for(root.path(), "scratch").is_empty());
+    // The in-memory table's definition, kept so it reopens (empty).
+    assert_eq!(files_for(root.path(), "scratch"), vec!["scratch.memdef".to_string()]);
     assert!(files_for(root.path(), "archived").is_empty());
 }
 
@@ -507,6 +510,8 @@ async fn a_table_converts_between_every_backend_and_keeps_its_rows() {
     for (target, expected) in [
         ("memory:", TableBackend::Memory),
         ("kv:local", TableBackend::KeyValue("local".to_string())),
+        // `disk` names the database's own directory, as a tenant writes it.
+        ("disk", TableBackend::Directory(root_path.clone())),
         ("memory:", TableBackend::Memory),
         (
             root_path.as_str(),
@@ -597,7 +602,7 @@ async fn a_move_says_which_file_backed_features_the_table_lost() {
     assert!(
         lines
             .iter()
-            .any(|line| line.contains("does not survive a restart")),
+            .any(|line| line.contains("do not survive a restart")),
         "moving into memory said nothing about losing the rows: {lines:?}"
     );
 

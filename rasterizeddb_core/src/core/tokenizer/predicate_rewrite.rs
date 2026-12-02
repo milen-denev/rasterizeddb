@@ -393,6 +393,12 @@ fn predicate_group(toks: &[Tok], open: usize, close: usize) -> bool {
             Tok::LPar => depth += 1,
             Tok::RPar => depth -= 1,
             Tok::Sym(sym) if depth == 0 && COMPARISONS.contains(&sym.as_str()) => return true,
+            // A containment or key test (`j @> '{…}'`, `j ? 'k'`) is a
+            // condition too: `(j @> '{…}') IS NULL` was "syntax error at or
+            // near IS" where `(a > 1) IS NULL` answered.
+            Tok::Sym(sym) if depth == 0 && PG_OPERATORS.contains(&sym.as_str()) && !matches!(sym.as_str(), "<<" | ">>") => {
+                return true
+            }
             _ if depth == 0 && WORDS.iter().any(|k| t.is_keyword(k)) => return true,
             _ => {}
         }
@@ -3365,6 +3371,57 @@ fn quoted_and_arithmetic(text: &str) -> bool {
 /// the literal is PostgreSQL's unknown and takes the arithmetic's type, which
 /// the evaluator does; the scan's comparison met the computed integer with
 /// the text's bytes ("operand size does not match").
+/// A cheap look for `) <op> (` anywhere, so a clause that may compare two
+/// grouped conditions reaches [`compares_conditions`], which decides.
+fn mentions_compared_groups(clause: &str) -> bool {
+    let b = clause.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b')' {
+            let mut j = i + 1;
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let k = j;
+            while j < b.len() && matches!(b[j], b'=' | b'<' | b'>' | b'!') {
+                j += 1;
+            }
+            if j > k {
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if b.get(j) == Some(&b'(') {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `(a IS NULL) = (b IS NULL)`: a comparison of two parenthesised
+/// conditions (n8n's steering-pair check). The plain reader stops at the
+/// first group ("unexpected Op(\"=\") after the end of the expression"); the
+/// evaluator compares the two booleans.
+fn compares_conditions(body: &str) -> bool {
+    let Some((at, end, false)) = comparison_operator(body) else {
+        return false;
+    };
+    let grouped_condition = |t: &str| {
+        let t = t.trim();
+        t.starts_with('(')
+            && matching_paren_at(t, 0) == Some(t.len() - 1)
+            && {
+                let inner = &t[1..t.len() - 1];
+                let upper = inner.to_ascii_uppercase();
+                [" IS ", " LIKE ", " IN ", " AND ", " OR ", " BETWEEN "].iter().any(|k| upper.contains(k))
+                    || comparison_operator(inner).is_some()
+            }
+    };
+    grouped_condition(&body[..at]) && grouped_condition(&body[end..])
+}
+
 fn quoted_against_arithmetic(body: &str) -> bool {
     let Some((at, end, false)) = comparison_operator(body) else {
         return false;
@@ -3941,6 +3998,7 @@ pub fn lift_evaluated_operands(
         && !in_after_non_column(clause)
         && !may_compare_an_array(clause, schema)
         && !mentions_containment(clause)
+        && !mentions_compared_groups(clause)
     {
         return Ok(clause.to_string());
     }
@@ -4277,6 +4335,11 @@ fn padded_and_varying_columns(schema: &SmallVec<[SchemaField; 20]>) -> bool {
 }
 
 /// Whether `rest`, a comparison from its operator on, is a pattern match.
+/// Whether a pattern match names an `ESCAPE` at the top level.
+fn mentions_escape(rest: &str) -> bool {
+    top_level_words(rest).iter().any(|&(s, e)| rest[s..e].eq_ignore_ascii_case("ESCAPE"))
+}
+
 fn is_pattern_operator(rest: &str) -> bool {
     let mut words = rest.split_whitespace();
     let mut first = words.next().unwrap_or("");
@@ -4374,7 +4437,14 @@ fn lift_term(
         }
         (inner.starts_with('(') && matching_paren_at(inner, 0) == Some(inner.len() - 1)) || compares_an_array(inner, schema)
     };
-    if plain && !array && !mentions_distinct_from(term) && !mentions_range(term) && !in_after_non_column(term) && !mentions_containment(term) {
+    if plain
+        && !array
+        && !mentions_distinct_from(term)
+        && !mentions_range(term)
+        && !in_after_non_column(term)
+        && !mentions_containment(term)
+        && !mentions_compared_groups(term)
+    {
         return Ok(term.to_string());
     }
     let lead = &term[..term.len() - term.trim_start().len()];
@@ -4402,6 +4472,7 @@ fn lift_term(
         || mixed_numeric_columns(body, schema)
         || constant_mixed_comparison(body)
         || quoted_against_arithmetic(body)
+        || compares_conditions(body)
     {
         // An array compared with a literal that is no array is PostgreSQL's
         // 22P02. The evaluator reads such a literal as text, unequal to
@@ -5021,6 +5092,13 @@ fn lift_comparison(
                 return Ok(spelled);
             }
         }
+        // A pattern only the evaluator computes, `login NOT LIKE 'sa-' ||
+        // org_id::text || '-%'` (Grafana's migrations): the whole match is
+        // the evaluator's, tested for true. The pattern lexer reads no `||`
+        // and refused it ("unexpected character '|'").
+        if is_pattern_operator(rest) && evaluated(rest, schema) && !mentions_escape(rest) {
+            return Ok(format!("{} = true", lift_side(&format!("({})", body.trim()), schema)?));
+        }
         return Ok(body.to_string());
     }
     // `(n % 2 = 0) IS NOT TRUE` tests a condition, not a value: the lift goes
@@ -5142,6 +5220,14 @@ fn spell_out_list_or_range(
         let open = after_not.len() - after_not[2..].trim_start().len();
         if matching_paren_at(after_not, open) == Some(after_not.len() - 1) {
             let items = split_row_items(&after_not[open + 1..after_not.len() - 1]);
+            // `IN ()`, a subquery that found nothing: never holds, and `NOT
+            // IN ()` always does, whatever the operand (a NULL one too), as
+            // the column form folds it. Left as written after a lifted
+            // operand (`rtrim(c)` for a `varchar(n)` column) it reached the
+            // plan as `( … = )`, "unexpected factor: RPar".
+            if items.iter().all(|i| i.trim().is_empty()) {
+                return Ok(Some(if negated { CONSTANT_TRUE } else { CONSTANT_FALSE }.to_string()));
+            }
             if !items.is_empty()
                 && !items.iter().any(|item| crate::core::sql_scan::starts_with_keyword(item, "SELECT"))
             {
@@ -9143,3 +9229,5 @@ mod where_shape_multibyte_tests {
         assert_eq!(normalize_where_shapes("a = 'Δ' AND b IN (b / 10, 2)", &schema()), "a = 'Δ' AND (b = b / 10 OR b = 2)");
     }
 }
+
+

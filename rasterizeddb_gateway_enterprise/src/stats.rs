@@ -19,9 +19,10 @@
 //! bounded (`--client-stats-max-clients`): past it, new clients are counted
 //! together as `(other)`.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rasterizeddb_gateway::hooks::{Answer, ClientInfo, Observer, StatementStats};
@@ -58,14 +59,23 @@ pub struct Key {
     pub application: String,
 }
 
+/// A client's address without its port: a client's port changes with every
+/// connection.
+fn ip_of(address: &str) -> &str {
+    match address.rsplit_once(':') {
+        Some((ip, port)) if port.bytes().all(|b| b.is_ascii_digit()) => ip.trim_matches(['[', ']']),
+        _ => address,
+    }
+}
+
 impl Key {
     fn of(c: &ClientInfo) -> Key {
-        // The IP alone: a client's port changes with every connection.
-        let client = match c.address.rsplit_once(':') {
-            Some((ip, port)) if port.bytes().all(|b| b.is_ascii_digit()) => ip.trim_matches(['[', ']']).to_string(),
-            _ => c.address.clone(),
-        };
-        Key { database: c.database.clone(), role: c.role.clone(), client, application: c.application.clone() }
+        Key { database: c.database.clone(), role: c.role.clone(), client: ip_of(&c.address).to_string(), application: c.application.clone() }
+    }
+
+    /// Whether `c` is this client, without building its key.
+    fn is(&self, c: &ClientInfo) -> bool {
+        self.database == c.database && self.role == c.role && self.application == c.application && self.client == ip_of(&c.address)
     }
 
     fn other() -> Key {
@@ -184,10 +194,30 @@ impl Default for Settings {
     }
 }
 
+/// One client's aggregate, shared by its sessions on every core.
+struct Slot {
+    key: Key,
+    agg: Mutex<Agg>,
+    /// Cleared when `RESET CLIENT STATS` forgets the client: a core's cached
+    /// handle to it is not used again.
+    live: AtomicBool,
+}
+
+static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Per core: each session's slot, resolved at its first event. A
+    /// statement then builds no key, hashes no strings and takes no map
+    /// lock: one lookup by session id, checked against the client before
+    /// use. Keyed by the statistics' own id too (tests make several).
+    static SESSION_SLOTS: RefCell<HashMap<(usize, i32), Arc<Slot>, foldhash::fast::RandomState>> = RefCell::new(HashMap::default());
+}
+
 /// The aggregate, sharded by key so the gateway's cores rarely meet on a
 /// lock.
 pub struct ClientStats {
-    shards: Vec<Mutex<HashMap<Key, Agg>>>,
+    shards: Vec<Mutex<HashMap<Key, Arc<Slot>>>>,
+    id: usize,
     tracked: AtomicUsize,
     settings: Settings,
     /// Set once: at start from `--client-stats-dir`, or when the gateway's
@@ -202,6 +232,7 @@ impl ClientStats {
     pub fn new(settings: Settings) -> ClientStats {
         ClientStats {
             shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             tracked: AtomicUsize::new(0),
             settings,
             #[cfg(feature = "client_stats_embedded")]
@@ -229,8 +260,8 @@ impl ClientStats {
         (h.finish() as usize) % SHARDS
     }
 
-    /// Applies `f` to `client`'s aggregate (or `(other)`'s, past the bound).
-    fn with(&self, client: &ClientInfo, f: impl FnOnce(&mut Agg)) {
+    /// `client`'s slot (or `(other)`'s, past the bound), looked up by key.
+    fn slot(&self, client: &ClientInfo) -> Arc<Slot> {
         let mut key = Key::of(client);
         let mut shard = self.shards[Self::shard_of(&key)].lock().unwrap_or_else(|e| e.into_inner());
         if !shard.contains_key(&key) {
@@ -243,8 +274,41 @@ impl ClientStats {
                 self.tracked.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let agg = shard.entry(key).or_default();
-        f(agg);
+        shard
+            .entry(key)
+            .or_insert_with_key(|k| Arc::new(Slot { key: k.clone(), agg: Mutex::new(Agg::default()), live: AtomicBool::new(true) }))
+            .clone()
+    }
+
+    /// `client`'s slot from this core's session cache when it is still that
+    /// client's (a reused session id, a reset), else looked up and cached.
+    /// A client counted as `(other)` never matches, so it is looked up each
+    /// time, as before: a reset can make room for it.
+    /// `opening`: the session's first event, which always looks up (its
+    /// client may be new, or past the bound).
+    fn session_slot(&self, client: &ClientInfo, opening: bool) -> Arc<Slot> {
+        let id = (self.id, client.session);
+        if !opening {
+            let hit = SESSION_SLOTS.with(|m| {
+                m.borrow().get(&id).filter(|s| s.live.load(Ordering::Acquire) && s.key.is(client)).cloned()
+            });
+            if let Some(s) = hit {
+                return s;
+            }
+        }
+        let s = self.slot(client);
+        SESSION_SLOTS.with(|m| m.borrow_mut().insert(id, s.clone()));
+        s
+    }
+
+    /// Applies `f` to `client`'s aggregate (or `(other)`'s, past the bound).
+    fn with(&self, client: &ClientInfo, f: impl FnOnce(&mut Agg)) {
+        self.apply(&self.session_slot(client, false), f);
+    }
+
+    fn apply(&self, slot: &Slot, f: impl FnOnce(&mut Agg)) {
+        let mut agg = slot.agg.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut agg);
         agg.last_seen = now_secs();
     }
 
@@ -253,7 +317,7 @@ impl ClientStats {
         let mut all: Vec<(Key, Agg)> = Vec::new();
         for s in &self.shards {
             let s = s.lock().unwrap_or_else(|e| e.into_inner());
-            all.extend(s.iter().map(|(k, a)| (k.clone(), a.clone())));
+            all.extend(s.iter().map(|(k, slot)| (k.clone(), slot.agg.lock().unwrap_or_else(|e| e.into_inner()).clone())));
         }
         all.sort_by(|a, b| b.1.statements.cmp(&a.1.statements).then_with(|| a.0.cmp(&b.0)));
         all
@@ -265,11 +329,17 @@ impl ClientStats {
         let mut kept = 0;
         for s in &self.shards {
             let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
-            s.retain(|_, a| a.open > 0);
-            for a in s.values_mut() {
-                let open = a.open;
-                *a = Agg { open, last_seen: a.last_seen, ..Agg::default() };
-            }
+            s.retain(|_, slot| {
+                let mut a = slot.agg.lock().unwrap_or_else(|e| e.into_inner());
+                if a.open > 0 {
+                    let open = a.open;
+                    *a = Agg { open, last_seen: a.last_seen, ..Agg::default() };
+                    true
+                } else {
+                    slot.live.store(false, Ordering::Release);
+                    false
+                }
+            });
             kept += s.len();
         }
         self.tracked.store(kept, Ordering::Relaxed);
@@ -370,7 +440,7 @@ fn ours(sql: &str) -> Option<Result<Ours, String>> {
 
 impl Observer for ClientStats {
     fn session_opened(&self, client: &ClientInfo) {
-        self.with(client, |a| {
+        self.apply(&self.session_slot(client, true), |a| {
             a.sessions += 1;
             a.open += 1;
         });
@@ -397,6 +467,7 @@ impl Observer for ClientStats {
 
     fn session_closed(&self, client: &ClientInfo) {
         self.with(client, |a| a.open -= 1);
+        SESSION_SLOTS.with(|m| m.borrow_mut().remove(&(self.id, client.session)));
     }
 
     fn answer<'a>(&'a self, client: &'a ClientInfo, sql: &'a str) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send + 'a>>> {
@@ -508,7 +579,18 @@ impl History {
                 };
                 rt.block_on(async move {
                     // Low-memory mode, always: it keeps a few rows a minute.
-                    let db = match rasterizeddb_embedded::Builder::open(&dir).low_memory().start().await {
+                    let builder = rasterizeddb_embedded::Builder::open(&dir).low_memory();
+                    // Off unix its endpoint is a loopback TCP port, which
+                    // takes a login (as the configuration store's).
+                    #[cfg(not(unix))]
+                    let builder = match rasterizeddb_gateway::api::store_password(&dir) {
+                        Ok(p) => builder.password("gateway", p),
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let db = match builder.start().await {
                         Ok(db) => db,
                         Err(e) => {
                             let _ = ready_tx.send(Err(format!("{}: {e}", dir.display())));
@@ -723,6 +805,60 @@ mod tests {
             shard_bytes_in_plain: 5000,
             shard_bytes_in_wire: 900,
         }
+    }
+
+    #[test]
+    fn a_session_keeps_its_slot_through_a_reset_and_a_reused_id_is_checked() {
+        let s = ClientStats::new(Settings { max_clients: 10, roles: vec![] });
+        let a = client("alice", 5000);
+        s.session_opened(&a);
+        s.statement(&a, &stmt(10, false));
+        s.reset();
+        s.statement(&a, &stmt(10, false));
+        s.session_closed(&a);
+        let snap = s.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!((snap[0].1.statements, snap[0].1.open), (1, 0), "counted after the reset, into the kept client");
+        // The same session id, another client, with no open seen on this
+        // core: the cached slot is not taken for it.
+        let b = client("bob", 5001);
+        s.statement(&b, &stmt(10, false));
+        let snap = s.snapshot();
+        let of = |role: &str| snap.iter().find(|(k, _)| k.role == role).map(|(_, a)| a.statements);
+        assert_eq!((of("alice"), of("bob")), (Some(1), Some(1)));
+        // Forgotten by a reset (no session open): a cached handle to it is
+        // dead, and the client starts again in a new slot.
+        s.reset();
+        let c = ClientInfo { session: 9, ..client("carol", 5002) };
+        s.statement(&c, &stmt(10, false));
+        s.reset();
+        s.statement(&c, &stmt(10, false));
+        assert_eq!(s.snapshot().iter().find(|(k, _)| k.role == "carol").map(|(_, a)| a.statements), Some(1));
+    }
+
+    #[test]
+    fn many_cores_one_client_counts_exactly() {
+        let s = Arc::new(ClientStats::new(Settings { max_clients: 10, roles: vec![] }));
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let s = s.clone();
+                std::thread::spawn(move || {
+                    for n in 0..4 {
+                        let c = ClientInfo { session: t * 10 + n, ..client("app", 6000 + n as u16) };
+                        s.session_opened(&c);
+                        for _ in 0..1000 {
+                            s.statement(&c, &stmt(50, false));
+                        }
+                        s.session_closed(&c);
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        let snap = s.snapshot();
+        assert_eq!(snap.len(), 1, "one client: its IP, whatever the port");
+        let a = &snap[0].1;
+        assert_eq!((a.sessions, a.open, a.statements, a.shard_calls, a.client_in), (32, 0, 32_000, 64_000, 3_200_000));
     }
 
     #[test]

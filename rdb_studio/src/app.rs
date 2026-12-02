@@ -40,6 +40,9 @@ pub struct Studio {
     /// The connection form, which is also the profile being edited.
     pub form: Connection,
     pub profiles: Vec<Connection>,
+    /// The server refused an operator-only panel to this login (42501):
+    /// those panels are not asked again on this connection.
+    pub operator_refused: bool,
     pub session: Option<Session>,
     pub connecting: bool,
     pub connect_error: Option<String>,
@@ -1381,6 +1384,7 @@ impl Studio {
             form,
             profiles: saved,
             session: None,
+            operator_refused: false,
             connecting: false,
             connect_error: None,
             tab: Tab::Dashboard,
@@ -1773,6 +1777,7 @@ impl Studio {
             Message::Connected(Ok(session)) => {
                 self.connecting = false;
                 self.session = Some(session.clone());
+                self.operator_refused = false;
                 self.query_cancel = None;
                 self.cancel_sent = false;
                 self.editor_transaction = None;
@@ -2114,10 +2119,15 @@ impl Studio {
                 }
                 self.statement(sql, Refresh::Roles)
             }
-            Message::ConfigLoaded(result) => self.absorb(result, |studio, config| {
-                studio.config = config;
-                studio.config_edits.clear();
-            }),
+            Message::ConfigLoaded(result) => {
+                if result.as_ref().is_err_and(|e| dialect::refused_to_login(e)) {
+                    self.operator_refused = true;
+                }
+                self.absorb(result, |studio, config| {
+                    studio.config = config;
+                    studio.config_edits.clear();
+                })
+            }
             Message::DataLoaded(page, signature, result) => self.absorb(result, |studio, (grid, total)| {
                 studio.note_page_end(page, &signature, &grid);
                 studio.data = grid;
@@ -2275,6 +2285,7 @@ impl Studio {
             // ---- storage placement --------------------------------------------
             Message::ReloadStorage => self.load_storage(),
             Message::StorageLoaded(snapshot) => {
+                self.operator_refused |= snapshot.restricted;
                 self.storage = Some(*snapshot);
                 // The destination a half-filled move form named may not be a
                 // location any more. Left dangling it would send a table to a
@@ -2830,6 +2841,7 @@ impl Studio {
                 Task::none()
             }
             Message::ShardsLoaded(snapshot) => {
+                self.operator_refused |= snapshot.restricted;
                 self.shards = Some(*snapshot);
                 Task::none()
             }
@@ -2866,6 +2878,7 @@ impl Studio {
             }
             Message::ReloadReplication => self.load_replication(),
             Message::ReplicationLoaded(snapshot) => {
+                self.operator_refused |= snapshot.restricted;
                 self.replication = Some(*snapshot);
                 Task::none()
             }
@@ -4050,14 +4063,22 @@ impl Studio {
 
     fn load_shards(&self) -> Task<Message> {
         let Some(session) = self.session.clone() else { return Task::none() };
+        if self.operator_refused {
+            return Task::done(Message::ShardsLoaded(Box::new(ShardsSnapshot { restricted: true, ..Default::default() })));
+        }
         let Some(shards_sql) = dialect::shards_sql(session.flavor) else {
             return Task::done(Message::ShardsLoaded(Box::default()));
         };
         Task::perform(
             async move {
                 let mut snapshot = ShardsSnapshot::default();
-                if let Ok(grid) = session.query(shards_sql).await {
-                    dialect::parse_shards(&grid, &mut snapshot);
+                match session.query(shards_sql).await {
+                    Ok(grid) => dialect::parse_shards(&grid, &mut snapshot),
+                    Err(e) if dialect::refused_to_login(&e) => {
+                        snapshot.restricted = true;
+                        return Box::new(snapshot);
+                    }
+                    Err(_) => {}
                 }
                 if let Ok(grid) = session.query(dialect::SHOW_GATEWAY_SQL).await {
                     snapshot.gateway = dialect::parse_gateway(&grid);
@@ -4086,6 +4107,9 @@ impl Studio {
 
     fn load_replication(&self) -> Task<Message> {
         let Some(session) = self.session.clone() else { return Task::none() };
+        if self.operator_refused {
+            return Task::done(Message::ReplicationLoaded(Box::new(ReplicationSnapshot { restricted: true, ..Default::default() })));
+        }
         let flavor = session.flavor;
         let stats_sql = dialect::replication_stats_sql(flavor).to_string();
         let peers_sql = dialect::replication_peers_sql(flavor).to_string();
@@ -4096,13 +4120,16 @@ impl Studio {
                     Ok(grid) if grid.column_index("metric").is_some() => {
                         (dialect::parse_stats(&grid), true)
                     }
+                    Err(e) if dialect::refused_to_login(&e) => {
+                        return Box::new(ReplicationSnapshot { restricted: true, ..Default::default() });
+                    }
                     _ => (Vec::new(), false),
                 };
                 let peers = match session.query(&peers_sql).await {
                     Ok(grid) if grid.column_index("peer").is_some() => dialect::parse_peers(&grid),
                     _ => Vec::new(),
                 };
-                Box::new(ReplicationSnapshot { stats, supported, peers })
+                Box::new(ReplicationSnapshot { stats, supported, peers, restricted: false })
             },
             Message::ReplicationLoaded,
         )
@@ -4119,6 +4146,9 @@ impl Studio {
     /// page says which it is looking at.
     fn load_storage(&self) -> Task<Message> {
         let Some(session) = self.session.clone() else { return Task::none() };
+        if self.operator_refused {
+            return Task::done(Message::StorageLoaded(Box::new(StorageSnapshot { restricted: true, ..Default::default() })));
+        }
         let flavor = session.flavor;
         let stats_sql = dialect::storage_stats_sql(flavor).to_string();
         let locations_sql = dialect::storage_locations_sql(flavor).to_string();
@@ -4130,6 +4160,9 @@ impl Studio {
                 let (stats, supported) = match session.query(&stats_sql).await {
                     Ok(grid) if grid.column_index("metric").is_some() => {
                         (dialect::parse_stats(&grid), true)
+                    }
+                    Err(e) if dialect::refused_to_login(&e) => {
+                        return Box::new(StorageSnapshot { restricted: true, ..Default::default() });
                     }
                     _ => (Vec::new(), false),
                 };
@@ -4157,7 +4190,7 @@ impl Studio {
                     },
                     None => Vec::new(),
                 };
-                Box::new(StorageSnapshot { stats, supported, locations, stores, placements })
+                Box::new(StorageSnapshot { stats, supported, locations, stores, placements, restricted: false })
             },
             Message::StorageLoaded,
         )
@@ -4614,6 +4647,9 @@ impl Studio {
 
     fn load_config(&self) -> Task<Message> {
         let Some(session) = self.session.clone() else { return Task::none() };
+        if self.operator_refused {
+            return Task::done(Message::ConfigLoaded(Err(dialect::RESTRICTED_CONFIG.to_string())));
+        }
         let sql = dialect::config_sql(session.flavor).to_string();
         Task::perform(
             async move { session.query(&sql).await.map(|g| dialect::parse_config(&g)) },

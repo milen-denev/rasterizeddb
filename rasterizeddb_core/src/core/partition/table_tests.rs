@@ -90,7 +90,7 @@ async fn create(f: &Fixture, uid: u64, key_type: DbType, n: u32) -> PartitionedT
     let io_schema = Arc::new(f.seed.create_new(format!("{}.db", files::schema_stem(uid))).await);
     let schema = Table::create_schema_files(io_schema, "acct", columns(key_type), &[]).await.unwrap();
     let spec = KeySpec::from_schema(&schema, &["tenant_id"]).unwrap();
-    PartitionedTable::create_files(&f.seed, false, uid, &spec, n).await.unwrap();
+    PartitionedTable::create_files(&f.seed, false, uid, &spec, n, false).await.unwrap();
     open(f, uid).await
 }
 
@@ -105,6 +105,7 @@ async fn open(f: &Fixture, uid: u64) -> PartitionedTable {
         mirrored: f.mirrored(),
         scheduler: &crate::core::partition::maintenance::Scheduler::new(),
         placement: std::sync::Arc::new(crate::core::partition::table::RootOnly),
+        whole: false,
     };
     PartitionedTable::open(ctx, "acct", uid, shell).await
 }
@@ -579,7 +580,7 @@ async fn in_memory_storage_is_refused() {
         Table::create_schema_files(io, "acct", columns(DbType::I64), &[]).await.unwrap()
     };
     let spec = KeySpec::from_schema(&schema, &["tenant_id"]).unwrap();
-    let e = PartitionedTable::create_files(&seed, false, UID, &spec, 8).await.unwrap_err();
+    let e = PartitionedTable::create_files(&seed, false, UID, &spec, 8, false).await.unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
     assert!(e.to_string().contains("not supported"), "{e}");
 
@@ -594,6 +595,7 @@ async fn in_memory_storage_is_refused() {
             mirrored: unmirrored(),
             scheduler: &crate::core::partition::maintenance::Scheduler::new(),
             placement: std::sync::Arc::new(crate::core::partition::table::RootOnly),
+            whole: false,
         },
         "acct",
         UID,
@@ -731,6 +733,7 @@ async fn a_key_the_schema_disagrees_with_refuses_the_table() {
         mirrored: f.mirrored(),
         scheduler: &crate::core::partition::maintenance::Scheduler::new(),
         placement: std::sync::Arc::new(crate::core::partition::table::RootOnly),
+        whole: false,
     };
     let t = PartitionedTable::open(ctx, "acct", UID, shell).await;
     let why = t.broken().expect("opened with a key of another family");
@@ -1026,7 +1029,7 @@ async fn backup_mirrors_are_refused_even_when_added_at_runtime() {
     let io_schema = Arc::new(f.seed.create_new(format!("{}.db", files::schema_stem(UID))).await);
     let schema = Table::create_schema_files(io_schema, "acct", columns(DbType::I64), &[]).await.unwrap();
     let spec = KeySpec::from_schema(&schema, &["tenant_id"]).unwrap();
-    unsupported(PartitionedTable::create_files(&f.seed, true, UID, &spec, 8).await.unwrap_err());
+    unsupported(PartitionedTable::create_files(&f.seed, true, UID, &spec, 8, false).await.unwrap_err());
     assert_eq!(std::fs::metadata(d.join(files::map_file(UID, 0))).unwrap().len(), 0);
 
     let t = create(&f, UID + 1, DbType::I64, 8).await;

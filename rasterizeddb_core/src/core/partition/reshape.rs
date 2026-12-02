@@ -169,7 +169,7 @@ async fn append(target: &mut CopyTarget, versions: Vec<RawVersion>) -> io::Resul
     }
     let d = target.table.data()?;
     crate::core::shard_hooks::check_stamp(
-        d.guard.as_ref().map(|g| g.range()),
+        d.guard.as_ref().and_then(|g| g.stamped_range()),
         crate::core::shard_hooks::StampOp::ReshapeAppend,
     )?;
     let mut txn = d.io_rows.begin_txn();
@@ -182,10 +182,21 @@ async fn append(target: &mut CopyTarget, versions: Vec<RawVersion>) -> io::Resul
         v.pointer.position = pos;
         let saved = v.pointer.save_in_txn(&*d.io_pointers, txn).await;
         drop(appending);
-        if let Err(e) = saved {
-            d.io_pointers.abort_txn(txn).await;
-            return Err(other(e));
-        }
+        let record = match saved {
+            Ok((record, _)) => record,
+            Err(e) => {
+                d.io_pointers.abort_txn(txn).await;
+                return Err(other(e));
+            }
+        };
+        crate::core::row_checksums::record(
+            &*d.io_rows,
+            txn,
+            record / crate::core::row::row_pointer::ROW_POINTER_RECORD_LEN as u64,
+            pos,
+            &v.bytes,
+        )
+        .await;
         target.records += 1;
         target.row_bytes += v.bytes.len() as u64;
         target.crc.update(&v.bytes);

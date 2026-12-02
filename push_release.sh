@@ -49,7 +49,8 @@
 #   6. Waits for the release workflows and prints the GitHub release links.
 #
 # Each channel has its own version. The client channel owns
-# rasterizeddb_client and rasterizeddb_client_derive; the server channel owns
+# rasterizeddb_client, rasterizeddb_client_derive and
+# rasterizeddb_client_enterprise; the server channel owns
 # rasterizeddb_core and rasterizeddb_embedded. The server tags (server-vX.Y.Z,
 # vX.Y.Z) and the executables carry the core version; the embedded SDK has its
 # own (--embedded), which the server release publishes beside the core. rastcp
@@ -61,7 +62,7 @@ BASE="release"
 # Follows BASE by fast-forward after each release.
 PUBLISHED="main"
 REMOTE="origin"
-CLIENT_CRATES=(rasterizeddb_client rasterizeddb_client_derive)
+CLIENT_CRATES=(rasterizeddb_client rasterizeddb_client_derive rasterizeddb_client_enterprise)
 SERVER_CRATES=(rasterizeddb_core rasterizeddb_embedded)
 SHARED_CRATE="rastcp"
 

@@ -1,0 +1,818 @@
+//! In-band snapshots and log compaction for a Raft group's replicas
+//! (docs/certified-replication.md §9, "Snapshots and log compaction").
+//!
+//! **What a snapshot is.** The leader's data directory copied live, one
+//! database at a time, each copy made consistent by replaying its own log
+//! (the branch copy, `copy_live`), plus the machine's *point*: the log index
+//! it reflects at least (`index`) and what the machine keeps besides the
+//! data (certified replication's window). Each copy may also hold entries
+//! after `index`; replay sorts them out exactly once, as after a restart:
+//! - an entry applied by an apply transaction carries its index in the
+//!   database's `__rdb_shard_applied`, which the copy holds;
+//! - an entry of the leader's own commit is in the copy when its
+//!   transaction committed there, which the copied transaction status says,
+//!   for every transaction id below the first id the replica issues after
+//!   the install (its *horizon*, [`Installed`]).
+//!
+//! **How it travels.** The Raft `Snapshot` message carries a descriptor
+//! ([`SnapData::Transfer`]): the snapshot's id, the leader's root, the
+//! machine's point, every file with its length and SHA-256. The replica
+//! fetches the files in chunks over the group's own mTLS link ([`serve_chunk`],
+//! [`fetch`]), resuming a file it already holds whole, verifies each, and
+//! only then hands the message to Raft.
+//!
+//! **How it is installed.** Raft's contract installs a snapshot before it
+//! persists it; the data cannot be swapped under an open catalogue, so the
+//! install is a record ([`INSTALL`], synced) and a restart. At the next
+//! start, before the catalogue opens, [`finish_install`] moves the old data
+//! aside and the fetched copy in, in two phases each redone whole after a
+//! crash, then forgets the old data.
+//!
+//! **Compaction.** The log is cut through a *checkpoint* (an index and the
+//! machine's point there, recorded every so many entries) once the data is
+//! synced through it and every own commit at or below it settled; a leader
+//! keeps what its followers still need, unless one is far behind (it will
+//! take a snapshot). `--raft-log-keep 0` turns compaction off.
+
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use rasterizeddb_raft::{Index, NodeId};
+use sha2::{Digest, Sha256};
+
+/// The tag of a chunk request on the Raft link: never a Raft message's
+/// first byte (the codec's tags are small).
+pub const CHUNK_MAGIC: &[u8; 4] = b"\xF7RSC";
+const DATA_MAGIC: &[u8; 4] = b"RSNP";
+const DATA_VERSION: u8 = 1;
+const CHUNK: u64 = 4 << 20;
+
+/// Under `<root>/raft/`: what this node built, what it fetches, the
+/// install in progress, the record of the last one, the old data on its way
+/// out.
+const BUILT_DIR: &str = "snapshots";
+const INCOMING_DIR: &str = "incoming";
+pub const INSTALL: &str = "install";
+const SWAPPED: &str = "install.swapped";
+pub const INSTALLED: &str = "installed";
+const RETIRED_DIR: &str = "retired";
+const COMPLETE: &str = ".complete";
+
+/// One file of a snapshot, relative to the root (`/`-separated).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEntry {
+    pub path: String,
+    pub len: u64,
+    pub sha256: [u8; 32],
+}
+
+/// What a snapshot's data holds (the Raft store keeps it as the snapshot's
+/// data, and the `Snapshot` message carries it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapData {
+    /// A local compaction's: the machine's point only.
+    Point { point: Vec<u8> },
+    /// One to send: where to fetch the copy, and the point.
+    Transfer { id: String, source: NodeId, source_root: String, point: Vec<u8>, files: Vec<FileEntry> },
+}
+
+struct W(Vec<u8>);
+impl W {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.u64(b.len() as u64);
+        self.0.extend_from_slice(b);
+    }
+}
+
+struct R<'a>(&'a [u8], usize);
+impl R<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8], String> {
+        let end = self.1.checked_add(n).filter(|e| *e <= self.0.len()).ok_or("a truncated raft snapshot descriptor")?;
+        let s = &self.0[self.1..end];
+        self.1 = end;
+        Ok(s)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn bytes(&mut self) -> Result<Vec<u8>, String> {
+        let n = self.u64()?;
+        if n > (1 << 34) {
+            return Err("a raft snapshot descriptor field is implausibly long".into());
+        }
+        Ok(self.take(n as usize)?.to_vec())
+    }
+    fn string(&mut self) -> Result<String, String> {
+        String::from_utf8(self.bytes()?).map_err(|_| "a raft snapshot descriptor holds a name that is not UTF-8".to_string())
+    }
+}
+
+impl SnapData {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = W(DATA_MAGIC.to_vec());
+        w.u8(DATA_VERSION);
+        match self {
+            SnapData::Point { point } => {
+                w.u8(0);
+                w.bytes(point);
+            }
+            SnapData::Transfer { id, source, source_root, point, files } => {
+                w.u8(1);
+                w.bytes(id.as_bytes());
+                w.u64(*source);
+                w.bytes(source_root.as_bytes());
+                w.bytes(point);
+                w.u64(files.len() as u64);
+                for f in files {
+                    w.bytes(f.path.as_bytes());
+                    w.u64(f.len);
+                    w.0.extend_from_slice(&f.sha256);
+                }
+            }
+        }
+        w.0
+    }
+
+    /// `None` for empty data (a witness's position-only snapshot, or no
+    /// snapshot data at all).
+    pub fn decode(b: &[u8]) -> Result<Option<SnapData>, String> {
+        if b.is_empty() {
+            return Ok(None);
+        }
+        let mut r = R(b, 0);
+        if r.take(4)? != DATA_MAGIC {
+            return Err("not a raft snapshot descriptor".into());
+        }
+        let v = r.u8()?;
+        if v != DATA_VERSION {
+            return Err(format!("a raft snapshot descriptor of version {v}; this build reads {DATA_VERSION}"));
+        }
+        let d = match r.u8()? {
+            0 => SnapData::Point { point: r.bytes()? },
+            1 => {
+                let id = r.string()?;
+                let source = r.u64()?;
+                let source_root = r.string()?;
+                let point = r.bytes()?;
+                let n = r.u64()?;
+                let mut files = Vec::with_capacity(n.min(1 << 16) as usize);
+                for _ in 0..n {
+                    let path = r.string()?;
+                    let len = r.u64()?;
+                    let sha256: [u8; 32] = r.take(32)?.try_into().unwrap();
+                    if !safe_relative(&path) {
+                        return Err(format!("a raft snapshot names an unsafe path: {path:?}"));
+                    }
+                    files.push(FileEntry { path, len, sha256 });
+                }
+                SnapData::Transfer { id, source, source_root, point, files }
+            }
+            k => return Err(format!("a raft snapshot descriptor of kind {k}")),
+        };
+        Ok(Some(d))
+    }
+
+    pub fn point(&self) -> &[u8] {
+        match self {
+            SnapData::Point { point } | SnapData::Transfer { point, .. } => point,
+        }
+    }
+}
+
+/// A relative path with no way out of the directory it is joined to.
+fn safe_relative(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.contains('\\')
+        && !p.contains('\0')
+        && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+        && !p.contains(':')
+}
+
+fn raft_dir(root: &Path) -> PathBuf {
+    root.join("raft")
+}
+
+fn io_err(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
+    move |e| format!("{}: {e}", path.display())
+}
+
+fn sha_of(path: &Path) -> Result<(u64, [u8; 32]), String> {
+    let mut f = std::fs::File::open(path).map_err(io_err(path))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut len = 0u64;
+    loop {
+        let n = f.read(&mut buf).map_err(io_err(path))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        len += n as u64;
+    }
+    Ok((len, h.finalize().into()))
+}
+
+/// Every file under `dir`, relative and `/`-separated, sorted.
+fn walk(dir: &Path) -> Result<Vec<String>, String> {
+    fn go(base: &Path, at: &Path, out: &mut Vec<String>) -> Result<(), String> {
+        for e in std::fs::read_dir(at).map_err(io_err(at))?.flatten() {
+            let p = e.path();
+            let t = e.file_type().map_err(io_err(&p))?;
+            if t.is_dir() {
+                go(base, &p, out)?;
+            } else if t.is_file() {
+                let rel = p.strip_prefix(base).map_err(|e| e.to_string())?;
+                let s: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                out.push(s.join("/"));
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    go(dir, dir, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn sync_dir(dir: &Path) -> Result<(), String> {
+    crate::core::sync_path::sync_dir(dir).map(|_| ()).map_err(io_err(dir))
+}
+
+/// Writes `dir/name` durably, replacing it whole.
+fn write_durably(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(io_err(dir))?;
+    let tmp = dir.join(format!("{name}.tmp"));
+    let path = dir.join(name);
+    let mut f = std::fs::File::create(&tmp).map_err(io_err(&tmp))?;
+    f.write_all(bytes).map_err(io_err(&tmp))?;
+    f.sync_all().map_err(io_err(&tmp))?;
+    drop(f);
+    std::fs::rename(&tmp, &path).map_err(io_err(&path))?;
+    sync_dir(dir)
+}
+
+// ------------------------------------------------------------ the leader
+
+/// Snapshots this node built and serves, by id: the directory and the
+/// files it may hand out.
+static BUILT: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (PathBuf, HashMap<String, u64>)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Builds a snapshot of every database of `catalog` at least as of `index`
+/// (the machine's point `point` there): the live copies under
+/// `<root>/raft/snapshots/<id>/`, and the descriptor to send.
+#[cfg(feature = "db_branching")]
+pub async fn build(
+    catalog: &crate::core::database::catalog::DatabaseCatalog,
+    node: NodeId,
+    index: Index,
+    point: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    let root = PathBuf::from(catalog.root_path().ok_or("a raft snapshot needs a catalogue on disk")?);
+    // Every own commit at or below the point has landed: the copy then
+    // holds each of them, as the point says.
+    let waited = std::time::Instant::now();
+    while !super::raft_apply::settled_through(index) {
+        if waited.elapsed() > std::time::Duration::from_secs(60) {
+            return Err(format!("this node's own commits through {index} did not settle within a minute"));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let id = format!("snap-{index}-{:08x}", fastrand::u32(..));
+    let base = raft_dir(&root).join(BUILT_DIR);
+    // One built snapshot at a time: older ones go (a replica still
+    // fetching one asks again and gets this).
+    retire_built(&base);
+    let out = base.join(&id);
+    std::fs::create_dir_all(&out).map_err(io_err(&out))?;
+    let mut names = catalog.names();
+    names.sort();
+    for name in &names {
+        #[cfg(feature = "tde")]
+        if crate::core::tde::is_customer_controlled(&root, name) {
+            return Err(format!(
+                "database {name} is customer-controlled: its files are encrypted under its own key, which a \
+                 snapshot cannot carry; relocate the replica from a backup"
+            ));
+        }
+        let src = catalog.directory_of(name).ok_or("a raft snapshot needs a catalogue on disk")?;
+        let rel = if name == catalog.default_name() { PathBuf::new() } else { PathBuf::from(name) };
+        let dest = out.join(&rel);
+        std::fs::create_dir_all(&dest).map_err(io_err(&dest))?;
+        crate::core::database::catalog::branch::copy_for_snapshot(&src, &dest)
+            .await
+            .map_err(|e| format!("copying database {name} for a raft snapshot: {e}"))?;
+    }
+    let (out2, id2) = (out.clone(), id.clone());
+    let files = tokio::task::spawn_blocking(move || -> Result<Vec<FileEntry>, String> {
+        let mut files = Vec::new();
+        for path in walk(&out2)? {
+            let (len, sha256) = sha_of(&out2.join(&path))?;
+            files.push(FileEntry { path, len, sha256 });
+        }
+        Ok(files)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let bytes: u64 = files.iter().map(|f| f.len).sum();
+    log::info!("raft snapshot {id2} built at index {index}: {} databases, {} files, {bytes} bytes", names.len(), files.len());
+    BUILT.lock().unwrap().insert(id.clone(), (out, files.iter().map(|f| (f.path.clone(), f.len)).collect()));
+    Ok(SnapData::Transfer { id, source: node, source_root: root.to_string_lossy().into_owned(), point, files }.encode())
+}
+
+#[cfg(not(feature = "db_branching"))]
+pub async fn build(
+    _catalog: &crate::core::database::catalog::DatabaseCatalog,
+    _node: NodeId,
+    _index: Index,
+    _point: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    Err("raft snapshots need a build with db_branching (the live copy)".to_string())
+}
+
+fn retire_built(base: &Path) {
+    let mut built = BUILT.lock().unwrap();
+    for (_, (dir, _)) in built.drain() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    // And any a previous run left.
+    if let Ok(rd) = std::fs::read_dir(base) {
+        for e in rd.flatten() {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// Answers a chunk request from a peer (the link is mTLS between the
+/// group's members, so only they ask): `0` and the bytes, or `1` and why.
+pub fn serve_chunk(req: &[u8]) -> Vec<u8> {
+    let answer = (|| -> Result<Vec<u8>, String> {
+        let mut r = R(req, 0);
+        if r.take(4)? != CHUNK_MAGIC {
+            return Err("not a chunk request".into());
+        }
+        let id = r.string()?;
+        let path = r.string()?;
+        let offset = r.u64()?;
+        let len = r.u64()?.min(CHUNK);
+        let (dir, size) = {
+            let built = BUILT.lock().unwrap();
+            let (dir, files) = built.get(&id).ok_or_else(|| format!("snapshot {id} is no longer served here"))?;
+            let size = *files.get(&path).ok_or_else(|| format!("{path} is not part of snapshot {id}"))?;
+            (dir.clone(), size)
+        };
+        if offset > size {
+            return Err(format!("{path}: offset {offset} past its end"));
+        }
+        let n = len.min(size - offset) as usize;
+        let full = dir.join(&path);
+        let mut f = std::fs::File::open(&full).map_err(io_err(&full))?;
+        f.seek(SeekFrom::Start(offset)).map_err(io_err(&full))?;
+        let mut buf = vec![0u8; n];
+        f.read_exact(&mut buf).map_err(io_err(&full))?;
+        Ok(buf)
+    })();
+    match answer {
+        Ok(mut b) => {
+            b.insert(0, 0);
+            b
+        }
+        Err(e) => {
+            let mut b = vec![1u8];
+            b.extend_from_slice(e.as_bytes());
+            b
+        }
+    }
+}
+
+fn chunk_request(id: &str, path: &str, offset: u64) -> Vec<u8> {
+    let mut w = W(CHUNK_MAGIC.to_vec());
+    w.bytes(id.as_bytes());
+    w.bytes(path.as_bytes());
+    w.u64(offset);
+    w.u64(CHUNK);
+    w.0
+}
+
+// ------------------------------------------------------------ the replica
+
+/// Asks a peer for one chunk: the bytes, or why not.
+pub type ChunkFetcher = std::sync::Arc<
+    dyn Fn(NodeId, Vec<u8>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + Send>> + Send + Sync,
+>;
+
+fn incoming(root: &Path, id: &str) -> PathBuf {
+    raft_dir(root).join(INCOMING_DIR).join(id)
+}
+
+/// Fetches every file `data` names from `from` into this node's incoming
+/// directory, verifying each, then points the copies' storage at this
+/// node's own root. Idempotent: a file already held whole is kept.
+pub async fn fetch(root: &Path, from: NodeId, data: &[u8], ask: ChunkFetcher) -> Result<(), String> {
+    let Some(SnapData::Transfer { id, source_root, files, .. }) = SnapData::decode(data)? else {
+        return Err("a raft snapshot with nothing to fetch".into());
+    };
+    let dir = incoming(root, &id);
+    if dir.join(COMPLETE).is_file() {
+        return Ok(());
+    }
+    // Only this snapshot's directory stays: an older one's fetch is dead.
+    if let Ok(rd) = std::fs::read_dir(raft_dir(root).join(INCOMING_DIR)) {
+        for e in rd.flatten() {
+            if e.path() != dir {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let total: u64 = files.iter().map(|f| f.len).sum();
+    log::info!("raft snapshot {id}: fetching {} files, {total} bytes, from node {from}", files.len());
+    let started = std::time::Instant::now();
+    for f in &files {
+        let dest = dir.join(&f.path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(io_err(parent))?;
+        }
+        if dest.is_file() && sha_of(&dest).ok() == Some((f.len, f.sha256)) {
+            continue;
+        }
+        let part = dest.with_extension("rsnp-part");
+        let mut out = std::fs::File::create(&part).map_err(io_err(&part))?;
+        let mut offset = 0u64;
+        while offset < f.len {
+            let answer = ask(from, chunk_request(&id, &f.path, offset)).await?;
+            match answer.split_first() {
+                Some((0, bytes)) if !bytes.is_empty() => {
+                    out.write_all(bytes).map_err(io_err(&part))?;
+                    offset += bytes.len() as u64;
+                }
+                Some((1, why)) => return Err(format!("node {from}: {}", String::from_utf8_lossy(why))),
+                _ => return Err(format!("node {from} sent an empty or malformed chunk of {}", f.path)),
+            }
+        }
+        out.sync_all().map_err(io_err(&part))?;
+        drop(out);
+        if sha_of(&part)? != (f.len, f.sha256) {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("{} arrived damaged (its SHA-256 does not match)", f.path));
+        }
+        std::fs::rename(&part, &dest).map_err(io_err(&dest))?;
+    }
+    // The copies name the leader's directories; here they live under this
+    // root.
+    let mut dbs: Vec<String> = files.iter().filter_map(|f| f.path.split_once('/').map(|(d, _)| d.to_string())).collect();
+    dbs.sort();
+    dbs.dedup();
+    #[cfg(feature = "db_branching")]
+    {
+        use crate::core::database::catalog::branch::repoint_copy;
+        repoint_copy(&dir, root, Path::new(&source_root)).map_err(|e| e.to_string())?;
+        for d in &dbs {
+            if dir.join(d).is_dir() {
+                repoint_copy(&dir.join(d), &root.join(d), &Path::new(&source_root).join(d)).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    let _ = (&dbs, &source_root);
+    write_durably(&dir, COMPLETE, b"")?;
+    log::info!("raft snapshot {id}: fetched in {:.1}s", started.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// The install record: written (synced) by the machine's `restore`,
+/// before Raft persists the snapshot, and acted on at the next start.
+pub fn record_install(root: &Path, index: Index, data: &[u8]) -> Result<(), String> {
+    let Some(SnapData::Transfer { id, source, .. }) = SnapData::decode(data)? else {
+        return Err("a raft snapshot with no data to install".into());
+    };
+    if !incoming(root, &id).join(COMPLETE).is_file() {
+        return Err(format!("raft snapshot {id} is not fetched whole"));
+    }
+    let mut w = W(Vec::new());
+    w.bytes(id.as_bytes());
+    w.u64(source);
+    w.u64(index);
+    write_durably(&raft_dir(root), INSTALL, &w.0)
+}
+
+/// What the last install left: whose copy it was, as of which index, and
+/// per database the first transaction id this node issued after it (ids
+/// below it are the source's, and their outcome is in the copy).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Installed {
+    pub source: NodeId,
+    pub index: Index,
+    pub horizons: HashMap<String, u64>,
+}
+
+impl Installed {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = W(Vec::new());
+        w.u64(self.source);
+        w.u64(self.index);
+        let mut h: Vec<_> = self.horizons.iter().collect();
+        h.sort();
+        w.u64(h.len() as u64);
+        for (db, at) in h {
+            w.bytes(db.as_bytes());
+            w.u64(*at);
+        }
+        w.0
+    }
+
+    fn decode(b: &[u8]) -> Result<Installed, String> {
+        let mut r = R(b, 0);
+        let source = r.u64()?;
+        let index = r.u64()?;
+        let n = r.u64()?;
+        let mut horizons = HashMap::new();
+        for _ in 0..n {
+            let db = r.string()?;
+            horizons.insert(db, r.u64()?);
+        }
+        Ok(Installed { source, index, horizons })
+    }
+
+    /// Reads the record under `root`, if an install ever happened.
+    pub fn load(root: &Path) -> Result<Option<Installed>, String> {
+        match std::fs::read(raft_dir(root).join(INSTALLED)) {
+            Ok(b) => Installed::decode(&b).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", raft_dir(root).join(INSTALLED).display())),
+        }
+    }
+}
+
+/// At start, before the catalogue opens: finishes an install a snapshot
+/// left (the old data aside, the fetched copy in), redoing a phase a crash
+/// cut short. `true` when one was finished; [`record_horizons`] must then
+/// run once the catalogue is open, before anything else starts a
+/// transaction.
+pub fn finish_install(root: &Path) -> Result<bool, String> {
+    let rdir = raft_dir(root);
+    let rec = match std::fs::read(rdir.join(INSTALL)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: {e}", rdir.join(INSTALL).display())),
+    };
+    let mut r = R(&rec, 0);
+    let id = r.string()?;
+    let source = r.u64()?;
+    let index = r.u64()?;
+    let staged = incoming(root, &id);
+    let retired = rdir.join(RETIRED_DIR);
+    if !rdir.join(SWAPPED).is_file() {
+        if !staged.join(COMPLETE).is_file() {
+            return Err(format!("the raft snapshot {id} to install is not in {}", staged.display()));
+        }
+        // Phase 1: everything of the old data aside (the raft directory
+        // stays). Redone whole: nothing of the new copy is in place yet.
+        std::fs::create_dir_all(&retired).map_err(io_err(&retired))?;
+        for e in std::fs::read_dir(root).map_err(io_err(root))?.flatten() {
+            if KEPT.iter().any(|k| e.file_name() == *k) {
+                continue;
+            }
+            let to = retired.join(e.file_name());
+            if to.exists() {
+                remove_any(&to)?;
+            }
+            std::fs::rename(e.path(), &to).map_err(io_err(&e.path()))?;
+        }
+        sync_dir(root)?;
+        write_durably(&rdir, SWAPPED, b"")?;
+    }
+    // Phase 2: the copy in. Redone: what was moved is gone from `staged`.
+    if staged.is_dir() {
+        for e in std::fs::read_dir(&staged).map_err(io_err(&staged))?.flatten() {
+            if e.file_name() == COMPLETE || KEPT.iter().any(|k| e.file_name() == *k) {
+                continue;
+            }
+            let to = root.join(e.file_name());
+            std::fs::rename(e.path(), &to).map_err(io_err(&e.path()))?;
+        }
+        sync_dir(root)?;
+    }
+    // The record of what came in, horizons to follow (`record_horizons`).
+    let installed = Installed { source, index, horizons: HashMap::new() };
+    write_durably(&rdir, INSTALLED, &installed.encode())?;
+    std::fs::remove_file(rdir.join(INSTALL)).map_err(io_err(&rdir.join(INSTALL)))?;
+    let _ = std::fs::remove_file(rdir.join(SWAPPED));
+    sync_dir(&rdir)?;
+    let _ = std::fs::remove_dir_all(&retired);
+    let _ = std::fs::remove_dir_all(rdir.join(INCOMING_DIR));
+    log::info!("raft snapshot {id} from node {source} installed (index {index})");
+    Ok(true)
+}
+
+/// What an install leaves of this node's own root: the Raft directory, and
+/// the settings saved with `SET CONFIG` (this node's, not the leader's).
+const KEPT: &[&str] = &["raft", crate::configuration::saved::FILE_NAME];
+
+fn remove_any(p: &Path) -> Result<(), String> {
+    if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }.map_err(io_err(p))
+}
+
+/// After [`finish_install`], with the catalogue open: each database's
+/// first transaction id from now on, durably, before any is issued.
+pub fn record_horizons(root: &Path, catalog: &crate::core::database::catalog::DatabaseCatalog) -> Result<(), String> {
+    let Some(mut installed) = Installed::load(root)? else {
+        return Ok(());
+    };
+    if !installed.horizons.is_empty() {
+        return Ok(());
+    }
+    for name in catalog.names() {
+        if let Some(db) = catalog.get(&name) {
+            // Where this run's ids began, not where they are now: the
+            // catalogue's own opening may have used some, and the source's
+            // later transactions share those numbers.
+            installed.horizons.insert(name, db.transactions.opened_at());
+        }
+    }
+    write_durably(&raft_dir(root), INSTALLED, &installed.encode())
+}
+
+/// Syncs every database's data and outcomes, so the log may be cut
+/// through what is applied.
+pub fn make_durable(catalog: &crate::core::database::catalog::DatabaseCatalog) -> Result<(), String> {
+    for db in catalog.all() {
+        db.transactions.flush_deferred().map_err(|e| format!("database {}: {e}", db.name))?;
+        db.sync_own_location().map_err(|e| format!("database {}: {e}", db.name))?;
+    }
+    Ok(())
+}
+
+/// The node's [`super::raft_group::Snapshots`]: copies of `catalog`'s
+/// databases, fetched from peers through `ask`.
+pub struct NodeSnapshots {
+    pub catalog: rclite::Arc<crate::core::database::catalog::DatabaseCatalog>,
+    pub node: NodeId,
+    pub ask: ChunkFetcher,
+}
+
+impl super::raft_group::Snapshots for NodeSnapshots {
+    fn build(&self, index: Index, point: Vec<u8>) -> super::raft_group::BoxFuture<Result<Vec<u8>, String>> {
+        let (catalog, node) = (self.catalog.clone(), self.node);
+        Box::pin(async move { build(&catalog, node, index, point).await })
+    }
+
+    fn fetch(&self, from: NodeId, data: Vec<u8>) -> super::raft_group::BoxFuture<Result<(), String>> {
+        let (catalog, ask) = (self.catalog.clone(), self.ask.clone());
+        Box::pin(async move {
+            let root = catalog.root_path().ok_or("a raft snapshot needs a catalogue on disk")?;
+            fetch(&root, from, &data, ask).await
+        })
+    }
+
+    fn make_durable(&self) -> super::raft_group::BoxFuture<Result<(), String>> {
+        let catalog = self.catalog.clone();
+        Box::pin(async move { tokio::task::spawn_blocking(move || make_durable(&catalog)).await.map_err(|e| e.to_string())? })
+    }
+
+    fn restart(&self) {
+        restart()
+    }
+}
+
+/// Restarts this process in place, to install a snapshot
+/// ([`finish_install`] runs at the start). On Unix the same process id
+/// runs the same binary with the same arguments; elsewhere the process
+/// exits for its supervisor to start again.
+pub fn restart() -> ! {
+    log::warn!("restarting to install a raft snapshot");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Nothing of this image may reach the next: a listener or a
+        // connection left open blocks its binds and talks to no one, a file
+        // pins the old data. Standard input, output and error stay.
+        if let Ok(rd) = std::fs::read_dir("/proc/self/fd").or_else(|_| std::fs::read_dir("/dev/fd")) {
+            let fds: Vec<i32> = rd.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).filter(|fd| *fd > 2).collect();
+            for fd in fds {
+                // SAFETY: fcntl on a descriptor number; one already closed
+                // (the directory's own) only returns EBADF.
+                unsafe {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags >= 0 {
+                        libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                    }
+                }
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let err = std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec();
+            log::error!("could not restart in place ({err}); exiting for the supervisor to start this node again");
+        }
+    }
+    std::process::exit(75)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptors_round_trip_and_refuse_paths_that_escape() {
+        let t = SnapData::Transfer {
+            id: "snap-9-1".into(),
+            source: 2,
+            source_root: "/data".into(),
+            point: vec![1, 2, 3],
+            files: vec![FileEntry { path: "shop/t.db".into(), len: 9, sha256: [7; 32] }],
+        };
+        assert_eq!(SnapData::decode(&t.encode()).unwrap(), Some(t));
+        let p = SnapData::Point { point: vec![] };
+        assert_eq!(SnapData::decode(&p.encode()).unwrap(), Some(p));
+        assert_eq!(SnapData::decode(&[]).unwrap(), None);
+        for bad in ["../x", "/etc/passwd", "a/../../b", "a//b", "c:\\x", "a\\b", ""] {
+            let t = SnapData::Transfer {
+                id: "s".into(),
+                source: 1,
+                source_root: "/r".into(),
+                point: vec![],
+                files: vec![FileEntry { path: bad.into(), len: 0, sha256: [0; 32] }],
+            };
+            assert!(SnapData::decode(&t.encode()).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn a_chunk_is_served_only_from_a_built_snapshot_s_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.db"), b"hello world").unwrap();
+        std::fs::write(dir.path().join("secret"), b"no").unwrap();
+        BUILT.lock().unwrap().insert("t-serve".into(), (dir.path().to_path_buf(), [("a.db".to_string(), 11u64)].into()));
+        let got = serve_chunk(&chunk_request("t-serve", "a.db", 6));
+        assert_eq!(got, b"\0world");
+        assert_eq!(serve_chunk(&chunk_request("t-serve", "secret", 0))[0], 1);
+        assert_eq!(serve_chunk(&chunk_request("nope", "a.db", 0))[0], 1);
+        BUILT.lock().unwrap().remove("t-serve");
+    }
+
+    /// A fetch through a fake link, then an install at "start": the old
+    /// data goes aside, the copy comes in, the raft directory stays; a
+    /// crash between the phases is redone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fetched_snapshot_installs_at_the_next_start_and_survives_a_crash_between_phases() {
+        let leader = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(leader.path().join("shop")).unwrap();
+        std::fs::write(leader.path().join("root.db"), vec![5u8; (CHUNK + 10) as usize]).unwrap();
+        std::fs::write(leader.path().join("shop/t.db"), b"shop rows").unwrap();
+        let mut files = Vec::new();
+        for path in walk(leader.path()).unwrap() {
+            let (len, sha256) = sha_of(&leader.path().join(&path)).unwrap();
+            files.push(FileEntry { path, len, sha256 });
+        }
+        BUILT.lock().unwrap().insert(
+            "t-install".into(),
+            (leader.path().to_path_buf(), files.iter().map(|f| (f.path.clone(), f.len)).collect()),
+        );
+        let data = SnapData::Transfer {
+            id: "t-install".into(),
+            source: 1,
+            source_root: leader.path().to_string_lossy().into_owned(),
+            point: vec![],
+            files,
+        }
+        .encode();
+        let replica = tempfile::tempdir().unwrap();
+        let root = replica.path();
+        std::fs::create_dir_all(root.join("raft")).unwrap();
+        std::fs::write(root.join("raft/raft_log"), b"keep me").unwrap();
+        std::fs::write(root.join("old.db"), b"old").unwrap();
+        std::fs::create_dir_all(root.join("gone")).unwrap();
+        let ask: ChunkFetcher = std::sync::Arc::new(|_, req| Box::pin(async move { Ok(serve_chunk(&req)) }));
+        fetch(root, 1, &data, ask.clone()).await.unwrap();
+        // Again: nothing to do.
+        fetch(root, 1, &data, ask).await.unwrap();
+        record_install(root, 42, &data).unwrap();
+        // A crash after phase 1: the marker is there, the copy not yet in.
+        {
+            let rdir = root.join("raft");
+            std::fs::create_dir_all(rdir.join(RETIRED_DIR)).unwrap();
+            for name in ["old.db", "gone"] {
+                std::fs::rename(root.join(name), rdir.join(RETIRED_DIR).join(name)).unwrap();
+            }
+            write_durably(&rdir, SWAPPED, b"").unwrap();
+        }
+        assert!(finish_install(root).unwrap());
+        assert!(!finish_install(root).unwrap(), "nothing left to install");
+        assert_eq!(std::fs::read(root.join("raft/raft_log")).unwrap(), b"keep me");
+        assert!(!root.join("old.db").exists() && !root.join("gone").exists());
+        assert_eq!(std::fs::read(root.join("shop/t.db")).unwrap(), b"shop rows");
+        assert_eq!(std::fs::metadata(root.join("root.db")).unwrap().len(), CHUNK + 10);
+        let installed = Installed::load(root).unwrap().unwrap();
+        assert_eq!((installed.source, installed.index), (1, 42));
+        BUILT.lock().unwrap().remove("t-install");
+    }
+}

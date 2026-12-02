@@ -175,6 +175,63 @@ struct Args {
     #[arg(long = "auto-compact", alias = "auto_compact", value_name = "on|off")]
     auto_compact: Option<String>,
 
+    /// Whether the server log keeps the values written into a statement's
+    /// text when it logs one (a failed statement, a describe gap). `off`
+    /// blanks every string literal, as a hosted server needs: the operator's
+    /// log must not hold the customer's rows. Default: on.
+    #[arg(long = "log-statement-values", value_name = "on|off")]
+    log_statement_values: Option<String>,
+
+    /// The `statement_timeout` a pgwire session starts with, in milliseconds
+    /// (default: 0, none). A runaway query then fails with SQLSTATE 57014
+    /// instead of holding its locks and memory for ever. A session can still
+    /// set its own (`SET statement_timeout`, the startup packet, a role
+    /// setting), and a tenant's cap bounds both.
+    #[arg(long = "statement-timeout-ms", value_name = "MS")]
+    statement_timeout_ms: Option<u64>,
+
+    /// Whether a new table keeps a CRC of every row it writes, in
+    /// `<table>_crc.db`, which `rdb_verify_*` and `VERIFY BACKUP` check
+    /// (default: off; docs/data-checksums.md). Costs a 16-byte logged write
+    /// per row written, and turns off the in-place column update for those
+    /// tables. Tables created before keep none.
+    #[arg(long = "data-checksums", value_name = "on|off")]
+    data_checksums: Option<String>,
+
+    /// Named sets of defaults, comma-separated (default: none):
+    /// mission-critical, high-availability, throughput, analytics, hosted,
+    /// development. `--list-profiles` says what each sets and why
+    /// (docs/profiles.md). A flag given explicitly keeps its value, except
+    /// against a setting the profile requires, which refuses to start; two
+    /// profiles that disagree on a setting refuse to combine.
+    #[arg(long = "profile", value_name = "NAME")]
+    profile: Option<String>,
+
+    /// Shorthand for `--profile mission-critical`.
+    #[arg(long = "mission-critical", default_value_t = false)]
+    mission_critical: bool,
+
+    /// Print every profile, what it sets and why, and exit. With `--json`,
+    /// as JSON (what the hosted portal reads).
+    #[arg(long = "list-profiles", default_value_t = false)]
+    list_profiles: bool,
+
+    /// With `--list-profiles`: JSON instead of text (alone, nothing).
+    ///
+    /// Not a field named `json`: clap names an argument by its field, and the
+    /// flattened `--pg-import-json` is `json` already; sharing the id made
+    /// every start without `--list-profiles` fail.
+    #[arg(long = "json", default_value_t = false)]
+    list_profiles_json: bool,
+
+    /// Serve `/livez`, `/readyz` and `/metrics` (Prometheus) over HTTP at
+    /// this address (default: off). `/readyz` answers 503 while a log is
+    /// poisoned or, under strict replication, too few peers stream. No
+    /// authentication: bind it to loopback or a management network.
+    #[cfg(feature = "ops_http")]
+    #[arg(long = "ops-listen", value_name = "ADDR:PORT")]
+    ops_listen: Option<std::net::SocketAddr>,
+
     /// Seconds between two looks at every table and open partition (default: 60)
     #[arg(long = "auto-compact-interval-secs", value_name = "SECS")]
     auto_compact_interval_secs: Option<u64>,
@@ -204,6 +261,12 @@ struct Args {
     /// partition (default: 600)
     #[arg(long = "auto-compact-cooldown-secs", value_name = "SECS")]
     auto_compact_cooldown_secs: Option<u64>,
+
+    /// How long an automatic compaction retries the log checkpoint, its table
+    /// stopped, before keeping the file tails (default: 250; 0 never
+    /// checkpoints)
+    #[arg(long = "auto-compact-checkpoint-wait-ms", value_name = "MS")]
+    auto_compact_checkpoint_wait_ms: Option<u64>,
 
     /// glibc malloc arenas, a low-memory mode (default: 0, glibc's own, 8 per
     /// core)
@@ -802,6 +865,21 @@ struct Args {
     #[arg(long = "storage-min-free", value_name = "SIZE")]
     storage_min_free: Option<String>,
 
+    /// Refuse writes (53100) while the data disk has less free space than
+    /// this, keeping the rest for the log, checkpoints and the statements that
+    /// free space. Reads continue. `512MB`, `2GiB` or bytes; `0` is off
+    /// (default off; the mission-critical profile sets 1GiB).
+    #[arg(long = "write-min-free", value_name = "SIZE")]
+    write_min_free: Option<String>,
+
+    /// End the longest-running statement (53200) when the server's resident
+    /// memory passes this, then every running one if it stays above, before
+    /// the kernel's out-of-memory killer ends the server. `8GiB`, bytes, or
+    /// `N%` of the memory this process may use; `0` is off (default off; the
+    /// mission-critical profile sets 90%). Linux and Windows.
+    #[arg(long = "memory-limit", value_name = "SIZE|N%")]
+    memory_limit: Option<String>,
+
     // --- replication ------------------------------------------------------
     /// Replicate committed transactions to and from the configured peers.
     /// Every node accepts writes; see `--node-id` and `--peer`.
@@ -880,6 +958,15 @@ struct Args {
     /// default, which is right for a full mesh.
     #[arg(long = "replication-relay", default_value_t = false)]
     replication_relay: bool,
+
+    /// Make `--replication-mode` a guarantee (default: off). A commit its
+    /// peers have not acknowledged within `--replication-ack-timeout-ms`
+    /// fails with SQLSTATE 08007 instead of succeeding with a warning (a
+    /// timeout of 0 waits without bound), paused peers still count, and a
+    /// node that sees fewer streaming peers than the mode needs refuses
+    /// writes with 25006. Trades write availability for no silent loss.
+    #[arg(long = "replication-strict", default_value_t = false)]
+    replication_strict: bool,
 
     /// History kept for peers that fall behind, in MiB (default: 256).
     #[arg(long = "replication-retention-mb", value_name = "N")]
@@ -1155,6 +1242,7 @@ fn replication_config(
         config.queue_capacity = n;
     }
     config.relay = args.replication_relay;
+    config.strict = args.replication_strict;
     if let Some(mb) = args.replication_retention_mb {
         config.log_retention_bytes = mb * 1024 * 1024;
     }
@@ -1292,6 +1380,7 @@ fn apply_saved_hot_keys(args: &Args, stored: &std::collections::BTreeMap<String,
             "auto_compact.dead_fraction" => args.auto_compact_dead_fraction.is_some(),
             "auto_compact.dead_fraction_max_slots" => args.auto_compact_dead_fraction_max_slots.is_some(),
             "auto_compact.cooldown_secs" => args.auto_compact_cooldown_secs.is_some(),
+            "auto_compact.checkpoint_wait_ms" => args.auto_compact_checkpoint_wait_ms.is_some(),
             "index_snapshot.index_storage" => args.index_storage.is_some(),
             // No flag: partition.*, the other index_snapshot.* keys,
             // query_stats.recent.
@@ -1479,6 +1568,184 @@ fn socket_permissions(args: &Args) -> (u32, Option<u32>) {
     (mode, group)
 }
 
+/// `--profile` / `--mission-critical` (`rasterizeddb_core::profiles`): fills
+/// every setting the profiles name that no flag or saved setting gave,
+/// refuses a combination that disagrees and an explicit flag that contradicts
+/// a required setting, and says what it did.
+/// What a mission-critical deployment is missing that no setting can give
+/// it: the profile promises no silent loss, and these break that promise
+/// whatever the flags. Warnings, not refusals (a test or a first install
+/// may run this way on purpose); nothing here costs anything at run time.
+fn profile_advisories(args: &Args) -> Vec<(&'static str, String)> {
+    let mission_critical = args.mission_critical
+        || args.profile.as_deref().is_some_and(|p| p.split(',').any(|n| n.trim().eq_ignore_ascii_case("mission-critical")));
+    if !mission_critical {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let raft = args.shard.raft_id.is_some();
+    if !raft && !args.replication && args.peer.is_empty() {
+        out.push((
+            "no_replica",
+            "this node replicates to no one (no --raft-id, --replication or --peer): losing its disk or machine \
+             loses every commit since the last backup"
+                .to_string(),
+        ));
+    }
+    if args.pg_auth.eq_ignore_ascii_case("trust") {
+        out.push(("trust_auth", "--pg-auth trust: anyone who reaches the port is any user".to_string()));
+    }
+    if !matches!(args.pg_tls, PgTlsMode::Require) {
+        out.push(("no_tls", "--pg-tls is not require: clients may connect without encryption".to_string()));
+    }
+    #[cfg(feature = "s3_backup")]
+    if args.backup.bucket.is_none() {
+        out.push(("no_backup", "no backup target (--s3-bucket): nothing to restore from if every replica is lost".to_string()));
+    }
+    #[cfg(not(feature = "s3_backup"))]
+    out.push(("no_backup", "this build has no backups (s3_backup): nothing to restore from if every replica is lost".to_string()));
+    if raft && args.shard.raft_log_keep == 0 {
+        out.push((
+            "raft_log_unbounded",
+            "--raft-log-keep 0: the Raft log is never cut, grows without bound, and a rebuilt member replays it whole"
+                .to_string(),
+        ));
+    }
+    out
+}
+
+fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
+    use rasterizeddb_core::profiles;
+    let mut names: Vec<String> = args
+        .profile
+        .as_deref()
+        .map(|p| p.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect())
+        .unwrap_or_default();
+    names.retain(|n| !matches!(n.to_ascii_lowercase().as_str(), "default" | "none"));
+    if args.mission_critical && !names.iter().any(|n| profiles::find(n).is_some_and(|p| p.name == "mission-critical")) {
+        names.push("mission-critical".to_string());
+    }
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let settings = profiles::combine(&refs)?;
+    let mut active: Vec<&'static str> = Vec::new();
+    for (p, _) in &settings {
+        if !active.contains(&p.name) {
+            active.push(p.name);
+        }
+    }
+
+    let on = |v: &str| matches!(v, "on" | "true");
+    let mut filled = Vec::new();
+    for (profile, setting) in &settings {
+        let (flag, value) = (setting.flag, setting.value);
+        // What the flag holds now: `None` when nothing gave it.
+        let current: Option<String> = match flag {
+            "synchronous-commit" => args
+                .synchronous_commit
+                .as_deref()
+                .map(|v| if rasterizeddb_core::parse_synchronous_commit(v) == Some(false) { "off" } else { "on" }.to_string()),
+            "wal-truncate-damaged" => args.wal_truncate_damaged.then(|| "on".to_string()),
+            "replication-strict" => args.replication_strict.then(|| "on".to_string()),
+            "replication-mode" => args.replication_mode.clone(),
+            "replication-ack-timeout-ms" => args.replication_ack_timeout_ms.map(|v| v.to_string()),
+            "statement-timeout-ms" => args.statement_timeout_ms.map(|v| v.to_string()),
+            "idle-in-transaction-session-timeout" => (!args.idle_in_transaction_session_timeout.is_zero())
+                .then(|| args.idle_in_transaction_session_timeout.as_millis().to_string()),
+            "idle-session-timeout" => {
+                (!args.idle_session_timeout.is_zero()).then(|| args.idle_session_timeout.as_millis().to_string())
+            }
+            "log-level" => args.log_level.map(|l| l.to_string().to_ascii_lowercase()),
+            "log-statement-values" => args.log_statement_values.clone(),
+            #[cfg(feature = "query_stats")]
+            "query-stats" => args.query_stats.clone(),
+            #[cfg(not(feature = "query_stats"))]
+            "query-stats" => continue,
+            "wal-writer-delay-ms" => args.wal_writer_delay_ms.map(|v| v.to_string()),
+            "data-checksums" => args.data_checksums.clone(),
+            "write-min-free" => args.write_min_free.clone(),
+            "memory-limit" => args.memory_limit.clone(),
+            #[cfg(feature = "sharding_raft")]
+            "raft-mode" => (args.shard.raft_mode != "leader").then(|| args.shard.raft_mode.clone()),
+            #[cfg(feature = "sharding_raft")]
+            "raft-fsync" => (!args.shard.raft_fsync.eq_ignore_ascii_case("on")).then(|| args.shard.raft_fsync.clone()),
+            #[cfg(not(feature = "sharding_raft"))]
+            "raft-mode" | "raft-fsync" => continue,
+            #[cfg(feature = "ops_http")]
+            "ops-listen" => args.ops_listen.map(|a| a.to_string()),
+            #[cfg(not(feature = "ops_http"))]
+            "ops-listen" => continue,
+            #[cfg(feature = "s3_backup")]
+            "s3-verify-hours" => (args.backup.verify_hours != 0).then(|| args.backup.verify_hours.to_string()),
+            #[cfg(not(feature = "s3_backup"))]
+            "s3-verify-hours" => continue,
+            other => return Err(format!("profile {}: setting --{other} is not known to this build", profile.name)),
+        };
+        if let Some(current) = current {
+            let same = current.eq_ignore_ascii_case(value) || (on(value) && on(&current.to_ascii_lowercase()));
+            if setting.hard && !same {
+                return Err(format!(
+                    "--profile {} requires --{flag} {value} ({}), and --{flag} {current} was given",
+                    profile.name, setting.why
+                ));
+            }
+            continue;
+        }
+        match flag {
+            "synchronous-commit" => args.synchronous_commit = Some(value.to_string()),
+            "wal-truncate-damaged" => args.wal_truncate_damaged = on(value),
+            "replication-strict" => args.replication_strict = on(value),
+            "replication-mode" if value == "majority" => {
+                // A majority of the cluster (this node and its peers) has the
+                // commit: half the peers, rounded up, must acknowledge it.
+                let acks = args.peer.len().div_ceil(2);
+                if acks == 0 {
+                    continue;
+                }
+                args.replication_mode = Some(format!("quorum:{acks}"));
+            }
+            "replication-mode" => args.replication_mode = Some(value.to_string()),
+            "replication-ack-timeout-ms" => args.replication_ack_timeout_ms = value.parse().ok(),
+            "statement-timeout-ms" => args.statement_timeout_ms = value.parse().ok(),
+            "idle-in-transaction-session-timeout" => {
+                args.idle_in_transaction_session_timeout = std::time::Duration::from_millis(value.parse().unwrap_or(0))
+            }
+            "idle-session-timeout" => args.idle_session_timeout = std::time::Duration::from_millis(value.parse().unwrap_or(0)),
+            "log-level" => args.log_level = value.parse().ok(),
+            "log-statement-values" => args.log_statement_values = Some(value.to_string()),
+            #[cfg(feature = "query_stats")]
+            "query-stats" => args.query_stats = Some(value.to_string()),
+            "wal-writer-delay-ms" => args.wal_writer_delay_ms = value.parse().ok(),
+            "data-checksums" => args.data_checksums = Some(value.to_string()),
+            "write-min-free" => args.write_min_free = Some(value.to_string()),
+            "memory-limit" => args.memory_limit = Some(value.to_string()),
+            #[cfg(feature = "sharding_raft")]
+            "raft-mode" => args.shard.raft_mode = value.to_string(),
+            #[cfg(feature = "sharding_raft")]
+            "raft-fsync" => args.shard.raft_fsync = value.to_string(),
+            #[cfg(feature = "ops_http")]
+            "ops-listen" => args.ops_listen = value.parse().ok(),
+            #[cfg(feature = "s3_backup")]
+            "s3-verify-hours" => args.backup.verify_hours = value.parse().unwrap_or(0),
+            _ => continue,
+        }
+        filled.push(format!("--{flag} {value}"));
+    }
+    profiles::set_active(active.clone());
+    #[cfg(feature = "ops_http")]
+    let probes = if args.ops_listen.is_none() { "; add --ops-listen for /readyz and /metrics" } else { "" };
+    #[cfg(not(feature = "ops_http"))]
+    let probes = "";
+    Ok(Some(format!(
+        "Profile {}: {}{}",
+        active.join(" + "),
+        if filled.is_empty() { "every setting already given".to_string() } else { filled.join(", ") },
+        probes
+    )))
+}
+
 fn main() -> std::io::Result<()> {
     // First, before anything compiled for x86-64-v3 has a chance to run: on a
     // CPU without AVX2 the alternative is a SIGILL with no explanation.
@@ -1504,6 +1771,30 @@ fn main() -> std::io::Result<()> {
 
     // Parse command line arguments with clap
     let mut args = Args::parse();
+    if args.list_profiles {
+        if args.list_profiles_json {
+            println!("{}", rasterizeddb_core::profiles::to_json());
+        } else {
+            print!("{}", rasterizeddb_core::profiles::to_text());
+        }
+        return Ok(());
+    }
+    // A Raft snapshot fetched before the last restart: swapped in now,
+    // before anything reads the data directory (saved settings, the shard
+    // marker, the catalogue).
+    #[cfg(feature = "sharding_raft")]
+    if args.shard.raft_id.is_some()
+        && let Some(root) = args.location.as_deref()
+    {
+        match rasterizeddb_core::core::shard::raft_snapshot::finish_install(std::path::Path::new(root)) {
+            Ok(true) => println!("Installed the raft snapshot fetched before the restart"),
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("installing the fetched raft snapshot: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     #[cfg(any(feature = "mysql_wire", feature = "mssql_wire"))]
     if let Some(gateway) = args.frontend_upstream.clone()
         && let Err(e) = rasterizeddb_core::pgwire::set_frontend_upstream(gateway)
@@ -1520,6 +1811,24 @@ fn main() -> std::io::Result<()> {
     // wins (configuration::saved). First, as `partition.max_open` sizes the
     // raise.
     let stored_settings = apply_saved_settings(&mut args);
+    // After the saved settings and the flags, so it fills only what neither set.
+    match apply_profile(&mut args) {
+        Ok(Some(summary)) => {
+            println!("{summary}");
+            let advisories = profile_advisories(&args);
+            for (_, warning) in &advisories {
+                eprintln!("WARNING (mission-critical): {warning}");
+            }
+            // Kept for /metrics (rdb_profile_advisory), so a monitor sees the
+            // gap after the start-up log has scrolled away.
+            rasterizeddb_core::profiles::set_advisories(advisories);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
     let max_open = args.partition_max_open.unwrap_or(rasterizeddb_core::core::partition::budget::DEFAULT_MAX_OPEN);
     if let Err(e) = rasterizeddb_core::core::introspect::startup_value("partition", "max_open", &max_open.to_string()) {
         eprintln!("--partition-max-open: {e}");
@@ -1733,6 +2042,21 @@ fn main() -> std::io::Result<()> {
     }
     // The same runtime state `SET CONFIG auto_compact.*` writes; before any
     // catalogue opens, so its task's first pass sees them.
+    if let Some(spec) = args.log_statement_values.as_deref() {
+        match rasterizeddb_core::core::introspect::parse_bool(spec) {
+            Ok(on) => rasterizeddb_core::core::redact::set_log_values(on),
+            Err(e) => return Err(std::io::Error::other(format!("--log-statement-values: {}", e))),
+        }
+    }
+    if let Some(ms) = args.statement_timeout_ms {
+        rasterizeddb_core::pgwire::set_default_statement_timeout_ms(ms);
+    }
+    if let Some(spec) = args.data_checksums.as_deref() {
+        match rasterizeddb_core::core::introspect::parse_bool(spec) {
+            Ok(on) => rasterizeddb_core::core::row_checksums::set_enabled(on),
+            Err(e) => return Err(std::io::Error::other(format!("--data-checksums: {}", e))),
+        }
+    }
     if let Some(spec) = args.auto_compact.as_deref() {
         match rasterizeddb_core::core::introspect::parse_bool(spec) {
             Ok(on) => rasterizeddb_core::set_auto_compact_enabled(on),
@@ -1757,6 +2081,9 @@ fn main() -> std::io::Result<()> {
     }
     if let Some(secs) = args.auto_compact_cooldown_secs {
         rasterizeddb_core::set_auto_compact_cooldown_secs(secs);
+    }
+    if let Some(ms) = args.auto_compact_checkpoint_wait_ms {
+        rasterizeddb_core::set_auto_compact_checkpoint_wait_ms(ms);
     }
     {
         use rasterizeddb_core::core::index::paged;
@@ -1882,9 +2209,42 @@ fn main() -> std::io::Result<()> {
 
         let level = args.log_level.unwrap_or(LevelFilter::Error);
 
+        // `--log-level` sets every module's level; `RUST_LOG`, when set,
+        // refines it per module (`warn,rasterizeddb_core::core::auto_compact=info`).
         env_logger::Builder::new()
             .filter_level(level)
+            .parse_default_env()
             .init();
+
+        // A panic is caught where a statement or a background task runs and
+        // the server goes on, so the default hook's stderr line was its only
+        // trace, and outside a terminal often lost. Sent to the log as well,
+        // with where it happened and a backtrace. Its message is withheld
+        // under `--log-statement-values off`: a panic's text can quote a value.
+        {
+            let default_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let location = info
+                    .location()
+                    .map(|l| format!("{}:{}", l.file(), l.line()))
+                    .unwrap_or_else(|| "an unknown place".to_string());
+                let message = if rasterizeddb_core::core::redact::log_values() {
+                    info.payload()
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "(no message)".to_string())
+                } else {
+                    "(message withheld: --log-statement-values off)".to_string()
+                };
+                log::error!(
+                    "panic at {location} on thread {:?}: {message}\n{}",
+                    std::thread::current().name().unwrap_or("unnamed"),
+                    std::backtrace::Backtrace::force_capture()
+                );
+                default_hook(info);
+            }));
+        }
 
         // Freed heap goes back to the kernel once the server has been quiet
         // for a few seconds (`idle_trim`); `RDB_IDLE_TRIM=0` turns it off.
@@ -1986,6 +2346,35 @@ fn main() -> std::io::Result<()> {
             }
         }
 
+        // The write floor: the data root and every other storage location.
+        if let Some(size) = args.write_min_free.as_deref()
+            && !args.in_memory
+        {
+            let Some(floor) = rasterizeddb_core::core::write_floor::parse_size(size) else {
+                eprintln!("--write-min-free {size:?} is not a size: write it as 512MB, 2GiB or a byte count");
+                std::process::exit(2);
+            };
+            let mut paths = vec![db_location.to_string()];
+            #[cfg(feature = "storage_pools")]
+            paths.extend(args.storage_location.iter().filter_map(|spec| parse_location_spec(spec).ok().map(|(p, _, _)| p)));
+            rasterizeddb_core::core::write_floor::start(floor, paths);
+        }
+        if let Some(limit) = args.memory_limit.as_deref() {
+            match rasterizeddb_core::core::memory_guard::parse_limit(limit) {
+                Some(bytes) => rasterizeddb_core::core::memory_guard::start(bytes),
+                // A share of memory this platform cannot read (a profile's
+                // 90% off Linux and Windows) leaves the guard off rather
+                // than refusing the start.
+                None if limit.trim().ends_with('%') && !cfg!(any(target_os = "linux", windows)) => {
+                    eprintln!("WARNING: --memory-limit {limit}: this platform does not report memory; the guard is off")
+                }
+                None => {
+                    eprintln!("--memory-limit {limit:?} is not a size: write it as 8GiB, a byte count or a share like 90%");
+                    std::process::exit(2);
+                }
+            }
+        }
+
         // One catalogue, holding the default database and every other database
         // found under the location. The root directory *is* the default
         // database, so a data directory written by a single-database build
@@ -2019,12 +2408,30 @@ fn main() -> std::io::Result<()> {
             }
         }
 
+        // The probes and metrics, once there is a catalogue to report on.
+        #[cfg(feature = "ops_http")]
+        if let Some(addr) = args.ops_listen {
+            if let Err(e) = rasterizeddb_core::ops_http::spawn(addr, catalog.clone()).await {
+                eprintln!("--ops-listen {addr}: {e}");
+                std::process::exit(2);
+            }
+            println!("Ops endpoints (/livez, /readyz, /metrics) on http://{addr}");
+        }
+
         // The shard's Raft group (sharding-plan.md B3): its store, its
         // runtime, the apply into the catalogue, and the peers' listener.
         #[cfg(feature = "sharding_raft")]
         match args.shard.raft() {
             Ok(Some((id, net))) => {
                 use rasterizeddb_core::core::shard::{raft_apply, raft_group, raft_net, raft_store};
+                match args.shard.raft_fsync.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => raft_store::set_sync(true),
+                    "off" | "false" | "0" => raft_store::set_sync(false),
+                    other => {
+                        eprintln!("--raft-fsync {other}: write on or off");
+                        std::process::exit(2);
+                    }
+                }
                 let dir = std::path::Path::new(args.location.as_deref().unwrap_or(".")).join("raft");
                 let (store, restored) = match raft_store::RaftStore::open(&dir) {
                     Ok(s) => s,
@@ -2033,6 +2440,45 @@ fn main() -> std::io::Result<()> {
                         std::process::exit(2);
                     }
                 };
+                let peer_ids: Vec<u64> = net.peers.keys().copied().collect();
+                let leadership = match args.shard.raft_leadership(id, &peer_ids) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                };
+                let witness = leadership.witnesses.contains(&id);
+                // A snapshot installed before this start: each database's
+                // first transaction id from now on, before any is issued.
+                if let Some(root) = args.location.as_deref()
+                    && let Err(e) = rasterizeddb_core::core::shard::raft_snapshot::record_horizons(std::path::Path::new(root), &catalog)
+                {
+                    eprintln!("the raft snapshot just installed: {e}");
+                    std::process::exit(2);
+                }
+                let machine: Box<dyn raft_group::StateMachine> = if witness {
+                    println!("Raft witness {id}: votes and keeps the log, holds no data and serves no sessions");
+                    Box::new(raft_apply::WitnessMachine::default())
+                } else {
+                    match raft_apply::ShardMachine::new(catalog.clone(), id, args.shard.raft_log_keep) {
+                        Ok(m) => Box::new(m),
+                        Err(e) => {
+                            eprintln!("the raft state machine: {e}");
+                            std::process::exit(2);
+                        }
+                    }
+                };
+                let transport = raft_net::RastcpTransport::new(net.clone());
+                let ask: rasterizeddb_core::core::shard::raft_snapshot::ChunkFetcher = {
+                    let transport = transport.clone();
+                    std::sync::Arc::new(move |to, bytes| {
+                        let transport = transport.clone();
+                        Box::pin(async move { transport.request(to, bytes).await })
+                    })
+                };
+                let snapshots: std::sync::Arc<dyn raft_group::Snapshots> =
+                    std::sync::Arc::new(rasterizeddb_core::core::shard::raft_snapshot::NodeSnapshots { catalog: catalog.clone(), node: id, ask });
                 let voters = std::iter::once(id).chain(net.peers.keys().copied());
                 let group = raft_group::Group::start(
                     id,
@@ -2040,10 +2486,32 @@ fn main() -> std::io::Result<()> {
                     restored,
                     rasterizeddb_raft::Config::new(voters),
                     rasterizeddb_raft::Timing::default(),
-                    Box::new(raft_apply::ShardMachine::new(catalog.clone(), id)),
-                    std::sync::Arc::new(raft_net::Sender(raft_net::RastcpTransport::new(net.clone()))),
+                    machine,
+                    std::sync::Arc::new(raft_net::Sender(transport)),
+                    raft_group::Options { leadership, log_keep: args.shard.raft_log_keep, snapshots: Some(snapshots) },
                 );
                 raft_apply::install(group.clone(), id, catalog.clone());
+                // Certified multi-primary: every member takes writes, and
+                // sequences interleave by this member's place among the
+                // voters (docs/certified-replication.md).
+                if args.shard.raft_mode == "certified" {
+                    if args.replication || !args.peer.is_empty() {
+                        eprintln!(
+                            "--raft-mode certified replicates every write itself: leave out --replication and --peer \
+                             (one replication path per node)"
+                        );
+                        std::process::exit(2);
+                    }
+                    let mut voters: Vec<u64> = std::iter::once(id).chain(net.peers.keys().copied()).collect();
+                    voters.sort_unstable();
+                    let slot = voters.iter().position(|v| *v == id).unwrap_or(0) as u64;
+                    rasterizeddb_core::core::shard::certified::activate(args.shard.raft_seq_stride, slot);
+                    println!(
+                        "Certified multi-primary replication: member {id} of {} (sequence class {slot} of {})",
+                        voters.len(),
+                        args.shard.raft_seq_stride
+                    );
+                }
                 tokio::spawn(async move {
                     if let Err(e) = raft_net::serve(net, group).await {
                         log::error!("the raft listener stopped: {e}");
@@ -2166,6 +2634,29 @@ fn main() -> std::io::Result<()> {
                                 let service = on_exit.clone();
                                 tokio::spawn(async move { service.shutdown().await });
                             });
+                            // Standby copies of other servers' databases read
+                            // their prefixes with this bucket's settings, and
+                            // resume what they followed before the restart.
+                            match rasterizeddb_core::core::backup::standby::install(
+                                service.config().clone(),
+                                std::path::Path::new(db_location),
+                                Some(catalog.clone()),
+                                rasterizeddb_core::core::backup::standby::StandbyConfig {
+                                    round_secs: args.backup.standby_round_secs,
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            {
+                                Ok(standby) if !standby.is_empty() => {
+                                    log::info!("Standby: resumed {} followed database(s)", standby.status().len())
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    eprintln!("could not resume the standby copies: {e}");
+                                    std::process::exit(2);
+                                }
+                            }
                             // Only on top of a catalogue that already holds
                             // one. An empty prefix has its base snapshot on the
                             // way from the service itself, and taking one here
@@ -2218,7 +2709,8 @@ fn main() -> std::io::Result<()> {
                 Ok(Some(config)) => {
                     match rasterizeddb_core::core::kv_cache::resp::bind(&config).await {
                         Ok(listener) => {
-                            let database = arc_database.clone();
+                            // `AUTH role@database` reaches every database.
+                            let database = rasterizeddb_core::core::listen::Served::new(arc_database.clone(), Some(catalog.clone()));
                             let handle = arc_database.kv_cache.clone();
                             // Moved into the task: the socket file is removed
                             // when the listener is dropped.
@@ -2555,7 +3047,8 @@ fn main() -> std::io::Result<()> {
                             eprintln!("could not open the broker: {e}");
                             std::process::exit(2);
                         }
-                        let database = arc_database.clone();
+                        // `role@database` logins reach every database.
+                        let database = rasterizeddb_core::core::listen::Served::new(arc_database.clone(), Some(catalog.clone()));
                         tokio::spawn(async move {
                             if let Err(e) = rasterizeddb_core::core::broker::net::serve(listeners, database, config).await {
                                 log::error!("broker: the native listener stopped: {e}");
@@ -2581,7 +3074,8 @@ fn main() -> std::io::Result<()> {
                             eprintln!("could not open the broker: {e}");
                             std::process::exit(2);
                         }
-                        let database = arc_database.clone();
+                        // `role@database` logins reach every database.
+                        let database = rasterizeddb_core::core::listen::Served::new(arc_database.clone(), Some(catalog.clone()));
                         tokio::spawn(async move {
                             if let Err(e) = rasterizeddb_core::core::broker::kafka::serve(listeners, database, config).await {
                                 log::error!("broker: the Kafka listener stopped: {e}");
@@ -2607,7 +3101,8 @@ fn main() -> std::io::Result<()> {
                             eprintln!("could not open the broker: {e}");
                             std::process::exit(2);
                         }
-                        let database = arc_database.clone();
+                        // `role@database` logins reach every database.
+                        let database = rasterizeddb_core::core::listen::Served::new(arc_database.clone(), Some(catalog.clone()));
                         tokio::spawn(async move {
                             if let Err(e) = rasterizeddb_core::core::broker::amqp::serve(listeners, database, config).await {
                                 log::error!("broker: the AMQP listener stopped: {e}");
@@ -2633,7 +3128,8 @@ fn main() -> std::io::Result<()> {
                             eprintln!("could not open the broker: {e}");
                             std::process::exit(2);
                         }
-                        let database = arc_database.clone();
+                        // `role@database` logins reach every database.
+                        let database = rasterizeddb_core::core::listen::Served::new(arc_database.clone(), Some(catalog.clone()));
                         tokio::spawn(async move {
                             if let Err(e) = rasterizeddb_core::core::broker::mqtt::serve(listeners, database, config).await {
                                 log::error!("broker: the MQTT listener stopped: {e}");
@@ -2818,6 +3314,54 @@ mod storage_flag_tests {
 
         for dir in [&root_s, &disk_s] {
             let _ = rasterizeddb_core::core::wal::remove_for(dir);
+        }
+    }
+}
+
+#[cfg(test)]
+mod args_tests {
+    use super::Args;
+    use clap::Parser;
+
+    /// A plain start parses. `--list-profiles --json` once shared the id
+    /// `json` with `--pg-import-json` (flattened), and every start failed
+    /// with "the following required argument was not provided: json".
+    #[test]
+    fn a_plain_start_and_the_profile_flags_parse() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["rasterizeddb_core", "--location", "/tmp/x"];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv).map_err(|e| e.to_string())
+        };
+        parse(&[]).expect("a plain start");
+        parse(&["--profile", "mission-critical", "--data-checksums", "on"]).expect("a profile");
+        assert!(parse(&["--list-profiles", "--json"]).unwrap().list_profiles_json);
+        #[cfg(feature = "pg_import")]
+        assert_eq!(parse(&["--pg-import-json", "text"]).unwrap().pg_import.json, "text");
+        <Args as clap::CommandFactory>::command().debug_assert();
+    }
+
+    /// Mission-critical on one unprotected node says what it is missing;
+    /// a replicated, authenticated, encrypted, backed-up one says nothing;
+    /// without the profile nothing is said at all.
+    #[test]
+    fn mission_critical_names_what_no_setting_can_give() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["rasterizeddb_core", "--location", "/tmp/x"];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv).unwrap()
+        };
+        let bare = super::profile_advisories(&parse(&["--mission-critical", "--pg-auth", "trust"]));
+        assert!(bare.iter().any(|(c, w)| *c == "no_replica" && w.contains("replicates to no one")), "{bare:?}");
+        assert!(bare.iter().any(|(c, w)| *c == "trust_auth" && w.contains("trust")), "{bare:?}");
+        assert!(super::profile_advisories(&parse(&["--pg-auth", "trust"])).is_empty());
+        #[cfg(feature = "s3_backup")]
+        {
+            let good = parse(&[
+                "--profile", "mission-critical", "--pg-auth", "scram-sha-256", "--peer", "10.0.0.2:7000", "--replication",
+                "--s3-bucket", "b",
+            ]);
+            assert_eq!(super::profile_advisories(&good), Vec::<(&str, String)>::new());
         }
     }
 }

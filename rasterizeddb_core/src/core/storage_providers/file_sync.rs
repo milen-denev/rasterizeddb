@@ -284,6 +284,101 @@ impl CommitState {
 }
 
 impl LocalStorageProvider {
+    /// [`StorageIO::truncate`], and with `logged`, [`StorageIO::truncate_logged`].
+    async fn truncate_with(&self, len: u64, logged: bool) -> io::Result<()> {
+        let _registered = gated!(self, Site::Truncate, |e| return Err(e));
+        // Staged appends live past the current end, so they are exactly the
+        // bytes a truncation would drop. Land them first and let the caller see
+        // a length that accounts for them, rather than silently discarding
+        // writes someone has already been told succeeded.
+        let _ = self.flush_temp_to_main().await;
+
+        let current = self.load_file_len();
+        if len > current {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("truncate to {} would grow a {}-byte file", len, current),
+            ));
+        }
+        if len == current {
+            // Nothing to cut, but a claim past it is still false: an in-place
+            // write at the end whose commit failed raised `inplace_end` and
+            // left the file as it was, and the next in-place commit would
+            // otherwise publish that write's end as the length (see below).
+            self.inplace_end.fetch_min(len, Ordering::AcqRel);
+            return Ok(());
+        }
+
+        // Appends must not land past the new end while we shorten the file.
+        while self
+            .append_blocked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            yield_now().await;
+        }
+        struct Unblock<'a>(&'a AtomicBool);
+        impl Drop for Unblock<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _unblock = Unblock(&self.append_blocked);
+
+        // The cut goes in the log first, committed and synced: a replay — a
+        // crash's, a restore's, a standby's — then shortens the file where the
+        // log says, instead of leaving the old length, or growing it back from
+        // records logged before the cut. A crash between the record and the
+        // cut replays the cut. Not while bulk-loading, where nothing is logged;
+        // and only when asked (`truncate_logged`): see the trait.
+        if logged && !crate::core::bulk_load::is_active(&self.location) {
+            crate::core::wal::with_wal_for(&self.location, |w| match w {
+                Some(w) => w.log_truncate(self.wal_file_id(), len),
+                None => Ok(()),
+            })?;
+        }
+
+        // A fixed-record file's durable floor must never be above what it
+        // holds, or a torn tail after this would refuse the next open: lowered
+        // durably before the cut, and again after it, past any checkpoint that
+        // sampled the old length in between (see `crate::core::torn_tail`).
+        crate::core::wal::lower_floor_for(&self.location, Path::new(&self.file_str), len)?;
+        {
+            let file = self.write_file.write();
+            file.set_len(len)?;
+            let _synced = crate::core::sync_audit::note("file.data", Path::new(&self.file_str));
+            file.sync_all()?;
+        }
+        crate::core::wal::sync_parent_dir(Path::new(&self.file_str))?;
+        if let Err(e) =
+            crate::core::wal::lower_floor_for(&self.location, Path::new(&self.file_str), len)
+        {
+            log::error!("{}: could not lower its durable floor after a cut: {}", self.file_str, e);
+        }
+
+        self.file_len.store(len, Ordering::Release);
+
+        // `inplace_end` is a high-water claim about where in-place writes have
+        // reached, and `commit_durable` raises `file_len` to it. Truncation
+        // makes any claim past the new end false, so leaving it would have the
+        // *next* in-place commit restore the pre-truncation length: the provider
+        // then reports a file longer than it is, and `RowPointerIterator` walks
+        // records that do not exist. Measured — truncate to 1024 with a mark at
+        // 4096, and the next commit reported 4096 against 1024 bytes on disk.
+        //
+        // `fetch_min` rather than `store`, for the same reason the other
+        // direction uses `fetch_max`: a length claim must only ever move the way
+        // the operation making it can justify.
+        self.inplace_end.fetch_min(len, Ordering::AcqRel);
+        // The old mapping still spans the discarded range; reading through it
+        // after the file shrank is a SIGBUS, not a short read.
+        self.update_memory_map();
+
+        Ok(())
+    }
+}
+
+impl LocalStorageProvider {
     /// [`StorageIO::commit_durable`], with whether staged appends are landed
     /// too. An immediate append commits only its own bytes and passes
     /// `false`: landing staged ones there would move them ahead of later
@@ -1153,13 +1248,15 @@ impl LocalStorageProvider {
 
             let file_path = Path::new(&file_str);
 
-            if !file_path.exists() && !file_path.is_file() {
+            // Creating a file writes a directory entry, which is only durable
+            // once the directory itself is flushed. Without that a crash can
+            // lose the file even though its contents were synced. The flush
+            // comes once, after the staging file below is created too: it was
+            // three (this entry twice, then the staging file's), each a
+            // journal commit, ~30 for one CREATE TABLE.
+            let created_main = !file_path.exists() && !file_path.is_file();
+            if created_main {
                 _ = std::fs::File::create(&file_str).unwrap();
-                let _ = crate::core::wal::sync_parent_dir(std::path::Path::new(&file_str));
-                // Creating a file writes a directory entry, which is only
-                // durable once the directory itself is flushed. Without this a
-                // crash can lose the file even though its contents were synced.
-                let _ = crate::core::wal::sync_parent_dir(file_path);
             }
 
             let file_append = std::fs::File::options()
@@ -1186,9 +1283,13 @@ impl LocalStorageProvider {
             // Ensure temp staging file exists next to main file
             let temp_file_str = format!("{}.tmp", file_str);
 
-            if !Path::new(&temp_file_str).exists() {
+            let created_temp = !Path::new(&temp_file_str).exists();
+            if created_temp {
                 _ = std::fs::File::create(&temp_file_str).unwrap();
-                let _ = crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str));
+            }
+            if created_main || created_temp {
+                // Both entries are in one directory: one flush covers them.
+                crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&temp_file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str)));
             }
 
             let temp_file = std::fs::File::options()
@@ -1298,7 +1399,7 @@ impl LocalStorageProvider {
             let file_str = format!("{}{}{}", location_str, delimiter, "CONFIG_TABLE.db");
 
             _ = std::fs::File::create(&file_str).unwrap();
-            let _ = crate::core::wal::sync_parent_dir(std::path::Path::new(&file_str));
+            crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&file_str)));
 
             let file_append = std::fs::File::options()
                 .read(true)
@@ -1325,7 +1426,7 @@ impl LocalStorageProvider {
             let temp_file_str = format!("{}.tmp", file_str);
             if !Path::new(&temp_file_str).exists() {
                 _ = std::fs::File::create(&temp_file_str).unwrap();
-                let _ = crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str));
+                crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&temp_file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str)));
             }
             let temp_file = std::fs::File::options()
                 .create(true)
@@ -1432,9 +1533,18 @@ impl LocalStorageProvider {
             .open(&self.file_str)
             .unwrap();
 
-        _ = file_read.sync_all();
-        _ = file_append.sync_all();
-        _ = file_write.sync_all();
+        // A failed flush here is data the kernel may already have dropped
+        // (it does not keep a page after reporting its write failed), so it
+        // is reported, never swallowed.
+        for (which, file) in [("read", &file_read), ("append", &file_append), ("write", &file_write)] {
+            if let Err(e) = file.sync_all() {
+                log::error!(
+                    "flushing {} on close ({which} handle) failed: {e}; bytes written since its last \
+                     successful flush may not be on disk",
+                    self.file_str
+                );
+            }
+        }
     }
 
     /// One round of the background landing (`start_service`'s loop, or the
@@ -2222,83 +2332,13 @@ impl StorageIO for LocalStorageProvider {
     }
 
     async fn truncate(&self, len: u64) -> io::Result<()> {
-        let _registered = gated!(self, Site::Truncate, |e| return Err(e));
-        // Staged appends live past the current end, so they are exactly the
-        // bytes a truncation would drop. Land them first and let the caller see
-        // a length that accounts for them, rather than silently discarding
-        // writes someone has already been told succeeded.
-        let _ = self.flush_temp_to_main().await;
-
-        let current = self.load_file_len();
-        if len > current {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("truncate to {} would grow a {}-byte file", len, current),
-            ));
-        }
-        if len == current {
-            // Nothing to cut, but a claim past it is still false: an in-place
-            // write at the end whose commit failed raised `inplace_end` and
-            // left the file as it was, and the next in-place commit would
-            // otherwise publish that write's end as the length (see below).
-            self.inplace_end.fetch_min(len, Ordering::AcqRel);
-            return Ok(());
-        }
-
-        // Appends must not land past the new end while we shorten the file.
-        while self
-            .append_blocked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            yield_now().await;
-        }
-        struct Unblock<'a>(&'a AtomicBool);
-        impl Drop for Unblock<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        let _unblock = Unblock(&self.append_blocked);
-
-        // A fixed-record file's durable floor must never be above what it
-        // holds, or a torn tail after this would refuse the next open: lowered
-        // durably before the cut, and again after it, past any checkpoint that
-        // sampled the old length in between (see `crate::core::torn_tail`).
-        crate::core::wal::lower_floor_for(&self.location, Path::new(&self.file_str), len)?;
-        {
-            let file = self.write_file.write();
-            file.set_len(len)?;
-            let _synced = crate::core::sync_audit::note("file.data", Path::new(&self.file_str));
-            file.sync_all()?;
-        }
-        let _ = crate::core::wal::sync_parent_dir(Path::new(&self.file_str));
-        if let Err(e) =
-            crate::core::wal::lower_floor_for(&self.location, Path::new(&self.file_str), len)
-        {
-            log::error!("{}: could not lower its durable floor after a cut: {}", self.file_str, e);
-        }
-
-        self.file_len.store(len, Ordering::Release);
-
-        // `inplace_end` is a high-water claim about where in-place writes have
-        // reached, and `commit_durable` raises `file_len` to it. Truncation
-        // makes any claim past the new end false, so leaving it would have the
-        // *next* in-place commit restore the pre-truncation length: the provider
-        // then reports a file longer than it is, and `RowPointerIterator` walks
-        // records that do not exist. Measured — truncate to 1024 with a mark at
-        // 4096, and the next commit reported 4096 against 1024 bytes on disk.
-        //
-        // `fetch_min` rather than `store`, for the same reason the other
-        // direction uses `fetch_max`: a length claim must only ever move the way
-        // the operation making it can justify.
-        self.inplace_end.fetch_min(len, Ordering::AcqRel);
-        // The old mapping still spans the discarded range; reading through it
-        // after the file shrank is a SIGBUS, not a short read.
-        self.update_memory_map();
-
-        Ok(())
+        self.truncate_with(len, false).await
     }
+
+    async fn truncate_logged(&self, len: u64) -> io::Result<()> {
+        self.truncate_with(len, true).await
+    }
+
 
     async fn append_data(&self, buffer: &[u8], immediate: bool) {
         let _ = self.append_data_returning_offset(buffer, immediate).await;
@@ -2685,7 +2725,7 @@ impl StorageIO for LocalStorageProvider {
         let file_str = format!("{}{}{}", final_location, delimiter, "temp.db");
 
         _ = std::fs::File::create(&file_str).unwrap();
-        let _ = crate::core::wal::sync_parent_dir(std::path::Path::new(&file_str));
+        crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&file_str)));
 
         let file_append = std::fs::File::options()
             .read(true)
@@ -2714,7 +2754,7 @@ impl StorageIO for LocalStorageProvider {
         let temp_file_str = format!("{}.tmp", file_str);
         if !Path::new(&temp_file_str).exists() {
             _ = std::fs::File::create(&temp_file_str).unwrap();
-            let _ = crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str));
+            crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&temp_file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str)));
         }
         let temp_file = std::fs::File::options()
             .create(true)
@@ -2867,9 +2907,11 @@ impl StorageIO for LocalStorageProvider {
         let new_table = format!("{}{}{}", final_location, delimiter, name);
         let file_path = Path::new(&new_table);
 
-        if !file_path.exists() {
+        // The directory is flushed once, after the staging file below is
+        // created too (see `new`).
+        let created_main = !file_path.exists();
+        if created_main {
             std::fs::File::create(file_path)?;
-            let _ = crate::core::wal::sync_parent_dir(file_path);
         }
 
         let file_append = std::fs::File::options()
@@ -2895,9 +2937,12 @@ impl StorageIO for LocalStorageProvider {
 
         let temp_file_str = format!("{}.tmp", new_table);
 
-        if !Path::new(&temp_file_str).exists() {
+        let created_temp = !Path::new(&temp_file_str).exists();
+        if created_temp {
             std::fs::File::create(&temp_file_str)?;
-            let _ = crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str));
+        }
+        if created_main || created_temp {
+            crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str))?;
         }
 
         let temp_file = std::fs::File::options()

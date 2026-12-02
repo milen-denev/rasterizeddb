@@ -3740,6 +3740,44 @@ fn rewrite_relation_size(
 ///
 /// `schema_of` looks a relation's schema up by table name; the caller supplies
 /// it so this module does not depend on `Database`.
+/// `text` with each `"label".` of the given labels read as `label.`,
+/// outside string literals. `None` when there is none.
+fn unquote_labels<'a>(text: &str, labels: impl Iterator<Item = &'a str>) -> Option<String> {
+    let labels: Vec<&str> = labels.filter(|l| !l.is_empty() && !l.contains('"')).collect();
+    if !text.contains('"') || labels.is_empty() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, b'\'').max(i + 1);
+            }
+            b'"' => {
+                let end = crate::core::sql_scan::quoted_end(bytes, i, b'"');
+                let inner = text.get(i + 1..end.saturating_sub(1)).unwrap_or("");
+                if bytes.get(end) == Some(&b'.') && labels.iter().any(|l| *l == inner) {
+                    out.push_str(&text[copied..i]);
+                    out.push_str(inner);
+                    copied = end;
+                    changed = true;
+                }
+                i = end.max(i + 1);
+            }
+            _ => i += 1,
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
 pub fn plan(
     relations: Vec<RelationRef>,
     select_list: &str,
@@ -3780,7 +3818,13 @@ pub fn plan(
     let ci_group: String;
     let ci_select: String;
     let ci_windows: String;
-    let mut where_clause = where_clause;
+    // `"User".disabled`: a quoted qualifier that spells a relation's label
+    // exactly is that label. Left quoted, a WHERE kept whole (wrapped in
+    // parentheses, or under OR) reached the joined row's filter as
+    // `"User".disabled`, which matched no column ("neither a column nor a
+    // value", n8n's TypeORM user and permission queries).
+    let unquoted_where = unquote_labels(where_clause, relations.iter().map(|r| r.label.as_str()));
+    let mut where_clause: &str = unquoted_where.as_deref().unwrap_or(where_clause);
     let mut group_by_clause = group_by_clause;
     let mut select_list = select_list;
     let mut order_by = order_by;
@@ -4432,8 +4476,35 @@ pub fn plan(
     // fold needs is added to `items` in time to be fetched.
     let mut expr_arguments: Vec<String> = Vec::new();
     let mut deferred_computed: Vec<(usize, String)> = Vec::new();
+    // `p.*` in a grouped join (WordPress: `SELECT wp_posts.* … GROUP BY
+    // wp_posts.ID`): the relation's columns, each then an item the fold reads
+    // like any other (and allowed when grouped by the relation's key). It was
+    // read as an expression, "'*' has no right operand".
+    let expanded_select: String;
+    let select_for_fold = if group_by_clause.is_some()
+        && split_top_level_commas(select_list).iter().any(|i| i.trim().ends_with(".*"))
+    {
+        let mut parts: Vec<String> = Vec::new();
+        for raw in split_top_level_commas(select_list) {
+            let item = raw.trim();
+            match (item.strip_suffix(".*"), star_relations(item)) {
+                (Some(qualifier), Some(rels)) => {
+                    for rel in rels? {
+                        for f in crate::core::rql::nullable::visible_fields(&schemas[rel]) {
+                            parts.push(format!("{}.{}", qualifier.trim(), crate::core::rql::views::quote_ident(&f.name)));
+                        }
+                    }
+                }
+                _ => parts.push(item.to_string()),
+            }
+        }
+        expanded_select = parts.join(", ");
+        expanded_select.as_str()
+    } else {
+        select_list
+    };
     let mut aggregate = build_aggregate_stage(
-        select_list,
+        select_for_fold,
         group_by_clause,
         having_clause,
         &order_by,
@@ -4863,9 +4934,15 @@ pub fn plan(
             // The declared type comes from the expression itself, so the row
             // description and the bytes that follow it agree.
             let db_type = crate::core::rql::expr::static_type(&parsed);
+            // A `timestamp` (without time zone) is said to be one: `ts AT
+            // TIME ZONE u.tz` over a join was sent as a timestamptz with
+            // `+00`, and a client applied the user's offset a second time
+            // (Miniflux showed every date shifted).
+            let without_zone = db_type == DbType::DATETIME && crate::core::rql::expr::yields_timestamp(&parsed);
             if let Some(item) = items.get_mut(*position) {
                 item.field.db_type = db_type.clone();
                 item.field.size = db_type.get_size();
+                item.field.without_time_zone = without_zone;
                 item.expr = Some(parsed);
                 item.pending_expression = false;
             }
@@ -5855,13 +5932,37 @@ fn build_aggregate_stage(
         // only what the group is keyed on. The single-relation path reads it
         // the same way (`computed_keys`). Read as a call, it was "function
         // 'upper' is not supported yet"; as a column, "not found".
+        // A constant (`SELECT 'label', COUNT(*) … JOIN …`) reads no column:
+        // the same value in the one row an ungrouped aggregate answers. As a
+        // grouping key it made a group of its own, and over a join matching
+        // nothing there was then no group and no row (PostgreSQL and MySQL
+        // answer `label|0`).
+        if calls.is_empty() && resolve(expr).is_err() && column_references(expr).is_empty() {
+            if let Ok(parsed) = crate::core::rql::expr::parse(expr, &[]) {
+                let row = crate::core::row::row::Row::default();
+                if let Ok(value) = crate::core::rql::expr::eval(&parsed, &row, &[]) {
+                    let (bytes, db_type) = match value {
+                        crate::core::rql::expr::Value::Data { bytes, db_type } => (bytes, db_type),
+                        crate::core::rql::expr::Value::Null => (Vec::new(), crate::core::db_type::DbType::NULL),
+                    };
+                    let label = alias.clone().unwrap_or_else(|| pg_column_name(expr));
+                    fold_items.push(SelectItem::Literal { bytes, db_type, label });
+                    continue;
+                }
+            }
+        }
         if calls.is_empty() && resolve(expr).is_err() {
             for name in column_references(expr) {
                 let Ok((rel, field)) = resolve(&name) else {
                     continue;
                 };
+                // A column with a case-insensitive collation is grouped by its
+                // companion (`ci_keys`): the expression over it is a key of
+                // its own, as on one relation (Grafana's role counts).
+                let ci_keyed = ci_keys.contains(&(rel, field.write_order));
                 let positioned = positional(rel, field, items);
                 let keyed = group_by.iter().any(|g| g.write_order == positioned.write_order)
+                    || ci_keyed
                     || determined.get(rel).copied().unwrap_or(false);
                 if !keyed {
                     return Err(format!(
@@ -6777,7 +6878,10 @@ fn plan_statement_now(
     {
         let mut allowed: Vec<String> = Vec::new();
         for r in &relations {
-            let alias = (!r.label.eq_ignore_ascii_case(&r.table)).then_some(r.label.as_str());
+            // An alias differing from its table only in case is an alias
+            // (TypeORM names each by its entity: `FROM "role" "Role"`);
+            // dropped, `"Role".slug` matched nothing (42P01).
+            let alias = (r.label != r.table).then_some(r.label.as_str());
             allowed.extend(crate::core::sql_scan::relation_qualifiers(&r.table, alias));
         }
         let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
@@ -6839,6 +6943,20 @@ fn qualify_bare(conjunct: &str, relations: &[RelationRef], schemas: &[SmallVec<[
         let c = bytes[i];
         if c == b'\'' || c == b'"' {
             let end = crate::core::sql_scan::quoted_end(bytes, i, c).min(bytes.len());
+            // A quoted name standing alone (`"file_id" = 96`, Nextcloud's
+            // joins) is qualified as a bare one is, matched exactly. Left
+            // unqualified it was "neither a column nor a value".
+            if c == b'"' && end > i + 1 && (i == 0 || bytes[i - 1] != b'.') && bytes.get(end) != Some(&b'.') {
+                let name = conjunct[i + 1..end - 1].replace("\"\"", "\"");
+                let owners: Vec<usize> = (0..relations.len())
+                    .filter(|&r| schemas[r].iter().any(|f| !f.is_deleted && f.name == name))
+                    .collect();
+                if owners.len() == 1 && !follows_as(&conjunct[..i]) {
+                    out.push_str(&format!("{}.{}", relations[owners[0]].label, &conjunct[i..end]));
+                    i = end;
+                    continue;
+                }
+            }
             out.push_str(&conjunct[i..end]);
             i = end.max(i + 1);
             continue;

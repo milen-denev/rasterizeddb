@@ -190,6 +190,35 @@ impl Database {
         }
     }
 
+    /// Every instance of `name` (each materialized partition of a partitioned
+    /// table) read back against its row checksums (`Table::checksum_check`),
+    /// under ACCESS SHARE. Each pair is the instance's label and its report.
+    pub async fn checksum_check(
+        &self,
+        name: &str,
+        block: Option<TxId>,
+    ) -> Result<Vec<(String, crate::core::row::table::table_checksums::ChecksumReport)>, CheckRefusal> {
+        if crate::core::rql::catalog_views::is_catalog_view(name) {
+            return Err(CheckRefusal::NotATable(format!("\"{name}\" is a catalog view, not a table")));
+        }
+        let run = async {
+            let relation = match self.relation_for(name, owner::ensure(), TableMode::AccessShare).await {
+                Ok(Some(relation)) => relation,
+                Ok(None) => return Err(self.not_a_table(name)),
+                Err(e) => return Err(CheckRefusal::Other(e)),
+            };
+            let mut out = Vec::new();
+            for (label, table) in seal_targets(name, &relation, Partitions::Every).await.map_err(CheckRefusal::Other)? {
+                out.push((label, table.checksum_check().await));
+            }
+            Ok(out)
+        };
+        match block {
+            Some(root) => owner::under(&self.transactions, root, OwnerKind::Block, run).await,
+            None => owner::statement(&self.transactions, &self.row_locks, OwnerKind::Statement, run).await,
+        }
+    }
+
     /// The refusal for a name no relation is registered under: an index's
     /// name is not a table's, anything else does not exist.
     fn not_a_table(&self, name: &str) -> CheckRefusal {

@@ -93,6 +93,54 @@ jobs:
           cargo test --locked --target ${{ matrix.target }}
           -p rastcp -p rasterizeddb_client -p rasterizeddb_client_derive -p rasterizeddb_embedded
 
+      # A software token for the PKCS#11 tests (the enterprise key provider's
+      # and the key service's HSM-backed keys), which skip without it. Its own
+      # token directory, so no root and no softhsm group are needed. The
+      # variables reach every later step of this job.
+      - name: SoftHSM token for the PKCS#11 tests (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The archive mirrors answer 503 now and then: three tries.
+          for try in 1 2 3; do
+            sudo apt-get update -qq && sudo apt-get install -y -qq softhsm2 opensc && break
+            [ "$try" = 3 ] && exit 1
+            echo "apt failed (try $try), retrying in 20s"; sleep 20
+          done
+          dir="$RUNNER_TEMP/softhsm"
+          mkdir -p "$dir/tokens"
+          printf 'directories.tokendir = %s\nobjectstore.backend = file\nlog.level = ERROR\n' "$dir/tokens" > "$dir/softhsm2.conf"
+          export SOFTHSM2_CONF="$dir/softhsm2.conf"
+          softhsm2-util --init-token --free --label rdb-test --pin 1234 --so-pin 0000
+          # The module is in the libsofthsm2 package (/usr/lib/softhsm/).
+          module=$(dpkg -L libsofthsm2 softhsm2 2>/dev/null | grep '/libsofthsm2\.so$' | head -1 || true)
+          test -n "$module"
+          echo "SOFTHSM2_CONF=$SOFTHSM2_CONF" >> "$GITHUB_ENV"
+          echo "RDB_TEST_SOFTHSM_MODULE=$module" >> "$GITHUB_ENV"
+
+      # The crates around the engine: the sharding router, the broker, raft,
+      # the gateways, the enterprise crates (server features, client) and
+      # Studio. Their defaults; tests that need an outside service (an
+      # HSM, a TPM, a live server) skip without their variable.
+      - name: Test the router, broker, raft, gateways, enterprise crates and Studio
+        run: >
+          cargo test --locked --target ${{ matrix.target }} --no-fail-fast
+          -p rasterizeddb_router -p rasterizeddb_mq -p rasterizeddb_raft
+          -p rasterizeddb_gateway -p rasterizeddb_gateway_enterprise
+          -p rasterizeddb_enterprise -p rasterizeddb_client_enterprise
+          -p rdb_studio -p rdb_studio_enterprise
+
+      # The key service is Unix-only. Its end-to-end tests drive the real
+      # enterprise server as its store, one at a time.
+      - name: Test the key service against the enterprise server (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo build --locked --target ${{ matrix.target }} -p rasterizeddb_server --bin rasterizeddb_core_enterprise
+          RDB_KMS_TEST_SERVER="$PWD/target/${{ matrix.target }}/debug/rasterizeddb_core_enterprise" \
+            cargo test --locked --target ${{ matrix.target }} -p rasterizeddb_kms -- --test-threads=1
+
       - name: Client live tests against this build's server (unix only)
         if: runner.os == 'Linux'
         shell: bash
@@ -268,9 +316,9 @@ jobs:
       # crates.io resolves optional dependencies as well, so without them the
       # client and the engine cannot be packaged at all. rasterizeddb_mq (the
       # client's and the engine's `broker` feature) for the same reason.
-      - name: cargo package (the eight published crates)
+      - name: cargo package (the nine published crates)
         run: >
           cargo package --locked
           -p rastcp -p rasterizeddb_mq -p rasterizeddb_router -p rasterizeddb_raft
-          -p rasterizeddb_client_derive -p rasterizeddb_client
+          -p rasterizeddb_client_derive -p rasterizeddb_client -p rasterizeddb_client_enterprise
           -p rasterizeddb_core -p rasterizeddb_embedded

@@ -117,6 +117,73 @@ pub struct InsertRowData {
     pub on_conflict_target: ConflictTarget,
 }
 
+impl InsertRowData {
+    /// The statement as written: `query` with its `ON CONFLICT` clause put
+    /// back (before a `RETURNING`), for what replicates it and what runs it
+    /// again. `query` alone is the clause-less `INSERT`, and a peer that
+    /// already held the key failed it and stalled its stream.
+    pub fn statement_text(&self) -> String {
+        self.statement_text_ref().into_owned()
+    }
+
+    /// [`Self::statement_text`] borrowed when there is no clause to put
+    /// back: what every INSERT's write note uses, so the common one costs
+    /// no copy.
+    pub fn statement_text_ref(&self) -> std::borrow::Cow<'_, str> {
+        if self.on_conflict_update.is_none() && !self.on_conflict_do_nothing {
+            return std::borrow::Cow::Borrowed(&self.query);
+        }
+        std::borrow::Cow::Owned(self.statement_text_with_clause())
+    }
+
+    fn statement_text_with_clause(&self) -> String {
+        let clause = self.conflict_clause();
+        if clause.is_empty() {
+            return self.query.clone();
+        }
+        let upper = self.query.to_ascii_uppercase();
+        let returning = find_top_level(&upper, "RETURNING").filter(|&at| {
+            at > 0 && matches!(upper.as_bytes()[at - 1], b' ' | b'\t' | b'\n' | b'\r' | b')')
+                && upper.as_bytes().get(at + 9).is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        });
+        match returning {
+            Some(at) => format!("{} {} {}", self.query[..at].trim_end(), clause, &self.query[at..]),
+            None => format!("{} {}", self.query.trim_end().trim_end_matches(';').trim_end(), clause),
+        }
+    }
+
+    /// The `ON CONFLICT …` clause rebuilt from its parts; empty when there
+    /// was none.
+    fn conflict_clause(&self) -> String {
+        fn target(columns: &[String], constraint: &Option<String>) -> String {
+            match constraint {
+                Some(c) => format!(" ON CONSTRAINT {c}"),
+                None if !columns.is_empty() => format!(" ({})", columns.join(", ")),
+                None => String::new(),
+            }
+        }
+        if let Some(update) = &self.on_conflict_update {
+            let mut out = format!(
+                "ON CONFLICT{} DO UPDATE SET {}",
+                target(&update.arbiter, &update.constraint),
+                update.assignments.trim()
+            );
+            if let Some(w) = &update.where_clause {
+                out.push_str(" WHERE ");
+                out.push_str(w.trim());
+            }
+            return out;
+        }
+        if self.on_conflict_do_nothing {
+            return format!(
+                "ON CONFLICT{} DO NOTHING",
+                target(&self.on_conflict_target.columns, &self.on_conflict_target.constraint)
+            );
+        }
+        String::new()
+    }
+}
+
 /// The arbiter a `DO NOTHING` names: columns, a constraint, or neither.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConflictTarget {
@@ -493,6 +560,12 @@ pub fn recognize_query_purpose(query: &str) -> Option<QueryPurpose> {
     } else {
         query_trimmed
     };
+    // The opening keywords one space apart: every reader below compares the
+    // start with `DELETE FROM`, `INSERT INTO`, `CREATE TABLE`…, and a
+    // template that writes `DELETE\n    FROM` (Grafana's prune and delete
+    // statements) was "syntax error or unsupported query".
+    let spaced = opening_keywords_spaced(query_trimmed);
+    let query_trimmed = spaced.as_deref().unwrap_or(query_trimmed);
     let query_upper = query_trimmed.to_ascii_uppercase();
     let query_bytes = query_upper.as_bytes();
 
@@ -585,6 +658,43 @@ fn recognize_surface_statement(query_trimmed: &str) -> Option<QueryPurpose> {
 }
 
 /// SQL's own statements, by their opening keywords.
+/// `query` with the whitespace between its first three words (letters only)
+/// made one space; `None` when it already is.
+fn opening_keywords_spaced(query: &str) -> Option<String> {
+    let bytes = query.as_bytes();
+    let mut i = 0usize;
+    let mut words = 0;
+    let mut out = String::new();
+    let mut changed = false;
+    while words < 3 {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if i == start {
+            break;
+        }
+        out.push_str(&query[start..i]);
+        words += 1;
+        let gap = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i == gap || i == bytes.len() {
+            break;
+        }
+        if &query[gap..i] != " " {
+            changed = true;
+        }
+        out.push(' ');
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&query[i..]);
+    Some(out)
+}
+
 fn recognize_core_statement(query_trimmed: &str, query_bytes: &[u8]) -> Option<QueryPurpose> {
     use ComparerOperation::StartsWith;
     use QueryPurpose::*;
@@ -850,5 +960,44 @@ mod conflict_target_tests {
 
         let (_, nothing, update, target) = split_on_conflict("INSERT INTO t (a) VALUES (1) ON CONFLICT DO NOTHING");
         assert!(nothing && update.is_none() && target.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod statement_text_tests {
+    use super::*;
+
+    fn insert(sql: &str) -> InsertRowData {
+        match recognize_query_purpose(sql) {
+            Some(QueryPurpose::InsertRow(d)) => d,
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    /// The rebuilt statement parses to the same clause as the original.
+    #[test]
+    fn an_insert_keeps_its_conflict_clause_through_statement_text() {
+        for sql in [
+            "INSERT INTO t (id, v) VALUES (1, 'a')",
+            "INSERT INTO t (id, v) VALUES (1, 'a') ON CONFLICT DO NOTHING",
+            "INSERT INTO t (id, v) VALUES (1, 'a') ON CONFLICT (id) DO NOTHING",
+            "INSERT INTO t (id, v) VALUES (1, 'a') ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING",
+            "INSERT INTO t (id, v) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            "INSERT INTO t (id, v) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE t.n < 5 RETURNING id, v",
+            "insert into t (id, v) values (1, 'returning') on conflict (id, v) do update set v = 'x' returning *",
+        ] {
+            let first = insert(sql);
+            let text = first.statement_text();
+            let again = insert(&text);
+            assert_eq!(again.query, first.query, "{sql} → {text}");
+            assert_eq!(again.on_conflict_do_nothing, first.on_conflict_do_nothing, "{text}");
+            assert_eq!(again.on_conflict_target, first.on_conflict_target, "{text}");
+            let (a, b) = (first.on_conflict_update.as_ref(), again.on_conflict_update.as_ref());
+            assert_eq!(a.map(|u| (&u.arbiter, &u.constraint, u.assignments.trim(), u.where_clause.as_deref())),
+                       b.map(|u| (&u.arbiter, &u.constraint, u.assignments.trim(), u.where_clause.as_deref())), "{text}");
+            if !sql.to_ascii_uppercase().contains("ON CONFLICT") {
+                assert_eq!(text, first.query);
+            }
+        }
     }
 }

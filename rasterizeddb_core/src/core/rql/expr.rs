@@ -232,6 +232,15 @@ fn cast_typmod(target: &str, db_type: &DbType) -> Result<Option<CastTypmod>, Str
     let Some(open) = text.find('(') else { return Ok(None) };
     let Some(close) = text[open..].find(')').map(|c| c + open) else { return Ok(None) };
     let digits = text[open + 1..close].trim();
+    // The TDS front end's `timestamp(datetime)` / `timestamp(smalldatetime)`
+    // (`type_modifier::SQLSERVER_DATETIME`): rounded as SQL Server rounds.
+    if matches!(db_type, DbType::DATETIME | DbType::TIMESTAMP)
+        && let Some(Ok(crate::core::rql::type_modifier::TextTypmod::Precision(p))) =
+            crate::core::rql::type_modifier::parse_time_precision(text)
+        && p > crate::core::rql::type_modifier::PRECISION_DIGITS
+    {
+        return Ok(Some(CastTypmod::Timestamp(p)));
+    }
     let precision: i64 = digits
         .parse()
         .map_err(|_| format!("invalid type modifier '{}'", digits))?;
@@ -705,7 +714,7 @@ pub fn db_type_of_cast(name: &str) -> Option<DbType> {
 }
 
 /// The SQL type a `::` cast names.
-fn cast_target(name: &str) -> Option<DbType> {
+pub(crate) fn cast_target(name: &str) -> Option<DbType> {
     // `timestamp` (without time zone) and `timestamptz` are one storage type
     // and two types: a value cast to the first is read without a zone and
     // shown without one (`yields_timestamp`).
@@ -717,6 +726,17 @@ fn cast_target(name: &str) -> Option<DbType> {
         .filter(|_| name.trim().get(..9).is_some_and(|h| h.eq_ignore_ascii_case("interval ")))
     {
         return Some(DbType::INTERVAL);
+    }
+    // `float` is double precision; `float(p)` is real for p up to 24 and
+    // double above, as PostgreSQL reads them (SQLAlchemy writes CAST(x AS
+    // FLOAT); Miniflux's ranking `…::float`). It was "not supported".
+    let base = name.trim().split('(').next()?.trim();
+    if base.eq_ignore_ascii_case("FLOAT") {
+        let precision = name.trim().split_once('(').and_then(|(_, r)| r.trim_end().strip_suffix(')')).and_then(|p| p.trim().parse::<u32>().ok());
+        return Some(match precision {
+            Some(p) if p <= 24 => DbType::F32,
+            _ => DbType::F64,
+        });
     }
     Some(
         match name
@@ -1228,7 +1248,11 @@ fn parse_subscript(text: &str, schema: &[SchemaField]) -> Result<Option<Expr>, S
         return Err("syntax error at or near \"[\"".to_string());
     }
     let base = parse(base_text, schema)?;
-    if static_type(&base) != DbType::ARRAY {
+    // `ARRAYOF(code)`: an array whose element type is known, as a catalogue
+    // column (`pg_index.indoption`) or a described derived table's column
+    // has it. Refused, `SELECT a.v[1] FROM (SELECT t.k AS v …) a` was
+    // described as no columns (pgjdbc's getIndexInfo).
+    if !matches!(static_type(&base), DbType::ARRAY | DbType::ARRAYOF(_)) {
         return Err(format!("cannot subscript type {} because it does not support subscripting", pg_operand_type_name(&base)));
     }
     // One `:` at the top (not `::`): a slice.
@@ -1271,6 +1295,10 @@ fn parse_subscript(text: &str, schema: &[SchemaField]) -> Result<Option<Expr>, S
 fn subscript_element(base: &Expr) -> Option<DbType> {
     use crate::core::rql::type_modifier::TextTypmod;
     match base {
+        Expr::Column(f) if matches!(f.db_type, DbType::ARRAYOF(_)) => match f.db_type {
+            DbType::ARRAYOF(code) => crate::core::value_codec::element_read_type(&DbType::from_byte(code)),
+            _ => None,
+        },
         Expr::Column(f) => match f.text_typmod() {
             Some(TextTypmod::Element(code)) => crate::core::rql::type_modifier::described_element(code)
                 .map(DbType::from_byte)
@@ -1330,6 +1358,40 @@ pub(crate) fn array_constructor_body(text: &str) -> Option<&str> {
     }
     let close = crate::core::sql_scan::matching_close(t, open)?;
     (close == t.len() - 1).then(|| &t[open + 1..close])
+}
+
+
+/// Whether `text` has a comparison (`=`, `<>`, `!=`, `<`, `>`, `<=`, `>=`)
+/// outside parentheses and quotes.
+fn top_level_comparison(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, bytes[i]);
+                continue;
+            }
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'=' | b'<' | b'>' if depth == 0 => {
+                // Not `->`, `->>`, `=>`, `<@`, `@>`, `<<`, `>>`.
+                let prev = i.checked_sub(1).map(|p| bytes[p]);
+                let next = bytes.get(i + 1).copied();
+                let json = matches!((prev, bytes[i]), (Some(b'-'), b'>') | (Some(b'@'), b'>'))
+                    || matches!((bytes[i], next), (b'=', Some(b'>')) | (b'<', Some(b'@')) | (b'<', Some(b'<')) | (b'>', Some(b'>')))
+                    || matches!((prev, bytes[i]), (Some(b'<'), b'<') | (Some(b'>'), b'>'));
+                if !json {
+                    return true;
+                }
+            }
+            b'!' if depth == 0 && bytes.get(i + 1) == Some(&b'=') => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Parses one expression against `schema`.
@@ -1675,6 +1737,8 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 return Err(format!("'{}' has no right operand", op.symbol()));
             }
             let (l, r) = (date_operand(parse(lhs, schema)?), date_operand(parse(rhs, schema)?));
+            let l = untyped_as_number(l, &r)?;
+            let r = untyped_as_number(r, &l)?;
             if let Some(exact) = exact_literal_arith(&l, op, &r, text) {
                 return exact;
             }
@@ -2557,6 +2621,9 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
         // carry a column called `current_timestamp` still reads its own data.
         None => match keyword_constant(text) {
             Some(expr) => Ok(expr),
+            // A predicate as a value, unparenthesised: a CASE arm's
+            // `THEN x != ''` (Directus's schema reader over a join). The CASE
+            // it means, as for one in parentheses above.
             None => Err(format!("'{}' is neither a column nor a value", text)),
         },
     }
@@ -2667,6 +2734,17 @@ fn keyword_constant(text: &str) -> Option<Expr> {
 }
 
 /// `CASE WHEN <cond> THEN <expr> [WHEN …] [ELSE <expr>] END`
+/// A CASE arm's value: a comparison there is the boolean it yields
+/// (Directus's schema reader: `THEN pg_get_serial_sequence(…) != ''`), read
+/// as the CASE it means; anything else, an expression.
+fn arm_value(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
+    let t = text.trim();
+    if top_level_comparison(t) && !crate::core::sql_scan::starts_with_keyword(t, "CASE") {
+        return parse(&format!("CASE WHEN {t} THEN TRUE WHEN NOT ({t}) THEN FALSE END"), schema);
+    }
+    parse(text, schema)
+}
+
 fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     let end = case_block_end(text).ok_or_else(|| "CASE has no END".to_string())?;
     if text[end..].trim() != "" {
@@ -2709,7 +2787,7 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
             if k + 1 != keywords.len() {
                 return Err("CASE has text after its ELSE that is not part of it".to_string());
             }
-            otherwise = Some(Box::new(parse(&text[after..end_at], schema)?));
+            otherwise = Some(Box::new(arm_value(&text[after..end_at], schema)?));
             break;
         }
         if !word.eq_ignore_ascii_case("WHEN") {
@@ -2727,7 +2805,7 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 Cond::Cmp(parse_condition(&format!("({subject}) = ({})", text[after..then_at].trim()), schema)?)
             }
         };
-        whens.push((condition, parse(&text[then_end..until(k + 1)], schema)?));
+        whens.push((condition, arm_value(&text[then_end..until(k + 1)], schema)?));
         k += 2;
     }
 
@@ -2867,8 +2945,11 @@ fn in_or_between(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, Str
                 return Err(format!("condition '{}' with IN (SELECT …) is not supported here yet", text));
             }
             let items = crate::core::rql::lexer_ct::split_definitions(inside);
+            // `IN ()` is what a subquery that found nothing leaves: never
+            // true, and `NOT IN ()` always, whatever the operand.
             if items.iter().all(|i| i.trim().is_empty()) {
-                return Err(format!("condition '{}' has an empty IN list", text));
+                let constant = if negated { "1 = 1" } else { "1 = 0" };
+                return Ok(Some(Cond::Cmp(parse_condition(constant, schema)?)));
             }
             let mut parts = Vec::with_capacity(items.len());
             for item in items {
@@ -4458,7 +4539,8 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
                 };
             }
             let shifted = crate::core::pg_types::shift_timestamp(instant, span)
-                .ok_or_else(|| "timestamp arithmetic overflowed".to_string())?;
+                .and_then(crate::core::pg_types::timestamp_in_range)
+                .ok_or_else(|| "timestamp out of range".to_string())?;
             return Ok(Value::Data {
                 bytes: shifted.to_le_bytes().to_vec(),
                 db_type: DbType::DATETIME,
@@ -4472,7 +4554,7 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
             ArithOp::Add => x.checked_add(y),
             _ => x.checked_sub(y),
         }
-        .ok_or_else(|| "timestamp arithmetic overflowed".to_string())?;
+        .ok_or_else(|| "timestamp out of range".to_string())?;
 
         // Subtracting one timestamp from another leaves an interval, not a
         // point in time — and not a bigint either, which is what it used to
@@ -4483,6 +4565,7 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
                 db_type: DbType::INTERVAL,
             });
         }
+        let value = crate::core::pg_types::timestamp_in_range(value).ok_or("timestamp out of range")?;
         return Ok(Value::Data {
             bytes: value.to_le_bytes().to_vec(),
             db_type: DbType::DATETIME,
@@ -7591,6 +7674,28 @@ fn instant_of(db_type: &DbType, bytes: &[u8]) -> Option<i64> {
 /// `CURRENT_DATE` is evaluated as a timestamp at midnight. As an operand of
 /// arithmetic it is the date it names, so `CURRENT_DATE + 1` is tomorrow and
 /// not one microsecond past midnight.
+/// A quoted literal beside a number is that number's type, as PostgreSQL
+/// reads an untyped literal: `"lock" - '1'` (Nextcloud binds every amount as
+/// a string) was "'-' needs numeric operands", and its file locks were never
+/// released. Anything else is left as it is.
+fn untyped_as_number(expr: Expr, other: &Expr) -> Result<Expr, String> {
+    let Expr::Literal { db_type: DbType::STRING, .. } = &expr else {
+        return Ok(expr);
+    };
+    if matches!(other, Expr::Literal { db_type: DbType::STRING, .. }) {
+        return Ok(expr);
+    }
+    let target = match static_type(other) {
+        DbType::I8 | DbType::I16 | DbType::U8 => "smallint",
+        DbType::I32 | DbType::U16 => "integer",
+        DbType::I64 | DbType::U32 | DbType::U64 => "bigint",
+        DbType::F32 | DbType::F64 => "double precision",
+        DbType::DECIMAL | DbType::I128 | DbType::U128 => "numeric",
+        _ => return Ok(expr),
+    };
+    cast_to(expr, target)
+}
+
 fn date_operand(expr: Expr) -> Expr {
     match expr {
         Expr::Scalar(crate::core::rql::aggregate::ScalarFunc::CurrentDate) => {
@@ -9765,6 +9870,18 @@ mod tests {
         }
         assert_eq!(closing_quote("'it''s' = 'x'"), Some(6));
         assert_eq!(closing_quote("'open"), None);
+    }
+
+    #[test]
+    fn a_timestamp_shifted_past_its_range_is_out_of_range() {
+        let s = schema();
+        let r = row_with(Some(1), "");
+        for text in ["now() - make_interval(secs => 1099511627776)", "now() - make_interval(years => 7000)"] {
+            let e = eval(&parse(text, &s).unwrap(), &r, &s).err().expect(text);
+            assert_eq!(e.to_string(), "timestamp out of range", "{text}");
+        }
+        // 4713 BC is still in range.
+        assert!(eval(&parse("now() - make_interval(years => 6700)", &s).unwrap(), &r, &s).is_ok());
     }
 
     #[test]

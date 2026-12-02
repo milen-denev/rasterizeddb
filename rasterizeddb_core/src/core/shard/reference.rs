@@ -70,7 +70,7 @@ pub fn set(database: &str, table: &str, on: bool) -> Result<(), String> {
         f.sync_all()?;
         std::fs::rename(&tmp, &path)?;
         if let Some(dir) = path.parent() {
-            let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+            crate::core::sync_path::sync_dir(dir)?;
         }
         Ok(())
     };

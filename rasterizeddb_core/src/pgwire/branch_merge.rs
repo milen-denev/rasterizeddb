@@ -1464,7 +1464,7 @@ pub(super) async fn run(
                 .ok_or_else(|| ("3D000", format!("branch \"{name}\" does not exist")))?,
         ),
     };
-    let ddl = catalog.branch_ddl(name);
+    let ddl = catalog.branch_ddl(name).map_err(|e| ("XX001", e))?;
 
     let outcome = merge_with(&base_db, &branch_db, &parent_db, &ddl, apply, &meta.merge_id(name), merger).await;
     // The old base is retired once the new one is adopted: let it go first,

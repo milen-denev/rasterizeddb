@@ -1,0 +1,329 @@
+//! `xmin`, as a client reads it to tell whether a row changed: n8n's
+//! scheduler claims a job only while `guard.xmin = j.xmin` (the row it read
+//! is the row that is there) and bumps the job's row with a no-op `UPDATE …
+//! SET c = c` so a concurrent claimer backs off. It was "column xmin does not
+//! exist", and no scheduled workflow ever ran.
+//!
+//! The engine keeps no system column of that name. A table a statement reads
+//! `xmin` of is given a hidden one, [`COLUMN`] (`bigint NOT NULL DEFAULT 0`,
+//! so every row it already has reads 0), the first time one does; every
+//! `UPDATE` of such a table (an `ON CONFLICT … DO UPDATE` too) then writes a
+//! value no earlier write of it held ([`next_value`]), so a row's `xmin`
+//! changes with each update of it, a no-op one included, and two reads of an
+//! unchanged row agree. A table no statement reads `xmin` of has no such
+//! column and pays nothing.
+//!
+//! What it is not: the id of the transaction that wrote the row. Nothing
+//! compares it with `txid_current()` here (the engine has none), and a client
+//! that does would need the real one.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rclite::Arc;
+
+use crate::core::database::Database;
+
+/// The hidden column a table's `xmin` is read from.
+pub const COLUMN: &str = "__row_version";
+
+/// A value no earlier `UPDATE` wrote: a counter that starts at the clock's
+/// microseconds, so it keeps rising across a restart.
+pub fn next_value() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut current = NEXT.load(Ordering::Relaxed);
+    if current == 0 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(1);
+        let _ = NEXT.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+        current = NEXT.load(Ordering::Relaxed);
+    }
+    let _ = current;
+    NEXT.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Whether `sql` reads `xmin` (`t.xmin`, `"xmin"`, a bare `xmin`) outside a
+/// string literal.
+pub fn mentions_xmin(sql: &str) -> bool {
+    !word_spans(sql, "xmin").is_empty()
+}
+
+/// The byte spans of `word` in `sql` as a whole identifier (quoted or not),
+/// outside string literals; a quoted one's span includes its quotes.
+fn word_spans(sql: &str, word: &str) -> Vec<(usize, usize)> {
+    let bytes = sql.as_bytes();
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, word.as_bytes()) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len()).max(i + 1);
+                continue;
+            }
+            b'"' => {
+                let end = crate::core::sql_scan::quoted_end(bytes, i, b'"');
+                if sql.get(i + 1..end.saturating_sub(1)).is_some_and(|w| w == word) {
+                    out.push((i, end));
+                }
+                i = end.max(i + 1);
+                continue;
+            }
+            _ => {}
+        }
+        let boundary_before = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'$');
+        if boundary_before
+            && sql.get(i..i + word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word))
+            && !bytes.get(i + word.len()).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+        {
+            out.push((i, i + word.len()));
+            i += word.len();
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The relations `sql` names after `FROM`, `JOIN`, `UPDATE` and `INTO` (and
+/// after a comma in a `FROM` list), as written, unquoted.
+pub(crate) fn relations_named(sql: &str) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let name_at = |mut at: usize| -> Option<(String, usize)> {
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let start = at;
+        while at < bytes.len() {
+            if bytes[at] == b'"' {
+                at = crate::core::sql_scan::quoted_end(bytes, at, b'"');
+            } else if bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_' || bytes[at] == b'.' || bytes[at] == b'$' {
+                at += 1;
+            } else {
+                break;
+            }
+        }
+        (at > start).then(|| (crate::core::sql_scan::bare_name(&sql[start..at]), at))
+    };
+    let mut i = 0usize;
+    let mut in_from = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len()).max(i + 1);
+            continue;
+        }
+        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let kw = ["FROM", "JOIN", "UPDATE", "INTO"].into_iter().find(|k| {
+            boundary
+                && sql.get(i..i + k.len()).is_some_and(|w| w.eq_ignore_ascii_case(k))
+                && bytes.get(i + k.len()).is_some_and(|b| b.is_ascii_whitespace())
+        });
+        if let Some(k) = kw {
+            in_from = k == "FROM";
+            if let Some((name, end)) = name_at(i + k.len()) {
+                if !out.iter().any(|o| o.eq_ignore_ascii_case(&name)) {
+                    out.push(name);
+                }
+                i = end;
+                continue;
+            }
+        } else if in_from && bytes[i] == b',' {
+            if let Some((name, end)) = name_at(i + 1) {
+                if !out.iter().any(|o| o.eq_ignore_ascii_case(&name)) {
+                    out.push(name);
+                }
+                i = end;
+                continue;
+            }
+        } else if matches!(bytes[i], b'(' | b')' | b';') {
+            in_from = false;
+        } else if boundary
+            && ["WHERE", "GROUP", "ORDER", "LIMIT", "ON", "SET", "RETURNING"]
+                .iter()
+                .any(|k| sql.get(i..i + k.len()).is_some_and(|w| w.eq_ignore_ascii_case(k)))
+        {
+            in_from = false;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The stored name of a table `name` spells, when it has [`COLUMN`].
+fn versioned(database: &Database, name: &str) -> Option<bool> {
+    let view = database.schema_view(name)?;
+    Some(view.schema().fields.iter().any(|f| !f.is_deleted && f.name == COLUMN))
+}
+
+/// Gives each table `sql` names, when `sql` reads `xmin`, its [`COLUMN`]
+/// (every row it has reads 0). A table with a column of its own named `xmin`
+/// is left alone: `xmin` names that there.
+pub async fn ensure(database: &Arc<Database>, sql: &str) -> Result<(), String> {
+    if !mentions_xmin(sql) {
+        return Ok(());
+    }
+    for name in relations_named(sql) {
+        let Some(view) = database.schema_view(&name) else { continue };
+        let fields = &view.schema().fields;
+        if fields.iter().any(|f| !f.is_deleted && (f.name == COLUMN || f.name.eq_ignore_ascii_case("xmin"))) {
+            continue;
+        }
+        let table = view.schema().name.clone();
+        drop(view);
+        let ddl = format!(
+            "ALTER TABLE {} ADD COLUMN {COLUMN} bigint NOT NULL DEFAULT 0",
+            crate::core::rql::ctas::quote_ident(&table)
+        );
+        let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(&ddl).ok_or_else(|| format!("could not parse: {ddl}"))?;
+        let response =
+            crate::core::rql::executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database.clone()).await;
+        if response.first() == Some(&3) {
+            let message = String::from_utf8_lossy(&response[1..]).to_string();
+            // Another session added it first.
+            if versioned(database, &table) != Some(true) {
+                return Err(format!("could not give \"{table}\" its xmin: {message}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `sql` with each `xmin` read as [`COLUMN`], when a table it names has one;
+/// `None` when nothing changed.
+pub fn rewrite_reads(database: &Database, sql: &str) -> Option<String> {
+    let spans = word_spans(sql, "xmin");
+    if spans.is_empty() {
+        return None;
+    }
+    let tables = relations_named(sql);
+    if !tables.iter().any(|t| versioned(database, t) == Some(true)) {
+        return None;
+    }
+    // A table whose own column is named `xmin` keeps it.
+    if tables.iter().any(|t| {
+        database
+            .schema_view(t)
+            .is_some_and(|v| v.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case("xmin")))
+    }) {
+        return None;
+    }
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut copied = 0;
+    for (a, b) in spans {
+        out.push_str(&sql[copied..a]);
+        out.push_str(COLUMN);
+        copied = b;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
+/// `sql` with each `UPDATE` of a table that has [`COLUMN`] (and each `ON
+/// CONFLICT … DO UPDATE` of one) also setting it to [`next_value`]; `None`
+/// when there is none.
+pub fn rewrite_updates(database: &Database, sql: &str) -> Option<String> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"UPDATE") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let word_at = |at: usize, w: &str| {
+        sql.get(at..at + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w))
+            && (at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_'))
+            && !bytes.get(at + w.len()).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    };
+    let mut inserts: Vec<(usize, String)> = Vec::new();
+    let mut i = 0usize;
+    let mut last_insert_target: Option<String> = None;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            i = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len()).max(i + 1);
+            continue;
+        }
+        if word_at(i, "INTO") {
+            let rest = &sql[i + 4..];
+            let lead = rest.len() - rest.trim_start().len();
+            let tail = &rest[lead..];
+            let len = tail
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '"' || c == '$'))
+                .unwrap_or(tail.len());
+            last_insert_target = Some(crate::core::sql_scan::bare_name(&tail[..len]));
+        }
+        if word_at(i, "UPDATE") {
+            let before = sql[..i].trim_end();
+            let conflict = before.len() >= 2 && before[before.len() - 2..].eq_ignore_ascii_case("DO");
+            let after_for = before.len() >= 3 && before[before.len() - 3..].eq_ignore_ascii_case("FOR");
+            let table = if conflict {
+                last_insert_target.clone()
+            } else if after_for {
+                None
+            } else {
+                let rest = &sql[i + 6..];
+                let lead = rest.len() - rest.trim_start().len();
+                let tail = &rest[lead..];
+                let len = tail
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '"' || c == '$'))
+                    .unwrap_or(tail.len());
+                Some(crate::core::sql_scan::bare_name(&tail[..len]))
+            };
+            if let Some(table) = table
+                && versioned(database, &table) == Some(true)
+            {
+                // The `SET` that follows.
+                let mut j = i + 6;
+                while j < bytes.len() && !word_at(j, "SET") {
+                    if bytes[j] == b'\'' || bytes[j] == b'"' {
+                        j = crate::core::sql_scan::skip_quoted(bytes, j).unwrap_or(bytes.len()).max(j + 1);
+                        continue;
+                    }
+                    j += 1;
+                }
+                if j < bytes.len() {
+                    inserts.push((j + 3, table));
+                }
+            }
+            i += 6;
+            continue;
+        }
+        i += 1;
+    }
+    if inserts.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(sql.len() + 48 * inserts.len());
+    let mut copied = 0;
+    for (at, _) in inserts {
+        out.push_str(&sql[copied..at]);
+        out.push_str(&format!(" {COLUMN} = {},", next_value()));
+        copied = at;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_and_relations() {
+        assert!(mentions_xmin("SELECT 1 FROM t g WHERE g.xmin = j.xmin"));
+        assert!(mentions_xmin("SELECT \"xmin\" FROM t"));
+        assert!(!mentions_xmin("SELECT 'xmin', xmin_total FROM t"));
+        assert_eq!(
+            relations_named("SELECT 1 FROM \"scheduled_task\" t JOIN \"scheduled_job\" j ON j.id = t.\"jobId\" WHERE EXISTS (SELECT 1 FROM scheduled_job guard WHERE guard.xmin = j.xmin)"),
+            ["scheduled_task", "scheduled_job"]
+        );
+        assert_eq!(relations_named("SELECT 1 FROM a x, b y WHERE x.id = y.id"), ["a", "b"]);
+    }
+
+    #[test]
+    fn values_rise() {
+        let a = next_value();
+        let b = next_value();
+        assert!(b > a);
+    }
+}

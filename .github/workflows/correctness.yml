@@ -1,0 +1,139 @@
+name: Correctness
+
+# The checks that look for silent wrong answers, which this engine's own
+# suites cannot: they compare it with itself. Nightly and on demand, on
+# linux-x86_64 only (the bugs they find are not platform-specific, and each
+# run is long).
+#
+# - Metamorphic oracles (tools/pgdiff/oracle.py): one question asked several
+#   ways that must agree (TLP, NoREC, partitioned aggregates, repeats through
+#   the query cache and learned paths). No PostgreSQL. Gating: any violation
+#   fails the run.
+# - The filter's property and fuzz suites (rasterizeddb_filter_tests), seeded
+#   per run and printing RDB_FUZZ_SEED so a failure replays exactly. Gating.
+# - Mixed versions (tools/compat/mixed_version.py): the latest release's
+#   server and this build over one data directory (upgrade, crash upgrade,
+#   downgrade) and one replication link (a rolling upgrade). Gating.
+# - The PostgreSQL 17 differential (tools/pgdiff/run.sh, both protocols): the
+#   same generated SQL against postgres:17 and the server. Reported, not yet
+#   gating: open differences are being worked through (WRONG must reach 0
+#   first). The reports are uploaded as an artifact.
+
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+    inputs:
+      oracle_cases:
+        description: "Oracle cases per seed"
+        default: "600"
+      seeds:
+        description: "Seeds per check"
+        default: "3"
+
+concurrency:
+  group: correctness-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_MIN_STACK: "33554432"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  correctness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup
+        with:
+          target: x86_64-unknown-linux-gnu
+
+      - name: PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Build the server (release)
+        run: cargo build --locked --release -p rasterizeddb_core --bin rasterizeddb_core
+
+      - name: Filter property and fuzz suites (seeded)
+        run: |
+          seed=$(( $(date +%s) ))
+          echo "RDB_FUZZ_SEED=$seed"
+          RDB_FUZZ_SEED=$seed cargo test --locked --release -p rasterizeddb_filter_tests --no-fail-fast
+
+      - name: Metamorphic oracles
+        shell: bash
+        run: |
+          set -u
+          bin="$PWD/target/release/rasterizeddb_core"
+          cases="${{ inputs.oracle_cases || '600' }}"
+          seeds="${{ inputs.seeds || '3' }}"
+          base=$(( $(date +%s) % 100000 ))
+          failed=0
+          for i in $(seq 1 "$seeds"); do
+            seed=$(( base + i ))
+            dir="$RUNNER_TEMP/oracle/s$seed"
+            python3 tools/pgdiff/oracle.py "$seed" "$cases" "$dir"
+            tools/pgdiff/oracle_run.sh "$bin" "$dir"
+            if ! python3 tools/pgdiff/oracle_check.py "$dir"; then
+              failed=1
+              echo "::error::oracle violations at seed $seed (replay: python3 tools/pgdiff/oracle.py $seed $cases DIR)"
+              sed -n '1,120p' "$dir/oracle_report.txt"
+            fi
+          done
+          exit $failed
+
+      - name: Mixed versions (the latest release against this build)
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName -q '[.[] | select(.tagName | test("^v[0-9]"))][0].tagName')
+          echo "previous release: $tag"
+          mkdir -p "$RUNNER_TEMP/old" && cd "$RUNNER_TEMP/old"
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p "rasterizeddb-server-*-linux-x86_64.tar.gz"
+          tar xzf rasterizeddb-server-*-linux-x86_64.tar.gz
+          old=$(find "$RUNNER_TEMP/old" -type f -name rasterizeddb -perm -u+x | head -1)
+          cd "$GITHUB_WORKSPACE"
+          python3 tools/compat/mixed_version.py --old "$old" --new "$PWD/target/release/rasterizeddb_core" \
+            --work "$RUNNER_TEMP/compat"
+
+      - name: PostgreSQL 17 differential (report only)
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          bin="$PWD/target/release/rasterizeddb_core"
+          seeds="${{ inputs.seeds || '3' }}"
+          base=$(( $(date +%s) % 100000 ))
+          echo "| seed | generator | summary |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          for i in $(seq 1 "$seeds"); do
+            seed=$(( base + i ))
+            for g in gen gen3 gen5; do
+              dir="$RUNNER_TEMP/pgdiff/$g-s$seed"
+              python3 "tools/pgdiff/$g.py" "$seed" 300 "$dir"
+              tools/pgdiff/run.sh "$bin" "$dir" > /dev/null
+              summary=$(python3 tools/pgdiff/cmp.py "$dir")
+              echo "| $seed | $g | $summary |" >> "$GITHUB_STEP_SUMMARY"
+              grep -a -m3 panicked "$dir/server.log" && echo "::warning::server panicked ($g seed $seed)"
+            done
+          done
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: correctness-reports
+          path: |
+            ${{ runner.temp }}/oracle/**/oracle_report.txt
+            ${{ runner.temp }}/oracle/**/server.log
+            ${{ runner.temp }}/pgdiff/**/report.txt
+            ${{ runner.temp }}/pgdiff/**/server.log
+            ${{ runner.temp }}/compat/**
+          if-no-files-found: ignore

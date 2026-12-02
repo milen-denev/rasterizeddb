@@ -632,6 +632,7 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
         }
     }
 
+    let encl = enclosing(&toks);
     for (i, t) in toks.iter().enumerate() {
         let Tok::Param(n) = t else { continue };
         let n = *n;
@@ -666,6 +667,15 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
                     continue;
                 }
             }
+        }
+        // A whole argument of `make_interval`: `secs` (named, or the seventh
+        // by position) is `float8`, the rest `int4`, as PostgreSQL declares
+        // them. n8n's outbox drain binds `make_interval(secs => $1)`; told
+        // `text`, a client that types its binds (tokio-postgres, JDBC,
+        // Npgsql) refused to send a number.
+        if let Some(oid) = make_interval_arg(&toks, &encl, i) {
+            set(n, Some(oid), &mut oids);
+            continue;
         }
         // A parameter alone in parentheses stands where they do:
         // `SET v = ($1)`, `WHERE v = (($1))` (not a call's argument, `f($1)`).
@@ -758,6 +768,35 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
     }
 
     oids
+}
+
+/// The type of the parameter at `at` when it is a whole argument of
+/// `make_interval` (`make_interval($1)`, `make_interval(0, 0, $1)`,
+/// `make_interval(secs => $1)`): `float8` for `secs`, `int4` otherwise.
+fn make_interval_arg(toks: &[Tok], encl: &[(usize, usize)], at: usize) -> Option<i32> {
+    let (open, close) = *encl.get(at)?;
+    if close >= toks.len() || open == 0 || toks.get(open) != Some(&Tok::Open) {
+        return None;
+    }
+    if !matches!(toks.get(open - 1), Some(Tok::Ident(None, f)) if f.eq_ignore_ascii_case("make_interval")) {
+        return None;
+    }
+    if !matches!(toks.get(at + 1), Some(Tok::Comma) | Some(Tok::Close)) {
+        return None;
+    }
+    match toks.get(at - 1)? {
+        Tok::Op(op) if op == "=>" => match toks.get(at.checked_sub(2)?)? {
+            Tok::Ident(None, name) => Some(if name.eq_ignore_ascii_case("secs") { 701 } else { 23 }),
+            _ => None,
+        },
+        Tok::Open | Tok::Comma => {
+            let position = (open + 1..at)
+                .filter(|&j| toks[j] == Tok::Comma && encl.get(j) == Some(&(open, close)))
+                .count();
+            Some(if position == 6 { 701 } else { 23 })
+        }
+        _ => None,
+    }
 }
 
 /// Whether the `)` at `close` ends a call of a function returning text.
@@ -930,5 +969,22 @@ mod tests {
         assert_eq!(cast_oid("uuid", true), Some(2951));
         assert_eq!(cast_oid("inet", false), Some(869));
         assert_eq!(cast_oid("geometry", false), None);
+    }
+
+    #[test]
+    fn make_interval_arguments_take_its_declared_types() {
+        let typed = |sql: &str| {
+            let toks = tokenize(sql);
+            let encl = enclosing(&toks);
+            (0..toks.len())
+                .filter(|&k| matches!(toks[k], Tok::Param(_)))
+                .map(|k| make_interval_arg(&toks, &encl, k))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(typed("SELECT now() - make_interval(secs => $1)"), [Some(701)]);
+        assert_eq!(typed("SELECT MAKE_INTERVAL(days => $1, secs => $2)"), [Some(23), Some(701)]);
+        assert_eq!(typed("SELECT make_interval($1, 0, 0, 0, 0, 0, $2)"), [Some(23), Some(701)]);
+        // Not a whole argument, or not make_interval's: the position decides nothing.
+        assert_eq!(typed("SELECT make_interval(secs => $1 * 2), f($2), make_interval(abs($3))"), [None, None, None]);
     }
 }

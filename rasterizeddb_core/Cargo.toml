@@ -1,6 +1,6 @@
 [package]
 name = "rasterizeddb_core"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2024"
 repository = "https://github.com/milen-denev/rasterizeddb"
 license = "GPL-3.0-only"
@@ -10,6 +10,9 @@ authors = ["Milen Denev"]
 description = "The RasterizedDB server and engine: a SQL database speaking the PostgreSQL, MySQL, SQL Server and native protocols, with MVCC, a write-ahead log, replication and S3 backup."
 
 [dependencies]
+# The SQL Server front end decodes VARCHAR parameters by their collation's
+# code page (Windows-1252 and the others), already in the tree via reqwest.
+encoding_rs = { version = "0.8.44", optional = true }
 # route_v1 (XXH64, key frames, the range map) and the shard map: one copy
 # shared with the client and the gateway.
 rasterizeddb_router = { path = "../rasterizeddb_router", version = "1.0.0" }
@@ -24,6 +27,8 @@ lz4_flex = { version = "0.11", optional = true, default-features = false, featur
 # Ed25519 for signed cluster maps (sharding-plan.md B2); already in the tree
 # as rustls's crypto provider.
 aws-lc-rs = { version = "1.19", optional = true }
+# Wipes customer data keys (feature `tde`).
+zeroize = { version = "1", optional = true }
 # Per-shard Raft (sharding-plan.md B3): our own consensus core, no I/O.
 rasterizeddb_raft = { path = "../rasterizeddb_raft", version = "1.0.0", optional = true }
 # `AT TIME ZONE`: zone rules from the system's tz database
@@ -41,6 +46,9 @@ ahash = "0.8"
 hashbrown = { version = "0.17", default-features = false }
 # Bulk scanning of SQL text for the next quote/placeholder byte.
 memchr = "2"
+# One case-folding pass for many words (`pgwire::session_values`). Already in
+# the tree through `regex`.
+aho-corasick = "1"
 # Collation keys (`core::rql::collation`): canonical decomposition and
 # combining marks. Already in the tree through `url`/`idna`.
 unicode-normalization = "0.1"
@@ -65,7 +73,7 @@ dashmap = "6.2"
 # `--log-level trace` in a release build shows at most debug.
 log = { version = "0.4", features = ["release_max_level_debug"] }
 libmimalloc-sys = "0.1"
-rastcp = { path = "../rastcp", version = "1.0.2" }
+rastcp = { path = "../rastcp", version = "1.0.3" }
 env_logger = "0.11"
 crc = "3.4"
 # CRC-32/ISO-HDLC with PCLMULQDQ: the WAL, replication log, backup archives and
@@ -198,8 +206,14 @@ name = "kv_table_bench"
 required-features = ["kv_storage"]
 
 [features]
-default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt"]
+default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified"]
 enable_long_row = []
+
+# Liveness, readiness and Prometheus metrics over HTTP (src/ops_http.rs) for
+# an orchestrator and a pager. In the default list and dormant: no socket and
+# no task unless the server starts with `--ops-listen ADDR:PORT`. No crate of
+# its own.
+ops_http = []
 
 # Sharding (docs/sharding-plan.md §4): a shard's ownership of level-0 block
 # ranges, the guard on every path that stamps a row, its partition maps'
@@ -222,6 +236,9 @@ fips = ["dep:aws-lc-rs", "aws-lc-rs/fips", "rustls/fips"]
 # replicated group with automatic failover. Off until phase 3 meets its
 # gate (the deterministic simulation and the power-loss harness).
 sharding_raft = ["sharding", "dep:rasterizeddb_raft"]
+# Certified multi-primary replication over Raft (docs/certified-replication.md):
+# dormant until --raft-mode certified.
+replication_certified = ["sharding_raft"]
 
 # Two-phase commit across shards (sharding-plan.md B5): PREPARE TRANSACTION /
 # COMMIT PREPARED / ROLLBACK PREPARED, status code 0b11 kept across restarts,
@@ -359,11 +376,21 @@ broker_mqtt = ["broker"]
 # in-process PostgreSQL session, so it adds no crate of its own: SHA-256 and
 # TLS are the ones pgwire already uses. Dormant until a port or socket is
 # configured.
-mysql_wire = []
+mysql_wire = ["dep:aws-lc-rs", "dep:zeroize"]
 
 # The SQL Server (TDS) client protocol (`--mssql-port`, `--mssql-socket`),
 # built the same way as `mysql_wire`.
-mssql_wire = []
+mssql_wire = ["dep:encoding_rs"]
+
+# Customer-held keys at rest (docs/customer-keys.md): a customer-controlled
+# database's directory is encrypted by the kernel (fscrypt, AES-256-XTS)
+# under its own data key, wrapped by a key-encryption key the customer holds
+# (`kms+https://` or `file:`), and what leaves for object storage is sealed
+# with AES-256-GCM. Dormant: nothing changes for a database without a key
+# record. Linux only at run time; elsewhere such a database is refused.
+# Needs the storage pools (a database's directory under its pool root) and
+# branching's `attach` (UNLOCK reopens a database without a restart).
+tde = ["dep:aws-lc-rs", "dep:zeroize", "dep:webpki-roots", "storage_pools", "db_branching"]
 
 # Snapshot + point-in-time backup to any S3-compatible object store.
 #
@@ -376,3 +403,9 @@ s3_backup = ["dep:zstd", "dep:webpki-roots", "storage_pools"]
 # feature it checks; that name is no feature of this crate.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("enterprise"))'] }
+
+[[example]]
+name = "tde_envelope_bench"
+# The backup envelope's AES-256-GCM (core::tde::envelope), against the zstd
+# pass a bundle already takes.
+required-features = ["tde", "s3_backup"]

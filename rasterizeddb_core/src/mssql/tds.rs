@@ -56,6 +56,11 @@ pub(crate) struct Shim {
     pub(crate) passthrough: bool,
     /// Payload bytes of the PRELOGIN packet being unwrapped.
     payload_left: usize,
+    /// Handshake bytes written and not yet framed: a flight goes out as
+    /// one PRELOGIN message on flush, not a packet per TLS record.
+    stage: Vec<u8>,
+    /// The next PRELOGIN packet's id.
+    packet_id: u8,
     out: Vec<u8>,
     out_sent: usize,
 }
@@ -68,6 +73,8 @@ impl Shim {
             pending_pos: 0,
             passthrough: true,
             payload_left: 0,
+            stage: Vec::new(),
+            packet_id: 1,
             out: Vec::new(),
             out_sent: 0,
         }
@@ -215,7 +222,7 @@ impl AsyncWrite for Shim {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.passthrough && this.out_sent == this.out.len() {
+        if this.passthrough && this.stage.is_empty() && this.out_sent == this.out.len() {
             return this.poll_base_write(cx, data);
         }
         if this.passthrough {
@@ -226,19 +233,21 @@ impl AsyncWrite for Shim {
                 Poll::Pending => return Poll::Pending,
             }
         }
-        // One PRELOGIN packet per write, as SQL Server sends them.
-        for chunk in data.chunks(DEFAULT_PACKET - 8) {
-            let len = (chunk.len() + 8) as u16;
-            this.out.extend_from_slice(&[PT_PRELOGIN, ST_EOM]);
-            this.out.extend_from_slice(&len.to_be_bytes());
-            this.out.extend_from_slice(&[0, 0, 0, 0]);
-            this.out.extend_from_slice(chunk);
-        }
+        // Held until the flush, which frames the whole flight: rustls writes
+        // a TLS record at a time, and ODBC (Schannel's and OpenSSL's
+        // builds alike) reads one PRELOGIN message per handshake step, so a
+        // ServerHello, ChangeCipherSpec and encrypted flight each in its own
+        // EOM packet fails its handshake (SEC_E_INVALID_TOKEN, 0x80090308).
+        this.stage.extend_from_slice(data);
         Poll::Ready(Ok(data.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if !this.stage.is_empty() {
+            let stage = std::mem::take(&mut this.stage);
+            frame_prelogin(&mut this.out, &stage, &mut this.packet_id);
+        }
         while this.out_sent < this.out.len() {
             let out = std::mem::take(&mut this.out);
             let r = this.poll_base_write(cx, &out[this.out_sent..]);
@@ -267,6 +276,21 @@ impl AsyncWrite for Shim {
             #[cfg(unix)]
             Base::Unix(s) => Pin::new(s).poll_shutdown(cx),
         }
+    }
+}
+
+/// `data` as one PRELOGIN message: packets of at most [`DEFAULT_PACKET`]
+/// bytes, EOM on the last, ids counting up from `packet_id`.
+pub(crate) fn frame_prelogin(out: &mut Vec<u8>, data: &[u8], packet_id: &mut u8) {
+    let mut chunks = data.chunks(DEFAULT_PACKET - 8).peekable();
+    while let Some(chunk) = chunks.next() {
+        let status = if chunks.peek().is_none() { ST_EOM } else { 0 };
+        let len = (chunk.len() + 8) as u16;
+        out.extend_from_slice(&[PT_PRELOGIN, status]);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&[0, 0, *packet_id, 0]);
+        *packet_id = packet_id.wrapping_add(1);
+        out.extend_from_slice(chunk);
     }
 }
 
@@ -1703,7 +1727,11 @@ pub(crate) fn read_typed_value(r: &mut Reader<'_>) -> io::Result<(ParamValue, u3
             } else {
                 (r.u32()? as i32 as i64, r.u32()? as u64)
             };
-            let micros = ticks * 10_000 / 3;
+            // 1/300 s ticks as the whole milliseconds SQL Server shows them
+            // (283 ticks is .943), as a `datetime` column keeps them: as
+            // .943333 a parameter never equalled the value it was stored
+            // from, and Orchard's pager showed a post twice.
+            let micros = (ticks * 10_000 + 1_500) / 3_000 * 1_000;
             let days = days + tds_days(1900, 1, 1);
             (
                 ParamValue::Text(format!("{} {}", date_text(days), time_text(micros, 6))),
@@ -1778,7 +1806,8 @@ pub(crate) fn read_typed_value(r: &mut Reader<'_>) -> io::Result<(ParamValue, u3
                             u32::from_le_bytes(b[4..8].try_into().unwrap()) as u64,
                         )
                     };
-                    let micros = ticks * 10_000 / 3;
+                    // As above: whole milliseconds, as SQL Server shows them.
+                    let micros = (ticks * 10_000 + 1_500) / 3_000 * 1_000;
                     let days = days + tds_days(1900, 1, 1);
                     (
                         ParamValue::Text(format!("{} {}", date_text(days), time_text(micros, 6))),
@@ -1869,8 +1898,9 @@ pub(crate) fn read_typed_value(r: &mut Reader<'_>) -> io::Result<(ParamValue, u3
         0xa7 | 0xaf | 0xe7 | 0xef | 0xa5 | 0xad => {
             let max = r.u16()?;
             let text = matches!(ty, 0xa7 | 0xaf | 0xe7 | 0xef);
+            let mut collation = [0u8; 5];
             if text {
-                r.bytes(5)?;
+                collation.copy_from_slice(r.bytes(5)?);
             }
             let data = if max == 0xffff {
                 read_plp(r)?
@@ -1887,18 +1917,16 @@ pub(crate) fn read_typed_value(r: &mut Reader<'_>) -> io::Result<(ParamValue, u3
             };
             match ty {
                 0xe7 | 0xef => (ParamValue::Text(utf16_text(&data)), 0),
-                0xa7 | 0xaf => (
-                    ParamValue::Text(String::from_utf8_lossy(&data).into_owned()),
-                    0,
-                ),
+                0xa7 | 0xaf => (ParamValue::Text(code_page_text(&collation, &data)), 0),
                 _ => (ParamValue::Bytes(data), 17),
             }
         }
         // Legacy long types: TEXT, NTEXT, IMAGE.
         0x23 | 0x63 | 0x22 => {
             let _max = r.u32()?;
+            let mut collation = [0u8; 5];
             if ty != 0x22 {
-                r.bytes(5)?;
+                collation.copy_from_slice(r.bytes(5)?);
             }
             let len = r.u32()?;
             if len == u32::MAX {
@@ -1908,7 +1936,7 @@ pub(crate) fn read_typed_value(r: &mut Reader<'_>) -> io::Result<(ParamValue, u3
             match ty {
                 0x63 => (ParamValue::Text(utf16_text(&data)), 0),
                 0x23 => (
-                    ParamValue::Text(String::from_utf8_lossy(&data).into_owned()),
+                    ParamValue::Text(code_page_text(&collation, &data)),
                     0,
                 ),
                 _ => (ParamValue::Bytes(data), 17),
@@ -2121,6 +2149,24 @@ pub(crate) fn read_params(r: &mut Reader<'_>) -> io::Result<Vec<Param>> {
 
 #[cfg(test)]
 mod tests {
+
+    /// VARCHAR parameters decoded by their collation's code page (Keycloak
+    /// over mssql-jdbc with sendStringParametersAsUnicode=false).
+    #[test]
+    fn varchar_parameters_follow_their_code_page() {
+        // SQL_Latin1_General_CP1_CI_AS: LCID 0x0409, sort order 52.
+        let cp1 = [0x09, 0x04, 0xd0, 0x00, 0x34];
+        assert_eq!(super::code_page_text(&cp1, b"Zo\xeb 10"), "Zo\u{eb} 10");
+        assert_eq!(super::code_page_text(&cp1, b"\xe6gir"), "\u{e6}gir");
+        assert_eq!(super::code_page_text(&cp1, b"plain"), "plain");
+        // Latin1_General_CI_AS (no sort order): by the locale, also 1252.
+        assert_eq!(super::code_page_text(&[0x09, 0x04, 0xd0, 0x00, 0x00], b"T\xebst"), "T\u{eb}st");
+        // Cyrillic_General_CI_AS: LCID 0x0419, Windows-1251.
+        assert_eq!(super::code_page_text(&[0x19, 0x04, 0xd0, 0x00, 0x00], b"\xce\xeb\xfc\xe3\xe0"), "\u{41e}\u{43b}\u{44c}\u{433}\u{430}");
+        // A _UTF8 collation (fUTF8): the bytes are UTF-8.
+        assert_eq!(super::code_page_text(&[0x09, 0x04, 0x00, 0x04, 0x00], "Zo\u{eb}".as_bytes()), "Zo\u{eb}");
+    }
+
     #[test]
     fn session_recovery_data_is_read() {
         let name = |s: &str| {
@@ -2406,4 +2452,265 @@ mod tests {
             }
         }
     }
+}
+
+/// TLS inside PRELOGIN as ODBC Driver 18 frames it: the client's flights
+/// split across PRELOGIN packets, each server flight answered as one
+/// PRELOGIN message (EOM on its last packet only, ids counting up), and every
+/// record bare once the handshake is over.
+#[cfg(all(test, unix))]
+mod tls_framing_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Debug)]
+    struct AcceptAny(Arc<rustls::crypto::CryptoProvider>);
+
+    impl rustls::client::danger::ServerCertVerifier for AcceptAny {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            m: &[u8],
+            c: &rustls::pki_types::CertificateDer<'_>,
+            d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
+        }
+        fn verify_tls13_signature(
+            &self,
+            m: &[u8],
+            c: &rustls::pki_types::CertificateDer<'_>,
+            d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    /// One PRELOGIN message off the socket: its payload, and the ids of its
+    /// packets. Fails on anything but PRELOGIN packets, or EOM before the last.
+    async fn read_message(s: &mut tokio::net::UnixStream) -> (Vec<u8>, Vec<u8>) {
+        let (mut payload, mut ids) = (Vec::new(), Vec::new());
+        loop {
+            let mut h = [0u8; 8];
+            s.read_exact(&mut h).await.expect("a PRELOGIN header");
+            assert_eq!(h[0], PT_PRELOGIN, "handshake bytes outside a PRELOGIN packet: {h:02x?}");
+            let len = u16::from_be_bytes([h[2], h[3]]) as usize;
+            assert!(len > 8 && len <= DEFAULT_PACKET, "packet length {len}");
+            ids.push(h[6]);
+            let at = payload.len();
+            payload.resize(at + len - 8, 0);
+            s.read_exact(&mut payload[at..]).await.unwrap();
+            if h[1] & ST_EOM != 0 {
+                return (payload, ids);
+            }
+        }
+    }
+
+    /// What the client has to send, as PRELOGIN packets of at most `split`
+    /// payload bytes each (EOM on the last).
+    async fn send_flight(c: &mut rustls::ClientConnection, s: &mut tokio::net::UnixStream, split: usize, id: &mut u8) {
+        let mut tls = Vec::new();
+        while c.wants_write() {
+            c.write_tls(&mut tls).unwrap();
+        }
+        assert!(!tls.is_empty());
+        let mut out = Vec::new();
+        let mut chunks = tls.chunks(split).peekable();
+        while let Some(chunk) = chunks.next() {
+            let status = if chunks.peek().is_none() { ST_EOM } else { 0 };
+            out.extend_from_slice(&[PT_PRELOGIN, status]);
+            out.extend_from_slice(&((chunk.len() + 8) as u16).to_be_bytes());
+            out.extend_from_slice(&[0, 0, *id, 0]);
+            *id = id.wrapping_add(1);
+            out.extend_from_slice(chunk);
+        }
+        s.write_all(&out).await.unwrap();
+    }
+
+    fn feed(c: &mut rustls::ClientConnection, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            c.read_tls(&mut bytes).unwrap();
+            c.process_new_packets().expect("the server's flight");
+        }
+    }
+
+    async fn odbc_style(version: &'static rustls::SupportedProtocolVersion) {
+        let acceptor = crate::pgwire::proxied::tls_acceptor_with_alpn(None, None, vec![b"tds/8.0".to_vec()]).unwrap();
+        let (server_end, mut client) = tokio::net::UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move {
+            let mut shim = Shim::new(Base::Unix(server_end), Vec::new());
+            shim.passthrough = false;
+            let mut tls = acceptor.accept(shim).await.expect("the handshake");
+            tls.get_mut().0.passthrough = true;
+            let mut ping = [0u8; 4];
+            tls.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"ping");
+            tls.write_all(b"pong").await.unwrap();
+            tls.flush().await.unwrap();
+        });
+
+        let provider = rustls::crypto::CryptoProvider::get_default().cloned().unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
+            .with_no_client_auth();
+        let mut c = rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap()).unwrap();
+        let mut id = 1u8;
+        // The ClientHello split over packets of 100 bytes.
+        send_flight(&mut c, &mut client, 100, &mut id).await;
+        // The server's whole first flight, in one message.
+        let (flight, ids) = read_message(&mut client).await;
+        assert!(ids.windows(2).all(|w| w[1] == w[0].wrapping_add(1)), "packet ids {ids:?}");
+        feed(&mut c, &flight);
+        assert!(c.wants_write(), "one message did not hold the server's flight");
+        if version == &rustls::version::TLS12 {
+            // ClientKeyExchange, ChangeCipherSpec, Finished — split too; then
+            // the server's ChangeCipherSpec and Finished in one message.
+            send_flight(&mut c, &mut client, 20, &mut id).await;
+            let (last, _) = read_message(&mut client).await;
+            feed(&mut c, &last);
+        } else {
+            // The client's Finished, wrapped (ODBC) — nothing comes back.
+            send_flight(&mut c, &mut client, 20, &mut id).await;
+        }
+        assert!(!c.is_handshaking());
+        // Bare records from here on, both ways.
+        use std::io::Write;
+        c.writer().write_all(b"ping").unwrap();
+        let mut raw = Vec::new();
+        while c.wants_write() {
+            c.write_tls(&mut raw).unwrap();
+        }
+        client.write_all(&raw).await.unwrap();
+        let mut got = Vec::new();
+        while got.len() < 4 {
+            let mut h = [0u8; 5];
+            client.read_exact(&mut h).await.unwrap();
+            assert!((0x14..=0x17).contains(&h[0]), "a TLS record after the handshake, got {h:02x?}");
+            let mut rec = vec![0u8; u16::from_be_bytes([h[3], h[4]]) as usize];
+            client.read_exact(&mut rec).await.unwrap();
+            let mut all = h.to_vec();
+            all.extend_from_slice(&rec);
+            feed(&mut c, &all);
+            let mut buf = [0u8; 16];
+            if let Ok(n) = std::io::Read::read(&mut c.reader(), &mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+        }
+        assert_eq!(&got, b"pong");
+        tokio::time::timeout(std::time::Duration::from_secs(10), server).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls13_handshake_framed_as_odbc_reads_it() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), odbc_style(&rustls::version::TLS13)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls12_handshake_framed_as_odbc_reads_it() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), odbc_style(&rustls::version::TLS12)).await.unwrap();
+    }
+
+    #[test]
+    fn a_long_flight_is_one_message() {
+        let data = vec![0x16u8; 9000];
+        let mut out = Vec::new();
+        let mut id = 1;
+        frame_prelogin(&mut out, &data, &mut id);
+        let mut at = 0;
+        let mut seen = Vec::new();
+        while at < out.len() {
+            let len = u16::from_be_bytes([out[at + 2], out[at + 3]]) as usize;
+            seen.push((out[at], out[at + 1], out[at + 6], len));
+            at += len;
+        }
+        assert_eq!(
+            seen,
+            vec![
+                (PT_PRELOGIN, 0, 1, DEFAULT_PACKET),
+                (PT_PRELOGIN, 0, 2, DEFAULT_PACKET),
+                (PT_PRELOGIN, ST_EOM, 3, 9000 - 2 * (DEFAULT_PACKET - 8) + 8),
+            ]
+        );
+        assert_eq!(id, 4);
+    }
+}
+
+/// A non-Unicode string (VARCHAR, CHAR, TEXT) as the text it means, by the
+/// code page of the collation that came with it: UTF-8 for a `_UTF8`
+/// collation, else the Windows code page of its SQL sort order or its
+/// locale (Windows-1252 for Latin1_General / SQL_Latin1_General_CP1).
+/// Read as UTF-8, a client sending strings as VARCHAR (mssql-jdbc's
+/// sendStringParametersAsUnicode=false, Keycloak's default) had every 'ë'
+/// stored and compared as U+FFFD.
+pub(crate) fn code_page_text(collation: &[u8; 5], data: &[u8]) -> String {
+    if data.is_ascii() {
+        return String::from_utf8_lossy(data).into_owned();
+    }
+    let info = u32::from_le_bytes([collation[0], collation[1], collation[2], collation[3]]);
+    let lcid = info & 0x000f_ffff;
+    let flags = (info >> 20) & 0xff;
+    let sort_id = collation[4];
+    // fUTF8, the collation flags' seventh bit.
+    if flags & 0x40 != 0 || (lcid == 0 && sort_id == 0) {
+        return String::from_utf8_lossy(data).into_owned();
+    }
+    let code_page: u16 = match sort_id {
+        0 => match lcid & 0x3ff {
+            0x19 | 0x22 | 0x23 | 0x02 | 0x2f | 0x1c => 1251,
+            0x05 | 0x0e | 0x15 | 0x18 | 0x1a | 0x1b | 0x24 => 1250,
+            0x08 => 1253,
+            0x1f => 1254,
+            0x0d => 1255,
+            0x01 | 0x20 | 0x29 => 1256,
+            0x25..=0x27 => 1257,
+            0x2a => 1258,
+            0x1e => 874,
+            0x11 => 932,
+            0x04 if lcid == 0x0404 || lcid == 0x0c04 || lcid == 0x1404 => 950,
+            0x04 => 936,
+            0x12 => 949,
+            _ => 1252,
+        },
+        30..=34 => 437,
+        40..=49 => 850,
+        80..=96 => 1250,
+        104..=108 => 1251,
+        112..=124 => 1253,
+        128..=130 => 1254,
+        136..=138 => 1255,
+        144..=146 => 1256,
+        152..=160 => 1257,
+        _ => 1252,
+    };
+    let label = match code_page {
+        932 => "shift_jis".to_string(),
+        936 => "gbk".to_string(),
+        949 => "euc-kr".to_string(),
+        950 => "big5".to_string(),
+        437 | 850 => "ibm866".to_string(),
+        n => format!("windows-{n}"),
+    };
+    let encoding = if code_page == 437 || code_page == 850 {
+        // No DOS Latin code pages in the WHATWG set: their letters as 1252's.
+        encoding_rs::WINDOWS_1252
+    } else {
+        encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::WINDOWS_1252)
+    };
+    encoding.decode_without_bom_handling(data).0.into_owned()
 }

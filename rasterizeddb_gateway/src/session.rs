@@ -129,6 +129,16 @@ pub struct Login {
     /// G11: locked to this shard.
     pub pinned: Option<u32>,
     pub cancel: CancelTargets,
+    /// The route that pinned it, and the version it was read at: an edit
+    /// of that route ends the session once it is idle.
+    pub route: Option<(std::sync::Arc<crate::hooks::RouteWatch>, tokio::sync::watch::Receiver<u64>)>,
+    /// The firewall's changes and the client's address: a rule that no
+    /// longer admits it ends the session (firewall.rs).
+    #[cfg(feature = "firewall")]
+    pub firewall: Option<(tokio::sync::watch::Receiver<u64>, Option<std::net::IpAddr>)>,
+    /// The session's place in its database's count (limits.rs), and the
+    /// database's statement cap.
+    pub slot: crate::limits::SessionSlot,
 }
 
 /// Messages the gateway strips from a reply, in order.
@@ -210,7 +220,7 @@ pub struct Session {
     pub(crate) split_bulk_writes: bool,
     /// A COPY being split by shard (`copysplit`).
     pub(crate) copy_split: Option<crate::copysplit::Split>,
-    pub(crate) vs: HashMap<u32, VSession>,
+    pub(crate) vs: HashMap<u32, VSession, foldhash::fast::RandomState>,
     pub(crate) txn: Txn,
     /// Session-level `SET`s, as raw Query messages, replayed to every
     /// virtual session that opens later.
@@ -224,6 +234,8 @@ pub struct Session {
     /// After an error in a batch that ended in Flush: drop messages until
     /// Sync, then ReadyForQuery.
     pub(crate) discard_until_sync: bool,
+    /// Counted in the route's `in_transaction` (`RouteWatch`).
+    route_busy: bool,
     /// The channels this session listens on, once it has (B4.3).
     pub(crate) listener: Option<crate::notify::Listener>,
     /// Set by `decide_extended` when the batch's statement fans out: how it
@@ -242,12 +254,15 @@ pub struct Session {
     /// Bytes written to the client so far, and the first error's SQLSTATE
     /// in the statement being answered (taken only while observed).
     out_total: u64,
+    /// The meter a statement's shard calls count into, reused from one
+    /// statement to the next when nothing else still holds it.
+    meter: std::rc::Rc<crate::meter::Meter>,
     stmt_error: Option<String>,
     pub(crate) out: Vec<u8>,
 }
 
 /// What the gateway does with a simple query itself.
-enum Local {
+pub(crate) enum Local {
     ShowGateway,
     ShowRouteKey,
     ShowSetting(&'static str),
@@ -293,7 +308,7 @@ pub(crate) fn begins_with_word(text: &str, words: &[&str]) -> bool {
 const LOCAL_HEADS: &[&str] =
     &["show", "begin", "start", "commit", "end", "rollback", "abort", "discard", "reset", "listen", "unlisten", "set"];
 
-fn local_of(text: &str) -> Local {
+pub(crate) fn local_of(text: &str) -> Local {
     if !begins_with_word(text, LOCAL_HEADS) {
         return Local::Routed;
     }
@@ -378,7 +393,7 @@ impl Session {
             consistent_fanout: false,
             split_bulk_writes: false,
             copy_split: None,
-            vs: HashMap::new(),
+            vs: HashMap::default(),
             txn: Txn {
                 status: b'I',
                 shard: None,
@@ -395,6 +410,7 @@ impl Session {
             last_shard: None,
             copy_shard: None,
             discard_until_sync: false,
+            route_busy: false,
             listener: None,
             pending_fanout: None,
             pending_gather: None,
@@ -408,6 +424,7 @@ impl Session {
                 application: String::new(),
             },
             out_total: 0,
+            meter: std::rc::Rc::default(),
             stmt_error: None,
             out: Vec::with_capacity(8 << 10),
         }
@@ -430,6 +447,18 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// A statement's turn under its database's cap (limits.rs). Only work
+    /// that starts outside a transaction waits for one: a statement inside
+    /// an admitted transaction goes on, since refusing it would fail a
+    /// transaction the shard still holds open, and waiting could deadlock
+    /// on the locks that transaction holds.
+    async fn turn(&self) -> Result<Option<crate::limits::InFlight>, crate::limits::Refused> {
+        if self.txn.status != b'I' {
+            return Ok(None);
+        }
+        self.login.slot.limit().statement().await
     }
 
     pub(crate) fn error_ready(&mut self, sqlstate: &str, message: &str) {
@@ -459,12 +488,30 @@ impl Session {
         if let Some(o) = &observer {
             o.session_opened(&self.client);
         }
+        let watch = self.login.route.as_ref().map(|(w, _)| w.clone());
+        if let Some(w) = &watch {
+            w.opened();
+        }
         // However the loop ends, a failed write to the client included, the
         // shards' sessions are closed and the observer is told.
         let result = self.serve_loop(conn, reader, shutdown).await;
-        self.close_all().await;
-        if let Some(o) = &observer {
-            o.session_closed(&self.client);
+        if let Some(w) = &watch {
+            if self.route_busy {
+                w.transaction(false);
+                self.route_busy = false;
+            }
+            w.closed();
+        }
+        match &observer {
+            // The shards' sessions closed (or reset for the pool): this
+            // session's traffic, though no statement's.
+            Some(o) => {
+                let meter = std::rc::Rc::new(crate::meter::Meter::default());
+                crate::meter::scoped(meter.clone(), self.close_all()).await;
+                o.shard_traffic(&self.client.database, &meter.traffic(0));
+                o.session_closed(&self.client);
+            }
+            None => self.close_all().await,
         }
         result
     }
@@ -473,30 +520,78 @@ impl Session {
         &mut self,
         conn: &mut S,
         reader: &mut MsgReader,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> io::Result<()> {
         let mut batch: Vec<u8> = self.core.buffer();
         let observer = self.core.shared.hooks.observer.clone();
         // When the batch being collected began, for its latency.
         let mut batch_started: Option<std::time::Instant> = None;
+        // The route's version, outside `self`: the select below borrows it
+        // beside the session.
+        let route_rx = self.login.route.as_ref().map(|(_, rx)| rx.clone());
+        // This core wakes the session on its route's changes while it lives.
+        let _route_relay = self.login.route.as_ref().map(|(w, _)| self.core.watch_route(w));
+        self.core.ensure_relays(&shutdown);
+        let core = self.core.clone();
+        // The firewall's changes, likewise outside `self`.
+        #[cfg(feature = "firewall")]
+        let mut firewall = self.login.firewall.clone();
+        #[cfg(feature = "firewall")]
+        let fw_database = self.login.database.clone();
         let result = loop {
             reader.trim();
             let idle = self.txn.status == b'I' && batch.is_empty();
+            // Whether this session holds its route's data mid-transaction:
+            // what a route edit waits for. One comparison when unchanged.
+            if let Some((w, _)) = &self.login.route
+                && idle == self.route_busy
+            {
+                self.route_busy = !idle;
+                w.transaction(!idle);
+            }
             let listening = self.listener.is_some();
-            let next = tokio::select! {
-                // A notification while the session waits (B4.3).
-                note = async {
-                    match self.listener.as_mut() {
-                        Some(l) => l.rx.recv().await,
-                        None => std::future::pending().await,
-                    }
-                }, if idle && listening => {
-                    if let Some(note) = note {
-                        crate::notify::message(&mut self.out, &note);
-                        self.flush(conn).await?;
-                    }
-                    continue;
+            // What the session watches, checked here (each a load of a
+            // version nobody writes until a change), then waited for on this
+            // core's `wake` below. Nothing runs on this core between these
+            // checks and the wait's registration (no await between them), so
+            // a change cannot slip past.
+            if idle && shutdown.has_changed().unwrap_or(false) {
+                pg::error(&mut self.out, "FATAL", "57P01", "terminating connection: the gateway is shutting down");
+                let _ = self.flush(conn).await;
+                break Ok(());
+            }
+            // A firewall rule changed and no longer admits this client:
+            // ended at once, a transaction included (its shard sessions are
+            // closed, not pooled, so it rolls back).
+            #[cfg(feature = "firewall")]
+            if let Some((rx, ip)) = firewall.as_mut()
+                && rx.has_changed().unwrap_or(false)
+            {
+                rx.borrow_and_update();
+                if !crate::firewall::global().allows(&fw_database, *ip) {
+                    log::info!("firewall: closed a PostgreSQL session of database {:?} from {}: a rule changed", self.login.database, self.client.address);
+                    pg::error(&mut self.out, "FATAL", "28000", &format!("terminating connection: {}", firewall_refusal(&self.login.database)));
+                    let _ = self.flush(conn).await;
+                    break Ok(());
                 }
+            }
+            // The operator edited this session's route (and only an edit of
+            // it changes this): ended once idle, so it reconnects to wherever
+            // the route now says.
+            if idle && route_rx.as_ref().is_some_and(|rx| rx.has_changed().unwrap_or(false)) {
+                pg::error(
+                    &mut self.out,
+                    "FATAL",
+                    "57P01",
+                    &format!("terminating connection: the operator is editing database \"{}\"; reconnect", self.login.database),
+                );
+                let _ = self.flush(conn).await;
+                break Ok(());
+            }
+            // Biased, the client's next message first: one already read (the
+            // rest of a pipelined batch) is taken without polling the others.
+            let next = tokio::select! {
+                biased;
                 // A message of a batch goes straight into the batch: it is
                 // copied once, and nothing is allocated for it.
                 r = reader.next(conn) => r.map(|(t, m)| {
@@ -510,11 +605,21 @@ impl Session {
                         (t, m.len(), m.to_vec())
                     }
                 }),
-                _ = shutdown.changed(), if self.txn.status == b'I' && batch.is_empty() => {
-                    pg::error(&mut self.out, "FATAL", "57P01", "terminating connection: the gateway is shutting down");
-                    let _ = self.flush(conn).await;
-                    break Ok(());
+                // A notification while the session waits (B4.3).
+                note = async {
+                    match self.listener.as_mut() {
+                        Some(l) => l.rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if idle && listening => {
+                    if let Some(note) = note {
+                        crate::notify::message(&mut self.out, &note);
+                        self.flush(conn).await?;
+                    }
+                    continue;
                 }
+                // Something the session watches changed: checked above.
+                _ = core.wake.notified() => continue,
             };
             let (t, msg_len, msg) = match next {
                 Ok(v) => v,
@@ -537,6 +642,16 @@ impl Session {
             }
             let flow = match t {
                 b'Q' => {
+                    // The database's statement cap (limits.rs): held to the
+                    // statement's end, dropped on every way out.
+                    let _turn = match self.turn().await {
+                        Ok(t) => t,
+                        Err(refused) => {
+                            self.error_ready(crate::limits::Refused::SQLSTATE, &refused.message(&self.login.database));
+                            self.flush(conn).await?;
+                            continue;
+                        }
+                    };
                     self.core.counters.borrow_mut().statements += 1;
                     let r = match &observer {
                         None => {
@@ -547,7 +662,7 @@ impl Session {
                         Some(o) => {
                             let start = (std::time::Instant::now(), self.out_total);
                             self.stmt_error = None;
-                            let meter = std::rc::Rc::new(crate::meter::Meter::default());
+                            let meter = self.fresh_meter();
                             let r = crate::meter::scoped(meter.clone(), self.query(conn, &msg)).await;
                             self.flush(conn).await?;
                             o.statement(&self.client, &self.statement_stats(start, msg.len() as u64, &meter));
@@ -565,6 +680,25 @@ impl Session {
                     Outcome::Done { error: false }
                 }
                 b'S' | b'H' => {
+                    let _turn = match self.turn().await {
+                        Ok(t) => t,
+                        Err(refused) => {
+                            // The whole batch is refused, before any of it
+                            // ran: as an error in an extended batch, the
+                            // rest up to Sync is discarded.
+                            batch.clear();
+                            batch_started = None;
+                            let message = refused.message(&self.login.database);
+                            if t == b'S' {
+                                self.error_ready(crate::limits::Refused::SQLSTATE, &message);
+                            } else {
+                                pg::error(&mut self.out, "ERROR", crate::limits::Refused::SQLSTATE, &message);
+                                self.discard_until_sync = true;
+                            }
+                            self.flush(conn).await?;
+                            continue;
+                        }
+                    };
                     self.core.counters.borrow_mut().statements += 1;
                     let b = std::mem::take(&mut batch);
                     let r = match &observer {
@@ -576,7 +710,7 @@ impl Session {
                         Some(o) => {
                             let start = (batch_started.take().unwrap_or_else(std::time::Instant::now), self.out_total);
                             self.stmt_error = None;
-                            let meter = std::rc::Rc::new(crate::meter::Meter::default());
+                            let meter = self.fresh_meter();
                             let r = crate::meter::scoped(meter.clone(), self.extended(conn, &b, t == b'S')).await;
                             self.flush(conn).await?;
                             o.statement(&self.client, &self.statement_stats(start, b.len() as u64, &meter));
@@ -588,7 +722,16 @@ impl Session {
                     r?
                 }
                 b'd' | b'c' | b'f' => {
-                    let r = self.copy_data(conn, t, &msg).await;
+                    // COPY data: the COPY statement's, after its Query.
+                    let r = match &observer {
+                        None => self.copy_data(conn, t, &msg).await,
+                        Some(o) => {
+                            let meter = std::rc::Rc::new(crate::meter::Meter::default());
+                            let r = crate::meter::scoped(meter.clone(), self.copy_data(conn, t, &msg)).await;
+                            o.shard_traffic(&self.client.database, &meter.traffic(0));
+                            r
+                        }
+                    };
                     self.flush(conn).await?;
                     r?
                 }
@@ -623,6 +766,16 @@ impl Session {
         result
     }
 
+    /// A zeroed meter for the next statement: the session's own, unless a
+    /// task the last statement started still holds it (then a new one).
+    fn fresh_meter(&mut self) -> std::rc::Rc<crate::meter::Meter> {
+        match std::rc::Rc::get_mut(&mut self.meter) {
+            Some(m) => *m = crate::meter::Meter::default(),
+            None => self.meter = std::rc::Rc::default(),
+        }
+        self.meter.clone()
+    }
+
     /// One observed statement's measures: from `start` (when it began, and
     /// the bytes written to the client by then), `bytes_in` read, `meter`.
     fn statement_stats(&self, start: (std::time::Instant, u64), bytes_in: u64, meter: &crate::meter::Meter) -> crate::hooks::StatementStats {
@@ -646,7 +799,11 @@ impl Session {
     /// outside a transaction is reset and kept for the next client instead;
     /// the shard refuses the reset of one that is not, and it is closed.
     pub(crate) async fn close_all(&mut self) {
+        // A session whose route was edited is not pooled: its database may
+        // be about to move or go.
+        let route_kept = self.login.route.as_ref().is_none_or(|(_, rx)| !rx.has_changed().unwrap_or(true));
         let pool = self.core.shared.cfg.session_pool > 0
+            && route_kept
             && self.txn.status == b'I'
             && self.copy_shard.is_none()
             && self.copy_split.is_none();
@@ -656,7 +813,7 @@ impl Session {
             if pool
                 && vs.connection == link.connection.get()
                 && matches!(link.call(&self.core, &Request::ResetSession { session: vs.id }.encode()).await, Ok(Response::Done))
-                && self.core.keep_idle(self.session_key(shard), vs.id, vs.connection, vs.backend_key)
+                && self.core.keep_idle(self.session_key(shard), vs.id, vs.connection, vs.backend_key, self.login.route.clone())
             {
                 continue;
             }
@@ -682,8 +839,10 @@ impl Session {
             self.error_ready("08P01", "malformed Query message");
             return Ok(Outcome::Done { error: true });
         };
-        // A statement an observer answers itself (`SHOW CLIENT STATS`).
-        if let Some(o) = self.core.shared.hooks.observer.clone() {
+        // A statement an observer answers itself (`SHOW CLIENT STATS`): the
+        // operator's, never a session locked to its shard (a customer's,
+        // whatever its role is called).
+        if let Some(o) = self.core.shared.hooks.observer.clone().filter(|_| self.login.pinned.is_none()) {
             let client = self.client.clone();
             if let Some(answer) = o.answer(&client, text) {
                 match answer.await {
@@ -723,6 +882,10 @@ impl Session {
             return Ok(outcome);
         }
         match local_of(text) {
+            Local::ShowGateway if self.login.pinned.is_some() => {
+                self.error_ready("42501", "SHOW GATEWAY is the operator's: this role is locked to its shard");
+                return Ok(Outcome::Done { error: true });
+            }
             Local::ShowGateway => {
                 let rows = crate::admin::show_gateway(&self.core.shared);
                 pg::row_description(&mut self.out, &["name", "value"]);
@@ -2125,6 +2288,13 @@ impl Session {
 }
 
 /// One simple Query message per `(shard, sql)`.
+fn firewall_refusal(database: &str) -> String {
+    #[cfg(feature = "firewall")]
+    return crate::firewall::refusal(database);
+    #[cfg(not(feature = "firewall"))]
+    format!("no access to database \"{database}\"")
+}
+
 fn query_each(work: &[(u32, String)]) -> Vec<(u32, Vec<u8>)> {
     work.iter()
         .map(|(s, sql)| {

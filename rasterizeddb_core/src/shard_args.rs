@@ -69,6 +69,47 @@ pub struct ShardArgs {
     #[arg(long = "raft-peer", value_name = "ID=ADDR")]
     pub raft_peer: Vec<String>,
 
+    /// What the Raft group is for: `leader` (a shard's group: only the
+    /// leader serves; the default) or `certified` (multi-primary: every
+    /// member takes writes, and overlapping concurrent ones fail with 40001;
+    /// docs/certified-replication.md). `certified` needs no `--role shard`.
+    #[arg(long = "raft-mode", value_name = "leader|certified", default_value = "leader")]
+    pub raft_mode: String,
+
+    /// Certified mode: how many classes sequences are cut into, one per node
+    /// at most (each node hands out every `N`th value). At least the number
+    /// of members, and fixed for the life of the cluster.
+    #[arg(long = "raft-seq-stride", value_name = "N", default_value_t = 16)]
+    pub raft_seq_stride: u64,
+
+    /// Whether the Raft log is synced before this node acknowledges an entry
+    /// (default on). Off is faster on a slow disk; an acknowledged commit is
+    /// then lost only if a majority of the nodes lose power at once.
+    #[arg(long = "raft-fsync", value_name = "on|off", default_value = "on")]
+    pub raft_fsync: String,
+
+    /// Raft log entries kept behind a compaction point; the log is cut once
+    /// it holds twice this many. A follower further behind than what is
+    /// kept catches up from a snapshot of the leader's data, fetched over
+    /// the group's link. 0 never cuts the log (it then grows for ever, and
+    /// a new or rebuilt member replays it from the start).
+    #[arg(long = "raft-log-keep", value_name = "N", default_value_t = 50_000)]
+    pub raft_log_keep: u64,
+
+    /// A member of the group that votes and keeps the log but holds no data
+    /// (this replica's id or a peer's); repeatable. It breaks the tie between
+    /// two data nodes in a third place: it leads only to bring a data node
+    /// up to date and hands over, and serves no sessions. Every member must
+    /// be given the same list. Data nodes must stay a majority.
+    #[arg(long = "raft-witness", value_name = "ID")]
+    pub raft_witness: Vec<u64>,
+
+    /// The data member that leads whenever it is up and caught up: a leader
+    /// elsewhere hands leadership back to it after it recovers (the primary
+    /// of a primary + standby pair). Every member must be given the same.
+    #[arg(long = "raft-preferred-leader", value_name = "ID")]
+    pub raft_preferred_leader: Option<u64>,
+
     /// A gateway certificate's SHA-256 fingerprint; repeatable.
     #[arg(long = "gateway-pin", value_name = "SHA256")]
     pub gateway_pin: Vec<String>,
@@ -165,8 +206,20 @@ impl ShardArgs {
         if id == 0 {
             return Err("--raft-id must not be 0".to_string());
         }
-        if self.role.as_deref() != Some("shard") {
-            return Err("--raft-id needs --role shard".to_string());
+        let certified = match self.raft_mode.as_str() {
+            "leader" => false,
+            "certified" => true,
+            other => return Err(format!("--raft-mode {other}: write leader or certified")),
+        };
+        if !certified && self.role.as_deref() != Some("shard") {
+            return Err("--raft-id needs --role shard (or --raft-mode certified)".to_string());
+        }
+        if certified && (self.raft_seq_stride as usize) < self.raft_peer.len() + 1 {
+            return Err(format!(
+                "--raft-seq-stride {} is smaller than the {} members: two would share sequence values",
+                self.raft_seq_stride,
+                self.raft_peer.len() + 1
+            ));
         }
         let listen = self.raft_listen.as_deref().ok_or("--raft-id needs --raft-listen")?;
         let (addr, port) = listen
@@ -192,6 +245,36 @@ impl ShardArgs {
                 ca: self.peer_ca.clone().or_else(|| self.gateway_ca.clone()).ok_or("--raft-id needs --peer-ca")?,
             },
         )))
+    }
+
+    /// Who may keep the group's leadership: `--raft-witness` and
+    /// `--raft-preferred-leader`, checked against the members.
+    #[cfg(feature = "sharding_raft")]
+    pub fn raft_leadership(&self, id: u64, peers: &[u64]) -> Result<rasterizeddb_core::core::shard::raft_group::Leadership, String> {
+        let members: Vec<u64> = std::iter::once(id).chain(peers.iter().copied()).collect();
+        let mut witnesses = self.raft_witness.clone();
+        witnesses.sort_unstable();
+        witnesses.dedup();
+        if let Some(w) = witnesses.iter().find(|w| !members.contains(w)) {
+            return Err(format!("--raft-witness {w}: not a member of the group (this replica or a --raft-peer)"));
+        }
+        if witnesses.len() * 2 >= members.len() {
+            return Err(format!(
+                "--raft-witness: {} of {} members hold no data; data members must be a majority, or a commit \
+                 could be on one data node only",
+                witnesses.len(),
+                members.len()
+            ));
+        }
+        if let Some(p) = self.raft_preferred_leader {
+            if !members.contains(&p) {
+                return Err(format!("--raft-preferred-leader {p}: not a member of the group"));
+            }
+            if witnesses.contains(&p) {
+                return Err(format!("--raft-preferred-leader {p}: a witness holds no data and cannot lead"));
+            }
+        }
+        Ok(rasterizeddb_core::core::shard::raft_group::Leadership { witnesses, preferred: self.raft_preferred_leader })
     }
 
     /// Without the feature: any shard flag is refused.

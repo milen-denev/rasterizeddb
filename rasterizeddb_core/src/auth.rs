@@ -845,6 +845,18 @@ pub async fn trust_login(
         }
         return Ok(role.is_superuser);
     }
+    // The operator's bootstrap role is never let into a customer-controlled
+    // database it is not a role of (docs/customer-keys.md §3).
+    #[cfg(feature = "tde")]
+    let customer = database
+        .storage
+        .root()
+        .is_some_and(|dir| crate::core::tde::is_customer_controlled_dir(std::path::Path::new(dir)));
+    #[cfg(not(feature = "tde"))]
+    let customer = false;
+    if customer {
+        return Err(format!("role \"{user}\" does not exist"));
+    }
     if all_roles(database).await.is_empty() {
         return Ok(true);
     }
@@ -854,12 +866,41 @@ pub async fn trust_login(
     Err(format!("role \"{user}\" does not exist"))
 }
 
+/// Takes `names` out of `database` (the operator's roles, when it becomes
+/// customer-controlled): each dropped as `DROP ROLE IF EXISTS` would, its
+/// privileges with it. A name it does not hold is skipped.
+pub async fn remove_roles(
+    database: &rclite::Arc<crate::core::database::Database>,
+    names: &[&str],
+    method: AuthMethod,
+) -> Result<(), String> {
+    for name in names {
+        if lookup_role(database, name).await.is_none() {
+            continue;
+        }
+        execute_role_statement(database, RoleStatement::Drop { name: name.to_string(), if_exists: true }, method).await?;
+    }
+    Ok(())
+}
+
 /// Gives `database`'s relations without an owner its owner
 /// (`privileges::assign_owners`). The rows are keyed by relation, grantee and
 /// privilege, so two nodes that each run this write the same rows. A failure
 /// is logged, not a reason not to start: the relations stay unowned, which
 /// refuses every role but a superuser (fails closed).
 pub async fn prepare_owners(database: &rclite::Arc<crate::core::database::Database>, bootstrap_user: &str) {
+    // Certified replication: every node derives these rows for itself, as
+    // statement replication's peers converge on them; proposed, each node's
+    // copy would conflict with the others'.
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::certified::enabled() && !crate::core::shard::certified::is_uncaptured() {
+        let database = database.clone();
+        let bootstrap_user = bootstrap_user.to_string();
+        return Box::pin(crate::core::shard::certified::uncaptured(async move {
+            prepare_owners(&database, &bootstrap_user).await
+        }))
+        .await;
+    }
     let owner = database_owner(database, bootstrap_user).await;
     if let Err(e) = crate::core::rql::privileges::assign_owners(database, &owner).await {
         log::warn!(
@@ -1032,6 +1073,7 @@ pub async fn copy_roles(
 
     run(to.clone(), ROLE_TABLE_DDL.to_string()).await?;
 
+    let mut copied: Vec<String> = Vec::new();
     for row in &rows {
         let text = |index: usize| -> Option<String> {
             let column = row.columns.get(index)?;
@@ -1068,6 +1110,22 @@ pub async fn copy_roles(
             ),
         )
         .await?;
+        copied.push(name);
+    }
+
+    // Each copied role comes across as the role it is: its attributes
+    // (CREATEDB, CREATEROLE, CONNECTION LIMIT, VALID UNTIL, BYPASSRLS) are
+    // ACL rows beside `rdb_roles`, and went missing with only the row
+    // copied, so an OWNER made CREATEROLE could not manage its own
+    // database's roles. Nothing else of the ACL is copied: grants on the
+    // source's objects mean nothing in the new database.
+    let attrs: Vec<_> = crate::core::rql::privileges::load(from, None)
+        .await?
+        .into_iter()
+        .filter(|r| r.relation == ROLE_ATTR_RELATION && copied.iter().any(|c| *c == r.grantee))
+        .collect();
+    for r in attrs {
+        crate::core::rql::privileges::set_role_attr(to, &r.grantee, &r.privilege, Some(r.grantor), None).await?;
     }
 
     Ok(())

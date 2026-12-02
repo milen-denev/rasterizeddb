@@ -88,6 +88,7 @@ pub fn sync_all(location: &str) -> std::io::Result<()> {
     for (_, path) in wal.registered_files() {
         match std::fs::File::options().read(true).write(true).open(&path) {
             Ok(f) => {
+                let _synced = crate::core::sync_audit::note("file.data", &path);
                 if let Err(e) = f.sync_data() {
                     first_error.get_or_insert(e);
                 }

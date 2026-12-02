@@ -234,6 +234,18 @@ pub fn companion_name(column: &str, strength: Strength) -> Option<String> {
 }
 
 /// Whether `name` is a collation companion.
+/// An explicit by-the-bytes collation the SQL Server front end writes for
+/// `COLLATE …_CS_AS` / `_BIN2` in a condition (`collate_rewrite`): kept past
+/// `sql_scan::catalog_syntax`, which drops `"C"` as the default order.
+pub const BINARY_NAME: &str = "rdb_binary";
+
+/// A case- and accent-sensitive dictionary collation (SQL Server's
+/// `…_CS_AS`, MySQL's `…_as_cs`): equal exactly when the bytes are, so a
+/// condition's `=` / `<>` / `IN` compares them; but ordered alphabetically
+/// first and by case after (`a < A < b`), which nothing here sorts by, so a
+/// range, an ordering or a grouping under it is refused.
+pub const CASE_SENSITIVE_NAME: &str = "rdb_cs";
+
 pub fn is_companion(name: &str) -> bool {
     starts_with_ignore_case(name, CI_PREFIX) || starts_with_ignore_case(name, CIA_PREFIX) || starts_with_ignore_case(name, GUID_PREFIX)
 }
@@ -772,6 +784,7 @@ pub fn plan_single(
             .and_then(|f| companion(&f.name, fields).map(|(c, _)| c.name.clone()))
     };
     let mut out = Vec::with_capacity(order_terms.len());
+    let mut deferred = Vec::new();
     for term in order_terms {
         if let Some(key) = guid(&term.token).filter(|_| !distinct && !grouped) {
             out.push(crate::core::rql::order_by::SortTerm {
@@ -801,8 +814,14 @@ pub fn plan_single(
             descending: term.descending,
             nulls_first: term.nulls_first,
         });
-        out.push(term);
+        // The value itself only after every term written: values that
+        // compare equal are ties the next term breaks (`ORDER BY name, id`:
+        // 'a' and 'A' by their ids, as SQL Server and MySQL order them, and
+        // as a keyset continuation `name = ? AND id > ?` reads them). It
+        // came right after its key, and the next term never decided.
+        deferred.push(term);
     }
+    out.extend(deferred);
     Ok(out)
 }
 
@@ -1265,6 +1284,17 @@ pub fn add_column_statements(sql: &str) -> Option<Result<Vec<String>, String>> {
 /// their companions: a UNIQUE keys them, a foreign key pairs the child's
 /// with the parent's (which must have the same collation). `None` when it
 /// names no such column.
+/// The column a key column stands for: a companion's base column, else the
+/// column itself. A foreign key over case-insensitive columns is kept on
+/// their companions, and its SET NULL / SET DEFAULT action writes the base
+/// column (the companion is derived from it on write).
+pub fn base_of_key(column: &str) -> String {
+    match companion_of(column.trim_matches('"')) {
+        Some((base, _)) => base.to_string(),
+        None => column.to_string(),
+    }
+}
+
 pub fn constraint_on_keys(
     description: &str,
     fields: &[SchemaField],
@@ -1301,8 +1331,12 @@ pub fn constraint_on_keys(
         };
         let mut parent = names(parent_span);
         let tail = &upper[parent_span.1..];
-        if tail.contains("SET NULL") || tail.contains("SET DEFAULT") || find("UPDATE", parent_span.1).is_some_and(|u| upper[u..].trim_start_matches("UPDATE").trim_start().starts_with("CASCADE")) {
-            return Err("ON DELETE/UPDATE SET NULL, SET DEFAULT or ON UPDATE CASCADE on a foreign key over a column with a case-insensitive collation is not supported yet".to_string());
+        // SET NULL / SET DEFAULT write the column itself, its companion
+        // following (`collation::base_of_key`). ON UPDATE CASCADE would copy
+        // the parent's key, folded, not its value: refused.
+        let _ = tail;
+        if find("UPDATE", parent_span.1).is_some_and(|u| upper[u..].trim_start_matches("UPDATE").trim_start().starts_with("CASCADE")) {
+            return Err("ON UPDATE CASCADE on a foreign key over a column with a case-insensitive collation is not supported yet".to_string());
         }
         for (k, c) in child.iter_mut().enumerate() {
             let strength = of(c, fields);
@@ -1343,6 +1377,97 @@ pub fn constraint_on_keys(
         return Ok(Some(format!("{}{}{}", &description[..span.0], render(&cols), &description[span.1..])));
     }
     Ok(None)
+}
+
+/// `FOREIGN KEY (…) REFERENCES p` with no referenced column list, with p's
+/// primary key columns written in (`primary_of`). `None` when the clause is
+/// no such foreign key or p has no primary key.
+pub fn with_referenced_primary_key(description: &str, primary_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+    let upper = description.to_ascii_uppercase();
+    let fk = crate::core::rql::join::find_keyword(&upper, "FOREIGN", 0)?;
+    let refs = crate::core::rql::join::find_keyword(&upper, "REFERENCES", fk)?;
+    let start = refs + "REFERENCES".len();
+    let after = &description[start..];
+    let lead = after.len() - after.trim_start().len();
+    // A name, qualified or quoted (`p`, `s.p`, `"P"`, `[s].[p]` as the TDS
+    // front end leaves it unbracketed).
+    let name_len = {
+        let b = after.trim_start().as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'"' => {
+                    let close = b[i + 1..].iter().position(|&c| c == b'"').map(|p| i + 1 + p);
+                    match close {
+                        Some(c) => i = c + 1,
+                        None => break,
+                    }
+                }
+                c if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c == b'.' || c >= 0x80 => i += 1,
+                _ => break,
+            }
+        }
+        i
+    };
+    if name_len == 0 {
+        return None;
+    }
+    let name_end = start + lead + name_len;
+    if description[name_end..].trim_start().starts_with('(') {
+        return None;
+    }
+    let parent = crate::core::sql_scan::bare_name(&description[start + lead..name_end]);
+    let columns = primary_of(&parent)?;
+    if columns.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} ({}){}",
+        &description[..name_end],
+        columns.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", "),
+        &description[name_end..]
+    ))
+}
+
+/// For an added `[CONSTRAINT n] PRIMARY KEY (…)` naming a column with a
+/// nondeterministic collation: the `CONSTRAINT <table>_<cols>_ci_key UNIQUE
+/// (…)` over the companions that gives it the collation's uniqueness, as
+/// [`declared`]'s CREATE TABLE path adds. `None` for any other clause.
+pub fn primary_key_companion_unique(table: &str, description: &str, fields: &[SchemaField]) -> Option<String> {
+    let upper = description.to_ascii_uppercase();
+    let find = |kw: &str| crate::core::rql::join::find_keyword(&upper, kw, 0);
+    let p = find("PRIMARY")?;
+    if find("FOREIGN").is_some() || find("USING").is_some() {
+        return None;
+    }
+    let open = p + description[p..].find('(')?;
+    let close = crate::core::rql::expr::matching_paren(description, open)?;
+    let columns: Vec<String> = crate::core::sql_scan::split_top_level(&description[open + 1..close], b',')
+        .iter()
+        .map(|c| crate::core::sql_scan::bare_name(c.split_whitespace().next().unwrap_or("")))
+        .collect();
+    let mut any = false;
+    let keyed: Vec<String> = columns
+        .iter()
+        .map(|c| {
+            let strength = of(c, fields);
+            if strength.is_binary() {
+                c.clone()
+            } else {
+                any = true;
+                companion_name(c, strength).expect("nondeterministic")
+            }
+        })
+        .collect();
+    if !any {
+        return None;
+    }
+    let name = crate::core::rql::unique_key::name_with_label(&format!("{}_{}", table, columns.join("_")), "_ci_key");
+    Some(format!(
+        "CONSTRAINT {} UNIQUE ({})",
+        ident(&name),
+        keyed.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ")
+    ))
 }
 
 /// Each output column's nondeterministic collation in a set operation

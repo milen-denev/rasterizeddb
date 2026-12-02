@@ -1004,7 +1004,7 @@ fn literal_tokens(clause: &str) -> Option<Vec<(usize, usize)>> {
                 // literal seen twice: a statement with no template.
                 let null_test = clause[..start].trim_end().strip_suffix('=').is_some_and(|before| {
                     let before = before.trim_end();
-                    let from = before.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(0, |p| p + 1);
+                    let from = before.char_indices().rev().find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_')).map_or(0, |(p, c)| p + c.len_utf8());
                     let name = &before[from..];
                     name.len() > crate::core::rql::nullable::NULL_FLAG_PREFIX.len()
                         && name

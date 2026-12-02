@@ -1,0 +1,71 @@
+# The key service (rasterizeddb_kms). Written by install.sh kms; restart
+# rdb-kms after an edit. Format: one `name value` per line.
+
+# The key store: the local enterprise server, on its unix socket.
+store unix:/run/rdb-kms-store/rdb.sock
+
+# The root of trust: the store vault's KEY PROVIDER. Used when the vault is
+# first made; to move to another root later, run
+#   rasterizeddb_kms admin root-rotate '<uri>'
+# and write the new URI here too.
+root_key @ROOT_KEY@
+
+# The service's own master key, opened by this process (never by the store):
+# it seals every key version and the CA's key before they reach the store, and
+# signs the metadata, each audit row and the lease. To move it later:
+#   rasterizeddb_kms admin master-rotate '<uri>'
+# and write the new URI here too.
+master_key @MASTER_KEY@
+
+# Disaster recovery: the master key and each key version are also wrapped to
+# this public key; its private half is kept offline (escrow-keygen, recover).
+@ESCROW@
+
+# The network listener: IPv6 first; add an IPv4 line if callers need it.
+@LISTEN@
+path /v1
+
+# TLS 1.3. The service's own CA issues its certificate for these names;
+# tls_cert/tls_key name a public CA's instead (reread every minute).
+@SERVER_NAMES@
+@TLS_FILES@
+
+admin_socket /run/rdb-kms/admin.sock
+admin_group rdb-kms-admin
+state_dir /var/lib/rdb-kms
+
+max_connections 256
+max_body 65536
+header_timeout_ms 5000
+io_timeout_ms 10000
+rate_per_sec 100
+rate_burst 200
+destroy_min_days 7
+audit_retention_days 2562
+client_cert_days 365
+token_days 90
+
+# Callers: a client certificate always (a bearer token is a second factor).
+require_client_cert yes
+
+# The host: all memory locked or no start; the rest as the host allows.
+memory_lock required
+require_secretmem no
+require_kernel_lockdown no
+require_confidential_vm no
+
+# Dual control: grants, certificates, tokens, enabling, destroying, moving the
+# root or master key wait for this many administrators (distinct users).
+admin_quorum @QUORUM@
+pending_hours 24
+
+# A new key version is used only once BACKUP WAL put it off this host
+# (local: the store has no backup).
+key_durability @DURABILITY@
+
+# One node serves (it holds the lease); a standby waits for admin promote.
+role @ROLE@
+node_name @NODE@
+lease_secs 30
+max_connections_per_ip 32
+hsm_rotate_days 30

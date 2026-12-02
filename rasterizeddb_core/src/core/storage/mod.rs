@@ -1107,8 +1107,7 @@ impl StorageManager {
         // The bytes, then the directory entry. Renaming over a file whose
         // contents are still only in the page cache would survive a crash as an
         // empty configuration.
-        let _ = crate::core::sync_path::sync_file(&temp_path);
-        if let Err(e) = std::fs::rename(&temp_path, &final_path) {
+        if let Err(e) = crate::core::sync_path::replace_durably("storage.pool_config", &temp_path, &final_path) {
             error!(
                 "could not replace {}: {}. The placements this database is running with are \
                  newer than the ones on disk; tables outside its own directory may be \
@@ -1119,7 +1118,6 @@ impl StorageManager {
             let _ = std::fs::remove_file(&temp_path);
             return;
         }
-        let _ = crate::core::wal::sync_parent_dir(&final_path);
     }
 
     fn render(&self) -> String {
@@ -1231,9 +1229,7 @@ pub fn drop_kv_placements(written_in: &Path, tables: &[String]) -> io::Result<()
     // Through a temporary file and a rename, for the reason `persist` gives.
     let temp = written_in.join(format!("{}.tmp", POOL_FILE));
     std::fs::write(&temp, out.as_bytes())?;
-    let _ = crate::core::sync_path::sync_file(&temp);
-    std::fs::rename(&temp, &path)?;
-    let _ = crate::core::wal::sync_parent_dir(&path);
+    crate::core::sync_path::replace_durably("storage.pool_config", &temp, &path)?;
     Ok(())
 }
 
@@ -1346,6 +1342,15 @@ pub fn repoint_restored_pool(
                 let to = map(to).unwrap_or_else(|| normalize(to));
                 alias(normalize(from), to);
             }
+            // A table on `memory:` is in no directory: its placement is true
+            // wherever the copy lands, and its definition file came with the
+            // database directory's, so the copy has the table, empty. Dropped
+            // with the other disks' tables, it was a catalogue row resolved to
+            // the directory, where it has no files: unreadable at every open.
+            ["table", at, _] if matches!(TableBackend::parse(at), TableBackend::Memory) => {
+                out.push_str(line);
+                out.push('\n');
+            }
             ["table", at, table] => match map(at) {
                 Some(restored) => out.push_str(&format!("table\t{restored}\t{table}\n")),
                 None => dropped.push((*table).to_string()),
@@ -1363,9 +1368,7 @@ pub fn repoint_restored_pool(
     // Through a temporary file and a rename, for the reason `persist` gives.
     let temp = written_in.join(format!("{}.tmp", POOL_FILE));
     std::fs::write(&temp, out.as_bytes())?;
-    let _ = crate::core::sync_path::sync_file(&temp);
-    std::fs::rename(&temp, &path)?;
-    let _ = crate::core::wal::sync_parent_dir(&path);
+    crate::core::sync_path::replace_durably("storage.pool_config", &temp, &path)?;
 
     dropped.sort();
     dropped.dedup();
@@ -1566,6 +1569,45 @@ fn warn_if_written_elsewhere(text: &str, root: &str, path: &Path) {
 /// which has no `Database` and must not trigger [`StorageManager::open`]'s
 /// side effects. A file that cannot be parsed is an error rather than "no
 /// locations": the caller is deciding what a backup leaves out.
+/// The tables of the pool file in `db_dir` placed anywhere but the directory
+/// the file names as its own (its first `location`): `(table, where)`, a
+/// directory or a key/value store's spec. Read from the file, as
+/// [`data_locations`] is, for a copy no `Database` has opened.
+pub fn tables_placed_outside(db_dir: &Path) -> io::Result<Vec<(String, String)>> {
+    let path = db_dir.join(POOL_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let own = first_location(&text).unwrap_or_else(|| normalize(&db_dir.to_string_lossy()));
+    let mut state = PoolState {
+        policy: PlacementPolicy::Primary,
+        min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+        locations: Vec::new(),
+        placements: HashMap::new(),
+        aliases: Vec::new(),
+    };
+    parse_into(&text, &own, &mut state).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("{} cannot be parsed ({e})", path.display()))
+    })?;
+    let mut out: Vec<(String, String)> = state
+        .placements
+        .iter()
+        .filter_map(|(table, spec)| {
+            let backend = TableBackend::parse(spec);
+            match backend.directory() {
+                Some(dir) if normalize(dir) == own => None,
+                Some(dir) => Some((table.clone(), dir.to_string())),
+                None if matches!(backend, TableBackend::Memory) => None,
+                None => Some((table.clone(), backend.as_spec())),
+            }
+        })
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
 pub fn data_locations(db_dir: &Path) -> io::Result<Vec<String>> {
     let path = db_dir.join(POOL_FILE);
     let text = match std::fs::read_to_string(&path) {

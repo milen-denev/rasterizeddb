@@ -181,7 +181,6 @@ const REFUSED_CANONICAL: &[(DbType, &str)] = &[
     (DbType::F32, "0000000000000000"),
     (DbType::INTERVAL, "00000000000000000000000000000000"),
     (DbType::TIMETZ, "000000000000000000000000"),
-    (DbType::BYTEA, "00"),
 ];
 
 /// The document every [`PATHS`] row reads.
@@ -254,8 +253,17 @@ pub(crate) const COMPOSITE: &[Composite] = &[
 
 /// Key coverage added since the frozen set: checked, not pinned (see the
 /// module doc). Folded into the next frozen set when the version is raised.
-pub(crate) const ORDERED_ADDED: &[(DbType, &str, bool, &str)] = &[];
-pub(crate) const CANONICAL_ADDED: &[(DbType, &str, &str)] = &[];
+/// `BYTEA`, keyed by its bytes as `STRING` is (both ordered by them).
+pub(crate) const ORDERED_ADDED: &[(DbType, &str, bool, &str)] = &[
+    (DbType::BYTEA, "0102", true, "0102"),
+    (DbType::BYTEA, "610062", false, "6100ff620000"),
+    (DbType::BYTEA, "", false, "0000"),
+    (DbType::BYTEA, "ff00", false, "ff00ff0000"),
+];
+pub(crate) const CANONICAL_ADDED: &[(DbType, &str, &str)] = &[
+    (DbType::BYTEA, "0102", "020000000102"),
+    (DbType::BYTEA, "", "00000000"),
+];
 pub(crate) const JSONB_CANONICAL_ADDED: &[(&str, &str)] = &[];
 pub(crate) const COMPOSITE_ADDED: &[Composite] = &[];
 /// Path coverage added since the frozen set: `(document, path expression,

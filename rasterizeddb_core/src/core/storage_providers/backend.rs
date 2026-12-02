@@ -56,6 +56,29 @@ impl DbStorageProvider {
         Self::Memory(MemoryStorageProvider::new(name))
     }
 
+    /// The family of `table`, placed on `memory:` in the database at `dir`:
+    /// rows in this process, the definition also in a file there
+    /// ([`MemoryStorageProvider::new_defined`]). `load` reads that file,
+    /// for a table that exists; without it the file is removed, for a table
+    /// arriving on `memory:` now.
+    pub fn new_memory_defined(name: &str, table: &str, dir: &std::path::Path, load: bool) -> Self {
+        Self::Memory(MemoryStorageProvider::new_defined(name, table, dir, load))
+    }
+
+    /// Whether this is the family of a `memory:` table that keeps its
+    /// definition on disk and holds none for `table`: the catalogue names a
+    /// table whose definition was never kept (it was created before
+    /// definitions were) or was lost. Not when the file is there and could
+    /// not be read (a permission, an I/O error): that table is left as it is.
+    pub(crate) fn memory_definition_missing(&self, table: &str) -> bool {
+        match self {
+            Self::Memory(p) => {
+                p.definition_was_read() && p.stored_len(&format!("{table}_schema.db")).unwrap_or(0) == 0
+            }
+            _ => false,
+        }
+    }
+
     /// Opens `name` in an already-configured key/value family.
     ///
     /// The family is what carries the backing store, the chunk geometry and the
@@ -378,6 +401,18 @@ impl StorageIO for DbStorageProvider {
         }
     }
 
+    async fn truncate_logged(&self, len: u64) -> super::traits::IOResult<()> {
+        match self {
+            Self::File(p) => p.truncate_logged(len).await,
+            // No log to write the cut to.
+            Self::Memory(p) => p.truncate(len).await,
+            #[cfg(feature = "kv_storage")]
+            Self::KeyValue(p) => p.truncate(len).await,
+            #[cfg(feature = "storage_pools")]
+            Self::Mirror(p) => p.truncate_logged(len).await,
+        }
+    }
+
     async fn truncate(&self, len: u64) -> super::traits::IOResult<()> {
         match self {
             Self::File(p) => p.truncate(len).await,
@@ -490,6 +525,13 @@ impl StorageIO for DbStorageProvider {
             Self::KeyValue(p) => p.drop_io(),
             #[cfg(feature = "storage_pools")]
             Self::Mirror(p) => p.drop_io(),
+        }
+    }
+
+    fn hold_definition(&self) -> Option<super::memory::DefinitionHold> {
+        match self {
+            Self::Memory(p) => p.hold_definition(),
+            _ => None,
         }
     }
 

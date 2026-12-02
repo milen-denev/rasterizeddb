@@ -190,6 +190,11 @@ jobs:
         if: matrix.edition == 'enterprise'
         run: cargo build --locked --release --target ${{ matrix.p.target }} -p rasterizeddb_enterprise --bin rdb-ledger-verify
 
+      # The key service (kms+https://), for the enterprise archive. Unix-only.
+      - name: Build rasterizeddb_kms (release profile)
+        if: matrix.edition == 'enterprise' && runner.os != 'Windows'
+        run: cargo build --locked --release --target ${{ matrix.p.target }} -p rasterizeddb_kms --bin rasterizeddb_kms
+
       - name: Package
         id: package
         shell: bash
@@ -215,6 +220,7 @@ jobs:
             cp "$rel/rasterizeddb_core_enterprise$ext" "dist/$server/rasterizeddb-enterprise$ext"
             cp "$rel/rasterizeddb_gateway_enterprise$ext" "dist/$server/rasterizeddb-gateway-enterprise$ext"
             cp "$rel/rdb-ledger-verify$ext" "dist/$server/rdb-ledger-verify$ext"
+            [ "${{ runner.os }}" = Windows ] || cp "$rel/rasterizeddb_kms" "dist/$server/rasterizeddb-kms"
             cp README.md LICENSE-POLYFORM-SB "dist/$server/"
             cp branding/rasterizeddb.svg "dist/$server/rasterizeddb.svg"
             cd dist
@@ -527,7 +533,7 @@ jobs:
 
             **The gateway** (`rasterizeddb-gateway-*`), which routes clients across shards, on the same six platforms.
 
-            **Enterprise edition** (`rasterizeddb-enterprise-*`), under `LICENSE-POLYFORM-SB`: the enterprise server (`rasterizeddb-enterprise`) and gateway (`rasterizeddb-gateway-enterprise`) in one archive per platform, with every feature: tenant isolation, segregation policies, per-user routing and client statistics, ledger tables (VERIFY LEDGER, legal holds, versioned tables, S3 anchors), secret vaults and encrypted columns (file, PKCS#11 and ML-KEM key providers), on top of everything in the GPL server. The archive also holds `rdb-ledger-verify`, which checks a ledger's chain offline. `rdb-studio-enterprise-*` is Studio with its LEDGER page, under the same licence.
+            **Enterprise edition** (`rasterizeddb-enterprise-*`), under `LICENSE-POLYFORM-SB`: the enterprise server (`rasterizeddb-enterprise`) and gateway (`rasterizeddb-gateway-enterprise`) in one archive per platform, with every feature: tenant isolation, segregation policies, per-user routing and client statistics, ledger tables (VERIFY LEDGER, legal holds, versioned tables, S3 anchors), secret vaults and encrypted columns (file, PKCS#11 and ML-KEM key providers), on top of everything in the GPL server. The archive also holds `rdb-ledger-verify`, which checks a ledger's chain offline, and on Linux `rasterizeddb-kms`, RasterizedDB's own key service (`kms+https://`) for vault and database encryption keys. `rdb-studio-enterprise-*` is Studio with its LEDGER page, under the same licence.
 
             Every server is built with all its release features: the broker (native, Kafka, AMQP, MQTT), sharding with Raft and two-phase commit, branching, storage pools and compression, key/value storage and cache, persistent indexes, the MySQL and SQL Server front ends, S3 backups and the PostgreSQL importer.
 

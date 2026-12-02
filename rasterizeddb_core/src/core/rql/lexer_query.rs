@@ -876,7 +876,9 @@ fn parse_select_items(
         // name is reported bare; anything else stays whole, as text the
         // parser could not read.
         let missing = if alias.is_some() && is_one_name(expr) { expr } else { item };
-        if crate::core::rql::nullable::is_hidden(name) {
+        // A table's row version is read by name where `xmin` is
+        // (`row_version`), a correlated read's key among them.
+        if crate::core::rql::nullable::is_hidden(name) && name != crate::core::rql::row_version::COLUMN {
             return Err(format!("Column '{}' not found in schema", missing));
         }
         let field = schema
@@ -1054,6 +1056,19 @@ fn is_operator_keyword(word: &str) -> bool {
 /// means the expression did not end where the caller cut it and the item has
 /// to be read whole.
 pub(crate) fn trailing_alias(rest: &str) -> Result<Option<String>, ()> {
+    // A quoted alias holding spaces (`AS "ROW_NUMBER() OVER (ORDER BY v)"`,
+    // the MySQL front end's name for an item by its text): one name.
+    let trimmed = rest.trim();
+    let quoted = match trimmed.get(..2) {
+        Some(w) if w.eq_ignore_ascii_case("AS") && trimmed[2..].starts_with(char::is_whitespace) => trimmed[2..].trim_start(),
+        _ => trimmed,
+    };
+    if quoted.len() >= 2
+        && quoted.starts_with('"')
+        && crate::core::sql_scan::quoted_end(quoted.as_bytes(), 0, b'"') == quoted.len()
+    {
+        return Ok(Some(quoted[1..quoted.len() - 1].replace("\"\"", "\"")));
+    }
     let words: Vec<&str> = rest.split_whitespace().collect();
     match words.as_slice() {
         [] => Ok(None),
@@ -1370,7 +1385,7 @@ pub(crate) fn determines_its_relation(
     field: &SchemaField,
     schema: &SmallVec<[SchemaField; 20]>,
 ) -> bool {
-    field.is_unique
+    (field.is_unique || field.determines_row)
         && !field.is_deleted
         && crate::core::rql::nullable::flag_field(&field.name, schema).is_none()
 }
@@ -2744,8 +2759,15 @@ fn parse_select_query(
                 continue;
             }
             let reads = crate::core::rql::expr::columns_of(expr);
+            // A column with a case-insensitive collation is grouped by its
+            // companion (`CASE role WHEN 'Admin' …`, `upper(role)` with
+            // `GROUP BY role`: Grafana's role counts on MySQL). The
+            // expression becomes a key of its own, so spellings it tells
+            // apart are two groups, never one group's rows mixed.
             let grouped = |f: &SchemaField| {
                 group_by.iter().any(|g| g.write_order == f.write_order || g.name.eq_ignore_ascii_case(&f.name))
+                    || crate::core::rql::collation::companion(&f.name, &schema[..])
+                        .is_some_and(|(c, _)| group_by.iter().any(|g| g.write_order == c.write_order))
             };
             if reads.is_empty() || !(reads.iter().all(grouped) || determined_by_key) {
                 continue;
@@ -3855,6 +3877,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "name".to_string(),
@@ -3868,6 +3891,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "age".to_string(),
@@ -3881,6 +3905,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "email".to_string(),
@@ -3894,6 +3919,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
         ]
     }

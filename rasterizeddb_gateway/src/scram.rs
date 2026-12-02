@@ -156,6 +156,40 @@ pub fn server_first(
     Ok((ex, server_first))
 }
 
+/// The first client message of a native-protocol login (`docs/native-protocol.md`,
+/// Login): channel binding is mandatory there and is always `tls-exporter`
+/// (RFC 9266), the 32 bytes the connection's TLS exporter gives. The final
+/// message is checked by [`server_final`] with those bytes.
+pub fn server_first_exporter(client_first: &str, verifier: &Verifier, server_nonce: &str) -> Result<(Exchange, String), String> {
+    let mut parts = client_first.splitn(3, ',');
+    let flag = parts.next().ok_or("malformed SCRAM client-first-message")?;
+    let authz = parts.next().ok_or("malformed SCRAM client-first-message")?;
+    let bare = parts.next().ok_or("malformed SCRAM client-first-message")?;
+    if flag != "p=tls-exporter" {
+        return Err("a native login binds to its connection with tls-exporter (p=tls-exporter)".into());
+    }
+    if !authz.is_empty() {
+        return Err("SCRAM authorization identity is not supported".into());
+    }
+    let cnonce = bare
+        .split(',')
+        .find_map(|a| a.strip_prefix("r="))
+        .ok_or("SCRAM client-first-message has no nonce")?;
+    if cnonce.is_empty() || !cnonce.bytes().all(|c| (0x21..=0x7e).contains(&c) && c != b',') {
+        return Err("SCRAM client nonce is malformed".into());
+    }
+    let nonce = format!("{cnonce}{server_nonce}");
+    let server_first = format!("r={nonce},s={},i={}", b64_encode(&verifier.salt), verifier.iterations);
+    let ex = Exchange {
+        client_first_bare: bare.to_string(),
+        server_first: server_first.clone(),
+        nonce,
+        gs2_header: format!("{flag},{authz},"),
+        plus: true,
+    };
+    Ok((ex, server_first))
+}
+
 /// The client's final message, verified: `Ok(server-final-message)` when the
 /// proof is right.
 pub fn server_final(ex: &Exchange, client_final: &str, verifier: &Verifier, cbind: Option<&[u8; 32]>) -> Result<String, String> {

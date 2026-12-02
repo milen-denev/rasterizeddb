@@ -38,7 +38,10 @@
 //! ([`LOCK_WAIT_MS`]), and a table whose lock is not free at once is tried
 //! again next interval. Kept small by the thresholds, a run is brief (about
 //! 0.4 s at 20 000 slots); a table that already holds far more pays one long
-//! run the first time.
+//! run the first time. The run's wait for the log checkpoint that lets it
+//! give the file tails back is bounded too ([`CHECKPOINT_BUDGET`],
+//! [`crate::auto_compact_checkpoint_wait_ms`]): writes elsewhere in the
+//! database keep a checkpoint declining, and the table is stopped meanwhile.
 //!
 //! The task holds the catalogue's database map weakly and ends when the
 //! catalogue does.
@@ -53,6 +56,14 @@ use crate::core::database::Database;
 
 /// How long the compaction waits for its table's lock before skipping it.
 pub const LOCK_WAIT_MS: u64 = 100;
+
+tokio::task_local! {
+    /// Set around an automatic compaction: how long `Table::compact` may
+    /// retry the log checkpoint before keeping the tails
+    /// ([`crate::auto_compact_checkpoint_wait_ms`]). Unset (an operator's
+    /// `VACUUM FULL`), it retries as long as it always did.
+    pub static CHECKPOINT_BUDGET: Duration;
+}
 
 /// Compactions this process ran on its own.
 pub static RUNS: AtomicU64 = AtomicU64::new(0);
@@ -308,8 +319,12 @@ async fn compact(database: &rclite::Arc<Database>, name: &str) -> Outcome {
         return Outcome::Failed(format!("could not read {sql}"));
     };
     let cancel = std::sync::Arc::new(crate::core::cancel::StatementCancel::new(None).with_lock_timeout(LOCK_WAIT_MS));
-    let response = crate::core::cancel::STATEMENT_CANCEL
-        .scope(cancel, crate::core::rql::executor::execute(purpose, database.clone()))
+    let budget = Duration::from_millis(crate::auto_compact_checkpoint_wait_ms());
+    let response = CHECKPOINT_BUDGET
+        .scope(
+            budget,
+            crate::core::cancel::STATEMENT_CANCEL.scope(cancel, crate::core::rql::executor::execute(purpose, database.clone())),
+        )
         .await;
     match response.first() {
         Some(3) => {
@@ -330,8 +345,12 @@ async fn compact(database: &rclite::Arc<Database>, name: &str) -> Outcome {
 /// `Done` with nothing to do.
 async fn compact_part(database: &rclite::Arc<Database>, name: &str, pid: u32) -> Outcome {
     let cancel = std::sync::Arc::new(crate::core::cancel::StatementCancel::new(None).with_lock_timeout(LOCK_WAIT_MS));
-    let result = crate::core::cancel::STATEMENT_CANCEL
-        .scope(cancel, crate::core::rql::executor::compact_partition(database, name, pid))
+    let budget = Duration::from_millis(crate::auto_compact_checkpoint_wait_ms());
+    let result = CHECKPOINT_BUDGET
+        .scope(
+            budget,
+            crate::core::cancel::STATEMENT_CANCEL.scope(cancel, crate::core::rql::executor::compact_partition(database, name, pid)),
+        )
         .await;
     match result {
         Ok(report) => {

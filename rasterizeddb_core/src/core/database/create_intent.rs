@@ -41,8 +41,9 @@
 //!
 //! # Which tables
 //!
-//! Only a table a crash can leave files of: the database has a directory, the
-//! table is not placed on `memory:`, it is not a statement-scoped relation
+//! Only a table a crash can leave something of: the database has a directory
+//! (a table placed on `memory:` leaves its definition file, which the discard
+//! removes through its seed like any other), it is not a statement-scoped relation
 //! (always in memory, created by every CTE, and kept off the sync path on
 //! purpose), and its directory is not being bulk-loaded (an import that dies
 //! is discarded whole, and its `CREATE`s must not cost a sync each). A

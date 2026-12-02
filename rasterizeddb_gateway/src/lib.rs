@@ -21,13 +21,18 @@
 pub mod admin;
 #[cfg(feature = "config_api")]
 pub mod api;
+#[cfg(feature = "config_api")]
+pub mod forward;
 pub mod config;
 pub mod conn;
 pub mod copysplit;
 pub mod core;
 pub mod counters;
 pub mod fanout;
+#[cfg(feature = "firewall")]
+pub mod firewall;
 pub mod hooks;
+pub mod limits;
 pub mod meter;
 mod kv;
 #[cfg(feature = "native")]
@@ -73,6 +78,17 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
+    // The front ends that do not run on the cores (KV, the forwards and
+    // their TLS) get a runtime of their own as wide as the cores: on the
+    // side runtime's one thread they shared a single core between them.
+    let fronts = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cfg.worker_count().max(1))
+        .thread_name("gw-front")
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    #[cfg(feature = "config_api")]
+    forward::set_runtime(fronts.handle().clone());
     // The local configuration store: its settings are applied over the
     // config file's, before anything reads them.
     #[cfg(feature = "config_api")]
@@ -93,6 +109,16 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
                 side.block_on(x.load(&client))?;
             }
             let client = Arc::new(client);
+            // The firewall's rules, read before any listener accepts; a
+            // store that cannot give them leaves it refusing all but
+            // loopback (firewall.rs).
+            #[cfg(feature = "firewall")]
+            {
+                if let Err(e) = side.block_on(client.run(firewall::TABLE)) {
+                    log::error!("firewall: the configuration store's table: {e}");
+                }
+                firewall::load_at_start(client.clone(), &side);
+            }
             if let Some(x) = &hooks.api {
                 x.store_ready(client.clone(), side.handle().clone());
             }
@@ -107,6 +133,14 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     #[cfg(not(feature = "config_api"))]
     if cfg.api_listen.is_some() || cfg.config_dir.is_some() {
         return Err("api_listen and config_dir need a build with config_api".into());
+    }
+    #[cfg(feature = "firewall")]
+    match &store {
+        None => log::warn!("firewall: no config_dir, so no firewall rule can be set; every address may connect"),
+        Some(_) if matches!(cfg.relay, Relay::Tcp(_)) && (firewall::global().is_unavailable() || !firewall::global().rules().is_empty()) => {
+            return Err("relay mode cannot enforce the firewall's rules (it reads no login): refused while any rule is set".into());
+        }
+        Some(_) => {}
     }
     if let Relay::Tcp(addr) = &cfg.relay {
         return relay::run(&cfg, addr.clone());
@@ -126,6 +160,7 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     let workers = cfg.worker_count();
     #[cfg(feature = "tls")]
     let tls = client_tls(&cfg)?;
+    hooks.limits.set_defaults(cfg.database_limits());
     let shared = Arc::new(Shared {
         map: MapHolder::new(map, epoch_file)?,
         templates: SharedTemplates::new(cfg.template_cache_shared),
@@ -155,14 +190,16 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     }
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (balance, mut inboxes) = Balance::new(workers);
     let mut threads = Vec::new();
     for (id, mine) in listeners.into_iter().enumerate() {
         let shared = shared.clone();
         let stop = stop_rx.clone();
+        let (balance, inbox) = (balance.clone(), inboxes.remove(0));
         threads.push(
             std::thread::Builder::new()
                 .name(format!("gw-core-{id}"))
-                .spawn(move || worker(id, shared, mine, stop))
+                .spawn(move || worker(id, shared, mine, stop, balance, inbox))
                 .map_err(|e| e.to_string())?,
         );
     }
@@ -176,11 +213,7 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         side.spawn(admin::serve(shared.clone(), addr));
     }
     if let Some(addr) = shared.cfg.kv_listen {
-        side.spawn(kv::serve(shared.clone(), addr, shared.cfg.kv_shards.clone()));
-    }
-    #[cfg(feature = "native")]
-    if let Some(addr) = shared.cfg.native_listen {
-        side.spawn(native::serve(shared.clone(), addr, shared.cfg.native_role.clone(), shared.cfg.native_database.clone()));
+        fronts.spawn(kv::serve(shared.clone(), addr, shared.cfg.kv_shards.clone()));
     }
     side.block_on(async {
         wait_for_signal().await;
@@ -195,6 +228,16 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     let left = shared.sessions.load(Ordering::Acquire);
     if left > 0 {
         log::warn!("drain deadline passed with {left} sessions open; they are closed");
+    }
+    // What an extension keeps in memory (a traffic ledger) written out
+    // while the store is still open, within five seconds.
+    #[cfg(feature = "config_api")]
+    if let (Some(x), Some(_)) = (&shared.hooks.api, &store) {
+        side.block_on(async {
+            if tokio::time::timeout(Duration::from_secs(5), x.shutdown()).await.is_err() {
+                log::warn!("the configuration API's extension did not finish its shutdown within 5 s");
+            }
+        });
     }
     // Workers stop accepting at the signal; their sessions end with the
     // process past the deadline.
@@ -221,8 +264,67 @@ async fn wait_for_signal() {
     }
 }
 
+/// A count only its core writes, on a cache line of its own: the other
+/// cores read it at each accept, and a shared line would bounce.
+#[repr(align(128))]
+#[derive(Default)]
+struct CoreLoad(AtomicUsize);
+
+/// Connections spread over the cores by how many each holds. `SO_REUSEPORT`
+/// picks a core by a hash of the client's address and port, which for a
+/// handful of long-lived connections (a client's pool) left some cores
+/// idle and one saturated (measured: 48/31/17/3 % of the work for 8
+/// connections on 4 cores). The core that accepts keeps a connection unless
+/// it holds more than one more than the least loaded one, which gets it
+/// instead (the socket moves, nothing else does).
+struct Balance {
+    load: Vec<CoreLoad>,
+    inbox: Vec<tokio::sync::mpsc::UnboundedSender<std::net::TcpStream>>,
+}
+
+impl Balance {
+    fn new(cores: usize) -> (Arc<Balance>, Vec<tokio::sync::mpsc::UnboundedReceiver<std::net::TcpStream>>) {
+        let (inbox, rxs) = (0..cores).map(|_| tokio::sync::mpsc::unbounded_channel()).unzip();
+        (Arc::new(Balance { load: (0..cores).map(|_| CoreLoad::default()).collect(), inbox }), rxs)
+    }
+
+    /// The core a connection accepted on `me` goes to, its count taken now
+    /// (so a burst of accepts does not all pick the same one).
+    fn assign(&self, me: usize, balance: bool) -> usize {
+        if !balance {
+            self.load[me].0.fetch_add(1, Ordering::Relaxed);
+            return me;
+        }
+        let load = |i: usize| self.load[i].0.load(Ordering::Relaxed);
+        let (least, least_load) = (0..self.load.len()).map(|i| (i, load(i))).min_by_key(|&(_, l)| l).unwrap_or((me, 0));
+        let to = if load(me) > least_load + 1 { least } else { me };
+        self.load[to].0.fetch_add(1, Ordering::Relaxed);
+        to
+    }
+
+    fn done(&self, core: usize) {
+        self.load[core].0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// One connection on core `id`, counted there until it ends.
+fn serve_here(core: &Rc<core::Core>, balance: &Arc<Balance>, id: usize, stream: tokio::net::TcpStream, stop: tokio::sync::watch::Receiver<bool>) {
+    let (core, balance) = (core.clone(), balance.clone());
+    tokio::task::spawn_local(async move {
+        conn::handle(core, stream, stop).await;
+        balance.done(id);
+    });
+}
+
 /// One core: its runtime, its listeners and its sessions.
-fn worker(id: usize, shared: Arc<Shared>, listeners: Vec<std::net::TcpListener>, stop: tokio::sync::watch::Receiver<bool>) {
+fn worker(
+    id: usize,
+    shared: Arc<Shared>,
+    listeners: Vec<std::net::TcpListener>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    balance: Arc<Balance>,
+    mut inbox: tokio::sync::mpsc::UnboundedReceiver<std::net::TcpStream>,
+) {
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -233,6 +335,15 @@ fn worker(id: usize, shared: Arc<Shared>, listeners: Vec<std::net::TcpListener>,
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let core = Rc::new(core::Core::new(id, shared));
+        // The native front end on every core, as the PostgreSQL one: its
+        // own listener (SO_REUSEPORT), its own links and mux connections, and
+        // its sessions never leave the core. On the side runtime it was one
+        // thread for every native client.
+        #[cfg(feature = "native")]
+        if let Some(addr) = core.shared.cfg.native_listen {
+            let s = core.shared.clone();
+            tokio::task::spawn_local(native::serve(s.clone(), addr, s.cfg.native_role.clone(), s.cfg.native_database.clone()));
+        }
         // The LISTEN hub's poller, on the first core (B4.3).
         if id == 0 {
             let core = core.clone();
@@ -265,15 +376,37 @@ fn worker(id: usize, shared: Arc<Shared>, listeners: Vec<std::net::TcpListener>,
                     tick.tick().await;
                     core.publish();
                     // Idle shard sessions kept too long are closed.
-                    for (shard, id) in core.expired_idle() {
+                    for (shard, id, route) in core.expired_idle() {
                         if let Ok(link) = core.link(shard) {
                             let _ = link.call(&core, &Request::CloseSession { session: id }.encode()).await;
+                        }
+                        if let Some(w) = route {
+                            w.pool(false);
                         }
                     }
                 }
             });
         }
         let mut accepts = Vec::new();
+        // Connections other cores accepted and gave this one.
+        {
+            let (core, balance, mut stop) = (core.clone(), balance.clone(), stop.clone());
+            accepts.push(tokio::task::spawn_local(async move {
+                loop {
+                    tokio::select! {
+                        s = inbox.recv() => match s.map(tokio::net::TcpStream::from_std) {
+                            Some(Ok(stream)) => serve_here(&core, &balance, id, stream, stop.clone()),
+                            Some(Err(e)) => {
+                                log::warn!("core {id}: a connection handed over: {e}");
+                                balance.done(id);
+                            }
+                            None => break,
+                        },
+                        _ = stop.changed() => break,
+                    }
+                }
+            }));
+        }
         for l in listeners {
             let listener = match tokio::net::TcpListener::from_std(l) {
                 Ok(l) => l,
@@ -283,15 +416,35 @@ fn worker(id: usize, shared: Arc<Shared>, listeners: Vec<std::net::TcpListener>,
                 }
             };
             let core = core.clone();
+            let balance = balance.clone();
             let mut stop = stop.clone();
             accepts.push(tokio::task::spawn_local(async move {
                 loop {
                     tokio::select! {
                         r = listener.accept() => match r {
                             Ok((stream, _)) => {
-                                let core = core.clone();
-                                let stop = stop.clone();
-                                tokio::task::spawn_local(conn::handle(core, stream, stop));
+                                let to = balance.assign(id, core.shared.cfg.balance_cores);
+                                if to == id {
+                                    serve_here(&core, &balance, id, stream, stop.clone());
+                                } else {
+                                    // Off this core's reactor, onto the other's.
+                                    match stream.into_std() {
+                                        Ok(s) => {
+                                            if let Err(back) = balance.inbox[to].send(s) {
+                                                balance.done(to);
+                                                balance.load[id].0.fetch_add(1, Ordering::Relaxed);
+                                                match tokio::net::TcpStream::from_std(back.0) {
+                                                    Ok(stream) => serve_here(&core, &balance, id, stream, stop.clone()),
+                                                    Err(_) => balance.done(id),
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            log::warn!("accept: {e}");
+                                            balance.done(to);
+                                        }
+                                    }
+                                }
                             }
                             Err(e) => {
                                 // Out of descriptors and the like: back off
@@ -355,8 +508,10 @@ fn load_map(cfg: &Config) -> Result<(ShardMap, Option<String>), String> {
         // `cluster_id` 0: a gateway with no map yet. The shard answers
         // HelloOk and MapFetch only.
         let hello = Request::Hello { cluster_id: 0, gateway: "bootstrap".into(), map_epoch: 0, map_digest: 0 }.encode();
-        client.send(&hello).await.map_err(|e| format!("map_from {addr}: {e}"))?;
-        let bytes = client.send(&Request::MapFetch.encode()).await.map_err(|e| format!("map_from {addr}: {e}"))?;
+        let said = client.send(&hello).await.map_err(|e| format!("map_from {addr}: {e}"))?;
+        let fetch = Request::MapFetch.encode();
+        let bytes = client.send(&fetch).await.map_err(|e| format!("map_from {addr}: {e}"))?;
+        crate::meter::record_unmetered(hello.len() + fetch.len(), hello.len() + fetch.len(), said.len() + bytes.len(), said.len() + bytes.len());
         client.close().await;
         match Response::decode(&bytes)? {
             Response::MapBytes { map, .. } => ShardMap::from_binary(&map),
@@ -366,6 +521,11 @@ fn load_map(cfg: &Config) -> Result<(ShardMap, Option<String>), String> {
     })?;
     Ok((map, Some(format!("{}.epoch", cfg.gateway_name))))
 }
+
+/// The tests that start an embedded engine (one per process) take turns:
+/// held from before the engine starts until after it is dropped.
+#[cfg(all(test, feature = "config_api"))]
+pub(crate) static ENGINE_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn probe_shared(cfg: Config) -> Shared {
     let placeholder = ShardMap::initial(1, vec![rasterizeddb_router::ShardInfo { id: 0, addr: String::new(), standbys: vec![] }])
@@ -391,17 +551,29 @@ fn probe_shared(cfg: Config) -> Shared {
 #[cfg(feature = "tls")]
 fn client_tls(cfg: &Config) -> Result<Option<state::ClientTls>, String> {
     let (Some(cert), Some(key)) = (&cfg.tls_cert, &cfg.tls_key) else { return Ok(None) };
-    let certs = rastcp::tls::load_certificates(cert).map_err(|e| e.to_string())?;
-    let key = rastcp::tls::load_private_key(key).map_err(|e| e.to_string())?;
-    let leaf = certs.first().ok_or_else(|| format!("{cert} holds no certificate"))?;
-    let end_point = scram::sha256(leaf.as_ref());
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| format!("{cert}: {e}"))?;
+    let reloading = rastcp::tls::ReloadingCert::from_files(cert, key).map_err(|e| e.to_string())?;
+    let config = reloading.server_config();
+    if !cfg.tls_reload.is_zero() {
+        // A renewal (certbot, acme.sh) rewrites the files in place; the
+        // next handshake after this notices takes the new pair.
+        let (r, every) = (reloading.clone(), cfg.tls_reload);
+        std::thread::Builder::new()
+            .name("tls-reload".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(every);
+                    match r.reload_if_changed() {
+                        Ok(true) => log::info!("client TLS: a renewed certificate is in use from now on"),
+                        Ok(false) => {}
+                        Err(e) => log::warn!("client TLS: the certificate files changed but do not load ({e}); the one in use stays"),
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
     Ok(Some(state::ClientTls {
         acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(config)),
-        end_point,
+        cert: reloading,
     }))
 }
 

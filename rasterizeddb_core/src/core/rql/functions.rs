@@ -109,6 +109,14 @@ pub struct FunctionRegistry {
     loaded_at: AtomicU64,
 }
 
+impl FunctionRegistry {
+    /// Whether a routine may be named `name` (lowercased as [`ident`]
+    /// reads an unquoted name): a superset, as the registry is.
+    pub(crate) fn may_hold(&self, name: &str) -> bool {
+        self.names.contains_key(name)
+    }
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

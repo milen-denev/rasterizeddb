@@ -106,7 +106,12 @@ pub async fn bind(config: &NativeConfig) -> io::Result<Listeners> {
 }
 
 /// Serves the native protocol until a listener fails.
-pub async fn serve(listeners: Listeners, database: rclite::Arc<Database>, config: NativeConfig) -> io::Result<()> {
+///
+/// A login `role@database` works on that database's broker (see
+/// [`listen::Served`]); a plain `role` on the default database's.
+pub async fn serve(listeners: Listeners, served: impl Into<listen::Served>, config: NativeConfig) -> io::Result<()> {
+    let served = served.into();
+    let database = served.default.clone();
     let handle = database.broker.clone();
     // Open the broker now: a damaged log stops the start-up with its reason.
     handle.get().map_err(|e| io::Error::other(e.to_string()))?;
@@ -129,13 +134,13 @@ pub async fn serve(listeners: Listeners, database: rclite::Arc<Database>, config
     let config = Arc::new(config);
     let threads = listen::default_threads(config.threads);
     listen::serve_per_core(listeners, "broker", threads, move |socket, peer| {
-        let (database, handle, config, main) = (database.clone(), handle.clone(), config.clone(), main.clone());
+        let (served, handle, config, main) = (served.clone(), handle.clone(), config.clone(), main.clone());
         async move {
             let Some(socket) = listen::tls_accept(socket, config.tls.as_ref(), &peer, "broker").await else {
                 return;
             };
             let trust = matches!(config.auth, NativeAuth::Trust);
-            let mut conn = match Conn::new(database, handle, main, trust) {
+            let mut conn = match Conn::new(served, handle, main, trust) {
                 Ok(c) => c,
                 Err(e) => {
                     log::warn!("broker: refusing {peer}: {e}");
@@ -163,7 +168,12 @@ enum Parked {
 }
 
 pub(crate) struct Conn {
+    served: listen::Served,
+    /// The database the connection works on: the default one until a login
+    /// names another.
     database: rclite::Arc<Database>,
+    /// Keeps a database a login chose attached while the connection lives.
+    _session: Option<crate::core::database::catalog::SessionGuard>,
     broker: Arc<Broker>,
     main: tokio::runtime::Handle,
     authed: bool,
@@ -181,7 +191,7 @@ pub(crate) struct Conn {
 
 impl Conn {
     pub(crate) fn new(
-        database: rclite::Arc<Database>,
+        served: listen::Served,
         handle: BrokerHandle,
         main: tokio::runtime::Handle,
         trust: bool,
@@ -189,7 +199,9 @@ impl Conn {
         let broker = handle.get()?;
         let (push_tx, push_rx) = crate::core::broker::sub::outbox();
         Ok(Conn {
-            database,
+            database: served.default.clone(),
+            served,
+            _session: None,
             broker,
             main,
             authed: trust,
@@ -414,10 +426,22 @@ impl Conn {
         let mut r = Reader::new(body);
         let user = r.string().map_err(proto)?;
         let password = r.string().map_err(proto)?;
-        match listen::login(&self.database, &self.main, &user, &password, "broker").await {
-            Ok(superuser) => {
+        match listen::login(&self.served, &self.main, &user, &password, "broker", None).await {
+            Ok(login) => {
+                // Another database's broker: what this connection subscribed
+                // to so far is the old one's, and goes.
+                if !rclite::Arc::ptr_eq(&login.database, &self.database) {
+                    let broker = login.database.broker.get()?;
+                    self.cleanup();
+                    self.parked.clear();
+                    while self.push_rx.try_recv().is_ok() {}
+                    self.broker = broker;
+                    self.database = login.database.clone();
+                }
+                self._session = login.session;
                 self.authed = true;
-                self.access = Access::new(&user, superuser);
+                self.access = Access::new(&login.role, login.superuser);
+                let superuser = login.superuser;
                 wire::frame(out, op::AUTH, F_REPLY, corr, |w| w.bool(superuser));
                 Ok(())
             }

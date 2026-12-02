@@ -57,6 +57,9 @@ use crate::memory_pool::MEMORY_POOL;
 /// One parsed introspection statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Introspect {
+    /// `SHOW PROFILES`: every start-up profile (`crate::profiles`), each
+    /// setting a row, and whether this server started with it.
+    Profiles,
     DatabaseStats,
     Tables,
     TableStats(String),
@@ -323,6 +326,7 @@ pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
         }
         // `SHOW STATS` is the short spelling of `SHOW DATABASE STATS`.
         Some("STATS") if words.len() == 2 => Some(Ok(Introspect::DatabaseStats)),
+        Some("PROFILES") if words.len() == 2 => Some(Ok(Introspect::Profiles)),
         Some("DATABASE") if words.get(2).copied() == Some("STATS") => {
             if words.len() > 3 {
                 return Some(Err(format!(
@@ -488,6 +492,17 @@ pub fn result_fields(statement: &Introspect) -> Option<Vec<(String, DbType)>> {
         Introspect::DatabaseStats | Introspect::TableStats(_) | Introspect::BackupStatus => {
             vec![text("metric"), text("value"), text("detail")]
         }
+        Introspect::Profiles => vec![
+            text("profile"),
+            text("title"),
+            text("active"),
+            text("setting"),
+            text("value"),
+            text("required"),
+            text("why"),
+            text("summary"),
+            text("tradeoff"),
+        ],
         Introspect::Tables => vec![
             text("table_name"),
             // Second, not last: it is an identity, not a measurement, and a
@@ -593,6 +608,8 @@ pub fn result_fields(statement: &Introspect) -> Option<Vec<(String, DbType)>> {
             number("errors"),
             text("last_seen"),
             text("statement"),
+            // Last, so the columns before it keep their places.
+            text("database"),
         ],
         Introspect::ResetQueryStats => vec![text("result")],
         Introspect::Checks => vec![text("table_name"), text("constraint_name"), text("status"), text("reason"), text("expression")],
@@ -691,6 +708,7 @@ pub async fn execute(statement: &Introspect, database: &Arc<Database>) -> Vec<u8
             Err(e) => failure(&e),
         },
         Introspect::BackupStatus => rows(backup_status(database).await),
+        Introspect::Profiles => rows(profile_rows()),
         Introspect::Config => rows(config(database)),
         Introspect::ConfigKeys => rows(config_keys()),
         Introspect::SetConfig { key, value } => match set_config(database, key, value).await {
@@ -698,6 +716,29 @@ pub async fn execute(statement: &Introspect, database: &Arc<Database>) -> Vec<u8
             Err(e) => failure(&e),
         },
     }
+}
+
+/// `SHOW PROFILES`: one row per setting of each profile.
+fn profile_rows() -> Vec<Row> {
+    let active = crate::profiles::active();
+    let mut out = Vec::new();
+    for p in crate::profiles::PROFILES {
+        let on = active.contains(&p.name);
+        for s in p.settings {
+            out.push(row(&[
+                Cell::Text(p.name.to_string()),
+                Cell::Text(p.title.to_string()),
+                Cell::Text(on.to_string()),
+                Cell::Text(format!("--{}", s.flag)),
+                Cell::Text(s.value.to_string()),
+                Cell::Text(s.hard.to_string()),
+                Cell::Text(s.why.to_string()),
+                Cell::Text(p.summary.to_string()),
+                Cell::Text(p.tradeoff.to_string()),
+            ]));
+        }
+    }
+    out
 }
 
 /// Every file a table owns, and how large each is.
@@ -1322,7 +1363,7 @@ async fn database_stats(database: &Arc<Database>) -> Result<Vec<Row>, String> {
 /// `StorageManager::prepare_locations`), and a commit that touched a table
 /// there is refused when *that* log is poisoned, so reading only the root's
 /// reported a healthy database whose second disk refused every commit.
-fn durability_locations(database: &Database) -> Vec<String> {
+pub(crate) fn durability_locations(database: &Database) -> Vec<String> {
     let mut locations: Vec<String> = database.location.iter().cloned().collect();
     #[cfg(feature = "storage_pools")]
     for path in database.storage.all_paths() {
@@ -2047,12 +2088,24 @@ async fn shard_admin(database: &Arc<Database>, admin: &ShardAdmin) -> Result<Str
             for (lo, hi) in map.ranges_of(served.shard_id) {
                 crate::core::policy_hooks::placement().may_place(lo, hi, served.shard_id, &[])?;
             }
+            // The very map this shard serves, again: installed already. Two
+            // gateways making the same edit from the same map (one of them
+            // cannot learn the other's: the shard's old address is gone)
+            // send the same text at the same epoch; the second is not a
+            // conflict.
+            if map.epoch() == served.map.epoch() && map.digest() == served.map.digest() {
+                return Ok(format!("cluster map epoch {} installed", map.epoch()));
+            }
             if map.epoch() <= served.map.epoch() {
                 return Err(format!("the map is at epoch {}, this shard is already at {}", map.epoch(), served.map.epoch()));
             }
             let dir = database.location.clone().ok_or("the shard has no data directory")?;
             let dir = std::path::Path::new(&dir);
             start::check_epoch(dir, &map)?;
+            // The map itself before its epoch: a restart serves it (start::
+            // map_to_serve), not the older --cluster-map the epoch file would
+            // then refuse.
+            start::keep_installed(dir, &map, signature.as_deref())?;
             start::record_epoch(dir, map.epoch(), map.digest())?;
             ownership::adopt_map(map.ranges_of(served.shard_id), map.epoch())?;
             let epoch = map.epoch();
@@ -3064,6 +3117,14 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         help: "least seconds between two automatic compactions of one table or partition",
     },
     ConfigKey {
+        section: "auto_compact",
+        key: "checkpoint_wait_ms",
+        hot: true,
+        set_with: "SET CONFIG auto_compact.checkpoint_wait_ms = 250",
+        options: "",
+        help: "how long an automatic compaction retries the log checkpoint, its table stopped, before keeping the file tails; 0 never checkpoints",
+    },
+    ConfigKey {
         section: "partition",
         key: "open_budget",
         hot: true,
@@ -3281,6 +3342,7 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("auto_compact", "dead_fraction") => crate::auto_compact_dead_fraction().to_string(),
             ("auto_compact", "dead_fraction_max_slots") => crate::auto_compact_dead_fraction_max_slots().to_string(),
             ("auto_compact", "cooldown_secs") => crate::auto_compact_cooldown_secs().to_string(),
+            ("auto_compact", "checkpoint_wait_ms") => crate::auto_compact_checkpoint_wait_ms().to_string(),
             ("roles", "create_database_roles") => crate::auth::create_database_roles().to_string(),
             ("partition", "open_budget") => crate::core::partition::budget::process_figures().0.to_string(),
             ("partition", "max_open") => crate::core::partition::budget::settings::max_open().to_string(),
@@ -3768,6 +3830,10 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                     crate::set_auto_compact_cooldown_secs(n);
                     crate::auto_compact_cooldown_secs()
                 }
+                "checkpoint_wait_ms" => {
+                    crate::set_auto_compact_checkpoint_wait_ms(n);
+                    crate::auto_compact_checkpoint_wait_ms()
+                }
                 _ => return Err(format!("`{}` has no live setter", key)),
             };
             Ok(format!("{key} is now {now}"))
@@ -3893,7 +3959,7 @@ fn declared_type(
         (
             DbType::TIMESTAMP | DbType::DATETIME | DbType::TIME | DbType::TIMETZ | DbType::INTERVAL,
             Some(TextTypmod::Precision(p)),
-        ) => format!("{}({p})", sql_type_name(&base)),
+        ) => format!("{}({})", sql_type_name(&base), p & crate::core::rql::type_modifier::PRECISION_DIGITS),
         _ => sql_type_name(&base).to_string(),
     }
 }
@@ -4044,6 +4110,7 @@ fn query_stats() -> Result<Vec<Row>, String> {
                 Cell::Number(agg.errors),
                 Cell::Text(crate::pg_params::format_timestamp_us(agg.last_seen_unix_us)),
                 Cell::Text(agg.query),
+                Cell::Text(agg.database),
             ])
         })
         .collect())

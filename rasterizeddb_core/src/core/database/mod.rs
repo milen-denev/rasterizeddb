@@ -1,10 +1,13 @@
 pub mod catalog;
+pub mod generation;
 pub mod incompat;
 pub mod index_checkpoint;
 #[cfg(feature = "sharding_2pc")]
 mod prepared;
 #[cfg(test)]
 mod catalogue_present_tests;
+#[cfg(all(test, feature = "storage_pools"))]
+mod memory_definition_tests;
 #[cfg(test)]
 mod cached_clause_candidates_tests;
 #[cfg(test)]
@@ -485,6 +488,9 @@ pub(crate) const RENAMED_SUFFIXES: &[&str] = &[
     // copied anyway because copying is cheaper than rebuilding.
     "_flt.db",
     "_seq.db",
+    // Row checksums (`core::row_checksums`). Not derivable: a copy without
+    // it leaves the copy's rows unchecked (never reported as damaged).
+    "_crc.db",
 ];
 
 /// Whether `file` is one of table `table`'s: a name [`table_file_names`]
@@ -929,9 +935,10 @@ async fn seed_on_other_backend(
             return Some(existing.clone());
         }
         let seed: Arc<DbStorageProvider> = match &backend {
-            TableBackend::Memory => Arc::new(DbStorageProvider::new_memory(&format!(
-                "{_table_name}_pointers.db"
-            ))),
+            // With the definition its file holds: this is the family every
+            // open of the table resolves to, the first after a restart
+            // included.
+            TableBackend::Memory => Arc::new(memory_seed(_pool, _table_name, true)),
             #[cfg(feature = "kv_storage")]
             TableBackend::KeyValue(store) => match _kv.family(store).await {
                 Ok(family) => match DbStorageProvider::new_key_value(
@@ -1193,6 +1200,57 @@ async fn seed_at(pool: &StoragePool, location: &str, table_name: &str) -> Arc<Db
     )
 }
 
+/// The family of a table placed on `memory:`.
+///
+/// Its rows are buffers of this process. Its definition (the schema file and
+/// every schema sidecar) is also kept in `<table>.memdef` in the database's
+/// directory, written whole after each change
+/// (`storage_providers::memory::DefinitionSink`), so the table is there
+/// after a restart, empty, where it used to come back as a catalogue row
+/// nothing could open. `load` starts the family from that file; without it
+/// the file is removed, for a table that is only now arriving on `memory:`.
+/// A database with no directory keeps nothing, as before.
+#[cfg(feature = "storage_pools")]
+fn memory_seed(pool: &StoragePool, table_name: &str, load: bool) -> DbStorageProvider {
+    let name = format!("{table_name}_pointers.db");
+    match pool.root() {
+        Some(root) => DbStorageProvider::new_memory_defined(&name, table_name, std::path::Path::new(root), load),
+        None => DbStorageProvider::new_memory(&name),
+    }
+}
+
+/// Before a table is created under `table_name`, or one renamed to it: a
+/// `memory:` definition file left under the name, and the cached family read
+/// from it, go. Nothing owns either (the caller found no table under the
+/// name): they are what a crash left between a DROP's catalogue tombstone and
+/// its sweep, and a family that started from them would hand the new table
+/// the old one's schema. A directory's leftovers are refused instead
+/// (`table_files_conflict`), because they may hold rows; these cannot.
+#[cfg(feature = "storage_pools")]
+fn discard_orphan_definition(pool: &StoragePool, seeds: &SeedCache, table_name: &str) {
+    use crate::core::storage::TableBackend;
+    let (Some(root), Some(TableBackend::Memory)) = (pool.root(), pool.backend_of(table_name)) else {
+        return;
+    };
+    seeds.retain(|(_, name), _| name != table_name);
+    let path = crate::core::storage_providers::memory::definition_path(std::path::Path::new(root), table_name);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            warn!(
+                "Removed {}: a definition left under the name of in-memory table {}, which did not exist",
+                path.display(),
+                table_name
+            );
+            let _ = crate::core::wal::sync_parent_dir(&path);
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => warn!("Could not remove the stale definition {}: {}", path.display(), e),
+    }
+}
+
+#[cfg(not(feature = "storage_pools"))]
+fn discard_orphan_definition(_pool: &StoragePool, _seeds: &SeedCache, _table_name: &str) {}
+
 /// The provider a table's files are created from, on a named *backend*.
 ///
 /// The generalisation of [`seed_at`] that a move between backends needs: it has
@@ -1215,9 +1273,9 @@ async fn seed_for_backend(
 
     match backend {
         TableBackend::Directory(path) => Ok(seed_at(pool, path, table_name).await),
-        TableBackend::Memory => Ok(Arc::new(DbStorageProvider::new_memory(&format!(
-            "{table_name}_pointers.db"
-        )))),
+        // A destination: the table is not on `memory:` yet, so a definition
+        // file under its name is nobody's, and goes.
+        TableBackend::Memory => Ok(Arc::new(memory_seed(pool, table_name, false))),
         #[cfg(feature = "kv_storage")]
         TableBackend::KeyValue(store) => {
             let family = _kv.family(store).await?;
@@ -1282,6 +1340,24 @@ fn pool_place(pool: &StoragePool, table_name: &str) {
         return;
     }
     pool.place(table_name);
+    // A table whose files are not in this directory is written to another
+    // log, or to a store with none: this database's log stops describing all
+    // of it here. A new generation, so a standby following this directory, or
+    // a restore of it alone, is never handed a database missing the table.
+    if let Some(root) = pool.root() {
+        let outside = match pool.backend_of(table_name) {
+            Some(crate::core::storage::TableBackend::Directory(dir)) => {
+                crate::core::storage::normalize(&dir) != crate::core::storage::normalize(root)
+            }
+            Some(crate::core::storage::TableBackend::KeyValue(_)) => true,
+            _ => false,
+        };
+        if outside
+            && let Err(e) = generation::bump(std::path::Path::new(root), "a table placed outside its directory")
+        {
+            log::error!("{table_name} was placed outside {root}, and the log could not be fenced for it: {e}");
+        }
+    }
 }
 
 #[cfg(not(feature = "storage_pools"))]
@@ -1641,6 +1717,9 @@ impl Database {
             if let Err(e) = incompat::check(std::path::Path::new(location)) {
                 return Err(format!("refusing to open the database at {location}: {e}"));
             }
+            // Asked before anything below creates a file: a directory being
+            // made a database now starts a `Created` generation.
+            let fresh = generation::is_fresh(std::path::Path::new(location));
 
             // Replay before anything opens a table. A log on disk means writes
             // that may not have reached their data files, and every reader below
@@ -1662,6 +1741,15 @@ impl Database {
                         );
                     }
                     if crate::wal_enabled() {
+                        // Before any record of this open: its fence, when the
+                        // directory has no generation yet, must come first in
+                        // the log, or a replay crossing it would drop them.
+                        if let Err(e) = generation::ensure(std::path::Path::new(location), &w, fresh) {
+                            return Err(format!(
+                                "refusing to open the database at {location}: its generation could \
+                                 not be recorded ({e})"
+                            ));
+                        }
                         crate::core::wal::install_for(location, w);
                         installed_root_log = true;
                     }
@@ -1893,6 +1981,9 @@ impl Database {
         // Opened after every plain table, so one that cannot open stops nothing
         // else (§7.1).
         let mut partitioned_rows: Vec<(String, u64)> = Vec::new();
+        // `memory:` tables found with no definition, each handled once (an
+        // older build could leave several rows for one).
+        let mut memory_ghosts: Vec<String> = Vec::new();
         for (table_name, clusters) in tables_names {
             // First, ahead of the reap, the backend check, `seed_in` and
             // `Table::new`: each of those would create `<name>*` files, and a
@@ -1954,6 +2045,39 @@ impl Database {
             // table has no placement, so a single-directory database opens
             // exactly as it did before.
             let seed = seed_in(&io_pointers, &storage, &kv_stores, &seeds, &table_name).await;
+
+            // A table on `memory:` with no definition kept: created by a
+            // build that kept none (its definition went with the process, and
+            // every start since logged it as unreadable), or its file is
+            // gone. There is nothing to open and nothing to lose, so the
+            // catalogue rows naming it go, said once, and the name is free
+            // again; its placement stays, so a CREATE of the name lands in
+            // memory as before.
+            if seed.memory_definition_missing(&table_name) {
+                if !memory_ghosts.contains(&table_name) {
+                    warn!(
+                        "in-memory table '{}' has no definition on disk (it was created before \
+                         definitions were kept, or its file is gone); its catalogue entry is removed, \
+                         and CREATE TABLE makes it again",
+                        table_name
+                    );
+                    loop {
+                        match tombstone_catalogue_row(&io_pointers, &io_rows, &io_schema, &table_name).await {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(e) => {
+                                error!(
+                                    "could not remove the catalogue entry of in-memory table '{}': {}",
+                                    table_name, e
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    memory_ghosts.push(table_name.clone());
+                }
+                continue;
+            }
 
             let mut table = Table::new(&table_name, seed, vec![]).await;
             // Its schema did not load, so every column is missing. Left out of
@@ -2336,10 +2460,18 @@ impl Database {
         self.transactions.check_ids_reserved(tx)?;
         self.sync_other_locations()?;
         let mut family = self.family_of(tx);
+        // A ledger table's chain entry, ahead of the commit and of the
+        // replication record: on failure nothing has been committed.
+        self.ledger_prepare(tx)?;
         // A shard's Raft group: the write is proposed and applied by a
         // quorum before it becomes visible here (sharding-plan.md B3).
+        // After the ledger's rows, which travel in the entry, and with
+        // nothing after it that may fail: every replica applies what a
+        // quorum committed, so this commit must follow. Proposed before the
+        // ledger step, a failure there rolled back here what the followers
+        // had written, and the ledger's rows never reached them.
         #[cfg(feature = "sharding_raft")]
-        if crate::core::shard::capture::active() {
+        let proposed = if crate::core::shard::capture::active() && !crate::core::shard::certified::enabled() {
             use crate::core::mvcc::TxOutcome;
             let members: Vec<(crate::core::mvcc::TxId, bool)> = self
                 .transactions
@@ -2347,15 +2479,81 @@ impl Database {
                 .into_iter()
                 .map(|id| (id, self.transactions.outcome(id) != TxOutcome::Aborted))
                 .collect();
-            crate::core::shard::raft_apply::propose_commit(self, &members, tx)?;
-        }
-        // A ledger table's chain entry, ahead of the commit and of the
-        // replication record: on failure nothing has been committed.
-        self.ledger_prepare(tx)?;
+            crate::core::shard::raft_apply::propose_commit(self, &members, tx)?
+        } else {
+            None
+        };
+        // Certified multi-primary (docs/certified-replication.md): proposed
+        // after the ledger's rows, which travel in the entry, and certified
+        // by every node; a pass commits here, a failure is 40001. Nothing
+        // after it may fail: every other node applies a passed entry.
+        #[cfg(feature = "sharding_raft")]
+        let certified = self.certify_commit(tx)?;
         // The replication record, ahead of the commit: on failure nothing
         // has been committed, and the caller aborts.
         self.prepare_replication(tx, &mut family)?;
-        Ok(self.commit_family(tx, family))
+        let committed = self.commit_family(tx, family);
+        #[cfg(feature = "sharding_raft")]
+        if let Some(index) = certified {
+            crate::core::shard::certified::own_settled(index);
+        }
+        #[cfg(feature = "sharding_raft")]
+        if let Some(index) = proposed {
+            crate::core::shard::raft_apply::own_settled(index);
+        }
+        Ok(committed)
+    }
+
+    /// Certified replication: whether `tx`'s transaction was doomed by a
+    /// foreign write to its rows (already aborted; its COMMIT must fail with
+    /// 40001 whichever path it takes, the read-only one included).
+    ///
+    /// Also true for any transaction already aborted underneath its
+    /// session, whatever aborted it: a COMMIT of one must fail, never report
+    /// success for writes the abort discarded.
+    pub fn certified_doomed(&self, tx: crate::core::mvcc::TxId) -> bool {
+        let root = self.transactions.top_level(tx);
+        if self.transactions.outcome(root) == crate::core::mvcc::TxOutcome::Aborted {
+            #[cfg(feature = "sharding_raft")]
+            crate::core::shard::certified::take_doom(self.id, root);
+            return true;
+        }
+        #[cfg(feature = "sharding_raft")]
+        {
+            crate::core::shard::certified::enabled() && crate::core::shard::certified::take_doom(self.id, root)
+        }
+        #[cfg(not(feature = "sharding_raft"))]
+        {
+            false
+        }
+    }
+
+    /// Certified replication's half of the commit: `Some(index)` when an
+    /// entry passed and this commit must settle it.
+    #[cfg(feature = "sharding_raft")]
+    fn certify_commit(&self, tx: crate::core::mvcc::TxId) -> std::io::Result<Option<u64>> {
+        use crate::core::shard::{certified, raft_apply};
+        if !certified::enabled() {
+            return Ok(None);
+        }
+        let Some((group, node)) = raft_apply::group() else {
+            return Ok(None);
+        };
+        let members: Vec<(crate::core::mvcc::TxId, bool)> = self
+            .transactions
+            .family_of(tx)
+            .into_iter()
+            .map(|id| (id, self.transactions.outcome(id) != crate::core::mvcc::TxOutcome::Aborted))
+            .collect();
+        // Nothing more is written into `tx` here: a statement run inside a
+        // commit in progress waited on that commit for ever. A restart tells
+        // this node's own entries apart by their transaction's outcome
+        // (`ShardMachine::apply_command`).
+        let index = certified::propose_commit(self, group, node, &members, tx)?;
+        if let Some(index) = index {
+            log::debug!("certified: tx {tx} passed as entry {index}; committing");
+        }
+        Ok(index)
     }
 
     /// Where this database's ledger lives, as the ledger hooks key it: its
@@ -2437,6 +2635,12 @@ impl Database {
             return Ok(());
         }
         let wrote = self.transactions.wrote_family(tx);
+        // Under strict replication a node that cannot reach enough peers
+        // takes no writes. Asked here, before the commit, so a refusal
+        // leaves nothing committed and the caller aborts.
+        if wrote {
+            self.replication.admit_write().map_err(std::io::Error::other)?;
+        }
         if self
             .replication
             .prepare_family(&family.members, tx, wrote)?
@@ -2476,10 +2680,16 @@ impl Database {
     /// In the default asynchronous mode this is a channel send per peer, so a
     /// peer that is slow or gone cannot hold a commit up. Under a synchronous
     /// mode it waits for acknowledgements, bounded by `ack_timeout`.
-    pub async fn publish_transaction(&self, mut family: TransactionFamily) {
+    ///
+    /// An error only under strict replication (`ReplicationConfig::strict`):
+    /// the transaction committed here and its peers did not acknowledge it in
+    /// time. The message leads with SQLSTATE 08007, for the client.
+    #[must_use = "under strict replication a commit the peers missed must reach the client"]
+    pub async fn publish_transaction(&self, mut family: TransactionFamily) -> Result<(), String> {
         if let Some((root, replication, _)) = family.record.take() {
-            replication.publish_prepared(root).await;
+            return replication.publish_prepared(root).await;
         }
+        Ok(())
     }
 
     /// Every id a transaction turned out to consist of, paired with whether its
@@ -2611,6 +2821,13 @@ impl Database {
                 // database, and making one would mean shipping it whole.
                 #[cfg(feature = "db_branching")]
                 if catalog.branch_meta(&name).is_some() {
+                    continue;
+                }
+                // A customer-controlled database is not replicated: its rows
+                // would reach the peers outside its key (docs/customer-keys.md).
+                #[cfg(feature = "tde")]
+                if catalog.is_customer_controlled(&name) {
+                    log::warn!("Database \"{name}\" is customer-controlled and is not replicated");
                     continue;
                 }
                 Self::start_routed_replication(other, &name, &config)?;
@@ -3237,6 +3454,7 @@ impl Database {
         // failed one, and the recovery sweep after a crash — resolves the new
         // name to the directory its files are actually in.
         pool_rename(&self.storage, old_name, new_name);
+        discard_orphan_definition(&self.storage, &self.seeds, new_name);
 
         // The instance is retired first so its maintenance stops before the
         // files are read: a background flush landing mid-copy would put bytes
@@ -3972,6 +4190,21 @@ impl Database {
             );
         }
 
+        // The copy went to another log, or to a store with none, so this
+        // database's log stops describing where the table is: a new
+        // generation, under the relocation gate still held. A replay of this
+        // log past here would otherwise come back with the table missing.
+        // Before the report of a kept source: the table moved either way.
+        if let Some(location) = self.location.as_deref()
+            && let Err(e) = generation::bump(std::path::Path::new(location), "STORAGE MOVE TABLE")
+        {
+            return Err(io::Error::other(format!(
+                "moved {table_name} to {}, but the move could not be fenced in the log ({e}); a \
+                 restore or a standby past this point cannot be trusted until the next snapshot",
+                destination.as_spec()
+            )));
+        }
+
         if source_kept {
             return Err(io::Error::other(format!(
                 "moved {} to {}, but its files on {} could not be released (the log there \
@@ -4553,6 +4786,7 @@ impl Database {
         // created there, so the files are where the intent's discard (or the
         // next `CREATE TABLE` of the name) looks for them.
         pool_place(&self.storage, table_name);
+        discard_orphan_definition(&self.storage, &self.seeds, table_name);
         let seed = seed_in(
             &self.db_io_pointers,
             &self.storage,
@@ -5326,6 +5560,7 @@ async fn write_schema_sidecars(
         }
         schema.unique_keys.push(key.clone());
     }
+    schema.refresh_key_marks();
 
     for entry in &ct.type_modifiers {
         if let Err(e) =
@@ -5883,8 +6118,12 @@ async fn copy_between(
                 "{} already exists at the destination ({} bytes); replacing it",
                 file, existing
             );
+            // Logged, and so is the copy below: a replay of the
+            // destination's log empties it here and rebuilds it from the
+            // copy's records, rather than putting the leftover's records back
+            // over the copy.
             destination
-                .truncate(0)
+                .truncate_logged(0)
                 .await
                 .map_err(|e| io::Error::other(format!("could not empty {}: {e:?}", file)))?;
         }
@@ -5906,6 +6145,9 @@ async fn copy_between(
             .commit_durable(token)
             .await
             .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        // In the destination's log too, after the logged emptying above, as
+        // `copy_files_between` does.
+        log_copied_file(&destination, &file, len).await?;
 
         // Verified rather than assumed. A short copy that nobody checked is how
         // a table becomes a file full of rows the pointers cannot resolve.
@@ -6250,6 +6492,8 @@ async fn carry_index_store(
 /// vouch for a snapshot of rows that a rename back to this name brings home
 /// changed.
 async fn sweep_files(io_pointers: &Arc<DbStorageProvider>, name: &str) {
+    // A `memory:` table's definition file goes once, with the last of them.
+    let _definition = io_pointers.hold_definition();
     for suffix in RENAMED_SUFFIXES {
         io_pointers.drop_file(format!("{}{}", name, suffix)).await;
     }
@@ -6270,7 +6514,19 @@ pub(super) async fn copy_files_between(
     new_name: &str,
     suffixes: &[&str],
 ) -> io::Result<()> {
+    // A `memory:` destination's definition is written once, with every file
+    // copied, not once per file.
+    let _definition = to.hold_definition();
     for suffix in suffixes {
+        // A file that is not there is not opened: opening creates it, and
+        // an empty `_crc.db` left behind turns row checksums on for a table
+        // that never had them (`row_checksums::attach`), whose entries then
+        // go out through a handle the next discard fences.
+        if let Some(dir) = from.get_location() {
+            if !std::path::Path::new(&dir).join(format!("{}{}", old_name, suffix)).exists() {
+                continue;
+            }
+        }
         let source = from.create_new(format!("{}{}", old_name, suffix)).await;
         let len = source.get_len().await;
         if len == 0 {
@@ -6279,6 +6535,8 @@ pub(super) async fn copy_files_between(
 
         let destination = to.create_new(format!("{}{}", new_name, suffix)).await;
 
+        // Chunked rather than one allocation: a table is not bounded by
+        // memory and a rename of a large one should not be.
         // Chunked rather than one allocation: a table is not bounded by
         // memory and a rename of a large one should not be.
         const CHUNK: usize = 1 << 20;
@@ -6311,8 +6569,53 @@ pub(super) async fn copy_files_between(
                 new_name, suffix, written, len
             )));
         }
+        log_copied_file(&destination, &format!("{}{}", new_name, suffix), len).await?;
     }
     Ok(())
+}
+
+/// Writes the `len` bytes a copy just put in `destination`'s file `name` into
+/// the log of the directory it is in, committed and synced.
+///
+/// A copy goes around the log (its bytes are staged and landed by the
+/// provider), and a copy with no record behind it was in no archive: a
+/// point-in-time restore or a standby replaying past a rename, a rewrite or a
+/// move came back without the new file, and nothing said so. Logged after
+/// the copy and before the caller writes the file again, these records sit
+/// where the copy happened in log order, so a replay — a crash's, a
+/// restore's, a standby's — rebuilds the file from byte 0 there, the bytes
+/// it already holds included, which redo allows. Committed every 64 MiB, so a
+/// large table is not one transaction a replay has to hold open.
+async fn log_copied_file(destination: &DbStorageProvider, name: &str, len: u64) -> io::Result<()> {
+    let Some(location) = destination.get_location() else {
+        return Ok(());
+    };
+    if crate::core::bulk_load::is_active(&location) {
+        return Ok(());
+    }
+    let Some(wal) = crate::core::wal::wal_for(&location) else {
+        return Ok(());
+    };
+    const CHUNK: usize = 1 << 20;
+    const CHUNKS_PER_COMMIT: u64 = 64;
+    let id = crate::core::wal::file_id_for_name(name);
+    let mut buffer = vec![0u8; CHUNK.min(len as usize)];
+    let mut position = 0u64;
+    let mut chunks = 0u64;
+    let mut txn = wal.begin();
+    while position < len {
+        let take = ((len - position) as usize).min(buffer.len());
+        let mut cursor = position;
+        destination.read_data_into_buffer(&mut cursor, &mut buffer[..take]).await?;
+        wal.log(txn, id, position, &buffer[..take])?;
+        position += take as u64;
+        chunks += 1;
+        if chunks % CHUNKS_PER_COMMIT == 0 && position < len {
+            wal.commit_txn(txn)?;
+            txn = wal.begin();
+        }
+    }
+    wal.commit_txn(txn)
 }
 
 /// [`discard_files`] for only the files of `name` ending in one of
@@ -6373,8 +6676,11 @@ pub(super) async fn discard_files_unsynced(
         );
         return false;
     }
-    for suffix in suffixes {
-        io_pointers.drop_file(format!("{}{}", name, suffix)).await;
+    {
+        let _definition = io_pointers.hold_definition();
+        for suffix in suffixes {
+            io_pointers.drop_file(format!("{}{}", name, suffix)).await;
+        }
     }
     // No directory to sync for a database with none. One with its log
     // disabled still has directories, whose unlinks a power cut could
@@ -6750,6 +7056,54 @@ impl NativeConnection {
     }
 }
 
+impl NativeConnection {
+    /// Whether the connection's session holds an open transaction block.
+    pub(crate) fn in_block(&self) -> bool {
+        self.session.get().is_some_and(|s| s.in_block())
+    }
+}
+
+/// A native connection a gateway opens on a shard for one of its clients
+/// (rshard `NativeOpen`): `role` in `database`, which the gateway's own
+/// login proved, counted among the database's sessions as a direct
+/// connection is. `multiplexed`: the client's connection is `rastcp/2`.
+#[cfg(feature = "sharding")]
+pub(crate) fn gateway_native_connection(
+    catalog: &Arc<catalog::DatabaseCatalog>,
+    database: Arc<Database>,
+    role: &str,
+    superuser: bool,
+    multiplexed: bool,
+) -> (NativeContext, StdArc<NativeConnection>) {
+    let context = NativeContext {
+        database: database.clone(),
+        authentication_required: true,
+        catalog: Some(catalog.clone()),
+        statement_timeout: None,
+    };
+    let principal = StdArc::new(rastcp::session::Principal::new(role, superuser).in_database(database.name.clone()));
+    let connection = StdArc::new(NativeConnection {
+        context: context.clone(),
+        principal,
+        trust_principal: std::sync::OnceLock::new(),
+        multiplexed,
+        session: std::sync::OnceLock::new(),
+        notices: std::sync::atomic::AtomicBool::new(false),
+        admission: tokio::sync::OnceCell::new(),
+    });
+    (context, connection)
+}
+
+/// One request of a gateway's native connection, and whether a block is
+/// open after it.
+#[cfg(feature = "sharding")]
+pub(crate) async fn serve_gateway_native(context: NativeContext, connection: StdArc<NativeConnection>, request: Vec<u8>) -> (Vec<u8>, bool) {
+    let principal = connection.principal.clone();
+    let answer = serve_native_request(context, principal, connection.clone(), request).await;
+    let in_block = connection.in_block();
+    (answer, in_block)
+}
+
 /// A native connection, opened once its caller has authenticated: its
 /// session is made by its first request ([`NativeConnection`]).
 fn open_native_session(
@@ -7121,6 +7475,20 @@ async fn process_native_request_plain(
         crate::core::redact::statement(&query)
     );
 
+    // The operator's deny-list and the features off for this database, as
+    // at the pgwire gate.
+    {
+        let ctx = crate::core::policy_hooks::SessionContext {
+            role: &principal.user,
+            database: &context.database.name,
+            protocol: "native",
+            superuser: principal.superuser,
+        };
+        if let Err(e) = crate::core::policy_hooks::check_statement(&ctx, &query) {
+            return error_response(&e);
+        }
+    }
+
     // What administers the server rather than the data (`BACKUP`, `RESTORE`,
     // `STORAGE`, `REPLICATION`, `SET CONFIG`, `KV FLUSHALL`, databases)
     // needs a superuser, as on pgwire (`pgwire::privileged_statement`). Only
@@ -7128,7 +7496,11 @@ async fn process_native_request_plain(
     // could restore over the database or reconfigure the process.
     // Asked once: it reads the statement's leading words.
     let privileged = crate::pgwire::privileged_statement(&query);
+    // A database's own owner (CREATEROLE) places and moves its tables, as
+    // on pgwire.
+    let owner_places = privileged == Some("STORAGE PLACE") && crate::auth::role_attrs(&context.database, &principal.user, None).await.create_role;
     if let Some(verb) = privileged
+        && !owner_places
         && !native_admin(&context, &principal, session).await
     {
         return error_response(&format!("permission denied: {verb} requires superuser ({principal} is not one)"));
@@ -7155,7 +7527,6 @@ async fn process_native_request_plain(
             return error_response(&e);
         }
     }
-
     // A transaction block needs a session that holds it between requests;
     // a caller with none (an embedding that serves requests without
     // connections) has each statement commit on its own. Said plainly rather

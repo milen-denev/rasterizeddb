@@ -944,7 +944,7 @@ async fn committing_releases_nothing_until_the_outcome_is_durable() {
         "committing must not put the transaction on the wire — the outcome is not durable yet"
     );
 
-    database.publish_transaction(family).await;
+    database.publish_transaction(family).await.unwrap();
     assert_eq!(
         database.replication.released_through(),
         released_before + 1,
@@ -1012,7 +1012,7 @@ async fn an_aborted_transaction_is_never_published() {
     // What the durability check does when the flush fails.
     let family = database.commit_transaction(tx);
     database.abort_transaction(tx);
-    database.publish_transaction(family).await;
+    database.publish_transaction(family).await.unwrap();
 
     let log = database.replication.log().unwrap();
     let (records, _) = log.read_after(1, before, 10, 1 << 20).unwrap();
@@ -1061,7 +1061,7 @@ async fn writes_inside_a_savepoint_replicate_with_the_block() {
 
     let family = one.commit_transaction(tx);
     one.transactions.flush().unwrap();
-    one.publish_transaction(family).await;
+    one.publish_transaction(family).await.unwrap();
 
     let expected = vec!["inner".to_string(), "outer".to_string()];
     eventually(
@@ -1096,7 +1096,7 @@ async fn writes_rolled_back_to_a_savepoint_are_not_replicated() {
 
     let family = one.commit_transaction(tx);
     one.transactions.flush().unwrap();
-    one.publish_transaction(family).await;
+    one.publish_transaction(family).await.unwrap();
 
     let expected = vec!["kept".to_string()];
     eventually("the surviving write to reach node two", || async {

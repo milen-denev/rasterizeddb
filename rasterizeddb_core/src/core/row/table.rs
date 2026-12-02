@@ -316,6 +316,10 @@ pub(crate) struct TableData<S: StorageIO> {
     pub(crate) vacuum_stats: StdArc<VacuumStats>,
     /// What a seal of this instance reads (`table_seal`, B13).
     pub(crate) seal: StdArc<table_seal::SealParts<S>>,
+    /// The row checksum file (`core::row_checksums`), when this table keeps
+    /// one. Owned here so it goes with the instance; the write paths find it
+    /// through the registry by the rows file.
+    pub(crate) checksums: Option<StdArc<crate::core::row_checksums::Sidecar<S>>>,
 }
 
 /// A row-id sequence: the counter ids are drawn from and its reservation on
@@ -1339,6 +1343,9 @@ impl<S: StorageIO> Table<S> {
                 // must not replace them with an empty one.
                 TableSchema::new(table_name.to_string(), false)
             } else {
+                // One write of a `memory:` table's definition for the schema
+                // and all its field records, not one per record.
+                let _definition = io_schema.hold_definition();
                 match Self::create_schema_files_with(io_schema.clone(), table_name, columns, unique_columns, own_scale).await {
                     Ok(schema) => schema,
                     // A CREATE whose schema or a field record could not be
@@ -1573,6 +1580,7 @@ impl<S: StorageIO> Table<S> {
             load_if_proven,
         } = a;
 
+        let checksums = crate::core::row_checksums::attach(&*io_rows).await;
         let existing_slots = io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
         // Before anything is built from rows: a revocation after this point
         // may have removed a version the structures below never saw come
@@ -2094,6 +2102,7 @@ impl<S: StorageIO> Table<S> {
                 free_space,
                 readers,
                 vacuum_stats,
+                checksums,
             }),
             versions,
             max_writer: StdArc::new(AtomicU64::new(0)),
@@ -2469,6 +2478,17 @@ impl<S: StorageIO> Table<S> {
         if pointer.deleted || creator == TxOutcome::Aborted {
             return None;
         }
+        // "In progress" from a transaction this process is not running is one
+        // that died with an earlier process (a crash leaves its outcome bits
+        // unset): aborted, never in flight. Read as in flight, it held its
+        // unique value for ever, and every later write of the value was
+        // replayed on 40001 without end.
+        if creator == TxOutcome::InProgress
+            && !manager.is_running(pointer.xmin)
+            && !manager.is_running(manager.top_level(pointer.xmin))
+        {
+            return None;
+        }
         if pointer.xmax != NO_TX && !visibility.deleted_by_reader(pointer.xmax) {
             if manager.outcome(pointer.xmax) == TxOutcome::Committed {
                 // Deleted, unless the delete's commit is recorded and not yet
@@ -2759,6 +2779,9 @@ impl<S: StorageIO> Table<S> {
     /// tail — the space is reusable either way, just not returned.
     pub async fn compact(&self) -> Result<CompactReport> {
         let d = self.data()?;
+        // Phase timings for the closing log line: a stall reported against a
+        // compaction is told apart (gate wait, moves, checkpoint, rebuild).
+        let started = std::time::Instant::now();
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Maintenance)?;
         // Compaction is the one writer whose effects the log cannot describe:
         // it moves rows and then shortens the file, and a truncation has no
@@ -2780,6 +2803,7 @@ impl<S: StorageIO> Table<S> {
         let _gate = self.compaction_gate.write().await;
         #[cfg(test)]
         compact_test_hooks::gate_point(2);
+        let gated = std::time::Instant::now();
 
         // Sampled before the barrier below, so every deleter this compaction
         // will count as reclaimable had left the running set, and so had its
@@ -2897,6 +2921,28 @@ impl<S: StorageIO> Table<S> {
                 continue;
             }
 
+            // The row's checksum entry moves with it. Checked first: a row
+            // whose bytes no longer match keeps its old CRC, so the move does
+            // not bless the damage (`core::row_checksums`).
+            if let Some(sums) = d.checksums.as_ref() {
+                use crate::core::row_checksums::{Entry, Verdict, check, crc};
+                let carried = match check(sums, record.slot, record.pointer.position, &buffer) {
+                    Verdict::Match => Some(crc(&buffer)),
+                    Verdict::Mismatch { stored, found } => {
+                        error!(
+                            "Compaction: the row in slot {} at {} does not match its checksum (stored {stored:08x}, \
+                             read {found:08x}); moved as it is, still marked",
+                            record.slot, record.pointer.position
+                        );
+                        Some(stored)
+                    }
+                    // Not checksummed before: from here it is.
+                    Verdict::Unchecked => Some(crc(&buffer)),
+                };
+                if let (Some(c), Ok(length)) = (carried, u32::try_from(length)) {
+                    sums.write(txn, record.slot, Entry { position: target, length, crc: c }).await;
+                }
+            }
             // Bytes and pointer in one transaction: a pointer that survived
             // without its bytes would name someone else's row.
             let _ = d.io_rows.write_data_txn(txn, target, &buffer).await;
@@ -2987,6 +3033,14 @@ impl<S: StorageIO> Table<S> {
                 txn
             );
 
+            // Its checksum entry follows it to the new slot.
+            if let Some(sums) = d.checksums.as_ref() {
+                if let Some(entry) = sums.read(record.slot) {
+                    sums.write(txn, target_slot, entry).await;
+                }
+                sums.clear(txn, record.slot).await;
+            }
+
             record.slot = target_slot;
             target_slot += 1;
             report.slots_moved += 1;
@@ -3013,6 +3067,8 @@ impl<S: StorageIO> Table<S> {
         // on every early return above, by drop) starts the epoch the rebuild
         // below runs in.
         drop(renumbering);
+        let moved = std::time::Instant::now();
+        let mut checkpoint_attempts = 0u32;
 
         // --- Phase 3: give the tails back ---
         //
@@ -3029,9 +3085,21 @@ impl<S: StorageIO> Table<S> {
                 // write load, where one declined attempt used to make the whole
                 // VACUUM FULL a silent no-op. So it is retried for a while
                 // before the tails are kept.
+                //
+                // An automatic compaction bounds the wait
+                // (`auto_compact::CHECKPOINT_BUDGET`): the table stays stopped
+                // for all of it, and a busy log can decline for seconds.
                 const ATTEMPTS: u32 = 40;
+                let budget = crate::core::auto_compact::CHECKPOINT_BUDGET.try_with(|b| *b).ok();
                 let mut outcome = Ok(false);
                 for attempt in 0..ATTEMPTS {
+                    if budget.is_some_and(|b| b.is_zero()) {
+                        break;
+                    }
+                    if attempt > 0 && budget.is_some_and(|b| moved.elapsed() >= b) {
+                        break;
+                    }
+                    checkpoint_attempts += 1;
                     let w = wal.clone();
                     outcome = tokio::task::spawn_blocking(move || w.checkpoint())
                         .await
@@ -3040,10 +3108,11 @@ impl<S: StorageIO> Table<S> {
                         break;
                     }
                     if attempt + 1 < ATTEMPTS {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            25 * (attempt as u64 + 1).min(8),
-                        ))
-                        .await;
+                        let mut pause = std::time::Duration::from_millis(25 * (attempt as u64 + 1).min(8));
+                        if let Some(b) = budget {
+                            pause = pause.min(b.saturating_sub(moved.elapsed()));
+                        }
+                        tokio::time::sleep(pause).await;
                     }
                 }
                 match outcome {
@@ -3052,9 +3121,19 @@ impl<S: StorageIO> Table<S> {
                     // still name offsets past the cut, so a crash would replay
                     // them back beyond the new end — the tail must stay.
                     Ok(true) => {}
+                    Ok(false) if checkpoint_attempts == 0 => {
+                        // auto_compact.checkpoint_wait_ms = 0: never tried.
+                        report.truncation_unsupported = true;
+                        report.truncation_skipped =
+                            Some("auto_compact.checkpoint_wait_ms is 0: tails are kept");
+                    }
                     Ok(false) => {
                         log::warn!(
-                            "Compaction: checkpoint declined (log still active); keeping both tails"
+                            "Compaction of {}: checkpoint declined ({} attempts in {} ms, log still active); \
+                             keeping both tails",
+                            self.schema.name,
+                            checkpoint_attempts,
+                            moved.elapsed().as_millis()
                         );
                         report.truncation_unsupported = true;
                         report.truncation_skipped = Some(
@@ -3075,6 +3154,7 @@ impl<S: StorageIO> Table<S> {
             }
         }
 
+        let checkpointed = std::time::Instant::now();
         let compacted_pointer_len = target_slot * ROW_POINTER_RECORD_LEN as u64;
         if report.truncation_skipped.is_some() {
             // Counted where `SHOW TABLE STATS` reads it: the statement reports
@@ -3154,16 +3234,26 @@ impl<S: StorageIO> Table<S> {
         self.invalidate_query_caches();
         self.write_generation.fetch_add(1, AtomicOrdering::AcqRel);
 
+        let done = std::time::Instant::now();
+        // Its own log target, so it can be followed without this module's
+        // per-query lines (RUST_LOG=...,rasterizeddb_core::compaction=info).
         info!(
+            target: "rasterizeddb_core::compaction",
             "Compacted {}: {} live rows kept, {} tombstones dropped, {} rows and {} slots moved, \
-             {} + {} bytes returned",
+             {} + {} bytes returned; gate wait {} ms, moves {} ms, checkpoint {} ms ({} attempts), \
+             truncate + rebuild {} ms",
             self.schema.name,
             report.live_rows,
             report.dead_rows,
             report.rows_moved,
             report.slots_moved,
             report.rows_bytes_freed,
-            report.pointer_bytes_freed
+            report.pointer_bytes_freed,
+            gated.duration_since(started).as_millis(),
+            moved.duration_since(gated).as_millis(),
+            checkpointed.duration_since(moved).as_millis(),
+            checkpoint_attempts,
+            done.duration_since(checkpointed).as_millis()
         );
 
         Ok(report)
@@ -3217,7 +3307,10 @@ impl<S: StorageIO> Table<S> {
         if new_len >= before {
             return 0;
         }
-        match io.truncate(new_len).await {
+        // Logged: every move before it was, so a replay — a crash's, a
+        // restore's, a standby's — makes the same cut at the same place, and
+        // a copy's files end where the primary's do.
+        match io.truncate_logged(new_len).await {
             Ok(()) => before - new_len,
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
                 report.truncation_unsupported = true;
@@ -3305,6 +3398,11 @@ impl<S: StorageIO> Table<S> {
         // path does not have the bytes to recompute. Rewriting the row is what
         // keeps that field honest, so leave it to the general path.
         if cfg!(feature = "enable_long_row") {
+            return false;
+        }
+        // Nor a table that keeps row checksums: the entry covers the whole
+        // row, and the general path writes the row and its entry together.
+        if d.checksums.is_some() {
             return false;
         }
 
@@ -3429,6 +3527,7 @@ impl<S: StorageIO> Table<S> {
     /// inserts would each look, each find nothing, and each write.
     pub fn register_unique_key(&mut self, key: crate::core::rql::unique_key::UniqueKey) {
         self.schema.unique_keys.push(key);
+        self.schema.refresh_key_marks();
         self.has_unique = true;
     }
 
@@ -3466,11 +3565,49 @@ impl<S: StorageIO> Table<S> {
     /// table's `_pkey` when it is the primary key, its `_<column>_key`
     /// otherwise.
     fn column_constraint_name(&self, column: &str) -> String {
+        // The key a case-insensitive primary key keeps on its companion
+        // (`__ci_v`) is the primary key's, to whoever reads the error.
+        let column = match crate::core::rql::collation::companion_of(column) {
+            Some((base, _)) if self.schema.primary_key.as_deref().is_some_and(|pk| pk.eq_ignore_ascii_case(base)) => base,
+            _ => column,
+        };
         if self.schema.primary_key.as_deref().is_some_and(|pk| pk.eq_ignore_ascii_case(column)) {
             crate::core::rql::unique_key::primary_key_of(&self.schema)
                 .map_or_else(|| crate::core::rql::unique_key::pkey_name(&self.schema.name), |key| key.name)
         } else {
             crate::core::rql::unique_key::implicit_key_name(&self.schema.name, column)
+        }
+    }
+
+    /// The constraint a duplicate in `key` is reported against: the primary
+    /// key's own name for its case-insensitive companion (a key over
+    /// `__ci_x`, `collation::primary_key_companion_unique`), which a client
+    /// never declared; else the key's.
+    fn shown_key_name(&self, key: &crate::core::rql::unique_key::UniqueKey) -> String {
+        if key.primary || !key.columns.iter().any(|c| crate::core::rql::collation::is_companion(c)) {
+            return key.name.clone();
+        }
+        // Its columns, each companion read as its column.
+        let base: Vec<String> = key
+            .columns
+            .iter()
+            .map(|c| crate::core::rql::collation::companion_of(c).map_or_else(|| c.clone(), |(b, _)| b.to_string()))
+            .collect();
+        let pk: Option<(Vec<String>, String)> = crate::core::rql::unique_key::primary_key_of(&self.schema)
+            .map(|k| (k.columns.clone(), k.name))
+            .or_else(|| {
+                self.schema
+                    .primary_key
+                    .as_deref()
+                    .map(|c| (vec![c.to_string()], crate::core::rql::unique_key::pkey_name(&self.schema.name)))
+            });
+        match pk {
+            Some((columns, name))
+                if columns.len() == base.len() && columns.iter().zip(&base).all(|(a, b)| a.eq_ignore_ascii_case(b)) =>
+            {
+                name
+            }
+            _ => key.name.clone(),
         }
     }
 
@@ -3700,7 +3837,7 @@ impl<S: StorageIO> Table<S> {
                     key.columns.clone(),
                     format!(
                         "duplicate key value violates unique constraint \"{}\" (row {} already holds it): {}{}",
-                        key.name,
+                        self.shown_key_name(key),
                         existing,
                         shown.join(", "),
                         updated
@@ -3715,7 +3852,7 @@ impl<S: StorageIO> Table<S> {
                     key.columns.clone(),
                     format!(
                         "duplicate key value violates unique constraint \"{}\" (an earlier row of this statement holds it)",
-                        key.name
+                        self.shown_key_name(key)
                     ),
                 );
             }
@@ -5441,7 +5578,7 @@ impl<S: StorageIO> Table<S> {
             guard.check_insert(&row_write)?;
         }
         crate::core::shard_hooks::check_stamp(
-            d.guard.as_ref().map(|g| g.range()),
+            d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::Insert,
         )?;
 
@@ -5613,7 +5750,7 @@ impl<S: StorageIO> Table<S> {
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::RawVersion)?;
         crate::core::shard_hooks::check_stamp(
-            d.guard.as_ref().map(|g| g.range()),
+            d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::InsertVersion,
         )?;
         // A rewrite's added column (its DEFAULT) is held to its declared
@@ -6929,7 +7066,7 @@ impl<S: StorageIO> Table<S> {
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
         info!("Deleting rows");
         crate::core::shard_hooks::check_stamp(
-            d.guard.as_ref().map(|g| g.range()),
+            d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::Delete,
         )?;
 
@@ -7375,7 +7512,7 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         info!("Updating rows");
         crate::core::shard_hooks::check_stamp(
-            self.data()?.guard.as_ref().map(|g| g.range()),
+            self.data()?.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::Update,
         )?;
 
@@ -8646,6 +8783,8 @@ pub(crate) mod table_seal;
 
 #[path = "table_audit.rs"]
 pub(crate) mod table_audit;
+#[path = "table_checksums.rs"]
+pub(crate) mod table_checksums;
 
 /// A version's standing in a uniqueness check, before the running set is
 /// asked about it ([`Table::occupancy`], [`Table::settle_occupancy`]).

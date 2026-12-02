@@ -59,6 +59,12 @@ use crate::core::database::Database;
 #[path = "branch.rs"]
 pub mod branch;
 
+/// Customer-controlled databases: their keys at open, create and drop, the
+/// mode switch, revocation (docs/customer-keys.md).
+#[cfg(feature = "tde")]
+#[path = "customer_keys.rs"]
+pub mod customer_keys;
+
 /// The file every database has, used to tell a database directory apart from
 /// whatever else an operator has left in the root.
 const DATABASE_MARKER_FILE: &str = "db_data_schema.db";
@@ -236,6 +242,14 @@ impl DatabaseCatalog {
         // even replay the first one's log.
         let lock = root.map(LocationLock::take).transpose()?;
 
+        // Customer-controlled databases' keys, before anything looks in the
+        // root: their directories (names included) read only with them. One
+        // whose key cannot be had stays closed; the rest open.
+        #[cfg(feature = "tde")]
+        if let Some(root) = root {
+            customer_keys::prepare(root).await?;
+        }
+
         // Refusals come back as errors, so the server can say which database
         // would not open and exit, rather than unwinding out of here.
         let default = Database::try_new_named(location, in_memory, default_name).await?;
@@ -243,6 +257,16 @@ impl DatabaseCatalog {
 
         if let Some(root) = root {
             for name in discover_databases(root, default_name).await {
+                // A customer-controlled database whose key is not held stays
+                // closed, even where its directory still answers (a key whose
+                // removal waits for files another catalogue of this process
+                // still holds).
+                #[cfg(feature = "tde")]
+                if crate::core::tde::is_customer_controlled(std::path::Path::new(root), &name)
+                    && crate::core::tde::unlocked(std::path::Path::new(root), &name).is_none()
+                {
+                    continue;
+                }
                 let path = std::path::Path::new(root).join(&name);
                 let database = Database::try_new_named(&path.to_string_lossy(), false, &name).await?;
                 databases.insert(name, Entry::new(Arc::new(database)));
@@ -265,6 +289,8 @@ impl DatabaseCatalog {
         if let Some(root) = root {
             sweep_dropped(std::path::Path::new(root));
         }
+        #[cfg(feature = "tde")]
+        catalogue.watch_keys();
         #[cfg(feature = "db_branching")]
         catalogue.sweep_branch_leftovers();
 
@@ -348,6 +374,12 @@ impl DatabaseCatalog {
     }
 
     /// The name a connection that names no database is given.
+    /// The catalogue's root on disk (the default database's directory);
+    /// `None` in memory.
+    pub fn root_path(&self) -> Option<std::path::PathBuf> {
+        self.root.as_deref().map(std::path::PathBuf::from)
+    }
+
     pub fn default_name(&self) -> &str {
         &self.default_name
     }
@@ -421,6 +453,25 @@ impl DatabaseCatalog {
         name: &str,
         roles: Option<(Arc<Database>, Vec<String>)>,
     ) -> Result<Arc<Database>, String> {
+        self.create_with_options(name, roles, None).await
+    }
+
+    /// [`Self::create_with_roles`], customer-controlled under the key
+    /// provider `encryption` when it is given (docs/customer-keys.md): its
+    /// directory is made encrypted under a fresh data key before anything is
+    /// written in it.
+    pub async fn create_with_options(
+        &self,
+        name: &str,
+        roles: Option<(Arc<Database>, Vec<String>)>,
+        encryption: Option<&str>,
+    ) -> Result<Arc<Database>, String> {
+        #[cfg(not(feature = "tde"))]
+        if encryption.is_some() {
+            return Err("customer-held keys are not built into this server (feature tde)".to_string());
+        }
+        #[cfg(feature = "tde")]
+        self.check_create_encryption(name, encryption)?;
         // While the default database replicates, the CREATE is owed to the
         // peers from before the database exists until its record is durable:
         // a marker in its directory says so, written first. A crash anywhere
@@ -441,11 +492,19 @@ impl DatabaseCatalog {
                 .map_err(|e| format!("could not create database \"{}\": {}", name, e))?;
             write_marker(&dir.join(PENDING_CREATE)).map_err(|e| format!("could not create database \"{}\": {}", name, e))?;
         }
+        #[cfg(feature = "tde")]
+        if let Some(provider) = encryption {
+            self.make_encrypted_dir(name, provider).await?;
+        }
         let database = match self.create_unrecorded_with(name, roles).await {
             Ok(database) => database,
             Err(e) => {
                 if announced {
                     let _ = std::fs::remove_file(self.dir_of(name).expect("a root").join(PENDING_CREATE));
+                }
+                #[cfg(feature = "tde")]
+                if encryption.is_some() {
+                    self.unmake_encrypted_dir(name);
                 }
                 return Err(e);
             }
@@ -460,6 +519,99 @@ impl DatabaseCatalog {
             let _ = std::fs::remove_file(self.dir_of(name).expect("a root").join(PENDING_CREATE));
         }
         Ok(database)
+    }
+
+    /// Makes the closed database directory `staged` the database `name`:
+    /// renamed to where the catalogue keeps it, opened, and served.
+    ///
+    /// How a directory built elsewhere becomes a database — a branch's copy
+    /// (`CREATE BRANCH`), a standby's at its promotion
+    /// (`backup::standby`). Renamed rather than copied, so `staged` must be
+    /// on the root's filesystem; and the open discovers it at the next start
+    /// the way it discovers any database, by its directory, so nothing else
+    /// records it. When it will not open it is renamed back to `staged`
+    /// (left where it is if even that fails) and the reason returned: the
+    /// caller decides whether the copy is kept or removed.
+    pub(crate) async fn adopt_directory(
+        &self,
+        name: &str,
+        staged: &std::path::Path,
+    ) -> Result<Arc<Database>, String> {
+        validate_name(name)?;
+        if name == self.default_name {
+            return Err(format!("\"{name}\" is the default database, which is the catalogue root"));
+        }
+        if self.databases.contains_key(name) {
+            return Err(format!("database \"{}\" already exists", name));
+        }
+        let Some(final_dir) = self.dir_of(name) else {
+            return Err("the catalogue is in memory".to_string());
+        };
+        if final_dir.exists() {
+            return Err(format!(
+                "{} already exists and is not a database this catalogue serves; move it aside first",
+                final_dir.display()
+            ));
+        }
+        if !staged.join(DATABASE_MARKER_FILE).is_file() {
+            return Err(format!("{} does not hold a database", staged.display()));
+        }
+        // No record of this name's log wrote these files: its open starts a
+        // `Replaced` generation, so no replay of the name's earlier log is
+        // ever taken for theirs.
+        super::generation::forget(staged);
+        // Under the relocation gate, as a table's rename is. A snapshot of
+        // the root lists its files before its copy and again after it, and
+        // holds the gate across both: a directory renamed in between was in
+        // neither its copy nor its first list, so the snapshot named every one
+        // of its files with no bytes, gave it a window opening at 0 and the
+        // generation this open is about to start. A restore or a standby
+        // seeded from it rebuilt the database from empty files and the log
+        // since the move — which describes none of what the move brought.
+        // Only the rename: once the files are in place before a copy lists
+        // them, the open is like any other database's, its new log covered by
+        // the snapshot's window from 0. Held across the open, anything in it
+        // taking the gate again would queue behind a waiting snapshot and
+        // never be granted.
+        {
+            #[cfg(feature = "s3_backup")]
+            let _gate = crate::core::backup::relocation_permit().await;
+            #[cfg(any(test, feature = "index_store_failpoints"))]
+            crate::core::sync_audit::dir_op(crate::core::sync_audit::DirOp::Rename { from: staged, to: &final_dir });
+            std::fs::rename(staged, &final_dir)
+                .map_err(|e| format!("could not move {} into place: {e}", staged.display()))?;
+            crate::core::wal::sync_parent_dir(&final_dir)
+                .map_err(|e| format!("could not make {} durable: {e}", final_dir.display()))?;
+        }
+
+        match Database::try_new_named(&final_dir.to_string_lossy(), false, name).await {
+            Ok(database) => {
+                let database = Arc::new(database);
+                self.databases.insert(name.to_string(), Entry::new(database.clone()));
+                Ok(database)
+            }
+            Err(e) => {
+                // What the failed open registered under the directory, as a
+                // drop forgets it: a later open of the same path must not
+                // find this one's log or flush failures.
+                let key = final_dir.to_string_lossy();
+                let _ = crate::core::wal::remove_for(&key);
+                crate::core::storage_providers::file_sync::forget_directory_failure(&key);
+                // Out again under the gate too: a snapshot that listed it
+                // would find its files gone and fail.
+                #[cfg(feature = "s3_backup")]
+                let _gate = crate::core::backup::relocation_permit().await;
+                if let Err(back) = std::fs::rename(&final_dir, staged) {
+                    warn!(
+                        "{} would not open and could not be moved back to {}: {}",
+                        final_dir.display(),
+                        staged.display(),
+                        back
+                    );
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Whether catalogue changes replicate: the default database replicates,
@@ -556,7 +708,9 @@ impl DatabaseCatalog {
         let tx = default.transactions.begin();
         default.replication.note_statement(tx, &op.statement(), None);
         let family = default.commit_transaction(tx);
-        default.publish_transaction(family).await;
+        if let Err(e) = default.publish_transaction(family).await {
+            log::error!("{} ran, but its record did not reach the peers in time: {e}", op.statement());
+        }
         // Durable before the caller lets its marker go.
         if let Err(e) = default.sync_own_log() {
             log::error!("The record of {} could not be made durable: {}", op.statement(), e);
@@ -606,6 +760,10 @@ impl DatabaseCatalog {
                 }
                 tokio::fs::create_dir_all(&path)
                     .await
+                    .map_err(|e| format!("could not create database \"{}\": {}", name, e))?;
+                // A database dropped under this name left its counters:
+                // this one's log goes on past them (see `keep_stream_marks`).
+                resume_stream_marks(std::path::Path::new(root), name, &path)
                     .map_err(|e| format!("could not create database \"{}\": {}", name, e))?;
                 // Refused as an error, not a panic: a panic here ends the
                 // client's session where it should answer the statement.
@@ -729,6 +887,12 @@ impl DatabaseCatalog {
         }
 
         let Some(entry) = self.databases.get(name) else {
+            // A customer-controlled database whose key is gone is not served
+            // but can still be dropped: removing files needs no key.
+            #[cfg(feature = "tde")]
+            if let Some(done) = self.drop_locked(name) {
+                return done;
+            }
             return Err(format!("database \"{}\" does not exist", name));
         };
 
@@ -796,7 +960,16 @@ impl DatabaseCatalog {
             // unlinked it describes nothing — and the registry would otherwise
             // keep it, and its open handle to the now-unlinked log file, for the
             // life of the process. Nothing else removes registry entries.
-            let _ = crate::core::wal::remove_for(&path.to_string_lossy());
+            //
+            // Its counters first: a database created again under this name
+            // writes the same stream of the archive, and must go on past the
+            // commit sequences and transaction ids this one used, or a replay
+            // across the two would match one's markers to the other's records
+            // and a point in time would mean two places in the stream.
+            let removed = crate::core::wal::remove_for(&path.to_string_lossy());
+            if let Err(e) = keep_stream_marks(std::path::Path::new(root), name, removed.as_deref(), &path) {
+                warn!("the counters of dropped database \"{name}\" could not be kept for its name: {e}");
+            }
             // And for the same reason, any data-file flush failure recorded
             // against it: a database recreated under this name reuses the path,
             // and would otherwise refuse every commit for a failure in files
@@ -814,6 +987,11 @@ impl DatabaseCatalog {
             // that cannot be removed yet is a disk-space matter, not a failed
             // statement: it is set aside and removed once it can be.
             remove_eventually(&path);
+            // Its key goes after its directory: a record without a directory
+            // is swept at the next start, a directory without its record
+            // could never be read or told apart.
+            #[cfg(feature = "tde")]
+            crate::core::tde::forget(std::path::Path::new(root), name);
         }
 
         // A branch's merge bases go with it.
@@ -836,6 +1014,11 @@ pub fn register_served(catalog: Arc<DatabaseCatalog>) {
     let _ = SERVED.set(catalog);
 }
 
+/// The catalogue this process serves, once `main` registered it.
+pub fn served() -> Option<Arc<DatabaseCatalog>> {
+    SERVED.get().cloned()
+}
+
 /// The served catalogue, when `database` is its default database.
 pub(crate) fn served_by_default(database: &Arc<Database>) -> Option<Arc<DatabaseCatalog>> {
     let catalog = SERVED.get()?;
@@ -849,6 +1032,69 @@ const PENDING_CREATE: &str = "db_replication.pending_create";
 /// In the root, followed by a name: that database's `DROP` is not yet
 /// recorded for the peers. See [`DatabaseCatalog::drop_database`].
 const PENDING_DROP: &str = "db_replication.pending_drop.";
+
+/// Where a dropped database's log counters wait for a database created again
+/// under its name. A leading dot: never a database.
+const STREAM_MARKS_DIR: &str = ".rdb_stream_marks";
+
+/// Keeps the commit sequence and next transaction id of database `name`'s log
+/// (`wal`, or the marks in `dir` when it had none open) under the root.
+fn keep_stream_marks(
+    root: &std::path::Path,
+    name: &str,
+    wal: Option<&crate::core::wal::Wal>,
+    dir: &std::path::Path,
+) -> std::io::Result<()> {
+    let read = |suffix: &str| {
+        std::fs::read_to_string(dir.join(format!("{}{suffix}", crate::core::wal::DEFAULT_WAL_NAME)))
+            .ok()
+            .and_then(|t| t.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let lsn = wal.map_or(0, |w| w.commit_lsn()).max(read(crate::core::wal::LSN_MARK_SUFFIX));
+    let txn = wal.map_or(0, |w| w.next_txn_id()).max(read(crate::core::wal::TXN_MARK_SUFFIX));
+    if lsn == 0 && txn == 0 {
+        return Ok(());
+    }
+    let marks = root.join(STREAM_MARKS_DIR);
+    std::fs::create_dir_all(&marks)?;
+    let at = marks.join(name);
+    let temp = marks.join(format!("{name}.partial"));
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&temp)?;
+        write!(file, "{lsn} {txn}")?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&temp, &at)?;
+    crate::core::wal::sync_parent_dir(&at)
+}
+
+/// Seeds the log marks of a database being created as `name` in `dir` from
+/// those a dropped one left, so its log starts past them; then lets them go.
+fn resume_stream_marks(root: &std::path::Path, name: &str, dir: &std::path::Path) -> std::io::Result<()> {
+    let at = root.join(STREAM_MARKS_DIR).join(name);
+    let text = match std::fs::read_to_string(&at) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut parts = text.split_whitespace().map(|p| p.parse::<u64>().unwrap_or(0));
+    let (lsn, txn) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    for (suffix, value) in [(crate::core::wal::LSN_MARK_SUFFIX, lsn), (crate::core::wal::TXN_MARK_SUFFIX, txn)] {
+        let path = dir.join(format!("{}{suffix}", crate::core::wal::DEFAULT_WAL_NAME));
+        let current = std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
+        if value > current {
+            std::fs::write(&path, value.to_string())?;
+            // Not `File::open(..)?.sync_all()`: Windows refuses to flush a
+            // read-only handle, and re-creating a dropped database failed.
+            crate::core::sync_path::sync_file(&path)?;
+        }
+    }
+    crate::core::wal::sync_parent_dir(&dir.join(crate::core::wal::DEFAULT_WAL_NAME))?;
+    std::fs::remove_file(&at)?;
+    Ok(())
+}
 
 /// Writes an empty marker file durably: the file, then its directory entry.
 fn write_marker(path: &std::path::Path) -> std::io::Result<()> {
@@ -1018,12 +1264,46 @@ fn try_remove(path: &std::path::Path) -> bool {
 /// generation reused), and removed in the background once it can be; what
 /// is still there at the next start is removed then ([`sweep_dropped`]).
 pub(crate) fn remove_eventually(path: &std::path::Path) {
+    let (Some(parent), Some(base)) = (path.parent(), path.file_name()) else {
+        let _ = try_remove(path);
+        return;
+    };
+    // On the runtime, the deletion itself goes to the blocking pool: a
+    // database of a few hundred files took seconds to unlink on a worker
+    // thread, and the connections of every other database queued on that
+    // worker stalled meanwhile (n8n's pool timing out while Nextcloud's
+    // install dropped and recreated its database). Renamed aside first, so
+    // the name is free at once; what is left at a restart, `sweep_dropped`
+    // removes.
+    if let Ok(runtime) = tokio::runtime::Handle::try_current()
+        && path.exists()
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let aside = parent.join(format!(
+            "{DROPPED_PREFIX}{}-{nanos:x}",
+            base.to_string_lossy().trim_start_matches('.')
+        ));
+        if std::fs::rename(path, &aside).is_ok() {
+            runtime.spawn(async move {
+                for attempt in 0u32..(60 + 24 * 120) {
+                    let target = aside.clone();
+                    if tokio::task::spawn_blocking(move || try_remove(&target)).await.unwrap_or(false) {
+                        return;
+                    }
+                    let wait = if attempt < 60 { 1 } else { 30 };
+                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                }
+                warn!("{} could not be removed; the next start removes it", aside.display());
+            });
+            return;
+        }
+    }
     if try_remove(path) {
         return;
     }
-    let (Some(parent), Some(base)) = (path.parent(), path.file_name()) else {
-        return;
-    };
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1050,7 +1330,8 @@ pub(crate) fn remove_eventually(path: &std::path::Path) {
         for attempt in 0u32..(60 + 24 * 120) {
             let wait = if attempt < 60 { 1 } else { 30 };
             tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-            if try_remove(&aside) {
+            let target = aside.clone();
+            if tokio::task::spawn_blocking(move || try_remove(&target)).await.unwrap_or(false) {
                 return;
             }
         }
@@ -1108,7 +1389,21 @@ pub enum DatabaseStatement {
         /// the creating role, the only one it starts with
         /// (`roles.create_database_roles = owner`, RD1).
         owner: Option<String>,
+        /// `ENCRYPTION KEY 'provider-uri'`: customer-controlled, encrypted at
+        /// rest under its own data key, wrapped by that provider
+        /// (docs/customer-keys.md).
+        encryption: Option<String>,
     },
+    /// `ALTER DATABASE name ENCRYPTION KEY 'uri' | NONE | ROTATE`
+    /// (docs/customer-keys.md §5).
+    AlterEncryption { name: String, to: EncryptionChange },
+    /// `SHOW DATABASE ENCRYPTION`: each database's mode.
+    ListEncryption,
+    /// `ALTER DATABASE name ALTER ROLE role PASSWORD '…'`: the one statement
+    /// the operator may run inside a database it is locked out of
+    /// (docs/customer-keys.md §3), run by the server on its behalf and only
+    /// as the tenancy policy permits.
+    AlterRolePassword { name: String, role: String, password: String },
     Drop {
         name: String,
         if_exists: bool,
@@ -1146,6 +1441,72 @@ pub enum DatabaseStatement {
         policy: branch::ConflictPolicy,
         allow_drop: bool,
     },
+}
+
+/// What `ALTER DATABASE … ENCRYPTION` asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncryptionChange {
+    /// Customer-controlled under this provider: a switch from managed (a
+    /// fresh, encrypted copy), or for one that is already, its data key
+    /// wrapped under this provider instead (no copy).
+    Key(String),
+    /// Back to managed: a fresh unencrypted copy.
+    None,
+    /// A fresh data key under the same provider: a fresh encrypted copy.
+    Rotate,
+    /// A closed customer-controlled database whose key the customer granted
+    /// again: unlocked and served again.
+    Reopen,
+}
+
+/// A single-quoted SQL literal at the start of `text`, unescaped, and the
+/// rest of the text after it.
+fn quoted_literal(text: &str) -> Option<(String, &str)> {
+    let body = text.trim_start().strip_prefix('\'')?;
+    let mut out = String::new();
+    let mut chars = body.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\'' {
+            if body[i + 1..].starts_with('\'') {
+                out.push('\'');
+                chars.next();
+                continue;
+            }
+            return Some((out, &body[i + 1..]));
+        }
+        out.push(c);
+    }
+    None
+}
+
+/// `… ENCRYPTION KEY 'uri'` at the end of a statement: the URI, and the
+/// text before the clause. `Some(Err)` for a malformed clause.
+fn encryption_clause(trimmed: &str) -> Option<Result<(String, String), String>> {
+    let upper = trimmed.to_ascii_uppercase();
+    const CLAUSE: &str = " ENCRYPTION KEY";
+    let at = upper
+        .match_indices(CLAUSE)
+        .map(|(i, _)| i)
+        .find(|i| matches!(upper.as_bytes().get(i + CLAUSE.len()), Some(b' ' | b'\'')))?;
+    let rest = &trimmed[at + CLAUSE.len()..];
+    let Some((uri, tail)) = quoted_literal(rest) else {
+        return Some(Err("ENCRYPTION KEY takes the provider URI as a quoted string".to_string()));
+    };
+    if !tail.trim().is_empty() {
+        return Some(Err(format!("unexpected {:?} after ENCRYPTION KEY", tail.trim())));
+    }
+    Some(Ok((uri, trimmed[..at].to_string())))
+}
+
+/// One row of `SHOW DATABASE ENCRYPTION`.
+pub struct EncryptionListing {
+    pub database: String,
+    /// `managed`, `customer`, or `closed` (customer-controlled, key not held).
+    pub mode: &'static str,
+    /// The key provider, without its query.
+    pub provider: String,
+    /// The fscrypt key identifier, or why the database is closed.
+    pub detail: String,
 }
 
 /// One database, as `SHOW DATABASES` reports it.
@@ -1194,6 +1555,9 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
     // spelling a client can send over the wire.
     if verb == "SHOW" && (noun == "DATABASES" || noun == "DATABASE") {
         if noun == "DATABASE" {
+            if words.next() == Some("ENCRYPTION") && words.next().is_none() {
+                return Some(Ok(DatabaseStatement::ListEncryption));
+            }
             // `SHOW DATABASE STATS` belongs to the introspection surface.
             return None;
         }
@@ -1220,6 +1584,15 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
 
     match verb {
         "CREATE" => {
+            let (encryption, trimmed, upper) = match encryption_clause(trimmed) {
+                Some(Err(e)) => return Some(Err(e)),
+                Some(Ok((uri, before))) => {
+                    let upper = before.to_ascii_uppercase();
+                    (Some(uri), before, upper)
+                }
+                None => (None, trimmed.to_string(), upper),
+            };
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
             let if_not_exists = upper.contains("IF NOT EXISTS");
             let index = if if_not_exists { 5 } else { 2 };
             let Some(name) = tokens.get(index).map(|t| fold(t)) else {
@@ -1258,7 +1631,11 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
                             name,
                             if_not_exists,
                             owner,
+                            encryption,
                         }),
+                        Ok(Some(_)) if encryption.is_some() => {
+                            Err("CREATE DATABASE … TEMPLATE … ENCRYPTION is not supported".to_string())
+                        }
                         Ok(Some(_)) if owner.is_some() => {
                             Err("CREATE DATABASE … OWNER … TEMPLATE is not supported; use CREATE BRANCH".to_string())
                         }
@@ -1287,7 +1664,41 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
                 name,
                 if_not_exists,
                 owner,
+                encryption,
             }))
+        }
+        "ALTER" => {
+            // `ALTER DATABASE name ENCRYPTION …`; every other ALTER DATABASE
+            // is the executor's.
+            let words: Vec<&str> = upper.split_whitespace().collect();
+            if words.get(3) == Some(&"ALTER") && words.get(4) == Some(&"ROLE") && words.get(6) == Some(&"PASSWORD") {
+                let name = fold(tokens.get(2)?);
+                let role = fold(tokens.get(5)?);
+                let at = trimmed.find('\'')?;
+                let Some((password, rest)) = quoted_literal(&trimmed[at..]) else {
+                    return Some(Err("ALTER DATABASE … ALTER ROLE … PASSWORD takes a quoted password".to_string()));
+                };
+                if !rest.trim().is_empty() {
+                    return Some(Err("ALTER DATABASE … ALTER ROLE … PASSWORD '…' takes nothing after it".to_string()));
+                }
+                return Some(Ok(DatabaseStatement::AlterRolePassword { name, role, password }));
+            }
+            if words.get(3) != Some(&"ENCRYPTION") {
+                return None;
+            }
+            let name = fold(tokens.get(2)?);
+            let to = match words.get(4..) {
+                Some(["NONE"]) => EncryptionChange::None,
+                Some(["ROTATE"]) => EncryptionChange::Rotate,
+                Some(["REOPEN"]) => EncryptionChange::Reopen,
+                Some(["KEY", ..]) => match encryption_clause(trimmed) {
+                    Some(Ok((uri, _))) => EncryptionChange::Key(uri),
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => return Some(Err("ENCRYPTION KEY takes the provider URI".to_string())),
+                },
+                _ => return Some(Err("ALTER DATABASE … ENCRYPTION takes KEY 'provider-uri', NONE, ROTATE or REOPEN".to_string())),
+            };
+            Some(Ok(DatabaseStatement::AlterEncryption { name, to }))
         }
         "DROP" => {
             let if_exists = upper.contains("IF EXISTS");
@@ -1341,7 +1752,8 @@ mod tests {
             DatabaseStatement::Create {
                 name: "analytics".to_string(),
                 if_not_exists: false,
-                owner: None
+                owner: None,
+                encryption: None
             }
         );
         assert_eq!(
@@ -1351,7 +1763,8 @@ mod tests {
             DatabaseStatement::Create {
                 name: "Analytics".to_string(),
                 if_not_exists: false,
-                owner: None
+                owner: None,
+                encryption: None
             }
         );
     }
@@ -1374,7 +1787,8 @@ mod tests {
             DatabaseStatement::Create {
                 name: "staging".to_string(),
                 if_not_exists: true,
-                owner: None
+                owner: None,
+                encryption: None
             }
         );
     }
@@ -1387,6 +1801,47 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn encryption_statements_parse_and_everything_else_is_left_alone() {
+        let p = |sql: &str| parse_database_statement(sql).expect("claimed").expect("parses");
+        assert_eq!(
+            p("CREATE DATABASE shop OWNER shop_admin ENCRYPTION KEY 'kms+https://k/v1?key=a&token-env=T'"),
+            DatabaseStatement::Create {
+                name: "shop".into(),
+                if_not_exists: false,
+                owner: Some("shop_admin".into()),
+                encryption: Some("kms+https://k/v1?key=a&token-env=T".into()),
+            }
+        );
+        assert_eq!(
+            p("CREATE DATABASE \"Shop\" ENCRYPTION KEY 'file:/it''s'"),
+            DatabaseStatement::Create { name: "Shop".into(), if_not_exists: false, owner: None, encryption: Some("file:/it's".into()) }
+        );
+        assert_eq!(
+            p("ALTER DATABASE shop ENCRYPTION KEY 'file:/k'"),
+            DatabaseStatement::AlterEncryption { name: "shop".into(), to: EncryptionChange::Key("file:/k".into()) }
+        );
+        assert_eq!(p("alter database shop encryption none;"), DatabaseStatement::AlterEncryption { name: "shop".into(), to: EncryptionChange::None });
+        assert_eq!(p("ALTER DATABASE shop ENCRYPTION ROTATE"), DatabaseStatement::AlterEncryption { name: "shop".into(), to: EncryptionChange::Rotate });
+        assert_eq!(p("ALTER DATABASE shop ENCRYPTION REOPEN"), DatabaseStatement::AlterEncryption { name: "shop".into(), to: EncryptionChange::Reopen });
+        assert_eq!(p("SHOW DATABASE ENCRYPTION"), DatabaseStatement::ListEncryption);
+        assert_eq!(
+            p("ALTER DATABASE shop ALTER ROLE shop_admin PASSWORD 'SCRAM-SHA-256$x'"),
+            DatabaseStatement::AlterRolePassword { name: "shop".into(), role: "shop_admin".into(), password: "SCRAM-SHA-256$x".into() }
+        );
+        assert!(parse_database_statement("ALTER DATABASE shop ENCRYPTION KEY file").unwrap().is_err());
+        assert!(parse_database_statement("ALTER DATABASE shop ENCRYPTION SIDEWAYS").unwrap().is_err());
+        assert!(parse_database_statement("CREATE DATABASE shop ENCRYPTION KEY 'x' junk").unwrap().is_err());
+        // A database named for the clause's words is still a plain create.
+        assert_eq!(
+            p("CREATE DATABASE encryption"),
+            DatabaseStatement::Create { name: "encryption".into(), if_not_exists: false, owner: None, encryption: None }
+        );
+        // Every other ALTER DATABASE, and SHOW DATABASE STATS, are not ours.
+        assert!(parse_database_statement("ALTER DATABASE shop SET search_path = public").is_none());
+        assert!(parse_database_statement("SHOW DATABASE STATS").is_none());
     }
 
     #[test]

@@ -390,6 +390,119 @@ pub(crate) fn trust_roots(trust: &Trust) -> Result<Option<RootCertStore>, Rastcp
     }
 }
 
+/// A server certificate that can be replaced while the server runs: a
+/// renewed certificate (Let's Encrypt renews every 60 to 90 days) is taken
+/// by new handshakes without a restart, and sessions already open keep the
+/// one they made theirs with.
+///
+/// [`ReloadingCert::reload_if_changed`] reads the files again when either
+/// changed (length or modification time), and keeps the certificate in use
+/// when the new pair does not load or does not match: a half-written file
+/// mid-renewal must not take the server's TLS away.
+pub struct ReloadingCert {
+    cert_path: String,
+    key_path: String,
+    current: std::sync::RwLock<Loaded>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+struct Loaded {
+    key: Arc<rustls::sign::CertifiedKey>,
+    /// SHA-256 of the leaf: `tls-server-end-point` channel binding.
+    end_point: [u8; 32],
+    stamp: (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>, u64),
+}
+
+impl std::fmt::Debug for ReloadingCert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReloadingCert").field("cert_path", &self.cert_path).field("generation", &self.generation()).finish()
+    }
+}
+
+fn file_stamp(path: &str) -> (Option<std::time::SystemTime>, u64) {
+    match std::fs::metadata(path) {
+        Ok(m) => (m.modified().ok(), m.len()),
+        Err(_) => (None, 0),
+    }
+}
+
+impl ReloadingCert {
+    /// Loads the pair; an error when it does not load or does not match.
+    pub fn from_files(cert_path: &str, key_path: &str) -> Result<Arc<ReloadingCert>, RastcpError> {
+        let loaded = Self::load(cert_path, key_path)?;
+        Ok(Arc::new(ReloadingCert {
+            cert_path: cert_path.to_string(),
+            key_path: key_path.to_string(),
+            current: std::sync::RwLock::new(loaded),
+            generation: std::sync::atomic::AtomicU64::new(1),
+        }))
+    }
+
+    fn load(cert_path: &str, key_path: &str) -> Result<Loaded, RastcpError> {
+        // Stamped before reading, so a write landing during the read is seen
+        // as a change by the next check.
+        let (cm, cl) = file_stamp(cert_path);
+        let (km, kl) = file_stamp(key_path);
+        let certs = load_certificates(cert_path)?;
+        let key = load_private_key(key_path)?;
+        let leaf = certs.first().ok_or_else(|| RastcpError::CertificateLoading(format!("{cert_path} holds no certificate")))?;
+        let end_point: [u8; 32] = Sha256::digest(leaf.as_ref()).into();
+        let provider = CryptoProvider::get_default().cloned().unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        let key = rustls::sign::CertifiedKey::from_der(certs, key, &provider)
+            .map_err(|e| RastcpError::CertificateLoading(format!("{cert_path} and {key_path}: {e}")))?;
+        Ok(Loaded { key: Arc::new(key), end_point, stamp: (cm, cl, km, kl) })
+    }
+
+    /// Reads the files again when either changed. `Ok(true)` when a new
+    /// certificate is in use, `Ok(false)` when nothing changed, `Err` when
+    /// they changed but do not load (the old one stays in use).
+    pub fn reload_if_changed(&self) -> Result<bool, RastcpError> {
+        let (cm, cl) = file_stamp(&self.cert_path);
+        let (km, kl) = file_stamp(&self.key_path);
+        if self.current.read().unwrap_or_else(|e| e.into_inner()).stamp == (cm, cl, km, kl) {
+            return Ok(false);
+        }
+        let loaded = Self::load(&self.cert_path, &self.key_path)?;
+        let same = { self.current.read().unwrap_or_else(|e| e.into_inner()).end_point == loaded.end_point };
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = loaded;
+        if same {
+            // Touched, not replaced: nothing a client would see changed.
+            return Ok(false);
+        }
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(true)
+    }
+
+    /// Bumped at each replacement: a handshake that saw two generations
+    /// cannot tell which certificate it was made with.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The fingerprint ([`fingerprint`]) of the leaf in use, for pinning.
+    pub fn leaf_fingerprint(&self) -> Fingerprint {
+        let current = self.current.read().unwrap_or_else(|e| e.into_inner());
+        current.key.cert.first().map(fingerprint).unwrap_or_default()
+    }
+
+    /// The `tls-server-end-point` of the certificate in use.
+    pub fn end_point(&self) -> [u8; 32] {
+        self.current.read().unwrap_or_else(|e| e.into_inner()).end_point
+    }
+
+    /// A server configuration that takes whatever certificate is current at
+    /// each handshake.
+    pub fn server_config(self: &Arc<Self>) -> rustls::ServerConfig {
+        rustls::ServerConfig::builder().with_no_client_auth().with_cert_resolver(self.clone())
+    }
+}
+
+impl rustls::server::ResolvesServerCert for ReloadingCert {
+    fn resolve(&self, _hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.current.read().unwrap_or_else(|e| e.into_inner()).key.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,5 +575,38 @@ mod tests {
     fn pinned_trust_without_a_pin_is_refused_rather_than_trusting_everything() {
         assert!(server_verifier(&Trust::Pinned(Vec::new())).is_err());
         assert!(client_verifier(&ClientAuth::RequirePinned(Vec::new())).is_err());
+    }
+
+    #[test]
+    fn a_reloading_certificate_takes_a_renewal_and_survives_a_broken_one() {
+        let dir = std::env::temp_dir().join(format!("rastcp-reload-{}-{}", std::process::id(), fastrand_like()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = (dir.join("c.pem"), dir.join("k.pem"));
+        let write = |name: &str| {
+            let k = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+            std::fs::write(&cert, k.cert.pem()).unwrap();
+            std::fs::write(&key, k.signing_key.serialize_pem()).unwrap();
+        };
+        write("first.example");
+        let r = ReloadingCert::from_files(cert.to_str().unwrap(), key.to_str().unwrap()).unwrap();
+        let (first, g1) = (r.end_point(), r.generation());
+        assert_eq!(r.reload_if_changed().unwrap(), false, "nothing changed");
+        // A renewal: a new certificate and key.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write("second.example");
+        assert!(r.reload_if_changed().unwrap(), "the renewal is taken");
+        assert_ne!(r.end_point(), first);
+        assert!(r.generation() > g1);
+        // A broken write mid-renewal: refused, the second one stays.
+        let second = r.end_point();
+        std::fs::write(&cert, "-----BEGIN CERTIFICATE-----\nnope\n").unwrap();
+        assert!(r.reload_if_changed().is_err());
+        assert_eq!(r.end_point(), second, "a broken pair does not take TLS away");
+        let _ = r.server_config();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fastrand_like() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64
     }
 }

@@ -53,7 +53,10 @@ pub fn flag_column_name(column: &str) -> String {
 /// anything else the client can see: a NULL flag ([`is_flag`]) or a
 /// collation key (`collation::is_companion`).
 pub fn is_hidden(name: &str) -> bool {
-    is_flag(name) || crate::core::rql::collation::is_companion(name) || is_tick_digit(name)
+    is_flag(name)
+        || crate::core::rql::collation::is_companion(name)
+        || is_tick_digit(name)
+        || name == crate::core::rql::row_version::COLUMN
 }
 
 /// The prefix of a time column's 100 ns digit (`__t7_<column>`): the

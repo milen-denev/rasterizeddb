@@ -1,0 +1,43 @@
+# The gateway on a host (install.sh fills the @…@ values). Made from
+# docker/cloud/config/gateway.conf; the keys are in docs/gateway.md.
+# The gateway's configuration (docs/gateway.md lists every key). Mounted
+# read-only at /etc/rdb-cloud/gateway.conf; restart the gateway after an edit.
+listen = @BIND@:6432
+# The native protocol (rasterizeddb_client, Studio): the same SCRAM logins
+# and per-user routes as PostgreSQL clients, over TLS.
+native_listen = @BIND@:61170
+workers = 0
+map = /var/lib/rdb-gateway/cluster.map
+home_shard = 0
+gateway_name = @NAME@
+
+# Clients: TLS offered (sslmode=require works), SCRAM-SHA-256 checked here.
+tls_cert = @CLIENT_CERT@
+tls_key = @CLIENT_KEY@
+auth = scram
+
+# Shards: mTLS with the cluster's CA.
+shard_trust = ca:/etc/rasterizeddb/tls/ca.pem
+shard_cert = /etc/rasterizeddb/tls/gateway.pem
+shard_key = /etc/rasterizeddb/tls/gateway.key
+
+# Every login needs a route (a customer's database, `database *`): one
+# without is refused, and a routed session is locked to its shard, so it
+# never fans out, sets a route key, or reaches the gateway's own SHOWs.
+user_routing = require
+unrouted = refuse
+# A paused route's logins wait this long for it to open again.
+route_pause_wait_secs = 30
+session_pool = 8
+# Per-database fair use: defaults for a database the portal set no limits
+# for (0 = unlimited); each database's own come from the configuration API.
+database_max_sessions = 0
+database_max_in_flight = 0
+database_in_flight_wait_ms = 5000
+
+# The operator's endpoints. compose.yaml publishes them on the host's
+# loopback only.
+admin = 127.0.0.1:9101
+api_listen = @API_BIND@:9102
+api_token_file = /etc/rasterizeddb/secrets/api.token
+config_dir = /var/lib/rdb-gateway/config

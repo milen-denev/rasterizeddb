@@ -11,6 +11,7 @@
 //! | `__pt_<u>_<pid:08x>.db`, `_pointers.db` | one partition's rows and pointers |
 //! | `__pt_<u>_<pid:08x>.ixs`, `.ixm` | its index snapshot and marker log (persistent indexes §1) |
 //! | `__pt_<u>_<pid:08x>_flt.db` | its retired filter sidecar (persistent indexes §5, B14): deleted at open, reaped as a leftover |
+//! | `__pt_<u>_<pid:08x>_crc.db` | its row checksums (`core::row_checksums`), when it keeps them |
 //! | `__pt_<u>_schema.db`, `__pt_<u>_schema_<SIDECAR>.db` | the shared schema; sidecar names derive from the schema provider's (`schema.rs`) |
 //! | `__pt_<u>_map_<gen>.db` | the map log, one live generation |
 //! | `__pt_<u>_ids.db` | the shared row-id reservation |
@@ -18,7 +19,7 @@
 //!
 //! each with its provider's `.tmp` staging sibling. [`parse_name`] accepts
 //! exactly §12's reaper pattern
-//! `^__pt_[0-9a-f]{16}_([0-9a-f]{8}(_pointers|_flt)?|schema(_[A-Z]+)?|map_[0-9]+|ids|seq)\.db(\.tmp)?$`
+//! `^__pt_[0-9a-f]{16}_([0-9a-f]{8}(_pointers|_flt|_crc)?|schema(_[A-Z]+)?|map_[0-9]+|ids|seq)\.db(\.tmp)?$`
 //! and persistent indexes' second one (§10, B14)
 //! `^__pt_[0-9a-f]{16}_[0-9a-f]{8}\.(ixs|ixm)(\.tmp)?$`, both partition data
 //! files, narrowed in one place: a map generation must be written the way
@@ -68,7 +69,7 @@ pub const DATA_SUFFIXES: [&str; 2] = [".db", "_pointers.db"];
 /// retired filter sidecar and the index-store pair (persistent indexes §1,
 /// §5). A materialization deletes them as leftovers with the data files,
 /// and the reaper and DROP read them as the partition's.
-pub const OPTIONAL_SUFFIXES: [&str; 3] = ["_flt.db", ".ixs", ".ixm"];
+pub const OPTIONAL_SUFFIXES: [&str; 4] = ["_flt.db", ".ixs", ".ixm", "_crc.db"];
 
 /// The staging sibling every file provider keeps beside its file.
 const TMP: &str = ".tmp";
@@ -194,6 +195,7 @@ pub fn parse_name(name: &str) -> Option<PartFile> {
     let pid = body
         .strip_suffix("_pointers")
         .or_else(|| body.strip_suffix("_flt"))
+        .or_else(|| body.strip_suffix("_crc"))
         .unwrap_or(body);
     lower_hex(pid, 8).map(|pid| PartFile::Data { uid, pid: pid as u32 })
 }

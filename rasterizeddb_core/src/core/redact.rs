@@ -73,6 +73,27 @@ pub fn statement(sql: &str) -> String {
     }
 }
 
+static LOG_VALUES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the server log keeps the values written into a statement's text
+/// (`--log-statement-values`). On by default, as PostgreSQL's log does. A
+/// hosted server turns it off: a failed `INSERT` would otherwise copy the
+/// customer's rows into the operator's log.
+pub fn set_log_values(on: bool) {
+    LOG_VALUES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_log_values`].
+pub fn log_values() -> bool {
+    LOG_VALUES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `sql` as the server log may show it: [`statement`], and with
+/// [`log_values`] off its string literals blanked as well.
+pub fn for_log(sql: &str) -> String {
+    if log_values() { statement(sql) } else { statement(&blank_literals(sql)) }
+}
+
 /// What `statement(sql)` would be after keeping only its first `max_chars`
 /// characters (with `…` appended when anything was cut), without copying or
 /// scanning the whole of a large statement first.
@@ -431,6 +452,18 @@ const fn is_ident_byte(b: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_log_keeps_no_values_when_told_not_to() {
+        let sql = "INSERT INTO t (id, note) VALUES (7, 'Мек предпазен гръб'), (8, $$x$$)";
+        assert_eq!(super::for_log(sql), sql);
+        super::set_log_values(false);
+        let logged = super::for_log(sql);
+        let secret = super::for_log("ALTER ROLE a PASSWORD 'p' -- 'x'");
+        super::set_log_values(true);
+        assert_eq!(logged, "INSERT INTO t (id, note) VALUES (7, '<redacted>'), (8, $$<redacted>$$)");
+        assert!(!secret.contains("'p'") && secret.contains("<redacted>"));
+    }
 
     #[test]
     fn a_vault_statement_keeps_only_its_vault_and_verb() {

@@ -48,7 +48,8 @@ async fn a_failed_batch_takes_its_vault_and_ledger_ddl_with_it() {
     // --- a key provider that does not open: no vault is made -----------------
     let missing = root.path().join("no-such-dir").join("vault.key");
     let e = refused(&admin, &format!("CREATE VAULT broken KEY PROVIDER 'mlkem:{};create'", missing.display())).await;
-    assert!(e.contains("No such file"), "{e}");
+    // ENOENT, or Windows' ERROR_PATH_NOT_FOUND.
+    assert!(e.contains("No such file") || e.contains("cannot find the path"), "{e}");
     assert!(!table_exists(&admin, "broken").await, "a vault whose key provider failed was made");
     let e = refused(&admin, "CREATE VAULT broken2 KEY PROVIDER 'pkcs11:module=/nonexistent/libnone.so;token=t;key=k'").await;
     assert!(e.contains("PIN"), "{e}");

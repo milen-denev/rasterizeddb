@@ -3047,3 +3047,1204 @@ async fn tiberius_openjson_over_a_column() {
     let e = batch(&mut c, "SELECT [b].[Id] FROM [Blog] AS [b] WHERE N'c' NOT IN (SELECT [t].[value] FROM OPENJSON([b].[Tags]) WITH ([value] nvarchar(max) '$') AS [t])").await.unwrap_err();
     assert_eq!(number(&e), Some(40000), "{e}");
 }
+
+/// EF Core's paging puts the page in a derived table and sorts it again
+/// outside (`SELECT … FROM (SELECT … ORDER BY c OFFSET … FETCH …) AS s
+/// ORDER BY s.c`): a `datetime2(7)` coming out of a derived table is sorted,
+/// compared and taken apart with its seventh digit, as SQL Server does.
+/// Rows 1, 2, 3 and 6 share their microsecond. Reported from the DenevCloud
+/// ERP, where every paged grid was refused ("whose seventh digit it would
+/// not read").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_datetime2_through_a_derived_table() {
+    use chrono::{NaiveDate, NaiveDateTime};
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE [dbo].[DenevCloud.ERP.Products] ([Id] int PRIMARY KEY, [Created] datetime2 NOT NULL, [Name] nvarchar(20) NULL); \
+         INSERT INTO [dbo].[DenevCloud.ERP.Products] ([Id], [Created], [Name]) VALUES \
+         (1, '2026-03-23 15:03:07.0429161', 'a'), (2, '2026-03-23 15:03:07.0429169', 'b'), (3, '2026-03-23 15:03:07.0429165', 'c'), \
+         (4, '2026-03-22 10:00:00.0000001', 'd'), (5, '2026-03-24 10:00:00.0000009', 'e'), (6, '2026-03-23 15:03:07.0429160', 'f')",
+    )
+    .await
+    .unwrap();
+    let at = |nanos: u32| -> NaiveDateTime { NaiveDate::from_ymd_opt(2026, 3, 23).unwrap().and_hms_nano_opt(15, 3, 7, nanos).unwrap() };
+    // Newest first: 5, 2, 3, 1, 6, 4.
+    let mut r = Vec::new();
+    for sql in [
+        "SELECT Id FROM [dbo].[DenevCloud.ERP.Products] ORDER BY Created DESC OFFSET 0 ROWS FETCH NEXT 2 ROWS ONLY",
+        "SELECT TOP 2 s.Id FROM (SELECT Id, Created FROM [dbo].[DenevCloud.ERP.Products] ORDER BY Created DESC OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY) s ORDER BY s.Created DESC",
+        "SELECT s.Id, s.Created FROM (SELECT Id, Created FROM [dbo].[DenevCloud.ERP.Products] ORDER BY Created DESC OFFSET 1 ROWS FETCH NEXT 4 ROWS ONLY) AS s ORDER BY s.Created",
+        "SELECT [s].[Id] FROM (SELECT [p].[Id], [p].[Created] AS [When] FROM [dbo].[DenevCloud.ERP.Products] AS [p]) AS [s] WHERE [s].[When] > '2026-03-23 15:03:07.0429162' ORDER BY [s].[When]",
+        "SELECT DATEPART(nanosecond, Created), DATEPART(microsecond, Created), DATEPART(millisecond, Created), DATEPART(second, Created) FROM [dbo].[DenevCloud.ERP.Products] WHERE Id = 2",
+        "SELECT DATEPART(nanosecond, Created) FROM [dbo].[DenevCloud.ERP.Products] WHERE Id = 2 AND DATEPART(nanosecond, Created) > 0",
+    ] {
+        let mut one = batch(&mut c, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        r.push(one.remove(0));
+    }
+    assert_eq!(int(&r[0]), [5, 2]);
+    assert_eq!(int(&r[1]), [5, 2], "the page, sorted again outside");
+    assert_eq!(int(&r[2]), [6, 1, 3, 2], "ascending outside, the digit deciding within one microsecond");
+    assert_eq!(r[2][3].get::<NaiveDateTime, _>(1), Some(at(42_916_900)), "the value keeps its seventh digit");
+    assert_eq!(int(&r[3]), [3, 2, 5], "a comparison through an alias reads the digit");
+    assert_eq!(int(&r[4]), [42_916_900]);
+    assert_eq!(r[4][0].get::<i32, _>(1), Some(42_916), "microsecond: within the second");
+    assert_eq!(r[4][0].get::<i32, _>(2), Some(42), "millisecond");
+    assert_eq!(r[4][0].get::<i32, _>(3), Some(7));
+    assert_eq!(int(&r[5]), [42_916_900], "through WHERE on the same column");
+    // Through a derived table the column is its seven-digit value; what
+    // cannot read the digit there is refused, not answered to the
+    // microsecond.
+    let e = batch(&mut c, "SELECT DATEPART(nanosecond, s.Created) FROM (SELECT Id, Created FROM [dbo].[DenevCloud.ERP.Products]) s").await.unwrap_err();
+    assert!(e.to_string().contains("nanosecond"), "{e}");
+    // A parameter compared through a derived table, as EF Core filters a
+    // page: the seventh digit decides.
+    let rows = c
+        .query(
+            "SELECT [s].[Id] FROM (SELECT [p].[Id], [p].[Created] FROM [dbo].[DenevCloud.ERP.Products] AS [p]) AS [s] WHERE [s].[Created] > @P1 ORDER BY [s].[Created]",
+            &[&at(42_916_200)],
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    assert_eq!(int(&rows), [3, 2, 5]);
+
+    // EF Core's own text, with its parameters.
+    let rows = c
+        .query(
+            "SELECT [p0].[Id], [p0].[Name] FROM (SELECT [p].[Id], [p].[Created], [p].[Name] FROM [dbo].[DenevCloud.ERP.Products] AS [p] \
+             ORDER BY [p].[Created] DESC OFFSET @P1 ROWS FETCH NEXT @P2 ROWS ONLY) AS [p0] ORDER BY [p0].[Created] DESC",
+            &[&1i32, &3i32],
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    assert_eq!(int(&rows), [2, 3, 1]);
+}
+
+/// A SqlBulkCopy-style load into one table of uniqueidentifier and
+/// nvarchar(max) columns, in loads of 1,000 rows, keeps the session to the
+/// last row. Reported from the cloud, where the session ended after 6,000 to
+/// 7,300 rows of `DenevCloud.Core.Redox.Files` (8,746 rows, about 1.5 MB).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_bulk_load_a_text_table_to_the_last_row() {
+    use tiberius::{ColumnData, TokenRow, Uuid};
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE [dbo].[DenevCloud.Core.Redox.Files] ([Id] uniqueidentifier NOT NULL PRIMARY KEY, [FilePath] nvarchar(max) NULL, \
+         [FileName] nvarchar(max) NULL, [FileHash] nvarchar(max) NULL, [WebsiteId] uniqueidentifier NOT NULL)",
+    )
+    .await
+    .unwrap();
+    let website = Uuid::new_v4();
+    let total = 8_746usize;
+    let mut sent = 0;
+    while sent < total {
+        let n = (total - sent).min(1_000);
+        let mut load = c.bulk_insert("[dbo].[DenevCloud.Core.Redox.Files]").await.unwrap_or_else(|e| panic!("after {sent} rows: {e}"));
+        for k in sent..sent + n {
+            let mut row = TokenRow::new();
+            row.push(ColumnData::Guid(Some(Uuid::new_v4())));
+            row.push(ColumnData::String(Some(format!("/var/www/sites/{website}/uploads/2026/11/{k:06}/image-{k}.webp").into())));
+            row.push(ColumnData::String(Some(format!("image-{k}.webp").into())));
+            row.push(ColumnData::String(Some(format!("{:064x}", (k as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15)).into())));
+            row.push(ColumnData::Guid(Some(website)));
+            load.send(row).await.unwrap_or_else(|e| panic!("row {k}: {e}"));
+        }
+        load.finalize().await.unwrap_or_else(|e| panic!("the load after {sent} rows: {e}"));
+        sent += n;
+    }
+    let r = batch(&mut c, "SELECT COUNT(*) FROM [dbo].[DenevCloud.Core.Redox.Files]").await.unwrap();
+    assert_eq!(int(&r[0]), [total as i32]);
+}
+
+/// A value with "similar" in it, written into a table whose name has dots
+/// (`DenevCloud.Core.Redox.Files`, kept with `․` in the engine): the scan for
+/// `SIMILAR TO` sliced the statement inside that character and panicked,
+/// and the session ended (08006). Reported from the cloud on its 7,362nd
+/// file, the first named `_SimilarProductsRecommendations.cshtml`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_value_saying_similar_keeps_the_session() {
+    use tiberius::{ColumnData, TokenRow, Uuid};
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE [dbo].[DenevCloud.Core.Redox.Files] (Id uniqueidentifier NOT NULL, FilePath nvarchar(max) NULL, FileName nvarchar(max) NULL, \
+         FileHash nvarchar(max) NULL, WebsiteId uniqueidentifier NOT NULL, CONSTRAINT [PK_DenevCloud.Core.Redox.Files] PRIMARY KEY (Id))",
+    )
+    .await
+    .unwrap();
+    // As written in the report.
+    batch(
+        &mut c,
+        "INSERT INTO [dbo].[DenevCloud.Core.Redox.Files] (Id, FilePath, FileName, FileHash, WebsiteId) VALUES ('da18667c-952e-46b9-aa25-da04f7707453', \
+         N'Websites/GumeriStoreTest', N'Views\\Products\\Partials\\_SimilarProductsRecommendations.cshtml', N'63DDB17FE55368CC45AA7C62FFDDD859', 'a99251a8-3eb0-4aa2-b963-e8c465888d08')",
+    )
+    .await
+    .unwrap();
+    // Parameterized, as SqlClient sends it.
+    let website = Uuid::new_v4();
+    c.execute(
+        "INSERT INTO [dbo].[DenevCloud.Core.Redox.Files] (Id, FilePath, FileName, FileHash, WebsiteId) VALUES (@P1, @P2, @P3, @P4, @P5)",
+        &[&Uuid::new_v4(), &"Websites/x", &"Similar\\NOT SIMILAR TO.txt", &"00", &website],
+    )
+    .await
+    .unwrap();
+    // A bulk load of such rows.
+    let mut load = c.bulk_insert("[dbo].[DenevCloud.Core.Redox.Files]").await.unwrap();
+    for k in 0..50 {
+        let mut row = TokenRow::new();
+        row.push(ColumnData::Guid(Some(Uuid::new_v4())));
+        row.push(ColumnData::String(Some(format!("Websites/{k}").into())));
+        row.push(ColumnData::String(Some(format!("_SimilarProducts{k}.cshtml").into())));
+        row.push(ColumnData::String(Some("ab".into())));
+        row.push(ColumnData::Guid(Some(website)));
+        load.send(row).await.unwrap();
+    }
+    load.finalize().await.unwrap();
+    let r = batch(
+        &mut c,
+        "SELECT COUNT(*) FROM [dbo].[DenevCloud.Core.Redox.Files]; \
+         SELECT FileName FROM [dbo].[DenevCloud.Core.Redox.Files] WHERE Id = 'da18667c-952e-46b9-aa25-da04f7707453'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(int(&r[0]), [52]);
+    assert_eq!(texts(&r[1]), [Some("Views\\Products\\Partials\\_SimilarProductsRecommendations.cshtml".to_string())]);
+    // And the rows are found by what they say.
+    let r = batch(&mut c, "SELECT COUNT(*) FROM [dbo].[DenevCloud.Core.Redox.Files] WHERE FileName LIKE '%Similar%'").await.unwrap();
+    assert_eq!(int(&r[0]), [52]);
+}
+
+/// DATEPART of the millisecond and the microsecond, over columns that keep
+/// no seventh digit and over a value with no table: they were sent one `)`
+/// short, and the engine took the statement's FROM for part of the
+/// expression ("column … does not exist").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_datepart_within_the_second() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE [Dp] ([Id] int PRIMARY KEY, [A] datetime2(3) NOT NULL, [B] datetime NOT NULL, [C] datetime2(6) NOT NULL); \
+         INSERT INTO [Dp] VALUES (1, '2026-03-23 15:03:07.123', '2026-03-23 15:03:07.123', '2026-03-23 15:03:07.123456')",
+    )
+    .await
+    .unwrap();
+    let r = batch(
+        &mut c,
+        "SELECT DATEPART(millisecond, [A]), DATEPART(microsecond, [A]), DATEPART(ms, [B]), DATEPART(mcs, [C]), DATEPART(second, [C]) FROM [Dp] WHERE [Id] = 1; \
+         SELECT DATENAME(millisecond, [A]) FROM [Dp]; \
+         SELECT [Id] FROM [Dp] WHERE DATEPART(millisecond, [A]) = 123; \
+         SELECT DATEPART(millisecond, CAST('2026-01-01 10:00:00.456' AS datetime2(3)))",
+    )
+    .await
+    .unwrap();
+    let row = &r[0][0];
+    assert_eq!(row.get::<i32, _>(0), Some(123));
+    assert_eq!(row.get::<i32, _>(1), Some(123_000));
+    assert_eq!(row.get::<i32, _>(2), Some(123));
+    assert_eq!(row.get::<i32, _>(3), Some(123_456));
+    assert_eq!(row.get::<i32, _>(4), Some(7));
+    assert_eq!(texts(&r[1]), [Some("123".to_string())]);
+    assert_eq!(int(&r[2]), [1]);
+    assert_eq!(int(&r[3]), [456]);
+}
+
+/// The catalogue views keep their columns' types with no rows: on an empty
+/// database `sys.tables` gave every column as text, and Umbraco's first boot
+/// (its index check, below as it sends it) failed with "operator does not
+/// exist: text = integer" joining `object_id` to `sys.indexes`'.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_catalogue_joins_on_an_empty_database() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    let umbraco = "select t.name AS TABLE_NAME, i.name AS INDEX_NAME, ac.name AS COLUMN_NAME, \
+                   CASE WHEN i.is_unique_constraint = 1 OR i.is_unique = 1 THEN 1 ELSE 0 END AS [UNIQUE] \
+                   from sys.tables t inner join sys.indexes i on t.object_id = i.object_id \
+                   inner join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id \
+                   inner join sys.all_columns ac on ic.object_id = ac.object_id and ic.column_id = ac.column_id \
+                   inner join sys.schemas s on t.schema_id = s.schema_id \
+                   WHERE s.name = (SELECT 'dbo') AND i.is_primary_key = 0 order by t.name, i.name";
+    let r = batch(&mut c, umbraco).await.expect("on an empty database");
+    assert!(r[0].is_empty());
+    // Gitea's start: whether readers wait for writers (they never do here).
+    // In the server's default database, which SQL Server's views call
+    // `master`: DB_NAME() agrees with DB_ID() and sys.databases.
+    let r = batch(&mut c, "SELECT DB_NAME(), DB_ID(), DB_NAME(DB_ID())").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>(0), Some("master"));
+    assert_eq!(r[0][0].get::<&str, _>(2), Some("master"));
+    let r = batch(&mut c, "SELECT is_read_committed_snapshot_on, snapshot_isolation_state FROM sys.databases WHERE name = DB_NAME()").await.unwrap();
+    assert_eq!(r[0][0].get::<bool, _>(0), Some(true));
+    assert_eq!(r[0][0].get::<i32, _>(1), Some(1));
+    let r = batch(&mut c, "SELECT COUNT(*) FROM sys.tables t JOIN sys.all_columns c ON c.object_id = t.object_id WHERE t.is_ms_shipped = 0").await.unwrap();
+    assert_eq!(int(&r[0]), [0]);
+    batch(&mut c, "CREATE TABLE [umbracoNode] ([id] int NOT NULL PRIMARY KEY, [uniqueId] uniqueidentifier NOT NULL); CREATE UNIQUE INDEX [IX_umbracoNode_UniqueId] ON [umbracoNode] ([uniqueId])").await.unwrap();
+    let r = batch(&mut c, umbraco).await.expect("with a table");
+    assert_eq!(r[0].len(), 1, "{:?}", r[0]);
+    assert_eq!(r[0][0].get::<&str, _>(1), Some("IX_umbracoNode_UniqueId"));
+    assert_eq!(r[0][0].get::<&str, _>(2), Some("uniqueId"));
+}
+
+/// The INFORMATION_SCHEMA constraint views carry the keys (Umbraco reads
+/// `CONSTRAINT_COLUMN_USAGE`), `sysobjects` is there (Gitea), and
+/// `sys.all_columns` has `default_object_id` (knex, under Directus).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_constraint_views_sysobjects_and_default_object_id() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    let r = batch(&mut c, "SELECT TABLE_NAME, COLUMN_NAME, CONSTRAINT_NAME FROM INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE").await.expect("empty");
+    assert!(r[0].is_empty());
+    batch(
+        &mut c,
+        "CREATE TABLE [umbracoNode] ([id] int NOT NULL, [code] nvarchar(20) NOT NULL, CONSTRAINT [PK_umbracoNode] PRIMARY KEY ([id]), CONSTRAINT [UQ_code] UNIQUE ([code])); \
+         CREATE TABLE [umbracoChild] ([id] int NOT NULL PRIMARY KEY, [nodeId] int NOT NULL CONSTRAINT [FK_child_node] REFERENCES [umbracoNode] ([id]) ON DELETE CASCADE, [note] nvarchar(10) NULL DEFAULT 'x')",
+    )
+    .await
+    .unwrap();
+    let r = batch(&mut c, "SELECT TABLE_NAME, COLUMN_NAME, CONSTRAINT_NAME FROM INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE ORDER BY CONSTRAINT_NAME").await.unwrap();
+    let got: Vec<(String, String, String)> = r[0]
+        .iter()
+        .map(|row| (row.get::<&str, _>(0).unwrap().into(), row.get::<&str, _>(1).unwrap().into(), row.get::<&str, _>(2).unwrap().into()))
+        .collect();
+    assert!(got.contains(&("umbracoNode".into(), "id".into(), "PK_umbracoNode".into())), "{got:?}");
+    assert!(got.contains(&("umbracoNode".into(), "code".into(), "UQ_code".into())), "{got:?}");
+    assert!(got.contains(&("umbracoChild".into(), "nodeId".into(), "FK_child_node".into())), "{got:?}");
+    let r = batch(&mut c, "SELECT CONSTRAINT_TYPE FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE TABLE_NAME = 'umbracoNode' ORDER BY CONSTRAINT_TYPE").await.unwrap();
+    let kinds: Vec<&str> = r[0].iter().map(|row| row.get::<&str, _>(0).unwrap()).collect();
+    assert_eq!(kinds, ["PRIMARY KEY", "UNIQUE"]);
+    let r = batch(&mut c, "SELECT UNIQUE_CONSTRAINT_NAME, DELETE_RULE FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_NAME = 'FK_child_node'").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>(0), Some("PK_umbracoNode"));
+    assert_eq!(r[0][0].get::<&str, _>(1), Some("CASCADE"));
+    let r = batch(&mut c, "select name from sysobjects where xtype = 'U' order by name").await.unwrap();
+    let names: Vec<&str> = r[0].iter().map(|row| row.get::<&str, _>(0).unwrap()).collect();
+    assert_eq!(names, ["umbracoChild", "umbracoNode"]);
+    let r = batch(&mut c, "SELECT dc.name FROM sys.all_columns c INNER JOIN sys.tables t ON c.object_id = t.object_id \
+                           INNER JOIN sys.default_constraints dc ON c.default_object_id = dc.object_id \
+                           WHERE t.name = 'umbracoChild' AND c.name = 'note'").await.unwrap();
+    // The default, under the name SQL Server makes for one undeclared.
+    assert_eq!(r[0].len(), 1);
+    assert!(r[0][0].get::<&str, _>(0).is_some_and(|n| n.starts_with("DF__umbracoCh__note__")), "{:?}", r[0]);
+    let r = batch(&mut c, "SELECT COUNT(*) FROM sys.columns WHERE default_object_id <> 0").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+    // Three-part names, as Liquibase and SSMS write them.
+    let r = batch(&mut c, "SELECT DB_NAME()").await.unwrap();
+    let db = r[0][0].get::<&str, _>(0).unwrap().to_string();
+    let r = batch(&mut c, &format!("SELECT o.name FROM [{db}].[sys].[all_objects] o WHERE o.type = 'U' ORDER BY o.name")).await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("umbracoChild".to_string()), Some("umbracoNode".to_string())]);
+    let r = batch(&mut c, &format!("SELECT COUNT(*) FROM {db}.INFORMATION_SCHEMA.TABLES")).await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+    let r = batch(&mut c, "SELECT delayed_durability_desc FROM sys.databases WHERE name = DB_NAME()").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("DISABLED".to_string())]);
+    // OBJECT_NAME / OBJECT_SCHEMA_NAME of a column, as Liquibase reads them.
+    let r = batch(&mut c, "SELECT object_name(o.object_id), object_schema_name(o.object_id, db_id()), object_name(object_id('dbo.umbracoNode')) FROM sys.objects o WHERE o.name = 'umbracoNode'").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>(0), Some("umbracoNode"));
+    assert_eq!(r[0][0].get::<&str, _>(1), Some("dbo"));
+    assert_eq!(r[0][0].get::<&str, _>(2), Some("umbracoNode"));
+}
+
+/// T-SQL LIKE bracket wildcards (Orchard's search, EF Core's escapes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_like_bracket_wildcards() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    let r = batch(
+        &mut c,
+        "SELECT CASE WHEN N'a2' LIKE N'a[123]' THEN 1 ELSE 0 END, CASE WHEN N'a5' LIKE N'a[^123]' THEN 1 ELSE 0 END, \
+         CASE WHEN N'ab' LIKE N'a[a-c]' THEN 1 ELSE 0 END, CASE WHEN N'50%' LIKE N'50[%]' THEN 1 ELSE 0 END, \
+         CASE WHEN N'a[1]' LIKE N'a[[]1]' THEN 1 ELSE 0 END, CASE WHEN N'a_b' LIKE N'a[_]b' THEN 1 ELSE 0 END, \
+         CASE WHEN N'axb' LIKE N'a[_]b' THEN 1 ELSE 0 END, CASE WHEN N'a.b' LIKE N'a.b' THEN 1 ELSE 0 END",
+    )
+    .await
+    .unwrap();
+    let got: Vec<i32> = (0..8).map(|k| r[0][0].get::<i32, _>(k).unwrap()).collect();
+    assert_eq!(got, [1, 1, 1, 1, 1, 1, 0, 1]);
+    batch(&mut c, "CREATE TABLE posts (id int PRIMARY KEY, t nvarchar(40)); INSERT INTO posts VALUES (1, N'post 11 x'), (2, N'post 12 y'), (3, N'post 14 z')").await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM posts WHERE t LIKE N'%post 1[123] %'").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+}
+
+/// Gitea's collation check: `sys.fn_helpcollations()` and the case-sensitive
+/// ones by a bracket pattern. It was "Invalid object name".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_fn_helpcollations() {
+    let s = start();
+    let mut c = connect(&s).await;
+    let r = batch(&mut c, "SELECT name FROM sys.fn_helpcollations() WHERE name LIKE '%[_]CS[_]AS%' ORDER BY name").await.unwrap();
+    let names: Vec<&str> = r[0].iter().map(|row| row.get::<&str, _>(0).unwrap()).collect();
+    assert_eq!(names, ["Latin1_General_100_CS_AS_SC_UTF8", "Latin1_General_CS_AS", "SQL_Latin1_General_CP1_CS_AS"]);
+    let r = batch(&mut c, "SELECT COUNT(*) FROM sys.fn_helpcollations() AS h WHERE h.name = 'Latin1_General_BIN2'").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+}
+
+/// mssql-jdbc's getSchemas (Keycloak): `sys.schemas.name` is a column of the
+/// FROM item `sys.schemas`, not the view in its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_three_part_column_of_a_catalog_view() {
+    let s = start();
+    let mut c = connect(&s).await;
+    let r = batch(&mut c, "SELECT sys.schemas.name AS TABLE_SCHEM FROM sys.schemas ORDER BY 1").await.unwrap();
+    let names: Vec<&str> = r[0].iter().map(|row| row.get::<&str, _>(0).unwrap()).collect();
+    // Binary order, as the database's Latin1_General_BIN2 sorts.
+    assert_eq!(names, ["INFORMATION_SCHEMA", "dbo", "sys"]);
+    batch(&mut c, "CREATE TABLE ed_t5 (id int PRIMARY KEY)").await.unwrap();
+    let r = batch(&mut c, "SELECT sys.objects.name FROM sys.objects WHERE sys.objects.type = 'U' AND sys.objects.name = 'ed_t5'").await.unwrap();
+    assert_eq!(r[0].len(), 1);
+}
+
+/// Gitea's `user` table on SQL Server: a negative default (`INT DEFAULT -1
+/// NOT NULL`). It was "Incorrect syntax near '1'".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_negative_default() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "IF NOT EXISTS (SELECT [name] FROM sys.tables WHERE [name] = '[ed_u]' ) CREATE TABLE [ed_u] ([id] BIGINT PRIMARY KEY IDENTITY NOT NULL, [max_repo_creation] INT DEFAULT -1 NOT NULL, [allow] BIT DEFAULT 1 NULL, [f] FLOAT DEFAULT -2.5 NULL)").await.unwrap();
+    batch(&mut c, "INSERT INTO [ed_u] ([allow]) VALUES (0)").await.unwrap();
+    let r = batch(&mut c, "SELECT [max_repo_creation] FROM [ed_u]").await.unwrap();
+    assert_eq!(int(&r[0]), [-1]);
+}
+
+/// A legacy `datetime` parameter (1/300 s ticks, what SqlClient sends for a
+/// DateTime column): 283 ticks is .943, as the column keeps it. Decoded as
+/// .943333 it equalled nothing (Orchard's pager showed a post twice, #60).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_legacy_datetime_parameter_equals_its_stored_value() {
+    struct Legacy(tiberius::time::DateTime);
+    impl tiberius::ToSql for Legacy {
+        fn to_sql(&self) -> tiberius::ColumnData<'_> {
+            tiberius::ColumnData::DateTime(Some(self.0))
+        }
+    }
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_dt (id int PRIMARY KEY, at DATETIME NOT NULL); INSERT INTO ed_dt VALUES (1, '2026-01-02 03:04:05.943'), (2, '2026-01-02 03:04:06.000')").await.unwrap();
+    let days = (chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap() - chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap()).num_days() as i32;
+    let ticks = (3 * 3600 + 4 * 60 + 5) * 300 + 283;
+    let p = Legacy(tiberius::time::DateTime::new(days, ticks));
+    let eq = c.query("SELECT id FROM ed_dt WHERE at = @P1", &[&p]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!(int(&eq), [1]);
+    let after = c.query("SELECT id FROM ed_dt WHERE at > @P1", &[&p]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!(int(&after), [2]);
+}
+
+/// Liquibase's SQL Server column snapshot (Keycloak) reads sys.columns'
+/// feature flags; `is_filestream` was "does not exist".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_sys_columns_feature_flags() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_sc (id int PRIMARY KEY, n nvarchar(20))").await.unwrap();
+    let r = batch(&mut c, "SELECT c.name, CAST(c.is_filestream AS int), CAST(c.is_sparse AS int), c.generated_always_type, c.collation_name FROM sys.columns c WHERE c.object_id = OBJECT_ID('ed_sc') ORDER BY c.column_id").await.unwrap();
+    assert_eq!(r[0].len(), 2);
+    assert_eq!(r[0][1].get::<&str, _>(4), Some("Latin1_General_BIN2"));
+    assert_eq!(r[0][0].get::<&str, _>(4), None);
+}
+
+/// Keycloak's first SQL Server changeset: a PRIMARY KEY added by ALTER TABLE
+/// over a case-insensitive NVARCHAR, then a FOREIGN KEY referencing it (with
+/// and without its column list). It was 42830 "there is no unique
+/// constraint matching given keys"; the implicit form was XX000. The keys
+/// are listed in sys.key_constraints (it was always empty).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_foreign_key_to_an_added_case_insensitive_primary_key() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    for stmt in [
+        "CREATE TABLE ED_A (ID NVARCHAR(36) NOT NULL)",
+        "ALTER TABLE ED_A ADD CONSTRAINT ED_PK_A PRIMARY KEY (ID)",
+        "CREATE TABLE ED_B (A_ID NVARCHAR(36) NOT NULL)",
+        "ALTER TABLE ED_B ADD CONSTRAINT ED_FK_B1 FOREIGN KEY (A_ID) REFERENCES ED_A (ID)",
+        "CREATE TABLE ED_C (A_ID NVARCHAR(36) NOT NULL)",
+        "ALTER TABLE ED_C ADD CONSTRAINT ED_FK_C1 FOREIGN KEY (A_ID) REFERENCES ED_A",
+        "INSERT INTO ED_A VALUES ('abc')",
+        "INSERT INTO ED_B VALUES ('ABC')",
+    ] {
+        batch(&mut c, stmt).await.unwrap_or_else(|e| panic!("{stmt}: {e}"));
+    }
+    assert!(batch(&mut c, "INSERT INTO ED_A VALUES ('ABC')").await.is_err(), "the key compares case-insensitively");
+    assert!(batch(&mut c, "INSERT INTO ED_B VALUES ('zzz')").await.is_err(), "no such parent");
+    assert!(batch(&mut c, "INSERT INTO ED_C VALUES ('zzz')").await.is_err(), "no such parent (implicit form)");
+    let r = batch(&mut c, "SELECT name, type FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID('ED_A')").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("ED_PK_A".to_string())], "names");
+}
+
+/// A string literal into `datetime` is rounded to SQL Server's 1/300 s
+/// ticks (`.138` is `.137`, `.135` is `.137`, `.139` is `.140`), into
+/// `smalldatetime` to the minute (up from 29.999 s), and INFORMATION_SCHEMA
+/// names both as declared. Both were kept as written and shown as datetime2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_datetime_literals_round_as_sql_server() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_lt (id int PRIMARY KEY, a DATETIME NULL, s SMALLDATETIME NULL)").await.unwrap();
+    batch(
+        &mut c,
+        "INSERT INTO ed_lt VALUES (1, '2026-01-02 03:04:52.138', '2026-01-02 03:04:29.998'), \
+         (2, '2026-01-02 03:04:52.135', '2026-01-02 03:04:30.000'), \
+         (3, '2026-01-02 03:04:52.139', '2026-01-02 03:04:59.999'), \
+         (4, '2026-01-02 03:04:52.131', '2026-01-02 23:59:45')",
+    )
+    .await
+    .unwrap();
+    let r = batch(&mut c, "SELECT DATEPART(millisecond, a), DATEPART(minute, s), DATEPART(second, s), DATEPART(day, s) FROM ed_lt ORDER BY id").await.unwrap();
+    let got: Vec<[i32; 4]> = r[0].iter().map(|row| [0, 1, 2, 3].map(|i| row.get::<i32, _>(i).unwrap())).collect();
+    assert_eq!(got, [[137, 4, 0, 2], [137, 5, 0, 2], [140, 5, 0, 2], [130, 0, 0, 3]]);
+    let r = batch(&mut c, "UPDATE ed_lt SET a = '2026-01-02 03:04:52.002' WHERE id = 1; SELECT DATEPART(millisecond, a) FROM ed_lt WHERE id = 1").await.unwrap();
+    assert_eq!(int(r.last().unwrap()), [3]);
+    // An existing column re-declared DATETIME takes the rule, its stored
+    // values rounded (a table made before the rule kept `.138`).
+    batch(&mut c, "CREATE TABLE ed_lt2 (id int PRIMARY KEY, a DATETIME2(3) NULL); INSERT INTO ed_lt2 VALUES (1, '2026-01-02 03:04:52.138')").await.unwrap();
+    batch(&mut c, "ALTER TABLE ed_lt2 ALTER COLUMN a DATETIME NULL").await.unwrap();
+    let r = batch(&mut c, "SELECT DATEPART(millisecond, a) FROM ed_lt2").await.unwrap();
+    assert_eq!(int(&r[0]), [137]);
+    // And the column is a datetime after: a value written later rounds too.
+    batch(&mut c, "INSERT INTO ed_lt2 VALUES (2, '2026-01-02 03:04:52.124')").await.unwrap();
+    let r = batch(&mut c, "SELECT DATEPART(millisecond, a) FROM ed_lt2 WHERE id = 2").await.unwrap();
+    assert_eq!(int(&r[0]), [123]);
+    let r = batch(&mut c, "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'ed_lt2' AND COLUMN_NAME = 'a'").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("datetime".into())]);
+    let r = batch(&mut c, "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'ed_lt' ORDER BY ORDINAL_POSITION").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("int".into()), Some("datetime".into()), Some("smalldatetime".into())]);
+}
+
+/// Keycloak's jpa-changelog-1.3.0: a primary key over case-insensitive
+/// NVARCHAR columns dropped and added back. The drop left its companion key
+/// (`<table>_<cols>_ci_key`), and the re-add was 42710 "already exists".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_rekeying_a_case_insensitive_primary_key() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    for stmt in [
+        "CREATE TABLE ED_PM (ID NVARCHAR(36) NOT NULL, CONSTRAINT ED_PM_PK PRIMARY KEY (ID))",
+        "CREATE TABLE ED_PMC (PROTOCOL_MAPPER_ID NVARCHAR(36) NOT NULL, VALUE NVARCHAR(255), NAME NVARCHAR(255) NOT NULL)",
+        "ALTER TABLE ED_PMC ADD CONSTRAINT ED_CONSTRAINT_PMConfig PRIMARY KEY (PROTOCOL_MAPPER_ID, NAME)",
+        "ALTER TABLE ED_PMC ADD CONSTRAINT ED_FK_PMConfig FOREIGN KEY (PROTOCOL_MAPPER_ID) REFERENCES ED_PM (ID)",
+        "ALTER TABLE ED_PMC DROP CONSTRAINT ED_FK_PMConfig",
+        "ALTER TABLE ED_PMC DROP CONSTRAINT ED_CONSTRAINT_PMConfig",
+        "ALTER TABLE ED_PMC ADD CONSTRAINT ED_CONSTRAINT_PMCONFIG PRIMARY KEY (PROTOCOL_MAPPER_ID, NAME)",
+        "INSERT INTO ED_PMC VALUES ('m1','v','n1')",
+    ] {
+        batch(&mut c, stmt).await.unwrap_or_else(|e| panic!("{stmt}: {e}"));
+    }
+    assert!(batch(&mut c, "INSERT INTO ED_PMC VALUES ('M1','v','N1')").await.is_err(), "the key compares case-insensitively");
+    let r = batch(&mut c, "SELECT name FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID('ED_PMC')").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("ED_CONSTRAINT_PMCONFIG".to_string())]);
+}
+
+/// An explicit case-sensitive or binary COLLATE outranks a case-insensitive
+/// column's: it was dropped, and `DELETE … WHERE a = 'X' COLLATE …_CS_AS`
+/// deleted `'x'` too. INFORMATION_SCHEMA's DATETIME_PRECISION for datetime
+/// and smalldatetime is 3 and 0 (it was NULL).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_explicit_case_sensitive_collate() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ED_COL (ID INT PRIMARY KEY, A NVARCHAR(10)); INSERT INTO ED_COL VALUES (1,'x'),(2,'X'),(3,'y')").await.unwrap();
+    let count = |r: &Vec<Vec<tiberius::Row>>| r.last().unwrap()[0].get::<i32, _>(0).unwrap();
+    assert_eq!(count(&batch(&mut c, "SELECT COUNT(*) FROM ED_COL WHERE A = 'X'").await.unwrap()), 2);
+    assert_eq!(count(&batch(&mut c, "SELECT COUNT(*) FROM ED_COL WHERE A = 'X' COLLATE Latin1_General_CS_AS").await.unwrap()), 1);
+    assert_eq!(count(&batch(&mut c, "SELECT COUNT(*) FROM ED_COL WHERE A COLLATE Latin1_General_BIN2 = 'X'").await.unwrap()), 1);
+    let r = batch(&mut c, "SELECT ID FROM ED_COL WHERE A = N'X' COLLATE SQL_Latin1_General_CP1_CS_AS").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+    // Where it is no condition's, and would be ignored, it is refused rather
+    // than answered without it (SQL Server answers each of these).
+    for refused in [
+        "SELECT ID FROM ED_COL ORDER BY A COLLATE Latin1_General_BIN2, ID",
+        "SELECT COUNT(DISTINCT A COLLATE Latin1_General_CS_AS) FROM ED_COL",
+        "SELECT A COLLATE Latin1_General_CS_AS AS g, COUNT(*) FROM ED_COL GROUP BY A COLLATE Latin1_General_CS_AS",
+        "SELECT ID FROM ED_COL WHERE A COLLATE Latin1_General_CS_AS > N'X'",
+        "SELECT ID FROM ED_COL WHERE A COLLATE Latin1_General_CS_AS BETWEEN N'a' AND N'B'",
+        "SELECT a.ID FROM ED_COL a JOIN ED_COL b ON a.A COLLATE Latin1_General_BIN2 = b.A",
+        // Inside an expression, a window, or a view's column.
+        "SELECT ID, CASE WHEN A COLLATE Latin1_General_CS_AS < N'B' THEN 1 ELSE 0 END FROM ED_COL",
+        "SELECT ID, ROW_NUMBER() OVER (ORDER BY A COLLATE Latin1_General_BIN2, ID) AS rn FROM ED_COL",
+        "CREATE VIEW ED_COLV AS SELECT ID, A COLLATE Latin1_General_CS_AS AS cv FROM ED_COL",
+        "SELECT ID, A COLLATE Latin1_General_CS_AS AS cv INTO ED_COLSI FROM ED_COL",
+    ] {
+        let e = batch(&mut c, refused).await.expect_err(refused);
+        assert!(e.to_string().contains("not supported yet"), "{refused}: {e}");
+    }
+    // A plain projection is the same value under any collation.
+    let r = batch(&mut c, "SELECT A COLLATE Latin1_General_CS_AS FROM ED_COL WHERE ID = 2").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("X".to_string())]);
+    batch(&mut c, "DELETE FROM ED_COL WHERE A = 'X' COLLATE Latin1_General_CS_AS").await.unwrap();
+    let r = batch(&mut c, "SELECT ID FROM ED_COL ORDER BY ID").await.unwrap();
+    assert_eq!(int(&r[0]), [1, 3]);
+    batch(&mut c, "CREATE TABLE ed_dp (a DATETIME, d SMALLDATETIME, e DATE)").await.unwrap();
+    let r = batch(&mut c, "SELECT CAST(DATETIME_PRECISION AS int) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = N'ed_dp' ORDER BY ORDINAL_POSITION").await.unwrap();
+    assert_eq!(int(&r[0]), [3, 0, 0]);
+}
+
+/// Liquibase's SQL Server index snapshot (Keycloak's indexExists at
+/// 14.0.0): sys.stats joined to sys.indexes by name, and COL_NAME per index
+/// column. sys.stats was Msg 208, COL_NAME unsupported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_liquibase_index_snapshot() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE CLIENT_ATTRIBUTES (CLIENT_ID NVARCHAR(36) NOT NULL, NAME NVARCHAR(255) NOT NULL, VALUE NVARCHAR(255) NULL)").await.unwrap();
+    batch(&mut c, "CREATE INDEX IDX_CLIENT_ATT_BY_NAME_VALUE ON CLIENT_ATTRIBUTES (NAME, VALUE)").await.unwrap();
+    let q = "SELECT db_name() as TABLE_CAT, object_schema_name(i.object_id) as TABLE_SCHEM, object_name(i.object_id) as TABLE_NAME, CASE is_unique WHEN 1 then 0 else 1 end as NON_UNIQUE, object_name(i.object_id) as INDEX_QUALIFIER, i.name as INDEX_NAME, case i.type when 1 then 1 ELSE 3 end as TYPE, key_ordinal as ORDINAL_POSITION, COL_NAME(c.object_id,c.column_id) AS COLUMN_NAME, case is_descending_key when 0 then 'A' else 'D' end as ASC_OR_DESC, null as CARDINALITY, null as PAGES, i.filter_definition as FILTER_CONDITION, o.type AS INTERNAL_OBJECT_TYPE, i.*, c.*, s.* FROM sys.indexes i join sys.index_columns c on i.object_id=c.object_id and i.index_id=c.index_id join sys.stats s on i.object_id=s.object_id and i.name=s.name join sys.objects o on i.object_id=o.object_id WHERE object_schema_name(i.object_id)='dbo' AND object_name(i.object_id)='CLIENT_ATTRIBUTES' AND i.name='IDX_CLIENT_ATT_BY_NAME_VALUE'ORDER BY i.object_id, i.index_id, c.key_ordinal";
+    let r = batch(&mut c, q).await.unwrap();
+    let cols: Vec<Option<String>> = r[0].iter().map(|row| row.get::<&str, _>("COLUMN_NAME").map(str::to_string)).collect();
+    assert_eq!(cols, [Some("NAME".to_string()), Some("VALUE".to_string())]);
+    let r = batch(&mut c, "SELECT COUNT(*) FROM sys.stats s JOIN sys.indexes i ON i.object_id = s.object_id AND i.name = s.name WHERE s.name = 'IDX_CLIENT_ATT_BY_NAME_VALUE'").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+    let r = batch(&mut c, "SELECT COL_NAME(OBJECT_ID('CLIENT_ATTRIBUTES'), 99)").await.unwrap();
+    assert_eq!(texts(&r[0]), [None]);
+}
+
+/// ORDER BY a case-insensitive column, then another: case variants are ties
+/// the next key breaks (SQL Server: a(4), A(7), B(5), b(6), x(1), X(2), y(3)).
+/// They were ordered by their bytes first, and the id never decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_case_variants_tie_in_order_by() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ec (id int, v nvarchar(10)); INSERT INTO ec VALUES (1,N'x'),(2,N'X'),(3,N'y'),(4,N'a'),(5,N'B'),(6,N'b'),(7,N'A')").await.unwrap();
+    let r = batch(&mut c, "SELECT id FROM ec ORDER BY v, id").await.unwrap();
+    assert_eq!(int(&r[0]), [4, 7, 5, 6, 1, 2, 3]);
+}
+
+/// sys.types as SQL Server lists it: sysname is user type 256, so joining
+/// sys.columns to sys.types on user_type_id names each column once (every
+/// nvarchar column came back twice); max_length is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_sys_types_names_each_column_once() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ED_RSP (ID NVARCHAR(36) NOT NULL PRIMARY KEY, NAME NVARCHAR(255))").await.unwrap();
+    let r = batch(&mut c, "SELECT t.name FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id WHERE c.object_id = OBJECT_ID('ED_RSP') ORDER BY c.column_id").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("nvarchar".to_string()), Some("nvarchar".to_string())]);
+    let r = batch(&mut c, "SELECT CAST(user_type_id AS int) FROM sys.types WHERE name = 'sysname'").await.unwrap();
+    assert_eq!(int(&r[0]), [256]);
+    let r = batch(&mut c, "SELECT CAST(max_length AS int) FROM sys.types WHERE name = 'nvarchar'").await.unwrap();
+    assert_eq!(int(&r[0]), [8000]);
+}
+
+/// An explicit case-sensitive COLLATE over a table with no case-insensitive
+/// column compares as it always did there (by the bytes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_explicit_collate_over_a_binary_table() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_bt (id int PRIMARY KEY, a nvarchar(10)); INSERT INTO ed_bt VALUES (1,'x'),(2,'X')").await.unwrap();
+    let r = batch(&mut c, "SELECT id FROM ed_bt WHERE a = 'X' COLLATE Latin1_General_CS_AS ORDER BY a COLLATE Latin1_General_BIN2").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+}
+
+/// A window's ORDER BY over a case-insensitive column: case variants are
+/// peers (RANK ties them) and the next term decides (SQL Server 2022's
+/// numbers). They were ranked by their bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_window_order_ties_case_variants() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ez (id int, v nvarchar(10)); INSERT INTO ez VALUES (1,N'x'),(2,N'X'),(3,N'y'),(4,N'a'),(5,N'B'),(6,N'b'),(7,N'A')").await.unwrap();
+    let pairs = |r: &Vec<Vec<tiberius::Row>>| -> Vec<(i32, i64)> {
+        r[0].iter().map(|row| (row.get::<i32, _>(0).unwrap(), row.get::<i64, _>(1).unwrap())).collect()
+    };
+    let r = batch(&mut c, "SELECT id, ROW_NUMBER() OVER (ORDER BY v, id) AS rn FROM ez ORDER BY id").await.unwrap();
+    assert_eq!(pairs(&r), [(1, 5), (2, 6), (3, 7), (4, 1), (5, 3), (6, 4), (7, 2)]);
+    let r = batch(&mut c, "SELECT id, RANK() OVER (ORDER BY v) AS rk FROM ez ORDER BY id").await.unwrap();
+    assert_eq!(pairs(&r), [(1, 5), (2, 5), (3, 7), (4, 1), (5, 3), (6, 3), (7, 1)]);
+}
+
+/// `CREATE VIEW v AS WITH c AS (…) SELECT …` is one statement: it was split
+/// at WITH, the view refused (42601) and its CTE run on its own after the
+/// error (ODBC: "Invalid cursor state" for the rest of the session).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_a_view_over_a_cte() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_vt (a int); INSERT INTO ed_vt VALUES (1)").await.unwrap();
+    // Refused whole (one statement, one error), not split at WITH.
+    let e = batch(&mut c, "CREATE VIEW edv AS WITH c AS (SELECT a FROM ed_vt) SELECT a FROM c").await.expect_err("refused");
+    assert!(e.to_string().contains("WITH is not supported yet"), "{e}");
+    // A view that fails leaves the session usable: one error, no rows after
+    // it (the next batches answer).
+    let _ = batch(&mut c, "CREATE VIEW edv2 AS WITH c AS (SELECT nosuch FROM ed_vt) SELECT nosuch FROM c").await;
+    let r = batch(&mut c, "SELECT 2 AS after_").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+}
+
+/// An NVARCHAR (case-insensitive) column retyped to tinyint is refused
+/// cleanly, its data and the table unchanged (a rebuild moved the column,
+/// left a temporary column behind on a failed conversion and dropped its
+/// DEFAULT). A collation-only change it cannot apply is refused too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_a_case_insensitive_column_retyped_to_a_number() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ED_RSP (ID NVARCHAR(36) NOT NULL PRIMARY KEY, DS NVARCHAR(20) DEFAULT '7', NAME NVARCHAR(20)); INSERT INTO ED_RSP VALUES ('a','0','x')").await.unwrap();
+    // A value that does not convert refuses it, nothing changed.
+    batch(&mut c, "INSERT INTO ED_RSP VALUES ('z','nope','q')").await.unwrap();
+    assert!(batch(&mut c, "ALTER TABLE ED_RSP ALTER COLUMN DS tinyint").await.is_err());
+    let r = batch(&mut c, "SELECT COUNT(*) FROM ED_RSP WHERE DS = 'NOPE'").await.unwrap();
+    assert_eq!(int(&r[0]), [1], "still case-insensitive");
+    batch(&mut c, "DELETE FROM ED_RSP WHERE ID = 'z'").await.unwrap();
+    // Retyped where it stands (Keycloak 21.1.0), its DEFAULT kept.
+    batch(&mut c, "ALTER TABLE ED_RSP ALTER COLUMN DS tinyint").await.unwrap();
+    assert!(batch(&mut c, "ALTER TABLE ED_RSP ALTER COLUMN NAME nvarchar(20) COLLATE Latin1_General_CS_AS").await.is_err());
+    batch(&mut c, "INSERT INTO ED_RSP VALUES ('b', 5, 'y')").await.unwrap();
+    batch(&mut c, "INSERT INTO ED_RSP (ID, NAME) VALUES ('c', 'w')").await.unwrap();
+    let r = batch(&mut c, "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('ED_RSP') ORDER BY column_id").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("ID".to_string()), Some("DS".to_string()), Some("NAME".to_string())]);
+    let r = batch(&mut c, "SELECT CONCAT(ID, '|', DS, '|', NAME) FROM ED_RSP ORDER BY ID").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("a|0|x".to_string()), Some("b|5|y".to_string()), Some("c|7|w".to_string())]);
+    let r = batch(&mut c, "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'ED_RSP' AND COLUMN_NAME = 'DS'").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("tinyint".to_string())]);
+    // The other text column keeps its collation.
+    let r = batch(&mut c, "SELECT COUNT(*) FROM ED_RSP WHERE NAME = 'X'").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+}
+
+/// Keycloak 25.0.0 on SQL Server: `ADD c int CONSTRAINT df DEFAULT 0 WITH
+/// VALUES`. Its `WITH VALUES` was split off as a statement of its own, so the
+/// column was added and the ALTER reported failed. Without `WITH VALUES` a
+/// NULL column leaves the rows already there NULL, and each default is a
+/// row of `sys.default_constraints` that `DROP CONSTRAINT` removes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_add_column_default_with_values() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ED_OUS (ID NVARCHAR(36) NOT NULL PRIMARY KEY, DATA NVARCHAR(100)); INSERT INTO ED_OUS VALUES ('s1','a'),('s2','b')").await.unwrap();
+    batch(&mut c, "ALTER TABLE ED_OUS ADD VERSION int CONSTRAINT DF_ED_OUS_VERSION DEFAULT 0 WITH VALUES;").await.unwrap();
+    batch(&mut c, "ALTER TABLE ED_OUS ADD NOVAL int CONSTRAINT DF_ED_OUS_NOVAL DEFAULT 5").await.unwrap();
+    batch(&mut c, "ALTER TABLE ED_OUS ADD NN int NOT NULL DEFAULT 7").await.unwrap();
+    // WITH VALUES before NOT NULL, as Keycloak 26.8.0 writes it.
+    batch(&mut c, "ALTER TABLE ED_OUS ADD LSRC bigint CONSTRAINT DF_ED_OUS_LSRC DEFAULT 0 WITH VALUES NOT NULL").await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM ED_OUS WHERE LSRC = 0").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+    batch(&mut c, "ALTER TABLE ED_OUS DROP CONSTRAINT DF_ED_OUS_LSRC; ALTER TABLE ED_OUS DROP COLUMN LSRC").await.unwrap();
+    batch(&mut c, "INSERT INTO ED_OUS (ID, DATA) VALUES ('s3','c')").await.unwrap();
+    let r = batch(&mut c, "SELECT CONCAT(ID, '|', VERSION, '|', NOVAL, '|', NN) FROM ED_OUS ORDER BY ID").await.unwrap();
+    assert_eq!(
+        texts(&r[0]),
+        [Some("s1|0||7".to_string()), Some("s2|0||7".to_string()), Some("s3|0|5|7".to_string())]
+    );
+    let r = batch(&mut c, "SELECT name, definition FROM sys.default_constraints WHERE parent_object_id = OBJECT_ID('ED_OUS') ORDER BY parent_column_id").await.unwrap();
+    let names = texts(&r[0]);
+    assert_eq!(names[..2], [Some("DF_ED_OUS_VERSION".to_string()), Some("DF_ED_OUS_NOVAL".to_string())]);
+    assert!(names[2].as_deref().is_some_and(|n| n.starts_with("DF__ED_OUS__NN__")), "{names:?}");
+    let joined = batch(&mut c, "SELECT COUNT(*) FROM sys.columns c JOIN sys.default_constraints d ON d.object_id = c.default_object_id WHERE c.object_id = OBJECT_ID('ED_OUS')").await.unwrap();
+    assert_eq!(int(&joined[0]), [3]);
+    let defs = batch(&mut c, "SELECT definition FROM sys.default_constraints WHERE name = 'DF_ED_OUS_NOVAL'").await.unwrap();
+    assert_eq!(texts(&defs[0]), [Some("((5))".to_string())]);
+    // Dropped by its name, as EF Core and Liquibase drop it.
+    batch(&mut c, "ALTER TABLE ED_OUS DROP CONSTRAINT DF_ED_OUS_NOVAL").await.unwrap();
+    batch(&mut c, "INSERT INTO ED_OUS (ID, DATA) VALUES ('s4','d')").await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM ED_OUS WHERE ID = 's4' AND NOVAL IS NULL").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+    // And added back as a table constraint.
+    batch(&mut c, "ALTER TABLE ED_OUS ADD CONSTRAINT DF_ED_OUS_NOVAL2 DEFAULT 9 FOR NOVAL").await.unwrap();
+    batch(&mut c, "INSERT INTO ED_OUS (ID, DATA) VALUES ('s5','e')").await.unwrap();
+    let r = batch(&mut c, "SELECT NOVAL FROM ED_OUS WHERE ID = 's5'").await.unwrap();
+    assert_eq!(int(&r[0]), [9]);
+    let r = batch(&mut c, "SELECT name FROM sys.default_constraints WHERE parent_object_id = OBJECT_ID('ED_OUS') AND parent_column_id = 4").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("DF_ED_OUS_NOVAL2".to_string())]);
+}
+
+/// `ALTER COLUMN v nvarchar(50)` with no NULL / NOT NULL makes the column
+/// nullable again, as SQL Server does under ANSI_NULL_DFLT_ON; a key column
+/// keeps its NOT NULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_alter_column_without_null_clause_is_nullable() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ax (id int NOT NULL PRIMARY KEY, v nvarchar(10), n int)").await.unwrap();
+    batch(&mut c, "ALTER TABLE ax ALTER COLUMN v nvarchar(10) NOT NULL").await.unwrap();
+    batch(&mut c, "ALTER TABLE ax ALTER COLUMN v nvarchar(50)").await.unwrap();
+    batch(&mut c, "ALTER TABLE ax ALTER COLUMN id int").await.unwrap();
+    let r = batch(&mut c, "SELECT IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = N'ax' ORDER BY ORDINAL_POSITION").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("NO".to_string()), Some("YES".to_string()), Some("YES".to_string())]);
+    batch(&mut c, "INSERT INTO ax (id, v) VALUES (1, NULL)").await.unwrap();
+}
+
+/// A duplicate on a composite key over a case-insensitive column names the
+/// primary key, not the hidden key over its collation companion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_composite_ci_key_duplicate_names_the_key() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_cpk (a nvarchar(10) NOT NULL, b int NOT NULL, CONSTRAINT PK_ed_cpk PRIMARY KEY (a, b)); INSERT INTO ed_cpk VALUES ('x', 1)").await.unwrap();
+    let e = batch(&mut c, "INSERT INTO ed_cpk VALUES ('X', 1)").await.expect_err("a duplicate under the collation");
+    assert!(e.to_string().contains("PK_ed_cpk"), "{e}");
+    assert!(!e.to_string().contains("_ci_key"), "{e}");
+}
+
+/// sys.columns and INFORMATION_SCHEMA name a column's collation as it was
+/// declared (`Latin1_General_CS_AS` read `Latin1_General_BIN2`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_declared_collation_names() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_cn (a nvarchar(10) COLLATE Latin1_General_CI_AS, b nvarchar(10) COLLATE Latin1_General_CS_AS, c nvarchar(10), d nvarchar(10) COLLATE Latin1_General_BIN2)").await.unwrap();
+    batch(&mut c, "ALTER TABLE ed_cn ADD e nvarchar(5) COLLATE Latin1_General_CI_AI").await.unwrap();
+    let r = batch(&mut c, "SELECT collation_name FROM sys.columns WHERE object_id = OBJECT_ID('ed_cn') ORDER BY column_id").await.unwrap();
+    let want = ["Latin1_General_CI_AS", "Latin1_General_CS_AS", "SQL_Latin1_General_CP1_CI_AS", "Latin1_General_BIN2", "Latin1_General_CI_AI"];
+    assert_eq!(texts(&r[0]), want.map(|w| Some(w.to_string())));
+    let r = batch(&mut c, "SELECT COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'ed_cn' ORDER BY ORDINAL_POSITION").await.unwrap();
+    assert_eq!(texts(&r[0]), want.map(|w| Some(w.to_string())));
+}
+
+/// A DEFAULT named inline in CREATE TABLE keeps its name, read in the same
+/// batch as the CREATE (the names were read once per batch), and drops by
+/// it; a name another constraint has is refused (Msg 2714), nothing added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_inline_named_default_and_taken_names() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    let r = batch(
+        &mut c,
+        "CREATE TABLE ED_DF5 (ID INT PRIMARY KEY, A INT CONSTRAINT DF_ED_INL DEFAULT 1, B INT DEFAULT 2); \
+         SELECT name FROM sys.default_constraints WHERE parent_object_id = OBJECT_ID('ED_DF5') ORDER BY parent_column_id",
+    )
+    .await
+    .unwrap();
+    let names = texts(r.last().unwrap());
+    assert_eq!(names[0].as_deref(), Some("DF_ED_INL"));
+    assert!(names[1].as_deref().is_some_and(|n| n.starts_with("DF__ED_DF5__B__")), "{names:?}");
+    batch(&mut c, "ALTER TABLE ED_DF5 DROP CONSTRAINT DF_ED_INL; INSERT INTO ED_DF5 (ID) VALUES (1)").await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM ED_DF5 WHERE A IS NULL AND B = 2").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+    batch(&mut c, "ALTER TABLE ED_DF5 ADD V int CONSTRAINT DF_ED_V DEFAULT 0 WITH VALUES").await.unwrap();
+    let e = batch(&mut c, "ALTER TABLE ED_DF5 ADD BAD2 int CONSTRAINT DF_ED_V DEFAULT 1 WITH VALUES").await.expect_err("a taken name");
+    assert!(e.to_string().contains("already an object named"), "{e}");
+    let r = batch(&mut c, "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID('ED_DF5') AND name = 'BAD2'").await.unwrap();
+    assert_eq!(int(&r[0]), [0]);
+    assert!(batch(&mut c, "CREATE TABLE ED_DF6 (X INT CONSTRAINT DF_ED_V DEFAULT 3)").await.is_err());
+}
+
+/// A NOT NULL column added with no DEFAULT to a table with rows is SQL
+/// Server's 4901, nothing added; a string default on a Unicode column is
+/// shown `(N'z')`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_not_null_add_4901_and_unicode_default() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ED_NN (ID int PRIMARY KEY); INSERT INTO ED_NN VALUES (1)").await.unwrap();
+    match batch(&mut c, "ALTER TABLE ED_NN ADD X int NOT NULL").await {
+        Err(tiberius::error::Error::Server(t)) => assert_eq!(t.code(), 4901, "{t:?}"),
+        other => panic!("{other:?}"),
+    }
+    let r = batch(&mut c, "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID('ED_NN')").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+    batch(&mut c, "ALTER TABLE ED_NN ADD Z nvarchar(5) CONSTRAINT DF_ED_NN_Z DEFAULT N'z'").await.unwrap();
+    let r = batch(&mut c, "SELECT definition FROM sys.default_constraints WHERE name = 'DF_ED_NN_Z'").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("(N'z')".to_string())]);
+}
+
+/// The in-place retype of a case-insensitive column: refused while an index
+/// is over it (it went silently with the companion), to DATETIME declared
+/// datetime and rounding new rows; sys.indexes shows the primary key alone,
+/// not the keys it keeps on its companions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_ci_retype_index_datetime_and_hidden_keys() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ED_R5 (ID NVARCHAR(10) NOT NULL CONSTRAINT PK_ED_R5 PRIMARY KEY, DS NVARCHAR(20), NAME NVARCHAR(20)); \
+                   CREATE INDEX IX_ED_R5_DS ON ED_R5 (DS); INSERT INTO ED_R5 VALUES ('a','1','x'),('b','2','y')").await.unwrap();
+    let e = batch(&mut c, "ALTER TABLE ED_R5 ALTER COLUMN DS tinyint").await.expect_err("an index depends on it");
+    assert!(e.to_string().contains("IX_ED_R5_DS") || e.to_string().contains("ix_ed_r5_ds"), "{e}");
+    let r = batch(&mut c, "SELECT name FROM sys.indexes WHERE object_id = OBJECT_ID('ED_R5') ORDER BY index_id").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("PK_ED_R5".to_string()), Some("IX_ED_R5_DS".to_string())]);
+    batch(&mut c, "DROP INDEX IX_ED_R5_DS ON ED_R5").await.unwrap();
+    batch(&mut c, "ALTER TABLE ED_R5 ALTER COLUMN DS tinyint").await.unwrap();
+
+    batch(&mut c, "CREATE TABLE at (id int, v nvarchar(30), n int); INSERT at VALUES (1, N'2026-01-01 10:00:00.124', 1), (2, N'2026-03-04', 2)").await.unwrap();
+    batch(&mut c, "ALTER TABLE at ALTER COLUMN v datetime").await.unwrap();
+    batch(&mut c, "INSERT at VALUES (3, '2026-02-02 10:00:00.998', 3)").await.unwrap();
+    let r = batch(&mut c, "SELECT CONVERT(varchar(30), v, 121) FROM at ORDER BY id").await.unwrap();
+    assert_eq!(
+        texts(&r[0]),
+        [Some("2026-01-01 10:00:00.123".to_string()), Some("2026-03-04 00:00:00.000".to_string()), Some("2026-02-02 10:00:00.997".to_string())]
+    );
+    let r = batch(&mut c, "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = N'at' AND COLUMN_NAME = N'v'").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("datetime".to_string())]);
+}
+
+/// Foreign keys in sys.foreign_keys / sys.foreign_key_columns and sp_fkeys,
+/// also as mssql-jdbc's getImportedKeys runs it (INSERT INTO a table
+/// variable EXEC sp_fkeys, joined to sys.foreign_keys COLLATE
+/// database_default); and text compared without case where SQL Server
+/// compares it so: literals on a case-insensitive server, and a named
+/// case-insensitive collation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_foreign_key_catalogue_and_literal_collation() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE ED_FP (ID NVARCHAR(36) NOT NULL CONSTRAINT PK_ED_FP PRIMARY KEY); \
+         CREATE TABLE ED_FC (ID NVARCHAR(36) NOT NULL PRIMARY KEY, P_ID NVARCHAR(36)); \
+         ALTER TABLE ED_FC ADD CONSTRAINT FK_ED_FC_FP FOREIGN KEY (P_ID) REFERENCES ED_FP (ID) ON DELETE CASCADE",
+    )
+    .await
+    .unwrap();
+    let r = batch(&mut c, "SELECT CONCAT(name, '|', OBJECT_NAME(parent_object_id), '|', OBJECT_NAME(referenced_object_id), '|', delete_referential_action) FROM sys.foreign_keys WHERE parent_object_id = OBJECT_ID('ED_FC')").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("FK_ED_FC_FP|ED_FC|ED_FP|1".to_string())]);
+    let r = batch(&mut c, "SELECT CONCAT(COL_NAME(parent_object_id, parent_column_id), '|', COL_NAME(referenced_object_id, referenced_column_id)) FROM sys.foreign_key_columns WHERE parent_object_id = OBJECT_ID('ED_FC')").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("P_ID|ID".to_string())]);
+    let r = batch(&mut c, "EXEC sp_fkeys @fktable_name = N'ed_fc'").await.unwrap();
+    let row = &r[0][0];
+    assert_eq!(row.get::<&str, _>(2), Some("ED_FP"));
+    assert_eq!(row.get::<&str, _>(6), Some("ED_FC"));
+    assert_eq!(row.get::<&str, _>(7), Some("P_ID"));
+    assert_eq!(row.get::<&str, _>(11), Some("FK_ED_FC_FP"));
+    assert_eq!(row.get::<&str, _>(12), Some("PK_ED_FP"));
+    let r = batch(
+        &mut c,
+        "DECLARE @t table (PKTABLE_QUALIFIER sysname, PKTABLE_OWNER sysname, PKTABLE_NAME sysname, PKCOLUMN_NAME sysname, \
+         FKTABLE_QUALIFIER sysname, FKTABLE_OWNER sysname, FKTABLE_NAME sysname, FKCOLUMN_NAME sysname, KEY_SEQ smallint, \
+         UPDATE_RULE smallint, DELETE_RULE smallint, FK_NAME sysname, PK_NAME sysname, DEFERRABILITY smallint); \
+         INSERT INTO @t EXEC sp_fkeys NULL, NULL, NULL, N'ED_FC', NULL, NULL; \
+         SELECT t.FK_NAME, CASE s.delete_referential_action WHEN 1 THEN 0 WHEN 0 THEN 3 WHEN 2 THEN 2 WHEN 3 THEN 4 END AS DELETE_RULE \
+         FROM @t t LEFT JOIN sys.foreign_keys s ON t.FK_NAME = s.name COLLATE database_default",
+    )
+    .await
+    .unwrap();
+    let last = r.last().unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].get::<&str, _>(0), Some("FK_ED_FC_FP"));
+    assert_eq!(last[0].get::<i32, _>(1), Some(0));
+
+    let r = batch(
+        &mut c,
+        "SELECT CASE WHEN N'ABC' = N'abc' THEN 'eq' ELSE 'ne' END, \
+                CASE WHEN N'ABC' = N'abc' COLLATE Latin1_General_CI_AS THEN 'eq' ELSE 'ne' END, \
+                CASE WHEN N'ABC' = N'abc' COLLATE database_default THEN 'eq' ELSE 'ne' END, \
+                CASE WHEN N'ABC' = N'abc' COLLATE Latin1_General_BIN2 THEN 'eq' ELSE 'ne' END, \
+                DATABASEPROPERTYEX(DB_NAME(), 'Collation')",
+    )
+    .await
+    .unwrap();
+    let row = &r[0][0];
+    let got: Vec<Option<&str>> = (0..5).map(|k| row.get::<&str, _>(k)).collect();
+    assert_eq!(got, [Some("eq"), Some("eq"), Some("eq"), Some("ne"), Some("SQL_Latin1_General_CP1_CI_AS")]);
+    let r = batch(&mut c, "DECLARE @x nvarchar(10); SET @x = N'Admin'; IF @x = N'ADMIN' SELECT 'yes' ELSE SELECT 'no'").await.unwrap();
+    assert_eq!(texts(r.last().unwrap()), [Some("yes".to_string())]);
+}
+
+
+/// Round 18: ON DELETE SET NULL over case-insensitive columns (Keycloak
+/// 26.8.0's FK_ORG_DOMAIN_IDP; the splitter cut `SET NULL` off), an inline
+/// named FOREIGN KEY, foreign keys as objects, sp_fkeys' column names; and
+/// literals: varbinary compares bytes, a CS collation on literals is no
+/// refusal; the retype's index refusal is 5074 naming the index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_fk_set_null_objects_and_literal_bytes() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE ED_FQ (ID NVARCHAR(36) NOT NULL CONSTRAINT PK_ED_FQ PRIMARY KEY); \
+         CREATE TABLE ED_FC (ID NVARCHAR(36) NOT NULL PRIMARY KEY, Q_ID NVARCHAR(36)); \
+         ALTER TABLE ED_FC ADD CONSTRAINT FK_ED_FC_FQ FOREIGN KEY (Q_ID) REFERENCES ED_FQ (ID) ON DELETE SET NULL; \
+         INSERT INTO ED_FQ VALUES (N'Q1'), (N'Q2'); INSERT INTO ED_FC VALUES (N'c1', N'q1'), (N'c2', N'Q2')",
+    )
+    .await
+    .unwrap();
+    batch(&mut c, "DELETE FROM ED_FQ WHERE ID = N'Q1'").await.unwrap();
+    let r = batch(&mut c, "SELECT CONCAT(ID, '|', COALESCE(Q_ID, 'null')) FROM ED_FC ORDER BY ID").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("c1|null".to_string()), Some("c2|Q2".to_string())]);
+    // Still a key: a row naming no parent is refused.
+    assert!(batch(&mut c, "INSERT INTO ED_FC VALUES (N'c3', N'nope')").await.is_err());
+    let r = batch(&mut c, "SELECT delete_referential_action_desc FROM sys.foreign_keys WHERE name = 'FK_ED_FC_FQ'").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("SET_NULL".to_string())]);
+
+    batch(&mut c, "CREATE TABLE ED_JP (ID INT PRIMARY KEY); CREATE TABLE ED_JC (ID INT PRIMARY KEY, P INT CONSTRAINT FK_ED_JC FOREIGN KEY REFERENCES ED_JP (ID))").await.unwrap();
+    let r = batch(&mut c, "SELECT name FROM sys.foreign_keys WHERE parent_object_id = OBJECT_ID('ED_JC')").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("FK_ED_JC".to_string())]);
+    let r = batch(&mut c, "SELECT CONCAT(name, '|', type) FROM sys.objects WHERE name = 'FK_ED_JC'").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("FK_ED_JC|F".to_string())]);
+    let r = batch(&mut c, "SELECT CASE WHEN OBJECT_ID('FK_ED_JC', 'F') IS NOT NULL THEN 'y' ELSE 'n' END, OBJECT_NAME(OBJECT_ID('FK_ED_JC'))").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>(0), Some("y"));
+    assert_eq!(r[0][0].get::<&str, _>(1), Some("FK_ED_JC"));
+    let r = batch(&mut c, "SELECT OBJECT_NAME(constraint_object_id) FROM sys.foreign_key_columns WHERE parent_object_id = OBJECT_ID('ED_JC')").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("FK_ED_JC".to_string())]);
+    let r = batch(&mut c, "EXEC sp_fkeys @fktable_name = N'ED_JC'").await.unwrap();
+    let names: Vec<&str> = r[0][0].columns().iter().map(|col| col.name()).collect();
+    assert_eq!(names[0], "PKTABLE_QUALIFIER");
+    assert_eq!(names[13], "DEFERRABILITY");
+
+    let r = batch(
+        &mut c,
+        "SELECT CASE WHEN CAST(N'a' AS varbinary(10)) = CAST(N'A' AS varbinary(10)) THEN 'y' ELSE 'n' END, \
+                CASE WHEN N'ABC' = N'abc' COLLATE Latin1_General_CS_AS THEN 'y' ELSE 'n' END, \
+                CASE WHEN N'abc' = N'abc' COLLATE Latin1_General_CS_AS THEN 'y' ELSE 'n' END",
+    )
+    .await
+    .unwrap();
+    assert_eq!((0..3).map(|k| r[0][0].get::<&str, _>(k)).collect::<Vec<_>>(), [Some("n"), Some("n"), Some("y")]);
+
+    batch(&mut c, "CREATE TABLE ri (id int PRIMARY KEY, v nvarchar(10)); CREATE INDEX ix_ri_v ON ri (v)").await.unwrap();
+    match batch(&mut c, "ALTER TABLE ri ALTER COLUMN v int").await {
+        Err(tiberius::error::Error::Server(t)) => {
+            assert_eq!(t.code(), 5074, "{t:?}");
+            assert!(t.message().contains("ix_ri_v") && !t.message().contains("ri__"), "{t:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// SqlBulkCopy's first batch when no schema is named (Umbraco's
+/// DocumentUrlRepository): `exec ..sp_tablecollations_100 N'.[t]'` answered
+/// "Invalid object name ''". And xorm's column read joins sys.syscomments
+/// for a default (Gitea on SQL Server stopped there).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_bulk_copy_probe_and_syscomments() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE [umbracoDocumentUrl] ([id] int NOT NULL PRIMARY KEY, [urlSegment] nvarchar(255) NOT NULL DEFAULT N'x')").await.unwrap();
+    let r = batch(
+        &mut c,
+        "select @@trancount; SET FMTONLY ON select * from [umbracoDocumentUrl] SET FMTONLY OFF exec ..sp_tablecollations_100 N'.[umbracoDocumentUrl]'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.last().unwrap().len(), 2, "one row per column");
+    let r = batch(
+        &mut c,
+        "select a.name, replace(replace(isnull(c.text,''),'(',''),')','') as vdefault from sys.columns a \
+         left join sys.syscomments c on a.default_object_id=c.id where a.object_id=object_id('umbracoDocumentUrl') order by a.column_id",
+    )
+    .await
+    .unwrap();
+    assert_eq!(r[0][1].get::<&str, _>(1), Some("N'x'"));
+}
+
+/// Round 19: LIKE on literals under the server's collation (and a CS one
+/// named on it no refusal), 5074 naming the index as declared, primary keys
+/// in sys.objects, and a case-insensitive primary key's duplicate naming
+/// the primary key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_literal_like_5074_and_pk_objects() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    let r = batch(
+        &mut c,
+        "SELECT CASE WHEN N'ABCdef' LIKE N'abc%' THEN 'y' ELSE 'n' END, \
+                CASE WHEN N'ABCdef' NOT LIKE N'abc%' THEN 'y' ELSE 'n' END, \
+                CASE WHEN N'a' < N'B' COLLATE Latin1_General_BIN2 THEN 'y' ELSE 'n' END, \
+                CASE WHEN N'abc' LIKE N'A%' COLLATE Latin1_General_CS_AS THEN 'y' ELSE 'n' END",
+    )
+    .await
+    .unwrap();
+    let got: Vec<Option<&str>> = (0..4).map(|k| r[0][0].get::<&str, _>(k)).collect();
+    assert_eq!(got, [Some("y"), Some("n"), Some("n"), Some("n")]);
+
+    batch(&mut c, "CREATE TABLE ri (id int PRIMARY KEY, v nvarchar(10)); CREATE INDEX IX_Ri_V ON ri (v)").await.unwrap();
+    match batch(&mut c, "ALTER TABLE ri ALTER COLUMN v int").await {
+        Err(tiberius::error::Error::Server(t)) => {
+            assert_eq!(t.code(), 5074, "{t:?}");
+            assert!(t.message().starts_with("The index 'IX_Ri_V' is dependent on column 'v'."), "{t:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    batch(&mut c, "CREATE TABLE fp (id nvarchar(10) NOT NULL CONSTRAINT PK_fp PRIMARY KEY); INSERT INTO fp VALUES (N'a')").await.unwrap();
+    let r = batch(&mut c, "SELECT CONCAT(name, '|', type) FROM sys.objects WHERE parent_object_id = OBJECT_ID('fp')").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("PK_fp|PK".to_string())]);
+    let e = batch(&mut c, "INSERT INTO fp VALUES (N'A')").await.expect_err("a duplicate under the collation");
+    assert!(e.to_string().contains("PRIMARY KEY constraint 'PK_fp'"), "{e}");
+}
+
+/// Hibernate's SQL Server paging without a natural order: `ORDER BY (SELECT
+/// 0)` sorts nothing (it was read as position 0, 42P10; Keycloak's role
+/// members and group delete).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_order_by_a_constant_subquery() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ED_OB (ID INT PRIMARY KEY, NAME NVARCHAR(10)); INSERT INTO ED_OB VALUES (1,'a'),(2,'b'),(3,'c')").await.unwrap();
+    let r = batch(&mut c, "SELECT ID FROM ED_OB WHERE NAME <> 'zz' ORDER BY (SELECT 0) OFFSET 0 ROWS FETCH NEXT 2 ROWS ONLY").await.unwrap();
+    assert_eq!(r[0].len(), 2);
+    let r = batch(&mut c, "SELECT COUNT(*) FROM (SELECT ID FROM ED_OB ORDER BY (SELECT 0) OFFSET 0 ROWS FETCH NEXT 99 ROWS ONLY) x").await.unwrap();
+    assert_eq!(int(&r[0]), [3]);
+    let r = batch(&mut c, "SELECT ID FROM ED_OB ORDER BY (SELECT NULL), ID DESC OFFSET 0 ROWS FETCH NEXT 2 ROWS ONLY").await.unwrap();
+    assert_eq!(int(&r[0]), [3, 2]);
+}
+
+/// Round 20: ISNULL / COALESCE of a bit column with a number; PRIMARY KEY
+/// and UNIQUE constraints (a column's own UNIQUE, a declared name on a
+/// case-insensitive column) in sys.objects and OBJECT_ID; a bracket LIKE
+/// on literals under the server collation; a dictionary range refused, not
+/// answered by the bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_bit_isnull_key_objects_and_bracket_like() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE bt (id int, b bit); INSERT bt VALUES (1,1),(2,0),(3,NULL)").await.unwrap();
+    let r = batch(&mut c, "SELECT CONCAT(id, '|', ISNULL(b, 0), '|', ISNULL(b, 1), '|', COALESCE(b, 0)) FROM bt ORDER BY id").await.unwrap();
+    assert_eq!(texts(&r[0]), ["1|1|1|1", "2|0|0|0", "3|0|1|0"].map(|v| Some(v.to_string())));
+    let r = batch(&mut c, "SELECT id FROM bt WHERE ISNULL(b, 0) = 0 ORDER BY id").await.unwrap();
+    assert_eq!(int(&r[0]), [2, 3]);
+    // A NULL among the rest, and a cast to bit first (ed, round 25: both
+    // "COALESCE types boolean and integer cannot be matched").
+    let r = batch(&mut c, "SELECT CONCAT(id, '|', COALESCE(b, NULL, 5)) FROM bt ORDER BY id").await.unwrap();
+    assert_eq!(texts(&r[0]), ["1|1", "2|0", "3|5"].map(|v| Some(v.to_string())));
+    let r = batch(&mut c, "SELECT COALESCE(CAST(NULL AS bit), 2)").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+    // The bit after a NULL, and a typed NULL between bit and number (ed,
+    // round 26).
+    let r = batch(&mut c, "SELECT CONCAT(id, '|', COALESCE(NULL, b, 3), '|', COALESCE(b, CAST(NULL AS int), 3)) FROM bt ORDER BY id").await.unwrap();
+    assert_eq!(texts(&r[0]), ["1|1|1", "2|0|0", "3|3|3"].map(|v| Some(v.to_string())));
+
+    batch(&mut c, "CREATE TABLE pko (id int NOT NULL CONSTRAINT PK_pko PRIMARY KEY, v nvarchar(10) CONSTRAINT UQ_pko_v UNIQUE, w int UNIQUE)").await.unwrap();
+    let r = batch(&mut c, "SELECT CONCAT(name, '|', type) FROM sys.objects WHERE parent_object_id = OBJECT_ID(N'pko') ORDER BY name").await.unwrap();
+    let got = texts(&r[0]);
+    assert!(got.contains(&Some("PK_pko|PK".to_string())) && got.contains(&Some("UQ_pko_v|UQ".to_string())) && got.len() == 3, "{got:?}");
+    let r = batch(&mut c, "SELECT CASE WHEN OBJECT_ID(N'PK_pko') IS NOT NULL AND OBJECT_ID(N'PK_pko', N'PK') IS NOT NULL AND OBJECT_ID(N'UQ_pko_v', N'UQ') IS NOT NULL THEN 'y' ELSE 'n' END").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("y".to_string())]);
+
+    let r = batch(&mut c, "SELECT CASE WHEN N'abc' LIKE N'[A-C]BC' THEN 'y' ELSE 'n' END, CASE WHEN N'b' LIKE N'[A-C]' COLLATE Latin1_General_BIN2 THEN 'y' ELSE 'n' END").await.unwrap();
+    assert_eq!((0..2).map(|k| r[0][0].get::<&str, _>(k)).collect::<Vec<_>>(), [Some("y"), Some("n")]);
+    // A dictionary order is not the bytes': refused, not answered.
+    assert!(batch(&mut c, "SELECT CASE WHEN N'a' < N'B' COLLATE Latin1_General_CS_AS THEN 1 ELSE 0 END").await.is_err());
+}
+
+/// NCHAR / CHAR / UNICODE / ASCII, and a string built with NCHAR in a
+/// WHERE (`+` read as concatenation).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_nchar_and_unicode() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    let r = batch(&mut c, "SELECT NCHAR(235), CHAR(65), UNICODE(N'\u{eb}'), ASCII('A')").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>(0), Some("\u{eb}"));
+    assert_eq!(r[0][0].get::<&str, _>(1), Some("A"));
+    batch(&mut c, "CREATE TABLE ed_nc (id int, n nvarchar(20)); INSERT INTO ed_nc VALUES (1, N'Zo\u{eb} 10')").await.unwrap();
+    let r = batch(&mut c, "SELECT id FROM ed_nc WHERE LOWER(n) = LOWER(N'zo' + NCHAR(235) + N' 10')").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+}
+
+/// xorm's per-table catalogue reads (Gitea's start), built for the one
+/// table they name: the same answers, for that table only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_sys_reads_for_one_table() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ga (id BIGINT PRIMARY KEY IDENTITY NOT NULL, name NVARCHAR(50) DEFAULT 'x' NULL, flag BIT DEFAULT 1 NOT NULL); CREATE INDEX IDX_ga_name ON ga (name); \
+                   CREATE TABLE gb (id BIGINT PRIMARY KEY IDENTITY NOT NULL, other INT NULL)").await.unwrap();
+    let r = batch(
+        &mut c,
+        "select a.name as name, b.name as ctype, a.max_length, a.is_nullable as nullable, \
+           \"default_is_null\" = (CASE WHEN c.text is null THEN 1 ELSE 0 END), \
+           replace(replace(isnull(c.text,''),'(',''),')','') as vdefault, \
+           ISNULL(p.is_primary_key, 0), a.is_identity as is_identity \
+         from sys.columns a left join sys.types b on a.user_type_id=b.user_type_id \
+         left join sys.syscomments c on a.default_object_id=c.id \
+         LEFT OUTER JOIN (SELECT i.object_id, ic.column_id, i.is_primary_key FROM sys.indexes i \
+           LEFT JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id WHERE i.is_primary_key = 1) as p \
+           on p.object_id = a.object_id AND p.column_id = a.column_id \
+         where a.object_id=object_id('ga') order by a.column_id",
+    )
+    .await
+    .unwrap();
+    let names: Vec<&str> = r[0].iter().map(|row| row.get::<&str, _>(0).unwrap()).collect();
+    assert_eq!(names, ["id", "name", "flag"]);
+    let pk: Vec<i32> = r[0].iter().map(|row| row.get::<i32, _>(6).unwrap()).collect();
+    assert_eq!(pk, [1, 0, 0]);
+    assert_eq!(r[0][1].get::<&str, _>(5), Some("N'x'"));
+    let r = batch(
+        &mut c,
+        "SELECT IXS.NAME AS [INDEX_NAME], C.NAME AS [COLUMN_NAME], IXS.is_unique AS [IS_UNIQUE] FROM sys.indexes IXS \
+         INNER JOIN sys.index_columns IXCS ON IXS.OBJECT_ID=IXCS.OBJECT_ID AND IXS.INDEX_ID = IXCS.INDEX_ID \
+         INNER JOIN sys.columns C ON IXS.OBJECT_ID=C.OBJECT_ID AND IXCS.COLUMN_ID=C.COLUMN_ID \
+         WHERE IXS.TYPE_DESC='NONCLUSTERED' and OBJECT_NAME(IXS.OBJECT_ID) = N'ga'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(texts(&r[0]), [Some("IDX_ga_name".to_string())]);
+}
+
+/// A foreign key over case-insensitive columns names the column, not its
+/// companion, in Msg 547.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_fk_error_names_the_column() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ED_IDP (INTERNAL_ID NVARCHAR(36) NOT NULL PRIMARY KEY); \
+                   CREATE TABLE ED_DOM (ID INT PRIMARY KEY, IDP_ID NVARCHAR(36) CONSTRAINT FK_ED_DOM_IDP REFERENCES ED_IDP (INTERNAL_ID))").await.unwrap();
+    let e = batch(&mut c, "INSERT INTO ED_DOM VALUES (1, N'nope')").await.expect_err("no parent");
+    let m = e.to_string();
+    assert!(m.contains("column 'INTERNAL_ID'") && !m.contains("__ci_"), "{m}");
+}
+
+/// DATALENGTH as SQL Server's storage width (two bytes a character for the
+/// NVARCHAR text is here), UNICODE / ASCII of '' NULL, CHAR past 255 NULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_datalength_and_char_edges() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_dl (id int, v nvarchar(20), n int, b varbinary(10)); INSERT INTO ed_dl VALUES (1, N'Zo\u{eb} 10', 5, 0x0102)").await.unwrap();
+    let r = batch(&mut c, "SELECT DATALENGTH(v), DATALENGTH(n), DATALENGTH(b), DATALENGTH(N'Zo\u{eb} ') FROM ed_dl").await.unwrap();
+    let got: Vec<Option<i64>> = (0..4).map(|k| r[0][0].try_get::<i64, _>(k).ok().flatten().or_else(|| r[0][0].try_get::<i32, _>(k).ok().flatten().map(i64::from))).collect();
+    assert_eq!(got, [Some(12), Some(4), Some(2), Some(8)]);
+    let r = batch(&mut c, "SELECT CASE WHEN UNICODE(N'') IS NULL AND ASCII('') IS NULL AND CHAR(300) IS NULL THEN 'y' ELSE 'n' END").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("y".to_string())]);
+    // VARCHAR: a byte a character (a single-byte code page); a literal
+    // written without N likewise.
+    batch(&mut c, "CREATE TABLE ed_dlv (vv varchar(20)); INSERT INTO ed_dlv VALUES ('Zo\u{eb} 10')").await.unwrap();
+    let r = batch(&mut c, "SELECT DATALENGTH(vv), DATALENGTH('Zo\u{eb}'), DATALENGTH(N'Zo\u{eb}'), DATALENGTH('it''s') FROM ed_dlv").await.unwrap();
+    let got: Vec<Option<i64>> = (0..4).map(|k| r[0][0].try_get::<i64, _>(k).ok().flatten().or_else(|| r[0][0].try_get::<i32, _>(k).ok().flatten().map(i64::from))).collect();
+    assert_eq!(got, [Some(6), Some(3), Some(6), Some(4)]);
+    // COALESCE keeps the higher-precedence int; ISNULL takes the bit's type.
+    batch(&mut c, "CREATE TABLE ed_bc (bitv bit); INSERT INTO ed_bc VALUES (NULL)").await.unwrap();
+    let r = batch(&mut c, "SELECT CONCAT(COALESCE(bitv, 2), '|', ISNULL(bitv, 2)) FROM ed_bc").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("2|1".to_string())]);
+}
+
+/// NPoco's joins nested without parentheses (Umbraco's content pages):
+/// `LEFT JOIN X x INNER JOIN Y y ON c1 ON c2` groups as `LEFT JOIN (X x
+/// INNER JOIN Y y ON c1) ON c2`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_nested_joins_without_parentheses() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE na (id int PRIMARY KEY); CREATE TABLE nx (id int PRIMARY KEY, aid int); CREATE TABLE ny (id int PRIMARY KEY, xid int, p int); \
+                   CREATE TABLE nl (id int PRIMARY KEY, iso nvarchar(10)); CREATE TABLE nv (id int PRIMARY KEY, aid int, lid int); \
+                   INSERT INTO na VALUES (1),(2),(3); INSERT INTO nx VALUES (10,1),(20,2),(30,3); INSERT INTO ny VALUES (100,10,1),(200,20,0); \
+                   INSERT INTO nl VALUES (1, N'en-US'); INSERT INTO nv VALUES (7, 1, 1), (8, 2, 2)").await.unwrap();
+    let r = batch(
+        &mut c,
+        "SELECT COUNT(*) FROM (SELECT [na].[id] AS a, [x].[id] AS xx, [y].[id] AS yy, [v].[id] AS vv FROM [na] \
+           LEFT JOIN [nx] [x] INNER JOIN [ny] [y] ON (([x].[id] = [y].[xid]) AND [y].[p] = 1) ON ([na].[id] = [x].[aid]) \
+           LEFT JOIN [nv] [v] INNER JOIN [nl] [l] ON (([v].[lid] = [l].[id]) AND ([l].[iso] = N'en-US')) ON ([na].[id] = [v].[aid]) \
+           WHERE [na].[id] > 0) npoco_tbl",
+    )
+    .await
+    .unwrap();
+    assert_eq!(int(&r[0]), [3]);
+    let r = batch(
+        &mut c,
+        "SELECT CONCAT([na].[id], '|', COALESCE([x].[id], 0), '|', COALESCE([y].[id], 0)) FROM [na] \
+           LEFT JOIN [nx] [x] INNER JOIN [ny] [y] ON (([x].[id] = [y].[xid]) AND [y].[p] = 1) ON ([na].[id] = [x].[aid]) ORDER BY [na].[id]",
+    )
+    .await
+    .unwrap();
+    assert_eq!(texts(&r[0]), ["1|10|100", "2|0|0", "3|0|0"].map(|v| Some(v.to_string())));
+}
+
+/// A datetime2 column (with its seventh-digit companion) dropped and added
+/// again (Directus's migrations over SQL Server): the companion goes with
+/// the column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_datetime2_column_dropped_and_added_again() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_df (id int PRIMARY KEY, uploaded_on datetime2 NULL); INSERT INTO ed_df VALUES (1, '2026-01-01T10:00:00.1234567')").await.unwrap();
+    batch(&mut c, "ALTER TABLE ed_df DROP COLUMN uploaded_on").await.unwrap();
+    batch(&mut c, "ALTER TABLE ed_df ADD uploaded_on datetime2").await.unwrap();
+    batch(&mut c, "INSERT INTO ed_df VALUES (2, '2026-02-02T11:00:00.7654321')").await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM ed_df WHERE uploaded_on IS NULL").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+}

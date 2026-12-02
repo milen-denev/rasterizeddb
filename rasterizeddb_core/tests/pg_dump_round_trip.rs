@@ -612,9 +612,9 @@ fn real_pg_dump_round_trips_composite_keys_on_partitioned_tables() {
     let converts = at("CREATE INDEX step_partition_key ON public.step USING partition (domain_id, case_id) WITH (partitions = 4);");
     at("CREATE INDEX field_partition_key ON public.field USING partition (domain_id, case_id) WITH (partitions = 4);");
     // Every name quoted (`pg_get_constraintdef`'s documented divergence).
-    let key = at("ADD CONSTRAINT field_step_fk FOREIGN KEY (\"domain_id\", \"case_id\", \"step_id\") REFERENCES public.step(\"domain_id\", \"case_id\", \"id\") ON DELETE CASCADE;");
-    at("ADD CONSTRAINT step_case_fk FOREIGN KEY (\"domain_id\", \"case_id\") REFERENCES public.\"case\"(\"domain_id\", \"id\");");
-    at("REFERENCES public.step(\"domain_id\", \"case_id\", \"id\") MATCH FULL;");
+    let key = at("ADD CONSTRAINT field_step_fk FOREIGN KEY (domain_id, case_id, step_id) REFERENCES public.step(domain_id, case_id, id) ON DELETE CASCADE;");
+    at("ADD CONSTRAINT step_case_fk FOREIGN KEY (domain_id, case_id) REFERENCES public.\"case\"(domain_id, id);");
+    at("REFERENCES public.step(domain_id, case_id, id) MATCH FULL;");
     // pg_dump's order: indexes, then foreign keys.
     assert!(converts < key, "the conversion comes before the keys");
 
@@ -646,15 +646,15 @@ fn real_pg_dump_round_trips_composite_keys_on_partitioned_tables() {
             vec![
                 vec![
                     Some("field_step_fk".to_string()),
-                    Some("FOREIGN KEY (\"domain_id\", \"case_id\", \"step_id\") REFERENCES \"step\"(\"domain_id\", \"case_id\", \"id\") ON DELETE CASCADE".to_string())
+                    Some("FOREIGN KEY (domain_id, case_id, step_id) REFERENCES step(domain_id, case_id, id) ON DELETE CASCADE".to_string())
                 ],
                 vec![
                     Some("note_domain_id_case_id_step_id_fkey".to_string()),
-                    Some("FOREIGN KEY (\"domain_id\", \"case_id\", \"step_id\") REFERENCES \"step\"(\"domain_id\", \"case_id\", \"id\") MATCH FULL".to_string())
+                    Some("FOREIGN KEY (domain_id, case_id, step_id) REFERENCES step(domain_id, case_id, id) MATCH FULL".to_string())
                 ],
                 vec![
                     Some("step_case_fk".to_string()),
-                    Some("FOREIGN KEY (\"domain_id\", \"case_id\") REFERENCES \"case\"(\"domain_id\", \"id\")".to_string())
+                    Some("FOREIGN KEY (domain_id, case_id) REFERENCES \"case\"(domain_id, id)".to_string())
                 ],
             ],
             "{restore}"

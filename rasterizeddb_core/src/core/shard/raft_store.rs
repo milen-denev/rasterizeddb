@@ -43,9 +43,21 @@ const FORMAT: Format = Format {
     known_kind: |k| matches!(k, ENTRY | TRUNCATE | RESET),
 };
 
+/// `--raft-fsync`: whether appended entries are synced before this node
+/// acknowledges them. Off, an entry a majority acknowledged is lost only
+/// when a majority of the nodes lose power (or the OS crashes) before their
+/// page caches reach disk: the trade etcd's `--unsafe-no-fsync` makes.
+static SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_sync(on: bool) {
+    SYNC.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub struct RaftStore {
     dir: PathBuf,
     log: File,
+    /// The term and vote last written to the hard state file.
+    written: (Term, Option<rasterizeddb_raft::NodeId>),
 }
 
 /// What a store holds at open.
@@ -148,8 +160,12 @@ impl RaftStore {
         })?;
         if let Some(torn) = &end.torn {
             log::warn!("{}: torn tail at byte {} ({}); cut", path.display(), torn.offset, torn.reason);
-            file.set_len(end.valid_len as u64).map_err(io(&path))?;
-            file.sync_all().map_err(io(&path))?;
+            // Through a handle of its own opened for writing: the log's is
+            // opened to append, and on Windows an append-only handle may not
+            // change the length ("Access is denied"; Unix allows it).
+            let cut = OpenOptions::new().write(true).open(&path).map_err(io(&path))?;
+            cut.set_len(end.valid_len as u64).map_err(io(&path))?;
+            cut.sync_all().map_err(io(&path))?;
         }
         // A snapshot newer than the log's reset point covers what it says.
         if let Some((m, _)) = &snapshot
@@ -164,7 +180,8 @@ impl RaftStore {
         }
         let commit = hard.commit.max(s_index).min(s_index + entries.len() as u64);
         let log = RaftLog::restore(s_index, s_term, entries, commit)?;
-        Ok((RaftStore { dir: dir.to_path_buf(), log: file }, Restored { hard, log, snapshot }))
+        let written = (hard.term, hard.vote);
+        Ok((RaftStore { dir: dir.to_path_buf(), log: file, written }, Restored { hard, log, snapshot }))
     }
 
     /// Makes `ready`'s durable work durable (the core's contract, step 1).
@@ -213,13 +230,36 @@ impl RaftStore {
         }
         if !buf.is_empty() {
             self.log.write_all(&buf).map_err(io(&path))?;
-            let _synced = crate::core::sync_audit::note("raft.log", &path);
-            self.log.sync_data().map_err(io(&path))?;
+            if SYNC.load(std::sync::atomic::Ordering::Relaxed) {
+                let _synced = crate::core::sync_audit::note("raft.log", &path);
+                self.log.sync_data().map_err(io(&path))?;
+            }
         }
-        if let Some(h) = ready.hard_state {
+        // Rewritten only when the term or the vote changed: those must be
+        // durable before a message that relies on them leaves (§5.1, §5.2).
+        // The commit index need not be: a node restarted with an older one
+        // learns it again from the leader, and its machine skips what it
+        // applied. Rewriting the file (two fsyncs) whenever the commit index
+        // moved cost every turn of the group three syncs instead of one.
+        if let Some(h) = ready.hard_state
+            && (h.term, h.vote) != self.written
+        {
             replace(&self.dir, HARD, &encode_hard_state(h))?;
+            self.written = (h.term, h.vote);
         }
         Ok(())
+    }
+
+    /// Replaces the snapshot file: a local compaction's point, written
+    /// before the log is cut ([`Self::compact`]), so a crash between the
+    /// two reopens the log as the snapshot says (`open` drops what it
+    /// covers).
+    pub fn write_snapshot(&mut self, meta: &SnapshotMeta, data: &[u8]) -> Result<(), String> {
+        let mut w = Writer::default();
+        w.snapshot_meta(meta);
+        let mut bytes = w.0;
+        bytes.extend_from_slice(data);
+        replace(&self.dir, SNAPSHOT, &bytes)
     }
 
     /// Rewrites the log as of a snapshot at `(index, term)`, keeping

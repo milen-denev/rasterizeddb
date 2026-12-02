@@ -466,6 +466,9 @@ impl Database {
     /// [`Database::block_ddl_prepare`] would take on), for the warning about
     /// the DDL that does not.
     pub(crate) fn block_ddl_covers(&self, sql: &str) -> bool {
+        // Folded, as `block_ddl_prepare` reads it.
+        let folded = crate::core::sql_scan::fold_core_statement(sql);
+        let sql = folded.as_ref();
         // A DROP TABLE is deferred to the commit (`pgwire::deferred_drops`),
         // whatever kind of table it names.
         let mut words = sql.split_whitespace();
@@ -486,6 +489,13 @@ impl Database {
     /// the statement is not one phase 1 makes transactional (it then runs as
     /// before); `Ok(true)` when it is, and the block must keep its lock.
     pub(crate) async fn block_ddl_prepare(&self, root: TxId, sql: &str) -> Result<bool, String> {
+        // Folded as PostgreSQL folds a name (bare is lower case): an
+        // unfolded `ALTER TABLE public.REALM_CLIENT …` (Liquibase writes
+        // upper case, over pgjdbc's extended protocol) named no table here,
+        // so the statement ran outside the block's undo, and a ROLLBACK left
+        // its dropped constraints dropped (Keycloak, #67).
+        let folded = crate::core::sql_scan::fold_core_statement(sql);
+        let sql = folded.as_ref();
         if let Some((from, to)) = rename_target(sql) {
             return self.block_rename_prepare(root, &from, &to).await;
         }
@@ -972,8 +982,51 @@ impl Database {
 
     /// Undoes `steps`, newest first; returns those that failed, oldest first.
     async fn undo_steps(&self, root: TxId, steps: Vec<Step>) -> Vec<Step> {
+        // A table's files held aside more than once in the block, with no
+        // other step touching it between: undone in reverse, the earliest
+        // copy is what the table ends as, and each later one was restored
+        // (a reload, its indexes rebuilt) only to be replaced. An n8n
+        // migration block held some tables aside 40 times, and its undo at
+        // open took four minutes. A later copy is discarded instead.
+        fn names(undo: &Undo) -> Vec<&str> {
+            match undo {
+                Undo::Restore { table, stem, .. } => vec![table.as_str(), stem.as_str()],
+                Undo::Drop { table } | Undo::DropAtCommit { table, .. } | Undo::Swapped { table, .. } => vec![table.as_str()],
+                Undo::Renamed { from, to } => vec![from.as_str(), to.as_str()],
+            }
+        }
+        let mut superseded = vec![false; steps.len()];
+        for i in 0..steps.len() {
+            let Undo::Restore { table, set, stem, .. } = &steps[i].undo else { continue };
+            for j in (0..i).rev() {
+                let earlier = &steps[j].undo;
+                if let Undo::Restore { table: t, set: s, stem: st, .. } = earlier
+                    && t == table
+                    && st == stem
+                    && s.tag() == set.tag()
+                {
+                    superseded[i] = true;
+                    break;
+                }
+                if names(earlier).iter().any(|n| *n == table.as_str() || *n == stem.as_str()) {
+                    break;
+                }
+            }
+        }
         let mut failed = Vec::new();
-        for step in steps.into_iter().rev() {
+        for (index, step) in steps.into_iter().enumerate().rev() {
+            if superseded[index] {
+                if let Undo::Restore { copy, .. } = &step.undo {
+                    let seed = self.seed_of(copy).await;
+                    if discard_files_in(&seed, &self.storage, self.location.as_deref(), copy, RENAMED_SUFFIXES).await {
+                        super::pool_forget(&self.storage, copy);
+                    }
+                }
+                if let Some(path) = &step.intent {
+                    let _ = super::rewrite::remove_intent(path);
+                }
+                continue;
+            }
             let done = match &step.undo {
                 Undo::Restore { table, copy, set, stem } => {
                     let (stem_c, copy_c, set_c) = (stem.clone(), copy.clone(), *set);
@@ -1073,10 +1126,17 @@ impl Database {
     /// is there.
     async fn rename_back(&self, root: TxId, from: &str, to: &str) -> io::Result<()> {
         if self.relation(to).is_none() {
-            return match self.relation(from) {
-                Some(_) => Ok(()),
-                None => Err(io::Error::other(format!("neither \"{from}\" nor \"{to}\" is a table"))),
-            };
+            // Neither name is a table: nothing a rename could bring back,
+            // now or at any later open (a table the block created and the
+            // block's other undo steps dropped, or one dropped outside a
+            // block since). Kept, the step was retried and failed at every
+            // open, from a block of days before. Settled, and said.
+            if self.relation(from).is_none() {
+                log::warn!(
+                    "A block's rename of \"{from}\" to \"{to}\" had nothing left to undo: neither is a table any more"
+                );
+            }
+            return Ok(());
         }
         // A sequence another table's default names is shared, and stays.
         let owned = |name: &str| -> Vec<String> {

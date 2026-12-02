@@ -47,6 +47,9 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         );
     };
 
+    if snapshot.restricted {
+        return framed("REPLICATION", None, crate::views::restricted());
+    }
     if !snapshot.supported {
         return framed(
             "REPLICATION",
@@ -574,7 +577,7 @@ mod tests {
     /// one that answered no.
     #[test]
     fn an_unanswered_state_is_not_off() {
-        let snapshot = ReplicationSnapshot { stats: Vec::new(), supported: true, peers: Vec::new() };
+        let snapshot = ReplicationSnapshot { stats: Vec::new(), supported: true, peers: Vec::new(), restricted: false };
         assert_eq!(snapshot.active(), None);
     }
 }

@@ -47,6 +47,8 @@ pub mod log_writer;
 pub mod migrate;
 pub mod mock_helpers;
 pub mod mock_table;
+/// `--memory-limit`: end a statement before the kernel ends the server.
+pub mod memory_guard;
 pub mod mvcc;
 pub mod pg_ops;
 pub mod pg_types;
@@ -86,8 +88,16 @@ pub mod storage_providers;
 pub mod support_types;
 pub mod text_search;
 /// A fixed-record file torn by a power cut is cut back before the log replays.
+#[cfg(feature = "tde")]
+pub mod tde;
 pub mod torn_tail;
 pub mod tokenizer;
 pub mod vacuum;
+/// `--write-min-free`: refuse writes before the data disk fills.
+pub mod write_floor;
+/// `rdb_verify_table` / `rdb_verify_database`: read back and cross-check.
+pub mod verify;
+/// Per-row CRCs in `<table>_crc.db` (`--data-checksums`).
+pub mod row_checksums;
 pub mod value_codec;
 pub mod wal;

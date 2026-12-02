@@ -46,6 +46,8 @@ pub mod sub;
 pub mod trie;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tenant_tests;
 
 use std::fmt;
 use std::path::PathBuf;

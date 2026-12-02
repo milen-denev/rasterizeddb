@@ -386,6 +386,19 @@ impl StorageIO for MirrorStorageProvider {
         self.primary.try_borrow_range(position, len)
     }
 
+    async fn truncate_logged(&self, len: u64) -> IOResult<()> {
+        // The primary's cut is logged; a backup copy has no log of its own.
+        let outcome = self.primary.truncate_logged(len).await;
+        if outcome.is_ok() {
+            for backup in self.backups.iter() {
+                if let Err(e) = backup.truncate(len).await {
+                    error!("could not truncate the backup copy at {}: {}", backup.get_name(), e);
+                }
+            }
+        }
+        outcome
+    }
+
     async fn truncate(&self, len: u64) -> IOResult<()> {
         let outcome = self.primary.truncate(len).await;
         if outcome.is_ok() {

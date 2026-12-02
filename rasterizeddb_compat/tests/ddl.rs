@@ -165,7 +165,7 @@ async fn add_column_on_a_populated_table_rewrites_the_rows() {
 }
 
 /// There is no `DEFAULT` yet, so a `NOT NULL` column has nothing to fill the
-/// existing rows with.
+/// existing rows with: PostgreSQL's 23502, "column … contains null values".
 #[tokio::test(flavor = "multi_thread")]
 async fn add_not_null_column_on_a_populated_table_is_refused() {
     let (_s, pool) = server().await;
@@ -173,7 +173,7 @@ async fn add_not_null_column_on_a_populated_table_is_refused() {
     let err = run(&pool, "ALTER TABLE domain ADD COLUMN extra TEXT NOT NULL")
         .await
         .expect_err("should be refused");
-    assert!(err.contains("DEFAULT"), "{}", err);
+    assert!(err.contains("contains null values"), "{}", err);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -417,11 +417,12 @@ async fn a_redundant_cast_in_a_default_is_dropped() {
     let row = sqlx::query("SELECT s FROM dc2").fetch_one(&pool).await.expect("select");
     assert_eq!(row.try_get::<String, _>("s").unwrap(), "a::b");
 
-    // And a cast over a function call is not redundant in the same way, so it
-    // is still refused rather than quietly reinterpreted.
-    run(&pool, "CREATE TABLE dc3 (id INT NOT NULL, n INT DEFAULT LEAST(1,2)::smallint)")
-        .await
-        .expect_err("a cast over a call is not a redundant cast");
+    // A cast over a function call is a general expression, evaluated as
+    // PostgreSQL evaluates it: LEAST(1, 2)::smallint is 1.
+    run(&pool, "CREATE TABLE dc3 (id INT NOT NULL, n INT DEFAULT LEAST(1,2)::smallint)").await.expect("a general default");
+    run(&pool, "INSERT INTO dc3 (id) VALUES (1)").await.expect("insert");
+    let row = sqlx::query("SELECT n FROM dc3").fetch_one(&pool).await.expect("select");
+    assert_eq!(row.try_get::<i32, _>("n").unwrap(), 1);
 }
 
 /// A JSON column's `DEFAULT` must be storable, and must be judged the same way

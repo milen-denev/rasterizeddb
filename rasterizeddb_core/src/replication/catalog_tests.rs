@@ -73,7 +73,10 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    // Generous: a loaded CI runner (linux-arm64, run 46851873491) went past
+    // 20 s once with the full lib suite beside it; 20 local runs took well
+    // under a second each. Only a missing row waits this long.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while !check().await {
         if tokio::time::Instant::now() >= deadline {
             panic!("timed out waiting for {what}");

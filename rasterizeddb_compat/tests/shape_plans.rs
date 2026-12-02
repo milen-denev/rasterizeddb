@@ -21,6 +21,22 @@ use rasterizeddb_core::pgwire::{TEXT_RUNS, set_text_shapes};
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Row};
 use std::sync::atomic::Ordering;
 
+/// Waits until `tables`' filters and indexes are ready. They are built, and
+/// rebuilt after writes, in the background: until then a statement is
+/// answered by a scan, with the same rows and none of the plan decisions
+/// these tests count. A slow runner (two cores on CI) asked before they were
+/// ready and failed "… were not read by their keys" / "did not narrow".
+async fn indexes_ready(server: &TestServer, tables: &[&str]) {
+    for table in tables {
+        let t = server.database().table_for_tests(table).expect("the table");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !t.filters_ready().unwrap() || t.indexes().unwrap().is_some_and(|ix| !ix.is_ready()) {
+            assert!(std::time::Instant::now() < deadline, "{table}: the filter or the indexes never became ready");
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    }
+}
+
 /// The switches and the counts are process-wide: one test at a time.
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -150,6 +166,7 @@ async fn an_ordered_window_answers_as_the_full_plan_does() {
     let mut rng = Rng(0x5EED_0F_0DE2);
     let rows = 3000;
     ordered_setup(&mut conn, &mut rng, rows).await;
+    indexes_ready(&server, &["ev"]).await;
 
     let answered_before = ordered::ANSWERED.load(Ordering::Relaxed);
     let mut next_id = rows + 1;
@@ -204,6 +221,7 @@ async fn which_statements_a_window_answers() {
     ordered::set_enabled(true);
     let mut rng = Rng(77);
     ordered_setup(&mut conn, &mut rng, 2000).await;
+    indexes_ready(&server, &["ev"]).await;
 
     let answered = || ordered::ANSWERED.load(Ordering::Relaxed);
     for (sql, from_a_window) in [
@@ -611,6 +629,7 @@ async fn a_lone_extremum_reads_one_row() {
     set_text_shapes(false);
     let mut rng = Rng(4242);
     ordered_setup(&mut conn, &mut rng, 1500).await;
+    indexes_ready(&server, &["ev"]).await;
     run(&mut conn, "CREATE TABLE none (id BIGINT PRIMARY KEY, v INT NOT NULL)").await;
     run(&mut conn, "DELETE FROM ev WHERE id IN (1, 2, 3, 1500, 1499)").await;
     run(&mut conn, "UPDATE ev SET ts = 77 WHERE id = 700").await;
@@ -858,6 +877,7 @@ async fn zeros_on_nullable_columns_and_between_are_learned() {
         })
         .collect();
     run(&mut conn, &format!("INSERT INTO z VALUES {}", values.join(", "))).await;
+    indexes_ready(&server, &["z"]).await;
 
     let shapes: [(&str, [[&str; 2]; 5]); 6] = [
         ("SELECT k, paid FROM z WHERE k = $1 AND paid = 0", [["1", ""], ["2", ""], ["3", ""], ["5", ""], ["401", ""]]),
@@ -913,6 +933,7 @@ async fn a_row_comparison_keyset_bounds_the_walk() {
     set_text_shapes(false);
     let mut rng = Rng(909);
     ordered_setup(&mut conn, &mut rng, 2500).await;
+    indexes_ready(&server, &["ev"]).await;
     for grp in 0..6 {
         for (ts, id) in [(-20, 0), (-3, 700), (0, -44), (5, 1200), (19, 2499), (25, 1)] {
             for sql in [
@@ -1107,6 +1128,7 @@ async fn index_choice_by_estimate_changes_no_answer() {
     run(&mut conn, "DELETE FROM ev WHERE id % 53 = 0").await;
     run(&mut conn, "UPDATE ev SET account = account + 1 WHERE id % 41 = 0").await;
     run(&mut conn, "UPDATE ev SET amount = amount + 1 WHERE id % 17 = 0").await;
+    indexes_ready(&server, &["ev"]).await;
 
     // Each statement under the three plans.
     async fn three_ways(conn: &mut PgConnection, sql: &str) -> Vec<String> {
@@ -1279,6 +1301,7 @@ async fn a_join_reads_its_other_side_by_a_long_key_list() {
     run(&mut conn, "DELETE FROM moves WHERE id % 37 = 0").await;
     run(&mut conn, "UPDATE moves SET acct = acct + 1 WHERE id % 29 = 0").await;
     run(&mut conn, "DELETE FROM acct WHERE id % 61 = 0").await;
+    indexes_ready(&server, &["acct", "moves"]).await;
 
     async fn both_ways(conn: &mut PgConnection, sql: &str) -> Vec<String> {
         join::set_key_pushdown(false);
@@ -1469,6 +1492,7 @@ async fn rows_written_from_cells_are_the_decoded_rows() {
     run(&mut conn, "CREATE INDEX rc_small ON rc (small)").await;
     run(&mut conn, "UPDATE rc SET name = NULL, qty = 0 WHERE id % 50 = 3").await;
     run(&mut conn, "DELETE FROM rc WHERE id % 71 = 0").await;
+    indexes_ready(&server, &["rc"]).await;
 
     let mut rng = Rng(0xA5A5_1234_9E37_79B9);
     let before = ROW_RETRIMS.load(Ordering::Relaxed);

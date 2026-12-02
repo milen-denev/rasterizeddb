@@ -759,6 +759,29 @@ async fn relation_columns(
             .or_else(|| described_elements.get(index).cloned().flatten())
             .or_else(|| array_cells_element(rows, index))
     };
+    // An item that is a scalar subquery (`(SELECT max(v.version) …) AS
+    // __v`, the lateral pass's grouped values): its own item's declared
+    // type. Over no rows it was described as text, and the relation's
+    // column then compared text with an integer (n8n migration 348).
+    let subquery_items: Vec<Option<DbType>> = if rows.is_empty() {
+        let items: Vec<String> = select_list_of(query)
+            .map(|list| crate::core::sql_scan::split_top_level(list, b',').iter().map(|s| s.trim().to_string()).collect())
+            .unwrap_or_default();
+        (0..labels.len())
+            .map(|k| {
+                let item = items.get(k).filter(|_| items.len() == labels.len())?;
+                let (expr, _) = crate::core::rql::join::split_expr_alias(item);
+                let expr = expr.trim();
+                let inner = expr.strip_prefix('(')?.strip_suffix(')')?.trim();
+                (inner.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
+                    && crate::core::rql::expr::matching_paren(expr, 0) == Some(expr.len() - 1))
+                .then(|| declared_item_types(inner, database).first().cloned().flatten())
+                .flatten()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut columns = Vec::with_capacity(labels.len());
     for index in 0..labels.len() {
         // The first row that has a value here: a NULL is the absence of a
@@ -772,6 +795,10 @@ async fn relation_columns(
             .get(index)
             .filter(|t| sql_type_of(t).is_some())
             .cloned();
+        let described = match (&described, subquery_items.get(index).cloned().flatten()) {
+            (Some(DbType::STRING) | None, Some(t)) if sql_type_of(&t).is_some() => Some(t),
+            _ => described,
+        };
         let declared = match (described, sampled) {
             (Some(d), Some(s)) if s != d && s != d.physical() => Some(s),
             (Some(d), _) => Some(d),
@@ -1162,7 +1189,18 @@ pub(crate) fn carried_hidden_columns(relation: &str, database: &Database) -> Vec
         return Vec::new();
     };
     let mut fields: Vec<_> =
-        view.schema().fields.iter().filter(|f| !f.is_deleted && crate::core::rql::nullable::is_tick_digit(&f.name)).cloned().collect();
+        view.schema()
+            .fields
+            .iter()
+            .filter(|f| {
+                !f.is_deleted
+                    && (crate::core::rql::nullable::is_tick_digit(&f.name)
+                        // A row's version, which `xmin` reads over a copy too
+                        // (n8n's guard inside a materialised CTE).
+                        || f.name == crate::core::rql::row_version::COLUMN)
+            })
+            .cloned()
+            .collect();
     fields.sort_by_key(|f| f.write_order);
     fields.into_iter().map(|f| f.name).collect()
 }
@@ -2468,6 +2506,9 @@ fn declared_fields_among(
                         .iter()
                         .find_map(|w| expr.get(..w.len()).filter(|h| h.eq_ignore_ascii_case(w)).map(|_| expr[w.len()..].trim()))
                         .unwrap_or(expr);
+                    // `max(c) AS v` is `c`'s type (an empty correlated
+                    // `MAX(v.version)`, n8n migration 348, was typed text).
+                    let expr = min_max_argument(expr).map(str::trim).unwrap_or(expr);
                     let column = expr.rsplit('.').next()?.trim_matches('"');
                     (!column.is_empty() && column.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80))
                         .then(|| named(column))
@@ -2620,7 +2661,13 @@ pub(crate) fn declared_item_types_among(
         .iter()
         .map(|item| item.trim())
         .take_while(|item| !(*item == "*" || item.ends_with(".*")))
-        .map(|item| bare_column(split_alias(item).0).unwrap_or_default())
+        // `min(c)` / `max(c)` are `c`'s type: an empty correlated
+        // `MAX(v.version)` (n8n migration 348, the lateral pass's grouped
+        // values) was typed text and compared with an integer.
+        .map(|item| {
+            let text = split_alias(item).0.trim();
+            bare_column(min_max_argument(text).unwrap_or(text)).unwrap_or_default()
+        })
         .collect();
     declared_types_among(query, &labels, database, relations)
 }

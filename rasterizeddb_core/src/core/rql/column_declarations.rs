@@ -711,9 +711,13 @@ pub(crate) async fn drop_column(
     schema: &TableSchema,
     io_schema: &Arc<DbStorageProvider>,
     name: &str,
+    // Tables the statement's block has dropped (their drop runs at its
+    // commit): their keys are gone to it, and hold nothing back.
+    dropped: &[String],
 ) -> Result<Vec<String>, String> {
     let mut decl = Declarations::read(io_schema).await;
     let mut others = other_foreign_keys(database, table, &[name]).await;
+    others.retain(|(owner, _, _)| !dropped.iter().any(|d| d.eq_ignore_ascii_case(owner)));
 
     let depends = |fk: &foreign_key::ForeignKeyRecord| {
         !fk.is_deleted && named(&fk.parent_table, table) && named(&fk.parent_column, name)
@@ -756,6 +760,12 @@ pub(crate) async fn drop_column(
     .collect();
     let mut dropped: Vec<usize> = live;
     dropped.extend(fields.find(&nullable::flag_column_name(name), false));
+    // The SQL Server front end's seventh fractional digit (`__t7_x`) and
+    // its NULL flag: left, a re-ADD of the column failed "column '__t7_x'
+    // already exists" (Directus over SQL Server).
+    let tick = format!("{}{}", nullable::TICK_DIGIT_PREFIX, name.to_lowercase());
+    dropped.extend(fields.find(&tick, false));
+    dropped.extend(fields.find(&nullable::flag_column_name(&tick), false));
     for companion in &companions {
         dropped.extend(fields.find(companion, false));
         dropped.extend(fields.find(&nullable::flag_column_name(companion), false));

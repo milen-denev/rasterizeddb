@@ -1,0 +1,4 @@
+bin/
+.env
+# docker/.gitignore ignores the README the release copies into docker/; this one is ours.
+!README.md

@@ -1196,8 +1196,10 @@ fn a_long_table_names_its_keys_as_it_compares_them() {
         other.ok("SET lock_timeout = '300ms'");
         c.ok("BEGIN");
         c.ok(&format!("SELECT * FROM {t} WHERE a = 1 AND b = 1 FOR UPDATE"));
+        // An UPDATE waits for the row lock, as in PostgreSQL, and gives up
+        // at lock_timeout.
         let e = other.simple(&format!("UPDATE {t} SET v = 9 WHERE a = 1 AND b = 1")).expect_err("a locked row");
-        assert!(e.message.contains("is locked by transaction"), "{t}: {e}");
+        assert!(e.message.contains("lock timeout") || e.message.contains("is locked by transaction"), "{t}: {e}");
         other.ok(&format!("UPDATE {t} SET v = 9 WHERE a = 2 AND b = 2"));
         c.ok("COMMIT");
         drop(other);

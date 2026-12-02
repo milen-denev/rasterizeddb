@@ -576,6 +576,26 @@ pub struct ReplicationConfig {
     /// returning anyway. The local commit already happened; this bounds how
     /// long a slow peer can hold a client's write open.
     pub ack_timeout: Duration,
+    /// Makes a synchronous mode a guarantee rather than a best effort
+    /// (`REPLICATION SET strict on`, `--replication-strict`). Off by default,
+    /// which keeps the behaviour above: a commit whose peers do not answer in
+    /// time succeeds with a warning, and paused peers are not waited for.
+    ///
+    /// On, under any mode but `async`:
+    /// - every configured peer counts toward the mode, paused or not, so
+    ///   pausing peers cannot quietly turn `sync` into `async`;
+    /// - a commit its peers have not acknowledged within `ack_timeout` fails
+    ///   with SQLSTATE 08007 (transaction resolution unknown): it committed
+    ///   here, and the client is told it may not have reached the others. An
+    ///   `ack_timeout` of zero waits without bound instead, as PostgreSQL's
+    ///   synchronous replication does;
+    /// - a write is refused before it commits (SQLSTATE 25006) while fewer
+    ///   peers are streaming than the mode needs, so a node cut off from its
+    ///   peers stops taking writes instead of diverging.
+    ///
+    /// The cost is availability: with `sync` and one peer, losing that peer
+    /// stops writes on both sides of the partition.
+    pub strict: bool,
     pub conflict: ConflictPolicy,
 
     /// Records a single outbound batch may carry.
@@ -649,6 +669,7 @@ impl Default for ReplicationConfig {
             compression: Compression::default(),
             sync_mode: SyncMode::Async,
             ack_timeout: Duration::from_secs(5),
+            strict: false,
             conflict: ConflictPolicy::Abort,
             batch_max_records: 256,
             batch_max_bytes: 1024 * 1024,

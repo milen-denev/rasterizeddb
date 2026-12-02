@@ -161,7 +161,9 @@ pub async fn copy_cold_tables(location: &Path, now: impl Fn() -> u64) -> ColdCop
                 TableBackend::Memory => copy.uncovered.push(UncoveredTable {
                     database: database.clone(),
                     table,
-                    reason: "an in-memory table: it holds nothing that outlives the server".to_string(),
+                    reason: "an in-memory table: its rows do not outlive the server (its definition is copied, so a \
+                             restore brings it back empty)"
+                        .to_string(),
                 }),
             }
         }

@@ -2179,6 +2179,14 @@ impl RowPointer {
         // between them would otherwise leave the row rewritten while the pointer
         // still describes its old length.
         let _ = rows_io.write_data_txn(txn, self.position, slice).await;
+        crate::core::row_checksums::record(
+            &*rows_io,
+            txn,
+            pointer_record_pos / ROW_POINTER_RECORD_LEN as u64,
+            self.position,
+            slice,
+        )
+        .await;
 
         #[cfg(feature = "enable_long_row")]
         {
@@ -3155,6 +3163,16 @@ impl RowPointer {
                 return Err(e);
             }
         };
+        // The row's checksum entry, in the same transaction as its bytes and
+        // pointer (`core::row_checksums`); nothing for a table without one.
+        crate::core::row_checksums::record(
+            &*rows_io,
+            txn,
+            pointer_record_pos / ROW_POINTER_RECORD_LEN as u64,
+            io_position,
+            slice,
+        )
+        .await;
 
         // Only end the transaction when we opened it. A caller that supplied one
         // is batching several rows and will commit them together.

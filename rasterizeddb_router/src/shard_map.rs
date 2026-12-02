@@ -236,6 +236,29 @@ impl ShardMap {
         ShardMap::new(self.cluster_id, self.epoch + 1, self.entries.clone(), shards)
     }
 
+    /// This map with shard `info.id`'s addresses replaced by `info`'s, one
+    /// epoch up: the ranges stay where they are.
+    pub fn with_shard_info(&self, info: ShardInfo) -> Result<ShardMap, String> {
+        let mut shards = self.shards.clone();
+        let Some(s) = shards.iter_mut().find(|s| s.id == info.id) else {
+            return Err(format!("shard {} is not in the map", info.id));
+        };
+        *s = info;
+        ShardMap::new(self.cluster_id, self.epoch + 1, self.entries.clone(), shards)
+    }
+
+    /// This map without shard `id`, which must own no range, one epoch up.
+    pub fn without_shard(&self, id: u32) -> Result<ShardMap, String> {
+        if self.shard(id).is_none() {
+            return Err(format!("shard {id} is not in the map"));
+        }
+        if self.entries.iter().any(|&(_, s)| s == id) {
+            return Err(format!("shard {id} still owns ranges: move them first"));
+        }
+        let shards = self.shards.iter().filter(|s| s.id != id).cloned().collect();
+        ShardMap::new(self.cluster_id, self.epoch + 1, self.entries.clone(), shards)
+    }
+
     pub fn reassign(&self, lo: u64, hi: u64, to: u32) -> Result<ShardMap, String> {
         if lo >= hi || hi > BLOCKS {
             return Err(format!("block range [{lo:#x}, {hi:#x}) is empty or past the end"));
@@ -541,6 +564,22 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shard_info_edit_and_removal_keep_the_ranges() {
+        let m = ShardMap::initial(7, shards(3)).unwrap();
+        let moved = m.with_shard_info(ShardInfo { id: 1, addr: "elsewhere:7700".into(), standbys: vec!["standby:7700".into()] }).unwrap();
+        assert_eq!(moved.epoch(), m.epoch() + 1);
+        assert_eq!(moved.entries(), m.entries(), "an address edit moves no range");
+        assert_eq!(moved.shard(1).unwrap().addr, "elsewhere:7700");
+        assert!(m.with_shard_info(ShardInfo { id: 9, addr: "x:1".into(), standbys: vec![] }).is_err());
+        assert!(m.without_shard(1).is_err(), "it owns a range");
+        let grown = m.with_shard(ShardInfo { id: 3, addr: "new:7700".into(), standbys: vec![] }).unwrap();
+        let back = grown.without_shard(3).unwrap();
+        assert_eq!(back.shards().len(), 3);
+        assert_eq!(back.epoch(), m.epoch() + 2);
+        assert!(back.without_shard(3).is_err(), "not in the map any more");
+    }
     use crate::key::{KeyFamily, KeyValue, shard_block};
 
     fn shards(n: u32) -> Vec<ShardInfo> {

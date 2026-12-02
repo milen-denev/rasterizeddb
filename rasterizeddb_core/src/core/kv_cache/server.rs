@@ -16,10 +16,21 @@ use super::{
 /// Runs a server-level command other than `SAVE`/`BGSAVE`, which the caller
 /// runs off the async worker.
 pub fn run<O: Reply>(spec: &Spec, handle: &KvCacheHandle, db: usize, args: &[&[u8]], out: &mut O) {
+    run_as(spec, handle, db, args, out, true)
+}
+
+/// [`run`] for a session that may (`process_admin`) or may not administer
+/// the process. One that may not is a session of one database among
+/// several (a tenant): `INFO` and `CONFIG GET` leave out what is the
+/// process's rather than its database's (the process, the host, the memory
+/// bound and persistence settings every database shares, where the files
+/// are). Changing anything process-wide is refused before this
+/// (`resp::process_wide`).
+pub fn run_as<O: Reply>(spec: &Spec, handle: &KvCacheHandle, db: usize, args: &[&[u8]], out: &mut O, process_admin: bool) {
     use commands::Cmd::*;
     match spec.cmd {
-        Info => info(handle, args, out),
-        Config => config(handle, args, out),
+        Info => info(handle, args, out, process_admin),
+        Config => config(handle, args, out, process_admin),
         Command => command(args, out),
         LastSave => out.int(handle.inner().last_save.load(Ordering::Relaxed) as i64),
         FlushAll => {
@@ -83,7 +94,11 @@ pub(crate) fn move_key<O: Reply>(
     out.int(1);
 }
 
-fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O) {
+/// `CONFIG GET` parameters that are the process's: every database's store
+/// is bounded and saved by them.
+const PROCESS_PARAMETERS: [&str; 3] = ["maxmemory", "maxmemory-policy", "save"];
+
+fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O, process_admin: bool) {
     let inner = handle.inner();
     let wanted: Vec<String> = args[1..]
         .iter()
@@ -112,7 +127,17 @@ fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O) {
 
     let mut text = String::new();
     let uptime = inner.started.elapsed().as_secs();
-    if want("server") {
+    if want("server") && !process_admin {
+        let _ = write!(
+            text,
+            "# Server\r\nredis_version:{REDIS_VERSION}\r\nserver_name:rasterizeddb\r\nrasterizeddb_version:{}\r\n\
+             redis_mode:standalone\r\narch_bits:64\r\ntcp_port:{}\r\nuptime_in_seconds:{uptime}\r\n\
+             uptime_in_days:{}\r\n\r\n",
+            env!("CARGO_PKG_VERSION"),
+            inner.port.load(Ordering::Relaxed),
+            uptime / 86_400,
+        );
+    } else if want("server") {
         let _ = write!(
             text,
             "# Server\r\nredis_version:{REDIS_VERSION}\r\nserver_name:rasterizeddb\r\nrasterizeddb_version:{}\r\n\
@@ -135,7 +160,15 @@ fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O) {
             inner.pubsub.numpat(),
         );
     }
-    if want("memory") {
+    if want("memory") && !process_admin {
+        let _ = write!(
+            text,
+            "# Memory\r\nused_memory:{}\r\nused_memory_human:{}\r\n\
+             mem_accounting:estimated per key; see MEMORY USAGE\r\n\r\n",
+            totals.used,
+            human_bytes(totals.used),
+        );
+    } else if want("memory") {
         let max = max_memory();
         let _ = write!(
             text,
@@ -147,7 +180,17 @@ fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O) {
             eviction_policy().name(),
         );
     }
-    if want("persistence") {
+    if want("persistence") && !process_admin {
+        let _ = write!(
+            text,
+            "# Persistence\r\nloading:0\r\nrdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:{}\r\n\
+             rdb_last_save_time:{}\r\nrdb_last_bgsave_status:{}\r\naof_enabled:0\r\n\r\n",
+            handle.changes_since_save(),
+            u8::from(inner.saving.load(Ordering::Relaxed)),
+            inner.last_save.load(Ordering::Relaxed),
+            if inner.last_save_ok.load(Ordering::Relaxed) { "ok" } else { "err" },
+        );
+    } else if want("persistence") {
         let _ = write!(
             text,
             "# Persistence\r\nloading:0\r\nrdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:{}\r\n\
@@ -221,13 +264,16 @@ fn parameters() -> Vec<(&'static str, String)> {
     ]
 }
 
-fn config<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O) {
+fn config<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O, process_admin: bool) {
     let sub = args[1];
     if eq(sub, b"GET") {
         if args.len() < 3 {
             return out.error("ERR wrong number of arguments for 'config|get' command");
         }
-        let params = parameters();
+        let mut params = parameters();
+        if !process_admin {
+            params.retain(|(name, _)| !PROCESS_PARAMETERS.contains(name));
+        }
         let mut hits: Vec<(&str, String)> = Vec::new();
         for pattern in &args[2..] {
             let pattern = pattern.to_ascii_lowercase();

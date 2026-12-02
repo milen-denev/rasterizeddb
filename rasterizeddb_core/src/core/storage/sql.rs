@@ -275,6 +275,19 @@ pub async fn execute(sql: &str, database: &Arc<Database>) -> Result<Vec<String>,
     if keyword(0) == "SHOW" {
         return show(&tokens, database);
     }
+    // A customer-controlled database keeps every byte in its own encrypted
+    // directory: another location or a key/value store would hold its rows
+    // outside its key (docs/customer-keys.md).
+    #[cfg(feature = "tde")]
+    if let Some(root) = database.storage.root()
+        && crate::core::tde::is_customer_controlled_dir(std::path::Path::new(&root))
+    {
+        return Err(
+            "a customer-controlled database keeps its tables in its own encrypted directory: STORAGE \
+             statements other than SHOW are refused"
+                .to_string(),
+        );
+    }
 
     // `STORE` and `LOCATION` share the ADD/ALTER/DROP verbs, and the noun is
     // what tells them apart. Read before the location forms because
@@ -518,8 +531,23 @@ fn set(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, Strin
 }
 
 /// `STORAGE PLACE TABLE <name> AT '<path>'`
+/// `disk` (or `file:`, `default`): this database's own directory, by name
+/// rather than by path (a tenant never sees the server's paths). Anything
+/// else as it is.
+fn own_directory(target: String, database: &Arc<Database>) -> String {
+    if matches!(target.trim().to_ascii_lowercase().as_str(), "disk" | "file" | "file:" | "default") {
+        if let Ok(pool) = pool(database)
+            && let Some(root) = pool.root()
+        {
+            return root.to_string();
+        }
+    }
+    target
+}
+
 fn place_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, String> {
     let (table, target) = table_and_path(tokens, "AT")?;
+    let target = own_directory(target, database);
     let pool = pool(database)?;
     let backend = super::TableBackend::parse(&target);
 
@@ -566,8 +594,8 @@ fn place_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String
             format!("{table} will be created in {path} when it is created")
         }
         super::TableBackend::Memory => format!(
-            "{table} will be created in memory when it is created, and will not survive a \
-             restart, a backup or a relocation"
+            "{table} will be created in memory when it is created: its rows will not survive a \
+             restart, a backup or a relocation (the table itself does, and comes back empty)"
         ),
         super::TableBackend::KeyValue(store) => format!(
             "{table} will be created in key/value store '{store}' when it is created; a \
@@ -627,6 +655,7 @@ async fn move_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<S
             .to_string());
     }
     let (table, target) = table_and_path(tokens, "TO")?;
+    let target = own_directory(target, database);
     let destination = super::TableBackend::parse(&target);
     database
         .refuse_partitioned(&table, "STORAGE MOVE TABLE (a partition moves with MOVE PARTITION, in a later version)")

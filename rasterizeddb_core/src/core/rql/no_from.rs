@@ -45,6 +45,13 @@ pub(crate) fn parse(stmt: &str) -> Option<Result<NoFrom, String>> {
     if !head.eq_ignore_ascii_case("SELECT") || !body[6..].starts_with(char::is_whitespace) {
         return None;
     }
+    // A parenthesis left open hides the clauses after it from the search
+    // below: `SELECT ((f(c)) FROM t` was taken for a SELECT with no FROM,
+    // and its column reported as one that does not exist. PostgreSQL's
+    // answer is a syntax error.
+    if !parentheses_close(body) {
+        return Some(Err("syntax error at end of input: a parenthesis is not closed".to_string()));
+    }
     if find_keyword(body, "FROM", 6).is_some() || FOREIGN.iter().any(|k| find_keyword(body, k, 6).is_some()) {
         return None;
     }
@@ -73,7 +80,66 @@ pub(crate) fn parse(stmt: &str) -> Option<Result<NoFrom, String>> {
     Some(build(list, clause(where_at, "WHERE"), clause(limit_at, "LIMIT"), clause(offset_at, "OFFSET")))
 }
 
+/// `count`, `max` and `min` over the one row a `SELECT` with no `FROM` (and
+/// nothing to filter it) reads, as their values: `count(*)` is 1, `count(e)`
+/// 1 unless `e` is NULL, `max(e)` and `min(e)` are `e`. `select count(*)::int`
+/// was `column "count(*)::int" does not exist`, `max(1)` "not supported".
+/// `sum` and `avg` change the type (`sum(int)` is bigint, `avg` numeric) and
+/// are left as written.
+fn one_row_aggregates(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let (mut copied, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            i = crate::core::sql_scan::quoted_end(bytes, i, bytes[i]);
+            continue;
+        }
+        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'.');
+        let name = ["count", "max", "min"]
+            .into_iter()
+            .find(|n| boundary && text.get(i..i + n.len()).is_some_and(|w| w.eq_ignore_ascii_case(n)));
+        if let Some(name) = name {
+            let after = i + name.len();
+            let open = after + (text[after..].len() - text[after..].trim_start().len());
+            if bytes.get(open) == Some(&b'(')
+                && let Some(close) = crate::core::rql::expr::matching_paren(text, open)
+            {
+                let mut inner = text[open + 1..close].trim();
+                if inner.get(..9).is_some_and(|h| h.eq_ignore_ascii_case("DISTINCT ")) {
+                    inner = inner[9..].trim();
+                } else if inner.get(..4).is_some_and(|h| h.eq_ignore_ascii_case("ALL ")) {
+                    inner = inner[4..].trim();
+                }
+                let single = !inner.is_empty() && crate::core::rql::join::split_top_level_commas(inner).len() == 1;
+                // A FILTER or OVER after the call is not this shape.
+                let tail = text[close + 1..].trim_start();
+                let plain = !(tail.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("FILTER"))
+                    || tail.get(..4).is_some_and(|h| h.eq_ignore_ascii_case("OVER")));
+                if single && plain {
+                    let value = match (name, inner) {
+                        ("count", "*") => "1::bigint".to_string(),
+                        ("count", e) => format!("(CASE WHEN ({e}) IS NULL THEN 0 ELSE 1 END)::bigint"),
+                        (_, e) => format!("({e})"),
+                    };
+                    out.push_str(&text[copied..i]);
+                    out.push_str(&value);
+                    copied = close + 1;
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 fn build(list: &str, condition: Option<&str>, limit: Option<&str>, offset: Option<&str>) -> Result<NoFrom, String> {
+    // With no clause that can drop the one implicit row, an aggregate over
+    // it has a fixed answer (see `one_row_aggregates`).
+    let one_row = condition.is_none() && limit.is_none() && offset.is_none();
     let mut items = Vec::new();
     for raw in crate::core::rql::lexer_ct::split_definitions(list) {
         let raw = raw.trim();
@@ -85,6 +151,9 @@ fn build(list: &str, condition: Option<&str>, limit: Option<&str>, offset: Optio
         }
         let (text, alias) = crate::core::rql::lexer_query::split_alias(raw);
         let text = typed_literals(text);
+        // Named for the item as written: `count(*)::int` is `count`.
+        let label = alias.unwrap_or_else(|| crate::core::rql::join::pg_column_name(&text));
+        let text = if one_row { one_row_aggregates(&text) } else { text };
         // A comparison is a boolean value, which the expression grammar does
         // not read; tried once that has failed, as the select list does.
         // And a regular-expression match (`'abc' ~ 'a'`, what `SIMILAR TO`
@@ -103,7 +172,7 @@ fn build(list: &str, condition: Option<&str>, limit: Option<&str>, offset: Optio
             return Err(format!("column \"{}\" does not exist", text.trim()));
         }
         items.push(Item {
-            label: alias.unwrap_or_else(|| crate::core::rql::join::pg_column_name(&text)),
+            label,
             // A `timestamp` without time zone is described as one, so it is
             // shown without an offset, as a row expression's is.
             // And a `json` one as `json`, though its value travels as text:
@@ -144,6 +213,28 @@ fn build(list: &str, condition: Option<&str>, limit: Option<&str>, offset: Optio
         }
     }
     Ok(NoFrom { items, emits })
+}
+
+/// Whether every `(` outside quotes is closed, and no `)` comes first.
+fn parentheses_close(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'\'' | b'"') => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, q);
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+    depth == 0
 }
 
 /// An unknown name in a `SELECT` with no `FROM` is a column that does not
@@ -303,5 +394,44 @@ fn sleep_call(e: &Expr) -> Option<(crate::core::rql::pg_functions::PgFunc, &Expr
             args.first().map(|a| (*f, a))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_open_parenthesis_is_a_syntax_error_not_a_missing_from() {
+        let e = parse("SELECT ((floor(extract(microseconds from ((f(c, 0))::timestamp)))::bigint % 1000)::int FROM p").unwrap().err().unwrap();
+        assert!(e.starts_with("syntax error"), "{e}");
+        assert!(parse("SELECT (1)) FROM p").unwrap().is_err());
+        // Balanced: a FROM is found, and this is not the no-FROM shape.
+        assert!(parse("SELECT ((floor(extract(microseconds from ((f(c, 0))::timestamp))))::bigint % 1000)::int FROM p").is_none());
+        // Parentheses in a string are text.
+        assert!(parse("SELECT '(' AS a").unwrap().is_ok());
+        assert!(parentheses_close("SELECT f('))', \"a(\")"));
+    }
+
+    #[test]
+    fn an_aggregate_over_the_one_row_is_its_value() {
+        assert_eq!(one_row_aggregates("count(*)::int"), "1::bigint::int");
+        assert_eq!(one_row_aggregates("COUNT(DISTINCT a) + max (2)"), "(CASE WHEN (a) IS NULL THEN 0 ELSE 1 END)::bigint + (2)");
+        assert_eq!(one_row_aggregates("min('count(*)')"), "('count(*)')");
+        // Not a call of these: other names, qualified names, windows.
+        assert_eq!(one_row_aggregates("maxval(1) + x.max(1)"), "maxval(1) + x.max(1)");
+        assert_eq!(one_row_aggregates("count(*) OVER ()"), "count(*) OVER ()");
+        assert_eq!(one_row_aggregates("sum(1)"), "sum(1)");
+
+        let q = parse("SELECT count(*)::int AS v, count(*), max(1)::int, count(NULL), count(*)::text AS t").unwrap().unwrap();
+        let cols = q.columns();
+        assert_eq!(cols[0], ("v".to_string(), DbType::I32));
+        assert_eq!(cols[1], ("count".to_string(), DbType::I64));
+        assert_eq!(cols[2], ("max".to_string(), DbType::I32));
+        assert_eq!(cols[3].0, "count");
+        assert_eq!(cols[4], ("t".to_string(), DbType::STRING));
+        let rows = q.rows().unwrap();
+        assert_eq!(rows[0].columns[0].data.into_slice(), &1i32.to_le_bytes());
+        assert_eq!(rows[0].columns[3].data.into_slice(), &0i64.to_le_bytes());
     }
 }

@@ -2410,6 +2410,10 @@ pub fn coerce_literal(
             | DbType::TIMESTAMP
             | DbType::DECIMAL
             | DbType::JSONB => encode_literal(to, text),
+            // `b = '\x0102'`: read as INSERT reads it. It fell to the number
+            // reading below and every comparison with a bytea column was
+            // refused as the literal's syntax.
+            DbType::BYTEA => byteain(text).ok(),
             _ if has_text_literal(to) => encode_literal(to, text),
             DbType::BOOL => match text.trim().to_ascii_lowercase().as_str() {
                 "true" | "t" | "yes" | "y" | "on" | "1" => Some(vec![1]),

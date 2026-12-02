@@ -301,6 +301,9 @@ impl Deadline {
 /// Everything that can interrupt one served connection.
 pub(crate) struct Guard {
     stop: StopListener,
+    /// The connection's own stop ([`crate::server::ConnectionCloser`]):
+    /// treated as the server's, for this connection alone.
+    own: Option<StopListener>,
     deadline: Deadline,
 }
 
@@ -308,12 +311,26 @@ impl Guard {
     pub(crate) fn new(stop: StopListener, period: Duration) -> Self {
         Self {
             stop,
+            own: None,
             deadline: Deadline::new(period),
         }
     }
 
+    /// This guard, also stopped by `own`.
+    pub(crate) fn with_own(mut self, own: StopListener) -> Self {
+        self.own = Some(own);
+        self
+    }
+
     pub(crate) fn is_stopping(&self) -> bool {
-        self.stop.is_stopping()
+        self.stop.is_stopping() || self.own.as_ref().is_some_and(StopListener::is_stopping)
+    }
+
+    /// Ready once either stop is raised; otherwise `cx` is woken by both.
+    fn poll_stopped(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let server = self.stop.poll_stopped(cx).is_ready();
+        let own = self.own.as_mut().is_some_and(|o| o.poll_stopped(cx).is_ready());
+        if server || own { Poll::Ready(()) } else { Poll::Pending }
     }
 
     /// Runs `future` to completion with no deadline, unless — when
@@ -329,7 +346,7 @@ impl Guard {
         let mut future = std::pin::pin!(future);
 
         std::future::poll_fn(|cx| {
-            if stoppable && self.stop.is_stopping() {
+            if stoppable && self.is_stopping() {
                 return Poll::Ready(None);
             }
 
@@ -337,7 +354,7 @@ impl Guard {
                 return Poll::Ready(Some(output));
             }
 
-            if stoppable && self.stop.poll_stopped(cx).is_ready() {
+            if stoppable && self.poll_stopped(cx).is_ready() {
                 return Poll::Ready(None);
             }
 
@@ -361,7 +378,7 @@ impl Guard {
         let mut expires = None;
 
         std::future::poll_fn(|cx| {
-            if stoppable && self.stop.is_stopping() {
+            if stoppable && self.is_stopping() {
                 return Poll::Ready(Err(Interrupted::Stopping));
             }
 
@@ -369,7 +386,7 @@ impl Guard {
                 return Poll::Ready(Ok(output));
             }
 
-            if stoppable && self.stop.poll_stopped(cx).is_ready() {
+            if stoppable && self.poll_stopped(cx).is_ready() {
                 return Poll::Ready(Err(Interrupted::Stopping));
             }
 
@@ -492,6 +509,26 @@ mod tests {
         let outcome = bounded(deadline.run(std::future::pending::<()>())).await;
 
         assert_eq!(outcome, Err(Interrupted::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn a_connections_own_stop_ends_its_wait_and_no_other() {
+        let server = StopSignal::new();
+        let own = StopSignal::new();
+        let mut mine = Guard::new(server.listen(), Duration::from_secs(30)).with_own(own.listen());
+        let mut other = Guard::new(server.listen(), Duration::from_secs(30));
+        let stopper = own.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stopper.stop();
+        });
+        let outcome = bounded(mine.run(std::future::pending::<()>(), true)).await;
+        assert_eq!(outcome, Err(Interrupted::Stopping));
+        assert!(mine.is_stopping());
+        assert!(!other.is_stopping(), "another connection is not stopped");
+        let outcome = bounded(other.run(async { 7 }, true)).await;
+        assert_eq!(outcome, Ok(7));
+        assert!(!server.is_stopping());
     }
 
     #[tokio::test]

@@ -43,7 +43,102 @@ use serde::{Deserialize, Serialize};
 /// ([`SnapshotEntry::cold_tables`]). A version-3 reader would unpack their
 /// files but leave their placements naming the store, so a restore in place
 /// would answer from the live store rather than the copy, and say nothing.
-pub const MANIFEST_VERSION: u32 = 4;
+///
+/// 5: the archived logs carry generation fences ([`Manifest::fences`]), where
+/// a database's files changed in a way no record describes. A version-4
+/// reader would replay across one and restore a database that is quietly
+/// wrong; a catalogue with any is written as version 5, which it refuses —
+/// except the `created` fence a database's history begins with, which such a
+/// reader replays correctly ([`Manifest::fence_is_a_beginning`]).
+///
+/// 6: a customer-controlled database's file names are sealed
+/// ([`SEALED_NAMES_PREFIX`]) and its bundles and snapshot entries are
+/// envelopes under its key (docs/customer-keys.md §4). A version-5 reader
+/// would create files named after the sealed lists and replay ciphertext.
+pub const MANIFEST_VERSION: u32 = 6;
+
+/// A `files` entry of a snapshot or a bundle that stands for a customer-
+/// controlled database's file names: `~sealed-names/<db>/<base64>`, the
+/// base64 an envelope of the names (newline-separated) under the database's
+/// backup key. The names are table names, which are the customer's too.
+pub const SEALED_NAMES_PREFIX: &str = "~sealed-names/";
+
+/// The `files` entry that stands for `names` of `database`, sealed.
+#[cfg(feature = "tde")]
+pub fn seal_names(database: &str, names: &[String], key: &[u8; 32]) -> std::io::Result<String> {
+    use base64::Engine;
+    let joined = names.join("\n");
+    let sealed = crate::core::tde::envelope::seal(
+        key,
+        crate::core::tde::envelope::Kind::SnapshotEntry,
+        &format!("{database}|names"),
+        joined.as_bytes(),
+    )?;
+    Ok(format!(
+        "{SEALED_NAMES_PREFIX}{database}/{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sealed)
+    ))
+}
+
+/// `files` with every sealed list opened, under the key records kept in
+/// `records_root` (a restore's staging, which the snapshot filled; a
+/// standby's root). An entry that is not sealed is passed through.
+///
+/// A snapshot's names carry their database's directory (`<db>/<file>`), a
+/// bundle's are within its database's directory: `prefixed` says which, and
+/// each opened name is checked to be one of that database's.
+pub fn open_names(
+    files: &[String],
+    #[allow(unused_variables)] records_root: &std::path::Path,
+    #[allow(unused_variables)] prefixed: bool,
+) -> std::io::Result<Vec<String>> {
+    let mut out = Vec::with_capacity(files.len());
+    for entry in files {
+        let Some(rest) = entry.strip_prefix(SEALED_NAMES_PREFIX) else {
+            out.push(entry.clone());
+            continue;
+        };
+        #[cfg(not(feature = "tde"))]
+        {
+            let _ = rest;
+            return Err(std::io::Error::other(
+                "the backup names files of a customer-controlled database, which this build cannot open (feature tde)",
+            ));
+        }
+        #[cfg(feature = "tde")]
+        {
+            use base64::Engine;
+            let (database, b64) = rest
+                .split_once('/')
+                .ok_or_else(|| std::io::Error::other("a malformed sealed name list"))?;
+            let sealed = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(b64)
+                .map_err(|_| std::io::Error::other("a malformed sealed name list"))?;
+            let key = crate::core::tde::backup_key_for(records_root, database)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+            let plain = crate::core::tde::envelope::open(
+                &key,
+                crate::core::tde::envelope::Kind::SnapshotEntry,
+                &format!("{database}|names"),
+                &sealed,
+            )?;
+            let text = String::from_utf8(plain).map_err(|_| std::io::Error::other("a sealed name list is not text"))?;
+            for name in text.split('\n').filter(|n| !n.is_empty()) {
+                // Each must be the sealed database's own.
+                let own = if prefixed {
+                    name.split_once('/').map(|(d, _)| d) == Some(database)
+                } else {
+                    super::archive::is_safe_name(name)
+                };
+                if !own {
+                    return Err(std::io::Error::other(format!("a sealed name list of \"{database}\" names '{name}'")));
+                }
+                out.push(name.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
 
 /// Key of the catalogue within the configured prefix.
 pub const MANIFEST_KEY: &str = "MANIFEST.json";
@@ -95,6 +190,46 @@ pub struct Manifest {
     /// [`LogCut`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cuts: Vec<LogCut>,
+    /// Every generation fence the archived bundles hold, in the order they
+    /// were archived. See [`ArchivedFence`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fences: Vec<ArchivedFence>,
+}
+
+/// A generation fence in an archived bundle
+/// (`crate::core::database::generation`): from here the database's files are
+/// of another generation.
+///
+/// A `created` one starts the database empty and replays like any record. A
+/// `replaced` one does not replay: the records before it describe files that
+/// are not there after it, so a restore or a standby past it has to start
+/// from a snapshot taken after it ([`Manifest::blocking_fence`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchivedFence {
+    /// As in [`SegmentEntry::database`].
+    pub database: String,
+    /// The bundle it is in.
+    pub segment_sequence: u64,
+    pub archived_at: u64,
+    /// `created` or `replaced`.
+    pub kind: String,
+    /// The generation it starts.
+    pub generation: String,
+    /// The commit sequence of the marker that committed it.
+    pub lsn: u64,
+}
+
+impl ArchivedFence {
+    pub fn replaced(&self) -> bool {
+        self.kind != "created"
+    }
+}
+
+/// One database's generation as a snapshot copied it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DbGeneration {
+    pub database: String,
+    pub generation: String,
 }
 
 impl Manifest {
@@ -109,6 +244,7 @@ impl Manifest {
             snapshots: Vec::new(),
             segments: Vec::new(),
             cuts: Vec::new(),
+            fences: Vec::new(),
         }
     }
 
@@ -145,7 +281,12 @@ impl Manifest {
     /// never takes an incremental snapshot keeps writing catalogues an older
     /// build can still restore from.
     pub fn required_version(&self) -> u32 {
-        if self.snapshots.iter().any(|s| !s.cold_tables.is_empty()) {
+        let sealed = |files: &[String]| files.iter().any(|f| f.starts_with(SEALED_NAMES_PREFIX));
+        if self.snapshots.iter().any(|s| sealed(&s.files)) || self.segments.iter().any(|s| sealed(&s.files)) {
+            6
+        } else if self.fences.iter().any(|f| !self.fence_is_a_beginning(f)) {
+            5
+        } else if self.snapshots.iter().any(|s| !s.cold_tables.is_empty()) {
             4
         } else if self.snapshots.iter().any(|s| !s.locations.is_empty()) || !self.cuts.is_empty() {
             3
@@ -154,6 +295,38 @@ impl Manifest {
         } else {
             1
         }
+    }
+
+    /// Whether `fence` is only where its database's archived history begins:
+    /// the `created` fence every database's log opens with, with nothing of
+    /// that name archived before it. A version-4 reader replaying from there
+    /// starts from the same empty directory the fence would give it, and
+    /// skips the fence record itself (file id 0 names no file), so such a
+    /// fence alone keeps a catalogue at the version its other contents need.
+    /// A `created` fence over a name that held a database before, or any
+    /// `replaced` one, needs version 5.
+    fn fence_is_a_beginning(&self, fence: &ArchivedFence) -> bool {
+        if fence.replaced() {
+            return false;
+        }
+        let db = fence.database.as_str();
+        let earlier_fence = self
+            .fences
+            .iter()
+            .any(|f| f.database == db && (f.segment_sequence, f.lsn) < (fence.segment_sequence, fence.lsn));
+        let earlier_bundle = self.segments.iter().any(|s| s.database == db && s.sequence < fence.segment_sequence);
+        // The fence is the first commit in its bundle.
+        let first_in_bundle = self
+            .segments
+            .iter()
+            .find(|s| s.database == db && s.sequence == fence.segment_sequence)
+            .is_some_and(|s| s.first_lsn == 0 || s.first_lsn >= fence.lsn);
+        // No snapshot copied another generation under this name.
+        let other_generation = self
+            .snapshots
+            .iter()
+            .any(|snap| snap.generation_of(db).is_some_and(|g| g != fence.generation));
+        !earlier_fence && !earlier_bundle && first_in_bundle && !other_generation
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -375,6 +548,10 @@ pub struct SnapshotEntry {
     /// of them back, so a snapshot with any is not a complete backup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncovered: Vec<UncoveredTable>,
+    /// The generation of each database the snapshot copied, when it had one.
+    /// Empty for a snapshot taken before generations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generations: Vec<DbGeneration>,
 }
 
 /// A table on a key/value store, copied into a snapshot.
@@ -554,6 +731,14 @@ pub struct SegmentEntry {
 }
 
 impl SnapshotEntry {
+    /// The generation the snapshot copied of `database`, if it recorded one.
+    pub fn generation_of(&self, database: &str) -> Option<&str> {
+        self.generations
+            .iter()
+            .find(|g| g.database == database)
+            .map(|g| g.generation.as_str())
+    }
+
     /// This snapshot's copy window for one log.
     ///
     /// The root's window falls back to `start_lsn`/`end_lsn`, which is where a
@@ -570,6 +755,102 @@ impl SnapshotEntry {
             });
         }
         None
+    }
+}
+
+impl Manifest {
+    /// `database`'s fences a replay from `snapshot` reaches, in log order:
+    /// those in the bundles it replays, past the one that started the
+    /// generation it copied.
+    pub fn fences_after(&self, snapshot: &SnapshotEntry, database: &str) -> Vec<&ArchivedFence> {
+        let needed: std::collections::HashSet<u64> = self
+            .segments_for(database)
+            .into_iter()
+            .filter(|s| segment_needed_by(snapshot, s))
+            .map(|s| s.sequence)
+            .collect();
+        let mut fences: Vec<&ArchivedFence> = self
+            .fences
+            .iter()
+            .filter(|f| f.database == database && needed.contains(&f.segment_sequence))
+            .collect();
+        fences.sort_by_key(|f| (f.segment_sequence, f.lsn));
+        match snapshot
+            .generation_of(database)
+            .and_then(|g| fences.iter().position(|f| f.generation == g))
+        {
+            Some(own) => fences.split_off(own + 1),
+            None => fences,
+        }
+    }
+
+    /// The first fence no replay from `snapshot` can cross before reaching
+    /// the target, for any database: `ceiling_for` is where each database's
+    /// replay stops (`None`: everything archived).
+    pub fn blocking_fence(
+        &self,
+        snapshot: &SnapshotEntry,
+        databases: &[String],
+        ceiling_for: impl Fn(&str) -> Option<u64>,
+    ) -> Option<&ArchivedFence> {
+        databases
+            .iter()
+            .filter_map(|database| {
+                let ceiling = ceiling_for(database);
+                self.fences_after(snapshot, database)
+                    .into_iter()
+                    .find(|f| f.replaced() && ceiling.is_none_or(|c| f.lsn <= c))
+            })
+            .min_by_key(|f| (f.archived_at, f.segment_sequence))
+    }
+
+    /// The first snapshot taken after `fence`: one that copied the
+    /// generation the fence started, or a later one of that database.
+    pub fn first_snapshot_after(&self, fence: &ArchivedFence) -> Option<&SnapshotEntry> {
+        let later: std::collections::HashSet<&str> = self
+            .fences
+            .iter()
+            .filter(|f| f.database == fence.database && (f.segment_sequence, f.lsn) >= (fence.segment_sequence, fence.lsn))
+            .map(|f| f.generation.as_str())
+            .collect();
+        self.snapshots_newest_first()
+            .into_iter()
+            .rev()
+            .find(|s| s.generation_of(&fence.database).is_some_and(|g| later.contains(g)))
+    }
+
+    /// Why a target past `fence` cannot be restored from `snapshot`, naming
+    /// the nearest points that can.
+    pub fn describe_fence(&self, snapshot: &SnapshotEntry, fence: &ArchivedFence) -> String {
+        let database = if fence.database.is_empty() { "the default database".to_string() } else { format!("database {}", fence.database) };
+        let before = fence.archived_at.saturating_sub(1);
+        let earlier = if before >= snapshot.finished_at {
+            format!(
+                "restore to AT TIME '{}' or earlier (from snapshot {})",
+                super::timeutil::format_rfc3339(before),
+                snapshot.id
+            )
+        } else {
+            format!("restore to snapshot {} itself or to an earlier point", snapshot.id)
+        };
+        let later = match self.first_snapshot_after(fence) {
+            Some(after) => format!(
+                "or to AT TIME '{}' or later, which starts from snapshot {} taken after it",
+                super::timeutil::format_rfc3339(after.finished_at),
+                after.id
+            ),
+            None => "no snapshot has been taken since it yet (the backup takes one after such a change); a point after it becomes restorable once one has".to_string(),
+        };
+        format!(
+            "{database}'s files changed at LSN {} (archived {}) in a way its log does not describe \
+             (generation {}), and snapshot {} is from before it, so no replay from it reaches the \
+             target. Restoring across it would produce a database that is quietly wrong. Instead, \
+             {earlier}; {later}",
+            fence.lsn,
+            super::timeutil::format_rfc3339(fence.archived_at),
+            fence.generation,
+            snapshot.id
+        )
     }
 }
 
@@ -861,6 +1142,7 @@ mod tests {
             cold_tables: Vec::new(),
             cold_copied_at: None,
             uncovered: Vec::new(),
+            generations: Vec::new(),
         }
     }
 
@@ -990,6 +1272,74 @@ mod tests {
         let m = Manifest::decode(json).unwrap();
         assert!(m.snapshots[0].locations.is_empty());
         assert_eq!(m.required_version(), 2);
+    }
+
+    fn bundle(database: &str, sequence: u64, first_lsn: u64, last_lsn: u64) -> SegmentEntry {
+        SegmentEntry {
+            sequence,
+            database: database.to_string(),
+            key: format!("wal/{database}/{sequence}"),
+            archived_at: sequence,
+            first_lsn,
+            last_lsn,
+            compressed_bytes: 1,
+            uncompressed_bytes: 1,
+            segment_count: 1,
+            files: Vec::new(),
+        }
+    }
+
+    fn fence(database: &str, segment_sequence: u64, kind: &str, generation: &str, lsn: u64) -> ArchivedFence {
+        ArchivedFence {
+            database: database.to_string(),
+            segment_sequence,
+            archived_at: segment_sequence,
+            kind: kind.to_string(),
+            generation: generation.to_string(),
+            lsn,
+        }
+    }
+
+    /// Every database's log opens with a `created` fence; that alone must not
+    /// lock older builds out of the catalogue. Anything a version-4 reader
+    /// would replay wrongly still does.
+    #[test]
+    fn only_a_fence_an_older_reader_would_misreplay_needs_version_5() {
+        let mut m = Manifest::new("test".to_string());
+        m.segments = vec![bundle("shop", 1, 1, 9), bundle("shop", 2, 10, 20)];
+        m.fences = vec![fence("shop", 1, "created", "g1", 1)];
+        assert_eq!(m.required_version(), 1, "the fence a database begins with");
+
+        // A snapshot of the same generation changes nothing.
+        let mut snap = snapshot("s1", 1_000, 15);
+        snap.generations = vec![DbGeneration { database: "shop".into(), generation: "g1".into() }];
+        m.snapshots = vec![snap];
+        assert_eq!(m.required_version(), 1);
+
+        // A name dropped and made again: a second `created` fence.
+        let mut again = m.clone();
+        again.fences.push(fence("shop", 2, "created", "g2", 12));
+        assert_eq!(again.required_version(), 5);
+
+        // A `created` fence after other commits in its bundle.
+        let mut late = m.clone();
+        late.fences = vec![fence("shop", 1, "created", "g1", 4)];
+        assert_eq!(late.required_version(), 5);
+
+        // A bundle of that name archived before the fence.
+        let mut earlier = m.clone();
+        earlier.segments.insert(0, bundle("shop", 0, 1, 1));
+        assert_eq!(earlier.required_version(), 5);
+
+        // A snapshot holding another generation under the name.
+        let mut other = m.clone();
+        other.snapshots[0].generations[0].generation = "g0".into();
+        assert_eq!(other.required_version(), 5);
+
+        // Any `replaced` fence.
+        let mut replaced = m.clone();
+        replaced.fences.push(fence("shop", 2, "replaced", "g2", 15));
+        assert_eq!(replaced.required_version(), 5);
     }
 
     fn manifest() -> Manifest {

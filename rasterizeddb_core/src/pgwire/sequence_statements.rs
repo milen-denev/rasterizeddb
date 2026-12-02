@@ -298,10 +298,47 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
         let Some(close) = crate::core::sql_scan::matching_close(stmt, open) else {
             break;
         };
-        let args: Vec<String> = crate::core::sql_scan::split_top_level(&stmt[open + 1..close], b',')
-            .into_iter()
+        let raw: Vec<String> =
+            crate::core::sql_scan::split_top_level(&stmt[open + 1..close], b',').into_iter().map(|a| a.trim().to_string()).collect();
+        // Arguments read from a row (Directus's schema reader:
+        // `pg_get_serial_sequence(att.attrelid::regclass::text, att.attname)`):
+        // a CASE over every serial column, as the call answers for each.
+        // Folded as if they were names, every row was NULL.
+        if raw.len() == 2 && raw.iter().any(|a| !a.starts_with('\'')) {
+            let mut pairs: Vec<(String, String, String)> = sequence_catalog::implicit_sequences(database);
+            for d in explicit {
+                if let Some((t, c)) = d.owned_by.split_once('.') {
+                    pairs.push((d.name.clone(), t.to_string(), c.to_string()));
+                }
+            }
+            let lit = |v: &str| format!("'{}'", v.replace('\'', "''"));
+            let case = if pairs.is_empty() {
+                "CAST(NULL AS text)".to_string()
+            } else {
+                let mut case = "(CASE".to_string();
+                for (seq, t, c) in &pairs {
+                    case.push_str(&format!(
+                        " WHEN lower(({})::text) IN ({}, {}) AND lower(({})::text) = {} THEN {}",
+                        raw[0],
+                        lit(&t.to_lowercase()),
+                        lit(&format!("public.{}", t.to_lowercase())),
+                        raw[1],
+                        lit(&c.to_lowercase()),
+                        lit(&format!("public.{seq}"))
+                    ));
+                }
+                case.push_str(" END)");
+                case
+            };
+            out.push_str(&stmt[cursor..at]);
+            out.push_str(&case);
+            cursor = close + 1;
+            from = cursor;
+            continue;
+        }
+        let args: Vec<String> = raw
+            .iter()
             .map(|a| {
-                let a = a.trim();
                 let a = a.split("::").next().unwrap_or(a).trim();
                 a.trim_matches('\'').replace("''", "'")
             })

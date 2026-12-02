@@ -24,6 +24,9 @@ pub struct SecretBuf {
     len: usize,
     cap: usize,
     secretmem: bool,
+    /// Kept out of swap: `memfd_secret` pages always are, an anonymous
+    /// mapping only when its `mlock` was granted.
+    locked: bool,
 }
 
 // The buffer owns its mapping outright.
@@ -47,9 +50,9 @@ impl SecretBuf {
     /// A copy of `bytes` in protected memory.
     pub fn from_slice(bytes: &[u8]) -> Result<SecretBuf, String> {
         let cap = bytes.len().max(1).div_ceil(page()) * page();
-        let (ptr, secretmem) = map(cap)?;
+        let (ptr, secretmem, locked) = map(cap)?;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
-        Ok(SecretBuf { ptr, len: bytes.len(), cap, secretmem })
+        Ok(SecretBuf { ptr, len: bytes.len(), cap, secretmem, locked })
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -60,10 +63,17 @@ impl SecretBuf {
     pub fn is_secretmem(&self) -> bool {
         self.secretmem
     }
+
+    /// Whether the pages are kept out of swap. A refused `mlock` (a low
+    /// `RLIMIT_MEMLOCK`) leaves this false: a caller that must not run that
+    /// way checks it.
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn map(cap: usize) -> Result<(*mut u8, bool), String> {
+fn map(cap: usize) -> Result<(*mut u8, bool, bool), String> {
     // memfd_secret: syscall 447 on x86-64 and aarch64.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     unsafe {
@@ -77,7 +87,7 @@ fn map(cap: usize) -> Result<(*mut u8, bool), String> {
             };
             libc::close(fd);
             if p != libc::MAP_FAILED {
-                return Ok((p.cast(), true));
+                return Ok((p.cast(), true, true));
             }
         }
     }
@@ -85,12 +95,12 @@ fn map(cap: usize) -> Result<(*mut u8, bool), String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn map(cap: usize) -> Result<(*mut u8, bool), String> {
+fn map(cap: usize) -> Result<(*mut u8, bool, bool), String> {
     anonymous(cap)
 }
 
 #[cfg(unix)]
-fn anonymous(cap: usize) -> Result<(*mut u8, bool), String> {
+fn anonymous(cap: usize) -> Result<(*mut u8, bool, bool), String> {
     unsafe {
         let p = libc::mmap(
             std::ptr::null_mut(),
@@ -105,13 +115,13 @@ fn anonymous(cap: usize) -> Result<(*mut u8, bool), String> {
         }
         // Best effort each: an mlock refused by RLIMIT_MEMLOCK still leaves
         // the other protections, and the bytes are zeroed either way.
-        libc::mlock(p, cap);
+        let locked = libc::mlock(p, cap) == 0;
         #[cfg(target_os = "linux")]
         {
             libc::madvise(p, cap, libc::MADV_DONTDUMP);
             libc::madvise(p, cap, libc::MADV_WIPEONFORK);
         }
-        Ok((p.cast(), false))
+        Ok((p.cast(), false, locked))
     }
 }
 
@@ -120,15 +130,15 @@ fn anonymous(cap: usize) -> Result<(*mut u8, bool), String> {
 /// lock still leaves the zeroing on drop. Core dumps there are the user's
 /// own setting (Windows Error Reporting), not the process's.
 #[cfg(windows)]
-fn anonymous(cap: usize) -> Result<(*mut u8, bool), String> {
+fn anonymous(cap: usize) -> Result<(*mut u8, bool, bool), String> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualLock};
     unsafe {
         let p = VirtualAlloc(std::ptr::null(), cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if p.is_null() {
             return Err(format!("no memory for a secret: {}", std::io::Error::last_os_error()));
         }
-        VirtualLock(p, cap);
-        Ok((p.cast(), false))
+        let locked = VirtualLock(p, cap) != 0;
+        Ok((p.cast(), false, locked))
     }
 }
 
@@ -164,6 +174,10 @@ pub fn harden_process() {
         #[cfg(target_os = "linux")]
         unsafe {
             libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+            // No core file either, whatever the dumpable flag is later set
+            // to (a setuid exec resets it; the limit survives).
+            let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            libc::setrlimit(libc::RLIMIT_CORE, &none);
         }
     });
 }

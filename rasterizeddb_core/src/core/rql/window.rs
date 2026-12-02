@@ -1623,7 +1623,23 @@ fn exact_avg(spec: &WindowSpec) -> bool {
 
 /// Splits a trailing alias off a window item.
 fn split_alias(item: &str) -> (&str, Option<String>) {
-    let Some(close) = item.rfind(')') else {
+    // The last `)` outside quotes: an alias that is the expression's own
+    // text (`AS "ROW_NUMBER() OVER (ORDER BY v, id)"`, the MySQL front end's
+    // name for an unaliased item) holds parentheses of its own.
+    let bytes = item.as_bytes();
+    let mut close = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b')' {
+            close = Some(i);
+        }
+        i += 1;
+    }
+    let Some(close) = close else {
         return (item.trim(), None);
     };
     // Only an alias may follow the window clause. Anything else continues the

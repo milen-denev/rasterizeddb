@@ -174,6 +174,9 @@ pub(crate) struct Session {
     bridge: Option<PgBridge>,
     vars: BTreeMap<String, Value>,
     user_vars: HashMap<String, Value>,
+    /// `PREPARE name FROM '…'`: the session's SQL-level prepared statements,
+    /// by lowercased name, as their text.
+    sql_prepared: HashMap<String, String>,
     last_insert_id: u64,
     found_rows: u64,
     row_count: i64,
@@ -181,6 +184,14 @@ pub(crate) struct Session {
     /// The ON UPDATE CURRENT_TIMESTAMP columns of each table, read before a
     /// write is translated.
     on_update: HashMap<String, Vec<String>>,
+    /// Columns declared with capitals, by table (`translate::NAMES_TABLE`):
+    /// engine name → as declared. Read for a statement with a `*`, again
+    /// after DDL here or once `NAMES_TTL` has passed (another session's DDL).
+    names: HashMap<String, HashMap<String, String>>,
+    /// MySQL's `information_schema.columns` for this statement, built when it
+    /// reads that view (`load_columns_view`), for the translator.
+    columns_view: Option<String>,
+    names_read: Option<(String, std::time::Instant)>,
     /// TEMPORARY tables: their name → the table that holds them (the engine
     /// has no temporary tables; see [`crate::sqlcompat::TEMP_PREFIX`]).
     temp_tables: HashMap<String, String>,
@@ -278,11 +289,15 @@ pub(crate) async fn serve_connection(
         bridge: None,
         vars: admin::initial_variables(tls, port),
         user_vars: HashMap::new(),
+        sql_prepared: HashMap::new(),
         last_insert_id: 0,
         found_rows: 0,
         row_count: -1,
         warnings: Vec::new(),
         on_update: HashMap::new(),
+        names: HashMap::new(),
+        columns_view: None,
+        names_read: None,
         temp_tables: HashMap::new(),
         temp_prefix: crate::sqlcompat::temp_table_prefix(
             "my",
@@ -514,6 +529,29 @@ async fn handshake(
     Ok(Some((caps, user, database, login)))
 }
 
+/// This process's RSA key for `caching_sha2_password`'s full authentication
+/// over plain TCP, and its public half as PEM: made at the first request,
+/// kept for the process's life (MySQL keeps one too; clients fetch it each
+/// time, so a restart changing it is harmless). `None` if it cannot be made.
+fn rsa_key() -> Option<&'static (aws_lc_rs::rsa::OaepPrivateDecryptingKey, String)> {
+    static KEY: std::sync::OnceLock<Option<(aws_lc_rs::rsa::OaepPrivateDecryptingKey, String)>> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        use aws_lc_rs::encoding::AsDer;
+        use base64::Engine;
+        let private = aws_lc_rs::rsa::PrivateDecryptingKey::generate(aws_lc_rs::rsa::KeySize::Rsa2048).ok()?;
+        let der = private.public_key().as_der().ok()?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+        let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
+        for line in b64.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(line).ok()?);
+            pem.push('\n');
+        }
+        pem.push_str("-----END PUBLIC KEY-----\n");
+        Some((aws_lc_rs::rsa::OaepPrivateDecryptingKey::new(private).ok()?, pem))
+    })
+    .as_ref()
+}
+
 /// `caching_sha2_password`. `None` for a refused login.
 async fn authenticate(
     io: &mut Packets,
@@ -605,25 +643,41 @@ async fn authenticate(
     io.packet(&[0x01, 0x04]);
     io.flush().await?;
     let answer = io.read().await?;
-    if answer.as_slice() == [0x02] {
-        // A request for the server's RSA key: not offered.
-        let error = MyError::new(
-            2061,
-            "HY000",
-            "Authentication requires a secure connection: connect with TLS (or over the unix socket) for the first login",
-        );
-        results::write_err(io, &error);
+    let password = if answer.as_slice() == [0x02] {
+        // A request for the server's RSA key, as a client on plain TCP makes
+        // (PHP's mysqlnd, Connector/NET with AllowPublicKeyRetrieval): the
+        // key, then the password XORed with the scramble and encrypted to it
+        // (RSA-OAEP with SHA-1, MySQL's). Refused, every PHP application
+        // without TLS failed its first login after each restart ("MySQL
+        // server has gone away") until some client had logged in over TLS.
+        let Some((key, pem)) = rsa_key() else {
+            let error = MyError::new(2061, "HY000", "Authentication requires a secure connection: connect with TLS for the first login");
+            results::write_err(io, &error);
+            io.flush().await?;
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "RSA key requested"));
+        };
+        let mut p = vec![0x01];
+        p.extend_from_slice(pem.as_bytes());
+        io.packet(&p);
         io.flush().await?;
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "RSA key requested",
-        ));
-    }
-    if !io.stream.is_secure() {
-        return Ok(None);
-    }
-    let password = answer.strip_suffix(&[0]).unwrap_or(&answer);
-    let password = String::from_utf8_lossy(password).into_owned();
+        let sealed = io.read().await?;
+        let mut buf = zeroize::Zeroizing::new(vec![0u8; key.min_output_size()]);
+        let Ok(plain) = key.decrypt(&aws_lc_rs::rsa::OAEP_SHA1_MGF1SHA1, &sealed, &mut buf[..], None) else {
+            return Ok(None);
+        };
+        let mut plain = zeroize::Zeroizing::new(plain.to_vec());
+        for (i, b) in plain.iter_mut().enumerate() {
+            *b ^= nonce[i % nonce.len()];
+        }
+        let text = plain.strip_suffix(&[0]).unwrap_or(&plain);
+        String::from_utf8_lossy(text).into_owned()
+    } else {
+        if !io.stream.is_secure() {
+            return Ok(None);
+        }
+        let password = answer.strip_suffix(&[0]).unwrap_or(&answer);
+        String::from_utf8_lossy(password).into_owned()
+    };
     let verifier = verifier.unwrap_or(Verifier::Plain(String::new()));
     if !may_login || !crate::auth::verify_password(&verifier, user, &password) {
         return Ok(None);
@@ -683,6 +737,12 @@ impl Env for Session {
     }
     fn on_update_columns(&self, table: &str) -> Vec<String> {
         self.on_update.get(table).cloned().unwrap_or_default()
+    }
+    fn declared_columns(&self, table: &str) -> Option<&HashMap<String, String>> {
+        self.names.get(table)
+    }
+    fn mysql_columns_view(&self) -> Option<&str> {
+        self.columns_view.as_deref()
     }
     fn mode(&self) -> Mode {
         Mode::from_sql_mode(
@@ -959,6 +1019,7 @@ impl Session {
         let port = self.shared.config.tcp.as_ref().map(|t| t.1).unwrap_or(0);
         self.vars = admin::initial_variables(tls, port);
         self.user_vars.clear();
+        self.sql_prepared.clear();
         self.warnings.clear();
         self.deferred_fks.clear();
         self.next_isolation = None;
@@ -1101,6 +1162,57 @@ impl Session {
         }
     }
 
+    /// Before a statement with a `*` is translated: the columns declared
+    /// with capitals (`translate::NAMES_TABLE`), which `SELECT *` names as
+    /// declared. Kept while fresh; DDL here makes them stale.
+    async fn load_names(&mut self, tokens: &[Token]) {
+        const NAMES_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        let head = tokens.first().and_then(|t| t.upper()).unwrap_or_default();
+        if matches!(head.as_str(), "CREATE" | "ALTER" | "DROP" | "RENAME" | "TRUNCATE") {
+            self.names_read = None;
+            return;
+        }
+        // Spellings are read for a `*` and for STATISTICS, which shows an
+        // index's declared name.
+        if !tokens.iter().any(|t| {
+            t.is_op("*")
+                || t.ident().is_some_and(|w| {
+                    ["statistics", "key_column_usage", "referential_constraints"].iter().any(|v| w.eq_ignore_ascii_case(v))
+                })
+        }) {
+            return;
+        }
+        let database = self.database_name().to_string();
+        if !self.bridge().database.has_table(translate::NAMES_TABLE) {
+            self.names.clear();
+            self.names_read = None;
+            return;
+        }
+        if self.names_read.as_ref().is_some_and(|(d, at)| *d == database && at.elapsed() < NAMES_TTL) {
+            return;
+        }
+        let guard = self.bridge().in_block();
+        if guard {
+            let _ = self.silent("SAVEPOINT rdb_mysql_names").await;
+        }
+        let read = self.fetch_system(&format!("SELECT tbl, col, shown FROM {}", translate::NAMES_TABLE)).await;
+        if guard {
+            if read.is_err() {
+                let _ = self.silent("ROLLBACK TO SAVEPOINT rdb_mysql_names").await;
+            }
+            let _ = self.silent("RELEASE SAVEPOINT rdb_mysql_names").await;
+        }
+        self.names.clear();
+        if let Ok((_, rows)) = read {
+            for row in rows {
+                if let (Some(Some(t)), Some(Some(c)), Some(Some(shown))) = (row.first(), row.get(1), row.get(2)) {
+                    self.names.entry(t.clone()).or_default().insert(c.clone(), shown.clone());
+                }
+            }
+            self.names_read = Some((database, std::time::Instant::now()));
+        }
+    }
+
     /// Before a write is translated: the tables' ON UPDATE CURRENT_TIMESTAMP
     /// columns, when any are recorded.
     async fn load_on_update(&mut self, tokens: &[Token]) {
@@ -1137,7 +1249,37 @@ impl Session {
         }
     }
 
-    /// Runs a query whose rows are for this session (SHOW, SET's values),
+        /// Moves `table`'s AUTO_INCREMENT counter past the column's largest
+    /// value, after an insert that gave the column values itself: MySQL's
+    /// counter does; the engine's sequence would hand out a taken one next.
+    async fn advance_auto_increment(&mut self, table: &str, column: &str) {
+        let lit = |s: &str| crate::sqlcompat::string_sql(s.as_bytes());
+        let Ok((_, rows)) = self.fetch(&format!("SELECT pg_get_serial_sequence({}, {})", lit(table), lit(column))).await else {
+            return;
+        };
+        let Some(Some(sequence)) = rows.first().and_then(|r| r.first()).cloned() else { return };
+        let Ok((_, rows)) = self
+            .fetch(&format!("SELECT max({}) FROM {}", crate::sqlcompat::ident_sql(column), crate::sqlcompat::ident_sql(table)))
+            .await
+        else {
+            return;
+        };
+        let Some(max) = rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|m| m.parse::<i128>().ok()) else {
+            return;
+        };
+        // As the SQL Server front end's identity: `nextval` takes one value
+        // (a gap, as MySQL leaves too), then the counter is set to the
+        // larger of it and the column's maximum.
+        let Ok((_, rows)) = self.fetch(&format!("SELECT nextval({})", lit(&sequence))).await else { return };
+        let Some(next) = rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|m| m.parse::<i128>().ok()) else {
+            return;
+        };
+        if let Err(e) = self.silent(&format!("SELECT setval({}, {})", lit(&sequence), max.max(next))).await {
+            log::warn!("MySQL session: could not move the AUTO_INCREMENT of {table}.{column} past {max}: {}", e.message);
+        }
+    }
+
+/// Runs a query whose rows are for this session (SHOW, SET's values),
     /// as text.
     async fn fetch(
         &mut self,
@@ -1380,7 +1522,7 @@ impl Session {
             }
         }
 
-        let capture = matches!(forward.kind, Kind::Insert { auto: Some(_) });
+        let capture = matches!(forward.kind, Kind::Insert { auto: Some(_), .. });
         let mut last: Option<Outcome> = None;
         let mut affected_total = 0u64;
         match bound {
@@ -1481,6 +1623,10 @@ impl Session {
                     returned
                 } else if ddl {
                     0
+                } else if forward.kind == Kind::Write && forward.statements.iter().filter(|s| !s.is_empty()).count() > 1 {
+                    // A write answered by several statements (an UPDATE over
+                    // a LEFT JOIN): the rows of all of them.
+                    affected_total
                 } else {
                     tag_count(&tag).unwrap_or(affected_total)
                 };
@@ -1488,6 +1634,12 @@ impl Session {
                 if let Some(id) = insert_id_of(&forward.kind, insert_id) {
                     reported_id = id;
                     self.last_insert_id = id;
+                }
+                if let Kind::Insert { auto: Some(column), supplied: Some(table) } = &forward.kind {
+                    if affected > 0 {
+                        let (table, column) = (table.clone(), column.clone());
+                        self.advance_auto_increment(&table, &column).await;
+                    }
                 }
                 self.row_count = affected as i64;
                 let info = match &forward.kind {
@@ -1589,6 +1741,9 @@ impl Session {
         if let Some(r) = self.routine_statement(sql, &tokens, more, rows_mode).await {
             return r;
         }
+        if let Some(r) = self.sql_prepared_statement(&tokens, more, rows_mode).await {
+            return r;
+        }
         // CREATE USER 'u'@'%' IDENTIFIED BY …, GRANT … ON db.* TO …, SET
         // PASSWORD: the engine's role statements (`accounts`).
         let database_name = self.database().name.clone();
@@ -1629,6 +1784,8 @@ impl Session {
         match action {
             Action::Data => {
                 self.load_on_update(&tokens).await;
+                self.load_names(&tokens).await;
+                self.load_columns_view(&tokens).await;
                 let translated = translate::translate(sql, tokens, self, false);
                 match translated {
                     Ok(mut forward) => {
@@ -1724,7 +1881,23 @@ impl Session {
                 self.ok_more(more);
                 Ok(true)
             }
-            Action::Savepoint(sql) => self.control(&sql, more).await,
+            Action::Savepoint(sql) => {
+                // With autocommit off a transaction is always open in MySQL:
+                // a SAVEPOINT right after COMMIT, a DDL statement or a SHOW
+                // opens it, as any other statement would (Connector/J's
+                // setSavepoint in Keycloak's migration was 25P01).
+                if sql.trim_start().get(..9).is_some_and(|w| w.eq_ignore_ascii_case("SAVEPOINT"))
+                    && !self.autocommit()
+                    && !self.bridge().in_block()
+                {
+                    let begin = self.begin_sql(None, None);
+                    if let Err(e) = self.silent(&begin).await {
+                        self.err(&results::error_from_engine(&e));
+                        return Ok(false);
+                    }
+                }
+                self.control(&sql, more).await
+            }
             Action::Set(assignments) => self.set(assignments, more).await,
             Action::SetTransaction {
                 session,
@@ -2017,14 +2190,19 @@ impl Session {
                             .map_err(engine_error)?;
                         self.vars.insert(name, Value::Int(s as i64));
                     }
+                    // A cap on a SELECT's rows, applied where the statement
+                    // has no LIMIT of its own (`translate`). MySqlConnector
+                    // sets it to 1 around every CommandBehavior.SingleRow
+                    // read and back to DEFAULT after.
                     "sql_select_limit" => {
                         let text = value.text().unwrap_or_default();
-                        if text != "18446744073709551615" && !text.is_empty() {
-                            return Err(MyError::unsupported(
-                                "sql_select_limit (add LIMIT to the query)",
-                            ));
-                        }
-                        self.vars.insert(name, value);
+                        let text = text.trim();
+                        let limit = if text.is_empty() || text.eq_ignore_ascii_case("default") {
+                            "18446744073709551615".to_string()
+                        } else {
+                            text.parse::<u64>().map_err(|_| wrong_value(&name, &value))?.to_string()
+                        };
+                        self.vars.insert(name, Value::Str(limit));
                     }
                     _ => {
                         // Stored, read back by SELECT @@name; no other effect.
@@ -2696,6 +2874,115 @@ impl Session {
             .fetch(&sql)
             .await
             .map_err(|e| results::error_from_engine(&e))?;
+        Ok(described_from(&schema, rows))
+    }
+
+    /// MySQL's `information_schema.columns`, as a derived table, when the
+    /// statement reads it: SHOW COLUMNS' answers (`described_from`) for
+    /// every table, in MySQL's columns. The engine's view has PostgreSQL's
+    /// (`integer`, `nextval(…)` defaults) and none of COLUMN_TYPE,
+    /// COLUMN_KEY, EXTRA; Doctrine's MySQL schema reader (Nextcloud's
+    /// install) and Liquibase read them.
+    async fn load_columns_view(&mut self, tokens: &[Token]) {
+        self.columns_view = None;
+        let named = |w: &str| tokens.iter().any(|t| t.ident().is_some_and(|i| i.eq_ignore_ascii_case(w)));
+        if !named("information_schema") || !named("columns") {
+            return;
+        }
+        let guard = self.bridge().in_block();
+        if guard {
+            let _ = self.silent("SAVEPOINT rdb_mysql_columns").await;
+        }
+        let read = self
+            .fetch_system(
+                "SELECT table_name, column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, is_nullable \
+                 FROM information_schema.columns ORDER BY table_name, ordinal_position",
+            )
+            .await;
+        if guard {
+            if read.is_err() {
+                let _ = self.silent("ROLLBACK TO SAVEPOINT rdb_mysql_columns").await;
+            }
+            let _ = self.silent("RELEASE SAVEPOINT rdb_mysql_columns").await;
+        }
+        let Ok((_, rows)) = read else { return };
+        let database = self.database().clone();
+        let db = self.database_name().to_string();
+        let lit = |v: Option<&str>| v.map_or_else(|| "NULL".to_string(), |v| translate::string_sql(v.as_bytes()));
+        let num = |v: Option<i64>| v.map_or_else(|| "CAST(NULL AS BIGINT)".to_string(), |v| v.to_string());
+        let mut out: Vec<String> = Vec::new();
+        let mut at = 0;
+        while at < rows.len() {
+            let table = rows[at].first().cloned().flatten().unwrap_or_default();
+            let mut end = at;
+            while end < rows.len() && rows[end].first().cloned().flatten().unwrap_or_default() == table {
+                end += 1;
+            }
+            let group: Vec<Vec<Option<String>>> = rows[at..end].iter().map(|r| r[1..].to_vec()).collect();
+            at = end;
+            if table.starts_with("__") || table == crate::auth::ROLE_TABLE {
+                continue;
+            }
+            let Some(view) = database.schema_view(&table) else { continue };
+            let declared = self.names.get(&table);
+            let shown_table = declared.and_then(|d| d.get("")).cloned().unwrap_or_else(|| table.clone());
+            for (k, d) in described_from(view.schema(), group).into_iter().enumerate() {
+                let base = d.mysql_type.split('(').next().unwrap_or(&d.mysql_type).trim().to_string();
+                let inner = d.mysql_type.split_once('(').map(|(_, r)| r.trim_end_matches(')').to_string());
+                let (length, precision, scale) = match (d.text, inner.as_deref()) {
+                    (true, Some(n)) => (n.trim().parse::<i64>().ok(), None, None),
+                    (true, None) => (Some(65535), None, None),
+                    (false, Some(ps)) if base == "decimal" => {
+                        let mut it = ps.split(',').map(|x| x.trim().parse::<i64>().ok());
+                        (None, it.next().flatten(), it.next().flatten())
+                    }
+                    _ => (None, None, None),
+                };
+                let shown = declared.and_then(|m| m.get(&d.name)).cloned().unwrap_or_else(|| d.name.clone());
+                out.push(format!(
+                    "({db}, {db}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 'select,insert,update,references', '', '')",
+                    lit(Some(&shown_table)),
+                    lit(Some(&shown)),
+                    k + 1,
+                    lit(d.default.as_deref()),
+                    lit(Some(if d.nullable { "YES" } else { "NO" })),
+                    lit(Some(&base)),
+                    num(length),
+                    num(length.map(|n| n * 4)),
+                    num(precision),
+                    num(scale),
+                    lit(d.text.then_some("utf8mb4")),
+                    lit(d.text.then_some(d.collation)),
+                    lit(Some(&d.mysql_type)),
+                    lit(Some(&d.key)),
+                    lit(Some(&d.extra)),
+                    db = lit(Some(&db)),
+                ));
+            }
+        }
+        let cols = "table_catalog, table_schema, table_name, column_name, ordinal_position, column_default, is_nullable, \
+                    data_type, character_maximum_length, character_octet_length, numeric_precision, numeric_scale, \
+                    character_set_name, collation_name, column_type, column_key, extra, privileges, column_comment, \
+                    generation_expression";
+        self.columns_view = Some(if out.is_empty() {
+            format!(
+                "(SELECT * FROM (VALUES (CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), \
+                 CAST(NULL AS BIGINT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS BIGINT), \
+                 CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), \
+                 CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), \
+                 CAST(NULL AS TEXT))) AS v({cols}) WHERE 1 = 0)"
+            )
+        } else {
+            format!("(SELECT * FROM (VALUES {}) AS v({cols}))", out.join(", "))
+        });
+    }
+}
+
+/// SHOW COLUMNS' description of a table's columns from the engine's
+/// `information_schema.columns` rows (column_name, data_type,
+/// character_maximum_length, numeric_precision, numeric_scale, is_nullable).
+fn described_from(schema: &crate::core::row::schema::TableSchema, rows: Vec<Vec<Option<String>>>) -> Vec<Described> {
+    {
         let primary: Vec<String> = schema.primary_key.iter().cloned().collect();
         let unique: Vec<String> = schema
             .unique_keys
@@ -2797,19 +3084,29 @@ impl Session {
                 auto,
             });
         }
-        Ok(out)
+        out
     }
+}
+
+impl Session {
 
     fn index_rows(&mut self, table: &str) -> Result<Vec<Vec<Option<String>>>, MyError> {
+        index_rows_of(self.database(), table).ok_or_else(|| {
+            MyError::new(1146, "42S02", format!("Table '{}.{}' doesn't exist", self.database_name(), table))
+        })
+    }
+}
+
+/// `SHOW INDEX`'s rows for `table`, one per key column, in its columns'
+/// order (Table, Non_unique, Key_name, Seq_in_index, Column_name, …); `None`
+/// when there is no such table. Shared with `information_schema.STATISTICS`
+/// (`translate`). A primary key is `PRIMARY` however it was declared, as
+/// MySQL names it: a composite one was `<table>_pkey`, a UNIQUE KEY to
+/// Connector/J, so Liquibase added it a second time (42P16).
+pub(crate) fn index_rows_of(database: &Database, table: &str) -> Option<Vec<Vec<Option<String>>>> {
+    {
         let name = table.to_lowercase();
-        let database = self.database().clone();
-        let Some(view) = database.schema_view(&name) else {
-            return Err(MyError::new(
-                1146,
-                "42S02",
-                format!("Table '{}.{}' doesn't exist", self.database_name(), table),
-            ));
-        };
+        let view = database.schema_view(&name)?;
         let schema = view.schema();
         let mut rows = Vec::new();
         let mut push = |key: &str, non_unique: bool, columns: &[String], kind: &str| {
@@ -2850,8 +3147,9 @@ impl Session {
                 .iter()
                 .map(|c| crate::core::rql::collation::companion_of(c).map_or_else(|| c.clone(), |(b, _)| b.to_string()))
                 .collect();
+            let primary = key.primary && schema.primary_key.is_none();
             push(
-                translate::plain_index_name(&name, &key.name),
+                if primary { "PRIMARY" } else { translate::plain_index_name(&name, &key.name) },
                 false,
                 &columns,
                 "BTREE",
@@ -2882,8 +3180,11 @@ impl Session {
                 kind,
             );
         }
-        Ok(rows)
+        Some(rows)
     }
+}
+
+impl Session {
 
     async fn create_table_text(&mut self, table: &str) -> Result<String, MyError> {
         let described = self.describe_table(table).await?;
@@ -3028,6 +3329,13 @@ impl Session {
             || super::fulltext::binds_search_string(&tokens);
         if matches!(action, Action::Data) {
             self.load_on_update(&tokens).await;
+            self.load_names(&tokens).await;
+            self.load_columns_view(&tokens).await;
+            // A `*` over a table with declared spellings is spelled out by
+            // the translation, which DDL can make stale (a renamed column):
+            // translated again at each execute, as MySQL re-prepares.
+            let respelled = tokens.iter().any(|t| t.is_op("*"))
+                && tokens.iter().any(|t| t.ident().is_some_and(|i| self.names.contains_key(&i.to_lowercase())));
             let forward = match translate::translate(sql, tokens, self, true) {
                 Ok(f) => f,
                 Err(e) => {
@@ -3040,6 +3348,7 @@ impl Session {
                 && forward.found_rows.is_none()
                 && forward.kind != Kind::Ddl
                 && !reads_variables
+                && !respelled
             {
                 let name = format!("my{}_{}", self.conn_id, id);
                 let b = self.bridge();
@@ -3730,6 +4039,92 @@ impl Session {
         }
         if kw(tokens, 0, "SHOW") && kw(tokens, 1, "CREATE") && kw(tokens, 2, "PROCEDURE") {
             return Some(self.show_create_procedure(tokens, more, rows_mode).await);
+        }
+        None
+    }
+
+    /// `PREPARE name FROM 'text' | @var`, `EXECUTE name [USING @a, …]`,
+    /// `{DEALLOCATE | DROP} PREPARE name`: MySQL's SQL-level prepared
+    /// statements. EXECUTE runs the text with each `?` read from its USING
+    /// variable, at the time of the EXECUTE.
+    async fn sql_prepared_statement(&mut self, tokens: &[Token], more: bool, rows_mode: Rows) -> Option<io::Result<bool>> {
+        use crate::sqlcompat::kw;
+        let name_at = |i: usize| tokens.get(i).and_then(|t| t.ident()).map(str::to_lowercase);
+        if kw(tokens, 0, "PREPARE") {
+            let (Some(name), true) = (name_at(1), kw(tokens, 2, "FROM")) else {
+                self.err(&MyError::syntax("You have an error in your SQL syntax: PREPARE name FROM 'statement'"));
+                return Some(Ok(false));
+            };
+            let text = match tokens.get(3).map(|t| &t.tok) {
+                Some(Tok::Str(s)) if tokens.len() == 4 => String::from_utf8_lossy(s).into_owned(),
+                Some(Tok::UserVar(v)) if tokens.len() == 4 => self.user_variable(v).text().unwrap_or_else(|| "NULL".into()),
+                _ => {
+                    self.err(&MyError::syntax("You have an error in your SQL syntax: PREPARE name FROM 'statement'"));
+                    return Some(Ok(false));
+                }
+            };
+            // One statement, as MySQL's (1295 for several).
+            match lex::lex(text.as_bytes(), self.mode()) {
+                Ok(t) if super::routine::split(t.clone()).len() == 1 => {}
+                _ => {
+                    self.err(&MyError::new(1064, "42000", "You have an error in your SQL syntax in the prepared statement"));
+                    return Some(Ok(false));
+                }
+            }
+            self.sql_prepared.insert(name, text);
+            self.ok_more(more);
+            return Some(Ok(true));
+        }
+        if (kw(tokens, 0, "DEALLOCATE") || kw(tokens, 0, "DROP")) && kw(tokens, 1, "PREPARE") {
+            let Some(name) = name_at(2) else { return None };
+            if self.sql_prepared.remove(&name).is_none() {
+                self.err(&MyError::new(1243, "HY000", format!("Unknown prepared statement handler ({name}) given to DEALLOCATE PREPARE")));
+                return Some(Ok(false));
+            }
+            self.ok_more(more);
+            return Some(Ok(true));
+        }
+        if kw(tokens, 0, "EXECUTE") {
+            let name = name_at(1)?;
+            let Some(text) = self.sql_prepared.get(&name).cloned() else {
+                self.err(&MyError::new(1243, "HY000", format!("Unknown prepared statement handler ({name}) given to EXECUTE")));
+                return Some(Ok(false));
+            };
+            let mut using: Vec<String> = Vec::new();
+            if tokens.len() > 2 {
+                if !kw(tokens, 2, "USING") {
+                    self.err(&MyError::syntax("You have an error in your SQL syntax: EXECUTE name [USING @var, …]"));
+                    return Some(Ok(false));
+                }
+                for (k, t) in tokens[3..].iter().enumerate() {
+                    match (&t.tok, k % 2) {
+                        (Tok::UserVar(v), 0) => using.push(v.clone()),
+                        (Tok::Op(o), 1) if o == "," => {}
+                        _ => {
+                            self.err(&MyError::syntax("You have an error in your SQL syntax: EXECUTE … USING takes @variables"));
+                            return Some(Ok(false));
+                        }
+                    }
+                }
+            }
+            let mut body = match lex::lex(text.as_bytes(), self.mode()) {
+                Ok(t) => super::routine::split(t).into_iter().next().unwrap_or_default(),
+                Err(e) => {
+                    self.err(&MyError::syntax(format!("You have an error in your SQL syntax: {}", e.0)));
+                    return Some(Ok(false));
+                }
+            };
+            let wanted = body.iter().filter(|t| matches!(t.tok, Tok::Param(_))).count();
+            if wanted != using.len() {
+                self.err(&MyError::new(1210, "HY000", "Incorrect arguments to EXECUTE"));
+                return Some(Ok(false));
+            }
+            for t in body.iter_mut() {
+                if let Tok::Param(i) = t.tok {
+                    t.tok = Tok::UserVar(using[i].clone());
+                }
+            }
+            return Some(Box::pin(self.statement(text.as_bytes(), body, more, rows_mode)).await);
         }
         None
     }
@@ -5041,6 +5436,14 @@ fn decode_params(
                 }
             }
         };
+        // A zero date bound as a value: the engine's stand-in for it.
+        let v = match v {
+            ParamValue::Text(t) => match translate::zero_date_stand_in(t.as_bytes()) {
+                Some(stand_in) => ParamValue::Text(stand_in.to_string()),
+                None => ParamValue::Text(t),
+            },
+            other => other,
+        };
         out.push(Some(v));
     }
     Ok(out)
@@ -5136,7 +5539,7 @@ fn utc_offset(zone: &str) -> Option<String> {
 /// The insert id an INSERT's OK packet reports.
 fn insert_id_of(kind: &Kind, returned: Option<u64>) -> Option<u64> {
     match kind {
-        Kind::Insert { auto: Some(_) } => returned,
+        Kind::Insert { auto: Some(_), .. } => returned,
         _ => None,
     }
 }

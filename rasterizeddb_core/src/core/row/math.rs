@@ -111,7 +111,8 @@ pub fn perform_math_operation(
                 };
             }
             let shifted = crate::core::pg_types::shift_timestamp(instant, span)
-                .ok_or(EvalError::UnsupportedType)?;
+                .and_then(crate::core::pg_types::timestamp_in_range)
+                .ok_or(EvalError::TimestampOutOfRange)?;
             return Ok(block_of(&shifted.to_le_bytes()));
         }
         _ => {}

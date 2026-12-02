@@ -254,6 +254,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "name".to_string(),
@@ -267,6 +268,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
         ]
     }

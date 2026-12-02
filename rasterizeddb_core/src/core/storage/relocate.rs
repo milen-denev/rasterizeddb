@@ -130,8 +130,8 @@ fn consequences(from: &TableBackend, to: &TableBackend) -> Vec<String> {
     let mut lines = Vec::new();
     match to {
         TableBackend::Memory => lines.push(
-            "it is now in this process only: it does not survive a restart, it is in no \
-             backup, and it has no write-ahead log"
+            "its rows are now in this process only: they do not survive a restart, they are in no \
+             backup, and they have no write-ahead log (the table itself is kept, and comes back empty)"
                 .to_string(),
         ),
         TableBackend::KeyValue(_) => lines.push(

@@ -182,7 +182,7 @@ async fn a_transaction_that_saw_another_is_shipped_after_it() {
     one.transactions.flush().expect("flush");
 
     run_ok(&one, "UPDATE repl_race SET name = 'second' WHERE id = 1").await;
-    one.publish_transaction(family).await;
+    one.publish_transaction(family).await.unwrap();
 
     settled(&one, &two).await;
     assert_eq!(
@@ -622,6 +622,7 @@ async fn a_replicating_node_restores_with_its_whole_stream() {
         wal_flush_secs: 0,
         wal_bundle_bytes: 0,
         rollover_interval_secs: 0,
+        verify_interval_secs: 0,
         retain_snapshots: 0,
         staging_max_bytes: 0,
         incremental_min_bytes: 0,
@@ -1403,6 +1404,16 @@ async fn the_round_trip_and_apply_counters_account_for_the_same_batches() {
 
     let sent = one.replication.stats();
     let received = two.replication.stats();
+
+    // The peer's high water moves when it applies a batch; the sender counts
+    // the batch (and its round trip) only once it has read the ack. So the
+    // stream can read as settled before the last count lands — on a slow
+    // Windows runner, before any had (run 46867490733: "nothing was sent").
+    eventually("the sender to count the batches the peer applied", || async {
+        let n = sent.batches_sent.load(Ordering::Relaxed);
+        n > 0 && n == received.batches_applied.load(Ordering::Relaxed)
+    })
+    .await;
 
     let batches_sent = sent.batches_sent.load(Ordering::Relaxed);
     let batches_applied = received.batches_applied.load(Ordering::Relaxed);

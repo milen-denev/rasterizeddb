@@ -61,6 +61,8 @@ pub struct Ready {
     pub messages: Vec<(NodeId, Message)>,
     pub committed: Vec<Entry>,
     pub reads: Vec<ReadState>,
+    /// This follower's forwarded proposals, as its leader answered them.
+    pub proposed: Vec<ProposedState>,
     /// Peers that need a snapshot: the caller builds one and hands it to
     /// [`RaftNode::send_snapshot`].
     pub snapshot_wanted: Vec<NodeId>,
@@ -77,6 +79,7 @@ impl Ready {
             && self.messages.is_empty()
             && self.committed.is_empty()
             && self.reads.is_empty()
+            && self.proposed.is_empty()
             && self.snapshot_wanted.is_empty()
             && self.role_changed.is_none()
     }
@@ -135,8 +138,17 @@ pub struct RaftNode {
     read_round: u64,
     reads_pending: VecDeque<PendingRead>,
     reads_ready: Vec<ReadState>,
+    proposed_ready: Vec<ProposedState>,
     /// Leadership transfer target, and the ticks since it began.
     transferee: Option<(NodeId, u32)>,
+    /// Voters that keep the log and vote but hold no state machine: they
+    /// lead only to bring a data voter up to date, then hand over
+    /// ([`Self::set_leadership`]).
+    witnesses: std::collections::BTreeSet<NodeId>,
+    /// The voter that should lead whenever it is up and caught up.
+    preferred: Option<NodeId>,
+    /// Consecutive ticks the preferred voter has been caught up (leader only).
+    preferred_ready: u32,
     rng: u64,
 }
 
@@ -170,7 +182,11 @@ impl RaftNode {
             read_round: 0,
             reads_pending: VecDeque::new(),
             reads_ready: Vec::new(),
+            proposed_ready: Vec::new(),
             transferee: None,
+            witnesses: std::collections::BTreeSet::new(),
+            preferred: None,
+            preferred_ready: 0,
             rng: seed | 1,
         };
         // Config entries in the restored log take effect again.
@@ -207,6 +223,42 @@ impl RaftNode {
 
     pub fn log(&self) -> &RaftLog {
         &self.log
+    }
+
+    /// Who may keep leadership. `witnesses` vote and keep the log but hold
+    /// no state machine, so they serve nothing: one that wins an election
+    /// (it may be the only voter with the newest entries, and a data voter
+    /// whose log is behind cannot win against it) brings the most advanced
+    /// data voter up to date and transfers to it, refusing proposals and
+    /// reads meanwhile. `preferred`: a leader that is not it transfers to
+    /// it once it has been caught up for three election timeouts, so
+    /// leadership goes back to it after it recovers (and not on a blip).
+    ///
+    /// Local policy, not replicated: every node must be given the same.
+    pub fn set_leadership(&mut self, witnesses: impl IntoIterator<Item = NodeId>, preferred: Option<NodeId>) {
+        self.witnesses = witnesses.into_iter().collect();
+        self.preferred = preferred.filter(|p| !self.witnesses.contains(p));
+        self.preferred_ready = 0;
+    }
+
+    /// The leader's view of how far each other member's log matches its
+    /// own (empty on any other node): what a compaction must keep.
+    pub fn followers_matched(&self) -> Vec<(NodeId, Index)> {
+        if self.role != Role::Leader {
+            return Vec::new();
+        }
+        self.progress.iter().filter(|(id, _)| **id != self.id).map(|(id, p)| (*id, p.matched)).collect()
+    }
+
+    /// Whether this node is a witness (holds no state machine).
+    pub fn is_witness(&self) -> bool {
+        self.witnesses.contains(&self.id)
+    }
+
+    /// Whether this node leads and may take proposals and serve reads: a
+    /// witness leading only to hand over may not.
+    pub fn serves(&self) -> bool {
+        self.role == Role::Leader && !self.is_witness()
     }
 
     fn rand(&mut self) -> u64 {
@@ -306,6 +358,7 @@ impl RaftNode {
         self.set_role(Role::Leader);
         self.leader = Some(self.id);
         self.transferee = None;
+        self.preferred_ready = 0;
         self.progress.clear();
         let next = self.log.last_index() + 1;
         let members: Vec<NodeId> = self.config.members().collect();
@@ -341,6 +394,9 @@ impl RaftNode {
                         self.transferee = Some((t, waited + 1));
                     }
                 }
+                if self.role == Role::Leader {
+                    self.hand_over();
+                }
             }
             Role::Learner => {}
             _ => {
@@ -348,6 +404,45 @@ impl RaftNode {
                     self.campaign(true);
                 }
             }
+        }
+    }
+
+    /// A witness leading hands over to the most advanced data voter it has
+    /// heard from; any other leader, to the preferred voter once it has
+    /// stayed caught up long enough.
+    fn hand_over(&mut self) {
+        if self.transferee.is_some() {
+            return;
+        }
+        if self.is_witness() {
+            let best = self
+                .config
+                .voters
+                .iter()
+                .filter(|v| **v != self.id && !self.witnesses.contains(v))
+                .filter_map(|v| self.progress.get(v).filter(|p| p.matched > 0).map(|p| (p.matched, *v)))
+                .max();
+            if let Some((_, to)) = best {
+                let _ = self.transfer_leader(to);
+            }
+            return;
+        }
+        let Some(p) = self.preferred.filter(|p| *p != self.id && self.config.voters.contains(p)) else {
+            self.preferred_ready = 0;
+            return;
+        };
+        // Within one append of the leader: under steady writes an exact
+        // match is momentary. The transfer itself waits for the exact one
+        // (proposals pause meanwhile, at most an election timeout).
+        let slack = self.timing.max_append as u64;
+        let caught_up = self
+            .progress
+            .get(&p)
+            .is_some_and(|pr| pr.matched > 0 && pr.matched + slack >= self.log.last_index());
+        self.preferred_ready = if caught_up { self.preferred_ready + 1 } else { 0 };
+        if self.preferred_ready >= 3 * self.timing.election.max(1) {
+            self.preferred_ready = 0;
+            let _ = self.transfer_leader(p);
         }
     }
 
@@ -459,6 +554,19 @@ impl RaftNode {
                     self.reads_ready.push(ReadState { ctx, index });
                 }
             }
+            Message::Propose { from, ctx, data, .. } => {
+                // The leader appends it and says where; anything else
+                // refuses (index 0), and the proposer learns who leads from
+                // the next heartbeat.
+                let t = self.hard.term;
+                let index = if self.role == Role::Leader { self.propose(data).unwrap_or(0) } else { 0 };
+                self.send(from, Message::ProposeResp { term: t, from: self.id, ctx, index, entry_term: t });
+            }
+            Message::ProposeResp { ctx, index, entry_term, .. } => {
+                if self.role != Role::Leader {
+                    self.proposed_ready.push(ProposedState { ctx, index, term: entry_term });
+                }
+            }
             Message::TimeoutNow { from, term } => {
                 if term == self.hard.term && (self.leader == Some(from) || self.leader.is_none()) {
                     self.campaign_as(false, true);
@@ -565,10 +673,19 @@ impl RaftNode {
         p.active = true;
         p.read_ack = p.read_ack.max(read);
         if success {
-            if index > p.matched {
+            let advanced = index > p.matched;
+            if advanced {
                 p.matched = index;
             }
             p.next = p.next.max(index + 1);
+            // A reply that confirms nothing new (a heartbeat's) from a
+            // follower still behind: what was sent past its match was lost
+            // (it was down, or the messages were), and `next` must not stay
+            // past them, or nothing is resent until a new entry arrives and
+            // an idle cluster leaves the follower behind for good.
+            if !advanced && p.matched < self.log.last_index() {
+                p.next = p.matched + 1;
+            }
             let caught_up_transferee = self.transferee.map(|(t, _)| t) == Some(from) && p.matched == self.log.last_index();
             self.maybe_commit();
             if caught_up_transferee {
@@ -748,6 +865,10 @@ impl RaftNode {
         if self.role != Role::Leader {
             return Err(ProposeError::NotLeader { leader: self.leader });
         }
+        if self.is_witness() {
+            // Handing over: the data voter it picks takes them.
+            return Err(ProposeError::Transferring);
+        }
         if self.transferee.is_some() {
             return Err(ProposeError::Transferring);
         }
@@ -759,6 +880,27 @@ impl RaftNode {
         }
         self.broadcast_append();
         Ok(index)
+    }
+
+    /// A follower's proposal, forwarded to the leader it knows (certified
+    /// replication). The leader's answer arrives in a later ready's
+    /// `proposed`, tagged `ctx`; a lost one is the caller's timeout. On the
+    /// leader itself this is [`Self::propose`], answered the same way.
+    pub fn propose_forwarded(&mut self, ctx: u64, data: Vec<u8>) -> Result<(), ProposeError> {
+        if self.role == Role::Leader {
+            let index = self.propose(data)?;
+            let term = self.hard.term;
+            self.proposed_ready.push(ProposedState { ctx, index, term });
+            return Ok(());
+        }
+        match (self.role, self.leader) {
+            (Role::Follower | Role::Learner, Some(leader)) => {
+                let t = self.hard.term;
+                self.send(leader, Message::Propose { term: t, from: self.id, ctx, data });
+                Ok(())
+            }
+            _ => Err(ProposeError::NotLeader { leader: self.leader }),
+        }
     }
 
     /// Changes membership by one server at a time: add or remove one voter,
@@ -790,6 +932,9 @@ impl RaftNode {
         }
         if !self.config.voters.contains(&to) || to == self.id {
             return Err(ProposeError::BadConfig(format!("{to} is not another voter")));
+        }
+        if self.witnesses.contains(&to) {
+            return Err(ProposeError::BadConfig(format!("{to} is a witness, which cannot keep leadership")));
         }
         self.transferee = Some((to, 0));
         if self.progress.get(&to).is_some_and(|p| p.matched == self.log.last_index()) {
@@ -823,6 +968,9 @@ impl RaftNode {
 
     /// Registers a read the leader confirms with a quorum round.
     fn start_read(&mut self, ctx: u64, origin: Option<NodeId>) -> Result<(), ProposeError> {
+        if self.is_witness() {
+            return Err(ProposeError::Transferring);
+        }
         // Not until this term has committed an entry: before that the commit
         // index may be behind entries earlier leaders committed.
         if self.log.term(self.log.committed()) != Some(self.hard.term) {
@@ -892,6 +1040,7 @@ impl RaftNode {
             messages: std::mem::take(&mut self.msgs),
             committed: self.log.to_apply(usize::MAX),
             reads: std::mem::take(&mut self.reads_ready),
+            proposed: std::mem::take(&mut self.proposed_ready),
             snapshot_wanted: std::mem::take(&mut self.snapshot_wanted),
             role_changed: self.role_changed.take(),
         }

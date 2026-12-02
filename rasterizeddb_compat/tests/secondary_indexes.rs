@@ -71,7 +71,8 @@ async fn index_ddl() {
     assert_eq!(def("t_n_s_idx").as_deref(), Some("CREATE INDEX t_n_s_idx ON public.t USING btree (n, s)"));
     // A UUID alone gets a hash: nothing asks a range of one.
     assert_eq!(def("t_u").as_deref(), Some("CREATE INDEX t_u ON public.t USING hash (u)"));
-    assert!(def("t_partial").is_none(), "a partial index is not built and not listed");
+    // A partial index is listed, as PostgreSQL lists it (6501f8c8).
+    assert_eq!(def("t_partial").as_deref(), Some("CREATE INDEX t_partial ON public.t USING btree (n) WHERE (n > 0)"));
 
     // Dropping, and dropping something never built (an older no-op index).
     exec(&pool, "DROP INDEX t_n").await;

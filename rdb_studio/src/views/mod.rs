@@ -1101,6 +1101,22 @@ pub fn section_label(label: impl Into<String>) -> Element<'static, Message> {
     .into()
 }
 
+/// A server-wide page to a login that reaches its own database only.
+pub fn restricted() -> Element<'static, Message> {
+    container(
+        column![
+            text("Not for this login").size(15).color(theme::TEXT),
+            container(Space::new().height(2)).width(72).style(theme::accent_underline),
+            text(crate::dialect::RESTRICTED_BODY).size(12).color(theme::TEXT_DIM),
+        ]
+        .spacing(10)
+        .max_width(720),
+    )
+    .center_x(Fill)
+    .center_y(Fill)
+    .into()
+}
+
 pub fn faint(message: impl Into<String>) -> Element<'static, Message> {
     container(text(message.into()).size(12).color(theme::TEXT_FAINT))
         .padding([4, 10])

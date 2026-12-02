@@ -133,6 +133,11 @@ pub enum EvalError {
     UserCanceled,
     /// A cycle of lock waits across shards ended this transaction (40P01).
     DistributedDeadlock,
+    /// The server passed `--memory-limit` and ended this statement (53200).
+    OutOfMemory,
+    /// A timestamp moved past PostgreSQL's range (before 4714 BC): 22008,
+    /// not the integer overflow it was reported as.
+    TimestampOutOfRange,
     /// The `WHERE` clause has more comparisons than the compiled boolean
     /// program can index.
     ///
@@ -189,6 +194,8 @@ impl EvalError {
             EvalError::DistributedDeadlock => {
                 "deadlock detected: this transaction closed a cycle of lock waits across shards and was chosen to end"
             }
+            EvalError::OutOfMemory => crate::core::memory_guard::CANCELLED,
+            EvalError::TimestampOutOfRange => "timestamp out of range",
             EvalError::ExpressionFailed => "an expression in the WHERE clause could not be evaluated",
             EvalError::InexactNumeric => {
                 "a NUMERIC value with more than 9 decimal places cannot be carried exactly by arithmetic \
@@ -216,6 +223,8 @@ impl EvalError {
             EvalError::ExpressionFailed => 13,
             EvalError::InexactNumeric => 14,
             EvalError::DistributedDeadlock => 15,
+            EvalError::OutOfMemory => 16,
+            EvalError::TimestampOutOfRange => 17,
         }
     }
 
@@ -236,6 +245,8 @@ impl EvalError {
             13 => Some(EvalError::ExpressionFailed),
             14 => Some(EvalError::InexactNumeric),
             15 => Some(EvalError::DistributedDeadlock),
+            16 => Some(EvalError::OutOfMemory),
+            17 => Some(EvalError::TimestampOutOfRange),
             _ => None,
         }
     }
@@ -252,6 +263,8 @@ impl EvalError {
             EvalError::DivisionByZero
         } else if lower.contains("cannot carry exactly") {
             EvalError::InexactNumeric
+        } else if lower.contains("timestamp out of range") {
+            EvalError::TimestampOutOfRange
         } else if lower.contains("out of range") || lower.contains("overflow") {
             EvalError::ArithmeticOverflow
         } else {

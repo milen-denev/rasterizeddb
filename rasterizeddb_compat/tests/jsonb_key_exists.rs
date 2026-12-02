@@ -221,12 +221,15 @@ async fn a_cast_over_a_path_compares_as_the_cast_type() {
     );
 }
 
-/// A cast over a value that cannot be read: absent, JSON `null`, or not a
-/// number.
+/// A cast over a value that is not there: absent, or JSON `null`. Both are
+/// SQL NULL, and a fixed-width comparison could not take the empty operand,
+/// so this used to fail the entire statement — one such row killing a query
+/// every other row answered.
 ///
-/// All three make the extract produce nothing. A fixed-width comparison cannot
-/// take a zero-length operand, so this used to fail the entire statement —
-/// one unreadable row killing a query every other row answered.
+/// A value that is there and is not a number is another matter: PostgreSQL
+/// raises its input error (22P02), as this engine does for the same cast in
+/// a select list or under `IS NULL`. It was answered as no match, which the
+/// metamorphic oracle caught as the one form disagreeing with the others.
 ///
 /// The middle case is the one that matters in practice: an optional field
 /// serialised from `None` is present with a JSON `null` value, not absent, and
@@ -241,7 +244,6 @@ async fn a_cast_over_an_unreadable_value_is_false_not_an_error() {
         (1, r#"{"code": "3"}"#),
         (2, r#"{"other": "1"}"#),
         (3, r#"{"code": null}"#),
-        (4, r#"{"code": "not a number"}"#),
     ] {
         pool.execute(sqlx::raw_sql(AssertSqlSafe(format!(
             "INSERT INTO g (id, data) VALUES ({}, '{}')",
@@ -263,7 +265,7 @@ async fn a_cast_over_an_unreadable_value_is_false_not_an_error() {
     assert_eq!(
         ids(&pool, "SELECT id FROM g WHERE (data->>'code')::bigint = 0 ORDER BY id").await,
         Ok(String::new()),
-        "absent, null and non-numeric must not match 0"
+        "absent and null must not match 0"
     );
 
     // A range comparison, which is where a substituted zero would also show.
@@ -276,10 +278,19 @@ async fn a_cast_over_an_unreadable_value_is_false_not_an_error() {
     for (label, sql, expected) in [
         ("absent key", "SELECT id FROM g WHERE (data->>'nope')::bigint = 3 ORDER BY id", ""),
         ("json null", "SELECT id FROM g WHERE (data->>'code')::bigint = 3 AND id = 3 ORDER BY id", ""),
-        ("non-numeric", "SELECT id FROM g WHERE (data->>'code')::bigint = 3 AND id = 4 ORDER BY id", ""),
     ] {
         assert_eq!(ids(&pool, sql).await, Ok(expected.to_string()), "{}", label);
     }
+
+    // Not a number: PostgreSQL's input error, not a silent non-match.
+    pool.execute(sqlx::raw_sql(r#"INSERT INTO g (id, data) VALUES (4, '{"code": "not a number"}')"#))
+        .await
+        .expect("seed 4");
+    let failed = ids(&pool, "SELECT id FROM g WHERE (data->>'code')::bigint = 3 ORDER BY id").await;
+    assert!(
+        failed.as_ref().is_err_and(|e| e.contains("invalid input syntax for type bigint")),
+        "{failed:?}"
+    );
 }
 
 /// The events table as it actually is: one table per domain, holding rows

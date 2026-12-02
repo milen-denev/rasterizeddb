@@ -30,7 +30,9 @@ use crate::core::mvcc::TxId;
 /// The system table owners, grants, memberships and defaults are kept in.
 pub const ACL_TABLE: &str = "__rdb_acl";
 
-const ACL_TABLE_DDL: &str = "CREATE TABLE __rdb_acl (id TEXT PRIMARY KEY, relation TEXT NOT NULL, \
+/// `IF NOT EXISTS`: every node makes it at its first start, and replicated,
+/// a peer's create of it must find this node's in place, not fail.
+const ACL_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_acl (id TEXT PRIMARY KEY, relation TEXT NOT NULL, \
      grantee TEXT NOT NULL, privilege TEXT NOT NULL, grantor TEXT NOT NULL, grantable BOOLEAN NOT NULL)";
 
 pub type Refusal = (&'static str, String);
@@ -883,13 +885,31 @@ fn run(
     if !sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
         cache::wrote(database.id, tx);
     }
+    // A spawned task does not inherit the caller's task-local scopes, so the
+    // ones that keep a write on this node (statement replication's
+    // local-only, certified replication's uncaptured) are taken along.
+    let local_only = crate::replication::Replication::is_local_only();
+    #[cfg(feature = "sharding_raft")]
+    let uncaptured = crate::core::shard::certified::is_uncaptured();
     Box::pin(async move {
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
             Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
-            None => tokio::spawn(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database))
-                .await
-                .map_err(|e| format!("the privilege catalogue statement did not finish: {e}"))?,
+            None => {
+                let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database);
+                #[cfg(feature = "sharding_raft")]
+                let work: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> = if uncaptured {
+                    Box::pin(crate::core::shard::certified::uncaptured(work))
+                } else {
+                    Box::pin(work)
+                };
+                let work: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> = if local_only {
+                    Box::pin(crate::replication::Replication::local_only(work))
+                } else {
+                    Box::pin(work)
+                };
+                tokio::spawn(work).await.map_err(|e| format!("the privilege catalogue statement did not finish: {e}"))?
+            }
         };
         if response.first() == Some(&3) {
             return Err(String::from_utf8_lossy(&response[1..]).to_string());
@@ -971,9 +991,14 @@ pub async fn put(database: &Arc<Database>, row: &AclRow, tx: Option<TxId>) -> Re
     if !database.has_table(ACL_TABLE) {
         run(database, ACL_TABLE_DDL, None).await?;
     }
-    run(database, &format!("DELETE FROM {ACL_TABLE} WHERE id = {}", quote(&id_of(row))), tx).await?;
+    // One statement, an upsert: two nodes that each write the same row (as
+    // every node does for its owners at its first start) converge in any
+    // order their streams apply in. A DELETE and an INSERT apiece could
+    // interleave with a peer's pair and fail on the key.
     let sql = format!(
-        "INSERT INTO {ACL_TABLE} (id, relation, grantee, privilege, grantor, grantable) VALUES ({}, {}, {}, {}, {}, {})",
+        "INSERT INTO {ACL_TABLE} (id, relation, grantee, privilege, grantor, grantable) VALUES ({}, {}, {}, {}, {}, {}) \
+         ON CONFLICT (id) DO UPDATE SET relation = EXCLUDED.relation, grantee = EXCLUDED.grantee, \
+         privilege = EXCLUDED.privilege, grantor = EXCLUDED.grantor, grantable = EXCLUDED.grantable",
         quote(&id_of(row)),
         quote(&row.relation),
         quote(&row.grantee),

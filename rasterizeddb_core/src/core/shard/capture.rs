@@ -43,6 +43,9 @@ pub struct Command {
     pub origin_tx: u64,
     pub database: String,
     pub ops: Vec<Op>,
+    /// Certified replication's snapshot and write set
+    /// (docs/certified-replication.md); `None` in the leader-only group.
+    pub cert: Option<super::certify::Cert>,
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -67,17 +70,47 @@ pub fn database_of_scope(scope: &str) -> Option<u64> {
 
 /// Records `op`, stamped by transaction `tx` of database `database`.
 pub fn record(database: u64, tx: TxId, op: Op) {
-    if is_temp(&op) || super::raft_apply::is_applying(database, tx) {
+    if is_temp(&op)
+        || super::raft_apply::is_applying(database, tx)
+        || super::certified::is_uncaptured()
+        || crate::replication::Replication::is_local_only()
+    {
         return;
     }
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    super::certified::note_first(database, tx);
     BUFFER.entry((database, tx)).or_default().push((seq, op));
+}
+
+/// The transactions of `database` with captured ops not yet committed: each
+/// with the tables it wrote and a copy of its ops (certified replication's
+/// dooming, which runs per applied foreign entry).
+pub fn open_transactions(database: u64) -> Vec<(TxId, Vec<String>, Vec<Op>)> {
+    BUFFER
+        .iter()
+        .filter(|e| e.key().0 == database)
+        .map(|e| {
+            let ops: Vec<Op> = e.value().iter().map(|(_, op)| op.clone()).collect();
+            let mut tables: Vec<String> = ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } => Some(table.clone()),
+                    Op::Ddl { .. } => None,
+                })
+                .collect();
+            tables.sort();
+            tables.dedup();
+            (e.key().1, tables, ops)
+        })
+        .collect()
 }
 
 fn is_temp(op: &Op) -> bool {
     let t = match op {
         Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } => table,
-        Op::Ddl { .. } => return false,
+        // Each replica's own bookkeeping table, made where it is first
+        // needed: replicated, it would arrive where it already exists.
+        Op::Ddl { sql } => return sql.contains("__rdb_shard_applied"),
     };
     t.starts_with("__cte_tmp_")
         || t.starts_with("__rdb_tmp_")
@@ -102,9 +135,16 @@ pub fn take_family(database: u64, members: &[(TxId, bool)]) -> Vec<Op> {
     all.into_iter().map(|(_, op)| op).collect()
 }
 
+/// Drops what `tx` captured, keeping its snapshot note: a local-only write
+/// inside a transaction that may write replicated rows later.
+pub fn drop_ops(database: u64, tx: TxId) {
+    BUFFER.remove(&(database, tx));
+}
+
 /// Drops an aborted transaction's ops.
 pub fn discard(database: u64, tx: TxId) {
     BUFFER.remove(&(database, tx));
+    super::certified::forget(database, tx);
 }
 
 // ------------------------------------------------------------------ codec
@@ -131,10 +171,11 @@ fn put_image(b: &mut Vec<u8>, img: &Image) {
     }
 }
 
-/// The command's bytes: `version 1 ‖ origin_node ‖ origin_tx ‖ database ‖
-/// n ‖ n × (tag ‖ table ‖ images)`.
+/// The command's bytes: `version ‖ origin_node ‖ origin_tx ‖ database ‖
+/// n ‖ n × (tag ‖ table ‖ images)`, then for version 2 the certification.
+/// Version 1 (no certification) is what the leader-only group writes.
 pub fn encode(c: &Command) -> Vec<u8> {
-    let mut b = vec![1u8];
+    let mut b = vec![if c.cert.is_some() { 2u8 } else { 1u8 }];
     put_u64(&mut b, c.origin_node);
     put_u64(&mut b, c.origin_tx);
     put_bytes(&mut b, c.database.as_bytes());
@@ -162,6 +203,9 @@ pub fn encode(c: &Command) -> Vec<u8> {
                 put_bytes(&mut b, sql.as_bytes());
             }
         }
+    }
+    if let Some(cert) = &c.cert {
+        cert.encode(&mut b);
     }
     b
 }
@@ -206,7 +250,8 @@ impl<'a> R<'a> {
 
 pub fn decode(bytes: &[u8]) -> Result<Command, String> {
     let mut r = R { b: bytes, at: 0 };
-    if r.u8()? != 1 {
+    let version = r.u8()?;
+    if version != 1 && version != 2 {
         return Err("a raft command of a version this build does not know".to_string());
     }
     let origin_node = r.u64()?;
@@ -223,10 +268,18 @@ pub fn decode(bytes: &[u8]) -> Result<Command, String> {
             t => return Err(format!("a raft command op of tag {t}")),
         });
     }
+    let cert = if version == 2 {
+        let mut at = r.at;
+        let c = super::certify::Cert::decode(bytes, &mut at)?;
+        r.at = at;
+        Some(c)
+    } else {
+        None
+    };
     if r.at != bytes.len() {
         return Err("a raft command has trailing bytes".to_string());
     }
-    Ok(Command { origin_node, origin_tx, database, ops })
+    Ok(Command { origin_node, origin_tx, database, ops, cert })
 }
 
 /// Whether `sql` changes the schema (it travels as an [`Op::Ddl`]).

@@ -103,24 +103,44 @@ struct Retained {
     payload: Vec<u8>,
 }
 
-struct Shared {
-    broker: Arc<Broker>,
+/// One database's MQTT: its broker, its retained messages and its client
+/// ids. Two databases' clients with the same id are two sessions.
+struct Tenant {
     database: rclite::Arc<Database>,
-    config: MqttConfig,
-    main: tokio::runtime::Handle,
+    broker: Arc<Broker>,
     retained: Mutex<BTreeMap<String, Retained>>,
     /// The live connection of each client id, told to go when another takes
     /// the id over.
     live: Mutex<HashMap<String, (u64, crate::core::broker::sub::Outbox)>>,
+}
+
+impl Tenant {
+    fn open(database: rclite::Arc<Database>) -> Result<Tenant, BrokerError> {
+        let broker = database.broker.get()?;
+        let retained_topic =
+            broker.create_topic(RETAINED, TopicConfig { partitions: 1, retention_ms: -1, ..TopicConfig::default() }, true)?;
+        let retained = load_retained(&retained_topic);
+        Ok(Tenant { database, broker, retained: Mutex::new(retained), live: Mutex::new(HashMap::new()) })
+    }
+}
+
+struct Shared {
+    served: listen::Served,
+    /// The default database's, held for the server's life.
+    default: Arc<Tenant>,
+    /// Every other database's, while a connection uses it.
+    tenants: listen::PerDatabase<Tenant>,
+    config: MqttConfig,
+    main: tokio::runtime::Handle,
     next_conn: std::sync::atomic::AtomicU64,
 }
 
-pub async fn serve(listeners: Listeners, database: rclite::Arc<Database>, config: MqttConfig) -> io::Result<()> {
-    let broker = database.broker.get().map_err(|e| io::Error::other(e.to_string()))?;
-    let retained_topic = broker
-        .create_topic(RETAINED, TopicConfig { partitions: 1, retention_ms: -1, ..TopicConfig::default() }, true)
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    let retained = load_retained(&retained_topic);
+/// Serves MQTT until a listener fails. A user name `role@database` works on
+/// that database's broker; a plain `role` on the default database's.
+pub async fn serve(listeners: Listeners, served: impl Into<listen::Served>, config: MqttConfig) -> io::Result<()> {
+    let served = served.into();
+    let default = Tenant::open(served.default.clone()).map_err(|e| io::Error::other(e.to_string()))?;
+    let retained_len = default.retained.lock().len();
     log::info!(
         "broker: MQTT 3.1.1/5.0 on {}:{} ({}, {} retained messages)",
         config.addr,
@@ -129,15 +149,14 @@ pub async fn serve(listeners: Listeners, database: rclite::Arc<Database>, config
             MqttAuth::Trust => "no authentication",
             MqttAuth::Roles => "database roles",
         },
-        retained.len()
+        retained_len
     );
     let shared = Arc::new(Shared {
-        broker,
-        database,
+        served,
+        default: Arc::new(default),
+        tenants: listen::PerDatabase::default(),
         config,
         main: tokio::runtime::Handle::current(),
-        retained: Mutex::new(retained),
-        live: Mutex::new(HashMap::new()),
         next_conn: std::sync::atomic::AtomicU64::new(1),
     });
     let threads = listen::default_threads(shared.config.threads);
@@ -434,6 +453,10 @@ struct Consumer {
 
 struct Conn {
     shared: Arc<Shared>,
+    /// The database the connection works on: the default one's until its
+    /// CONNECT names another.
+    t: Arc<Tenant>,
+    _session: Option<crate::core::database::catalog::SessionGuard>,
     id: u64,
     version: u8,
     client: String,
@@ -469,6 +492,8 @@ impl Conn {
         let (push_tx, push_rx) = crate::core::broker::sub::outbox();
         let id = shared.next_conn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Conn {
+            t: shared.default.clone(),
+            _session: None,
             shared,
             id,
             version: 4,
@@ -579,7 +604,7 @@ impl Conn {
             return Err(End::Protocol("the first packet must be CONNECT"));
         }
         if self.connected && matches!(kind, PUBLISH | SUBSCRIBE) {
-            if let Err(e) = self.access.refresh(&self.shared.database, &self.shared.main).await {
+            if let Err(e) = self.access.refresh(&self.t.database, &self.shared.main).await {
                 log::warn!("mqtt: closing {}'s connection: {}", self.client, e.message);
                 self.disconnect(out, 0x87, "not authorized");
                 return Err(End::Protocol("the privilege catalogue could not be read"));
@@ -724,8 +749,27 @@ impl Conn {
                 refuse(out, 4, 0x86, self.version);
                 return Err(End::Protocol("no user name or password"));
             };
-            match listen::login(&self.shared.database, &self.shared.main, &u, &p, "mqtt").await {
-                Ok(superuser) => self.access = Access::new(&u, superuser),
+            match listen::login(&self.shared.served, &self.shared.main, &u, &p, "mqtt", None).await {
+                Ok(login) => {
+                    if !rclite::Arc::ptr_eq(&login.database, &self.t.database) {
+                        let database = login.database.clone();
+                        let shared = &self.shared;
+                        match shared.tenants.get_or_make(
+                            &database.name,
+                            |t| rclite::Arc::ptr_eq(&t.database, &database),
+                            || Tenant::open(database.clone()),
+                        ) {
+                            Ok(t) => self.t = t,
+                            Err(e) => {
+                                log::warn!("mqtt: could not open {}'s broker: {e}", database.name);
+                                refuse(out, 3, 0x88, self.version);
+                                return Err(End::Protocol("could not open the session"));
+                            }
+                        }
+                    }
+                    self._session = login.session;
+                    self.access = Access::new(&login.role, login.superuser);
+                }
                 Err(e) => {
                     let (v3, v5) = if matches!(e, listen::LoginError::Denied) { (4, 0x86) } else { (5, 0x87) };
                     refuse(out, v3, v5, self.version);
@@ -735,7 +779,7 @@ impl Conn {
         } else {
             self.access = Access::unrestricted("");
         }
-        if self.access.refresh(&self.shared.database, &self.shared.main).await.is_err() {
+        if self.access.refresh(&self.t.database, &self.shared.main).await.is_err() {
             refuse(out, 5, 0x87, self.version);
             return Err(End::Protocol("the privilege catalogue could not be read"));
         }
@@ -764,12 +808,12 @@ impl Conn {
         self.persistent = if self.version == 5 { session_expiry > 0 } else { !clean };
         // Session takeover: the earlier connection with this id goes.
         {
-            let mut live = self.shared.live.lock();
+            let mut live = self.t.live.lock();
             if let Some((_, tx)) = live.insert(client.clone(), (self.id, self.push_tx.clone())) {
                 let _ = tx.send(Vec::new());
             }
         }
-        let broker = self.shared.broker.clone();
+        let broker = self.t.broker.clone();
         let existed = broker.queue(&queue).is_ok();
         let owned = self.access.has_owner(Kind::Topic, &queue);
         let mut dropped = false;
@@ -795,9 +839,9 @@ impl Conn {
         // A persistent session is its role's; a clean one is gone with its
         // connection and leaves no rows (one per connection otherwise).
         if created && self.persistent {
-            acl::created(&self.shared.database, &self.shared.main, Kind::Topic, &queue, self.access.user()).await;
+            acl::created(&self.t.database, &self.shared.main, Kind::Topic, &queue, self.access.user()).await;
         } else if dropped && owned {
-            acl::removed(&self.shared.database, &self.shared.main, Kind::Topic, &queue).await;
+            acl::removed(&self.t.database, &self.shared.main, Kind::Topic, &queue).await;
         }
         let session_present = existed && !clean;
         if session_present {
@@ -837,7 +881,7 @@ impl Conn {
         if self.consumers.values().any(|c| c.queue == queue) {
             return Ok(());
         }
-        let (_, sub) = self.shared.broker.queue(queue)?;
+        let (_, sub) = self.t.broker.queue(queue)?;
         let handle = self.next_handle;
         self.next_handle += 1;
         let (member, _) = sub.join_with(handle, self.receive_max as u32, wire::SUB_DELIVERY_COUNTS, self.push_tx.clone(), &self.shared.main)?;
@@ -914,7 +958,7 @@ impl Conn {
     /// Stores a message for every session it matches, and the retained copy.
     /// Returns the partitions a QoS 1/2 acknowledgement waits on.
     fn store(&self, topic: &str, qos: u8, retain: bool, props: &[u8], payload: &[u8], expiry: Option<u32>) -> Vec<(Arc<Partition>, u64)> {
-        let broker = &self.shared.broker;
+        let broker = &self.t.broker;
         let mut headers: Vec<(&[u8], &[u8])> = vec![(HDR_QOS, std::slice::from_ref(&qos))];
         if !props.is_empty() {
             headers.push((HDR_PROPS, props));
@@ -934,7 +978,7 @@ impl Conn {
                     targets.push((p, a.next_offset));
                 }
             }
-            let mut map = self.shared.retained.lock();
+            let mut map = self.t.retained.lock();
             if payload.is_empty() {
                 map.remove(topic);
             } else {
@@ -965,7 +1009,7 @@ impl Conn {
         if self.version == 5 {
             r.props().map_err(m)?;
         }
-        let broker = self.shared.broker.clone();
+        let broker = self.t.broker.clone();
         let queue = queue_name(&self.client);
         let mut codes = Vec::new();
         let mut retained_out = Vec::new();
@@ -1010,7 +1054,7 @@ impl Conn {
                     // Retained messages: on every subscribe (0), on a new one
                     // (1), never (2).
                     if retain_handling == 0 || retain_handling == 1 && fresh {
-                        for (t, msg) in self.shared.retained.lock().iter() {
+                        for (t, msg) in self.t.retained.lock().iter() {
                             if filter_matches(&filter, t) {
                                 retained_out.push((t.clone(), msg.clone(), qos));
                             }
@@ -1055,7 +1099,7 @@ impl Conn {
         if self.version == 5 {
             r.props().map_err(m)?;
         }
-        let broker = self.shared.broker.clone();
+        let broker = self.t.broker.clone();
         let queue = queue_name(&self.client);
         let mut codes = Vec::new();
         while !r.b.is_empty() {
@@ -1248,7 +1292,7 @@ impl Conn {
             c.sub.leave(c.member);
         }
         {
-            let mut live = self.shared.live.lock();
+            let mut live = self.t.live.lock();
             if live.get(&self.client).is_some_and(|(id, _)| *id == self.id) {
                 live.remove(&self.client);
             }
@@ -1261,7 +1305,7 @@ impl Conn {
             }
         }
         if self.connected && !self.persistent {
-            let broker = &self.shared.broker;
+            let broker = &self.t.broker;
             let queue = queue_name(&self.client);
             // Its bindings go with the queue's topic.
             let _ = broker.delete_topic(&queue, true);

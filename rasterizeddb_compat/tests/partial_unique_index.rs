@@ -541,15 +541,26 @@ async fn concurrent_undeletes_restore_one_copy_per_key() {
     .await
     .expect("the clients did not finish in 120 s");
 
-    let rows = sqlx::query("SELECT email FROM users WHERE deleted_at IS NULL")
+    let rows = sqlx::query("SELECT id, email FROM users WHERE deleted_at IS NULL")
         .fetch_all(&setup)
         .await
         .expect("live rows");
-    let mut live: Vec<String> = rows.iter().map(|r| r.get::<String, _>(0)).collect();
+    let pairs: Vec<(i32, String)> = rows.iter().map(|r| (r.get::<i32, _>(0), r.get::<String, _>(1))).collect();
+    let mut live: Vec<String> = pairs.iter().map(|(_, e)| e.clone()).collect();
     let total = live.len();
     live.sort();
     live.dedup();
-    assert_eq!(total, live.len(), "the partial unique index did not hold: {total} live rows for {} emails", live.len());
+    // Which rows share an email tells a forked row (one id twice) from two
+    // copies undeleted side by side (two ids).
+    let mut shared: Vec<&(i32, String)> =
+        pairs.iter().filter(|(_, e)| pairs.iter().filter(|(_, o)| o == e).count() > 1).collect();
+    shared.sort();
+    assert_eq!(
+        total,
+        live.len(),
+        "the partial unique index did not hold: {total} live rows for {} emails; sharing: {shared:?}",
+        live.len()
+    );
     // Every email was tried, so each has exactly one copy back, and the
     // replies agree with the table.
     assert_eq!(total, KEYS);

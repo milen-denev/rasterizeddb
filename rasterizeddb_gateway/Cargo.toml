@@ -17,7 +17,7 @@ path = "src/main.rs"
 # no crate to the build. No rasterizeddb_core: no engine, parser or
 # catalogue (sharding-plan.md §4.9 G1).
 [dependencies]
-rastcp = { path = "../rastcp", version = "1.0.2" }
+rastcp = { path = "../rastcp", version = "1.0.3" }
 rasterizeddb_router = { path = "../rasterizeddb_router", version = "1.0.0" }
 tokio = { version = "1.54", features = ["rt", "net", "io-util", "time", "sync", "macros", "signal"] }
 rustls = { version = "0.23" }
@@ -28,6 +28,10 @@ sha2 = "0.11"
 socket2 = { version = "0.6", features = ["all"] }
 log = "0.4"
 env_logger = "0.11"
+# A fast hasher for the maps keyed by the gateway's own small integers
+# (shard ids, session ids), looked up several times a statement; maps keyed
+# by what a client sends keep the standard, flood-resistant one.
+foldhash = "0.2"
 # The links to the shards, compressed when `shard_compression` says so.
 zstd = { version = "0.14", optional = true }
 # The configuration API's local store (an embedded RasterizedDB, low-memory)
@@ -35,6 +39,15 @@ zstd = { version = "0.14", optional = true }
 rasterizeddb_embedded = { path = "../rasterizeddb_embedded", optional = true }
 rasterizeddb_client = { path = "../rasterizeddb_client", optional = true, default-features = false }
 serde_json = { version = "1", optional = true }
+
+[dev-dependencies]
+# Test certificates (a CA and what it signs) for the forwards' TLS: rastcp's
+# own dependency, so nothing new in the build.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+
+# The configuration store's password off unix (`api::store_password`).
+[target.'cfg(not(unix))'.dependencies]
+getrandom = "0.3"
 
 [features]
 default = ["tls", "native", "fanout", "shard_compression", "config_api"]
@@ -49,6 +62,10 @@ shard_compression = ["dep:zstd"]
 tls = ["dep:tokio-rustls"]
 # The native (rastcp) front end, routed by the request's `route=` option.
 native = []
+# The per-database IP firewall (firewall.rs): allow or deny lists of client
+# addresses per database, kept in the configuration store and managed
+# through `/v1/firewall`. The enterprise gateway turns it on.
+firewall = ["config_api"]
 # Tier-1 fan-out merges (B1b): concatenation, COUNT sums, top-N by the
 # shards' sort keys. Without it every statement without a key is refused.
 fanout = []

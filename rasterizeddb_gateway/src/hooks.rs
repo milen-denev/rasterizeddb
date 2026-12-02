@@ -28,6 +28,86 @@ pub enum Pin {
     Shard(u32),
     /// Refused at login with this message (`28000`).
     Refuse(String),
+    /// Held while the operator edits it (a move, maintenance): a login
+    /// waits (`route_pause_wait_secs`) for it to open again, on this shard
+    /// or another. Only this route's logins wait.
+    Paused(u32),
+}
+
+/// One route's live handle, which every session it pinned keeps: an edit
+/// of that route moves its version, and only its own sessions see it. They
+/// close (`57P01`) once idle, so a session's transaction always ends where
+/// it began; nothing any other session does reads it.
+pub struct RouteWatch {
+    version: tokio::sync::watch::Sender<u64>,
+    sessions: std::sync::atomic::AtomicUsize,
+    in_transaction: std::sync::atomic::AtomicUsize,
+    /// Shard sessions of this route kept idle in a gateway pool: they hold
+    /// the database open on its shard until the pool closes them.
+    pooled: std::sync::atomic::AtomicUsize,
+}
+
+impl RouteWatch {
+    pub fn new() -> Arc<RouteWatch> {
+        Arc::new(RouteWatch {
+            version: tokio::sync::watch::Sender::new(0),
+            sessions: Default::default(),
+            in_transaction: Default::default(),
+            pooled: Default::default(),
+        })
+    }
+
+    /// The route was edited: its sessions drain.
+    pub fn bump(&self) {
+        self.version.send_modify(|v| *v += 1);
+    }
+
+    pub fn version(&self) -> u64 {
+        *self.version.borrow()
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.version.subscribe()
+    }
+
+    /// Sessions open under this route, and those of them inside a
+    /// transaction (what an edit waits for before it moves the data).
+    pub fn sessions(&self) -> usize {
+        self.sessions.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn in_transaction(&self) -> usize {
+        self.in_transaction.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Pooled shard sessions of this route not closed yet.
+    pub fn pooled(&self) -> usize {
+        self.pooled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn pool(&self, kept: bool) {
+        if kept {
+            self.pooled.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        } else {
+            self.pooled.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn opened(&self) {
+        self.sessions.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    pub(crate) fn closed(&self) {
+        self.sessions.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    pub(crate) fn transaction(&self, open: bool) {
+        if open {
+            self.in_transaction.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        } else {
+            self.in_transaction.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
 }
 
 /// Per-user shards (module docs). Called once per login, after the
@@ -38,6 +118,11 @@ pub trait UserRouting: Send + Sync {
     /// role's next login.
     fn epoch(&self) -> u64 {
         0
+    }
+    /// The handle of the route [`UserRouting::pin`] answers from, which the
+    /// session keeps (`None`: nothing to watch, as for an unmapped login).
+    fn watch(&self, _database: &str, _role: &str) -> Option<Arc<RouteWatch>> {
+        None
     }
 }
 
@@ -92,6 +177,12 @@ pub trait Observer: Send + Sync {
     fn session_opened(&self, _client: &ClientInfo) {}
     fn statement(&self, client: &ClientInfo, stats: &StatementStats);
     fn session_closed(&self, _client: &ClientInfo) {}
+    /// Shard bytes of `database` that belong to no statement the observer
+    /// was told of: a PostgreSQL session's COPY data and its close, the
+    /// native front end's requests (each a statement), and the gateway's
+    /// own calls (`database` = [`GATEWAY_TRAFFIC`]) when an observer asks
+    /// for those ([`crate::meter::take_unmetered`]).
+    fn shard_traffic(&self, _database: &str, _traffic: &crate::meter::Traffic) {}
     /// A statement the observer answers itself (`SHOW CLIENT STATS`), asked
     /// by `client`; `None` for every other.
     fn answer<'a>(&'a self, _client: &'a ClientInfo, _sql: &'a str) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send + 'a>>> {
@@ -100,6 +191,36 @@ pub trait Observer: Send + Sync {
     /// Lines appended to the metrics endpoint (Prometheus text).
     fn metrics(&self) -> String {
         String::new()
+    }
+}
+
+/// The database a traffic ledger books the gateway's own shard calls under
+/// (Hello, map fetches, the configuration API's statements): never a real
+/// database's name, which cannot hold parentheses unquoted.
+pub const GATEWAY_TRAFFIC: &str = "(gateway)";
+
+/// Several observers as one: each is told everything; the first that
+/// answers a statement answers it; metrics are concatenated.
+pub struct Observers(pub Vec<Arc<dyn Observer>>);
+
+impl Observer for Observers {
+    fn session_opened(&self, client: &ClientInfo) {
+        self.0.iter().for_each(|o| o.session_opened(client));
+    }
+    fn statement(&self, client: &ClientInfo, stats: &StatementStats) {
+        self.0.iter().for_each(|o| o.statement(client, stats));
+    }
+    fn session_closed(&self, client: &ClientInfo) {
+        self.0.iter().for_each(|o| o.session_closed(client));
+    }
+    fn shard_traffic(&self, database: &str, traffic: &crate::meter::Traffic) {
+        self.0.iter().for_each(|o| o.shard_traffic(database, traffic));
+    }
+    fn answer<'a>(&'a self, client: &'a ClientInfo, sql: &'a str) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send + 'a>>> {
+        self.0.iter().find_map(|o| o.answer(client, sql))
+    }
+    fn metrics(&self) -> String {
+        self.0.iter().map(|o| o.metrics()).collect()
     }
 }
 
@@ -115,6 +236,12 @@ pub struct Hooks {
     /// Paths of the configuration API a hook crate serves.
     #[cfg(feature = "config_api")]
     pub api: Option<Arc<dyn crate::api::ApiExtension>>,
+    /// Per-shard link compression, which a hook crate may set at run time
+    /// (the enterprise API's `/v1/shards/{id}/compression`).
+    pub link_compression: Arc<crate::state::LinkCompression>,
+    /// Per-database fair use (limits.rs): the gateway sets its configured
+    /// defaults at start, a hook crate each database's own values.
+    pub limits: Arc<crate::limits::Limits>,
 }
 
 impl Default for Hooks {
@@ -125,6 +252,8 @@ impl Default for Hooks {
             observer: None,
             #[cfg(feature = "config_api")]
             api: None,
+            link_compression: Arc::default(),
+            limits: Arc::new(crate::limits::Limits::new(crate::limits::Defaults { max_sessions: 0, max_in_flight: 0, wait_ms: 5_000 })),
         }
     }
 }

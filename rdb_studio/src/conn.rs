@@ -319,11 +319,15 @@ async fn connect_native(profile: Connection) -> Result<Session, String> {
                 }
             }
         }
-        Err(rasterizeddb_client::Error::Unsupported(_)) => {
+        // The client reads any refusal of the simple-query form as a server
+        // that predates it, but a current server or gateway refuses it too
+        // when it cannot answer (its shard down, the statement not allowed):
+        // what it said decides which, so it is shown.
+        Err(rasterizeddb_client::Error::Unsupported(message)) => {
             return Err(format!(
-                "the server at {} is too old for the console over the native protocol: it does not \
-                 answer the simple-query form. Set Protocol to PostgreSQL wire (and the port to its \
-                 --pg-port), or upgrade the server",
+                "the server at {} refused the console's first statement over the native protocol: \
+                 {message}. If it is older than the simple-query form, set Protocol to PostgreSQL \
+                 wire (and the port to its --pg-port), or upgrade it",
                 address
             ));
         }
@@ -1105,7 +1109,11 @@ pub async fn detect_flavor(session: &Session) -> Flavor {
     // an unknown server that speaks this protocol is far more likely to be
     // RasterizedDB — which is what this console is for — and the connection
     // screen lets the choice be overridden either way.
-    if version.contains("postgresql") {
+    // RasterizedDB's `version()` has PostgreSQL's form, for the drivers
+    // that read a version out of it, and names itself in it.
+    if version.contains("rasterizeddb") {
+        Flavor::Rasterized
+    } else if version.contains("postgresql") {
         Flavor::Postgres
     } else {
         Flavor::Rasterized

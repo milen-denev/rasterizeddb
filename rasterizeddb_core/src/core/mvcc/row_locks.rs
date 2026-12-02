@@ -317,6 +317,70 @@ impl Drop for WaitingGuard<'_> {
 /// How long a lock wait lasts before it is checked for a deadlock.
 pub const DEADLOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// A row, key or conflict wait that has lasted [`DEADLOCK_TIMEOUT`] is logged
+/// once (WARN), with its holders and whether each is itself waiting for a
+/// lock or is running / idle in its transaction, and again when it ends.
+/// PostgreSQL's `log_lock_waits`, minus the statement text (no session
+/// registry holds it). n8n's pools stalled for 60 s on .7 (2026-12-02) with
+/// nothing in the log to say who held what. A wait under a second logs
+/// nothing, so the cost is one clock read per poll.
+pub struct WaitLog<'a> {
+    locks: &'a RowLocks,
+    waiter: TxId,
+    table: &'a str,
+    kind: &'static str,
+    started: std::time::Instant,
+    logged: bool,
+}
+
+impl<'a> WaitLog<'a> {
+    pub fn new(locks: &'a RowLocks, waiter: TxId, table: &'a str, kind: &'static str) -> Self {
+        WaitLog { locks, waiter, table, kind, started: std::time::Instant::now(), logged: false }
+    }
+
+    /// Called on each poll; logs once the wait has lasted a second.
+    /// `blockers` is asked only then.
+    pub fn check(&mut self, blockers: impl FnOnce() -> SmallVec<[TxId; 4]>) {
+        if self.logged || self.started.elapsed() < DEADLOCK_TIMEOUT {
+            return;
+        }
+        self.logged = true;
+        let holders: Vec<String> = blockers()
+            .iter()
+            .map(|b| {
+                let on = self.locks.waiting_on(*b);
+                if on.is_empty() {
+                    format!("{b} (not waiting for a lock: running, or idle in its transaction)")
+                } else {
+                    format!("{b} (itself waiting for {:?})", on.as_slice())
+                }
+            })
+            .collect();
+        log::warn!(
+            "lock wait: transaction {} has waited {} ms for a {} on \"{}\", held by {}",
+            self.waiter,
+            self.started.elapsed().as_millis(),
+            self.kind,
+            self.table,
+            if holders.is_empty() { "nobody it can name".to_string() } else { holders.join(", ") }
+        );
+    }
+}
+
+impl Drop for WaitLog<'_> {
+    fn drop(&mut self) {
+        if self.logged {
+            log::warn!(
+                "lock wait: transaction {} stopped waiting for a {} on \"{}\" after {} ms",
+                self.waiter,
+                self.kind,
+                self.table,
+                self.started.elapsed().as_millis()
+            );
+        }
+    }
+}
+
 impl RowLocks {
     /// Locks whose holders are resolved through `transactions`, so a
     /// savepoint's locks belong to its transaction.

@@ -575,7 +575,13 @@ pub async fn flush(database: &Arc<Database>) {
             "UPDATE {SEQUENCE_TABLE} SET last_value = {target}, is_called = TRUE WHERE name = {}",
             crate::auth::quote(&name)
         );
-        match run(database, &sql, None).await {
+        // Each node's own reservation under certified replication: not
+        // replicated (a sequence's row would be every writer's hot spot).
+        #[cfg(feature = "sharding_raft")]
+        let written = crate::core::shard::certified::uncaptured(run(database, &sql, None)).await;
+        #[cfg(not(feature = "sharding_raft"))]
+        let written = run(database, &sql, None).await;
+        match written {
             Ok(_) => {
                 if let Some(s) = sequence::explicit(database.id, &name) {
                     let reached = if s.increment > 0 {

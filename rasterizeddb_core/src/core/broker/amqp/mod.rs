@@ -105,14 +105,20 @@ pub async fn bind(config: &AmqpConfig) -> io::Result<Listeners> {
 }
 
 struct Shared {
+    /// The default database's broker, which a connection works on until it
+    /// opens a virtual host (or logs in as `role@database`) naming another.
     broker: Arc<Broker>,
-    database: rclite::Arc<Database>,
+    served: listen::Served,
     config: AmqpConfig,
     main: tokio::runtime::Handle,
 }
 
-pub async fn serve(listeners: Listeners, database: rclite::Arc<Database>, config: AmqpConfig) -> io::Result<()> {
-    let broker = database.broker.get().map_err(|e| io::Error::other(e.to_string()))?;
+/// Serves AMQP until a listener fails. A connection's database is the one
+/// its `connection.open` virtual host names (`/` or empty: the default
+/// database), or the one its login names as `role@database`.
+pub async fn serve(listeners: Listeners, served: impl Into<listen::Served>, config: AmqpConfig) -> io::Result<()> {
+    let served = served.into();
+    let broker = served.default.broker.get().map_err(|e| io::Error::other(e.to_string()))?;
     log::info!(
         "broker: AMQP 0-9-1 on {}:{} ({})",
         config.addr,
@@ -122,7 +128,7 @@ pub async fn serve(listeners: Listeners, database: rclite::Arc<Database>, config
             AmqpAuth::Roles => "database roles",
         }
     );
-    let shared = Arc::new(Shared { broker, database, config, main: tokio::runtime::Handle::current() });
+    let shared = Arc::new(Shared { broker, served, config, main: tokio::runtime::Handle::current() });
     let threads = listen::default_threads(shared.config.threads);
     listen::serve_per_core(listeners, "amqp", threads, move |socket, peer| {
         let shared = shared.clone();
@@ -212,6 +218,15 @@ struct Parked {
 
 struct Conn {
     shared: Arc<Shared>,
+    /// The database the connection works on, and its broker: the default
+    /// one's until `connection.open` picks another.
+    database: rclite::Arc<Database>,
+    broker: Arc<Broker>,
+    _session: Option<crate::core::database::catalog::SessionGuard>,
+    /// The credentials of `connection.start-ok`, checked at
+    /// `connection.open`, once the virtual host says which database's roles
+    /// they are.
+    creds: Option<(String, String)>,
     stage: Stage,
     /// Who the connection is and what it may use (`acl`).
     access: Access,
@@ -244,6 +259,10 @@ impl Conn {
         let (push_tx, push_rx) = crate::core::broker::sub::outbox();
         let frame_max = shared.config.frame_max as usize;
         Conn {
+            database: shared.served.default.clone(),
+            broker: shared.broker.clone(),
+            _session: None,
+            creds: None,
             shared,
             stage: Stage::Start,
             access: Access::new("", false),
@@ -423,7 +442,7 @@ impl Conn {
             c.sub.leave_keeping_inflight(c.member);
             self.retired.insert(handle, c.sub.clone());
             if self.auto_delete.contains(&c.queue) && c.sub.member_count() == 0 {
-                if self.shared.broker.delete_topic(&c.queue, true).unwrap_or(false) {
+                if self.broker.delete_topic(&c.queue, true).unwrap_or(false) {
                     self.acl_effects.push((Kind::Topic, c.queue.clone(), false));
                 }
                 self.auto_delete.retain(|q| *q != c.queue);
@@ -437,13 +456,13 @@ impl Conn {
             self.drop_channel_state(ch);
         }
         for q in std::mem::take(&mut self.exclusive) {
-            let _ = self.shared.broker.delete_topic(&q, true);
+            let _ = self.broker.delete_topic(&q, true);
         }
         // The connection is going: what its last frames deleted is not
         // waited for.
         for (kind, name, created) in std::mem::take(&mut self.acl_effects) {
             if !created {
-                acl::removed_detached(&self.shared.database, &self.shared.main, kind, &name);
+                acl::removed_detached(&self.database, &self.shared.main, kind, &name);
             }
         }
     }
@@ -453,9 +472,9 @@ impl Conn {
     async fn flush_acl(&mut self) {
         for (kind, name, created) in std::mem::take(&mut self.acl_effects) {
             if created {
-                acl::created(&self.shared.database, &self.shared.main, kind, &name, self.access.user()).await;
+                acl::created(&self.database, &self.shared.main, kind, &name, self.access.user()).await;
             } else {
-                acl::removed(&self.shared.database, &self.shared.main, kind, &name).await;
+                acl::removed(&self.database, &self.shared.main, kind, &name).await;
             }
         }
     }
@@ -510,7 +529,7 @@ impl Conn {
                         return Ok(());
                     }
                 }
-                if let Err(e) = self.access.refresh(&self.shared.database, &self.shared.main).await {
+                if let Err(e) = self.access.refresh(&self.database, &self.shared.main).await {
                     self.connection_close(out, ACCESS_REFUSED, &format!("ACCESS_REFUSED - {}", e.message), class, method);
                     return Err(());
                 }
@@ -613,21 +632,13 @@ impl Conn {
                 match &self.shared.config.auth {
                     AmqpAuth::Trust => self.access = Access::unrestricted(""),
                     AmqpAuth::Roles => {
-                        let Some((user, pass)) = creds else {
+                        let Some(creds) = creds else {
                             self.connection_close(out, ACCESS_REFUSED, "unsupported mechanism or malformed credentials", 10, 11);
                             return Err(());
                         };
-                        match listen::login(&self.shared.database, &self.shared.main, &user, &pass, "amqp").await {
-                            Ok(su) => self.access = Access::new(&user, su),
-                            Err(listen::LoginError::Denied) => {
-                                self.connection_close(out, ACCESS_REFUSED, "ACCESS_REFUSED - login refused", 10, 11);
-                                return Err(());
-                            }
-                            Err(listen::LoginError::NotAdmitted(e)) => {
-                                self.connection_close(out, ACCESS_REFUSED, &e, 10, 11);
-                                return Err(());
-                            }
-                        }
+                        // Checked at connection.open: roles are per
+                        // database, and the virtual host names it.
+                        self.creds = Some(creds);
                     }
                 }
                 let frame_max = self.shared.config.frame_max;
@@ -652,6 +663,38 @@ impl Conn {
                 Ok(())
             }
             (10, 40) if self.stage == Stage::Open => {
+                let vhost = r.shortstr().map(|v| v.to_string()).unwrap_or_default();
+                if let Some((user, pass)) = self.creds.take() {
+                    // "/" (RabbitMQ's default) or nothing: the default
+                    // database, unless the login names one.
+                    let explicit = (!vhost.is_empty() && vhost != "/").then_some(vhost.as_str());
+                    match listen::login(&self.shared.served, &self.shared.main, &user, &pass, "amqp", explicit).await {
+                        Ok(login) => {
+                            if !rclite::Arc::ptr_eq(&login.database, &self.database) {
+                                match login.database.broker.get() {
+                                    Ok(broker) => self.broker = broker,
+                                    Err(e) => {
+                                        self.connection_close(out, INTERNAL_ERROR, &format!("INTERNAL_ERROR - {}", e.message), 10, 40);
+                                        return Err(());
+                                    }
+                                }
+                                self.database = login.database.clone();
+                            }
+                            self._session = login.session;
+                            self.access = Access::new(&login.role, login.superuser);
+                        }
+                        // An unknown virtual host is refused as a wrong
+                        // password is: which databases exist is not told.
+                        Err(listen::LoginError::Denied) => {
+                            self.connection_close(out, ACCESS_REFUSED, "ACCESS_REFUSED - login refused", 10, 40);
+                            return Err(());
+                        }
+                        Err(listen::LoginError::NotAdmitted(e)) => {
+                            self.connection_close(out, ACCESS_REFUSED, &e, 10, 40);
+                            return Err(());
+                        }
+                    }
+                }
                 codec::method(out, 0, 10, 41, |w| w.shortstr(""));
                 self.stage = Stage::Running;
                 Ok(())
@@ -681,7 +724,7 @@ impl Conn {
     fn channel_method(&mut self, ch: u16, class: u16, method: u16, args: &[u8], out: &mut Vec<u8>) -> Result<(), (u16, String)> {
         let malformed = |e: codec::Malformed| (FRAME_ERROR, format!("malformed arguments: {}", e.0));
         let mut r = In::new(args);
-        let broker = self.shared.broker.clone();
+        let broker = self.broker.clone();
         if class == 20 && method == 10 {
             if ch > CHANNEL_MAX {
                 return Err((CHANNEL_ERROR, format!("channel {ch} is above channel_max {CHANNEL_MAX}")));
@@ -1097,7 +1140,7 @@ impl Conn {
         } else {
             None
         };
-        let broker = self.shared.broker.clone();
+        let broker = self.broker.clone();
         let kind = if inc.exchange.is_empty() { Some(ExchangeKind::Direct) } else { broker.exchange_kind(&inc.exchange) };
         let Some(kind) = kind else {
             self.channel_close(out, ch, NOT_FOUND, &format!("NOT_FOUND - no exchange '{}' in vhost '/'", inc.exchange), 60, 40);
@@ -1179,7 +1222,7 @@ impl Conn {
         }
         let mut batch = g.builder.finish();
         let ch = g.channel;
-        match self.shared.broker.publish(&g.exchange, &g.key, &mut batch, false) {
+        match self.broker.publish(&g.exchange, &g.key, &mut batch, false) {
             Ok(placed) => {
                 let n = placed.len();
                 if !g.seqs.is_empty() {

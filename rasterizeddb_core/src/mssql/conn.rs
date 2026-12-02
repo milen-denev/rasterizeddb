@@ -233,6 +233,8 @@ struct Session {
     last_identity: Option<i64>,
     rowcount: i64,
     last_error: Option<TsqlError>,
+    /// The batch or RPC text being run, for the error log.
+    current_text: String,
     error_number: i32,
     prepared: HashMap<i32, Prepared>,
     next_handle: i32,
@@ -359,6 +361,7 @@ pub(crate) async fn serve_connection(
         last_identity: None,
         rowcount: 0,
         last_error: None,
+        current_text: String::new(),
         error_number: 0,
         prepared: HashMap::new(),
         next_handle: 1,
@@ -839,6 +842,16 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         "25P02" | "25P03" => (3998, 16),
         _ => (50000, 16),
     };
+    // A NOT NULL column added with no DEFAULT to a table with rows: SQL
+    // Server's 4901, not an INSERT's 515.
+    let number = if number == 515 && n.message.contains("\" of relation \"") && n.message.ends_with("contains null values") {
+        4901
+    } else if n.message.contains("\" depends on column \"") {
+        // The index on a column ALTER COLUMN would retype: SQL Server's 5074.
+        5074
+    } else {
+        number
+    };
     let mut message = n.message.clone();
     if let Some(d) = &n.detail {
         message.push_str(": ");
@@ -1193,6 +1206,11 @@ impl Session {
             SERVER_NAME,
             1,
         );
+        // As the PostgreSQL front end logs a failed statement: the T-SQL
+        // text with it, so an application's failure can be found.
+        if e.class >= 16 {
+            log::error!("SQL Server statement failed ({}): {}", e.message, self.current_text);
+        }
         self.last_error = Some(e.clone());
         self.error_number = e.number;
     }
@@ -1580,10 +1598,10 @@ impl Session {
             // a describe gap to close.
             let rerun = is_plain_select(sql) && !calls_volatile(sql);
             if let Some(text) = rerun.then(|| inline_params(sql, params, &self.bound_numbers)).flatten() {
-                log::warn!("SQL Server session: a bound SELECT was described as rowless and runs again with its values inlined: {sql}");
+                log::warn!("SQL Server session: a bound SELECT was described as rowless and runs again with its values inlined: {}", crate::core::redact::for_log(&sql));
                 return Box::pin(self.exchange(&text, &[], capture, extra)).await;
             }
-            log::warn!("SQL Server session: a bound statement was described as rowless and returned rows: {sql}");
+            log::warn!("SQL Server session: a bound statement was described as rowless and returned rows: {}", crate::core::redact::for_log(&sql));
             return Ok(Outcome::Failed(
                 PgNotice {
                     code: "0A000".into(),
@@ -1960,6 +1978,8 @@ impl Session {
     /// Runs a batch's text. Errors are written as they happen; the batch
     /// goes on after a statement-level one.
     async fn batch(&mut self, text: &str, params: Option<&ParamCtx>) -> io::Result<Flow> {
+        self.current_text.clear();
+        self.current_text.push_str(text);
         let tokens = match lex::lex(text) {
             Ok(t) => t,
             Err(e) => {
@@ -2466,9 +2486,20 @@ impl Session {
                 self.assignment_select(text, tokens, params).await
             }
             _ => {
+                // A DDL earlier in this batch recorded names (a CREATE
+                // TABLE's declared spellings, its defaults' names): read
+                // again, or the batch's next statement saw them missing.
+                if self.names.dirty {
+                    self.ensure_names().await;
+                }
                 if let Some(p) = params {
                     p.used.lock().clear();
                 }
+                // The statement itself, for the error log: the batch's text
+                // named another statement of it (ed: a failure logged against
+                // the next one).
+                self.current_text.clear();
+                self.current_text.push_str(text);
                 let translated =
                     translate::translate(text, tokens.to_vec(), &Scope { s: self, params });
                 match &translated {
@@ -3012,11 +3043,30 @@ impl Session {
                 self.statement_done(0, 0, 0);
                 Ok(Flow::Next)
             }
+            // ODBC's foreign-key listing (`EXEC sp_fkeys @fktable_name = …`).
+            "sp_fkeys" => {
+                let args: Vec<(Option<String>, String)> = named
+                    .iter()
+                    .map(|(n, v)| {
+                        let text = match v.text() {
+                            Some(t) if !matches!(v, Value::Null) => format!("N'{}'", t.replace('\'', "''")),
+                            _ => "NULL".to_string(),
+                        };
+                        (n.clone(), text)
+                    })
+                    .collect();
+                let select = translate::sp_fkeys_select(&args, true);
+                self.nested_batch(&select, None).await
+            }
             "sp_tablecollations" | "sp_tablecollations_90" | "sp_tablecollations_100" => {
                 let table = values
                     .first()
                     .and_then(|v| v.text())
                     .map(|t| {
+                        // `N'.[t]'`, as SqlBulkCopy writes it with no
+                        // database named: the leading dot left no name, and
+                        // every bulk copy failed "Invalid object name ''".
+                        let t = t.trim_start_matches('.').to_string();
                         routines::object_name_at(&lex::lex(&t).unwrap_or_default(), 0)
                             .map(|(n, _)| n)
                             .unwrap_or_default()
@@ -4649,11 +4699,26 @@ impl Session {
             })
         };
         let message = match n.code.as_str() {
+            // The retype of a column an index depends on (5074): the index
+            // as it was declared (recorded under `<table>__<index>`).
+            _ if n.message.contains("\" depends on column \"") && quoted.len() >= 2 => {
+                let index = quoted[0];
+                let suffix = format!("__{}", index.to_lowercase());
+                let shown = names
+                    .objects
+                    .iter()
+                    .find(|(k, _)| k.ends_with(&suffix))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_else(|| index.to_string());
+                Some(format!("The index '{shown}' is dependent on column '{}'.", quoted[1]))
+            }
             "23503" if n.message.starts_with("insert or update on table") && quoted.len() >= 3 => {
                 let (child, fk, parent) = (quoted[0], quoted[1], quoted[quoted.len() - 1]);
+                // A key over a case-insensitive column is kept on its
+                // companion (`__ci_x`): the column it stands for, named.
                 let column = foreign_key(child, fk)
                     .and_then(|f| f.parent_columns.first().cloned())
-                    .map(|c| names.column_of(parent, &c));
+                    .map(|c| names.column_of(parent, &crate::core::rql::collation::base_of_key(&c)));
                 Some(format!(
                     "The {verb} statement conflicted with the FOREIGN KEY constraint \"{}\". The conflict occurred in database \"{db}\", table \"{}\"{}.",
                     names.object_shown(fk),
@@ -4665,7 +4730,7 @@ impl Session {
                 let (fk, child) = (quoted[1], quoted[2]);
                 let column = foreign_key(child, fk)
                     .and_then(|f| f.columns.first().cloned())
-                    .map(|c| names.column_of(child, &c));
+                    .map(|c| names.column_of(child, &crate::core::rql::collation::base_of_key(&c)));
                 Some(format!(
                     "The {verb} statement conflicted with the REFERENCE constraint \"{}\". The conflict occurred in database \"{db}\", table \"{}\"{}.",
                     names.object_shown(fk),
@@ -4699,12 +4764,25 @@ impl Session {
                                 names.object_shown(key)
                             )
                         }
-                        Some(primary) => format!(
-                            "Violation of {} constraint '{}'. Cannot insert duplicate key in object '{}'.{values}",
-                            if primary { "PRIMARY KEY" } else { "UNIQUE KEY" },
-                            names.object_shown(key),
-                            dbo(&table)
-                        ),
+                        Some(primary) => {
+                            // A one-column primary key's declared name is
+                            // recorded under `pk_<table>`, as sys.indexes reads it.
+                            let shown = match names.objects.get(key) {
+                                Some(s) => s.clone(),
+                                None if primary => names
+                                    .objects
+                                    .get(&crate::sqlcompat::fit_name(format!("pk_{table}")))
+                                    .cloned()
+                                    .unwrap_or_else(|| names.object_shown(key)),
+                                None => names.object_shown(key),
+                            };
+                            format!(
+                                "Violation of {} constraint '{}'. Cannot insert duplicate key in object '{}'.{values}",
+                                if primary { "PRIMARY KEY" } else { "UNIQUE KEY" },
+                                shown,
+                                dbo(&table)
+                            )
+                        }
                     }
                 })
             }

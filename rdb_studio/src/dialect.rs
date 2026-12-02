@@ -1525,6 +1525,22 @@ pub fn shards_sql(flavor: Flavor) -> Option<&'static str> {
 
 /// The gateway's own rows (a shard refuses the statement).
 pub const SHOW_GATEWAY_SQL: &str = "SHOW GATEWAY";
+
+/// A refusal for this login (SQLSTATE 42501, insufficient privilege), as a
+/// cloud database's login gets for the server's own state: not "this server
+/// lacks the statement".
+pub fn refused_to_login(error: &str) -> bool {
+    error.contains("42501")
+}
+
+/// What the settings page says once the server refused them to this login.
+pub const RESTRICTED_CONFIG: &str = "42501: this login reaches its own database only: the server's settings are the operator's \
+     (a RasterizedDB Cloud database, or any login in strict tenant mode)";
+
+/// What a server-wide page says to such a login.
+pub const RESTRICTED_BODY: &str = "This login reaches its own database only: a RasterizedDB Cloud database, or any login on a \
+     server in strict tenant mode. The server's settings, storage, replication and cluster map are the operator's. Your \
+     database's tables, statements, key/value store, broker and roles are on the other pages.";
 /// Per-partition load on the shard reached.
 pub const SHOW_SHARD_LOAD_SQL: &str = "SHOW SHARD LOAD";
 /// Two-phase parts prepared on the shard reached.
@@ -2692,6 +2708,15 @@ ORDER BY d.datname";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_to_this_login_is_not_a_missing_feature() {
+        assert!(refused_to_login("42501: server-wide state (settings, storage, replication, shards) is the operator's: this login reaches its own database only"));
+        assert!(refused_to_login("ERROR: 42501: SHOW GATEWAY is the operator's: this role is locked to its shard"));
+        assert!(!refused_to_login("unrecognized configuration parameter \"gateway\""), "an older server, not a refusal");
+        assert!(!refused_to_login("08006: connection lost"));
+        assert!(refused_to_login(RESTRICTED_CONFIG));
+    }
 
     // -- indexes ------------------------------------------------------------
 

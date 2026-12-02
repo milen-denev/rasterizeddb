@@ -991,7 +991,9 @@ impl Subscription {
     pub fn flush_now(&self) {
         if let Ok(Some(r)) = super::flush::Flushable::write_pending(self) {
             for f in r.files {
-                let _ = super::sync_file(&f);
+                if let Err(e) = super::sync_file(&f) {
+                    log::error!("flushing a subscription log at shutdown failed: {e}; its last positions may be lost");
+                }
             }
         }
     }

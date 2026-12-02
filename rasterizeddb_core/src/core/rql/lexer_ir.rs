@@ -2028,6 +2028,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "name".to_string(),
@@ -2041,6 +2042,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
         ];
         let sql = r#"INSERT INTO users (id, name) VALUES (1, 'Alice')"#;
@@ -2077,6 +2079,7 @@ mod tests {
             is_deleted: false,
             scale: None,
             typmod_packed: None,
+            determines_row: false,
         }];
         let sql = r#"INSERT INTO users (id, name) VALUES (1, "Alice")"#;
         let qp = QueryPurpose::InsertRow(InsertRowData {
@@ -2104,6 +2107,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "name".to_string(),
@@ -2117,6 +2121,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "age".to_string(),
@@ -2130,6 +2135,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "email".to_string(),
@@ -2143,6 +2149,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "active".to_string(),
@@ -2156,6 +2163,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "score".to_string(),
@@ -2169,6 +2177,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "created_at".to_string(),
@@ -2182,6 +2191,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "notes".to_string(),
@@ -2195,6 +2205,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
         ];
 
@@ -2274,6 +2285,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "name".to_string(),
@@ -2287,6 +2299,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "age".to_string(),
@@ -2300,6 +2313,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
         ];
         let sql = r#"INSERT INTO users (age, id, name) VALUES (30, 100, 'Charlie')"#;
@@ -2355,6 +2369,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "flag".to_string(),
@@ -2368,6 +2383,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "desc".to_string(),
@@ -2381,6 +2397,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
         ];
         let sql = r#"INSERT INTO users (id, flag, desc) VALUES (0, 255, 'Edge')"#;
@@ -2416,6 +2433,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "grade".to_string(),
@@ -2429,6 +2447,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
         ];
         let sql = r#"INSERT INTO results (score, grade) VALUES (3.14, 'A')"#;
@@ -2463,6 +2482,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "name".to_string(),
@@ -2476,6 +2496,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
         ];
         // Leading/trailing whitespace, tabs, newlines, and semicolon termination
@@ -2524,6 +2545,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "flag".to_string(),
@@ -2537,6 +2559,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
         ];
 
@@ -2588,6 +2611,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "name".to_string(),
@@ -2601,6 +2625,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "job_title".to_string(),
@@ -2614,6 +2639,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "salary".to_string(),
@@ -2627,6 +2653,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "department".to_string(),
@@ -2640,6 +2667,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "age".to_string(),
@@ -2653,6 +2681,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "manager".to_string(),
@@ -2666,6 +2695,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "location".to_string(),
@@ -2679,6 +2709,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "hire_date".to_string(),
@@ -2692,6 +2723,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "degree".to_string(),
@@ -2705,6 +2737,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "skills".to_string(),
@@ -2718,6 +2751,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "current_project".to_string(),
@@ -2731,6 +2765,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "performance_score".to_string(),
@@ -2744,6 +2779,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "is_active".to_string(),
@@ -2757,6 +2793,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "created_at".to_string(),
@@ -2770,6 +2807,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "updated_at".to_string(),
@@ -2783,6 +2821,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
             SchemaField {
                 name: "is_fired".to_string(),
@@ -2796,6 +2835,7 @@ mod tests {
                 is_deleted: false,
                 scale: None,
                 typmod_packed: None,
+                determines_row: false,
             },
         ];
 
@@ -3301,6 +3341,7 @@ mod insert_parse_bench {
             is_deleted: false,
             scale: None,
             typmod_packed: None,
+            determines_row: false,
         }
     }
 

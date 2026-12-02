@@ -325,6 +325,14 @@ impl Snapshot {
 #[derive(Debug)]
 pub struct TransactionManager {
     inner: RwLock<Inner>,
+    /// Certified replication: the replication index this node had made
+    /// visible when each running transaction began, which is before any
+    /// snapshot it reads with (docs/certified-replication.md §4). Empty
+    /// unless certified mode is on.
+    cert_points: parking_lot::Mutex<std::collections::HashMap<TxId, u64>>,
+    /// The first id this run could issue: every id below it was the
+    /// previous runs' (or, after a Raft snapshot's install, the copy's).
+    opened_at: TxId,
     /// Read without the lock by callers that only need a bound, e.g. deciding
     /// whether a version predates every possible snapshot.
     ///
@@ -698,13 +706,21 @@ impl TransactionManager {
         // ids (plus read-only ids whose outcome was never flushed), recorded a
         // byte at a time, and made durable here once rather than left to ride
         // on the first commit.
-        if reservation.is_durable() && next_id > recorded {
-            status.record_unfinished_as_aborted(recorded, next_id);
+        // From the first unsettled id, not from the highest recorded one: a
+        // transaction in flight when the previous run crashed, with later
+        // ones committing past it, sits below that and stayed "in progress"
+        // for good. Unique checks read its rows as a live writer's (every
+        // later write of the value replayed on 40001 without end), waits
+        // waited on it, and vacuum never took them. Prepared two-phase
+        // transactions have a code of their own and are left alone.
+        let from = status.settled_below().max(FIRST_TX);
+        if reservation.is_durable() && next_id > from {
+            status.record_unfinished_as_aborted(from, next_id);
             if let Err(e) = status.flush() {
                 // Liveness only, as above: the next flush writes them.
                 log::warn!(
                     "Could not record ids {}..{} of the previous run as aborted: {}",
-                    recorded,
+                    from,
                     next_id,
                     e
                 );
@@ -734,6 +750,8 @@ impl TransactionManager {
         let wrote_prepared: BTreeSet<TxId> = BTreeSet::new();
 
         TransactionManager {
+            cert_points: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            opened_at: next_id,
             inner: RwLock::new(Inner {
                 next_id,
                 running,
@@ -1120,6 +1138,7 @@ impl TransactionManager {
     /// Their *outcomes* need no record: a sub-transaction resolves through its
     /// parent, whose outcome was just written.
     fn retire_family(&self, tx: TxId) {
+        self.cert_points_forget(tx);
         let mut inner = self.inner.write();
         // The usual transaction opened no savepoint: its family is itself,
         // with no sub-transaction outcome to write down. Retired here without
@@ -1377,6 +1396,15 @@ impl TransactionManager {
         }
         self.next_id.store(inner.next_id, Ordering::Release);
         self.status.record(id, TxOutcome::InProgress);
+        // Noted at the begin, before any snapshot the transaction reads
+        // with: a block's snapshot is taken at BEGIN, and a point noted at a
+        // later statement (or at the first write) claimed entries its reads
+        // did not include, and two nodes committed the same increment.
+        // A statement's lock owner holds no snapshot and writes nothing.
+        #[cfg(feature = "sharding_raft")]
+        if !owner_only && crate::core::shard::certified::enabled() {
+            self.cert_points.lock().insert(id, crate::core::shard::certified::visible_through());
+        }
         (id, early)
     }
 
@@ -1465,6 +1493,16 @@ impl TransactionManager {
     }
 
     pub fn commit(&self, tx: TxId) {
+        // An aborted transaction never becomes committed: its versions were
+        // given up (and others may have written over them), and recording a
+        // commit over the abort brought them back beside the rows that
+        // replaced them. A caller that gets here has a bug; the abort stands.
+        if self.status.outcome(tx) == TxOutcome::Aborted {
+            log::error!("transaction {tx} was asked to commit after it aborted; it stays aborted");
+            self.retire_family(tx);
+            self.signal_ended();
+            return;
+        }
         self.status.record(tx, TxOutcome::Committed);
         #[cfg(test)]
         commit_test_hooks::recorded(self, tx);
@@ -1600,6 +1638,27 @@ impl TransactionManager {
             self.settle_now();
         }
         self.settling.store(false, Ordering::Release);
+    }
+
+    /// Certified replication: the index `tx` began at ([`Self::cert_points`]).
+    /// The first id this run could issue (`opened_at`).
+    pub fn opened_at(&self) -> TxId {
+        self.opened_at
+    }
+
+    pub fn cert_point(&self, tx: TxId) -> Option<u64> {
+        let points = self.cert_points.lock();
+        if points.is_empty() {
+            return None;
+        }
+        points.get(&tx).copied()
+    }
+
+    fn cert_points_forget(&self, tx: TxId) {
+        let mut points = self.cert_points.lock();
+        if !points.is_empty() {
+            points.remove(&tx);
+        }
     }
 
     /// How `tx` ended.
@@ -2457,6 +2516,47 @@ mod savepoint_durability {
     /// ended, then after a restart `outcome(sub)` finds no record and reports
     /// not-committed — so every row written inside a savepoint of a committed
     /// transaction silently disappears.
+    /// A transaction in flight when the process died, with a later one
+    /// committed past it, reads as aborted after the restart (not "in
+    /// progress" for good, which made its unique values look like a live
+    /// writer's: every later write of one retried on 40001 without end), and
+    /// is not running.
+    #[test]
+    fn a_transaction_in_flight_at_a_crash_reads_aborted_after_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("status");
+        let (dead, done) = {
+            let m = TransactionManager::new(StatusLog::open(&path).expect("open"));
+            let dead = m.begin();
+            m.mark_wrote(dead);
+            let done = m.begin();
+            m.mark_wrote(done);
+            m.commit(done);
+            m.flush().expect("flush");
+            assert_eq!(m.outcome(dead), TxOutcome::InProgress);
+            // The process dies here: `dead` never ends.
+            (dead, done)
+        };
+        let m = TransactionManager::new(StatusLog::open(&path).expect("reopen"));
+        assert_eq!(m.outcome(done), TxOutcome::Committed);
+        assert_eq!(m.outcome(dead), TxOutcome::Aborted, "a crashed transaction stayed in progress");
+        assert!(!m.unfinished(dead), "a wait would wait for a transaction that no longer exists");
+        // And the same after a second restart.
+        drop(m);
+        let m = TransactionManager::new(StatusLog::open(&path).expect("reopen again"));
+        assert_eq!(m.outcome(dead), TxOutcome::Aborted);
+    }
+
+    /// An aborted transaction is never recorded as committed afterwards.
+    #[test]
+    fn an_aborted_transaction_does_not_commit() {
+        let m = TransactionManager::new(StatusLog::in_memory());
+        let tx = m.begin();
+        m.abort(tx);
+        m.commit(tx);
+        assert_eq!(m.outcome(tx), TxOutcome::Aborted);
+    }
+
     #[test]
     fn a_savepoints_outcome_survives_a_restart() {
         let dir = tempfile::tempdir().expect("tempdir");
