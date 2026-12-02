@@ -11666,6 +11666,25 @@ where
     };
     let purpose_kind = if unique_index { PurposeKind::CreateIndex } else { purpose_kind };
 
+    // Below the write floor a statement that adds rows or objects is refused
+    // before it writes any (`core::write_floor`); the commit refuses the
+    // rest. DROP, TRUNCATE and DELETE are not refused here: they are how
+    // space is given back.
+    if matches!(
+        purpose_kind,
+        PurposeKind::InsertRow
+            | PurposeKind::UpdateRow
+            | PurposeKind::CreateTable
+            | PurposeKind::CreateTableAs
+            | PurposeKind::CreateIndex
+            | PurposeKind::AlterTable
+    ) && crate::core::write_floor::is_low()
+    {
+        let refusal = crate::core::write_floor::refusal();
+        fail_statement(state, stream, "53100", refusal.trim_start_matches("53100: ")).await?;
+        return Ok(());
+    }
+
     if read_only {
         let verb = match purpose_kind {
             PurposeKind::CreateTable => Some("CREATE TABLE"),
@@ -12883,6 +12902,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     for code in [
         "RDB02", "RDB03", "57P03", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
+        "53100",
     ] {
         if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
             && message[code.len()..].starts_with(':')
@@ -12894,6 +12914,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // "could not commit: …".
     if has("25006: this node refuses writes") {
         return "25006";
+    }
+    // The write floor (`core::write_floor`), wrapped the same way.
+    if has("53100: this node refuses writes") {
+        return "53100";
     }
     if has("08007: transaction ") {
         return "08007";
@@ -12958,6 +12982,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // A join that outgrew its memory budget (`join::join_slots_limit`, `RDB_JOIN_MEMORY_MB`):
     // `out_of_memory`, as PostgreSQL reports work that cannot get memory.
     if has("out of memory: the join would hold more than") {
+        return "53200";
+    }
+    // A statement the memory guard ended (`core::memory_guard`).
+    if has("out of memory: the server passed its memory limit") {
         return "53200";
     }
     // A reshape the map cannot do (docs/partitioning.md §6.2, P7: two

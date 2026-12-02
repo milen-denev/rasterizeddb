@@ -133,6 +133,8 @@ pub enum EvalError {
     UserCanceled,
     /// A cycle of lock waits across shards ended this transaction (40P01).
     DistributedDeadlock,
+    /// The server passed `--memory-limit` and ended this statement (53200).
+    OutOfMemory,
     /// The `WHERE` clause has more comparisons than the compiled boolean
     /// program can index.
     ///
@@ -189,6 +191,7 @@ impl EvalError {
             EvalError::DistributedDeadlock => {
                 "deadlock detected: this transaction closed a cycle of lock waits across shards and was chosen to end"
             }
+            EvalError::OutOfMemory => crate::core::memory_guard::CANCELLED,
             EvalError::ExpressionFailed => "an expression in the WHERE clause could not be evaluated",
             EvalError::InexactNumeric => {
                 "a NUMERIC value with more than 9 decimal places cannot be carried exactly by arithmetic \
@@ -216,6 +219,7 @@ impl EvalError {
             EvalError::ExpressionFailed => 13,
             EvalError::InexactNumeric => 14,
             EvalError::DistributedDeadlock => 15,
+            EvalError::OutOfMemory => 16,
         }
     }
 
@@ -236,6 +240,7 @@ impl EvalError {
             13 => Some(EvalError::ExpressionFailed),
             14 => Some(EvalError::InexactNumeric),
             15 => Some(EvalError::DistributedDeadlock),
+            16 => Some(EvalError::OutOfMemory),
             _ => None,
         }
     }

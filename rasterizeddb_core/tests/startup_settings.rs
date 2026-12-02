@@ -69,7 +69,8 @@ impl Pg {
                 b'E' => {
                     let text = String::from_utf8_lossy(&body).into_owned();
                     let m = text.split('\0').find_map(|f| f.strip_prefix('M')).unwrap_or("error").to_string();
-                    error = Some(m);
+                    let c = text.split('\0').find_map(|f| f.strip_prefix('C')).unwrap_or("").to_string();
+                    error = Some(format!("{c}: {m}"));
                 }
                 b'Z' => return error.map_or(Ok(rows), Err),
                 _ => {}
@@ -376,4 +377,89 @@ fn partition_max_open_comes_from_a_flag_the_environment_or_the_file() {
             .expect("run the server");
         assert_eq!(status.code(), Some(2));
     }
+}
+
+/// `--write-min-free` above what the disk has: reads answer, a statement
+/// that adds rows or tables is refused with 53100 before it writes, and
+/// DELETE, DROP TABLE and TRUNCATE still give space back. Started again
+/// without the floor, every refused write left nothing behind.
+#[test]
+fn the_write_floor_refuses_writes_and_keeps_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().into_owned();
+    {
+        let (_server, port) = start(&dir, &[]);
+        let mut pg = Pg::connect(port);
+        for sql in [
+            "CREATE TABLE kept (id INT PRIMARY KEY, v TEXT)",
+            "INSERT INTO kept VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+            "CREATE TABLE gone (id INT)",
+            "INSERT INTO gone VALUES (1)",
+            "CREATE TABLE emptied (id INT)",
+            "INSERT INTO emptied VALUES (1), (2)",
+        ] {
+            pg.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    }
+    {
+        // 1 PiB: no test machine has it free.
+        let (_server, port) = start(&dir, &["--write-min-free", "1048576GiB"]);
+        let mut pg = Pg::connect(port);
+        let count = |pg: &mut Pg| pg.query("SELECT count(*) FROM kept").expect("a read")[0][0].clone();
+        assert_eq!(count(&mut pg).as_deref(), Some("3"));
+        for sql in [
+            "INSERT INTO kept VALUES (4, 'd')",
+            "UPDATE kept SET v = 'z' WHERE id = 1",
+            "CREATE TABLE added (id INT)",
+            "CREATE INDEX kept_v ON kept (v)",
+        ] {
+            let e = pg.query(sql).expect_err(sql);
+            assert!(e.starts_with("53100: ") && e.contains("write floor"), "{sql}: {e}");
+        }
+        pg.query("BEGIN").unwrap();
+        let e = pg.query("INSERT INTO kept VALUES (5, 'e')").expect_err("in a block");
+        assert!(e.starts_with("53100: "), "{e}");
+        pg.query("ROLLBACK").unwrap();
+        assert_eq!(count(&mut pg).as_deref(), Some("3"));
+        assert_eq!(pg.query("SELECT v FROM kept WHERE id = 1").unwrap()[0][0].as_deref(), Some("a"));
+        pg.query("DELETE FROM kept WHERE id = 3").expect("DELETE gives space back");
+        assert_eq!(count(&mut pg).as_deref(), Some("2"));
+        pg.query("DROP TABLE gone").expect("DROP TABLE gives space back");
+        pg.query("TRUNCATE emptied").expect("TRUNCATE gives space back");
+    }
+    {
+        let (_server, port) = start(&dir, &[]);
+        let mut pg = Pg::connect(port);
+        assert_eq!(pg.query("SELECT id, v FROM kept ORDER BY id").unwrap().len(), 2);
+        assert_eq!(pg.query("SELECT count(*) FROM emptied").unwrap()[0][0].as_deref(), Some("0"));
+        assert!(pg.query("SELECT * FROM gone").is_err(), "gone was dropped");
+        pg.query("INSERT INTO kept VALUES (4, 'd')").expect("taken again with room");
+        pg.query("CREATE TABLE added (id INT)").expect("taken again with room");
+    }
+    // A size that does not parse refuses the start.
+    let status = Command::new(env!("CARGO_BIN_EXE_rasterizeddb_core"))
+        .args(["--location", &dir, "--write-min-free", "lots"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run the server");
+    assert_eq!(status.code(), Some(2));
+}
+
+/// `--memory-limit` under what any server holds: a running statement is
+/// ended with 53200 well before it would finish, and the server stays up.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_memory_guard_ends_a_statement_and_the_server_stays_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().into_owned();
+    let (mut server, port) = start(&dir, &["--memory-limit", "1"]);
+    let mut pg = Pg::connect(port);
+    let began = Instant::now();
+    let e = pg.query("SELECT pg_sleep(5)").expect_err("ended by the guard");
+    assert!(e.starts_with("53200: out of memory: the server passed its memory limit"), "{e}");
+    assert!(began.elapsed() < Duration::from_secs(4), "ended early, not at the end: {:?}", began.elapsed());
+    assert!(server.0.try_wait().unwrap().is_none(), "the server is still running");
+    // A fresh connection is served.
+    let _ = Pg::connect(port);
 }

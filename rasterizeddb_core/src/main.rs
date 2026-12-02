@@ -859,6 +859,21 @@ struct Args {
     #[arg(long = "storage-min-free", value_name = "SIZE")]
     storage_min_free: Option<String>,
 
+    /// Refuse writes (53100) while the data disk has less free space than
+    /// this, keeping the rest for the log, checkpoints and the statements that
+    /// free space. Reads continue. `512MB`, `2GiB` or bytes; `0` is off
+    /// (default off; the mission-critical profile sets 1GiB).
+    #[arg(long = "write-min-free", value_name = "SIZE")]
+    write_min_free: Option<String>,
+
+    /// End the longest-running statement (53200) when the server's resident
+    /// memory passes this, then every running one if it stays above, before
+    /// the kernel's out-of-memory killer ends the server. `8GiB`, bytes, or
+    /// `N%` of the memory this process may use; `0` is off (default off; the
+    /// mission-critical profile sets 90%). Linux only.
+    #[arg(long = "memory-limit", value_name = "SIZE|N%")]
+    memory_limit: Option<String>,
+
     // --- replication ------------------------------------------------------
     /// Replicate committed transactions to and from the configured peers.
     /// Every node accepts writes; see `--node-id` and `--peer`.
@@ -1641,6 +1656,8 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "query-stats" => continue,
             "wal-writer-delay-ms" => args.wal_writer_delay_ms.map(|v| v.to_string()),
             "data-checksums" => args.data_checksums.clone(),
+            "write-min-free" => args.write_min_free.clone(),
+            "memory-limit" => args.memory_limit.clone(),
             #[cfg(feature = "sharding_raft")]
             "raft-mode" => (args.shard.raft_mode != "leader").then(|| args.shard.raft_mode.clone()),
             #[cfg(feature = "sharding_raft")]
@@ -1693,6 +1710,8 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "query-stats" => args.query_stats = Some(value.to_string()),
             "wal-writer-delay-ms" => args.wal_writer_delay_ms = value.parse().ok(),
             "data-checksums" => args.data_checksums = Some(value.to_string()),
+            "write-min-free" => args.write_min_free = Some(value.to_string()),
+            "memory-limit" => args.memory_limit = Some(value.to_string()),
             #[cfg(feature = "sharding_raft")]
             "raft-mode" => args.shard.raft_mode = value.to_string(),
             #[cfg(feature = "sharding_raft")]
@@ -2305,6 +2324,35 @@ fn main() -> std::io::Result<()> {
             if let Err(e) = apply_storage_flags(&config, db_location) {
                 eprintln!("{e}");
                 std::process::exit(2);
+            }
+        }
+
+        // The write floor: the data root and every other storage location.
+        if let Some(size) = args.write_min_free.as_deref()
+            && !args.in_memory
+        {
+            let Some(floor) = rasterizeddb_core::core::write_floor::parse_size(size) else {
+                eprintln!("--write-min-free {size:?} is not a size: write it as 512MB, 2GiB or a byte count");
+                std::process::exit(2);
+            };
+            let mut paths = vec![db_location.to_string()];
+            #[cfg(feature = "storage_pools")]
+            paths.extend(args.storage_location.iter().filter_map(|spec| parse_location_spec(spec).ok().map(|(p, _, _)| p)));
+            rasterizeddb_core::core::write_floor::start(floor, paths);
+        }
+        if let Some(limit) = args.memory_limit.as_deref() {
+            match rasterizeddb_core::core::memory_guard::parse_limit(limit) {
+                Some(bytes) => rasterizeddb_core::core::memory_guard::start(bytes),
+                // A share of memory this platform cannot read (a profile's
+                // 90% off Linux) leaves the guard off rather than refusing
+                // the start.
+                None if limit.trim().ends_with('%') && !cfg!(target_os = "linux") => {
+                    eprintln!("WARNING: --memory-limit {limit}: this platform does not report memory; the guard is off")
+                }
+                None => {
+                    eprintln!("--memory-limit {limit:?} is not a size: write it as 8GiB, a byte count or a share like 90%");
+                    std::process::exit(2);
+                }
             }
         }
 

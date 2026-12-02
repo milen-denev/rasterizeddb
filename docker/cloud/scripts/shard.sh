@@ -160,6 +160,15 @@ sizing=(--concurrent-threads "$threads" --max-connections "${SHARD_MAX_CONNECTIO
 #    docs/profiles.md. --log-statement-values off above is explicit, so it
 #    holds under every profile (development's "on" does not override it).
 [ -n "${PROFILE:-}" ] && sizing+=(--profile "$PROFILE")
+#  - WRITE_MIN_FREE_MB: writes that add rows stop with 53100 while the data
+#    disk has less free than this; 0 is off. Unset: the profile's, else off.
+[ -n "${WRITE_MIN_FREE_MB:-}" ] && sizing+=(--write-min-free "${WRITE_MIN_FREE_MB}MB")
+#  - MEMORY_LIMIT_PCT: past this share of memory the longest-running
+#    statement is ended with 53200, before the out-of-memory killer ends the
+#    server; 0 is off. Unset: the profile's, else off.
+if [ -n "${MEMORY_LIMIT_PCT:-}" ]; then
+  if [ "$MEMORY_LIMIT_PCT" = 0 ]; then sizing+=(--memory-limit 0); else sizing+=(--memory-limit "${MEMORY_LIMIT_PCT}%"); fi
+fi
 #  - OPS_PORT [9187]: /livez, /readyz and /metrics on loopback, which the
 #    host's rdb-agent polls and reports to the portal's watchdog. Explicit,
 #    so a profile's own --ops-listen (the same address) cannot disagree.

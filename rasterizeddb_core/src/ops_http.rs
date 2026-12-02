@@ -87,6 +87,10 @@ pub async fn spawn(addr: SocketAddr, catalog: Arc<DatabaseCatalog>) -> std::io::
 /// Why this node should not be sent writes; empty when it should.
 pub fn readiness(catalog: &DatabaseCatalog) -> Vec<String> {
     let mut problems = Vec::new();
+    if crate::core::write_floor::is_low() {
+        let refusal = crate::core::write_floor::refusal();
+        problems.push(refusal.trim_start_matches("53100: ").to_string());
+    }
     for name in catalog.names() {
         let Some(database) = catalog.get(&name) else {
             continue;
@@ -249,6 +253,24 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
         let _ = writeln!(out, "rdb_raft_snapshot_index {}", st.snapshot_index);
         family(&mut out, "rdb_raft_halted", "gauge", "1 when this node's replica halted");
         let _ = writeln!(out, "rdb_raft_halted {}", st.halted.is_some() as u8);
+    }
+    if let Some((limit, rss, ended)) = crate::core::memory_guard::stats() {
+        family(&mut out, "rdb_memory_limit_bytes", "gauge", "--memory-limit: statements are ended past this resident size");
+        let _ = writeln!(out, "rdb_memory_limit_bytes {limit}");
+        family(&mut out, "rdb_memory_resident_bytes", "gauge", "the server's resident memory at the guard's last look");
+        let _ = writeln!(out, "rdb_memory_resident_bytes {rss}");
+        family(&mut out, "rdb_memory_guard_cancels_total", "counter", "statements the memory guard ended");
+        let _ = writeln!(out, "rdb_memory_guard_cancels_total {ended}");
+    }
+    if let Some((floor, free, refused)) = crate::core::write_floor::stats() {
+        family(&mut out, "rdb_write_floor_bytes", "gauge", "--write-min-free: writes stop below this much free space");
+        let _ = writeln!(out, "rdb_write_floor_bytes {floor}");
+        family(&mut out, "rdb_write_floor_free_bytes", "gauge", "free bytes on the fullest watched data directory");
+        let _ = writeln!(out, "rdb_write_floor_free_bytes {}", if free == u64::MAX { 0 } else { free });
+        family(&mut out, "rdb_write_floor_low", "gauge", "1 while writes are refused for lack of disk");
+        let _ = writeln!(out, "rdb_write_floor_low {}", crate::core::write_floor::is_low() as u8);
+        family(&mut out, "rdb_write_floor_refusals_total", "counter", "writes refused by the write floor");
+        let _ = writeln!(out, "rdb_write_floor_refusals_total {refused}");
     }
     #[cfg(feature = "sharding_raft")]
     if crate::core::shard::certified::enabled() {
