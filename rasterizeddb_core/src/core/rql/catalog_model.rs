@@ -1324,6 +1324,45 @@ pub(crate) async fn build_model(
                 .unwrap_or_default();
         }
     }
+    // A foreign key's `conindid`: the parent's unique index over exactly the
+    // referenced columns, the primary key first, as PostgreSQL records the
+    // index the key depends on. It was 0, and pgjdbc's getImportedKeys joins
+    // `pkic.oid = con.conindid`, so every JDBC schema tool (Liquibase,
+    // Flyway, Hibernate validate) saw no foreign keys at all.
+    let unique_indexes: HashMap<i64, Vec<(Vec<i64>, i64, bool)>> = rels
+        .iter()
+        .map(|r| {
+            (
+                r.oid,
+                r.indexes
+                    .iter()
+                    .filter(|i| i.unique || i.primary)
+                    .map(|i| {
+                        let mut keys = i.keys.clone();
+                        keys.sort_unstable();
+                        (keys, i.oid, i.primary)
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    for rel in rels.iter_mut() {
+        for con in rel.constraints.iter_mut().filter(|c| c.contype == "f" && c.index == 0) {
+            let mut wanted = con.foreign_keys.clone();
+            wanted.sort_unstable();
+            if wanted.is_empty() {
+                continue;
+            }
+            if let Some(candidates) = unique_indexes.get(&con.foreign_table) {
+                con.index = candidates
+                    .iter()
+                    .filter(|(keys, _, _)| *keys == wanted)
+                    .max_by_key(|(_, _, primary)| *primary)
+                    .map(|(_, oid, _)| *oid)
+                    .unwrap_or(0);
+            }
+        }
+    }
     for view in gathered
         .views
         .iter()
@@ -1822,6 +1861,7 @@ pub(crate) const NEW_VIEWS: &[&str] = &[
     "pg_attribute",
     "pg_attrdef",
     "pg_constraint",
+    "pg_rdb_constraint_keys",
     "pg_am",
     "pg_roles",
     "pg_authid",
@@ -2015,6 +2055,11 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("update_rule", STRING),
             ("delete_rule", STRING),
         ],
+        // One row per key position of a constraint: what pgjdbc's
+        // `generate_series(1, 32) pos(n)` with `con.conkey[pos.n]` computes,
+        // as plain columns a join can key on (`catalog_views::
+        // constraint_key_positions`).
+        "pg_rdb_constraint_keys" => &[("conoid", I64), ("n", I32), ("conkey", I16), ("confkey", I16)],
         "pg_constraint" => &[
             ("oid", I64),
             ("conname", STRING),
@@ -2588,6 +2633,22 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             }
             rows
         }
+        "pg_rdb_constraint_keys" => model
+            .rels
+            .iter()
+            .flat_map(|rel| rel.constraints.iter())
+            .flat_map(|c| {
+                let len = c.keys.len().max(c.foreign_keys.len());
+                (0..len).map(move |i| {
+                    vec![
+                        V::I(c.oid),
+                        V::I(i as i64 + 1),
+                        c.keys.get(i).map_or(V::N, |k| V::I(*k)),
+                        c.foreign_keys.get(i).map_or(V::N, |k| V::I(*k)),
+                    ]
+                })
+            })
+            .collect(),
         "pg_constraint" => model
             .rels
             .iter()

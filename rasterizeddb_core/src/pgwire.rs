@@ -6338,8 +6338,16 @@ pub(crate) async fn describe_query(
     // list was not a column the parser could type: the portal answered
     // NoData, Execute sent rows anyway, and a client read "server sent data
     // without prior row description".
+    //
+    // Not over a catalogue relation: its subquery cannot run until the
+    // relation is built, which the catalogue arm below does before it
+    // describes. Tried here, every prepared pgjdbc/Hibernate lookup such as
+    // `oid IN (SELECT pg_class.oid FROM pg_class JOIN pg_namespace …)` logged
+    // "Cannot plan join: relation 'pg_class' does not exist" (38 per Keycloak
+    // install) and fell through to that arm anyway.
     let substituted;
     let stmt = if stmt.as_bytes().get(..6).is_some_and(|w| w.eq_ignore_ascii_case(b"SELECT"))
+        && crate::core::rql::catalog_views::view_of_statement(stmt).is_none()
         && (crate::core::rql::subquery::find_in_subquery(stmt).is_some()
             || crate::core::rql::subquery::find_exists(stmt).is_some()
             || crate::core::rql::subquery::find_scalar_subquery(stmt).is_some())

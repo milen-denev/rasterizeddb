@@ -488,7 +488,15 @@ Once every check passes, the script merges this, tags the merge commit (${TAGS[*
 
   note "waiting for them to finish (the PGO executable build takes about 40 minutes)"
   while :; do
-    runs="$(pr_runs)" || die "could not list the runs for $PR_URL"
+    # GitHub's API answers 502/503 now and then over a 40-minute wait: retry
+    # for up to 10 minutes before giving up on a pull request that is still fine.
+    tries=0
+    until runs="$(pr_runs)"; do
+      tries=$((tries + 1))
+      [ "$tries" -lt 20 ] || die "could not list the runs for $PR_URL"
+      warn "could not list the runs (attempt $tries); retrying in 30 s"
+      sleep 30
+    done
     pending=0 failed=""
     while IFS=$'\t' read -r id status conclusion name url; do
       [ -n "$id" ] || continue
