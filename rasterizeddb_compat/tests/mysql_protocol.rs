@@ -2053,3 +2053,26 @@ async fn mysql_group_concat_distinct_ordered() {
         .unwrap();
     assert_eq!(names.as_deref(), Some("a; b; c"));
 }
+
+/// MySQL's SQL-level prepared statements: PREPARE from a string or a
+/// variable, EXECUTE … USING @vars (read at each EXECUTE), DEALLOCATE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_sql_level_prepare_execute() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_pe (id INT PRIMARY KEY, v VARCHAR(10))").await.unwrap();
+    c.execute("PREPARE ins FROM 'INSERT INTO ed_pe VALUES (?, ?)'").await.unwrap();
+    c.execute("SET @a = 1, @b = 'one'").await.unwrap();
+    c.execute("EXECUTE ins USING @a, @b").await.unwrap();
+    c.execute("SET @a = 2, @b = 'two'").await.unwrap();
+    c.execute("EXECUTE ins USING @a, @b").await.unwrap();
+    c.execute("SET @q = 'SELECT v FROM ed_pe WHERE id > ? ORDER BY id'").await.unwrap();
+    c.execute("PREPARE sel FROM @q").await.unwrap();
+    c.execute("SET @min = 0").await.unwrap();
+    let got: Vec<String> = sqlx::query_scalar("EXECUTE sel USING @min").fetch_all(&mut c).await.unwrap();
+    assert_eq!(got, ["one", "two"]);
+    assert!(c.execute("EXECUTE ins USING @a").await.is_err(), "too few arguments");
+    c.execute("DEALLOCATE PREPARE ins").await.unwrap();
+    assert!(c.execute("EXECUTE ins USING @a, @b").await.is_err(), "deallocated");
+    c.execute("DROP PREPARE sel").await.unwrap();
+}
