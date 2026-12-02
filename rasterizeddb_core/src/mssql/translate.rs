@@ -2286,34 +2286,58 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
         // column compared `= 0` or summed after).
         "ISNULL" | "COALESCE" => {
             let mut a = args(cx)?;
-            // The rest numbers, NULLs among them (`COALESCE(b, NULL, 5)`), and
-            // the first a bit column or a cast to bit (`COALESCE(CAST(NULL AS
-            // bit), 2)`): both were "COALESCE types boolean and integer
-            // cannot be matched", where SQL Server answers the int.
+            // Bits beside numbers, in any order, NULLs anywhere: `COALESCE(b,
+            // NULL, 5)`, `COALESCE(NULL, b, 3)`, `COALESCE(CAST(NULL AS bit),
+            // 2)`, `COALESCE(b, CAST(NULL AS int), 3)`. Each was "COALESCE
+            // types boolean and integer cannot be matched", where SQL Server
+            // takes the int (higher precedence) and reads the bit as 0 / 1.
+            let rendered = |x: &Vec<Token>| render_text(x).to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
             let number = |x: &Vec<Token>| matches!(x.as_slice(), [t] if matches!(t.tok, Tok::Num(_)));
             let null = |x: &Vec<Token>| matches!(x.as_slice(), [t] if t.is_word("NULL"));
             // Matched on the argument as rendered: by now it may be one raw
             // token, and `bit` already spelled `boolean`.
             let cast_to_bit = |x: &Vec<Token>| {
-                let text = render_text(x).to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+                let text = rendered(x);
                 (text.starts_with("cast") && (text.ends_with(" as bit)") || text.ends_with(" as boolean)")))
                     || text.ends_with("::boolean")
                     || text.ends_with("::bit")
             };
+            let typed_null_number = |x: &Vec<Token>| {
+                let text = rendered(x);
+                let target = text
+                    .strip_prefix("cast(null as ")
+                    .and_then(|t| t.strip_suffix(')'))
+                    .or_else(|| text.strip_prefix("null::"))
+                    .map(|t| t.split('(').next().unwrap_or("").trim().to_string());
+                target.is_some_and(|t| {
+                    matches!(
+                        t.as_str(),
+                        "int" | "integer" | "bigint" | "smallint" | "tinyint" | "int4" | "int8" | "int2" | "numeric" | "decimal" | "float" | "real" | "money"
+                    )
+                })
+            };
+            let is_bit = |x: &Vec<Token>| bit_operand(x, cx.env) || cast_to_bit(x);
+            let numeric = |x: &Vec<Token>| number(x) || typed_null_number(x);
             let bit_with_number = a.len() >= 2
-                && a[1..].iter().all(|x| number(x) || null(x))
-                && a[1..].iter().any(number)
-                && a.first().is_some_and(|x| bit_operand(x, cx.env) || cast_to_bit(x));
+                && a.iter().any(is_bit)
+                && a.iter().any(|x| number(x))
+                && a.iter().all(|x| is_bit(x) || numeric(x) || null(x));
             if bit_with_number {
-                let mut cast = vec![Token::raw("CAST"), Token::op("(")];
-                cast[1].space = false;
-                cast.extend(a[0].drain(..));
-                cast.push(Token::raw("AS integer)"));
-                a[0] = cast;
+                let first_is_bit = is_bit(&a[0]);
+                for x in a.iter_mut() {
+                    if !is_bit(x) {
+                        continue;
+                    }
+                    let mut cast = vec![Token::raw("CAST"), Token::op("(")];
+                    cast[1].space = false;
+                    cast.extend(x.drain(..));
+                    cast.push(Token::raw("AS integer)"));
+                    *x = cast;
+                }
                 // ISNULL converts the replacement to the first argument's
                 // type, bit: any number but 0 is 1. COALESCE takes the
                 // highest-precedence type (int), and keeps it.
-                for x in a.iter_mut().skip(1).filter(|_| upper == "ISNULL") {
+                for x in a.iter_mut().skip(1).filter(|_| upper == "ISNULL" && first_is_bit) {
                     if let [t] = x.as_slice()
                         && let Tok::Num(n) = &t.tok
                     {

@@ -2105,6 +2105,51 @@ async fn keycloak_aurora_probe_and_wal_level() {
     assert_eq!(rows(&c, "SHOW wal_level").await, ["replica"]);
 }
 
+/// `count(*)::int` over a derived table is an integer, as described and as
+/// sent: described as bigint, node-pg read it as the string "1" (ed, round 26).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cast_count_over_a_derived_table_is_its_cast_type() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_c26 (a int, t timestamptz)").await;
+    rows(&c, "INSERT INTO ed_c26 VALUES (1, now())").await;
+    for sql in [
+        "SELECT count(*)::int AS v FROM (SELECT a FROM ed_c26) x",
+        "SELECT count(*)::int AS v FROM (SELECT 1 AS a) x",
+        "SELECT count(*)::int AS v FROM (SELECT now() AS t) x WHERE x.t - make_interval(secs => 120) < now()",
+    ] {
+        let st = c.prepare(sql).await.expect(sql);
+        assert_eq!(st.columns()[0].type_(), &tokio_postgres::types::Type::INT4, "{sql}");
+        let v: i32 = c.query_one(&st, &[]).await.expect(sql).get(0);
+        assert_eq!(v, 1, "{sql}");
+    }
+    // Uncast, still bigint.
+    let st = c.prepare("SELECT count(*) AS v FROM (SELECT a FROM ed_c26) x").await.unwrap();
+    assert_eq!(st.columns()[0].type_(), &tokio_postgres::types::Type::INT8);
+}
+
+/// An aggregate with no FROM reads one implicit row (PG 18: `select
+/// count(*)::int` is 1, `max(1)` is 1). It was `column "count(*)::int" does
+/// not exist` and "function 'max' is not supported yet", and `\gdesc` said
+/// the statement had no result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_from_less_aggregate_reads_one_row() {
+    use tokio_postgres::types::Type;
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    for (sql, ty, name) in [
+        ("SELECT count(*)::int AS v", Type::INT4, "v"),
+        ("SELECT max(1)::int AS v", Type::INT4, "v"),
+        ("SELECT count(*)", Type::INT8, "count"),
+        ("SELECT count(*)::text AS v", Type::TEXT, "v"),
+    ] {
+        let st = c.prepare(sql).await.expect(sql);
+        assert_eq!(st.columns()[0].type_(), &ty, "{sql}");
+        assert_eq!(st.columns()[0].name(), name, "{sql}");
+    }
+    assert_eq!(rows(&c, "SELECT count(*)::int AS v, max(1), min(2), count(NULL)").await, ["1|1|2|0"]);
+}
+
 /// `FOR UPDATE SKIP LOCKED` inside a derived table skips what another
 /// transaction holds, as at the top level. The derived table was read again
 /// without its clause, so a row another worker had claimed came back (PG 18:

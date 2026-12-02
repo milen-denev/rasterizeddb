@@ -23861,6 +23861,23 @@ fn strip_conflict_marker(mut response: Vec<u8>) -> Vec<u8> {
     response
 }
 
+/// Logs a failed UPDATE or DELETE. A conflict that applied nothing is not a
+/// failure yet: the retry loops wait for the transaction that won and replay
+/// it, as PostgreSQL's READ COMMITTED waits, and the client sees nothing. Two
+/// autocommit UPDATEs of one row racing (n8n's activation writes
+/// `triggerCount` and `staticData` of a workflow at once) logged an ERROR per
+/// race. Such a conflict is logged at debug; if the retry gives up, the error
+/// reaches the client and is logged there.
+fn log_write_failure(what: &str, text: &str) {
+    if text.ends_with(
+        crate::core::row::table::Table::<crate::core::storage_providers::file_sync::LocalStorageProvider>::CONFLICT_RETRYABLE,
+    ) {
+        log::debug!("{} conflicted, to be retried: {}", what, clean_conflict_text(text));
+    } else {
+        error!("Failed to {} rows: {}", what, clean_conflict_text(text));
+    }
+}
+
 /// True when a failed statement conflicted having applied nothing, so
 /// re-running it is equivalent to having waited.
 fn is_retryable_conflict(response: &[u8]) -> bool {
@@ -25833,10 +25850,7 @@ async fn execute_with_need_inner(
                 Err(e) => {
                     // The retry marker is an internal signal for `execute_in_txn`;
                     // it must never appear in a log a human reads.
-                    error!(
-                        "Failed to update rows: {}",
-                        clean_conflict_text(&e.to_string())
-                    );
+                    log_write_failure("update", &e.to_string());
                     let mut result = vec![3u8];
                     result.extend_from_slice(e.to_string().as_bytes());
                     return result;
@@ -26267,10 +26281,7 @@ async fn execute_with_need_inner(
                 Err(e) => {
                     // The retry marker is an internal signal for `execute_in_txn`;
                     // it must never appear in a log a human reads.
-                    error!(
-                        "Failed to delete rows: {}",
-                        clean_conflict_text(&e.to_string())
-                    );
+                    log_write_failure("delete", &e.to_string());
                     let mut result = vec![3u8];
                     result.extend_from_slice(e.to_string().as_bytes());
                     return result;
@@ -26770,7 +26781,7 @@ async fn execute_partitioned_update(
         }
         Err(e) => {
             // The retry marker is for the retry loops, never a log.
-            error!("Failed to update rows: {}", clean_conflict_text(&e.to_string()));
+            log_write_failure("update", &e.to_string());
             let mut result = vec![3u8];
             result.extend_from_slice(e.to_string().as_bytes());
             result
@@ -26913,7 +26924,7 @@ async fn execute_partitioned_delete(
             partitioned_write_reply(&pt, &sql, n, returning, database, tx).await
         }
         Err(e) => {
-            error!("Failed to delete rows: {}", clean_conflict_text(&e.to_string()));
+            log_write_failure("delete", &e.to_string());
             let mut result = vec![3u8];
             result.extend_from_slice(e.to_string().as_bytes());
             result

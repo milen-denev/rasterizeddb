@@ -714,7 +714,7 @@ pub fn db_type_of_cast(name: &str) -> Option<DbType> {
 }
 
 /// The SQL type a `::` cast names.
-fn cast_target(name: &str) -> Option<DbType> {
+pub(crate) fn cast_target(name: &str) -> Option<DbType> {
     // `timestamp` (without time zone) and `timestamptz` are one storage type
     // and two types: a value cast to the first is read without a zone and
     // shown without one (`yields_timestamp`).
