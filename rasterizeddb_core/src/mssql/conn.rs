@@ -842,6 +842,13 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         "25P02" | "25P03" => (3998, 16),
         _ => (50000, 16),
     };
+    // A NOT NULL column added with no DEFAULT to a table with rows: SQL
+    // Server's 4901, not an INSERT's 515.
+    let number = if number == 515 && n.message.contains("\" of relation \"") && n.message.ends_with("contains null values") {
+        4901
+    } else {
+        number
+    };
     let mut message = n.message.clone();
     if let Some(d) = &n.detail {
         message.push_str(": ");

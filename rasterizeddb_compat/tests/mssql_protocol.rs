@@ -3823,3 +3823,22 @@ async fn tiberius_inline_named_default_and_taken_names() {
     assert_eq!(int(&r[0]), [0]);
     assert!(batch(&mut c, "CREATE TABLE ED_DF6 (X INT CONSTRAINT DF_ED_V DEFAULT 3)").await.is_err());
 }
+
+/// A NOT NULL column added with no DEFAULT to a table with rows is SQL
+/// Server's 4901, nothing added; a string default on a Unicode column is
+/// shown `(N'z')`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_not_null_add_4901_and_unicode_default() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ED_NN (ID int PRIMARY KEY); INSERT INTO ED_NN VALUES (1)").await.unwrap();
+    match batch(&mut c, "ALTER TABLE ED_NN ADD X int NOT NULL").await {
+        Err(tiberius::error::Error::Server(t)) => assert_eq!(t.code(), 4901, "{t:?}"),
+        other => panic!("{other:?}"),
+    }
+    let r = batch(&mut c, "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID('ED_NN')").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+    batch(&mut c, "ALTER TABLE ED_NN ADD Z nvarchar(5) CONSTRAINT DF_ED_NN_Z DEFAULT N'z'").await.unwrap();
+    let r = batch(&mut c, "SELECT definition FROM sys.default_constraints WHERE name = 'DF_ED_NN_Z'").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("(N'z')".to_string())]);
+}

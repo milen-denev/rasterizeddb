@@ -923,11 +923,20 @@ fn default_object_id(table: &str, column: &str) -> i64 {
 
 /// A default's definition as SQL Server shows it: a number in two pairs of
 /// parentheses (`((0))`), anything else in one (`('x')`, `(getdate())`).
-fn tsql_default_definition(expression: &str) -> String {
+/// A string on a Unicode column (every text column reads as nvarchar here)
+/// is shown `(N'z')`, as SQL Server shows the N'…' that the column's
+/// scripts write.
+fn tsql_default_definition(expression: &str, unicode: bool) -> String {
     let e = expression.trim();
     let e = e.split("::").next().unwrap_or(e).trim();
     let number = !e.is_empty() && e.trim_start_matches(['-', '+']).chars().all(|c| c.is_ascii_digit() || c == '.');
-    if number { format!("(({e}))") } else { format!("({e})") }
+    if number {
+        format!("(({e}))")
+    } else if unicode && e.starts_with('\'') {
+        format!("(N{e})")
+    } else {
+        format!("({e})")
+    }
 }
 
 /// `COL_LENGTH`: a column's length in bytes as SQL Server counts it, `None`
@@ -2847,7 +2856,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             let cols = ["object_id", "name", "parent_object_id", "parent_column_id", "definition", "type", "type_desc", "is_system_named", "schema_id"];
             let mut rows = Vec::new();
             for t in &tables {
-                for (k, (name, _, _, default, identity)) in columns_of(t).into_iter().enumerate() {
+                for (k, (name, ty, _, default, identity)) in columns_of(t).into_iter().enumerate() {
                     let Some(default) = default.filter(|_| !identity) else { continue };
                     let declared = cx.env.shown(t, Some(&format!("{DEFAULT_MARK}{}", name_key(&name)))).is_some();
                     rows.push(format!(
@@ -2856,7 +2865,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                         sql_str(&default_constraint_name(cx.env, t, &name)),
                         object_id(t),
                         k + 1,
-                        sql_str(&tsql_default_definition(&default)),
+                        sql_str(&tsql_default_definition(&default, ty.starts_with('n'))),
                         !declared
                     ));
                 }
