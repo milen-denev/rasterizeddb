@@ -3063,6 +3063,10 @@ impl Session {
                     .first()
                     .and_then(|v| v.text())
                     .map(|t| {
+                        // `N'.[t]'`, as SqlBulkCopy writes it with no
+                        // database named: the leading dot left no name, and
+                        // every bulk copy failed "Invalid object name ''".
+                        let t = t.trim_start_matches('.').to_string();
                         routines::object_name_at(&lex::lex(&t).unwrap_or_default(), 0)
                             .map(|(n, _)| n)
                             .unwrap_or_default()

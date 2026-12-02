@@ -1744,6 +1744,33 @@ fn from_relations(tokens: &[Token], at: usize) -> Vec<(String, Option<String>)> 
 /// answers, where the engine's `*` names them in lower case. Unchanged when
 /// no table in the FROM has such a column, or when a `*` covers a derived
 /// table (whose columns are not read here).
+/// `SELECT * FROM information_schema.columns` with each column named in
+/// capitals, as MySQL 8 names them: knex's columnInfo (Directus) reads
+/// `DATA_TYPE` and `COLUMN_NAME` off the rows, and lower-case names left
+/// them undefined (`modify `user` undefined null`).
+fn information_schema_star(items: Vec<Vec<Token>>, tokens: &[Token], from: usize) -> Vec<Vec<Token>> {
+    const COLUMNS: &[&str] = &[
+        "table_catalog", "table_schema", "table_name", "column_name", "ordinal_position", "column_default", "is_nullable",
+        "data_type", "character_maximum_length", "character_octet_length", "numeric_precision", "numeric_scale",
+        "character_set_name", "collation_name", "column_type", "column_key", "extra", "privileges", "column_comment",
+        "generation_expression",
+    ];
+    let star = matches!(items.as_slice(), [item] if matches!(item.as_slice(), [t] if t.is_op("*")));
+    // As written, or already the view's derived table (`… AS columns`).
+    let reads = kw(tokens, from, "FROM")
+        && ((tokens.get(from + 1).and_then(|t| t.ident()).is_some_and(|i| i.eq_ignore_ascii_case("information_schema"))
+            && tokens.get(from + 2).is_some_and(|t| t.is_op("."))
+            && tokens.get(from + 3).and_then(|t| t.ident()).is_some_and(|i| i.eq_ignore_ascii_case("columns")))
+            || matches!(tokens.get(from + 1).map(|t| &t.tok), Some(Tok::Raw(r)) if r.trim_end().ends_with(" AS columns") && r.contains("column_type")));
+    if !star || !reads {
+        return items;
+    }
+    COLUMNS
+        .iter()
+        .map(|c| vec![Token::new(Tok::Word(c.to_string())), Token::word("AS"), Token::new(Tok::Quoted(c.to_ascii_uppercase()))])
+        .collect()
+}
+
 fn spell_out_stars(items: Vec<Vec<Token>>, tokens: &[Token], from: usize, cx: &Cx) -> Vec<Vec<Token>> {
     if !items.iter().any(|i| i.last().is_some_and(|t| t.is_op("*"))) {
         return items;
@@ -1835,6 +1862,7 @@ pub(crate) fn rewrite_select(
     let end = find_top(&tokens, i, SELECT_LIST_END).unwrap_or(tokens.len());
     // Collect the aliases first: they may be referred to later.
     let items = spell_out_stars(split_commas(&tokens[i..end]), &tokens, end, cx);
+    let items = information_schema_star(items, &tokens, end);
     let mut prepared: Vec<(Vec<Token>, Option<String>)> = Vec::new();
     for item in items {
         let (expr, alias) = split_alias(&item);

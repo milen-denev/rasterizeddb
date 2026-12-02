@@ -3112,6 +3112,32 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
         // objects a script can drop one by one), but each with the columns
         // scripts read: EF Core's DropColumn / AlterColumn joins
         // `default_constraints` to `columns` on `parent_column_id`.
+        // The SQL Server 2000 text of objects, which xorm (Gitea) joins to
+        // `sys.columns.default_object_id` for a column's default: a row per
+        // DEFAULT (its definition) and per routine (its text).
+        ("sys", "syscomments") => {
+            let cols = ["id", "number", "colid", "status", "ctext", "texttype", "language", "encrypted", "compressed", "text"];
+            let mut rows = Vec::new();
+            for t in &tables {
+                for (name, ty, _, default, identity) in columns_of(t) {
+                    let Some(default) = default.filter(|_| !identity) else { continue };
+                    let text = tsql_default_definition(&default, ty.starts_with('n'));
+                    rows.push(format!(
+                        "({}, 0, 1, 0, CAST(NULL AS bytea), 2, 0, false, false, {})",
+                        default_object_id(t, &name),
+                        sql_str(&text)
+                    ));
+                }
+            }
+            for (n, d) in cx.env.routines() {
+                rows.push(format!("({}, 0, 1, 0, CAST(NULL AS bytea), 2, 0, false, false, {})", object_id(&n), sql_str(&d)));
+            }
+            let fallback = "(SELECT CAST(NULL AS integer) AS id, CAST(NULL AS integer) AS number, CAST(NULL AS integer) AS colid, \
+                            CAST(NULL AS integer) AS status, CAST(NULL AS bytea) AS ctext, CAST(NULL AS integer) AS texttype, \
+                            CAST(NULL AS integer) AS language, false AS encrypted, false AS compressed, CAST(NULL AS text) AS text WHERE 1 = 0)"
+                .to_string();
+            values(rows, &cols, fallback)
+        }
         // A row for each column's DEFAULT, named as declared (or as SQL
         // Server names one), its definition in SQL Server's parentheses.
         ("sys", "default_constraints") => {

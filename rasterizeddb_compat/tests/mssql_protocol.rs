@@ -3995,3 +3995,29 @@ async fn tiberius_fk_set_null_objects_and_literal_bytes() {
         other => panic!("{other:?}"),
     }
 }
+
+/// SqlBulkCopy's first batch when no schema is named (Umbraco's
+/// DocumentUrlRepository): `exec ..sp_tablecollations_100 N'.[t]'` answered
+/// "Invalid object name ''". And xorm's column read joins sys.syscomments
+/// for a default (Gitea on SQL Server stopped there).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_bulk_copy_probe_and_syscomments() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE [umbracoDocumentUrl] ([id] int NOT NULL PRIMARY KEY, [urlSegment] nvarchar(255) NOT NULL DEFAULT N'x')").await.unwrap();
+    let r = batch(
+        &mut c,
+        "select @@trancount; SET FMTONLY ON select * from [umbracoDocumentUrl] SET FMTONLY OFF exec ..sp_tablecollations_100 N'.[umbracoDocumentUrl]'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.last().unwrap().len(), 2, "one row per column");
+    let r = batch(
+        &mut c,
+        "select a.name, replace(replace(isnull(c.text,''),'(',''),')','') as vdefault from sys.columns a \
+         left join sys.syscomments c on a.default_object_id=c.id where a.object_id=object_id('umbracoDocumentUrl') order by a.column_id",
+    )
+    .await
+    .unwrap();
+    assert_eq!(r[0][1].get::<&str, _>(1), Some("N'x'"));
+}

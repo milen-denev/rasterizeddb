@@ -9875,6 +9875,9 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Cow::Owned(text) = crate::core::sql_scan::array_subqueries(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `FROM t, (SELECT …) x` as a CROSS JOIN (`subquery::comma_derived_tables`).
+    let comma = crate::core::rql::subquery::comma_derived_tables(&stmt);
+    take(&mut stmt, comma);
     // `EXISTS (SELECT 1 WHERE c)`, with no FROM, as the truth value of `c`
     // (`sql_scan::from_less_exists`).
     let from_less = crate::core::sql_scan::from_less_exists(&stmt);
