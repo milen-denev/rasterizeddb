@@ -1569,7 +1569,7 @@ fn socket_permissions(args: &Args) -> (u32, Option<u32>) {
 /// it: the profile promises no silent loss, and these break that promise
 /// whatever the flags. Warnings, not refusals (a test or a first install
 /// may run this way on purpose); nothing here costs anything at run time.
-fn profile_advisories(args: &Args) -> Vec<String> {
+fn profile_advisories(args: &Args) -> Vec<(&'static str, String)> {
     let mission_critical = args.mission_critical
         || args.profile.as_deref().is_some_and(|p| p.split(',').any(|n| n.trim().eq_ignore_ascii_case("mission-critical")));
     if !mission_critical {
@@ -1578,29 +1578,31 @@ fn profile_advisories(args: &Args) -> Vec<String> {
     let mut out = Vec::new();
     let raft = args.shard.raft_id.is_some();
     if !raft && !args.replication && args.peer.is_empty() {
-        out.push(
+        out.push((
+            "no_replica",
             "this node replicates to no one (no --raft-id, --replication or --peer): losing its disk or machine \
              loses every commit since the last backup"
                 .to_string(),
-        );
+        ));
     }
     if args.pg_auth.eq_ignore_ascii_case("trust") {
-        out.push("--pg-auth trust: anyone who reaches the port is any user".to_string());
+        out.push(("trust_auth", "--pg-auth trust: anyone who reaches the port is any user".to_string()));
     }
     if !matches!(args.pg_tls, PgTlsMode::Require) {
-        out.push("--pg-tls is not require: clients may connect without encryption".to_string());
+        out.push(("no_tls", "--pg-tls is not require: clients may connect without encryption".to_string()));
     }
     #[cfg(feature = "s3_backup")]
     if args.backup.bucket.is_none() {
-        out.push("no backup target (--s3-bucket): nothing to restore from if every replica is lost".to_string());
+        out.push(("no_backup", "no backup target (--s3-bucket): nothing to restore from if every replica is lost".to_string()));
     }
     #[cfg(not(feature = "s3_backup"))]
-    out.push("this build has no backups (s3_backup): nothing to restore from if every replica is lost".to_string());
+    out.push(("no_backup", "this build has no backups (s3_backup): nothing to restore from if every replica is lost".to_string()));
     if raft && args.shard.raft_log_keep == 0 {
-        out.push(
+        out.push((
+            "raft_log_unbounded",
             "--raft-log-keep 0: the Raft log is never cut, grows without bound, and a rebuilt member replays it whole"
                 .to_string(),
-        );
+        ));
     }
     out
 }
@@ -1806,9 +1808,13 @@ fn main() -> std::io::Result<()> {
     match apply_profile(&mut args) {
         Ok(Some(summary)) => {
             println!("{summary}");
-            for warning in profile_advisories(&args) {
+            let advisories = profile_advisories(&args);
+            for (_, warning) in &advisories {
                 eprintln!("WARNING (mission-critical): {warning}");
             }
+            // Kept for /metrics (rdb_profile_advisory), so a monitor sees the
+            // gap after the start-up log has scrolled away.
+            rasterizeddb_core::profiles::set_advisories(advisories);
         }
         Ok(None) => {}
         Err(e) => {
@@ -3333,8 +3339,8 @@ mod args_tests {
             Args::try_parse_from(argv).unwrap()
         };
         let bare = super::profile_advisories(&parse(&["--mission-critical", "--pg-auth", "trust"]));
-        assert!(bare.iter().any(|w| w.contains("replicates to no one")), "{bare:?}");
-        assert!(bare.iter().any(|w| w.contains("trust")), "{bare:?}");
+        assert!(bare.iter().any(|(c, w)| *c == "no_replica" && w.contains("replicates to no one")), "{bare:?}");
+        assert!(bare.iter().any(|(c, w)| *c == "trust_auth" && w.contains("trust")), "{bare:?}");
         assert!(super::profile_advisories(&parse(&["--pg-auth", "trust"])).is_empty());
         #[cfg(feature = "s3_backup")]
         {
@@ -3342,7 +3348,7 @@ mod args_tests {
                 "--profile", "mission-critical", "--pg-auth", "scram-sha-256", "--peer", "10.0.0.2:7000", "--replication",
                 "--s3-bucket", "b",
             ]);
-            assert_eq!(super::profile_advisories(&good), Vec::<String>::new());
+            assert_eq!(super::profile_advisories(&good), Vec::<(&str, String)>::new());
         }
     }
 }

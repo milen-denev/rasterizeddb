@@ -229,6 +229,19 @@ pub fn active() -> &'static [&'static str] {
     ACTIVE.get().map(Vec::as_slice).unwrap_or(&[])
 }
 
+/// What a mission-critical start was missing that no setting can give it
+/// (`main.rs` `profile_advisories`): a short code for a metric label, and
+/// the warning printed at start.
+static ADVISORIES: OnceLock<Vec<(&'static str, String)>> = OnceLock::new();
+
+pub fn set_advisories(advisories: Vec<(&'static str, String)>) {
+    let _ = ADVISORIES.set(advisories);
+}
+
+pub fn advisories() -> &'static [(&'static str, String)] {
+    ADVISORIES.get().map(Vec::as_slice).unwrap_or(&[])
+}
+
 /// The registry as JSON, for `--list-profiles --json` and the portal.
 pub fn to_json() -> String {
     let profiles: Vec<serde_json::Value> = PROFILES

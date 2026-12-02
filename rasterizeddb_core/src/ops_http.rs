@@ -254,6 +254,9 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
         family(&mut out, "rdb_raft_halted", "gauge", "1 when this node's replica halted");
         let _ = writeln!(out, "rdb_raft_halted {}", st.halted.is_some() as u8);
     }
+    if !crate::profiles::active().is_empty() {
+        advisory_samples(&mut out, crate::profiles::advisories());
+    }
     if let Some((limit, rss, ended)) = crate::core::memory_guard::stats() {
         family(&mut out, "rdb_memory_limit_bytes", "gauge", "--memory-limit: statements are ended past this resident size");
         let _ = writeln!(out, "rdb_memory_limit_bytes {limit}");
@@ -300,6 +303,24 @@ fn label(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
+/// `rdb_profile_advisory{gap=...} 1` per gap a profiled start has that no
+/// setting can close, and their count; a separate function so a test can
+/// render it without setting the process-wide profile state.
+fn advisory_samples(out: &mut String, advisories: &[(&'static str, String)]) {
+    let _ = writeln!(
+        out,
+        "# HELP rdb_profile_advisory 1 for each gap a mission-critical start has that no setting can close (no_backup, no_replica, no_tls, trust_auth, raft_log_unbounded)\n# TYPE rdb_profile_advisory gauge"
+    );
+    for (code, _) in advisories {
+        let _ = writeln!(out, "rdb_profile_advisory{{gap=\"{}\"}} 1", label(code));
+    }
+    let _ = writeln!(
+        out,
+        "# HELP rdb_profile_advisories how many such gaps this server started with\n# TYPE rdb_profile_advisories gauge\nrdb_profile_advisories {}",
+        advisories.len()
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,6 +362,18 @@ mod tests {
         let m = get("/metrics").await;
         assert!(m.starts_with("HTTP/1.1 200") && m.contains("rdb_up 1"), "{m}");
         assert!(get("/nope").await.starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn profile_gaps_are_one_sample_each() {
+        let mut out = String::new();
+        advisory_samples(&mut out, &[("no_backup", "x".into()), ("no_replica", "y".into())]);
+        assert!(out.contains("rdb_profile_advisory{gap=\"no_backup\"} 1\n"), "{out}");
+        assert!(out.contains("rdb_profile_advisory{gap=\"no_replica\"} 1\n"), "{out}");
+        assert!(out.contains("\nrdb_profile_advisories 2\n"), "{out}");
+        let mut none = String::new();
+        advisory_samples(&mut none, &[]);
+        assert!(none.contains("\nrdb_profile_advisories 0\n") && !none.contains("gap="), "{none}");
     }
 
     #[test]
