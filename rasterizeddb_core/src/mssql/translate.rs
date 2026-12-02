@@ -2534,6 +2534,14 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             {
                 continue;
             }
+            // The key a primary key over a case-insensitive column keeps on
+            // its companion (`<t>_id_key`, `<t>_a_b_ci_key`): the primary
+            // key's own, not an index a client made.
+            if key_columns.as_ref().is_some_and(|pk| *pk == columns)
+                && k.columns.iter().any(|c| crate::core::rql::collation::is_companion(c))
+            {
+                continue;
+            }
             out.push(Index {
                 name: named(&k.name),
                 columns,

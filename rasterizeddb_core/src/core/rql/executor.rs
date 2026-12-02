@@ -6625,6 +6625,16 @@ async fn retype_by_cast(
     let table = table_name.to_string();
     let source_field = field.clone();
     let source_schema = schema.clone();
+    let time_typmod = match &target_type {
+        DbType::TIMESTAMP | DbType::DATETIME | DbType::TIME | DbType::TIMETZ | DbType::INTERVAL => {
+            match type_modifier::parse_time_precision(declared) {
+                Some(Ok(t)) => Some(t),
+                Some(Err(e)) => return Err(e),
+                None => None,
+            }
+        }
+        _ => None,
+    };
     rewrite_rows(database, table_name, tx, move |definition, mut versions| {
         let Some(declared_column) = definition.columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&column)) else {
             return Err(format!("column \"{}\" of relation \"{}\" does not exist", column, table));
@@ -6644,6 +6654,12 @@ async fn retype_by_cast(
             }
             RetypeTarget::Text(typmod) => {
                 let records = type_modifier::text_typmod_records(&column, *typmod, &definition.type_modifiers);
+                definition.type_modifiers.extend(records);
+            }
+            // A time type's declared precision (`timestamp(3)`, the TDS
+            // front end's `timestamp(datetime)`): new values round to it.
+            _ if time_typmod.is_some() => {
+                let records = type_modifier::text_typmod_records(&column, time_typmod, &definition.type_modifiers);
                 definition.type_modifiers.extend(records);
             }
             _ => {}
@@ -6860,6 +6876,16 @@ async fn retype_using(
     let table = table_name.to_string();
     let nullable_column = nullable::is_nullable(&field.name, &schema.fields);
     let source_fields: Vec<crate::core::row::schema::SchemaField> = schema.fields.to_vec();
+    let time_typmod = match &target_type {
+        DbType::TIMESTAMP | DbType::DATETIME | DbType::TIME | DbType::TIMETZ | DbType::INTERVAL => {
+            match type_modifier::parse_time_precision(declared) {
+                Some(Ok(t)) => Some(t),
+                Some(Err(e)) => return Err(e),
+                None => None,
+            }
+        }
+        _ => None,
+    };
     rewrite_rows(database, table_name, tx, move |definition, mut versions| {
         let Some(declared_column) = definition.columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&column)) else {
             return Err(format!("column \"{}\" of relation \"{}\" does not exist", column, table));
@@ -6877,6 +6903,12 @@ async fn retype_using(
             }
             RetypeTarget::Text(typmod) => {
                 let records = type_modifier::text_typmod_records(&column, *typmod, &definition.type_modifiers);
+                definition.type_modifiers.extend(records);
+            }
+            // A time type's declared precision (`timestamp(3)`, the TDS
+            // front end's `timestamp(datetime)`): new values round to it.
+            _ if time_typmod.is_some() => {
+                let records = type_modifier::text_typmod_records(&column, time_typmod, &definition.type_modifiers);
                 definition.type_modifiers.extend(records);
             }
             _ => {}
@@ -17664,6 +17696,23 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
                     || schema.fields.iter().any(|f| !f.is_deleted && f.is_unique && f.name.eq_ignore_ascii_case(c))
                     || schema.primary_key.as_deref().is_some_and(|pk| pk.eq_ignore_ascii_case(name) || pk.eq_ignore_ascii_case(c))
             });
+            // An index over the column (kept on its companion) would go with
+            // the companion, silently: refused, as SQL Server refuses it
+            // (5074), naming the index.
+            let orders = |n: &str| {
+                schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(n)).map(|f| f.write_order)
+            };
+            let wanted: Vec<u64> = [Some(name.as_str()), companion.as_deref()].into_iter().flatten().filter_map(orders).collect();
+            if let Some(index) = schema
+                .secondary_indexes
+                .iter()
+                .find(|x| !x.is_deleted && x.columns.iter().any(|c| wanted.contains(&u64::from(*c))))
+            {
+                return ddl_error(&format!(
+                    "ALTER COLUMN {name} TYPE: the index \"{}\" depends on column \"{name}\"; drop it first",
+                    index.name
+                ));
+            }
             match companion {
                 Some(companion) if plans.len() == 1 && !keyed => {
                     retyped_ci = Some((name.clone(), companion));
@@ -17690,7 +17739,7 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         };
         let table = format!("\"{}\"", plan.table_name.replace('"', "\"\""));
         if let Err(e) = run_subquery(&format!("SELECT ({value}) FROM {table}"), database, tx).await {
-            return ddl_error(&e);
+            return ddl_error(e.strip_prefix("subquery failed: ").unwrap_or(&e));
         }
         let drop = format!("ALTER TABLE {table} DROP COLUMN \"{}\"", companion.replace('"', "\"\""));
         let dropped = DROPPING_COMPANION.scope((), Box::pin(execute_alter_table(&drop, database, tx))).await;

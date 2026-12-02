@@ -3842,3 +3842,32 @@ async fn tiberius_not_null_add_4901_and_unicode_default() {
     let r = batch(&mut c, "SELECT definition FROM sys.default_constraints WHERE name = 'DF_ED_NN_Z'").await.unwrap();
     assert_eq!(texts(&r[0]), [Some("(N'z')".to_string())]);
 }
+
+/// The in-place retype of a case-insensitive column: refused while an index
+/// is over it (it went silently with the companion), to DATETIME declared
+/// datetime and rounding new rows; sys.indexes shows the primary key alone,
+/// not the keys it keeps on its companions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_ci_retype_index_datetime_and_hidden_keys() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ED_R5 (ID NVARCHAR(10) NOT NULL CONSTRAINT PK_ED_R5 PRIMARY KEY, DS NVARCHAR(20), NAME NVARCHAR(20)); \
+                   CREATE INDEX IX_ED_R5_DS ON ED_R5 (DS); INSERT INTO ED_R5 VALUES ('a','1','x'),('b','2','y')").await.unwrap();
+    let e = batch(&mut c, "ALTER TABLE ED_R5 ALTER COLUMN DS tinyint").await.expect_err("an index depends on it");
+    assert!(e.to_string().contains("IX_ED_R5_DS") || e.to_string().contains("ix_ed_r5_ds"), "{e}");
+    let r = batch(&mut c, "SELECT name FROM sys.indexes WHERE object_id = OBJECT_ID('ED_R5') ORDER BY index_id").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("PK_ED_R5".to_string()), Some("IX_ED_R5_DS".to_string())]);
+    batch(&mut c, "DROP INDEX IX_ED_R5_DS ON ED_R5").await.unwrap();
+    batch(&mut c, "ALTER TABLE ED_R5 ALTER COLUMN DS tinyint").await.unwrap();
+
+    batch(&mut c, "CREATE TABLE at (id int, v nvarchar(30), n int); INSERT at VALUES (1, N'2026-01-01 10:00:00.124', 1), (2, N'2026-03-04', 2)").await.unwrap();
+    batch(&mut c, "ALTER TABLE at ALTER COLUMN v datetime").await.unwrap();
+    batch(&mut c, "INSERT at VALUES (3, '2026-02-02 10:00:00.998', 3)").await.unwrap();
+    let r = batch(&mut c, "SELECT CONVERT(varchar(30), v, 121) FROM at ORDER BY id").await.unwrap();
+    assert_eq!(
+        texts(&r[0]),
+        [Some("2026-01-01 10:00:00.123".to_string()), Some("2026-03-04 00:00:00.000".to_string()), Some("2026-02-02 10:00:00.997".to_string())]
+    );
+    let r = batch(&mut c, "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = N'at' AND COLUMN_NAME = N'v'").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("datetime".to_string())]);
+}
