@@ -6968,9 +6968,24 @@ fn describe_aggregate_over_derived(stmt: &str) -> Option<Vec<(String, DbType)>> 
         if !expr[..open].trim().eq_ignore_ascii_case("COUNT") {
             return None;
         }
+        // `count(*)::int` is an integer: typed bigint whatever followed the
+        // call, node-pg read the count as the string "1" (an int8), and
+        // `count + 1` was "11". A cast decides the type; anything else after
+        // the call is described the ordinary way.
+        let close = crate::core::rql::expr::matching_paren(expr, open)?;
+        let rest = expr[close + 1..].trim();
+        let db_type = if rest.is_empty() {
+            DbType::I64
+        } else if let Some(target) = rest.strip_prefix("::") {
+            if target.contains("::") {
+                return None;
+            }
+            crate::core::rql::expr::cast_target(target)?
+        } else {
+            return None;
+        };
         let label = alias.unwrap_or_else(|| "count".to_string());
-        let label: String = label;
-        fields.push((label, DbType::I64));
+        fields.push((label, db_type));
     }
     if fields.is_empty() {
         None
