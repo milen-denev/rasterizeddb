@@ -262,6 +262,12 @@ struct Args {
     #[arg(long = "auto-compact-cooldown-secs", value_name = "SECS")]
     auto_compact_cooldown_secs: Option<u64>,
 
+    /// How long an automatic compaction retries the log checkpoint, its table
+    /// stopped, before keeping the file tails (default: 250; 0 never
+    /// checkpoints)
+    #[arg(long = "auto-compact-checkpoint-wait-ms", value_name = "MS")]
+    auto_compact_checkpoint_wait_ms: Option<u64>,
+
     /// glibc malloc arenas, a low-memory mode (default: 0, glibc's own, 8 per
     /// core)
     ///
@@ -1374,6 +1380,7 @@ fn apply_saved_hot_keys(args: &Args, stored: &std::collections::BTreeMap<String,
             "auto_compact.dead_fraction" => args.auto_compact_dead_fraction.is_some(),
             "auto_compact.dead_fraction_max_slots" => args.auto_compact_dead_fraction_max_slots.is_some(),
             "auto_compact.cooldown_secs" => args.auto_compact_cooldown_secs.is_some(),
+            "auto_compact.checkpoint_wait_ms" => args.auto_compact_checkpoint_wait_ms.is_some(),
             "index_snapshot.index_storage" => args.index_storage.is_some(),
             // No flag: partition.*, the other index_snapshot.* keys,
             // query_stats.recent.
@@ -2069,6 +2076,9 @@ fn main() -> std::io::Result<()> {
     if let Some(secs) = args.auto_compact_cooldown_secs {
         rasterizeddb_core::set_auto_compact_cooldown_secs(secs);
     }
+    if let Some(ms) = args.auto_compact_checkpoint_wait_ms {
+        rasterizeddb_core::set_auto_compact_checkpoint_wait_ms(ms);
+    }
     {
         use rasterizeddb_core::core::index::paged;
         if let Some(spec) = args.index_residency.as_deref() {
@@ -2193,8 +2203,11 @@ fn main() -> std::io::Result<()> {
 
         let level = args.log_level.unwrap_or(LevelFilter::Error);
 
+        // `--log-level` sets every module's level; `RUST_LOG`, when set,
+        // refines it per module (`warn,rasterizeddb_core::core::auto_compact=info`).
         env_logger::Builder::new()
             .filter_level(level)
+            .parse_default_env()
             .init();
 
         // A panic is caught where a statement or a background task runs and

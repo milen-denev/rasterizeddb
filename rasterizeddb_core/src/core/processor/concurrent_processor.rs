@@ -1608,19 +1608,53 @@ impl ConcurrentProcessor {
                                 // bursts on a hot row and the pointer alone says
                                 // nothing about whether the read was short, the
                                 // layout disagreed, or the slot had been reused.
-                                if let Err(e) = pointer
-                                    .fetch_row_reuse_async(
-                                        io_rows_ref,
-                                        query_row_fetch,
-                                        &mut buffer.row,
-                                    )
-                                    .await
-                                {
+                                // A row being rewritten in place can read torn:
+                                // read again once the write is through.
+                                //
+                                // Still unreadable: this path also fetches rows
+                                // this snapshot cannot see (the cached set is by
+                                // predicate), among them an insert still in
+                                // flight whose pointer is published before its
+                                // bytes can be read. ed's round 22 was that: a
+                                // fresh workflow_publication_outbox version,
+                                // three reads in the second its transaction
+                                // wrote it, intact on disk afterwards. Such a row
+                                // is skipped, as it always was. A row this
+                                // snapshot sees fails the statement retryably
+                                // (40001) rather than answering one row short.
+                                let mut fetched = Ok(());
+                                for attempt in 0..3 {
+                                    fetched = pointer
+                                        .fetch_row_reuse_async(
+                                            io_rows_ref,
+                                            query_row_fetch,
+                                            &mut buffer.row,
+                                        )
+                                        .await;
+                                    if fetched.is_ok() {
+                                        break;
+                                    }
+                                    if attempt < 2 {
+                                        tokio::task::yield_now().await;
+                                    }
+                                }
+                                if let Err(e) = fetched {
+                                    if !visible_memo.judged(pointer.deleted, pointer.xmin, pointer.xmax, || {
+                                        visibility_ref.visible(pointer.deleted, pointer.xmin, pointer.xmax)
+                                    }) {
+                                        log::debug!(
+                                            "Skipped an unreadable row this snapshot cannot see, pointer {:?}: {}",
+                                            pointer, e
+                                        );
+                                        continue;
+                                    }
                                     error!(
-                                        "Failed to fetch query row for pointer {:?}: {}",
+                                        "Failed to fetch query row for pointer {:?}: {}; the statement fails",
                                         pointer, e
                                     );
-                                    continue;
+                                    eval_error_ref.record(EvalError::RowMovedUnderScan);
+                                    stop_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    break;
                                 }
 
                                 if !row_layout_built {

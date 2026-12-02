@@ -3117,6 +3117,14 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         help: "least seconds between two automatic compactions of one table or partition",
     },
     ConfigKey {
+        section: "auto_compact",
+        key: "checkpoint_wait_ms",
+        hot: true,
+        set_with: "SET CONFIG auto_compact.checkpoint_wait_ms = 250",
+        options: "",
+        help: "how long an automatic compaction retries the log checkpoint, its table stopped, before keeping the file tails; 0 never checkpoints",
+    },
+    ConfigKey {
         section: "partition",
         key: "open_budget",
         hot: true,
@@ -3334,6 +3342,7 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("auto_compact", "dead_fraction") => crate::auto_compact_dead_fraction().to_string(),
             ("auto_compact", "dead_fraction_max_slots") => crate::auto_compact_dead_fraction_max_slots().to_string(),
             ("auto_compact", "cooldown_secs") => crate::auto_compact_cooldown_secs().to_string(),
+            ("auto_compact", "checkpoint_wait_ms") => crate::auto_compact_checkpoint_wait_ms().to_string(),
             ("roles", "create_database_roles") => crate::auth::create_database_roles().to_string(),
             ("partition", "open_budget") => crate::core::partition::budget::process_figures().0.to_string(),
             ("partition", "max_open") => crate::core::partition::budget::settings::max_open().to_string(),
@@ -3820,6 +3829,10 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 "cooldown_secs" => {
                     crate::set_auto_compact_cooldown_secs(n);
                     crate::auto_compact_cooldown_secs()
+                }
+                "checkpoint_wait_ms" => {
+                    crate::set_auto_compact_checkpoint_wait_ms(n);
+                    crate::auto_compact_checkpoint_wait_ms()
                 }
                 _ => return Err(format!("`{}` has no live setter", key)),
             };

@@ -1910,3 +1910,201 @@ async fn nested_joins_inside_a_derived_table() {
         ["1|10|100", "2|NULL|NULL", "3|NULL|NULL"]
     );
 }
+
+/// Probe: a hot, small, update-heavy table (n8n's scheduled_task) read while
+/// two writers re-version its rows. A scan must never answer short.
+/// Ignored: it runs 30 s on a file-backed server (run with --ignored).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn hot_table_reads_never_short() {
+    let root = std::env::temp_dir().join(format!("rdb-probe-hot-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let server = TestServer::start_file_backed(&root.to_string_lossy()).await.expect("server");
+    let setup = connect(&server).await;
+    rows(&setup, "CREATE TABLE st (id int primary key, state text, payload text, n int)").await;
+    rows(&setup, "INSERT INTO st SELECT g, 'idle', repeat('x', 40 + g % 50), 0 FROM generate_series(1, 200) g").await;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for w in 0..2u64 {
+        let c = connect(&server).await;
+        let stop = stop.clone();
+        writers.push(tokio::spawn(async move {
+            let mut i = w;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let id = 1 + (i * 7) % 200;
+                let _ = c.simple_query(&format!("UPDATE st SET n = n + 1, state = CASE WHEN state = 'idle' THEN 'run' ELSE 'idle' END, payload = repeat('y', {}) WHERE id = {id}", 30 + i % 60)).await;
+                i += 1;
+            }
+        }));
+    }
+    let reader = connect(&server).await;
+    let (mut short, mut failed, mut ok) = (0u32, 0u32, 0u32);
+    let t = std::time::Instant::now();
+    while t.elapsed() < std::time::Duration::from_secs(30) {
+        match reader.simple_query("SELECT id, state, payload FROM st").await {
+            Ok(msgs) => {
+                let n = msgs.iter().filter(|m| matches!(m, tokio_postgres::SimpleQueryMessage::Row(_))).count();
+                if n != 200 { short += 1; eprintln!("PROBE short read: {n} rows"); } else { ok += 1; }
+            }
+            Err(e) => { failed += 1; eprintln!("PROBE error: {:?}", e.as_db_error().map(|d| (d.code().code().to_string(), d.message().to_string()))); }
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for w in writers { let _ = w.await; }
+    eprintln!("PROBE ok={ok} short={short} failed={failed}");
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(short, 0, "a scan answered short");
+}
+
+/// Probe (n8n pool stalls): how long a point read on a hot table waits while
+/// automatic compaction rewrites it, with writers on another table keeping
+/// the log busy. Ignored: it runs 40 s and changes process-wide settings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn auto_compaction_pause_on_a_hot_table() {
+    let root = std::env::temp_dir().join(format!("rdb-probe-pause-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let server = TestServer::start_file_backed(&root.to_string_lossy()).await.expect("server");
+    let setup = connect(&server).await;
+    rows(&setup, "CREATE TABLE ex (id int primary key, state text, n int)").await;
+    rows(&setup, "CREATE TABLE other (id int primary key, n int)").await;
+    rows(&setup, "INSERT INTO ex SELECT g, 'idle', 0 FROM generate_series(1, 2000) g").await;
+    rows(&setup, "INSERT INTO other SELECT g, 0 FROM generate_series(1, 2000) g").await;
+    for s in ["auto_compact.interval_secs = 1", "auto_compact.cooldown_secs = 5", "auto_compact.min_slots = 1000"] {
+        rows(&setup, &format!("SET CONFIG {s}")).await;
+    }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for w in 0..4u64 {
+        let c = connect(&server).await;
+        let stop = stop.clone();
+        let table = if w < 2 { "ex" } else { "other" };
+        writers.push(tokio::spawn(async move {
+            let mut i = w;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let id = 1 + (i * 13) % 2000;
+                let _ = c.simple_query(&format!("UPDATE {table} SET n = n + 1 WHERE id = {id}")).await;
+                i += 1;
+            }
+        }));
+    }
+    let reader = connect(&server).await;
+    let mut lat = Vec::new();
+    let t = std::time::Instant::now();
+    let mut k = 0u64;
+    while t.elapsed() < std::time::Duration::from_secs(40) {
+        k += 1;
+        let q = std::time::Instant::now();
+        let _ = reader.simple_query(&format!("SELECT state FROM ex WHERE id = {}", 1 + k % 2000)).await;
+        let ms = q.elapsed().as_secs_f64() * 1000.0;
+        if ms > 200.0 {
+            eprintln!("PROBE slow read {ms:.0} ms at {:.1} s", t.elapsed().as_secs_f64());
+        }
+        lat.push(ms);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for w in writers { let _ = w.await; }
+    lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    eprintln!("PROBE n={} p50={:.2}ms p99={:.2}ms max={:.2}ms", lat.len(), lat[lat.len() / 2], lat[lat.len() * 99 / 100], lat[lat.len() - 1]);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// n8n's workflow-publication outbox drain: a clock keyword with interval
+/// arithmetic (`CURRENT_TIMESTAMP(3) - make_interval(secs => $1)`) beside a
+/// correlated NOT EXISTS, inside the subquery of an UPDATE … RETURNING. The
+/// keyword went unfolded and the statement failed as `column "secs" does not
+/// exist` whenever the outbox had rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clock_keyword_minus_make_interval_in_where() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ob (id int primary key, \"workflowId\" text, status text, \"updatedAt\" timestamp(3))").await;
+    rows(
+        &c,
+        "INSERT INTO ob VALUES (1, 'a', 'in_progress', now() - interval '1 hour'), \
+         (2, 'a', 'pending', now()), (3, 'b', 'pending', now())",
+    )
+    .await;
+    assert_eq!(
+        rows(&c, "SELECT id FROM ob WHERE \"updatedAt\" < CURRENT_TIMESTAMP - make_interval(secs => 120) ORDER BY id").await,
+        ["1"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT id FROM ob WHERE \"updatedAt\" < CURRENT_TIMESTAMP - make_interval(0, 0, 0, 0, 0, 0, 120)").await,
+        ["1"]
+    );
+    assert_eq!(
+        rows(
+            &c,
+            "SELECT o.id FROM ob o WHERE (o.status = 'pending' AND NOT EXISTS (SELECT 1 FROM ob ip \
+             WHERE ip.\"workflowId\" = o.\"workflowId\" AND ip.status = 'in_progress')) \
+             OR (o.status = 'in_progress' AND o.\"updatedAt\" < CURRENT_TIMESTAMP - make_interval(secs => 120)) ORDER BY o.id"
+        )
+        .await,
+        ["1", "3"]
+    );
+    // As n8n sends it: extended protocol, the seconds a parameter.
+    let drained = c
+        .query(
+            "update \"ob\" set \"status\" = 'in_progress', \"updatedAt\" = CURRENT_TIMESTAMP(3) WHERE \"id\" = ( \
+             SELECT o.id FROM \"ob\" o WHERE ( o.status = 'pending' AND NOT EXISTS ( \
+             SELECT 1 FROM \"ob\" ip WHERE ip.\"workflowId\" = o.\"workflowId\" AND ip.status = 'in_progress' ) ) \
+             OR ( o.status = 'in_progress' AND o.\"updatedAt\" < CURRENT_TIMESTAMP(3) - make_interval(secs => $1) ) \
+             ORDER by o.id ASC LIMIT 1 FOR update skip locked ) RETURNING *",
+            &[&120f64],
+        )
+        .await
+        .expect("drain");
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].get::<_, i32>("id"), 1);
+}
+
+/// `FOR UPDATE SKIP LOCKED` inside a derived table skips what another
+/// transaction holds, as at the top level. The derived table was read again
+/// without its clause, so a row another worker had claimed came back (PG 18:
+/// `3`, here `2,3`): a job queue claimed through it double-claims.
+#[tokio::test(flavor = "multi_thread")]
+async fn skip_locked_in_a_derived_table_skips_held_rows() {
+    let server = TestServer::start().await.expect("server");
+    let a = connect(&server).await;
+    let b = connect(&server).await;
+    let c = connect(&server).await;
+    rows(&a, "CREATE TABLE q (id int primary key, status text)").await;
+    rows(&a, "INSERT INTO q VALUES (1, 'done'), (2, 'pending'), (3, 'pending'), (4, 'pending')").await;
+    rows(&a, "BEGIN").await;
+    assert_eq!(rows(&a, "SELECT id FROM q WHERE id = 2 FOR UPDATE").await, ["2"]);
+
+    // Autocommit.
+    assert_eq!(
+        rows(&b, "SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM q WHERE status = 'pending' ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED) s").await,
+        ["3,4"]
+    );
+    // No WHERE, an alias, a LIMIT.
+    assert_eq!(
+        rows(&b, "SELECT count(*) FROM (SELECT t.id FROM q t ORDER BY t.id LIMIT 2 FOR UPDATE SKIP LOCKED) s").await,
+        ["2"]
+    );
+    assert_eq!(
+        rows(&b, "SELECT s.id FROM (SELECT t.id FROM q t ORDER BY t.id LIMIT 2 FOR UPDATE SKIP LOCKED) s ORDER BY 1").await,
+        ["1", "3"]
+    );
+    // In a block: B's claim holds, so C skips both A's row and B's.
+    rows(&b, "BEGIN").await;
+    assert_eq!(
+        rows(&b, "SELECT id FROM (SELECT id FROM q WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) s").await,
+        ["3"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT id FROM (SELECT id FROM q WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) s").await,
+        ["4"]
+    );
+    rows(&b, "COMMIT").await;
+    rows(&a, "COMMIT").await;
+    // Nothing held: every pending row.
+    assert_eq!(
+        rows(&c, "SELECT count(*) FROM (SELECT id FROM q WHERE status = 'pending' FOR UPDATE SKIP LOCKED) s").await,
+        ["3"]
+    );
+}

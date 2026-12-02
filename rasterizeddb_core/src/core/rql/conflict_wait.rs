@@ -204,6 +204,7 @@ async fn wait_for(database: &Database, site: Site, waiter: TxId, blocker: TxId, 
     let watch = transactions.watch_ends();
     // The edge goes when the wait does, however it ends.
     let _edge = row_locks.waiting_guard(waiter);
+    let mut log = crate::core::mvcc::row_locks::WaitLog::new(row_locks, waiter, "(a version it writes)", "write conflict");
     loop {
         let notified = watch.notified();
         tokio::pin!(notified);
@@ -224,6 +225,7 @@ async fn wait_for(database: &Database, site: Site, waiter: TxId, blocker: TxId, 
                 "canceling statement due to lock timeout (waiting for transaction {blocker})"
             ));
         }
+        log.check(|| smallvec::smallvec![blocker]);
         if since.elapsed() >= crate::core::mvcc::row_locks::DEADLOCK_TIMEOUT {
             row_locks.set_waiting(waiter, &[blocker]);
             if row_locks.conflict_deadlock_victim(waiter, &live) {

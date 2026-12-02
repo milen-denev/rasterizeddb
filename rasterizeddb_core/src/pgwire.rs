@@ -4775,6 +4775,18 @@ fn derived_lock_split(database: &Database, stmt: &str) -> Option<(Vec<String>, S
                 locks.extend(inner_locks);
                 out.push_str(&trimmed[copied..i + 1]);
                 out.push_str(&inner_plain);
+            } else if inner[for_at..].to_ascii_uppercase().contains("SKIP") {
+                // One table, `SKIP LOCKED`: the rows the lock took are the
+                // rows the derived table holds. Read again without the
+                // clause, it held the skipped rows too: a job queue claimed
+                // through `FROM (SELECT … FOR UPDATE SKIP LOCKED) s` handed
+                // a row another worker held to this one (PG 18: 3, here
+                // 2,3). So the locking statement reads the keys, and the
+                // derived table is narrowed to them ([`with_locked_keys`]).
+                let (lock, narrowed) = skip_locked_by_key(database, inner, plain, locks.len())?;
+                locks.push(lock);
+                out.push_str(&trimmed[copied..i + 1]);
+                out.push_str(&narrowed);
             } else {
                 // One table: its own statement locks its rows.
                 locks.push(inner.to_string());
@@ -4791,6 +4803,65 @@ fn derived_lock_split(database: &Database, stmt: &str) -> Option<(Vec<String>, S
     }
     out.push_str(&trimmed[copied..]);
     Some((locks, out))
+}
+
+/// Where the keys the `n`th lock statement took go in the split text.
+fn locked_keys_mark(n: usize) -> String {
+    format!("\u{1}locked_keys_{n}\u{1}")
+}
+
+/// A one-table `SELECT … FOR … SKIP LOCKED` as a derived table: the
+/// statement that locks its rows and returns their keys (the inner's select
+/// list replaced by its one-column primary key), and the inner without the
+/// clause, narrowed to `key IN (<mark>)`. `None` without such a key.
+fn skip_locked_by_key(database: &Database, inner: &str, plain: &str, n: usize) -> Option<(String, String)> {
+    use crate::core::rql::join::find_keyword;
+    let from_at = find_keyword(plain, "FROM", 0)?;
+    let from_text = &plain[from_at + 4..];
+    const AFTER: [&str; 6] = ["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET"];
+    let source_end = AFTER.iter().filter_map(|k| find_keyword(from_text, k, 0)).min().unwrap_or(from_text.len());
+    let relations = crate::core::rql::join::parse_from_clause(from_text[..source_end].trim()).ok()?;
+    let [relation] = relations.as_slice() else { return None };
+    let view = database.schema_view(&relation.table)?;
+    let key = crate::core::rql::unique_key::primary_key_of_named(view.schema(), &relation.table)?;
+    let [column] = key.columns.as_slice() else { return None };
+    let key_ref = format!("{}.{}", relation.label, crate::core::rql::ctas::quote_ident(column));
+    let inner_from = find_keyword(inner, "FROM", 0)?;
+    let lock = format!("SELECT {key_ref} {}", &inner[inner_from..]);
+    // `key IN (…)` joins the WHERE (its conditions grouped), or is the WHERE.
+    let tail_at = from_at + 4 + AFTER[1..].iter().filter_map(|k| find_keyword(from_text, k, 0)).min().unwrap_or(from_text.len());
+    let condition = format!("{key_ref} IN ({})", locked_keys_mark(n));
+    let narrowed = match find_keyword(from_text, "WHERE", 0) {
+        Some(w) if from_at + 4 + w < tail_at => {
+            let where_body = from_at + 4 + w + 5;
+            format!(
+                "{} ({}) AND {condition} {}",
+                &plain[..where_body],
+                plain[where_body..tail_at].trim(),
+                &plain[tail_at..]
+            )
+        }
+        _ => format!("{} WHERE {condition} {}", plain[..tail_at].trim_end(), &plain[tail_at..]),
+    };
+    Some((lock, narrowed))
+}
+
+/// The split text with the keys each `SKIP LOCKED` lock statement took
+/// (`keys[n]`, literals) in place of its mark; a lock that took none
+/// matches nothing (`IN (NULL)`). With no keys at all (describing), every
+/// mark is `NULL`.
+fn with_locked_keys(plain: &str, keys: &[Option<Vec<String>>]) -> String {
+    let mut out = plain.to_string();
+    let mut n = 0;
+    while out.contains(&locked_keys_mark(n)) {
+        let list = match keys.get(n).and_then(|k| k.as_ref()) {
+            Some(k) if !k.is_empty() => k.join(", "),
+            _ => "NULL".to_string(),
+        };
+        out = out.replace(&locked_keys_mark(n), &list);
+        n += 1;
+    }
+    out
 }
 
 fn top_level_join_lock_split(database: &Database, stmt: &str) -> Option<(Vec<String>, String)> {
@@ -5222,7 +5293,7 @@ async fn describe_for_wire(
     // A join's row lock, as the statement runs it: the join without the
     // clause (`join_lock_split`).
     if let Some((_, plain)) = join_lock_split(database, query) {
-        return Box::pin(describe_for_wire(database, &plain)).await;
+        return Box::pin(describe_for_wire(database, &with_locked_keys(&plain, &[]))).await;
     }
     // A derived table joined by a comma, as it runs (a CROSS JOIN,
     // `subquery::comma_derived_tables`). Undescribed, a prepared one sent
@@ -10452,18 +10523,46 @@ where
     // realm delete): the join has no row locks of its own, so each locked
     // table's rows are locked by key first, in the session's transaction,
     // and the join runs without the clause (`join_lock_split`).
-    let join_locked = join_lock_split(database, stmt);
-    if let Some((locks, _)) = &join_locked
-        && let Some(tx) = state.current_tx()
-    {
-        for lock in locks {
+    let mut join_locked = join_lock_split(database, stmt);
+    if let Some((locks, plain)) = &mut join_locked {
+        // A `SKIP LOCKED` split reads its keys from its lock statement, so
+        // that one runs outside a block too (it takes and frees its locks
+        // there, skipping what another transaction holds).
+        let mut keys: Vec<Option<Vec<String>>> = vec![None; locks.len()];
+        for (n, lock) in locks.iter().enumerate() {
+            let reads_keys = plain.contains(&locked_keys_mark(n));
+            let tx = state.current_tx();
+            if tx.is_none() && !reads_keys {
+                continue;
+            }
             let Some(purpose) = recognize_query_purpose(lock) else { continue };
-            let response = crate::core::rql::executor::execute_in_txn(purpose, database.clone(), tx).await;
+            let response = match tx {
+                Some(tx) => crate::core::rql::executor::execute_in_txn(purpose, database.clone(), tx).await,
+                None => crate::core::rql::executor::execute(purpose, database.clone()).await,
+            };
             if response.first() == Some(&3) {
                 let message = String::from_utf8_lossy(&response[1..]).to_string();
                 return fail_statement(state, stream, sqlstate_for(&message), &message).await;
             }
+            if reads_keys {
+                let rows = match response.first() {
+                    Some(2) => crate::core::row::row::vec_into_rows(&response[1..]).unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let mut taken = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    let Some(column) = row.columns.first() else { continue };
+                    match crate::core::rql::subquery::value_to_literal(&column.column_type, column.data.into_slice()) {
+                        Some(literal) => taken.push(literal),
+                        None => {
+                            return fail_statement(state, stream, "0A000", "FOR UPDATE SKIP LOCKED in a derived table over a key of this type is not supported").await;
+                        }
+                    }
+                }
+                keys[n] = Some(taken);
+            }
         }
+        *plain = with_locked_keys(plain, &keys);
     }
     let stmt = join_locked.as_ref().map_or(stmt, |(_, plain)| plain.as_str());
     // The text-only rewrites, shared with the native protocol
