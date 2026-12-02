@@ -101,6 +101,9 @@ async fn locks_taken_under_one_spelling_hold_against_another() {
     exec(&mut a, "BEGIN").await.expect("begin");
     exec(&mut a, "SELECT id FROM QUEUE WHERE id = 1 FOR UPDATE").await.expect("lock");
     let mut b = connect(&server).await;
+    // The UPDATE waits for the row lock, as in PostgreSQL; `a` commits only
+    // after it returns, so it has to give up on its own.
+    exec(&mut b, "SET lock_timeout = '300ms'").await.expect("lock_timeout");
     let outcome = exec(&mut b, "UPDATE queue SET state = 'stolen' WHERE id = 1").await;
     exec(&mut a, "COMMIT").await.expect("commit");
     // Refused as a lock conflict, not as a table it could not find.
