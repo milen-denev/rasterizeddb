@@ -17715,7 +17715,12 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
             {
                 return ddl_error(&format!(
                     "ALTER COLUMN {name} TYPE: the index \"{}\" depends on column \"{name}\"; drop it first",
-                    crate::sqlcompat::plain_index_name(&plan.table_name, &index.name)
+                    // As `sqlcompat::plain_index_name`, which exists only
+                    // with a MySQL or SQL Server front end.
+                    index
+                        .name
+                        .strip_prefix(&format!("{}__", plan.table_name.to_lowercase()))
+                        .unwrap_or(&index.name)
                 ));
             }
             match companion {

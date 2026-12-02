@@ -398,7 +398,7 @@ e2e_test!(a_restore_across_a_drop_and_recreate_brings_no_old_row_back, config, {
         .expect("restore");
 
     drop(database);
-    std::fs::remove_dir_all(&live).expect("remove the source");
+    remove_tree(&live).await;
 
     let restored = Arc::new(Database::new(target.to_str().unwrap()).await);
     assert_eq!(
@@ -449,7 +449,7 @@ e2e_test!(a_restore_keeps_a_table_renamed_onto_a_dropped_name_before_the_snapsho
         .expect("restore");
 
     drop(database);
-    std::fs::remove_dir_all(&live).expect("remove the source");
+    remove_tree(&live).await;
 
     let restored = Arc::new(Database::new(target.to_str().unwrap()).await);
     assert_eq!(
@@ -1608,7 +1608,7 @@ e2e_test!(a_restored_copy_reads_its_own_directory, config, {
 
     // And the copy has to stand on its own with the source gone.
     drop(database);
-    std::fs::remove_dir_all(&live).expect("remove the source");
+    remove_tree(&live).await;
 
     assert_eq!(
         count_in_restored(&target, "SELECT * FROM ledger").await,
@@ -1740,7 +1740,7 @@ e2e_test!(
         // Restored with the source gone, so it can only read its own files.
         drop(service);
         drop(database);
-        std::fs::remove_dir_all(&live).expect("remove the source");
+        remove_tree(&live).await;
         let target = root.join("restored");
         rasterizeddb_core::core::backup::restore_from(&config, &target, RecoveryTarget::Latest)
             .await
@@ -1792,7 +1792,7 @@ e2e_test!(
 
         drop(service);
         drop(database);
-        std::fs::remove_dir_all(&live).expect("remove the source");
+        remove_tree(&live).await;
         let target = root.join("restored");
         rasterizeddb_core::core::backup::restore_from(&config, &target, RecoveryTarget::Latest)
             .await
@@ -1891,7 +1891,7 @@ e2e_test!(a_snapshot_and_a_rollover_succeed_while_writes_continue, config, {
         .await
         .expect("restore");
     drop(database);
-    std::fs::remove_dir_all(&live).expect("remove the source");
+    remove_tree(&live).await;
     let restored = count_in_restored(&target, "SELECT * FROM busy").await;
     assert!(restored > 0, "restored {restored} rows");
 });
@@ -2216,6 +2216,23 @@ async fn pooled_source(live: &Path, disk2: &Path, rows: usize) -> Arc<Database> 
     database
 }
 
+/// Removes a database's directory once the database is dropped. On Windows a
+/// dropped database's background tasks can still be closing its files for a
+/// moment, and the remove fails with "The directory is not empty" (os error
+/// 145); it is retried for up to five seconds, yielding to those tasks.
+async fn remove_tree(dir: &Path) {
+    let mut last = None;
+    for _ in 0..50 {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("could not remove {}: {:?}", dir.display(), last);
+}
+
 /// Forgets the logs a closed source left registered, so a database reopened at
 /// the same paths installs fresh ones rather than writing into handles on
 /// files that were moved aside.
@@ -2278,8 +2295,8 @@ e2e_test!(a_table_on_another_storage_location_survives_a_restore, config, {
     // The copy has to stand on its own with both sources gone.
     drop(service);
     drop(database);
-    std::fs::remove_dir_all(&live).expect("remove the source");
-    std::fs::remove_dir_all(&disk2).expect("remove the second location");
+    remove_tree(&live).await;
+    remove_tree(&disk2).await;
     forget_logs(&[&live, &disk2]);
 
     assert_eq!(
@@ -2321,8 +2338,8 @@ e2e_test!(an_in_place_restore_puts_a_location_back_on_its_own_disk, config, {
     // The host is lost; the second disk comes back with something on it.
     drop(service);
     drop(database);
-    std::fs::remove_dir_all(&live).unwrap();
-    std::fs::remove_dir_all(&disk2).unwrap();
+    remove_tree(&live).await;
+    remove_tree(&disk2).await;
     forget_logs(&[&live, &disk2]);
     std::fs::create_dir_all(&disk2).unwrap();
     std::fs::write(disk2.join("stray.db"), b"not from the backup").unwrap();
@@ -2457,8 +2474,8 @@ e2e_test!(a_location_that_becomes_primary_later_is_archived_from_then_on, config
         .expect("restore");
     drop(service);
     drop(database);
-    std::fs::remove_dir_all(&live).unwrap();
-    std::fs::remove_dir_all(&disk2).unwrap();
+    remove_tree(&live).await;
+    remove_tree(&disk2).await;
     forget_logs(&[&live, &disk2]);
     assert_eq!(
         count_in_restored(&target, "SELECT * FROM far").await,
@@ -2518,8 +2535,8 @@ e2e_test!(a_size_triggered_upload_never_archives_an_outcome_without_its_rows, co
     drop(service);
     drop(root_log);
     drop(database);
-    std::fs::remove_dir_all(&live).unwrap();
-    std::fs::remove_dir_all(&disk2).unwrap();
+    remove_tree(&live).await;
+    remove_tree(&disk2).await;
     forget_logs(&[&live, &disk2]);
 
     let far = count_in_restored(&target, "SELECT * FROM far").await;
@@ -2608,7 +2625,7 @@ e2e_test!(a_created_database_keeps_its_tables_on_other_locations, config, {
     drop(master);
     drop(catalogue);
     for dir in [&live, &disk2, &disk3] {
-        std::fs::remove_dir_all(dir).unwrap();
+        remove_tree(dir).await;
     }
     forget_logs(&[&live, &live.join("shop"), &disk2, &disk3]);
 
@@ -2701,8 +2718,8 @@ e2e_test!(a_table_on_a_key_value_store_is_in_the_snapshot, config, {
     // The copy has to stand on its own: the source and the store both gone.
     drop(service);
     drop(database);
-    std::fs::remove_dir_all(&live).unwrap();
-    std::fs::remove_dir_all(&store).unwrap();
+    remove_tree(&live).await;
+    remove_tree(&store).await;
     forget_logs(&[&live]);
 
     assert_eq!(
@@ -2742,8 +2759,8 @@ e2e_test!(an_in_place_restore_brings_a_store_table_back_as_files, config, {
     // The host is lost, and the store with it.
     drop(service);
     drop(database);
-    std::fs::remove_dir_all(&live).unwrap();
-    std::fs::remove_dir_all(&store).unwrap();
+    remove_tree(&live).await;
+    remove_tree(&store).await;
     forget_logs(&[&live]);
 
     rasterizeddb_core::core::backup::restore_from(&config, &live, RecoveryTarget::Latest)
