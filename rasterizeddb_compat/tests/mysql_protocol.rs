@@ -2076,3 +2076,25 @@ async fn mysql_sql_level_prepare_execute() {
     assert!(c.execute("EXECUTE ins USING @a, @b").await.is_err(), "deallocated");
     c.execute("DROP PREPARE sel").await.unwrap();
 }
+
+/// knex's columnInfo (Directus's setNullable): `select * from
+/// information_schema.columns`, read by `DATA_TYPE` / `COLUMN_NAME`, as
+/// MySQL 8 names them. Lower case, the type came back undefined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_information_schema_columns_star_in_capitals() {
+    use sqlx::{Column, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed_kc (id INT PRIMARY KEY, `user` CHAR(36) NOT NULL)").await.unwrap();
+    let rows = sqlx::query("select * from information_schema.columns where table_name = ? and table_schema = database()")
+        .bind("ed_kc")
+        .fetch_all(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    let names: Vec<String> = rows[0].columns().iter().map(|col| col.name().to_string()).collect();
+    assert!(names.contains(&"DATA_TYPE".to_string()) && names.contains(&"COLUMN_NAME".to_string()), "{names:?}");
+    let user = rows.iter().find(|r| r.get::<String, _>("COLUMN_NAME") == "user").expect("user");
+    // Named and typed (CHAR(36) reads varchar here, a separate gap).
+    assert!(matches!(user.get::<String, _>("DATA_TYPE").as_str(), "char" | "varchar"));
+}

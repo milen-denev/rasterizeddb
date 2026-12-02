@@ -572,7 +572,14 @@ async fn on_delete_fut(
         return Ok(());
     }
     let set = |columns: &[String], value: &dyn Fn(&str) -> String| {
-        columns.iter().map(|c| format!("{c} = {}", value(c))).collect::<Vec<_>>().join(", ")
+        columns
+            .iter()
+            .map(|c| {
+                let column = crate::core::rql::collation::base_of_key(c);
+                format!("{column} = {}", value(&column))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     for chunk in child_tuples.chunks(chunk_for(fk.columns.len())) {
         let predicate = tuple_predicate(&fk.columns, chunk);

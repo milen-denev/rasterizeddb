@@ -332,6 +332,8 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
                         (!seen_set
                             && (head == "UPDATE" || main_verb_is(tokens, start, j, "UPDATE")))
                             || prev == "UPDATE"
+                            // `ON DELETE SET NULL` / `SET DEFAULT`.
+                            || (prev == "DELETE" && matches!(head.as_str(), "ALTER" | "CREATE"))
                             || (head == "ALTER" && kw(tokens, start + 1, "DATABASE"))
                     }
                     "INSERT" | "UPDATE" | "DELETE" => {
@@ -940,10 +942,12 @@ fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Tok
     if !tokens.iter().any(is_cmp) {
         return tokens;
     }
-    // (left start, op, right end exclusive) of each comparison to rewrite.
-    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    // (left start, op, right end exclusive, wrapped) of each comparison to
+    // rewrite: wrapped in the key, or (literals under a byte collation) with
+    // the COLLATE dropped, which the bytes already are.
+    let mut spans: Vec<(usize, usize, usize, bool)> = Vec::new();
     for op in 0..tokens.len() {
-        if !is_cmp(&tokens[op]) || spans.iter().any(|&(a, _, b)| op >= a && op < b) {
+        if !is_cmp(&tokens[op]) || spans.iter().any(|&(a, _, b, _)| op >= a && op < b) {
             continue;
         }
         let mut a = op;
@@ -1009,14 +1013,23 @@ fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Tok
         // A collation named that compares by the bytes (`_BIN2`, `_CS_AS`)
         // outranks the database's.
         let exact = |side: &[Token]| side.windows(2).any(|w| w[0].is_word("COLLATE") && w[1].ident().is_some_and(|n| !ci_name(n)));
-        let literal = ci_default
-            && !exact(left)
-            && !exact(right)
-            && columnless(left)
-            && columnless(right)
-            && (string(left) || string(right));
+        // Bytes compare as bytes (`CAST(N'a' AS varbinary(10))`, `0x61`).
+        let binary = |side: &[Token]| {
+            side.iter().any(|t| matches!(t.tok, Tok::Hex(_)) || ["VARBINARY", "BINARY", "IMAGE", "ROWVERSION"].iter().any(|w| t.is_word(w)))
+        };
+        if binary(left) || binary(right) {
+            continue;
+        }
+        let both_columnless = columnless(left) && columnless(right);
+        if (exact(left) || exact(right)) && !named {
+            if both_columnless {
+                spans.push((a, op, b, false));
+            }
+            continue;
+        }
+        let literal = ci_default && both_columnless && (string(left) || string(right));
         if named || literal {
-            spans.push((a, op, b));
+            spans.push((a, op, b, true));
         }
     }
     if spans.is_empty() {
@@ -1041,13 +1054,32 @@ fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Tok
         out.push(Token::op(")"));
         out
     };
+    let bare = |side: &[Token]| -> Vec<Token> {
+        let mut inner: Vec<Token> = Vec::new();
+        let mut k = 0;
+        while k < side.len() {
+            if side[k].is_word("COLLATE") && side.get(k + 1).is_some_and(|n| n.ident().is_some()) {
+                k += 2;
+                continue;
+            }
+            inner.push(side[k].clone());
+            k += 1;
+        }
+        inner
+    };
     let mut out = Vec::with_capacity(tokens.len() + spans.len() * 6);
     let mut at = 0;
-    for (a, op, b) in spans {
+    for (a, op, b, wrapped) in spans {
         out.extend_from_slice(&tokens[at..a]);
-        out.extend(wrap(&tokens[a..op]));
-        out.push(tokens[op].clone());
-        out.extend(wrap(&tokens[op + 1..b]));
+        if wrapped {
+            out.extend(wrap(&tokens[a..op]));
+            out.push(tokens[op].clone());
+            out.extend(wrap(&tokens[op + 1..b]));
+        } else {
+            out.extend(bare(&tokens[a..op]));
+            out.push(tokens[op].clone());
+            out.extend(bare(&tokens[op + 1..b]));
+        }
         at = b;
     }
     out.extend_from_slice(&tokens[at..]);
@@ -1079,8 +1111,22 @@ pub(crate) fn sp_fkeys_select(args: &[(Option<String>, String)], ordered: bool) 
             conds.push(format!("({v} IS NULL OR LOWER({column}) = LOWER({v}))"));
         }
     }
+    // Named as ODBC names them, in capitals (a client reading them as
+    // written: pyodbc, a DataTable). An INSERT … EXEC takes them by position.
+    let columns = if ordered {
+        [
+            "PKTABLE_QUALIFIER", "PKTABLE_OWNER", "PKTABLE_NAME", "PKCOLUMN_NAME", "FKTABLE_QUALIFIER", "FKTABLE_OWNER",
+            "FKTABLE_NAME", "FKCOLUMN_NAME", "KEY_SEQ", "UPDATE_RULE", "DELETE_RULE", "FK_NAME", "PK_NAME", "DEFERRABILITY",
+        ]
+        .iter()
+        .map(|c| format!("{c} AS [{c}]"))
+        .collect::<Vec<_>>()
+        .join(", ")
+    } else {
+        "*".to_string()
+    };
     format!(
-        "SELECT * FROM sys.rdb_fkeys WHERE {}{}",
+        "SELECT {columns} FROM sys.rdb_fkeys WHERE {}{}",
         conds.join(" AND "),
         if ordered { " ORDER BY FKTABLE_NAME, KEY_SEQ" } else { "" }
     )
@@ -1107,6 +1153,25 @@ fn tsql_default_definition(expression: &str, unicode: bool) -> String {
     } else {
         format!("({e})")
     }
+}
+
+/// The foreign keys as objects (`sys.objects` type F, OBJECT_ID('FK_x',
+/// 'F'), OBJECT_NAME of `sys.foreign_keys.object_id`): (object id, name as
+/// declared, its table). The ids are `sys.foreign_keys`'.
+fn fk_objects(env: &dyn Env) -> Vec<(i64, String, String)> {
+    let database = env.database();
+    let mut out = Vec::new();
+    for t in database.table_names() {
+        if t.starts_with("__") && env.shown(&t, None).is_none() {
+            continue;
+        }
+        let Some(view) = database.schema_view(&t) else { continue };
+        for fk in view.schema().foreign_keys.iter().filter(|k| !k.is_deleted) {
+            let name = env.shown_object(&name_key(&fk.name)).unwrap_or_else(|| fk.name.clone());
+            out.push((object_id(&format!("{t}.{}", fk.name)), name, t.clone()));
+        }
+    }
+    out
 }
 
 /// `COL_LENGTH`: a column's length in bytes as SQL Server counts it, `None`
@@ -2281,8 +2346,17 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                     None => table || routine,
                 }
             });
-            vec![match name {
-                Some(n) if exists => Token::new(Tok::Num(object_id(&n).to_string())),
+            // A foreign key, by its name (`IF OBJECT_ID('FK_x', 'F') IS NOT
+            // NULL ALTER TABLE … DROP CONSTRAINT FK_x`).
+            let fk = match (&name, kind.as_deref()) {
+                (Some(n), None | Some("F")) if !exists => {
+                    fk_objects(cx.env).into_iter().find(|(_, shown, _)| shown.eq_ignore_ascii_case(n)).map(|(id, ..)| id)
+                }
+                _ => None,
+            };
+            vec![match (name, fk) {
+                (_, Some(id)) => Token::new(Tok::Num(id.to_string())),
+                (Some(n), _) if exists => Token::new(Tok::Num(object_id(&n).to_string())),
                 _ => Token::raw("CAST(NULL AS integer)"),
             }]
         }
@@ -2301,6 +2375,7 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                 .filter(|n| !n.starts_with("__") || cx.env.shown(n, None).is_some())
                 .map(|n| (object_id(&n), cx.env.shown(&n, None).unwrap_or(n)))
                 .chain(cx.env.routines().into_iter().map(|(n, _)| (object_id(&n), n)))
+                .chain(fk_objects(cx.env).into_iter().map(|(id, n, _)| (id, n)))
                 .collect();
             let schema = upper == "OBJECT_SCHEMA_NAME";
             let answer = |name: &str| if schema { literal_str("dbo") } else { literal_str(name) };
@@ -2751,6 +2826,9 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             if view != "tables" {
                 rows.extend(cx.env.routines().iter().map(|(n, _)| format!("({}, {}, NULL::integer, 1, 0, 'P', 'SQL_STORED_PROCEDURE', localtimestamp, localtimestamp, false)", sql_str(n), object_id(n))));
             }
+            if matches!(view.as_str(), "objects" | "all_objects") {
+                rows.extend(fk_objects(cx.env).iter().map(|(id, n, t)| format!("({}, {id}, NULL::integer, 1, {}, 'F', 'FOREIGN_KEY_CONSTRAINT', localtimestamp, localtimestamp, false)", sql_str(n), object_id(t))));
+            }
             values(rows, &cols, empty(&cols))
         }
         ("sys", "sql_modules") | ("sys", "all_sql_modules") => {
@@ -3034,6 +3112,32 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
         // objects a script can drop one by one), but each with the columns
         // scripts read: EF Core's DropColumn / AlterColumn joins
         // `default_constraints` to `columns` on `parent_column_id`.
+        // The SQL Server 2000 text of objects, which xorm (Gitea) joins to
+        // `sys.columns.default_object_id` for a column's default: a row per
+        // DEFAULT (its definition) and per routine (its text).
+        ("sys", "syscomments") => {
+            let cols = ["id", "number", "colid", "status", "ctext", "texttype", "language", "encrypted", "compressed", "text"];
+            let mut rows = Vec::new();
+            for t in &tables {
+                for (name, ty, _, default, identity) in columns_of(t) {
+                    let Some(default) = default.filter(|_| !identity) else { continue };
+                    let text = tsql_default_definition(&default, ty.starts_with('n'));
+                    rows.push(format!(
+                        "({}, 0, 1, 0, CAST(NULL AS bytea), 2, 0, false, false, {})",
+                        default_object_id(t, &name),
+                        sql_str(&text)
+                    ));
+                }
+            }
+            for (n, d) in cx.env.routines() {
+                rows.push(format!("({}, 0, 1, 0, CAST(NULL AS bytea), 2, 0, false, false, {})", object_id(&n), sql_str(&d)));
+            }
+            let fallback = "(SELECT CAST(NULL AS integer) AS id, CAST(NULL AS integer) AS number, CAST(NULL AS integer) AS colid, \
+                            CAST(NULL AS integer) AS status, CAST(NULL AS bytea) AS ctext, CAST(NULL AS integer) AS texttype, \
+                            CAST(NULL AS integer) AS language, false AS encrypted, false AS compressed, CAST(NULL AS text) AS text WHERE 1 = 0)"
+                .to_string();
+            values(rows, &cols, fallback)
+        }
         // A row for each column's DEFAULT, named as declared (or as SQL
         // Server names one), its definition in SQL Server's parentheses.
         ("sys", "default_constraints") => {
@@ -3044,7 +3148,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                     let Some(default) = default.filter(|_| !identity) else { continue };
                     let declared = cx.env.shown(t, Some(&format!("{DEFAULT_MARK}{}", name_key(&name)))).is_some();
                     rows.push(format!(
-                        "({}, {}, {}, {}, {}, 'D ', 'DEFAULT_CONSTRAINT', {}, 1)",
+                        "({}, {}, {}, {}, {}, 'D', 'DEFAULT_CONSTRAINT', {}, 1)",
                         default_object_id(t, &name),
                         sql_str(&default_constraint_name(cx.env, t, &name)),
                         object_id(t),
@@ -3105,7 +3209,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                     let (upd, upd_desc, upd_odbc) = sys_action(&fk.on_update);
                     match view {
                         "foreign_keys" => rows.push(format!(
-                            "({fk_id}, {}, {}, {}, {}, {del}, '{del_desc}', {upd}, '{upd_desc}', 'F ', 'FOREIGN_KEY_CONSTRAINT', false, false, 1, false)",
+                            "({fk_id}, {}, {}, {}, {}, {del}, '{del_desc}', {upd}, '{upd_desc}', 'F', 'FOREIGN_KEY_CONSTRAINT', false, false, 1, false)",
                             sql_str(&name),
                             object_id(t),
                             object_id(&parent),
@@ -6435,7 +6539,11 @@ fn column_definition(def: &[Token], cx: &mut Cx) -> Result<String, TsqlError> {
             }
             "ROWGUIDCOL" | "SPARSE" => k += 1,
             "REFERENCES" | "CHECK" | "FOREIGN" => {
-                attrs.push(render_text(&rewrite_expr(def[k..].to_vec(), cx)?));
+                // A column's `FOREIGN KEY REFERENCES p (id)` is PostgreSQL's
+                // `REFERENCES p (id)`: kept whole, its name (the CONSTRAINT
+                // before it) was lost with it.
+                let from = if w == "FOREIGN" && kw(def, k + 1, "KEY") { k + 2 } else { k };
+                attrs.push(render_text(&rewrite_expr(def[from..].to_vec(), cx)?));
                 k = def.len();
             }
             _ => {

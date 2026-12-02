@@ -199,6 +199,99 @@ pub fn find_correlated_scalar_subquery(sql: &str) -> Option<InSubquery> {
     scalar_subquery(sql, true)
 }
 
+/// Whether the parenthesis at `open` follows a comma of a FROM list (`FROM
+/// t, (SELECT …) AS x`): a derived table joined by the comma, not a value.
+/// Taken for a value, Grafana's dashboard-version cleanup failed ("a
+/// subquery used as a value returned 2 rows").
+pub(crate) fn after_comma_in_from_list(sql: &str, open: usize) -> bool {
+    let before = sql[..open].trim_end();
+    if !before.ends_with(',') {
+        return false;
+    }
+    // Back to the clause the comma is in, at its own depth.
+    let bytes = before.as_bytes();
+    let mut depth = 0i32;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            b'\'' => {
+                // Over a quoted literal.
+                while i > 0 {
+                    i -= 1;
+                    if bytes[i] == b'\'' {
+                        break;
+                    }
+                }
+            }
+            c if depth == 0 && c.is_ascii_alphabetic() && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) => {
+                let end = bytes[i..].iter().position(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map_or(bytes.len(), |e| i + e);
+                let word = before[i..end].to_ascii_uppercase();
+                match word.as_str() {
+                    "FROM" | "JOIN" => return true,
+                    "SELECT" | "WHERE" | "ON" | "SET" | "GROUP" | "ORDER" | "HAVING" | "VALUES" | "BY" | "WHEN" | "THEN"
+                    | "ELSE" | "AND" | "OR" | "RETURNING" | "WINDOW" | "LIMIT" => return false,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `FROM t, (SELECT …) AS x` as `FROM t CROSS JOIN (SELECT …) AS x`: the
+/// join planner reads a derived table after JOIN, and a comma is a cross
+/// join. `None` when there is none.
+pub(crate) fn comma_derived_tables(sql: &str) -> Option<String> {
+    if !sql.contains(',') || !may_hold(sql, b"SELECT") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut commas: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                let mut k = i + 1;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if crate::core::sql_scan::starts_with_keyword(&sql[k..], "SELECT") && after_comma_in_from_list(sql, i) {
+                    commas.push(sql[..i].trim_end().len() - 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if commas.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(sql.len() + commas.len() * 12);
+    let mut copied = 0;
+    for c in commas {
+        out.push_str(&sql[copied..c]);
+        out.push_str(" CROSS JOIN");
+        copied = c + 1;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
 fn scalar_subquery(sql: &str, correlated: bool) -> Option<InSubquery> {
     if !may_hold(sql, b"SELECT") {
         return None;
@@ -253,8 +346,9 @@ fn scalar_subquery(sql: &str, correlated: bool) -> Option<InSubquery> {
                 // `DELETE … USING (SELECT …) s` names a derived source the
                 // same way; read as a value, a source of two rows was refused
                 // as "returned 2 rows".
-                let derived_table = matches!(previous_word.as_str(), "FROM" | "JOIN" | "USING")
-                    && word_before_previous != "DISTINCT";
+                let derived_table = (matches!(previous_word.as_str(), "FROM" | "JOIN" | "USING")
+                    && word_before_previous != "DISTINCT")
+                    || after_comma_in_from_list(sql, open);
                 // A parenthesised branch of a `UNION` is a query of its own,
                 // not a value: `(SELECT … LIMIT 2) UNION (SELECT …)`. Taken for
                 // one, a branch of two rows was refused as "returned 2 rows".

@@ -1360,6 +1360,45 @@ pub(crate) fn array_constructor_body(text: &str) -> Option<&str> {
     (close == t.len() - 1).then(|| &t[open + 1..close])
 }
 
+thread_local! {
+    /// The predicates being read as values (`parse`'s last fallback), so the
+    /// CASE each becomes cannot come back to the same text.
+    static PREDICATE_AS_VALUE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether `text` has a comparison (`=`, `<>`, `!=`, `<`, `>`, `<=`, `>=`)
+/// outside parentheses and quotes.
+fn top_level_comparison(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, bytes[i]);
+                continue;
+            }
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'=' | b'<' | b'>' if depth == 0 => {
+                // Not `->`, `->>`, `=>`, `<@`, `@>`, `<<`, `>>`.
+                let prev = i.checked_sub(1).map(|p| bytes[p]);
+                let next = bytes.get(i + 1).copied();
+                let json = matches!((prev, bytes[i]), (Some(b'-'), b'>') | (Some(b'@'), b'>'))
+                    || matches!((bytes[i], next), (b'=', Some(b'>')) | (b'<', Some(b'@')) | (b'<', Some(b'<')) | (b'>', Some(b'>')))
+                    || matches!((prev, bytes[i]), (Some(b'<'), b'<') | (Some(b'>'), b'>'));
+                if !json {
+                    return true;
+                }
+            }
+            b'!' if depth == 0 && bytes.get(i + 1) == Some(&b'=') => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Parses one expression against `schema`.
 /// Whether `text` is a predicate — a value that is true, false or unknown —
 /// rather than an expression: it has, outside quotes and parentheses, a
@@ -2587,6 +2626,20 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
         // carry a column called `current_timestamp` still reads its own data.
         None => match keyword_constant(text) {
             Some(expr) => Ok(expr),
+            // A predicate as a value, unparenthesised: a CASE arm's
+            // `THEN x != ''` (Directus's schema reader over a join). The CASE
+            // it means, as for one in parentheses above.
+            None if top_level_comparison(text) && !PREDICATE_AS_VALUE.with(|p| p.borrow().iter().any(|t| t == text)) => {
+                // Guarded: the CASE's condition reads its operands back
+                // through here, and a text that is no comparison after all
+                // must fail, not recurse.
+                PREDICATE_AS_VALUE.with(|p| p.borrow_mut().push(text.to_string()));
+                let parsed = parse(&format!("CASE WHEN {text} THEN TRUE WHEN NOT ({text}) THEN FALSE END"), schema);
+                PREDICATE_AS_VALUE.with(|p| {
+                    p.borrow_mut().pop();
+                });
+                parsed
+            }
             None => Err(format!("'{}' is neither a column nor a value", text)),
         },
     }

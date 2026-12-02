@@ -3934,3 +3934,90 @@ async fn tiberius_foreign_key_catalogue_and_literal_collation() {
     assert_eq!(texts(r.last().unwrap()), [Some("yes".to_string())]);
 }
 
+
+/// Round 18: ON DELETE SET NULL over case-insensitive columns (Keycloak
+/// 26.8.0's FK_ORG_DOMAIN_IDP; the splitter cut `SET NULL` off), an inline
+/// named FOREIGN KEY, foreign keys as objects, sp_fkeys' column names; and
+/// literals: varbinary compares bytes, a CS collation on literals is no
+/// refusal; the retype's index refusal is 5074 naming the index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_fk_set_null_objects_and_literal_bytes() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE ED_FQ (ID NVARCHAR(36) NOT NULL CONSTRAINT PK_ED_FQ PRIMARY KEY); \
+         CREATE TABLE ED_FC (ID NVARCHAR(36) NOT NULL PRIMARY KEY, Q_ID NVARCHAR(36)); \
+         ALTER TABLE ED_FC ADD CONSTRAINT FK_ED_FC_FQ FOREIGN KEY (Q_ID) REFERENCES ED_FQ (ID) ON DELETE SET NULL; \
+         INSERT INTO ED_FQ VALUES (N'Q1'), (N'Q2'); INSERT INTO ED_FC VALUES (N'c1', N'q1'), (N'c2', N'Q2')",
+    )
+    .await
+    .unwrap();
+    batch(&mut c, "DELETE FROM ED_FQ WHERE ID = N'Q1'").await.unwrap();
+    let r = batch(&mut c, "SELECT CONCAT(ID, '|', COALESCE(Q_ID, 'null')) FROM ED_FC ORDER BY ID").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("c1|null".to_string()), Some("c2|Q2".to_string())]);
+    // Still a key: a row naming no parent is refused.
+    assert!(batch(&mut c, "INSERT INTO ED_FC VALUES (N'c3', N'nope')").await.is_err());
+    let r = batch(&mut c, "SELECT delete_referential_action_desc FROM sys.foreign_keys WHERE name = 'FK_ED_FC_FQ'").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("SET_NULL".to_string())]);
+
+    batch(&mut c, "CREATE TABLE ED_JP (ID INT PRIMARY KEY); CREATE TABLE ED_JC (ID INT PRIMARY KEY, P INT CONSTRAINT FK_ED_JC FOREIGN KEY REFERENCES ED_JP (ID))").await.unwrap();
+    let r = batch(&mut c, "SELECT name FROM sys.foreign_keys WHERE parent_object_id = OBJECT_ID('ED_JC')").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("FK_ED_JC".to_string())]);
+    let r = batch(&mut c, "SELECT CONCAT(name, '|', type) FROM sys.objects WHERE name = 'FK_ED_JC'").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("FK_ED_JC|F".to_string())]);
+    let r = batch(&mut c, "SELECT CASE WHEN OBJECT_ID('FK_ED_JC', 'F') IS NOT NULL THEN 'y' ELSE 'n' END, OBJECT_NAME(OBJECT_ID('FK_ED_JC'))").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>(0), Some("y"));
+    assert_eq!(r[0][0].get::<&str, _>(1), Some("FK_ED_JC"));
+    let r = batch(&mut c, "SELECT OBJECT_NAME(constraint_object_id) FROM sys.foreign_key_columns WHERE parent_object_id = OBJECT_ID('ED_JC')").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("FK_ED_JC".to_string())]);
+    let r = batch(&mut c, "EXEC sp_fkeys @fktable_name = N'ED_JC'").await.unwrap();
+    let names: Vec<&str> = r[0][0].columns().iter().map(|col| col.name()).collect();
+    assert_eq!(names[0], "PKTABLE_QUALIFIER");
+    assert_eq!(names[13], "DEFERRABILITY");
+
+    let r = batch(
+        &mut c,
+        "SELECT CASE WHEN CAST(N'a' AS varbinary(10)) = CAST(N'A' AS varbinary(10)) THEN 'y' ELSE 'n' END, \
+                CASE WHEN N'ABC' = N'abc' COLLATE Latin1_General_CS_AS THEN 'y' ELSE 'n' END, \
+                CASE WHEN N'abc' = N'abc' COLLATE Latin1_General_CS_AS THEN 'y' ELSE 'n' END",
+    )
+    .await
+    .unwrap();
+    assert_eq!((0..3).map(|k| r[0][0].get::<&str, _>(k)).collect::<Vec<_>>(), [Some("n"), Some("n"), Some("y")]);
+
+    batch(&mut c, "CREATE TABLE ri (id int PRIMARY KEY, v nvarchar(10)); CREATE INDEX ix_ri_v ON ri (v)").await.unwrap();
+    match batch(&mut c, "ALTER TABLE ri ALTER COLUMN v int").await {
+        Err(tiberius::error::Error::Server(t)) => {
+            assert_eq!(t.code(), 5074, "{t:?}");
+            assert!(t.message().contains("ix_ri_v") && !t.message().contains("ri__"), "{t:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// SqlBulkCopy's first batch when no schema is named (Umbraco's
+/// DocumentUrlRepository): `exec ..sp_tablecollations_100 N'.[t]'` answered
+/// "Invalid object name ''". And xorm's column read joins sys.syscomments
+/// for a default (Gitea on SQL Server stopped there).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_bulk_copy_probe_and_syscomments() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE [umbracoDocumentUrl] ([id] int NOT NULL PRIMARY KEY, [urlSegment] nvarchar(255) NOT NULL DEFAULT N'x')").await.unwrap();
+    let r = batch(
+        &mut c,
+        "select @@trancount; SET FMTONLY ON select * from [umbracoDocumentUrl] SET FMTONLY OFF exec ..sp_tablecollations_100 N'.[umbracoDocumentUrl]'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.last().unwrap().len(), 2, "one row per column");
+    let r = batch(
+        &mut c,
+        "select a.name, replace(replace(isnull(c.text,''),'(',''),')','') as vdefault from sys.columns a \
+         left join sys.syscomments c on a.default_object_id=c.id where a.object_id=object_id('umbracoDocumentUrl') order by a.column_id",
+    )
+    .await
+    .unwrap();
+    assert_eq!(r[0][1].get::<&str, _>(1), Some("N'x'"));
+}

@@ -1785,3 +1785,46 @@ async fn joined_writes_on_a_table_with_no_key() {
     let e = c.execute("DELETE FROM ed_nk_f USING ed_nk_s s WHERE ed_nk_f.a = s.a", &[]).await.expect_err("a float column");
     assert!(format!("{e:?}").contains("needs a unique column"), "{e:?}");
 }
+
+/// Grafana's dashboard-version cleanup: a derived table joined by a comma,
+/// its columns read inside an expression in WHERE. Each `vtd.x` was taken
+/// for a subquery of its own ("relation 'NULL' does not exist", "a subquery
+/// used as a value returned 2 rows").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comma_joined_derived_table_in_an_expression() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_dv (id INT PRIMARY KEY, dashboard_id INT, version INT)").await;
+    let q = "SELECT id FROM ed_dv, (SELECT dashboard_id, count(version) as count, min(version) as min FROM ed_dv GROUP BY dashboard_id) AS vtd \
+             WHERE ed_dv.dashboard_id = vtd.dashboard_id AND version < vtd.min + vtd.count - 2 ORDER BY id";
+    assert!(rows(&c, q).await.is_empty());
+    rows(&c, "INSERT INTO ed_dv VALUES (1,1,1),(2,1,2),(3,1,3),(4,1,4),(5,2,1)").await;
+    assert_eq!(rows(&c, q).await, ["1", "2"]);
+    assert_eq!(
+        rows(&c, "SELECT id FROM ed_dv, (SELECT dashboard_id, min(version) as min FROM ed_dv GROUP BY dashboard_id) AS vtd WHERE ed_dv.dashboard_id = vtd.dashboard_id AND version < vtd.min + 2 ORDER BY id").await,
+        ["1", "2", "5"]
+    );
+}
+
+
+/// Directus's schema reader: pg_get_serial_sequence over the columns of a
+/// pg_constraint join, answered per row (it was folded to one NULL, and
+/// `NULL != ''` stopped the join's select list).
+#[tokio::test(flavor = "multi_thread")]
+async fn serial_sequence_read_per_row_over_a_join() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_ser (id serial PRIMARY KEY, name text)").await;
+    rows(&c, "CREATE TABLE ed_plain (code text PRIMARY KEY)").await;
+    let got = rows(
+        &c,
+        "SELECT rel.relname AS table, att.attname AS column, \
+           CASE WHEN con.contype = 'p' THEN pg_get_serial_sequence(att.attrelid::regclass::text, att.attname) != '' ELSE NULL END AS has_auto_increment \
+         FROM pg_constraint con \
+         LEFT JOIN pg_class rel ON con.conrelid = rel.oid \
+         LEFT JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = con.conkey[1] \
+         WHERE con.connamespace IN ('public'::regnamespace) AND rel.relname IN ('ed_ser', 'ed_plain') ORDER BY 1",
+    )
+    .await;
+    assert_eq!(got, ["ed_plain|code|NULL", "ed_ser|id|t"]);
+}

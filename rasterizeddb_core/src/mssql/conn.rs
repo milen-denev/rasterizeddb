@@ -846,6 +846,9 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
     // Server's 4901, not an INSERT's 515.
     let number = if number == 515 && n.message.contains("\" of relation \"") && n.message.ends_with("contains null values") {
         4901
+    } else if n.message.contains("\" depends on column \"") {
+        // The index on a column ALTER COLUMN would retype: SQL Server's 5074.
+        5074
     } else {
         number
     };
@@ -3060,6 +3063,10 @@ impl Session {
                     .first()
                     .and_then(|v| v.text())
                     .map(|t| {
+                        // `N'.[t]'`, as SqlBulkCopy writes it with no
+                        // database named: the leading dot left no name, and
+                        // every bulk copy failed "Invalid object name ''".
+                        let t = t.trim_start_matches('.').to_string();
                         routines::object_name_at(&lex::lex(&t).unwrap_or_default(), 0)
                             .map(|(n, _)| n)
                             .unwrap_or_default()

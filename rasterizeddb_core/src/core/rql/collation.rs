@@ -1284,6 +1284,17 @@ pub fn add_column_statements(sql: &str) -> Option<Result<Vec<String>, String>> {
 /// their companions: a UNIQUE keys them, a foreign key pairs the child's
 /// with the parent's (which must have the same collation). `None` when it
 /// names no such column.
+/// The column a key column stands for: a companion's base column, else the
+/// column itself. A foreign key over case-insensitive columns is kept on
+/// their companions, and its SET NULL / SET DEFAULT action writes the base
+/// column (the companion is derived from it on write).
+pub fn base_of_key(column: &str) -> String {
+    match companion_of(column.trim_matches('"')) {
+        Some((base, _)) => base.to_string(),
+        None => column.to_string(),
+    }
+}
+
 pub fn constraint_on_keys(
     description: &str,
     fields: &[SchemaField],
@@ -1320,8 +1331,12 @@ pub fn constraint_on_keys(
         };
         let mut parent = names(parent_span);
         let tail = &upper[parent_span.1..];
-        if tail.contains("SET NULL") || tail.contains("SET DEFAULT") || find("UPDATE", parent_span.1).is_some_and(|u| upper[u..].trim_start_matches("UPDATE").trim_start().starts_with("CASCADE")) {
-            return Err("ON DELETE/UPDATE SET NULL, SET DEFAULT or ON UPDATE CASCADE on a foreign key over a column with a case-insensitive collation is not supported yet".to_string());
+        // SET NULL / SET DEFAULT write the column itself, its companion
+        // following (`collation::base_of_key`). ON UPDATE CASCADE would copy
+        // the parent's key, folded, not its value: refused.
+        let _ = tail;
+        if find("UPDATE", parent_span.1).is_some_and(|u| upper[u..].trim_start_matches("UPDATE").trim_start().starts_with("CASCADE")) {
+            return Err("ON UPDATE CASCADE on a foreign key over a column with a case-insensitive collation is not supported yet".to_string());
         }
         for (k, c) in child.iter_mut().enumerate() {
             let strength = of(c, fields);
