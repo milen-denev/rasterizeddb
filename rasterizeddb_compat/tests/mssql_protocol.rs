@@ -4155,3 +4155,16 @@ async fn tiberius_sys_reads_for_one_table() {
     .unwrap();
     assert_eq!(texts(&r[0]), [Some("IDX_ga_name".to_string())]);
 }
+
+/// A foreign key over case-insensitive columns names the column, not its
+/// companion, in Msg 547.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_fk_error_names_the_column() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ED_IDP (INTERNAL_ID NVARCHAR(36) NOT NULL PRIMARY KEY); \
+                   CREATE TABLE ED_DOM (ID INT PRIMARY KEY, IDP_ID NVARCHAR(36) CONSTRAINT FK_ED_DOM_IDP REFERENCES ED_IDP (INTERNAL_ID))").await.unwrap();
+    let e = batch(&mut c, "INSERT INTO ED_DOM VALUES (1, N'nope')").await.expect_err("no parent");
+    let m = e.to_string();
+    assert!(m.contains("column 'INTERNAL_ID'") && !m.contains("__ci_"), "{m}");
+}
