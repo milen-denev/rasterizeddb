@@ -1167,6 +1167,156 @@ fn bit_operand(x: &[Token], env: &dyn Env) -> bool {
     seen || n.starts_with("is_") || n.starts_with("has_")
 }
 
+/// A join nested without parentheses, `LEFT JOIN X x INNER JOIN Y y ON c1
+/// ON c2` (NPoco's, Umbraco's content queries): the engine read the first
+/// JOIN as missing its ON. One inner join nested in another join, as the
+/// flat joins it means:
+///
+/// - `INNER JOIN X x INNER JOIN Y y ON c1 ON c2`: `INNER JOIN X x ON c2
+///   INNER JOIN Y y ON c1` (inner joins regroup freely);
+/// - `LEFT JOIN X x INNER JOIN Y y ON c1 ON c2`: `LEFT JOIN X x ON (c2) AND
+///   EXISTS (SELECT 1 FROM Y y WHERE c1) LEFT JOIN Y y ON c1`: an `x` with no
+///   `y` is no match (the group yields nothing for it), and each `y` of a
+///   matched `x` is a row, as the group gives.
+///
+/// Any other nesting is left as written.
+fn nested_joins(tokens: Vec<Token>) -> Vec<Token> {
+    let mut tokens = tokens;
+    for _ in 0..16 {
+        match flatten_one_nested_join(&tokens) {
+            Some(next) => tokens = next,
+            None => break,
+        }
+    }
+    tokens
+}
+
+fn flatten_one_nested_join(tokens: &[Token]) -> Option<Vec<Token>> {
+    if tokens.iter().filter(|t| t.is_word("JOIN")).count() < 2 {
+        return None;
+    }
+    const ENDS: &[&str] = &["WHERE", "GROUP", "ORDER", "HAVING", "UNION", "EXCEPT", "INTERSECT", "OPTION", "FOR", "WINDOW"];
+    const JOIN_START: &[&str] = &["INNER", "LEFT", "RIGHT", "FULL", "JOIN", "CROSS", "OUTER"];
+    // The end of a relation (name or parenthesised) and its alias from `k`.
+    let relation_end = |mut k: usize| -> Option<usize> {
+        if tokens.get(k).is_some_and(|t| t.is_op("(")) {
+            k = matching_paren(tokens, k)? + 1;
+        } else {
+            while tokens.get(k).is_some_and(|t| t.ident().is_some()) && tokens.get(k + 1).is_some_and(|t| t.is_op(".")) {
+                k += 2;
+            }
+            tokens.get(k)?.ident()?;
+            k += 1;
+        }
+        if kw(tokens, k, "AS") {
+            k += 1;
+        }
+        if tokens.get(k).is_some_and(|t| t.ident().is_some() && !JOIN_START.iter().chain(["ON"].iter()).any(|w| t.is_word(w))) {
+            k += 1;
+        }
+        Some(k)
+    };
+    for j in 0..tokens.len() {
+        if !tokens[j].is_word("JOIN") {
+            continue;
+        }
+        // The outer join's kind: INNER / plain, or LEFT [OUTER].
+        let left = (j >= 1 && tokens[j - 1].is_word("LEFT")) || (j >= 2 && tokens[j - 1].is_word("OUTER") && tokens[j - 2].is_word("LEFT"));
+        let inner = !left && !(j >= 1 && (tokens[j - 1].is_word("RIGHT") || tokens[j - 1].is_word("FULL") || tokens[j - 1].is_word("CROSS") || tokens[j - 1].is_word("OUTER")));
+        let x_end = relation_end(j + 1)?;
+        // The nested join: INNER JOIN / JOIN only.
+        let (inner_join_at, y_start) = if kw(tokens, x_end, "INNER") && kw(tokens, x_end + 1, "JOIN") {
+            (x_end, x_end + 2)
+        } else if kw(tokens, x_end, "JOIN") {
+            (x_end, x_end + 1)
+        } else {
+            continue;
+        };
+        if !(left || inner) {
+            continue;
+        }
+        let y_end = relation_end(y_start)?;
+        if !kw(tokens, y_end, "ON") {
+            continue;
+        }
+        // c1 runs to the next ON at depth 0 (the outer one), with no other
+        // JOIN in between.
+        let mut depth = 0i32;
+        let mut outer_on = None;
+        for m in y_end + 1..tokens.len() {
+            let t = &tokens[m];
+            if t.is_op("(") {
+                depth += 1;
+            } else if t.is_op(")") {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            } else if depth == 0 {
+                if t.is_word("ON") {
+                    outer_on = Some(m);
+                    break;
+                }
+                if JOIN_START.iter().chain(ENDS.iter()).any(|w| t.is_word(w)) {
+                    break;
+                }
+            }
+        }
+        let outer_on = outer_on?;
+        // c2 runs to the next join, clause word or closing parenthesis.
+        let mut c2_end = tokens.len();
+        depth = 0;
+        for m in outer_on + 1..tokens.len() {
+            let t = &tokens[m];
+            if t.is_op("(") {
+                depth += 1;
+            } else if t.is_op(")") {
+                if depth == 0 {
+                    c2_end = m;
+                    break;
+                }
+                depth -= 1;
+            } else if depth == 0 && JOIN_START.iter().chain(ENDS.iter()).any(|w| t.is_word(w)) {
+                c2_end = m;
+                break;
+            }
+        }
+        let x = &tokens[j + 1..x_end];
+        let y = &tokens[y_start..y_end];
+        let c1 = &tokens[y_end + 1..outer_on];
+        let c2 = &tokens[outer_on + 1..c2_end];
+        let _ = inner_join_at;
+        let mut out: Vec<Token> = tokens[..=j].to_vec();
+        out.extend_from_slice(x);
+        out.push(Token::word("ON"));
+        out.push(Token::op("("));
+        out.extend_from_slice(c2);
+        out.push(Token::op(")"));
+        if left {
+            out.push(Token::word("AND"));
+            out.push(Token::word("EXISTS"));
+            out.push(Token::op("("));
+            out.push(Token::word("SELECT"));
+            out.push(Token::new(Tok::Num("1".into())));
+            out.push(Token::word("FROM"));
+            out.extend_from_slice(y);
+            out.push(Token::word("WHERE"));
+            out.extend_from_slice(c1);
+            out.push(Token::op(")"));
+            out.push(Token::word("LEFT"));
+        } else {
+            out.push(Token::word("INNER"));
+        }
+        out.push(Token::word("JOIN"));
+        out.extend_from_slice(y);
+        out.push(Token::word("ON"));
+        out.extend_from_slice(c1);
+        out.extend_from_slice(&tokens[c2_end..]);
+        return Some(out);
+    }
+    None
+}
+
 /// `sp_fkeys`' rows as a T-SQL SELECT over `sys.rdb_fkeys`, from its
 /// arguments by name (`@pktable_name`, …) or position, each as T-SQL text
 /// (`NULL`, `N'x'`, `@P0`). Names compare without case, as SQL Server's do.
@@ -1422,6 +1572,7 @@ fn bit_not_as_comparison(tokens: Vec<Token>) -> Vec<Token> {
 pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>, TsqlError> {
     let tokens = super::openjson::pass(tokens, cx.env)?;
     let tokens = case_insensitive_comparisons(tokens, cx.env.case_insensitive());
+    let tokens = nested_joins(tokens);
     let tokens = bit_not_as_comparison(apply_to_lateral(tokens)?);
     let mut out: Vec<Token> = Vec::with_capacity(tokens.len() + 4);
     let mut i = 0usize;
