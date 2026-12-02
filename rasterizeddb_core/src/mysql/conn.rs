@@ -174,6 +174,9 @@ pub(crate) struct Session {
     bridge: Option<PgBridge>,
     vars: BTreeMap<String, Value>,
     user_vars: HashMap<String, Value>,
+    /// `PREPARE name FROM '…'`: the session's SQL-level prepared statements,
+    /// by lowercased name, as their text.
+    sql_prepared: HashMap<String, String>,
     last_insert_id: u64,
     found_rows: u64,
     row_count: i64,
@@ -286,6 +289,7 @@ pub(crate) async fn serve_connection(
         bridge: None,
         vars: admin::initial_variables(tls, port),
         user_vars: HashMap::new(),
+        sql_prepared: HashMap::new(),
         last_insert_id: 0,
         found_rows: 0,
         row_count: -1,
@@ -1015,6 +1019,7 @@ impl Session {
         let port = self.shared.config.tcp.as_ref().map(|t| t.1).unwrap_or(0);
         self.vars = admin::initial_variables(tls, port);
         self.user_vars.clear();
+        self.sql_prepared.clear();
         self.warnings.clear();
         self.deferred_fks.clear();
         self.next_isolation = None;
@@ -1734,6 +1739,9 @@ impl Session {
             return self.load_data(&tokens, more).await;
         }
         if let Some(r) = self.routine_statement(sql, &tokens, more, rows_mode).await {
+            return r;
+        }
+        if let Some(r) = self.sql_prepared_statement(&tokens, more, rows_mode).await {
             return r;
         }
         // CREATE USER 'u'@'%' IDENTIFIED BY …, GRANT … ON db.* TO …, SET
@@ -4031,6 +4039,92 @@ impl Session {
         }
         if kw(tokens, 0, "SHOW") && kw(tokens, 1, "CREATE") && kw(tokens, 2, "PROCEDURE") {
             return Some(self.show_create_procedure(tokens, more, rows_mode).await);
+        }
+        None
+    }
+
+    /// `PREPARE name FROM 'text' | @var`, `EXECUTE name [USING @a, …]`,
+    /// `{DEALLOCATE | DROP} PREPARE name`: MySQL's SQL-level prepared
+    /// statements. EXECUTE runs the text with each `?` read from its USING
+    /// variable, at the time of the EXECUTE.
+    async fn sql_prepared_statement(&mut self, tokens: &[Token], more: bool, rows_mode: Rows) -> Option<io::Result<bool>> {
+        use crate::sqlcompat::kw;
+        let name_at = |i: usize| tokens.get(i).and_then(|t| t.ident()).map(str::to_lowercase);
+        if kw(tokens, 0, "PREPARE") {
+            let (Some(name), true) = (name_at(1), kw(tokens, 2, "FROM")) else {
+                self.err(&MyError::syntax("You have an error in your SQL syntax: PREPARE name FROM 'statement'"));
+                return Some(Ok(false));
+            };
+            let text = match tokens.get(3).map(|t| &t.tok) {
+                Some(Tok::Str(s)) if tokens.len() == 4 => String::from_utf8_lossy(s).into_owned(),
+                Some(Tok::UserVar(v)) if tokens.len() == 4 => self.user_variable(v).text().unwrap_or_else(|| "NULL".into()),
+                _ => {
+                    self.err(&MyError::syntax("You have an error in your SQL syntax: PREPARE name FROM 'statement'"));
+                    return Some(Ok(false));
+                }
+            };
+            // One statement, as MySQL's (1295 for several).
+            match lex::lex(text.as_bytes(), self.mode()) {
+                Ok(t) if super::routine::split(t.clone()).len() == 1 => {}
+                _ => {
+                    self.err(&MyError::new(1064, "42000", "You have an error in your SQL syntax in the prepared statement"));
+                    return Some(Ok(false));
+                }
+            }
+            self.sql_prepared.insert(name, text);
+            self.ok_more(more);
+            return Some(Ok(true));
+        }
+        if (kw(tokens, 0, "DEALLOCATE") || kw(tokens, 0, "DROP")) && kw(tokens, 1, "PREPARE") {
+            let Some(name) = name_at(2) else { return None };
+            if self.sql_prepared.remove(&name).is_none() {
+                self.err(&MyError::new(1243, "HY000", format!("Unknown prepared statement handler ({name}) given to DEALLOCATE PREPARE")));
+                return Some(Ok(false));
+            }
+            self.ok_more(more);
+            return Some(Ok(true));
+        }
+        if kw(tokens, 0, "EXECUTE") {
+            let name = name_at(1)?;
+            let Some(text) = self.sql_prepared.get(&name).cloned() else {
+                self.err(&MyError::new(1243, "HY000", format!("Unknown prepared statement handler ({name}) given to EXECUTE")));
+                return Some(Ok(false));
+            };
+            let mut using: Vec<String> = Vec::new();
+            if tokens.len() > 2 {
+                if !kw(tokens, 2, "USING") {
+                    self.err(&MyError::syntax("You have an error in your SQL syntax: EXECUTE name [USING @var, …]"));
+                    return Some(Ok(false));
+                }
+                for (k, t) in tokens[3..].iter().enumerate() {
+                    match (&t.tok, k % 2) {
+                        (Tok::UserVar(v), 0) => using.push(v.clone()),
+                        (Tok::Op(o), 1) if o == "," => {}
+                        _ => {
+                            self.err(&MyError::syntax("You have an error in your SQL syntax: EXECUTE … USING takes @variables"));
+                            return Some(Ok(false));
+                        }
+                    }
+                }
+            }
+            let mut body = match lex::lex(text.as_bytes(), self.mode()) {
+                Ok(t) => super::routine::split(t).into_iter().next().unwrap_or_default(),
+                Err(e) => {
+                    self.err(&MyError::syntax(format!("You have an error in your SQL syntax: {}", e.0)));
+                    return Some(Ok(false));
+                }
+            };
+            let wanted = body.iter().filter(|t| matches!(t.tok, Tok::Param(_))).count();
+            if wanted != using.len() {
+                self.err(&MyError::new(1210, "HY000", "Incorrect arguments to EXECUTE"));
+                return Some(Ok(false));
+            }
+            for t in body.iter_mut() {
+                if let Tok::Param(i) = t.tok {
+                    t.tok = Tok::UserVar(using[i].clone());
+                }
+            }
+            return Some(Box::pin(self.statement(text.as_bytes(), body, more, rows_mode)).await);
         }
         None
     }
