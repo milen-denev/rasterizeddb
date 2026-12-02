@@ -3053,6 +3053,14 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         help: "statements kept for SHOW QUERIES; the per-shape totals are kept regardless",
     },
     ConfigKey {
+        section: "query_stats",
+        key: "introspection",
+        hot: true,
+        set_with: "SET CONFIG query_stats.introspection = on",
+        options: "on|off",
+        help: "record catalogue reads (pg_catalog, information_schema) too; off keeps console polling out",
+    },
+    ConfigKey {
         section: "vacuum",
         key: "enabled",
         hot: true,
@@ -3332,6 +3340,10 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             .to_string(),
             #[cfg(feature = "query_stats")]
             ("query_stats", "recent") => crate::core::query_stats::capacity().to_string(),
+            #[cfg(feature = "query_stats")]
+            ("query_stats", "introspection") => {
+                if crate::core::query_stats::introspection_recorded() { "on" } else { "off" }.to_string()
+            }
             #[cfg(not(feature = "query_stats"))]
             ("query_stats", _) => "not built".to_string(),
             ("vacuum", "enabled") => "per table".to_string(),
@@ -3769,6 +3781,11 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                             "; what was already recorded is still readable"
                         }
                     ))
+                }
+                "introspection" => {
+                    let on = parse_bool(value)?;
+                    crate::core::query_stats::set_introspection_recorded(on);
+                    Ok(format!("catalogue reads are {} recorded", if on { "now" } else { "no longer" }))
                 }
                 "recent" => {
                     let n: usize = value

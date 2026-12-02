@@ -140,6 +140,21 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 
 static RECENT_CAPACITY: AtomicUsize = AtomicUsize::new(DEFAULT_RECENT);
 
+/// Whether a successful introspection statement (a catalogue read: see
+/// [`is_introspection`]) is recorded too. Off by default, so a console
+/// polling the catalogue does not flood the log. On, for finding where an
+/// app's install spends its time: Keycloak's Liquibase spent ~240 of ~350 s
+/// in pgjdbc's catalogue reads, which this log could not show.
+static INTROSPECTION: AtomicBool = AtomicBool::new(false);
+
+pub fn introspection_recorded() -> bool {
+    INTROSPECTION.load(Ordering::Relaxed)
+}
+
+pub fn set_introspection_recorded(on: bool) {
+    INTROSPECTION.store(on, Ordering::Relaxed);
+}
+
 #[inline]
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
@@ -586,7 +601,7 @@ pub fn finish(
         Some(k) => k.introspection,
         None => is_introspection(sql),
     };
-    if error.is_none() && introspection {
+    if error.is_none() && introspection && !introspection_recorded() {
         return;
     }
 
@@ -1384,6 +1399,28 @@ mod tests {
             recent[0].error.is_some(),
             "the reason is what makes it worth keeping"
         );
+        reset();
+    }
+
+    /// `query_stats.introspection = on` keeps successful catalogue reads,
+    /// which are dropped by default.
+    #[test]
+    fn catalogue_reads_are_kept_when_asked_for() {
+        let _guard = super::exclusive();
+        reset();
+        set_enabled(true);
+        let sql = "SELECT c.relname FROM pg_catalog.pg_class c WHERE c.relname = 'org_domain'";
+        assert!(is_introspection(sql));
+
+        finish(begin().expect("recording is on"), sql, "db", "milen", None);
+        assert!(recent(10).is_empty(), "dropped by default");
+
+        set_introspection_recorded(true);
+        finish(begin().expect("recording is on"), sql, "db", "milen", None);
+        set_introspection_recorded(false);
+        let recent = recent(10);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].sql, sql);
         reset();
     }
 
