@@ -4223,3 +4223,18 @@ async fn tiberius_nested_joins_without_parentheses() {
     .unwrap();
     assert_eq!(texts(&r[0]), ["1|10|100", "2|0|0", "3|0|0"].map(|v| Some(v.to_string())));
 }
+
+/// A datetime2 column (with its seventh-digit companion) dropped and added
+/// again (Directus's migrations over SQL Server): the companion goes with
+/// the column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_datetime2_column_dropped_and_added_again() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_df (id int PRIMARY KEY, uploaded_on datetime2 NULL); INSERT INTO ed_df VALUES (1, '2026-01-01T10:00:00.1234567')").await.unwrap();
+    batch(&mut c, "ALTER TABLE ed_df DROP COLUMN uploaded_on").await.unwrap();
+    batch(&mut c, "ALTER TABLE ed_df ADD uploaded_on datetime2").await.unwrap();
+    batch(&mut c, "INSERT INTO ed_df VALUES (2, '2026-02-02T11:00:00.7654321')").await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM ed_df WHERE uploaded_on IS NULL").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+}
