@@ -15,13 +15,18 @@ async fn a_writer_meeting_a_row_lock_gets_55p03() {
     holder.execute("BEGIN").await.unwrap();
     let held = sqlx::query("SELECT id FROM rl WHERE id = 1 FOR UPDATE").fetch_all(&mut *holder).await.unwrap();
     assert_eq!(held.len(), 1);
+    // A writer waits for the row lock, as in PostgreSQL, and gives up at
+    // lock_timeout with the same 55P03.
+    let mut writer = pool.acquire().await.unwrap();
+    writer.execute("SET lock_timeout = '300ms'").await.unwrap();
     for sql in ["UPDATE rl SET v = 9 WHERE id = 1", "DELETE FROM rl WHERE id = 1"] {
-        let e = pool.execute(sql).await.expect_err(sql);
+        let e = writer.execute(sql).await.expect_err(sql);
         let code = e.as_database_error().and_then(|d| d.code()).map(|c| c.to_string());
         assert_eq!(code.as_deref(), Some("55P03"), "{sql}: {e}");
     }
     // A row nobody holds is written.
-    pool.execute("UPDATE rl SET v = 7 WHERE id = 2").await.unwrap();
+    writer.execute("UPDATE rl SET v = 7 WHERE id = 2").await.unwrap();
+    drop(writer);
     holder.execute("COMMIT").await.unwrap();
     drop(holder);
     pool.execute("UPDATE rl SET v = 9 WHERE id = 1").await.expect("after the holder committed");

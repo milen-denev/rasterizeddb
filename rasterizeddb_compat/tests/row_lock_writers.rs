@@ -49,6 +49,9 @@ async fn held_row_is_not_overwritten(create: &str, table: &str) {
         .expect("lock");
 
     let mut b = connect(&server).await;
+    // The UPDATE waits for the row lock, as in PostgreSQL; `a` commits only
+    // after it returns, so it has to give up on its own.
+    exec(&mut b, "SET lock_timeout = '300ms'").await.expect("lock_timeout");
     let outcome = exec(
         &mut b,
         &format!("UPDATE {} SET state = 'stolen' WHERE id = 1", table),
