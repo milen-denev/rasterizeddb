@@ -1124,6 +1124,27 @@ fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Tok
     out
 }
 
+/// The type of `x` when it is a (qualified) column name every live column of
+/// which, in any table, has that one type; `None` otherwise.
+fn column_type(x: &[Token], env: &dyn Env) -> Option<crate::core::db_type::DbType> {
+    if x.is_empty() || !x.iter().all(|t| t.ident().is_some() || t.is_op(".")) {
+        return None;
+    }
+    let n = x.last()?.ident()?.to_ascii_lowercase();
+    let database = env.database();
+    let mut found: Option<crate::core::db_type::DbType> = None;
+    for t in database.table_names() {
+        let Some(v) = database.schema_view(&t) else { continue };
+        for f in v.schema().fields.iter().filter(|f| !f.is_deleted && f.name == n) {
+            match &found {
+                Some(d) if *d != f.db_type => return None,
+                _ => found = Some(f.db_type.clone()),
+            }
+        }
+    }
+    found
+}
+
 /// Whether `x` is a column of type bit: a (qualified) name every live
 /// column of which, in any table, is a boolean; or, naming none, a catalogue
 /// flag (`is_…`, `has_…`, the sys views' bit columns).
@@ -2037,15 +2058,23 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
         }
         // NCHAR(n) / CHAR(n): the character of that code point; UNICODE(s) /
         // ASCII(s): the first character's code point.
+        // CHAR takes 0..255 (NULL past it), NCHAR a code point.
         "NCHAR" | "CHAR" => {
             let a = args(cx)?;
             arity(&a, &[1])?;
-            call("chr", a)
+            if upper == "CHAR" {
+                let v = render_text(&a[0]);
+                vec![Token::raw(format!("(CASE WHEN ({v}) BETWEEN 0 AND 255 THEN chr({v}) END)"))]
+            } else {
+                call("chr", a)
+            }
         }
+        // NULL for an empty string, as SQL Server answers.
         "UNICODE" | "ASCII" => {
             let a = args(cx)?;
             arity(&a, &[1])?;
-            call("ascii", a)
+            let v = render_text(&a[0]);
+            vec![Token::raw(format!("(CASE WHEN char_length({v}) > 0 THEN ascii({v}) END)"))]
         }
         // `ISNULL(b, 0)` / `COALESCE(b, 0)` over a bit (the engine's boolean)
         // with a number: SQL Server converts the bit, here it is read as
@@ -2062,6 +2091,15 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                 cast.extend(a[0].drain(..));
                 cast.push(Token::raw("AS integer)"));
                 a[0] = cast;
+                // The replacement is converted to bit: any number but 0 is 1.
+                for x in a.iter_mut().skip(1) {
+                    if let [t] = x.as_slice()
+                        && let Tok::Num(n) = &t.tok
+                    {
+                        let one = n.parse::<f64>().is_ok_and(|v| v != 0.0);
+                        *x = vec![Token::new(Tok::Num(if one { "1" } else { "0" }.into()))];
+                    }
+                }
             }
             call("coalesce", a)
         }
@@ -2074,7 +2112,36 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             cast.push(Token::raw("AS text)"));
             call("char_length", vec![call("rtrim", vec![cast])])
         }
-        "DATALENGTH" => call("octet_length", args(cx)?),
+        // SQL Server's storage width: text here is NVARCHAR (two bytes a
+        // character), binary its bytes, a number its fixed width. Counted
+        // as UTF-8 it was 4 for N'Zoë' (SQL Server 6), and apps size their
+        // limits by it.
+        "DATALENGTH" => {
+            let a = args(cx)?;
+            arity(&a, &[1])?;
+            let arg = &a[0];
+            let width = |n: usize| vec![Token::raw(format!("(CASE WHEN ({}) IS NULL THEN NULL ELSE {n} END)", render_text(arg)))];
+            let text = || {
+                let mut cast = vec![Token::raw("CAST"), Token::op("(")];
+                cast[1].space = false;
+                cast.extend(arg.clone());
+                cast.push(Token::raw("AS text)"));
+                let mut out = vec![Token::raw("(2 *")];
+                out.extend(call("char_length", vec![cast]));
+                out.push(Token::op(")"));
+                out
+            };
+            match column_type(arg, cx.env) {
+                _ if matches!(arg.as_slice(), [t] if matches!(t.tok, Tok::Str(_))) => text(),
+                Some(crate::core::db_type::DbType::STRING) => text(),
+                Some(crate::core::db_type::DbType::I8 | crate::core::db_type::DbType::U8 | crate::core::db_type::DbType::BOOL) => width(1),
+                Some(crate::core::db_type::DbType::I16) => width(2),
+                Some(crate::core::db_type::DbType::I32 | crate::core::db_type::DbType::F32) => width(4),
+                Some(crate::core::db_type::DbType::I64 | crate::core::db_type::DbType::F64) => width(8),
+                Some(crate::core::db_type::DbType::UUID) => width(16),
+                _ => call("octet_length", a),
+            }
+        }
         "GETDATE" | "SYSDATETIME" => vec![Token::raw("localtimestamp")],
         "GETUTCDATE" | "SYSUTCDATETIME" => vec![Token::raw("(now() at time zone 'UTC')")],
         "SYSDATETIMEOFFSET" => vec![Token::raw("now()")],

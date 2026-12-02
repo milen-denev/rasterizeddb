@@ -4168,3 +4168,17 @@ async fn tiberius_fk_error_names_the_column() {
     let m = e.to_string();
     assert!(m.contains("column 'INTERNAL_ID'") && !m.contains("__ci_"), "{m}");
 }
+
+/// DATALENGTH as SQL Server's storage width (two bytes a character for the
+/// NVARCHAR text is here), UNICODE / ASCII of '' NULL, CHAR past 255 NULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_datalength_and_char_edges() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_dl (id int, v nvarchar(20), n int, b varbinary(10)); INSERT INTO ed_dl VALUES (1, N'Zo\u{eb} 10', 5, 0x0102)").await.unwrap();
+    let r = batch(&mut c, "SELECT DATALENGTH(v), DATALENGTH(n), DATALENGTH(b), DATALENGTH(N'Zo\u{eb} ') FROM ed_dl").await.unwrap();
+    let got: Vec<Option<i64>> = (0..4).map(|k| r[0][0].try_get::<i64, _>(k).ok().flatten().or_else(|| r[0][0].try_get::<i32, _>(k).ok().flatten().map(i64::from))).collect();
+    assert_eq!(got, [Some(12), Some(4), Some(2), Some(8)]);
+    let r = batch(&mut c, "SELECT CASE WHEN UNICODE(N'') IS NULL AND ASCII('') IS NULL AND CHAR(300) IS NULL THEN 'y' ELSE 'n' END").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("y".to_string())]);
+}
