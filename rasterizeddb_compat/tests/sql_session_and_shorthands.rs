@@ -1887,3 +1887,26 @@ async fn a_lateral_subquery_orders_by_its_alias() {
     assert_eq!(n, 3);
     assert_eq!(rows(&c, r#"SELECT id FROM ed_ex WHERE "deletedAt" IS NOT NULL ORDER BY id"#).await, ["1", "3", "4"]);
 }
+
+/// A nested join inside a derived table (NPoco counts a page as `SELECT
+/// COUNT(*) FROM (<the join>) npoco_tbl`): rewritten there as at the top,
+/// aliases kept, parenthesised or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_joins_inside_a_derived_table() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "create table na(id int primary key); create table nx(id int primary key, aid int); create table ny(id int primary key, xid int, p int)").await;
+    rows(&c, "insert into na values (1),(2),(3); insert into nx values (10,1),(20,2),(30,3); insert into ny values (100,10,1),(200,20,0)").await;
+    assert_eq!(
+        rows(&c, "SELECT COUNT(*) FROM (SELECT na.id, x.id AS xx, y.id AS yy FROM na LEFT JOIN (nx x INNER JOIN ny y ON y.xid = x.id AND y.p = 1) ON x.aid = na.id) t").await,
+        ["3"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT COUNT(yy) FROM (SELECT na.id, x.id AS xx, y.id AS yy FROM na LEFT JOIN nx x INNER JOIN ny y ON y.xid = x.id AND y.p = 1 ON x.aid = na.id) t").await,
+        ["1"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT na.id, x.id, y.id FROM na LEFT JOIN (nx x INNER JOIN ny y ON y.xid = x.id AND y.p = 1) ON x.aid = na.id ORDER BY 1").await,
+        ["1|10|100", "2|NULL|NULL", "3|NULL|NULL"]
+    );
+}
