@@ -1326,9 +1326,13 @@ async fn a_block_drop_leaves_the_blocks_catalogue() {
     rows(&c, "DROP TABLE ed_gone").await;
     assert_eq!(rows(&c, tables).await, ["0"]);
     assert_eq!(rows(&c, classes).await, ["0"]);
+    // to_regclass, as it answers for any table not there.
+    assert_eq!(rows(&c, "select to_regclass('ed_gone') is null, to_regclass('public.ed_gone') is null").await, ["t|t"]);
     // Another session still sees it until the COMMIT.
     assert_eq!(rows(&other, tables).await, ["1"]);
+    assert_eq!(rows(&other, "select to_regclass('ed_gone') is null").await, ["f"]);
     rows(&c, "ROLLBACK").await;
+    assert_eq!(rows(&c, "select to_regclass('ed_gone') is null").await, ["f"]);
     assert_eq!(rows(&c, tables).await, ["1"]);
     assert_eq!(rows(&c, classes).await, ["1"]);
 }

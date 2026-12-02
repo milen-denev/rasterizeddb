@@ -10236,12 +10236,22 @@ where
     // the commit): read, written or altered, it does not exist, as in
     // PostgreSQL. It was still readable, and n8n's later migrations in the
     // same transaction saw it.
+    let without_dropped;
+    let mut stmt = stmt;
     if let Some(root) = state.transaction.as_ref().map(|t| t.id) {
         let pending = database.block_drops_pending(root);
         if !pending.is_empty()
             && let Some(name) = names_a_dropped_relation(stmt, &pending)
         {
             return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await;
+        }
+        // `to_regclass('t')` of one of them: NULL, as for any table that is
+        // not there (n8n asks before it creates the table again).
+        if !pending.is_empty()
+            && let Some(text) = to_regclass_of_dropped(stmt, &pending)
+        {
+            without_dropped = text;
+            stmt = &without_dropped;
         }
     }
     // `ALTER TABLE t ADD COLUMN c SERIAL`: its sequence, then the column
@@ -15006,6 +15016,46 @@ where
 /// The first of `dropped` that `stmt` names as a relation (after FROM, JOIN,
 /// INTO, UPDATE or TABLE, a schema qualifier aside, outside quoted text), or
 /// `None`. A DROP of it again is left to the drop's own check.
+/// `stmt` with each `to_regclass('name')` naming one of `dropped` as NULL;
+/// `None` when it has none.
+fn to_regclass_of_dropped(stmt: &str, dropped: &[String]) -> Option<String> {
+    let lower = stmt.to_ascii_lowercase();
+    if !lower.contains("to_regclass") {
+        return None;
+    }
+    let bytes = stmt.as_bytes();
+    let mut out = String::with_capacity(stmt.len());
+    let mut copied = 0;
+    let mut from = 0;
+    while let Some(at) = lower[from..].find("to_regclass").map(|k| k + from) {
+        from = at + "to_regclass".len();
+        if at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_') {
+            continue;
+        }
+        let open = from + (stmt[from..].len() - stmt[from..].trim_start().len());
+        if bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        let Some(close) = crate::core::rql::expr::matching_paren(stmt, open) else { continue };
+        let inner = stmt[open + 1..close].trim();
+        let Some(text) = inner.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) else { continue };
+        let text = text.replace("''", "'");
+        let name = text.rsplit('.').next().unwrap_or(&text);
+        let name = if name.starts_with('"') { name.trim_matches('"').to_string() } else { name.to_lowercase() };
+        if dropped.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
+            out.push_str(&stmt[copied..at]);
+            out.push_str("NULL");
+            copied = close + 1;
+            from = close + 1;
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&stmt[copied..]);
+    Some(out)
+}
+
 fn names_a_dropped_relation(stmt: &str, dropped: &[String]) -> Option<String> {
     let head = stmt.split_whitespace().next().unwrap_or("");
     if head.eq_ignore_ascii_case("DROP") {
