@@ -3040,6 +3040,21 @@ impl Session {
                 self.statement_done(0, 0, 0);
                 Ok(Flow::Next)
             }
+            // ODBC's foreign-key listing (`EXEC sp_fkeys @fktable_name = …`).
+            "sp_fkeys" => {
+                let args: Vec<(Option<String>, String)> = named
+                    .iter()
+                    .map(|(n, v)| {
+                        let text = match v.text() {
+                            Some(t) if !matches!(v, Value::Null) => format!("N'{}'", t.replace('\'', "''")),
+                            _ => "NULL".to_string(),
+                        };
+                        (n.clone(), text)
+                    })
+                    .collect();
+                let select = translate::sp_fkeys_select(&args, true);
+                self.nested_batch(&select, None).await
+            }
             "sp_tablecollations" | "sp_tablecollations_90" | "sp_tablecollations_100" => {
                 let table = values
                     .first()
