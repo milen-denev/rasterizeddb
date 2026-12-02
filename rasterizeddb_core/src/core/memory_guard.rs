@@ -15,8 +15,10 @@
 //! Before judging again it asks the allocator to hand freed pages back, so
 //! the memory an ended statement let go of counts as gone.
 //!
-//! Off unless set; one thread reading `/proc/self/statm` ten times a second
-//! when on. Linux only: elsewhere the flag is accepted and does nothing.
+//! Off unless set; one thread reading `/proc/self/statm` (the working set on
+//! Windows) ten times a second when on. On Linux and Windows only:
+//! elsewhere the flag is accepted, a warning says the guard does not run,
+//! and nothing else happens.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -39,7 +41,14 @@ const IDLE_BACKOFF: Duration = Duration::from_secs(9);
 
 /// Starts the guard at `limit` bytes; 0 does nothing.
 pub fn start(limit: u64) {
-    if limit == 0 || LIMIT.swap(limit, Ordering::Relaxed) != 0 {
+    if limit == 0 {
+        return;
+    }
+    if resident_bytes().is_none() {
+        log::warn!("--memory-limit: this server's resident memory cannot be read on this system, so the memory guard does not run");
+        return;
+    }
+    if LIMIT.swap(limit, Ordering::Relaxed) != 0 {
         return;
     }
     let _ = std::thread::Builder::new().name("rdb-memory-guard".into()).spawn(move || {
@@ -147,7 +156,33 @@ pub fn parse_limit(text: &str) -> Option<u64> {
     crate::core::write_floor::parse_size(t)
 }
 
+/// The memory this process may use: the physical memory.
+#[cfg(windows)]
+fn available_memory() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    // kernel32 is linked into every Windows binary.
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+    }
+    // SAFETY: the struct is plain integers, its length set as the call asks.
+    let mut status: MemoryStatusEx = unsafe { std::mem::zeroed() };
+    status.length = std::mem::size_of::<MemoryStatusEx>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.total_phys > 0).then_some(status.total_phys)
+}
+
 /// The memory this process may use: the cgroup v2 limit, else `MemTotal`.
+#[cfg(not(windows))]
 fn available_memory() -> Option<u64> {
     let total = std::fs::read_to_string("/proc/meminfo")
         .ok()?
@@ -172,7 +207,36 @@ fn resident_bytes() -> Option<u64> {
     Some(pages * if page > 0 { page as u64 } else { 4096 })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn resident_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    // kernel32 is linked into every Windows binary.
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn K32GetProcessMemoryInfo(process: *mut core::ffi::c_void, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
+    }
+    let cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+    // SAFETY: the struct is plain integers, sized by `cb`; the handle is the
+    // current process's pseudo-handle, which needs no closing.
+    let mut counters: ProcessMemoryCounters = unsafe { std::mem::zeroed() };
+    counters.cb = cb;
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, cb) };
+    (ok != 0).then_some(counters.working_set_size as u64)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn resident_bytes() -> Option<u64> {
     None
 }
@@ -200,6 +264,11 @@ mod tests {
             let all = parse_limit("100%").expect("meminfo");
             assert!(half > 0 && half <= all, "{half} {all}");
             assert!(resident_bytes().is_some_and(|r| r > 0));
+        }
+        #[cfg(windows)]
+        {
+            assert!(resident_bytes().is_some_and(|r| r > 0));
+            assert!(parse_limit("90%").is_some_and(|l| l > 0));
         }
     }
 

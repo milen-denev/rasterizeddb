@@ -46,6 +46,13 @@ pub fn start(floor: u64, paths: Vec<String>) {
         return;
     }
     FLOOR.store(floor, Ordering::Relaxed);
+    for path in &paths {
+        if available_bytes(path).is_none() {
+            log::warn!(
+                "--write-min-free: the free space of {path} cannot be read on this system, so the write floor does not guard it"
+            );
+        }
+    }
     if PATHS.set(paths).is_err() {
         return;
     }
@@ -160,7 +167,29 @@ fn available_bytes(path: &str) -> Option<u64> {
         .then(|| (st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn available_bytes(path: &str) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    // kernel32 is linked into every Windows binary.
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            free_to_caller: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = std::ffi::OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect();
+    let mut free_to_caller = 0u64;
+    // SAFETY: the path is NUL-terminated UTF-16; the total pointers may be
+    // null, and the one out-parameter is a valid u64.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_to_caller, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    (ok != 0).then_some(free_to_caller)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn available_bytes(path: &str) -> Option<u64> {
     let _ = path;
     None
@@ -185,15 +214,17 @@ mod tests {
     /// is what decides, and it is checked on its own.
     #[test]
     fn the_lowest_directory_decides() {
-        // Free space is read through statvfs, so only on Unix; elsewhere
-        // `available_bytes` answers `None` and the floor is not enforced.
-        #[cfg(unix)]
+        // Free space is read through statvfs on Unix and
+        // GetDiskFreeSpaceExW on Windows; elsewhere `available_bytes`
+        // answers `None` and start() warns that the floor is not enforced.
+        #[cfg(any(unix, windows))]
         {
             let dir = std::env::temp_dir().to_string_lossy().into_owned();
-            let free = available_bytes(&dir).expect("statvfs of the temp dir");
+            let free = available_bytes(&dir).expect("free space of the temp dir");
             assert!(free > 0 && free < u64::MAX);
+            let missing = std::env::temp_dir().join("no-such-dir-for-rdb").join("x");
+            assert!(available_bytes(&missing.to_string_lossy()).is_none());
         }
-        assert!(available_bytes("/no/such/dir/for/rdb").is_none());
         assert_eq!(human(3 << 30), "3.0 GiB");
         assert_eq!(human(u64::MAX), "unknown");
         assert!(refusal().starts_with("53100: this node refuses writes"));
