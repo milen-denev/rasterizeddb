@@ -8573,7 +8573,7 @@ async fn delete_using_join(
             .as_ref()
             .clone()
             .ok_or_else(|| format!("relation '{}' does not exist", table))?;
-        identifying_key(&handle.schema).ok_or_else(|| {
+        identifying_key(&handle.schema).or_else(|| crate::core::row::identifying_key::whole_row_key(&handle.schema)).ok_or_else(|| {
             format!(
                 "DELETE … USING needs a unique column on '{}' to name each row by",
                 table
@@ -8731,7 +8731,7 @@ async fn update_from_join(
             .clone()
             .ok_or_else(|| format!("relation '{}' does not exist", table))?;
         // The guard is a shard read lock; it ends here, before any await.
-        identifying_key(&handle.schema).ok_or_else(|| {
+        identifying_key(&handle.schema).or_else(|| crate::core::row::identifying_key::whole_row_key(&handle.schema)).ok_or_else(|| {
             format!(
                 "UPDATE … FROM needs a unique column on '{}' to write each row back by",
                 table
@@ -22481,8 +22481,19 @@ impl IdentifyingKey {
     /// predicate names exactly the stored value.
     pub(crate) fn predicate(&self, cells: &[&crate::core::row::row::Column]) -> Result<String, String> {
         let literals = self.literals(cells)?;
-        let terms: Vec<String> =
-            self.fields.iter().zip(&literals).map(|(field, literal)| format!("{} = {}", field.name, literal)).collect();
+        let terms: Vec<String> = self
+            .fields
+            .iter()
+            .zip(&literals)
+            .zip(cells)
+            .map(|((field, literal), cell)| {
+                if self.whole_row && cell.column_type == crate::core::db_type::DbType::NULL {
+                    format!("{} IS NULL", field.name)
+                } else {
+                    format!("{} = {}", field.name, literal)
+                }
+            })
+            .collect();
         Ok(terms.join(" AND "))
     }
 
@@ -22492,6 +22503,10 @@ impl IdentifyingKey {
         self.row_key(cells)?;
         let mut literals = Vec::with_capacity(self.fields.len());
         for (cell, scale) in cells.iter().zip(&self.scales) {
+            if self.whole_row && cell.column_type == crate::core::db_type::DbType::NULL {
+                literals.push("NULL".to_string());
+                continue;
+            }
             literals.push(
                 joined_literal(cell, Some(std::slice::from_ref(scale)), 0)
                     .ok_or_else(|| "a joined key cannot be written back".to_string())?,
