@@ -1861,6 +1861,7 @@ pub(crate) const NEW_VIEWS: &[&str] = &[
     "pg_attribute",
     "pg_attrdef",
     "pg_constraint",
+    "pg_rdb_constraint_keys",
     "pg_am",
     "pg_roles",
     "pg_authid",
@@ -2054,6 +2055,11 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("update_rule", STRING),
             ("delete_rule", STRING),
         ],
+        // One row per key position of a constraint: what pgjdbc's
+        // `generate_series(1, 32) pos(n)` with `con.conkey[pos.n]` computes,
+        // as plain columns a join can key on (`catalog_views::
+        // constraint_key_positions`).
+        "pg_rdb_constraint_keys" => &[("conoid", I64), ("n", I32), ("conkey", I16), ("confkey", I16)],
         "pg_constraint" => &[
             ("oid", I64),
             ("conname", STRING),
@@ -2627,6 +2633,22 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             }
             rows
         }
+        "pg_rdb_constraint_keys" => model
+            .rels
+            .iter()
+            .flat_map(|rel| rel.constraints.iter())
+            .flat_map(|c| {
+                let len = c.keys.len().max(c.foreign_keys.len());
+                (0..len).map(move |i| {
+                    vec![
+                        V::I(c.oid),
+                        V::I(i as i64 + 1),
+                        c.keys.get(i).map_or(V::N, |k| V::I(*k)),
+                        c.foreign_keys.get(i).map_or(V::N, |k| V::I(*k)),
+                    ]
+                })
+            })
+            .collect(),
         "pg_constraint" => model
             .rels
             .iter()

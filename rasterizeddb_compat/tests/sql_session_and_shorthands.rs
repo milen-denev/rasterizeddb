@@ -2180,6 +2180,24 @@ async fn a_foreign_key_names_the_index_it_references() {
             "NULL|public|parent_t|id|NULL|public|child_t|parent_id|1|3|3|fk_child_parent|pk_parent_t|7",
         ]
     );
+    // getExportedKeys (filtered on the referenced table) and the whole
+    // schema: the same two keys. The unfiltered form was "the join would
+    // hold more than … rows" on a real schema.
+    let exported = imported.replace("fkn.nspname = 'public' AND fkc.relname = 'child_t'", "pkn.nspname = 'public' AND pkc.relname = 'parent_t'");
+    assert_eq!(rows(&c, &exported).await.len(), 2);
+    let whole = imported.replace("AND fkn.nspname = 'public' AND fkc.relname = 'child_t' ", "");
+    assert_eq!(rows(&c, &whole).await.len(), 2);
+    // A composite key: one row per position, in order.
+    rows(&c, "CREATE TABLE PAIR_P (A INT, B INT, CONSTRAINT PK_PAIR PRIMARY KEY (A, B))").await;
+    rows(&c, "CREATE TABLE PAIR_C (ID INT PRIMARY KEY, X INT, Y INT, CONSTRAINT FK_PAIR FOREIGN KEY (X, Y) REFERENCES PAIR_P (A, B))").await;
+    let pair = imported.replace("fkc.relname = 'child_t'", "fkc.relname = 'pair_c'");
+    assert_eq!(
+        rows(&c, &pair).await,
+        [
+            "NULL|public|pair_p|a|NULL|public|pair_c|x|1|3|3|fk_pair|pk_pair|7",
+            "NULL|public|pair_p|b|NULL|public|pair_c|y|2|3|3|fk_pair|pk_pair|7",
+        ]
+    );
 }
 
 /// A timestamp shifted before 4714 BC is 22008 "timestamp out of range" in
