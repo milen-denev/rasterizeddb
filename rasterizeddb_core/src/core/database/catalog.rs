@@ -374,6 +374,12 @@ impl DatabaseCatalog {
     }
 
     /// The name a connection that names no database is given.
+    /// The catalogue's root on disk (the default database's directory);
+    /// `None` in memory.
+    pub fn root_path(&self) -> Option<std::path::PathBuf> {
+        self.root.as_deref().map(std::path::PathBuf::from)
+    }
+
     pub fn default_name(&self) -> &str {
         &self.default_name
     }

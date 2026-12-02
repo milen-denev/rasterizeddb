@@ -307,7 +307,7 @@ impl ShardMachine {
     /// quarter of it apart).
     pub fn new(catalog: Arc<DatabaseCatalog>, node: u64, log_keep: u64) -> Result<ShardMachine, String> {
         let root = catalog
-            .directory_of(catalog.default_name())
+            .root_path()
             .ok_or("a raft group needs a catalogue on disk")?;
         let installed = super::raft_snapshot::Installed::load(&root)?;
         Ok(ShardMachine {

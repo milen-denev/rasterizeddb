@@ -279,7 +279,7 @@ pub async fn build(
     index: Index,
     point: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
-    let root = PathBuf::from(catalog.directory_of(catalog.default_name()).ok_or("a raft snapshot needs a catalogue on disk")?);
+    let root = PathBuf::from(catalog.root_path().ok_or("a raft snapshot needs a catalogue on disk")?);
     // Every own commit at or below the point has landed: the copy then
     // holds each of them, as the point says.
     let waited = std::time::Instant::now();
@@ -669,7 +669,7 @@ impl super::raft_group::Snapshots for NodeSnapshots {
     fn fetch(&self, from: NodeId, data: Vec<u8>) -> super::raft_group::BoxFuture<Result<(), String>> {
         let (catalog, ask) = (self.catalog.clone(), self.ask.clone());
         Box::pin(async move {
-            let root = catalog.directory_of(catalog.default_name()).ok_or("a raft snapshot needs a catalogue on disk")?;
+            let root = catalog.root_path().ok_or("a raft snapshot needs a catalogue on disk")?;
             fetch(&root, from, &data, ask).await
         })
     }
