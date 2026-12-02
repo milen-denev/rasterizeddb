@@ -403,6 +403,17 @@ fn interval_scaled(span: Interval, scale: impl Fn(f64) -> f64) -> Option<Interva
 /// calendar date, then the days, then the microseconds. That is the order
 /// PostgreSQL applies them in, and the order matters: `'1 month 1 day'` added
 /// to 31 January is 1 March, while a day-first reading gives 2 March.
+/// The first microsecond PostgreSQL's `timestamp` holds, 4714-11-24 BC
+/// 00:00, since the Unix epoch. Its end, 294277 AD, is past `i64`.
+pub const MIN_TIMESTAMP_US: i64 = -210_866_803_200_000_000;
+
+/// `us` when PostgreSQL's `timestamp` can hold it: `now() - make_interval(secs
+/// => 1099511627776)` was year -32816, where PostgreSQL says "timestamp out
+/// of range" (22008).
+pub fn timestamp_in_range(us: i64) -> Option<i64> {
+    (us >= MIN_TIMESTAMP_US).then_some(us)
+}
+
 pub fn shift_timestamp(micros_since_epoch: i64, span: Interval) -> Option<i64> {
     let mut days = micros_since_epoch.div_euclid(86_400_000_000);
     let time_of_day = micros_since_epoch.rem_euclid(86_400_000_000);

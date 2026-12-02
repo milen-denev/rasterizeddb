@@ -4539,7 +4539,8 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
                 };
             }
             let shifted = crate::core::pg_types::shift_timestamp(instant, span)
-                .ok_or_else(|| "timestamp arithmetic overflowed".to_string())?;
+                .and_then(crate::core::pg_types::timestamp_in_range)
+                .ok_or_else(|| "timestamp out of range".to_string())?;
             return Ok(Value::Data {
                 bytes: shifted.to_le_bytes().to_vec(),
                 db_type: DbType::DATETIME,
@@ -4553,7 +4554,7 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
             ArithOp::Add => x.checked_add(y),
             _ => x.checked_sub(y),
         }
-        .ok_or_else(|| "timestamp arithmetic overflowed".to_string())?;
+        .ok_or_else(|| "timestamp out of range".to_string())?;
 
         // Subtracting one timestamp from another leaves an interval, not a
         // point in time — and not a bigint either, which is what it used to
@@ -4564,6 +4565,7 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
                 db_type: DbType::INTERVAL,
             });
         }
+        let value = crate::core::pg_types::timestamp_in_range(value).ok_or("timestamp out of range")?;
         return Ok(Value::Data {
             bytes: value.to_le_bytes().to_vec(),
             db_type: DbType::DATETIME,
@@ -9868,6 +9870,18 @@ mod tests {
         }
         assert_eq!(closing_quote("'it''s' = 'x'"), Some(6));
         assert_eq!(closing_quote("'open"), None);
+    }
+
+    #[test]
+    fn a_timestamp_shifted_past_its_range_is_out_of_range() {
+        let s = schema();
+        let r = row_with(Some(1), "");
+        for text in ["now() - make_interval(secs => 1099511627776)", "now() - make_interval(years => 7000)"] {
+            let e = eval(&parse(text, &s).unwrap(), &r, &s).err().expect(text);
+            assert_eq!(e.to_string(), "timestamp out of range", "{text}");
+        }
+        // 4713 BC is still in range.
+        assert!(eval(&parse("now() - make_interval(years => 6700)", &s).unwrap(), &r, &s).is_ok());
     }
 
     #[test]
