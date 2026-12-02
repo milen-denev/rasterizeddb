@@ -1709,3 +1709,49 @@ async fn a_view_over_a_cte() {
     assert_eq!(e.code().map(|c| c.code()), Some("0A000"), "{e:?}");
     assert_eq!(rows(&c, "select count(*) from pg_views where viewname = 'vtv'").await, ["0"]);
 }
+
+/// pg_indexes.indexdef and pg_get_indexdef quote a name as PostgreSQL's
+/// quote_ident does, so the text re-runs as the same index: mixed case
+/// was written bare and re-ran folded.
+#[tokio::test(flavor = "multi_thread")]
+async fn indexdef_quotes_mixed_case_names() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, r#"create table ed_obs(id int primary key, "parentId" int); CREATE INDEX "IDX_ed_obs_parent" ON ed_obs ("parentId"); CREATE INDEX ed_obs_plain ON ed_obs (id)"#).await;
+    assert_eq!(
+        rows(&c, "select indexdef from pg_indexes where tablename = 'ed_obs' and indexname = 'IDX_ed_obs_parent'").await,
+        [r#"CREATE INDEX "IDX_ed_obs_parent" ON public.ed_obs USING btree ("parentId")"#]
+    );
+    assert_eq!(
+        rows(&c, "select indexdef from pg_indexes where tablename = 'ed_obs' and indexname = 'ed_obs_plain'").await,
+        ["CREATE INDEX ed_obs_plain ON public.ed_obs USING btree (id)"]
+    );
+}
+
+/// n8n's scheduler "retire stale pending occurrences" over the extended
+/// protocol: a WITH (a locked CTE, an UPDATE … RETURNING) whose SELECT joins
+/// the RETURNING rows and holds a correlated COUNT. It was described as
+/// nothing while its rows came.
+#[tokio::test(flavor = "multi_thread")]
+async fn n8n_retire_stale_occurrences_is_described() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, r#"CREATE TABLE ed_job (id integer PRIMARY KEY, "concurrencyLimit" integer);
+        CREATE TABLE ed_task (id bigint PRIMARY KEY, "jobId" integer NOT NULL, "taskType" varchar(128) NOT NULL, status varchar(16) NOT NULL DEFAULT 'pending', attempts integer NOT NULL DEFAULT 0, "missedAfter" timestamp(3) with time zone, "startedAt" timestamp(3) with time zone, "finishedAt" timestamp(3) with time zone);
+        INSERT INTO ed_job VALUES (1, NULL), (2, 1);
+        INSERT INTO ed_task (id, "jobId", "taskType", "missedAfter") VALUES (10,1,'workflow:schedule-trigger',now()-interval '5 min'), (11,2,'workflow:schedule-trigger',now()-interval '2 min'), (12,1,'workflow:schedule-trigger',now()+interval '5 min')"#).await;
+    let q = r#"WITH stale AS MATERIALIZED (
+     SELECT t."id" FROM ed_task t WHERE t."status" = 'pending' AND t."missedAfter" IS NOT NULL AND t."missedAfter" <= CURRENT_TIMESTAMP(3) AND t."attempts" = 0
+      ORDER BY t."missedAfter" LIMIT $2 FOR UPDATE SKIP LOCKED
+   ), retired AS (
+     UPDATE ed_task SET "status" = $1, "finishedAt" = CURRENT_TIMESTAMP(3) WHERE "id" IN (SELECT "id" FROM stale) RETURNING "id", "jobId", "taskType", "missedAfter"
+   )
+   SELECT r."id", r."jobId", r."taskType",
+          (j."concurrencyLimit" IS NOT NULL AND j."concurrencyLimit" <= (SELECT COUNT(*) FROM ed_task sibling WHERE sibling."jobId" = r."jobId" AND sibling."id" <> r."id" AND sibling."startedAt" IS NOT NULL AND sibling."startedAt" <= r."missedAfter" AND (sibling."finishedAt" IS NULL OR sibling."finishedAt" > r."missedAfter"))) AS "heldByConcurrencyLimit"
+     FROM retired r JOIN ed_job j ON j."id" = r."jobId" ORDER BY r."id""#;
+    let statement = c.prepare(q).await.unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(statement.columns().iter().map(|c| c.name()).collect::<Vec<_>>(), ["id", "jobId", "taskType", "heldByConcurrencyLimit"]);
+    let got = c.query(q, &[&"missed", &100i64]).await.unwrap_or_else(|e| panic!("{e:?}"));
+    let shown: Vec<String> = got.iter().map(|r| format!("{}|{}|{}", r.get::<_, i64>(0), r.get::<_, i32>(1), r.get::<_, bool>(3))).collect();
+    assert_eq!(shown, ["10|1|false", "11|2|false"]);
+}

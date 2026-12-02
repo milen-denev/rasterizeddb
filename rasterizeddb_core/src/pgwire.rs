@@ -6247,11 +6247,28 @@ pub(crate) async fn describe_query(
         let mut typed = outer.clone();
         let mut changed = false;
         for _ in 0..16 {
-            let Some(found) = crate::core::rql::subquery::find_scalar_subquery(&typed) else { break };
+            // A correlated one too (n8n's `(SELECT COUNT(*) FROM t s WHERE
+            // s.job = r.job …)` over a RETURNING CTE): a count is a bigint
+            // whatever it reads; anything else as its body describes.
+            let Some(found) = crate::core::rql::subquery::find_scalar_subquery(&typed)
+                .or_else(|| crate::core::rql::subquery::find_correlated_scalar_subquery(&typed))
+            else {
+                break;
+            };
             let end = if typed[..found.end].ends_with(')') { found.end } else { found.end + 1 };
-            let ty = match Box::pin(describe_resolved(database, &found.inner_sql, &relations)).await? {
-                Some((fields, true)) if fields.len() == 1 => crate::core::rql::cte::sql_type_name(&fields[0].1),
-                _ => None,
+            let counts = crate::core::rql::cte::select_list_of(&found.inner_sql).is_some_and(|list| {
+                let item = list.trim();
+                let item = crate::core::rql::join::split_expr_alias(item).0.trim();
+                item.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("COUNT("))
+                    && crate::core::rql::expr::matching_paren(item, 5) == Some(item.len() - 1)
+            });
+            let ty = if counts {
+                Some("BIGINT")
+            } else {
+                match Box::pin(describe_resolved(database, &found.inner_sql, &relations)).await? {
+                    Some((fields, true)) if fields.len() == 1 => crate::core::rql::cte::sql_type_name(&fields[0].1),
+                    _ => None,
+                }
             };
             let Some(name) = ty else { break };
             typed = format!("{}CAST(NULL AS {name}){}", &typed[..found.start], &typed[end..]);

@@ -3330,9 +3330,11 @@ async fn tiberius_constraint_views_sysobjects_and_default_object_id() {
     let r = batch(&mut c, "SELECT dc.name FROM sys.all_columns c INNER JOIN sys.tables t ON c.object_id = t.object_id \
                            INNER JOIN sys.default_constraints dc ON c.default_object_id = dc.object_id \
                            WHERE t.name = 'umbracoChild' AND c.name = 'note'").await.unwrap();
-    assert!(r[0].is_empty());
-    let r = batch(&mut c, "SELECT MAX(default_object_id) FROM sys.columns").await.unwrap();
-    assert_eq!(int(&r[0]), [0]);
+    // The default, under the name SQL Server makes for one undeclared.
+    assert_eq!(r[0].len(), 1);
+    assert!(r[0][0].get::<&str, _>(0).is_some_and(|n| n.starts_with("DF__umbracoCh__note__")), "{:?}", r[0]);
+    let r = batch(&mut c, "SELECT COUNT(*) FROM sys.columns WHERE default_object_id <> 0").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
     // Three-part names, as Liquibase and SSMS write them.
     let r = batch(&mut c, "SELECT DB_NAME()").await.unwrap();
     let db = r[0][0].get::<&str, _>(0).unwrap().to_string();
@@ -3503,6 +3505,12 @@ async fn tiberius_datetime_literals_round_as_sql_server() {
     batch(&mut c, "ALTER TABLE ed_lt2 ALTER COLUMN a DATETIME NULL").await.unwrap();
     let r = batch(&mut c, "SELECT DATEPART(millisecond, a) FROM ed_lt2").await.unwrap();
     assert_eq!(int(&r[0]), [137]);
+    // And the column is a datetime after: a value written later rounds too.
+    batch(&mut c, "INSERT INTO ed_lt2 VALUES (2, '2026-01-02 03:04:52.124')").await.unwrap();
+    let r = batch(&mut c, "SELECT DATEPART(millisecond, a) FROM ed_lt2 WHERE id = 2").await.unwrap();
+    assert_eq!(int(&r[0]), [123]);
+    let r = batch(&mut c, "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'ed_lt2' AND COLUMN_NAME = 'a'").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("datetime".into())]);
     let r = batch(&mut c, "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'ed_lt' ORDER BY ORDINAL_POSITION").await.unwrap();
     assert_eq!(texts(&r[0]), [Some("int".into()), Some("datetime".into()), Some("smalldatetime".into())]);
 }
@@ -3668,24 +3676,59 @@ async fn tiberius_a_view_over_a_cte() {
     assert_eq!(int(&r[0]), [2]);
 }
 
-/// Keycloak 21.1.0 on SQL Server: an NVARCHAR (case-insensitive) column with
-/// no key retyped to tinyint, its values converted (SQL Server 2022's
-/// answer). It was refused ("case-insensitive collation, is not supported").
+/// An NVARCHAR (case-insensitive) column retyped to tinyint is refused
+/// cleanly, its data and the table unchanged (a rebuild moved the column,
+/// left a temporary column behind on a failed conversion and dropped its
+/// DEFAULT). A collation-only change it cannot apply is refused too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tiberius_a_case_insensitive_column_retyped_to_a_number() {
     let s = start_with(true);
     let mut c = connect(&s).await;
-    batch(&mut c, "CREATE TABLE ED_RSP (ID NVARCHAR(36) NOT NULL PRIMARY KEY, NAME NVARCHAR(255), DECISION_STRATEGY NVARCHAR(20), LOGIC NVARCHAR(20))").await.unwrap();
-    batch(&mut c, "INSERT INTO ED_RSP VALUES ('a','p1','0','1'), ('b','p2','2',NULL), ('c','p3',NULL,'0')").await.unwrap();
-    batch(&mut c, "ALTER TABLE ED_RSP ALTER COLUMN DECISION_STRATEGY tinyint").await.unwrap();
-    batch(&mut c, "ALTER TABLE ED_RSP ALTER COLUMN LOGIC tinyint").await.unwrap();
-    let r = batch(&mut c, "SELECT ID, CAST(DECISION_STRATEGY AS int), CAST(LOGIC AS int) FROM ED_RSP ORDER BY ID").await.unwrap();
-    let got: Vec<(String, Option<i32>, Option<i32>)> =
-        r[0].iter().map(|row| (row.get::<&str, _>(0).unwrap().to_string(), row.get::<i32, _>(1), row.get::<i32, _>(2))).collect();
-    assert_eq!(got, [("a".into(), Some(0), Some(1)), ("b".into(), Some(2), None), ("c".into(), None, Some(0))]);
-    let r = batch(&mut c, "SELECT t.name FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id WHERE c.object_id = OBJECT_ID('ED_RSP') AND c.name = 'DECISION_STRATEGY'").await.unwrap();
-    assert_eq!(texts(&r[0]), [Some("tinyint".to_string())]);
-    let r = batch(&mut c, "SELECT ID FROM ED_RSP WHERE NAME = 'P1'").await.unwrap();
-    assert_eq!(texts(&r[0]), [Some("a".to_string())], "the other columns still compare without case");
-    assert!(batch(&mut c, "UPDATE ED_RSP SET DECISION_STRATEGY = 300 WHERE ID = 'a'").await.is_err(), "tinyint holds 0..255");
+    batch(&mut c, "CREATE TABLE ED_RSP (ID NVARCHAR(36) NOT NULL PRIMARY KEY, DS NVARCHAR(20), NAME NVARCHAR(20)); INSERT INTO ED_RSP VALUES ('a','0','x')").await.unwrap();
+    assert!(batch(&mut c, "ALTER TABLE ED_RSP ALTER COLUMN DS tinyint").await.is_err());
+    assert!(batch(&mut c, "ALTER TABLE ED_RSP ALTER COLUMN NAME nvarchar(20) COLLATE Latin1_General_CS_AS").await.is_err());
+    batch(&mut c, "INSERT INTO ED_RSP VALUES ('b', '5', 'y')").await.unwrap();
+    let r = batch(&mut c, "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('ED_RSP') ORDER BY column_id").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("ID".to_string()), Some("DS".to_string()), Some("NAME".to_string())]);
+}
+
+/// Keycloak 25.0.0 on SQL Server: `ADD c int CONSTRAINT df DEFAULT 0 WITH
+/// VALUES`. Its `WITH VALUES` was split off as a statement of its own, so the
+/// column was added and the ALTER reported failed. Without `WITH VALUES` a
+/// NULL column leaves the rows already there NULL, and each default is a
+/// row of `sys.default_constraints` that `DROP CONSTRAINT` removes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_add_column_default_with_values() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ED_OUS (ID NVARCHAR(36) NOT NULL PRIMARY KEY, DATA NVARCHAR(100)); INSERT INTO ED_OUS VALUES ('s1','a'),('s2','b')").await.unwrap();
+    batch(&mut c, "ALTER TABLE ED_OUS ADD VERSION int CONSTRAINT DF_ED_OUS_VERSION DEFAULT 0 WITH VALUES;").await.unwrap();
+    batch(&mut c, "ALTER TABLE ED_OUS ADD NOVAL int CONSTRAINT DF_ED_OUS_NOVAL DEFAULT 5").await.unwrap();
+    batch(&mut c, "ALTER TABLE ED_OUS ADD NN int NOT NULL DEFAULT 7").await.unwrap();
+    batch(&mut c, "INSERT INTO ED_OUS (ID, DATA) VALUES ('s3','c')").await.unwrap();
+    let r = batch(&mut c, "SELECT CONCAT(ID, '|', VERSION, '|', NOVAL, '|', NN) FROM ED_OUS ORDER BY ID").await.unwrap();
+    assert_eq!(
+        texts(&r[0]),
+        [Some("s1|0||7".to_string()), Some("s2|0||7".to_string()), Some("s3|0|5|7".to_string())]
+    );
+    let r = batch(&mut c, "SELECT name, definition FROM sys.default_constraints WHERE parent_object_id = OBJECT_ID('ED_OUS') ORDER BY parent_column_id").await.unwrap();
+    let names = texts(&r[0]);
+    assert_eq!(names[..2], [Some("DF_ED_OUS_VERSION".to_string()), Some("DF_ED_OUS_NOVAL".to_string())]);
+    assert!(names[2].as_deref().is_some_and(|n| n.starts_with("DF__ED_OUS__NN__")), "{names:?}");
+    let joined = batch(&mut c, "SELECT COUNT(*) FROM sys.columns c JOIN sys.default_constraints d ON d.object_id = c.default_object_id WHERE c.object_id = OBJECT_ID('ED_OUS')").await.unwrap();
+    assert_eq!(int(&joined[0]), [3]);
+    let defs = batch(&mut c, "SELECT definition FROM sys.default_constraints WHERE name = 'DF_ED_OUS_NOVAL'").await.unwrap();
+    assert_eq!(texts(&defs[0]), [Some("((5))".to_string())]);
+    // Dropped by its name, as EF Core and Liquibase drop it.
+    batch(&mut c, "ALTER TABLE ED_OUS DROP CONSTRAINT DF_ED_OUS_NOVAL").await.unwrap();
+    batch(&mut c, "INSERT INTO ED_OUS (ID, DATA) VALUES ('s4','d')").await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM ED_OUS WHERE ID = 's4' AND NOVAL IS NULL").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+    // And added back as a table constraint.
+    batch(&mut c, "ALTER TABLE ED_OUS ADD CONSTRAINT DF_ED_OUS_NOVAL2 DEFAULT 9 FOR NOVAL").await.unwrap();
+    batch(&mut c, "INSERT INTO ED_OUS (ID, DATA) VALUES ('s5','e')").await.unwrap();
+    let r = batch(&mut c, "SELECT NOVAL FROM ED_OUS WHERE ID = 's5'").await.unwrap();
+    assert_eq!(int(&r[0]), [9]);
+    let r = batch(&mut c, "SELECT name FROM sys.default_constraints WHERE parent_object_id = OBJECT_ID('ED_OUS') AND parent_column_id = 4").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("DF_ED_OUS_NOVAL2".to_string())]);
 }

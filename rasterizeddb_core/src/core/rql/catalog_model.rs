@@ -947,7 +947,8 @@ pub(crate) fn column_origins(database: &Database, sql: &str) -> Option<Vec<Optio
 }
 
 fn quote_ident(name: &str) -> String {
-    crate::core::rql::views::quote_ident(name)
+    // As PostgreSQL's `quote_ident`: quoted only where it must be.
+    crate::core::rql::catalog_views::pg_ident(name)
 }
 
 /// The names of the columns `pairs` point at, `(table oid, attnum)` as a

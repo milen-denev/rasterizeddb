@@ -98,9 +98,9 @@ async fn the_catalogue_describes_tables_as_postgresql_does() {
         )
         .await,
         [
-            "items_name_key|f|t|CREATE UNIQUE INDEX \"items_name_key\" ON public.\"items\" USING btree (\"name\")",
-            "items_pkey|t|t|CREATE UNIQUE INDEX \"items_pkey\" ON public.\"items\" USING btree (\"id\")",
-            "items_price|f|f|CREATE INDEX \"items_price\" ON public.\"items\" USING btree (\"price\")",
+            "items_name_key|f|t|CREATE UNIQUE INDEX items_name_key ON public.items USING btree (name)",
+            "items_pkey|t|t|CREATE UNIQUE INDEX items_pkey ON public.items USING btree (id)",
+            "items_price|f|f|CREATE INDEX items_price ON public.items USING btree (price)",
         ]
     );
     assert_eq!(
@@ -110,7 +110,7 @@ async fn the_catalogue_describes_tables_as_postgresql_does() {
              FROM pg_catalog.pg_constraint WHERE confrelid = 'items'::regclass",
         )
         .await,
-        ["kids_item_id_fkey|f|FOREIGN KEY (\"item_id\") REFERENCES \"items\"(\"id\") ON DELETE CASCADE|kids"]
+        ["kids_item_id_fkey|f|FOREIGN KEY (item_id) REFERENCES items(id) ON DELETE CASCADE|kids"]
     );
     // psql's own spellings: OPERATOR(pg_catalog.~), COLLATE, visibility.
     assert_eq!(
