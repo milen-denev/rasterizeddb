@@ -525,8 +525,13 @@ fn window_body(body: &str, columns: &dyn Columns) -> Option<String> {
                     if is_partition {
                         items.push(companion);
                     } else {
+                        // The key alone: values that compare equal are the
+                        // window's peers (`RANK() OVER (ORDER BY v)` ranks
+                        // 'a' and 'A' alike) and the next term decides
+                        // between them, as SQL Server, MySQL and PostgreSQL
+                        // order them. The value after the key ranked them
+                        // apart and the next term never decided.
                         items.push(format!("{companion}{rest}"));
-                        items.push(item.to_string());
                     }
                 }
                 None => items.push(item.to_string()),

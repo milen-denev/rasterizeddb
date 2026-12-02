@@ -3559,6 +3559,7 @@ async fn tiberius_explicit_case_sensitive_collate() {
         "SELECT ID, CASE WHEN A COLLATE Latin1_General_CS_AS < N'B' THEN 1 ELSE 0 END FROM ED_COL",
         "SELECT ID, ROW_NUMBER() OVER (ORDER BY A COLLATE Latin1_General_BIN2, ID) AS rn FROM ED_COL",
         "CREATE VIEW ED_COLV AS SELECT ID, A COLLATE Latin1_General_CS_AS AS cv FROM ED_COL",
+        "SELECT ID, A COLLATE Latin1_General_CS_AS AS cv INTO ED_COLSI FROM ED_COL",
     ] {
         let e = batch(&mut c, refused).await.expect_err(refused);
         assert!(e.to_string().contains("not supported yet"), "{refused}: {e}");
@@ -3629,5 +3630,40 @@ async fn tiberius_explicit_collate_over_a_binary_table() {
     let mut c = connect(&s).await;
     batch(&mut c, "CREATE TABLE ed_bt (id int PRIMARY KEY, a nvarchar(10)); INSERT INTO ed_bt VALUES (1,'x'),(2,'X')").await.unwrap();
     let r = batch(&mut c, "SELECT id FROM ed_bt WHERE a = 'X' COLLATE Latin1_General_CS_AS ORDER BY a COLLATE Latin1_General_BIN2").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+}
+
+/// A window's ORDER BY over a case-insensitive column: case variants are
+/// peers (RANK ties them) and the next term decides (SQL Server 2022's
+/// numbers). They were ranked by their bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_window_order_ties_case_variants() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ez (id int, v nvarchar(10)); INSERT INTO ez VALUES (1,N'x'),(2,N'X'),(3,N'y'),(4,N'a'),(5,N'B'),(6,N'b'),(7,N'A')").await.unwrap();
+    let pairs = |r: &Vec<Vec<tiberius::Row>>| -> Vec<(i32, i64)> {
+        r[0].iter().map(|row| (row.get::<i32, _>(0).unwrap(), row.get::<i64, _>(1).unwrap())).collect()
+    };
+    let r = batch(&mut c, "SELECT id, ROW_NUMBER() OVER (ORDER BY v, id) AS rn FROM ez ORDER BY id").await.unwrap();
+    assert_eq!(pairs(&r), [(1, 5), (2, 6), (3, 7), (4, 1), (5, 3), (6, 4), (7, 2)]);
+    let r = batch(&mut c, "SELECT id, RANK() OVER (ORDER BY v) AS rk FROM ez ORDER BY id").await.unwrap();
+    assert_eq!(pairs(&r), [(1, 5), (2, 5), (3, 7), (4, 1), (5, 3), (6, 3), (7, 1)]);
+}
+
+/// `CREATE VIEW v AS WITH c AS (…) SELECT …` is one statement: it was split
+/// at WITH, the view refused (42601) and its CTE run on its own after the
+/// error (ODBC: "Invalid cursor state" for the rest of the session).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_a_view_over_a_cte() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_vt (a int); INSERT INTO ed_vt VALUES (1)").await.unwrap();
+    // Refused whole (one statement, one error), not split at WITH.
+    let e = batch(&mut c, "CREATE VIEW edv AS WITH c AS (SELECT a FROM ed_vt) SELECT a FROM c").await.expect_err("refused");
+    assert!(e.to_string().contains("WITH is not supported yet"), "{e}");
+    // A view that fails leaves the session usable: one error, no rows after
+    // it (the next batches answer).
+    let _ = batch(&mut c, "CREATE VIEW edv2 AS WITH c AS (SELECT nosuch FROM ed_vt) SELECT nosuch FROM c").await;
+    let r = batch(&mut c, "SELECT 2 AS after_").await.unwrap();
     assert_eq!(int(&r[0]), [2]);
 }

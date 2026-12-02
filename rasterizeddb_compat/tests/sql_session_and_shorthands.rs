@@ -1629,3 +1629,83 @@ fn walk(dir: &std::path::Path) -> Vec<String> {
     }
     out
 }
+
+/// An aggregate with no GROUP BY over a join matching nothing answers one
+/// row, a constant beside it included (PostgreSQL 18: lbl|0, and one NULL
+/// for MAX). It answered no row.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ungrouped_aggregate_over_an_empty_join_answers_a_row() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_ja (id VARCHAR(10) PRIMARY KEY, b_id VARCHAR(10)); CREATE TABLE ed_jb (id VARCHAR(10) PRIMARY KEY, realm VARCHAR(10));
+        INSERT INTO ed_ja VALUES ('a1','b1'),('a2','b2'); INSERT INTO ed_jb VALUES ('b1','r1'),('b2','r1')").await;
+    assert_eq!(rows(&c, "SELECT 'lbl', COUNT(*) FROM ed_ja a LEFT JOIN ed_jb b ON b.id = a.b_id WHERE b.id IS NULL").await, ["lbl|0"]);
+    assert_eq!(rows(&c, "SELECT 'lbl', COUNT(*) FROM ed_ja a JOIN ed_jb b ON b.id = a.b_id WHERE b.realm = 'none'").await, ["lbl|0"]);
+    assert_eq!(rows(&c, "SELECT MAX(a.id) FROM ed_ja a JOIN ed_jb b ON b.id = a.b_id WHERE b.realm = 'none'").await, ["NULL"]);
+    assert_eq!(rows(&c, "SELECT 'lbl', COUNT(*) FROM ed_ja a JOIN ed_jb b ON b.id = a.b_id").await, ["lbl|2"]);
+}
+
+/// `FOR UPDATE OF x` on a join (Hibernate's pessimistic lock on an entity
+/// fetched with its collection, Keycloak's realm delete): the rows come
+/// back, and x's rows are locked for the block. It was a syntax error.
+#[tokio::test(flavor = "multi_thread")]
+async fn for_update_of_over_a_join_locks_its_table() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    let other = connect(&server).await;
+    rows(&c, "CREATE TABLE ed_re (id VARCHAR(36) PRIMARY KEY, name VARCHAR(50)); CREATE TABLE ed_ra (realm_id VARCHAR(36), name VARCHAR(50), value VARCHAR(50));
+        INSERT INTO ed_re VALUES ('r1','one'),('r2','two'); INSERT INTO ed_ra VALUES ('r1','a','1'),('r1','b','2'),('r2','a','3')").await;
+    rows(&c, "BEGIN").await;
+    assert_eq!(
+        rows(&c, "SELECT re1_0.id, a1_0.name FROM ed_re re1_0 LEFT JOIN ed_ra a1_0 ON re1_0.id = a1_0.realm_id WHERE re1_0.id = 'r1' ORDER BY a1_0.name FOR UPDATE OF re1_0").await,
+        ["r1|a", "r1|b"]
+    );
+    assert!(other.simple_query("SELECT id FROM ed_re WHERE id = 'r1' FOR UPDATE NOWAIT").await.is_err(), "r1 is locked by the block");
+    assert_eq!(rows(&other, "SELECT id FROM ed_re WHERE id = 'r2' FOR UPDATE NOWAIT").await, ["r2"]);
+    rows(&c, "COMMIT").await;
+    assert_eq!(rows(&other, "SELECT id FROM ed_re WHERE id = 'r1' FOR UPDATE NOWAIT").await, ["r1"]);
+}
+
+/// An UPDATE of a row another transaction holds with FOR NO KEY UPDATE waits
+/// for it and then applies to the row as it is (PostgreSQL: final v = 11).
+/// It failed at once ("row … is locked by transaction …") and its write was
+/// lost (n8n's second scheduler instance).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_waits_for_a_row_lock() {
+    let server = TestServer::start().await.expect("server");
+    let a = connect(&server).await;
+    let b = connect(&server).await;
+    rows(&a, "create table ed_lk(id int primary key, v int); insert into ed_lk values (1, 0)").await;
+    rows(&a, "BEGIN").await;
+    rows(&a, "SELECT 1 FROM ed_lk WHERE id = 1 FOR NO KEY UPDATE").await;
+    let waiter = tokio::spawn(async move {
+        let r = b.execute("UPDATE ed_lk SET v = v + 10 WHERE id = 1", &[]).await;
+        (r.map_err(|e| e.to_string()), b)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!waiter.is_finished(), "the UPDATE waits for the row lock");
+    rows(&a, "UPDATE ed_lk SET v = v + 1 WHERE id = 1").await;
+    rows(&a, "COMMIT").await;
+    let (result, b) = tokio::time::timeout(std::time::Duration::from_secs(10), waiter).await.expect("the waiter ends").unwrap();
+    assert_eq!(result, Ok(1));
+    assert_eq!(rows(&a, "select v from ed_lk").await, ["11"]);
+    // lock_timeout still ends a wait, with 55P03.
+    rows(&a, "BEGIN").await;
+    rows(&a, "SELECT 1 FROM ed_lk WHERE id = 1 FOR UPDATE").await;
+    rows(&b, "SET lock_timeout = '200ms'").await;
+    let e = b.simple_query("UPDATE ed_lk SET v = 0 WHERE id = 1").await.expect_err("timed out");
+    assert_eq!(e.code().map(|c| c.code()), Some("55P03"), "{e:?}");
+    rows(&a, "ROLLBACK").await;
+}
+
+/// A view whose query has its own WITH is refused at CREATE (0A000), as
+/// it could not be read back: it was made, and every read of it failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_over_a_cte() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "create table vt (id int primary key, g text, n int); insert into vt values (1,'a',5)").await;
+    let e = c.simple_query("CREATE VIEW vtv AS WITH s AS (SELECT g FROM vt) SELECT g FROM s").await.expect_err("refused");
+    assert_eq!(e.code().map(|c| c.code()), Some("0A000"), "{e:?}");
+    assert_eq!(rows(&c, "select count(*) from pg_views where viewname = 'vtv'").await, ["0"]);
+}

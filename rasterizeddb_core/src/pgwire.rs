@@ -4702,6 +4702,67 @@ async fn description_now(
     Ok(description)
 }
 
+/// A `SELECT` over a join ending in `FOR UPDATE | FOR NO KEY UPDATE | FOR
+/// SHARE [OF a, …] [NOWAIT]`: the single-table statements that lock each
+/// named relation's rows the join reads (by its one-column primary key),
+/// and the join without the clause. `None` for anything else, a `SKIP
+/// LOCKED` among it (the join would still read the rows a lock skipped), a
+/// locked relation with no single-column key, or one the FROM does not
+/// name.
+fn join_lock_split(database: &Database, stmt: &str) -> Option<(Vec<String>, String)> {
+    use crate::core::rql::join::find_keyword;
+    let trimmed = stmt.trim().trim_end_matches(';').trim_end();
+    if !trimmed.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
+        || !crate::core::rql::join::statement_has_join(trimmed)
+    {
+        return None;
+    }
+    let for_at = find_keyword(trimmed, "FOR", 0)?;
+    let tail = trimmed[for_at + 3..].trim();
+    let upper = tail.to_ascii_uppercase();
+    let (strength, rest) = ["NO KEY UPDATE", "UPDATE", "KEY SHARE", "SHARE"]
+        .iter()
+        .find(|s| upper.starts_with(*s))
+        .map(|s| (*s, upper[s.len()..].trim().to_string()))?;
+    if rest.contains("SKIP") {
+        return None;
+    }
+    let nowait = rest.ends_with("NOWAIT");
+    let of_list = rest.strip_prefix("OF").map(|r| r.trim_end_matches("NOWAIT").trim().to_string());
+    let body = trimmed[..for_at].trim_end();
+    let from_at = find_keyword(body, "FROM", 0)?;
+    let from_text = &body[from_at + 4..];
+    let source_end = ["WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET", "HAVING"]
+        .iter()
+        .filter_map(|k| find_keyword(from_text, k, 0))
+        .min()
+        .unwrap_or(from_text.len());
+    let relations = crate::core::rql::join::parse_from_clause(from_text[..source_end].trim()).ok()?;
+    // The query's rows without its sort or limit: which rows it reads.
+    let reads_end = ["ORDER", "LIMIT", "OFFSET"].iter().filter_map(|k| find_keyword(from_text, k, 0)).min().unwrap_or(from_text.len());
+    let reads = &from_text[..reads_end];
+    let wanted: Vec<String> = match &of_list {
+        Some(list) => list.split(',').map(|a| a.trim().trim_matches('"').to_ascii_lowercase()).filter(|a| !a.is_empty()).collect(),
+        None => relations.iter().map(|r| r.label.to_ascii_lowercase()).collect(),
+    };
+    let mut locks = Vec::new();
+    for alias in wanted {
+        let relation = relations.iter().find(|r| r.label.eq_ignore_ascii_case(&alias))?;
+        let view = database.schema_view(&relation.table)?;
+        let key = crate::core::rql::unique_key::primary_key_of_named(view.schema(), &relation.table)?;
+        let [column] = key.columns.as_slice() else { return None };
+        let column = crate::core::rql::ctas::quote_ident(column);
+        locks.push(format!(
+            "SELECT 1 FROM {table} WHERE {column} IN (SELECT {label}.{column} FROM {reads}) FOR {strength}{wait}",
+            table = crate::core::rql::ctas::quote_ident(&relation.table),
+            label = relation.label,
+            reads = reads.trim(),
+            wait = if nowait { " NOWAIT" } else { "" },
+        ));
+    }
+    Some((locks, body.to_string()))
+}
+
 /// The SQL Server and MySQL front ends' explicit case-sensitive collations
 /// (`COLLATE rdb_binary` for `_BIN2` / `utf8mb4_bin` / `BINARY`, `COLLATE
 /// rdb_cs` for `_CS_AS` / `_as_cs`) outside the `WHERE` conditions that
@@ -4739,9 +4800,14 @@ fn explicit_collations(database: &Database, sql: &str) -> Result<Option<String>,
     // A view's column keeps what its definition says: its COLLATE is no
     // projection to drop (the comparisons over the view would then run
     // without it).
+    // So does a table a query makes (`CREATE TABLE t AS SELECT`, the SQL
+    // Server front end's `SELECT … INTO t`): its column would be made with
+    // the default collation, and compared without case after.
     let defines_a_view = {
         let head = sql.trim_start().to_ascii_uppercase();
-        head.starts_with("CREATE") && crate::core::rql::join::find_keyword(&head, "VIEW", 0).is_some_and(|v| v < 40)
+        head.starts_with("CREATE")
+            && (crate::core::rql::join::find_keyword(&head, "VIEW", 0).is_some_and(|v| v < 40)
+                || crate::core::rql::join::find_keyword(&head, "AS", 0).is_some_and(|a| head[a + 2..].trim_start().starts_with("SELECT")))
     };
     const CLAUSES: &[&str] = &["SELECT", "FROM", "WHERE", "ON", "GROUP", "HAVING", "ORDER", "SET", "RETURNING", "USING", "JOIN"];
     let mut out = String::with_capacity(sql.len());
@@ -4875,7 +4941,10 @@ fn explicit_collations(database: &Database, sql: &str) -> Result<Option<String>,
                 .filter(|w| w.eq_ignore_ascii_case("DISTINCT"))
                 .map_or(operand, |_| operand[8..].trim());
             let operand = operand.strip_prefix("SELECT").map_or(operand, str::trim);
-            next_ends_item && crate::core::rql::window_join::is_bare_reference(operand.trim_matches('"'))
+            // Not inside a call's parentheses (`GREATEST(v COLLATE x, 'B')`,
+            // MySQL's STRCMP as its CASE): those compare under it.
+            let nested = stack.iter().any(|(open, _)| *open >= scope);
+            next_ends_item && !nested && crate::core::rql::window_join::is_bare_reference(operand.trim_matches('"'))
         };
         let drop_it = match clause {
             // `collate_rewrite` answers it over a case-insensitive column;
@@ -5052,6 +5121,11 @@ async fn describe_for_wire(
     // described as returning nothing while its rows came anyway (node-pg:
     // "Cannot read properties of undefined (reading 'name')", n8n's
     // statistics flush and scheduler).
+    // A join's row lock, as the statement runs it: the join without the
+    // clause (`join_lock_split`).
+    if let Some((_, plain)) = join_lock_split(database, query) {
+        return Box::pin(describe_for_wire(database, &plain)).await;
+    }
     // `xmin` (`rql::row_version`), as the statement will run.
     if crate::core::rql::row_version::mentions_xmin(query) {
         if crate::core::rql::row_version::ensure(database, query).await.is_ok()
@@ -10231,6 +10305,25 @@ where
     // (`sql_scan::subquery_lock_clauses`), when `xmin` guards the row.
     let unlocked = if versioned_reads.is_some() { crate::core::sql_scan::subquery_lock_clauses(stmt) } else { None };
     let stmt = unlocked.as_deref().unwrap_or(stmt);
+    // `SELECT … FROM a x LEFT JOIN b y ON … FOR UPDATE OF x` (Hibernate's
+    // pessimistic lock on an entity fetched with a collection, Keycloak's
+    // realm delete): the join has no row locks of its own, so each locked
+    // table's rows are locked by key first, in the session's transaction,
+    // and the join runs without the clause (`join_lock_split`).
+    let join_locked = join_lock_split(database, stmt);
+    if let Some((locks, _)) = &join_locked
+        && let Some(tx) = state.current_tx()
+    {
+        for lock in locks {
+            let Some(purpose) = recognize_query_purpose(lock) else { continue };
+            let response = crate::core::rql::executor::execute_in_txn(purpose, database.clone(), tx).await;
+            if response.first() == Some(&3) {
+                let message = String::from_utf8_lossy(&response[1..]).to_string();
+                return fail_statement(state, stream, sqlstate_for(&message), &message).await;
+            }
+        }
+    }
+    let stmt = join_locked.as_ref().map_or(stmt, |(_, plain)| plain.as_str());
     // The text-only rewrites, shared with the native protocol
     // (`rewrite_statement_text`).
     let rewritten = match rewrite_statement_text(database, stmt) {

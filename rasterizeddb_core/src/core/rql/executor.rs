@@ -11466,13 +11466,21 @@ async fn refuse_write_to_locked_rows(
         };
         // Asked for, not merely inspected: this transaction is about to write
         // the row, so it should hold the lock while it does.
+        // Held: the statement is replayed once the holder ends (`conflict_
+        // wait`), as PostgreSQL's UPDATE waits for the row lock and then
+        // re-evaluates its row. Nothing is written yet, and a replay
+        // recomputes what it writes, `UPDATE … FROM`'s values among it. It
+        // failed at once, and n8n's second scheduler instance lost the write.
         if let Acquired::Held(owner) =
             acquire_row_lock(database, table_name, &row_key, LockStrength::Update, false, false, tx).await?
         {
+            crate::core::rql::conflict_wait::note_blocker(owner);
             return Err(format!(
                 "row of '{}' is locked by transaction {}; the statement that locked it must \
-                 finish first",
-                table_name, owner
+                 finish first{}",
+                table_name,
+                owner,
+                crate::core::row::table::Table::<crate::core::storage_providers::file_sync::LocalStorageProvider>::CONFLICT_RETRYABLE
             ));
         }
     }

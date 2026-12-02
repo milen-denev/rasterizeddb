@@ -322,6 +322,11 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
                         ) || (head == "INSERT" && !insert_body)
                             || (head == "WITH" && !main_verb)
                             || (head == "CREATE" && prev == "AS")
+                            // `CREATE VIEW v AS WITH c AS (…) SELECT …`: the
+                            // view's query after its CTEs.
+                            || (head == "CREATE"
+                                && prev_op
+                                && (start + 1..j).any(|k| tokens[k].is_word("WITH") && tokens[k - 1].is_word("AS")))
                     }
                     "SET" => {
                         (!seen_set
@@ -355,6 +360,12 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
                         (matches!(head.as_str(), "CREATE" | "ALTER") && kw(tokens, start + 1, "FULLTEXT"))
                             || tokens.get(j + 1).is_some_and(|n| n.is_op("("))
                             || matches!(prev.as_str(), "ROLLUP" | "CUBE")
+                            // `CREATE VIEW v AS WITH c AS (…) SELECT …`: the
+                            // view's query. Split there, the view had no query
+                            // (42601) and its CTE ran as a batch of its own,
+                            // whose rows after the error left ODBC clients
+                            // in "Invalid cursor state" for the session.
+                            || (prev == "AS" && matches!(head.as_str(), "CREATE" | "ALTER"))
                             || tokens.get(j + 1).is_some_and(|n| {
                                 n.is_word("CHECK") || n.is_word("TIES") || n.is_word("GRANT")
                             })

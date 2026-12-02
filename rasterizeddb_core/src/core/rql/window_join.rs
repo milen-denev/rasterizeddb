@@ -261,7 +261,8 @@ fn window_terms(text: &str, refs: &mut Vec<String>) -> Option<String> {
         // the call's.
         let after_filter = call_open.is_some_and(|o| {
             let before = text[..o].trim_end();
-            before.len() >= 6 && before[before.len() - 6..].eq_ignore_ascii_case("FILTER")
+            // By `get`: the six bytes before may cut a multibyte character.
+            before.len() >= 6 && before.get(before.len() - 6..).is_some_and(|w| w.eq_ignore_ascii_case("FILTER"))
         });
         let lifted = match (call_open, call_close) {
             (Some(o), Some(c)) if o < c && !after_filter => {
