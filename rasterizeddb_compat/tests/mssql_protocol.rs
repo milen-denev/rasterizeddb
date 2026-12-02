@@ -4182,3 +4182,34 @@ async fn tiberius_datalength_and_char_edges() {
     let r = batch(&mut c, "SELECT CASE WHEN UNICODE(N'') IS NULL AND ASCII('') IS NULL AND CHAR(300) IS NULL THEN 'y' ELSE 'n' END").await.unwrap();
     assert_eq!(texts(&r[0]), [Some("y".to_string())]);
 }
+
+/// NPoco's joins nested without parentheses (Umbraco's content pages):
+/// `LEFT JOIN X x INNER JOIN Y y ON c1 ON c2` groups as `LEFT JOIN (X x
+/// INNER JOIN Y y ON c1) ON c2`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_nested_joins_without_parentheses() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE na (id int PRIMARY KEY); CREATE TABLE nx (id int PRIMARY KEY, aid int); CREATE TABLE ny (id int PRIMARY KEY, xid int, p int); \
+                   CREATE TABLE nl (id int PRIMARY KEY, iso nvarchar(10)); CREATE TABLE nv (id int PRIMARY KEY, aid int, lid int); \
+                   INSERT INTO na VALUES (1),(2),(3); INSERT INTO nx VALUES (10,1),(20,2),(30,3); INSERT INTO ny VALUES (100,10,1),(200,20,0); \
+                   INSERT INTO nl VALUES (1, N'en-US'); INSERT INTO nv VALUES (7, 1, 1), (8, 2, 2)").await.unwrap();
+    let r = batch(
+        &mut c,
+        "SELECT COUNT(*) FROM (SELECT [na].[id] AS a, [x].[id] AS xx, [y].[id] AS yy, [v].[id] AS vv FROM [na] \
+           LEFT JOIN [nx] [x] INNER JOIN [ny] [y] ON (([x].[id] = [y].[xid]) AND [y].[p] = 1) ON ([na].[id] = [x].[aid]) \
+           LEFT JOIN [nv] [v] INNER JOIN [nl] [l] ON (([v].[lid] = [l].[id]) AND ([l].[iso] = N'en-US')) ON ([na].[id] = [v].[aid]) \
+           WHERE [na].[id] > 0) npoco_tbl",
+    )
+    .await
+    .unwrap();
+    assert_eq!(int(&r[0]), [3]);
+    let r = batch(
+        &mut c,
+        "SELECT CONCAT([na].[id], '|', COALESCE([x].[id], 0), '|', COALESCE([y].[id], 0)) FROM [na] \
+           LEFT JOIN [nx] [x] INNER JOIN [ny] [y] ON (([x].[id] = [y].[xid]) AND [y].[p] = 1) ON ([na].[id] = [x].[aid]) ORDER BY [na].[id]",
+    )
+    .await
+    .unwrap();
+    assert_eq!(texts(&r[0]), ["1|10|100", "2|0|0", "3|0|0"].map(|v| Some(v.to_string())));
+}
