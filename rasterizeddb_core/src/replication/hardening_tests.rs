@@ -1405,6 +1405,16 @@ async fn the_round_trip_and_apply_counters_account_for_the_same_batches() {
     let sent = one.replication.stats();
     let received = two.replication.stats();
 
+    // The peer's high water moves when it applies a batch; the sender counts
+    // the batch (and its round trip) only once it has read the ack. So the
+    // stream can read as settled before the last count lands — on a slow
+    // Windows runner, before any had (run 46867490733: "nothing was sent").
+    eventually("the sender to count the batches the peer applied", || async {
+        let n = sent.batches_sent.load(Ordering::Relaxed);
+        n > 0 && n == received.batches_applied.load(Ordering::Relaxed)
+    })
+    .await;
+
     let batches_sent = sent.batches_sent.load(Ordering::Relaxed);
     let batches_applied = received.batches_applied.load(Ordering::Relaxed);
     let round_trips = sent.push_round_trip_us.load(Ordering::Relaxed);
