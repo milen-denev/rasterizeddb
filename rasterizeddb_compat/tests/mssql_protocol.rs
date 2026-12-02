@@ -3667,3 +3667,25 @@ async fn tiberius_a_view_over_a_cte() {
     let r = batch(&mut c, "SELECT 2 AS after_").await.unwrap();
     assert_eq!(int(&r[0]), [2]);
 }
+
+/// Keycloak 21.1.0 on SQL Server: an NVARCHAR (case-insensitive) column with
+/// no key retyped to tinyint, its values converted (SQL Server 2022's
+/// answer). It was refused ("case-insensitive collation, is not supported").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiberius_a_case_insensitive_column_retyped_to_a_number() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ED_RSP (ID NVARCHAR(36) NOT NULL PRIMARY KEY, NAME NVARCHAR(255), DECISION_STRATEGY NVARCHAR(20), LOGIC NVARCHAR(20))").await.unwrap();
+    batch(&mut c, "INSERT INTO ED_RSP VALUES ('a','p1','0','1'), ('b','p2','2',NULL), ('c','p3',NULL,'0')").await.unwrap();
+    batch(&mut c, "ALTER TABLE ED_RSP ALTER COLUMN DECISION_STRATEGY tinyint").await.unwrap();
+    batch(&mut c, "ALTER TABLE ED_RSP ALTER COLUMN LOGIC tinyint").await.unwrap();
+    let r = batch(&mut c, "SELECT ID, CAST(DECISION_STRATEGY AS int), CAST(LOGIC AS int) FROM ED_RSP ORDER BY ID").await.unwrap();
+    let got: Vec<(String, Option<i32>, Option<i32>)> =
+        r[0].iter().map(|row| (row.get::<&str, _>(0).unwrap().to_string(), row.get::<i32, _>(1), row.get::<i32, _>(2))).collect();
+    assert_eq!(got, [("a".into(), Some(0), Some(1)), ("b".into(), Some(2), None), ("c".into(), None, Some(0))]);
+    let r = batch(&mut c, "SELECT t.name FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id WHERE c.object_id = OBJECT_ID('ED_RSP') AND c.name = 'DECISION_STRATEGY'").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("tinyint".to_string())]);
+    let r = batch(&mut c, "SELECT ID FROM ED_RSP WHERE NAME = 'P1'").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("a".to_string())], "the other columns still compare without case");
+    assert!(batch(&mut c, "UPDATE ED_RSP SET DECISION_STRATEGY = 300 WHERE ID = 'a'").await.is_err(), "tinyint holds 0..255");
+}

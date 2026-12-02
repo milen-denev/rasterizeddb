@@ -1955,3 +1955,20 @@ async fn mysql_for_update_of_over_a_join() {
     assert_eq!(names, ["a", "b"]);
     c.execute("COMMIT").await.unwrap();
 }
+
+/// A window function in the select list with no alias: the MySQL front end
+/// names it by its text (`AS "ROW_NUMBER() OVER (…)"`), whose parentheses
+/// were taken for the window's ("is not part of a window definition").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_unaliased_window_column() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ew (id int, v varchar(5))").await.unwrap();
+    c.execute("INSERT INTO ew VALUES (1,'b'),(2,'a')").await.unwrap();
+    use sqlx::Row;
+    let rows = sqlx::query("SELECT id, ROW_NUMBER() OVER (ORDER BY v, id) FROM ew ORDER BY id").fetch_all(&mut c).await.unwrap();
+    let got: Vec<String> = rows.iter().map(|r| format!("{}|{}", cell(r, 0), cell(r, 1))).collect();
+    assert_eq!(got, ["1|2", "2|1"]);
+    use sqlx::Column;
+    assert_eq!(rows[0].columns()[1].name(), "ROW_NUMBER() OVER (ORDER BY v, id)");
+}
