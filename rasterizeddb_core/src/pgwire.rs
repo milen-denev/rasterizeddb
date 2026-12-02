@@ -13585,8 +13585,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         // A value past a declared `character(n)` / `character varying(n)`
         // length (`type_modifier::TextTypmod::assign`).
         "22001"
-    } else if has("date/time field value out of range") {
-        // Before the generic "out of range": a date/time field is 22008.
+    } else if has("date/time field value out of range") || has("timestamp out of range") {
+        // Before the generic "out of range": a date/time field is 22008,
+        // and so is a timestamp past PostgreSQL's range.
         "22008"
     } else if has("invalid input syntax for type timestamp")
         || has("invalid input syntax for type date")
