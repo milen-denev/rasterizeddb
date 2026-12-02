@@ -4714,9 +4714,11 @@ impl Session {
             }
             "23503" if n.message.starts_with("insert or update on table") && quoted.len() >= 3 => {
                 let (child, fk, parent) = (quoted[0], quoted[1], quoted[quoted.len() - 1]);
+                // A key over a case-insensitive column is kept on its
+                // companion (`__ci_x`): the column it stands for, named.
                 let column = foreign_key(child, fk)
                     .and_then(|f| f.parent_columns.first().cloned())
-                    .map(|c| names.column_of(parent, &c));
+                    .map(|c| names.column_of(parent, &crate::core::rql::collation::base_of_key(&c)));
                 Some(format!(
                     "The {verb} statement conflicted with the FOREIGN KEY constraint \"{}\". The conflict occurred in database \"{db}\", table \"{}\"{}.",
                     names.object_shown(fk),
@@ -4728,7 +4730,7 @@ impl Session {
                 let (fk, child) = (quoted[1], quoted[2]);
                 let column = foreign_key(child, fk)
                     .and_then(|f| f.columns.first().cloned())
-                    .map(|c| names.column_of(child, &c));
+                    .map(|c| names.column_of(child, &crate::core::rql::collation::base_of_key(&c)));
                 Some(format!(
                     "The {verb} statement conflicted with the REFERENCE constraint \"{}\". The conflict occurred in database \"{db}\", table \"{}\"{}.",
                     names.object_shown(fk),
