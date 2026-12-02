@@ -727,6 +727,10 @@ pub(crate) struct Cx<'a> {
     /// The one table an INFORMATION_SCHEMA view is read for (`WHERE
     /// TABLE_NAME = @t`, ANDed): only its rows are built.
     catalog_table: Option<String>,
+    /// The one table a `sys` read is for (`object_id = OBJECT_ID('t')`,
+    /// `OBJECT_NAME(object_id) = @p`), over views keyed by their table:
+    /// only its rows are built. A subquery inherits it.
+    sys_table: Option<String>,
     /// The FROM relations of the SELECT whose list is being rewritten
     /// (`from_relations`): what types an aggregate's column argument.
     relations: Vec<(String, Option<String>)>,
@@ -745,12 +749,15 @@ impl<'a> Cx<'a> {
             project_ticks: false,
             tick_outputs: Vec::new(),
             catalog_table: None,
+            sys_table: None,
             relations: Vec::new(),
         }
     }
 }
 
 const STRING_FUNCTIONS: &[&str] = &[
+    "NCHAR",
+    "CHAR",
     "CONCAT",
     "CONCAT_WS",
     "UPPER",
@@ -939,8 +946,10 @@ fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Tok
     ];
     // LIKE too: its pattern compares under the same collation (`N'ABCdef'
     // LIKE N'abc%'` holds on a case-insensitive server).
+    // And the SIMILAR TO a bracket pattern became (`bracket_like_patterns`).
+    let is_pattern_op = |t: &Token| t.is_word("LIKE") || matches!(&t.tok, Tok::Raw(r) if r == "SIMILAR TO");
     let is_cmp = |t: &Token| {
-        matches!(&t.tok, Tok::Op(o) if matches!(o.as_str(), "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=")) || t.is_word("LIKE")
+        matches!(&t.tok, Tok::Op(o) if matches!(o.as_str(), "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=")) || is_pattern_op(t)
     };
     let stops = |t: &Token| t.is_op(",") || t.is_op(";") || STOP.iter().any(|w| t.is_word(w));
     let ci_name = |n: &str| engine_collation(n).is_some() || (ci_default && (n.eq_ignore_ascii_case("database_default") || n.eq_ignore_ascii_case("catalog_default")));
@@ -956,7 +965,7 @@ fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Tok
             continue;
         }
         // `x NOT LIKE p`: the operand is before the NOT.
-        let left_end = if tokens[op].is_word("LIKE") && op > 0 && tokens[op - 1].is_word("NOT") { op - 1 } else { op };
+        let left_end = if is_pattern_op(&tokens[op]) && op > 0 && tokens[op - 1].is_word("NOT") { op - 1 } else { op };
         let mut a = left_end;
         let mut depth = 0i32;
         while a > 0 {
@@ -1029,7 +1038,19 @@ fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Tok
         }
         let both_columnless = columnless(left) && columnless(right);
         if (exact(left) || exact(right)) && !named {
-            if both_columnless {
+            // A binary collation is the bytes for every comparison. A
+            // dictionary one (`_CS_AS`) only for equality and a plain LIKE:
+            // its order ('a' < 'B') and a bracket range are not the bytes',
+            // so those stay refused rather than answered by the bytes.
+            let dictionary = |side: &[Token]| {
+                side.windows(2).any(|w| {
+                    w[0].is_word("COLLATE")
+                        && w[1].ident().is_some_and(|n| !ci_name(n) && !n.to_ascii_uppercase().contains("_BIN"))
+                })
+            };
+            let ordering = matches!(&tokens[op].tok, Tok::Op(o) if matches!(o.as_str(), "<" | ">" | "<=" | ">="))
+                || matches!(&tokens[op].tok, Tok::Raw(r) if r == "SIMILAR TO");
+            if both_columnless && !(ordering && (dictionary(left) || dictionary(right))) {
                 spans.push((a, left_end, op, b, false));
             }
             continue;
@@ -1085,7 +1106,14 @@ fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Tok
         }
         // The operator, with the NOT of a NOT LIKE.
         out.extend_from_slice(&tokens[left_end..=op]);
-        if wrapped {
+        // A literal pattern is folded itself: the pattern stays a literal,
+        // which a bracket set's SIMILAR TO needs (`N'[A-C]BC'`).
+        let pattern = bare(&tokens[op + 1..b]);
+        if wrapped && is_pattern_op(&tokens[op]) && let [Token { tok: Tok::Str(p), .. }] = pattern.as_slice() {
+            let mut folded = pattern[0].clone();
+            folded.tok = Tok::Str(String::from_utf8_lossy(p).to_lowercase().into_bytes());
+            out.push(folded);
+        } else if wrapped {
             out.extend(wrap(&tokens[op + 1..b]));
         } else {
             out.extend(bare(&tokens[op + 1..b]));
@@ -1094,6 +1122,28 @@ fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Tok
     }
     out.extend_from_slice(&tokens[at..]);
     out
+}
+
+/// Whether `x` is a column of type bit: a (qualified) name every live
+/// column of which, in any table, is a boolean; or, naming none, a catalogue
+/// flag (`is_…`, `has_…`, the sys views' bit columns).
+fn bit_operand(x: &[Token], env: &dyn Env) -> bool {
+    if x.is_empty() || !x.iter().all(|t| t.ident().is_some() || t.is_op(".")) {
+        return false;
+    }
+    let Some(n) = x.last().and_then(|t| t.ident()).map(str::to_ascii_lowercase) else { return false };
+    let database = env.database();
+    let mut seen = false;
+    for t in database.table_names() {
+        let Some(v) = database.schema_view(&t) else { continue };
+        for f in v.schema().fields.iter().filter(|f| !f.is_deleted && f.name == n) {
+            if f.db_type != crate::core::db_type::DbType::BOOL {
+                return false;
+            }
+            seen = true;
+        }
+    }
+    seen || n.starts_with("is_") || n.starts_with("has_")
 }
 
 /// `sp_fkeys`' rows as a T-SQL SELECT over `sys.rdb_fkeys`, from its
@@ -1985,41 +2035,33 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             out.push(Token::op(")"));
             out
         }
-        "ISNULL" => {
-            // A catalogue flag (bit, the engine's boolean) with a 0 / 1
-            // default: SQL Server converts the bit; here the literal is the
-            // boolean it means (xorm's `ISNULL(p.is_primary_key, 0)`, Gitea).
+        // NCHAR(n) / CHAR(n): the character of that code point; UNICODE(s) /
+        // ASCII(s): the first character's code point.
+        "NCHAR" | "CHAR" => {
+            let a = args(cx)?;
+            arity(&a, &[1])?;
+            call("chr", a)
+        }
+        "UNICODE" | "ASCII" => {
+            let a = args(cx)?;
+            arity(&a, &[1])?;
+            call("ascii", a)
+        }
+        // `ISNULL(b, 0)` / `COALESCE(b, 0)` over a bit (the engine's boolean)
+        // with a number: SQL Server converts the bit, here it is read as
+        // its 0 / 1 (Gitea's `ISNULL(p.is_primary_key, 0)`, a user's bit
+        // column compared `= 0` or summed after).
+        "ISNULL" | "COALESCE" => {
             let mut a = args(cx)?;
-            // Not where some table has a column of the name that is no
-            // boolean (an int `is_active`): that one is SQL Server's own.
-            let flag = a.first().is_some_and(|x| {
-                x.iter().all(|t| t.ident().is_some() || t.is_op("."))
-                    && x.last().and_then(|t| t.ident()).is_some_and(|n| {
-                        let n = n.to_ascii_lowercase();
-                        (n.starts_with("is_") || n.starts_with("has_")) && {
-                            let database = cx.env.database();
-                            !database.table_names().iter().any(|t| {
-                                database.schema_view(t).is_some_and(|v| {
-                                    v.schema().fields.iter().any(|f| {
-                                        !f.is_deleted && f.name == n && f.db_type != crate::core::db_type::DbType::BOOL
-                                    })
-                                })
-                            })
-                        }
-                    })
-            });
-            if flag && a.len() == 2 {
-                let literal = match a[1].as_slice() {
-                    [t] => match &t.tok {
-                        Tok::Num(n) if n == "0" => Some("FALSE"),
-                        Tok::Num(n) if n == "1" => Some("TRUE"),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(l) = literal {
-                    a[1] = vec![Token::raw(l)];
-                }
+            let bit_with_number = a.len() >= 2
+                && a[1..].iter().all(|x| matches!(x.as_slice(), [t] if matches!(t.tok, Tok::Num(_))))
+                && a.first().is_some_and(|x| bit_operand(x, cx.env));
+            if bit_with_number {
+                let mut cast = vec![Token::raw("CAST"), Token::op("(")];
+                cast[1].space = false;
+                cast.extend(a[0].drain(..));
+                cast.push(Token::raw("AS integer)"));
+                a[0] = cast;
             }
             call("coalesce", a)
         }
@@ -2401,6 +2443,26 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                 }
                 _ => None,
             };
+            // A primary key or UNIQUE constraint, by its name, with the id
+            // `sys.objects` and `sys.key_constraints` give it.
+            let fk = fk.or_else(|| match (&name, kind.as_deref()) {
+                (Some(n), None | Some("PK") | Some("UQ")) if !exists => {
+                    let database = cx.env.database();
+                    database.table_names().into_iter().find_map(|t| {
+                        table_indexes(cx.env, &t)
+                            .into_iter()
+                            .filter(|i| i.primary || i.constraint)
+                            .filter(|i| match kind.as_deref() {
+                                Some("PK") => i.primary,
+                                Some("UQ") => !i.primary,
+                                _ => true,
+                            })
+                            .find(|i| i.name.eq_ignore_ascii_case(n))
+                            .map(|i| object_id(&format!("{t}.{}", i.name)))
+                    })
+                }
+                _ => None,
+            });
             vec![match (name, fk) {
                 (_, Some(id)) => Token::new(Tok::Num(id.to_string())),
                 (Some(n), _) if exists => Token::new(Tok::Num(object_id(&n).to_string())),
@@ -2661,6 +2723,113 @@ fn catalog_view(schema: &str, view: &str, cx: &Cx) -> Result<Option<String>, Tsq
     Ok(catalog_view_stored(schema, view, cx)?.map(|sql| super::lex::decode_dots(&sql).into_owned()))
 }
 
+/// A table's keys and indexes, in one order: the primary key first, then
+/// the unique keys (table-level, then a column's own UNIQUE) and the
+/// indexes. `sys.indexes` numbers them by it, the INFORMATION_SCHEMA
+/// constraint views read the keys from it, and `sys.objects` / OBJECT_ID
+/// name the constraints by it.
+struct Index {
+    name: String,
+    columns: Vec<String>,
+    unique: bool,
+    primary: bool,
+    constraint: bool,
+    filter: Option<String>,
+}
+
+fn table_indexes(env: &dyn Env, t: &str) -> Vec<Index> {
+    let database = env.database();
+    let shown_table = |t: &str| env.shown(t, None).unwrap_or_else(|| t.to_string());
+
+        let Some(view) = database.schema_view(t) else { return Vec::new() };
+        let schema = view.schema();
+        let named = |engine: &str| {
+            env
+                .shown_object(&name_key(engine))
+                .unwrap_or_else(|| super::lex::decode_dots(crate::sqlcompat::plain_index_name(t, engine)).into_owned())
+        };
+        // A key over a column's collation key (`__ci_name`) is the
+        // column's, to a reader of the catalogue.
+        let base = |column: &str| -> String {
+            match crate::core::rql::collation::companion_of(column) {
+                Some((base, _)) => base.to_string(),
+                None => column.to_string(),
+            }
+        };
+        let mut out: Vec<Index> = Vec::new();
+        let primary = schema.unique_keys.iter().find(|k| !k.is_deleted && k.primary);
+        match (primary, schema.primary_key.as_deref()) {
+            (Some(k), _) => out.push(Index {
+                name: named(&k.name),
+                columns: k.columns.iter().map(|c| base(c)).collect(),
+                unique: true,
+                primary: true,
+                constraint: false,
+                filter: None,
+            }),
+            (None, Some(column)) => out.push(Index {
+                name: env.shown_object(&name_key(&format!("pk_{t}"))).unwrap_or_else(|| format!("PK_{}", shown_table(t))),
+                columns: vec![column.to_string()],
+                unique: true,
+                primary: true,
+                constraint: false,
+                filter: None,
+            }),
+            (None, None) => {}
+        }
+        let key_columns: Option<Vec<String>> = out.first().map(|k| k.columns.clone());
+        for k in schema.unique_keys.iter().filter(|k| !k.is_deleted && !k.primary) {
+            let columns: Vec<String> = k.columns.iter().map(|c| base(c)).collect();
+            // The primary key's own record under another mark (a
+            // table made before the mark was kept): once.
+            if key_columns.as_ref().is_some_and(|pk| *pk == columns)
+                && (k.name.eq_ignore_ascii_case(&format!("pk_{t}")) || k.name.eq_ignore_ascii_case(&format!("{t}_pkey")))
+            {
+                continue;
+            }
+            // The key a primary key over a case-insensitive column keeps on
+            // its companion (`<t>_id_key`, `<t>_a_b_ci_key`): the primary
+            // key's own, not an index a client made.
+            if key_columns.as_ref().is_some_and(|pk| *pk == columns)
+                && k.columns.iter().any(|c| crate::core::rql::collation::is_companion(c))
+            {
+                continue;
+            }
+            out.push(Index {
+                name: named(&k.name),
+                columns,
+                unique: true,
+                primary: false,
+                constraint: !k.from_index,
+                filter: k.predicate.as_ref().map(|p| format!("({p})")),
+            });
+        }
+        // A column's own UNIQUE (`w int UNIQUE`), kept on the field: a
+    // constraint as much as a table-level one, which the listing missed.
+    // A case-insensitive column's is on its companion (`__ci_v`).
+    for f in schema.fields.iter().filter(|f| !f.is_deleted && f.is_unique) {
+        let column = base(&f.name);
+        if out.iter().any(|i| (i.primary || i.unique) && i.columns.len() == 1 && i.columns[0].eq_ignore_ascii_case(&column)) {
+            continue;
+        }
+        let engine = crate::core::rql::unique_key::implicit_key_name(t, &column);
+        out.push(Index { name: named(&engine), columns: vec![column], unique: true, primary: false, constraint: true, filter: None });
+    }
+    for x in schema.secondary_indexes.iter().filter(|x| !x.is_deleted) {
+            let columns: Vec<String> = x
+                .columns
+                .iter()
+                .filter_map(|wo| schema.fields.iter().find(|f| !f.is_deleted && f.write_order == u64::from(*wo)).map(|f| base(&f.name)))
+                .collect();
+            // An index the engine keeps for a key listed above.
+            if out.iter().any(|i| i.unique && x.unique && i.columns == columns) {
+                continue;
+            }
+            out.push(Index { name: named(&x.name), columns, unique: x.unique, primary: false, constraint: false, filter: None });
+        }
+        out
+    }
+
 fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<String>, TsqlError> {
     let schema = schema.to_ascii_lowercase();
     let view = view.to_ascii_lowercase();
@@ -2685,7 +2854,19 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
     // Names as they were declared over this protocol (`NAMES_TABLE`).
     let shown_table = |t: &str| cx.env.shown(t, None).unwrap_or_else(|| t.to_string());
     let shown_column = |t: &str, c: &str| cx.env.shown(t, Some(c)).unwrap_or_else(|| c.to_string());
-    // A read for one table builds only its rows (`catalog_table_named`).
+    // A read for one table builds only its rows (`catalog_table_named`,
+    // `sys_table_named`).
+    if schema == "sys"
+        && matches!(view.as_str(), "columns" | "all_columns" | "indexes" | "index_columns" | "syscomments")
+        && let Some(only) = cx.sys_table.as_deref()
+    {
+        // As OBJECT_ID names it: the engine's name (dots encoded), or as shown.
+        tables.retain(|t| {
+            t.eq_ignore_ascii_case(only)
+                || shown_table(t).eq_ignore_ascii_case(only)
+                || super::lex::decode_dots(t).eq_ignore_ascii_case(only)
+        });
+    }
     if schema == "information_schema" {
         if let Some(only) = cx.catalog_table.as_deref() {
             tables.retain(|t| {
@@ -2774,95 +2955,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             })
             .collect()
     };
-    // A table's keys and indexes, in one order: the primary key first, then
-    // the unique keys and the indexes. `sys.indexes` numbers them by it, and
-    // the INFORMATION_SCHEMA constraint views read the keys from it.
-    struct Index {
-        name: String,
-        columns: Vec<String>,
-        unique: bool,
-        primary: bool,
-        constraint: bool,
-        filter: Option<String>,
-    }
-    let indexes_of = |t: &str| -> Vec<Index> {
-        let Some(view) = database.schema_view(t) else { return Vec::new() };
-        let schema = view.schema();
-        let named = |engine: &str| {
-            cx.env
-                .shown_object(&name_key(engine))
-                .unwrap_or_else(|| super::lex::decode_dots(crate::sqlcompat::plain_index_name(t, engine)).into_owned())
-        };
-        // A key over a column's collation key (`__ci_name`) is the
-        // column's, to a reader of the catalogue.
-        let base = |column: &str| -> String {
-            match crate::core::rql::collation::companion_of(column) {
-                Some((base, _)) => base.to_string(),
-                None => column.to_string(),
-            }
-        };
-        let mut out: Vec<Index> = Vec::new();
-        let primary = schema.unique_keys.iter().find(|k| !k.is_deleted && k.primary);
-        match (primary, schema.primary_key.as_deref()) {
-            (Some(k), _) => out.push(Index {
-                name: named(&k.name),
-                columns: k.columns.iter().map(|c| base(c)).collect(),
-                unique: true,
-                primary: true,
-                constraint: false,
-                filter: None,
-            }),
-            (None, Some(column)) => out.push(Index {
-                name: cx.env.shown_object(&name_key(&format!("pk_{t}"))).unwrap_or_else(|| format!("PK_{}", shown_table(t))),
-                columns: vec![column.to_string()],
-                unique: true,
-                primary: true,
-                constraint: false,
-                filter: None,
-            }),
-            (None, None) => {}
-        }
-        let key_columns: Option<Vec<String>> = out.first().map(|k| k.columns.clone());
-        for k in schema.unique_keys.iter().filter(|k| !k.is_deleted && !k.primary) {
-            let columns: Vec<String> = k.columns.iter().map(|c| base(c)).collect();
-            // The primary key's own record under another mark (a
-            // table made before the mark was kept): once.
-            if key_columns.as_ref().is_some_and(|pk| *pk == columns)
-                && (k.name.eq_ignore_ascii_case(&format!("pk_{t}")) || k.name.eq_ignore_ascii_case(&format!("{t}_pkey")))
-            {
-                continue;
-            }
-            // The key a primary key over a case-insensitive column keeps on
-            // its companion (`<t>_id_key`, `<t>_a_b_ci_key`): the primary
-            // key's own, not an index a client made.
-            if key_columns.as_ref().is_some_and(|pk| *pk == columns)
-                && k.columns.iter().any(|c| crate::core::rql::collation::is_companion(c))
-            {
-                continue;
-            }
-            out.push(Index {
-                name: named(&k.name),
-                columns,
-                unique: true,
-                primary: false,
-                constraint: !k.from_index,
-                filter: k.predicate.as_ref().map(|p| format!("({p})")),
-            });
-        }
-        for x in schema.secondary_indexes.iter().filter(|x| !x.is_deleted) {
-            let columns: Vec<String> = x
-                .columns
-                .iter()
-                .filter_map(|wo| schema.fields.iter().find(|f| !f.is_deleted && f.write_order == u64::from(*wo)).map(|f| base(&f.name)))
-                .collect();
-            // An index the engine keeps for a key listed above.
-            if out.iter().any(|i| i.unique && x.unique && i.columns == columns) {
-                continue;
-            }
-            out.push(Index { name: named(&x.name), columns, unique: x.unique, primary: false, constraint: false, filter: None });
-        }
-        out
-    };
+    let indexes_of = |t: &str| -> Vec<Index> { table_indexes(cx.env, t) };
     let sql = match (schema.as_str(), view.as_str()) {
         ("sys", "tables") | ("sys", "objects") | ("sys", "all_objects") | ("sys", "procedures") => {
             let cols = ["name", "object_id", "principal_id", "schema_id", "parent_object_id", "type", "type_desc", "create_date", "modify_date", "is_ms_shipped"];
@@ -4448,13 +4541,16 @@ fn rewrite_select_inner(
         }
     }
     let catalog_hint = if reads_catalog(&rest) { catalog_table_named(&rest, cx) } else { None };
+    let sys_hint = sys_table_named(&rest, cx).or_else(|| cx.sys_table.clone());
     let rest = if reads_catalog(&rest) { fold_catalog_names(rest) } else { rest };
     let env = cx.env;
     let rest = sql_server_null_order(rest, &|key: &[Token]| key_not_null(key, &relations, env));
     let outer = std::mem::replace(&mut cx.past_select_list, true);
     let outer_hint = std::mem::replace(&mut cx.catalog_table, catalog_hint);
+    let outer_sys = std::mem::replace(&mut cx.sys_table, sys_hint);
     let tail = rewrite_expr(rest, cx);
     cx.catalog_table = outer_hint;
+    cx.sys_table = outer_sys;
     cx.past_select_list = outer;
     out.extend(tail?);
     if let Some(l) = limit {
@@ -4551,6 +4647,64 @@ fn catalog_table_named(rest: &[Token], cx: &Cx) -> Option<String> {
                 .or_else(|| cx.env.variable(v).and_then(|x| x.text())),
             _ => None,
         };
+    }
+    None
+}
+
+/// The one table a `sys` read is for: its WHERE (no top-level OR) pins
+/// `[q.]object_id = OBJECT_ID('t')` or `OBJECT_NAME([q.]object_id) =
+/// <text, @variable or parameter>`, and every `sys` view the statement
+/// reads is one keyed by its table (columns, indexes, index_columns,
+/// syscomments; types, which no table keys). xorm (Gitea) reads each
+/// table's columns and indexes so at start, and every view was built for
+/// every table: a second a lookup, a hundred tables.
+fn sys_table_named(rest: &[Token], cx: &Cx) -> Option<String> {
+    const KEYED: &[&str] = &["columns", "all_columns", "indexes", "index_columns", "syscomments", "types"];
+    let mut any = false;
+    for w in rest.windows(3) {
+        if w[0].ident().is_some_and(|n| n.eq_ignore_ascii_case("sys")) && w[1].is_op(".") {
+            let view = w[2].ident()?.to_ascii_lowercase();
+            if !KEYED.contains(&view.as_str()) {
+                return None;
+            }
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let w = find_top(rest, 0, &["WHERE"])?;
+    let end = find_top(rest, w + 1, &["GROUP", "HAVING", "ORDER", "UNION", "EXCEPT", "INTERSECT", "OPTION", "FOR"]).unwrap_or(rest.len());
+    let cond = &rest[w + 1..end];
+    if find_top(cond, 0, &["OR"]).is_some() {
+        return None;
+    }
+    let value = |t: &Token| -> Option<String> {
+        match &t.tok {
+            Tok::Str(b) => Some(String::from_utf8_lossy(b).into_owned()),
+            Tok::UserVar(v) => cx.env.param_text(v).flatten().or_else(|| cx.env.variable(v).and_then(|x| x.text())),
+            _ => None,
+        }
+    };
+    let is_object_id = |k: usize| cond.get(k).and_then(|t| t.ident()).is_some_and(|n| n.eq_ignore_ascii_case("object_id"));
+    for k in 0..cond.len() {
+        // `[q.]object_id = OBJECT_ID('t')`
+        if is_object_id(k)
+            && !cond.get(k + 1).is_some_and(|t| t.is_op("("))
+            && cond.get(k + 1).is_some_and(|t| t.is_op("="))
+            && cond.get(k + 2).is_some_and(|t| t.is_word("OBJECT_ID"))
+            && cond.get(k + 3).is_some_and(|t| t.is_op("("))
+            && cond.get(k + 5).is_some_and(|t| t.is_op(")"))
+        {
+            return cond.get(k + 4).and_then(value).map(|n| object_name_in(&n));
+        }
+        // `OBJECT_NAME([q.]object_id) = v`
+        if cond[k].is_word("OBJECT_NAME") && cond.get(k + 1).is_some_and(|t| t.is_op("(")) {
+            let close = matching_paren(cond, k + 1)?;
+            if close > k + 1 && is_object_id(close - 1) && cond.get(close + 1).is_some_and(|t| t.is_op("=")) {
+                return cond.get(close + 2).and_then(value).map(|n| object_name_in(&n));
+            }
+        }
     }
     None
 }
@@ -7163,6 +7317,19 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
                     .filter(|(at, _)| !kw(&part, at + 2, "DEFAULT"))
                     .filter_map(|(at, _)| constraint_object(&part[at..], &table)),
             );
+            // A column's `CONSTRAINT n UNIQUE` is kept under the key name
+            // the engine gives a column's UNIQUE (`<table>_<column>_key`):
+            // its declared name recorded under that too.
+            if let Some(column) = part.first().and_then(|t| t.ident()) {
+                for (at, _) in part.iter().enumerate().filter(|(_, t)| t.is_word("CONSTRAINT")) {
+                    if kw(&part, at + 2, "UNIQUE")
+                        && let Some(n) = part.get(at + 1).and_then(|t| t.ident())
+                    {
+                        let engine = crate::core::rql::unique_key::implicit_key_name(&name_key(&table), &name_key(column));
+                        objects.push((engine, n.to_string()));
+                    }
+                }
+            }
             if let (Some((_, Some(name), _)), Some(column)) = (column_default(&part)?, part.first().and_then(|t| t.ident())) {
                 if !temporary {
                     refuse_taken_default_name(cx.env, &name, None)?;

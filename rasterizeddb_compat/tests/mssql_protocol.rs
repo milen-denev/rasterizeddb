@@ -4073,3 +4073,85 @@ async fn tiberius_order_by_a_constant_subquery() {
     let r = batch(&mut c, "SELECT ID FROM ED_OB ORDER BY (SELECT NULL), ID DESC OFFSET 0 ROWS FETCH NEXT 2 ROWS ONLY").await.unwrap();
     assert_eq!(int(&r[0]), [3, 2]);
 }
+
+/// Round 20: ISNULL / COALESCE of a bit column with a number; PRIMARY KEY
+/// and UNIQUE constraints (a column's own UNIQUE, a declared name on a
+/// case-insensitive column) in sys.objects and OBJECT_ID; a bracket LIKE
+/// on literals under the server collation; a dictionary range refused, not
+/// answered by the bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_bit_isnull_key_objects_and_bracket_like() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE bt (id int, b bit); INSERT bt VALUES (1,1),(2,0),(3,NULL)").await.unwrap();
+    let r = batch(&mut c, "SELECT CONCAT(id, '|', ISNULL(b, 0), '|', ISNULL(b, 1), '|', COALESCE(b, 0)) FROM bt ORDER BY id").await.unwrap();
+    assert_eq!(texts(&r[0]), ["1|1|1|1", "2|0|0|0", "3|0|1|0"].map(|v| Some(v.to_string())));
+    let r = batch(&mut c, "SELECT id FROM bt WHERE ISNULL(b, 0) = 0 ORDER BY id").await.unwrap();
+    assert_eq!(int(&r[0]), [2, 3]);
+
+    batch(&mut c, "CREATE TABLE pko (id int NOT NULL CONSTRAINT PK_pko PRIMARY KEY, v nvarchar(10) CONSTRAINT UQ_pko_v UNIQUE, w int UNIQUE)").await.unwrap();
+    let r = batch(&mut c, "SELECT CONCAT(name, '|', type) FROM sys.objects WHERE parent_object_id = OBJECT_ID(N'pko') ORDER BY name").await.unwrap();
+    let got = texts(&r[0]);
+    assert!(got.contains(&Some("PK_pko|PK".to_string())) && got.contains(&Some("UQ_pko_v|UQ".to_string())) && got.len() == 3, "{got:?}");
+    let r = batch(&mut c, "SELECT CASE WHEN OBJECT_ID(N'PK_pko') IS NOT NULL AND OBJECT_ID(N'PK_pko', N'PK') IS NOT NULL AND OBJECT_ID(N'UQ_pko_v', N'UQ') IS NOT NULL THEN 'y' ELSE 'n' END").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("y".to_string())]);
+
+    let r = batch(&mut c, "SELECT CASE WHEN N'abc' LIKE N'[A-C]BC' THEN 'y' ELSE 'n' END, CASE WHEN N'b' LIKE N'[A-C]' COLLATE Latin1_General_BIN2 THEN 'y' ELSE 'n' END").await.unwrap();
+    assert_eq!((0..2).map(|k| r[0][0].get::<&str, _>(k)).collect::<Vec<_>>(), [Some("y"), Some("n")]);
+    // A dictionary order is not the bytes': refused, not answered.
+    assert!(batch(&mut c, "SELECT CASE WHEN N'a' < N'B' COLLATE Latin1_General_CS_AS THEN 1 ELSE 0 END").await.is_err());
+}
+
+/// NCHAR / CHAR / UNICODE / ASCII, and a string built with NCHAR in a
+/// WHERE (`+` read as concatenation).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_nchar_and_unicode() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    let r = batch(&mut c, "SELECT NCHAR(235), CHAR(65), UNICODE(N'\u{eb}'), ASCII('A')").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>(0), Some("\u{eb}"));
+    assert_eq!(r[0][0].get::<&str, _>(1), Some("A"));
+    batch(&mut c, "CREATE TABLE ed_nc (id int, n nvarchar(20)); INSERT INTO ed_nc VALUES (1, N'Zo\u{eb} 10')").await.unwrap();
+    let r = batch(&mut c, "SELECT id FROM ed_nc WHERE LOWER(n) = LOWER(N'zo' + NCHAR(235) + N' 10')").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+}
+
+/// xorm's per-table catalogue reads (Gitea's start), built for the one
+/// table they name: the same answers, for that table only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_sys_reads_for_one_table() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ga (id BIGINT PRIMARY KEY IDENTITY NOT NULL, name NVARCHAR(50) DEFAULT 'x' NULL, flag BIT DEFAULT 1 NOT NULL); CREATE INDEX IDX_ga_name ON ga (name); \
+                   CREATE TABLE gb (id BIGINT PRIMARY KEY IDENTITY NOT NULL, other INT NULL)").await.unwrap();
+    let r = batch(
+        &mut c,
+        "select a.name as name, b.name as ctype, a.max_length, a.is_nullable as nullable, \
+           \"default_is_null\" = (CASE WHEN c.text is null THEN 1 ELSE 0 END), \
+           replace(replace(isnull(c.text,''),'(',''),')','') as vdefault, \
+           ISNULL(p.is_primary_key, 0), a.is_identity as is_identity \
+         from sys.columns a left join sys.types b on a.user_type_id=b.user_type_id \
+         left join sys.syscomments c on a.default_object_id=c.id \
+         LEFT OUTER JOIN (SELECT i.object_id, ic.column_id, i.is_primary_key FROM sys.indexes i \
+           LEFT JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id WHERE i.is_primary_key = 1) as p \
+           on p.object_id = a.object_id AND p.column_id = a.column_id \
+         where a.object_id=object_id('ga') order by a.column_id",
+    )
+    .await
+    .unwrap();
+    let names: Vec<&str> = r[0].iter().map(|row| row.get::<&str, _>(0).unwrap()).collect();
+    assert_eq!(names, ["id", "name", "flag"]);
+    let pk: Vec<i32> = r[0].iter().map(|row| row.get::<i32, _>(6).unwrap()).collect();
+    assert_eq!(pk, [1, 0, 0]);
+    assert_eq!(r[0][1].get::<&str, _>(5), Some("N'x'"));
+    let r = batch(
+        &mut c,
+        "SELECT IXS.NAME AS [INDEX_NAME], C.NAME AS [COLUMN_NAME], IXS.is_unique AS [IS_UNIQUE] FROM sys.indexes IXS \
+         INNER JOIN sys.index_columns IXCS ON IXS.OBJECT_ID=IXCS.OBJECT_ID AND IXS.INDEX_ID = IXCS.INDEX_ID \
+         INNER JOIN sys.columns C ON IXS.OBJECT_ID=C.OBJECT_ID AND IXCS.COLUMN_ID=C.COLUMN_ID \
+         WHERE IXS.TYPE_DESC='NONCLUSTERED' and OBJECT_NAME(IXS.OBJECT_ID) = N'ga'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(texts(&r[0]), [Some("IDX_ga_name".to_string())]);
+}

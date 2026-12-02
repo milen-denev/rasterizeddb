@@ -10,6 +10,9 @@ authors = ["Milen Denev"]
 description = "The RasterizedDB server and engine: a SQL database speaking the PostgreSQL, MySQL, SQL Server and native protocols, with MVCC, a write-ahead log, replication and S3 backup."
 
 [dependencies]
+# The SQL Server front end decodes VARCHAR parameters by their collation's
+# code page (Windows-1252 and the others), already in the tree via reqwest.
+encoding_rs = { version = "0.8.44", optional = true }
 # route_v1 (XXH64, key frames, the range map) and the shard map: one copy
 # shared with the client and the gateway.
 rasterizeddb_router = { path = "../rasterizeddb_router", version = "1.0.0" }
@@ -374,7 +377,7 @@ mysql_wire = ["dep:aws-lc-rs", "dep:zeroize"]
 
 # The SQL Server (TDS) client protocol (`--mssql-port`, `--mssql-socket`),
 # built the same way as `mysql_wire`.
-mssql_wire = []
+mssql_wire = ["dep:encoding_rs"]
 
 # Customer-held keys at rest (docs/customer-keys.md): a customer-controlled
 # database's directory is encrypted by the kernel (fscrypt, AES-256-XTS)

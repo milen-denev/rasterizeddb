@@ -1898,8 +1898,9 @@ pub(crate) fn read_typed_value(r: &mut Reader<'_>) -> io::Result<(ParamValue, u3
         0xa7 | 0xaf | 0xe7 | 0xef | 0xa5 | 0xad => {
             let max = r.u16()?;
             let text = matches!(ty, 0xa7 | 0xaf | 0xe7 | 0xef);
+            let mut collation = [0u8; 5];
             if text {
-                r.bytes(5)?;
+                collation.copy_from_slice(r.bytes(5)?);
             }
             let data = if max == 0xffff {
                 read_plp(r)?
@@ -1916,18 +1917,16 @@ pub(crate) fn read_typed_value(r: &mut Reader<'_>) -> io::Result<(ParamValue, u3
             };
             match ty {
                 0xe7 | 0xef => (ParamValue::Text(utf16_text(&data)), 0),
-                0xa7 | 0xaf => (
-                    ParamValue::Text(String::from_utf8_lossy(&data).into_owned()),
-                    0,
-                ),
+                0xa7 | 0xaf => (ParamValue::Text(code_page_text(&collation, &data)), 0),
                 _ => (ParamValue::Bytes(data), 17),
             }
         }
         // Legacy long types: TEXT, NTEXT, IMAGE.
         0x23 | 0x63 | 0x22 => {
             let _max = r.u32()?;
+            let mut collation = [0u8; 5];
             if ty != 0x22 {
-                r.bytes(5)?;
+                collation.copy_from_slice(r.bytes(5)?);
             }
             let len = r.u32()?;
             if len == u32::MAX {
@@ -1937,7 +1936,7 @@ pub(crate) fn read_typed_value(r: &mut Reader<'_>) -> io::Result<(ParamValue, u3
             match ty {
                 0x63 => (ParamValue::Text(utf16_text(&data)), 0),
                 0x23 => (
-                    ParamValue::Text(String::from_utf8_lossy(&data).into_owned()),
+                    ParamValue::Text(code_page_text(&collation, &data)),
                     0,
                 ),
                 _ => (ParamValue::Bytes(data), 17),
@@ -2150,6 +2149,24 @@ pub(crate) fn read_params(r: &mut Reader<'_>) -> io::Result<Vec<Param>> {
 
 #[cfg(test)]
 mod tests {
+
+    /// VARCHAR parameters decoded by their collation's code page (Keycloak
+    /// over mssql-jdbc with sendStringParametersAsUnicode=false).
+    #[test]
+    fn varchar_parameters_follow_their_code_page() {
+        // SQL_Latin1_General_CP1_CI_AS: LCID 0x0409, sort order 52.
+        let cp1 = [0x09, 0x04, 0xd0, 0x00, 0x34];
+        assert_eq!(super::code_page_text(&cp1, b"Zo\xeb 10"), "Zo\u{eb} 10");
+        assert_eq!(super::code_page_text(&cp1, b"\xe6gir"), "\u{e6}gir");
+        assert_eq!(super::code_page_text(&cp1, b"plain"), "plain");
+        // Latin1_General_CI_AS (no sort order): by the locale, also 1252.
+        assert_eq!(super::code_page_text(&[0x09, 0x04, 0xd0, 0x00, 0x00], b"T\xebst"), "T\u{eb}st");
+        // Cyrillic_General_CI_AS: LCID 0x0419, Windows-1251.
+        assert_eq!(super::code_page_text(&[0x19, 0x04, 0xd0, 0x00, 0x00], b"\xce\xeb\xfc\xe3\xe0"), "\u{41e}\u{43b}\u{44c}\u{433}\u{430}");
+        // A _UTF8 collation (fUTF8): the bytes are UTF-8.
+        assert_eq!(super::code_page_text(&[0x09, 0x04, 0x00, 0x04, 0x00], "Zo\u{eb}".as_bytes()), "Zo\u{eb}");
+    }
+
     #[test]
     fn session_recovery_data_is_read() {
         let name = |s: &str| {
@@ -2632,4 +2649,68 @@ mod tls_framing_tests {
         );
         assert_eq!(id, 4);
     }
+}
+
+/// A non-Unicode string (VARCHAR, CHAR, TEXT) as the text it means, by the
+/// code page of the collation that came with it: UTF-8 for a `_UTF8`
+/// collation, else the Windows code page of its SQL sort order or its
+/// locale (Windows-1252 for Latin1_General / SQL_Latin1_General_CP1).
+/// Read as UTF-8, a client sending strings as VARCHAR (mssql-jdbc's
+/// sendStringParametersAsUnicode=false, Keycloak's default) had every 'ë'
+/// stored and compared as U+FFFD.
+pub(crate) fn code_page_text(collation: &[u8; 5], data: &[u8]) -> String {
+    if data.is_ascii() {
+        return String::from_utf8_lossy(data).into_owned();
+    }
+    let info = u32::from_le_bytes([collation[0], collation[1], collation[2], collation[3]]);
+    let lcid = info & 0x000f_ffff;
+    let flags = (info >> 20) & 0xff;
+    let sort_id = collation[4];
+    // fUTF8, the collation flags' seventh bit.
+    if flags & 0x40 != 0 || (lcid == 0 && sort_id == 0) {
+        return String::from_utf8_lossy(data).into_owned();
+    }
+    let code_page: u16 = match sort_id {
+        0 => match lcid & 0x3ff {
+            0x19 | 0x22 | 0x23 | 0x02 | 0x2f | 0x1c => 1251,
+            0x05 | 0x0e | 0x15 | 0x18 | 0x1a | 0x1b | 0x24 => 1250,
+            0x08 => 1253,
+            0x1f => 1254,
+            0x0d => 1255,
+            0x01 | 0x20 | 0x29 => 1256,
+            0x25..=0x27 => 1257,
+            0x2a => 1258,
+            0x1e => 874,
+            0x11 => 932,
+            0x04 if lcid == 0x0404 || lcid == 0x0c04 || lcid == 0x1404 => 950,
+            0x04 => 936,
+            0x12 => 949,
+            _ => 1252,
+        },
+        30..=34 => 437,
+        40..=49 => 850,
+        80..=96 => 1250,
+        104..=108 => 1251,
+        112..=124 => 1253,
+        128..=130 => 1254,
+        136..=138 => 1255,
+        144..=146 => 1256,
+        152..=160 => 1257,
+        _ => 1252,
+    };
+    let label = match code_page {
+        932 => "shift_jis".to_string(),
+        936 => "gbk".to_string(),
+        949 => "euc-kr".to_string(),
+        950 => "big5".to_string(),
+        437 | 850 => "ibm866".to_string(),
+        n => format!("windows-{n}"),
+    };
+    let encoding = if code_page == 437 || code_page == 850 {
+        // No DOS Latin code pages in the WHATWG set: their letters as 1252's.
+        encoding_rs::WINDOWS_1252
+    } else {
+        encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::WINDOWS_1252)
+    };
+    encoding.decode_without_bom_handling(data).0.into_owned()
 }
