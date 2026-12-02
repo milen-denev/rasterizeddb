@@ -1972,3 +1972,50 @@ async fn mysql_unaliased_window_column() {
     use sqlx::Column;
     assert_eq!(rows[0].columns()[1].name(), "ROW_NUMBER() OVER (ORDER BY v, id)");
 }
+
+/// CREATE TABLE t AS SELECT … and CREATE TABLE t SELECT …: the table the
+/// query makes. Both were 1064 "CREATE TABLE needs a column list".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_create_table_as_select() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE src (id int, v varchar(5))").await.unwrap();
+    c.execute("INSERT INTO src VALUES (1,'a'),(2,'b'),(3,'c')").await.unwrap();
+    c.execute("CREATE TABLE ct1 AS SELECT id, v FROM src WHERE id > 1").await.unwrap();
+    c.execute("CREATE TABLE ct2 SELECT id FROM src").await.unwrap();
+    c.execute("CREATE TABLE IF NOT EXISTS ct2 SELECT id FROM src WHERE id = 99").await.unwrap();
+    let a: Vec<i32> = sqlx::query_scalar("SELECT id FROM ct1 ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(a, [2, 3]);
+    let b: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ct2").fetch_one(&mut c).await.unwrap();
+    assert_eq!(b, 3);
+}
+
+/// A DELETE joining three tables (Hibernate's bulk delete across two
+/// associations, Keycloak's realm delete), with and without ON. It was 1235
+/// "DELETE across more than two tables".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_delete_across_three_tables() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    for sql in [
+        "CREATE TABLE ed_t3ue (id VARCHAR(10) PRIMARY KEY, realm_id VARCHAR(10))",
+        "CREATE TABLE ed_t3uc (id VARCHAR(10) PRIMARY KEY, user_id VARCHAR(10))",
+        "CREATE TABLE ed_t3cs (consent_id VARCHAR(10) NOT NULL, scope VARCHAR(10) NOT NULL, PRIMARY KEY (scope, consent_id))",
+        "INSERT INTO ed_t3ue VALUES ('u1','r1'),('u2','r2')",
+        "INSERT INTO ed_t3uc VALUES ('c1','u1'),('c2','u2')",
+        "INSERT INTO ed_t3cs VALUES ('c1','s1'),('c1','s2'),('c2','s1')",
+    ] {
+        c.execute(sql).await.unwrap();
+    }
+    let n = sqlx::query("delete cc from ed_t3cs cc join ed_t3uc uc join ed_t3ue u where cc.consent_id = uc.id and uc.user_id = u.id and u.realm_id = ?")
+        .bind("r1")
+        .execute(&mut c)
+        .await
+        .unwrap()
+        .rows_affected();
+    assert_eq!(n, 2);
+    c.execute("INSERT INTO ed_t3cs VALUES ('c1','s3')").await.unwrap();
+    c.execute("DELETE cc FROM ed_t3cs cc JOIN ed_t3uc uc ON cc.consent_id = uc.id JOIN ed_t3ue u ON uc.user_id = u.id WHERE u.realm_id = 'r1'").await.unwrap();
+    let left: Vec<String> = sqlx::query_scalar("SELECT CONCAT(consent_id, '|', scope) FROM ed_t3cs").fetch_all(&mut c).await.unwrap();
+    assert_eq!(left, ["c2|s1"]);
+}

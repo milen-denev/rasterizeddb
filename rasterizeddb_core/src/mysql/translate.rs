@@ -2775,21 +2775,37 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         }
         let join_at = find_top(sources, 0, &["JOIN", "INNER"])
             .ok_or_else(|| MyError::unsupported("this form of multi-table DELETE"))?;
-        let mut k = join_at;
-        if sources[k].is_word("INNER") {
-            k += 1;
+        // Each inner join after the first table: its relation and its ON (a
+        // JOIN without ON is a cross join, its condition in the WHERE:
+        // Hibernate 6's form, `delete cc from a cc join b uc join c u where
+        // …`, Keycloak's realm delete). `DELETE FROM first USING the others
+        // WHERE every ON AND the WHERE`.
+        let mut joined: Vec<Vec<Token>> = Vec::new();
+        let mut conditions: Vec<Vec<Token>> = Vec::new();
+        let mut at = join_at;
+        loop {
+            let mut k = at;
+            if sources[k].is_word("INNER") {
+                k += 1;
+            }
+            if !sources.get(k).is_some_and(|t| t.is_word("JOIN")) {
+                return Err(MyError::unsupported("this form of multi-table DELETE"));
+            }
+            let next = find_top(sources, k + 1, &["JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "STRAIGHT_JOIN"]);
+            if next.is_some_and(|n| ["LEFT", "RIGHT", "CROSS", "STRAIGHT_JOIN"].iter().any(|w| sources[n].is_word(w))) {
+                return Err(MyError::unsupported("an outer join in a multi-table DELETE"));
+            }
+            let end = next.unwrap_or(sources.len());
+            let on_at = find_top(&sources[..end], k + 1, &["ON"]);
+            joined.push(sources[k + 1..on_at.unwrap_or(end)].to_vec());
+            if let Some(on) = on_at {
+                conditions.push(sources[on + 1..end].to_vec());
+            }
+            match next {
+                Some(n) => at = n,
+                None => break,
+            }
         }
-        // `… JOIN u WHERE c.x = u.y AND …` (Hibernate 6's form, Keycloak's
-        // user and client delete): a JOIN without ON is a cross join, the
-        // WHERE carrying its condition; read as `ON TRUE`.
-        let on_at = find_top(sources, k, &["ON"]);
-        if find_top(sources, on_at.unwrap_or(k + 1), &["JOIN"]).is_some() {
-            return Err(MyError::unsupported("DELETE across more than two tables"));
-        }
-        let (joined_end, condition): (usize, Vec<Token>) = match on_at {
-            Some(at) => (at, sources[at + 1..].to_vec()),
-            None => (sources.len(), vec![Token::raw("TRUE")]),
-        };
         let main = &sources[..join_at];
         let target = targets[0]
             .last()
@@ -2808,12 +2824,28 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         out.push(Token::word("FROM"));
         out.extend(rewrite_expr(main.to_vec(), cx)?);
         out.push(Token::word("USING"));
-        out.extend(rewrite_expr(sources[k + 1..joined_end].to_vec(), cx)?);
-        out.push(Token::word("WHERE"));
-        out.extend(wrap(rewrite_expr(condition, cx)?));
+        for (n, relation) in joined.into_iter().enumerate() {
+            if n > 0 {
+                out.push(Token::op(","));
+            }
+            out.extend(rewrite_expr(relation, cx)?);
+        }
+        let mut terms = Vec::new();
+        for condition in conditions {
+            terms.push(wrap(rewrite_expr(condition, cx)?));
+        }
         if let Some(w) = where_at {
-            out.push(Token::word("AND"));
-            out.extend(wrap(rewrite_expr(tokens[w + 1..].to_vec(), cx)?));
+            terms.push(wrap(rewrite_expr(tokens[w + 1..].to_vec(), cx)?));
+        }
+        out.push(Token::word("WHERE"));
+        if terms.is_empty() {
+            out.push(Token::raw("TRUE"));
+        }
+        for (n, term) in terms.into_iter().enumerate() {
+            if n > 0 {
+                out.push(Token::word("AND"));
+            }
+            out.extend(term);
         }
         return Ok(Forward {
             statements: vec![render(&out)?],
@@ -3150,6 +3182,30 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyEr
     let records = !(if_not_exists && cx.env.database().has_table(&table));
     if kw(&tokens, after, "LIKE") {
         return Err(MyError::unsupported("CREATE TABLE … LIKE"));
+    }
+    // `CREATE TABLE t [AS] SELECT …`: the table the query makes, its query
+    // translated as a SELECT is. It was 1064 "needs a column list".
+    let query_at = if kw(&tokens, after, "AS") { after + 1 } else { after };
+    if kw(&tokens, query_at, "SELECT") || (kw(&tokens, query_at, "WITH")) {
+        let query: Vec<Token> = tokens[query_at..].to_vec();
+        let select = select_forward(b"", query, cx)?;
+        let Some(body) = select.statements.into_iter().next() else {
+            return Err(MyError::syntax("CREATE TABLE … SELECT needs a query"));
+        };
+        let head = format!(
+            "CREATE {}TABLE {}{} AS ",
+            if temporary { "TEMPORARY " } else { "" },
+            if if_not_exists { "IF NOT EXISTS " } else { "" },
+            ident_sql(&table)
+        );
+        return Ok(Forward {
+            statements: vec![format!("{head}{body}")],
+            kind: Kind::Ddl,
+            found_rows: None,
+            params: 0,
+            deferred: Vec::new(),
+            system: Vec::new(),
+        });
     }
     if !tokens.get(after).is_some_and(|t| t.is_op("(")) {
         return Err(MyError::syntax("CREATE TABLE needs a column list"));

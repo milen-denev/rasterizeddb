@@ -1247,6 +1247,17 @@ struct ColumnInfo {
 /// length, and an array's element type (`_text`, as the wire's `text[]`; the
 /// declared element is not kept). A `json` column reads `jsonb`, as the
 /// engine stores and advertises both alike.
+/// A name as PostgreSQL's `quote_ident` writes it in `pg_indexes.indexdef`
+/// and the other definitions: bare when it is lower-case letters, digits
+/// and `_` (not first a digit) and no reserved word, quoted otherwise. Left
+/// bare, `IDX_ed_obs_parent` re-ran as `idx_ed_obs_parent`.
+pub(crate) fn pg_ident(name: &str) -> String {
+    let bare = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !crate::core::sql_scan::RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name));
+    if bare { name.to_string() } else { format!("\"{}\"", name.replace('"', "\"\"")) }
+}
+
 fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::core::row::schema::TableSchema) -> ColumnInfo {
     use crate::core::db_type::DbType;
     use crate::core::rql::type_modifier::TextTypmod;
@@ -1936,8 +1947,8 @@ async fn build(
                         .iter()
                         .find(|f| f.write_order as u32 == wo && !f.is_deleted)
                         .map(|f| match crate::core::rql::collation::companion_of(&f.name) {
-                            Some((base, _)) => base.to_string(),
-                            None => f.name.clone(),
+                            Some((base, _)) => pg_ident(base),
+                            None => pg_ident(&f.name),
                         })
                 };
                 let mut defs: Vec<(String, String)> = Vec::new();
@@ -1965,9 +1976,9 @@ async fn build(
                         format!(
                             "CREATE {}INDEX {} ON {}.{} USING {} ({}){}",
                             if index.decl.unique { "UNIQUE " } else { "" },
-                            index.decl.name,
+                            pg_ident(&index.decl.name),
                             SCHEMA,
-                            name,
+                            pg_ident(name),
                             index.method().name(),
                             columns.join(", "),
                             predicate.map(|p| format!(" WHERE {}", p)).unwrap_or_default()
@@ -1994,9 +2005,9 @@ async fn build(
                         format!(
                             "CREATE {}INDEX {} ON {}.{} USING {} ({}){}",
                             if unique { "UNIQUE " } else { "" },
-                            index_name,
+                            pg_ident(&index_name),
                             SCHEMA,
-                            name,
+                            pg_ident(name),
                             built.method().name(),
                             columns.iter().filter_map(|wo| column_name(*wo)).collect::<Vec<_>>().join(", "),
                             predicate.map(|p| format!(" WHERE {}", p)).unwrap_or_default()
@@ -2019,9 +2030,9 @@ async fn build(
                             g.decl.name.clone(),
                             format!(
                                 "CREATE INDEX {} ON {}.{} USING gin (to_tsvector('{}'::regconfig, {}))",
-                                g.decl.name,
+                                pg_ident(&g.decl.name),
                                 SCHEMA,
-                                name,
+                                pg_ident(name),
                                 if source.simple { "simple" } else { "english" },
                                 document
                             ),
@@ -2036,9 +2047,9 @@ async fn build(
                         g.decl.name.clone(),
                         format!(
                             "CREATE INDEX {} ON {}.{} USING gin ({}{})",
-                            g.decl.name,
+                            pg_ident(&g.decl.name),
                             SCHEMA,
-                            name,
+                            pg_ident(name),
                             column_name(g.column).unwrap_or_default(),
                             class
                         ),
@@ -2049,9 +2060,9 @@ async fn build(
                         d.name.clone(),
                         format!(
                             "CREATE INDEX {} ON {}.{} USING btree ({}){}",
-                            d.name,
+                            pg_ident(&d.name),
                             SCHEMA,
-                            name,
+                            pg_ident(name),
                             d.items,
                             d.predicate.as_ref().map(|p| format!(" WHERE ({p})")).unwrap_or_default()
                         ),

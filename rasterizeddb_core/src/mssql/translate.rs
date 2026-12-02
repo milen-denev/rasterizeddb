@@ -366,8 +366,15 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
                             // whose rows after the error left ODBC clients
                             // in "Invalid cursor state" for the session.
                             || (prev == "AS" && matches!(head.as_str(), "CREATE" | "ALTER"))
+                            // `ADD c int DEFAULT 0 WITH VALUES` (Keycloak
+                            // 25.0.0): split there, the column was added and
+                            // `WITH VALUES` failed alone, a half-applied ALTER.
                             || tokens.get(j + 1).is_some_and(|n| {
-                                n.is_word("CHECK") || n.is_word("TIES") || n.is_word("GRANT")
+                                n.is_word("CHECK")
+                                    || n.is_word("NOCHECK")
+                                    || n.is_word("TIES")
+                                    || n.is_word("GRANT")
+                                    || (n.is_word("VALUES") && head == "ALTER")
                             })
                             // `ALTER DATABASE d SET SINGLE_USER WITH ROLLBACK
                             // IMMEDIATE` / `WITH NO_WAIT`.
@@ -907,6 +914,20 @@ pub(crate) fn object_id(name: &str) -> i64 {
         h = h.wrapping_mul(0x01000193);
     }
     (h & 0x3fff_ffff) as i64 + 1000
+}
+
+/// The object id of `column`'s DEFAULT (`sys.default_constraints`).
+fn default_object_id(table: &str, column: &str) -> i64 {
+    object_id(&format!("{table}\u{1}df\u{1}{column}"))
+}
+
+/// A default's definition as SQL Server shows it: a number in two pairs of
+/// parentheses (`((0))`), anything else in one (`('x')`, `(getdate())`).
+fn tsql_default_definition(expression: &str) -> String {
+    let e = expression.trim();
+    let e = e.split("::").next().unwrap_or(e).trim();
+    let number = !e.is_empty() && e.trim_start_matches(['-', '+']).chars().all(|c| c.is_ascii_digit() || c == '.');
+    if number { format!("(({e}))") } else { format!("({e})") }
 }
 
 /// `COL_LENGTH`: a column's length in bytes as SQL Server counts it, `None`
@@ -2581,10 +2602,9 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             )
         }
         ("sys", "columns") | ("sys", "all_columns") => {
-            // `default_object_id` 0: no default is a named object here
-            // (`default_constraints` has no rows), which is what SQL Server
-            // says of a column without one. knex reads it to find the
-            // constraint to drop before it alters a column.
+            // `default_object_id`: the column's DEFAULT in
+            // `sys.default_constraints`, 0 without one. knex reads it to
+            // find the constraint to drop before it alters a column.
             // And the flags Liquibase's column snapshot, EF Core and SSMS
             // read (Keycloak on SQL Server stopped on `is_filestream`): none
             // of those features exists here, so each is off; a character
@@ -2598,7 +2618,10 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             ];
             let mut rows = Vec::new();
             for t in &tables {
-                for (k, (name, ty, nullable, _, identity)) in columns_of(t).into_iter().enumerate() {
+                let view = database.schema_view(t);
+                for (k, (name, ty, nullable, default, identity)) in columns_of(t).into_iter().enumerate() {
+                    // Its DEFAULT's row in `sys.default_constraints`.
+                    let default_id = if default.is_some() && !identity { default_object_id(t, &name) } else { 0 };
                     let (type_id, max_len) = type_ids(&ty);
                     // A declared length, in bytes as SQL Server counts
                     // them (two per character of nvarchar / nchar).
@@ -2606,13 +2629,16 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                         .split_once('(')
                         .and_then(|(_, r)| r.trim_end_matches(')').parse::<i32>().ok())
                         .map_or(max_len, |n| n * 2);
+                    // As INFORMATION_SCHEMA.COLUMNS says: a case-insensitive
+                    // column has the server's collation (every one read BIN2).
+                    let binary = view.as_ref().is_none_or(|v| crate::core::rql::collation::of(&name, &v.schema().fields).is_binary());
                     let collation = if matches!(type_id, 35 | 99 | 167 | 175 | 231 | 239) {
-                        "'Latin1_General_BIN2'"
+                        if binary { "'Latin1_General_BIN2'" } else { "'SQL_Latin1_General_CP1_CI_AS'" }
                     } else {
                         "CAST(NULL AS text)"
                     };
                     rows.push(format!(
-                        "({}, {}, {}, {type_id}, {type_id}, {max_len}, 0, 0, {nullable}, {identity}, false, 0, {collation}, false, false, false, \
+                        "({}, {}, {}, {type_id}, {type_id}, {max_len}, 0, 0, {nullable}, {identity}, false, {default_id}, {collation}, false, false, false, \
                          false, 0, 'NOT_APPLICABLE', false, false, false, 0, 0, true, false, false, false, false, CAST(NULL AS integer), false)",
                         object_id(t),
                         sql_str(&shown_column(t, &name)),
@@ -2815,9 +2841,37 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
         // objects a script can drop one by one), but each with the columns
         // scripts read: EF Core's DropColumn / AlterColumn joins
         // `default_constraints` to `columns` on `parent_column_id`.
-        ("sys", view @ ("foreign_keys" | "check_constraints" | "default_constraints" | "foreign_key_columns" | "extended_properties")) => {
+        // A row for each column's DEFAULT, named as declared (or as SQL
+        // Server names one), its definition in SQL Server's parentheses.
+        ("sys", "default_constraints") => {
+            let cols = ["object_id", "name", "parent_object_id", "parent_column_id", "definition", "type", "type_desc", "is_system_named", "schema_id"];
+            let mut rows = Vec::new();
+            for t in &tables {
+                for (k, (name, _, _, default, identity)) in columns_of(t).into_iter().enumerate() {
+                    let Some(default) = default.filter(|_| !identity) else { continue };
+                    let declared = cx.env.shown(t, Some(&format!("{DEFAULT_MARK}{}", name_key(&name)))).is_some();
+                    rows.push(format!(
+                        "({}, {}, {}, {}, {}, 'D ', 'DEFAULT_CONSTRAINT', {}, 1)",
+                        default_object_id(t, &name),
+                        sql_str(&default_constraint_name(cx.env, t, &name)),
+                        object_id(t),
+                        k + 1,
+                        sql_str(&tsql_default_definition(&default)),
+                        !declared
+                    ));
+                }
+            }
+            let fallback = format!(
+                "(SELECT {} WHERE 1 = 0)",
+                cols.iter()
+                    .map(|c| format!("CAST(NULL AS {}) AS {}", if c.ends_with("_id") || c.starts_with("is_") { "integer" } else { "text" }, ident_sql(c)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            values(rows, &cols, fallback)
+        }
+        ("sys", view @ ("foreign_keys" | "check_constraints" | "foreign_key_columns" | "extended_properties")) => {
             let cols: &[&str] = match view {
-                "default_constraints" => &["object_id", "name", "parent_object_id", "parent_column_id", "definition", "type", "type_desc", "is_system_named", "schema_id"],
                 "check_constraints" => &["object_id", "name", "parent_object_id", "parent_column_id", "definition", "type", "type_desc", "is_disabled", "schema_id"],
                 "foreign_keys" => &["object_id", "name", "parent_object_id", "referenced_object_id", "key_index_id", "delete_referential_action", "update_referential_action", "type", "type_desc", "is_disabled", "schema_id"],
                 "foreign_key_columns" => &["constraint_object_id", "constraint_column_id", "parent_object_id", "parent_column_id", "referenced_object_id", "referenced_column_id"],
@@ -5823,6 +5877,68 @@ fn default_expr(tokens: &[Token], cx: &mut Cx) -> Result<String, TsqlError> {
 }
 
 /// A column definition; returns it and any index made with it.
+/// The end of the DEFAULT expression whose `DEFAULT` is at `k`.
+fn default_end(def: &[Token], k: usize) -> Result<usize, TsqlError> {
+    let mut e = k + 1;
+    if def.get(e).is_some_and(|t| t.is_op("(")) {
+        return Ok(matching_paren(def, e).ok_or_else(|| TsqlError::syntax("unbalanced DEFAULT"))? + 1);
+    }
+    // `DEFAULT -1`, `DEFAULT +2.5`: the sign and its number (Gitea's
+    // `max_repo_creation INT DEFAULT -1`; the `1` was left behind,
+    // "Incorrect syntax near '1'").
+    if def.get(e).is_some_and(|t| t.is_op("-") || t.is_op("+")) && def.get(e + 1).is_some_and(|t| matches!(t.tok, Tok::Num(_))) {
+        e += 1;
+    }
+    e += 1;
+    if def.get(e).is_some_and(|t| t.is_op("(")) {
+        e = matching_paren(def, e).ok_or_else(|| TsqlError::syntax("unbalanced DEFAULT"))? + 1;
+    }
+    Ok(e)
+}
+
+/// A column definition's DEFAULT: the range of its tokens (with a
+/// `CONSTRAINT name` before it), the name, and the expression's tokens.
+fn column_default(def: &[Token]) -> Result<Option<(std::ops::Range<usize>, Option<String>, Vec<Token>)>, TsqlError> {
+    let Some(k) = def.iter().position(|t| t.is_word("DEFAULT")) else { return Ok(None) };
+    let e = default_end(def, k)?;
+    let named = k >= 2 && def[k - 2].is_word("CONSTRAINT");
+    let name = named.then(|| def[k - 1].ident().map(str::to_string)).flatten();
+    let start = if named { k - 2 } else { k };
+    Ok(Some((start..e, name, def[k + 1..e].to_vec())))
+}
+
+/// Marks a column's DEFAULT constraint name in `NAMES_TABLE`'s `col`
+/// (`DEFAULT_MARK` + the column's key): `sys.default_constraints` lists
+/// it, and `DROP CONSTRAINT` of it drops the column's default.
+pub(crate) const DEFAULT_MARK: &str = "\u{1}df:";
+
+/// The statements recording (or, with `None`, forgetting) the name of
+/// `column`'s DEFAULT. After `record_names`, which makes the table.
+fn default_records(relation: &str, column: &str, name: Option<&str>) -> Vec<String> {
+    let rel = sql_str(&name_key(relation));
+    let col = sql_str(&format!("{DEFAULT_MARK}{}", name_key(column)));
+    let mut out = record_names(relation, None, &[], &[], false);
+    match name {
+        Some(name) => out.push(format!(
+            "INSERT INTO {NAMES_TABLE} (rel, col, shown) VALUES ({rel}, {col}, {}) ON CONFLICT (rel, col) DO UPDATE SET shown = excluded.shown",
+            sql_str(name)
+        )),
+        None => out.push(format!("DELETE FROM {NAMES_TABLE} WHERE rel = {rel} AND col = {col}")),
+    }
+    out
+}
+
+/// The name SQL Server shows for a column's DEFAULT: the declared one, or
+/// one in the form it makes (`DF__table__column__1A2B3C4D`).
+fn default_constraint_name(env: &dyn Env, table: &str, column: &str) -> String {
+    env.shown(table, Some(&format!("{DEFAULT_MARK}{}", name_key(column)))).unwrap_or_else(|| {
+        let t = env.shown(table, None).unwrap_or_else(|| super::lex::decode_dots(table).into_owned());
+        let c = env.shown(table, Some(column)).unwrap_or_else(|| column.to_string());
+        let short = |s: &str| s.chars().take(9).collect::<String>();
+        format!("DF__{}__{}__{:08X}", short(&t), short(&c), object_id(&format!("{table}\u{1}{column}")))
+    })
+}
+
 fn column_definition(def: &[Token], cx: &mut Cx) -> Result<String, TsqlError> {
     let name = def
         .first()
@@ -6435,6 +6551,8 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
     let mut defs = Vec::new();
     let mut later = Vec::new();
     let mut declared: Vec<String> = Vec::new();
+    // The columns' DEFAULT constraint names (`default_records`).
+    let mut default_names: Vec<(String, String)> = Vec::new();
     let mut objects: Vec<(String, String)> = Vec::new();
     for part in split_commas(&tokens[after + 1..close]) {
         if part.is_empty() {
@@ -6457,6 +6575,9 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
                     .filter(|(at, _)| !kw(&part, at + 2, "DEFAULT"))
                     .filter_map(|(at, _)| constraint_object(&part[at..], &table)),
             );
+            if let (Some((_, Some(name), _)), Some(column)) = (column_default(&part)?, part.first().and_then(|t| t.ident())) {
+                default_names.push((column.to_string(), name));
+            }
             defs.push(column_definition(&part, cx)?);
             // SQL Server's seventh fractional digit, beside the column.
             if !temporary && part.len() > 1 && keeps_ticks(&part[1..]) {
@@ -6484,6 +6605,9 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
     if !temporary {
         let shown = shown_name_at(&tokens, 2);
         system.extend(record_names(&table, shown.as_deref(), &declared, &objects, true));
+        for (column, name) in &default_names {
+            system.extend(default_records(&table, column, Some(name)));
+        }
     }
     Ok(Forward {
         statements,
@@ -6522,8 +6646,34 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlE
         "ADD" => {
             // A column added takes collations as a created one does.
             cx.collations = true;
-            for part in split_commas(&tokens[k + 1..]) {
+            for mut part in split_commas(&tokens[k + 1..]) {
                 if part.is_empty() {
+                    continue;
+                }
+                // `… DEFAULT 0 WITH VALUES`: the existing rows take the
+                // default too (without it a NULL column leaves them NULL).
+                let with_values = part.len() >= 2 && kw(&part, part.len() - 2, "WITH") && kw(&part, part.len() - 1, "VALUES");
+                if with_values {
+                    part.truncate(part.len() - 2);
+                }
+                // `ADD [CONSTRAINT df] DEFAULT expr FOR column`: the
+                // column's default, its name recorded.
+                let at = if kw(&part, 0, "CONSTRAINT") { 2 } else { 0 };
+                if kw(&part, at, "DEFAULT") {
+                    let e = default_end(&part, at)?;
+                    if !kw(&part, e, "FOR") || part.len() != e + 2 {
+                        return Err(TsqlError::syntax("a DEFAULT constraint needs FOR and a column"));
+                    }
+                    let column = part[e + 1].ident().ok_or_else(|| TsqlError::syntax("a column name was expected"))?;
+                    statements.push(format!(
+                        "ALTER TABLE {t} ALTER COLUMN {} SET DEFAULT {}",
+                        ident_sql(column),
+                        default_expr(&part[at + 1..e], cx)?
+                    ));
+                    if !table.starts_with('#') {
+                        let name = (at == 2).then(|| part[1].ident()).flatten();
+                        system.extend(default_records(&table, column, name));
+                    }
                     continue;
                 }
                 if is_constraint_start(&part) {
@@ -6542,10 +6692,32 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlE
                     if p.first().is_some_and(|x| x.is_word("COLUMN")) {
                         p.remove(0);
                     }
+                    // SQL Server gives the rows already there a NULL
+                    // column's default only `WITH VALUES`; the engine's ADD
+                    // COLUMN, as PostgreSQL's, gives it them. So such a
+                    // column is added bare and given its default after.
+                    let default = column_default(&p)?;
+                    let not_null = p.windows(2).any(|w| w[0].is_word("NOT") && w[1].is_word("NULL"));
+                    let identity = p.iter().any(|x| x.is_word("IDENTITY"));
+                    let mut later_default = None;
+                    if let Some((range, _, expr)) = &default {
+                        if !with_values && !not_null && !identity {
+                            later_default = Some(default_expr(expr, cx)?);
+                            p.drain(range.clone());
+                        }
+                    }
                     statements.push(format!(
                         "ALTER TABLE {t} ADD COLUMN {}",
                         column_definition(&p, cx)?
                     ));
+                    if let (Some(expr), Some(name)) = (later_default, p.first().and_then(|x| x.ident())) {
+                        statements.push(format!("ALTER TABLE {t} ALTER COLUMN {} SET DEFAULT {expr}", ident_sql(name)));
+                    }
+                    if !table.starts_with('#') {
+                        if let (Some((_, name, _)), Some(column)) = (&default, p.first().and_then(|x| x.ident())) {
+                            system.extend(default_records(&table, column, name.as_deref()));
+                        }
+                    }
                     if !table.starts_with('#') && p.len() > 1 && keeps_ticks(&p[1..]) {
                         if let Some(name) = p.first().and_then(|x| x.ident()) {
                             statements.push(format!(
@@ -6579,6 +6751,28 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlE
                     .first()
                     .and_then(|x| x.ident())
                     .ok_or_else(|| TsqlError::syntax("a name was expected"))?;
+                // A column's DEFAULT, by the name `sys.default_constraints`
+                // gives it: the column loses its default (EF Core and
+                // Liquibase drop it so before they alter the column).
+                if constraint {
+                    let column = cx.env.database().schema_view(&table).and_then(|view| {
+                        let schema = view.schema();
+                        schema
+                            .fields
+                            .iter()
+                            .filter(|f| !f.is_deleted)
+                            .filter(|f| schema.defaults.iter().any(|d| !d.is_deleted && d.column == f.name))
+                            .find(|f| default_constraint_name(cx.env, &table, &f.name).eq_ignore_ascii_case(name))
+                            .map(|f| f.name.clone())
+                    });
+                    if let Some(column) = column {
+                        statements.push(format!("ALTER TABLE {t} ALTER COLUMN {} DROP DEFAULT", ident_sql(&column)));
+                        if !table.starts_with('#') {
+                            system.extend(default_records(&table, &column, None));
+                        }
+                        continue;
+                    }
+                }
                 statements.push(format!(
                     "ALTER TABLE {t} DROP {} {}{}",
                     if constraint { "CONSTRAINT" } else { "COLUMN" },
@@ -6599,48 +6793,49 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlE
                 .position(|x| x.is_word("NULL") || x.is_word("NOT") || x.is_word("COLLATE"))
                 .unwrap_or(def.len());
             let ty = map_type(&def[1..null_at])?;
+            // `ALTER COLUMN v nvarchar(10) COLLATE …` that changes whether
+            // the column compares with case: refused (0A000) rather than
+            // reported done and ignored (a CI column stayed CI, and `v =
+            // N'x'` kept matching 'X').
+            if let Some(at) = def.iter().position(|x| x.is_word("COLLATE")) {
+                let wanted = def.get(at + 1).and_then(|n| n.ident()).unwrap_or("");
+                let wanted_ci = engine_collation(wanted).is_some();
+                let current_ci = cx.env.database().schema_view(&table).is_some_and(|view| {
+                    let fields = &view.schema().fields;
+                    fields
+                        .iter()
+                        .find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name))
+                        .is_some_and(|f| !crate::core::rql::collation::of(&f.name, fields).is_binary())
+                });
+                if wanted_ci != current_ci {
+                    return Err(TsqlError::unsupported("ALTER COLUMN changing a column's collation"));
+                }
+            }
             // SQL Server converts the values implicitly (`nvarchar` to
             // `tinyint`, Keycloak 21.1.0); PostgreSQL wants the USING it
             // means. A text target keeps the column's own path.
             let text = ["text", "varchar", "char", "character", "bpchar"].iter().any(|p| ty.to_ascii_lowercase().starts_with(p));
-            // A case-insensitive (nvarchar) column retyped to a type with no
-            // collation, with no key, index or foreign key over it (Keycloak
-            // 21.1.0: DECISION_STRATEGY to tinyint): rebuilt as a new column
-            // filled with the converted values, the old one dropped (its key
-            // companion with it) and the new one renamed to its name. The
-            // engine's own retype refuses a column with a key companion.
-            let rebuilt = (!text)
-                .then(|| {
-                    let view = cx.env.database().schema_view(&table)?;
-                    let schema = view.schema();
-                    let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name))?;
-                    let (companion, _) = crate::core::rql::collation::companion(&field.name, &schema.fields)?;
-                    let mentions = |c: &str| c.eq_ignore_ascii_case(&field.name) || c.eq_ignore_ascii_case(&companion.name);
-                    let keyed = schema.unique_keys.iter().any(|k| !k.is_deleted && k.columns.iter().any(|c| mentions(c)))
-                        || schema.foreign_keys.iter().any(|fk| !fk.is_deleted && fk.columns.iter().any(|c| mentions(c)))
-                        || schema.secondary_indexes.iter().any(|ix| {
-                            !ix.is_deleted
-                                && ix.columns.iter().any(|c| {
-                                    u64::from(*c) == field.write_order || u64::from(*c) == companion.write_order
-                                })
-                        });
-                    (!keyed).then(|| field.name.clone())
+            // A case-insensitive column retyped to a type with no collation
+            // (Keycloak 21.1.0: nvarchar to tinyint) is refused by the engine
+            // (its key companion). Rebuilding it as a new column moved it to
+            // the end of the table, left the new column behind when the
+            // conversion failed and dropped its DEFAULT: worse than the
+            // refusal, which stands until the retype keeps the column in place.
+            // Only a text column needs it: on a time column (datetime2 to
+            // datetime) the USING took the full rewrite, which left the
+            // column labelled datetime2 and its new values unrounded.
+            let from_text = cx.env.database().schema_view(&table).is_some_and(|view| {
+                view.schema().fields.iter().any(|f| {
+                    !f.is_deleted
+                        && f.name.eq_ignore_ascii_case(name)
+                        && f.db_type == crate::core::db_type::DbType::STRING
                 })
-                .flatten();
-            if let Some(column) = rebuilt {
-                let new = ident_sql(&format!("rdb_rt_{column}"));
-                let old = ident_sql(&column);
-                statements.push(format!("ALTER TABLE {t} ADD COLUMN {new} {ty}"));
-                statements.push(format!("UPDATE {t} SET {new} = CAST({old} AS {ty})"));
-                statements.push(format!("ALTER TABLE {t} DROP COLUMN {old}"));
-                statements.push(format!("ALTER TABLE {t} RENAME COLUMN {new} TO {old}"));
-            } else {
-                let using = if text { String::new() } else { format!(" USING {}::{ty}", ident_sql(name)) };
-                statements.push(format!(
-                    "ALTER TABLE {t} ALTER COLUMN {} TYPE {ty}{using}",
-                    ident_sql(name)
-                ));
-            }
+            });
+            let using = if text || !from_text { String::new() } else { format!(" USING {}::{ty}", ident_sql(name)) };
+            statements.push(format!(
+                "ALTER TABLE {t} ALTER COLUMN {} TYPE {ty}{using}",
+                ident_sql(name)
+            ));
             if def[null_at..].iter().any(|x| x.is_word("NOT")) {
                 statements.push(format!(
                     "ALTER TABLE {t} ALTER COLUMN {} SET NOT NULL",
