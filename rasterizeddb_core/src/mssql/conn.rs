@@ -846,6 +846,9 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
     // Server's 4901, not an INSERT's 515.
     let number = if number == 515 && n.message.contains("\" of relation \"") && n.message.ends_with("contains null values") {
         4901
+    } else if n.message.contains("\" depends on column \"") {
+        // The index on a column ALTER COLUMN would retype: SQL Server's 5074.
+        5074
     } else {
         number
     };

@@ -3932,14 +3932,18 @@ async fn apply_on_delete(
             ReferentialAction::SetNull => {
                 format!(
                     "UPDATE {} SET {} = NULL WHERE {} IN ({})",
-                    child_table, fk_column, fk_column, list
+                    child_table,
+                    crate::core::rql::collation::base_of_key(&fk_column),
+                    fk_column,
+                    list
                 )
             }
             ReferentialAction::SetDefault => {
-                let literal = default_literal_for(database, &child_table, &fk_column);
+                let column = crate::core::rql::collation::base_of_key(&fk_column);
+                let literal = default_literal_for(database, &child_table, &column);
                 format!(
                     "UPDATE {} SET {} = {} WHERE {} IN ({})",
-                    child_table, fk_column, literal, fk_column, list
+                    child_table, column, literal, fk_column, list
                 )
             }
             // The blocking actions returned above.
@@ -4905,16 +4909,17 @@ async fn apply_on_update(
             ReferentialAction::SetNull => Some(format!(
                 "UPDATE {} SET {} = NULL WHERE {} IN ({})",
                 child_table,
-                fk_column,
+                crate::core::rql::collation::base_of_key(&fk_column),
                 fk_column,
                 vanished_literals.join(", ")
             )),
             ReferentialAction::SetDefault => {
-                let literal = default_literal_for(database, &child_table, &fk_column);
+                let column = crate::core::rql::collation::base_of_key(&fk_column);
+                let literal = default_literal_for(database, &child_table, &column);
                 Some(format!(
                     "UPDATE {} SET {} = {} WHERE {} IN ({})",
                     child_table,
-                    fk_column,
+                    column,
                     literal,
                     fk_column,
                     vanished_literals.join(", ")
@@ -17710,7 +17715,7 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
             {
                 return ddl_error(&format!(
                     "ALTER COLUMN {name} TYPE: the index \"{}\" depends on column \"{name}\"; drop it first",
-                    index.name
+                    crate::sqlcompat::plain_index_name(&plan.table_name, &index.name)
                 ));
             }
             match companion {
