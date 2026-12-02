@@ -189,7 +189,10 @@ async fn execute_join_with(
     let plan = match crate::core::rql::join::plan_statement(sql, &schema_of) {
         Ok(p) => p,
         Err(e) => {
-            error!("Cannot plan join: {}", e);
+            // With the statement: logged bare, Nextcloud's install left 89 of
+            // these (`relation 'pg_class' does not exist`) that a retry then
+            // answered, and nothing to find the statement by.
+            error!("Cannot plan join: {}: {}", e, crate::core::redact::for_log(sql));
             return error(&e);
         }
     };
@@ -3603,6 +3606,7 @@ async fn acquire_referenced_waiting(
     let started = std::time::Instant::now();
     let deadline = started + LOCK_WAIT_TIMEOUT;
     let _waiting = database.row_locks.waiting_guard(tx);
+    let mut log = crate::core::mvcc::row_locks::WaitLog::new(&database.row_locks, tx, table, "referenced key lock");
     loop {
         let owner = match database
             .row_locks
@@ -3611,6 +3615,7 @@ async fn acquire_referenced_waiting(
             Acquired::Yes => return Ok(()),
             Acquired::Held(owner) => owner,
         };
+        log.check(|| smallvec::smallvec![owner]);
         if let Some(reason) = crate::core::cancel::tripped() {
             return Err(reason.eval_error().as_str().to_string());
         }
@@ -10883,7 +10888,15 @@ async fn acquire_row_lock(
     let started = std::time::Instant::now();
     let deadline = started + LOCK_WAIT_TIMEOUT;
     let _waiting = database.row_locks.waiting_guard(tx);
-    while let Acquired::Held(_) = outcome {
+    let mut log = crate::core::mvcc::row_locks::WaitLog::new(&database.row_locks, tx, table_name, "row lock");
+    while let Acquired::Held(holder) = outcome {
+        log.check(|| {
+            let mut blockers = database.row_locks.row_blockers(table_name, key, tx, strength, &live);
+            if !blockers.contains(&holder) {
+                blockers.push(holder);
+            }
+            blockers
+        });
         // The statement's own bound comes first: `statement_timeout` and a
         // client that has gone both end the wait, as the same error a
         // cancelled scan reports. An error and never the rows locked so far —
@@ -11729,8 +11742,28 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
             && trimmed.starts_with('\'')
             && trimmed.contains("||")
             && crate::core::sql_scan::quoted_end(trimmed.as_bytes(), 0, b'\'') != trimmed.len();
+        // `CURRENT_TIMESTAMP - make_interval(secs => 120)` (n8n's outbox
+        // drain): a clock keyword with more after it. `needs_evaluation`
+        // asks for the keyword alone or a leading call, so the operand was
+        // left as text and the tokenizer refused the keyword ("unknown
+        // identifier 'CURRENT_TIMESTAMP'", worded as `column "secs" does not
+        // exist`). The clock is the statement's, so folding it once is right.
+        let leads_with_clock = {
+            let end = trimmed
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(trimmed.len());
+            end < trimmed.len()
+                && !trimmed[end..].trim_start().starts_with('(')
+                && matches!(
+                    trimmed[..end].to_ascii_uppercase().as_str(),
+                    "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "CURRENT_TIME" | "LOCALTIMESTAMP" | "LOCALTIME" | "TRANSACTION_TIMESTAMP"
+                )
+        };
         if trimmed.is_empty()
-            || !(crate::core::rql::expr::needs_evaluation(trimmed) || literal_arithmetic(trimmed) || concatenation)
+            || !(crate::core::rql::expr::needs_evaluation(trimmed)
+                || literal_arithmetic(trimmed)
+                || concatenation
+                || leads_with_clock)
         {
             return operand.to_string();
         }
@@ -28259,7 +28292,13 @@ async fn execute_query_rows_body(
                                 {
                                     Ok(locked) => locked,
                                     Err(e) => {
-                                        error!("Cannot lock rows: {}", e);
+                                        // The stale marker is the caller's
+                                        // cue to scan again, not a failure.
+                                        if e == LOCKED_ROWS_STALE {
+                                            log::debug!("Locked rows changed since the scan; scanning again");
+                                        } else {
+                                            error!("Cannot lock rows: {}", e);
+                                        }
                                         let mut result = vec![3u8];
                                         result.extend_from_slice(e.as_bytes());
                                         return result;
@@ -28388,6 +28427,26 @@ mod key_literal_tests {
         ] {
             assert!(!is_key_literal(text), "{text}");
         }
+    }
+
+    /// A clock keyword with arithmetic after it is folded like `now()` with
+    /// arithmetic after it (n8n: `"updatedAt" < CURRENT_TIMESTAMP(3) -
+    /// make_interval(secs => $1)`, its `(3)` dropped on the way, failed).
+    #[test]
+    fn a_clock_keyword_with_arithmetic_is_folded() {
+        for sql in [
+            "SELECT id FROM t WHERE upd < CURRENT_TIMESTAMP - make_interval(secs => 120)",
+            "SELECT id FROM t WHERE upd < CURRENT_TIMESTAMP - make_interval(0, 0, 0, 0, 0, 0, 120)",
+            "SELECT id FROM t WHERE upd < LOCALTIMESTAMP - interval '2 minutes'",
+            "SELECT id FROM t WHERE d >= CURRENT_DATE - 7",
+        ] {
+            let folded = fold_where_constants_checked(sql).unwrap();
+            let lower = folded.to_ascii_lowercase();
+            assert!(!lower.contains("current_") && !lower.contains("localtimestamp"), "{sql} -> {folded}");
+        }
+        // A column named like the keyword's prefix is not a clock.
+        let sql = "SELECT id FROM t WHERE current_timestamp_x < 5";
+        assert_eq!(fold_where_constants_checked(sql).unwrap(), sql);
     }
 
     /// `ON CONFLICT … DO UPDATE SET n = nextval('s')` is left for the

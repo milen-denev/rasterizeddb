@@ -452,7 +452,8 @@ flag:
 ```sql
 SET CONFIG auto_compact.dead_fraction = 0.3;   -- also enabled, interval_secs,
                                                -- min_slots, ratio, cooldown_secs,
-                                               -- dead_fraction_max_slots
+                                               -- dead_fraction_max_slots,
+                                               -- checkpoint_wait_ms
 ```
 
 ```sh

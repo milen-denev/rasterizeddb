@@ -96,6 +96,7 @@ impl Drop for RestoreDefaults {
         crate::set_auto_compact_dead_fraction(DEFAULTS.dead_fraction).expect("default fraction");
         crate::set_auto_compact_dead_fraction_max_slots(DEFAULTS.dead_fraction_max_slots);
         crate::set_auto_compact_cooldown_secs(600);
+        crate::set_auto_compact_checkpoint_wait_ms(250);
     }
 }
 
@@ -145,6 +146,11 @@ async fn set_config_changes_the_decision() {
     assert!(ok, "{out}");
     assert_eq!(Policy::current().cooldown, Duration::from_secs(1200));
 
+    assert_eq!(crate::auto_compact_checkpoint_wait_ms(), 250, "the declared default");
+    let (ok, out) = set("SET CONFIG auto_compact.checkpoint_wait_ms = 0").await;
+    assert!(ok, "{out}");
+    assert_eq!(crate::auto_compact_checkpoint_wait_ms(), 0);
+
     let (ok, out) = set("SET CONFIG auto_compact.enabled = off").await;
     assert!(ok, "{out}");
     assert!(!crate::auto_compact_enabled());
@@ -181,6 +187,7 @@ async fn set_config_changes_the_decision() {
     assert_eq!(value("dead_fraction"), "0.25");
     assert_eq!(value("enabled"), "off");
     assert_eq!(value("cooldown_secs"), "1200");
+    assert_eq!(value("checkpoint_wait_ms"), "0");
 }
 
 /// A table updated in place of growing reaches the threshold, the task
@@ -426,4 +433,58 @@ async fn a_busy_partitioned_table_is_skipped() {
     }
     let r = run(&database, "SELECT id FROM pb WHERE n = 0").await;
     assert_eq!(crate::core::row::row::vec_into_rows(&r[1..]).expect("rows").len(), 4);
+}
+
+/// An automatic compaction does not keep its table stopped while the log
+/// declines to checkpoint (writes on the database's other tables keep it
+/// declining): past [`CHECKPOINT_BUDGET`] it keeps the tails and lets the
+/// table go. An operator's run, unbudgeted, still retries for seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declining_checkpoint_does_not_hold_the_table() {
+    use crate::core::rql::lexer_s1::recognize_query_purpose;
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_str().expect("utf-8").to_string();
+    let database = rclite::Arc::new(Database::new(&root).await);
+    let run = |sql: &str| {
+        let database = database.clone();
+        let purpose = recognize_query_purpose(sql).unwrap_or_else(|| panic!("{sql}"));
+        async move { crate::core::rql::executor::execute(purpose, database).await }
+    };
+    assert_ne!(run("CREATE TABLE hb (id INT PRIMARY KEY, n INT)").await.first(), Some(&3));
+    assert_ne!(run("INSERT INTO hb (id, n) VALUES (1, 0), (2, 0)").await.first(), Some(&3));
+    for i in 0..300 {
+        assert_ne!(run(&format!("UPDATE hb SET n = {i} WHERE id = {}", 1 + i % 2)).await.first(), Some(&3));
+    }
+    let table = match database.relation("hb").expect("hb") {
+        crate::core::database::Relation::Plain(t) => t,
+        _ => panic!("plain"),
+    };
+    table.vacuum_now().await.expect("sweep");
+    let wal = crate::core::wal::wal_for(&root).expect("the database's log");
+    let hold = wal.hold_checkpoints();
+
+    let started = std::time::Instant::now();
+    let report = CHECKPOINT_BUDGET
+        .scope(Duration::from_millis(100), table.compact())
+        .await
+        .expect("compaction");
+    let took = started.elapsed();
+    assert!(report.truncation_skipped.is_some(), "the tails were cut with the checkpoint held");
+    assert!(took < Duration::from_secs(2), "the budgeted run held the table for {took:?}");
+
+    // Unbudgeted (VACUUM FULL), the same run waits out its retries.
+    let started = std::time::Instant::now();
+    let report = table.compact().await.expect("compaction");
+    assert!(report.truncation_skipped.is_some());
+    assert!(started.elapsed() > Duration::from_secs(2), "the operator's run gave up early");
+    drop(hold);
+
+    // A zero budget never checkpoints and keeps the tails without a warning.
+    let report = CHECKPOINT_BUDGET.scope(Duration::ZERO, table.compact()).await.expect("compaction");
+    assert!(report.truncation_skipped.is_some_and(|w| w.contains("checkpoint_wait_ms is 0")));
+
+    let r = run("SELECT id, n FROM hb ORDER BY id").await;
+    assert_eq!(r.first(), Some(&2));
+    let rows = crate::core::row::row::vec_into_rows(&r[1..]).expect("rows");
+    assert_eq!(rows.len(), 2);
 }

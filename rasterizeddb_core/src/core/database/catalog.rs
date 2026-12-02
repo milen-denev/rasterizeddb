@@ -1264,12 +1264,46 @@ fn try_remove(path: &std::path::Path) -> bool {
 /// generation reused), and removed in the background once it can be; what
 /// is still there at the next start is removed then ([`sweep_dropped`]).
 pub(crate) fn remove_eventually(path: &std::path::Path) {
+    let (Some(parent), Some(base)) = (path.parent(), path.file_name()) else {
+        let _ = try_remove(path);
+        return;
+    };
+    // On the runtime, the deletion itself goes to the blocking pool: a
+    // database of a few hundred files took seconds to unlink on a worker
+    // thread, and the connections of every other database queued on that
+    // worker stalled meanwhile (n8n's pool timing out while Nextcloud's
+    // install dropped and recreated its database). Renamed aside first, so
+    // the name is free at once; what is left at a restart, `sweep_dropped`
+    // removes.
+    if let Ok(runtime) = tokio::runtime::Handle::try_current()
+        && path.exists()
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let aside = parent.join(format!(
+            "{DROPPED_PREFIX}{}-{nanos:x}",
+            base.to_string_lossy().trim_start_matches('.')
+        ));
+        if std::fs::rename(path, &aside).is_ok() {
+            runtime.spawn(async move {
+                for attempt in 0u32..(60 + 24 * 120) {
+                    let target = aside.clone();
+                    if tokio::task::spawn_blocking(move || try_remove(&target)).await.unwrap_or(false) {
+                        return;
+                    }
+                    let wait = if attempt < 60 { 1 } else { 30 };
+                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                }
+                warn!("{} could not be removed; the next start removes it", aside.display());
+            });
+            return;
+        }
+    }
     if try_remove(path) {
         return;
     }
-    let (Some(parent), Some(base)) = (path.parent(), path.file_name()) else {
-        return;
-    };
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1296,7 +1330,8 @@ pub(crate) fn remove_eventually(path: &std::path::Path) {
         for attempt in 0u32..(60 + 24 * 120) {
             let wait = if attempt < 60 { 1 } else { 30 };
             tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-            if try_remove(&aside) {
+            let target = aside.clone();
+            if tokio::task::spawn_blocking(move || try_remove(&target)).await.unwrap_or(false) {
                 return;
             }
         }

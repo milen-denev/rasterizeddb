@@ -2779,6 +2779,9 @@ impl<S: StorageIO> Table<S> {
     /// tail — the space is reusable either way, just not returned.
     pub async fn compact(&self) -> Result<CompactReport> {
         let d = self.data()?;
+        // Phase timings for the closing log line: a stall reported against a
+        // compaction is told apart (gate wait, moves, checkpoint, rebuild).
+        let started = std::time::Instant::now();
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Maintenance)?;
         // Compaction is the one writer whose effects the log cannot describe:
         // it moves rows and then shortens the file, and a truncation has no
@@ -2800,6 +2803,7 @@ impl<S: StorageIO> Table<S> {
         let _gate = self.compaction_gate.write().await;
         #[cfg(test)]
         compact_test_hooks::gate_point(2);
+        let gated = std::time::Instant::now();
 
         // Sampled before the barrier below, so every deleter this compaction
         // will count as reclaimable had left the running set, and so had its
@@ -3063,6 +3067,8 @@ impl<S: StorageIO> Table<S> {
         // on every early return above, by drop) starts the epoch the rebuild
         // below runs in.
         drop(renumbering);
+        let moved = std::time::Instant::now();
+        let mut checkpoint_attempts = 0u32;
 
         // --- Phase 3: give the tails back ---
         //
@@ -3079,9 +3085,21 @@ impl<S: StorageIO> Table<S> {
                 // write load, where one declined attempt used to make the whole
                 // VACUUM FULL a silent no-op. So it is retried for a while
                 // before the tails are kept.
+                //
+                // An automatic compaction bounds the wait
+                // (`auto_compact::CHECKPOINT_BUDGET`): the table stays stopped
+                // for all of it, and a busy log can decline for seconds.
                 const ATTEMPTS: u32 = 40;
+                let budget = crate::core::auto_compact::CHECKPOINT_BUDGET.try_with(|b| *b).ok();
                 let mut outcome = Ok(false);
                 for attempt in 0..ATTEMPTS {
+                    if budget.is_some_and(|b| b.is_zero()) {
+                        break;
+                    }
+                    if attempt > 0 && budget.is_some_and(|b| moved.elapsed() >= b) {
+                        break;
+                    }
+                    checkpoint_attempts += 1;
                     let w = wal.clone();
                     outcome = tokio::task::spawn_blocking(move || w.checkpoint())
                         .await
@@ -3090,10 +3108,11 @@ impl<S: StorageIO> Table<S> {
                         break;
                     }
                     if attempt + 1 < ATTEMPTS {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            25 * (attempt as u64 + 1).min(8),
-                        ))
-                        .await;
+                        let mut pause = std::time::Duration::from_millis(25 * (attempt as u64 + 1).min(8));
+                        if let Some(b) = budget {
+                            pause = pause.min(b.saturating_sub(moved.elapsed()));
+                        }
+                        tokio::time::sleep(pause).await;
                     }
                 }
                 match outcome {
@@ -3102,9 +3121,19 @@ impl<S: StorageIO> Table<S> {
                     // still name offsets past the cut, so a crash would replay
                     // them back beyond the new end — the tail must stay.
                     Ok(true) => {}
+                    Ok(false) if checkpoint_attempts == 0 => {
+                        // auto_compact.checkpoint_wait_ms = 0: never tried.
+                        report.truncation_unsupported = true;
+                        report.truncation_skipped =
+                            Some("auto_compact.checkpoint_wait_ms is 0: tails are kept");
+                    }
                     Ok(false) => {
                         log::warn!(
-                            "Compaction: checkpoint declined (log still active); keeping both tails"
+                            "Compaction of {}: checkpoint declined ({} attempts in {} ms, log still active); \
+                             keeping both tails",
+                            self.schema.name,
+                            checkpoint_attempts,
+                            moved.elapsed().as_millis()
                         );
                         report.truncation_unsupported = true;
                         report.truncation_skipped = Some(
@@ -3125,6 +3154,7 @@ impl<S: StorageIO> Table<S> {
             }
         }
 
+        let checkpointed = std::time::Instant::now();
         let compacted_pointer_len = target_slot * ROW_POINTER_RECORD_LEN as u64;
         if report.truncation_skipped.is_some() {
             // Counted where `SHOW TABLE STATS` reads it: the statement reports
@@ -3204,16 +3234,26 @@ impl<S: StorageIO> Table<S> {
         self.invalidate_query_caches();
         self.write_generation.fetch_add(1, AtomicOrdering::AcqRel);
 
+        let done = std::time::Instant::now();
+        // Its own log target, so it can be followed without this module's
+        // per-query lines (RUST_LOG=...,rasterizeddb_core::compaction=info).
         info!(
+            target: "rasterizeddb_core::compaction",
             "Compacted {}: {} live rows kept, {} tombstones dropped, {} rows and {} slots moved, \
-             {} + {} bytes returned",
+             {} + {} bytes returned; gate wait {} ms, moves {} ms, checkpoint {} ms ({} attempts), \
+             truncate + rebuild {} ms",
             self.schema.name,
             report.live_rows,
             report.dead_rows,
             report.rows_moved,
             report.slots_moved,
             report.rows_bytes_freed,
-            report.pointer_bytes_freed
+            report.pointer_bytes_freed,
+            gated.duration_since(started).as_millis(),
+            moved.duration_since(gated).as_millis(),
+            checkpointed.duration_since(moved).as_millis(),
+            checkpoint_attempts,
+            done.duration_since(checkpointed).as_millis()
         );
 
         Ok(report)

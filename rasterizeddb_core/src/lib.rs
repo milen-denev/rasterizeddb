@@ -435,6 +435,12 @@ static AUTO_COMPACT_RATIO: AtomicU64 = AtomicU64::new(8);
 static AUTO_COMPACT_DEAD_FRACTION: AtomicU64 = AtomicU64::new(0.25f64.to_bits());
 static AUTO_COMPACT_DEAD_FRACTION_MAX_SLOTS: AtomicU64 = AtomicU64::new(131_072);
 static AUTO_COMPACT_COOLDOWN_SECS: AtomicU64 = AtomicU64::new(600);
+// 250 ms: a compaction holds its table exclusively while it waits for the
+// log to checkpoint before giving the tails back, and under write load on
+// the database's other tables the checkpoint keeps declining. The old
+// unbounded retry (40 attempts, ~7 s of sleeps) stopped a hot table for that
+// long; n8n's pool timed out behind it on 192.168.1.7 (2026-12-02).
+static AUTO_COMPACT_CHECKPOINT_WAIT_MS: AtomicU64 = AtomicU64::new(250);
 
 /// Whether tables and partitions whose pointer slots are mostly dead are
 /// compacted automatically. Default: on.
@@ -476,6 +482,19 @@ pub fn auto_compact_dead_fraction_max_slots() -> u64 {
 #[inline]
 pub fn auto_compact_cooldown_secs() -> u64 {
     AUTO_COMPACT_COOLDOWN_SECS.load(AtomicOrdering::Relaxed)
+}
+
+/// How long an automatic compaction keeps retrying the log checkpoint (with
+/// its table stopped) before it keeps the file tails instead of giving them
+/// back, in milliseconds. Default: 250. 0 never checkpoints: the tails are
+/// always kept (the space stays reusable) and no flush runs under the lock.
+/// An operator's `VACUUM FULL` is not bounded by it.
+#[inline]
+pub fn auto_compact_checkpoint_wait_ms() -> u64 {
+    AUTO_COMPACT_CHECKPOINT_WAIT_MS.load(AtomicOrdering::Relaxed)
+}
+pub fn set_auto_compact_checkpoint_wait_ms(ms: u64) {
+    AUTO_COMPACT_CHECKPOINT_WAIT_MS.store(ms, AtomicOrdering::Relaxed);
 }
 
 pub fn set_auto_compact_enabled(on: bool) {
