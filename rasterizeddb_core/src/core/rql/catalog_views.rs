@@ -455,6 +455,9 @@ pub async fn materialize(
     // One model for every relation of the statement built from it, and for
     // the functions that read the catalogue by oid while it runs
     // (`catalog_model::publish`).
+    // Where a catalogue statement's time goes, at debug: the model, then each
+    // relation built. Keycloak's install spent ~60 s in these.
+    let started = std::time::Instant::now();
     let model = if wanted.iter().any(|v| from_model(v)) {
         let model = std::sync::Arc::new(model_for(database, tx).await?);
         crate::core::rql::catalog_model::publish(database.id, model.clone());
@@ -462,8 +465,13 @@ pub async fn materialize(
     } else {
         None
     };
+    let model_us = started.elapsed().as_micros();
+    let mut built_us: Vec<(&str, u128)> = Vec::new();
     for view in &wanted {
-        match build(view, database, tx, catalog, model.as_deref()).await {
+        let at = std::time::Instant::now();
+        let result = build(view, database, tx, catalog, model.as_deref()).await;
+        built_us.push((view.as_str(), at.elapsed().as_micros()));
+        match result {
             Ok(temp) => {
                 rewritten = replace_relation(&rewritten, view, &temp);
                 temps.push(temp);
@@ -477,6 +485,7 @@ pub async fn materialize(
         }
     }
 
+    log::debug!("catalogue built in {} us: model {} us, {:?}", started.elapsed().as_micros(), model_us, built_us);
     Ok(Some(Materialized { rewritten, temps }))
 }
 
