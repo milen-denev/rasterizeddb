@@ -2128,6 +2128,29 @@ async fn a_cast_count_over_a_derived_table_is_its_cast_type() {
     assert_eq!(st.columns()[0].type_(), &tokio_postgres::types::Type::INT8);
 }
 
+/// A timestamp shifted before 4714 BC is 22008 "timestamp out of range" in
+/// every shape (PG 18). In a WHERE over a derived table the scan workers'
+/// one-byte error code turned it into 22003 "integer out of range"; in the
+/// select list it was year -32816.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timestamp_past_its_range_is_22008_everywhere() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    rows(&c, "CREATE TABLE ts_range (id int, t timestamptz)").await;
+    rows(&c, "INSERT INTO ts_range VALUES (1, now())").await;
+    for sql in [
+        "SELECT now() - make_interval(secs => 1099511627776)",
+        "SELECT count(*) FROM (SELECT now() AS t) x WHERE x.t - make_interval(secs => 1099511627776) < now()",
+        "SELECT count(*) FROM ts_range WHERE t - make_interval(secs => 1099511627776) < now()",
+        "SELECT count(*) FROM ts_range WHERE t - interval '305419896 hours' < now()",
+    ] {
+        let e = c.simple_query(sql).await.err().unwrap_or_else(|| panic!("{sql}: no error"));
+        let db = e.as_db_error().unwrap_or_else(|| panic!("{sql}: {e}"));
+        assert_eq!(db.code().code(), "22008", "{sql}: {}", db.message());
+        assert_eq!(db.message(), "timestamp out of range", "{sql}");
+    }
+}
+
 /// An aggregate with no FROM reads one implicit row (PG 18: `select
 /// count(*)::int` is 1, `max(1)` is 1). It was `column "count(*)::int" does
 /// not exist` and "function 'max' is not supported yet", and `\gdesc` said
