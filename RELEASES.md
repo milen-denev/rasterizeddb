@@ -1,6 +1,48 @@
 # Releases
 
-## Unreleased
+## 1.2.0 (unreleased)
+
+### Silent wrong answers fixed
+
+- SQL Server front end: a value written to a `datetime` column (a literal too: `'… 52.138'`) was kept to the millisecond as written, where SQL Server keeps 1/300 s ticks (`.137`), and `smalldatetime` kept its seconds, where SQL Server rounds to the minute; `INFORMATION_SCHEMA` reported both as `datetime2`. Columns created from this release round as SQL Server does and are reported by their declared names. **An existing `datetime` or `smalldatetime` column keeps the old rounding**: the stored column does not record which of `datetime` and `datetime2(3)` it was declared as. Convert one with `ALTER TABLE t ALTER COLUMN c DATETIME [NULL]` (or `SMALLDATETIME`) over the SQL Server protocol, which also rounds the values already stored.
+- An `UPDATE` of a row another transaction held with `SELECT … FOR [NO KEY] UPDATE` failed at once, and an application that retried later could lose the write (n8n's second scheduler). It now waits for the holder and re-evaluates the row, as PostgreSQL does (see Behaviour changes).
+
+### Statements that failed, now answered
+
+- `GROUP BY c` over a case-insensitive column (a MySQL `_ci` collation, a SQL Server `nvarchar`) with an expression over `c` in the select list (`CASE c WHEN 'Admin' THEN 4 … END`, `UPPER(c)`) failed with 42803 "must appear in the GROUP BY clause". Grafana ignored the error and showed 0 admins and 0 editors on MySQL.
+- `INSERT … ON CONFLICT … DO UPDATE … RETURNING (xmax = 0) AS inserted`, the usual way to tell an inserted row from an updated one (n8n's workflow statistics, Hasura, Prisma), failed: there is no `xmax` column. In an `INSERT`'s `RETURNING` it now reads 0 for a row the insert wrote and non-zero for one the conflict updated, in a data-modifying CTE too.
+- SQL Server front end: a `FOREIGN KEY` referencing a primary key over an `nvarchar` (case-insensitive) column added by `ALTER TABLE` failed with 42830, and the form without a referenced column list with XX000; dropping such a primary key and adding it back failed with 42710. `sys.key_constraints` was always empty; it now lists primary keys and unique constraints. Keycloak's SQL Server migrations stopped at the first and at 1.3.0.
+- `(a IS NULL) = (b IS NULL)`, a comparison of two conditions, failed in a `WHERE` and when `ALTER TABLE … ADD CONSTRAINT … CHECK` validated the rows already stored.
+- Inside a transaction block, a table the block had dropped was still listed by `information_schema.tables` and `pg_class` (its drop runs at `COMMIT`). It is now gone from the block's own reads; other sessions still see it until the commit. `to_regclass` still finds it.
+- A `JOIN` whose right side is itself a join (nested, or in parentheses), a `FROM` that starts with a parenthesised join, and the same inside a derived table (NPoco and Umbraco write these).
+- A bare alias after an expression (`SELECT v > 0 applied`).
+
+### New features
+
+- **Certified multi-primary replication** (`--raft-mode certified`, feature `replication_certified`, in the default list and dormant until asked): every node takes writes; a transaction overlapping one committed concurrently on another node fails with 40001 before its client hears it committed, and every node holds the same rows. See `docs/certified-replication.md`.
+- **Strict replication** (`--replication-strict`, `REPLICATION SET strict on`, default off): a synchronous mode becomes a guarantee. A commit its peers miss within the ack timeout fails with 08007 instead of succeeding with a warning, and a node with too few peers streaming refuses writes (25006). `REPLICATION CHECK` now compares tables over 2 million rows, in primary-key slices.
+- **Row checksums** (`--data-checksums on`, off by default): tables created from then on keep a CRC-32 of each row in `<table>_crc.db`. See `docs/data-checksums.md`.
+- **Verification:** `rdb_verify_table('t')` and `rdb_verify_database()` read and decode every visible row and check every index; `VERIFY BACKUP` restores a snapshot into a scratch directory and verifies it; `--s3-verify-hours N` does that on a schedule.
+- **Resource guards**, both off by default, on Linux and Windows: `--write-min-free SIZE` refuses writes (53100) while the disk has less free space, and reads continue; `--memory-limit SIZE|N%` ends the longest-running statement (53200) before the kernel's out-of-memory killer ends the server.
+- **Operations endpoints** (`--ops-listen`, feature `ops_http`): `/livez`, `/readyz` and Prometheus `/metrics`. A panic is written to the log with its location and backtrace. `--statement-timeout-ms` sets a server-wide default `statement_timeout` (none by default; a session's own setting wins).
+- **Profiles:** `--profile NAME[,NAME…]` (mission-critical, high-availability, throughput, analytics, hosted, development), `--mission-critical`, `--list-profiles [--json]` and `SHOW PROFILES`. A profile fills only settings nothing else gave. See `docs/profiles.md`.
+- **Customer-held keys at rest** (feature `tde`): `CREATE DATABASE … ENCRYPTION KEY '…'` encrypts a database's directory with fscrypt under a key the customer holds; its backups are sealed. See `docs/customer-keys.md`.
+- **SQL:** `UPDATE … FROM a JOIN b ON …` and `DELETE … USING`, also on a table with no key; `ALTER TABLE … ADD CONSTRAINT … {PRIMARY KEY | UNIQUE} USING INDEX i`; `ALTER COLUMN TYPE … USING` into `timestamptz`, `inet`, `json` and `jsonb`; `COMMENT ON TABLE | VIEW | COLUMN`; computed `::regclass` and `::regtype`, and `unnest` as a select item. Partial and expression indexes are listed in the catalogue, and pgjdbc's `getIndexInfo` answers their columns.
+- **MySQL front end:** SQL-level `PREPARE` / `EXECUTE … USING` / `DEALLOCATE PREPARE`; `UPDATE a LEFT JOIN b ON … SET …`; `ALTER TABLE … DROP PRIMARY KEY`; `MODIFY` / `CHANGE` convert values between text and numbers; `SUBSTRING_INDEX`; a string column compared with a number compares as numbers.
+- **SQL Server front end:** foreign keys in `sys.foreign_keys` and `sp_fkeys`; `sys.fn_helpcollations()`; `DATALENGTH` by the declared type; `COALESCE` of a `bit` keeps the number; `DROP COLUMN` of a `datetime2` column also drops its hidden seventh-digit companion.
+- **Gateway:** a per-database cap on sessions (53300) and on statements in flight (53400 after a wait), so one database's burst cannot starve the others.
+
+### Behaviour changes
+
+- **A write meets a row lock by waiting.** An `UPDATE` of a row another transaction holds (`FOR UPDATE`, `FOR NO KEY UPDATE`) now waits for that transaction to end and re-evaluates the row, as in PostgreSQL. In 1.1.x it failed at once. With the default `lock_timeout` of 0 it waits without limit; set `lock_timeout` (it then fails with 55P03) or use `NOWAIT` / `SKIP LOCKED` where an application relied on the immediate failure. A deadlock between transactions is still detected (40P01). An application that waits for the blocked statement before it commits the holder (both on one thread) hangs, as it would on PostgreSQL; `lock_timeout` is the way out.
+
+### Upgrade notes
+
+- Every new setting above is off or dormant unless asked for: a 1.1.x configuration starts unchanged.
+- **Rolling upgrades of a replicating cluster are untested.** Upgrade every node of a cluster together.
+- **No downgrade after a customer-held key:** encrypting a database adds the `customer_keys_v1` fence to the data root, and an older build refuses to open it.
+
+## 1.1.0 and 1.1.1 (2026-11-27, 2026-11-28)
 
 ### Silent wrong answers fixed
 
@@ -8,14 +50,7 @@
 - `ALTER TABLE … ADD COLUMN … COMPRESSION zstd(…)` was accepted and ignored: the column stored its values uncompressed. A `DEFAULT` written before the clause also took it into its expression. Both now take effect, on an empty table and on one with rows.
 - A derived table, a CTE, or the outer copy a correlated subquery reads, made from a case-insensitive column, compared that column's bytes: `SELECT (SELECT …) FROM t d WHERE d.slang = 'SEED0-SLANG'` dropped the row holding `'Seed0-Slang'`, with no error.
 
-- SQL Server front end: a value written to a `datetime` column (a literal too: `'… 52.138'`) was kept to the millisecond as written, where SQL Server keeps 1/300 s ticks (`.137`), and `smalldatetime` kept its seconds, where SQL Server rounds to the minute; `INFORMATION_SCHEMA` reported both as `datetime2`. Columns created from this release round as SQL Server does and are reported by their declared names. **An existing `datetime` or `smalldatetime` column keeps the old rounding**: the stored column does not record which of `datetime` and `datetime2(3)` it was declared as. Convert one with `ALTER TABLE t ALTER COLUMN c DATETIME [NULL]` (or `SMALLDATETIME`) over the SQL Server protocol, which also rounds the values already stored.
-
 ### Statements that failed, now answered
-- `GROUP BY c` over a case-insensitive column (a MySQL `_ci` collation, a SQL Server `nvarchar`) with an expression over `c` in the select list (`CASE c WHEN 'Admin' THEN 4 … END`, `UPPER(c)`) failed with 42803 "must appear in the GROUP BY clause". Grafana ignored the error and showed 0 admins and 0 editors on MySQL.
-- `INSERT … ON CONFLICT … DO UPDATE … RETURNING (xmax = 0) AS inserted`, the usual way to tell an inserted row from an updated one (n8n's workflow statistics, Hasura, Prisma), failed: there is no `xmax` column. In an `INSERT`'s `RETURNING` it now reads 0 for a row the insert wrote and non-zero for one the conflict updated, in a data-modifying CTE too.
-- SQL Server front end: a `FOREIGN KEY` referencing a primary key over an `nvarchar` (case-insensitive) column added by `ALTER TABLE` failed with 42830, and the form without a referenced column list with XX000; dropping such a primary key and adding it back failed with 42710. `sys.key_constraints` was always empty; it now lists primary keys and unique constraints. Keycloak's SQL Server migrations stopped at the first and at 1.3.0.
-- `(a IS NULL) = (b IS NULL)`, a comparison of two conditions, failed in a `WHERE` and when `ALTER TABLE … ADD CONSTRAINT … CHECK` validated the rows already stored.
-- Inside a transaction block, a table the block had dropped was still listed by `information_schema.tables` and `pg_class` (its drop runs at `COMMIT`). It is now gone from the block's own reads; other sessions still see it until the commit. `to_regclass` still finds it.
 
 - Quoted table aliases, as EF Core (Npgsql), SeaORM and most ORMs write them (`"d"."id"`), failed in three places: a correlated `EXISTS` whose subquery joins two tables (`column "d0" does not exist`), an expression over a join on a column both tables have (`COALESCE("d"."c", 0)`: "neither a column nor a value"), and a correlated subquery in the select list (`missing FROM-clause entry for table "d"`).
 - `x [NOT] LIKE|ILIKE ANY|SOME|ALL (array)` failed ("unexpected LPar", "function 'ANY' is not supported yet"), with the array bound as a parameter (a driver's `text[]`), written as `'{…}'` or `ARRAY[…]`. It now matches each pattern (`ANY` any of them, `ALL` every one), with empty and `NULL` arrays answered as in PostgreSQL. Patterns read from a column or a subquery are still unsupported.
