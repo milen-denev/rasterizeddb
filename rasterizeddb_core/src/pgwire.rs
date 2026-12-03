@@ -13977,6 +13977,32 @@ fn savepoint_name(rest: &str) -> Option<String> {
     }
 }
 
+/// The arguments of `SET CONSTRAINTS` (lower-cased): `None` for `ALL`, or
+/// the constraint names (unquoted, schema dropped), and whether `DEFERRED`.
+fn set_constraints_args(rest: &str) -> Option<(Option<Vec<String>>, bool)> {
+    let rest = rest.trim().trim_end_matches(';').trim();
+    let (list, mode) = rest.rsplit_once(char::is_whitespace)?;
+    let deferred = match mode {
+        "deferred" => true,
+        "immediate" => false,
+        _ => return None,
+    };
+    let list = list.trim();
+    if list == "all" {
+        return Some((None, deferred));
+    }
+    let mut names = Vec::new();
+    for name in list.split(',') {
+        let name = name.trim();
+        let last = name.rsplit('.').next().unwrap_or(name).trim().trim_matches('"');
+        if last.is_empty() {
+            return None;
+        }
+        names.push(last.to_string());
+    }
+    Some((Some(names), deferred))
+}
+
 /// Answers `BEGIN` / `COMMIT` / `ROLLBACK` against the transaction manager.
 ///
 /// These used to be accepted and ignored, which is the most dangerous thing a
@@ -13994,6 +14020,7 @@ fn open_block(
     if level == IsolationLevel::RepeatableRead {
         database.transactions.pin_snapshot(id);
     }
+    crate::core::rql::deferred_constraints::begin_block(database, id);
     state.transaction = Some(SessionTransaction {
         id,
         notifies: Vec::new(),
@@ -14134,6 +14161,26 @@ async fn commit_block_inner(
             "could not serialize access: a transaction committed on another node wrote the same rows; retry".to_string(),
         ));
     }
+    // Foreign keys deferred to COMMIT (`deferred_constraints`), checked
+    // against the block's final rows; a violation rolls it back.
+    let deferred = crate::core::rql::deferred_constraints::take_pending(database, t.id);
+    if !deferred.is_empty() {
+        if let Err(message) = crate::core::rql::deferred_constraints::validate_all(database, t.id, &deferred).await {
+            database.block_ddl_abort(t.id).await;
+            let wrote = database.transactions.wrote_family(t.id);
+            database.abort_transaction(t.id);
+            if wrote {
+                flush_outcomes(database);
+            }
+            t.owner.release();
+            let code = match sqlstate_for(&message) {
+                "XX000" => "23503",
+                code => code,
+            };
+            return Err((code, message));
+        }
+    }
+    crate::core::rql::deferred_constraints::end_block(database, t.id);
     let wrote = database.transactions.wrote_family(t.id);
 
     if !wrote {
@@ -14937,6 +14984,44 @@ where
             }
         }
         send_command_complete(stream, "SET").await?;
+        return Ok(true);
+    }
+
+    // `SET CONSTRAINTS {ALL | name, ...} {DEFERRED | IMMEDIATE}`: when the
+    // open block checks its deferrable foreign keys (`deferred_constraints`).
+    // IMMEDIATE checks what was put off for those keys now, as PostgreSQL does.
+    if let Some(rest) = strip_keyword(&lower, "set constraints") {
+        let Some((names, deferred)) = set_constraints_args(rest) else {
+            send_error_response(stream, "42601", "syntax error in SET CONSTRAINTS").await?;
+            return Ok(true);
+        };
+        if block_aborted {
+            send_error_response(
+                stream,
+                "25P02",
+                "current transaction is aborted, commands ignored until end of transaction block",
+            )
+            .await?;
+            return Ok(true);
+        }
+        let Some(tx) = state.transaction.as_ref().map(|t| t.id) else {
+            send_notice(stream, "25P01", "SET CONSTRAINTS can only be used in transaction blocks").await?;
+            send_command_complete(stream, "SET CONSTRAINTS").await?;
+            return Ok(true);
+        };
+        let now = crate::core::rql::deferred_constraints::set_constraints(database, tx, names.as_deref(), deferred)
+            .unwrap_or_default();
+        if !now.is_empty() {
+            if let Err(message) = crate::core::rql::deferred_constraints::validate_all(database, tx, &now).await {
+                let code = match sqlstate_for(&message) {
+                    "XX000" => "23503",
+                    code => code,
+                };
+                fail_statement(state, stream, code, &message).await?;
+                return Ok(true);
+            }
+        }
+        send_command_complete(stream, "SET CONSTRAINTS").await?;
         return Ok(true);
     }
 

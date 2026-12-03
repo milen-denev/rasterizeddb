@@ -2745,6 +2745,7 @@ impl Database {
         // Every id, including savepoints: their buffers would otherwise sit in
         // the capture map for the life of the process.
         self.replication.on_abort_family(&family.ids());
+        crate::core::rql::deferred_constraints::forget(self.id, tx);
     }
 
     /// Opens replication's two files and settles what a crash left in them.
