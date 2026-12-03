@@ -273,7 +273,7 @@ fn expand_truth_tests<'c>(
     // (`predicate_group_values`, `arithmetic_null_test`).
     let valued = upper.contains(')')
         && ((upper.contains("IS") && upper.contains("NULL"))
-            || (upper.contains('=') && (upper.contains("TRUE") || upper.contains("FALSE"))));
+            || ((upper.contains('=') || upper.contains("<>")) && (upper.contains("TRUE") || upper.contains("FALSE"))));
     if !maybe && !valued {
         return Ok(std::borrow::Cow::Borrowed(clause));
     }
@@ -5442,6 +5442,7 @@ fn operand_reads(
 fn floats_for_the_scan(toks: Vec<Tok>, schema: &SmallVec<[SchemaField; 20]>, scan: bool) -> Result<Vec<Tok>, String> {
     let toks = real_columns_against_doubles(toks, schema);
     let toks = if scan { numeric_columns_against_float_columns(toks, schema) } else { toks };
+    let toks = if scan { date_columns_against_timestamp_columns(toks, schema) } else { toks };
     if !toks.iter().any(|t| matches!(t, Tok::Float { .. })) {
         return Ok(toks);
     }
@@ -6125,6 +6126,116 @@ fn numeric_columns_against_float_columns(toks: Vec<Tok>, schema: &SmallVec<[Sche
         i += 1;
     }
     out
+}
+
+/// `date_column op timestamp_column` (either order) for the scan, compared as
+/// PostgreSQL compares them: the date as the timestamp at its midnight
+/// (`d::timestamp <= ts`; `::timestamptz` against a `timestamptz`). The scan
+/// compared the two columns' bytes as one type: `d <= ts` kept the wrong rows
+/// without a word, and `ts >= d` was refused (XX000 "operand size does not
+/// match").
+fn date_columns_against_timestamp_columns(toks: Vec<Tok>, schema: &SmallVec<[SchemaField; 20]>) -> Vec<Tok> {
+    use crate::core::db_type::DbType;
+    let stamp = |t: &DbType| matches!(t, DbType::DATETIME | DbType::TIMESTAMP);
+    // Nothing to do (and nothing copied) unless the table has both kinds.
+    let live = || schema.iter().filter(|f| !f.is_deleted);
+    if !live().any(|f| f.db_type == DbType::DATE) || !live().any(|f| stamp(&f.db_type)) {
+        return toks;
+    }
+    let kind = |i: usize| -> Option<(String, DbType)> {
+        let Some(Tok::Word(w)) = toks.get(i) else { return None };
+        let name = resolve_column(w, schema)?;
+        let field = schema.iter().find(|f| !f.is_deleted && f.name == name)?;
+        let t = field.literal_type();
+        (t == DbType::DATE || stamp(&t)).then(|| (w.clone(), t))
+    };
+    let comparison = |t: Option<&Tok>| {
+        matches!(t, Some(Tok::Sym(op)) if matches!(op.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">="))
+    };
+    let binds = |t: Option<&Tok>| match t {
+        Some(Tok::Sym(op)) => !matches!(op.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">="),
+        Some(Tok::Word(w)) => w.eq_ignore_ascii_case("between") || w.eq_ignore_ascii_case("collate"),
+        _ => false,
+    };
+    // The date side lifted to the other side's type; that side is read as it
+    // is.
+    let target = |other: &DbType| if *other == DbType::TIMESTAMP { "timestamp" } else { "timestamptz" };
+    let side = |name: &str, t: &DbType, other: &DbType| -> Option<Tok> {
+        if *t == DbType::DATE {
+            lift_operand_typed(&format!("{name}::{}", target(other)), schema).ok().map(|(text, _)| Tok::Lifted(text))
+        } else {
+            Some(Tok::Word(name.to_string()))
+        }
+    };
+    let mixed = |ta: &DbType, tb: &DbType| (*ta == DbType::DATE) != (*tb == DbType::DATE);
+    // `x op y` for one bound of a BETWEEN: lifted when the two are a date and
+    // a timestamp column, as written otherwise.
+    let bound = |x: usize, op: &str, y: usize| -> Option<[Tok; 3]> {
+        let op = Tok::Sym(op.to_string());
+        match (kind(x), kind(y)) {
+            (Some((a, ta)), Some((b, tb))) if mixed(&ta, &tb) => Some([side(&a, &ta, &tb)?, op, side(&b, &tb, &ta)?]),
+            _ => Some([toks[x].clone(), op, toks[y].clone()]),
+        }
+    };
+    let operand = |t: Option<&Tok>| matches!(t, Some(Tok::Word(_) | Tok::Str(_)));
+    let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
+    let mut i = 0usize;
+    while i < toks.len() {
+        let before = if i == 0 { None } else { toks.get(i - 1) };
+        // `x [NOT] BETWEEN lo AND hi` with a column of the other kind for a
+        // bound, as the two comparisons it is: `d BETWEEN ts AND '2030-01-01'`
+        // kept the wrong rows as `d <= ts` did.
+        if let Some((_, tx)) = kind(i) {
+            let negated = toks.get(i + 1).is_some_and(|t| t.is_keyword("not"));
+            let at = i + 1 + usize::from(negated);
+            if toks.get(at).is_some_and(|t| t.is_keyword("between"))
+                && operand(toks.get(at + 1))
+                && toks.get(at + 2).is_some_and(|t| t.is_keyword("and"))
+                && operand(toks.get(at + 3))
+                && !binds(before)
+                && toks.get(at + 4).is_none_or(|t| matches!(t, Tok::RPar) || t.is_keyword("and") || t.is_keyword("or"))
+                && [at + 1, at + 3].iter().any(|&b| kind(b).is_some_and(|(_, tb)| mixed(&tx, &tb)))
+                && let (Some(low), Some(high)) = if negated {
+                    (bound(i, "<", at + 1), bound(i, ">", at + 3))
+                } else {
+                    (bound(i, ">=", at + 1), bound(i, "<=", at + 3))
+                }
+            {
+                out.push(Tok::LPar);
+                out.extend(low);
+                out.push(Tok::Word(if negated { "OR" } else { "AND" }.to_string()));
+                out.extend(high);
+                out.push(Tok::RPar);
+                i = at + 4;
+                continue;
+            }
+        }
+        let pair = if comparison(toks.get(i + 1)) { kind(i).zip(kind(i + 2)) } else { None };
+        if let Some(((a, ta), (b, tb))) = pair
+            && mixed(&ta, &tb)
+            && !binds(before)
+            && !binds(toks.get(i + 3))
+        {
+            if let (Some(left), Some(right)) = (side(&a, &ta, &tb), side(&b, &tb, &ta)) {
+                out.extend([Tok::LPar, left, toks[i + 1].clone(), right, Tok::RPar]);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Whether `clause` compares a `date` column with a timestamp column
+/// ([`date_columns_against_timestamp_columns`]): a term the join's post-filter
+/// hands to the evaluator, its tokenizer path having no lifted operands.
+pub(crate) fn compares_date_with_timestamp_columns(clause: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    let Ok(toks) = lex(clause) else { return false };
+    let lifted = |toks: &[Tok]| toks.iter().filter(|t| matches!(t, Tok::Lifted(_))).count();
+    let before = lifted(&toks);
+    lifted(&date_columns_against_timestamp_columns(toks, schema)) > before
 }
 
 /// Functions whose result is text, for the 42883 of `upper(t) = 0.1::float8`.
@@ -9126,6 +9237,17 @@ mod cast_path_under_not_tests {
             let casts = again.iter().filter(|t| matches!(t, Tok::Sym(s) if s.starts_with("::"))).count();
             assert!(casts >= 1, "{clause} -> {once}: the cast was lost");
         }
+    }
+
+    /// `(P) <> FALSE` is `P`, as `(P) != FALSE` is: the pass was skipped for
+    /// a clause with no `=` in it, and `<>` has none ("unexpected Op("<>")
+    /// after the end of the expression").
+    #[test]
+    fn a_condition_compared_with_a_boolean_by_the_angle_operator_is_read() {
+        let once = expand_truth_tests("(qty < 300) <> false", &schema(), true).unwrap();
+        assert_eq!(once.as_ref(), "( qty < 300 )");
+        let once = expand_truth_tests("(qty < 300) <> true AND active", &schema(), true).unwrap();
+        assert_eq!(once.as_ref(), "( NOT ( qty < 300 ) ) AND active");
     }
 
     /// The same beside a tested condition, the other pass that renders the

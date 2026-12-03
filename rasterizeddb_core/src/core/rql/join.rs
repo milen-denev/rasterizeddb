@@ -3636,6 +3636,8 @@ pub fn split_conjuncts(where_clause: &str) -> Vec<String> {
     let mut depth = 0usize;
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
+    // A `BETWEEN` at the top level is waiting for the `AND` of its bounds.
+    let mut between = false;
 
     while i < bytes.len() {
         let c = bytes[i];
@@ -3658,6 +3660,24 @@ pub fn split_conjuncts(where_clause: &str) -> Vec<String> {
                 b')' => {
                     depth = depth.saturating_sub(1);
                     i += 1;
+                }
+                // `x BETWEEN a AND b`: the `AND` after a `BETWEEN` joins its
+                // bounds, not two conjuncts. Split there, `p.qty BETWEEN 1 AND
+                // 2` over a join was two terms, `p.qty BETWEEN 1` and `2`, and
+                // the statement was refused ("BETWEEN bounds must be separated
+                // by AND") whenever the column was not the first relation's.
+                b'B' | b'b'
+                    if depth == 0
+                        && upper.as_bytes()[i..].starts_with(b"BETWEEN")
+                        && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'.'))
+                        && !bytes.get(i + 7).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') =>
+                {
+                    between = true;
+                    i += 7;
+                }
+                _ if depth == 0 && upper.as_bytes()[i..].starts_with(b" AND ") && i > start && between => {
+                    between = false;
+                    i += " AND ".len();
                 }
                 _ if depth == 0 && upper.as_bytes()[i..].starts_with(b" AND ") && i > start => {
                     out.push(where_clause[start..i].trim().to_string());
@@ -5438,7 +5458,11 @@ fn build_post_join_filter(
             &rewritten,
             &schema_sv,
         )
-        .is_ok_and(|lifted| lifted != rewritten);
+        .is_ok_and(|lifted| lifted != rewritten)
+            // `a.d <= b.ts`, a date against a timestamp: the tokenizer
+            // compared the two columns' bytes as one type and kept the wrong
+            // rows (or refused `b.ts >= a.d` by operand size).
+            || crate::core::tokenizer::predicate_rewrite::compares_date_with_timestamp_columns(&rewritten, &schema_sv);
         if touches_optional || too_wide_for_tokenizer || needs_evaluator {
             expr_terms.push(crate::core::rql::expr::parse_cond(&rewritten, &schema)?);
             continue;
@@ -7659,6 +7683,24 @@ mod relation_size_tests {
 #[cfg(test)]
 mod constant_term_tests {
     use super::is_constant_term;
+
+    /// The `AND` of a `BETWEEN` joins its bounds; every other top-level one
+    /// separates two terms.
+    #[test]
+    fn a_between_keeps_its_and_when_a_where_is_split() {
+        let split = |text: &str| crate::core::rql::join::split_conjuncts(text);
+        assert_eq!(split("c.p_id = p.id AND qty BETWEEN 1 AND 2"), vec!["c.p_id = p.id", "qty BETWEEN 1 AND 2"]);
+        assert_eq!(split("a between 1 and 2 and b = 3"), vec!["a between 1 and 2", "b = 3"]);
+        assert_eq!(
+            split("a NOT BETWEEN SYMMETRIC 9 AND 1 AND b BETWEEN 'x' AND 'y' AND c = 1"),
+            vec!["a NOT BETWEEN SYMMETRIC 9 AND 1", "b BETWEEN 'x' AND 'y'", "c = 1"]
+        );
+        // Not the keyword: a name holding it, a string, a group's own.
+        assert_eq!(split("in_between = 1 AND b = 2"), vec!["in_between = 1", "b = 2"]);
+        assert_eq!(split("t.between = 1 AND b = 2"), vec!["t.between = 1", "b = 2"]);
+        assert_eq!(split("s = 'between' AND b = 2"), vec!["s = 'between'", "b = 2"]);
+        assert_eq!(split("(a BETWEEN 1 AND 2) AND b = 2"), vec!["(a BETWEEN 1 AND 2)", "b = 2"]);
+    }
 
     /// A term of pure literals is constant even when the operator joining them
     /// is a word. `'' ILIKE '%x%'` is false for every row, and rejecting it as

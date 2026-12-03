@@ -889,3 +889,11 @@ mod correlated_write_exists_tests;
 #[cfg(test)]
 #[path = "cast_path_truth_test_tests.rs"]
 mod cast_path_truth_test_tests;
+
+#[cfg(test)]
+#[path = "join_between_tests.rs"]
+mod join_between_tests;
+
+#[cfg(test)]
+#[path = "date_timestamp_compare_tests.rs"]
+mod date_timestamp_compare_tests;
