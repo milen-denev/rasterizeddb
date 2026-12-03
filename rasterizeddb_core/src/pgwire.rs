@@ -18183,6 +18183,7 @@ fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Op
         | DbType::LSEG
         | DbType::BOX
         | DbType::PATH
+        | DbType::VECTOR
         | DbType::POLYGON
         | DbType::CIRCLE
         | DbType::INT4RANGE
@@ -18770,6 +18771,10 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
             None => return None,
         },
         DbType::PATH => match crate::core::pg_types::format_path(bytes) {
+            Some(s) => s,
+            None => return None,
+        },
+        DbType::VECTOR => match crate::core::vector::format_stored(bytes) {
             Some(s) => s,
             None => return None,
         },

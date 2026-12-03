@@ -1625,6 +1625,13 @@ impl TableIndexes {
     /// began or ended since the caller read it. Returns whether it did.
     pub fn set_ready_at(&self, _proof: Proof<'_>, epoch: u64) -> bool {
         crate::core::index_store::census::mutation(_proof, self as *const Self as usize, "TableIndexes::set_ready_at");
+        // Before the indexes are published: a vector graph restored from
+        // its file drops what no row confirmed, so no query walks it.
+        if self.epoch() == epoch {
+            for g in &self.gin {
+                g.build_finished(_proof);
+            }
+        }
         self.state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |s| (s >> 1 == epoch).then_some(s | 1))
             .is_ok()
@@ -2471,9 +2478,9 @@ pub fn for_schema_in(schema: &crate::core::row::schema::TableSchema, placement: 
             continue;
         }
         if decl.method.is_ann() {
-            // One live array column.
+            // One live vector column (or an array of numbers).
             let column = match decl.columns.as_slice() {
-                [wo] => live(*wo).filter(|f| f.db_type == DbType::ARRAY).map(|f| f.write_order as u32),
+                [wo] => live(*wo).filter(|f| matches!(f.db_type, DbType::VECTOR | DbType::ARRAY)).map(|f| f.write_order as u32),
                 _ => None,
             };
             match column {
@@ -2482,7 +2489,7 @@ pub fn for_schema_in(schema: &crate::core::row::schema::TableSchema, placement: 
                     gin::TextSource { simple: false, columns: vec![column], trigram: false, ann: true },
                     placement,
                 ))),
-                None => log::warn!("vector index {} on {} no longer names a real[] column; not built", decl.name, schema.name),
+                None => log::warn!("vector index {} on {} no longer names a vector column; not built", decl.name, schema.name),
             }
             continue;
         }
@@ -2606,9 +2613,9 @@ pub fn choose_method(requested: Option<Method>, types: &[DbType]) -> Result<Meth
             Ok(m)
         }
         Some(m @ Method::Ann { .. }) => match types {
-            [DbType::ARRAY] => Ok(m),
-            [t] => Err(format!("a vector index is not supported on a {t:?} column: it covers one vector (real[]) column")),
-            _ => Err("a vector index is not supported over several columns: it covers one vector (real[]) column".to_string()),
+            [DbType::VECTOR | DbType::ARRAY] => Ok(m),
+            [t] => Err(format!("a vector index is not supported on a {t:?} column: it covers one vector column")),
+            _ => Err("a vector index is not supported over several columns: it covers one vector column".to_string()),
         },
         Some(Method::GinTrgm) => match types {
             [DbType::STRING] => Ok(Method::GinTrgm),

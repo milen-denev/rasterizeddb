@@ -160,6 +160,9 @@ const BUILTIN_TYPES: &[BuiltinType] = &[
     BuiltinType(600, "point", 16, 'b', 'G', 1017, 0),
     BuiltinType(601, "lseg", 32, 'b', 'G', 1018, 0),
     BuiltinType(602, "path", -1, 'b', 'G', 1019, 0),
+    // pgvector's type, at the fixed OID `core::vector::VECTOR_OID`: clients
+    // find it here by name.
+    BuiltinType(8490, "vector", -1, 'b', 'U', 0, 0),
     BuiltinType(603, "box", 32, 'b', 'G', 1020, 0),
     BuiltinType(604, "polygon", -1, 'b', 'G', 1027, 0),
     BuiltinType(628, "line", 24, 'b', 'G', 629, 0),

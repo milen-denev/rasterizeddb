@@ -247,6 +247,13 @@ struct Args {
     #[arg(long = "replication-slot-memory-mb", value_name = "MB", default_value_t = 256)]
     replication_slot_memory_mb: usize,
 
+    /// `off` builds every vector index's graph from the rows at each open.
+    /// `on` (the default) saves its shape beside the table
+    /// (`<table>.<index>.hnsw`) and reads it back, confirming each node
+    /// against its row.
+    #[arg(long = "vector-index-cache", value_name = "on|off", default_value = "on")]
+    vector_index_cache: String,
+
     /// Seconds between two looks at every table and open partition (default: 60)
     #[arg(long = "auto-compact-interval-secs", value_name = "SECS")]
     auto_compact_interval_secs: Option<u64>,
@@ -2425,6 +2432,15 @@ fn main() -> std::io::Result<()> {
 
         #[cfg(feature = "logical_replication")]
         rasterizeddb_core::core::cdc::set_slot_budget(args.replication_slot_memory_mb.saturating_mul(1 << 20));
+
+        match args.vector_index_cache.trim().to_ascii_lowercase().as_str() {
+            "on" => {}
+            "off" => rasterizeddb_core::core::vector::set_graph_cache(false),
+            other => {
+                eprintln!("--vector-index-cache takes on or off, not {other:?}");
+                std::process::exit(2);
+            }
+        }
 
         match args.serializable.to_ascii_lowercase().as_str() {
             "ssi" => {}

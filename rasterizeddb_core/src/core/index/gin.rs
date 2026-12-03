@@ -129,6 +129,14 @@ pub struct GinIndex {
     /// answers from. Its lists stay empty; the presence bits and the
     /// unkeyed slots are kept as for any index.
     graph: Option<crate::core::vector_graph::Graph>,
+    /// Where the graph's shape is saved (`Placement::graph_file`); `None`
+    /// for a table with no directory of its own, or with the cache off.
+    graph_file: Option<std::path::PathBuf>,
+    /// Whether the build that reads every row has finished since the last
+    /// clear: before it has, the graph is not saved.
+    graph_built: std::sync::atomic::AtomicBool,
+    /// A save is being written.
+    graph_saving: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What a lookup is asked.
@@ -201,6 +209,43 @@ impl TextSource {
 }
 
 impl GinIndex {
+    /// The build that read every row is done (`TableIndexes::set_ready_at`,
+    /// before the indexes are published): a restored graph drops the nodes
+    /// no row confirmed, and a graph that is not what its file holds is
+    /// saved.
+    pub fn build_finished(&self, proof: Proof<'_>) {
+        crate::core::index_store::census::mutation(proof, self as *const Self as usize, "GinIndex::build_finished");
+        let Some(graph) = &self.graph else { return };
+        let differs = graph.build_finished();
+        self.graph_built.store(true, Ordering::Release);
+        if differs {
+            self.save_graph();
+        }
+    }
+
+    /// Writes the graph's shape beside the table, on a thread of its own:
+    /// a file to a temporary name, renamed over the last. Not synced: a
+    /// file a crash cut short fails its checksum and the graph is built.
+    fn save_graph(&self) {
+        let (Some(graph), Some(path)) = (&self.graph, &self.graph_file) else { return };
+        if self.graph_saving.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let bytes = graph.saved();
+        let (path, saving, name) = (path.clone(), self.graph_saving.clone(), self.decl.name.clone());
+        let write = move || {
+            let tmp = path.with_extension("hnsw.tmp");
+            if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &path)) {
+                log::warn!("index {name}: saving its graph to {}: {e}", path.display());
+                let _ = std::fs::remove_file(&tmp);
+            }
+            saving.store(false, Ordering::Release);
+        };
+        if std::thread::Builder::new().name("rdb-hnsw-save".to_string()).spawn(write).is_err() {
+            self.graph_saving.store(false, Ordering::Release);
+        }
+    }
+
     /// The distance an approximate vector index is built for.
     pub fn metric(&self) -> Option<crate::core::vector_graph::AnnMetric> {
         self.graph.as_ref().map(|g| g.metric())
@@ -222,7 +267,22 @@ impl GinIndex {
             .filter(|_| !source.ann && super::paged::residency() != super::paged::Residency::Memory)
             .map(|p| (p, super::paged::Budgets::current()));
         let column = source.columns.first().copied().unwrap_or(0);
-        Self::build(decl, column, GinOpclass::Ops, Some(source), budgets)
+        let graph_file = placement.filter(|_| source.ann && crate::core::vector::graph_cache()).map(|p| p.graph_file(&decl.name));
+        let mut index = Self::build(decl, column, GinOpclass::Ops, Some(source), budgets);
+        if let (Some(path), Some(graph)) = (graph_file, index.graph.as_mut()) {
+            // What an earlier run saved of this graph: its nodes wait for
+            // the build that reads every row to confirm them.
+            match std::fs::read(&path) {
+                Ok(bytes) => match crate::core::vector_graph::Graph::restore(graph.metric(), &bytes) {
+                    Some(restored) => *graph = restored,
+                    None => log::warn!("index {}: {} is not a saved graph of it; building it", index.decl.name, path.display()),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => log::warn!("index {}: reading {}: {e}; building it", index.decl.name, path.display()),
+            }
+            index.graph_file = Some(path);
+        }
+        index
     }
 
     /// [`Self::new`], paged under `placement` when the residency is `hybrid`
@@ -274,6 +334,9 @@ impl GinIndex {
         });
         GinIndex {
             graph,
+            graph_file: None,
+            graph_built: std::sync::atomic::AtomicBool::new(false),
+            graph_saving: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             decl,
             column,
             opclass,
@@ -299,6 +362,9 @@ impl GinIndex {
             opclass,
             text,
             graph: _,
+            graph_file: _,
+            graph_built: _,
+            graph_saving: _,
             shards: _,
             paged: _,
             present: _,
@@ -381,8 +447,19 @@ impl GinIndex {
                 // is NULL). One that cannot be read, or that the graph
                 // cannot place, is a candidate of every search.
                 let placed = match source.columns.first().and_then(|c| get(*c)) {
-                    Some(raw) if !raw.is_empty() => match (crate::core::vector::parse_array(raw), &self.graph) {
-                        (Some(v), Some(graph)) => graph.insert(slot, &v),
+                    Some(raw) if !raw.is_empty() => match (crate::core::vector::stored_floats(raw), &self.graph) {
+                        (Some(v), Some(graph)) => {
+                            let placed = graph.insert(slot, &v);
+                            // Saved again once a fifth of it is new, and
+                            // not while the build that opens it runs.
+                            if self.graph_file.is_some()
+                                && self.graph_built.load(Ordering::Acquire)
+                                && graph.unsaved() > (graph.len() as u64 / 5).max(10_000)
+                            {
+                                self.save_graph();
+                            }
+                            placed
+                        }
                         _ => false,
                     },
                     _ => true,
@@ -535,6 +612,7 @@ impl GinIndex {
         }
         if let Some(graph) = &self.graph {
             graph.clear();
+            self.graph_built.store(false, Ordering::Release);
         }
         if let Some(store) = &self.paged {
             store.clear();

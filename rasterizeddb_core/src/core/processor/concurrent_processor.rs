@@ -3855,6 +3855,7 @@ pub(crate) fn compare_bytes_as_type(
         | DbType::LSEG
         | DbType::BOX
         | DbType::PATH
+        | DbType::VECTOR
         | DbType::POLYGON
         | DbType::CIRCLE => a.cmp(b),
         // A range orders by its lower bound then its upper, which is what

@@ -274,6 +274,51 @@ fn l2(a: &[f32], b: &[f32]) -> f64 {
     a.iter().zip(b).map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2)).sum::<f64>().sqrt()
 }
 
+/// `vector` is a type of its own: stored packed, printed as pgvector prints
+/// it, compared, cast, updated, and kept across a rollback.
+#[cfg(feature = "vector")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vector_column_stores_and_prints_as_pgvector_does() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE v (id INT PRIMARY KEY, e vector(3), free vector)").await;
+    ok(&db, &mut s, "INSERT INTO v (id, e, free) VALUES (1, '[1, 2.5,-3]', '[7]'), (2, '{0.1,0,16777216}', NULL)").await;
+    assert_eq!(column(&ok(&db, &mut s, "SELECT e FROM v ORDER BY id").await), ["[1,2.5,-3]", "[0.1,0,16777216]"]);
+    assert_eq!(one(&db, &mut s, "SELECT free FROM v WHERE id = 1").await, "[7]");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM v WHERE free IS NULL").await, "1");
+    // Equality is of the numbers, however they were written.
+    assert_eq!(one(&db, &mut s, "SELECT id FROM v WHERE e = '[1.0,2.50,-3]'").await, "1");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM v WHERE e <> '[1,2.5,-3]'").await, "1");
+    // Casts, and the functions over them.
+    assert_eq!(one(&db, &mut s, "SELECT '[3,4]'::vector").await, "[3,4]");
+    assert_eq!(one(&db, &mut s, "SELECT vector_norm('[3,4]'::vector)").await, "5");
+    assert_eq!(one(&db, &mut s, "SELECT vector_dims(e) FROM v WHERE id = 2").await, "3");
+    assert_eq!(one(&db, &mut s, "SELECT e::text FROM v WHERE id = 1").await, "[1,2.5,-3]");
+    assert_eq!(one(&db, &mut s, "SELECT l2_distance(e, '[1,2.5,0]') FROM v WHERE id = 1").await, "3");
+    // What is not a vector is refused, and the width is held.
+    q(&db, &mut s, "INSERT INTO v (id, e) VALUES (3, '[1,x,3]')").await.expect_err("not a number");
+    q(&db, &mut s, "INSERT INTO v (id, e) VALUES (3, '[]')").await.expect_err("no dimensions");
+    q(&db, &mut s, "INSERT INTO v (id, e) VALUES (3, '[1,2]')").await.expect_err("two dimensions in vector(3)");
+    q(&db, &mut s, "UPDATE v SET e = '[1,2,3,4]' WHERE id = 1").await.expect_err("four dimensions in vector(3)");
+    // Updates, and a rollback.
+    ok(&db, &mut s, "UPDATE v SET e = '[9,8,7]' WHERE id = 2").await;
+    assert_eq!(one(&db, &mut s, "SELECT e FROM v WHERE id = 2").await, "[9,8,7]");
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "UPDATE v SET e = '[0,0,1]' WHERE id = 2").await;
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(one(&db, &mut s, "SELECT e FROM v WHERE id = 2").await, "[9,8,7]");
+    // Described as `vector`, and found by name as a client library looks.
+    assert_eq!(one(&db, &mut s, "SELECT oid FROM pg_type WHERE typname = 'vector'").await, "8490");
+    assert_eq!(
+        one(&db, &mut s, "SELECT udt_name FROM information_schema.columns WHERE table_name = 'v' AND column_name = 'e'").await,
+        "vector"
+    );
+    // Through a subquery and a CTE the value is still a vector.
+    assert_eq!(one(&db, &mut s, "SELECT x.e FROM (SELECT e FROM v WHERE id = 1) x").await, "[1,2.5,-3]");
+    assert_eq!(one(&db, &mut s, "WITH c AS (SELECT id, e FROM v) SELECT e FROM c WHERE id = 2").await, "[9,8,7]");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM (SELECT DISTINCT e FROM v) d").await, "2");
+}
+
 #[cfg(feature = "vector")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vectors_order_by_distance_with_and_without_an_index() {
@@ -326,6 +371,12 @@ async fn vectors_order_by_distance_with_and_without_an_index() {
             assert!(std::time::Instant::now() < deadline, "the index build never finished");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+        // And is there to be asked: a declared index that was not built
+        // would leave every answer below exact, and this test passing.
+        assert!(t.indexes().unwrap().is_some_and(|ix| ix.gin().len() == 1 && ix.gin()[0].metric().is_some()), "the graph was not built");
+        let before = crate::core::index::GIN_LOOKUPS.load(std::sync::atomic::Ordering::Relaxed);
+        ok(&db, &mut s, probe).await;
+        assert!(crate::core::index::GIN_LOOKUPS.load(std::sync::atomic::Ordering::Relaxed) > before, "the index was not asked");
     }
     // A few hundred rows and over a hundred candidates: the graph's answer
     // is the exact one.

@@ -186,6 +186,19 @@ struct Inner {
     top: usize,
     rng: u64,
     live: usize,
+    /// A node a saved graph named whose row has not been read yet, or
+    /// never was: it has no vector, so no walk steps on it.
+    absent: Vec<bool>,
+    absent_n: usize,
+    /// Each node's vector, hashed: what a saved node is confirmed by.
+    hashes: Vec<u64>,
+    /// Where a walk starts while the entry itself is still absent.
+    alt_entry: Option<u32>,
+    /// A restored graph whose rows are still being read. A row it does not
+    /// know waits in `deferred` until they all have been: linked now, it
+    /// would be tied to the few nodes confirmed so far.
+    seeding: bool,
+    deferred: HashMap<u64, Vec<f32>>,
 }
 
 impl Inner {
@@ -204,7 +217,31 @@ impl Inner {
             top: 0,
             rng: 0x9E37_79B9_7F4A_7C15,
             live: 0,
+            absent: Vec::new(),
+            absent_n: 0,
+            hashes: Vec::new(),
+            alt_entry: None,
+            seeding: false,
+            deferred: HashMap::new(),
         }
+    }
+
+    /// Where a walk starts, and that node's top layer: the entry, or while
+    /// a restored graph still waits for its entry's row, a node that is
+    /// there.
+    fn start(&self) -> Option<(u32, usize)> {
+        match self.entry {
+            Some(e) if !self.absent[e as usize] => Some((e, self.top)),
+            None => None,
+            Some(_) => match self.alt_entry {
+                Some(a) if !self.absent[a as usize] => Some((a, self.level[a as usize] as usize)),
+                _ => self.highest_present().map(|n| (n, self.level[n as usize] as usize)),
+            },
+        }
+    }
+
+    fn highest_present(&self) -> Option<u32> {
+        (0..self.slots.len() as u32).filter(|&n| !self.absent[n as usize]).max_by_key(|&n| self.level[n as usize])
     }
 
     fn vector(&self, node: u32) -> &[f32] {
@@ -277,7 +314,7 @@ fn search_layer(inner: &Inner, metric: AnnMetric, q: &[f32], entries: &[(Dist, u
             break;
         }
         for &next in inner.links(n, layer) {
-            if mark(seen, next) {
+            if mark(seen, next) || inner.absent[next as usize] {
                 continue;
             }
             let dn = Dist(distance(metric, q, inner.vector(next)));
@@ -321,11 +358,225 @@ fn select(inner: &Inner, metric: AnnMetric, candidates: &[(Dist, u32)], m: usize
 pub struct Graph {
     metric: AnnMetric,
     inner: RwLock<Inner>,
+    /// Nodes added or removed since the graph was last saved or restored.
+    unsaved: std::sync::atomic::AtomicU64,
 }
+
+/// A vector's hash: what a saved node's row is recognised by.
+fn hash_of(v: &[f32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for x in v {
+        h = (h ^ u64::from(x.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
+        h ^= h >> 29;
+    }
+    h
+}
+
+const SAVED_MAGIC: &[u8; 8] = b"RDBHNSW1";
 
 impl Graph {
     pub fn new(metric: AnnMetric) -> Graph {
-        Graph { metric, inner: RwLock::new(Inner::new()) }
+        Graph { metric, inner: RwLock::new(Inner::new()), unsaved: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    /// Nodes added or removed since the last [`Self::saved`] or
+    /// [`Self::restore`].
+    pub fn unsaved(&self) -> u64 {
+        self.unsaved.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The graph's shape, without its vectors: every node's slot, the hash
+    /// of its vector, and its links. What [`Self::restore`] reads.
+    ///
+    /// ```text
+    /// "RDBHNSW1"  metric u8  dims u32  n u32  entry u32 (or u32::MAX)  rng u64
+    /// n nodes:    slot u64  hash u64  level u8
+    ///             per layer 0..=level:  count u8  node ids u32 * count
+    /// crc32 u32   of everything before it
+    /// ```
+    /// Little-endian. Tombstones and absent nodes are left out, and the
+    /// links to them.
+    pub fn saved(&self) -> Vec<u8> {
+        let inner = self.inner.read();
+        self.unsaved.store(0, std::sync::atomic::Ordering::Relaxed);
+        let n = inner.slots.len();
+        let mut renumbered = vec![u32::MAX; n];
+        let mut kept = 0u32;
+        for id in 0..n {
+            if !inner.absent[id] && !inner.dead[id] {
+                renumbered[id] = kept;
+                kept += 1;
+            }
+        }
+        let mut out = Vec::with_capacity(32 + kept as usize * 160);
+        out.extend_from_slice(SAVED_MAGIC);
+        out.push(self.metric as u8);
+        out.extend_from_slice(&(inner.dims as u32).to_le_bytes());
+        out.extend_from_slice(&kept.to_le_bytes());
+        // The entry, or when it is a tombstone the highest node kept.
+        let entry = inner
+            .entry
+            .map(|e| renumbered[e as usize])
+            .filter(|e| *e != u32::MAX)
+            .or_else(|| (0..n).filter(|&id| renumbered[id] != u32::MAX).max_by_key(|&id| inner.level[id]).map(|id| renumbered[id]))
+            .unwrap_or(u32::MAX);
+        out.extend_from_slice(&entry.to_le_bytes());
+        out.extend_from_slice(&inner.rng.to_le_bytes());
+        for id in 0..n {
+            if renumbered[id] == u32::MAX {
+                continue;
+            }
+            out.extend_from_slice(&inner.slots[id].to_le_bytes());
+            out.extend_from_slice(&inner.hashes[id].to_le_bytes());
+            let level = inner.level[id];
+            out.push(level);
+            for layer in 0..=level as usize {
+                let links = inner.links(id as u32, layer);
+                let at = out.len();
+                out.push(0);
+                let mut count = 0u8;
+                for &l in links {
+                    let to = renumbered[l as usize];
+                    if to != u32::MAX {
+                        out.extend_from_slice(&to.to_le_bytes());
+                        count += 1;
+                    }
+                }
+                out[at] = count;
+            }
+        }
+        let crc = crc32fast::hash(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// A graph from what [`Self::saved`] wrote, every node of it absent
+    /// until [`Self::insert`] is given its row's vector and the hash
+    /// agrees. `None` for bytes that are not a whole saved graph of this
+    /// metric.
+    pub fn restore(metric: AnnMetric, bytes: &[u8]) -> Option<Graph> {
+        let (body, crc) = bytes.split_at_checked(bytes.len().checked_sub(4)?)?;
+        if crc32fast::hash(body) != u32::from_le_bytes(crc.try_into().ok()?) {
+            return None;
+        }
+        let mut at = 0usize;
+        let mut take = |len: usize| -> Option<&[u8]> {
+            let part = body.get(at..at.checked_add(len)?)?;
+            at += len;
+            Some(part)
+        };
+        if take(8)? != SAVED_MAGIC || take(1)?[0] != metric as u8 {
+            return None;
+        }
+        let dims = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        let n = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        let entry = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        let rng = u64::from_le_bytes(take(8)?.try_into().ok()?);
+        // Each node is at least 18 bytes: no count the bytes cannot hold.
+        if n == 0 || dims == 0 || dims > 16_000 || n > body.len() / 18 || entry as usize >= n {
+            return None;
+        }
+        let mut inner = Inner::new();
+        inner.dims = dims;
+        inner.rng = rng;
+        inner.vectors = vec![0f32; n.checked_mul(dims)?];
+        inner.base = vec![0u32; n.checked_mul(M0)?];
+        inner.base_len = vec![0u8; n];
+        inner.dead = vec![false; n];
+        inner.absent = vec![true; n];
+        inner.absent_n = n;
+        for id in 0..n as u32 {
+            let slot = u64::from_le_bytes(take(8)?.try_into().ok()?);
+            let hash = u64::from_le_bytes(take(8)?.try_into().ok()?);
+            let level = take(1)?[0];
+            if level as usize > MAX_LEVEL || inner.by_slot.insert(slot, id).is_some() {
+                return None;
+            }
+            inner.slots.push(slot);
+            inner.hashes.push(hash);
+            inner.level.push(level);
+            let mut upper = Vec::with_capacity(level as usize);
+            for layer in 0..=level as usize {
+                let count = take(1)?[0] as usize;
+                if count > if layer == 0 { M0 } else { M } {
+                    return None;
+                }
+                let mut links = Vec::with_capacity(count);
+                for raw in take(count * 4)?.chunks_exact(4) {
+                    let to = u32::from_le_bytes(raw.try_into().ok()?);
+                    if to as usize >= n || to == id {
+                        return None;
+                    }
+                    links.push(to);
+                }
+                if layer == 0 {
+                    let base = id as usize * M0;
+                    inner.base[base..base + count].copy_from_slice(&links);
+                    inner.base_len[id as usize] = count as u8;
+                } else {
+                    upper.push(links);
+                }
+            }
+            if level > 0 {
+                inner.upper.insert(id, upper);
+            }
+        }
+        if at != body.len() {
+            return None;
+        }
+        inner.entry = Some(entry);
+        inner.top = inner.level[entry as usize] as usize;
+        inner.seeding = true;
+        Some(Graph { metric, inner: RwLock::new(inner), unsaved: std::sync::atomic::AtomicU64::new(0) })
+    }
+
+    /// The end of the build that read every row: a restored node no row
+    /// confirmed is a row that is gone, and is dropped. Returns whether the
+    /// graph differs from what it was restored from (or was not restored).
+    ///
+    /// With a fifth of a restored graph gone its links are too thin to
+    /// trust, and it is built again from the vectors it has.
+    pub fn build_finished(&self) -> bool {
+        let mut guard = self.inner.write();
+        let inner = &mut *guard;
+        let nodes = inner.slots.len();
+        let mut lost = 0usize;
+        for id in 0..nodes {
+            if inner.absent[id] && !inner.dead[id] {
+                inner.dead[id] = true;
+                if inner.by_slot.get(&inner.slots[id]) == Some(&(id as u32)) {
+                    inner.by_slot.remove(&inner.slots[id]);
+                }
+                lost += 1;
+            }
+        }
+        if inner.entry.is_some_and(|e| inner.absent[e as usize]) {
+            inner.entry = inner.highest_present();
+            inner.top = inner.entry.map_or(0, |e| inner.level[e as usize] as usize);
+        }
+        inner.alt_entry = None;
+        inner.seeding = false;
+        let mut rows: Vec<(u64, Vec<f32>)> = Vec::new();
+        if lost > 0 && lost * 5 > nodes {
+            let dims = inner.dims;
+            rows.extend(
+                (0..nodes)
+                    .filter(|&id| !inner.absent[id] && !inner.dead[id])
+                    .map(|id| (inner.slots[id], inner.vectors[id * dims..(id + 1) * dims].to_vec())),
+            );
+            let deferred = std::mem::take(&mut inner.deferred);
+            *inner = Inner::new();
+            rows.extend(deferred);
+        } else {
+            rows.extend(std::mem::take(&mut inner.deferred));
+        }
+        drop(guard);
+        // The rows the file did not know, now that every node it did know
+        // is in place to link them to.
+        for (slot, v) in rows {
+            self.insert(slot, &v);
+        }
+        lost > 0 || self.unsaved() > 0
     }
 
     pub fn metric(&self) -> AnnMetric {
@@ -372,7 +623,31 @@ impl Graph {
         if q.len() != inner.dims || inner.slots.len() >= u32::MAX as usize - 1 {
             return false;
         }
-        if inner.by_slot.contains_key(&slot) {
+        if let Some(&known) = inner.by_slot.get(&slot) {
+            let at = known as usize;
+            if !inner.absent[at] {
+                return true;
+            }
+            // A restored node, and its row: the same vector confirms it,
+            // links and all.
+            if inner.hashes[at] == hash_of(&q) {
+                let dims = inner.dims;
+                inner.vectors[at * dims..(at + 1) * dims].copy_from_slice(&q);
+                inner.absent[at] = false;
+                inner.absent_n -= 1;
+                inner.live += 1;
+                if inner.alt_entry.is_none_or(|a| inner.level[a as usize] < inner.level[at]) {
+                    inner.alt_entry = Some(known);
+                }
+                return true;
+            }
+            // Another vector at that slot: the saved node is not this row.
+            inner.dead[at] = true;
+            inner.by_slot.remove(&slot);
+        }
+        self.unsaved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if inner.seeding {
+            inner.deferred.insert(slot, q);
             return true;
         }
         let id = inner.slots.len() as u32;
@@ -380,6 +655,8 @@ impl Graph {
         inner.vectors.extend_from_slice(&q);
         inner.slots.push(slot);
         inner.dead.push(false);
+        inner.absent.push(false);
+        inner.hashes.push(hash_of(&q));
         inner.level.push(level as u8);
         let grown = inner.base.len() + M0;
         inner.base.resize(grown, 0);
@@ -389,12 +666,17 @@ impl Graph {
         }
         inner.by_slot.insert(slot, id);
         inner.live += 1;
-        let Some(entry) = inner.entry else {
-            inner.entry = Some(id);
-            inner.top = level;
+        let Some((entry, top)) = inner.start() else {
+            // The first node there is. A restored graph still waiting for
+            // every row keeps its own entry until the build ends.
+            if inner.entry.is_none() {
+                inner.entry = Some(id);
+                inner.top = level;
+            } else {
+                inner.alt_entry = Some(id);
+            }
             return true;
         };
-        let top = inner.top;
         let mut seen = vec![0u64; inner.slots.len() / 64 + 1];
         let mut nearest = vec![(Dist(distance(metric, &q, inner.vector(entry))), entry)];
         // Down to the node's own top layer, one step at a time.
@@ -417,6 +699,8 @@ impl Graph {
                 }
                 theirs.push(id);
                 if theirs.len() > most {
+                    // A link to a node not there yet is the first to go.
+                    theirs.retain(|&t| !inner.absent[t as usize]);
                     let mut ranked: Vec<(Dist, u32)> =
                         theirs.iter().map(|&t| (Dist(distance(metric, inner.vector(n), inner.vector(t))), t)).collect();
                     ranked.sort_unstable();
@@ -426,7 +710,7 @@ impl Graph {
             }
             nearest = found;
         }
-        if level > top {
+        if level > inner.top {
             inner.entry = Some(id);
             inner.top = level;
         }
@@ -436,10 +720,13 @@ impl Graph {
     /// Tombstones the row at `slot`.
     pub fn remove(&self, slot: u64) {
         let mut inner = self.inner.write();
+        inner.deferred.remove(&slot);
         if let Some(id) = inner.by_slot.remove(&slot)
             && !std::mem::replace(&mut inner.dead[id as usize], true)
+            && !inner.absent[id as usize]
         {
             inner.live -= 1;
+            self.unsaved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -450,17 +737,18 @@ impl Graph {
     pub fn search(&self, query: &[f32], ef: usize) -> Option<Vec<u64>> {
         let q = self.prepared(query)?;
         let inner = self.inner.read();
-        let Some(entry) = inner.entry else { return Some(Vec::new()) };
+        let Some((entry, top)) = inner.start() else { return Some(Vec::new()) };
         if q.len() != inner.dims {
             return None;
         }
         // Tombstones take places in the search: ask for that many more.
         let nodes = inner.slots.len();
-        let ef = ef.max(1).saturating_mul(nodes).div_ceil(inner.live.max(1));
-        let ef = ef.clamp(1, nodes);
+        let walked = nodes - inner.absent_n;
+        let ef = ef.max(1).saturating_mul(walked).div_ceil(inner.live.max(1));
+        let ef = ef.clamp(1, walked.max(1));
         let mut seen = vec![0u64; nodes / 64 + 1];
         let mut nearest = vec![(Dist(distance(self.metric, &q, inner.vector(entry))), entry)];
-        for layer in (1..=inner.top).rev() {
+        for layer in (1..=top).rev() {
             seen.iter_mut().for_each(|w| *w = 0);
             nearest = search_layer(&inner, self.metric, &q, &nearest, 1, layer, &mut seen);
         }
@@ -521,6 +809,98 @@ mod tests {
             }
             let recall = hits as f64 / asked as f64;
             assert!(recall >= 0.95, "{metric:?}: recall {recall}");
+        }
+    }
+
+    /// A graph saved and restored answers as it did once its rows are read
+    /// again; rows that changed or went are not in it, and new ones are.
+    #[test]
+    fn a_saved_graph_is_confirmed_row_by_row() {
+        for metric in [AnnMetric::L2, AnnMetric::Cosine] {
+            let mut rng = Rng(99);
+            let data: Vec<Vec<f32>> = (0..3000).map(|_| rng.vector(16)).collect();
+            let graph = Graph::new(metric);
+            for (i, v) in data.iter().enumerate() {
+                assert!(graph.insert(i as u64, v));
+            }
+            graph.remove(5);
+            assert!(graph.unsaved() > 0);
+            let bytes = graph.saved();
+            assert_eq!(graph.unsaved(), 0);
+            let probes: Vec<Vec<f32>> = (0..30).map(|_| rng.vector(16)).collect();
+            let before: Vec<Vec<u64>> = probes.iter().map(|q| graph.search(q, 50).unwrap()).collect();
+
+            // Damage of any kind is refused, and another metric's file.
+            assert!(Graph::restore(metric, &bytes[..bytes.len() - 1]).is_none());
+            let mut flipped = bytes.clone();
+            flipped[bytes.len() / 2] ^= 1;
+            assert!(Graph::restore(metric, &flipped).is_none());
+            assert!(Graph::restore(AnnMetric::L1, &bytes).is_none());
+
+            // Every row read again: the same graph, with no insert paid.
+            let again = Graph::restore(metric, &bytes).unwrap();
+            assert_eq!(again.len(), 0);
+            assert!(again.search(&probes[0], 10).unwrap().is_empty());
+            for (i, v) in data.iter().enumerate().filter(|(i, _)| *i != 5) {
+                assert!(again.insert(i as u64, v));
+            }
+            assert_eq!((again.len(), again.unsaved()), (2999, 0));
+            assert!(!again.build_finished(), "nothing differs from the file");
+            // The same answers, but for what only the dropped tombstone led to.
+            let same: usize =
+                probes.iter().zip(&before).map(|(q, want)| again.search(q, 50).unwrap().iter().take(10).filter(|s| want[..10].contains(s)).count()).sum();
+            assert!(same >= 290, "{metric:?}: {same} of 300");
+
+            // Slot 7 holds another vector, slots 100..200 are gone, and
+            // 5000 is new: the answers are of the rows as they are now.
+            let changed = Graph::restore(metric, &bytes).unwrap();
+            let other = rng.vector(16);
+            let fresh = rng.vector(16);
+            for (i, v) in data.iter().enumerate().filter(|(i, _)| *i != 5 && !(100..200).contains(i)) {
+                assert!(changed.insert(i as u64, if i == 7 { &other } else { v }));
+            }
+            assert!(changed.insert(5000, &fresh));
+            assert!(changed.build_finished(), "it differs from the file");
+            assert_eq!(changed.len(), 2900);
+            assert_eq!(changed.search(&other, 20).unwrap()[0], 7);
+            assert_eq!(changed.search(&fresh, 20).unwrap()[0], 5000);
+            let now: Vec<Vec<f32>> = data.iter().enumerate().map(|(i, v)| if i == 7 { other.clone() } else { v.clone() }).collect();
+            let (mut hits, mut asked) = (0usize, 0usize);
+            for q in &probes {
+                let got = changed.search(q, 100).unwrap();
+                assert!(got.iter().all(|s| *s != 5 && !(100..200).contains(s)), "{got:?}");
+                let truth: Vec<u64> = {
+                    let mut ranked: Vec<(Dist, u64)> = now
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != 5 && !(100..200).contains(i))
+                        .map(|(i, v)| {
+                            let d = match metric {
+                                AnnMetric::Cosine => 1.0 - dot(v, q) / (dot(v, v).sqrt() * dot(q, q).sqrt()),
+                                m => distance(m, v, q),
+                            };
+                            (Dist(d), i as u64)
+                        })
+                        .collect();
+                    ranked.sort_unstable();
+                    ranked.into_iter().take(10).map(|(_, i)| i).collect()
+                };
+                hits += truth.iter().filter(|t| got.contains(t)).count();
+                asked += truth.len();
+            }
+            assert!(hits as f64 / asked as f64 >= 0.95, "{metric:?}: recall {}", hits as f64 / asked as f64);
+
+            // Most of it gone: rebuilt from what is left.
+            let thin = Graph::restore(metric, &bytes).unwrap();
+            for (i, v) in data.iter().enumerate().take(1000) {
+                thin.insert(i as u64, v);
+            }
+            assert!(thin.build_finished());
+            // Row 5 was a tombstone in the file: it is a row again here.
+            assert_eq!(thin.len(), 1000);
+            let got = thin.search(&data[3], 20).unwrap();
+            assert_eq!(got[0], 3);
+            assert!(got.iter().all(|s| *s < 1000));
         }
     }
 

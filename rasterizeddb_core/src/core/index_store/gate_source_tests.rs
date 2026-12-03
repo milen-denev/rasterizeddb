@@ -123,9 +123,11 @@ const CONSTRUCTORS: [(&str, &str); 17] = [
 
 /// Fns that change nothing: lookups, planning, sizes, keys, readiness and
 /// epochs read, and the read-only view.
-const READ_ONLY: [(&str, &str); 85] = [
+const READ_ONLY: [(&str, &str); 86] = [
     ("GinIndex", "is_paged"),
     ("GinIndex", "metric"),
+    // Writes a vector graph's shape to its file; changes nothing the index holds.
+    ("GinIndex", "save_graph"),
     ("GinIndex", "list"),
     ("GinIndex", "list_len"),
     ("LiveIndex", "method"),

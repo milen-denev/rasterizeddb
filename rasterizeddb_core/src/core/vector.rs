@@ -1,8 +1,10 @@
-//! Vector search: pgvector's SQL surface over `real[]` columns.
+//! Vector search: pgvector's SQL surface.
 //!
-//! - A `vector(n)` column is a `real[]` column with a check on its length
-//!   (`rql::vector_sql` rewrites the type, the casts and the operators
-//!   `<->`, `<=>`, `<#>` and `<+>` before anything parses the statement).
+//! - `vector` is a column type of its own (`DbType::VECTOR`), stored as
+//!   pgvector's binary form: four bytes an element. A `vector(n)` column
+//!   carries a check on its length (`rql::vector_sql` writes the check and
+//!   rewrites the operators `<->`, `<=>`, `<#>` and `<+>` before anything
+//!   parses the statement). A `real[]` is read as a vector too.
 //! - The distances are functions (`rql::pg_functions`: `l2_distance`,
 //!   `cosine_distance`, `inner_product`, …) over the values read here.
 //! - `ORDER BY embedding <-> '[…]' LIMIT k` is exact by default: every row's
@@ -17,6 +19,24 @@
 //! graph for candidates and the engine orders them exactly.
 
 
+/// The type OID `vector` is described with. pgvector's is whatever its
+/// `CREATE EXTENSION` was handed, so clients look it up by name
+/// (`pg_type`); this one is fixed, in a range PostgreSQL leaves unused.
+pub const VECTOR_OID: u32 = 8490;
+
+/// Whether a vector index saves its graph's shape beside the table and
+/// reads it back at the next open (`--vector-index-cache`, on by default).
+/// Off, every open builds the graph from the rows.
+static GRAPH_CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_graph_cache(on: bool) {
+    GRAPH_CACHE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn graph_cache() -> bool {
+    GRAPH_CACHE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The most dimensions a vector may have, as pgvector's type.
 pub const MAX_DIMS: usize = 16_000;
 
@@ -28,7 +48,7 @@ pub const ANN_DERIVE_VERSION: u32 = 2;
 /// statement has a `WHERE` of its own, which drops candidates after the
 /// index chose them, so more are asked for.
 pub fn candidates_for(k: usize, filtered: bool) -> usize {
-    if filtered { k.saturating_mul(64).clamp(2_000, 20_000) } else { k.saturating_mul(8).clamp(128, 10_000) }
+    if filtered { k.saturating_mul(64).clamp(2_000, 20_000) } else { k.saturating_mul(4).clamp(64, 10_000) }
 }
 
 fn parse_f32(text: &[u8]) -> Option<f32> {
@@ -71,6 +91,74 @@ pub fn parse_array(raw: &[u8]) -> Option<Vec<f32>> {
     elements.into_iter().map(|e| parse_f32(e?)).collect()
 }
 
+/// A `vector` value as it is stored, which is pgvector's binary form: the
+/// dimensions and a zero, each a big-endian `u16`, then every element a
+/// big-endian `f32`. `None` for no element, or more than [`MAX_DIMS`].
+pub fn encode(v: &[f32]) -> Option<Vec<u8>> {
+    if v.is_empty() || v.len() > MAX_DIMS || v.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(4 + v.len() * 4);
+    out.extend_from_slice(&(v.len() as u16).to_be_bytes());
+    out.extend_from_slice(&[0, 0]);
+    for x in v {
+        out.extend_from_slice(&x.to_be_bytes());
+    }
+    Some(out)
+}
+
+/// Whether `raw` is a stored `vector`, and of how many dimensions. An
+/// array's bytes never are: they start with a dimension count of at most 6
+/// as a big-endian `i32`, which read as this header is no dimensions.
+#[inline]
+pub fn stored_dims(raw: &[u8]) -> Option<usize> {
+    let dims = u16::from_be_bytes([*raw.first()?, *raw.get(1)?]) as usize;
+    (dims > 0 && raw.get(2..4) == Some(&[0, 0]) && raw.len() == 4 + dims * 4).then_some(dims)
+}
+
+/// A stored `vector`'s numbers.
+pub fn decode(raw: &[u8]) -> Option<Vec<f32>> {
+    stored_dims(raw)?;
+    Some(raw[4..].chunks_exact(4).map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect())
+}
+
+/// A stored `vector`'s numbers written over `out`, without an allocation
+/// when `out` has the room.
+pub fn decode_into(raw: &[u8], out: &mut Vec<f32>) -> Option<()> {
+    stored_dims(raw)?;
+    out.clear();
+    out.extend(raw[4..].chunks_exact(4).map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]])));
+    Some(())
+}
+
+/// The numbers of a stored `vector` or of a stored array of numbers.
+pub fn stored_floats(raw: &[u8]) -> Option<Vec<f32>> {
+    decode(raw).or_else(|| parse_array(raw))
+}
+
+/// `'[1,2,3]'` as a stored `vector`.
+pub fn encode_text(text: &str) -> Option<Vec<u8>> {
+    encode(&parse_text(text).ok()?)
+}
+
+/// A stored `vector` as pgvector prints it: `[1,2.5,-3]`.
+pub fn format_stored(raw: &[u8]) -> Option<String> {
+    let v = decode(raw)?;
+    let mut out = String::with_capacity(v.len() * 8 + 2);
+    out.push('[');
+    for (i, x) in v.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        // The shortest text that reads back as the same `f32`, as
+        // PostgreSQL's `float4out` prints.
+        use std::fmt::Write;
+        let _ = write!(out, "{x}");
+    }
+    out.push(']');
+    Some(out)
+}
+
 /// A distance pgvector defines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Metric {
@@ -86,41 +174,36 @@ pub enum Metric {
     Inner,
 }
 
+/// Eight running sums, so the loop is not held to one addition at a time.
+#[inline]
+fn fold8(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32) -> f32 {
+    let mut acc = [0f32; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for i in 0..8 {
+            acc[i] += f(x[i], y[i]);
+        }
+    }
+    let mut sum: f32 = acc.iter().sum();
+    for (x, y) in ra.iter().zip(rb) {
+        sum += f(*x, *y);
+    }
+    sum
+}
+
 /// The distance between `a` and `b`.
 pub fn distance(metric: Metric, a: &[f32], b: &[f32]) -> Result<f64, String> {
     if a.len() != b.len() {
         return Err(format!("different vector dimensions {} and {}", a.len(), b.len()));
     }
     Ok(match metric {
-        Metric::L2 => {
-            let mut sum = 0f32;
-            for (x, y) in a.iter().zip(b) {
-                let d = x - y;
-                sum += d * d;
-            }
-            (sum as f64).sqrt()
-        }
-        Metric::L1 => {
-            let mut sum = 0f32;
-            for (x, y) in a.iter().zip(b) {
-                sum += (x - y).abs();
-            }
-            sum as f64
-        }
-        Metric::Inner | Metric::NegativeInner => {
-            let mut sum = 0f32;
-            for (x, y) in a.iter().zip(b) {
-                sum += x * y;
-            }
-            if metric == Metric::Inner { sum as f64 } else { -(sum as f64) }
-        }
+        Metric::L2 => (fold8(a, b, |x, y| (x - y) * (x - y)) as f64).sqrt(),
+        Metric::L1 => fold8(a, b, |x, y| (x - y).abs()) as f64,
+        Metric::Inner => fold8(a, b, |x, y| x * y) as f64,
+        Metric::NegativeInner => -(fold8(a, b, |x, y| x * y) as f64),
         Metric::Cosine => {
-            let (mut dot, mut na, mut nb) = (0f32, 0f32, 0f32);
-            for (x, y) in a.iter().zip(b) {
-                dot += x * y;
-                na += x * x;
-                nb += y * y;
-            }
+            let (dot, na, nb) = (fold8(a, b, |x, y| x * y), fold8(a, a, |x, y| x * y), fold8(b, b, |x, y| x * y));
             let similarity = dot as f64 / ((na as f64) * (nb as f64)).sqrt();
             // A zero vector has no direction: NaN, as pgvector answers.
             if similarity.is_nan() { f64::NAN } else { 1.0 - similarity.clamp(-1.0, 1.0) }
@@ -147,6 +230,16 @@ mod tests {
         assert!(parse_text("1,2").is_err());
         let raw = crate::core::value_codec::parse_array_literal_as("{0.5,2}", 700).unwrap();
         assert_eq!(parse_array(&raw).unwrap(), vec![0.5, 2.0]);
+        // The stored form, and that an array's bytes are never taken for it.
+        let stored = encode_text("[1, 2.5,-3]").unwrap();
+        assert_eq!(stored.len(), 4 + 12);
+        assert_eq!(decode(&stored).unwrap(), vec![1.0, 2.5, -3.0]);
+        assert_eq!(format_stored(&stored).unwrap(), "[1,2.5,-3]");
+        assert_eq!(stored_floats(&stored).unwrap(), vec![1.0, 2.5, -3.0]);
+        assert_eq!(stored_floats(&raw).unwrap(), vec![0.5, 2.0]);
+        assert!(decode(&raw).is_none() && parse_array(&stored).is_none());
+        assert!(decode(&stored[..stored.len() - 1]).is_none() && encode(&[]).is_none() && encode(&[f32::NAN]).is_none());
+        assert_eq!(format_stored(&encode(&[0.1, 1e-7, 16777216.0]).unwrap()).unwrap(), "[0.1,0.0000001,16777216]");
     }
 
     #[test]

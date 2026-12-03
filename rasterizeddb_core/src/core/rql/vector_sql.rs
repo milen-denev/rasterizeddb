@@ -1,7 +1,7 @@
 //! pgvector's syntax, rewritten before anything parses the statement
 //! (`core::vector` has the values, the distances and the index):
 //!
-//! - the type `vector` / `vector(n)` is `real[]`; in a column definition
+//! - the type `vector(n)` is `vector`, a type of its own; in a column definition
 //!   with a width, the column also gets `CHECK (vector_dims(column) = n)`;
 //! - `a <-> b`, `a <=> b`, `a <#> b` and `a <+> b` are `l2_distance(a, b)`,
 //!   `cosine_distance(a, b)`, `vector_negative_inner_product(a, b)` and
@@ -78,7 +78,7 @@ pub fn rewrite(sql: &str) -> Option<String> {
             && !retype
             && (punct(i - 2, '(') || punct(i - 2, ',') || kw(i - 2, "COLUMN") || kw(i - 2, "ADD") || kw(i - 2, "EXISTS"));
         if cast || retype {
-            edits.push((range, "real[]".to_string()));
+            edits.push((range, "vector".to_string()));
         } else if column {
             if let Some(n) = width
                 && (n == 0 || n > crate::core::vector::MAX_DIMS)
@@ -89,8 +89,8 @@ pub fn rewrite(sql: &str) -> Option<String> {
             edits.push((
                 range,
                 match width {
-                    Some(n) => format!("real[] CHECK (vector_dims({name}) = {n})"),
-                    None => "real[]".to_string(),
+                    Some(n) => format!("vector CHECK (vector_dims({name}) = {n})"),
+                    None => "vector".to_string(),
                 },
             ));
         }
@@ -370,14 +370,14 @@ mod tests {
     fn the_type_is_an_array_of_reals() {
         assert_eq!(
             r("CREATE TABLE items (id bigint PRIMARY KEY, embedding vector(3) NOT NULL, other vector)"),
-            "CREATE TABLE items (id bigint PRIMARY KEY, embedding real[] CHECK (vector_dims(embedding) = 3) NOT NULL, other real[])"
+            "CREATE TABLE items (id bigint PRIMARY KEY, embedding vector CHECK (vector_dims(embedding) = 3) NOT NULL, other vector)"
         );
         assert_eq!(
             r("ALTER TABLE items ADD COLUMN e vector(1536)"),
-            "ALTER TABLE items ADD COLUMN e real[] CHECK (vector_dims(e) = 1536)"
+            "ALTER TABLE items ADD COLUMN e vector CHECK (vector_dims(e) = 1536)"
         );
-        assert_eq!(r("SELECT '[1,2,3]'::vector(3)"), "SELECT '[1,2,3]'::real[]");
-        assert_eq!(r("SELECT CAST('[1,2,3]' AS vector)"), "SELECT CAST('[1,2,3]' AS real[])");
+        assert_eq!(r("SELECT '[1,2,3]'::vector(3)"), "SELECT '[1,2,3]'::vector");
+        assert_eq!(r("SELECT CAST('[1,2,3]' AS vector)"), "SELECT CAST('[1,2,3]' AS vector)");
         // A column or a table of that name is left alone.
         assert_eq!(r("SELECT vector FROM t"), "SELECT vector FROM t");
         assert_eq!(r("CREATE EXTENSION IF NOT EXISTS vector"), "CREATE EXTENSION IF NOT EXISTS vector");
@@ -392,7 +392,7 @@ mod tests {
         );
         assert_eq!(
             r("SELECT 1 - (i.embedding <=> '[1,2,3]'::vector) AS similarity FROM items i"),
-            "SELECT 1 - (cosine_distance(i.embedding, '[1,2,3]'::real[])) AS similarity FROM items i"
+            "SELECT 1 - (cosine_distance(i.embedding, '[1,2,3]'::vector)) AS similarity FROM items i"
         );
         assert_eq!(
             r("SELECT * FROM items WHERE embedding <#> $1 < -0.5"),
