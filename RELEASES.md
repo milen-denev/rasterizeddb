@@ -17,6 +17,7 @@
 
 - pgjdbc's foreign-key metadata (`getImportedKeys`, `getExportedKeys`, `getCrossReference`) joins on key columns instead of building cross products: about 350 ms per table and 2.8 s for exported keys before, and out of memory over a whole schema.
 - Result rows are sent in 16 KB frames instead of one write each (3–4% fewer instructions for a 1,000-row query).
+- The gateway release binaries are built with profile-guided optimisation, and the glibc Linux ones with BOLT, as the server already was: trained on the server's workload sent through the gateway to a one-shard cluster.
 
 ### Fixed
 

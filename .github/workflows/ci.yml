@@ -170,6 +170,18 @@ jobs:
           ext="${{ runner.os == 'Windows' && '.exe' || '' }}"
           "target/${{ matrix.target }}/debug/pgo_train$ext" "target/${{ matrix.target }}/debug/rasterizeddb_core$ext" --scale 0.2
 
+      # The gateway's training run: the same workload through the gateway,
+      # in front of the debug server started as a one-shard cluster, then
+      # both stopped gracefully.
+      - name: Workload through the gateway, then a graceful stop
+        shell: bash
+        timeout-minutes: 30
+        run: |
+          cargo build --locked --target ${{ matrix.target }} -p rasterizeddb_gateway --bin rasterizeddb_gateway --all-features
+          ext="${{ runner.os == 'Windows' && '.exe' || '' }}"
+          "target/${{ matrix.target }}/debug/pgo_train$ext" --gateway "target/${{ matrix.target }}/debug/rasterizeddb_gateway$ext" \
+            "target/${{ matrix.target }}/debug/rasterizeddb_core$ext" --scale 0.2
+
   full:
     name: full suites ${{ matrix.name }}
     if: >
