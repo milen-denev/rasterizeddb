@@ -16,7 +16,9 @@
 //! rasterizeddb_kms admin grant customer-1 vault-cp
 //! rasterizeddb_kms csr --name vault-cp --key-out vault-cp.key --csr-out vault-cp.csr   # on the client's host
 //! rasterizeddb_kms escrow-keygen --private-out escrow.key --public-out escrow.pub     # offline
+//! rasterizeddb_kms escrow-split --private escrow.key --shares 5 --threshold 3 --out-dir shares/
 //! rasterizeddb_kms recover --config kms.conf --escrow-private escrow.key              # disaster recovery
+//! rasterizeddb_kms recover --config kms.conf --escrow-share a --escrow-share b --escrow-share c
 //! ```
 //!
 //! See docs/kms-hardening.md for the security model.
@@ -49,9 +51,13 @@ mod http;
 #[cfg(unix)]
 mod master;
 #[cfg(unix)]
+mod metrics;
+#[cfg(unix)]
 mod recover;
 #[cfg(unix)]
 mod service;
+#[cfg(unix)]
+mod shares;
 #[cfg(unix)]
 mod state;
 #[cfg(unix)]

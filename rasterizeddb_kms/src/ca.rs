@@ -69,6 +69,11 @@ impl Ca {
         Ok(Ca { cert_der, key: rasterizeddb_enterprise::crypto::secure::SecretBuf::from_slice(key_pkcs8)? })
     }
 
+    /// SHA-256 of the certificate (DER), hex: how a CA is named in records.
+    pub fn fingerprint(&self) -> String {
+        crate::crypto::sha256_hex(&self.cert_der)
+    }
+
     /// The CA's key (PKCS#8), for its recovery copy.
     pub fn pkcs8(&self) -> &[u8] {
         self.key.as_slice()
@@ -156,6 +161,12 @@ pub fn subject_of(der: &[u8]) -> Option<String> {
     Some(cert.tbs_certificate.subject.to_string())
 }
 
+/// When a certificate ends, in microseconds since the epoch.
+pub fn not_after_micros(der: &[u8]) -> Option<i64> {
+    let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
+    Some(cert.validity().not_after.timestamp().saturating_mul(1_000_000))
+}
+
 pub fn pem_of(label: &str, der: &[u8]) -> String {
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD.encode(der);
@@ -195,5 +206,10 @@ mod tests {
         let (chain, _) = again.issue_server(&["localhost".into(), "::1".into(), "127.0.0.1".into()], 30).unwrap();
         assert_eq!(chain.len(), 2);
         assert!(ca.issue_client("-----BEGIN CERTIFICATE REQUEST-----\nAAAA\n-----END CERTIFICATE REQUEST-----\n", "x", 1).is_err());
+        // Ten years, and named by its certificate's hash.
+        let end = not_after_micros(&ca.cert_der).unwrap();
+        let years = (end - crate::state::now_micros()) / crate::state::DAY_US / 365;
+        assert!((9..=10).contains(&years), "{years}");
+        assert_eq!(ca.fingerprint(), crate::crypto::sha256_hex(&ca.cert_der));
     }
 }

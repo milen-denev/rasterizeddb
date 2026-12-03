@@ -445,6 +445,10 @@ impl HttpKek {
             .next()
             .ok_or_else(|| KekError::Unavailable(format!("{host} does not resolve")))?;
         let tcp = TcpStream::connect_timeout(&address, self.timeout).map_err(unavailable)?;
+        // A TLS handshake and one small request: several short writes, each
+        // of which Nagle would hold back for the peer's delayed ACK (~40 ms a
+        // call).
+        let _ = tcp.set_nodelay(true);
         tcp.set_read_timeout(Some(self.timeout)).map_err(unavailable)?;
         tcp.set_write_timeout(Some(self.timeout)).map_err(unavailable)?;
         let mut response = Vec::new();
@@ -462,11 +466,14 @@ impl HttpKek {
             read_capped(&mut tcp, &mut response).map_err(unavailable)?;
         }
         let response = Zeroizing::new(response);
-        let (status, body) = parse_response(&response).map_err(KekError::Unavailable)?;
+        let (status, body, expires_in) = parse_response(&response).map_err(KekError::Unavailable)?;
+        if let Some(secs) = expires_in {
+            warn_expiry(host, port, secs);
+        }
         match status {
             200 => Ok(body),
-            401 | 403 | 404 => Err(KekError::Denied(format!("the key service answered {status} to {op}"))),
-            _ => Err(KekError::Unavailable(format!("the key service answered {status} to {op}"))),
+            401 | 403 | 404 => Err(KekError::Denied(format!("the key service answered {status} to {op}{}", error_text(&body)))),
+            _ => Err(KekError::Unavailable(format!("the key service answered {status} to {op}{}", error_text(&body)))),
         }
     }
 }
@@ -491,7 +498,45 @@ fn read_capped(stream: &mut impl Read, out: &mut Vec<u8>) -> io::Result<()> {
     }
 }
 
-fn parse_response(raw: &[u8]) -> Result<(u16, Zeroizing<Vec<u8>>), String> {
+/// The reason a refusal or a fault carries (`{"error":"…"}`), for the
+/// operator: ` (key disabled)`, or nothing. Never a secret: a 200 is not
+/// read here, and the text is cut and kept to printable ASCII.
+fn error_text(body: &[u8]) -> String {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else { return String::new() };
+    match v.get("error").and_then(|e| e.as_str()) {
+        Some(e) if !e.is_empty() => {
+            let cut: String = e.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(120).collect();
+            format!(" ({cut})")
+        }
+        _ => String::new(),
+    }
+}
+
+/// `rasterizeddb_kms` says how long the credential a request used still
+/// lives (`X-Rdb-Kms-Credential-Expires-In`, seconds). Under 30 days this
+/// warns, at most once an hour: an expired certificate or token leaves a
+/// running database open but stops the next start.
+fn warn_expiry(host: &str, port: u16, secs: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if secs >= 30 * 86_400 {
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let last = LAST.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 3600 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    log::warn!(
+        "the credential for the key service at {host}:{port} expires in {} day(s) {} hour(s): have a new certificate or token issued before then",
+        secs / 86_400,
+        (secs % 86_400) / 3600
+    );
+}
+
+/// The status, the body, and the credential's remaining life if the service
+/// named it.
+fn parse_response(raw: &[u8]) -> Result<(u16, Zeroizing<Vec<u8>>, Option<u64>), String> {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -506,6 +551,7 @@ fn parse_response(raw: &[u8]) -> Result<(u16, Zeroizing<Vec<u8>>), String> {
         .ok_or_else(|| format!("the key service answered '{}'", status_line.chars().take(40).collect::<String>()))?;
     let mut length = None;
     let mut chunked = false;
+    let mut expires_in = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             let value = value.trim();
@@ -513,6 +559,8 @@ fn parse_response(raw: &[u8]) -> Result<(u16, Zeroizing<Vec<u8>>), String> {
                 length = Some(value.parse::<usize>().map_err(|_| "a bad Content-Length")?);
             } else if name.eq_ignore_ascii_case("transfer-encoding") && value.eq_ignore_ascii_case("chunked") {
                 chunked = true;
+            } else if name.eq_ignore_ascii_case("x-rdb-kms-credential-expires-in") {
+                expires_in = value.parse::<u64>().ok();
             }
         }
     }
@@ -543,7 +591,7 @@ fn parse_response(raw: &[u8]) -> Result<(u16, Zeroizing<Vec<u8>>), String> {
             None => rest.to_vec(),
         }
     };
-    Ok((status, Zeroizing::new(body)))
+    Ok((status, Zeroizing::new(body), expires_in))
 }
 
 /// `text` as a JSON string literal (an id or a context: nothing secret).

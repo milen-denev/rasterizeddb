@@ -7,7 +7,7 @@
 //! store_role       rdb-kms                 # default: this process's OS user
 //! # The root of trust: the store vault's KEY PROVIDER, used when the vault
 //! # is first made (later: `admin root rotate`).
-//! root_key         pkcs11:module=/usr/lib/x86_64-linux-gnu/libtpm2_pkcs11.so;token=rdb;key=kms-root
+//! root_key         pkcs11:module=/usr/lib/x86_64-linux-gnu/pkcs11/libtpm2_pkcs11.so;token=rdb;key=kms-root;mechanism=cbc
 //! # The service's own master key: it seals every key version and the CA's
 //! # key before they reach the store, and keys the MACs on the metadata, the
 //! # audit rows and the lease. Opened by this process, never by the store.
@@ -46,12 +46,14 @@
 //! require_confidential_vm no
 //! admin_quorum     2                       # approvals for grants, certificates, …
 //! pending_hours    24
-//! key_durability   backup                  # BACKUP WAL before a new version is used
+//! key_durability   backup                  # a snapshot of the store (BACKUP DATABASE) before a new version is used
 //! role             active                  # or standby (a replica's node)
 //! node_name        kms-a
 //! lease_secs       30
 //! max_connections_per_ip 32
 //! hsm_rotate_days  30
+//! expiry_warn_days 30                      # warn this long before a credential expires
+//! metrics_listen   127.0.0.1:9464          # GET /metrics (Prometheus), loopback only
 //! ```
 
 use std::net::SocketAddr;
@@ -70,7 +72,7 @@ pub enum MemoryLock {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Durability {
-    /// A new key version is used only once `BACKUP WAL` has put it off the host.
+    /// A new key version is used only once a snapshot of the store (`BACKUP DATABASE`) has put it off the host.
     Backup,
     /// On the store's disk only.
     Local,
@@ -123,6 +125,11 @@ pub struct Config {
     pub lease_secs: u64,
     pub max_connections_per_ip: usize,
     pub hsm_rotate_days: u32,
+    /// Certificates, tokens and CA certificates this close to their end are
+    /// reported (`admin status`, `admin expiring`, the log, the metrics).
+    pub expiry_warn_days: u32,
+    /// A loopback address for `GET /metrics`; none: no metrics listener.
+    pub metrics_listen: Option<SocketAddr>,
 }
 
 fn yes_no(v: &str) -> Option<bool> {
@@ -192,6 +199,8 @@ impl Config {
             lease_secs: 30,
             max_connections_per_ip: 32,
             hsm_rotate_days: 30,
+            expiry_warn_days: 30,
+            metrics_listen: None,
         };
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split_once('#').map_or(raw, |(l, _)| l).trim();
@@ -280,6 +289,14 @@ impl Config {
                 "lease_secs" => c.lease_secs = number(value)?.clamp(5, 600),
                 "max_connections_per_ip" => c.max_connections_per_ip = number(value)?.clamp(1, 1 << 20) as usize,
                 "hsm_rotate_days" => c.hsm_rotate_days = (number(value)? as u32).clamp(1, 3650),
+                "expiry_warn_days" => c.expiry_warn_days = (number(value)? as u32).clamp(1, 365),
+                "metrics_listen" => {
+                    let addr: SocketAddr = value.parse().map_err(|_| at("expected host:port (127.0.0.1:9464)"))?;
+                    if !addr.ip().is_loopback() {
+                        return Err(at("a loopback address only (127.0.0.1:9464, [::1]:9464): the metrics are not authenticated"));
+                    }
+                    c.metrics_listen = Some(addr);
+                }
                 other => return Err(format!("line {}: unknown setting '{other}'", n + 1)),
             }
         }
@@ -390,5 +407,9 @@ pub(crate) mod tests {
         assert_eq!((c.memory_lock, c.admin_quorum, c.role, c.key_durability, c.require_client_cert), (MemoryLock::Off, 2, Role::Standby, Durability::Local, false));
         assert!(Config::parse(&format!("{BASE}memory_lock maybe\n")).is_err());
         assert!(Config::parse(&format!("{BASE}require_client_cert perhaps\n")).is_err());
+        // The metrics are not authenticated: a loopback address or nothing.
+        assert!(Config::parse(&format!("{BASE}metrics_listen 0.0.0.0:9464\n")).unwrap_err().contains("loopback"));
+        let c = Config::parse(&format!("{BASE}metrics_listen [::1]:9464\nexpiry_warn_days 14\n")).unwrap();
+        assert_eq!((c.metrics_listen.unwrap().port(), c.expiry_warn_days), (9464, 14));
     }
 }

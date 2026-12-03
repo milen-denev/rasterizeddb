@@ -87,6 +87,14 @@ impl MlKemKey {
             }
         }
         let text = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?);
+        MlKemKey::from_hex(&text, path)
+    }
+
+    /// From a key file's text (192 hex characters: ML-KEM's two seeds, then
+    /// X25519's secret), wherever it was held: a key put back together from
+    /// shares never has to touch a disk. `source` names it in messages.
+    pub fn from_hex(text: &str, source: &str) -> Result<MlKemKey, String> {
+        let path = source;
         let t = text.trim();
         if t.len() != 192 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("{path}: an ML-KEM key file holds 192 hex characters"));

@@ -116,6 +116,10 @@ pub struct Cert {
     pub not_after: i64,
     pub issued_at: i64,
     pub revoked_at: i64,
+    /// The fingerprint of the CA certificate that signed it (empty: the
+    /// service's first CA, before any rollover).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ca: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -163,6 +167,39 @@ pub struct Meta {
     /// `key/version` → that version's material sealed under the recovery
     /// key (kept only with an escrow configured).
     pub recovery: BTreeMap<String, String>,
+    // What follows came after the first signed documents: each is left out
+    // of the document while it is empty, so a document written before it
+    // existed still has its canonical bytes.
+    /// The master key's generation (`kms_master.id`) this document is signed
+    /// under; 0 and 1 are the first. A rekey (`admin master-rekey`) moves it.
+    #[serde(default, skip_serializing_if = "first_generation")]
+    pub master_gen: u64,
+    /// Earlier generations' audit keys, sealed under the current master key
+    /// (hex), by generation: the rows they signed still verify.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retired_audit_keys: BTreeMap<String, String>,
+    /// Vaults a master key rekey left behind: their secrets (sealed under
+    /// the retired key) are deleted, and purged by the sweep once the
+    /// vault's retention of deleted secrets (`destroy_min_days`) has passed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_vaults: Vec<RetiredVault>,
+    /// The vault secret holding the issuing CA's key (empty: `ca/key`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ca_key_name: String,
+    /// Earlier CAs (DER, hex) whose client certificates are still accepted,
+    /// until `admin ca retire`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ca_trusted: Vec<String>,
+    /// A CA made by `admin ca prepare` and not yet issuing (DER, hex): it is
+    /// in `ca.pem` already, so callers can trust it before the switch.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ca_next: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ca_next_key: String,
+}
+
+fn first_generation(g: &u64) -> bool {
+    *g <= 1
 }
 
 impl Meta {
@@ -179,6 +216,37 @@ impl Meta {
 
     pub fn has_grant(&self, key: &str, identity: &str) -> bool {
         self.grants.iter().any(|g| g.key == key && g.identity == identity)
+    }
+
+    /// The master key generation this document is signed under.
+    pub fn generation(&self) -> u64 {
+        self.master_gen.max(1)
+    }
+
+    /// The vault secret that holds the issuing CA's key.
+    pub fn ca_key(&self) -> &str {
+        if self.ca_key_name.is_empty() { "ca/key" } else { &self.ca_key_name }
+    }
+
+    /// The vault secrets holding CA keys: the issuing CA's, and a prepared
+    /// next one's.
+    pub fn ca_key_names(&self) -> Vec<String> {
+        let mut out = vec![self.ca_key().to_string()];
+        if !self.ca_next_key.is_empty() {
+            out.push(self.ca_next_key.clone());
+        }
+        out
+    }
+
+    /// Every CA certificate a client certificate may chain to, the issuing
+    /// one first, then the next, then the earlier ones (DER, hex).
+    pub fn ca_roots(&self) -> Vec<&str> {
+        let mut out = vec![self.ca_cert.as_str()];
+        if !self.ca_next.is_empty() {
+            out.push(&self.ca_next);
+        }
+        out.extend(self.ca_trusted.iter().map(String::as_str));
+        out
     }
 }
 
@@ -229,6 +297,15 @@ pub fn now_micros() -> i64 {
 
 pub const DAY_US: i64 = 86_400 * 1_000_000;
 
+/// A vault no longer in use, and what is left to purge from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredVault {
+    pub vault: String,
+    /// When the rekey deleted its secrets (µs).
+    pub at_us: i64,
+    pub secrets: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,5 +353,22 @@ mod tests {
         assert_eq!(back.canonical(), one);
         m.epoch = 4;
         assert_ne!(m.canonical(), one);
+    }
+
+    #[test]
+    fn later_fields_leave_an_earlier_document_as_it_was() {
+        // A document signed before rekeys and CA rollovers existed: the same
+        // bytes come back, so its MAC still holds.
+        let old = r#"{"epoch":2,"vault":"kms_vault","keys":{},"grants":[],"identities":{},"certs":{"ab":{"fingerprint":"ab","identity":"i","subject":"s","serial":"1","not_after":5,"issued_at":1,"revoked_at":0}},"tokens":{},"pending":{},"ca_cert":"00","recovery":{}}"#;
+        let m: Meta = serde_json::from_str(old).unwrap();
+        assert_eq!(std::str::from_utf8(&m.canonical()[16..]).unwrap(), old);
+        assert_eq!((m.generation(), m.ca_key()), (1, "ca/key"));
+        let mut n = m.clone();
+        n.master_gen = 2;
+        n.ca_next = "11".into();
+        let text = String::from_utf8(n.canonical()).unwrap();
+        assert!(text.contains("\"master_gen\":2") && text.contains("\"ca_next\":\"11\""));
+        assert_eq!(n.ca_roots(), vec!["00", "11"]);
+        assert_eq!(serde_json::from_str::<Meta>(&text[16..]).unwrap(), n);
     }
 }

@@ -6,7 +6,12 @@
 //! 401, 403 and 404 tell it the key is refused (a running database closes
 //! on them), so they are given only for real refusals. A request that is not
 //! one is 400, a service fault 5xx, a rate limit 429: all "unavailable" to
-//! the client, which retries or stays open.
+//! the client, which retries or stays open. A credential past its end is
+//! 503 too: an expiry is not a revocation.
+//!
+//! An answer to an authenticated caller carries
+//! `X-Rdb-Kms-Credential-Expires-In` (seconds until the first of the
+//! credentials it used ends): the client warns its operator from it.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -87,6 +92,7 @@ pub async fn serve(service: Arc<Service>, listener: TcpListener, tls: Arc<crate:
         };
         let Some(ip_slot) = per_ip.take(peer.ip(), service.config.max_connections_per_ip) else {
             log::warn!("peer={peer} refused: {} connections from it already open", service.config.max_connections_per_ip);
+            service.metrics.connections_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             drop(tcp);
             continue;
         };
@@ -94,6 +100,7 @@ pub async fn serve(service: Arc<Service>, listener: TcpListener, tls: Arc<crate:
             // Over the connection limit: closed at once, which the client
             // takes as unavailable.
             log::warn!("peer={peer} refused: {} connections already open", service.config.max_connections);
+            service.metrics.connections_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             drop(tcp);
             continue;
         };
@@ -132,6 +139,7 @@ async fn connection(service: Arc<Service>, acceptor: TlsAcceptor, tcp: TcpStream
     let head = tokio::time::timeout(cfg.header_timeout, async {
         let mut tls = acceptor.accept(tcp).await.map_err(|e| {
             log::debug!("peer={peer} TLS handshake failed: {e}");
+            service.metrics.handshakes_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             ReadError::Gone
         })?;
         let request = read_head(&mut tls).await;
@@ -151,7 +159,7 @@ async fn connection(service: Arc<Service>, acceptor: TlsAcceptor, tcp: TcpStream
     let request = match request {
         Ok(r) => r,
         Err(ReadError::Status(status, why)) => {
-            let _ = respond(&mut tls, status, &request_id, why_body(why).as_bytes(), cfg.io_timeout).await;
+            let _ = respond(&mut tls, status, &request_id, why_body(why).as_bytes(), None, cfg.io_timeout).await;
             log_line(&request_id, &peer_text, "-", "-", "-", status, started);
             return;
         }
@@ -161,15 +169,15 @@ async fn connection(service: Arc<Service>, acceptor: TlsAcceptor, tcp: TcpStream
     let request = match tokio::time::timeout(cfg.io_timeout, read_body(&mut tls, request, cfg.max_body)).await {
         Ok(Ok(r)) => r,
         Ok(Err(ReadError::Status(status, why))) => {
-            let _ = respond(&mut tls, status, &request_id, why_body(why).as_bytes(), cfg.io_timeout).await;
+            let _ = respond(&mut tls, status, &request_id, why_body(why).as_bytes(), None, cfg.io_timeout).await;
             log_line(&request_id, &peer_text, "-", "-", "-", status, started);
             return;
         }
         Ok(Err(ReadError::Gone)) | Err(_) => return,
     };
 
-    let (status, body, who, key, op) = handle(&service, &request_id, &peer_text, cert.as_deref(), request).await;
-    let _ = respond(&mut tls, status, &request_id, &body, cfg.io_timeout).await;
+    let (status, body, who, key, op, expires_in) = handle(&service, &request_id, &peer_text, cert.as_deref(), request).await;
+    let _ = respond(&mut tls, status, &request_id, &body, expires_in, cfg.io_timeout).await;
     log_line(&request_id, &peer_text, &who, &key, &op, status, started);
 }
 
@@ -276,6 +284,7 @@ async fn respond<S: AsyncWriteExt + Unpin>(
     status: u16,
     request_id: &str,
     body: &[u8],
+    credential_expires_in: Option<i64>,
     timeout: std::time::Duration,
 ) -> std::io::Result<()> {
     let reason = match status {
@@ -296,9 +305,10 @@ async fn respond<S: AsyncWriteExt + Unpin>(
     out.extend_from_slice(
         format!(
             "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\
-             X-Request-Id: {request_id}\r\n{}\r\n",
+             X-Request-Id: {request_id}\r\n{}{}\r\n",
             body.len(),
-            if body.is_empty() { "" } else { "Content-Type: application/json\r\n" }
+            if body.is_empty() { "" } else { "Content-Type: application/json\r\n" },
+            credential_expires_in.map(|s| format!("X-Rdb-Kms-Credential-Expires-In: {s}\r\n")).unwrap_or_default()
         )
         .as_bytes(),
     );
@@ -332,6 +342,11 @@ struct UnwrapBody {
     ciphertext: String,
 }
 
+/// What a request is answered with: the status, the body, then the identity,
+/// key and operation for the log line, and the seconds the caller's
+/// credential still lives (for the answer's header).
+type Answer = (u16, Zeroizing<Vec<u8>>, String, String, String, Option<i64>);
+
 /// Decides one request; answers `(status, body, identity, key, op)` for the
 /// response and the log line. The audit row is written in here, before the
 /// answer exists.
@@ -341,14 +356,17 @@ async fn handle(
     peer: &str,
     cert: Option<&[u8]>,
     request: Request,
-) -> (u16, Zeroizing<Vec<u8>>, String, String, String) {
-    let plain = |status: u16, why: &str| (status, Zeroizing::new(why_body(why).into_bytes()), "-".to_string(), "-".to_string(), "-".to_string());
+) -> Answer {
+    let plain = |status: u16, why: &str| (status, Zeroizing::new(why_body(why).into_bytes()), "-".to_string(), "-".to_string(), "-".to_string(), None);
     let base = service.config.path.as_str();
     let op = match (request.method.as_str(), request.path.as_str()) {
         // 503 on a node that is not serving: a balancer, and the client's
         // list of hosts, move on to the active one.
+        // And on one that cannot write its audit: it answers 503 to every
+        // call, so nothing should be sent to it.
         ("GET" | "HEAD", "/health") if !service.is_active() => return plain(503, "standby"),
-        ("GET" | "HEAD", "/health") => return (200, Zeroizing::new(Vec::new()), "-".into(), "-".into(), "health".into()),
+        ("GET" | "HEAD", "/health") if !service.healthy() => return plain(503, "degraded"),
+        ("GET" | "HEAD", "/health") => return (200, Zeroizing::new(Vec::new()), "-".into(), "-".into(), "health".into(), None),
         ("POST", p) if p.strip_prefix(base) == Some("/wrap") => "wrap",
         ("POST", p) if p.strip_prefix(base) == Some("/unwrap") => "unwrap",
         (_, p) if p == "/health" || p.strip_prefix(base).is_some_and(|r| r == "/wrap" || r == "/unwrap") => {
@@ -373,9 +391,14 @@ async fn handle(
     };
     if !service.admit(&limiter_key) {
         // Not audited: a flood must not become a flood of audit rows.
-        return (429, Zeroizing::new(why_body("rate limited").into_bytes()), limiter_key, "-".into(), op.into());
+        service.metrics.rate_limited.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return (429, Zeroizing::new(why_body("rate limited").into_bytes()), limiter_key, "-".into(), op.into(), None);
     }
-    let anonymous = Principal { identity: String::new(), credential: cert.map_or("none".into(), |d| format!("cert sha256:{}", crate::crypto::sha256_hex(d))) };
+    let anonymous = Principal {
+        identity: String::new(),
+        credential: cert.map_or("none".into(), |d| format!("cert sha256:{}", crate::crypto::sha256_hex(d))),
+        expires_at: 0,
+    };
     let principal = match principal {
         Ok(p) => p,
         Err(refusal) => {
@@ -454,17 +477,11 @@ async fn finish(
     op: &str,
     outcome: Outcome,
     answer: Option<Zeroizing<Vec<u8>>>,
-) -> (u16, Zeroizing<Vec<u8>>, String, String, String) {
+) -> Answer {
     let status = outcome.status();
     let label = |s: &str| if s.is_empty() { "-".to_string() } else { s.to_string() };
-    let outcome_word = match status {
-        200 => "ok",
-        400 => "malformed",
-        401 => "unauthenticated",
-        403 => "denied",
-        404 => "not found",
-        _ => "unavailable",
-    };
+    let outcome_word = outcome.kind();
+    let expires_in = (who.expires_at != 0).then(|| ((who.expires_at - crate::state::now_micros()) / 1_000_000).max(0));
     let audited = service
         .audit(Event {
             request_id,
@@ -481,13 +498,15 @@ async fn finish(
         .await;
     if let Err(e) = audited {
         log::error!("request_id={request_id} the audit could not be written ({e}): the answer is withheld");
-        return (503, Zeroizing::new(why_body("the audit could not be written").into_bytes()), label(&who.identity), label(key_id), op.to_string());
+        service.metrics.request(op, "unavailable");
+        return (503, Zeroizing::new(why_body("the audit could not be written").into_bytes()), label(&who.identity), label(key_id), op.to_string(), None);
     }
+    service.metrics.request(op, outcome_word);
     let body = match (status, answer) {
         (200, Some(a)) => a,
         (200, None) => Zeroizing::new(why_body("no answer").into_bytes()),
         _ => Zeroizing::new(why_body(outcome.word()).into_bytes()),
     };
     let status = if status == 200 && body.starts_with(b"{\"error\"") { 503 } else { status };
-    (status, body, label(&who.identity), label(key_id), op.to_string())
+    (status, body, label(&who.identity), label(key_id), op.to_string(), expires_in)
 }
