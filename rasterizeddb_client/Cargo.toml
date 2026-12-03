@@ -48,7 +48,7 @@ serde = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
 # route_v1 and the shard map (feature `sharding`): the same code the engine
 # routes with. No dependencies of its own.
-rasterizeddb_router = { path = "../rasterizeddb_router", version = "1.0.0", optional = true }
+rasterizeddb_router = { path = "../rasterizeddb_router", version = "2.0.0", optional = true }
 # The message broker's batch format and wire protocol (feature `broker`):
 # the same crate the server lays batches out with.
 rasterizeddb_mq = { path = "../rasterizeddb_mq", version = "1.0.1", optional = true }
