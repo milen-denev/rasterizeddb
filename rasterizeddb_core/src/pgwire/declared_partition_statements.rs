@@ -516,6 +516,18 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
 }
 
 fn not_partitioned(database: &Database, name: &str) -> Failure {
+    // A hash-partitioned table's partitions are the engine's own: there is
+    // nothing to name, attach or detach, which is a feature refusal, not a
+    // table that is not partitioned.
+    if database.partitioned_table(name).is_some() {
+        return refuse(
+            "0A000",
+            format!(
+                "PARTITION OF, ATTACH PARTITION and DETACH PARTITION are not supported on \"{name}\": \
+                 it is partitioned by HASH, whose partitions the engine keeps; they apply to RANGE and LIST partitioning"
+            ),
+        );
+    }
     if database.has_table(name) {
         refuse("42809", format!("\"{name}\" is not partitioned"))
     } else {
