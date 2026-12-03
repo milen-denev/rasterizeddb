@@ -136,3 +136,25 @@ async fn a_rolled_back_block_takes_back_internal_tables() {
     c.batch_execute("BEGIN; DROP MATERIALIZED VIEW mv; ROLLBACK").await.expect("drop rolled back");
     assert_eq!(rows(&c, "SELECT * FROM mv").await, ["1"]);
 }
+
+/// A block drops a temporary table, as PostgreSQL does: at COMMIT it is
+/// gone, after ROLLBACK it is back. The block's DROP looked the session's
+/// name up as a permanent table and said 42P01.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_drops_a_temp_table() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    c.batch_execute("BEGIN; CREATE TEMP TABLE bk (a INT); INSERT INTO bk VALUES (1); DROP TABLE bk; COMMIT")
+        .await
+        .expect("create and drop in one block");
+    assert_eq!(code(&c, "SELECT * FROM bk").await, "42P01");
+
+    c.batch_execute("CREATE TEMP TABLE kept (a INT); INSERT INTO kept VALUES (7)").await.expect("temp");
+    c.batch_execute("BEGIN; DROP TABLE kept; ROLLBACK").await.expect("drop then roll back");
+    assert_eq!(rows(&c, "SELECT * FROM kept").await, ["7"]);
+    c.batch_execute("BEGIN; DROP TABLE kept; COMMIT").await.expect("drop at commit");
+    assert_eq!(code(&c, "SELECT * FROM kept").await, "42P01");
+    // The name is free again.
+    c.batch_execute("CREATE TEMP TABLE kept (b TEXT); INSERT INTO kept VALUES ('again')").await.expect("recreate");
+    assert_eq!(rows(&c, "SELECT * FROM kept").await, ["again"]);
+}

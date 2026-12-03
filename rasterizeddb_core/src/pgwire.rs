@@ -8532,7 +8532,13 @@ where
                                 }
                             }
                             if ddl.is_some() && !read_only {
-                                match deferred_drops(database, root, stmt) {
+                                // A temporary table under its real name
+                                // (`temp_tables::rewrite`): checked as the
+                                // session's name, it was 42P01, so no block
+                                // could drop one (MySQL's multi-table DELETE
+                                // keeps its keys in one).
+                                let temp_named = temp_tables::rewrite(&state.temp_tables, stmt);
+                                match deferred_drops(database, root, temp_named.as_deref().unwrap_or(stmt)) {
                                     Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
                                     Some(Ok(drops)) => {
                                         if let Err(e) = database.block_drop_defer(root, drops).await {
