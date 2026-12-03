@@ -2151,9 +2151,40 @@ fn cast_type(ty: &[Token]) -> Vec<Token> {
 /// text's bytes (`bytes_of`), binary to text reads them (`binary_to_text`).
 fn binary_cast(value: &[Token], form: Option<ByteForm>, target_type: &[Token], style: Option<u32>, target: &str) -> Option<String> {
     let v = render_text(value);
+    if target == "bytea" {
+        let bytes = match form? {
+            ByteForm::Varchar | ByteForm::Nvarchar => bytes_of(&v, form?),
+            ByteForm::Binary => format!("({v})"),
+        };
+        // A length cuts the bytes to it there and then, and binary(n) pads
+        // them with zero bytes: DATALENGTH, comparisons and HASHBYTES of
+        // `CAST(0x1E AS binary(4))` read 0x1E000000, as SQL Server's do.
+        return Some(match binary_size(target_type) {
+            Some((n, true)) => format!("substr(({bytes}) || decode(repeat('00', {n}), 'hex'), 1, {n})"),
+            Some((n, false)) => format!("substr(({bytes}), 1, {n})"),
+            None if form == Some(ByteForm::Binary) => return None,
+            None => bytes,
+        });
+    }
     match form? {
-        ByteForm::Varchar | ByteForm::Nvarchar if target == "bytea" => Some(bytes_of(&v, form?)),
-        ByteForm::Binary if target != "bytea" => binary_to_text(&v, target_type, style, target),
+        ByteForm::Binary => binary_to_text(&v, target_type, style, target),
+        _ => None,
+    }
+}
+
+/// `binary(n)` / `varbinary(n)` as (n, fixed); a bare one is 30 long in a
+/// CAST, as SQL Server's; `None` for `varbinary(max)` and other types.
+fn binary_size(ty: &[Token]) -> Option<(u16, bool)> {
+    let first = ty.first()?;
+    let fixed = first.is_word("BINARY");
+    if !(fixed || first.is_word("VARBINARY")) {
+        return None;
+    }
+    if ty.len() == 1 {
+        return Some((30, fixed));
+    }
+    match (&ty.get(1)?.tok, &ty.get(2)?.tok) {
+        (Tok::Op(o), Tok::Num(n)) if o == "(" => n.parse::<u16>().ok().filter(|n| (1..=8000).contains(n)).map(|n| (n, fixed)),
         _ => None,
     }
 }
@@ -5685,7 +5716,26 @@ fn constant_sort_key(term: &[Token]) -> bool {
 /// went to the client as 0.0 where SQL Server sends 0.000000.
 fn decimal_type(expr: &[Token], cx: &Cx) -> Option<(u32, u32)> {
     let t = decimal_type_of(expr, cx)?;
-    (t.1 > 0 || expr.iter().any(|x| x.is_word("CAST") || x.is_word("CONVERT"))).then_some(t)
+    // A cast in a value position; a CASE's WHEN condition is not one:
+    // `CASE WHEN CAST(b AS binary(4)) = 0x… THEN 1 ELSE 0 END` is an int
+    // in SQL Server, and was sent as numeric(1,0) (a .NET GetInt32 throws).
+    let mut condition_depth: Vec<i32> = Vec::new();
+    let mut depth = 0i32;
+    let mut cast = false;
+    for x in expr {
+        if x.is_op("(") {
+            depth += 1;
+        } else if x.is_op(")") {
+            depth -= 1;
+        } else if x.is_word("WHEN") {
+            condition_depth.push(depth);
+        } else if x.is_word("THEN") && condition_depth.last() == Some(&depth) {
+            condition_depth.pop();
+        } else if condition_depth.is_empty() && (x.is_word("CAST") || x.is_word("CONVERT")) {
+            cast = true;
+        }
+    }
+    (t.1 > 0 || cast).then_some(t)
 }
 
 fn decimal_type_of(expr: &[Token], cx: &Cx) -> Option<(u32, u32)> {

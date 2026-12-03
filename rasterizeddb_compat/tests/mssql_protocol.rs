@@ -4470,4 +4470,22 @@ async fn tiberius_binary_conversions_and_hashbytes() {
     assert_eq!(cell(7), Some(vec![0x01, 0x02]));
     assert_eq!(row.columns()[4].name(), "h");
     assert_eq!(row.columns()[1].name(), "", "an unaliased expression stays unnamed");
+    // ... in the query too, not only as sent (rasterizeddb-ed's SQL Server
+    // 2022 values): its length, a comparison, its hex and its hash.
+    let r = batch(
+        &mut c,
+        "SELECT DATALENGTH(CAST(0x1E AS binary(4))), CASE WHEN CAST(0x1E AS binary(4)) = 0x1E000000 THEN 1 ELSE 0 END, \
+         CONVERT(varchar(20), CAST(0x1E AS binary(4)), 2), DATALENGTH(CAST(0x1E2F3A AS varbinary(2))), DATALENGTH(CAST('ab' AS binary(4)))",
+    )
+    .await
+    .unwrap();
+    let row = &r[0][0];
+    let int = |k: usize| row.get::<i32, _>(k).map(i64::from).or_else(|| row.get::<i64, _>(k));
+    assert_eq!(int(0), Some(4));
+    assert_eq!(int(1), Some(1));
+    assert_eq!(row.get::<&str, _>(2), Some("1E000000"));
+    assert_eq!(int(3), Some(2));
+    assert_eq!(int(4), Some(4));
+    let r = batch(&mut c, "SELECT HASHBYTES('MD5', CAST(0x1E AS binary(4)))").await.unwrap();
+    assert_eq!(hex(bytes(&r)).as_deref(), Some("8A4125781C9514D730499F0DC44B660C"));
 }
