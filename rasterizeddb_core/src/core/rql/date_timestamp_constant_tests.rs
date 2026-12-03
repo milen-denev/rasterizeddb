@@ -104,3 +104,43 @@ async fn a_date_column_against_a_timestamp_constant_compares_at_midnight() {
     assert_eq!(ints(&db, "SELECT id FROM t ORDER BY id").await, vec![1, 2, 3, 4, 5]);
     close(db, dir.path());
 }
+
+/// `d = (SELECT max(ts) …)`: a subquery standing for one value, compared in
+/// a `WHERE`. Its timestamp was written bare and read as a date, so the row
+/// of that day matched and `<` missed it. In a select list it is typed as
+/// before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scalar_subquery_timestamp_against_a_date_column_compares_at_midnight() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), "date_vs_scalar_subquery").await;
+    exec_ok(&db, "CREATE TABLE t (id BIGINT PRIMARY KEY, d DATE, ts TIMESTAMP)").await;
+    exec_ok(
+        &db,
+        "INSERT INTO t (id, d, ts) VALUES \
+         (1, '2024-01-01', '2024-01-01 00:00:00'), \
+         (2, '2024-01-02', '2024-01-02 12:00:00'), \
+         (3, '2024-01-03', NULL)",
+    )
+    .await;
+    let cases: Vec<(&str, Vec<i64>)> = vec![
+        ("d = (SELECT max(ts) FROM t)", vec![]),
+        ("d < (SELECT max(ts) FROM t)", vec![1, 2]),
+        ("d <= (SELECT max(ts) FROM t)", vec![1, 2]),
+        ("d > (SELECT max(ts) FROM t)", vec![3]),
+        ("(SELECT max(ts) FROM t) > d", vec![1, 2]),
+        ("id > 0 AND d >= (SELECT max(ts) FROM t)", vec![3]),
+        ("d BETWEEN (SELECT min(ts) FROM t) AND (SELECT max(ts) FROM t)", vec![1, 2]),
+        // At midnight the two readings agree.
+        ("d = (SELECT min(ts) FROM t)", vec![1]),
+        // A timestamp column sees the value it always did.
+        ("ts = (SELECT max(ts) FROM t)", vec![2]),
+        ("ts < (SELECT max(ts) FROM t)", vec![1]),
+    ];
+    for (clause, expected) in cases {
+        let sql = folded(&format!("SELECT id FROM t WHERE {clause} ORDER BY id"));
+        assert_eq!(ints(&db, &sql).await, expected, "{clause}");
+    }
+    exec_ok(&db, &folded("UPDATE t SET ts = (SELECT max(ts) FROM t) WHERE d > (SELECT max(ts) FROM t)")).await;
+    assert_eq!(ints(&db, "SELECT id FROM t WHERE ts = '2024-01-02 12:00:00' ORDER BY id").await, vec![2, 3]);
+    close(db, dir.path());
+}

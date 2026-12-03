@@ -900,3 +900,6 @@ mod date_timestamp_compare_tests;
 #[cfg(test)]
 #[path = "date_timestamp_constant_tests.rs"]
 mod date_timestamp_constant_tests;
+#[cfg(test)]
+#[path = "update_not_null_tests.rs"]
+mod update_not_null_tests;

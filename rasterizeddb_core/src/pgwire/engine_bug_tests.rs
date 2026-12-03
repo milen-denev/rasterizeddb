@@ -492,6 +492,114 @@ async fn a_folded_subquery_keeps_its_type_and_current_date_is_a_date() {
     }
 }
 
+/// `MIN`/`MAX` of an expression that yields a `timestamp` (without time
+/// zone) is one, as of a column: `max(greatest(ts, d))` was described as
+/// `timestamptz` and shown with `+00` (found against PostgreSQL 17,
+/// 2026-12-03). And a date column against a single-value subquery's
+/// timestamp, off midnight, is compared at its midnight.
+#[tokio::test(flavor = "multi_thread")]
+async fn max_of_a_timestamp_expression_is_a_timestamp() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE mx (id BIGINT PRIMARY KEY, d DATE, t TIMESTAMP, z TIMESTAMPTZ)").await;
+    ok(
+        &db,
+        &mut s,
+        "INSERT INTO mx VALUES (1, '2024-01-01', '2024-01-01 00:00', '2024-01-01 00:00+00'), \
+         (2, '2024-01-03', '2024-01-02 12:00', '2024-01-02 12:00+00')",
+    )
+    .await;
+    assert_eq!(
+        one(
+            &db,
+            &mut s,
+            "SELECT max(greatest(t, d)), min(coalesce(t, d)), max(t + interval '1 hour'), max(greatest(z, d)), \
+             pg_typeof(max(greatest(t, d))), pg_typeof(max(greatest(z, d))) FROM mx"
+        )
+        .await,
+        vec![r(&[
+            Some("2024-01-03 00:00:00"),
+            Some("2024-01-01 00:00:00"),
+            Some("2024-01-02 13:00:00"),
+            Some("2024-01-03 00:00:00+00"),
+            Some("timestamp without time zone"),
+            Some("timestamp with time zone"),
+        ])]
+    );
+    for (sql, want) in [
+        ("SELECT count(*) FROM mx WHERE d = (SELECT max(t) FROM mx)", "0"),
+        ("SELECT count(*) FROM mx WHERE d < (SELECT max(t) FROM mx)", "1"),
+        ("SELECT count(*) FROM mx WHERE d > (SELECT max(z) FROM mx)", "1"),
+        ("SELECT count(*) FROM mx WHERE t = (SELECT max(t) FROM mx)", "1"),
+        ("SELECT count(*) FROM mx WHERE (d > '2024-01-02') <> true", "1"),
+    ] {
+        assert_eq!(one(&db, &mut s, sql).await, vec![r(&[Some(want)])], "{sql}");
+    }
+}
+
+/// A difference of two timestamp columns compared with an interval, and a
+/// timestamp's time of day compared with a time. The scan subtracted the
+/// stored integers and compared them with the interval's bytes (`tz - ts >
+/// interval '1 hour'` kept every row), and read `ts::time > '06:00'` as the
+/// timestamp against a timestamp (no row); both answered without an error
+/// (found against PostgreSQL 17, 2026-12-03). Each expectation is its answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamp_differences_and_times_of_day_compare_as_postgresql_does() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE tdiff (id BIGINT PRIMARY KEY, ts TIMESTAMP, tz TIMESTAMPTZ, tm TIME)").await;
+    ok(
+        &db,
+        &mut s,
+        "INSERT INTO tdiff VALUES \
+         (1, '2024-01-01 00:00:00', '2024-01-01 00:00:00+00', '00:00'), \
+         (2, '2024-01-01 12:00:00', '2024-01-02 00:00:00+00', '12:00'), \
+         (3, '2024-01-04 00:00:00', '2024-01-03 05:00:00+00', '05:00'), \
+         (4, '2024-01-05 01:00:00', NULL, NULL), \
+         (5, NULL, '2024-01-05 00:00:00+00', '23:59:59')",
+    )
+    .await;
+    for (clause, want) in [
+        ("tz - ts > interval '1 hour'", "2"),
+        ("tz - ts > '1 hour'::interval", "2"),
+        ("(tz - ts) > interval '1 hour'", "2"),
+        ("interval '1 hour' < tz - ts", "2"),
+        ("tz - ts = interval '12 hours'", "2"),
+        ("tz - ts < interval '0'", "3"),
+        ("tz - ts <= interval '0'", "1,3"),
+        ("ts - tz >= interval '19 hours'", "3"),
+        ("ts - ts = interval '0'", "1,2,3,4"),
+        ("NOT (tz - ts > interval '1 hour')", "1,3"),
+        ("id > 1 AND tz - ts < interval '13 hours'", "2,3"),
+        ("ts::time > '06:00'", "2"),
+        ("ts::time > '06:00'::time", "2"),
+        ("ts::time = '12:00'", "2"),
+        ("ts::time < '06:00'", "1,3,4"),
+        ("CAST(ts AS time) >= '01:00'", "2,4"),
+        ("tz::time > '04:00'", "3"),
+        ("NOT (ts::time < '06:00')", "2"),
+        ("ts::time BETWEEN '06:00' AND '13:00'", "2"),
+        ("ts::time IN ('00:00', '01:00')", "1,3,4"),
+        ("ts::time NOT IN ('00:00', '01:00')", "2"),
+        ("tz - ts BETWEEN interval '0' AND interval '12 hours'", "1,2"),
+        ("tz - ts IN (interval '0', interval '1 second')", "1"),
+        ("tz - ts IS NOT NULL", "1,2,3"),
+        ("tz - ts IS NULL", "4,5"),
+        ("tm - interval '1 hour' > '05:00'", "1,2,5"),
+        // A time column, with and without the cast it already has.
+        ("tm > '06:00'", "2,5"),
+        ("tm::time > '06:00'", "2,5"),
+        ("tm = '05:00'", "3"),
+        // One timestamp column beside constants, as before.
+        ("ts > '2024-01-01 06:00:00'::timestamp - interval '1 hour'", "2,3,4"),
+        ("ts - interval '1 day' >= '2024-01-03'", "3,4"),
+        ("ts - '2024-01-01'::timestamp > interval '1 day'", "3,4"),
+    ] {
+        let sql = format!("SELECT string_agg(id::text, ',' ORDER BY id) FROM tdiff WHERE {clause}");
+        assert_eq!(one(&db, &mut s, &sql).await, vec![r(&[Some(want)])], "{clause}");
+    }
+}
+
 /// A constant NULL test or a comparison with NULL anywhere in a WHERE
 /// clause answers as PostgreSQL does. The optional-filter pattern `($1 IS
 /// NULL OR col = $1)`, once a parameter is inlined, was refused for a NULL

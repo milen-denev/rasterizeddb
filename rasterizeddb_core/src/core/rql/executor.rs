@@ -2327,6 +2327,19 @@ pub async fn substitute_in_subqueries(
         let literal = if in_select_list(&current, found.start) {
             let column_type = rows.first().and_then(|r| r.columns.first()).map(|c| c.column_type.clone());
             select_list_typed_literal(literal, column_type.as_ref(), zoned_item)
+        } else if crate::pg_params::compared_in_a_where(&current[..found.start])
+            && rows.first().and_then(|r| r.columns.first()).is_some_and(|c| {
+                matches!(c.column_type, crate::core::db_type::DbType::DATETIME | crate::core::db_type::DbType::TIMESTAMP)
+                    && <[u8; 8]>::try_from(c.data.into_slice())
+                        .is_ok_and(|b| i64::from_le_bytes(b).rem_euclid(86_400_000_000) != 0)
+            })
+        {
+            // A timestamp off midnight a WHERE compares keeps its type, as a
+            // folded constant does (`fold_constants_in_predicate`): bare,
+            // `d = (SELECT max(ts) …)` over a `date` column read it as a date
+            // and matched the whole day, where PostgreSQL compares the
+            // column's midnight with it.
+            format!("{literal}::{}", if zoned { "timestamptz" } else { "timestamp" })
         } else {
             literal
         };
@@ -3549,15 +3562,24 @@ pub(crate) mod fk_probe_hooks {
 
     pub(super) fn note(table: &str, side: KeySide) {
         let mut seen = SEEN.lock();
-        if seen.len() < 4096 {
-            seen.push((table.to_string(), side == KeySide::Parent));
+        // Bounded by dropping the oldest: every test of the binary notes
+        // here, and a list that stopped taking notes once full lost the
+        // probes of the test reading it.
+        if seen.len() >= 4096 {
+            seen.drain(..2048);
         }
+        seen.push((table.to_string(), side == KeySide::Parent));
     }
 
-    /// The `(table, parent side)` probes of partitioned tables since the
-    /// last call.
-    pub(crate) fn take() -> Vec<(String, bool)> {
-        std::mem::take(&mut *SEEN.lock())
+    /// The `(table, parent side)` probes of the partitioned table `table`
+    /// since the last call for it. Only that table's: the list is the whole
+    /// binary's, and a test that emptied it took the probes another test,
+    /// running beside it, was about to read.
+    pub(crate) fn take(table: &str) -> Vec<(String, bool)> {
+        let mut seen = SEEN.lock();
+        let (taken, kept) = std::mem::take(&mut *seen).into_iter().partition(|(t, _)| t == table);
+        *seen = kept;
+        taken
     }
 }
 
@@ -25605,6 +25627,37 @@ async fn execute_with_need_inner(
                             &table.schema.generated,
                             false,
                         ) {
+                            // The constraint is a row's: an UPDATE that
+                            // matches none writes no NULL, and PostgreSQL
+                            // answers `UPDATE 0`. Refused before a row was
+                            // looked at, a migration's guarded
+                            // `SET c = NULL WHERE false`-shaped statement
+                            // failed 23502. One row is enough to tell; a
+                            // statement with a subquery keeps
+                            // the refusal.
+                            let plain = crate::core::rql::subquery::find_in_subquery(sql).is_none()
+                                && crate::core::rql::subquery::find_exists(sql).is_none()
+                                && crate::core::rql::subquery::find_scalar_subquery(sql).is_none()
+                                && !condition.trim().is_empty();
+                            let matches_none = plain
+                                && Box::pin(run_subquery_for(
+                                    &format!("SELECT 1 FROM {name} WHERE {condition} LIMIT 1"),
+                                    &database,
+                                    tx,
+                                    SubqueryNeed::Existence,
+                                ))
+                                .await
+                                .is_ok_and(|rows| rows.is_empty());
+                            if matches_none {
+                                // No row to return either: the empty row
+                                // set an UPDATE … RETURNING of nothing is.
+                                if crate::core::rql::lexer_ir::returning_split(sql).is_some() {
+                                    return vec![2u8];
+                                }
+                                let mut result = vec![0u8];
+                                result.extend_from_slice(&0u64.to_le_bytes());
+                                return result;
+                            }
                             error!("{}", e);
                             return ddl_error(&e);
                         }

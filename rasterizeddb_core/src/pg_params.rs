@@ -303,6 +303,29 @@ pub fn inline_params(sql: &str, params: &[BoundParam]) -> Result<String, String>
                     out.push_str("::");
                     out.push_str(stamp);
                 }
+                // A boolean compared with a condition in parentheses,
+                // `(a > 1) <> $1`, is written as the keyword: the pass that
+                // reads a compared condition (`expand_truth_tests`) reads
+                // `true` and `false`, and the engine's `1` after the group
+                // was refused ("unexpected Op"). A column compares with `1`
+                // as before.
+                let truth = match &out[value_at..] {
+                    "1" | "'t'" | "'true'" => Some("true"),
+                    "0" | "'f'" | "'false'" => Some("false"),
+                    _ => None,
+                };
+                let boolean = match consumed_cast {
+                    Some(cast) => cast.eq_ignore_ascii_case("boolean") || cast.eq_ignore_ascii_case("bool"),
+                    None => params[n - 1].oid == OID_BOOL || (params[n - 1].oid == 0 && out[value_at..].starts_with('\'')),
+                };
+                if let Some(truth) = truth
+                    && boolean
+                    && !sql[i..].trim_start().starts_with("::")
+                    && after_a_compared_condition(&out[..value_at])
+                {
+                    out.truncate(value_at);
+                    out.push_str(truth);
+                }
                 copied = i;
             }
             // A lone `-` or `/`.
@@ -318,7 +341,7 @@ pub fn inline_params(sql: &str, params: &[BoundParam]) -> Result<String, String>
 /// a `WHERE`: the text ends in a comparison operator, in the `BETWEEN` or
 /// `AND` a bound follows, or in the word a condition opens after (the value
 /// is then the comparison's first operand), and a `WHERE` stands before it.
-fn compared_in_a_where(before: &str) -> bool {
+pub(crate) fn compared_in_a_where(before: &str) -> bool {
     let before = before.trim_end();
     let operator = before.ends_with(['=', '<', '>']) && !before.ends_with(":=") && !before.ends_with("=>");
     let word = |w: &str| {
@@ -328,6 +351,63 @@ fn compared_in_a_where(before: &str) -> bool {
     };
     (operator || ["between", "and", "or", "not", "where"].into_iter().any(word))
         && crate::core::sql_scan::contains_ignore_ascii_case(before, b"where")
+}
+
+/// Whether `before` ends in `(condition) =`, `<>` or `!=`: a group in
+/// parentheses that is a condition (it holds a comparison and is neither a
+/// call's arguments nor a subquery), then an equality operator.
+fn after_a_compared_condition(before: &str) -> bool {
+    let before = before.trim_end();
+    let Some(group) = ["<>", "!=", "="].iter().find_map(|op| before.strip_suffix(op)) else {
+        return false;
+    };
+    let group = group.trim_end();
+    let bytes = group.as_bytes();
+    if bytes.last() != Some(&b')') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut open = None;
+    // Quoted text is passed over: a doubled quote toggles twice.
+    let (mut single, mut double) = (false, false);
+    for at in (0..bytes.len()).rev() {
+        match bytes[at] {
+            b'\'' if !double => single = !single,
+            b'"' if !single => double = !double,
+            _ if single || double => {}
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(at);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(open) = open else { return false };
+    let inside = group[open + 1..group.len() - 1].trim();
+    let word = |text: &str, w: &str| {
+        text.len() >= w.len()
+            && text[text.len() - w.len()..].eq_ignore_ascii_case(w)
+            && (text.len() == w.len() || !is_identifier_byte(text.as_bytes()[text.len() - w.len() - 1]))
+    };
+    // What stands before the group: nothing, another parenthesis, or the
+    // word a condition follows. An identifier there makes it a call.
+    let head = group[..open].trim_end();
+    let free = head.is_empty()
+        || head.ends_with('(')
+        || ["where", "and", "or", "not", "on", "when", "having"].into_iter().any(|w| word(head, w));
+    // A comparison outside quotes, so `(a || '=')` stays text.
+    let mut quoted = false;
+    let compares = inside.bytes().any(|b| {
+        if b == b'\'' {
+            quoted = !quoted;
+        }
+        !quoted && matches!(b, b'=' | b'<' | b'>')
+    });
+    free && !inside.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")) && compares
 }
 
 /// The text of each parameter `inline_params` writes unquoted because it is
@@ -1274,6 +1354,29 @@ mod tests {
 
     /// A timestamp off midnight that a `WHERE` compares keeps its type, by
     /// its cast or the client's; at midnight, and anywhere else, it is bare.
+    #[test]
+    fn a_boolean_compared_with_a_condition_is_the_keyword() {
+        let b = |v: &str| BoundParam { oid: OID_BOOL, format: 0, value: Some(v.as_bytes().to_vec()) };
+        let u = |v: &str| BoundParam { oid: 0, format: 0, value: Some(v.as_bytes().to_vec()) };
+        for (sql, param, expected) in [
+            ("SELECT id FROM t WHERE (n > 1) <> $1", b("t"), "SELECT id FROM t WHERE (n > 1) <> true"),
+            ("SELECT id FROM t WHERE (n > 1) = $1", b("f"), "SELECT id FROM t WHERE (n > 1) = false"),
+            ("SELECT id FROM t WHERE x = 2 AND (n > 1 OR m < 3) != $1", b("t"), "SELECT id FROM t WHERE x = 2 AND (n > 1 OR m < 3) != true"),
+            ("SELECT id FROM t WHERE (n > 1) = $1::boolean", u("true"), "SELECT id FROM t WHERE (n > 1) = true"),
+            ("SELECT id FROM t WHERE (n > 1) = $1", u("false"), "SELECT id FROM t WHERE (n > 1) = false"),
+            // A column, a call and a subquery compare with the value as before.
+            ("SELECT id FROM t WHERE b <> $1", b("t"), "SELECT id FROM t WHERE b <> 1"),
+            ("SELECT id FROM t WHERE coalesce(b, n = 1) = $1", b("t"), "SELECT id FROM t WHERE coalesce(b, n = 1) = 1"),
+            ("SELECT id FROM t WHERE (SELECT b FROM u WHERE k = 1) = $1", b("t"), "SELECT id FROM t WHERE (SELECT b FROM u WHERE k = 1) = 1"),
+            ("SELECT id FROM t WHERE (a || b) = $1", u("true"), "SELECT id FROM t WHERE (a || b) = 'true'"),
+            ("SELECT id FROM t WHERE (a || '=') = $1", u("true"), "SELECT id FROM t WHERE (a || '=') = 'true'"),
+            ("SELECT id FROM t WHERE n > 0 AND (s < 'c)' OR n = 5) = $1", b("t"), "SELECT id FROM t WHERE n > 0 AND (s < 'c)' OR n = 5) = true"),
+            ("UPDATE t SET b = $1 WHERE id = 1", b("t"), "UPDATE t SET b = 1 WHERE id = 1"),
+        ] {
+            assert_eq!(inline_params(sql, &[param]).unwrap(), expected, "{sql}");
+        }
+    }
+
     #[test]
     fn a_compared_timestamp_parameter_keeps_its_type() {
         let noon = "2024-01-02 12:00:00";
