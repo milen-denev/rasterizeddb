@@ -543,6 +543,15 @@ fn the_service_end_to_end() {
     let rows = kms.ok(&["audit", "--limit", "100000"]);
     let rows = rows.as_array().unwrap();
     assert!(rows.len() > before, "{} rows after, {before} before", rows.len());
+    // The newest rows alone: what an operator looks at first. (Reading the
+    // audit is itself a row, so the listing ends one past the full read.)
+    let newest = kms.ok(&["audit", "--last", "3"]);
+    let newest = newest.as_array().unwrap();
+    assert_eq!(newest.len(), 3);
+    assert_eq!(newest[2]["seq"].as_i64().unwrap(), rows.last().unwrap()["seq"].as_i64().unwrap() + 1, "{newest:?}");
+    let of_key = kms.ok(&["audit", "--key", "k1", "--last", "2"]);
+    assert!(of_key.as_array().unwrap().iter().all(|r| r["key_id"] == "k1") && of_key.as_array().unwrap().len() == 2, "{of_key}");
+
 
     // --- the audit -----------------------------------------------------------------
     let has = |op: &str, outcome: &str| rows.iter().any(|r| r["operation"] == op && r["outcome"] == outcome);
@@ -679,7 +688,12 @@ fn the_store_holds_only_sealed_and_signed_state() {
     store_sql(&kms, &format!("DELETE FROM kms_meta WHERE epoch = {epoch}"));
     let refused = kms.serve_fails(&[]);
     assert!(refused.contains("rolled back") || refused.contains("audit records epoch"), "{refused}");
-    kms.start_with(&["--accept-store-rollback"]);
+    assert!(refused.contains("accept-store-rollback in the state directory"), "{refused}");
+    // The way a unit does it: the file in the state directory, used once.
+    let marker = kms.dir.join("state").join("accept-store-rollback");
+    std::fs::write(&marker, "").unwrap();
+    kms.start();
+    assert!(!marker.exists(), "the marker is used once");
     let rows = kms.ok(&["audit", "--limit", "100000"]);
     assert!(rows.as_array().unwrap().iter().any(|r| r["operation"] == "start" && r["detail"].as_str().unwrap().contains("ACCEPTED")));
     assert_eq!(kms.ok(&["audit-verify"])["signatures"], "verified");
@@ -1190,6 +1204,9 @@ fn the_master_key_is_made_anew() {
     // One master key record, the new generation's; the old vault emptied.
     assert_eq!(store_sql(&kms, "SELECT id FROM kms_master"), vec![vec!["2".to_string()]]);
     assert!(store_sql(&kms, "VAULT kms_vault GET ALL").is_empty(), "the earlier vault still holds secrets");
+    // Deleted there, and listed for the sweep to purge once the vault's
+    // retention of deleted secrets is over.
+    assert_eq!(status["retired_vaults"], serde_json::json!(["kms_vault"]), "{status}");
     // Nothing sealed under the old key was carried over as it was.
     let sealed_after: Vec<String> = store_sql(&kms, &format!("VAULT {vault} GET ALL")).into_iter().map(|r| r[0].clone()).collect();
     assert_eq!(sealed_after.len(), 3, "k2's secret is deleted until its destruction is cancelled: {sealed_after:?}");
@@ -1364,6 +1381,21 @@ fn recovery_from_shares_of_the_escrow_key() {
     std::fs::write(&bad, text.replace(&data_line, &flipped)).unwrap();
     let (ok, text) = run(&["escrow-check", "--escrow-share", &share(1), "--escrow-share", &share(2), "--escrow-share", bad.to_str().unwrap()]);
     assert!(!ok && text.contains("checksum"), "{text}");
+    // A holder leaves: three shares split the key anew, two of three this
+    // time, without the unsplit file ever existing again.
+    let again = root.path().join("again");
+    let (ok, text) = run(&[
+        "escrow-split", "--escrow-share", &share(1), "--escrow-share", &share(3), "--escrow-share", &share(5),
+        "--shares", "3", "--threshold", "2", "--out-dir", again.to_str().unwrap(),
+    ]);
+    assert!(ok, "{text}");
+    let new_share = |n: u8| again.join(format!("share-{n}")).to_str().unwrap().to_string();
+    let (ok, text) = run(&["escrow-check", "--escrow-share", &new_share(3), "--escrow-share", &new_share(1), "--public", public.to_str().unwrap()]);
+    assert!(ok && text.contains("opens"), "{text}");
+    // Shares of the two splits do not mix.
+    let (ok, text) = run(&["escrow-check", "--escrow-share", &new_share(3), "--escrow-share", &share(1), "--escrow-share", &share(2)]);
+    assert!(!ok, "{text}");
+    assert!(!run(&["escrow-split", "--escrow-share", &share(1), "--shares", "3", "--threshold", "2", "--out-dir", root.path().join("x").to_str().unwrap()]).0);
 
     kms.stop();
     key_file(&kms.dir.join("root.key"), "77");

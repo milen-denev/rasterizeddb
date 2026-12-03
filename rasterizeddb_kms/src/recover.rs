@@ -140,8 +140,18 @@ pub async fn run(config_path: &Path, escrow: &rasterizeddb_enterprise::crypto::p
         // The old mark names the store as it was; the recovered one starts it.
         let _ = std::fs::remove_file(dir.join("high-water"));
     }
+    // The new vault's keys are files beside it: only a snapshot carries them.
+    let backup = if config.key_durability == crate::config::Durability::Backup {
+        match store.backup_barrier().await {
+            Ok(()) => "a snapshot of the recovered store is in the bucket".to_string(),
+            Err(e) => format!("NOT in the backup yet ({e}): run `rasterizeddb_kms admin backup` after the service starts"),
+        }
+    } else {
+        "key_durability local: no backup".to_string()
+    };
     Ok(json!({
         "vault": vault,
+        "backup": backup,
         "key_versions": restored,
         "master_key": provider.describe(),
         "epoch": next.epoch,

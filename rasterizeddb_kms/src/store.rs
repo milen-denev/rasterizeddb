@@ -96,6 +96,10 @@ pub struct AuditRow {
     pub mac: String,
 }
 
+/// The most audit rows one read returns: the caller pages with the last
+/// row's `seq`.
+pub const AUDIT_PAGE: i64 = 2000;
+
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 impl AuditRow {
@@ -455,11 +459,27 @@ impl Store {
         Ok(lines.iter().map(|l| l.to_string()).collect())
     }
 
-    /// `BACKUP WAL`: the store's log, up to now, archived off the host. Fails
-    /// (and so does the caller) when it could not be, or when the store has
-    /// no backup configured.
+    /// `BACKUP DATABASE`: the store as it is now, archived off the host.
+    /// Fails (and so does the caller) when it could not be, or when the store
+    /// has no backup configured.
     pub async fn backup_barrier(&self) -> Result<(), String> {
-        self.run("BACKUP WAL").await.map(drop).map_err(|e| format!("{e} (key_durability backup needs the store's S3 backup)"))
+        // A snapshot, not the log alone (`BACKUP WAL`): a vault keeps each
+        // secret's data key in a file beside its table, and the ledger its
+        // chain, and neither is in the log. A store restored from a
+        // snapshot taken before a key was made has the key's row and
+        // nothing to open it with. The store is small; a snapshot of it is
+        // a few requests.
+        let mut last = String::new();
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            match self.run("BACKUP DATABASE").await {
+                Ok(_) => return Ok(()),
+                Err(e) => last = e,
+            }
+        }
+        Err(format!("{last} (key_durability backup needs the store's S3 backup)"))
     }
 
     // ---- audit --------------------------------------------------------------
@@ -528,20 +548,31 @@ impl Store {
     /// Rows after `after_seq`, oldest first, at most `limit`, of one key if
     /// named.
     pub async fn read_audit(&self, after_seq: i64, limit: i64, key: Option<&str>) -> Result<Vec<AuditRow>, String> {
+        self.audit_rows(after_seq, limit, key, false).await
+    }
+
+    /// The newest `limit` rows (of one key if named), oldest of them first.
+    pub async fn read_audit_newest(&self, limit: i64, key: Option<&str>) -> Result<Vec<AuditRow>, String> {
+        let mut rows = self.audit_rows(0, limit, key, true).await?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    async fn audit_rows(&self, after_seq: i64, limit: i64, key: Option<&str>, newest: bool) -> Result<Vec<AuditRow>, String> {
+        // A page is one message from the store (8 MiB at most), and a row
+        // with a long detail is over a kilobyte.
+        let limit = limit.clamp(1, AUDIT_PAGE);
+        let order = if newest { "ORDER BY seq DESC" } else { "ORDER BY seq" };
         let rows = match key {
             Some(k) => {
                 self.client
                     .query(
-                        &format!("SELECT {AUDIT_COLUMNS} FROM {AUDIT} WHERE seq > $1 AND key_id = $2 ORDER BY seq LIMIT {}", limit.max(1)),
+                        &format!("SELECT {AUDIT_COLUMNS} FROM {AUDIT} WHERE seq > $1 AND key_id = $2 {order} LIMIT {limit}"),
                         &[Param::I64(after_seq), Param::Text(k)],
                     )
                     .await
             }
-            None => {
-                self.client
-                    .query(&format!("SELECT {AUDIT_COLUMNS} FROM {AUDIT} WHERE seq > $1 ORDER BY seq LIMIT {}", limit.max(1)), &[Param::I64(after_seq)])
-                    .await
-            }
+            None => self.client.query(&format!("SELECT {AUDIT_COLUMNS} FROM {AUDIT} WHERE seq > $1 {order} LIMIT {limit}"), &[Param::I64(after_seq)]).await,
         }
         .map_err(err)?;
         let mut out = Vec::with_capacity(rows.len());

@@ -142,7 +142,7 @@ pub fn render(m: &Metrics, g: &Gauges) -> String {
     one("lease_remaining_seconds", "gauge", "Seconds this node's lease still runs.", g.lease_remaining_secs.to_string());
     one("audit_broken", "gauge", "1 while the last audit write failed: every request is answered 503.", b(m.audit_broken.load(Ordering::Relaxed)));
     one("audit_failures_total", "counter", "Audit rows that could not be written.", c(&m.audit_failures));
-    one("backup_barrier_failures_total", "counter", "New key versions undone because BACKUP WAL failed.", c(&m.backup_barrier_failures));
+    one("backup_barrier_failures_total", "counter", "New key versions undone (or changes not yet backed up) because the snapshot of the store failed.", c(&m.backup_barrier_failures));
     one("lease_lapses_total", "counter", "Times this node stopped answering because its lease ran out.", c(&m.lease_lapses));
     one("sweep_failures_total", "counter", "Destructions or rotations the hourly sweep could not finish.", c(&m.sweep_failures));
     one("rate_limited_total", "counter", "Requests answered 429.", c(&m.rate_limited));
@@ -160,7 +160,7 @@ pub fn render(m: &Metrics, g: &Gauges) -> String {
         if at == 0 { "-1".to_string() } else { ((crate::state::now_micros() - at) / 1_000_000).max(0).to_string() }
     };
     one("last_sweep_age_seconds", "gauge", "Seconds since the hourly sweep last ran (-1: not yet).", age(&m.last_sweep));
-    one("last_backup_barrier_age_seconds", "gauge", "Seconds since BACKUP WAL last succeeded for a new key (-1: never).", age(&m.last_backup_barrier));
+    one("last_backup_barrier_age_seconds", "gauge", "Seconds since a snapshot of the store last succeeded for new key material (-1: never).", age(&m.last_backup_barrier));
     let _ = writeln!(out, "# HELP rdb_kms_requests_total Requests by operation and outcome.\n# TYPE rdb_kms_requests_total counter");
     for op in OPS {
         for outcome in OUTCOMES {
@@ -193,6 +193,14 @@ pub async fn serve(service: std::sync::Arc<crate::service::Service>, listener: t
                 let mut parts = head.split_whitespace();
                 let (status, body) = match (parts.next(), parts.next().map(|p| p.split('?').next().unwrap_or(""))) {
                     (Some("GET"), Some("/metrics")) => ("200 OK", service.metrics_text().await),
+                    // The same answer as the TLS listener's /health, for a
+                    // local probe: that listener asks every client for a
+                    // certificate when `require_client_cert` is on.
+                    (Some("GET"), Some("/health")) => match (service.is_active(), service.healthy()) {
+                        (true, true) => ("200 OK", "ok\n".to_string()),
+                        (true, false) => ("503 Service Unavailable", "degraded\n".to_string()),
+                        (false, _) => ("503 Service Unavailable", "standby\n".to_string()),
+                    },
                     _ => ("404 Not Found", String::new()),
                 };
                 let answer = format!(

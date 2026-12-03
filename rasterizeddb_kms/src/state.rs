@@ -178,6 +178,11 @@ pub struct Meta {
     /// (hex), by generation: the rows they signed still verify.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retired_audit_keys: BTreeMap<String, String>,
+    /// Vaults a master key rekey left behind: their secrets (sealed under
+    /// the retired key) are deleted, and purged by the sweep once the
+    /// vault's retention of deleted secrets (`destroy_min_days`) has passed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_vaults: Vec<RetiredVault>,
     /// The vault secret holding the issuing CA's key (empty: `ca/key`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ca_key_name: String,
@@ -291,6 +296,15 @@ pub fn now_micros() -> i64 {
 }
 
 pub const DAY_US: i64 = 86_400 * 1_000_000;
+
+/// A vault no longer in use, and what is left to purge from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredVault {
+    pub vault: String,
+    /// When the rekey deleted its secrets (µs).
+    pub at_us: i64,
+    pub secrets: Vec<String>,
+}
 
 #[cfg(test)]
 mod tests {

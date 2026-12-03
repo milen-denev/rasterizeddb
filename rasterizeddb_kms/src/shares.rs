@@ -189,6 +189,16 @@ impl Share {
 /// The escrow key from share files: checked against the fingerprint they
 /// name before it is returned.
 pub fn key_from_shares(paths: &[std::path::PathBuf]) -> Result<rasterizeddb_enterprise::crypto::pqc::MlKemKey, String> {
+    Ok(open_shares(paths)?.0)
+}
+
+/// The escrow key's 96 bytes from share files, checked the same way: for
+/// splitting it again among other holders, in memory.
+pub fn secret_from_shares(paths: &[std::path::PathBuf]) -> Result<Zeroizing<Vec<u8>>, String> {
+    Ok(open_shares(paths)?.1)
+}
+
+fn open_shares(paths: &[std::path::PathBuf]) -> Result<(rasterizeddb_enterprise::crypto::pqc::MlKemKey, Zeroizing<Vec<u8>>), String> {
     use rasterizeddb_enterprise::crypto::pqc::{MlKemKey, MlKemPublic};
     let shares = paths.iter().map(|p| Share::read(p)).collect::<Result<Vec<_>, _>>()?;
     let secret = combine(&shares)?;
@@ -203,7 +213,7 @@ pub fn key_from_shares(paths: &[std::path::PathBuf]) -> Result<rasterizeddb_ente
             shares[0].escrow
         ));
     }
-    Ok(key)
+    Ok((key, secret))
 }
 
 /// The escrow key file's 96 bytes.

@@ -49,7 +49,11 @@
 #                        /etc/rdb-kms-store/root/, the store user's, 0600
 #   --tpm                the root or the master key is a TPM (tpm:, or
 #                        pkcs11: through tpm2-pkcs11): both may open
-#                        /dev/tpmrm0
+#                        /dev/tpmrm0. A tpm2-pkcs11 key's URI needs
+#                        ;mechanism=cbc (the TPM has no AES-GCM), and its
+#                        token lives in /var/lib/rdb-kms-store/tpm2 (root) or
+#                        /var/lib/rdb-kms/tpm2 (master), made by that user
+#                        with tpm2_ptool before the first start
 #   --master-key URI     the service's master key (pkcs11:…, tpm:…,
 #                        okms+https://…, file:… with --allow-file-key). A
 #                        TPM-sealed one lives where the service may write:
@@ -97,6 +101,8 @@
 #   --metrics ADDR       where GET /metrics answers (127.0.0.1:9464; a
 #                        loopback address only), or `off`
 #   --s3-*               backups, as for a shard (--s3-bucket, --s3-region,
+#                        --s3-prefix (kms; a store restored from a backup is
+#                        a new database and backs up under a new prefix),
 #                        --s3-endpoint, --s3-path-style, --s3-access-key-file,
 #                        --s3-secret-key-file, --snapshot-secs,
 #                        --wal-flush-secs, --retain): the server's own,
@@ -113,11 +119,11 @@ master_key="" master_same=0 escrow_key="" allow_unescrowed=0 quorum="" kernel_ha
 master_files=() master_allow=() pkcs11_devices=() anchors=() store_args=()
 root_files=() listen=() names=() allow=() admins=()
 tls_cert="" tls_key="" metrics="127.0.0.1:9464"
-s3_endpoint="" s3_bucket="" s3_region="us-east-1" s3_ak="" s3_sk="" s3_path_style=0
-snapshot_secs=21600 wal_flush_secs=60 retain=14
+s3_endpoint="" s3_bucket="" s3_region="us-east-1" s3_prefix="kms" s3_ak="" s3_sk="" s3_path_style=0
+snapshot_secs=21600 wal_flush_secs=60 retain=60
 while [ $# -gt 0 ]; do
   case "$1" in
-    -h|--help) sed -n '2,90p' "$0" | sed -n '/^set -euo/q;p' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,200p' "$0" | sed -n '/^set -euo/q;p' | sed 's/^# \{0,1\}//'; exit 0 ;;
     --kit) kit=$2; shift 2 ;;
     --root) root=$2; start=0; shift 2 ;;
     --no-start) start=0; shift ;;
@@ -150,6 +156,7 @@ while [ $# -gt 0 ]; do
     --s3-endpoint) s3_endpoint=$2; shift 2 ;;
     --s3-bucket) s3_bucket=$2; shift 2 ;;
     --s3-region) s3_region=$2; shift 2 ;;
+    --s3-prefix) s3_prefix=$2; shift 2 ;;
     --s3-access-key-file) s3_ak=$2; shift 2 ;;
     --s3-secret-key-file) s3_sk=$2; shift 2 ;;
     --s3-path-style) s3_path_style=1; shift ;;
@@ -270,7 +277,7 @@ LOG_LEVEL=warn
 S3_BUCKET=$s3_bucket
 S3_ENDPOINT=$s3_endpoint
 S3_REGION=$s3_region
-S3_PREFIX=kms
+S3_PREFIX=$s3_prefix
 S3_SNAPSHOT_SECS=$snapshot_secs
 S3_WAL_FLUSH_SECS=$wal_flush_secs
 S3_RETAIN=$retain
@@ -322,6 +329,8 @@ install -d -m 0755 "$unitdir/rdb-kms.service.d" "$unitdir/rdb-kms-store.service.
     echo "DevicePolicy=closed"
     for d in "${devices[@]}"; do echo "DeviceAllow=$d rw"; done
   fi
+  # tpm2-pkcs11 keeps its tokens in a store of the user's own.
+  case "$master_key" in pkcs11:*tpm2*) echo "Environment=TPM2_PKCS11_STORE=/var/lib/rdb-kms/tpm2" ;; esac
   true
 } > "$unitdir/rdb-kms.service.d/callers.conf"
 {
@@ -337,6 +346,7 @@ install -d -m 0755 "$unitdir/rdb-kms.service.d" "$unitdir/rdb-kms-store.service.
     echo "DevicePolicy=closed"
     echo "DeviceAllow=/dev/tpmrm0 rw"
   fi
+  case "$root_key" in pkcs11:*tpm2*) echo "Environment=TPM2_PKCS11_STORE=/var/lib/rdb-kms-store/tpm2" ;; esac
   true
 } > "$unitdir/rdb-kms-store.service.d/local.conf"
 
@@ -349,6 +359,15 @@ if [ "$root" != / ]; then
   exit 0
 fi
 command -v systemctl >/dev/null && [ -d /run/systemd/system ] || die "this machine runs no systemd"
+# A TPM's PKCS#11 tokens are made once, by each service's own user, before
+# the first start (docs/kms-operations.md, "A TPM through tpm2-pkcs11").
+tokens_missing=0
+case "$root_key" in pkcs11:*tpm2*) [ -f /var/lib/rdb-kms-store/tpm2/tpm2_pkcs11.sqlite3 ] || tokens_missing=1 ;; esac
+case "$master_key" in pkcs11:*tpm2*) [ -f /var/lib/rdb-kms/tpm2/tpm2_pkcs11.sqlite3 ] || tokens_missing=1 ;; esac
+if [ "$tokens_missing" = 1 ] && [ "$start" = 1 ]; then
+  start=0
+  echo "install.sh kms: the TPM's PKCS#11 token(s) are not made yet: nothing started. Make them (docs/kms-operations.md, 'A TPM through tpm2-pkcs11'), then: systemctl start rdb-kms-store rdb-kms"
+fi
 sysctl --system >/dev/null || echo "install.sh kms: sysctl --system reported errors (see /etc/sysctl.d/99-rdb-kms.conf)"
 if awk 'NR > 1' /proc/swaps | grep -q .; then
   echo "install.sh kms: this host has swap; the service locks all its memory, but turning swap off (or encrypting it) is better"
@@ -356,6 +375,9 @@ fi
 systemctl daemon-reload
 systemctl enable rdb-kms-store.service rdb-kms.service >/dev/null
 if [ "$start" = 1 ]; then
+  # A unit that gave up after failed starts (a wrong setting, now corrected)
+  # starts again.
+  systemctl reset-failed rdb-kms-store.service rdb-kms.service 2>/dev/null || true
   systemctl restart rdb-kms-store.service
   systemctl restart rdb-kms.service
   sleep 3

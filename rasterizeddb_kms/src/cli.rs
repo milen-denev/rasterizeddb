@@ -26,7 +26,10 @@ enum Command {
         config: PathBuf,
         /// Starts on a store that is behind this host's high-water mark or the
         /// audit's newest metadata epoch (a restore to an earlier point), and
-        /// records that it did. Only after finding out why.
+        /// records that it did. Only after finding out why. Under systemd,
+        /// root creates the file `accept-store-rollback` in the state
+        /// directory instead: the next start takes it as this flag, once,
+        /// and removes it.
         #[arg(long)]
         accept_store_rollback: bool,
     },
@@ -62,7 +65,13 @@ enum Command {
     EscrowSplit {
         /// The escrow's private key file (from escrow-keygen).
         #[arg(long)]
-        private: PathBuf,
+        private: Option<PathBuf>,
+        /// Or shares of an earlier split (as many as its threshold): the
+        /// key is put together in memory and split anew, for other holders
+        /// or another threshold. The earlier shares still open it: collect
+        /// and destroy them.
+        #[arg(long = "escrow-share")]
+        escrow_shares: Vec<PathBuf>,
         #[arg(long)]
         shares: u8,
         #[arg(long)]
@@ -146,7 +155,8 @@ enum AdminOp {
         #[command(subcommand)]
         op: TokenOp,
     },
-    /// Reads the audit log.
+    /// Reads the audit log: at most 2000 rows a call, oldest first; for
+    /// more, call again with --after-seq <the last row's seq>.
     Audit {
         #[arg(long)]
         key: Option<String>,
@@ -154,6 +164,10 @@ enum AdminOp {
         after_seq: i64,
         #[arg(long, default_value_t = 1000)]
         limit: i64,
+        /// The newest N rows (oldest of them first), in place of
+        /// --after-seq and --limit.
+        #[arg(long, default_value_t = 0)]
+        last: i64,
     },
     /// Verifies the audit chain and its signatures from the first row, and
     /// the ledger's own chain.
@@ -177,6 +191,9 @@ enum AdminOp {
     Expiring,
     /// This node: role, lease, epoch, escrow, the host's posture.
     Status,
+    /// Takes a snapshot of the store into its S3 backup now (the service
+    /// does it by itself after every new key and version).
+    Backup,
     /// Requests waiting for approval (with admin_quorum above 1).
     Pending,
     /// Approves a pending request; the last approval runs it.
@@ -299,7 +316,9 @@ pub fn main() -> i32 {
         Command::Admin { socket, op } => run_admin(socket, op),
         Command::Csr { name, key_out, csr_out } => csr(&name, &key_out, &csr_out),
         Command::EscrowKeygen { private_out, public_out } => escrow_keygen(&private_out, &public_out),
-        Command::EscrowSplit { private, shares, threshold, out_dir } => escrow_split(&private, shares, threshold, &out_dir),
+        Command::EscrowSplit { private, escrow_shares, shares, threshold, out_dir } => {
+            escrow_split(private.as_deref(), &escrow_shares, shares, threshold, &out_dir)
+        }
         Command::EscrowCheck { escrow_private, escrow_shares, public } => {
             rasterizeddb_enterprise::crypto::secure::harden_process();
             match escrow_check(escrow_private.as_deref(), &escrow_shares, public.as_deref()) {
@@ -427,13 +446,16 @@ fn escrow_check(private: Option<&std::path::Path>, share_files: &[PathBuf], publ
     Ok(own.fingerprint())
 }
 
-fn escrow_split(private: &std::path::Path, count: u8, threshold: u8, out_dir: &std::path::Path) -> i32 {
+fn escrow_split(private: Option<&std::path::Path>, from_shares: &[PathBuf], count: u8, threshold: u8, out_dir: &std::path::Path) -> i32 {
     rasterizeddb_enterprise::crypto::secure::harden_process();
     let run = || -> Result<String, String> {
-        use rasterizeddb_enterprise::crypto::pqc::{MlKemKey, MlKemPublic};
-        let key = MlKemKey::open(&private.display().to_string())?;
+        use rasterizeddb_enterprise::crypto::pqc::MlKemPublic;
+        let key = escrow_key(private, from_shares)?;
         let fp = MlKemPublic::from_hex(&key.public_hex(), "the escrow key")?.fingerprint();
-        let secret = shares::read_key_file(private)?;
+        let secret = match private {
+            Some(path) => shares::read_key_file(path)?,
+            None => shares::secret_from_shares(from_shares)?,
+        };
         let made = shares::split(&secret, &fp, count, threshold)?;
         std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
         let paths: Vec<PathBuf> = made.iter().map(|s| out_dir.join(format!("share-{}", s.index))).collect();
@@ -456,7 +478,10 @@ fn escrow_split(private: &std::path::Path, count: u8, threshold: u8, out_dir: &s
                 "escrow key {fp}: {count} share(s) in {}, any {threshold} of them recover it (recover --escrow-share …). Give each to another holder, \
                  check them (escrow-check), then destroy {} and every copy of it.",
                 out_dir.display(),
-                private.display()
+                match private {
+                    Some(p) => p.display().to_string(),
+                    None => "the earlier shares".to_string(),
+                }
             );
             0
         }
@@ -510,7 +535,7 @@ fn run_admin(socket: PathBuf, op: AdminOp) -> i32 {
             }
             TokenOp::Revoke { token_id } => ("token.revoke", json!({ "token_id": token_id })),
         },
-        AdminOp::Audit { key, after_seq, limit } => ("audit.read", json!({ "key": key, "after_seq": after_seq, "limit": limit })),
+        AdminOp::Audit { key, after_seq, limit, last } => ("audit.read", json!({ "key": key, "after_seq": after_seq, "limit": limit, "last": last })),
         AdminOp::AuditVerify => ("audit.verify", json!({})),
         AdminOp::RootRotate { uri } => ("root.rotate", json!({ "uri": uri })),
         AdminOp::MasterRotate { uri } => ("master.rotate", json!({ "uri": uri })),
@@ -521,6 +546,7 @@ fn run_admin(socket: PathBuf, op: AdminOp) -> i32 {
         AdminOp::Ca { op: Some(CaOp::Retire { fingerprint, force }) } => ("ca.retire", json!({ "fingerprint": fingerprint, "force": force })),
         AdminOp::Expiring => ("expiring", json!({})),
         AdminOp::Status => ("status", json!({})),
+        AdminOp::Backup => ("backup", json!({})),
         AdminOp::Pending => ("pending.list", json!({})),
         AdminOp::Approve { id } => ("approve", json!({ "id": id })),
         AdminOp::Reject { id } => ("reject", json!({ "id": id })),
@@ -572,6 +598,9 @@ fn lock_state_dir(dir: &std::path::Path) -> Result<std::fs::File, String> {
     Ok(f)
 }
 
+/// In the state directory: this start accepts a store that went back.
+const ROLLBACK_MARKER: &str = "accept-store-rollback";
+
 fn serve(path: PathBuf, accept_store_rollback: bool) -> i32 {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,rasterizeddb_kms=info")).format_timestamp_millis().init();
     let config = match config::Config::load(&path) {
@@ -581,6 +610,9 @@ fn serve(path: PathBuf, accept_store_rollback: bool) -> i32 {
             return 2;
         }
     };
+    // The flag, left as a file for a start under systemd.
+    let rollback_marker = config.state_dir.as_ref().map(|d| d.join(ROLLBACK_MARKER)).filter(|m| m.exists());
+    let accept_store_rollback = accept_store_rollback || rollback_marker.is_some();
     // No core dumps, no ptrace, all memory locked, and the host checked:
     // before anything secret is in this process.
     let posture = match harden::harden(&config) {
@@ -675,6 +707,13 @@ fn serve(path: PathBuf, accept_store_rollback: bool) -> i32 {
                 return 1;
             }
             service.write_mark();
+            // Used once: the next start checks again.
+            if let Some(marker) = &rollback_marker {
+                match std::fs::remove_file(marker) {
+                    Ok(()) => log::warn!("{}: a store rollback was accepted (it is in the audit); the file is removed", marker.display()),
+                    Err(e) => log::error!("{}: {e}: remove it, or every start accepts a rollback", marker.display()),
+                }
+            }
         } else {
             log::info!("standby: answering nothing until `admin promote`");
         }
@@ -692,6 +731,12 @@ fn serve(path: PathBuf, accept_store_rollback: bool) -> i32 {
         // systemd: ready once every listener is open, and alive for as long
         // as the runtime turns (WatchdogSec in the unit).
         metrics::sd_notify("READY=1");
+        {
+            // Off the start's path: a bucket that does not answer must not
+            // keep the service from serving.
+            let service = service.clone();
+            tokio::spawn(async move { service.backup_fresh().await });
+        }
         if let Some(every) = metrics::watchdog_interval() {
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(every);

@@ -14,7 +14,7 @@
 //!   a forced promotion) wait as pending requests until that many distinct
 //!   administrators approved.
 //! - **Durability**: with `key_durability backup`, a new key or version is
-//!   used only after `BACKUP WAL` has put it off the host; a failed barrier
+//!   used only after a snapshot of the store (`BACKUP DATABASE`) has put it off the host; a failed barrier
 //!   undoes the change.
 //! - **Escrow**: with `escrow_key`, the master key is also wrapped to an
 //!   offline public key, and each software key version gets a recovery copy.
@@ -140,7 +140,7 @@ struct Bucket {
 struct Change {
     /// Write the next metadata version.
     commit: bool,
-    /// A new key version: wait for `BACKUP WAL` before it is used.
+    /// A new key version: wait for a snapshot of the store before it is used.
     durable: bool,
     add: Vec<((String, u32), Material)>,
     /// Material to forget (destruction scheduled).
@@ -203,6 +203,9 @@ pub struct Service {
     /// Meant to serve: an active node from its start, a standby once
     /// promoted. Such a node keeps trying for the lease after it lapsed.
     wants_lease: AtomicBool,
+    /// Key material was made at this start (the master key, the CA) and is
+    /// not in a backup yet.
+    fresh: AtomicBool,
     /// On [`mono_micros`]'s clock: the last renewal's start plus
     /// `lease_secs`. Past it this node answers nothing, whatever `active`
     /// says: another node may hold the lease from that moment.
@@ -256,6 +259,7 @@ impl Service {
         }
         let provider = rasterizeddb_enterprise::crypto::provider(&config.master_key).map_err(|e| format!("master_key: {e}"))?;
         let escrow = config.escrow_key.as_deref().map(crate::master::escrow).transpose()?;
+        let mut made = false;
         if store.masters().await?.is_empty() {
             if store.load_meta().await?.is_some() {
                 return Err("the store has key metadata but no master key record: refusing to make a new one over it".to_string());
@@ -265,6 +269,13 @@ impl Service {
             }
             let master = Master::generate(1)?;
             let wrapped = provider.wrap(master.key()).map_err(|e| format!("master_key: {e}"))?;
+            // Proven before it is recorded: a provider that wraps and cannot
+            // unwrap would leave a store that never starts again.
+            let back = provider.unwrap(&wrapped).map_err(|e| format!("master_key: a key it wrapped does not unwrap, nothing was made: {e}"))?;
+            if *back != *master.key() {
+                return Err("master_key: the provider does not give a key it wrapped back, nothing was made".to_string());
+            }
+            drop(back);
             let (escrowed, escrow_fp) = match &escrow {
                 Some(e) => (e.wrap(master.key())?, e.fingerprint()),
                 None => (Vec::new(), String::new()),
@@ -273,6 +284,7 @@ impl Service {
                 .insert_master(&MasterRow { id: 1, wrapped, provider: provider.describe(), escrowed, escrow_fp, check_value: master.check_value() })
                 .await?;
             log::info!("made the master key under {}", provider.describe());
+            made = true;
         }
         let service = Arc::new(Service {
             store,
@@ -289,6 +301,7 @@ impl Service {
             buckets: Mutex::new(HashMap::new()),
             active: AtomicBool::new(false),
             wants_lease: AtomicBool::new(false),
+            fresh: AtomicBool::new(made),
             lease_until: AtomicI64::new(0),
             sweeps: AtomicU64::new(0),
             state: RwLock::new(State::default()),
@@ -392,6 +405,7 @@ impl Service {
             self.store.save_meta(&next, &mac).await?;
             meta = next;
             log::info!("made the service's CA");
+            self.fresh.store(true, Ordering::Release);
             ca
         } else {
             let der = crypto::unhex(&meta.ca_cert).ok_or("the CA certificate is not hex")?;
@@ -407,7 +421,7 @@ impl Service {
         if (meta.epoch as i64) < audited && !accept_rollback {
             return Err(format!(
                 "the key metadata is at epoch {} but the audit records epoch {audited}: the store was rolled back or a \
-                 version removed (serve --accept-store-rollback to accept it, after finding out why)",
+                 version removed (after finding out why: as root, create the file accept-store-rollback in the state directory and start again; or serve --accept-store-rollback)",
                 meta.epoch
             ));
         }
@@ -565,7 +579,7 @@ impl Service {
         let rolled = || {
             format!(
                 "the store is behind this host's high-water mark (audit row {m_seq}, epoch {m_epoch}; the store has row {seq}, \
-                 epoch {epoch}): it was rolled back (serve --accept-store-rollback to accept it, after finding out why)"
+                 epoch {epoch}): it was rolled back (after finding out why: as root, create the file accept-store-rollback in the state directory and start again; or serve --accept-store-rollback)"
             )
         };
         if seq < m_seq || epoch < m_epoch {
@@ -949,6 +963,18 @@ impl Service {
             "approve" | "reject" => self.decide(admin, op, args).await,
             "pending.list" => Ok(self.pending_list()),
             "status" => Ok((self.status(), "status".to_string())),
+            // A snapshot of the store now, off this host: after a restore
+            // drill, before maintenance, or when one failed at a start.
+            "backup" => match self.store.backup_barrier().await {
+                Ok(()) => {
+                    self.metrics.last_backup_barrier.store(now_micros(), Ordering::Relaxed);
+                    Ok((json!({ "backup": "a snapshot of the store is in the bucket" }), "snapshot".to_string()))
+                }
+                Err(e) => {
+                    self.metrics.backup_barrier_failures.fetch_add(1, Ordering::Relaxed);
+                    Err(e)
+                }
+            },
             "expiring" => {
                 let list = self.expiring(now_micros());
                 let n = list.len();
@@ -993,6 +1019,7 @@ impl Service {
             "serving": self.is_active(),
             "epoch": state.meta.epoch,
             "vault": state.meta.vault,
+            "retired_vaults": state.meta.retired_vaults.iter().map(|r| r.vault.clone()).collect::<Vec<_>>(),
             "keys": state.meta.keys.len(),
             "pending": state.meta.pending.len(),
             "admin_quorum": self.config.admin_quorum,
@@ -1170,17 +1197,19 @@ impl Service {
                 Err(e) => log::warn!("the earlier master key record was not removed: {e}"),
             }
             if let Some(vault) = change.retire_vault.take() {
+                // Deleted now; purged at once where the vault keeps nothing,
+                // and by the sweep after `destroy_min_days` where it does.
+                let names = self.state.read().meta.retired_vaults.iter().find(|r| r.vault == vault).map(|r| r.secrets.clone()).unwrap_or_default();
                 let mut left = 0usize;
-                for name in before.ca_key_names() {
-                    left += self.store.erase_secret(&vault, &name).await.is_err() as usize;
-                }
-                for k in before.keys.values().filter(|k| k.backend == Backend::Software) {
-                    for v in 1..=k.latest {
-                        left += self.store.erase_secret(&vault, &secret_name(&k.id, v)).await.is_err() as usize;
-                    }
+                for name in &names {
+                    left += self.store.erase_secret(&vault, name).await.is_err() as usize;
                 }
                 if left > 0 {
-                    log::warn!("{left} secret(s) of the earlier vault {vault} were not erased (they are sealed under the retired master key)");
+                    log::info!(
+                        "{left} secret(s) of the earlier vault {vault} are deleted, and will be purged when its retention ({} day(s)) is over; \
+                         they are sealed under the retired master key",
+                        self.config.destroy_min_days
+                    );
                 }
             }
         }
@@ -1212,7 +1241,7 @@ impl Service {
                 if let Err(u) = self.commit(undo).await {
                     log::error!("{op}: the backup barrier failed ({e}) and the change could not be undone ({u})");
                 }
-                return Err(format!("{op}: not durable off this host, undone: {e}"));
+                return Err(format!("not durable off this host, undone: {e}"));
             }
             self.metrics.last_backup_barrier.store(now_micros(), Ordering::Relaxed);
         }
@@ -1221,6 +1250,33 @@ impl Service {
             state.materials.insert(at, m);
         }
         Ok((value, detail))
+    }
+
+    /// A snapshot after a change that cannot be undone: said, counted and
+    /// logged when it fails, and `admin backup` repeats it.
+    async fn backup_after(&self, what: &str) -> String {
+        if self.config.key_durability != Durability::Backup {
+            return "key_durability local: no backup".to_string();
+        }
+        match self.store.backup_barrier().await {
+            Ok(()) => {
+                self.metrics.last_backup_barrier.store(now_micros(), Ordering::Relaxed);
+                "a snapshot of the store is in the bucket".to_string()
+            }
+            Err(e) => {
+                self.metrics.backup_barrier_failures.fetch_add(1, Ordering::Relaxed);
+                log::error!("{what}: done, but the store's backup does not hold it yet ({e}): run `rasterizeddb_kms admin backup` once the bucket answers");
+                format!("NOT in the backup yet ({e}): run `rasterizeddb_kms admin backup` once the bucket answers")
+            }
+        }
+    }
+
+    /// What this start made (the master key, the CA), into the backup.
+    pub async fn backup_fresh(&self) {
+        if self.fresh.swap(false, Ordering::AcqRel) && self.is_active() {
+            let said = self.backup_after("start").await;
+            log::info!("the new master key and CA: {said}");
+        }
     }
 
     /// Makes a key version: in software (sealed into the vault, with a
@@ -1567,8 +1623,16 @@ impl Service {
             }
             "audit.read" => {
                 let after = args.get("after_seq").and_then(|v| v.as_i64()).unwrap_or(0);
-                let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(1000).clamp(1, 100_000);
-                let rows = self.store.read_audit(after, limit, arg(args, "key").as_deref()).await?;
+                let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(1000).clamp(1, store::AUDIT_PAGE);
+                let key = arg(args, "key");
+                // `--last N`: the newest rows, still oldest first.
+                let last = args.get("last").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, store::AUDIT_PAGE);
+                if last > 0 {
+                    let rows = self.store.read_audit_newest(last, key.as_deref()).await?;
+                    let n = rows.len();
+                    return Ok((json!(rows), format!("the last {n} row(s)"), Change::default()));
+                }
+                let rows = self.store.read_audit(after, limit, key.as_deref()).await?;
                 let n = rows.len();
                 Ok((json!(rows), format!("{n} row(s) after {after}"), Change::default()))
             }
@@ -1580,7 +1644,7 @@ impl Service {
                 let master = self.master();
                 let ok = |h: &str, m: &str| master.audit_ok(h, m);
                 loop {
-                    let rows = self.store.read_audit(after, 10_000, None).await?;
+                    let rows = self.store.read_audit(after, store::AUDIT_PAGE, None).await?;
                     if rows.is_empty() {
                         break;
                     }
@@ -1592,14 +1656,29 @@ impl Service {
                     epoch = last.epoch;
                 }
                 let ledger = self.store.verify_ledger().await?;
-                Ok((json!({ "rows": n, "head_seq": after, "head_hash": prev, "chain": "verified", "signatures": "verified", "ledger": ledger }), format!("{n} rows verified"), Change::default()))
+                let mut out = json!({ "rows": n, "head_seq": after, "head_hash": prev, "chain": "verified", "signatures": "verified", "ledger": ledger });
+                // The store's own ledger chain is a file beside the table: a
+                // store restored from its backup has the rows written after
+                // the last snapshot and not their chain entries.
+                if out["ledger"].as_array().is_some_and(|l| l.iter().any(|x| x.as_str().is_some_and(|x| x.contains("is not in the chain") || x.contains("anchored with other hashes")))) {
+                    out["note"] = json!(
+                        "every row carries this service's chain and signature (verified above). The store's ledger reports rows or anchors outside its own \
+                         chain: that is what a restore of the store from its backup leaves (rows written after the last snapshot before the restore), \
+                         and also what rows written behind the service's back would look like, except that those would not carry its signature. \
+                         After a restore, record it on the store: ACKNOWLEDGE LEDGER ROLLBACK '<reason>'."
+                    );
+                }
+                Ok((out, format!("{n} rows verified"), Change::default()))
             }
             "root.rotate" => {
                 let uri = need("uri")?;
                 crate::config::check_root(&uri)?;
                 let lines = self.store.rotate_root(&next.vault, &uri).await?;
                 let scheme = uri.split(':').next().unwrap_or("").to_string();
-                Ok((json!({ "result": lines }), format!("root key rotated to a {scheme} provider"), Change::default()))
+                // The backup still holds the vault's keys under the earlier
+                // root: a snapshot now, so that a restore needs the new one.
+                let backup = self.backup_after("root.rotate").await;
+                Ok((json!({ "result": lines, "backup": backup }), format!("root key rotated to a {scheme} provider"), Change::default()))
             }
             "master.rotate" => {
                 let uri = need("uri")?;
@@ -1648,7 +1727,7 @@ impl Service {
                         "next": "give every caller the new ca.pem (admin ca; it now holds both CAs), then: admin ca activate",
                     }),
                     format!("next CA sha256:{fp} prepared"),
-                    Change { commit: true, publish_ca: true, ..Default::default() },
+                    Change { commit: true, publish_ca: true, durable: true, ..Default::default() },
                 ))
             }
             "ca.activate" => {
@@ -1790,7 +1869,11 @@ impl Service {
         let escrowing = self.escrow.is_some();
         let mut recovery = std::collections::BTreeMap::new();
         let mut moved = 0usize;
+        let mut postponed: Vec<String> = Vec::new();
+        // Everything the earlier vault holds, for the sweep to purge.
+        let mut old_names: Vec<String> = Vec::new();
         for name in next.ca_key_names() {
+            old_names.push(name.clone());
             let plain = cur.open("ca", &name, &self.store.get_secret(&old_vault, &name).await?)?;
             self.store.put_secret(&vault, &name, &new.seal("ca", &name, &plain)?).await?;
             if escrowing {
@@ -1811,6 +1894,7 @@ impl Service {
             }
             for v in 1..=k.latest {
                 let name = secret_name(&k.id, v);
+                old_names.push(name.clone());
                 let plain = cur.open("material", &name, &self.store.get_secret(&old_vault, &name).await?)?;
                 self.store.put_secret(&vault, &name, &new.seal("material", &name, &plain)?).await?;
                 if escrowing {
@@ -1822,8 +1906,18 @@ impl Service {
                 self.store.secrets_verb(&vault, "DELETE", &k.id, k.latest).await?;
                 self.store.secrets_verb(&old_vault, "DELETE", &k.id, k.latest).await?;
                 recovered.pop();
+                postponed.push(k.id.clone());
             }
         }
+        // The new vault keeps a deleted secret for `destroy_min_days` from
+        // now: a destruction due sooner waits until it can purge.
+        let earliest = now_micros() + self.config.destroy_min_days as i64 * DAY_US;
+        for id in &postponed {
+            if let Some(k) = next.keys.get_mut(id) {
+                k.destroy_after = k.destroy_after.max(earliest);
+            }
+        }
+        next.retired_vaults.push(crate::state::RetiredVault { vault: old_vault.clone(), at_us: now_micros(), secrets: old_names });
         next.recovery = recovery;
         next.retired_audit_keys = cur.retire_into(&new)?;
         next.master_gen = generation;
@@ -1934,6 +2028,33 @@ impl Service {
             };
             let v = self.state.read().meta.keys.get(&id).map_or(0, |k| k.latest);
             self.service_event(&id, v, "rotate", outcome, &detail).await;
+        }
+        // What a rekey left in an earlier vault, once that vault lets go of it.
+        let retired: Vec<crate::state::RetiredVault> = {
+            let state = self.state.read();
+            let wait = self.config.destroy_min_days as i64 * DAY_US;
+            state.meta.retired_vaults.iter().filter(|r| r.at_us + wait <= now).cloned().collect()
+        };
+        for r in retired {
+            let _one = self.admin.lock().await;
+            let mut left = Vec::new();
+            for name in &r.secrets {
+                if let Err(e) = self.store.erase_secret(&r.vault, name).await {
+                    left.push(format!("{name}: {e}"));
+                }
+            }
+            if !left.is_empty() {
+                self.metrics.sweep_failures.fetch_add(1, Ordering::Relaxed);
+                self.service_event("", 0, "vault.purge", "error", &format!("{}: {} secret(s) not purged ({})", r.vault, left.len(), left[0])).await;
+                continue;
+            }
+            let mut next = self.state.read().meta.clone();
+            next.epoch += 1;
+            next.retired_vaults.retain(|x| x.vault != r.vault);
+            match self.commit(next).await {
+                Ok(()) => self.service_event("", 0, "vault.purge", "ok", &format!("{}: {} secret(s) purged", r.vault, r.secrets.len())).await,
+                Err(e) => log::warn!("the purged vault {} is still listed: {e}", r.vault),
+            }
         }
         if !expired.is_empty() {
             let _one = self.admin.lock().await;

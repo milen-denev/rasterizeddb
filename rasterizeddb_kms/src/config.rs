@@ -7,7 +7,7 @@
 //! store_role       rdb-kms                 # default: this process's OS user
 //! # The root of trust: the store vault's KEY PROVIDER, used when the vault
 //! # is first made (later: `admin root rotate`).
-//! root_key         pkcs11:module=/usr/lib/x86_64-linux-gnu/libtpm2_pkcs11.so;token=rdb;key=kms-root
+//! root_key         pkcs11:module=/usr/lib/x86_64-linux-gnu/pkcs11/libtpm2_pkcs11.so;token=rdb;key=kms-root;mechanism=cbc
 //! # The service's own master key: it seals every key version and the CA's
 //! # key before they reach the store, and keys the MACs on the metadata, the
 //! # audit rows and the lease. Opened by this process, never by the store.
@@ -46,7 +46,7 @@
 //! require_confidential_vm no
 //! admin_quorum     2                       # approvals for grants, certificates, …
 //! pending_hours    24
-//! key_durability   backup                  # BACKUP WAL before a new version is used
+//! key_durability   backup                  # a snapshot of the store (BACKUP DATABASE) before a new version is used
 //! role             active                  # or standby (a replica's node)
 //! node_name        kms-a
 //! lease_secs       30
@@ -72,7 +72,7 @@ pub enum MemoryLock {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Durability {
-    /// A new key version is used only once `BACKUP WAL` has put it off the host.
+    /// A new key version is used only once a snapshot of the store (`BACKUP DATABASE`) has put it off the host.
     Backup,
     /// On the store's disk only.
     Local,

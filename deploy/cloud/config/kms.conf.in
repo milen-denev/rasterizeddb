@@ -59,7 +59,7 @@ require_confidential_vm no
 admin_quorum @QUORUM@
 pending_hours 24
 
-# A new key version is used only once BACKUP WAL put it off this host
+# A new key version is used only once a snapshot of the store put it off this host
 # (local: the store has no backup).
 key_durability @DURABILITY@
 

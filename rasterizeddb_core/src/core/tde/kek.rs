@@ -445,6 +445,10 @@ impl HttpKek {
             .next()
             .ok_or_else(|| KekError::Unavailable(format!("{host} does not resolve")))?;
         let tcp = TcpStream::connect_timeout(&address, self.timeout).map_err(unavailable)?;
+        // A TLS handshake and one small request: several short writes, each
+        // of which Nagle would hold back for the peer's delayed ACK (~40 ms a
+        // call).
+        let _ = tcp.set_nodelay(true);
         tcp.set_read_timeout(Some(self.timeout)).map_err(unavailable)?;
         tcp.set_write_timeout(Some(self.timeout)).map_err(unavailable)?;
         let mut response = Vec::new();
