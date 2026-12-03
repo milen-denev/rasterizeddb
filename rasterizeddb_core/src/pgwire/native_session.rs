@@ -726,6 +726,8 @@ impl NativeSession {
         }
         if crate::core::rql::views::may_name_a_view(database, stmt).await
             || crate::core::rql::functions::may_call_a_routine(database, stmt).await
+            || crate::core::rql::declared_partitions::parse_statement(stmt).is_some()
+            || crate::core::rql::declared_partitions::may_name_a_parent(database, stmt).await
         {
             return true;
         }
@@ -911,6 +913,8 @@ impl NativeSession {
         }
         if crate::core::rql::views::may_name_a_view(database, stmt).await
             || crate::core::rql::functions::may_call_a_routine(database, stmt).await
+            || crate::core::rql::declared_partitions::parse_statement(stmt).is_some()
+            || crate::core::rql::declared_partitions::may_name_a_parent(database, stmt).await
         {
             return true;
         }

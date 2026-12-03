@@ -897,6 +897,10 @@ impl DatabaseCatalog {
         };
 
         let database_id = entry.database.id;
+        // Its replication slots go with it: one left behind would keep
+        // the change stream on for a database that is gone.
+        #[cfg(feature = "logical_replication")]
+        crate::core::cdc::drop_database(database_id);
         let attached = entry.sessions.load(Ordering::Acquire);
         if attached > 0 {
             return Err(format!(

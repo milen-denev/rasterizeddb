@@ -1377,6 +1377,21 @@ enum Level {
 /// stored as four elements `{a`, `b}`, `{c`, `d}`, and printed back as
 /// `{"{a","b}","{c","d}"}`.
 pub fn parse_nested_array(text: &str) -> Option<NestedArray> {
+    // pgvector's text for a vector, `[1, 2.5, -3]`: read as the array of
+    // its numbers, so a `vector` column (a `real[]`, `core::vector`) takes
+    // what pgvector's clients send. Numbers only: anything else in brackets
+    // is still no array.
+    let bracketed;
+    let text = match text.trim().strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        Some(inner)
+            if !inner.trim().is_empty()
+                && inner.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E' | b',' | b' ')) =>
+        {
+            bracketed = format!("{{{inner}}}");
+            bracketed.as_str()
+        }
+        _ => text,
+    };
     let chars: Vec<char> = text.trim().chars().collect();
     let mut at = 0usize;
     let level = parse_level(&chars, &mut at)?;

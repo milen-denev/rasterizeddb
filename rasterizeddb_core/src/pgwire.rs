@@ -45,6 +45,9 @@ mod type_statements;
 mod routine_statements;
 mod trigger_exec;
 mod merge_exec;
+mod declared_partition_statements;
+#[cfg(feature = "logical_replication")]
+mod logical_replication;
 mod copy;
 pub(crate) mod notify;
 mod explain;
@@ -54,6 +57,7 @@ mod advisory;
 mod pg_dump;
 mod sql_prepare;
 mod privilege_statements;
+mod ssi_hint;
 #[cfg(test)]
 mod prepared_partition_tests;
 mod statement_intern;
@@ -73,6 +77,8 @@ mod ddl_rewrite_tests;
 mod temp_relation_tests;
 #[cfg(test)]
 mod block_error_tests;
+#[cfg(test)]
+mod feature_round_tests;
 #[cfg(test)]
 mod engine_bug_tests;
 #[cfg(test)]
@@ -3066,8 +3072,14 @@ where
                         // in a block even alone.
                         // Never one a block refuses (a partition restructure's
                         // `FOR (…), FOR (…)` is commas, not actions).
+                        // A lone statement of a session whose default
+                        // is SERIALIZABLE is a serializable transaction
+                        // too, and only a block is recorded (`mvcc::ssi`).
                         opens_an_implicit_block(&sql)
-                            && (batch || certified_ddl(&sql) || crate::core::sql_scan::is_multi_action_alter(&sql))
+                            && (batch
+                                || state.default_isolation == IsolationLevel::Serializable
+                                || certified_ddl(&sql)
+                                || crate::core::sql_scan::is_multi_action_alter(&sql))
                     })
                 {
                     open_implicit_block(database, state);
@@ -3313,6 +3325,10 @@ struct SessionState {
     /// materialized view's table DDL, a rename's): the view guards on table
     /// DDL let it through (`rql::views`).
     view_internal: bool,
+    /// A statement `declared_partition_statements` wrote for a partition or
+    /// for the parent itself: not carried to the partitions again, and not
+    /// asked for the privilege the statement it stands for was asked for.
+    partition_internal: bool,
     /// A session of the engine's own (a branch merge's [`branch_merge`]
     /// side): the catalogue guard lets its statements reach the `__rdb_*`
     /// catalogues and `rdb_roles` (`privileges::catalog_refusal`). Never set
@@ -3518,15 +3534,40 @@ impl Default for IsolationLevel {
 /// PostgreSQL does — a dirty read is permitted by the standard, not required,
 /// and this engine cannot produce one.
 ///
-/// `SERIALIZABLE` is accepted and behaves as `REPEATABLE READ`. That is
-/// **weaker than the name promises**: write skew between two transactions
-/// reading a set and each writing a row the other's predicate would have
-/// matched is not detected, because detecting it needs predicate locking. The
-/// first-updater-wins rule catches conflicts on the *same row* only.
+/// `SERIALIZABLE` is `REPEATABLE READ`'s snapshot plus the dependency
+/// tracking of `core::mvcc::ssi`, which fails a transaction (40001) rather
+/// than let write skew commit. Under `--serializable snapshot` it is parsed
+/// as `REPEATABLE READ`, as it ran before that module ([`serializable_level`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IsolationLevel {
     ReadCommitted,
     RepeatableRead,
+    Serializable,
+}
+
+impl IsolationLevel {
+    /// Whether the level reads under one snapshot for the transaction.
+    fn pins_snapshot(self) -> bool {
+        self != IsolationLevel::ReadCommitted
+    }
+}
+
+/// The level `SERIALIZABLE` asks for: itself, or `REPEATABLE READ` when the
+/// server was started with `--serializable snapshot`.
+fn serializable_level() -> IsolationLevel {
+    if crate::core::mvcc::ssi::enforced() { IsolationLevel::Serializable } else { IsolationLevel::RepeatableRead }
+}
+
+/// Fixes the snapshot of the block `id` at `level`, if the level has one. A
+/// serializable block is recorded first: `ssi::begin` comes before the
+/// snapshot (see that module's "Order with the snapshot").
+fn fix_snapshot(database: &Database, id: TxId, level: IsolationLevel) {
+    if level == IsolationLevel::Serializable {
+        database.transactions.ssi.begin(id);
+    }
+    if level.pins_snapshot() {
+        database.transactions.pin_snapshot(id);
+    }
 }
 
 /// The characteristics named on a `BEGIN`, `START TRANSACTION`, `SET
@@ -3560,7 +3601,7 @@ impl TransactionModes {
                         return Err("ISOLATION must be followed by LEVEL".to_string());
                     }
                     let (level, width) = match (words.get(i + 2), words.get(i + 3)) {
-                        (Some(&"serializable"), _) => (IsolationLevel::RepeatableRead, 1),
+                        (Some(&"serializable"), _) => (serializable_level(), 1),
                         (Some(&"repeatable"), Some(&"read")) => (IsolationLevel::RepeatableRead, 2),
                         (Some(&"read"), Some(&"committed"))
                         | (Some(&"read"), Some(&"uncommitted")) => {
@@ -3765,6 +3806,7 @@ impl SessionState {
             message_us: crate::core::statement_clock::wall_us(),
             statement_error: None,
             view_internal: false,
+            partition_internal: false,
             system_catalog: false,
             system_statement: false,
             system_next: false,
@@ -8416,6 +8458,15 @@ where
     state.statement_error = None;
     // What an error's position counts in (`error_position`).
     state.error_text.clear();
+    // A partitioned parent is dropped with its partitions
+    // (`declared_partition_statements::widen_drop`): here, before the
+    // block path defers the drop.
+    let widened_drop = if state.partition_internal {
+        None
+    } else {
+        Box::pin(declared_partition_statements::widen_drop(database, state, stmt)).await
+    };
+    let stmt = widened_drop.as_deref().unwrap_or(stmt);
     state.error_text.push_str(stmt);
     // No client statement reaches the engine's catalogues, on any path a
     // statement takes from here (a block's deferred DROP included).
@@ -9664,8 +9715,37 @@ fn settle_index(database: &Arc<Database>, prepared: &mut PreparedSelect, check: 
     l.index = if ok { LearnedIndex::Ready(check.plan.clone()) } else { LearnedIndex::None };
 }
 
-/// One statement: its cached parse when it has one, its text otherwise.
+/// One statement, with what its text says it reads and writes when it runs
+/// in a serializable block (`mvcc::ssi`'s hint). Transaction control and a
+/// statement of a failed block get none: a refusal there would fail the
+/// rollback's own table accesses.
 async fn run_statement<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    result_formats: &[i16],
+    omit_description: bool,
+    prepared: Option<PreparedRun>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if state.transaction.as_ref().is_some_and(|t| t.level == IsolationLevel::Serializable && !t.failed)
+        && ssi_hint::recorded_statement(stmt)
+    {
+        let hint = ssi_hint::of(database, stmt);
+        return Box::pin(crate::core::mvcc::ssi::scope(
+            hint,
+            run_statement_plain(database, state, stream, stmt, result_formats, omit_description, prepared),
+        ))
+        .await;
+    }
+    run_statement_plain(database, state, stream, stmt, result_formats, omit_description, prepared).await
+}
+
+/// One statement: its cached parse when it has one, its text otherwise.
+async fn run_statement_plain<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
@@ -9964,6 +10044,16 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Cow::Owned(flat) = crate::core::sql_scan::flatten_whitespace(&stmt) {
         stmt = Cow::Owned(flat);
     }
+    // pgvector's type and operators (`rql::vector_sql`), first: nothing
+    // below reads `<->` or `vector(3)`. Then a nearest-neighbour query over
+    // an indexed column is given the conjunct its index answers.
+    #[cfg(feature = "vector")]
+    {
+        let vectors = crate::core::rql::vector_sql::rewrite(&stmt);
+        take(&mut stmt, vectors);
+        let candidates = crate::core::rql::vector_sql::with_candidates(database, &stmt);
+        take(&mut stmt, candidates);
+    }
     // `pg_catalog.` qualifiers, `OPERATOR(pg_catalog.~)`, a byte-order
     // `COLLATE` and the visibility tests, as `psql` and drivers write them
     // (`sql_scan::catalog_syntax`).
@@ -10254,6 +10344,14 @@ where
             }
         }
     }
+    // A dropped parent's or partition's rows in the partition catalogue.
+    if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+        && let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
+        && let Err(e) = crate::core::rql::declared_partitions::forget(database, names, state.current_tx()).await
+    {
+        fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+        return Ok(true);
+    }
     if database.has_table(crate::core::rql::triggers::TRIGGER_TABLE)
         && let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
     {
@@ -10319,6 +10417,7 @@ where
     }
     if ran.is_ok() && !state.statement_failed && let Some(ddl) = crate::core::rql::views::table_ddl(stmt) {
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
+        declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
     }
     ran
 }
@@ -10672,6 +10771,33 @@ where
     // `pg_dump` writes after each: the privilege statement they are, before
     // the view and sequence statements, which read only their own `ALTER`
     // forms and refused these ("ALTER VIEW supports only RENAME TO here").
+    // Declarative partitioning (`rql::declared_partitions`): its own
+    // statements, then what a parent is asked besides its rows (DDL carried
+    // to its partitions; a trigger or a policy, which it does not take).
+    #[cfg(feature = "logical_replication")]
+    if let Some(parsed) = crate::core::rql::publications::parse(stmt) {
+        return Box::pin(logical_replication::handle_publication(database, state, stream, parsed)).await;
+    }
+    if let Some(parsed) = crate::core::rql::declared_partitions::parse_statement(stmt) {
+        let parsed = match parsed {
+            Ok(statement) if !state.view_internal => match privilege_statements::check(database, state, stmt).await {
+                Some((code, message)) => Err((code, message)),
+                None => Ok(statement),
+            },
+            other => other,
+        };
+        return match parsed {
+            Ok(statement) => Box::pin(declared_partition_statements::handle_statement(database, state, stream, statement)).await,
+            Err((code, message)) => fail_statement(state, stream, code, &message).await,
+        };
+    }
+    if !state.partition_internal
+        && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+        && crate::core::rql::declared_partitions::may_name_a_parent(database, stmt).await
+        && Box::pin(declared_partition_statements::intercept(database, state, stream, stmt)).await?
+    {
+        return Ok(());
+    }
     // Row-level security (R3): policies, and switching it on a table.
     if (crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"POLICY")
         || crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"ROW LEVEL SECURITY"))
@@ -10742,7 +10868,15 @@ where
     // `COPY … FROM STDIN` / `TO STDOUT` (`copy`).
     if let Some(parsed) = copy::parse_copy(stmt) {
         return match parsed {
-            Ok(statement) => copy::run_copy(database, state, stream, statement).await,
+            Ok(mut statement) => {
+                if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+                    && let Err((code, message)) =
+                        declared_partition_statements::copy_of_parent(database, state, &mut statement).await
+                {
+                    return fail_statement(state, stream, &code, &message).await;
+                }
+                copy::run_copy(database, state, stream, statement).await
+            }
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
         };
     }
@@ -10793,6 +10927,7 @@ where
     // A non-superuser's privileges on what the statement names, views as
     // views (`rql::privileges`).
     if crate::core::rql::views::table_ddl(stmt).is_none()
+        && !state.partition_internal
         && let Some((code, message)) = privilege_statements::check(database, state, stmt).await
     {
         fail_statement(state, stream, code, &message).await?;
@@ -10864,6 +10999,43 @@ where
     } else {
         stmt
     };
+    // Read here: the role's name is borrowed from the session, which the
+    // partition rewrite below takes whole.
+    let role_scoped = sequence_role.is_some();
+    // A partitioned parent (`rql::declared_partitions`), after the views: a
+    // view may read one. A read becomes the partitions its WHERE can reach,
+    // a write is routed to them.
+    let partition_text;
+    let stmt = if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+        && crate::core::rql::declared_partitions::may_name_a_parent(database, stmt).await
+    {
+        use declared_partition_statements::Rewrite;
+        match Box::pin(declared_partition_statements::rewrite(database, state, stmt)).await? {
+            Ok(Rewrite::Unchanged) => stmt,
+            Ok(Rewrite::Text(text)) => {
+                partition_text = text;
+                partition_text.as_str()
+            }
+            Ok(Rewrite::Many { statements, verb }) => {
+                return Box::pin(declared_partition_statements::run_many(
+                    database,
+                    state,
+                    stream,
+                    statements,
+                    verb,
+                    result_formats,
+                    omit_description,
+                ))
+                .await;
+            }
+            Err((code, message)) => {
+                fail_statement(state, stream, &code, &message).await?;
+                return Ok(());
+            }
+        }
+    } else {
+        stmt
+    };
     // Again on what the function bodies and views became: one made before
     // the guard existed may read a catalogue. Then every read of
     // `rdb_roles` left is given its masked projection, last, so nothing
@@ -10889,7 +11061,7 @@ where
     // row at a time.
     let rls_text;
     let mut rls_check: Option<(String, String)> = None;
-    let stmt = if sequence_role.is_some() {
+    let stmt = if role_scoped {
         let role = state.principal.name.clone();
         let actor = crate::core::rql::policies::Actor { role: &role, superuser: false };
         let substitute = |pred: &str| -> String {
@@ -13791,6 +13963,12 @@ async fn handle_simple_query<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // A walsender command or a slot function (`logical_replication`): not
+    // SQL the statement path reads.
+    #[cfg(feature = "logical_replication")]
+    if logical_replication::is_command(query) {
+        return Box::pin(logical_replication::handle_command(database, state, stream, query)).await;
+    }
     // The simple query protocol may carry several statements separated by ';'.
     // Splitting on the character alone cut inside string literals and comments:
     // a migration whose comment ended a sentence with a semicolon — "identifies
@@ -13831,6 +14009,7 @@ where
     // Never one a block refuses: a partition restructure's `FOR (…), FOR (…)`
     // is commas, not actions.
     if (statements.len() > 1
+        || (state.default_isolation == IsolationLevel::Serializable && !statements.is_empty())
         || statements.first().is_some_and(|stmt| certified_ddl(stmt))
         || (statements.len() == 1 && crate::core::sql_scan::is_multi_action_alter(&statements[0])))
         && statements.iter().all(|stmt| opens_an_implicit_block(stmt))
@@ -13991,9 +14170,7 @@ fn open_block(
     read_only: bool,
 ) {
     let id = database.transactions.begin();
-    if level == IsolationLevel::RepeatableRead {
-        database.transactions.pin_snapshot(id);
-    }
+    fix_snapshot(database, id, level);
     state.transaction = Some(SessionTransaction {
         id,
         notifies: Vec::new(),
@@ -14133,6 +14310,16 @@ async fn commit_block_inner(
             "40001",
             "could not serialize access: a transaction committed on another node wrote the same rows; retry".to_string(),
         ));
+    }
+    // A serializable block that is the pivot of a dangerous structure
+    // (`mvcc::ssi`): it rolls back instead. Passing marks it as committing,
+    // and a failure further down ends in `abort_transaction`, which forgets
+    // it.
+    if !database.transactions.ssi.precommit(t.id) {
+        database.block_ddl_abort(t.id).await;
+        database.abort_transaction(t.id);
+        t.owner.release();
+        return Err(("40001", crate::core::mvcc::ssi::FAILURE.to_string()));
     }
     let wrote = database.transactions.wrote_family(t.id);
 
@@ -14785,9 +14972,7 @@ where
             }
             if let Some(level) = modes.level.filter(|level| *level != t.level) {
                 t.level = level;
-                if level == IsolationLevel::RepeatableRead {
-                    database.transactions.pin_snapshot(t.id);
-                }
+                fix_snapshot(database, t.id, level);
             }
         } else if state.transaction.is_some() {
             // PostgreSQL warns and carries on rather than failing: nesting is
@@ -14916,9 +15101,7 @@ where
                             return Ok(true);
                         }
                         t.level = level;
-                        if level == IsolationLevel::RepeatableRead {
-                            database.transactions.pin_snapshot(t.id);
-                        }
+                        fix_snapshot(database, t.id, level);
                     }
                     if let Some(read_only) = modes.read_only {
                         t.read_only = read_only;
@@ -15603,7 +15786,7 @@ fn isolation_change_refusal(t: &SessionTransaction, level: IsolationLevel) -> Op
         None
     } else if t.queried {
         Some("SET TRANSACTION ISOLATION LEVEL must be called before any query")
-    } else if t.level == IsolationLevel::RepeatableRead {
+    } else if t.level.pins_snapshot() {
         Some("cannot change the isolation level of a transaction that has already fixed its snapshot")
     } else {
         None
@@ -15617,7 +15800,8 @@ fn isolation_change_refusal(t: &SessionTransaction, level: IsolationLevel) -> Op
 fn parse_isolation_setting(value: &str) -> Option<IsolationLevel> {
     let v = value.trim().trim_matches('\'').trim_matches('"');
     match v.to_ascii_lowercase().as_str() {
-        "serializable" | "repeatable read" => Some(IsolationLevel::RepeatableRead),
+        "serializable" => Some(serializable_level()),
+        "repeatable read" => Some(IsolationLevel::RepeatableRead),
         "read committed" | "read uncommitted" => Some(IsolationLevel::ReadCommitted),
         _ => None,
     }
@@ -15753,9 +15937,7 @@ where
         }
         if t.level != level {
             t.level = level;
-            if level == IsolationLevel::RepeatableRead {
-                t.database.transactions.pin_snapshot(t.id);
-            }
+            fix_snapshot(&t.database, t.id, level);
         }
     } else {
         let Some(read_only) = parse_bool_setting(&value) else {
@@ -16927,6 +17109,7 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
     let level_name = |level: IsolationLevel| match level {
         IsolationLevel::ReadCommitted => "read committed",
         IsolationLevel::RepeatableRead => "repeatable read",
+        IsolationLevel::Serializable => "serializable",
     };
     let on_off = |b: bool| if b { "on" } else { "off" };
     let value = match key {

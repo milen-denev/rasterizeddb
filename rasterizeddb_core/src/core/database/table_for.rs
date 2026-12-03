@@ -149,6 +149,18 @@ impl Database {
             Box::pin(test_hooks::park(name, mode)).await;
         }
         let key = self.lock_key(name);
+        // A serializable block's read or write of the table
+        // (`mvcc::ssi`), before the wait: recorded first, a writer that
+        // queues behind this lock still finds it. One relaxed load while
+        // no session runs at SERIALIZABLE. The engine's own catalogues
+        // (`__rdb_…`) are not recorded: PostgreSQL takes no predicate lock
+        // on a catalogue either.
+        if !self.transactions.ssi.idle() && owner.kind == OwnerKind::Block && !key.starts_with("__rdb_") {
+            self.transactions
+                .ssi
+                .on_lock(owner.owner.id(), &crate::core::mvcc::fold_lock_name(&key), mode)
+                .map_err(str::to_string)?;
+        }
         let role = role_for(owner, mode);
         let granted = match self.row_locks.table_locks().request(owner.owner, &key, mode, role) {
             Request::Granted => Ok(()),
@@ -290,6 +302,22 @@ impl Database {
             return Ok(Some(Relation::Plain(slot.load())));
         }
         Ok(self.relation(name))
+    }
+
+    /// [`Database::relation_for`] for a foreign key's check of its other
+    /// side: not a read a serializable transaction is held to
+    /// (`mvcc::ssi::untracked`), since key and row locks already order a
+    /// check against the write it could miss.
+    pub(crate) async fn relation_for_check(
+        &self,
+        name: &str,
+        owner: Option<StatementOwner>,
+        mode: TableMode,
+    ) -> Result<Option<Relation>, String> {
+        if self.transactions.ssi.idle() {
+            return self.relation_for(name, owner, mode).await;
+        }
+        Box::pin(crate::core::mvcc::ssi::untracked(self.relation_for(name, owner, mode))).await
     }
 
     /// [`Database::tables_for`] for a DDL's complete lock set (§7 step 1):

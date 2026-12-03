@@ -206,8 +206,18 @@ name = "kv_table_bench"
 required-features = ["kv_storage"]
 
 [features]
-default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified"]
+default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified", "vector", "logical_replication"]
 enable_long_row = []
+
+# Vector search (src/core/vector.rs): pgvector's `vector` type, distance
+# operators and `USING hnsw` / `USING ivfflat` indexes, read by a rewrite of the
+# statement text (src/core/rql/vector_sql.rs). In the default list and dormant:
+# a statement with no `<->`-family operator and no word `vector` is untouched.
+# Without the feature the syntax is refused as before. No crate of its own.
+vector = []
+# Logical change stream: replication slots, publications and the pgoutput
+# walsender (docs/logical-replication.md). Dormant without a slot.
+logical_replication = []
 
 # Liveness, readiness and Prometheus metrics over HTTP (src/ops_http.rs) for
 # an orchestrator and a pager. In the default list and dormant: no socket and

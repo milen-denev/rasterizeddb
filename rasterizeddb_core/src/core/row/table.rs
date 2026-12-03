@@ -5666,6 +5666,20 @@ impl<S: StorageIO> Table<S> {
                 },
             );
         }
+        // The change stream carries it to the database's slots.
+        #[cfg(feature = "logical_replication")]
+        if crate::core::cdc::active()
+            && let Some(db) = crate::core::cdc::database_of_scope(&self.cache_scope)
+        {
+            crate::core::cdc::record(
+                db,
+                written_by,
+                crate::core::cdc::Raw::Insert {
+                    table: self.schema.name.clone(),
+                    new: crate::core::cdc::image_of_write(&row_write),
+                },
+            );
+        }
 
         // Index the new slot. The pointer record position IS the slot address
         // (dense fixed-stride file), so no mapping is needed.
@@ -7238,8 +7252,12 @@ impl<S: StorageIO> Table<S> {
             let capturing = crate::core::shard::capture::active();
             #[cfg(not(feature = "sharding_raft"))]
             let capturing = false;
+            #[cfg(feature = "logical_replication")]
+            let streaming = crate::core::cdc::active();
+            #[cfg(not(feature = "logical_replication"))]
+            let streaming = false;
             let before = match collect.as_ref() {
-                _ if collect.is_some() || capturing => {
+                _ if collect.is_some() || capturing || streaming => {
                     let mut row = Row::default();
                     let full_fetch = Self::build_full_row_fetch(&self.schema.fields);
                     if let Err(e) = pointer.fetch_row_reuse_async(&*d.io_rows, &full_fetch, &mut row).await {
@@ -7273,6 +7291,19 @@ impl<S: StorageIO> Table<S> {
                     crate::core::shard::capture::Op::Delete {
                         table: self.schema.name.clone(),
                         old: crate::core::shard::capture::image_of_row(row),
+                    },
+                );
+            }
+            #[cfg(feature = "logical_replication")]
+            if streaming
+                && let (Some(db), Some(row)) = (crate::core::cdc::database_of_scope(&self.cache_scope), before.as_ref())
+            {
+                crate::core::cdc::record(
+                    db,
+                    deleted_by,
+                    crate::core::cdc::Raw::Delete {
+                        table: self.schema.name.clone(),
+                        old: crate::core::cdc::image_of_row(row),
                     },
                 );
             }
@@ -8087,6 +8118,19 @@ impl<S: StorageIO> Table<S> {
                             },
                         );
                     }
+                    #[cfg(feature = "logical_replication")]
+                    if crate::core::cdc::active()
+                        && let Some(db) = crate::core::cdc::database_of_scope(&self.cache_scope)
+                    {
+                        crate::core::cdc::record(
+                            db,
+                            written_by,
+                            crate::core::cdc::Raw::Delete {
+                                table: self.schema.name.clone(),
+                                old: crate::core::cdc::image_of_row(&row),
+                            },
+                        );
+                    }
                     moves.push(row_write);
                     continue;
                 }
@@ -8195,6 +8239,20 @@ impl<S: StorageIO> Table<S> {
                         table: self.schema.name.clone(),
                         old: crate::core::shard::capture::image_of_row(&row),
                         new: crate::core::shard::capture::image_of_write(&row_write),
+                    },
+                );
+            }
+            #[cfg(feature = "logical_replication")]
+            if crate::core::cdc::active()
+                && let Some(db) = crate::core::cdc::database_of_scope(&self.cache_scope)
+            {
+                crate::core::cdc::record(
+                    db,
+                    written_by,
+                    crate::core::cdc::Raw::Update {
+                        table: self.schema.name.clone(),
+                        old: crate::core::cdc::image_of_row(&row),
+                        new: crate::core::cdc::image_of_write(&row_write),
                     },
                 );
             }

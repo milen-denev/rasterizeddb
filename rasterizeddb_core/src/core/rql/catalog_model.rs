@@ -650,6 +650,8 @@ pub(crate) struct Model {
     pub enums: Vec<crate::core::rql::user_types::EnumType>,
     /// `pg_description`: (objoid, classoid, objsubid, description).
     pub descriptions: Vec<(i64, i64, i32, String)>,
+    /// Publications, as `pg_publication` lists them.
+    pub publications: Vec<crate::core::rql::publications::Publication>,
 }
 
 impl Model {
@@ -683,6 +685,11 @@ impl Model {
 }
 
 /// The oid a name has, as every catalogue view gives it.
+/// A publication's oid.
+pub fn publication_oid(name: &str) -> i64 {
+    oid_of(&format!("publication:{name}"))
+}
+
 pub fn oid_of(name: &str) -> i64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in name.as_bytes() {
@@ -1102,7 +1109,7 @@ fn table_indexes(
     for decl in schema
         .secondary_indexes
         .iter()
-        .filter(|d| !d.is_deleted && d.method.opclass().is_some())
+        .filter(|d| !d.is_deleted && (d.method.opclass().is_some() || d.method.is_trgm() || d.method.is_ann()))
     {
         let Some(resolved) = decl
             .columns
@@ -1114,6 +1121,8 @@ fn table_indexes(
         };
         let class = match decl.method.opclass() {
             Some(crate::core::jsonb::GinOpclass::PathOps) => " jsonb_path_ops",
+            None if decl.method.is_trgm() => " gin_trgm_ops",
+            None if decl.method.is_ann() => " vector_cosine_ops",
             _ => "",
         };
         indexes.push(Index {
@@ -1479,7 +1488,8 @@ pub(crate) async fn build_model(
     }
     let comments = Box::pin(crate::core::rql::comments::load(database, tx)).await;
     let descriptions = crate::core::rql::comments::description_rows(database, &comments);
-    Model { database: database.name.clone(), rels, roles, memberships, grants, default_acls, policies, procs, enums, descriptions }
+    let publications = Box::pin(crate::core::rql::publications::load(database, tx)).await.unwrap_or_default();
+    Model { database: database.name.clone(), rels, roles, memberships, grants, default_acls, policies, procs, enums, descriptions, publications }
 }
 
 /// PostgreSQL's letter for a privilege in an aclitem.
@@ -1876,6 +1886,7 @@ pub(crate) const NEW_VIEWS: &[&str] = &[
     "pg_publication",
     "pg_publication_rel",
     "pg_publication_namespace",
+    "pg_publication_tables",
     "pg_trigger",
     "pg_rewrite",
     "pg_depend",
@@ -2209,6 +2220,13 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("prattrs", STRING),
         ],
         "pg_publication_namespace" => &[("oid", I64), ("pnpubid", I64), ("pnnspid", I64)],
+        "pg_publication_tables" => &[
+            ("pubname", STRING),
+            ("schemaname", STRING),
+            ("tablename", STRING),
+            ("attnames", STRING),
+            ("rowfilter", STRING),
+        ],
         "pg_trigger" => &[
             ("oid", I64),
             ("tgrelid", I64),
@@ -2998,9 +3016,51 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             .iter()
             .map(|(objoid, classoid, sub, text)| vec![V::I(*objoid), V::I(*classoid), V::I(i64::from(*sub)), t(text)])
             .collect(),
+        "pg_publication" => model
+            .publications
+            .iter()
+            .map(|p| {
+                vec![
+                    V::I(publication_oid(&p.name)),
+                    t(&p.name),
+                    V::I(10),
+                    V::B(p.all_tables),
+                    V::B(true),
+                    V::B(true),
+                    V::B(true),
+                    V::B(false),
+                    V::B(false),
+                ]
+            })
+            .collect(),
+        "pg_publication_rel" => model
+            .publications
+            .iter()
+            .flat_map(|p| {
+                p.tables.iter().map(move |table| {
+                    vec![
+                        V::I(oid_of(&format!("pubrel:{}:{table}", p.name))),
+                        V::I(publication_oid(&p.name)),
+                        V::I(oid_of(table)),
+                        V::N,
+                        V::N,
+                    ]
+                })
+            })
+            .collect(),
+        "pg_publication_tables" => model
+            .publications
+            .iter()
+            .flat_map(|p| {
+                let tables: Vec<String> = if p.all_tables {
+                    model.rels.iter().filter(|r| r.kind == "r" || r.kind == "p").map(|r| r.name.clone()).collect()
+                } else {
+                    p.tables.clone()
+                };
+                tables.into_iter().map(move |table| vec![t(&p.name), t("public"), t(table), V::N, V::N])
+            })
+            .collect(),
         "pg_statistic_ext"
-        | "pg_publication"
-        | "pg_publication_rel"
         | "pg_publication_namespace"
         | "pg_trigger"
         | "pg_rewrite"

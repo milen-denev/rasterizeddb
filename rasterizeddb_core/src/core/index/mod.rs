@@ -287,7 +287,7 @@ impl LiveIndex {
             Method::BTree => Data::BTree(RwLock::new(Ranged::new())),
             // An inverted index is a `gin::GinIndex`, never one of these;
             // `for_schema` routes it there. A hash is the harmless reading.
-            Method::Hash | Method::GinOps | Method::GinPathOps | Method::GinTsvector { .. } => Data::Hash(
+            Method::Hash | Method::GinOps | Method::GinPathOps | Method::GinTsvector { .. } | Method::GinTrgm | Method::Ann => Data::Hash(
                 (0..HASH_SHARDS)
                     .map(|_| RwLock::new(HashMap::with_hasher(RandomState::new())))
                     .collect(),
@@ -360,7 +360,7 @@ impl LiveIndex {
             let value = get(*wo)?;
             match self.decl.method {
                 Method::BTree => key::encode_ordered(ty, value, i + 1 == n, &mut out)?,
-                Method::Hash | Method::GinOps | Method::GinPathOps | Method::GinTsvector { .. } => {
+                Method::Hash | Method::GinOps | Method::GinPathOps | Method::GinTsvector { .. } | Method::GinTrgm | Method::Ann => {
                     key::encode_canonical(ty, value, &mut out)?
                 }
             }
@@ -1457,6 +1457,8 @@ impl TableIndexes {
             Method::GinPathOps => 4,
             Method::GinTsvector { simple: false } => 5,
             Method::GinTsvector { simple: true } => 6,
+            Method::GinTrgm => 7,
+            Method::Ann => 8,
         };
         // `state` is readiness and the renumbering epoch, not what is keyed.
         let TableIndexes { list, gin, state: _ } = self;
@@ -1549,13 +1551,27 @@ impl TableIndexes {
                 GinOpclass::Ops => 1,
                 GinOpclass::PathOps => 2,
             });
-            if let Some(gin::TextSource { simple, columns }) = text {
+            if let Some(gin::TextSource { simple, columns, trigram, ann }) = text {
                 // How a row became lexemes is part of what the entries are:
                 // a stemmer that moved one would leave a persisted index
-                // missing rows, so its version is in the shape.
-                h.u8(3);
+                // missing rows, so its version is in the shape. A trigram
+                // index is tagged apart and carries its own version; a
+                // full-text index hashes as it did before there was one.
+                h.u8(if *ann {
+                    5
+                } else if *trigram {
+                    4
+                } else {
+                    3
+                });
                 h.u8(*simple as u8);
-                h.u64_le(crate::core::text_search::INDEX_DERIVE_VERSION as u64);
+                h.u64_le(if *ann {
+                    crate::core::vector::ANN_DERIVE_VERSION as u64
+                } else if *trigram {
+                    crate::core::jsonb::TRIGRAM_DERIVE_VERSION as u64
+                } else {
+                    crate::core::text_search::INDEX_DERIVE_VERSION as u64
+                });
                 h.u64_le(columns.len() as u64);
                 for c in columns {
                     h.u64_le(*c as u64);
@@ -2443,7 +2459,7 @@ pub fn for_schema_in(schema: &crate::core::row::schema::TableSchema, placement: 
             match columns.filter(|c| !c.is_empty()) {
                 Some(columns) => gins.push(Arc::new(gin::GinIndex::new_text_in(
                     decl.clone(),
-                    gin::TextSource { simple, columns },
+                    gin::TextSource { simple, columns, trigram: false, ann: false },
                     placement,
                 ))),
                 None => log::warn!(
@@ -2451,6 +2467,38 @@ pub fn for_schema_in(schema: &crate::core::row::schema::TableSchema, placement: 
                     decl.name,
                     schema.name
                 ),
+            }
+            continue;
+        }
+        if decl.method.is_ann() {
+            // One live array column.
+            let column = match decl.columns.as_slice() {
+                [wo] => live(*wo).filter(|f| f.db_type == DbType::ARRAY).map(|f| f.write_order as u32),
+                _ => None,
+            };
+            match column {
+                Some(column) => gins.push(Arc::new(gin::GinIndex::new_text_in(
+                    decl.clone(),
+                    gin::TextSource { simple: false, columns: vec![column], trigram: false, ann: true },
+                    placement,
+                ))),
+                None => log::warn!("vector index {} on {} no longer names a real[] column; not built", decl.name, schema.name),
+            }
+            continue;
+        }
+        if decl.method.is_trgm() {
+            // One live text column, as for a full-text index.
+            let column = match decl.columns.as_slice() {
+                [wo] => live(*wo).filter(|f| f.db_type == DbType::STRING && !f.json_text).map(|f| f.write_order as u32),
+                _ => None,
+            };
+            match column {
+                Some(column) => gins.push(Arc::new(gin::GinIndex::new_text_in(
+                    decl.clone(),
+                    gin::TextSource { simple: false, columns: vec![column], trigram: true, ann: false },
+                    placement,
+                ))),
+                None => log::warn!("trigram index {} on {} no longer names a text column; not built", decl.name, schema.name),
             }
             continue;
         }
@@ -2557,6 +2605,16 @@ pub fn choose_method(requested: Option<Method>, types: &[DbType]) -> Result<Meth
             }
             Ok(m)
         }
+        Some(Method::Ann) => match types {
+            [DbType::ARRAY] => Ok(Method::Ann),
+            [t] => Err(format!("a vector index is not supported on a {t:?} column: it covers one vector (real[]) column")),
+            _ => Err("a vector index is not supported over several columns: it covers one vector (real[]) column".to_string()),
+        },
+        Some(Method::GinTrgm) => match types {
+            [DbType::STRING] => Ok(Method::GinTrgm),
+            [t] => Err(format!("gin_trgm_ops is not supported on a {t:?} column: a trigram index covers one text column")),
+            _ => Err("gin_trgm_ops is not supported over several columns: a trigram index covers one text column".to_string()),
+        },
         Some(m @ (Method::GinOps | Method::GinPathOps)) => {
             if types.len() == 1 && types[0] == DbType::JSONB {
                 Ok(m)

@@ -110,6 +110,16 @@ Two rules keep a `gin` answer a superset of the matches:
   rather than finding it in every list, and the lists are compacted once
   forgotten entries are numerous.
 
+**A trigram index** (`CREATE INDEX … USING gin (col gin_trgm_ops)`, on a
+text column; `gist_trgm_ops` is read as the same) keeps the three-byte
+sequences of each value, ASCII case folded. It serves `LIKE` and `ILIKE`
+with a pattern that holds a literal run of at least three bytes anywhere in
+it, `'%needle%'` included, which no B-tree can: the rows holding every
+trigram of every run are candidates, and the pattern is then matched against
+each. A pattern with no such run (`'%ab%'`) reads the table as before. The
+similarity operators and functions of `pg_trgm` (`%`, `<->`,
+`similarity()`) are not built.
+
 **A path index** is a B-tree over the text `->>` reads, which is always text
 whatever the value is. It answers `=`, ranges and `LIKE 'prefix%'` on that
 path. A missing path or a JSON `null` is SQL `NULL`, which no comparison

@@ -134,6 +134,11 @@ pub enum GinQuery {
     All(Vec<u64>),
     /// Slots having any item (`?|`).
     Any(Vec<u64>),
+    /// The slots of the lists of `items`, read in order until `budget`
+    /// slots are found: an approximate vector search's candidates
+    /// (`core::vector::probe_items`). Never declined: it is as broad as it
+    /// is asked to be.
+    Nearest { items: Vec<u64>, budget: usize },
 }
 
 /// What a full-text index reduces a row to: the lexemes of
@@ -145,6 +150,13 @@ pub struct TextSource {
     pub simple: bool,
     /// The text columns, by `write_order`.
     pub columns: Vec<u32>,
+    /// A trigram index (`gin_trgm_ops`): the row is keyed by the three-byte
+    /// sequences of its one column (`jsonb::gin_trigram_items`), not by
+    /// lexemes, and `simple` means nothing.
+    pub trigram: bool,
+    /// An approximate vector index: the row is keyed by the buckets of its
+    /// one `real[]` column (`core::vector::bucket_items`).
+    pub ann: bool,
 }
 
 impl TextSource {
@@ -156,6 +168,26 @@ impl TextSource {
     /// not UTF-8), which makes the row a candidate for every lookup.
     pub fn items<'a>(&self, get: &dyn Fn(u32) -> Option<&'a [u8]>) -> Option<Vec<u64>> {
         let mut items = Vec::new();
+        if self.ann {
+            // A NULL or an empty vector is in no bucket and no answer (its
+            // distance is NULL); one that cannot be read is a candidate of
+            // every search.
+            let raw = match get(*self.columns.first()?) {
+                Some(raw) if !raw.is_empty() => raw,
+                _ => return Some(items),
+            };
+            crate::core::vector::bucket_items(&crate::core::vector::parse_array(raw)?, &mut items);
+            return Some(items);
+        }
+        if self.trigram {
+            for &column in &self.columns {
+                jsonb::gin_trigram_items(get(column)?, &mut items);
+            }
+            // A long value repeats its trigrams; a list holds a slot once.
+            items.sort_unstable();
+            items.dedup();
+            return Some(items);
+        }
         for &column in &self.columns {
             let text = std::str::from_utf8(get(column)?).ok()?;
             for lexeme in crate::core::text_search::lexemes(self.configuration(), text) {
@@ -168,7 +200,7 @@ impl TextSource {
     /// Whether a `to_tsvector` of this configuration over `columns` is
     /// answered by this index: the same configuration, and columns it keys.
     pub fn covers(&self, simple: bool, columns: &[u32]) -> bool {
-        self.simple == simple && columns.iter().all(|c| self.columns.contains(c))
+        !self.trigram && !self.ann && self.simple == simple && columns.iter().all(|c| self.columns.contains(c))
     }
 }
 
@@ -835,6 +867,37 @@ impl GinIndex {
                 out.dedup();
                 out
             }
+            GinQuery::Nearest { items, budget } => {
+                // As many as asked for, however many rows there are: the
+                // caller orders them by their distance and keeps the best.
+                let mut out: Vec<u64> = Vec::new();
+                for item in items {
+                    if self.paged.is_some() {
+                        match self.list(*item) {
+                            Ok(list) => out.extend(list.into_iter().filter(|s| live(*s))),
+                            Err(e) => {
+                                log::error!("index {}: {e}; answering without it", self.decl.name);
+                                return None;
+                            }
+                        }
+                    } else if let Some(list) = self.shards[Self::shard(*item)].read().get(item) {
+                        out.extend(list.iter().copied().filter(|s| live(*s)));
+                    }
+                    // A slot is in up to one list a table: an upper bound
+                    // that is checked exactly once it is reached.
+                    if out.len() >= *budget {
+                        out.sort_unstable();
+                        out.dedup();
+                        if out.len() >= *budget {
+                            break;
+                        }
+                    }
+                }
+                out.extend(self.unkeyed.read().iter().copied().filter(|s| live(*s)));
+                out.sort_unstable();
+                out.dedup();
+                return Some(out);
+            }
         };
         out.extend(self.unkeyed.read().iter().copied().filter(|s| live(*s)));
         out.sort_unstable();
@@ -858,6 +921,15 @@ impl GinIndex {
     /// at a time: no list is searched, and the presence bits drop every
     /// forgotten slot in one pass at the end.
     pub fn lookup_dense(&self, query: &GinQuery, n_slots: u64, limit: usize) -> Option<Vec<u64>> {
+        // A search's candidates are a short list by construction: as bits.
+        if matches!(query, GinQuery::Nearest { .. }) {
+            let slots = self.lookup(query, usize::MAX)?;
+            let mut words = vec![0u64; crate::core::filter::bitmap_words(n_slots)];
+            for s in slots.into_iter().filter(|s| *s < n_slots) {
+                words[(s / 64) as usize] |= 1 << (s % 64);
+            }
+            return Some(words);
+        }
         let forgotten = self.forgotten.load(Ordering::Relaxed) as usize;
         let present = self.present.read();
         let n_words = crate::core::filter::bitmap_words(n_slots);
@@ -910,6 +982,7 @@ impl GinIndex {
                     }
                 }
             }
+            GinQuery::Nearest { .. } => return None,
             GinQuery::Any(items) => {
                 if items.is_empty() {
                     return None;
@@ -966,6 +1039,11 @@ impl GinIndex {
         let len = |i: &u64| self.list_len(*i);
         let unkeyed = self.unkeyed.read().len();
         let items = match query {
+            // What it is asked for, at most what there is.
+            GinQuery::Nearest { budget, .. } => {
+                let bound = (*budget).min(self.live.load(Ordering::Relaxed) as usize).saturating_add(unkeyed);
+                return (bound, bound);
+            }
             GinQuery::All(items) | GinQuery::Any(items) if items.is_empty() => return (usize::MAX, usize::MAX),
             GinQuery::All(items) | GinQuery::Any(items) => items,
         };
@@ -973,7 +1051,7 @@ impl GinIndex {
         let cost = lens.iter().fold(unkeyed, |a, b| a.saturating_add(*b));
         let estimate = match query {
             GinQuery::All(_) => lens.iter().copied().min().unwrap_or(0) + unkeyed,
-            GinQuery::Any(_) => cost,
+            GinQuery::Any(_) | GinQuery::Nearest { .. } => cost,
         };
         (estimate, cost)
     }
@@ -1036,6 +1114,15 @@ pub enum JsonOp {
     /// document is `to_tsvector(<simple or english>, <columns>)`
     /// ([`text_leaf`]). Answered by a full-text index over those columns.
     Lexeme { simple: bool, columns: Vec<u32>, item: u64 },
+    /// The trigram items a `LIKE`/`ILIKE` pattern's literal runs need the
+    /// column's value to have, all of them ([`trigram_leaf`]). Answered by
+    /// a trigram index over the column.
+    Trigrams(Vec<u64>),
+    /// The neighbours of a vector (its numbers' bits), `limit` of them
+    /// wanted ([`nearest_leaf`]). Answered by an approximate vector index
+    /// over the column, with candidates: never every row that qualifies,
+    /// since every row does.
+    Nearest { query: Vec<u32>, limit: usize },
 }
 
 /// Reads the inverted-index predicates out of a tokenized `WHERE` clause.
@@ -1128,7 +1215,13 @@ fn leaf(toks: &[Token]) -> JsonExpr {
         && eq == "="
         && is_true(truth)
     {
-        return text_leaf(&operand.expr);
+        return match nearest_leaf(&operand.expr) {
+            Some(leaf) => leaf,
+            None => text_leaf(&operand.expr),
+        };
+    }
+    if let [Token::Ident((_, DbType::STRING, column)), Token::Ident((op, _, _)), Token::StringLit(pattern)] = toks {
+        return trigram_leaf(*column as u32, op, pattern);
     }
     let [Token::Ident((_, DbType::JSONB, column)), Token::Op(op), Token::StringLit(lit)] = toks else {
         return JsonExpr::Opaque;
@@ -1161,6 +1254,72 @@ fn leaf(toks: &[Token]) -> JsonExpr {
         _ => return JsonExpr::Opaque,
     };
     JsonExpr::Leaf { column, op }
+}
+
+/// `__rdb_knn(column, '[…]', k)`: the conjunct `rql::vector_sql` adds to a
+/// nearest-neighbour query whose column has an approximate index. True of
+/// every row, so a scan answers it exactly; an index answers it with the
+/// query's candidates.
+fn nearest_leaf(expr: &crate::core::rql::expr::Expr) -> Option<JsonExpr> {
+    use crate::core::rql::expr::{Expr, TextFunc};
+    use crate::core::rql::pg_functions::PgFunc;
+    let Expr::Call(TextFunc::Pg(PgFunc::Knn), args) = expr else {
+        return None;
+    };
+    let [column, query, limit] = args.as_slice() else {
+        return Some(JsonExpr::Opaque);
+    };
+    let leaf = (|| {
+        let Expr::Column(field) = column else { return None };
+        let column = field.write_order;
+        let query = crate::core::vector::parse_text(&literal_text(query)?).ok()?;
+        let limit: usize = literal_text(limit)?.trim().parse().ok()?;
+        Some(JsonExpr::Leaf {
+            column: column as u32,
+            op: JsonOp::Nearest { query: query.iter().map(|x| x.to_bits()).collect(), limit },
+        })
+    })();
+    Some(leaf.unwrap_or(JsonExpr::Opaque))
+}
+
+/// A string operator over a text column as the trigrams its pattern needs,
+/// or opaque: the operators `LIKE` and `ILIKE` lower to
+/// (`predicate_rewrite::like_to_operator`). A value the pattern matches
+/// holds every literal run of the pattern byte for byte, ASCII case aside
+/// under the folding operators, so it has every trigram of every run: the
+/// same bytes, folded as the index folds them. A pattern with no run of
+/// three bytes narrows nothing.
+pub fn trigram_leaf(column: u32, op: &str, pattern: &str) -> JsonExpr {
+    let mut items = Vec::new();
+    match op.to_ascii_uppercase().as_str() {
+        "CONTAINS" | "ICONTAINS" | "STARTSWITH" | "ISTARTSWITH" | "ENDSWITH" | "IENDSWITH" => {
+            jsonb::gin_trigram_items(pattern.as_bytes(), &mut items);
+        }
+        // The matcher's own pattern language: `%`, `_`, and a backslash
+        // that makes the next byte literal.
+        "LIKE" | "ILIKE" => {
+            let mut run: Vec<u8> = Vec::new();
+            let mut bytes = pattern.bytes();
+            while let Some(b) = bytes.next() {
+                match b {
+                    b'%' | b'_' => {
+                        jsonb::gin_trigram_items(&run, &mut items);
+                        run.clear();
+                    }
+                    b'\\' => run.push(bytes.next().unwrap_or(b'\\')),
+                    b => run.push(b),
+                }
+            }
+            jsonb::gin_trigram_items(&run, &mut items);
+        }
+        _ => return JsonExpr::Opaque,
+    }
+    if items.is_empty() {
+        return JsonExpr::Opaque;
+    }
+    items.sort_unstable();
+    items.dedup();
+    JsonExpr::Leaf { column, op: JsonOp::Trigrams(items) }
 }
 
 /// The token a lowered `@@` is compared with: `(ts_match_vq(…) = TRUE)`,
@@ -1329,6 +1488,9 @@ impl GinIndex {
             (JsonOp::Contains(_), None) => true,
             (JsonOp::Keys { .. }, None) => self.opclass == GinOpclass::Ops,
             (JsonOp::Lexeme { simple, columns, .. }, Some(source)) => source.covers(*simple, columns),
+            // The caller matched the column (`TableIndexes::ask_order`).
+            (JsonOp::Trigrams(_), Some(source)) => source.trigram,
+            (JsonOp::Nearest { .. }, Some(source)) => source.ann,
             _ => false,
         }
     }
@@ -1338,6 +1500,14 @@ impl GinIndex {
             JsonOp::Contains(literal) => contains_query(literal, self.opclass),
             JsonOp::Keys { keys, all } => Some(keys_query(keys, *all)),
             JsonOp::Lexeme { item, .. } => Some(GinQuery::All(vec![*item])),
+            JsonOp::Trigrams(items) => Some(GinQuery::All(items.clone())),
+            JsonOp::Nearest { query, limit } => {
+                let query: Vec<f32> = query.iter().map(|bits| f32::from_bits(*bits)).collect();
+                Some(GinQuery::Nearest {
+                    items: crate::core::vector::probe_items(&query),
+                    budget: crate::core::vector::candidates_for(*limit),
+                })
+            }
         }
     }
 }
@@ -1627,7 +1797,7 @@ mod tests {
             let mut q = Rng(seed ^ 0xabcd);
             for _ in 0..40 {
                 let query = random_query(&mut q, opclass);
-                let (GinQuery::All(items) | GinQuery::Any(items)) = &query;
+                let (GinQuery::All(items) | GinQuery::Any(items)) = &query else { unreachable!("a random query is All or Any") };
                 let any = matches!(query, GinQuery::Any(_));
                 let truth: Vec<u64> = docs
                     .iter()
@@ -1722,6 +1892,7 @@ mod tests {
                     // A union is counted before its duplicates go, so it may
                     // decline early; declining is always allowed.
                     GinQuery::Any(_) => assert!(g.lookup(&query, size).is_none_or(|a| a.len() == size)),
+                    GinQuery::Nearest { .. } => {}
                 }
                 if size > 0 {
                     assert_eq!(g.lookup(&query, size - 1), None, "{query:?} below its size");
@@ -2210,7 +2381,7 @@ mod text_planning {
             columns: vec![1, 2],
             is_deleted: false,
         };
-        let g = GinIndex::new_text_in(decl, TextSource { simple: false, columns: vec![1, 2] }, None);
+        let g = GinIndex::new_text_in(decl, TextSource { simple: false, columns: vec![1, 2], trigram: false, ann: false }, None);
         let ask = |simple: bool, columns: &[u32]| JsonOp::Lexeme { simple, columns: columns.to_vec(), item: 1 };
         assert!(g.answers(&ask(false, &[2])));
         assert!(g.answers(&ask(false, &[1, 2])));
