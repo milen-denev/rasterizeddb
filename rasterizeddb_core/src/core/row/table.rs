@@ -2474,20 +2474,34 @@ impl<S: StorageIO> Table<S> {
         floor: &mut RunningFloor,
     ) -> Option<Occupancy> {
         use crate::core::mvcc::transaction::TxOutcome;
-        let creator = manager.outcome(pointer.xmin);
+        let mut creator = manager.outcome(pointer.xmin);
         if pointer.deleted || creator == TxOutcome::Aborted {
             return None;
         }
+        #[cfg(test)]
+        occupancy_test_hook::between_reads();
         // "In progress" from a transaction this process is not running is one
         // that died with an earlier process (a crash leaves its outcome bits
         // unset): aborted, never in flight. Read as in flight, it held its
         // unique value for ever, and every later write of the value was
         // replayed on 40001 without end.
+        //
+        // The outcome is read again once `running` says no: the first read
+        // can predate a commit that has since finished, since a commit
+        // records its outcome and only then leaves `running`. Taken from the
+        // first read, a version committed between the two reads counted as
+        // a dead process's and was skipped, and a concurrent undelete wrote
+        // the same partial key a second time (`partial_unique_index`, CI
+        // 2026-12-02; reproduced by a 16-client undelete stress at round
+        // 286). Read after `running` is clear, `InProgress` is final.
         if creator == TxOutcome::InProgress
             && !manager.is_running(pointer.xmin)
             && !manager.is_running(manager.top_level(pointer.xmin))
         {
-            return None;
+            creator = manager.outcome(pointer.xmin);
+            if creator == TxOutcome::InProgress || creator == TxOutcome::Aborted {
+                return None;
+            }
         }
         if pointer.xmax != NO_TX && !visibility.deleted_by_reader(pointer.xmax) {
             if manager.outcome(pointer.xmax) == TxOutcome::Committed {
@@ -8990,6 +9004,59 @@ mod occupancy_floor_tests {
         assert!(Occupancy::superseded(Some(Occupancy::DeletedBy(missed)), &visibility));
         assert!(!Occupancy::superseded(Some(Occupancy::DeletedBy(seen)), &visibility));
         let _ = running;
+    }
+
+    /// A creator that commits between `occupancy`'s read of its outcome and
+    /// its look at the running set still holds its key. A commit records its
+    /// outcome and then leaves the running set, so the first read can say
+    /// `InProgress` and the second "not running": read as a dead process's
+    /// version, it was skipped, and two concurrent undeletes under a partial
+    /// unique index both went live (`partial_unique_index`). One that aborts
+    /// in that window holds nothing.
+    ///
+    /// Mutation: drop the second outcome read (the version comes back `None`).
+    #[test]
+    fn a_creator_finishing_between_the_reads_is_judged_by_its_outcome() {
+        let m = std::sync::Arc::new(TransactionManager::in_memory());
+        let committed = m.begin();
+        let aborted = m.begin();
+        let writer = m.begin();
+        let visibility = crate::core::mvcc::Visibility::for_snapshot(m.snapshot(writer), m.clone());
+
+        let committing = m.clone();
+        occupancy_test_hook::arm(move || committing.commit(committed));
+        let mut floor = RunningFloor::default();
+        assert_eq!(
+            T::occupancy(&m, &version(committed, NO_TX), writer, &visibility, &mut floor),
+            Some(Occupancy::Held),
+            "a version whose creator committed between the reads was skipped as a dead process's"
+        );
+
+        let aborting = m.clone();
+        occupancy_test_hook::arm(move || aborting.abort(aborted));
+        let mut floor = RunningFloor::default();
+        assert_eq!(T::occupancy(&m, &version(aborted, NO_TX), writer, &visibility, &mut floor), None);
+    }
+}
+
+/// A step run inside `occupancy` between its read of the creator's outcome
+/// and its look at the running set, for one call on this thread.
+#[cfg(test)]
+pub(crate) mod occupancy_test_hook {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn arm(step: impl FnOnce() + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(step)));
+    }
+
+    pub(super) fn between_reads() {
+        if let Some(step) = HOOK.with(|h| h.borrow_mut().take()) {
+            step();
+        }
     }
 }
 

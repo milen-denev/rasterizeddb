@@ -4,6 +4,7 @@
 
 ### Silent wrong answers fixed
 
+- A unique key could be written twice under concurrent load: if the transaction holding the key committed exactly while another statement checked for it, the check mistook its row for a crashed transaction's and let the second write through. Seen as two live rows on a partial unique index (`… WHERE deleted_at IS NULL`) after concurrent undeletes; any unique or primary key could be hit. In 1.2.0 and earlier.
 - An `UPDATE` with a correlated subquery in its `SET` and an `EXISTS` in its `WHERE`, and an `UPDATE` or `DELETE` whose `WHERE` held a counted correlated subquery beside an `EXISTS`, wrote nothing and answered `UPDATE 0` / `DELETE 0`.
 - `pg_constraint.conindid` of a foreign key did not name the parent's unique index, so pgjdbc's `getImportedKeys` returned no rows: Liquibase, Flyway and Hibernate saw no foreign keys. It now names the index, the primary key first.
 
