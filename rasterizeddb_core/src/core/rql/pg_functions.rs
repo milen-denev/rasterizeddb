@@ -658,6 +658,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         Decode => DbType::BYTEA,
         JsonBuildObject | JsonBuildArray | ToJson | JsonbSet | JsonbStripNulls | JsonbInsert => DbType::JSONB,
         Overlay if first() == DbType::BYTEA => DbType::BYTEA,
+        Substr if first() == DbType::BYTEA => DbType::BYTEA,
         JsonBuildObjectText | JsonBuildArrayText | ToJsonText => DbType::JSONTEXT,
         StringToArray | ArrayCtor | ArraySlice | ArrayCast | ArrayAppend | ArrayPrepend | ArrayCat => DbType::ARRAY,
         BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight | BitNot => bitwise_type(func, args),
@@ -1640,7 +1641,6 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             })
         }
         Substr => {
-            let chars: Vec<char> = s(0).chars().collect();
             let start = int_of(&args[1], "the start")?;
             let end = match args.get(2) {
                 Some(len) => {
@@ -1653,6 +1653,15 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 None => i64::MAX,
             };
             let from = (start.max(1) - 1) as usize;
+            // A bytea is cut by its bytes and stays a bytea, as PostgreSQL
+            // cuts one: read as text, `substring('\x1e2f3a'::bytea from 1
+            // for 2)` cut the `\x…` spelling and answered '\x' (the TDS
+            // front end pads a binary(n) by cutting one).
+            if let Value::Data { bytes, db_type: DbType::BYTEA } = &args[0] {
+                let to = (end.max(1) - 1).min(bytes.len() as i64) as usize;
+                return Ok(data(if from >= to { Vec::new() } else { bytes[from..to].to_vec() }, DbType::BYTEA));
+            }
+            let chars: Vec<char> = s(0).chars().collect();
             let to = (end.max(1) - 1).min(chars.len() as i64) as usize;
             text_value(if from >= to { String::new() } else { chars[from..to].iter().collect() })
         }
