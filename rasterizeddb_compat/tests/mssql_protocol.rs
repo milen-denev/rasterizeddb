@@ -4323,7 +4323,11 @@ async fn tiberius_batch_ends_as_sql_server_ends_it() {
     // A table the batch only ALTERs is compiled as it stood: nothing runs.
     fails(&mut c, "ALTER TABLE bu_y ADD b int; INSERT INTO bu VALUES (30); SELECT nocol FROM bu_y; INSERT INTO bu VALUES (31)").await;
     assert!(batch(&mut c, "SELECT b FROM bu_y").await.is_err(), "the ALTER was undone");
-    assert_eq!(ids(&mut c).await, [1, 5, 8, 9, 10, 12, 13, 14, 16, 17]);
+    // A name taken (2714) stops it as f) does; nothing after it runs.
+    fails(&mut c, "INSERT INTO bu VALUES (18); CREATE TABLE bu_y (id int); INSERT INTO bu VALUES (19)").await;
+    let r = batch(&mut c, "CREATE TABLE bu_y (id int); SELECT 'x'").await;
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(ids(&mut c).await, [1, 5, 8, 9, 10, 12, 13, 14, 16, 17, 18]);
 
     // In the client's transaction: 208 stops the batch and the transaction
     // stays open; a compile error runs nothing of the batch; a conversion
@@ -4336,11 +4340,16 @@ async fn tiberius_batch_ends_as_sql_server_ends_it() {
     fails(&mut c, "INSERT INTO bu VALUES (24); SELECT CAST('x' AS int); INSERT INTO bu VALUES (25)").await;
     assert_eq!(int(&batch(&mut c, "SELECT @@TRANCOUNT").await.unwrap()[0]), [0]);
     fails(&mut c, "COMMIT").await;
+    // ... and so does a name taken.
+    batch(&mut c, "BEGIN TRANSACTION; INSERT INTO bu VALUES (26)").await.unwrap();
+    fails(&mut c, "INSERT INTO bu VALUES (27); CREATE TABLE bu_y (id int); INSERT INTO bu VALUES (28)").await;
+    assert_eq!(int(&batch(&mut c, "SELECT @@TRANCOUNT").await.unwrap()[0]), [0]);
+    fails(&mut c, "COMMIT").await;
 
     // The batch's own transaction is not the client's.
     let r = batch(&mut c, "INSERT INTO bu VALUES (40); SELECT @@TRANCOUNT").await.unwrap();
     assert_eq!(int(&r[0]), [0]);
-    assert_eq!(ids(&mut c).await, [1, 5, 8, 9, 10, 12, 13, 14, 16, 17, 40]);
+    assert_eq!(ids(&mut c).await, [1, 5, 8, 9, 10, 12, 13, 14, 16, 17, 18, 40]);
 }
 
 /// `1e0` is a float in T-SQL, so `1e0 / 3` divides as floats; and
