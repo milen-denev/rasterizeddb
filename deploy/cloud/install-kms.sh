@@ -94,6 +94,8 @@
 #   --allow ADDR         a caller's address or prefix (repeat): the only
 #                        addresses the service's unit accepts
 #   --admin USER         may run `rasterizeddb_kms admin …` (repeat)
+#   --metrics ADDR       where GET /metrics answers (127.0.0.1:9464; a
+#                        loopback address only), or `off`
 #   --s3-*               backups, as for a shard (--s3-bucket, --s3-region,
 #                        --s3-endpoint, --s3-path-style, --s3-access-key-file,
 #                        --s3-secret-key-file, --snapshot-secs,
@@ -110,7 +112,7 @@ root_key="" tpm=0 allow_file_key=0
 master_key="" master_same=0 escrow_key="" allow_unescrowed=0 quorum="" kernel_hardening=0 role=active node_name=""
 master_files=() master_allow=() pkcs11_devices=() anchors=() store_args=()
 root_files=() listen=() names=() allow=() admins=()
-tls_cert="" tls_key=""
+tls_cert="" tls_key="" metrics="127.0.0.1:9464"
 s3_endpoint="" s3_bucket="" s3_region="us-east-1" s3_ak="" s3_sk="" s3_path_style=0
 snapshot_secs=21600 wal_flush_secs=60 retain=14
 while [ $# -gt 0 ]; do
@@ -144,6 +146,7 @@ while [ $# -gt 0 ]; do
     --tls-key) tls_key=$2; shift 2 ;;
     --allow) allow+=("$2"); shift 2 ;;
     --admin) admins+=("$2"); shift 2 ;;
+    --metrics) metrics=$2; shift 2 ;;
     --s3-endpoint) s3_endpoint=$2; shift 2 ;;
     --s3-bucket) s3_bucket=$2; shift 2 ;;
     --s3-region) s3_region=$2; shift 2 ;;
@@ -291,10 +294,13 @@ if [ ! -f "$etc/kms.conf" ] || [ "$force_config" = 1 ]; then
   [ -z "$escrow_key" ] || escrow_line="escrow_key /etc/rdb-kms/escrow.pub"
   [ "$allow_unescrowed" = 0 ] || escrow_line="allow_unescrowed_machine_key yes"
   [ -n "$node_name" ] || node_name=$(hostname -s 2>/dev/null || hostname)
+  metrics_line="# metrics_listen 127.0.0.1:9464"
+  [ "$metrics" = off ] || metrics_line="metrics_listen $metrics"
   awk -v rk="$root_key" -v mk="$master_key" -v e="$escrow_line" -v q="$quorum" -v d="$durability" -v r="$role" -v nn="$node_name" \
-      -v l="$listen_lines" -v n="$name_lines" -v t="$tls_lines" '
+      -v l="$listen_lines" -v n="$name_lines" -v t="$tls_lines" -v m="$metrics_line" '
     { gsub(/@ROOT_KEY@/, rk); gsub(/@MASTER_KEY@/, mk); gsub(/@QUORUM@/, q); gsub(/@DURABILITY@/, d); gsub(/@ROLE@/, r); gsub(/@NODE@/, nn)
-      if ($0 == "@ESCROW@") $0 = e; if ($0 == "@LISTEN@") $0 = l; if ($0 == "@SERVER_NAMES@") $0 = n; if ($0 == "@TLS_FILES@") $0 = t; print }
+      if ($0 == "@ESCROW@") $0 = e; if ($0 == "@LISTEN@") $0 = l; if ($0 == "@SERVER_NAMES@") $0 = n; if ($0 == "@TLS_FILES@") $0 = t
+      if ($0 == "@METRICS@") $0 = m; print }
   ' "$kit/config/kms.conf.in" > "$etc/kms.conf"
   chmod 0640 "$etc/kms.conf"
 fi
@@ -359,6 +365,7 @@ fi
 cat <<EOF
 install.sh kms: installed (journalctl -u rdb-kms -f, journalctl -u rdb-kms-store -f).
 The host's posture and this node's role: rasterizeddb_kms admin status
+What is about to expire: rasterizeddb_kms admin expiring; the metrics: curl http://$metrics/metrics
 The callers trust the service CA: /var/lib/rdb-kms/ca.pem (once the service has started).
 Next, as root on this host:
   rasterizeddb_kms admin key create <key>

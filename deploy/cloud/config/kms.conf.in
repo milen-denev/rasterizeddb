@@ -69,3 +69,9 @@ node_name @NODE@
 lease_secs 30
 max_connections_per_ip 32
 hsm_rotate_days 30
+# Certificates and tokens this close to their end are reported: admin
+# expiring, admin status, the log (daily) and the metrics. An expired one is
+# answered 503 (a database stays open and cannot start again), so act on it.
+expiry_warn_days 30
+# GET /metrics for a monitor (Prometheus text), on a loopback address only.
+@METRICS@

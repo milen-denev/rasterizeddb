@@ -17,12 +17,17 @@ starts with the details.
 | Audit rows are forged or removed | Rows are hash-chained by the service and by the server's ledger, and each row's hash carries an HMAC under the master key. `admin audit-verify` checks all three. The ledger refuses deletes for the retention period. |
 | One administrator abuses access | With `admin_quorum 2`, grants, certificates, tokens, enabling a key, scheduling or cancelling a destruction, moving the root or master key, and a forced promotion wait for a second administrator (distinct OS users). The service's own user is refused on the admin socket. |
 | A stolen bearer token | A client certificate is required by default (`require_client_cert yes`), so a token is a second factor. Tokens expire (`token_days 90`). |
+| A credential expires unnoticed and takes databases down | An expired certificate or token is answered 503, not 401/403: the client treats a refusal as "the key was taken away" and closes its database, and an expiry is an oversight, not a revocation. The database stays open; it cannot start again until a new credential is issued. Credentials within `expiry_warn_days` of their end are listed by `admin expiring` and `admin status`, logged daily, exported as metrics, and named to the caller in `X-Rdb-Kms-Credential-Expires-In`, which the client logs as a warning. A revoked or unknown credential is still a refusal. |
 | A caller uses a key outside its purpose | A grant can be limited to contexts (`--context 'prefix*'`). |
 | Too many encryptions under one key (GCM nonce limit) | Each wrap uses its own key, `HKDF(material, random salt)` (format 2). An HSM key is rotated before 2³⁰ wraps and every `hsm_rotate_days`. |
 | A key made just before the disk dies | With `key_durability backup`, a new key or version is used only after `BACKUP WAL` has put it off the host. If that fails, the change is undone. |
 | The root or master key dies with its machine (TPM) | The master key is also wrapped to an offline escrow key (ML-KEM-768 + X25519), with recovery copies of every software key version and the CA key. `rasterizeddb_kms recover` rebuilds from these. Without an escrow, a TPM-bound key is refused unless `allow_unescrowed_machine_key yes`. |
 | Keys in process memory at all | `key create --backend hsm` keys are made and used inside the master key's PKCS#11 token. They never leave it. |
-| One node down | A standby on a replica store (`role standby`) is promoted with `admin promote`. Clients list every node in the URI and move past one that is down. The lease stops two nodes from serving at once. |
+| One node down | A standby on a replica store (`role standby`) is promoted with `admin promote`. Clients list every node in the URI and move past one that is down. The lease stops two nodes from serving at once: a node answers only until its last renewal runs out by its own monotonic clock (checked on every request, counted from before the store was asked), and the audit table is keyed by row number, so two writers on one store cannot both append. |
+| The master key has been in use too long, or may have leaked | `admin master-rekey` makes a new master key (the next generation) and seals every key version, the CA's key and the recovery copies again under it, in a new vault. The metadata's next version, signed under the new key, is the one commit; a stop before it changes nothing and the next start removes what was left. The earlier vault's secrets and master key record are erased. Audit rows keep their MACs: a row's MAC names its generation, and the earlier audit keys are kept sealed under the current master key. |
+| The CA's key has been in use too long, or may have leaked | `admin ca prepare` makes the next CA and publishes it in `ca.pem` beside the issuing one; `admin ca activate` switches (the server's certificate at once, the earlier CA's key erased); the earlier CA's client certificates are accepted until `admin ca retire`, which refuses while any is valid unless `--force` revokes them. |
+| The escrow's private key in one person's hands | `escrow-split` turns it into `n` share files of which any `t` recover it and fewer reveal nothing (Shamir over GF(2⁸)). `recover --escrow-share …` puts it together in locked memory, checks it against the fingerprint the shares name, and never writes it. `escrow-check` lets the holders prove their shares without recovering anything. |
+| A fault nobody sees | `metrics_listen` (loopback) answers `GET /metrics`: requests by outcome, audit and backup-barrier failures, lease lapses, the lease's remaining time, the next credential and CA expiry. `/health` answers 503 on a standby and on a node that cannot write its audit. Under systemd the unit is `Type=notify` with a watchdog: a process that stops turning is restarted. |
 | Too many connections from one caller | `max_connections_per_ip` (32), as well as `max_connections`, the header timeout and the per-identity rate. |
 | The host itself | `install.sh kms` writes a sysctl profile (`ptrace_scope 2`, `kptr_restrict 2`, no unprivileged BPF, no core files). With `--kernel-hardening` it also writes boot options (`init_on_free`, `lockdown=confidentiality`, `secretmem.enable`). The service reports the posture (`admin status`) and can require lockdown, `memfd_secret`, or a confidential VM. |
 
@@ -42,7 +47,16 @@ starts with the details.
   window.
 - **Promotion is manual.** Automatic failover would need consensus between
   the nodes to avoid two of them serving at once, and the store's replication
-  does not provide it. An operator fences the old node, then promotes.
+  does not provide it. An operator fences the old node, then promotes. Each
+  node's lease lives in its own store; a node cut off from its standby keeps
+  renewing in its own, so the lease protects against a node that lost its
+  store, not against a partition between two healthy nodes.
+- **A rekey does not un-leak anything.** Whoever copied the old master key
+  and the store's files as they were then still opens that copy. After a
+  suspected leak, rekey and then rotate every key (`admin key rotate`), and
+  have callers rewrap their data keys.
+- **The escrow shares are only as separate as their holders.** Three shares
+  in one safe are one file.
 - **HSM-backed keys** are not in the escrow. They come back only from the
   token's own backup or cluster.
 
@@ -57,6 +71,20 @@ starts with the details.
   format, the key id, the version and the caller's context.
 - Master subkeys: `HKDF-SHA256(mk, "rdb-kms-master-v1", "seal" | "recovery" |
   "meta-mac" | "audit-mac" | "lease-mac")`.
+- Master key generations: `kms_master(id PRIMARY KEY, …)`, `id` the
+  generation; the metadata's `master_gen` names the one it is signed under
+  (absent: 1). An audit row's or a high-water mark's MAC is `<hex>` for
+  generation 1 and `g<n>:<hex>` after; `retired_audit_keys` holds the earlier
+  audit keys, each sealed under the current master key (`"audit-key"`,
+  `"g<n>"`).
+- CAs: `ca_cert` issues; `ca_next` is prepared; `ca_trusted` are earlier ones
+  still accepted. Their keys are vault secrets `ca/key` (the first) and
+  `ca/key-<fingerprint prefix>`. A certificate records the fingerprint of
+  the CA that signed it.
+- The audit: `kms_audit(seq PRIMARY KEY, …)`. The metadata epoch a row
+  records never decreases along the chain (checked with the chain), so the
+  head row's epoch is the newest the audit saw.
+- An escrow share: see `rasterizeddb_kms/src/shares.rs`.
 - Metadata: `kms_meta(epoch PRIMARY KEY, doc, mac)`. The newest epoch is
   loaded, and its canonical JSON must match the stored bytes exactly.
 

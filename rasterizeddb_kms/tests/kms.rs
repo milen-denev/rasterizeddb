@@ -213,7 +213,14 @@ impl Kms {
 
     fn start_with(&mut self, args: &[&str]) {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(self.log()).unwrap();
-        let mut child = Command::new(kms_bin())
+        let mut command = Command::new(kms_bin());
+        // A test that listens on `notify.sock` plays systemd: the service
+        // tells it when it is ready and, every second, that it is alive.
+        let notify = self.dir.join("notify.sock");
+        if notify.exists() {
+            command.env("NOTIFY_SOCKET", &notify).env("WATCHDOG_USEC", "2000000");
+        }
+        let mut child = command
             .args(["serve", "--config"])
             .arg(self.dir.join("kms.conf"))
             .args(args)
@@ -802,9 +809,12 @@ fn a_lapsed_lease_is_taken_back() {
     let dk = data_key(5);
     let c = app.wrap(&dk, "ctx").unwrap();
     kms.store.stop();
-    std::thread::sleep(Duration::from_secs(9));
+    // lease_secs is 6: the node stops at the moment its last renewal runs
+    // out, not at a renewal tick after it.
+    std::thread::sleep(Duration::from_millis(6500));
     let health = |kms: &Kms| raw(kms, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").0;
     assert_eq!(health(&kms), 503, "a node whose lease lapsed answers nothing");
+    unavailable(app.unwrap(&c, "ctx"), "an unwrap on a node whose lease lapsed");
     kms.store.start();
     let start = Instant::now();
     while health(&kms) != 200 {
@@ -1007,4 +1017,363 @@ async fn a_vault_end_to_end() {
     let log = std::fs::read_to_string(kms.log()).unwrap();
     assert!(!log.contains("hunter2-kms") && !log.contains("123-45-6789"));
     db.stop();
+}
+
+// ---- production readiness -----------------------------------------------------------
+
+/// A statement on the store that may be refused: its error.
+fn store_sql_try(kms: &Kms, sql: &str) -> Result<(), String> {
+    let addr = format!("unix:{}", kms.store.socket().display());
+    let sql = sql.to_string();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+            let options = rasterizeddb_client::Options { login: rasterizeddb_client::Login::Peer, ..Default::default() };
+            let c = rasterizeddb_client::Client::connect(&addr, options).await.unwrap();
+            c.run(&sql).await.map(drop).map_err(|e| e.to_string())
+        })
+    })
+    .join()
+    .unwrap()
+}
+
+/// One plain-HTTP GET on a loopback port: the status and the body.
+fn http_get(port: u16, path: &str) -> (u16, String) {
+    let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    tcp.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+    let mut out = String::new();
+    let _ = tcp.read_to_string(&mut out);
+    let status = out.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, out.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default())
+}
+
+fn metric(text: &str, name: &str) -> f64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix(' ')))
+        .unwrap_or_else(|| panic!("no metric {name} in:\n{text}"))
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// The metrics listener, the expiry report and its header, the audit
+/// table's key, and what systemd is told.
+#[test]
+fn the_service_reports_what_a_monitor_needs() {
+    let metrics_port = free_port(false);
+    // Tokens live 90 days: a 120-day window lists them.
+    let mut kms = Kms::with(&format!("metrics_listen 127.0.0.1:{metrics_port}\nexpiry_warn_days 120"));
+    kms.ok(&["key", "create", "k1"]);
+    kms.identity("app");
+    kms.ok(&["grant", "k1", "app"]);
+    let app = provider(&kms.uri("k1", "app", "both"));
+    let dk = data_key(11);
+    let c = app.wrap(&dk, "ctx").unwrap();
+    assert_eq!(*app.unwrap(&c, "ctx").unwrap(), dk);
+    denied(app.wrap(&dk, "ctx").and_then(|_| provider(&kms.uri("nokey", "app", "both")).wrap(&dk, "ctx")), "an unknown key");
+
+    let (status, text) = http_get(metrics_port, "/metrics");
+    assert_eq!(status, 200);
+    assert_eq!(metric(&text, "rdb_kms_serving"), 1.0);
+    assert_eq!(metric(&text, "rdb_kms_audit_broken"), 0.0);
+    assert_eq!(metric(&text, "rdb_kms_keys"), 1.0);
+    assert_eq!(metric(&text, "rdb_kms_requests_total{op=\"wrap\",outcome=\"ok\"}"), 2.0);
+    assert_eq!(metric(&text, "rdb_kms_requests_total{op=\"unwrap\",outcome=\"ok\"}"), 1.0);
+    assert_eq!(metric(&text, "rdb_kms_requests_total{op=\"wrap\",outcome=\"not_found\"}"), 1.0);
+    assert!(metric(&text, "rdb_kms_requests_total{op=\"admin\",outcome=\"ok\"}") >= 5.0);
+    let left = metric(&text, "rdb_kms_credential_expiry_seconds");
+    assert!((89.0 * 86_400.0..=90.0 * 86_400.0).contains(&left), "the token's 90 days: {left}");
+    assert!(metric(&text, "rdb_kms_ca_expiry_seconds") > 9.0 * 365.0 * 86_400.0);
+    assert!(metric(&text, "rdb_kms_audit_head_seq") >= 9.0);
+    assert!(metric(&text, "rdb_kms_lease_remaining_seconds") > 0.0);
+    // Nothing in it names a key, an identity or a caller.
+    assert!(!text.contains("k1") && !text.contains("app\"") && !text.contains("127.0.0.1"), "{text}");
+    assert_eq!(http_get(metrics_port, "/v1/wrap").0, 404, "the metrics listener answers nothing else");
+
+    // What is about to expire: the token (90 days), not the certificate (365).
+    let list = kms.ok(&["expiring"]);
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!((list[0]["kind"].as_str(), list[0]["identity"].as_str(), list[0]["days_left"].as_i64()), (Some("token"), Some("app"), Some(89)));
+    let status = kms.ok(&["status"]);
+    assert_eq!(status["expiring"].as_array().unwrap().len(), 1, "{status}");
+    assert_eq!((status["healthy"].as_bool(), status["master_generation"].as_u64()), (Some(true), Some(1)), "{status}");
+    assert!(status["metrics"]["requests"]["wrap"]["ok"].as_u64().unwrap() >= 2, "{status}");
+
+    // Every answer to a caller says how long its credential still lives.
+    let token = std::fs::read_to_string(kms.dir.join("app.token")).unwrap();
+    let body = format!("{{\"key_id\":\"k1\",\"context\":\"ctx\",\"plaintext\":\"{}\"}}", b64(&dk));
+    let (status, head, _) = raw(&kms, &post("/v1/wrap", &body, Some(token.trim())));
+    assert_eq!(status, 200, "{head}");
+    let left: f64 = head
+        .lines()
+        .find_map(|l| l.strip_prefix("X-Rdb-Kms-Credential-Expires-In: "))
+        .unwrap_or_else(|| panic!("no expiry header in:\n{head}"))
+        .trim()
+        .parse()
+        .unwrap();
+    assert!((89.0 * 86_400.0..=90.0 * 86_400.0).contains(&left), "{left}");
+
+    // The audit is keyed by its row number: a second row of one number (a
+    // second writer, a forged insert) is refused by the store itself.
+    let refused = store_sql_try(
+        &kms,
+        "INSERT INTO kms_audit (seq, at_us, request_id, identity, credential, peer, key_id, key_version, context, operation, outcome, detail, epoch, prev_hash, hash, mac) \
+         VALUES (1, 1, 'r', 'i', 'c', 'p', 'k', 1, 'x', 'wrap', 'ok', '', 1, 'p', 'h', 'm')",
+    )
+    .unwrap_err();
+    assert!(refused.to_lowercase().contains("duplicate") || refused.contains("23505"), "{refused}");
+    assert_eq!(kms.ok(&["audit-verify"])["signatures"], "verified");
+
+    // systemd's side: ready when it listens, alive while it runs, stopping
+    // when told.
+    kms.stop();
+    let notify = std::os::unix::net::UnixDatagram::bind(kms.dir.join("notify.sock")).unwrap();
+    notify.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    kms.start();
+    let next = || {
+        let mut buf = [0u8; 64];
+        let n = notify.recv(&mut buf).expect("a message for systemd");
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    };
+    assert_eq!(next(), "READY=1");
+    assert_eq!(next(), "WATCHDOG=1");
+    assert_eq!(next(), "WATCHDOG=1");
+    kms.stop();
+    let mut last = String::new();
+    while let Ok(n) = {
+        let mut buf = [0u8; 64];
+        notify.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        notify.recv(&mut buf).map(|n| String::from_utf8_lossy(&buf[..n]).into_owned())
+    } {
+        last = n;
+    }
+    assert_eq!(last, "STOPPING=1");
+}
+
+/// A new master key: everything sealed again under it, the audit's earlier
+/// rows still verified, a key waiting for destruction carried over, the
+/// escrow following, a record left by an unfinished attempt removed.
+#[test]
+fn the_master_key_is_made_anew() {
+    let root = tempfile::Builder::new().prefix("rek").tempdir_in("/tmp").unwrap();
+    let (private, public) = (root.path().join("escrow.key"), root.path().join("escrow.pub"));
+    let out = Command::new(kms_bin())
+        .args(["escrow-keygen", "--private-out", private.to_str().unwrap(), "--public-out", public.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let mut kms = Kms::with(&format!("escrow_key {}", public.display()));
+    kms.ok(&["key", "create", "k1"]);
+    kms.ok(&["key", "rotate", "k1"]);
+    kms.ok(&["key", "create", "k2"]);
+    kms.identity("app");
+    kms.ok(&["grant", "k1", "app"]);
+    kms.ok(&["grant", "k2", "app"]);
+    let app = provider(&kms.uri("k1", "app", "cert"));
+    let app2 = provider(&kms.uri("k2", "app", "cert"));
+    let dk = data_key(21);
+    let c1 = app.wrap(&dk, "ctx").unwrap();
+    let c2 = app2.wrap(&dk, "ctx").unwrap();
+    kms.ok(&["key", "schedule-destroy", "k2"]);
+    let sealed_before: Vec<String> = store_sql(&kms, "VAULT kms_vault GET ALL").into_iter().map(|r| r[0].clone()).collect();
+    assert!(sealed_before.len() >= 3, "the CA's key and k1's two versions: {sealed_before:?}");
+    let rows_before = kms.ok(&["audit-verify"])["rows"].as_u64().unwrap();
+
+    let r = kms.ok(&["master-rekey"]);
+    assert_eq!(r["master_generation"], 2, "{r}");
+    // The CA's key, k1 v1 and v2, k2 v1.
+    assert_eq!(r["secrets_resealed"], 4, "{r}");
+    let vault = r["vault"].as_str().unwrap().to_string();
+    let status = kms.ok(&["status"]);
+    assert_eq!((status["master_generation"].as_u64(), status["vault"].as_str()), (Some(2), Some(vault.as_str())), "{status}");
+    // One master key record, the new generation's; the old vault emptied.
+    assert_eq!(store_sql(&kms, "SELECT id FROM kms_master"), vec![vec!["2".to_string()]]);
+    assert!(store_sql(&kms, "VAULT kms_vault GET ALL").is_empty(), "the earlier vault still holds secrets");
+    // Nothing sealed under the old key was carried over as it was.
+    let sealed_after: Vec<String> = store_sql(&kms, &format!("VAULT {vault} GET ALL")).into_iter().map(|r| r[0].clone()).collect();
+    assert_eq!(sealed_after.len(), 3, "k2's secret is deleted until its destruction is cancelled: {sealed_after:?}");
+    for line in &sealed_after {
+        let value = serde_json::from_str::<serde_json::Value>(line).unwrap()["value"].as_str().unwrap().to_string();
+        assert!(!sealed_before.iter().any(|b| b.contains(&value)), "a secret was copied, not sealed again");
+    }
+
+    // Clients notice nothing; the audit verifies across the change.
+    assert_eq!(*app.unwrap(&c1, "ctx").unwrap(), dk);
+    assert_eq!(&app.wrap(&dk, "ctx").unwrap()[1..5], &2u32.to_be_bytes());
+    let v = kms.ok(&["audit-verify"]);
+    assert_eq!(v["signatures"], "verified", "{v}");
+    assert!(v["rows"].as_u64().unwrap() > rows_before);
+    let rows = kms.ok(&["audit", "--limit", "100000"]);
+    let rows = rows.as_array().unwrap();
+    assert!(rows.first().is_some_and(|r| !r["mac"].as_str().unwrap().contains(':')), "the first generation's rows keep their MACs");
+    assert!(rows.last().is_some_and(|r| r["mac"].as_str().unwrap().starts_with("g2:")), "new rows are signed by the new generation");
+
+    // A restart, with a record an unfinished attempt would have left.
+    kms.stop();
+    store_sql(&kms, "INSERT INTO kms_master (id, wrapped, provider, escrowed, escrow_fp, check_value, created_at) VALUES (3, 'aa', 'p', '', '', 'bb', 1)");
+    kms.start();
+    assert_eq!(store_sql(&kms, "SELECT id FROM kms_master"), vec![vec!["2".to_string()]], "the unfinished generation's record was removed");
+    assert_eq!(*app.unwrap(&c1, "ctx").unwrap(), dk);
+
+    // The key that was waiting for its destruction comes back whole.
+    kms.ok(&["key", "cancel-destroy", "k2"]);
+    kms.ok(&["key", "enable", "k2"]);
+    assert_eq!(*app2.unwrap(&c2, "ctx").unwrap(), dk, "a key carried over while it waited for destruction");
+
+    // A second rekey, and the audit of all three generations verifies.
+    assert_eq!(kms.ok(&["master-rekey"])["master_generation"], 3);
+    assert_eq!(kms.ok(&["audit-verify"])["signatures"], "verified");
+    assert_eq!(*app.unwrap(&c1, "ctx").unwrap(), dk);
+
+    // The escrow followed: both keys lost, and recovery brings the third
+    // generation back.
+    kms.stop();
+    key_file(&kms.dir.join("root.key"), "77");
+    key_file(&kms.dir.join("master.key"), "88");
+    let out = Command::new(kms_bin())
+        .args(["recover", "--config"])
+        .arg(kms.dir.join("kms.conf"))
+        .args(["--escrow-private", private.to_str().unwrap()])
+        .env("RDB_VAULT_ALLOW_FILE_KEY", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    kms.start();
+    assert_eq!(kms.ok(&["status"])["master_generation"], 3);
+    assert_eq!(*app.unwrap(&c1, "ctx").unwrap(), dk);
+    assert_eq!(*app2.unwrap(&c2, "ctx").unwrap(), dk);
+    assert_eq!(kms.ok(&["audit-verify"])["signatures"], "verified");
+}
+
+/// A new CA: published before it issues, the earlier one trusted until it
+/// is retired, and a caller that never took the new CA file left out only
+/// at the switch.
+#[test]
+fn the_ca_rolls_over() {
+    let mut kms = Kms::new();
+    kms.ok(&["key", "create", "k1"]);
+    kms.identity("old");
+    kms.ok(&["grant", "k1", "old"]);
+    let dk = data_key(31);
+    let pems = |path: &Path| std::fs::read_to_string(path).unwrap().matches("BEGIN CERTIFICATE").count();
+    assert_eq!(pems(&kms.ca()), 1);
+    // A caller that keeps the first CA file, and one that follows ca.pem.
+    let only_first = kms.dir.join("ca-first.pem");
+    std::fs::copy(kms.ca(), &only_first).unwrap();
+    let stale_uri = kms.uri("k1", "old", "cert").replace(kms.ca().to_str().unwrap(), only_first.to_str().unwrap());
+    let c = provider(&kms.uri("k1", "old", "cert")).wrap(&dk, "ctx").unwrap();
+
+    let e = kms.admin(&["ca", "activate"]).unwrap_err();
+    assert!(e.contains("no next CA"), "{e}");
+    let prepared = kms.ok(&["ca", "prepare"]);
+    let next_fp = prepared["next_ca"].as_str().unwrap().to_string();
+    assert_eq!(pems(&kms.ca()), 2, "ca.pem holds both before the switch");
+    assert!(kms.admin(&["ca", "prepare"]).unwrap_err().contains("already"));
+    // Nothing changed for callers yet.
+    assert_eq!(*provider(&stale_uri).unwrap(&c, "ctx").unwrap(), dk);
+    let out = Command::new(kms_bin()).arg("admin").arg("--socket").arg(kms.dir.join("admin.sock")).arg("ca").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).matches("BEGIN CERTIFICATE").count(), 2, "admin ca prints the bundle");
+
+    let activated = kms.ok(&["ca", "activate"]);
+    assert_eq!(activated["issuing_ca"].as_str(), Some(next_fp.as_str()), "{activated}");
+    let status = kms.ok(&["status"]);
+    assert_eq!(status["ca"]["issuing"].as_str(), Some(next_fp.as_str()), "{status}");
+    assert_eq!(status["ca"]["earlier"].as_array().unwrap().len(), 1, "{status}");
+    // The earlier CA's client certificate still opens the door, for a
+    // caller that trusts the new CA's server certificate.
+    assert_eq!(*provider(&kms.uri("k1", "old", "cert")).unwrap(&c, "ctx").unwrap(), dk);
+    // One that never took the new CA file cannot check the server now.
+    unavailable(provider(&stale_uri).unwrap(&c, "ctx"), "a caller that trusts only the first CA");
+
+    // New certificates come from the new CA.
+    kms.identity("new");
+    kms.ok(&["grant", "k1", "new"]);
+    assert_eq!(*provider(&kms.uri("k1", "new", "cert")).unwrap(&c, "ctx").unwrap(), dk);
+
+    // Retiring the earlier CA: refused while its certificates are valid.
+    let e = kms.admin(&["ca", "retire"]).unwrap_err();
+    assert!(e.contains("still valid") && e.contains("old"), "{e}");
+    let retired = kms.ok(&["ca", "retire", "--force"]);
+    assert_eq!(retired["revoked_certificates"], 1, "{retired}");
+    assert_eq!(pems(&kms.ca()), 1);
+    assert!(provider(&kms.uri("k1", "old", "cert")).unwrap(&c, "ctx").is_err(), "the retired CA's certificate still works");
+    assert_eq!(*provider(&kms.uri("k1", "new", "cert")).unwrap(&c, "ctx").unwrap(), dk);
+
+    // A restart finds the new CA's key under its own name.
+    kms.stop();
+    kms.start();
+    assert_eq!(*provider(&kms.uri("k1", "new", "cert")).unwrap(&c, "ctx").unwrap(), dk);
+    kms.identity("later");
+    kms.ok(&["grant", "k1", "later"]);
+    assert_eq!(*provider(&kms.uri("k1", "later", "cert")).unwrap(&c, "ctx").unwrap(), dk);
+    // A rekey carries the CA's key under that name too.
+    kms.ok(&["master-rekey"]);
+    kms.stop();
+    kms.start();
+    kms.identity("last");
+    kms.ok(&["grant", "k1", "last"]);
+    assert_eq!(*provider(&kms.uri("k1", "last", "cert")).unwrap(&c, "ctx").unwrap(), dk);
+    assert_eq!(kms.ok(&["audit-verify"])["signatures"], "verified");
+}
+
+/// The escrow's private key split among holders: any three of five recover,
+/// two do not, and the unsplit file is not needed again.
+#[test]
+fn recovery_from_shares_of_the_escrow_key() {
+    let root = tempfile::Builder::new().prefix("shr").tempdir_in("/tmp").unwrap();
+    let (private, public, shares) = (root.path().join("escrow.key"), root.path().join("escrow.pub"), root.path().join("shares"));
+    let run = |args: &[&str]| {
+        let out = Command::new(kms_bin()).args(args).env("RDB_VAULT_ALLOW_FILE_KEY", "1").output().unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let (ok, text) = run(&["escrow-keygen", "--private-out", private.to_str().unwrap(), "--public-out", public.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    let (ok, text) = run(&["escrow-split", "--private", private.to_str().unwrap(), "--shares", "5", "--threshold", "3", "--out-dir", shares.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    let share = |n: u8| shares.join(format!("share-{n}")).to_str().unwrap().to_string();
+    let secret = std::fs::read_to_string(&private).unwrap();
+    for n in 1..=5 {
+        let text = std::fs::read_to_string(share(n)).unwrap();
+        assert!(!text.contains(secret.trim()), "a share holds the key itself");
+        let mode = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::mode(&std::fs::metadata(share(n)).unwrap().permissions());
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // Splitting again over the same files is refused.
+    assert!(!run(&["escrow-split", "--private", private.to_str().unwrap(), "--shares", "5", "--threshold", "3", "--out-dir", shares.to_str().unwrap()]).0);
+
+    let mut kms = Kms::with(&format!("escrow_key {}", public.display()));
+    kms.ok(&["key", "create", "k1"]);
+    kms.identity("app");
+    kms.ok(&["grant", "k1", "app"]);
+    let app = provider(&kms.uri("k1", "app", "cert"));
+    let dk = data_key(41);
+    let c = app.wrap(&dk, "ctx").unwrap();
+
+    // The unsplit key is destroyed; the holders check their shares.
+    std::fs::remove_file(&private).unwrap();
+    let (ok, text) = run(&["escrow-check", "--escrow-share", &share(2), "--escrow-share", &share(5), "--escrow-share", &share(1), "--public", public.to_str().unwrap()]);
+    assert!(ok && text.contains("opens"), "{text}");
+    let (ok, text) = run(&["escrow-check", "--escrow-share", &share(2), "--escrow-share", &share(5)]);
+    assert!(!ok && text.contains("needs 3"), "{text}");
+    // A share changed by hand is caught by its own checksum.
+    let bad = shares.join("bad");
+    let text = std::fs::read_to_string(share(4)).unwrap();
+    let data_line = text.lines().find(|l| l.starts_with("data ")).unwrap().to_string();
+    let flipped = if data_line.ends_with('0') { format!("{}1", &data_line[..data_line.len() - 1]) } else { format!("{}0", &data_line[..data_line.len() - 1]) };
+    std::fs::write(&bad, text.replace(&data_line, &flipped)).unwrap();
+    let (ok, text) = run(&["escrow-check", "--escrow-share", &share(1), "--escrow-share", &share(2), "--escrow-share", bad.to_str().unwrap()]);
+    assert!(!ok && text.contains("checksum"), "{text}");
+
+    kms.stop();
+    key_file(&kms.dir.join("root.key"), "77");
+    key_file(&kms.dir.join("master.key"), "88");
+    let conf = kms.dir.join("kms.conf");
+    let (ok, text) = run(&["recover", "--config", conf.to_str().unwrap(), "--escrow-share", &share(2), "--escrow-share", &share(4)]);
+    assert!(!ok && text.contains("needs 3"), "{text}");
+    let (ok, text) = run(&["recover", "--config", conf.to_str().unwrap(), "--escrow-share", &share(4), "--escrow-share", &share(2), "--escrow-share", &share(3)]);
+    assert!(ok, "{text}");
+    kms.start();
+    assert_eq!(*app.unwrap(&c, "ctx").unwrap(), dk);
+    assert_eq!(kms.ok(&["audit-verify"])["signatures"], "verified");
 }

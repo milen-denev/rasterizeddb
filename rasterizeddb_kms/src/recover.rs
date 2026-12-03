@@ -21,6 +21,10 @@
 //!
 //! HSM-backed keys are not in the escrow (they never leave their token):
 //! they come back only with the token's own backup.
+//!
+//! The escrow's private key comes from its file, or from enough of the
+//! shares it was split into (`--escrow-share`, see [`crate::shares`]): put
+//! together in locked memory, never written.
 
 use std::path::Path;
 use std::time::Duration;
@@ -34,7 +38,7 @@ use crate::master::Master;
 use crate::state::{Backend, KeyState, now_micros};
 use crate::store::{self, AuditRow, MasterRow, Store};
 
-pub async fn run(config_path: &Path, escrow_private: &Path) -> Result<serde_json::Value, String> {
+pub async fn run(config_path: &Path, escrow: &rasterizeddb_enterprise::crypto::pqc::MlKemKey) -> Result<serde_json::Value, String> {
     let config = Config::load(config_path)?;
     if let Some(dir) = &config.state_dir {
         // The service must not be running against this store.
@@ -47,28 +51,36 @@ pub async fn run(config_path: &Path, escrow_private: &Path) -> Result<serde_json
         }
     }
     let store = Store::connect(&config.store, config.store_role.as_deref(), Duration::from_secs(60)).await?;
-    let row = store.master().await?.ok_or("the store has no master key record")?;
+    // The metadata names the master key generation it is signed under; it
+    // is trusted only once its MAC holds under that key.
+    let (meta, canonical, mac) = store.load_meta().await?.ok_or("the store has no key metadata")?;
+    let row = store
+        .master(meta.generation())
+        .await?
+        .ok_or_else(|| format!("the store has no master key record of generation {}", meta.generation()))?;
     if row.escrowed.is_empty() {
         return Err("the master key was never escrowed (no escrow_key was configured): nothing to recover from".to_string());
     }
-    let escrow = rasterizeddb_enterprise::crypto::pqc::MlKemKey::open(&escrow_private.display().to_string())?;
     let mk = escrow.unwrap(&row.escrowed).map_err(|e| format!("the escrow's private key does not open the master key: {e}"))?;
-    let master = Master::new(&mk)?;
+    let master = Master::new(&mk, meta.generation())?;
     if !master.check_ok(&row.check_value) {
         return Err("the escrowed key is not this store's master key".to_string());
     }
-    let (meta, canonical, mac) = store.load_meta().await?.ok_or("the store has no key metadata")?;
     if !master.meta_ok(&canonical, &mac) {
         return Err("the key metadata is not signed by the master key: it was altered".to_string());
     }
-    let vault = format!("kms_vault_r{}", meta.epoch + 1);
+    let master = master.with_retired(&meta.retired_audit_keys)?;
+    let vault = format!("kms_vault_r{}_{}", meta.epoch + 1, crypto::random_hex(4));
     store.ensure_vault(&vault, &config.root_key, config.destroy_min_days).await?;
 
     let mut restored = 0usize;
     let mut missing = Vec::new();
-    let ca_sealed = meta.recovery.get("ca/key").ok_or("the CA's key has no recovery copy")?;
-    let ca_key = master.open_recovery("ca/key", &crypto::unhex(ca_sealed).ok_or("not hex")?)?;
-    store.put_secret(&vault, "ca/key", &master.seal("ca", "ca/key", &ca_key)?).await?;
+    // The issuing CA's key, and a prepared next CA's.
+    for name in meta.ca_key_names() {
+        let sealed = meta.recovery.get(&name).ok_or_else(|| format!("the CA key {name} has no recovery copy"))?;
+        let ca_key = master.open_recovery(&name, &crypto::unhex(sealed).ok_or("not hex")?)?;
+        store.put_secret(&vault, &name, &master.seal("ca", &name, &ca_key)?).await?;
+    }
     for k in meta.keys.values() {
         if k.backend != Backend::Software || k.state == KeyState::Destroyed {
             continue;
@@ -106,7 +118,7 @@ pub async fn run(config_path: &Path, escrow_private: &Path) -> Result<serde_json
     store.save_meta(&next, &master.meta_mac(&next.canonical())).await?;
 
     // The audit: one row, chained and signed like the service's.
-    let (seq, hash) = store.audit_head().await?;
+    let (seq, hash, _) = store.audit_head(0).await?;
     let mut a = AuditRow {
         seq: seq + 1,
         at_us: now_micros(),
