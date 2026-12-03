@@ -986,6 +986,9 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
     // engine's after it (rasterizeddb-ed's SQL Server 2022 diffs).
     let lead = match number {
         241 => Some("Conversion failed when converting date and/or time from character string.".to_string()),
+        // SQL Server 2022 names the table, column and value; the engine's
+        // message has none of them.
+        2628 => Some("String or binary data would be truncated.".to_string()),
         8115 => {
             let ty = match n.message.split_whitespace().next() {
                 Some("integer") => "int",
@@ -1735,6 +1738,8 @@ impl Session {
                             .into_owned()
                 }
                 b'E' if error.is_none() => error = Some(PgNotice::parse(frame.body)),
+                // `DROP … IF EXISTS` of nothing: SQL Server says nothing.
+                b'N' if PgNotice::parse(frame.body).message.ends_with("does not exist, skipping") => {}
                 b'N' => {
                     let n = PgNotice::parse(frame.body);
                     self.info_token(0, &n.message);
@@ -5104,6 +5109,39 @@ impl Session {
                         }
                     }
                 })
+            }
+            "23514" if n.message.starts_with("new row for relation") && quoted.len() >= 2 => {
+                let (table, check) = (quoted[0], quoted[1]);
+                // SQL Server names the column of a check over one column.
+                let column = database.schema_view(table).and_then(|v| {
+                    let schema = v.schema();
+                    let c = schema.checks.iter().find(|c| !c.is_deleted && c.name == check)?;
+                    let mut used: Vec<&str> = Vec::new();
+                    for word in c.expression.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')) {
+                        let column = schema.fields.iter().find(|f| !f.name.starts_with("__") && f.name.eq_ignore_ascii_case(word));
+                        if let Some(f) = column
+                            && !used.contains(&f.name.as_str())
+                        {
+                            used.push(f.name.as_str());
+                        }
+                    }
+                    (used.len() == 1).then(|| names.column_of(table, used[0]))
+                });
+                Some(format!(
+                    "The {verb} statement conflicted with the CHECK constraint \"{}\". The conflict occurred in database \"{db}\", table \"{}\"{}.",
+                    names.object_shown(check),
+                    dbo(table),
+                    column.map(|c| format!(", column '{c}'")).unwrap_or_default()
+                ))
+            }
+            "23502" if e.number == 515 && n.message.starts_with("null value in column") && quoted.len() >= 2 => {
+                let (column, table) = (quoted[0], quoted[1]);
+                Some(format!(
+                    "Cannot insert the value NULL into column '{}', table '{db}.{}'; column does not allow nulls. {} fails.",
+                    names.column_of(table, column),
+                    dbo(table),
+                    if verb == "UPDATE" { "UPDATE" } else { "INSERT" }
+                ))
             }
             _ => None,
         };
