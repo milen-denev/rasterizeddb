@@ -346,10 +346,13 @@ pub fn inline_params(sql: &str, params: &[BoundParam]) -> Result<String, String>
 pub(crate) fn compared_in_a_where(before: &str) -> bool {
     let before = before.trim_end();
     let operator = before.ends_with(['=', '<', '>']) && !before.ends_with(":=") && !before.ends_with("=>");
+    // Bytes, not a slice of the text: the cut may fall inside a multibyte
+    // character (`WITΔH`), which a byte comparison simply does not match.
+    let bytes = before.as_bytes();
     let word = |w: &str| {
-        before.len() > w.len()
-            && before[before.len() - w.len()..].eq_ignore_ascii_case(w)
-            && !is_identifier_byte(before.as_bytes()[before.len() - w.len() - 1])
+        bytes.len() > w.len()
+            && bytes[bytes.len() - w.len()..].eq_ignore_ascii_case(w.as_bytes())
+            && !is_identifier_byte(bytes[bytes.len() - w.len() - 1])
     };
     (operator || ["between", "and", "or", "not", "where"].into_iter().any(word))
         && crate::core::sql_scan::contains_ignore_ascii_case(before, b"where")
@@ -390,10 +393,13 @@ fn after_a_compared_condition(before: &str) -> bool {
     }
     let Some(open) = open else { return false };
     let inside = group[open + 1..group.len() - 1].trim();
+    // By bytes, as in `compared_in_a_where`: a str slice could cut a
+    // multibyte character.
     let word = |text: &str, w: &str| {
-        text.len() >= w.len()
-            && text[text.len() - w.len()..].eq_ignore_ascii_case(w)
-            && (text.len() == w.len() || !is_identifier_byte(text.as_bytes()[text.len() - w.len() - 1]))
+        let t = text.as_bytes();
+        t.len() >= w.len()
+            && t[t.len() - w.len()..].eq_ignore_ascii_case(w.as_bytes())
+            && (t.len() == w.len() || !is_identifier_byte(t[t.len() - w.len() - 1]))
     };
     // What stands before the group: nothing, another parenthesis, or the
     // word a condition follows. An identifier there makes it a call.
@@ -1336,6 +1342,23 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    /// The word tests before a bound value compare bytes: a text ending in
+    /// a multibyte character, cut anywhere, is answered and never panics
+    /// (a `str` slice inside `Δ` or `😀` panicked the connection's handler).
+    #[test]
+    fn the_word_checks_take_text_ending_in_a_multibyte_character() {
+        for tail in ["Δ", "😀", "ЩЕ", "AΔ", "A😀NY", "WHERE b >Δ", "WHERE (a = 1) =😀"] {
+            for prefix in ["", "W", "WH", "WHE", "SELECT * FROM t WHERE b > ", "SELECT * FROM t WHERE (a = 1) ="] {
+                let text = format!("{prefix}{tail}");
+                let _ = super::compared_in_a_where(&text);
+                let _ = super::after_a_compared_condition(&text);
+                let _ = super::after_a_compared_condition(&format!("WHERE ({text}) ="));
+            }
+        }
+        assert!(super::compared_in_a_where("SELECT * FROM t WHERE b >"));
+        assert!(!super::compared_in_a_where("SELECT * FROM t WHERE b Δ"));
+    }
+
     use super::*;
 
     /// A `timestamptz` value sent as text goes in as its UTC time and a
