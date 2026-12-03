@@ -352,9 +352,12 @@ fn worker(
         // The native front end on every core, as the PostgreSQL one: its
         // own listener (SO_REUSEPORT), its own links and mux connections, and
         // its sessions never leave the core. On the side runtime it was one
-        // thread for every native client.
+        // thread for every native client. Off unix there is no SO_REUSEPORT
+        // to share the port, so the first core alone serves it there.
         #[cfg(feature = "native")]
-        if let Some(addr) = core.shared.cfg.native_listen {
+        if let Some(addr) = core.shared.cfg.native_listen
+            && (cfg!(unix) || id == 0)
+        {
             let s = core.shared.clone();
             tokio::task::spawn_local(native::serve(s.clone(), addr, s.cfg.native_role.clone(), s.cfg.native_database.clone()));
         }

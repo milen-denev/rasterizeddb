@@ -590,7 +590,7 @@ impl Inner {
 pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String, database: String) {
     let links = Links::default();
     let default_database = if database.is_empty() { shared.cfg.api_shard_database.clone() } else { database.clone() };
-    let mut b = TcpServerBuilder::new(&addr.ip().to_string(), addr.port()).handler_timeout(None).reuse_port(true);
+    let mut b = TcpServerBuilder::new(&addr.ip().to_string(), addr.port()).handler_timeout(None).reuse_port(cfg!(unix));
     // The same certificate as the PostgreSQL front end, renewed with it.
     #[cfg(feature = "tls")]
     let reloading = shared.tls.as_ref().map(|t| t.cert.clone());
