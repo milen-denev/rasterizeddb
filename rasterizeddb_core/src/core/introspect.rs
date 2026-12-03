@@ -3348,10 +3348,10 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             .to_string(),
             #[cfg(feature = "query_stats")]
             ("query_stats", "recent") => crate::core::query_stats::capacity().to_string(),
-            #[cfg(feature = "query_stats")]
             ("foreign_keys", "deferral") => {
                 if crate::core::rql::deferred_constraints::enabled() { "on" } else { "off" }.to_string()
             }
+            #[cfg(feature = "query_stats")]
             ("query_stats", "introspection") => {
                 if crate::core::query_stats::introspection_recorded() { "on" } else { "off" }.to_string()
             }
