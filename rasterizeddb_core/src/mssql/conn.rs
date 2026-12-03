@@ -346,6 +346,9 @@ struct Session {
     last_error: Option<TsqlError>,
     /// The batch or RPC text being run, for the error log.
     current_text: String,
+    /// The table the running statement creates, as sent to the engine
+    /// (its 2714 names it).
+    creating: Option<String>,
     error_number: i32,
     prepared: HashMap<i32, Prepared>,
     next_handle: i32,
@@ -478,6 +481,7 @@ pub(crate) async fn serve_connection(
         rowcount: 0,
         last_error: None,
         current_text: String::new(),
+        creating: None,
         error_number: 0,
         prepared: HashMap::new(),
         next_handle: 1,
@@ -1013,6 +1017,31 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         state: 1,
         message,
     }
+}
+
+/// The table a `CREATE TABLE [IF NOT EXISTS] name …` statement makes: its
+/// last name part, unquoted.
+fn created_table(sql: &str) -> Option<String> {
+    let mut words = sql.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("CREATE") {
+        return None;
+    }
+    let mut w = words.next()?;
+    if w.eq_ignore_ascii_case("TEMP") || w.eq_ignore_ascii_case("TEMPORARY") || w.eq_ignore_ascii_case("UNLOGGED") {
+        w = words.next()?;
+    }
+    if !w.eq_ignore_ascii_case("TABLE") {
+        return None;
+    }
+    let mut name = words.next()?;
+    if name.eq_ignore_ascii_case("IF") {
+        words.next()?;
+        words.next()?;
+        name = words.next()?;
+    }
+    let name = name.split('(').next()?;
+    let last = name.rsplit('.').next()?.trim_matches('"');
+    (!last.is_empty()).then(|| last.to_string())
 }
 
 /// The `"…"`-quoted names of an engine message, in order.
@@ -2010,6 +2039,7 @@ impl Session {
             .and_then(|s| s.split_whitespace().next())
             .and_then(|w| ["INSERT", "UPDATE", "DELETE", "MERGE"].into_iter().find(|v| w.eq_ignore_ascii_case(v)))
             .unwrap_or("INSERT");
+        self.creating = forward.statements.iter().find_map(|s| created_table(s));
         for sql in forward.statements.iter().filter(|s| !s.is_empty()) {
             let outcome = self
                 .exchange(sql, &bound, capture, forward.extra_column.as_ref())
@@ -5134,6 +5164,10 @@ impl Session {
                     column.map(|c| format!(", column '{c}'")).unwrap_or_default()
                 ))
             }
+            "42P07" if !n.message.contains('"') => self
+                .creating
+                .as_deref()
+                .map(|t| format!("There is already an object named '{}' in the database.", names.table_shown(t))),
             "23502" if e.number == 515 && n.message.starts_with("null value in column") && quoted.len() >= 2 => {
                 let (column, table) = (quoted[0], quoted[1]);
                 Some(format!(

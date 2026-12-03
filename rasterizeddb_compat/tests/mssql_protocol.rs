@@ -4386,6 +4386,11 @@ async fn tiberius_constraint_error_texts() {
     assert_eq!(number(&e), Some(2628), "{e}");
     assert!(e.to_string().contains("String or binary data would be truncated."), "{e}");
 
+    // A name taken, named as SQL Server names it.
+    let e = batch(&mut c, "CREATE TABLE i33p (id int)").await.unwrap_err();
+    assert_eq!(number(&e), Some(2714), "{e}");
+    assert!(e.to_string().contains("There is already an object named 'i33p' in the database."), "{e}");
+
     // A DROP of nothing succeeds (its info line is not visible to tiberius).
     batch(&mut c, "DROP TABLE IF EXISTS no_such_i33").await.unwrap();
 }
