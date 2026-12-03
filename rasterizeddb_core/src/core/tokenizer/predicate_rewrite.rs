@@ -3335,6 +3335,7 @@ pub fn rewrite_scan_where(
     // lifted on its own. Expanding again inside `rewrite_where` finds nothing.
     // `s ~ 'x'`, `s ~* 'x'`, `!~`, `!~*`: the `regexp_like` comparison
     // they mean, which the evaluator answers.
+    let clause = &date_columns_against_stamp_constants(clause, schema);
     let lowered = normalize_where_shapes(clause, schema);
     let lowered = crate::core::rql::check::lower_regex_operators(&lowered, "regexp_like");
     let lowered = crate::core::rql::check::lower_text_match(&lowered);
@@ -3352,7 +3353,21 @@ pub fn rewrite_scan_where(
 /// (`expr::own_scale_arith`), rather than an operand-size error. Quoted text is
 /// skipped; a leading sign is not arithmetic.
 fn own_scale_arithmetic(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
-    if !schema.iter().any(|f| !f.is_deleted && crate::core::value_codec::keeps_own_scale(f)) {
+    arithmetic_over(text, schema, crate::core::value_codec::keeps_own_scale)
+}
+
+/// Whether `text` is arithmetic over a `date` column (`d + 1 > ts`, `d - 7 <
+/// d2`): the evaluator's, by PostgreSQL's date operators (`expr::date_arith`).
+/// The scan's own arithmetic has none for a date's stored form and refused it
+/// ("operation is not supported for this column type").
+fn date_arithmetic(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    arithmetic_over(text, schema, |f| f.literal_type() == crate::core::db_type::DbType::DATE)
+}
+
+/// Whether `text` holds arithmetic and names a column `wanted` holds for.
+/// Quoted text is skipped; a leading sign is not arithmetic.
+fn arithmetic_over(text: &str, schema: &SmallVec<[SchemaField; 20]>, wanted: impl Fn(&SchemaField) -> bool) -> bool {
+    if !schema.iter().any(|f| !f.is_deleted && wanted(f)) {
         return false;
     }
     let bytes = text.as_bytes();
@@ -3381,9 +3396,7 @@ fn own_scale_arithmetic(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> boo
             .filter(|w| !w.is_empty())
             .any(|w| {
                 resolve_column(w, schema).is_some_and(|name| {
-                    schema
-                        .iter()
-                        .any(|f| !f.is_deleted && f.name == name && crate::core::value_codec::keeps_own_scale(f))
+                    schema.iter().any(|f| !f.is_deleted && f.name == name && wanted(f))
                 })
             })
 }
@@ -3394,6 +3407,7 @@ fn evaluated(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
     needs_evaluator(text)
         || quantified_over_expression_anywhere(text)
         || own_scale_arithmetic(text, schema)
+        || date_arithmetic(text, schema)
         || mixed_numeric_columns(text, schema)
         || constant_mixed_comparison(text)
         || quoted_beside_number(text)
@@ -6137,9 +6151,11 @@ fn numeric_columns_against_float_columns(toks: Vec<Tok>, schema: &SmallVec<[Sche
 fn date_columns_against_timestamp_columns(toks: Vec<Tok>, schema: &SmallVec<[SchemaField; 20]>) -> Vec<Tok> {
     use crate::core::db_type::DbType;
     let stamp = |t: &DbType| matches!(t, DbType::DATETIME | DbType::TIMESTAMP);
-    // Nothing to do (and nothing copied) unless the table has both kinds.
+    // Nothing to do (and nothing copied) unless the table has both kinds, or
+    // one of them beside a computed operand that may be the other.
     let live = || schema.iter().filter(|f| !f.is_deleted);
-    if !live().any(|f| f.db_type == DbType::DATE) || !live().any(|f| stamp(&f.db_type)) {
+    let (dates, stamps) = (live().any(|f| f.db_type == DbType::DATE), live().any(|f| stamp(&f.db_type)));
+    if !(dates || stamps) || (!(dates && stamps) && !toks.iter().any(|t| matches!(t, Tok::Lifted(_)))) {
         return toks;
     }
     let kind = |i: usize| -> Option<(String, DbType)> {
@@ -6148,6 +6164,16 @@ fn date_columns_against_timestamp_columns(toks: Vec<Tok>, schema: &SmallVec<[Sch
         let field = schema.iter().find(|f| !f.is_deleted && f.name == name)?;
         let t = field.literal_type();
         (t == DbType::DATE || stamp(&t)).then(|| (w.clone(), t))
+    };
+    // The same for an operand of a comparison, which a computed one may be
+    // (`date_trunc('day', ts) = d`, `ts - interval '1 day' < d`, a `CASE`):
+    // typed by the evaluator. It was "operator does not exist: timestamp =
+    // date".
+    let operand_kind = |i: usize| -> Option<(String, DbType)> {
+        let Some(Tok::Lifted(text)) = toks.get(i) else { return kind(i) };
+        let (expression, _) = read_lifted(text, 0)?;
+        let t = crate::core::processor::transformer::EvaluatedOperand::new(&expression, schema).ok()?.db_type;
+        (t == DbType::DATE || stamp(&t)).then(|| (format!("({expression})"), t))
     };
     let comparison = |t: Option<&Tok>| {
         matches!(t, Some(Tok::Sym(op)) if matches!(op.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">="))
@@ -6160,11 +6186,11 @@ fn date_columns_against_timestamp_columns(toks: Vec<Tok>, schema: &SmallVec<[Sch
     // The date side lifted to the other side's type; that side is read as it
     // is.
     let target = |other: &DbType| if *other == DbType::TIMESTAMP { "timestamp" } else { "timestamptz" };
-    let side = |name: &str, t: &DbType, other: &DbType| -> Option<Tok> {
+    let side = |at: usize, name: &str, t: &DbType, other: &DbType| -> Option<Tok> {
         if *t == DbType::DATE {
             lift_operand_typed(&format!("{name}::{}", target(other)), schema).ok().map(|(text, _)| Tok::Lifted(text))
         } else {
-            Some(Tok::Word(name.to_string()))
+            toks.get(at).cloned()
         }
     };
     let mixed = |ta: &DbType, tb: &DbType| (*ta == DbType::DATE) != (*tb == DbType::DATE);
@@ -6172,12 +6198,12 @@ fn date_columns_against_timestamp_columns(toks: Vec<Tok>, schema: &SmallVec<[Sch
     // a timestamp column, as written otherwise.
     let bound = |x: usize, op: &str, y: usize| -> Option<[Tok; 3]> {
         let op = Tok::Sym(op.to_string());
-        match (kind(x), kind(y)) {
-            (Some((a, ta)), Some((b, tb))) if mixed(&ta, &tb) => Some([side(&a, &ta, &tb)?, op, side(&b, &tb, &ta)?]),
+        match (operand_kind(x), operand_kind(y)) {
+            (Some((a, ta)), Some((b, tb))) if mixed(&ta, &tb) => Some([side(x, &a, &ta, &tb)?, op, side(y, &b, &tb, &ta)?]),
             _ => Some([toks[x].clone(), op, toks[y].clone()]),
         }
     };
-    let operand = |t: Option<&Tok>| matches!(t, Some(Tok::Word(_) | Tok::Str(_)));
+    let operand = |t: Option<&Tok>| matches!(t, Some(Tok::Word(_) | Tok::Str(_) | Tok::Lifted(_)));
     let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
     let mut i = 0usize;
     while i < toks.len() {
@@ -6194,7 +6220,7 @@ fn date_columns_against_timestamp_columns(toks: Vec<Tok>, schema: &SmallVec<[Sch
                 && operand(toks.get(at + 3))
                 && !binds(before)
                 && toks.get(at + 4).is_none_or(|t| matches!(t, Tok::RPar) || t.is_keyword("and") || t.is_keyword("or"))
-                && [at + 1, at + 3].iter().any(|&b| kind(b).is_some_and(|(_, tb)| mixed(&tx, &tb)))
+                && [at + 1, at + 3].iter().any(|&b| operand_kind(b).is_some_and(|(_, tb)| mixed(&tx, &tb)))
                 && let (Some(low), Some(high)) = if negated {
                     (bound(i, "<", at + 1), bound(i, ">", at + 3))
                 } else {
@@ -6210,13 +6236,13 @@ fn date_columns_against_timestamp_columns(toks: Vec<Tok>, schema: &SmallVec<[Sch
                 continue;
             }
         }
-        let pair = if comparison(toks.get(i + 1)) { kind(i).zip(kind(i + 2)) } else { None };
+        let pair = if comparison(toks.get(i + 1)) { operand_kind(i).zip(operand_kind(i + 2)) } else { None };
         if let Some(((a, ta), (b, tb))) = pair
             && mixed(&ta, &tb)
             && !binds(before)
             && !binds(toks.get(i + 3))
         {
-            if let (Some(left), Some(right)) = (side(&a, &ta, &tb), side(&b, &tb, &ta)) {
+            if let (Some(left), Some(right)) = (side(i, &a, &ta, &tb), side(i + 2, &b, &tb, &ta)) {
                 out.extend([Tok::LPar, left, toks[i + 1].clone(), right, Tok::RPar]);
                 i += 3;
                 continue;
@@ -6236,6 +6262,273 @@ pub(crate) fn compares_date_with_timestamp_columns(clause: &str, schema: &SmallV
     let lifted = |toks: &[Tok]| toks.iter().filter(|t| matches!(t, Tok::Lifted(_))).count();
     let before = lifted(&toks);
     lifted(&date_columns_against_timestamp_columns(toks, schema)) > before
+}
+
+/// `date_column op '…'::timestamp` (either order, and as a `BETWEEN` bound),
+/// the constant off midnight, as the comparison of dates it is. PostgreSQL
+/// compares the date at its midnight with the timestamp, so against
+/// `2024-01-02 12:00` a date is below it up to the 2nd (`d < T` is `d <
+/// '2024-01-03'`), at or above it from the 3rd (`d >= T` likewise), and never
+/// equal. The cast was dropped and the literal read as a date, its time of day
+/// lost: `due < now()` missed today's rows, `due >= now()` kept them, and `due
+/// = now()` matched today, all without a word. A constant at midnight reads
+/// the same either way and is left as written; so is every constant beside
+/// anything but a `date` column. Rewritten to dates, a key or an index on the
+/// column answers it as before.
+///
+/// The constant is the form the statement's fold writes
+/// (`executor::fold_constants_in_predicate`): `'…'::timestamp` or
+/// `'…'::timestamptz`, the session being UTC.
+fn date_columns_against_stamp_constants<'a>(
+    clause: &'a str,
+    schema: &SmallVec<[SchemaField; 20]>,
+) -> std::borrow::Cow<'a, str> {
+    use crate::core::db_type::DbType;
+    use std::borrow::Cow;
+    let has = |needle: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(clause, needle);
+    let live = |wanted: fn(&DbType) -> bool| schema.iter().any(|f| !f.is_deleted && wanted(&f.literal_type()));
+    let stamp_type = |t: &DbType| matches!(t, DbType::DATETIME | DbType::TIMESTAMP);
+    // A constant to rewrite, or the two kinds of column where they are not
+    // compared by an operator (below).
+    if !live(|t| *t == DbType::DATE)
+        || !(has(b"::timestamp") || (live(stamp_type) && (has(b"distinct") || has(b" in"))))
+    {
+        return Cow::Borrowed(clause);
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Word,
+        Str,
+        /// A quoted literal under `::timestamp[tz]`: the day it falls in.
+        Stamp(i64),
+        /// One at midnight, cast and all: read as written.
+        Midnight,
+        Op,
+        Other,
+    }
+    let bytes = clause.as_bytes();
+    let mut spans: Vec<(Kind, usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == LIFTED_OPEN {
+            let Some((_, end)) = read_lifted(clause, i) else { return Cow::Borrowed(clause) };
+            spans.push((Kind::Other, i, end));
+            i = end;
+        } else if c == b'\'' {
+            let end = crate::core::sql_scan::quoted_end(bytes, i, b'\'');
+            if end > bytes.len() {
+                return Cow::Borrowed(clause);
+            }
+            let cast = clause[end..].get(..11).filter(|t| t.eq_ignore_ascii_case("::timestamp")).map(|_| {
+                let zoned = clause[end + 11..].get(..2).is_some_and(|t| t.eq_ignore_ascii_case("tz"));
+                end + 11 + if zoned { 2 } else { 0 }
+            });
+            // The cast whole: not `timestamp(3)`, an array, or a longer name.
+            let cast = cast.filter(|&at| {
+                !bytes.get(at).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'(' | b'[' | b':'))
+            });
+            let off_midnight = cast.and_then(|_| {
+                let us = crate::core::value_codec::parse_timestamp_us(&crate::core::value_codec::unquote_sql(&clause[i..end]))?;
+                (us.rem_euclid(86_400_000_000) != 0).then(|| us.div_euclid(86_400_000_000))
+            });
+            match (cast, off_midnight) {
+                (Some(at), Some(day)) => {
+                    spans.push((Kind::Stamp(day), i, at));
+                    i = at;
+                }
+                (Some(at), None) => {
+                    spans.push((Kind::Midnight, i, at));
+                    i = at;
+                }
+                _ => {
+                    spans.push((Kind::Str, i, end));
+                    i = end;
+                }
+            }
+        } else if c == b'"' || c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 {
+            // A name, quoted or not, with its qualifier.
+            let start = i;
+            loop {
+                if bytes.get(i) == Some(&b'"') {
+                    i = crate::core::sql_scan::quoted_end(bytes, i, b'"');
+                    if i > bytes.len() {
+                        return Cow::Borrowed(clause);
+                    }
+                } else {
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$') || bytes[i] >= 0x80) {
+                        i += 1;
+                    }
+                }
+                let more = bytes.get(i) == Some(&b'.')
+                    && bytes.get(i + 1).is_some_and(|b| *b == b'"' || b.is_ascii_alphabetic() || *b == b'_' || *b >= 0x80);
+                if !more {
+                    break;
+                }
+                i += 1;
+            }
+            spans.push((Kind::Word, start, i));
+        } else if matches!(c, b'=' | b'<' | b'>' | b'!') {
+            let start = i;
+            while i < bytes.len() && matches!(bytes[i], b'=' | b'<' | b'>' | b'!') {
+                i += 1;
+            }
+            let op = matches!(&clause[start..i], "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=");
+            spans.push((if op { Kind::Op } else { Kind::Other }, start, i));
+        } else {
+            spans.push((Kind::Other, i, i + 1));
+            i += 1;
+        }
+    }
+    let text = |k: usize| &clause[spans[k].1..spans[k].2];
+    let word = |k: usize, w: &str| spans.get(k).is_some_and(|s| s.0 == Kind::Word) && text(k).eq_ignore_ascii_case(w);
+    let date_column = |k: usize| -> bool {
+        spans.get(k).is_some_and(|s| s.0 == Kind::Word)
+            && resolve_column(text(k), schema).is_some_and(|name| {
+                schema.iter().any(|f| !f.is_deleted && f.name == name && f.literal_type() == DbType::DATE)
+            })
+    };
+    // Where a comparison may begin and end: nothing that would make the
+    // column or the constant part of a larger operand (`n + d`, `T - x`).
+    let opens = |k: usize| {
+        k == 0
+            || matches!(text(k - 1), "(" | ",")
+            || ["and", "or", "not", "when", "then", "else"].iter().any(|w| word(k - 1, w))
+    };
+    let closes = |k: usize| {
+        k >= spans.len()
+            || matches!(text(k), ")" | "," | ";")
+            || ["and", "or", "then", "else", "end", "is"].iter().any(|w| word(k, w))
+    };
+    let date = |day: i64| -> Option<String> {
+        let stamp = crate::core::value_codec::format_timestamp_us(day.checked_mul(86_400_000_000)?);
+        stamp.strip_suffix(" 00:00:00").map(|d| format!("'{d}'"))
+    };
+    // `column op T`, T off midnight in `day`.
+    let compared = |column: &str, op: &str, day: i64| -> Option<String> {
+        let (same, next) = (date(day)?, date(day.checked_add(1)?)?);
+        Some(match op {
+            "<" => format!("{column} < {next}"),
+            "<=" => format!("{column} <= {same}"),
+            ">" => format!("{column} > {same}"),
+            ">=" => format!("{column} >= {next}"),
+            // Never equal, and unknown for a NULL date.
+            "=" => format!("({column} = {same} AND {column} <> {same})"),
+            _ => format!("({column} <> {same} OR {column} = {same})"),
+        })
+    };
+    let flipped = |op: &str| match op {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        other => if other == "=" { "=" } else { "<>" },
+    };
+    // A `date` or timestamp column, by its type.
+    let column = |k: usize| -> Option<DbType> {
+        if !spans.get(k).is_some_and(|s| s.0 == Kind::Word) {
+            return None;
+        }
+        let name = resolve_column(text(k), schema)?;
+        let t = schema.iter().find(|f| !f.is_deleted && f.name == name)?.literal_type();
+        (t == DbType::DATE || stamp_type(&t)).then_some(t)
+    };
+    let cast = |t: &DbType| if *t == DbType::TIMESTAMP { "timestamp" } else { "timestamptz" };
+    // (from, to, replacement), in order.
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut k = 0usize;
+    while k < spans.len() {
+        // `x IS [NOT] DISTINCT FROM y` and `x [NOT] IN (a, b, …)` over a date
+        // and a timestamp column: the date cast to the timestamp it is
+        // compared as (in a list, `x` itself), which the evaluator then
+        // answers. Byte against byte, `d IN (ts, tz)` held for no row, and
+        // the others were refused (XX000 "operand size does not match").
+        if let Some(tx) = column(k)
+            && opens(k)
+        {
+            let not = usize::from(word(k + 1, "not") || (word(k + 1, "is") && word(k + 2, "not")));
+            if word(k + 1, "is")
+                && word(k + 2 + not, "distinct")
+                && word(k + 3 + not, "from")
+                && closes(k + 5 + not)
+                && let Some(ty) = column(k + 4 + not)
+                && (tx == DbType::DATE) != (ty == DbType::DATE)
+            {
+                // The date first, where both readers of the clause take a
+                // cast (the operator is symmetric).
+                let y = k + 4 + not;
+                let (date, other, to) = if tx == DbType::DATE { (k, y, cast(&ty)) } else { (y, k, cast(&tx)) };
+                let between = &clause[spans[k].2..spans[y].1];
+                edits.push((spans[k].1, spans[y].2, format!("CAST({} AS {to}){between}{}", text(date), text(other))));
+                k += 5 + not;
+                continue;
+            }
+            if word(k + 1 + not, "in") && spans.get(k + 2 + not).is_some_and(|_| text(k + 2 + not) == "(") {
+                let open = k + 2 + not;
+                let close = (open + 1..spans.len())
+                    .find(|&j| !(matches!(spans[j].0, Kind::Word | Kind::Str | Kind::Stamp(_) | Kind::Midnight) || text(j) == ","));
+                let other = close
+                    .filter(|&j| text(j) == ")")
+                    .and_then(|close| (open + 1..close).filter_map(|j| column(j)).find(|t| (tx == DbType::DATE) != (*t == DbType::DATE)));
+                if let Some(other) = other {
+                    let to = if tx == DbType::DATE { cast(&other) } else { cast(&tx) };
+                    edits.push((spans[k].1, spans[k].2, format!("CAST({} AS {to})", text(k))));
+                    k += 1;
+                    continue;
+                }
+            }
+        }
+        if let Kind::Stamp(day) = spans[k].0 {
+            // `d op T`
+            if k >= 2 && spans[k - 1].0 == Kind::Op && date_column(k - 2) && opens(k - 2) && closes(k + 1) {
+                if let Some(to) = compared(text(k - 2), text(k - 1), day) {
+                    edits.push((spans[k - 2].1, spans[k].2, to));
+                }
+            // `T op d`
+            } else if spans.get(k + 1).is_some_and(|s| s.0 == Kind::Op) && date_column(k + 2) && opens(k) && closes(k + 3) {
+                if let Some(to) = compared(text(k + 2), flipped(text(k + 1)), day) {
+                    edits.push((spans[k].1, spans[k + 2].2, to));
+                    k += 3;
+                    continue;
+                }
+            // `d [NOT] BETWEEN T AND …`: at or above T is from the next day.
+            } else if k >= 2
+                && word(k - 1, "between")
+                && (date_column(k - 2) || (k >= 3 && word(k - 2, "not") && date_column(k - 3)))
+                && word(k + 1, "and")
+            {
+                if let Some(to) = day.checked_add(1).and_then(date) {
+                    edits.push((spans[k].1, spans[k].2, to));
+                }
+            // `d [NOT] BETWEEN … AND T`: at or below T is up to its day.
+            } else if k >= 4
+                && word(k - 1, "and")
+                && matches!(spans[k - 2].0, Kind::Str | Kind::Stamp(_) | Kind::Midnight)
+                && word(k - 3, "between")
+                && (date_column(k - 4) || (k >= 5 && word(k - 4, "not") && date_column(k - 5)))
+                && closes(k + 1)
+            {
+                if let Some(to) = date(day) {
+                    edits.push((spans[k].1, spans[k].2, to));
+                }
+            }
+        }
+        k += 1;
+    }
+    if edits.is_empty() {
+        return Cow::Borrowed(clause);
+    }
+    let mut out = String::with_capacity(clause.len() + 16);
+    let mut at = 0usize;
+    for (from, to, text) in edits {
+        out.push_str(&clause[at..from]);
+        out.push_str(&text);
+        at = to;
+    }
+    out.push_str(&clause[at..]);
+    Cow::Owned(out)
 }
 
 /// Functions whose result is text, for the 42883 of `upper(t) = 0.1::float8`.
@@ -7017,6 +7310,7 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
     if clause.trim().is_empty() {
         return Ok(String::new());
     }
+    let clause = &date_columns_against_stamp_constants(clause, schema);
     let clause = &normalize_where_shapes(clause, schema);
 
     // The regular-expression operators as `regexp_like` (a no-op once
@@ -9444,4 +9738,84 @@ mod where_shape_multibyte_tests {
     }
 }
 
+#[cfg(test)]
+mod date_against_stamp_constant_tests {
+    use super::*;
+    use crate::core::db_type::DbType;
 
+    fn schema() -> SmallVec<[SchemaField; 20]> {
+        let mut s = SmallVec::new();
+        for (i, (name, ty)) in [("id", DbType::I64), ("d", DbType::DATE), ("ts", DbType::TIMESTAMP)].into_iter().enumerate() {
+            s.push(SchemaField::new(name.to_string(), ty.clone(), ty.get_size(), 0, i as u64, false));
+        }
+        s
+    }
+
+    /// A `date` column against a timestamp constant off midnight is the
+    /// comparison of dates PostgreSQL's `date op timestamp` comes to; it was
+    /// read with the constant's time of day dropped.
+    #[test]
+    fn a_date_column_against_a_timestamp_constant_is_a_comparison_of_dates() {
+        let f = |c: &str| date_columns_against_stamp_constants(c, &schema()).into_owned();
+        let t = "'2024-01-02 12:00:00'::timestamp";
+        assert_eq!(f(&format!("d < {t}")), "d < '2024-01-03'");
+        assert_eq!(f(&format!("d <= {t}")), "d <= '2024-01-02'");
+        assert_eq!(f(&format!("d > {t}")), "d > '2024-01-02'");
+        assert_eq!(f(&format!("d >= {t}")), "d >= '2024-01-03'");
+        assert_eq!(f(&format!("d = {t}")), "(d = '2024-01-02' AND d <> '2024-01-02')");
+        assert_eq!(f(&format!("d <> {t}")), "(d <> '2024-01-02' OR d = '2024-01-02')");
+        assert_eq!(f(&format!("d != {t} AND id = 1")), "(d <> '2024-01-02' OR d = '2024-01-02') AND id = 1");
+        // The constant first.
+        assert_eq!(f(&format!("{t} > d")), "d < '2024-01-03'");
+        assert_eq!(f(&format!("id = 1 OR ({t} <= t.d)")), "id = 1 OR (t.d >= '2024-01-03')");
+        // A timestamptz, the session being UTC; a zone in the text is read.
+        assert_eq!(f("\"d\" < '2024-01-02 23:30:00+00'::timestamptz"), "\"d\" < '2024-01-03'");
+        assert_eq!(f("d >= '2024-01-02 23:30:00-02'::timestamptz"), "d >= '2024-01-04'");
+        // A bound of a BETWEEN.
+        assert_eq!(
+            f(&format!("d BETWEEN {t} AND '2024-02-01 08:00:00'::timestamp")),
+            "d BETWEEN '2024-01-03' AND '2024-02-01'"
+        );
+        assert_eq!(f(&format!("d NOT BETWEEN '2024-01-01' AND {t} OR id = 2")), "d NOT BETWEEN '2024-01-01' AND '2024-01-02' OR id = 2");
+        assert_eq!(
+            f(&format!("d BETWEEN '2024-01-01 00:00:00'::timestamp AND {t}")),
+            "d BETWEEN '2024-01-01 00:00:00'::timestamp AND '2024-01-02'"
+        );
+    }
+
+    /// A date and a timestamp column under `IS [NOT] DISTINCT FROM`, or one
+    /// in the other's `IN` list: a cast the evaluator answers.
+    #[test]
+    fn a_date_column_beside_a_timestamp_column_without_an_operator_is_cast() {
+        let f = |c: &str| date_columns_against_stamp_constants(c, &schema()).into_owned();
+        assert_eq!(f("ts IS DISTINCT FROM d"), "CAST(d AS timestamp) IS DISTINCT FROM ts");
+        assert_eq!(f("id = 1 AND d IS NOT DISTINCT FROM t.ts"), "id = 1 AND CAST(d AS timestamp) IS NOT DISTINCT FROM t.ts");
+        assert_eq!(f("d IN (ts, '2024-01-01')"), "CAST(d AS timestamp) IN (ts, '2024-01-01')");
+        assert_eq!(f("ts NOT IN (d) OR id = 2"), "CAST(ts AS timestamp) NOT IN (d) OR id = 2");
+        for kept in ["d IS DISTINCT FROM d", "ts IN (ts, '2024-01-01')", "d IN ('2024-01-01')", "id IN (1, 2)", "d IS NOT NULL"] {
+            let once = date_columns_against_stamp_constants(kept, &schema());
+            assert!(matches!(once, std::borrow::Cow::Borrowed(_)), "{kept} -> {once}");
+        }
+    }
+
+    /// Anything else is left as it was written: a constant at midnight, one
+    /// beside a column of another type, and a column or a constant that is
+    /// part of a larger operand.
+    #[test]
+    fn a_timestamp_constant_beside_anything_else_is_left() {
+        for kept in [
+            "d < '2024-01-02 00:00:00'::timestamp",
+            "ts < '2024-01-02 12:00:00'::timestamp",
+            "ts BETWEEN '2024-01-02 12:00:00'::timestamp AND '2024-01-03 12:00:00'::timestamp",
+            "id + d < '2024-01-02 12:00:00'::timestamp",
+            "d < '2024-01-02 12:00:00'::timestamp - id",
+            "d < '2024-01-02 12:00:00'::timestamp(0)",
+            "d < '2024-01-02 12:00:00'",
+            "d < 'not a time'::timestamp",
+            "nothere < '2024-01-02 12:00:00'::timestamp",
+        ] {
+            let once = date_columns_against_stamp_constants(kept, &schema());
+            assert!(matches!(once, std::borrow::Cow::Borrowed(_)), "{kept} -> {once}");
+        }
+    }
+}

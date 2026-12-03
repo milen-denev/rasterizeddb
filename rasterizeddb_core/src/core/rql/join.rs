@@ -640,6 +640,11 @@ enum KeyNumber {
     /// Against a float, in double precision, as PostgreSQL resolves `numeric
     /// = float8` (and `int = float8`, `real = float8`).
     Float { scale: u32 },
+    /// A `date` against a timestamp: both as the instant, the date at its
+    /// midnight, as PostgreSQL's `date = timestamp` compares them. Matched by
+    /// bytes, four of a date met eight of a timestamp and `a.d = b.ts` joined
+    /// nothing, without a word.
+    Instant,
 }
 
 /// A numeric key's value in the common type ([`KeyNumber`]): an exact
@@ -672,6 +677,16 @@ impl KeyNumber {
             }
         };
         match self {
+            KeyNumber::Instant => {
+                let us = match ty {
+                    DbType::DATE => (i64::from(i32::from_be_bytes(bytes.try_into().ok()?))
+                        + i64::from(crate::core::pg_types::PG_EPOCH_DAYS))
+                    .checked_mul(86_400_000_000)?,
+                    DbType::DATETIME | DbType::TIMESTAMP => i64::from_le_bytes(bytes.try_into().ok()?),
+                    _ => return None,
+                };
+                Some(KeyNumberValue::Exact(i128::from(us), 0))
+            }
             KeyNumber::Exact { scale } => exact(scale).map(|v| KeyNumberValue::Exact(v.m, v.s)),
             KeyNumber::Float { scale } => {
                 let f = match ty {
@@ -722,6 +737,10 @@ fn key_numbers(l: &SchemaField, r: &SchemaField) -> Option<(KeyNumber, KeyNumber
     };
     let float = |t: &DbType| matches!(t, DbType::F32 | DbType::F64);
     let number = |t: &DbType| integer(t) || float(t) || *t == DbType::DECIMAL;
+    let stamp = |t: &DbType| matches!(t, DbType::DATETIME | DbType::TIMESTAMP);
+    if (l.db_type == DbType::DATE && stamp(&r.db_type)) || (stamp(&l.db_type) && r.db_type == DbType::DATE) {
+        return Some((KeyNumber::Instant, KeyNumber::Instant));
+    }
     if !number(&l.db_type) || !number(&r.db_type) {
         return None;
     }

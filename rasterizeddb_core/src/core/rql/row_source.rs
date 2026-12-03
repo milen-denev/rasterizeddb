@@ -897,3 +897,6 @@ mod join_between_tests;
 #[cfg(test)]
 #[path = "date_timestamp_compare_tests.rs"]
 mod date_timestamp_compare_tests;
+#[cfg(test)]
+#[path = "date_timestamp_constant_tests.rs"]
+mod date_timestamp_constant_tests;
