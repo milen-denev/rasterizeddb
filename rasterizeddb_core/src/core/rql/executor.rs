@@ -11966,6 +11966,27 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
                     crate::core::value_codec::quote_sql(&crate::core::value_codec::pg_float8_text(v))
                 ))
             }
+            // A timestamp off midnight keeps its type (`now()`, `TIMESTAMP
+            // '…'`, a `timestamp` parameter): a `date` column is compared
+            // with it at its midnight, as a timestamp
+            // (`predicate_rewrite::date_columns_against_stamp_constants`).
+            // Folded bare, the literal was read as a date, its time of day
+            // dropped: `due < now()` missed today's rows and `due >= now()`
+            // kept them. At midnight the two readings agree, and it is bare.
+            crate::core::rql::expr::Value::Data {
+                bytes,
+                db_type: db_type @ (crate::core::db_type::DbType::TIMESTAMP | crate::core::db_type::DbType::DATETIME),
+            } if <[u8; 8]>::try_from(bytes.as_slice())
+                .is_ok_and(|b| i64::from_le_bytes(b).rem_euclid(86_400_000_000) != 0) =>
+            {
+                match crate::core::rql::subquery::value_to_literal(&db_type, &bytes) {
+                    Some(literal) => wrap(format!(
+                        "{literal}::{}",
+                        if db_type == crate::core::db_type::DbType::TIMESTAMP { "timestamp" } else { "timestamptz" }
+                    )),
+                    None => operand.to_string(),
+                }
+            }
             crate::core::rql::expr::Value::Data { bytes, db_type } => {
                 match crate::core::rql::subquery::value_to_literal(&db_type, &bytes) {
                     // A computed string is typed text (`CAST(… AS TEXT)`,
