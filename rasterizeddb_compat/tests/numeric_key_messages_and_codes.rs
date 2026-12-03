@@ -26,11 +26,13 @@ async fn run(c: &Client, sql: &str) {
     c.simple_query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
-/// The statement's error, as (SQLSTATE, message).
+/// The statement's error, as (SQLSTATE, message and DETAIL).
 async fn refusal(c: &Client, sql: &str) -> (String, String) {
     let err = c.simple_query(sql).await.expect_err(sql);
     let db = err.as_db_error().unwrap_or_else(|| panic!("{sql}: {err}"));
-    (db.code().code().to_string(), db.message().to_string())
+    // A foreign key's key is in DETAIL, as PostgreSQL sends it.
+    let detail = db.detail().map(|d| format!(" DETAIL: {d}")).unwrap_or_default();
+    (db.code().code().to_string(), format!("{}{detail}", db.message()))
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -4691,7 +4691,13 @@ impl Session {
         let database = &bridge.database;
         let db = if self.database_shown.is_empty() { bridge.database_name.clone() } else { self.database_shown.clone() };
         let names = &self.names;
-        let quoted = quoted_names(&n.message);
+        // A foreign key's parent is named in DETAIL ("Key (..)=(..) is not
+        // present in table \"p\"."), as PostgreSQL sends it.
+        let full = match &n.detail {
+            Some(d) => format!("{} {d}", n.message),
+            None => n.message.clone(),
+        };
+        let quoted = quoted_names(&full);
         let dbo = |t: &str| format!("dbo.{}", names.table_shown(t));
         let foreign_key = |table: &str, name: &str| {
             database.schema_view(table).and_then(|v| {

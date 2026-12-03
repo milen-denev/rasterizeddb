@@ -15014,8 +15014,19 @@ where
             .await?;
             return Ok(true);
         }
-        let Some(tx) = state.transaction.as_ref().map(|t| t.id) else {
+        let in_block = state.transaction.as_ref().map(|t| t.id);
+        if in_block.is_none() {
             send_notice(stream, "25P01", "SET CONSTRAINTS can only be used in transaction blocks").await?;
+        }
+        // Each name checked first, in a block or not (PostgreSQL's order):
+        // one that is not a deferrable key fails the statement.
+        if let Some(names) = names.as_deref()
+            && let Err((code, message)) = crate::core::rql::deferred_constraints::check_named(database, names)
+        {
+            fail_statement(state, stream, code, &message).await?;
+            return Ok(true);
+        }
+        let Some(tx) = in_block else {
             send_command_complete(stream, "SET CONSTRAINTS").await?;
             return Ok(true);
         };
@@ -18933,6 +18944,48 @@ fn quoted_constraint(message: &str) -> Option<&str> {
     Some(&message[at..at + end]).filter(|n| !n.is_empty())
 }
 
+/// A foreign key violation's message split as PostgreSQL sends it.
+struct ForeignKeyFields<'m> {
+    /// The message without the key.
+    message: &'m str,
+    /// `Key (cols)=(vals) is …`, ended by a full stop.
+    detail: Option<String>,
+    /// The referencing table (PostgreSQL's TABLE NAME for both wordings).
+    table: String,
+}
+
+/// The engine's two wordings: `insert or update on table "c" violates foreign
+/// key constraint "f": key (a)=(1) is not present in table "p"`, and `update
+/// or delete on table "p" violates foreign key constraint "f" on table "c"`
+/// with an optional `: key (a)=(1) is still referenced from table "c"`.
+/// `None` for any other text.
+fn foreign_key_fields(message: &str) -> Option<ForeignKeyFields<'_>> {
+    let quoted_after = |text: &str, lead: &str| -> Option<String> {
+        let rest = text.strip_prefix(lead)?;
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    };
+    let (head, detail) = match message.find(": key (") {
+        Some(at) => {
+            let key = &message[at + ": key ".len()..];
+            (&message[..at], Some(format!("Key {key}.")))
+        }
+        None => (message, None),
+    };
+    let table = if head.starts_with("insert or update on table \"") {
+        quoted_after(head, "insert or update on table \"")?
+    } else if head.starts_with("update or delete on table \"") && head.contains("\" violates foreign key constraint \"") {
+        let at = head.rfind(" on table \"")?;
+        quoted_after(&head[at..], " on table \"")?
+    } else {
+        return None;
+    };
+    if !head.contains(" violates foreign key constraint \"") {
+        return None;
+    }
+    Some(ForeignKeyFields { message: head, detail, table })
+}
+
 async fn send_error_response<S>(stream: &mut S, sqlstate: &str, message: &str) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -18964,9 +19017,26 @@ where
     payload.extend_from_slice(sqlstate.as_bytes());
     payload.push(0);
 
+    // A foreign key's violation as PostgreSQL lays it out: the key in DETAIL
+    // (`Key (a)=(20) is not present in table "p".`), and the referencing
+    // table and its schema as fields of their own, which ORMs read.
+    let fk = (sqlstate == "23503").then(|| foreign_key_fields(message)).flatten();
     payload.push(b'M');
-    payload.extend_from_slice(message.as_bytes());
+    payload.extend_from_slice(fk.as_ref().map_or(message, |f| f.message).as_bytes());
     payload.push(0);
+    if let Some(f) = &fk {
+        if let Some(detail) = &f.detail {
+            payload.push(b'D');
+            payload.extend_from_slice(detail.as_bytes());
+            payload.push(0);
+        }
+        payload.push(b's');
+        payload.extend_from_slice(b"public");
+        payload.push(0);
+        payload.push(b't');
+        payload.extend_from_slice(f.table.as_bytes());
+        payload.push(0);
+    }
 
     if let Some(position) = position {
         payload.push(b'P');
@@ -21179,5 +21249,29 @@ mod mission_critical_parse_tests {
         assert!(matches!(parse_verify("SELECT rdb_verify_table(t)"), Some(Err(_))));
         assert_eq!(parse_verify("SELECT rdb_verify_databases()"), None);
         assert_eq!(parse_verify("SELECT 1"), None);
+    }
+}
+
+#[cfg(test)]
+mod foreign_key_field_tests {
+    use super::foreign_key_fields;
+
+    #[test]
+    fn a_foreign_key_violation_is_split_as_postgresql_sends_it() {
+        let f = foreign_key_fields(r#"insert or update on table "c" violates foreign key constraint "c_a_fk": key (a)=(20) is not present in table "p""#).unwrap();
+        assert_eq!(f.message, r#"insert or update on table "c" violates foreign key constraint "c_a_fk""#);
+        assert_eq!(f.detail.as_deref(), Some(r#"Key (a)=(20) is not present in table "p"."#));
+        assert_eq!(f.table, "c");
+
+        let f = foreign_key_fields(r#"update or delete on table "p" violates foreign key constraint "cd_a" on table "cd": key (a)=(10) is still referenced from table "cd""#).unwrap();
+        assert_eq!(f.message, r#"update or delete on table "p" violates foreign key constraint "cd_a" on table "cd""#);
+        assert_eq!(f.detail.as_deref(), Some(r#"Key (a)=(10) is still referenced from table "cd"."#));
+        assert_eq!(f.table, "cd");
+
+        let f = foreign_key_fields(r#"update or delete on table "p" violates foreign key constraint "f" on table "c""#).unwrap();
+        assert_eq!(f.detail, None);
+        assert_eq!(f.table, "c");
+
+        assert!(foreign_key_fields("duplicate key value violates unique constraint \"k\"").is_none());
     }
 }

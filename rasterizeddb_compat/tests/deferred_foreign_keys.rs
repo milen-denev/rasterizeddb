@@ -129,6 +129,20 @@ async fn deferred_keys_are_checked_at_commit() {
     refused(pool, "BEGIN; SET CONSTRAINTS ALL DEFERRED; INSERT INTO c4 VALUES (1, 80); COMMIT", "23503").await;
     ok(pool, "ROLLBACK").await;
 
+    // SET CONSTRAINTS names only deferrable keys: a key that is not is
+    // 42809 (and fails the block), a name nothing holds 42704, in a block or not.
+    refused(pool, "BEGIN; SET CONSTRAINTS c4_pid_fkey DEFERRED", "42809").await;
+    ok(pool, "ROLLBACK").await;
+    refused(pool, "SET CONSTRAINTS nosuch DEFERRED", "42704").await;
+    ok(pool, "BEGIN; SET CONSTRAINTS c2_pid_fk IMMEDIATE; COMMIT").await;
+
+    // The key a COMMIT finds missing is named, and a parent deleted from
+    // under a deferred key is worded as the parent's violation.
+    let e = refused(pool, "BEGIN; INSERT INTO c2 VALUES (8, 88); COMMIT", "23503").await;
+    assert!(e.contains("c2_pid_fk"), "{e}");
+    let e = refused(pool, "BEGIN; DELETE FROM p2 WHERE id = 10; COMMIT", "23503").await;
+    assert!(e.contains("update or delete on table \"p2\""), "{e}");
+
     // The clause PostgreSQL refuses.
     let e = run(pool, "CREATE TABLE c5 (id int, pid int REFERENCES p2 (id) NOT DEFERRABLE INITIALLY DEFERRED)")
         .await

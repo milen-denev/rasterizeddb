@@ -698,6 +698,17 @@ fn in_operand_is_real(text: &str, before: usize, sql: &str, database: &Arc<Datab
     })
 }
 
+/// The first column of a statement's first row, as text; `None` for no row
+/// (or a NULL). For a caller outside this module that wants one value back.
+pub(crate) async fn first_text(sql: &str, database: &Arc<Database>, tx: TxId) -> Result<Option<String>, String> {
+    let rows = run_subquery(sql, database, tx).await?;
+    Ok(rows
+        .first()
+        .and_then(|r| r.columns.first())
+        .filter(|c| c.column_type != crate::core::db_type::DbType::NULL)
+        .map(|c| String::from_utf8_lossy(c.data.into_slice()).into_owned()))
+}
+
 /// Runs one subquery and returns its rows.
 async fn run_subquery(
     sql: &str,
@@ -3889,7 +3900,7 @@ async fn apply_on_delete(
         // final rows (`deferred_constraints`); RESTRICT never waits.
         if fk.on_delete == ReferentialAction::NoAction
             && fk.deferral.deferrable()
-            && crate::core::rql::deferred_constraints::defer(database, tx, &child_table, &fk)
+            && crate::core::rql::deferred_constraints::defer_parent(database, tx, &child_table, &fk)
         {
             continue;
         }
@@ -4856,7 +4867,7 @@ async fn apply_on_update(
         // A deferred NO ACTION key is checked at COMMIT (`deferred_constraints`).
         if fk.on_update == ReferentialAction::NoAction
             && fk.deferral.deferrable()
-            && crate::core::rql::deferred_constraints::defer(database, tx, &child_table, &fk)
+            && crate::core::rql::deferred_constraints::defer_parent(database, tx, &child_table, &fk)
         {
             continue;
         }
