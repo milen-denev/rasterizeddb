@@ -193,7 +193,10 @@ fn parse_computed_item(
             crate::core::rql::aggregate::AggFunc::Min | crate::core::rql::aggregate::AggFunc::Max
         ) && ty == crate::core::db_type::DbType::DATETIME
         {
-            synth_field.without_time_zone = arg.as_ref().is_some_and(|f| f.without_time_zone);
+            synth_field.without_time_zone = match &arg_expr {
+                Some(computed) => crate::core::rql::expr::yields_timestamp(&computed.expr),
+                None => arg.as_ref().is_some_and(|f| f.without_time_zone),
+            };
         }
         synth_schema.push(synth_field);
         inputs.push(crate::core::rql::aggregate::ComputedInput { func, arg, arg_expr, filter, call });

@@ -3408,10 +3408,34 @@ fn evaluated(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
         || quantified_over_expression_anywhere(text)
         || own_scale_arithmetic(text, schema)
         || date_arithmetic(text, schema)
+        || timestamp_columns_arithmetic(text, schema)
         || mixed_numeric_columns(text, schema)
         || constant_mixed_comparison(text)
         || quoted_beside_number(text)
         || quoted_and_arithmetic(text)
+}
+
+/// Whether `text` holds arithmetic and names timestamp columns twice or more
+/// (`tz - ts > interval '1 hour'`, `a.ends - a.starts < …`): a difference of
+/// two timestamps is an interval, which the evaluator compares
+/// ([`compares_an_interval`]). The scan subtracted the stored integers and
+/// met the result with the interval's bytes: `tz - ts > interval '1 hour'`
+/// kept every row and `= interval '12 hours'` none, without a word (found
+/// against PostgreSQL 17, 2026-12-03). One column beside a constant
+/// (`ts > now() - interval '1 day'`) is read as it was.
+fn timestamp_columns_arithmetic(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::db_type::DbType;
+    let stamp = |f: &SchemaField| matches!(f.db_type, DbType::DATETIME | DbType::TIMESTAMP);
+    arithmetic_over(text, schema, stamp)
+        && text
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '"'))
+            .filter(|w| !w.is_empty())
+            .filter(|w| {
+                resolve_column(w, schema)
+                    .is_some_and(|name| schema.iter().any(|f| !f.is_deleted && f.name == name && stamp(f)))
+            })
+            .count()
+            >= 2
 }
 
 /// The gate for [`quoted_against_arithmetic`]: a quoted literal and an
@@ -3998,6 +4022,11 @@ fn evaluated_cast_after(after: &str) -> bool {
                 | DbType::STRING
                 | DbType::BOOL
                 | DbType::DATETIME
+                // `ts::time > '06:00'`: the time of day of a timestamp. The
+                // comparison's own conversion left the column a timestamp
+                // and read the literal as one, answering the wrong rows.
+                | DbType::TIME
+                | DbType::TIMETZ
         )
     )
 }
@@ -4526,6 +4555,8 @@ fn lift_term(
         || quantified_over_expression(body)
         || distinct_from_expression(body, schema)
         || compares_an_interval(body, schema)
+        || compares_a_computed_time(body, schema)
+        || tests_a_computed_time_or_interval(body, schema)
         || (array && compares_an_array(body, schema))
         || compares_a_computed_range(body, schema)
         || compares_a_computed_jsonb(body, schema)
@@ -4776,6 +4807,58 @@ fn compares_an_interval(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> boo
             })
     };
     interval(&body[..at]) || interval(&body[end..])
+}
+
+/// Whether `body` is a symbol comparison with a side the evaluator types
+/// `time` or `timetz` and that is no bare column (`ts::time > '06:00'`,
+/// `CAST(ts AS time) >= '01:00'`): the scan's operand reader has no
+/// comparison for one ("yields a TIME value, which a WHERE clause cannot
+/// compare yet"); the evaluator reads the literal beside it as a time.
+fn compares_a_computed_time(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::db_type::DbType;
+    // Named by a cast, or computed from a `time` column (`tm - interval '1
+    // hour'`): the parses below are spared every other term.
+    if !crate::core::sql_scan::contains_ignore_ascii_case(body, b"time")
+        && !schema.iter().any(|f| !f.is_deleted && matches!(f.db_type, DbType::TIME | DbType::TIMETZ))
+    {
+        return false;
+    }
+    let Some((at, end, false)) = comparison_operator(body) else {
+        return false;
+    };
+    let time = |side: &str| {
+        let side = side.trim();
+        !side.is_empty()
+            && crate::core::rql::expr::parse(side, schema).is_ok_and(|e| {
+                !matches!(e, crate::core::rql::expr::Expr::Column(_) | crate::core::rql::expr::Expr::Literal { .. })
+                    && !matches!(&e, crate::core::rql::expr::Expr::Cast(inner, _) if matches!(**inner, crate::core::rql::expr::Expr::Literal { .. }))
+                    && matches!(crate::core::rql::expr::static_type(&e), DbType::TIME | DbType::TIMETZ)
+            })
+    };
+    time(&body[..at]) || time(&body[end..])
+}
+
+/// Whether `body` tests a computed `time` or `interval` with a keyword:
+/// `ts::time BETWEEN '06:00' AND '13:00'`, `tz - ts IN (…)`, `tz - ts IS NOT
+/// NULL`, `tm - interval '1 hour' NOT IN (…)`. The symbol comparisons are
+/// [`compares_an_interval`]'s and [`compares_a_computed_time`]'s; these were
+/// refused by the scan's operand reader ("yields a TIME value, which a WHERE
+/// clause cannot compare yet"). The evaluator answers each.
+fn tests_a_computed_time_or_interval(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::expr::Expr;
+    let Some(&(at, _)) = top_level_words(body)
+        .iter()
+        .find(|&&(s, e)| ["BETWEEN", "IN", "IS", "NOT"].iter().any(|k| body[s..e].eq_ignore_ascii_case(k)))
+    else {
+        return false;
+    };
+    let tested = body[..at].trim();
+    !tested.is_empty()
+        && crate::core::rql::expr::parse(tested, schema).is_ok_and(|e| {
+            !matches!(e, Expr::Column(_) | Expr::Literal { .. })
+                && matches!(crate::core::rql::expr::static_type(&e), DbType::TIME | DbType::TIMETZ | DbType::INTERVAL)
+        })
 }
 
 /// Whether `body` is a symbol comparison with a side that is an array
