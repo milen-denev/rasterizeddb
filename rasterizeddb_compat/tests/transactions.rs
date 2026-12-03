@@ -1138,7 +1138,7 @@ async fn show_reports_the_session_and_refuses_unknown_parameters() {
     exec(&mut c, "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE")
         .await
         .expect("set");
-    assert_eq!(show(&mut c, "transaction_isolation").await, "repeatable read");
+    assert_eq!(show(&mut c, "transaction_isolation").await, "serializable");
     assert_eq!(sqlstate(&mut c, "SHOW no_such_parameter").await.as_deref(), Some("42704"));
 }
 
@@ -1284,7 +1284,7 @@ async fn default_transaction_isolation_sets_the_next_blocks_level() {
 
     // The other spellings PostgreSQL takes, over the simple protocol too.
     for (sql, want) in [
-        ("SET default_transaction_isolation TO serializable", "repeatable read"),
+        ("SET default_transaction_isolation TO serializable", "serializable"),
         ("SET SESSION default_transaction_isolation = 'READ COMMITTED'", "read committed"),
         ("SET default_transaction_isolation = \"repeatable read\"", "repeatable read"),
         ("SET default_transaction_isolation = 'read uncommitted'", "read committed"),
