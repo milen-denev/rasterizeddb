@@ -275,6 +275,34 @@ pub fn inline_params(sql: &str, params: &[BoundParam]) -> Result<String, String>
                 if typed_text && params[n - 1].value.as_deref().is_some_and(|v| v.last() == Some(&b' ')) {
                     out.push_str("::text");
                 }
+                // A timestamp off midnight that a WHERE compares keeps its
+                // type too, typed by its cast or by the client: a `date`
+                // column is compared with it at its midnight, as a timestamp
+                // (`predicate_rewrite::date_columns_against_stamp_constants`),
+                // and every other column drops the cast again. Bare, `due <
+                // $1::timestamp` read the value as a date and missed that
+                // day's rows. Anywhere else (a `VALUES`, a `SET`) the column
+                // written supplies the type, as before.
+                let stamp = match consumed_cast {
+                    Some(cast) if cast.eq_ignore_ascii_case("timestamp") => Some("timestamp"),
+                    Some(cast) if cast.eq_ignore_ascii_case("timestamptz") => Some("timestamptz"),
+                    Some(_) => None,
+                    None => match params[n - 1].oid {
+                        OID_TIMESTAMP => Some("timestamp"),
+                        OID_TIMESTAMPTZ => Some("timestamptz"),
+                        _ => None,
+                    },
+                };
+                if let Some(stamp) = stamp
+                    && out[value_at..].starts_with('\'')
+                    && !sql[i..].trim_start().starts_with("::")
+                    && compared_in_a_where(&out[..value_at])
+                    && crate::core::value_codec::parse_timestamp_us(&crate::core::value_codec::unquote_sql(&out[value_at..]))
+                        .is_some_and(|us| us.rem_euclid(86_400_000_000) != 0)
+                {
+                    out.push_str("::");
+                    out.push_str(stamp);
+                }
                 copied = i;
             }
             // A lone `-` or `/`.
@@ -284,6 +312,22 @@ pub fn inline_params(sql: &str, params: &[BoundParam]) -> Result<String, String>
 
     out.push_str(&sql[copied..]);
     Ok(out)
+}
+
+/// Whether a value written after `before` is an operand of a comparison in
+/// a `WHERE`: the text ends in a comparison operator, in the `BETWEEN` or
+/// `AND` a bound follows, or in the word a condition opens after (the value
+/// is then the comparison's first operand), and a `WHERE` stands before it.
+fn compared_in_a_where(before: &str) -> bool {
+    let before = before.trim_end();
+    let operator = before.ends_with(['=', '<', '>']) && !before.ends_with(":=") && !before.ends_with("=>");
+    let word = |w: &str| {
+        before.len() > w.len()
+            && before[before.len() - w.len()..].eq_ignore_ascii_case(w)
+            && !is_identifier_byte(before.as_bytes()[before.len() - w.len() - 1])
+    };
+    (operator || ["between", "and", "or", "not", "where"].into_iter().any(word))
+        && crate::core::sql_scan::contains_ignore_ascii_case(before, b"where")
 }
 
 /// The text of each parameter `inline_params` writes unquoted because it is
@@ -1225,6 +1269,38 @@ mod tests {
             inline_params("SELECT $1::timestamptz, $2::timestamp, $3::text", &[text(0, zoned), text(0, zoned), text(0, zoned)])
                 .unwrap(),
             "SELECT '2024-01-01 08:00:00+00', '2024-01-01 10:00:00', '2024-01-01 10:00:00+02'"
+        );
+    }
+
+    /// A timestamp off midnight that a `WHERE` compares keeps its type, by
+    /// its cast or the client's; at midnight, and anywhere else, it is bare.
+    #[test]
+    fn a_compared_timestamp_parameter_keeps_its_type() {
+        let noon = "2024-01-02 12:00:00";
+        assert_eq!(
+            inline_params("SELECT id FROM t WHERE d < $1::timestamp AND e >= $2", &[text(0, noon), text(OID_TIMESTAMPTZ, noon)]).unwrap(),
+            "SELECT id FROM t WHERE d < '2024-01-02 12:00:00'::timestamp AND e >= '2024-01-02 12:00:00+00'::timestamptz"
+        );
+        assert_eq!(
+            inline_params("SELECT id FROM t WHERE d BETWEEN $1 AND $2", &[text(OID_TIMESTAMP, noon), text(OID_TIMESTAMP, "2024-01-03 00:00:00")])
+                .unwrap(),
+            "SELECT id FROM t WHERE d BETWEEN '2024-01-02 12:00:00'::timestamp AND '2024-01-03 00:00:00'"
+        );
+        assert_eq!(
+            inline_params("UPDATE t SET ts = $1::timestamp, u = $2 WHERE id = $3", &[text(0, noon), text(OID_TIMESTAMP, noon), text(0, "5")]).unwrap(),
+            "UPDATE t SET ts = '2024-01-02 12:00:00', u = '2024-01-02 12:00:00' WHERE id = 5"
+        );
+        assert_eq!(
+            inline_params("INSERT INTO t (ts) VALUES ($1)", &[text(OID_TIMESTAMP, noon)]).unwrap(),
+            "INSERT INTO t (ts) VALUES ('2024-01-02 12:00:00')"
+        );
+        assert_eq!(
+            inline_params("SELECT id FROM t WHERE $1::timestamp > d OR NOT $2 <= d", &[text(0, noon), text(OID_TIMESTAMP, noon)]).unwrap(),
+            "SELECT id FROM t WHERE '2024-01-02 12:00:00'::timestamp > d OR NOT '2024-01-02 12:00:00'::timestamp <= d"
+        );
+        assert_eq!(
+            inline_params("SELECT id FROM t WHERE d < $1", &[text(0, noon)]).unwrap(),
+            "SELECT id FROM t WHERE d < '2024-01-02 12:00:00'"
         );
     }
 
