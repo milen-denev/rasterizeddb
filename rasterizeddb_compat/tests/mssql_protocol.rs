@@ -4248,3 +4248,19 @@ async fn tiberius_datetime2_column_dropped_and_added_again() {
     let r = batch(&mut c, "SELECT COUNT(*) FROM ed_df WHERE uploaded_on IS NULL").await.unwrap();
     assert_eq!(int(&r[0]), [1]);
 }
+
+/// A datetime2 column renamed with `sp_rename` (as knex renames one), then a
+/// column of the old name added (Directus's 20240716A migration over SQL
+/// Server): the seventh-digit companion follows the rename, so the new
+/// column can take the name and the renamed one keeps its 100 ns digit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_datetime2_column_renamed_and_its_name_reused() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_rn (id int PRIMARY KEY, uploaded_on datetime2 NULL); INSERT INTO ed_rn VALUES (1, '2026-01-01T10:00:00.1234567')").await.unwrap();
+    batch(&mut c, "exec sp_rename 'ed_rn.uploaded_on', 'created_on', 'COLUMN'").await.unwrap();
+    batch(&mut c, "ALTER TABLE ed_rn ADD uploaded_on datetime2").await.unwrap();
+    batch(&mut c, "UPDATE ed_rn SET uploaded_on = created_on").await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM ed_rn WHERE created_on = '2026-01-01T10:00:00.1234567' AND uploaded_on = created_on").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+}

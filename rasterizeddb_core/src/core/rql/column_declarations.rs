@@ -1113,6 +1113,30 @@ pub(crate) async fn rename_column(
         }
     }
 
+    // The SQL Server front end's seventh fractional digit (`__t7_x`) and its
+    // NULL flag follow too: left under the old name, a re-ADD of that name
+    // failed "column '__t7_x' already exists" and the renamed column lost its
+    // 100 ns digit (Directus over SQL Server: `sp_rename` of
+    // `directus_files.uploaded_on`, then `ADD uploaded_on`).
+    let old_tick = format!("{}{}", nullable::TICK_DIGIT_PREFIX, from.to_lowercase());
+    if let Some(&tick_at) = fields.find(&old_tick, false).first() {
+        let new_tick = format!("{}{}", nullable::TICK_DIGIT_PREFIX, to.to_lowercase());
+        let (old_tick_flag, new_tick_flag) = (nullable::flag_column_name(&old_tick), nullable::flag_column_name(&new_tick));
+        if new_tick_flag.len() > 128 {
+            return Err("column names are limited to 128 characters".to_string());
+        }
+        fields.retire_dead(&new_tick)?;
+        fields.retire_dead(&new_tick_flag)?;
+        let mut tick = fields.records[tick_at].clone().expect("found");
+        tick.name = new_tick;
+        fields.put(tick_at, tick);
+        if let Some(&at) = fields.find(&old_tick_flag, false).first() {
+            let mut f = fields.records[at].clone().expect("found");
+            f.name = new_tick_flag;
+            fields.put(at, f);
+        }
+    }
+
     let key = match schema.primary_key.as_deref() {
         Some(k) if named(k, from) => Some(to.to_string()),
         Some(k) if named(k, to) => None,

@@ -2758,6 +2758,10 @@ async fn check_foreign_keys_of(
     };
 
     for fk in foreign_keys.iter() {
+        // A deferred key waits for COMMIT (`deferred_constraints`).
+        if fk.deferral.deferrable() && crate::core::rql::deferred_constraints::defer(database, tx, table_name, fk) {
+            continue;
+        }
         // A one-column key here; a composite one is checked whole, when the
         // statement gives every column of it (an `UPDATE` assigning some of
         // them is checked on the rows it writes, `check_written_foreign_keys`).
@@ -3881,6 +3885,14 @@ async fn apply_on_delete(
         if referenced.stored.is_empty() {
             continue;
         }
+        // A deferred NO ACTION key is checked at COMMIT, over the child's
+        // final rows (`deferred_constraints`); RESTRICT never waits.
+        if fk.on_delete == ReferentialAction::NoAction
+            && fk.deferral.deferrable()
+            && crate::core::rql::deferred_constraints::defer(database, tx, &child_table, &fk)
+        {
+            continue;
+        }
         let Some((fk_column, _)) = fk.single() else {
             fk_composite::on_delete(database, parent_table, &child_table, &fk, &referenced.tuples, depth, tx, &mut deferred)
                 .await?;
@@ -4841,6 +4853,13 @@ async fn apply_on_update(
         let Some(change) = changes.columns.iter().find(|c| c.of(&fk)) else {
             continue;
         };
+        // A deferred NO ACTION key is checked at COMMIT (`deferred_constraints`).
+        if fk.on_update == ReferentialAction::NoAction
+            && fk.deferral.deferrable()
+            && crate::core::rql::deferred_constraints::defer(database, tx, &child_table, &fk)
+        {
+            continue;
+        }
         let Some((fk_column, _)) = fk.single() else {
             fk_composite::on_update(database, parent_table, &child_table, &fk, change, depth, tx).await?;
             continue;

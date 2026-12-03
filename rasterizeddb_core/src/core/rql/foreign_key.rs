@@ -101,6 +101,39 @@ impl ReferentialAction {
     }
 }
 
+/// When a foreign key is checked (PostgreSQL's `[NOT] DEFERRABLE` and
+/// `INITIALLY {IMMEDIATE | DEFERRED}`). A deferred key is checked at
+/// COMMIT (`rql::deferred_constraints`), so a transaction may write a child
+/// before its parent; `SET CONSTRAINTS` moves a deferrable key either way
+/// for the rest of a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Deferral {
+    #[default]
+    NotDeferrable,
+    DeferrableImmediate,
+    DeferrableDeferred,
+}
+
+impl Deferral {
+    pub fn deferrable(self) -> bool {
+        !matches!(self, Deferral::NotDeferrable)
+    }
+
+    pub fn initially_deferred(self) -> bool {
+        matches!(self, Deferral::DeferrableDeferred)
+    }
+
+    /// The clause as `pg_get_constraintdef` writes it: nothing for the
+    /// default.
+    pub fn sql(self) -> &'static str {
+        match self {
+            Deferral::NotDeferrable => "",
+            Deferral::DeferrableImmediate => " DEFERRABLE",
+            Deferral::DeferrableDeferred => " DEFERRABLE INITIALLY DEFERRED",
+        }
+    }
+}
+
 /// One foreign key: columns of this table referencing columns of another
 /// table, or of itself.
 ///
@@ -131,6 +164,8 @@ pub struct ForeignKey {
     /// referencing columns the action sets. Empty sets every one, which is
     /// also what a list naming all of them means.
     pub on_delete_columns: Vec<String>,
+    /// `DEFERRABLE` / `INITIALLY DEFERRED`; see [`Deferral`].
+    pub deferral: Deferral,
     pub is_deleted: bool,
 }
 
@@ -248,6 +283,7 @@ impl ForeignKey {
                 is_deleted: self.is_deleted,
                 member: composite.then_some((i as u8, count as u8)),
                 match_full: self.match_full,
+                deferral: self.deferral,
                 on_delete_sets: composite
                     && self.on_delete_columns.iter().any(|c| c.eq_ignore_ascii_case(&self.columns[i])),
             })
@@ -327,6 +363,7 @@ pub struct ForeignKeyRecord {
     /// `(position, pairs)` when the record is one pair of a composite key.
     pub member: Option<(u8, u8)>,
     pub match_full: bool,
+    pub deferral: Deferral,
     /// A composite key's pair whose column `ON DELETE SET … (cols)` names.
     pub on_delete_sets: bool,
 }
@@ -335,6 +372,11 @@ pub struct ForeignKeyRecord {
 pub const FLAG_COMPOSITE: u8 = 0x01;
 /// Byte 128's flag: the key is `MATCH FULL`.
 pub const FLAG_MATCH_FULL: u8 = 0x02;
+/// Byte 128's flags: `DEFERRABLE`, and `INITIALLY DEFERRED` with it. A build
+/// that predates them refuses the record (an unknown flag), rather than
+/// checking a deferred key at once where its writer relied on COMMIT.
+pub const FLAG_DEFERRABLE: u8 = 0x04;
+pub const FLAG_INITIALLY_DEFERRED: u8 = 0x08;
 /// Byte 515's flag: `ON DELETE SET … (cols)` names this pair's column.
 pub const MEMBER_ON_DELETE_SETS: u8 = 0x01;
 /// The byte a composite key's referenced column is stored after: no table
@@ -371,6 +413,12 @@ impl ForeignKeyRecord {
         if self.match_full {
             out[FLAGS_AT] |= FLAG_MATCH_FULL;
         }
+        if self.deferral.deferrable() {
+            out[FLAGS_AT] |= FLAG_DEFERRABLE;
+        }
+        if self.deferral.initially_deferred() {
+            out[FLAGS_AT] |= FLAG_INITIALLY_DEFERRED;
+        }
         out[516] = self.on_delete.to_byte();
         out[517] = self.on_update.to_byte();
         out[518] = u8::from(self.is_deleted);
@@ -388,7 +436,7 @@ impl ForeignKeyRecord {
         let flags = raw[FLAGS_AT];
         // A flag this build does not know is a format it cannot enforce:
         // unreadable, never read as something weaker.
-        if flags & !(FLAG_COMPOSITE | FLAG_MATCH_FULL) != 0 {
+        if flags & !(FLAG_COMPOSITE | FLAG_MATCH_FULL | FLAG_DEFERRABLE | FLAG_INITIALLY_DEFERRED) != 0 {
             return Err(format!("foreign key record carries flags {flags:#04x} this build does not know"));
         }
         let member = (flags & FLAG_COMPOSITE != 0).then(|| (raw[POSITION_AT], raw[PAIRS_AT]));
@@ -412,6 +460,11 @@ impl ForeignKeyRecord {
             is_deleted: raw[518] != 0,
             member,
             match_full: flags & FLAG_MATCH_FULL != 0,
+            deferral: match (flags & FLAG_DEFERRABLE != 0, flags & FLAG_INITIALLY_DEFERRED != 0) {
+                (false, _) => Deferral::NotDeferrable,
+                (true, false) => Deferral::DeferrableImmediate,
+                (true, true) => Deferral::DeferrableDeferred,
+            },
             on_delete_sets: member.is_some() && raw[MEMBER_FLAGS_AT] & MEMBER_ON_DELETE_SETS != 0,
         })
     }
@@ -426,6 +479,7 @@ impl ForeignKeyRecord {
             on_update: self.on_update,
             match_full: self.match_full,
             on_delete_columns: Vec::new(),
+            deferral: self.deferral,
             is_deleted: self.is_deleted,
         }
     }
@@ -509,6 +563,7 @@ pub fn assemble(records: &[Option<ForeignKeyRecord>], strict: bool) -> Result<Ve
                     on_update: record.on_update,
                     match_full: record.match_full,
                     on_delete_columns: if sets.len() == members.len() { Vec::new() } else { sets },
+                    deferral: record.deferral,
                     is_deleted: false,
                 });
             }
@@ -857,6 +912,7 @@ pub fn parse_clause(
     }
 
     let actions = &rest[actions_at..];
+    let deferral = parse_deferral(rest)?;
     let (on_delete, on_delete_columns) = parse_action(actions, "ON DELETE")?;
     let (on_update, on_update_columns) = parse_action(actions, "ON UPDATE")?;
     if on_update_columns.is_some() {
@@ -884,8 +940,59 @@ pub fn parse_clause(
         on_update,
         match_full,
         on_delete_columns,
+        deferral,
         is_deleted: false,
     })
+}
+
+/// `[NOT] DEFERRABLE` and `INITIALLY {IMMEDIATE | DEFERRED}`, anywhere after
+/// the referenced columns, in either order (PostgreSQL's grammar). Only
+/// `INITIALLY DEFERRED` with `NOT DEFERRABLE` is refused, as PostgreSQL
+/// refuses it (42601).
+pub(crate) fn parse_deferral(rest: &str) -> Result<Deferral, String> {
+    let words: Vec<String> = rest
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '(' || c == ')')
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_uppercase())
+        .collect();
+    let mut deferrable: Option<bool> = None;
+    let mut initially_deferred: Option<bool> = None;
+    let mut i = 0;
+    while i < words.len() {
+        match words[i].as_str() {
+            "NOT" if words.get(i + 1).is_some_and(|w| w == "DEFERRABLE") => {
+                deferrable = Some(false);
+                i += 1;
+            }
+            "DEFERRABLE" => deferrable = Some(true),
+            "INITIALLY" => match words.get(i + 1).map(String::as_str) {
+                Some("DEFERRED") => {
+                    initially_deferred = Some(true);
+                    i += 1;
+                }
+                Some("IMMEDIATE") => {
+                    initially_deferred = Some(false);
+                    i += 1;
+                }
+                other => {
+                    return Err(format!(
+                        "syntax error at or near \"{}\": INITIALLY takes DEFERRED or IMMEDIATE",
+                        other.unwrap_or("")
+                    ));
+                }
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+    match (deferrable, initially_deferred) {
+        (Some(false), Some(true)) => {
+            Err("constraint declared INITIALLY DEFERRED must be DEFERRABLE".to_string())
+        }
+        (_, Some(true)) => Ok(Deferral::DeferrableDeferred),
+        (Some(true), _) => Ok(Deferral::DeferrableImmediate),
+        _ => Ok(Deferral::NotDeferrable),
+    }
 }
 
 /// The columns a referenced table offers a foreign key, as one table's
@@ -1229,6 +1336,31 @@ mod tests {
     }
 
     #[test]
+    fn deferral_is_parsed_and_survives_the_record() {
+        let parse = |clause: &str| parse_clause(clause, "t", Some("fk".to_string()), None);
+        let plain = parse("FOREIGN KEY (a) REFERENCES b (c)").unwrap();
+        assert_eq!(plain.deferral, Deferral::NotDeferrable);
+        let deferred = parse("FOREIGN KEY (a) REFERENCES b (c) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED").unwrap();
+        assert_eq!(deferred.deferral, Deferral::DeferrableDeferred);
+        assert_eq!(deferred.on_delete, ReferentialAction::Cascade);
+        let immediate = parse("FOREIGN KEY (a) REFERENCES b (c) DEFERRABLE INITIALLY IMMEDIATE").unwrap();
+        assert_eq!(immediate.deferral, Deferral::DeferrableImmediate);
+        assert_eq!(parse("FOREIGN KEY (a) REFERENCES b (c) NOT DEFERRABLE").unwrap().deferral, Deferral::NotDeferrable);
+        let refused = parse("FOREIGN KEY (a) REFERENCES b (c) NOT DEFERRABLE INITIALLY DEFERRED").unwrap_err();
+        assert!(refused.contains("must be DEFERRABLE"), "{refused}");
+
+        for fk in [&deferred, &immediate, &plain] {
+            let back: Vec<Option<ForeignKeyRecord>> = fk
+                .records()
+                .iter()
+                .map(|r| Some(ForeignKeyRecord::from_vec(&r.into_vec()).unwrap()))
+                .collect();
+            let keys = assemble(&back, true).unwrap();
+            assert_eq!(keys[0].deferral, fk.deferral);
+        }
+    }
+
+    #[test]
     fn parses_an_inline_column_clause() {
         let fk = parse_clause(r#"REFERENCES "domain" ("id")"#, "t", None, Some("domain_id")).unwrap();
         assert_eq!(fk.columns, ["domain_id"]);
@@ -1427,6 +1559,7 @@ mod tests {
             on_delete: ReferentialAction::Cascade,
             on_update: ReferentialAction::Restrict,
             match_full: false,
+            deferral: Default::default(),
             on_delete_columns: Vec::new(),
             is_deleted: false,
         }
@@ -1441,6 +1574,7 @@ mod tests {
             on_delete: ReferentialAction::SetNull,
             on_update: ReferentialAction::Cascade,
             match_full: true,
+            deferral: Default::default(),
             on_delete_columns: vec!["b".to_string()],
             is_deleted: false,
         }
