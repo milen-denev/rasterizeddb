@@ -513,7 +513,7 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "L1_DISTANCE" => (L1Distance, &[2]),
         "VECTOR_DIMS" => (VectorDims, &[1]),
         "VECTOR_NORM" | "L2_NORM" => (VectorNorm, &[1]),
-        "VECTOR_KNN_CANDIDATE" => (Knn, &[3]),
+        "VECTOR_KNN_CANDIDATE" => (Knn, &[3, 4]),
         "ARRAY_APPEND" => (ArrayAppend, &[2]),
         "ARRAY_PREPEND" => (ArrayPrepend, &[2]),
         "ARRAY_CAT" => (ArrayCat, &[2]),

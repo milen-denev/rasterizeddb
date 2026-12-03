@@ -125,6 +125,10 @@ pub struct GinIndex {
     /// Set bits in `present`, kept under its lock: what a list is measured
     /// against to tell whether it filters anything at all.
     live: AtomicU64,
+    /// An approximate vector index's graph (`core::vector_graph`): what it
+    /// answers from. Its lists stay empty; the presence bits and the
+    /// unkeyed slots are kept as for any index.
+    graph: Option<crate::core::vector_graph::Graph>,
 }
 
 /// What a lookup is asked.
@@ -134,11 +138,10 @@ pub enum GinQuery {
     All(Vec<u64>),
     /// Slots having any item (`?|`).
     Any(Vec<u64>),
-    /// The slots of the lists of `items`, read in order until `budget`
-    /// slots are found: an approximate vector search's candidates
-    /// (`core::vector::probe_items`). Never declined: it is as broad as it
-    /// is asked to be.
-    Nearest { items: Vec<u64>, budget: usize },
+    /// About the `ef` nearest rows to `query` (its numbers' bits) in an
+    /// approximate vector index's graph. Never declined for its breadth:
+    /// it is as broad as it is asked to be.
+    Nearest { query: Vec<u32>, ef: usize },
 }
 
 /// What a full-text index reduces a row to: the lexemes of
@@ -154,8 +157,8 @@ pub struct TextSource {
     /// sequences of its one column (`jsonb::gin_trigram_items`), not by
     /// lexemes, and `simple` means nothing.
     pub trigram: bool,
-    /// An approximate vector index: the row is keyed by the buckets of its
-    /// one `real[]` column (`core::vector::bucket_items`).
+    /// An approximate vector index over one `real[]` column: the row is a
+    /// node of the index's graph (`core::vector_graph`), not items.
     pub ann: bool,
 }
 
@@ -169,14 +172,7 @@ impl TextSource {
     pub fn items<'a>(&self, get: &dyn Fn(u32) -> Option<&'a [u8]>) -> Option<Vec<u64>> {
         let mut items = Vec::new();
         if self.ann {
-            // A NULL or an empty vector is in no bucket and no answer (its
-            // distance is NULL); one that cannot be read is a candidate of
-            // every search.
-            let raw = match get(*self.columns.first()?) {
-                Some(raw) if !raw.is_empty() => raw,
-                _ => return Some(items),
-            };
-            crate::core::vector::bucket_items(&crate::core::vector::parse_array(raw)?, &mut items);
+            // Keyed by its graph (`GinIndex::insert_from`), not by items.
             return Some(items);
         }
         if self.trigram {
@@ -205,6 +201,11 @@ impl TextSource {
 }
 
 impl GinIndex {
+    /// The distance an approximate vector index is built for.
+    pub fn metric(&self) -> Option<crate::core::vector_graph::AnnMetric> {
+        self.graph.as_ref().map(|g| g.metric())
+    }
+
     pub fn new(decl: IndexDecl, column: u32, opclass: GinOpclass) -> GinIndex {
         Self::new_in(decl, column, opclass, None)
     }
@@ -215,8 +216,10 @@ impl GinIndex {
         source: TextSource,
         placement: Option<&super::paged::Placement>,
     ) -> GinIndex {
+        // A vector index is its graph, which lives in memory whatever the
+        // residency.
         let budgets = placement
-            .filter(|_| super::paged::residency() != super::paged::Residency::Memory)
+            .filter(|_| !source.ann && super::paged::residency() != super::paged::Residency::Memory)
             .map(|p| (p, super::paged::Budgets::current()));
         let column = source.columns.first().copied().unwrap_or(0);
         Self::build(decl, column, GinOpclass::Ops, Some(source), budgets)
@@ -263,7 +266,14 @@ impl GinIndex {
                 .map_err(|e| log::error!("index {}: cannot page it, kept in memory: {e}", decl.name))
                 .ok()
         });
+        let graph = text.as_ref().filter(|s| s.ann).map(|_| {
+            crate::core::vector_graph::Graph::new(match decl.method {
+                super::decl::Method::Ann { metric } => metric,
+                _ => crate::core::vector_graph::AnnMetric::L2,
+            })
+        });
         GinIndex {
+            graph,
             decl,
             column,
             opclass,
@@ -288,6 +298,7 @@ impl GinIndex {
             column,
             opclass,
             text,
+            graph: _,
             shards: _,
             paged: _,
             present: _,
@@ -365,6 +376,19 @@ impl GinIndex {
     pub fn insert_from<'a>(&self, proof: Proof<'_>, slot: u64, get: &dyn Fn(u32) -> Option<&'a [u8]>) {
         match &self.text {
             None => self.insert(proof, slot, get(self.column)),
+            Some(source) if source.ann => {
+                // A NULL or an empty vector is in no answer (its distance
+                // is NULL). One that cannot be read, or that the graph
+                // cannot place, is a candidate of every search.
+                let placed = match source.columns.first().and_then(|c| get(*c)) {
+                    Some(raw) if !raw.is_empty() => match (crate::core::vector::parse_array(raw), &self.graph) {
+                        (Some(v), Some(graph)) => graph.insert(slot, &v),
+                        _ => false,
+                    },
+                    _ => true,
+                };
+                self.insert_items(proof, slot, placed.then(Vec::new))
+            }
             Some(source) => self.insert_items(proof, slot, source.items(get)),
         }
     }
@@ -445,6 +469,9 @@ impl GinIndex {
         }
         self.unkeyed.write().retain(|s| *s != slot);
         self.set_present(slot, false);
+        if let Some(graph) = &self.graph {
+            graph.remove(slot);
+        }
         // Paged: the cleared bit is the whole record; the run merges drop the
         // slot's entries, and lookups skip it meanwhile.
         if self.paged.is_some() {
@@ -505,6 +532,9 @@ impl GinIndex {
         crate::core::index_store::census::mutation(_proof, self as *const Self as usize, "GinIndex::clear");
         for shard in self.shards.iter() {
             shard.write().clear();
+        }
+        if let Some(graph) = &self.graph {
+            graph.clear();
         }
         if let Some(store) = &self.paged {
             store.clear();
@@ -627,6 +657,11 @@ impl GinIndex {
     /// slot's entries (C3 left them out), so a compaction owes it nothing.
     pub fn load_sorted(&self, proof: Proof<'_>, stream: SortedLoad<u64>) -> Result<(), SortedReject> {
         crate::core::index_store::census::mutation(proof, self as *const Self as usize, "GinIndex::load_sorted");
+        // A graph is not in the stream: refused, so the open rebuilds the
+        // table's indexes from its rows, which builds it.
+        if self.graph.is_some() {
+            return Err(SortedReject::Truncated);
+        }
         let (items, unkeyed, present) = stream.into_parts()?;
         if let Some(store) = &self.paged {
             // Bits and unkeyed slots first, then the lists as a run: the
@@ -867,32 +902,16 @@ impl GinIndex {
                 out.dedup();
                 out
             }
-            GinQuery::Nearest { items, budget } => {
+            GinQuery::Nearest { query, ef } => {
                 // As many as asked for, however many rows there are: the
                 // caller orders them by their distance and keeps the best.
-                let mut out: Vec<u64> = Vec::new();
-                for item in items {
-                    if self.paged.is_some() {
-                        match self.list(*item) {
-                            Ok(list) => out.extend(list.into_iter().filter(|s| live(*s))),
-                            Err(e) => {
-                                log::error!("index {}: {e}; answering without it", self.decl.name);
-                                return None;
-                            }
-                        }
-                    } else if let Some(list) = self.shards[Self::shard(*item)].read().get(item) {
-                        out.extend(list.iter().copied().filter(|s| live(*s)));
-                    }
-                    // A slot is in up to one list a table: an upper bound
-                    // that is checked exactly once it is reached.
-                    if out.len() >= *budget {
-                        out.sort_unstable();
-                        out.dedup();
-                        if out.len() >= *budget {
-                            break;
-                        }
-                    }
-                }
+                let query: Vec<f32> = query.iter().map(|bits| f32::from_bits(*bits)).collect();
+                // The graph is walked wider than the answer asked for: its own
+                // distances are exact, so the width buys recall for the price
+                // of the walk, and only the nearest `ef` rows are then read.
+                let width = ef.saturating_mul(4).max(400);
+                let mut out: Vec<u64> =
+                    self.graph.as_ref()?.search(&query, width)?.into_iter().filter(|s| live(*s)).take(*ef).collect();
                 out.extend(self.unkeyed.read().iter().copied().filter(|s| live(*s)));
                 out.sort_unstable();
                 out.dedup();
@@ -1040,8 +1059,8 @@ impl GinIndex {
         let unkeyed = self.unkeyed.read().len();
         let items = match query {
             // What it is asked for, at most what there is.
-            GinQuery::Nearest { budget, .. } => {
-                let bound = (*budget).min(self.live.load(Ordering::Relaxed) as usize).saturating_add(unkeyed);
+            GinQuery::Nearest { ef, .. } => {
+                let bound = (*ef).min(self.live.load(Ordering::Relaxed) as usize).saturating_add(unkeyed);
                 return (bound, bound);
             }
             GinQuery::All(items) | GinQuery::Any(items) if items.is_empty() => return (usize::MAX, usize::MAX),
@@ -1118,11 +1137,11 @@ pub enum JsonOp {
     /// column's value to have, all of them ([`trigram_leaf`]). Answered by
     /// a trigram index over the column.
     Trigrams(Vec<u64>),
-    /// The neighbours of a vector (its numbers' bits), `limit` of them
-    /// wanted ([`nearest_leaf`]). Answered by an approximate vector index
-    /// over the column, with candidates: never every row that qualifies,
-    /// since every row does.
-    Nearest { query: Vec<u32>, limit: usize },
+    /// The neighbours of a vector (its numbers' bits) by `metric`, `limit`
+    /// candidates wanted ([`nearest_leaf`]). Answered by an approximate
+    /// vector index over the column built for that metric, with
+    /// candidates: never every row that qualifies, since every row does.
+    Nearest { query: Vec<u32>, limit: usize, metric: crate::core::vector_graph::AnnMetric },
 }
 
 /// Reads the inverted-index predicates out of a tokenized `WHERE` clause.
@@ -1266,7 +1285,7 @@ fn nearest_leaf(expr: &crate::core::rql::expr::Expr) -> Option<JsonExpr> {
     let Expr::Call(TextFunc::Pg(PgFunc::Knn), args) = expr else {
         return None;
     };
-    let [column, query, limit] = args.as_slice() else {
+    let [column, query, limit, metric] = args.as_slice() else {
         return Some(JsonExpr::Opaque);
     };
     let leaf = (|| {
@@ -1274,9 +1293,10 @@ fn nearest_leaf(expr: &crate::core::rql::expr::Expr) -> Option<JsonExpr> {
         let column = field.write_order;
         let query = crate::core::vector::parse_text(&literal_text(query)?).ok()?;
         let limit: usize = literal_text(limit)?.trim().parse().ok()?;
+        let metric = crate::core::vector_graph::AnnMetric::from_tag(literal_text(metric)?.trim())?;
         Some(JsonExpr::Leaf {
             column: column as u32,
-            op: JsonOp::Nearest { query: query.iter().map(|x| x.to_bits()).collect(), limit },
+            op: JsonOp::Nearest { query: query.iter().map(|x| x.to_bits()).collect(), limit, metric },
         })
     })();
     Some(leaf.unwrap_or(JsonExpr::Opaque))
@@ -1490,7 +1510,7 @@ impl GinIndex {
             (JsonOp::Lexeme { simple, columns, .. }, Some(source)) => source.covers(*simple, columns),
             // The caller matched the column (`TableIndexes::ask_order`).
             (JsonOp::Trigrams(_), Some(source)) => source.trigram,
-            (JsonOp::Nearest { .. }, Some(source)) => source.ann,
+            (JsonOp::Nearest { metric, .. }, Some(source)) => source.ann && self.metric() == Some(*metric),
             _ => false,
         }
     }
@@ -1501,13 +1521,7 @@ impl GinIndex {
             JsonOp::Keys { keys, all } => Some(keys_query(keys, *all)),
             JsonOp::Lexeme { item, .. } => Some(GinQuery::All(vec![*item])),
             JsonOp::Trigrams(items) => Some(GinQuery::All(items.clone())),
-            JsonOp::Nearest { query, limit } => {
-                let query: Vec<f32> = query.iter().map(|bits| f32::from_bits(*bits)).collect();
-                Some(GinQuery::Nearest {
-                    items: crate::core::vector::probe_items(&query),
-                    budget: crate::core::vector::candidates_for(*limit),
-                })
-            }
+            JsonOp::Nearest { query, limit, .. } => Some(GinQuery::Nearest { query: query.clone(), ef: *limit }),
         }
     }
 }

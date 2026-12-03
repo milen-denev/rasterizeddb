@@ -287,7 +287,7 @@ impl LiveIndex {
             Method::BTree => Data::BTree(RwLock::new(Ranged::new())),
             // An inverted index is a `gin::GinIndex`, never one of these;
             // `for_schema` routes it there. A hash is the harmless reading.
-            Method::Hash | Method::GinOps | Method::GinPathOps | Method::GinTsvector { .. } | Method::GinTrgm | Method::Ann => Data::Hash(
+            Method::Hash | Method::GinOps | Method::GinPathOps | Method::GinTsvector { .. } | Method::GinTrgm | Method::Ann { .. } => Data::Hash(
                 (0..HASH_SHARDS)
                     .map(|_| RwLock::new(HashMap::with_hasher(RandomState::new())))
                     .collect(),
@@ -360,7 +360,7 @@ impl LiveIndex {
             let value = get(*wo)?;
             match self.decl.method {
                 Method::BTree => key::encode_ordered(ty, value, i + 1 == n, &mut out)?,
-                Method::Hash | Method::GinOps | Method::GinPathOps | Method::GinTsvector { .. } | Method::GinTrgm | Method::Ann => {
+                Method::Hash | Method::GinOps | Method::GinPathOps | Method::GinTsvector { .. } | Method::GinTrgm | Method::Ann { .. } => {
                     key::encode_canonical(ty, value, &mut out)?
                 }
             }
@@ -1458,7 +1458,7 @@ impl TableIndexes {
             Method::GinTsvector { simple: false } => 5,
             Method::GinTsvector { simple: true } => 6,
             Method::GinTrgm => 7,
-            Method::Ann => 8,
+            Method::Ann { metric } => 8 + metric as u8,
         };
         // `state` is readiness and the renumbering epoch, not what is keyed.
         let TableIndexes { list, gin, state: _ } = self;
@@ -2605,8 +2605,8 @@ pub fn choose_method(requested: Option<Method>, types: &[DbType]) -> Result<Meth
             }
             Ok(m)
         }
-        Some(Method::Ann) => match types {
-            [DbType::ARRAY] => Ok(Method::Ann),
+        Some(m @ Method::Ann { .. }) => match types {
+            [DbType::ARRAY] => Ok(m),
             [t] => Err(format!("a vector index is not supported on a {t:?} column: it covers one vector (real[]) column")),
             _ => Err("a vector index is not supported over several columns: it covers one vector (real[]) column".to_string()),
         },

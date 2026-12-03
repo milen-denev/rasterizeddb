@@ -40,6 +40,7 @@ pub mod helpers;
 pub mod introspect;
 pub mod jsonb;
 pub mod vector;
+pub mod vector_graph;
 #[cfg(feature = "logical_replication")]
 pub mod cdc;
 pub mod json_text;

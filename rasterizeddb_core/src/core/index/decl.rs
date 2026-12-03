@@ -42,10 +42,10 @@ pub enum Method {
     GinTrgm,
     /// Approximate nearest neighbours over one `real[]` (`vector`) column:
     /// `USING hnsw (v vector_l2_ops)` or `USING ivfflat (…)`, with any of
-    /// pgvector's operator classes. An inverted index over
-    /// locality-sensitive buckets (`core::vector`), not a graph: `ORDER BY
+    /// pgvector's operator classes, which says the distance it is built
+    /// for. An HNSW graph (`core::vector_graph`), kept in memory: `ORDER BY
     /// v <-> '[…]' LIMIT k` orders its candidates.
-    Ann,
+    Ann { metric: crate::core::vector_graph::AnnMetric },
 }
 
 impl Method {
@@ -54,7 +54,7 @@ impl Method {
             Method::BTree => "btree",
             Method::Hash => "hash",
             Method::GinOps | Method::GinPathOps | Method::GinTsvector { .. } | Method::GinTrgm => "gin",
-            Method::Ann => "hnsw",
+            Method::Ann { .. } => "hnsw",
         }
     }
 
@@ -79,7 +79,7 @@ impl Method {
 
     /// Whether this is an approximate vector index ([`Method::Ann`]).
     pub fn is_ann(self) -> bool {
-        matches!(self, Method::Ann)
+        matches!(self, Method::Ann { .. })
     }
 
     /// Whether this is a trigram inverted index ([`Method::GinTrgm`]).
@@ -95,7 +95,9 @@ impl Method {
             // column; `jsonb_ops` is PostgreSQL's default.
             "gin" => Some(Method::GinOps),
             // pgvector's access methods: one approximate index here.
-            "hnsw" | "ivfflat" => Some(Method::Ann),
+            // The operator class after the column says which distance; L2
+            // is pgvector's default.
+            "hnsw" | "ivfflat" => Some(Method::Ann { metric: crate::core::vector_graph::AnnMetric::L2 }),
             _ => None,
         }
     }
@@ -109,7 +111,12 @@ impl Method {
             Method::GinTsvector { simple: false } => 5,
             Method::GinTsvector { simple: true } => 6,
             Method::GinTrgm => 7,
-            Method::Ann => 8,
+            Method::Ann { metric } => match metric {
+                crate::core::vector_graph::AnnMetric::Cosine => 8,
+                crate::core::vector_graph::AnnMetric::L2 => 9,
+                crate::core::vector_graph::AnnMetric::Ip => 10,
+                crate::core::vector_graph::AnnMetric::L1 => 11,
+            },
         }
     }
 
@@ -122,7 +129,10 @@ impl Method {
             5 => Some(Method::GinTsvector { simple: false }),
             6 => Some(Method::GinTsvector { simple: true }),
             7 => Some(Method::GinTrgm),
-            8 => Some(Method::Ann),
+            8 => Some(Method::Ann { metric: crate::core::vector_graph::AnnMetric::Cosine }),
+            9 => Some(Method::Ann { metric: crate::core::vector_graph::AnnMetric::L2 }),
+            10 => Some(Method::Ann { metric: crate::core::vector_graph::AnnMetric::Ip }),
+            11 => Some(Method::Ann { metric: crate::core::vector_graph::AnnMetric::L1 }),
             _ => None,
         }
     }

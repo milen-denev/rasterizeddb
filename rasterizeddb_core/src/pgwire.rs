@@ -79,6 +79,8 @@ mod temp_relation_tests;
 mod block_error_tests;
 #[cfg(test)]
 mod feature_round_tests;
+#[cfg(all(test, feature = "vector"))]
+mod vector_recall_tests;
 #[cfg(test)]
 mod engine_bug_tests;
 #[cfg(test)]

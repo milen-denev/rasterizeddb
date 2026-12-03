@@ -1726,7 +1726,7 @@ Refused by name rather than run in part:
   `pgoutput` / `test_decoding` walsender; slots live in memory
   (`docs/logical-replication.md`).
 - **Vector search**: pgvector's type, operators and functions; `USING hnsw`
-  / `ivfflat` build an approximate candidate index that is not a graph
+  / `ivfflat` build an in-memory HNSW graph, rebuilt when the table opens
   (`docs/vector-search.md`).
 - **Trigram index**: `CREATE INDEX … USING gin (col gin_trgm_ops)` serves
   `LIKE` / `ILIKE '%text%'` (`docs/indexes.md`).

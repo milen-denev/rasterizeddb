@@ -277,6 +277,20 @@ pub fn parse_create(sql: &str) -> Option<Result<CreateIndex, String>> {
             }
         };
     }
+    if let Some(Method::Ann { .. }) = method {
+        method = match opclasses.first().cloned().flatten().as_deref() {
+            None => method,
+            Some(class) => match crate::core::vector_graph::AnnMetric::from_opclass(class) {
+                Some(metric) => Some(Method::Ann { metric }),
+                None => {
+                    return Some(Err(format!(
+                        "operator class \"{class}\" is not supported for a vector index; use vector_l2_ops, \
+                         vector_cosine_ops, vector_ip_ops or vector_l1_ops"
+                    )));
+                }
+            },
+        };
+    }
     if columns.len() > super::decl::MAX_COLUMNS {
         return Some(Err(format!(
             "an index may cover at most {} columns",

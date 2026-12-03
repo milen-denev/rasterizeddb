@@ -9,9 +9,9 @@ use tokio::io::AsyncReadExt;
 #[cfg(feature = "logical_replication")]
 use tokio::io::AsyncWriteExt;
 
-type Rows = Vec<Vec<Option<String>>>;
+pub(super) type Rows = Vec<Vec<Option<String>>>;
 
-async fn db() -> Arc<Database> {
+pub(super) async fn db() -> Arc<Database> {
     crate::replication::test_support::in_memory_database().await
 }
 
@@ -42,7 +42,7 @@ fn data_row(body: &[u8]) -> Vec<Option<String>> {
 
 /// Runs a simple query and reads its reply to `ReadyForQuery`: the rows, or
 /// the first error (its fields, NUL-separated).
-async fn q(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<Rows, String> {
+pub(super) async fn q(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<Rows, String> {
     Box::pin(handle_simple_query(db, &mut s.state, &mut s.server, sql))
         .await
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -59,7 +59,7 @@ async fn q(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<Rows, Strin
     }
 }
 
-async fn ok(db: &Arc<Database>, s: &mut Session, sql: &str) -> Rows {
+pub(super) async fn ok(db: &Arc<Database>, s: &mut Session, sql: &str) -> Rows {
     q(db, s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"))
 }
 
@@ -68,7 +68,7 @@ fn sqlstate_of(error: &str) -> &str {
 }
 
 /// The first column of every row.
-fn column(rows: &Rows) -> Vec<String> {
+pub(super) fn column(rows: &Rows) -> Vec<String> {
     rows.iter().map(|r| r[0].clone().unwrap_or_else(|| "NULL".into())).collect()
 }
 
@@ -318,13 +318,33 @@ async fn vectors_order_by_distance_with_and_without_an_index() {
     assert_eq!(exact, nearest([0.25, -0.5, 0.125], 10));
 
     ok(&db, &mut s, "CREATE INDEX items_ann ON items USING hnsw (embedding vector_l2_ops)").await;
-    // Fewer rows than the candidate floor: the indexed answer is the exact
-    // one.
+    // The build goes on behind the statement; until it is done the scan answers.
+    {
+        let t = db.table_for_tests("items").expect("the table");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        while t.indexes().unwrap().is_some_and(|ix| !ix.is_ready()) {
+            assert!(std::time::Instant::now() < deadline, "the index build never finished");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+    // A few hundred rows and over a hundred candidates: the graph's answer
+    // is the exact one.
     assert_eq!(column(&ok(&db, &mut s, probe).await), exact, "with the index");
     ok(&db, &mut s, "INSERT INTO items (id, embedding) VALUES (999, '[0.25,-0.5,0.125]')").await;
     assert_eq!(column(&ok(&db, &mut s, probe).await)[0], "999", "the index follows an insert");
     ok(&db, &mut s, "DELETE FROM items WHERE id = 999").await;
     assert_eq!(column(&ok(&db, &mut s, probe).await), exact, "the index follows a delete");
+    // A bound query vector — what every client library sends — reaches the
+    // index too: the value is in the text before the index is looked for.
+    for written in ["$1", "$1::vector", "$1::vector(3)"] {
+        let bound = crate::pg_params::BoundParam { value: Some(b"[0.25,-0.5,0.125]".to_vec()), format: 0, oid: 0 };
+        let sql = format!("SELECT id FROM items ORDER BY embedding <-> {written} LIMIT 10");
+        let inlined = crate::pg_params::inline_params(&sql, &[bound]).unwrap();
+        let plain = crate::core::rql::vector_sql::rewrite(&inlined).unwrap();
+        let with = crate::core::rql::vector_sql::with_candidates(&db, &plain);
+        assert!(with.as_deref().is_some_and(|w| w.contains("vector_knn_candidate")), "{written}: {plain} -> {with:?}");
+        assert_eq!(column(&ok(&db, &mut s, &inlined).await), exact, "{written}");
+    }
     // A filter beside the order still holds.
     let filtered = column(&ok(&db, &mut s, "SELECT id FROM items WHERE id < 100 ORDER BY embedding <-> '[0.25,-0.5,0.125]' LIMIT 5").await);
     assert_eq!(filtered.len(), 5);

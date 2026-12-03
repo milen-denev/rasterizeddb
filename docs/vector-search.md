@@ -36,32 +36,78 @@ selective.
 
 ## The approximate index
 
-`USING hnsw` and `USING ivfflat` are both accepted and build **the same
-index, which is neither**: a locality-sensitive hash (random hyperplane
-signatures, 12 tables of 14 bits, multi-probe), stored in the engine's
-inverted-index machinery, so it is durable, crash-safe and maintained by
-every write like any other index. It is not a graph index.
+`USING hnsw` builds a hierarchical navigable small world graph, the
+structure pgvector's `hnsw` builds (`M` 16, 32 links on the lowest layer,
+`ef_construction` 100). `USING ivfflat` is accepted and builds the same
+graph.
+
+The index is built for **one distance**, named by its operator class, and
+serves only the operator of that distance:
+
+| operator class | operator |
+|---|---|
+| `vector_l2_ops` (the default) | `<->` |
+| `vector_cosine_ops` | `<=>` |
+| `vector_ip_ops` | `<#>` |
+| `vector_l1_ops` | `<+>` |
 
 A query of the shape
 
 ```sql
-SELECT … FROM t [WHERE …] ORDER BY col <op> '<literal>' LIMIT k
+SELECT … FROM t [WHERE …] ORDER BY col <op> <vector> LIMIT k
 ```
 
-over an indexed column reads the index for candidates (at least 2,000, at
-most 50,000, about `64·k`), then orders those candidates **exactly**. So:
+over a column indexed for `<op>` walks the graph for candidates, reads
+those rows and orders them by their **exact** distance. `<vector>` is a
+literal or a bound parameter (`$1`, `$1::vector`): a parameter's value is
+in the statement before the index is looked for. So:
 
-- a table smaller than the candidate floor is answered exactly;
-- results are always real rows with their true distances; what can be
-  missed is a true neighbour the hash did not propose;
-- recall is best for cosine and inner-product on normalised embeddings
-  (the hash is angular) and lower for L2 on vectors of very different
-  lengths;
-- the query vector must be a literal for the index to be used; a parameter
-  (`$1`) is answered exactly.
+- results are always real, visible rows with their true distances; what
+  can be missed is a true neighbour the walk did not reach;
+- without a `WHERE`, the walk is `max(400, 4 × candidates)` wide and the
+  nearest `max(128, 8·k)` candidates are read;
+- with a `WHERE`, which drops candidates after the index chose them,
+  `64·k` (at least 2,000, at most 20,000) are read. A very selective
+  filter can keep fewer than `k` of them, and the query then returns fewer
+  than `k` rows although more match: for such a filter leave the column
+  without this index, and the scan answers exactly;
+- any other shape (`GROUP BY`, `DISTINCT`, a join, a second order key) is
+  answered exactly, by the scan.
+
+### What it costs
+
+- **Memory.** The graph lives in memory and keeps its own copy of every
+  indexed vector as 4-byte floats: about `4·dimensions + 300` bytes a row.
+  A million 1,536-dimension embeddings is about 6.5 GB.
+- **It is not stored.** The graph is rebuilt from the rows whenever the
+  table is opened, and `CREATE INDEX` returns while it is being built.
+  Until the build is done queries are answered exactly by the scan, and are
+  correct but slow. Building is single-threaded: 100,000 vectors of 128
+  dimensions take 10 to 20 seconds, and the time grows with both the row
+  count and the dimensions, so a large table pays minutes after each
+  restart.
+- **Writes.** An insert or an update of the column adds a node (a graph
+  search of its own, a fraction of a millisecond); inserts into one index
+  take turns. Deleted rows stay in the graph as tombstones until the next
+  rebuild.
 
 Index options (`WITH (m = …, ef_construction = …, lists = …)`) are read and
-not used.
+not used; there is no `hnsw.ef_search`.
+
+### Measured
+
+100,000 vectors of 128 dimensions, `LIMIT 10`, 50 queries, in process on a
+release build (`vector_recall_measurement`, an ignored test; no network, no
+client):
+
+| data | recall@10 | exact scan | with the index |
+|---|---|---|---|
+| 1,000 tight clusters | 1.00 | ~1,000 ms | 2.3 ms |
+| 1,000 loose clusters | 1.00 | ~1,000 ms | 2.7 ms |
+| uniform random (no structure; the worst case for any such index) | 0.84 | ~1,000 ms | 2.9 ms |
+
+Real embeddings behave like the clustered rows. These numbers have not
+been set beside pgvector on the same data and machine.
 
 ## Limits
 
@@ -70,5 +116,6 @@ not used.
 - At most 16,000 dimensions.
 - `halfvec`, `sparsevec`, `bit` distances, vector arithmetic (`+`, `-`,
   `*`), `avg(vector)` and `sum(vector)` are not built.
-- The recall of the index has not been benchmarked against pgvector's HNSW;
-  treat it as a candidate filter, and measure on your data.
+- The exact scan is slow, about a second per 100,000 rows of 128
+  dimensions, because every element is parsed from text for every row.
+- No comparison with pgvector has been run; measure on your data.

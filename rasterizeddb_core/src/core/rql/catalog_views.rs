@@ -2178,11 +2178,12 @@ async fn build(
                         defs.push((
                             g.decl.name.clone(),
                             format!(
-                                "CREATE INDEX {} ON {}.{} USING hnsw ({} vector_cosine_ops)",
+                                "CREATE INDEX {} ON {}.{} USING hnsw ({} {})",
                                 pg_ident(&g.decl.name),
                                 SCHEMA,
                                 pg_ident(name),
-                                source.columns.first().and_then(|wo| column_name(*wo)).unwrap_or_default()
+                                source.columns.first().and_then(|wo| column_name(*wo)).unwrap_or_default(),
+                                g.metric().map_or("vector_l2_ops", |m| m.opclass())
                             ),
                         ));
                         continue;

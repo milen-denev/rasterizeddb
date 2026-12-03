@@ -1119,11 +1119,11 @@ fn table_indexes(
         else {
             continue;
         };
-        let class = match decl.method.opclass() {
-            Some(crate::core::jsonb::GinOpclass::PathOps) => " jsonb_path_ops",
-            None if decl.method.is_trgm() => " gin_trgm_ops",
-            None if decl.method.is_ann() => " vector_cosine_ops",
-            _ => "",
+        let class = match (decl.method.opclass(), decl.method) {
+            (Some(crate::core::jsonb::GinOpclass::PathOps), _) => " jsonb_path_ops".to_string(),
+            (None, _) if decl.method.is_trgm() => " gin_trgm_ops".to_string(),
+            (None, crate::core::index::decl::Method::Ann { metric }) => format!(" {}", metric.opclass()),
+            _ => String::new(),
         };
         indexes.push(Index {
             oid: index_oid(name, &decl.name),

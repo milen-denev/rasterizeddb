@@ -8,13 +8,15 @@
 //!   `l1_distance(a, b)`;
 //! - `SELECT … FROM t [WHERE …] ORDER BY distance(column, '[…]') LIMIT k`
 //!   over a column with an approximate index gets the conjunct
-//!   `vector_knn_candidate(column, '[…]', 'k') = TRUE`, which that index
+//!   `vector_knn_candidate(column, '[…]', 'candidates', 'metric') = TRUE`, which that index
 //!   answers with the search's candidates (`index::gin::nearest_leaf`).
 //!   True of every row, so the statement means the same without the index.
 //!
 //! A statement with none of these is recognised by three substring tests.
 
 use crate::core::database::Database;
+use crate::core::index::decl::Method;
+use crate::core::vector_graph::AnnMetric;
 use crate::core::rql::lock_set::{self, Tok};
 
 const OPERATORS: [(&str, &str); 4] = [
@@ -331,15 +333,20 @@ pub fn with_candidates(database: &Database, sql: &str) -> Option<String> {
     let view = database.schema_view(&single.name)?;
     let schema = view.schema();
     let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&column_name))?;
-    let indexed = schema
-        .secondary_indexes
-        .iter()
-        .any(|d| !d.is_deleted && d.method.is_ann() && d.columns.as_slice() == [field.write_order as u32]);
+    // Built for this distance: another's graph would propose the wrong
+    // neighbours, and the scan answers exactly instead.
+    let metric = [AnnMetric::L2, AnnMetric::Cosine, AnnMetric::Ip, AnnMetric::L1]
+        .into_iter()
+        .find(|m| function.eq_ignore_ascii_case(m.function()))?;
+    let indexed = schema.secondary_indexes.iter().any(|d| {
+        !d.is_deleted && d.method == Method::Ann { metric } && d.columns.as_slice() == [field.write_order as u32]
+    });
     drop(view);
     if !indexed {
         return None;
     }
-    let conjunct = format!("vector_knn_candidate({column_text}, {literal}, '{wanted}') = TRUE");
+    let ef = crate::core::vector::candidates_for(wanted, single.condition.is_some());
+    let conjunct = format!("vector_knn_candidate({column_text}, {literal}, '{ef}', '{}') = TRUE", metric.tag());
     let mut out = sql.to_string();
     match single.condition {
         Some(condition) => {

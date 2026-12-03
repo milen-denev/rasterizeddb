@@ -2429,22 +2429,6 @@ pub fn gin_trigram_items(text: &[u8], out: &mut Vec<u64>) {
     }
 }
 
-/// A bucket of the approximate vector index (`core::vector`): a table's
-/// number and the signs of a vector's projections in it, for vectors of
-/// one width.
-const ITEM_ANN: u8 = 6;
-
-/// The item a vector of `dims` dimensions is filed under in `table` when
-/// its projections there have the signs `signature`.
-pub fn gin_ann_item(dims: u32, table: u8, signature: u16) -> u64 {
-    let mut h = item_hasher();
-    h.u8(ITEM_ANN);
-    h.bytes(&dims.to_le_bytes());
-    h.u8(table);
-    h.bytes(&signature.to_le_bytes());
-    h.finish()
-}
-
 /// The seed every item is hashed under. Part of the derivation that
 /// `gin::ITEM_DERIVE_VERSION` versions.
 const ITEM_SEED: u64 = 0x6a73_6f6e_6769_6e00;

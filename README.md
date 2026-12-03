@@ -1003,7 +1003,7 @@ These are not part of any release:
 
 - Sharding across nodes. A design exists in [docs/sharding.md](docs/sharding.md); nothing of it is built.
 - Compression of table files. Replication links and backups are compressed (zstd); the data files are not.
-- Vector and tensor types. Arrays are supported.
+- Tensor types, and pgvector's `halfvec` and `sparsevec`. Vectors are built: [docs/vector-search.md](docs/vector-search.md).
 - Immutable (append-only) tables.
 
 #### Clients
