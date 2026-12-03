@@ -1151,6 +1151,11 @@ pub(crate) enum ColType {
     /// NVARCHAR(n) with n in characters, or MAX.
     NVarChar(Option<u16>),
     VarBinaryMax,
+    /// VARBINARY(n), n in bytes (at most 8000): a 2-byte length and the
+    /// bytes, as SQL Server sends a binary with a length. ODBC clients
+    /// (sqlcmd) misread a max binary beside other columns, on SQL Server
+    /// too, so a cast's or HASHBYTES' declared length is sent as it is.
+    VarBinary(u16),
     Date,
     DateTime2,
     DateTimeOffset,
@@ -1236,6 +1241,10 @@ pub(crate) fn type_info(out: &mut Vec<u8>, ty: &ColType) {
         ColType::VarBinaryMax => {
             out.push(0xa5);
             out.extend_from_slice(&0xffffu16.to_le_bytes());
+        }
+        ColType::VarBinary(n) => {
+            out.push(0xa5);
+            out.extend_from_slice(&n.to_le_bytes());
         }
         ColType::Date => out.push(0x28),
         // Scale 7, SQL Server's default: 100 ns units, which a
@@ -1464,7 +1473,7 @@ pub(crate) fn put_value(
 ) -> Result<(), String> {
     let Some(value) = value else {
         match ty {
-            ColType::NVarChar(Some(_)) => out.extend_from_slice(&0xffffu16.to_le_bytes()),
+            ColType::NVarChar(Some(_)) | ColType::VarBinary(_) => out.extend_from_slice(&0xffffu16.to_le_bytes()),
             ColType::NVarChar(None) | ColType::VarBinaryMax => {
                 out.extend_from_slice(&u64::MAX.to_le_bytes())
             }
@@ -1530,6 +1539,13 @@ pub(crate) fn put_value(
             }
         }
         ColType::VarBinaryMax => put_plp(out, &decode_bytea_text(value), frame),
+        // Cut to the declared length, as SQL Server's CAST cuts.
+        ColType::VarBinary(n) => {
+            let mut bytes = decode_bytea_text(value);
+            bytes.truncate(usize::from(*n));
+            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&bytes);
+        }
         ColType::Date => {
             let (y, m, d) = parse_date(text()?).ok_or_else(|| bad("the date"))?;
             out.push(3);

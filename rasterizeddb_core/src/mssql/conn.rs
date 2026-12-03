@@ -394,6 +394,8 @@ struct Session {
     /// The statement being forwarded's columns read with their 100 ns
     /// digit (`Forward::ticks`): sent as their SQL Server time type.
     ticks: Vec<(String, &'static str)>,
+    /// Its binary columns of a known length (`Forward::binary_lengths`).
+    binary_lengths: Vec<(String, u16)>,
     /// The statement being forwarded's verb (`INSERT`, `UPDATE`, …), as a
     /// constraint violation's message names it ([`Session::engine_error`]).
     verb: &'static str,
@@ -497,6 +499,7 @@ pub(crate) async fn serve_connection(
         names: NameCache::default(),
         aliases: Vec::new(),
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         verb: "INSERT",
         database_shown: String::new(),
         recovery: login_packet.recovery.is_some(),
@@ -974,6 +977,25 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
     if let Some(d) = &n.detail {
         message.push_str(": ");
         message.push_str(d);
+    }
+    // SQL Server's wording first where its message is fixed text, the
+    // engine's after it (rasterizeddb-ed's SQL Server 2022 diffs).
+    let lead = match number {
+        241 => Some("Conversion failed when converting date and/or time from character string.".to_string()),
+        8115 => {
+            let ty = match n.message.split_whitespace().next() {
+                Some("integer") => "int",
+                Some("smallint") => "smallint",
+                Some("bigint") => "bigint",
+                Some("numeric") => "numeric",
+                _ => "the target type",
+            };
+            Some(format!("Arithmetic overflow error converting expression to data type {ty}."))
+        }
+        _ => None,
+    };
+    if let Some(lead) = lead {
+        message = format!("{lead} ({message})");
     }
     if !n.code.is_empty() {
         message.push_str(&format!(" (SQLSTATE {})", n.code));
@@ -1594,6 +1616,10 @@ impl Session {
                                 Some("datetimeoffset") => Some(tds::ColType::DateTimeOffset),
                                 Some("time") => Some(tds::ColType::Time),
                                 Some(_) => Some(tds::ColType::DateTime2),
+                                None if f.type_oid == 17 => match self.binary_lengths.iter().find(|(n, _)| *n == f.name) {
+                                    Some((_, n)) => Some(tds::ColType::VarBinary(*n)),
+                                    None => tds::column_type(f.type_oid, f.type_modifier),
+                                },
                                 None => tds::column_type(f.type_oid, f.type_modifier),
                             };
                             if ty.is_none() {
@@ -1960,6 +1986,7 @@ impl Session {
         let mut affected = 0u64;
         self.aliases = forward.aliases.clone();
         self.ticks = forward.ticks.clone();
+        self.binary_lengths = forward.binary_lengths.clone();
         // The statement's verb, as SQL Server's messages name it.
         self.verb = forward
             .statements
@@ -1978,6 +2005,7 @@ impl Session {
                 Err(e) => {
                     self.aliases.clear();
                     self.ticks.clear();
+                    self.binary_lengths.clear();
                     return Err(e);
                 }
             };
@@ -1992,6 +2020,7 @@ impl Session {
         }
         self.aliases.clear();
         self.ticks.clear();
+        self.binary_lengths.clear();
         // The DDL's record in this front end's catalogue (its declared
         // names), once the DDL has run: the front end's own statements,
         // past the session's catalogue guard.

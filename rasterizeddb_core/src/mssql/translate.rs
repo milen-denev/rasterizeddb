@@ -196,6 +196,10 @@ pub(crate) struct Forward {
     /// (`__rdb_t7_text`): their names and SQL Server types (`datetime2`,
     /// `datetimeoffset`, `time`), sent as those at scale 7.
     pub(crate) ticks: Vec<(String, &'static str)>,
+    /// Result columns that are a binary of a known length (`CAST(x AS
+    /// varbinary(8))`, HASHBYTES' 8000): their names and lengths, sent as
+    /// `varbinary(n)` rather than max (`tds::ColType::VarBinary`).
+    pub(crate) binary_lengths: Vec<(String, u16)>,
     /// This front end's own statements on its catalogue (`NAMES_TABLE`:
     /// the declared names a DDL records), run after `statements` succeed
     /// and announced to the session as the front end's
@@ -730,6 +734,9 @@ pub(crate) struct Cx<'a> {
     project_ticks: bool,
     /// Output columns read whole with their 100 ns digit ([`Forward::ticks`]).
     tick_outputs: Vec<(String, &'static str)>,
+    /// Output columns that are a binary of a known length
+    /// ([`Forward::binary_lengths`]).
+    binary_outputs: Vec<(String, u16)>,
     /// The one table an INFORMATION_SCHEMA view is read for (`WHERE
     /// TABLE_NAME = @t`, ANDed): only its rows are built.
     catalog_table: Option<String>,
@@ -754,6 +761,7 @@ impl<'a> Cx<'a> {
             top_aliases: Vec::new(),
             project_ticks: false,
             tick_outputs: Vec::new(),
+            binary_outputs: Vec::new(),
             catalog_table: None,
             sys_table: None,
             relations: Vec::new(),
@@ -792,6 +800,7 @@ const STRING_FUNCTIONS: &[&str] = &[
     "SPACE",
     "OBJECT_NAME",
     "OBJECT_SCHEMA_NAME",
+    "OBJECT_DEFINITION",
     "COL_NAME",
     "SCHEMA_NAME",
     "NEWID",
@@ -3005,6 +3014,49 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             out.push(Token::raw("ELSE CAST(NULL AS text) END)"));
             out
         }
+        // The text of an object by its id: a column DEFAULT's definition
+        // (`sys.columns.default_object_id`, as `sys.default_constraints`
+        // shows it) or a routine's text; NULL for any other id. Directus's
+        // column read takes `object_definition(c.default_object_id)`.
+        "OBJECT_DEFINITION" => {
+            let a = args(cx)?;
+            let Some(arg) = a.into_iter().next() else {
+                return Err(TsqlError::syntax("OBJECT_DEFINITION takes an object id"));
+            };
+            let database = cx.env.database();
+            let mut texts: Vec<(i64, String)> = Vec::new();
+            for t in database.table_names() {
+                if t.starts_with("__") && cx.env.shown(&t, None).is_none() {
+                    continue;
+                }
+                let Some(view) = database.schema_view(&t) else { continue };
+                let schema = view.schema();
+                for f in schema.fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name)) {
+                    let Some(default) = schema.defaults.iter().filter(|d| !d.is_deleted && d.column == f.name).map(|d| d.expression.clone()).next_back()
+                    else {
+                        continue;
+                    };
+                    if default.to_ascii_lowercase().starts_with("nextval(") {
+                        continue;
+                    }
+                    let unicode = f.db_type == crate::core::db_type::DbType::STRING && !f.json_text;
+                    texts.push((default_object_id(&t, &f.name), tsql_default_definition(&default, unicode)));
+                }
+            }
+            texts.extend(cx.env.routines().into_iter().map(|(n, d)| (object_id(&n), d)));
+            if texts.is_empty() {
+                return Ok(Some(vec![Token::raw("CAST(NULL AS text)")]));
+            }
+            let mut out = vec![Token::raw("(CASE (")];
+            out.extend(arg);
+            out.push(Token::raw(")"));
+            for (id, text) in &texts {
+                out.push(Token::raw(format!("WHEN {id} THEN")));
+                out.push(literal_str(text));
+            }
+            out.push(Token::raw("ELSE CAST(NULL AS text) END)"));
+            out
+        }
         // A column's name by its table's object id and its `column_id`
         // (its place among the table's columns, as sys.columns and
         // sys.index_columns number them); NULL for any other pair.
@@ -4927,6 +4979,21 @@ fn rewrite_select_inner(
             }
             (false, n) => n,
         };
+        // A binary of a known length, sent as `varbinary(n)` (ODBC clients
+        // misread a max binary beside other columns): named so the session
+        // finds it, a blank name kept blank (`?column?…`).
+        let binary = if count_distinct || !name_items || cx.past_select_list { None } else { binary_length(&expr) };
+        let name = match (binary, name) {
+            (Some(n), name) => {
+                let shown = match name {
+                    Some(name) if name != BLANK_NAME => name,
+                    _ => format!("{BLANK_NAME}b{}", cx.binary_outputs.len()),
+                };
+                cx.binary_outputs.push((shown.clone(), n));
+                Some(shown)
+            }
+            (None, name) => name,
+        };
         let mut rewritten = rewrite_expr(sql_server_null_order(expr, &|key: &[Token]| key_not_null(key, &item_relations, env)), cx)?;
         if let Some((p, sc)) = typed {
             let mut cast = vec![Token::raw("CAST(")];
@@ -5302,6 +5369,57 @@ fn fold_catalog_names(tokens: Vec<Token>) -> Vec<Token> {
 /// The name an unaliased expression item is given, which the front end
 /// sends as none (`conn::exchange`).
 const BLANK_NAME: &str = "?column?";
+
+/// The length of the binary a select item is, when SQL Server declares one:
+/// `CAST(x AS varbinary(n))` / `binary(n)` and `CONVERT(varbinary(n), x)`
+/// (30 with no length, as SQL Server's CAST), HASHBYTES (varbinary(8000)),
+/// a `0x…` literal (its bytes). `None` for max and anything else.
+fn binary_length(expr: &[Token]) -> Option<u16> {
+    let whole_call = |name: &str| {
+        expr.len() > 2 && expr[0].is_word(name) && expr[1].is_op("(") && matching_paren(expr, 1) == Some(expr.len() - 1)
+    };
+    // `varbinary`, `varbinary(n)`, `varbinary(max)` at `at`, within `end`.
+    let declared = |at: usize, end: usize| -> Option<u16> {
+        let t = expr.get(at)?;
+        if !(t.is_word("VARBINARY") || t.is_word("BINARY")) {
+            return None;
+        }
+        if at + 1 >= end || !expr[at + 1].is_op("(") {
+            return Some(30);
+        }
+        match &expr.get(at + 2)?.tok {
+            Tok::Num(n) => n.parse::<u16>().ok().filter(|n| (1..=8000).contains(n)),
+            _ => None,
+        }
+    };
+    if let [t] = expr {
+        return match &t.tok {
+            Tok::Hex(b) if !b.is_empty() && b.len() <= 8000 => Some(b.len() as u16),
+            _ => None,
+        };
+    }
+    if whole_call("HASHBYTES") {
+        return Some(8000);
+    }
+    let end = expr.len() - 1;
+    if whole_call("CONVERT") {
+        return declared(2, end);
+    }
+    if whole_call("CAST") {
+        let mut depth = 0usize;
+        for k in 2..end {
+            let t = &expr[k];
+            if t.is_op("(") {
+                depth += 1;
+            } else if t.is_op(")") {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && t.is_word("AS") {
+                return declared(k + 1, end);
+            }
+        }
+    }
+    None
+}
 
 /// Whether a select item is a (qualified) column, or a `*`.
 fn is_column_reference(item: &[Token]) -> bool {
@@ -6659,6 +6777,7 @@ fn rewrite_insert(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward,
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system: Vec::new(),
     })
 }
@@ -6891,6 +7010,7 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system: Vec::new(),
     })
 }
@@ -7033,6 +7153,7 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system: Vec::new(),
     })
 }
@@ -7903,6 +8024,7 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system,
     })
 }
@@ -8180,6 +8302,7 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlE
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system,
     })
 }
@@ -8277,6 +8400,7 @@ fn rewrite_create_index(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system,
     })
 }
@@ -8348,6 +8472,7 @@ fn rewrite_drop(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError> {
         aliases: Vec::new(),
         database: dropped_database,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system: Vec::new(),
     })
 }
@@ -8374,6 +8499,7 @@ fn fulltext_ddl(tokens: Vec<Token>, _cx: &mut Cx) -> Result<Forward, TsqlError> 
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system: Vec::new(),
     };
     if kw(&tokens, 2, "CATALOG") || kw(&tokens, 2, "STOPLIST") {
@@ -8418,6 +8544,7 @@ fn fulltext_ddl(tokens: Vec<Token>, _cx: &mut Cx) -> Result<Forward, TsqlError> 
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system: Vec::new(),
     })
 }
@@ -8603,6 +8730,7 @@ fn rewrite_merge_insert(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system: Vec::new(),
     })
 }
@@ -8693,6 +8821,7 @@ pub(crate) fn translate(
     let mut forward = translate_in(sql, tokens, &mut cx)?;
     forward.aliases = std::mem::take(&mut cx.top_aliases);
     forward.ticks = std::mem::take(&mut cx.tick_outputs);
+    forward.binary_lengths = std::mem::take(&mut cx.binary_outputs);
     Ok(forward)
 }
 
@@ -8743,6 +8872,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
             aliases: Vec::new(),
             database: None,
             ticks: Vec::new(),
+            binary_lengths: Vec::new(),
             system: Vec::new(),
         });
     }
@@ -8780,6 +8910,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                     aliases: Vec::new(),
                     database: None,
                     ticks: Vec::new(),
+                    binary_lengths: Vec::new(),
                     system: Vec::new(),
                 });
             }
@@ -8790,6 +8921,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                 aliases: Vec::new(),
                 database: None,
                 ticks: Vec::new(),
+                binary_lengths: Vec::new(),
                 system: Vec::new(),
             })
         }
@@ -8800,6 +8932,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
             aliases: Vec::new(),
             database: None,
             ticks: Vec::new(),
+            binary_lengths: Vec::new(),
             system: Vec::new(),
         }),
         "WITH" => {
@@ -8815,6 +8948,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                 aliases: Vec::new(),
                 database: None,
                 ticks: Vec::new(),
+                binary_lengths: Vec::new(),
                 system: Vec::new(),
             })
         }
@@ -8842,6 +8976,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                         aliases: Vec::new(),
                         database: Some((name.to_string(), true)),
                         ticks: Vec::new(),
+                        binary_lengths: Vec::new(),
                         system: Vec::new(),
                     })
                 }
@@ -8855,6 +8990,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                             aliases: Vec::new(),
                             database: None,
                             ticks: Vec::new(),
+                            binary_lengths: Vec::new(),
                             system: Vec::new(),
                         })
                     } else {
@@ -8878,6 +9014,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                         aliases: Vec::new(),
                         database: None,
                         ticks: Vec::new(),
+                        binary_lengths: Vec::new(),
                         system: Vec::new(),
                     })
                 }
@@ -8909,6 +9046,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                         aliases: Vec::new(),
                         database: None,
                         ticks: Vec::new(),
+                        binary_lengths: Vec::new(),
                         system: Vec::new(),
                     })
                 } else {
@@ -8932,6 +9070,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                 aliases: Vec::new(),
                 database: None,
                 ticks: Vec::new(),
+                binary_lengths: Vec::new(),
                 system: Vec::new(),
             })
         }
@@ -8942,6 +9081,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
             aliases: Vec::new(),
             database: None,
             ticks: Vec::new(),
+            binary_lengths: Vec::new(),
             system: Vec::new(),
         }),
     }

@@ -4362,6 +4362,38 @@ async fn tiberius_exponent_literal_is_float_and_computed_columns_exists() {
     .await
     .unwrap();
     assert_eq!(r[0].len(), 1);
+
+    // SQL Server's wording for a date that is none and an overflow.
+    let e = batch(&mut c, "SELECT CAST('not a date' AS datetime2)").await.unwrap_err();
+    assert_eq!(number(&e), Some(241), "{e}");
+    assert!(e.to_string().contains("Conversion failed when converting date and/or time from character string."), "{e}");
+    let e = batch(&mut c, "SELECT CAST(3000000000 AS int)").await.unwrap_err();
+    assert_eq!(number(&e), Some(8115), "{e}");
+    assert!(e.to_string().contains("Arithmetic overflow error converting expression to data type int."), "{e}");
+
+    // OBJECT_DEFINITION of a column's default_object_id: its DEFAULT as
+    // SQL Server shows it (Directus reads it per column); NULL without one.
+    batch(&mut c, "CREATE TABLE od_t (id int PRIMARY KEY, n int DEFAULT 0, s nvarchar(10) DEFAULT N'x', m int)").await.unwrap();
+    let r = batch(
+        &mut c,
+        "SELECT c.name, object_definition(c.default_object_id) AS d FROM sys.columns c \
+         WHERE c.object_id = OBJECT_ID('od_t') ORDER BY c.column_id",
+    )
+    .await
+    .unwrap();
+    let got: Vec<(String, Option<String>)> = r[0]
+        .iter()
+        .map(|row| (row.get::<&str, _>(0).unwrap().to_string(), row.get::<&str, _>(1).map(str::to_string)))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("id".to_string(), None),
+            ("n".to_string(), Some("((0))".to_string())),
+            ("s".to_string(), Some("(N'x')".to_string())),
+            ("m".to_string(), None),
+        ]
+    );
 }
 
 /// Text and binary convert as in SQL Server 2022 (rasterizeddb-ed's
@@ -4419,4 +4451,20 @@ async fn tiberius_binary_conversions_and_hashbytes() {
     }
     let r = c.query("SELECT HASHBYTES('SHA2_256', @P1)", &[&"pw"]).await.unwrap().into_results().await.unwrap();
     assert_eq!(hex(bytes(&r)).as_deref(), Some(NVARCHAR_PW), "a String parameter is nvarchar");
+
+    // A binary with a length is sent as varbinary(n) (2-byte length, not
+    // PLP), beside a max one; a cast to (n) cuts as SQL Server's does.
+    let r = batch(&mut c, "SELECT CAST(0x1E AS varbinary(max)), CAST(0x1E AS varbinary(8)), 0x1E2F, CAST(0x010203 AS varbinary(2)), HASHBYTES('MD5', 'pw') AS h, CAST(NULL AS varbinary(4))")
+        .await
+        .unwrap();
+    let row = &r[0][0];
+    let cell = |k: usize| row.get::<&[u8], _>(k).map(<[u8]>::to_vec);
+    assert_eq!(cell(0), Some(vec![0x1e]));
+    assert_eq!(cell(1), Some(vec![0x1e]));
+    assert_eq!(cell(2), Some(vec![0x1e, 0x2f]));
+    assert_eq!(cell(3), Some(vec![0x01, 0x02]));
+    assert_eq!(cell(4).map(|b| b.len()), Some(16));
+    assert_eq!(cell(5), None);
+    assert_eq!(row.columns()[4].name(), "h");
+    assert_eq!(row.columns()[1].name(), "", "an unaliased expression stays unnamed");
 }
