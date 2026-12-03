@@ -61,7 +61,8 @@ enum BatchEnd {
     /// itself creates): what ran before stays, nothing after runs; a
     /// client's transaction stays open.
     Stop,
-    /// A conversion error (245, 241): as `Stop` in autocommit, but it rolls
+    /// A conversion error (245, 241) or a name taken (2714): as `Stop` in
+    /// autocommit, but it rolls
     /// back the client's open transaction whole.
     Doom,
     /// Raised compiling the batch (syntax, 195, a column of a table that
@@ -78,7 +79,10 @@ fn batch_end(e: &TsqlError, stmt: &Stmt, created: &[String]) -> BatchEnd {
         102 | 156 | 170 | 195 | 402 | 4121 => BatchEnd::Compile,
         207 if !stmt_names_any(stmt, created) => BatchEnd::Compile,
         207 | 208 => BatchEnd::Stop,
-        241 | 245 | 8114 => BatchEnd::Doom,
+        // 2714: an object of that name exists (rasterizeddb-ed's b32 against
+        // SQL Server 2022: a CREATE TABLE ends the batch and the client's
+        // transaction as a conversion error does).
+        241 | 245 | 2714 | 8114 => BatchEnd::Doom,
         _ => BatchEnd::Statement,
     }
 }
@@ -1354,6 +1358,11 @@ impl Session {
         }
         self.last_error = Some(e.clone());
         self.error_number = e.number;
+        // SQL Server follows a statement's key, foreign key, NULL and
+        // truncation errors with this message.
+        if matches!(e.number, 515 | 547 | 2601 | 2627 | 2628 | 8152) {
+            self.info_token(3621, "The statement has been terminated.");
+        }
     }
 
     fn info_token(&mut self, number: i32, text: &str) {
