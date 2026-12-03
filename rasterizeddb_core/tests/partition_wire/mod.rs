@@ -149,11 +149,14 @@ impl Drop for Server {
     }
 }
 
-/// A server's error: SQLSTATE and message.
+/// A server's error: SQLSTATE, message and DETAIL (empty when none).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireError {
     pub code: String,
     pub message: String,
+    /// A foreign key's `Key (k)=(v) is not present …` is here, as in
+    /// PostgreSQL, not in the message.
+    pub detail: String,
 }
 
 impl WireError {
@@ -165,7 +168,11 @@ impl WireError {
 
 impl std::fmt::Display for WireError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
+        write!(f, "{}: {}", self.code, self.message)?;
+        if !self.detail.is_empty() {
+            write!(f, " (DETAIL: {})", self.detail)?;
+        }
+        Ok(())
     }
 }
 
@@ -207,6 +214,7 @@ fn cstr(buf: &mut Vec<u8>, s: &str) {
 fn error_fields(body: &[u8]) -> WireError {
     let mut code = String::new();
     let mut message = String::new();
+    let mut detail = String::new();
     let mut at = 0;
     while at < body.len() && body[at] != 0 {
         let kind = body[at];
@@ -217,10 +225,11 @@ fn error_fields(body: &[u8]) -> WireError {
         match kind {
             b'C' => code = value,
             b'M' => message = value,
+            b'D' => detail = value,
             _ => {}
         }
     }
-    WireError { code, message }
+    WireError { code, message, detail }
 }
 
 impl Client {

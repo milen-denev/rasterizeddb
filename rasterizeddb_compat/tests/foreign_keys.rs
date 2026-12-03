@@ -21,7 +21,16 @@ async fn run(pool: &sqlx::PgPool, sql: &str) -> Result<(), String> {
         .execute(pool)
         .await
         .map(|_| ())
-        .map_err(|e| e.to_string().lines().next().unwrap_or("").to_string())
+        .map_err(|e| {
+            // The key a foreign key names is in DETAIL, as PostgreSQL sends it.
+            let detail = e
+                .as_database_error()
+                .and_then(|d| d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>())
+                .and_then(|p| p.detail())
+                .map(|d| format!(" DETAIL: {d}"))
+                .unwrap_or_default();
+            format!("{}{detail}", e.to_string().lines().next().unwrap_or(""))
+        })
 }
 
 async fn count(pool: &sqlx::PgPool, sql: &str) -> usize {

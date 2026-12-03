@@ -900,7 +900,12 @@ impl Database {
             crate::core::database::catalog::branch::block_ended(dir, u64::from(root), false);
         }
         let Some((_, steps)) = self.block_ddl.remove(&root) else { return };
-        let _ = self.undo_steps(root, steps).await;
+        // Boxed, here and in `block_ddl_rollback_to`: undoing a step reopens
+        // tables, and that future (12 KB) held inline was part of every
+        // caller's, the session loop's and each statement's among them,
+        // which copy theirs whole whenever a layer wraps it. A block with no
+        // DDL, nearly every block, never reaches it.
+        let _ = Box::pin(self.undo_steps(root, steps)).await;
     }
 
     /// How many DDL steps block `root` has registered: what a savepoint set
@@ -959,7 +964,7 @@ impl Database {
             Some(mut steps) if steps.len() > keep => steps.split_off(keep),
             _ => return Ok(()),
         };
-        let failed = self.undo_steps(root, undone).await;
+        let failed = Box::pin(self.undo_steps(root, undone)).await;
         if failed.is_empty() {
             return Ok(());
         }

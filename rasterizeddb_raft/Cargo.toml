@@ -1,6 +1,6 @@
 [package]
 name = "rasterizeddb_raft"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2024"
 description = "RasterizedDB's Raft: a deterministic, I/O-free consensus core for per-shard replication (sharding-plan.md B3, D3)"
 repository = "https://github.com/milen-denev/rasterizeddb"

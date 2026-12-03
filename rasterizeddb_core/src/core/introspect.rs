@@ -3061,6 +3061,22 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         help: "record catalogue reads (pg_catalog, information_schema) too; off keeps console polling out",
     },
     ConfigKey {
+        section: "foreign_keys",
+        key: "deferral",
+        hot: true,
+        set_with: "SET CONFIG foreign_keys.deferral = off",
+        options: "on|off",
+        help: "check DEFERRABLE INITIALLY DEFERRED keys (and SET CONSTRAINTS ... DEFERRED) at COMMIT; off checks every key at once",
+    },
+    ConfigKey {
+        section: "mssql",
+        key: "batch_transaction",
+        hot: true,
+        set_with: "SET CONFIG mssql.batch_transaction = off",
+        options: "on|off",
+        help: "SQL Server front end: a batch ends on an error as SQL Server's does (a compile error runs none of it, so a batch that writes runs as one transaction; 208/245 stop it keeping what ran; 2627/547/8134 fail the statement only); off commits each statement alone and goes on after any error",
+    },
+    ConfigKey {
         section: "vacuum",
         key: "enabled",
         hot: true,
@@ -3340,6 +3356,13 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             .to_string(),
             #[cfg(feature = "query_stats")]
             ("query_stats", "recent") => crate::core::query_stats::capacity().to_string(),
+            ("foreign_keys", "deferral") => {
+                if crate::core::rql::deferred_constraints::enabled() { "on" } else { "off" }.to_string()
+            }
+            #[cfg(feature = "mssql_wire")]
+            ("mssql", "batch_transaction") => {
+                if crate::mssql::conn::batch_transaction() { "on" } else { "off" }.to_string()
+            }
             #[cfg(feature = "query_stats")]
             ("query_stats", "introspection") => {
                 if crate::core::query_stats::introspection_recorded() { "on" } else { "off" }.to_string()
@@ -3694,7 +3717,7 @@ async fn set_config_in(database: Option<&Arc<Database>>, key: &str, value: &str)
 /// database's: what a session's `SET CONFIG` saves, and what a start applies
 /// from the settings file ([`apply_saved_hot_keys`]). `replication.*` and
 /// `vacuum.enabled` act on an open database and are neither.
-const PROCESS_WIDE_SECTIONS: &[&str] = &["wal", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles"];
+const PROCESS_WIDE_SECTIONS: &[&str] = &["wal", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles", "foreign_keys", "mssql"];
 
 /// Sets one process-wide hot key. Synchronous, so that a start can apply the
 /// saved ones before its runtime exists.
@@ -3758,6 +3781,29 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 crate::core::filter::sql::execute(&format!("SET FILTER {} = {}", name, value))?;
             Ok(lines.join("; "))
         }
+        "mssql" => match name {
+            #[cfg(feature = "mssql_wire")]
+            "batch_transaction" => {
+                let on = parse_bool(value)?;
+                crate::mssql::conn::set_batch_transaction(on);
+                Ok(format!(
+                    "SQL Server batches that write {}",
+                    if on { "now run as one transaction" } else { "now commit statement by statement" }
+                ))
+            }
+            _ => Err(format!("`{}` has no live setter", key)),
+        },
+        "foreign_keys" => match name {
+            "deferral" => {
+                let on = parse_bool(value)?;
+                crate::core::rql::deferred_constraints::set_enabled(on);
+                Ok(format!(
+                    "deferred foreign keys are {}",
+                    if on { "now checked at COMMIT" } else { "now checked at once, like every other key" }
+                ))
+            }
+            _ => Err(format!("`{}` has no live setter", key)),
+        },
         "query_stats" => {
             #[cfg(not(feature = "query_stats"))]
             {

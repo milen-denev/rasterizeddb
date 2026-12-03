@@ -328,6 +328,7 @@ pub(crate) fn lex(sql: &[u8], mode: Mode) -> Result<Vec<Token>, LexError> {
             tok,
             space,
             span: (start, i),
+            national: false,
         });
         space = false;
     }

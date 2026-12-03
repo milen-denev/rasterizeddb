@@ -98,6 +98,8 @@ impl TsqlError {
 pub(crate) struct ParamSlot {
     pub(crate) index: usize,
     pub(crate) string: bool,
+    /// Declared varchar (sent as BIGVARCHAR), not nvarchar.
+    pub(crate) ansi: bool,
 }
 
 /// What the translation reads from the session.
@@ -118,6 +120,10 @@ pub(crate) trait Env {
         None
     }
     fn variable(&self, name: &str) -> Option<Value>;
+    /// Whether variable `name` was declared varchar/char/text.
+    fn variable_is_ansi(&self, _name: &str) -> bool {
+        false
+    }
     fn param(&self, name: &str) -> Option<ParamSlot>;
     fn system(&self, name: &str) -> Option<Value>;
     fn function(&self, name: &str) -> Option<Value>;
@@ -190,6 +196,10 @@ pub(crate) struct Forward {
     /// (`__rdb_t7_text`): their names and SQL Server types (`datetime2`,
     /// `datetimeoffset`, `time`), sent as those at scale 7.
     pub(crate) ticks: Vec<(String, &'static str)>,
+    /// Result columns that are a binary of a known length (`CAST(x AS
+    /// varbinary(8))`, HASHBYTES' 8000): their names and lengths, sent as
+    /// `varbinary(n)` rather than max (`tds::ColType::VarBinary`).
+    pub(crate) binary_lengths: Vec<(String, super::tds::ColType)>,
     /// This front end's own statements on its catalogue (`NAMES_TABLE`:
     /// the declared names a DDL records), run after `statements` succeed
     /// and announced to the session as the front end's
@@ -724,6 +734,9 @@ pub(crate) struct Cx<'a> {
     project_ticks: bool,
     /// Output columns read whole with their 100 ns digit ([`Forward::ticks`]).
     tick_outputs: Vec<(String, &'static str)>,
+    /// Output columns that are a binary of a known length
+    /// ([`Forward::binary_lengths`]).
+    binary_outputs: Vec<(String, super::tds::ColType)>,
     /// The one table an INFORMATION_SCHEMA view is read for (`WHERE
     /// TABLE_NAME = @t`, ANDed): only its rows are built.
     catalog_table: Option<String>,
@@ -748,6 +761,7 @@ impl<'a> Cx<'a> {
             top_aliases: Vec::new(),
             project_ticks: false,
             tick_outputs: Vec::new(),
+            binary_outputs: Vec::new(),
             catalog_table: None,
             sys_table: None,
             relations: Vec::new(),
@@ -786,6 +800,7 @@ const STRING_FUNCTIONS: &[&str] = &[
     "SPACE",
     "OBJECT_NAME",
     "OBJECT_SCHEMA_NAME",
+    "OBJECT_DEFINITION",
     "COL_NAME",
     "SCHEMA_NAME",
     "NEWID",
@@ -2131,6 +2146,163 @@ fn cast_type(ty: &[Token]) -> Vec<Token> {
     }
 }
 
+/// CAST / CONVERT between text and binary as SQL Server does them, or
+/// `None` to leave the cast to the engine: text to varbinary takes the
+/// text's bytes (`bytes_of`), binary to text reads them (`binary_to_text`).
+fn binary_cast(value: &[Token], form: Option<ByteForm>, target_type: &[Token], style: Option<u32>, target: &str) -> Option<String> {
+    let v = render_text(value);
+    if target == "bytea" {
+        let bytes = match form? {
+            ByteForm::Varchar | ByteForm::Nvarchar => bytes_of(&v, form?),
+            ByteForm::Binary => format!("({v})"),
+        };
+        // A length cuts the bytes to it there and then, and binary(n) pads
+        // them with zero bytes: DATALENGTH, comparisons and HASHBYTES of
+        // `CAST(0x1E AS binary(4))` read 0x1E000000, as SQL Server's do.
+        return Some(match binary_size(target_type) {
+            Some((n, true)) => format!("substr(({bytes}) || decode(repeat('00', {n}), 'hex'), 1, {n})"),
+            Some((n, false)) => format!("substr(({bytes}), 1, {n})"),
+            None if form == Some(ByteForm::Binary) => return None,
+            None => bytes,
+        });
+    }
+    match form? {
+        ByteForm::Binary => binary_to_text(&v, target_type, style, target),
+        _ => None,
+    }
+}
+
+/// `binary(n)` / `varbinary(n)` as (n, fixed); a bare one is 30 long in a
+/// CAST, as SQL Server's; `None` for `varbinary(max)` and other types.
+fn binary_size(ty: &[Token]) -> Option<(u16, bool)> {
+    let first = ty.first()?;
+    let fixed = first.is_word("BINARY");
+    if !(fixed || first.is_word("VARBINARY")) {
+        return None;
+    }
+    if ty.len() == 1 {
+        return Some((30, fixed));
+    }
+    match (&ty.get(1)?.tok, &ty.get(2)?.tok) {
+        (Tok::Op(o), Tok::Num(n)) if o == "(" => n.parse::<u16>().ok().filter(|n| (1..=8000).contains(n)).map(|n| (n, fixed)),
+        _ => None,
+    }
+}
+
+/// The bytes a value has when SQL Server converts it to binary or hashes
+/// it: varchar's are one byte a character (code page 1252, read as
+/// Latin-1), nvarchar's UTF-16LE (`CAST(N'A' AS varbinary)` is 0x4100).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ByteForm {
+    Binary,
+    Varchar,
+    Nvarchar,
+}
+
+/// What `expr` (untranslated) is, for its bytes; `None` when unknown.
+/// Literals, parameters and variables are exact. A text column is taken as
+/// nvarchar: the engine keeps no varchar/nvarchar distinction for columns,
+/// and nvarchar is what .NET clients and EF schemas use. A known
+/// difference: HASHBYTES / CAST AS varbinary over a varchar column gives
+/// UTF-16LE bytes where SQL Server gives single-byte ones.
+fn byte_form(expr: &[Token], cx: &Cx) -> Option<ByteForm> {
+    use crate::core::db_type::DbType as D;
+    let of_type = |ty: &[Token]| {
+        let w = ty.first()?.upper()?;
+        Some(match w.as_str() {
+            "VARBINARY" | "BINARY" | "IMAGE" => ByteForm::Binary,
+            "NVARCHAR" | "NCHAR" | "NTEXT" | "SYSNAME" => ByteForm::Nvarchar,
+            "VARCHAR" | "CHAR" | "TEXT" => ByteForm::Varchar,
+            _ => return None,
+        })
+    };
+    match expr {
+        [t] => match &t.tok {
+            Tok::Hex(_) => Some(ByteForm::Binary),
+            Tok::Str(_) => Some(if t.national { ByteForm::Nvarchar } else { ByteForm::Varchar }),
+            Tok::UserVar(name) => {
+                // A parameter's and a variable's declared type is known:
+                // varchar's bytes are single-byte, nvarchar's UTF-16LE.
+                let text = |ansi: bool| if ansi { ByteForm::Varchar } else { ByteForm::Nvarchar };
+                if let Some(p) = cx.env.param(name) {
+                    return p.string.then_some(text(p.ansi));
+                }
+                match cx.env.variable(name)? {
+                    Value::Bytes(_) => Some(ByteForm::Binary),
+                    v if v.is_string() => Some(text(cx.env.variable_is_ansi(name))),
+                    _ => None,
+                }
+            }
+            _ => match column_db_type(expr, cx)? {
+                D::BYTEA => Some(ByteForm::Binary),
+                D::STRING | D::CHAR => Some(ByteForm::Nvarchar),
+                _ => None,
+            },
+        },
+        [_, d, _] if d.is_op(".") => match column_db_type(expr, cx)? {
+            D::BYTEA => Some(ByteForm::Binary),
+            D::STRING | D::CHAR => Some(ByteForm::Nvarchar),
+            _ => None,
+        },
+        [name, open, ..] if open.is_op("(") && matching_paren(expr, 1) == Some(expr.len() - 1) => {
+            let inner = &expr[2..expr.len() - 1];
+            match name.upper()?.as_str() {
+                "CAST" | "TRY_CAST" => of_type(&inner[find_top(inner, 0, &["AS"])? + 1..]),
+                "CONVERT" | "TRY_CONVERT" => of_type(split_commas(inner).first()?),
+                "HASHBYTES" => Some(ByteForm::Binary),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `value` (translated) as the bytes SQL Server gives it.
+fn bytes_of(value: &str, form: ByteForm) -> String {
+    match form {
+        ByteForm::Binary => value.to_string(),
+        ByteForm::Varchar => format!("convert_to(CAST(({value}) AS text), 'LATIN1')"),
+        ByteForm::Nvarchar => format!("convert_to(CAST(({value}) AS text), 'UTF16LE')"),
+    }
+}
+
+/// The engine type of one column of the current statement's relations.
+fn column_db_type(arg: &[Token], cx: &Cx) -> Option<crate::core::db_type::DbType> {
+    let (qualifier, name) = match arg {
+        [c] => (None, c.ident()),
+        [q, d, c] if d.is_op(".") => (q.ident().map(str::to_lowercase), c.ident()),
+        _ => return None,
+    };
+    let name = name?.to_lowercase();
+    let mut found = cx.relations.iter().filter(|(l, _)| qualifier.as_ref().is_none_or(|q| q == l)).filter_map(|(_, t)| {
+        let view = cx.env.database().schema_view(&name_key(t.as_deref()?))?;
+        let f = view.schema().fields.iter().find(|f| !f.is_deleted && f.name == name)?.db_type.clone();
+        Some(f)
+    });
+    match (found.next(), found.next()) {
+        (Some(t), None) => Some(t),
+        _ => None,
+    }
+}
+
+/// A binary value converted to text, as SQL Server converts it: the bytes
+/// read as characters (varchar: one a byte; nvarchar: UTF-16LE), or with
+/// CONVERT style 1 / 2 their hex digits, `0x1E2F` / `1E2F`. The engine's
+/// bytea text form (`\x1e2f`) was what came back.
+fn binary_to_text(value: &str, target_type: &[Token], style: Option<u32>, target: &str) -> Option<String> {
+    let national = target_type.first()?.upper().is_some_and(|w| matches!(w.as_str(), "NVARCHAR" | "NCHAR" | "NTEXT" | "SYSNAME"));
+    if !(national || target_type.first()?.upper().is_some_and(|w| matches!(w.as_str(), "VARCHAR" | "CHAR" | "TEXT"))) {
+        return None;
+    }
+    let text = match style {
+        Some(1) => format!("'0x' || upper(encode(({value}), 'hex'))"),
+        Some(2) => format!("upper(encode(({value}), 'hex'))"),
+        _ if national => format!("convert_from(({value}), 'UTF16LE')"),
+        _ => format!("convert_from(({value}), 'LATIN1')"),
+    };
+    Some(format!("CAST(({text}) AS {target})"))
+}
+
 /// `TRY_CAST(v AS t)` / `TRY_CONVERT(t, v)`: NULL where the cast would
 /// fail. Guarded by whether `v`'s text reads as a `t`
 /// (`pg_input_is_valid`), so a value converted from another type is judged
@@ -2361,6 +2533,31 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
         // character), binary its bytes, a number its fixed width. Counted
         // as UTF-8 it was 4 for N'Zoë' (SQL Server 6), and apps size their
         // limits by it.
+        // HASHBYTES(algorithm, value): the digest of the value's bytes as
+        // SQL Server has them (`bytes_of`: N'pw' hashes its UTF-16LE).
+        "HASHBYTES" => {
+            let r = raw();
+            if r.len() != 2 {
+                return Err(TsqlError::new(174, "The hashbytes function requires 2 argument(s)."));
+            }
+            let algorithm = text_arg(&r[0]).map(|a| a.trim().to_ascii_uppercase());
+            let form = byte_form(&r[1], cx).unwrap_or(ByteForm::Nvarchar);
+            let value = bytes_of(&render_text(&rewrite_expr(r[1].clone(), cx)?), form);
+            let sql = match algorithm.as_deref() {
+                Some("MD5") => format!("decode(md5({value}), 'hex')"),
+                Some("SHA" | "SHA1") => format!("sha1({value})"),
+                Some("SHA2_256") => format!("sha256({value})"),
+                Some("SHA2_512") => format!("sha512({value})"),
+                Some("MD2" | "MD4") => return Err(TsqlError::unsupported("HASHBYTES with MD2 or MD4")),
+                _ => {
+                    return Err(TsqlError::new(
+                        8116,
+                        "Argument data type is invalid for argument 1 of hashbytes function.",
+                    ));
+                }
+            };
+            vec![Token::raw(sql)]
+        }
         "DATALENGTH" => {
             let a = args(cx)?;
             arity(&a, &[1])?;
@@ -2680,9 +2877,12 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
         "CAST" | "TRY_CAST" => {
             let at =
                 find_top(inner, 0, &["AS"]).ok_or_else(|| TsqlError::syntax("CAST needs AS"))?;
+            let form = byte_form(&inner[..at], cx);
             let value = rewrite_expr(inner[..at].to_vec(), cx)?;
             let target = map_type(&cast_type(&inner[at + 1..]))?;
-            if upper == "TRY_CAST" {
+            if upper == "CAST" && let Some(sql) = binary_cast(&value, form, &inner[at + 1..], None, &target) {
+                vec![Token::raw(sql)]
+            } else if upper == "TRY_CAST" {
                 try_cast(&value, &target)
             } else {
                 let mut out = vec![Token::raw("CAST"), Token::op("(")];
@@ -2701,8 +2901,12 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                 ));
             }
             let target = map_type(&cast_type(&r[0]))?;
+            let form = byte_form(&r[1], cx);
             let value = rewrite_expr(r[1].clone(), cx)?;
             let style = r.get(2).and_then(|s| render_text(s).parse::<u32>().ok());
+            if upper == "CONVERT" && let Some(sql) = binary_cast(&value, form, &r[0], style, &target) {
+                return Ok(Some(vec![Token::raw(sql)]));
+            }
             let pattern = match (style, target.as_str()) {
                 (Some(s), t) if t == "text" || t.starts_with("varchar") => match s {
                     23 => Some("YYYY-MM-DD"),
@@ -2837,6 +3041,49 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             for (id, n) in &objects {
                 out.push(Token::raw(format!("WHEN {id} THEN")));
                 out.push(answer(n));
+            }
+            out.push(Token::raw("ELSE CAST(NULL AS text) END)"));
+            out
+        }
+        // The text of an object by its id: a column DEFAULT's definition
+        // (`sys.columns.default_object_id`, as `sys.default_constraints`
+        // shows it) or a routine's text; NULL for any other id. Directus's
+        // column read takes `object_definition(c.default_object_id)`.
+        "OBJECT_DEFINITION" => {
+            let a = args(cx)?;
+            let Some(arg) = a.into_iter().next() else {
+                return Err(TsqlError::syntax("OBJECT_DEFINITION takes an object id"));
+            };
+            let database = cx.env.database();
+            let mut texts: Vec<(i64, String)> = Vec::new();
+            for t in database.table_names() {
+                if t.starts_with("__") && cx.env.shown(&t, None).is_none() {
+                    continue;
+                }
+                let Some(view) = database.schema_view(&t) else { continue };
+                let schema = view.schema();
+                for f in schema.fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name)) {
+                    let Some(default) = schema.defaults.iter().filter(|d| !d.is_deleted && d.column == f.name).map(|d| d.expression.clone()).next_back()
+                    else {
+                        continue;
+                    };
+                    if default.to_ascii_lowercase().starts_with("nextval(") {
+                        continue;
+                    }
+                    let unicode = f.db_type == crate::core::db_type::DbType::STRING && !f.json_text;
+                    texts.push((default_object_id(&t, &f.name), tsql_default_definition(&default, unicode)));
+                }
+            }
+            texts.extend(cx.env.routines().into_iter().map(|(n, d)| (object_id(&n), d)));
+            if texts.is_empty() {
+                return Ok(Some(vec![Token::raw("CAST(NULL AS text)")]));
+            }
+            let mut out = vec![Token::raw("(CASE (")];
+            out.extend(arg);
+            out.push(Token::raw(")"));
+            for (id, text) in &texts {
+                out.push(Token::raw(format!("WHEN {id} THEN")));
+                out.push(literal_str(text));
             }
             out.push(Token::raw("ELSE CAST(NULL AS text) END)"));
             out
@@ -3758,15 +4005,25 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             );
             values(rows, cols, fallback)
         }
-        ("sys", view @ ("check_constraints" | "extended_properties")) => {
+        // No computed columns are kept as such: Directus's schema reader
+        // LEFT JOINs computed_columns and was refused (208) without it.
+        ("sys", view @ ("check_constraints" | "extended_properties" | "computed_columns")) => {
             let cols: &[&str] = match view {
                 "check_constraints" => &["object_id", "name", "parent_object_id", "parent_column_id", "definition", "type", "type_desc", "is_disabled", "schema_id"],
+                "computed_columns" => &[
+                    "object_id", "name", "column_id", "system_type_id", "user_type_id", "max_length", "precision", "scale",
+                    "is_nullable", "is_computed", "definition", "is_persisted", "uses_database_collation",
+                ],
                 _ => &["class", "class_desc", "major_id", "minor_id", "name", "value"],
             };
             let numeric = |c: &str| {
                 c.ends_with("_id")
                     || c.starts_with("is_")
-                    || matches!(c, "class" | "key_ordinal" | "partition_ordinal" | "delete_referential_action" | "update_referential_action")
+                    || matches!(
+                        c,
+                        "class" | "key_ordinal" | "partition_ordinal" | "delete_referential_action" | "update_referential_action"
+                            | "max_length" | "precision" | "scale"
+                    )
             };
             format!(
                 "(SELECT {} WHERE 1 = 0)",
@@ -4753,6 +5010,21 @@ fn rewrite_select_inner(
             }
             (false, n) => n,
         };
+        // A binary of a known length, sent as `varbinary(n)` (ODBC clients
+        // misread a max binary beside other columns): named so the session
+        // finds it, a blank name kept blank (`?column?…`).
+        let binary = if count_distinct || !name_items || cx.past_select_list { None } else { binary_length(&expr) };
+        let name = match (binary, name) {
+            (Some(n), name) => {
+                let shown = match name {
+                    Some(name) if name != BLANK_NAME => name,
+                    _ => format!("{BLANK_NAME}b{}", cx.binary_outputs.len()),
+                };
+                cx.binary_outputs.push((shown.clone(), n));
+                Some(shown)
+            }
+            (None, name) => name,
+        };
         let mut rewritten = rewrite_expr(sql_server_null_order(expr, &|key: &[Token]| key_not_null(key, &item_relations, env)), cx)?;
         if let Some((p, sc)) = typed {
             let mut cast = vec![Token::raw("CAST(")];
@@ -5129,6 +5401,65 @@ fn fold_catalog_names(tokens: Vec<Token>) -> Vec<Token> {
 /// sends as none (`conn::exchange`).
 const BLANK_NAME: &str = "?column?";
 
+/// The type of the binary a select item is, when SQL Server declares a
+/// length: `CAST(x AS varbinary(n))` and `CONVERT(varbinary(n), x)` (30 with
+/// no length, as SQL Server's CAST), `binary(n)` (fixed: padded with zero
+/// bytes), HASHBYTES (varbinary(8000)), a `0x…` literal (its bytes). `None`
+/// for max and anything else.
+fn binary_length(expr: &[Token]) -> Option<super::tds::ColType> {
+    use super::tds::ColType;
+    let whole_call = |name: &str| {
+        expr.len() > 2 && expr[0].is_word(name) && expr[1].is_op("(") && matching_paren(expr, 1) == Some(expr.len() - 1)
+    };
+    // `varbinary`, `varbinary(n)`, `varbinary(max)`, `binary(n)` at `at`,
+    // within `end`.
+    let declared = |at: usize, end: usize| -> Option<ColType> {
+        let t = expr.get(at)?;
+        let fixed = t.is_word("BINARY");
+        if !(fixed || t.is_word("VARBINARY")) {
+            return None;
+        }
+        let n = if at + 1 >= end || !expr[at + 1].is_op("(") {
+            // `binary` alone is binary(1) in a declaration, binary(30) in a
+            // CAST; both as SQL Server's CAST.
+            30
+        } else {
+            match &expr.get(at + 2)?.tok {
+                Tok::Num(n) => n.parse::<u16>().ok().filter(|n| (1..=8000).contains(n))?,
+                _ => return None,
+            }
+        };
+        Some(if fixed { ColType::Binary(n) } else { ColType::VarBinary(n) })
+    };
+    if let [t] = expr {
+        return match &t.tok {
+            Tok::Hex(b) if !b.is_empty() && b.len() <= 8000 => Some(ColType::VarBinary(b.len() as u16)),
+            _ => None,
+        };
+    }
+    if whole_call("HASHBYTES") {
+        return Some(ColType::VarBinary(8000));
+    }
+    let end = expr.len() - 1;
+    if whole_call("CONVERT") {
+        return declared(2, end);
+    }
+    if whole_call("CAST") {
+        let mut depth = 0usize;
+        for k in 2..end {
+            let t = &expr[k];
+            if t.is_op("(") {
+                depth += 1;
+            } else if t.is_op(")") {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && t.is_word("AS") {
+                return declared(k + 1, end);
+            }
+        }
+    }
+    None
+}
+
 /// Whether a select item is a (qualified) column, or a `*`.
 fn is_column_reference(item: &[Token]) -> bool {
     if item.last().is_some_and(|t| t.is_op("*")) {
@@ -5385,7 +5716,26 @@ fn constant_sort_key(term: &[Token]) -> bool {
 /// went to the client as 0.0 where SQL Server sends 0.000000.
 fn decimal_type(expr: &[Token], cx: &Cx) -> Option<(u32, u32)> {
     let t = decimal_type_of(expr, cx)?;
-    (t.1 > 0 || expr.iter().any(|x| x.is_word("CAST") || x.is_word("CONVERT"))).then_some(t)
+    // A cast in a value position; a CASE's WHEN condition is not one:
+    // `CASE WHEN CAST(b AS binary(4)) = 0x… THEN 1 ELSE 0 END` is an int
+    // in SQL Server, and was sent as numeric(1,0) (a .NET GetInt32 throws).
+    let mut condition_depth: Vec<i32> = Vec::new();
+    let mut depth = 0i32;
+    let mut cast = false;
+    for x in expr {
+        if x.is_op("(") {
+            depth += 1;
+        } else if x.is_op(")") {
+            depth -= 1;
+        } else if x.is_word("WHEN") {
+            condition_depth.push(depth);
+        } else if x.is_word("THEN") && condition_depth.last() == Some(&depth) {
+            condition_depth.pop();
+        } else if condition_depth.is_empty() && (x.is_word("CAST") || x.is_word("CONVERT")) {
+            cast = true;
+        }
+    }
+    (t.1 > 0 || cast).then_some(t)
 }
 
 fn decimal_type_of(expr: &[Token], cx: &Cx) -> Option<(u32, u32)> {
@@ -6485,6 +6835,7 @@ fn rewrite_insert(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward,
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system: Vec::new(),
     })
 }
@@ -6717,6 +7068,7 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system: Vec::new(),
     })
 }
@@ -6859,6 +7211,7 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system: Vec::new(),
     })
 }
@@ -7729,6 +8082,7 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system,
     })
 }
@@ -8006,6 +8360,7 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlE
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system,
     })
 }
@@ -8103,6 +8458,7 @@ fn rewrite_create_index(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system,
     })
 }
@@ -8174,6 +8530,7 @@ fn rewrite_drop(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError> {
         aliases: Vec::new(),
         database: dropped_database,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system: Vec::new(),
     })
 }
@@ -8200,6 +8557,7 @@ fn fulltext_ddl(tokens: Vec<Token>, _cx: &mut Cx) -> Result<Forward, TsqlError> 
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system: Vec::new(),
     };
     if kw(&tokens, 2, "CATALOG") || kw(&tokens, 2, "STOPLIST") {
@@ -8244,6 +8602,7 @@ fn fulltext_ddl(tokens: Vec<Token>, _cx: &mut Cx) -> Result<Forward, TsqlError> 
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system: Vec::new(),
     })
 }
@@ -8429,6 +8788,7 @@ fn rewrite_merge_insert(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
         aliases: Vec::new(),
         database: None,
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         system: Vec::new(),
     })
 }
@@ -8519,6 +8879,7 @@ pub(crate) fn translate(
     let mut forward = translate_in(sql, tokens, &mut cx)?;
     forward.aliases = std::mem::take(&mut cx.top_aliases);
     forward.ticks = std::mem::take(&mut cx.tick_outputs);
+    forward.binary_lengths = std::mem::take(&mut cx.binary_outputs);
     Ok(forward)
 }
 
@@ -8569,6 +8930,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
             aliases: Vec::new(),
             database: None,
             ticks: Vec::new(),
+            binary_lengths: Vec::new(),
             system: Vec::new(),
         });
     }
@@ -8606,6 +8968,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                     aliases: Vec::new(),
                     database: None,
                     ticks: Vec::new(),
+                    binary_lengths: Vec::new(),
                     system: Vec::new(),
                 });
             }
@@ -8616,6 +8979,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                 aliases: Vec::new(),
                 database: None,
                 ticks: Vec::new(),
+                binary_lengths: Vec::new(),
                 system: Vec::new(),
             })
         }
@@ -8626,6 +8990,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
             aliases: Vec::new(),
             database: None,
             ticks: Vec::new(),
+            binary_lengths: Vec::new(),
             system: Vec::new(),
         }),
         "WITH" => {
@@ -8641,6 +9006,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                 aliases: Vec::new(),
                 database: None,
                 ticks: Vec::new(),
+                binary_lengths: Vec::new(),
                 system: Vec::new(),
             })
         }
@@ -8668,6 +9034,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                         aliases: Vec::new(),
                         database: Some((name.to_string(), true)),
                         ticks: Vec::new(),
+                        binary_lengths: Vec::new(),
                         system: Vec::new(),
                     })
                 }
@@ -8681,6 +9048,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                             aliases: Vec::new(),
                             database: None,
                             ticks: Vec::new(),
+                            binary_lengths: Vec::new(),
                             system: Vec::new(),
                         })
                     } else {
@@ -8704,6 +9072,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                         aliases: Vec::new(),
                         database: None,
                         ticks: Vec::new(),
+                        binary_lengths: Vec::new(),
                         system: Vec::new(),
                     })
                 }
@@ -8735,6 +9104,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                         aliases: Vec::new(),
                         database: None,
                         ticks: Vec::new(),
+                        binary_lengths: Vec::new(),
                         system: Vec::new(),
                     })
                 } else {
@@ -8758,6 +9128,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                 aliases: Vec::new(),
                 database: None,
                 ticks: Vec::new(),
+                binary_lengths: Vec::new(),
                 system: Vec::new(),
             })
         }
@@ -8768,6 +9139,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
             aliases: Vec::new(),
             database: None,
             ticks: Vec::new(),
+            binary_lengths: Vec::new(),
             system: Vec::new(),
         }),
     }
@@ -8881,10 +9253,12 @@ mod tests {
                 "p0" => Some(ParamSlot {
                     index: 0,
                     string: false,
+                    ansi: false,
                 }),
                 "p1" => Some(ParamSlot {
                     index: 1,
                     string: true,
+                    ansi: false,
                 }),
                 _ => None,
             }

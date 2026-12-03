@@ -258,7 +258,21 @@ async fn wait_for_signal() {
             _ = int.recv() => {}
         }
     }
-    #[cfg(not(unix))]
+    // Ctrl+Break as well as Ctrl+C: Ctrl+Break is the event a process can
+    // send to another console process group alone, and the release build's
+    // training run (pgo_train) stops the gateway with it.
+    #[cfg(windows)]
+    {
+        let Ok(mut brk) = tokio::signal::windows::ctrl_break() else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = brk.recv() => {}
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = tokio::signal::ctrl_c().await;
     }

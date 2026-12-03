@@ -220,6 +220,7 @@ pub enum PgFunc {
     RegtypeName,
     /// `sha224`, `sha256`, `sha384`, `sha512` of a `bytea` (or text's bytes):
     /// the digest as `bytea`.
+    Sha1,
     Sha224,
     Sha256,
     Sha384,
@@ -340,7 +341,7 @@ pub const NAMES: &[&str] = &[
     "PG_GET_FUNCTION_RESULT", "PG_GET_FUNCTION_ARGUMENTS", "PG_GET_FUNCTION_IDENTITY_ARGUMENTS", "PG_GET_EXPR",
     "PG_ENCODING_TO_CHAR", "OBJ_DESCRIPTION", "COL_DESCRIPTION", "SHOBJ_DESCRIPTION", "PG_RELATION_IS_PUBLISHABLE",
     "PG_COLUMN_IS_UPDATABLE", "__REGCLASS_NAME", "__REGTYPE_NAME", "PG_GET_STATISTICSOBJDEF_COLUMNS", "PG_GET_TRIGGERDEF",
-    "PG_GET_RULEDEF", "SHA224", "SHA256", "SHA384", "SHA512", "CONVERT_TO", "CONVERT_FROM",
+    "PG_GET_RULEDEF", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "CONVERT_TO", "CONVERT_FROM",
     "SIN", "COS", "TAN", "COT", "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH", "ASINH", "ACOSH", "ATANH",
     "ISFINITE", "GET_BYTE", "REGEXP_COUNT", "REGEXP_SUBSTR", "REGEXP_SPLIT_TO_ARRAY", "ARRAY_POSITION",
     "ARRAY_REMOVE", "ARRAY_REPLACE", "ARRAY_UPPER", "ARRAY_LOWER", "ARRAY_DIMS", "TRIM_ARRAY", "ARRAY_FILL",
@@ -538,6 +539,9 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "PG_GET_STATISTICSOBJDEF_COLUMNS" => (Description, &[1]),
         "PG_GET_TRIGGERDEF" => (Description, &[1, 2]),
         "PG_GET_RULEDEF" => (Description, &[1, 2]),
+        // Not PostgreSQL's (pgcrypto's digest(x, 'sha1')): SQL Server's
+        // HASHBYTES('SHA1', …) is written to it.
+        "SHA1" => (Sha1, &[1]),
         "SHA224" => (Sha224, &[1]),
         "SHA256" => (Sha256, &[1]),
         "SHA384" => (Sha384, &[1]),
@@ -667,7 +671,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         PgGetUserById | FormatType | PgGetIndexDef | PgGetConstraintDef | PgGetPartKeyDef | PgGetFunctionResult
         | PgGetFunctionArguments | PgGetExpr | PgEncodingToChar | Description | RegclassName | RegtypeName => DbType::STRING,
         RelationIsPublishable | ColumnIsUpdatable => DbType::BOOL,
-        Sha224 | Sha256 | Sha384 | Sha512 | ConvertTo => DbType::BYTEA,
+        Sha1 | Sha224 | Sha256 | Sha384 | Sha512 | ConvertTo => DbType::BYTEA,
         ConvertFrom => DbType::STRING,
         Div => DbType::DECIMAL,
         Gcd | Lcm => match first() {
@@ -681,6 +685,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         Decode => DbType::BYTEA,
         JsonBuildObject | JsonBuildArray | ToJson | JsonbSet | JsonbStripNulls | JsonbInsert => DbType::JSONB,
         Overlay if first() == DbType::BYTEA => DbType::BYTEA,
+        Substr if first() == DbType::BYTEA => DbType::BYTEA,
         JsonBuildObjectText | JsonBuildArrayText | ToJsonText => DbType::JSONTEXT,
         StringToArray | ArrayCtor | ArraySlice | ArrayCast | ArrayAppend | ArrayPrepend | ArrayCat => DbType::ARRAY,
         BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight | BitNot => bitwise_type(func, args),
@@ -1690,7 +1695,6 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             })
         }
         Substr => {
-            let chars: Vec<char> = s(0).chars().collect();
             let start = int_of(&args[1], "the start")?;
             let end = match args.get(2) {
                 Some(len) => {
@@ -1703,6 +1707,15 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 None => i64::MAX,
             };
             let from = (start.max(1) - 1) as usize;
+            // A bytea is cut by its bytes and stays a bytea, as PostgreSQL
+            // cuts one: read as text, `substring('\x1e2f3a'::bytea from 1
+            // for 2)` cut the `\x…` spelling and answered '\x' (the TDS
+            // front end pads a binary(n) by cutting one).
+            if let Value::Data { bytes, db_type: DbType::BYTEA } = &args[0] {
+                let to = (end.max(1) - 1).min(bytes.len() as i64) as usize;
+                return Ok(data(if from >= to { Vec::new() } else { bytes[from..to].to_vec() }, DbType::BYTEA));
+            }
+            let chars: Vec<char> = s(0).chars().collect();
             let to = (end.max(1) - 1).min(chars.len() as i64) as usize;
             text_value(if from >= to { String::new() } else { chars[from..to].iter().collect() })
         }
@@ -2623,6 +2636,10 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         Description => Value::Null,
         RelationIsPublishable => data(vec![0], DbType::BOOL),
         ColumnIsUpdatable => data(vec![1], DbType::BOOL),
+        Sha1 => {
+            use sha1::Digest;
+            data(sha1::Sha1::digest(bytea_argument(&args[0])).to_vec(), DbType::BYTEA)
+        }
         Sha224 | Sha256 | Sha384 | Sha512 => {
             use sha2::Digest;
             let input = bytea_argument(&args[0]);
@@ -2659,6 +2676,17 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                     return Ok(data(out, DbType::BYTEA));
                 }
                 return Ok(text_value(bytea_argument(&args[0]).iter().map(|b| char::from(*b)).collect()));
+            }
+            // UTF-16 little-endian: SQL Server's nvarchar bytes, for its
+            // front end's CAST(N'…' AS varbinary) and HASHBYTES. Not one of
+            // PostgreSQL's encodings.
+            if encoding == "UTF16LE" {
+                if func == ConvertTo {
+                    return Ok(data(s(0).encode_utf16().flat_map(u16::to_le_bytes).collect(), DbType::BYTEA));
+                }
+                let bytes = bytea_argument(&args[0]);
+                let units: Vec<u16> = bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect();
+                return Ok(text_value(String::from_utf16_lossy(&units)));
             }
             if encoding != "UTF8" && !ascii {
                 return Err(format!("conversion to or from encoding \"{}\" is not supported here", s(1)));

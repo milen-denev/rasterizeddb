@@ -869,7 +869,7 @@ fn adding_a_cross_type_key_validates_as_the_insert_checks() {
         c.ok(&format!("INSERT INTO vc{n} (cid, k) VALUES (4, 8)"));
         let e = c.simple(&format!("ALTER TABLE vc{n} ADD CONSTRAINT a FOREIGN KEY (k) REFERENCES vp{n} (k)")).unwrap_err();
         assert_eq!(e.code, "23503", "{e}");
-        assert!(e.message.contains("(k)=(8)"), "{e}");
+        assert!(e.detail.contains("(k)=(8)"), "{e}");
 
         c.ok(&format!("CREATE TABLE tp{n} (t TIMESTAMP NOT NULL PRIMARY KEY)"));
         c.ok(&format!("INSERT INTO tp{n} (t) VALUES ('2024-01-01 00:00:00'), ('2024-01-02 10:00:00')"));

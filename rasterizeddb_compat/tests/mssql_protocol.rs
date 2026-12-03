@@ -4248,3 +4248,296 @@ async fn tiberius_datetime2_column_dropped_and_added_again() {
     let r = batch(&mut c, "SELECT COUNT(*) FROM ed_df WHERE uploaded_on IS NULL").await.unwrap();
     assert_eq!(int(&r[0]), [1]);
 }
+
+/// A datetime2 column renamed with `sp_rename` (as knex renames one), then a
+/// column of the old name added (Directus's 20240716A migration over SQL
+/// Server): the seventh-digit companion follows the rename, so the new
+/// column can take the name and the renamed one keeps its 100 ns digit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_datetime2_column_renamed_and_its_name_reused() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed_rn (id int PRIMARY KEY, uploaded_on datetime2 NULL); INSERT INTO ed_rn VALUES (1, '2026-01-01T10:00:00.1234567')").await.unwrap();
+    batch(&mut c, "exec sp_rename 'ed_rn.uploaded_on', 'created_on', 'COLUMN'").await.unwrap();
+    batch(&mut c, "ALTER TABLE ed_rn ADD uploaded_on datetime2").await.unwrap();
+    batch(&mut c, "UPDATE ed_rn SET uploaded_on = created_on").await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM ed_rn WHERE created_on = '2026-01-01T10:00:00.1234567' AND uploaded_on = created_on").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+}
+
+/// `SELECT … INTO ##t` run through `sp_executesql` (every parameterised
+/// query): a global temp table outlives the call and the next statement reads
+/// it, while a `#t` made there goes with the call, as in SQL Server
+/// (Directus's column inspection over SQL Server, through tedious).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_global_temp_table_outlives_sp_executesql() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE gx (id int PRIMARY KEY); INSERT INTO gx VALUES (1), (2), (3)").await.unwrap();
+    c.query("SELECT id INTO ##gx_copy FROM gx WHERE id > @P1", &[&1i32]).await.unwrap().into_results().await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM ##gx_copy").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+    batch(&mut c, "DROP TABLE ##gx_copy").await.unwrap();
+    c.query("SELECT id INTO #gx_local FROM gx WHERE id > @P1", &[&1i32]).await.unwrap().into_results().await.unwrap();
+    assert!(batch(&mut c, "SELECT COUNT(*) FROM #gx_local").await.is_err(), "a #table made in sp_executesql goes with it");
+}
+
+/// A batch ends on an error as SQL Server 2022's does (autocommit, XACT_ABORT
+/// off; each expectation checked against it): a compile error runs none of
+/// the batch; 208, a column of a table the batch itself creates, and 245
+/// stop it keeping what ran; 2627 and 8134 fail only their statement. The
+/// batch's own transaction (what makes "none of it ran" true) is not the
+/// client's; inside the client's, the batch is a savepoint.
+#[tokio::test(flavor = "multi_thread")]
+async fn tiberius_batch_ends_as_sql_server_ends_it() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE bu (id int PRIMARY KEY)").await.unwrap();
+    async fn ids(c: &mut Client<Compat<tokio::net::TcpStream>>) -> Vec<i32> {
+        int(&batch(c, "SELECT id FROM bu ORDER BY id").await.unwrap()[0])
+    }
+    async fn fails(c: &mut Client<Compat<tokio::net::TcpStream>>, sql: &str) {
+        batch(c, sql).await.expect_err(sql);
+    }
+
+    // a) a missing table fails when its statement runs: 1 stays, 2 never runs.
+    fails(&mut c, "INSERT INTO bu VALUES (1); SELECT * FROM nosuch_t; INSERT INTO bu VALUES (2)").await;
+    // b) a missing column of a table that exists: nothing runs.
+    fails(&mut c, "INSERT INTO bu VALUES (3); SELECT nocol FROM bu; INSERT INTO bu VALUES (4)").await;
+    // c) ... of a table the batch creates: deferred, as a).
+    fails(&mut c, "CREATE TABLE bu_y (id int); INSERT INTO bu VALUES (5); SELECT nocol FROM bu_y; INSERT INTO bu VALUES (6)").await;
+    assert!(batch(&mut c, "SELECT COUNT(*) FROM bu_y").await.is_ok(), "bu_y stays");
+    // An unknown function compiles out the batch, its DDL too.
+    fails(&mut c, "CREATE TABLE bu_z (id int); INSERT INTO bu VALUES (7); SELECT nosuch_fn(1)").await;
+    assert!(batch(&mut c, "SELECT COUNT(*) FROM bu_z").await.is_err(), "bu_z never made");
+    // e) a duplicate key fails its statement only.
+    fails(&mut c, "INSERT INTO bu VALUES (8); INSERT INTO bu VALUES (1); INSERT INTO bu VALUES (9)").await;
+    // f) a conversion error stops the batch, keeping what ran.
+    fails(&mut c, "INSERT INTO bu VALUES (10); SELECT CAST('x' AS int); INSERT INTO bu VALUES (11)").await;
+    // g) a division by zero fails its statement only.
+    fails(&mut c, "INSERT INTO bu VALUES (12); SELECT 1 / 0; INSERT INTO bu VALUES (13)").await;
+    // A date that is no date stops the batch as f) does.
+    fails(&mut c, "INSERT INTO bu VALUES (14); SELECT CAST('2026-13-45' AS datetime2); INSERT INTO bu VALUES (15)").await;
+    // An overflow fails its statement only.
+    fails(&mut c, "INSERT INTO bu VALUES (16); SELECT CAST(1e30 AS int); INSERT INTO bu VALUES (17)").await;
+    // A table the batch only ALTERs is compiled as it stood: nothing runs.
+    fails(&mut c, "ALTER TABLE bu_y ADD b int; INSERT INTO bu VALUES (30); SELECT nocol FROM bu_y; INSERT INTO bu VALUES (31)").await;
+    assert!(batch(&mut c, "SELECT b FROM bu_y").await.is_err(), "the ALTER was undone");
+    // A name taken (2714) stops it as f) does; nothing after it runs.
+    fails(&mut c, "INSERT INTO bu VALUES (18); CREATE TABLE bu_y (id int); INSERT INTO bu VALUES (19)").await;
+    let r = batch(&mut c, "CREATE TABLE bu_y (id int); SELECT 'x'").await;
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(ids(&mut c).await, [1, 5, 8, 9, 10, 12, 13, 14, 16, 17, 18]);
+
+    // In the client's transaction: 208 stops the batch and the transaction
+    // stays open; a compile error runs nothing of the batch; a conversion
+    // error rolls the whole transaction back.
+    batch(&mut c, "BEGIN TRANSACTION; INSERT INTO bu VALUES (20)").await.unwrap();
+    fails(&mut c, "INSERT INTO bu VALUES (21); SELECT * FROM nosuch_t; INSERT INTO bu VALUES (22)").await;
+    assert_eq!(int(&batch(&mut c, "SELECT @@TRANCOUNT").await.unwrap()[0]), [1]);
+    fails(&mut c, "INSERT INTO bu VALUES (23); SELECT nocol FROM bu").await;
+    assert_eq!(int(&batch(&mut c, "SELECT COUNT(*) FROM bu WHERE id IN (20, 21, 22, 23)").await.unwrap()[0]), [2]);
+    fails(&mut c, "INSERT INTO bu VALUES (24); SELECT CAST('x' AS int); INSERT INTO bu VALUES (25)").await;
+    assert_eq!(int(&batch(&mut c, "SELECT @@TRANCOUNT").await.unwrap()[0]), [0]);
+    fails(&mut c, "COMMIT").await;
+    // ... and so does a name taken.
+    batch(&mut c, "BEGIN TRANSACTION; INSERT INTO bu VALUES (26)").await.unwrap();
+    fails(&mut c, "INSERT INTO bu VALUES (27); CREATE TABLE bu_y (id int); INSERT INTO bu VALUES (28)").await;
+    assert_eq!(int(&batch(&mut c, "SELECT @@TRANCOUNT").await.unwrap()[0]), [0]);
+    fails(&mut c, "COMMIT").await;
+
+    // The batch's own transaction is not the client's.
+    let r = batch(&mut c, "INSERT INTO bu VALUES (40); SELECT @@TRANCOUNT").await.unwrap();
+    assert_eq!(int(&r[0]), [0]);
+    assert_eq!(ids(&mut c).await, [1, 5, 8, 9, 10, 12, 13, 14, 16, 17, 18, 40]);
+}
+
+/// A statement's constraint errors read as SQL Server 2022's
+/// (rasterizeddb-ed's i33b against it): the duplicate value of a one-column
+/// key, a CHECK's constraint/table/column, a NULL's column and table; and a
+/// `DROP TABLE IF EXISTS` of nothing sends no info line.
+#[tokio::test(flavor = "multi_thread")]
+async fn tiberius_constraint_error_texts() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE i33p (id int PRIMARY KEY, nn int NOT NULL, s varchar(3), ck int, CONSTRAINT ck_pos CHECK (ck > 0))",
+    )
+    .await
+    .unwrap();
+    batch(&mut c, "INSERT INTO i33p (id, nn) VALUES (1, 1)").await.unwrap();
+    let e = batch(&mut c, "INSERT INTO i33p (id, nn) VALUES (1, 2)").await.unwrap_err();
+    assert_eq!(number(&e), Some(2627), "{e}");
+    assert!(e.to_string().contains("The duplicate key value is (1)."), "{e}");
+    let e = batch(&mut c, "INSERT INTO i33p (id, nn, ck) VALUES (2, 2, -1)").await.unwrap_err();
+    assert_eq!(number(&e), Some(547), "{e}");
+    let t = e.to_string();
+    assert!(t.contains("The INSERT statement conflicted with the CHECK constraint \"ck_pos\"."), "{t}");
+    assert!(t.contains("table \"dbo.i33p\", column 'ck'."), "{t}");
+    let e = batch(&mut c, "INSERT INTO i33p (id, nn) VALUES (3, NULL)").await.unwrap_err();
+    assert_eq!(number(&e), Some(515), "{e}");
+    let t = e.to_string();
+    assert!(t.contains("Cannot insert the value NULL into column 'nn', table '"), "{t}");
+    assert!(t.contains(".dbo.i33p'; column does not allow nulls. INSERT fails."), "{t}");
+    let e = batch(&mut c, "UPDATE i33p SET nn = NULL WHERE id = 1").await.unwrap_err();
+    assert!(e.to_string().contains("column does not allow nulls. UPDATE fails."), "{e}");
+    let e = batch(&mut c, "INSERT INTO i33p (id, nn, s) VALUES (4, 4, 'abcd')").await.unwrap_err();
+    assert_eq!(number(&e), Some(2628), "{e}");
+    assert!(e.to_string().contains("String or binary data would be truncated."), "{e}");
+
+    // A name taken, named as SQL Server names it.
+    let e = batch(&mut c, "CREATE TABLE i33p (id int)").await.unwrap_err();
+    assert_eq!(number(&e), Some(2714), "{e}");
+    assert!(e.to_string().contains("There is already an object named 'i33p' in the database."), "{e}");
+
+    // A DROP of nothing succeeds (its info line is not visible to tiberius).
+    batch(&mut c, "DROP TABLE IF EXISTS no_such_i33").await.unwrap();
+}
+
+/// `1e0` is a float in T-SQL, so `1e0 / 3` divides as floats; and
+/// sys.computed_columns exists (Directus's schema reader LEFT JOINs it).
+#[tokio::test(flavor = "multi_thread")]
+async fn tiberius_exponent_literal_is_float_and_computed_columns_exists() {
+    let s = start();
+    let mut c = connect(&s).await;
+    let r = batch(&mut c, "SELECT 1e0 / 3").await.unwrap();
+    let v = r[0][0].get::<f64, _>(0).expect("a float");
+    assert!((v - 1.0 / 3.0).abs() < 1e-12, "{v}");
+    batch(&mut c, "CREATE TABLE cc_t (id int PRIMARY KEY)").await.unwrap();
+    let r = batch(
+        &mut c,
+        "SELECT c.name, cc.is_computed, cc.definition FROM sys.columns c \
+         LEFT JOIN sys.computed_columns AS cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id \
+         WHERE c.object_id = OBJECT_ID('cc_t')",
+    )
+    .await
+    .unwrap();
+    assert_eq!(r[0].len(), 1);
+
+    // SQL Server's wording for a date that is none and an overflow.
+    let e = batch(&mut c, "SELECT CAST('not a date' AS datetime2)").await.unwrap_err();
+    assert_eq!(number(&e), Some(241), "{e}");
+    assert!(e.to_string().contains("Conversion failed when converting date and/or time from character string."), "{e}");
+    let e = batch(&mut c, "SELECT CAST(3000000000 AS int)").await.unwrap_err();
+    assert_eq!(number(&e), Some(8115), "{e}");
+    assert!(e.to_string().contains("Arithmetic overflow error converting expression to data type int."), "{e}");
+
+    // OBJECT_DEFINITION of a column's default_object_id: its DEFAULT as
+    // SQL Server shows it (Directus reads it per column); NULL without one.
+    batch(&mut c, "CREATE TABLE od_t (id int PRIMARY KEY, n int DEFAULT 0, s nvarchar(10) DEFAULT N'x', m int)").await.unwrap();
+    let r = batch(
+        &mut c,
+        "SELECT c.name, object_definition(c.default_object_id) AS d FROM sys.columns c \
+         WHERE c.object_id = OBJECT_ID('od_t') ORDER BY c.column_id",
+    )
+    .await
+    .unwrap();
+    let got: Vec<(String, Option<String>)> = r[0]
+        .iter()
+        .map(|row| (row.get::<&str, _>(0).unwrap().to_string(), row.get::<&str, _>(1).map(str::to_string)))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("id".to_string(), None),
+            ("n".to_string(), Some("((0))".to_string())),
+            ("s".to_string(), Some("(N'x')".to_string())),
+            ("m".to_string(), None),
+        ]
+    );
+}
+
+/// Text and binary convert as in SQL Server 2022 (rasterizeddb-ed's
+/// probes): nvarchar's bytes are UTF-16LE, binary read as varchar is its
+/// characters, CONVERT styles 1/2 print hex, and HASHBYTES hashes those
+/// bytes. The engine's bytea text form (`\x41`) leaked into all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn tiberius_binary_conversions_and_hashbytes() {
+    let s = start();
+    let mut c = connect(&s).await;
+    let bytes = |r: &[Vec<tiberius::Row>]| r[0][0].get::<&[u8], _>(0).map(<[u8]>::to_vec);
+    let text = |r: &[Vec<tiberius::Row>]| r[0][0].get::<&str, _>(0).map(str::to_string);
+    let hex = |b: Option<Vec<u8>>| b.map(|b| b.iter().map(|x| format!("{x:02X}")).collect::<String>());
+
+    let r = batch(&mut c, "SELECT CAST(N'AB' AS varbinary(10))").await.unwrap();
+    assert_eq!(bytes(&r), Some(vec![0x41, 0x00, 0x42, 0x00]));
+    let r = batch(&mut c, "SELECT CAST('AB' AS varbinary(10))").await.unwrap();
+    assert_eq!(bytes(&r), Some(vec![0x41, 0x42]));
+    let r = batch(&mut c, "SELECT CAST(0x41 AS varchar(5))").await.unwrap();
+    assert_eq!(text(&r).as_deref(), Some("A"));
+    let r = batch(&mut c, "SELECT CONVERT(varchar(20), 0x1E2F, 1)").await.unwrap();
+    assert_eq!(text(&r).as_deref(), Some("0x1E2F"));
+    let r = batch(&mut c, "SELECT CONVERT(varchar(20), 0x1E2F, 2)").await.unwrap();
+    assert_eq!(text(&r).as_deref(), Some("1E2F"));
+    // A round trip through nvarchar's bytes.
+    let r = batch(&mut c, "SELECT CAST(CAST(N'héllo' AS varbinary(40)) AS nvarchar(20))").await.unwrap();
+    assert_eq!(text(&r).as_deref(), Some("héllo"));
+
+    let r = batch(&mut c, "SELECT HASHBYTES('SHA2_256', 'pw')").await.unwrap();
+    assert_eq!(hex(bytes(&r)).as_deref(), Some("30C952FAB122C3F9759F02A6D95C3758B246B4FEE239957B2D4FEE46E26170C4"));
+    let r = batch(&mut c, "SELECT HASHBYTES('SHA2_256', N'pw')").await.unwrap();
+    assert_eq!(hex(bytes(&r)).as_deref(), Some("96936E717BB7C5DECA64C3B19D5A1FDA0A45B95386E37BA86ECFD9F0F7D57A8F"));
+    let r = batch(&mut c, "SELECT HASHBYTES('MD5', N'pw')").await.unwrap();
+    assert_eq!(hex(bytes(&r)).as_deref(), Some("D29E9E1676C2B9D01B1E10ADCE084822"));
+    let r = batch(&mut c, "SELECT HASHBYTES('SHA1', 'pw')").await.unwrap();
+    assert_eq!(hex(bytes(&r)).as_deref(), Some("1A91D62F7CA67399625A4368A6AB5D4A3BAA6073"));
+    // A column: nvarchar's bytes, as .NET schemas declare text.
+    batch(&mut c, "CREATE TABLE hb (id int PRIMARY KEY, pw nvarchar(20)); INSERT INTO hb VALUES (1, N'pw')").await.unwrap();
+    let r = batch(&mut c, "SELECT HASHBYTES('SHA2_256', pw) FROM hb").await.unwrap();
+    assert_eq!(hex(bytes(&r)).as_deref(), Some("96936E717BB7C5DECA64C3B19D5A1FDA0A45B95386E37BA86ECFD9F0F7D57A8F"));
+
+    // Parameters and variables by their declared type: varchar's bytes are
+    // single-byte, nvarchar's UTF-16LE.
+    const VARCHAR_PW: &str = "30C952FAB122C3F9759F02A6D95C3758B246B4FEE239957B2D4FEE46E26170C4";
+    const NVARCHAR_PW: &str = "96936E717BB7C5DECA64C3B19D5A1FDA0A45B95386E37BA86ECFD9F0F7D57A8F";
+    for (sql, want) in [
+        ("EXEC sp_executesql N'SELECT HASHBYTES(''SHA2_256'', @p)', N'@p varchar(10)', @p = 'pw'", VARCHAR_PW),
+        ("EXEC sp_executesql N'SELECT HASHBYTES(''SHA2_256'', @p)', N'@p nvarchar(10)', @p = N'pw'", NVARCHAR_PW),
+        ("DECLARE @v varchar(10) = 'pw'; SELECT HASHBYTES('SHA2_256', @v)", VARCHAR_PW),
+        ("DECLARE @v nvarchar(10) = N'pw'; SELECT HASHBYTES('SHA2_256', @v)", NVARCHAR_PW),
+    ] {
+        let r = batch(&mut c, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let r: Vec<Vec<tiberius::Row>> = r.into_iter().filter(|rows| !rows.is_empty()).collect();
+        assert_eq!(hex(bytes(&r)).as_deref(), Some(want), "{sql}");
+    }
+    let r = c.query("SELECT HASHBYTES('SHA2_256', @P1)", &[&"pw"]).await.unwrap().into_results().await.unwrap();
+    assert_eq!(hex(bytes(&r)).as_deref(), Some(NVARCHAR_PW), "a String parameter is nvarchar");
+
+    // A binary with a length is sent as varbinary(n) (2-byte length, not
+    // PLP), beside a max one; a cast to (n) cuts as SQL Server's does.
+    let r = batch(&mut c, "SELECT CAST(0x1E AS varbinary(max)), CAST(0x1E AS varbinary(8)), 0x1E2F, CAST(0x010203 AS varbinary(2)), HASHBYTES('MD5', 'pw') AS h, CAST(NULL AS varbinary(4)), CAST(0x1E AS binary(4)), CONVERT(binary(2), 0x0102030405)")
+        .await
+        .unwrap();
+    let row = &r[0][0];
+    let cell = |k: usize| row.get::<&[u8], _>(k).map(<[u8]>::to_vec);
+    assert_eq!(cell(0), Some(vec![0x1e]));
+    assert_eq!(cell(1), Some(vec![0x1e]));
+    assert_eq!(cell(2), Some(vec![0x1e, 0x2f]));
+    assert_eq!(cell(3), Some(vec![0x01, 0x02]));
+    assert_eq!(cell(4).map(|b| b.len()), Some(16));
+    assert_eq!(cell(5), None);
+    // binary(n) is fixed: padded with zero bytes, or cut.
+    assert_eq!(cell(6), Some(vec![0x1e, 0, 0, 0]));
+    assert_eq!(cell(7), Some(vec![0x01, 0x02]));
+    assert_eq!(row.columns()[4].name(), "h");
+    assert_eq!(row.columns()[1].name(), "", "an unaliased expression stays unnamed");
+    // ... in the query too, not only as sent (rasterizeddb-ed's SQL Server
+    // 2022 values): its length, a comparison, its hex and its hash.
+    let r = batch(
+        &mut c,
+        "SELECT DATALENGTH(CAST(0x1E AS binary(4))), CASE WHEN CAST(0x1E AS binary(4)) = 0x1E000000 THEN 1 ELSE 0 END, \
+         CONVERT(varchar(20), CAST(0x1E AS binary(4)), 2), DATALENGTH(CAST(0x1E2F3A AS varbinary(2))), DATALENGTH(CAST('ab' AS binary(4)))",
+    )
+    .await
+    .unwrap();
+    let row = &r[0][0];
+    let int = |k: usize| row.get::<i32, _>(k).map(i64::from).or_else(|| row.get::<i64, _>(k));
+    assert_eq!(int(0), Some(4));
+    assert_eq!(int(1), Some(1));
+    assert_eq!(row.get::<&str, _>(2), Some("1E000000"));
+    assert_eq!(int(3), Some(2));
+    assert_eq!(int(4), Some(4));
+    let r = batch(&mut c, "SELECT HASHBYTES('MD5', CAST(0x1E AS binary(4)))").await.unwrap();
+    assert_eq!(hex(bytes(&r)).as_deref(), Some("8A4125781C9514D730499F0DC44B660C"));
+}

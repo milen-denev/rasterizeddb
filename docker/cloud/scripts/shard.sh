@@ -41,7 +41,12 @@ fi
 if [ -n "${S3_BUCKET:-}" ] && [ -f "$S/secrets/s3_secret_key" ]; then
   backup=(--s3-bucket "$S3_BUCKET" --s3-prefix "${S3_PREFIX:-shard$SHARD_ID}" --s3-region "${S3_REGION:-us-east-1}"
     --s3-snapshot-interval-secs "${S3_SNAPSHOT_SECS:-21600}" --s3-wal-flush-secs "${S3_WAL_FLUSH_SECS:-60}"
-    --s3-retain-snapshots "${S3_RETAIN:-14}" --s3-start-offline)
+    --s3-retain-snapshots "${S3_RETAIN:-14}" --s3-start-offline
+    # Restores the newest backup into a scratch copy beside the data
+    # directory every S3_VERIFY_HOURS and verifies every table (0: never). The
+    # portal's "Backups proven" reads its outcome; without it a backup that
+    # could not be restored went unnoticed.
+    --s3-verify-hours "${S3_VERIFY_HOURS:-24}")
   # No endpoint: AWS's regional one. MinIO, RustFS and the like want
   # path-style requests (S3_PATH_STYLE=1).
   [ -z "${S3_ENDPOINT:-}" ] || backup+=(--s3-endpoint "$S3_ENDPOINT")

@@ -4698,6 +4698,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "rasterizeddb_client",
+ "rcgen",
  "tokio",
  "tokio-postgres",
 ]
@@ -5161,7 +5162,7 @@ checksum = "a611d15b50743feb4c76b7d03edcb0e64f399c26961e4efe6975bc398be6aa3d"
 
 [[package]]
 name = "rastcp"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "bincode",
  "bytes",
@@ -5188,7 +5189,7 @@ dependencies = [
 
 [[package]]
 name = "rasterizeddb_client"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -5212,7 +5213,7 @@ dependencies = [
 
 [[package]]
 name = "rasterizeddb_client_derive"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5221,7 +5222,7 @@ dependencies = [
 
 [[package]]
 name = "rasterizeddb_client_enterprise"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "rasterizeddb_client",
  "sha2 0.11.1",
@@ -5256,7 +5257,7 @@ dependencies = [
 
 [[package]]
 name = "rasterizeddb_core"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "ahash",
  "aho-corasick",
@@ -5312,6 +5313,7 @@ dependencies = [
  "ryu",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.11.1",
  "smallvec",
  "snap",
@@ -5332,7 +5334,7 @@ dependencies = [
 
 [[package]]
 name = "rasterizeddb_embedded"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "log",
  "rasterizeddb_client",
@@ -5455,11 +5457,11 @@ dependencies = [
 
 [[package]]
 name = "rasterizeddb_raft"
-version = "1.0.0"
+version = "2.0.0"
 
 [[package]]
 name = "rasterizeddb_router"
-version = "1.0.0"
+version = "2.0.0"
 
 [[package]]
 name = "rasterizeddb_server"

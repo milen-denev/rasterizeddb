@@ -28,7 +28,16 @@ async fn exec(conn: &mut sqlx::PgConnection, sql: &str) -> Result<(), String> {
     conn.execute(AssertSqlSafe(sql.to_string()))
         .await
         .map(|_| ())
-        .map_err(|e| e.to_string())
+        // With the DETAIL, where a foreign key's error names its key.
+        .map_err(|e| {
+            let detail = e
+                .as_database_error()
+                .and_then(|d| d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>())
+                .and_then(|p| p.detail())
+                .map(|d| format!(" DETAIL: {d}"))
+                .unwrap_or_default();
+            format!("{e}{detail}")
+        })
 }
 
 async fn ids(conn: &mut sqlx::PgConnection, sql: &str) -> Vec<i32> {

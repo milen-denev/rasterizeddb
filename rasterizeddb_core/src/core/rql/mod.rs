@@ -66,6 +66,7 @@ pub mod expr;
 pub(crate) mod pg_numeric;
 pub(crate) mod pg_numeric_math;
 pub mod foreign_key;
+pub mod deferred_constraints;
 pub mod join;
 pub mod lock_set;
 pub mod json_map;

@@ -234,6 +234,36 @@ fn intent_file(name: &str) -> bool {
     name.starts_with("__") && name.ends_with(".intent")
 }
 
+/// A message-broker partition's segment file, `broker/t<n>/p<n>/<base, 20
+/// digits>.seg` or `.idx` under a database directory (`core::broker::segment`).
+/// The broker writes them outside the log and removes them on its own: a
+/// partition's first open since a restart deletes its newest `.idx` to
+/// rebuild it, and retention or a topic's removal deletes whole old
+/// segments. One gone while the snapshot copies it is left out: an index is
+/// a hint rebuilt at open, and a segment gone is what the restore would have
+/// after retention. A restart's lazy broker open racing the snapshot taken
+/// at start failed the snapshot ("…/broker/t12/p0/000….idx was listed for
+/// the snapshot and is gone"). The broker's metadata logs (`flog`, `<stem>.
+/// <generation>.log`) are not covered: a compaction that removed the old
+/// generation after the listing could leave the snapshot with neither, and
+/// failing it, to be retried, is the safe answer there.
+fn broker_segment_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".seg").or_else(|| name.strip_suffix(".idx")) else {
+        return false;
+    };
+    if stem.len() != 20 || !stem.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut up = path.ancestors().skip(1).filter_map(|a| a.file_name().and_then(|n| n.to_str()));
+    let numbered = |n: Option<&str>, prefix: char| {
+        n.and_then(|n| n.strip_prefix(prefix)).is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    };
+    numbered(up.next(), 'p') && numbered(up.next(), 't') && up.next() == Some("broker")
+}
+
 /// How long after a `Replaced` fence the snapshot it calls for starts.
 pub static FENCE_SNAPSHOT_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
 
@@ -3293,8 +3323,25 @@ impl BackupService {
             let service = self.clone();
             let interval = Duration::from_secs(service.config.verify_interval_secs);
             tokio::spawn(async move {
+                // The last outcome survives a restart in `/metrics`, and the
+                // first check is measured from the last one (`first_delay`).
+                // Sleeping a whole interval from every start, a shard
+                // restarted more often than the interval never ran a check,
+                // and reported "never verified" as a failed one.
+                {
+                    let manifest = service.manifest.lock().await;
+                    if manifest.last_verify_at > 0 {
+                        VERIFY_LAST_AT.store(manifest.last_verify_at, Ordering::Relaxed);
+                        VERIFY_LAST_OK.store(manifest.last_verify_ok, Ordering::Relaxed);
+                    }
+                }
+                let mut delay = match service.last_verify_at().await {
+                    Some(last) => first_delay(interval, last),
+                    None => interval,
+                };
                 loop {
-                    tokio::time::sleep(interval).await;
+                    tokio::time::sleep(delay).await;
+                    delay = interval;
                     if service.shutting_down.load(Ordering::Acquire) {
                         return;
                     }
@@ -3603,6 +3650,14 @@ impl DroppedDuringCopy {
             );
             return Ok(());
         }
+        if broker_segment_file(path) {
+            info!(
+                "{} was removed by the broker while the snapshot copied it; left out, as an \
+                 index is rebuilt at open and an old segment is what retention removes",
+                path.display()
+            );
+            return Ok(());
+        }
         Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
@@ -3779,7 +3834,30 @@ impl BackupService {
             Ok(_) => VERIFY_PASSED.fetch_add(1, Ordering::Relaxed),
             Err(_) => VERIFY_FAILED.fetch_add(1, Ordering::Relaxed),
         };
+        // Recorded for the schedule and for `/metrics` after a restart (see
+        // `Manifest::last_verify_at`). Best-effort, as a rollover's stamp is:
+        // the check itself is done, and a stamp that did not land costs one
+        // check sooner than asked for.
+        {
+            let mut manifest = self.manifest.lock().await;
+            manifest.last_verify_at = now;
+            manifest.last_verify_ok = outcome.is_ok();
+        }
+        if let Err(e) = self.publish_manifest().await {
+            warn!("Backup verification finished but its outcome could not be recorded: {e}");
+        }
         outcome
+    }
+
+    /// When the scheduled check last ran, as the manifest records it: the
+    /// last `VERIFY BACKUP`, or for a catalogue that has none, the newest
+    /// snapshot (a check before any would only fail), or `None`.
+    async fn last_verify_at(&self) -> Option<u64> {
+        let manifest = self.manifest.lock().await;
+        match manifest.last_verify_at {
+            0 => manifest.snapshots_newest_first().first().map(|s| s.finished_at),
+            recorded => Some(recorded),
+        }
     }
 
     async fn verify_inner(
@@ -4182,6 +4260,34 @@ mod bundle_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A broker partition's `.idx` or `.seg` removed while the snapshot
+    /// copied it is left out (a partition's first open after a restart
+    /// deletes its newest `.idx`, which failed a production snapshot); the
+    /// broker's metadata logs, table files and look-alikes outside a
+    /// `broker/t<n>/p<n>` directory still fail it, as does any error other
+    /// than a missing file.
+    /// Mutation: `leave_out` without the broker branch (the first two fail).
+    #[test]
+    fn a_broker_segment_file_removed_during_the_copy_is_left_out() {
+        let copy = DroppedDuringCopy::new(&[], &HashMap::new());
+        let gone = || io::Error::from(io::ErrorKind::NotFound);
+        let partition = Path::new("/data/db1/broker/t12/p0");
+        assert!(copy.leave_out(&partition.join("00000000000000000000.idx"), gone()).is_ok());
+        assert!(copy.leave_out(&partition.join("00000000000000004096.seg"), gone()).is_ok());
+        for path in [
+            "/data/db1/broker/meta.3.log",
+            "/data/db1/broker/t12/p0/sub-x.1.log",
+            "/data/db1/t12/p0/00000000000000000000.idx",
+            "/data/db1/broker/t12/00000000000000000000.idx",
+            "/data/db1/broker/t12/p0/0000000000000000000.idx",
+            "/data/db1/users.db",
+        ] {
+            assert!(copy.leave_out(Path::new(path), gone()).is_err(), "{path} was excused");
+        }
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(copy.leave_out(&partition.join("00000000000000000000.idx"), denied).is_err());
+    }
 
     /// Persistent indexes §10 (B14): no snapshot carries an index-store
     /// file, so a restore never pairs a copied `CLEAN` with rows changed

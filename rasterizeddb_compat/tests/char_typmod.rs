@@ -940,7 +940,11 @@ async fn an_upsert_keyed_by_typed_text_updates_the_row() {
     match c.execute(&statement, &[&"zz "]).await {
         Ok(n) => wrong.push(format!("a key no parent holds was written ({n} rows)")),
         Err(e) => {
-            let message = e.as_db_error().map(|d| d.message().to_string()).unwrap_or_else(|| e.to_string());
+            // The key is in DETAIL, as PostgreSQL sends it.
+            let message = e
+                .as_db_error()
+                .map(|d| format!("{} DETAIL: {}", d.message(), d.detail().unwrap_or("")))
+                .unwrap_or_else(|| e.to_string());
             if !message.contains("(zz )") || message.contains("::") {
                 wrong.push(format!("23503 shows the key as written: {message}"));
             }

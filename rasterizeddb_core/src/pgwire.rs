@@ -8585,7 +8585,13 @@ where
                                 }
                             }
                             if ddl.is_some() && !read_only {
-                                match deferred_drops(database, root, stmt) {
+                                // A temporary table under its real name
+                                // (`temp_tables::rewrite`): checked as the
+                                // session's name, it was 42P01, so no block
+                                // could drop one (MySQL's multi-table DELETE
+                                // keeps its keys in one).
+                                let temp_named = temp_tables::rewrite(&state.temp_tables, stmt);
+                                match deferred_drops(database, root, temp_named.as_deref().unwrap_or(stmt)) {
                                     Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
                                     Some(Ok(drops)) => {
                                         if let Err(e) = database.block_drop_defer(root, drops).await {
@@ -8602,7 +8608,13 @@ where
                                 // drop then takes, so a ROLLBACK can still
                                 // bring it back (`block_ddl::set_aside`).
                                 if let Some(name) = created_over_pending_drop(database, root, stmt) {
-                                    if let Err(e) = crate::core::database::block_ddl::set_aside(database, root, &name).await {
+                                    // Boxed: `set_aside` renames a table,
+                                    // and its future (12 KB) held inline
+                                    // made every statement's 13 KB, in a
+                                    // block or not, which is copied whole
+                                    // each time a layer above wraps it:
+                                    // about 40 KB of copying a statement.
+                                    if let Err(e) = Box::pin(crate::core::database::block_ddl::set_aside(database, root, &name)).await {
                                         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                                     }
                                 }
@@ -10832,10 +10844,14 @@ where
         return fail_statement(state, stream, code, &message).await;
     }
     if let Some(parsed) = crate::core::rql::user_types::parse_type_statement(stmt) {
-        return type_statements::handle_type_statement(database, state, stream, parsed).await;
+        // Boxed, as each rare statement's handler below and in
+        // `execute_single_statement_inner` is: held inline, the largest of
+        // them (14 to 24 KB) set the size of every text statement's future,
+        // which is allocated and copied whole several times a statement.
+        return Box::pin(type_statements::handle_type_statement(database, state, stream, parsed)).await;
     }
     if let Some(parsed) = crate::core::rql::domains::parse_domain_statement(stmt) {
-        return type_statements::handle_domain_statement(database, state, stream, parsed).await;
+        return Box::pin(type_statements::handle_domain_statement(database, state, stream, parsed)).await;
     }
     if let Some(parsed) = crate::core::rql::functions::parse_routine_statement(stmt) {
         return routine_statements::handle_routine_statement(database, state, stream, parsed).await;
@@ -11755,13 +11771,13 @@ where
     // `SELECT rdb_index_check('t')` (docs/persistent-indexes.md §4 Audit;
     // B18): the audit's check on demand, answered above the engine.
     if let Some(name) = parse_index_check(stmt) {
-        return run_index_check(database, state, stream, name, omit_description).await;
+        return Box::pin(run_index_check(database, state, stream, name, omit_description)).await;
     }
 
     // `SELECT rdb_verify_table('t')` / `SELECT rdb_verify_database()`
     // (core/verify.rs): every value read back, indexes and filter checked.
     if let Some(target) = parse_verify(stmt) {
-        return run_verify(database, state, stream, target, omit_description).await;
+        return Box::pin(run_verify(database, state, stream, target, omit_description)).await;
     }
 
     if handle_builtin_query(state, stream, stmt, omit_description).await? {
@@ -11831,7 +11847,7 @@ where
     // is handed one database and cannot see the catalogue.
     #[cfg(feature = "pg_import")]
     if crate::core::migrate::sql::is_import_statement(stmt) {
-        return handle_import_statement(state, stream, stmt, omit_description).await;
+        return Box::pin(handle_import_statement(state, stream, stmt, omit_description)).await;
     }
 
     // `CREATE`/`DROP DATABASE` act on the catalogue rather than on the database
@@ -11870,7 +11886,7 @@ where
         match parsed {
             Err(e) => fail_statement(state, stream, "42601", &e).await?,
             Ok(statement) => {
-                handle_database_statement(state, stream, statement, omit_description).await?
+                Box::pin(handle_database_statement(state, stream, statement, omit_description)).await?
             }
         }
         return Ok(());
@@ -14158,6 +14174,32 @@ fn savepoint_name(rest: &str) -> Option<String> {
     }
 }
 
+/// The arguments of `SET CONSTRAINTS` (lower-cased): `None` for `ALL`, or
+/// the constraint names (unquoted, schema dropped), and whether `DEFERRED`.
+fn set_constraints_args(rest: &str) -> Option<(Option<Vec<String>>, bool)> {
+    let rest = rest.trim().trim_end_matches(';').trim();
+    let (list, mode) = rest.rsplit_once(char::is_whitespace)?;
+    let deferred = match mode {
+        "deferred" => true,
+        "immediate" => false,
+        _ => return None,
+    };
+    let list = list.trim();
+    if list == "all" {
+        return Some((None, deferred));
+    }
+    let mut names = Vec::new();
+    for name in list.split(',') {
+        let name = name.trim();
+        let last = name.rsplit('.').next().unwrap_or(name).trim().trim_matches('"');
+        if last.is_empty() {
+            return None;
+        }
+        names.push(last.to_string());
+    }
+    Some((Some(names), deferred))
+}
+
 /// Answers `BEGIN` / `COMMIT` / `ROLLBACK` against the transaction manager.
 ///
 /// These used to be accepted and ignored, which is the most dangerous thing a
@@ -14173,6 +14215,7 @@ fn open_block(
 ) {
     let id = database.transactions.begin();
     fix_snapshot(database, id, level);
+    crate::core::rql::deferred_constraints::begin_block(database, id);
     state.transaction = Some(SessionTransaction {
         id,
         notifies: Vec::new(),
@@ -14313,6 +14356,26 @@ async fn commit_block_inner(
             "could not serialize access: a transaction committed on another node wrote the same rows; retry".to_string(),
         ));
     }
+    // Foreign keys deferred to COMMIT (`deferred_constraints`), checked
+    // against the block's final rows; a violation rolls it back.
+    let deferred = crate::core::rql::deferred_constraints::take_pending(database, t.id);
+    if !deferred.is_empty() {
+        if let Err(message) = crate::core::rql::deferred_constraints::validate_all(database, t.id, &deferred).await {
+            database.block_ddl_abort(t.id).await;
+            let wrote = database.transactions.wrote_family(t.id);
+            database.abort_transaction(t.id);
+            if wrote {
+                flush_outcomes(database);
+            }
+            t.owner.release();
+            let code = match sqlstate_for(&message) {
+                "XX000" => "23503",
+                code => code,
+            };
+            return Err((code, message));
+        }
+    }
+    crate::core::rql::deferred_constraints::end_block(database, t.id);
     // A serializable block that is the pivot of a dangerous structure
     // (`mvcc::ssi`): it rolls back instead. Passing marks it as committing,
     // and a failure further down ends in `abort_transaction`, which forgets
@@ -15122,6 +15185,55 @@ where
             }
         }
         send_command_complete(stream, "SET").await?;
+        return Ok(true);
+    }
+
+    // `SET CONSTRAINTS {ALL | name, ...} {DEFERRED | IMMEDIATE}`: when the
+    // open block checks its deferrable foreign keys (`deferred_constraints`).
+    // IMMEDIATE checks what was put off for those keys now, as PostgreSQL does.
+    if let Some(rest) = strip_keyword(&lower, "set constraints") {
+        let Some((names, deferred)) = set_constraints_args(rest) else {
+            send_error_response(stream, "42601", "syntax error in SET CONSTRAINTS").await?;
+            return Ok(true);
+        };
+        if block_aborted {
+            send_error_response(
+                stream,
+                "25P02",
+                "current transaction is aborted, commands ignored until end of transaction block",
+            )
+            .await?;
+            return Ok(true);
+        }
+        let in_block = state.transaction.as_ref().map(|t| t.id);
+        if in_block.is_none() {
+            send_notice(stream, "25P01", "SET CONSTRAINTS can only be used in transaction blocks").await?;
+        }
+        // Each name checked first, in a block or not (PostgreSQL's order):
+        // one that is not a deferrable key fails the statement.
+        if let Some(names) = names.as_deref()
+            && let Err((code, message)) = crate::core::rql::deferred_constraints::check_named(database, names)
+        {
+            fail_statement(state, stream, code, &message).await?;
+            return Ok(true);
+        }
+        let Some(tx) = in_block else {
+            send_command_complete(stream, "SET CONSTRAINTS").await?;
+            return Ok(true);
+        };
+        let now = crate::core::rql::deferred_constraints::set_constraints(database, tx, names.as_deref(), deferred)
+            .unwrap_or_default();
+        if !now.is_empty() {
+            if let Err(message) = crate::core::rql::deferred_constraints::validate_all(database, tx, &now).await {
+                let code = match sqlstate_for(&message) {
+                    "XX000" => "23503",
+                    code => code,
+                };
+                fail_statement(state, stream, code, &message).await?;
+                return Ok(true);
+            }
+        }
+        send_command_complete(stream, "SET CONSTRAINTS").await?;
         return Ok(true);
     }
 
@@ -17611,13 +17723,19 @@ where
             tokio::task::yield_now().await;
         }
 
-        frame.clear();
+        // Rows gather in `frame` and go to the stream a batch at a time:
+        // one write a row was a `write_all` future and a pass through every
+        // layer of the stream for each, for bytes that only move to the
+        // stream's own buffer.
+        if frame.len() >= ROW_BATCH_BYTES {
+            stream.write_all(&frame).await?;
+            frame.clear();
+        }
         let span = span.map_err(invalid)?;
         // All fixed-width numbers in binary, no NULL: one permute or one
         // MOVBE a value instead of a dispatch a cell. See `fixed_rows`.
         if let Some(shape) = fixed_shape.as_ref() {
             if shape.encode(span, &mut frame) {
-                stream.write_all(&frame).await?;
                 continue;
             }
         }
@@ -17646,12 +17764,18 @@ where
         let count: i16 = columns.try_into().unwrap_or(i16::MAX);
         frame[count_at..count_at + 2].copy_from_slice(&count.to_be_bytes());
         wire_out::finish_message(&mut frame, start)?;
+    }
+    if !frame.is_empty() {
         stream.write_all(&frame).await?;
     }
 
     send_command_complete(stream, command_tag).await?;
     Ok(())
 }
+
+/// How many bytes of DataRows [`send_serialized_query_result`] gathers
+/// before it writes them to the stream.
+const ROW_BATCH_BYTES: usize = 16 * 1024;
 
 #[cfg(test)]
 mod serialized_result_tests {
@@ -19016,6 +19140,48 @@ fn quoted_constraint(message: &str) -> Option<&str> {
     Some(&message[at..at + end]).filter(|n| !n.is_empty())
 }
 
+/// A foreign key violation's message split as PostgreSQL sends it.
+struct ForeignKeyFields<'m> {
+    /// The message without the key.
+    message: &'m str,
+    /// `Key (cols)=(vals) is …`, ended by a full stop.
+    detail: Option<String>,
+    /// The referencing table (PostgreSQL's TABLE NAME for both wordings).
+    table: String,
+}
+
+/// The engine's two wordings: `insert or update on table "c" violates foreign
+/// key constraint "f": key (a)=(1) is not present in table "p"`, and `update
+/// or delete on table "p" violates foreign key constraint "f" on table "c"`
+/// with an optional `: key (a)=(1) is still referenced from table "c"`.
+/// `None` for any other text.
+fn foreign_key_fields(message: &str) -> Option<ForeignKeyFields<'_>> {
+    let quoted_after = |text: &str, lead: &str| -> Option<String> {
+        let rest = text.strip_prefix(lead)?;
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    };
+    let (head, detail) = match message.find(": key (") {
+        Some(at) => {
+            let key = &message[at + ": key ".len()..];
+            (&message[..at], Some(format!("Key {key}.")))
+        }
+        None => (message, None),
+    };
+    let table = if head.starts_with("insert or update on table \"") {
+        quoted_after(head, "insert or update on table \"")?
+    } else if head.starts_with("update or delete on table \"") && head.contains("\" violates foreign key constraint \"") {
+        let at = head.rfind(" on table \"")?;
+        quoted_after(&head[at..], " on table \"")?
+    } else {
+        return None;
+    };
+    if !head.contains(" violates foreign key constraint \"") {
+        return None;
+    }
+    Some(ForeignKeyFields { message: head, detail, table })
+}
+
 async fn send_error_response<S>(stream: &mut S, sqlstate: &str, message: &str) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -19047,9 +19213,26 @@ where
     payload.extend_from_slice(sqlstate.as_bytes());
     payload.push(0);
 
+    // A foreign key's violation as PostgreSQL lays it out: the key in DETAIL
+    // (`Key (a)=(20) is not present in table "p".`), and the referencing
+    // table and its schema as fields of their own, which ORMs read.
+    let fk = (sqlstate == "23503").then(|| foreign_key_fields(message)).flatten();
     payload.push(b'M');
-    payload.extend_from_slice(message.as_bytes());
+    payload.extend_from_slice(fk.as_ref().map_or(message, |f| f.message).as_bytes());
     payload.push(0);
+    if let Some(f) = &fk {
+        if let Some(detail) = &f.detail {
+            payload.push(b'D');
+            payload.extend_from_slice(detail.as_bytes());
+            payload.push(0);
+        }
+        payload.push(b's');
+        payload.extend_from_slice(b"public");
+        payload.push(0);
+        payload.push(b't');
+        payload.extend_from_slice(f.table.as_bytes());
+        payload.push(0);
+    }
 
     if let Some(position) = position {
         payload.push(b'P');
@@ -21262,5 +21445,29 @@ mod mission_critical_parse_tests {
         assert!(matches!(parse_verify("SELECT rdb_verify_table(t)"), Some(Err(_))));
         assert_eq!(parse_verify("SELECT rdb_verify_databases()"), None);
         assert_eq!(parse_verify("SELECT 1"), None);
+    }
+}
+
+#[cfg(test)]
+mod foreign_key_field_tests {
+    use super::foreign_key_fields;
+
+    #[test]
+    fn a_foreign_key_violation_is_split_as_postgresql_sends_it() {
+        let f = foreign_key_fields(r#"insert or update on table "c" violates foreign key constraint "c_a_fk": key (a)=(20) is not present in table "p""#).unwrap();
+        assert_eq!(f.message, r#"insert or update on table "c" violates foreign key constraint "c_a_fk""#);
+        assert_eq!(f.detail.as_deref(), Some(r#"Key (a)=(20) is not present in table "p"."#));
+        assert_eq!(f.table, "c");
+
+        let f = foreign_key_fields(r#"update or delete on table "p" violates foreign key constraint "cd_a" on table "cd": key (a)=(10) is still referenced from table "cd""#).unwrap();
+        assert_eq!(f.message, r#"update or delete on table "p" violates foreign key constraint "cd_a" on table "cd""#);
+        assert_eq!(f.detail.as_deref(), Some(r#"Key (a)=(10) is still referenced from table "cd"."#));
+        assert_eq!(f.table, "cd");
+
+        let f = foreign_key_fields(r#"update or delete on table "p" violates foreign key constraint "f" on table "c""#).unwrap();
+        assert_eq!(f.detail, None);
+        assert_eq!(f.table, "c");
+
+        assert!(foreign_key_fields("duplicate key value violates unique constraint \"k\"").is_none());
     }
 }

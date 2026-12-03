@@ -16,7 +16,14 @@ async fn server() -> (TestServer, sqlx::PgPool) {
 async fn run(pool: &sqlx::PgPool, sql: &str) -> Result<(), (String, String)> {
     sqlx::raw_sql(AssertSqlSafe(sql.to_string())).execute(pool).await.map(|_| ()).map_err(|e| {
         let code = e.as_database_error().and_then(|d| d.code()).map(|c| c.to_string()).unwrap_or_default();
-        (code, e.to_string())
+        // The key a foreign key names is in DETAIL, as PostgreSQL sends it.
+        let detail = e
+            .as_database_error()
+            .and_then(|d| d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>())
+            .and_then(|p| p.detail())
+            .map(|d| format!(" DETAIL: {d}"))
+            .unwrap_or_default();
+        (code, format!("{e}{detail}"))
     })
 }
 
