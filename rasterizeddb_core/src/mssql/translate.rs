@@ -199,7 +199,7 @@ pub(crate) struct Forward {
     /// Result columns that are a binary of a known length (`CAST(x AS
     /// varbinary(8))`, HASHBYTES' 8000): their names and lengths, sent as
     /// `varbinary(n)` rather than max (`tds::ColType::VarBinary`).
-    pub(crate) binary_lengths: Vec<(String, u16)>,
+    pub(crate) binary_lengths: Vec<(String, super::tds::ColType)>,
     /// This front end's own statements on its catalogue (`NAMES_TABLE`:
     /// the declared names a DDL records), run after `statements` succeed
     /// and announced to the session as the front end's
@@ -736,7 +736,7 @@ pub(crate) struct Cx<'a> {
     tick_outputs: Vec<(String, &'static str)>,
     /// Output columns that are a binary of a known length
     /// ([`Forward::binary_lengths`]).
-    binary_outputs: Vec<(String, u16)>,
+    binary_outputs: Vec<(String, super::tds::ColType)>,
     /// The one table an INFORMATION_SCHEMA view is read for (`WHERE
     /// TABLE_NAME = @t`, ANDed): only its rows are built.
     catalog_table: Option<String>,
@@ -5370,36 +5370,44 @@ fn fold_catalog_names(tokens: Vec<Token>) -> Vec<Token> {
 /// sends as none (`conn::exchange`).
 const BLANK_NAME: &str = "?column?";
 
-/// The length of the binary a select item is, when SQL Server declares one:
-/// `CAST(x AS varbinary(n))` / `binary(n)` and `CONVERT(varbinary(n), x)`
-/// (30 with no length, as SQL Server's CAST), HASHBYTES (varbinary(8000)),
-/// a `0x…` literal (its bytes). `None` for max and anything else.
-fn binary_length(expr: &[Token]) -> Option<u16> {
+/// The type of the binary a select item is, when SQL Server declares a
+/// length: `CAST(x AS varbinary(n))` and `CONVERT(varbinary(n), x)` (30 with
+/// no length, as SQL Server's CAST), `binary(n)` (fixed: padded with zero
+/// bytes), HASHBYTES (varbinary(8000)), a `0x…` literal (its bytes). `None`
+/// for max and anything else.
+fn binary_length(expr: &[Token]) -> Option<super::tds::ColType> {
+    use super::tds::ColType;
     let whole_call = |name: &str| {
         expr.len() > 2 && expr[0].is_word(name) && expr[1].is_op("(") && matching_paren(expr, 1) == Some(expr.len() - 1)
     };
-    // `varbinary`, `varbinary(n)`, `varbinary(max)` at `at`, within `end`.
-    let declared = |at: usize, end: usize| -> Option<u16> {
+    // `varbinary`, `varbinary(n)`, `varbinary(max)`, `binary(n)` at `at`,
+    // within `end`.
+    let declared = |at: usize, end: usize| -> Option<ColType> {
         let t = expr.get(at)?;
-        if !(t.is_word("VARBINARY") || t.is_word("BINARY")) {
+        let fixed = t.is_word("BINARY");
+        if !(fixed || t.is_word("VARBINARY")) {
             return None;
         }
-        if at + 1 >= end || !expr[at + 1].is_op("(") {
-            return Some(30);
-        }
-        match &expr.get(at + 2)?.tok {
-            Tok::Num(n) => n.parse::<u16>().ok().filter(|n| (1..=8000).contains(n)),
-            _ => None,
-        }
+        let n = if at + 1 >= end || !expr[at + 1].is_op("(") {
+            // `binary` alone is binary(1) in a declaration, binary(30) in a
+            // CAST; both as SQL Server's CAST.
+            30
+        } else {
+            match &expr.get(at + 2)?.tok {
+                Tok::Num(n) => n.parse::<u16>().ok().filter(|n| (1..=8000).contains(n))?,
+                _ => return None,
+            }
+        };
+        Some(if fixed { ColType::Binary(n) } else { ColType::VarBinary(n) })
     };
     if let [t] = expr {
         return match &t.tok {
-            Tok::Hex(b) if !b.is_empty() && b.len() <= 8000 => Some(b.len() as u16),
+            Tok::Hex(b) if !b.is_empty() && b.len() <= 8000 => Some(ColType::VarBinary(b.len() as u16)),
             _ => None,
         };
     }
     if whole_call("HASHBYTES") {
-        return Some(8000);
+        return Some(ColType::VarBinary(8000));
     }
     let end = expr.len() - 1;
     if whole_call("CONVERT") {

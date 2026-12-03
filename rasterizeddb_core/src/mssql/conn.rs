@@ -395,7 +395,7 @@ struct Session {
     /// digit (`Forward::ticks`): sent as their SQL Server time type.
     ticks: Vec<(String, &'static str)>,
     /// Its binary columns of a known length (`Forward::binary_lengths`).
-    binary_lengths: Vec<(String, u16)>,
+    binary_lengths: Vec<(String, tds::ColType)>,
     /// The statement being forwarded's verb (`INSERT`, `UPDATE`, …), as a
     /// constraint violation's message names it ([`Session::engine_error`]).
     verb: &'static str,
@@ -1617,7 +1617,7 @@ impl Session {
                                 Some("time") => Some(tds::ColType::Time),
                                 Some(_) => Some(tds::ColType::DateTime2),
                                 None if f.type_oid == 17 => match self.binary_lengths.iter().find(|(n, _)| *n == f.name) {
-                                    Some((_, n)) => Some(tds::ColType::VarBinary(*n)),
+                                    Some((_, ty)) => Some(ty.clone()),
                                     None => tds::column_type(f.type_oid, f.type_modifier),
                                 },
                                 None => tds::column_type(f.type_oid, f.type_modifier),

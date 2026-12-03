@@ -4454,7 +4454,7 @@ async fn tiberius_binary_conversions_and_hashbytes() {
 
     // A binary with a length is sent as varbinary(n) (2-byte length, not
     // PLP), beside a max one; a cast to (n) cuts as SQL Server's does.
-    let r = batch(&mut c, "SELECT CAST(0x1E AS varbinary(max)), CAST(0x1E AS varbinary(8)), 0x1E2F, CAST(0x010203 AS varbinary(2)), HASHBYTES('MD5', 'pw') AS h, CAST(NULL AS varbinary(4))")
+    let r = batch(&mut c, "SELECT CAST(0x1E AS varbinary(max)), CAST(0x1E AS varbinary(8)), 0x1E2F, CAST(0x010203 AS varbinary(2)), HASHBYTES('MD5', 'pw') AS h, CAST(NULL AS varbinary(4)), CAST(0x1E AS binary(4)), CONVERT(binary(2), 0x0102030405)")
         .await
         .unwrap();
     let row = &r[0][0];
@@ -4465,6 +4465,9 @@ async fn tiberius_binary_conversions_and_hashbytes() {
     assert_eq!(cell(3), Some(vec![0x01, 0x02]));
     assert_eq!(cell(4).map(|b| b.len()), Some(16));
     assert_eq!(cell(5), None);
+    // binary(n) is fixed: padded with zero bytes, or cut.
+    assert_eq!(cell(6), Some(vec![0x1e, 0, 0, 0]));
+    assert_eq!(cell(7), Some(vec![0x01, 0x02]));
     assert_eq!(row.columns()[4].name(), "h");
     assert_eq!(row.columns()[1].name(), "", "an unaliased expression stays unnamed");
 }
