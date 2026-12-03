@@ -4352,6 +4352,44 @@ async fn tiberius_batch_ends_as_sql_server_ends_it() {
     assert_eq!(ids(&mut c).await, [1, 5, 8, 9, 10, 12, 13, 14, 16, 17, 18, 40]);
 }
 
+/// A statement's constraint errors read as SQL Server 2022's
+/// (rasterizeddb-ed's i33b against it): the duplicate value of a one-column
+/// key, a CHECK's constraint/table/column, a NULL's column and table; and a
+/// `DROP TABLE IF EXISTS` of nothing sends no info line.
+#[tokio::test(flavor = "multi_thread")]
+async fn tiberius_constraint_error_texts() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE i33p (id int PRIMARY KEY, nn int NOT NULL, s varchar(3), ck int, CONSTRAINT ck_pos CHECK (ck > 0))",
+    )
+    .await
+    .unwrap();
+    batch(&mut c, "INSERT INTO i33p (id, nn) VALUES (1, 1)").await.unwrap();
+    let e = batch(&mut c, "INSERT INTO i33p (id, nn) VALUES (1, 2)").await.unwrap_err();
+    assert_eq!(number(&e), Some(2627), "{e}");
+    assert!(e.to_string().contains("The duplicate key value is (1)."), "{e}");
+    let e = batch(&mut c, "INSERT INTO i33p (id, nn, ck) VALUES (2, 2, -1)").await.unwrap_err();
+    assert_eq!(number(&e), Some(547), "{e}");
+    let t = e.to_string();
+    assert!(t.contains("The INSERT statement conflicted with the CHECK constraint \"ck_pos\"."), "{t}");
+    assert!(t.contains("table \"dbo.i33p\", column 'ck'."), "{t}");
+    let e = batch(&mut c, "INSERT INTO i33p (id, nn) VALUES (3, NULL)").await.unwrap_err();
+    assert_eq!(number(&e), Some(515), "{e}");
+    let t = e.to_string();
+    assert!(t.contains("Cannot insert the value NULL into column 'nn', table '"), "{t}");
+    assert!(t.contains(".dbo.i33p'; column does not allow nulls. INSERT fails."), "{t}");
+    let e = batch(&mut c, "UPDATE i33p SET nn = NULL WHERE id = 1").await.unwrap_err();
+    assert!(e.to_string().contains("column does not allow nulls. UPDATE fails."), "{e}");
+    let e = batch(&mut c, "INSERT INTO i33p (id, nn, s) VALUES (4, 4, 'abcd')").await.unwrap_err();
+    assert_eq!(number(&e), Some(2628), "{e}");
+    assert!(e.to_string().contains("String or binary data would be truncated."), "{e}");
+
+    // A DROP of nothing succeeds (its info line is not visible to tiberius).
+    batch(&mut c, "DROP TABLE IF EXISTS no_such_i33").await.unwrap();
+}
+
 /// `1e0` is a float in T-SQL, so `1e0 / 3` divides as floats; and
 /// sys.computed_columns exists (Directus's schema reader LEFT JOINs it).
 #[tokio::test(flavor = "multi_thread")]

@@ -3717,12 +3717,20 @@ impl<S: StorageIO> Table<S> {
                         ),
                     ));
                 }
+                // The value, as a table-level key's message names it (the
+                // TDS front end shows it: `The duplicate key value is (1).`).
+                let rendered = crate::core::rql::subquery::stored_value_literal(field, value)
+                    .unwrap_or_else(|| format!("{:02x?}", value));
+                let updated = exclude_id.map(|id| format!("; the row being updated is {}", id)).unwrap_or_default();
                 violations.push(
                     vec![field.name.clone()],
                     format!(
-                        "duplicate key value violates unique constraint \"{}\" (row {} already holds it)",
+                        "duplicate key value violates unique constraint \"{}\" (row {} already holds it): {} = {}{}",
                         self.column_constraint_name(&field.name),
-                        existing
+                        existing,
+                        field.name,
+                        rendered,
+                        updated
                     ),
                 );
                 continue;
