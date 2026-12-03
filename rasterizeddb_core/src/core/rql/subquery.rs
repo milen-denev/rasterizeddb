@@ -1367,7 +1367,7 @@ pub fn multi_exists_predicate(
         let mut terms: Vec<String> = Vec::with_capacity(row.columns.len());
         for (at, (outer, column)) in spec.outer_refs.iter().zip(row.columns.iter()).enumerate() {
             let exact = exact_text.get(at).copied().unwrap_or(true);
-            let literal = subquery_literal(&column.column_type, column.data.into_slice(), exact)
+            let literal = compared_subquery_literal(&column.column_type, column.data.into_slice(), exact)
                 .ok_or_else(|| {
                     format!(
                         "the EXISTS subquery returned a {} value that cannot be compared",
@@ -1982,6 +1982,25 @@ pub fn subquery_literal(db_type: &DbType, bytes: &[u8], exact_text: bool) -> Opt
     })
 }
 
+/// [`subquery_literal`] for a value a column is compared with (`IN`, a
+/// quantified comparison, `EXISTS`): a timestamp off midnight keeps its type,
+/// as a folded constant does (`executor::fold_constants_in_predicate`), so a
+/// `date` column is compared with it as a timestamp. Bare, `d IN (SELECT ts
+/// …)` read it as a date and matched the whole day. A scalar subquery's value
+/// is not written so: it also stands in select lists, typed by other means.
+pub fn compared_subquery_literal(db_type: &DbType, bytes: &[u8], exact_text: bool) -> Option<String> {
+    let literal = subquery_literal(db_type, bytes, exact_text)?;
+    Some(
+        if matches!(db_type, DbType::TIMESTAMP | DbType::DATETIME)
+            && <[u8; 8]>::try_from(bytes).is_ok_and(|b| i64::from_le_bytes(b).rem_euclid(86_400_000_000) != 0)
+        {
+            format!("{literal}::{}", if *db_type == DbType::TIMESTAMP { "timestamp" } else { "timestamptz" })
+        } else {
+            literal
+        },
+    )
+}
+
 /// A value list from [`rows_to_value_list`] with the NULL it left out put
 /// back: `()` is `(NULL)`, `(1, 2)` is `(1, 2, NULL)`.
 pub fn list_with_null(list: &str) -> String {
@@ -2047,7 +2066,7 @@ pub fn quantified_predicate(
         if !seen.insert((db_type.to_byte(), key)) {
             continue;
         }
-        let literal = subquery_literal(&db_type, bytes, exact_text)
+        let literal = compared_subquery_literal(&db_type, bytes, exact_text)
             .ok_or_else(|| format!("subquery returned a {} value that cannot be compared", db_type))?;
         values.push((Value::Data { bytes: bytes.to_vec(), db_type }, literal));
     }
@@ -2213,7 +2232,7 @@ pub fn rows_to_row_list(rows: &[Row], arity: usize, document: &[bool], exact_tex
             } else {
                 column.column_type.clone()
             };
-            let literal = subquery_literal(&db_type, bytes, exact_text.get(at).copied().unwrap_or(true))
+            let literal = compared_subquery_literal(&db_type, bytes, exact_text.get(at).copied().unwrap_or(true))
                 .ok_or_else(|| format!("subquery returned a {db_type} value that cannot be compared"))?;
             key.push(1);
             key.extend_from_slice(&(literal.len() as u32).to_le_bytes());
@@ -2290,7 +2309,7 @@ pub fn rows_to_value_list_as(
         if !seen.insert((db_type.to_byte(), key)) {
             continue;
         }
-        let literal = subquery_literal(&db_type, bytes, exact_text).ok_or_else(|| {
+        let literal = compared_subquery_literal(&db_type, bytes, exact_text).ok_or_else(|| {
             format!(
                 "subquery returned a {} value that cannot be compared",
                 db_type

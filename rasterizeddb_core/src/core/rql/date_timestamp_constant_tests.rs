@@ -76,6 +76,27 @@ async fn a_date_column_against_a_timestamp_constant_compares_at_midnight() {
         let sql = folded(&format!("SELECT id FROM t WHERE {clause} ORDER BY id"));
         assert_eq!(&ints(&db, &sql).await, want, "{sql}");
     }
+    // A subquery's timestamps are the same constants: a list, a quantified
+    // comparison, an EXISTS. (One value, `d = (SELECT ts …)`, is still read
+    // as a date.)
+    exec_ok(&db, "CREATE TABLE u (id BIGINT PRIMARY KEY, ts TIMESTAMP)").await;
+    exec_ok(&db, "INSERT INTO u (id, ts) VALUES (1, '2024-01-01 00:00:00'), (2, '2024-01-02 12:00:00'), (3, '2024-01-03 00:00:00')").await;
+    for (clause, want) in [
+        ("d = (SELECT ts FROM u WHERE id = 3)", vec![3]),
+        ("d IN (SELECT ts FROM u)", vec![1, 3]),
+        ("d NOT IN (SELECT ts FROM u) AND id < 5", vec![2]),
+        ("d IN (SELECT ts FROM u WHERE id = 2)", Vec::<i64>::new()),
+        ("d = ANY (SELECT ts FROM u)", vec![1, 3]),
+        ("d <= ALL (SELECT ts FROM u)", vec![1]),
+        ("EXISTS (SELECT 1 FROM u WHERE u.ts = t.d)", vec![1, 3]),
+        ("ts IN (SELECT ts FROM u)", vec![1, 2]),
+        ("ts = (SELECT ts FROM u WHERE id = 2)", vec![2]),
+    ] {
+        let sql = folded(&format!("SELECT id FROM t WHERE {clause} ORDER BY id"));
+        assert_eq!(ints(&db, &sql).await, want, "{sql}");
+    }
+    exec_ok(&db, "UPDATE u SET ts = (SELECT ts FROM t WHERE id = 3) WHERE id = 1").await;
+    assert_eq!(ints(&db, "SELECT id FROM u WHERE ts = '2024-01-02 12:00:01' ORDER BY id").await, vec![1]);
     // A write judges its rows the same way.
     exec_ok(&db, &folded("UPDATE t SET ts = NULL WHERE d < '2024-01-02 12:00:00'::timestamp")).await;
     assert_eq!(ints(&db, "SELECT id FROM t WHERE ts IS NULL ORDER BY id").await, vec![1, 2, 4]);

@@ -6478,6 +6478,35 @@ fn date_columns_against_stamp_constants<'a>(
                     k += 1;
                     continue;
                 }
+                // A date's list holding timestamp constants off midnight (a
+                // subquery's values): no date equals one, so the list is
+                // read without them.
+                if let Some(close) = close.filter(|&j| text(j) == ")" && tx == DbType::DATE && closes(j + 1)) {
+                    let items: Vec<usize> = (open + 1..close).filter(|&j| text(j) != ",").collect();
+                    let stamps: Vec<usize> = items.iter().copied().filter(|&j| matches!(spans[j].0, Kind::Stamp(_))).collect();
+                    let day = stamps.first().and_then(|&j| match spans[j].0 {
+                        Kind::Stamp(day) => date(day),
+                        _ => None,
+                    });
+                    if let Some(day) = day {
+                        if stamps.len() == items.len() {
+                            // Nothing left: never equal, unknown for a NULL.
+                            let x = text(k);
+                            let never = if not == 1 {
+                                format!("({x} <> {day} OR {x} = {day})")
+                            } else {
+                                format!("({x} = {day} AND {x} <> {day})")
+                            };
+                            edits.push((spans[k].1, spans[close].2, never));
+                        } else {
+                            let kept: Vec<&str> =
+                                items.iter().filter(|j| !stamps.contains(j)).map(|&j| text(j)).collect();
+                            edits.push((spans[open].1, spans[close].2, format!("({})", kept.join(", "))));
+                        }
+                        k = close + 1;
+                        continue;
+                    }
+                }
             }
         }
         if let Kind::Stamp(day) = spans[k].0 {
@@ -9792,6 +9821,13 @@ mod date_against_stamp_constant_tests {
         assert_eq!(f("id = 1 AND d IS NOT DISTINCT FROM t.ts"), "id = 1 AND CAST(d AS timestamp) IS NOT DISTINCT FROM t.ts");
         assert_eq!(f("d IN (ts, '2024-01-01')"), "CAST(d AS timestamp) IN (ts, '2024-01-01')");
         assert_eq!(f("ts NOT IN (d) OR id = 2"), "CAST(ts AS timestamp) NOT IN (d) OR id = 2");
+        // A list of constants: the ones off midnight equal no date.
+        let t = "'2024-01-02 12:00:00'::timestamp";
+        assert_eq!(f(&format!("d IN ('2024-01-01', {t}, {t}, NULL)")), "d IN ('2024-01-01', NULL)");
+        assert_eq!(f(&format!("d NOT IN ({t}, '2024-01-05 00:00:00'::timestamp)")), "d NOT IN ('2024-01-05 00:00:00'::timestamp)");
+        assert_eq!(f(&format!("d IN ({t}) AND id = 1")), "(d = '2024-01-02' AND d <> '2024-01-02') AND id = 1");
+        assert_eq!(f(&format!("d NOT IN ({t}, {t})")), "(d <> '2024-01-02' OR d = '2024-01-02')");
+        assert!(matches!(date_columns_against_stamp_constants(&format!("ts IN ({t})"), &schema()), std::borrow::Cow::Borrowed(_)));
         for kept in ["d IS DISTINCT FROM d", "ts IN (ts, '2024-01-01')", "d IN ('2024-01-01')", "id IN (1, 2)", "d IS NOT NULL"] {
             let once = date_columns_against_stamp_constants(kept, &schema());
             assert!(matches!(once, std::borrow::Cow::Borrowed(_)), "{kept} -> {once}");
