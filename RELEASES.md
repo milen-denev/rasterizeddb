@@ -18,6 +18,11 @@
 - pgjdbc's foreign-key metadata (`getImportedKeys`, `getExportedKeys`, `getCrossReference`) joins on key columns instead of building cross products: about 350 ms per table and 2.8 s for exported keys before, and out of memory over a whole schema.
 - Result rows are sent in 16 KB frames instead of one write each (3–4% fewer instructions for a 1,000-row query).
 
+### Fixed
+
+- A backup snapshot failed when a message broker segment file was removed while it was being copied (a broker reopening its partition after a restart); the snapshot now leaves the removed file out, as it does for a dropped table.
+- The scheduled restore check (`--s3-verify-hours`) waited a full interval after every start, so a server restarted more often than that never ran it. Its last run and outcome are now kept in the backup manifest, and the schedule continues from them after a restart.
+
 ### New features
 
 - `SET CONFIG query_stats.introspection = on` (off by default) records catalogue reads in `SHOW QUERIES` and `pg_stat_statements`, to diagnose what an application's installer asks.

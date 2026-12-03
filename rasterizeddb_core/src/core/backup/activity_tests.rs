@@ -259,3 +259,55 @@ async fn a_failing_base_snapshot_reports_its_retry() {
     drop(db);
     crate::core::wal::remove_for(&live_str);
 }
+
+/// A `VERIFY BACKUP`'s outcome and time are kept in the catalogue, so a
+/// restarted server measures its next scheduled check from the last one and
+/// `/metrics` reports that outcome rather than "never verified". Measured
+/// from each start instead, a shard restarted more often than the check's
+/// interval never ran one, and the portal read the 0 gauge as a failure.
+///
+/// Mutation: drop the manifest stamp in `verify_now` (the reconnected
+/// service's `last_verify_at` falls back to the snapshot's finish).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_verification_outcome_outlives_a_restart() {
+    init_globals();
+    let s3 = fake_s3::start();
+    let base = tempfile::tempdir().unwrap();
+    let live = base.path().join("live");
+    std::fs::create_dir_all(&live).unwrap();
+    let live_str = path_str(&live);
+    let db = Arc::new(Database::new(&live_str).await);
+    ok(&db, "CREATE TABLE t (id INT, note STRING)").await;
+    ok(&db, "INSERT INTO t (id, note) VALUES (1, 'a')").await;
+
+    let config = config(&s3, 0);
+    let service = BackupService::connect(config.clone(), &live_str).await.expect("connect");
+    let snapshot = service.snapshot_now().await.expect("snapshot");
+    // Before any check, the schedule is anchored at the snapshot.
+    let snapshot_finished = service.manifest.lock().await.snapshots_newest_first()[0].finished_at;
+    assert_eq!(service.last_verify_at().await, Some(snapshot_finished));
+
+    let verified = service
+        .verify_now(None, super::manifest::RecoveryTarget::Latest)
+        .await
+        .expect("the backup restores");
+    assert_eq!(verified.snapshot_id, snapshot.id);
+    let (at, passed) = {
+        let manifest = service.manifest.lock().await;
+        (manifest.last_verify_at, manifest.last_verify_ok)
+    };
+    assert!(at > 0 && passed, "the outcome was not recorded: at {at}, ok {passed}");
+    drop(service);
+
+    // A restart reads the catalogue back from the bucket.
+    let again = BackupService::connect(config, &live_str).await.expect("reconnect");
+    {
+        let manifest = again.manifest.lock().await;
+        assert_eq!((manifest.last_verify_at, manifest.last_verify_ok), (at, true));
+    }
+    assert_eq!(again.last_verify_at().await, Some(at));
+
+    drop(again);
+    drop(db);
+    crate::core::wal::remove_for(&live_str);
+}
