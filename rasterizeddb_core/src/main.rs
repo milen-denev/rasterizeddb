@@ -232,6 +232,21 @@ struct Args {
     #[arg(long = "ops-listen", value_name = "ADDR:PORT")]
     ops_listen: Option<std::net::SocketAddr>,
 
+    /// What `SERIALIZABLE` means: `ssi` (default) detects read/write
+    /// dependencies among serializable transactions and fails one with
+    /// 40001 rather than let write skew commit; `snapshot` runs the level
+    /// as `REPEATABLE READ`, as releases before 1.2 did, with none of the
+    /// tracking.
+    #[arg(long = "serializable", value_name = "ssi|snapshot", default_value = "ssi")]
+    serializable: String,
+
+    /// Megabytes of committed changes one logical replication slot may hold
+    /// for a consumer that is behind, before the slot is invalidated
+    /// (default: 256). A slot's backlog lives in memory.
+    #[cfg(feature = "logical_replication")]
+    #[arg(long = "replication-slot-memory-mb", value_name = "MB", default_value_t = 256)]
+    replication_slot_memory_mb: usize,
+
     /// Seconds between two looks at every table and open partition (default: 60)
     #[arg(long = "auto-compact-interval-secs", value_name = "SECS")]
     auto_compact_interval_secs: Option<u64>,
@@ -2405,6 +2420,18 @@ fn main() -> std::io::Result<()> {
                     eprintln!("{e}");
                     std::process::exit(2);
                 }
+            }
+        }
+
+        #[cfg(feature = "logical_replication")]
+        rasterizeddb_core::core::cdc::set_slot_budget(args.replication_slot_memory_mb.saturating_mul(1 << 20));
+
+        match args.serializable.to_ascii_lowercase().as_str() {
+            "ssi" => {}
+            "snapshot" => rasterizeddb_core::core::mvcc::ssi::set_enforced(false),
+            other => {
+                eprintln!("--serializable {other}: expected ssi or snapshot");
+                std::process::exit(2);
             }
         }
 

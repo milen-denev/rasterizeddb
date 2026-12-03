@@ -1,0 +1,884 @@
+//! Logical change stream (docs/logical-replication.md).
+//!
+//! Every row a writing transaction stamps is recorded at the storage layer
+//! (insert: the new image; delete: the old one; update: both), beside the
+//! Raft capture and independent of it. At commit the family's ops are
+//! decoded against the tables' schemas into text tuples and handed, in
+//! commit order, to every replication slot of the database; a slot's
+//! consumer (the `pgoutput` walsender, or `pg_logical_slot_get_changes`)
+//! reads them from there.
+//!
+//! Dormant without a slot: one relaxed load per stamped row and per commit,
+//! and nothing else. With a slot, in-place writes are off for its database
+//! (as under Raft), so every update passes the capture site.
+//!
+//! Version 1 keeps slots and their backlog in memory:
+//!
+//! - a slot does not survive a restart; its consumer creates it again and
+//!   takes a fresh copy of the tables;
+//! - a slot whose consumer falls further behind than the memory budget
+//!   ([`set_slot_budget`]) is invalidated ("lost") rather than allowed to
+//!   hold the server's memory, as PostgreSQL does with
+//!   `max_slot_wal_keep_size`.
+//!
+//! `TRUNCATE` and schema changes are not streamed; a table's `Relation`
+//! message is sent again when its columns change.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use dashmap::DashMap;
+
+use crate::core::mvcc::TxId;
+use crate::core::row::schema::TableSchema;
+
+/// A row as stored: `(write_order, type byte, bytes)` per column.
+pub type Image = Vec<(u32, u8, Vec<u8>)>;
+
+/// A stamped row, as captured.
+pub enum Raw {
+    Insert { table: String, new: Image },
+    Delete { table: String, old: Image },
+    Update { table: String, old: Image, new: Image },
+}
+
+impl Raw {
+    fn table(&self) -> &str {
+        match self {
+            Raw::Insert { table, .. } | Raw::Delete { table, .. } | Raw::Update { table, .. } => table,
+        }
+    }
+}
+
+/// The slots alive in this process, over every database.
+static SLOT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SEQ: AtomicU64 = AtomicU64::new(0);
+/// `(database id, writing transaction)` → its ops with their order.
+static BUFFER: LazyLock<DashMap<(u64, TxId), Vec<(u64, Raw)>>> = LazyLock::new(DashMap::new);
+/// Slots by name (names are unique in the process, as in a PostgreSQL
+/// cluster).
+static SLOTS: LazyLock<DashMap<String, Arc<Slot>>> = LazyLock::new(DashMap::new);
+/// What a slot may hold before it is invalidated, in bytes.
+static SLOT_BUDGET: AtomicUsize = AtomicUsize::new(256 << 20);
+
+/// Whether any slot exists: what the capture sites ask first.
+#[inline]
+pub fn active() -> bool {
+    SLOT_COUNT.load(Ordering::Relaxed) != 0
+}
+
+/// Sets what one slot may hold in memory before it is invalidated.
+pub fn set_slot_budget(bytes: usize) {
+    SLOT_BUDGET.store(bytes.max(1 << 20), Ordering::Relaxed);
+}
+
+/// Slots per database: what a stamped row asks, one lookup.
+static PER_DATABASE: LazyLock<DashMap<u64, usize>> = LazyLock::new(DashMap::new);
+
+fn has_slot(database: u64) -> bool {
+    PER_DATABASE.contains_key(&database)
+}
+
+fn count_slot(database: u64, added: bool) {
+    if added {
+        *PER_DATABASE.entry(database).or_insert(0) += 1;
+        SLOT_COUNT.fetch_add(1, Ordering::Release);
+    } else {
+        PER_DATABASE.remove_if_mut(&database, |_, n| {
+            *n = n.saturating_sub(1);
+            *n == 0
+        });
+        SLOT_COUNT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn internal(table: &str) -> bool {
+    table.starts_with("__")
+}
+
+/// Records `raw`, stamped by transaction `tx` of database `database`.
+/// The caller asked [`active`].
+pub fn record(database: u64, tx: TxId, raw: Raw) {
+    if internal(raw.table()) || !has_slot(database) {
+        return;
+    }
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    BUFFER.entry((database, tx)).or_default().push((seq, raw));
+}
+
+/// The database id a table's cache scope names (`"<db_id>\0…"`).
+pub fn database_of_scope(scope: &str) -> Option<u64> {
+    scope.split('\0').next()?.parse().ok()
+}
+
+/// A stored row as an image.
+pub fn image_of_row(row: &crate::core::row::row::Row) -> Image {
+    row.columns
+        .iter()
+        .map(|c| (c.schema_id as u32, c.column_type.to_byte(), c.data.into_slice().to_vec()))
+        .collect()
+}
+
+/// A write as an image.
+pub fn image_of_write(w: &crate::core::row::row::RowWrite) -> Image {
+    w.columns_writing_data
+        .iter()
+        .map(|c| (c.write_order, c.column_type.to_byte(), c.data.into_slice().to_vec()))
+        .collect()
+}
+
+/// Drops an aborted transaction's ops.
+pub fn discard(database: u64, tx: TxId) {
+    if !BUFFER.is_empty() {
+        BUFFER.remove(&(database, tx));
+    }
+}
+
+// ---------------------------------------------------------------- decoded
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Column {
+    pub name: String,
+    pub type_oid: u32,
+    pub typmod: i32,
+    /// Part of the primary key.
+    pub key: bool,
+}
+
+/// A table as a consumer is told of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelationDesc {
+    pub id: u32,
+    pub name: String,
+    pub columns: Vec<Column>,
+    /// Whether any column is a key: without one the whole old row
+    /// identifies it (`REPLICA IDENTITY FULL`).
+    pub keyed: bool,
+}
+
+/// A row's visible columns as text, `None` for `NULL`.
+pub type Tuple = Vec<Option<String>>;
+
+#[derive(Clone, Debug)]
+pub enum Change {
+    Insert { rel: Arc<RelationDesc>, new: Tuple },
+    Update { rel: Arc<RelationDesc>, old: Tuple, new: Tuple },
+    Delete { rel: Arc<RelationDesc>, old: Tuple },
+}
+
+impl Change {
+    pub fn rel(&self) -> &Arc<RelationDesc> {
+        match self {
+            Change::Insert { rel, .. } | Change::Update { rel, .. } | Change::Delete { rel, .. } => rel,
+        }
+    }
+}
+
+/// One committed transaction.
+#[derive(Debug)]
+pub struct Transaction {
+    /// Its position: transactions are numbered in commit order, and the
+    /// position after it is `lsn + 1`.
+    pub lsn: u64,
+    pub xid: u32,
+    /// Microseconds since the Unix epoch.
+    pub commit_micros: i64,
+    pub changes: Vec<Change>,
+    bytes: usize,
+}
+
+fn tuple_bytes(t: &Tuple) -> usize {
+    t.iter().map(|c| 8 + c.as_ref().map_or(0, |s| s.len())).sum::<usize>() + 24
+}
+
+/// What a consumer is told of `schema`.
+pub fn describe(schema: &TableSchema) -> RelationDesc {
+    let key: Vec<String> = crate::core::rql::unique_key::primary_key_of(schema).map(|k| k.columns).unwrap_or_default();
+    let columns: Vec<Column> = crate::core::rql::nullable::visible_fields(&schema.fields)
+        .iter()
+        .map(|f| {
+            let ty = f.literal_type();
+            Column {
+                name: f.name.clone(),
+                type_oid: ty.pg_oid(),
+                typmod: ty.pg_typmod(),
+                key: key.iter().any(|k| k.eq_ignore_ascii_case(&f.name)),
+            }
+        })
+        .collect();
+    let keyed = columns.iter().any(|c| c.key);
+    RelationDesc {
+        id: crate::core::rql::catalog_model::oid_of(&schema.name) as u32,
+        name: schema.name.clone(),
+        columns,
+        keyed,
+    }
+}
+
+/// An image's visible columns as text, in the order [`describe`] lists them.
+fn decode(schema: &TableSchema, image: &Image) -> Tuple {
+    let cell = |write_order: u64| image.iter().find(|(wo, _, _)| u64::from(*wo) == write_order).map(|(_, _, b)| b.as_slice());
+    crate::core::rql::nullable::visible_fields(&schema.fields)
+        .iter()
+        .map(|f| {
+            let null = crate::core::rql::nullable::flag_field(&f.name, &schema.fields)
+                .and_then(|flag| cell(flag.write_order))
+                .is_some_and(crate::core::rql::nullable::flag_is_set);
+            if null {
+                return None;
+            }
+            let bytes = cell(f.write_order)?;
+            crate::pgwire::format_column_text_scaled(f.literal_type(), bytes, f.scale)
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------------ slots
+
+pub struct Slot {
+    pub name: String,
+    pub database: u64,
+    pub database_name: String,
+    pub plugin: String,
+    /// The position the slot was created at.
+    pub created_at: u64,
+    queue: Mutex<SlotQueue>,
+    /// A consumer is streaming from it.
+    pub streaming: AtomicBool,
+    /// Wakes the consumer when a transaction arrives.
+    pub wake: tokio::sync::Notify,
+    /// The database's transaction manager, whose in-place gate the slot
+    /// holds shut while it lives. `None` in a unit test.
+    transactions: Option<Arc<crate::core::mvcc::TransactionManager>>,
+}
+
+impl Slot {
+    /// Counts the slot in or out, everywhere it is counted.
+    fn count(&self, added: bool) {
+        count_slot(self.database, added);
+        if let Some(t) = &self.transactions {
+            if added {
+                t.change_stream_slots.fetch_add(1, Ordering::Release);
+            } else {
+                t.change_stream_slots.fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct SlotQueue {
+    transactions: VecDeque<Arc<Transaction>>,
+    bytes: usize,
+    /// Everything before this position is confirmed by the consumer.
+    confirmed: u64,
+    lost: bool,
+}
+
+/// A slot as `pg_replication_slots` shows it.
+pub struct SlotInfo {
+    pub name: String,
+    pub plugin: String,
+    pub database: String,
+    pub active: bool,
+    pub confirmed: u64,
+    pub backlog_bytes: usize,
+    pub lost: bool,
+}
+
+impl Slot {
+    /// The transactions at or after `from` (and after what is confirmed),
+    /// oldest first, at most `limit`. `Err` when the slot was invalidated.
+    pub fn pending(&self, from: u64, limit: usize) -> Result<Vec<Arc<Transaction>>, String> {
+        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.lost {
+            return Err(lost_message(&self.name));
+        }
+        let from = from.max(q.confirmed);
+        Ok(q.transactions.iter().filter(|t| t.lsn >= from).take(limit).cloned().collect())
+    }
+
+    /// The consumer has everything before `position`.
+    pub fn confirm(&self, position: u64) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if position <= q.confirmed {
+            return;
+        }
+        q.confirmed = position;
+        while q.transactions.front().is_some_and(|t| t.lsn < position) {
+            let t = q.transactions.pop_front().expect("a front was seen");
+            q.bytes = q.bytes.saturating_sub(t.bytes);
+        }
+    }
+
+    pub fn confirmed(&self) -> u64 {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).confirmed
+    }
+
+    fn push(&self, t: &Arc<Transaction>) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.lost {
+            return;
+        }
+        q.bytes += t.bytes;
+        q.transactions.push_back(t.clone());
+        if q.bytes > SLOT_BUDGET.load(Ordering::Relaxed) {
+            q.lost = true;
+            q.transactions = VecDeque::new();
+            q.bytes = 0;
+            log::warn!(
+                "replication slot \"{}\" fell further behind than the slot memory budget and was invalidated",
+                self.name
+            );
+        }
+        drop(q);
+        self.wake.notify_waiters();
+        self.wake.notify_one();
+    }
+
+    fn info(&self) -> SlotInfo {
+        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        SlotInfo {
+            name: self.name.clone(),
+            plugin: self.plugin.clone(),
+            database: self.database_name.clone(),
+            active: self.streaming.load(Ordering::Relaxed),
+            confirmed: q.confirmed,
+            backlog_bytes: q.bytes,
+            lost: q.lost,
+        }
+    }
+}
+
+fn lost_message(name: &str) -> String {
+    format!(
+        "replication slot \"{name}\" was invalidated: its consumer fell further behind than the slot memory budget; drop it, create it again and copy the tables afresh"
+    )
+}
+
+/// Where the stream stands: the position the next commit will take.
+pub fn position() -> u64 {
+    let o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    o.base + o.next
+}
+
+/// Creates a slot at the current position.
+pub fn create_slot(
+    name: &str,
+    plugin: &str,
+    database: u64,
+    database_name: &str,
+    transactions: Option<Arc<crate::core::mvcc::TransactionManager>>,
+) -> Result<Arc<Slot>, String> {
+    let valid = !name.is_empty() && name.len() <= 63 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if !valid {
+        return Err(format!(
+            "replication slot name \"{name}\" contains invalid character (lower-case letters, digits and the underscore are allowed)"
+        ));
+    }
+    if !plugin.eq_ignore_ascii_case("pgoutput") && !plugin.eq_ignore_ascii_case("test_decoding") {
+        return Err(format!("could not access output plugin \"{plugin}\": pgoutput and test_decoding are the ones built in"));
+    }
+    // Under the order's lock: no commit is handed out between reading the
+    // position and the slot being there to take it.
+    let o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let at = o.base + o.next;
+    let slot = Arc::new(Slot {
+        name: name.to_string(),
+        database,
+        database_name: database_name.to_string(),
+        plugin: plugin.to_ascii_lowercase(),
+        created_at: at,
+        queue: Mutex::new(SlotQueue { confirmed: at, ..SlotQueue::default() }),
+        streaming: AtomicBool::new(false),
+        wake: tokio::sync::Notify::new(),
+        transactions,
+    });
+    match SLOTS.entry(name.to_string()) {
+        dashmap::mapref::entry::Entry::Occupied(_) => return Err(format!("replication slot \"{name}\" already exists")),
+        dashmap::mapref::entry::Entry::Vacant(v) => {
+            v.insert(slot.clone());
+        }
+    }
+    slot.count(true);
+    drop(o);
+    Ok(slot)
+}
+
+pub fn slot(name: &str) -> Option<Arc<Slot>> {
+    SLOTS.get(name).map(|s| s.value().clone())
+}
+
+pub fn drop_slot(name: &str) -> Result<(), String> {
+    let Some(found) = slot(name) else {
+        return Err(format!("replication slot \"{name}\" does not exist"));
+    };
+    if found.streaming.load(Ordering::Acquire) {
+        return Err(format!("replication slot \"{name}\" is active"));
+    }
+    if let Some((_, removed)) = SLOTS.remove(name) {
+        removed.count(false);
+    }
+    if !active() {
+        BUFFER.clear();
+    }
+    Ok(())
+}
+
+/// Drops every slot of a database that is going away.
+pub fn drop_database(database: u64) {
+    let names: Vec<String> = SLOTS.iter().filter(|s| s.database == database).map(|s| s.name.clone()).collect();
+    for name in names {
+        if let Some((_, removed)) = SLOTS.remove(&name) {
+            removed.count(false);
+        }
+    }
+}
+
+pub fn slots() -> Vec<SlotInfo> {
+    let mut all: Vec<SlotInfo> = SLOTS.iter().map(|s| s.info()).collect();
+    all.sort_by(|a, b| a.name.cmp(&b.name));
+    all
+}
+
+// ------------------------------------------------------------ commit order
+
+struct Order {
+    /// Positions start past any an earlier run of this process handed out:
+    /// the microseconds of the clock at the first use.
+    base: u64,
+    next: u64,
+    /// Prepared, not yet committed.
+    pending: BTreeSet<u64>,
+    /// Committed, held back by an earlier one still pending.
+    ready: BTreeMap<u64, (u64, Arc<Transaction>)>,
+}
+
+static ORDER: LazyLock<Mutex<Order>> = LazyLock::new(|| {
+    let base = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(1 << 40);
+    Mutex::new(Order { base, next: 1, pending: BTreeSet::new(), ready: BTreeMap::new() })
+});
+
+impl Order {
+    /// Hands every committed transaction no pending one precedes to its
+    /// database's slots.
+    fn flush(&mut self) {
+        while let Some((&seq, _)) = self.ready.first_key_value() {
+            if self.pending.first().is_some_and(|&p| p < seq) {
+                break;
+            }
+            let (database, t) = self.ready.remove(&seq).expect("the first key was seen");
+            for slot in SLOTS.iter().filter(|s| s.database == database && s.created_at <= t.lsn) {
+                slot.push(&t);
+            }
+        }
+    }
+}
+
+/// A transaction about to commit, holding its place in the order. Released
+/// once the commit is visible; dropped unreleased, it gives the place up.
+pub struct Prepared {
+    seq: u64,
+    database: u64,
+    transaction: Option<Transaction>,
+}
+
+/// Takes a committing family's ops, in stamp order, and a place in the
+/// commit order for them. `members` pairs each id with whether its writes
+/// survive; every member's buffer is emptied either way. `schema_of` names
+/// a table's schema as it is now. `None` when there is nothing to stream.
+pub fn prepare(
+    database: u64,
+    root: TxId,
+    members: &[(TxId, bool)],
+    schema_of: impl Fn(&str) -> Option<Arc<RelationDesc>>,
+    decode_with: impl Fn(&str, &Image) -> Option<Tuple>,
+) -> Option<Prepared> {
+    if BUFFER.is_empty() {
+        return None;
+    }
+    let mut all: Vec<(u64, Raw)> = Vec::new();
+    for &(tx, survived) in members {
+        if let Some((_, ops)) = BUFFER.remove(&(database, tx))
+            && survived
+        {
+            all.extend(ops);
+        }
+    }
+    if all.is_empty() || !has_slot(database) {
+        return None;
+    }
+    all.sort_by_key(|(seq, _)| *seq);
+    let mut rels: Vec<(String, Arc<RelationDesc>)> = Vec::new();
+    let mut changes = Vec::with_capacity(all.len());
+    let mut bytes = 64usize;
+    for (_, raw) in all {
+        let table = raw.table().to_string();
+        let rel = match rels.iter().find(|(n, _)| *n == table) {
+            Some((_, r)) => r.clone(),
+            None => {
+                let Some(r) = schema_of(&table) else { continue };
+                rels.push((table.clone(), r.clone()));
+                r
+            }
+        };
+        let change = match raw {
+            Raw::Insert { new, .. } => decode_with(&table, &new).map(|new| Change::Insert { rel, new }),
+            Raw::Delete { old, .. } => decode_with(&table, &old).map(|old| Change::Delete { rel, old }),
+            Raw::Update { old, new, .. } => match (decode_with(&table, &old), decode_with(&table, &new)) {
+                (Some(old), Some(new)) => Some(Change::Update { rel, old, new }),
+                _ => None,
+            },
+        };
+        let Some(change) = change else { continue };
+        bytes += match &change {
+            Change::Insert { new, .. } => tuple_bytes(new),
+            Change::Delete { old, .. } => tuple_bytes(old),
+            Change::Update { old, new, .. } => tuple_bytes(old) + tuple_bytes(new),
+        };
+        changes.push(change);
+    }
+    if changes.is_empty() {
+        return None;
+    }
+    let commit_micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0);
+    let mut o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = o.next;
+    o.next += 1;
+    o.pending.insert(seq);
+    let lsn = o.base + seq;
+    drop(o);
+    Some(Prepared {
+        seq,
+        database,
+        transaction: Some(Transaction { lsn, xid: root as u32, commit_micros, changes, bytes }),
+    })
+}
+
+/// [`prepare`] against a database's live schemas.
+pub fn prepare_for(database: &crate::core::database::Database, root: TxId, members: &[(TxId, bool)]) -> Option<Prepared> {
+    prepare(
+        database.id,
+        root,
+        members,
+        |table| database.relation(table).map(|r| Arc::new(describe(r.schema()))),
+        |table, image| database.relation(table).map(|r| decode(r.schema(), image)),
+    )
+}
+
+impl Prepared {
+    /// The commit is visible: the transaction goes to the slots, after
+    /// every one prepared before it.
+    pub fn release(mut self) {
+        let t = self.transaction.take().expect("released once");
+        let mut o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        o.pending.remove(&self.seq);
+        o.ready.insert(self.seq, (self.database, Arc::new(t)));
+        o.flush();
+    }
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if self.transaction.is_some() {
+            let mut o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            o.pending.remove(&self.seq);
+            o.flush();
+        }
+    }
+}
+
+// --------------------------------------------------------------- pgoutput
+
+/// Microseconds between the Unix epoch and PostgreSQL's (2000-01-01).
+const PG_EPOCH_MICROS: i64 = 946_684_800_000_000;
+
+fn put_str(b: &mut Vec<u8>, s: &str) {
+    b.extend_from_slice(s.as_bytes());
+    b.push(0);
+}
+
+fn put_tuple(b: &mut Vec<u8>, t: &Tuple, only_keys: Option<&RelationDesc>) {
+    b.extend_from_slice(&(t.len() as i16).to_be_bytes());
+    for (i, cell) in t.iter().enumerate() {
+        let shown = only_keys.is_none_or(|rel| rel.columns.get(i).is_some_and(|c| c.key));
+        match cell {
+            Some(text) if shown => {
+                b.push(b't');
+                b.extend_from_slice(&(text.len() as i32).to_be_bytes());
+                b.extend_from_slice(text.as_bytes());
+            }
+            _ => b.push(b'n'),
+        }
+    }
+}
+
+pub fn pgoutput_begin(t: &Transaction) -> Vec<u8> {
+    let mut b = vec![b'B'];
+    b.extend_from_slice(&t.lsn.to_be_bytes());
+    b.extend_from_slice(&(t.commit_micros - PG_EPOCH_MICROS).to_be_bytes());
+    b.extend_from_slice(&t.xid.to_be_bytes());
+    b
+}
+
+pub fn pgoutput_commit(t: &Transaction) -> Vec<u8> {
+    let mut b = vec![b'C', 0];
+    b.extend_from_slice(&t.lsn.to_be_bytes());
+    b.extend_from_slice(&(t.lsn + 1).to_be_bytes());
+    b.extend_from_slice(&(t.commit_micros - PG_EPOCH_MICROS).to_be_bytes());
+    b
+}
+
+pub fn pgoutput_relation(rel: &RelationDesc) -> Vec<u8> {
+    let mut b = vec![b'R'];
+    b.extend_from_slice(&rel.id.to_be_bytes());
+    put_str(&mut b, "public");
+    put_str(&mut b, &rel.name);
+    b.push(if rel.keyed { b'd' } else { b'f' });
+    b.extend_from_slice(&(rel.columns.len() as i16).to_be_bytes());
+    for c in &rel.columns {
+        b.push(u8::from(c.key));
+        put_str(&mut b, &c.name);
+        b.extend_from_slice(&c.type_oid.to_be_bytes());
+        b.extend_from_slice(&c.typmod.to_be_bytes());
+    }
+    b
+}
+
+fn key_changed(rel: &RelationDesc, old: &Tuple, new: &Tuple) -> bool {
+    rel.columns.iter().enumerate().any(|(i, c)| c.key && old.get(i) != new.get(i))
+}
+
+pub fn pgoutput_change(change: &Change) -> Vec<u8> {
+    let rel = change.rel();
+    let mut b = Vec::new();
+    match change {
+        Change::Insert { new, .. } => {
+            b.push(b'I');
+            b.extend_from_slice(&rel.id.to_be_bytes());
+            b.push(b'N');
+            put_tuple(&mut b, new, None);
+        }
+        Change::Update { old, new, .. } => {
+            b.push(b'U');
+            b.extend_from_slice(&rel.id.to_be_bytes());
+            if !rel.keyed {
+                b.push(b'O');
+                put_tuple(&mut b, old, None);
+            } else if key_changed(rel, old, new) {
+                b.push(b'K');
+                put_tuple(&mut b, old, Some(rel));
+            }
+            b.push(b'N');
+            put_tuple(&mut b, new, None);
+        }
+        Change::Delete { old, .. } => {
+            b.push(b'D');
+            b.extend_from_slice(&rel.id.to_be_bytes());
+            if rel.keyed {
+                b.push(b'K');
+                put_tuple(&mut b, old, Some(rel));
+            } else {
+                b.push(b'O');
+                put_tuple(&mut b, old, None);
+            }
+        }
+    }
+    b
+}
+
+// ---------------------------------------------------------- test_decoding
+
+fn type_name(oid: u32) -> &'static str {
+    match oid {
+        16 => "boolean",
+        17 => "bytea",
+        20 => "bigint",
+        21 => "smallint",
+        23 => "integer",
+        25 => "text",
+        114 => "json",
+        700 => "real",
+        701 => "double precision",
+        1042 => "character",
+        1043 => "character varying",
+        1082 => "date",
+        1083 => "time without time zone",
+        1114 => "timestamp without time zone",
+        1184 => "timestamp with time zone",
+        1700 => "numeric",
+        2950 => "uuid",
+        3802 => "jsonb",
+        _ => "unknown",
+    }
+}
+
+fn quoted(oid: u32) -> bool {
+    !matches!(oid, 16 | 20 | 21 | 23 | 700 | 701 | 1700)
+}
+
+fn text_tuple(out: &mut String, rel: &RelationDesc, t: &Tuple, only_keys: bool) {
+    for (i, c) in rel.columns.iter().enumerate() {
+        if only_keys && !c.key {
+            continue;
+        }
+        out.push(' ');
+        out.push_str(&c.name);
+        out.push('[');
+        out.push_str(type_name(c.type_oid));
+        out.push_str("]:");
+        match t.get(i).and_then(|v| v.as_ref()) {
+            None => out.push_str("null"),
+            Some(v) if quoted(c.type_oid) => {
+                out.push('\'');
+                out.push_str(&v.replace('\'', "''"));
+                out.push('\'');
+            }
+            Some(v) => out.push_str(v),
+        }
+    }
+}
+
+/// A change as the `test_decoding` plugin prints it.
+pub fn text_change(change: &Change) -> String {
+    let rel = change.rel();
+    let mut out = format!("table public.{}: ", rel.name);
+    match change {
+        Change::Insert { new, .. } => {
+            out.push_str("INSERT:");
+            text_tuple(&mut out, rel, new, false);
+        }
+        Change::Update { old, new, .. } => {
+            out.push_str("UPDATE:");
+            if !rel.keyed || key_changed(rel, old, new) {
+                out.push_str(" old-key:");
+                text_tuple(&mut out, rel, old, rel.keyed);
+                out.push_str(" new-tuple:");
+            }
+            text_tuple(&mut out, rel, new, false);
+        }
+        Change::Delete { old, .. } => {
+            out.push_str("DELETE:");
+            text_tuple(&mut out, rel, old, rel.keyed);
+        }
+    }
+    out
+}
+
+/// A position as PostgreSQL writes one: `X/Y`, the high and low halves in
+/// hexadecimal.
+pub fn lsn_text(lsn: u64) -> String {
+    format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF)
+}
+
+pub fn parse_lsn(text: &str) -> Option<u64> {
+    let (hi, lo) = text.trim().split_once('/')?;
+    Some((u64::from_str_radix(hi, 16).ok()? << 32) | u64::from_str_radix(lo, 16).ok()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rel(keyed: bool) -> Arc<RelationDesc> {
+        Arc::new(RelationDesc {
+            id: 7,
+            name: "t".into(),
+            columns: vec![
+                Column { name: "id".into(), type_oid: 23, typmod: -1, key: keyed },
+                Column { name: "name".into(), type_oid: 25, typmod: -1, key: false },
+            ],
+            keyed,
+        })
+    }
+
+    #[test]
+    fn lsn_round_trips() {
+        for v in [0u64, 1, 0x1_0000_0000, 0x0006_1234_ABCD_EF01] {
+            assert_eq!(parse_lsn(&lsn_text(v)), Some(v));
+        }
+        assert_eq!(lsn_text(0x1_0000_002A), "1/2A");
+        assert_eq!(parse_lsn("nonsense"), None);
+    }
+
+    #[test]
+    fn text_decoding_shapes() {
+        let r = rel(true);
+        let ins = Change::Insert { rel: r.clone(), new: vec![Some("1".into()), Some("o'k".into())] };
+        assert_eq!(text_change(&ins), "table public.t: INSERT: id[integer]:1 name[text]:'o''k'");
+        let upd = Change::Update {
+            rel: r.clone(),
+            old: vec![Some("1".into()), Some("a".into())],
+            new: vec![Some("1".into()), None],
+        };
+        assert_eq!(text_change(&upd), "table public.t: UPDATE: id[integer]:1 name[text]:null");
+        let moved = Change::Update {
+            rel: r.clone(),
+            old: vec![Some("1".into()), Some("a".into())],
+            new: vec![Some("2".into()), Some("a".into())],
+        };
+        assert_eq!(
+            text_change(&moved),
+            "table public.t: UPDATE: old-key: id[integer]:1 new-tuple: id[integer]:2 name[text]:'a'"
+        );
+        let del = Change::Delete { rel: r, old: vec![Some("1".into()), Some("a".into())] };
+        assert_eq!(text_change(&del), "table public.t: DELETE: id[integer]:1");
+    }
+
+    #[test]
+    fn pgoutput_frames() {
+        let r = rel(true);
+        let relation = pgoutput_relation(&r);
+        assert_eq!(relation[0], b'R');
+        assert_eq!(&relation[1..5], &7u32.to_be_bytes());
+        assert!(relation.windows(7).any(|w| w == b"public\0"));
+        let ins = pgoutput_change(&Change::Insert { rel: r.clone(), new: vec![Some("1".into()), None] });
+        assert_eq!(ins, [&b"I"[..], &7u32.to_be_bytes(), b"N", &2i16.to_be_bytes(), b"t", &1i32.to_be_bytes(), b"1", b"n"].concat());
+        let del = pgoutput_change(&Change::Delete { rel: r, old: vec![Some("1".into()), Some("a".into())] });
+        assert_eq!(del, [&b"D"[..], &7u32.to_be_bytes(), b"K", &2i16.to_be_bytes(), b"t", &1i32.to_be_bytes(), b"1", b"n"].concat());
+        // Without a key the whole old row identifies it.
+        let full = pgoutput_change(&Change::Delete { rel: rel(false), old: vec![Some("1".into()), Some("a".into())] });
+        assert_eq!(full[5], b'O');
+    }
+
+    #[test]
+    fn commit_order_holds_back_later_commits() {
+        // Two transactions of a database with a slot; the second prepared
+        // commits first and must not overtake the first.
+        let db = 0xC0DE_0001u64;
+        let slot = create_slot("order_test_slot", "test_decoding", db, "d", None).unwrap();
+        let r = rel(true);
+        let describe = |_: &str| Some(r.clone());
+        let decode = |_: &str, image: &Image| Some(vec![Some(String::from_utf8(image[0].2.clone()).unwrap()), None]);
+        record(db, 11, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"1".to_vec())] });
+        record(db, 12, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"2".to_vec())] });
+        let first = prepare(db, 11, &[(11, true)], describe, decode).unwrap();
+        let second = prepare(db, 12, &[(12, true)], describe, decode).unwrap();
+        second.release();
+        assert!(slot.pending(0, 10).unwrap().is_empty());
+        first.release();
+        let got = slot.pending(0, 10).unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(got[0].lsn < got[1].lsn);
+        assert_eq!(got[0].xid, 11);
+        slot.confirm(got[0].lsn + 1);
+        assert_eq!(slot.pending(0, 10).unwrap().len(), 1);
+        // A rolled-back member's rows are dropped, and an abandoned place
+        // does not hold the stream.
+        record(db, 13, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"3".to_vec())] });
+        assert!(prepare(db, 13, &[(13, false)], describe, decode).is_none());
+        record(db, 14, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"4".to_vec())] });
+        drop(prepare(db, 14, &[(14, true)], describe, decode));
+        record(db, 15, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"5".to_vec())] });
+        prepare(db, 15, &[(15, true)], describe, decode).unwrap().release();
+        assert_eq!(slot.pending(0, 10).unwrap().len(), 2);
+        drop_slot("order_test_slot").unwrap();
+    }
+}

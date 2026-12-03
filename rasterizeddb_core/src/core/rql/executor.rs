@@ -3322,7 +3322,7 @@ async fn referenced_values_now(
     // A foreign key's other side, read: ACCESS SHARE (§7's "the FK parent
     // check"), taken here if the statement's set did not already hold it; a
     // partitioned table by its logical name.
-    let Some(relation) = database.relation_for(table_name, owner(), TableMode::AccessShare).await? else {
+    let Some(relation) = database.relation_for_check(table_name, owner(), TableMode::AccessShare).await? else {
         return Err(format!("relation \"{}\" does not exist", table_name));
     };
     if let crate::core::database::Relation::Plain(table) = &relation {

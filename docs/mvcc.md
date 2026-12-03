@@ -392,14 +392,14 @@ carries a comment saying the ordering is not stylistic.
 
 ## 9. Isolation levels
 
-Two behaviours, not four.
+Three behaviours, not four.
 
 | requested | behaviour |
 |---|---|
 | `READ UNCOMMITTED` | as `READ COMMITTED` — a dirty read is permitted by the standard, not required, and this engine cannot produce one |
 | `READ COMMITTED` (default) | fresh snapshot per statement |
 | `REPEATABLE READ` | one snapshot for the transaction |
-| `SERIALIZABLE` | as `REPEATABLE READ` — **see the caveat** |
+| `SERIALIZABLE` | one snapshot for the transaction, and read/write dependencies tracked: a transaction that would complete a write skew fails with 40001 |
 
 The snapshot is pinned in the transaction manager, keyed by id, rather than
 carried on the session. That way nothing between the session and the scan has to
@@ -408,11 +408,29 @@ Pinning happens when the level is set rather than at `BEGIN`, matching
 PostgreSQL — a `BEGIN` followed by a long pause does not freeze the view at the
 pause.
 
-`SERIALIZABLE` is **weaker than the name promises**. Write skew — two
-transactions reading a set and each writing a row the other's predicate would
-have matched — is not detected, because detecting it needs predicate locking.
-First-updater-wins catches conflicts on the *same row* only. An application that
-depends on true serializability should not rely on this level.
+`SERIALIZABLE` is serializable snapshot isolation (`core::mvcc::ssi`). A
+snapshot alone allows write skew: two transactions each read a set and each
+write a row the other's read would have matched. For serializable
+transactions the engine records what each read and wrote, finds the
+read/write dependencies between concurrent ones, and fails a transaction
+with 40001 ("could not serialize access due to read/write dependencies among
+transactions") rather than let one with a dependency both in and out commit.
+The application retries, as under PostgreSQL.
+
+What is recorded is coarser than PostgreSQL's predicate locks: tables, and
+single keys for a single-table statement whose `WHERE` has a top-level
+`column = constant` (an integer or a UUID). So it reports more false
+conflicts than PostgreSQL and never fewer real ones: two serializable
+transactions that scan the same table and write it will often have one
+retried even where they touched different rows. Workloads that need the
+level for a few critical transactions get the guarantee; a workload that
+runs everything at `SERIALIZABLE` over wide scans gets retries.
+
+Only serializable transactions are tracked and only they are failed;
+anything running at a lower level is neither. With no serializable
+transaction open the cost is one relaxed load per table-lock request.
+`--serializable snapshot` runs the level as `REPEATABLE READ`, as releases
+before this did.
 
 `SET TRANSACTION ISOLATION LEVEL` and `SET SESSION CHARACTERISTICS AS
 TRANSACTION ...` both take effect; they used to fall through to the blanket
@@ -422,8 +440,9 @@ the run-time parameters: `default_transaction_isolation` and
 `DEFAULT`; `SHOW` reads them back) set what a `BEGIN` naming no mode
 inherits, and `transaction_isolation` / `transaction_read_only` inside a block
 act as `SET TRANSACTION`. A value they do not take is refused with 22023.
-`SERIALIZABLE` runs as `REPEATABLE READ` and `READ UNCOMMITTED` as
-`READ COMMITTED`, and `SHOW` reports the level that runs. As in PostgreSQL,
+`READ UNCOMMITTED` runs as `READ COMMITTED` (and `SERIALIZABLE` as
+`REPEATABLE READ` under `--serializable snapshot`), and `SHOW` reports the
+level that runs. As in PostgreSQL,
 `SET TRANSACTION` outside a block warns (25P01) and changes nothing; it used
 to set the session default. Once a statement has run in a block its level is
 fixed: changing it is refused with 25001 and fails the block, as in

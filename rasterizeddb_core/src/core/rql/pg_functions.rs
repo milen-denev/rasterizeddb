@@ -152,6 +152,21 @@ pub enum PgFunc {
     StringToArray,
     ArrayToString,
     Cardinality,
+    /// pgvector's distances over `real[]` values or `'[…]'` text
+    /// (`core::vector`): `l2_distance` (`<->`), `cosine_distance` (`<=>`),
+    /// `inner_product`, `vector_negative_inner_product` (`<#>`),
+    /// `l1_distance` (`<+>`); and `vector_dims`, `vector_norm`.
+    L2Distance,
+    CosineDistance,
+    InnerProduct,
+    NegativeInnerProduct,
+    L1Distance,
+    VectorDims,
+    VectorNorm,
+    /// `vector_knn_candidate(column, '[…]', 'k')`: true of every row. What
+    /// `rql::vector_sql` adds to a nearest-neighbour query for an
+    /// approximate index to answer with candidates (`index::gin`).
+    Knn,
     /// `array_append(a, e)`, `array_prepend(e, a)`, `array_cat(a, b)`: one
     /// dimension, as `||` concatenates (`value_codec::array_cat`). Not
     /// strict: a NULL array is the empty one.
@@ -312,6 +327,8 @@ fn range_bound_type(range: &DbType) -> DbType {
 /// Every name [`lookup`] answers, upper case: what routes a call to the
 /// evaluator from a select list or a `WHERE` (`expr::is_function`).
 pub const NAMES: &[&str] = &[
+    "L2_DISTANCE", "COSINE_DISTANCE", "INNER_PRODUCT", "VECTOR_NEGATIVE_INNER_PRODUCT", "L1_DISTANCE", "VECTOR_DIMS",
+    "VECTOR_NORM", "L2_NORM", "VECTOR_KNN_CANDIDATE",
     "LEFT", "RIGHT", "SUBSTR", "SUBSTRING", "STRPOS", "POSITION", "REVERSE", "REPEAT", "CONCAT", "CONCAT_WS",
     "SPLIT_PART", "SUBSTRING_INDEX", "TRANSLATE", "ASCII", "CHR", "STARTS_WITH", "INITCAP", "MD5", "TO_HEX", "RDB_ROUTE_BLOCK", "RDB_ROUTE_POINT", "RDB_SHARD_OF", "QUOTE_LITERAL",
     "FORMAT", "REGEXP_REPLACE", "CEIL", "CEILING", "FLOOR", "SIGN", "POWER", "POW", "SQRT", "CBRT", "EXP", "LN",
@@ -490,6 +507,14 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "STRING_TO_ARRAY" => (StringToArray, &[2, 3]),
         "ARRAY_TO_STRING" => (ArrayToString, &[2, 3]),
         "CARDINALITY" => (Cardinality, &[1]),
+        "L2_DISTANCE" => (L2Distance, &[2]),
+        "COSINE_DISTANCE" => (CosineDistance, &[2]),
+        "INNER_PRODUCT" => (InnerProduct, &[2]),
+        "VECTOR_NEGATIVE_INNER_PRODUCT" => (NegativeInnerProduct, &[2]),
+        "L1_DISTANCE" => (L1Distance, &[2]),
+        "VECTOR_DIMS" => (VectorDims, &[1]),
+        "VECTOR_NORM" | "L2_NORM" => (VectorNorm, &[1]),
+        "VECTOR_KNN_CANDIDATE" => (Knn, &[3, 4]),
         "ARRAY_APPEND" => (ArrayAppend, &[2]),
         "ARRAY_PREPEND" => (ArrayPrepend, &[2]),
         "ARRAY_CAT" => (ArrayCat, &[2]),
@@ -611,7 +636,9 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
     use PgFunc::*;
     let first = || args.first().map(crate::core::rql::expr::static_type).unwrap_or(DbType::NULL);
     match func {
-        Strpos | Ascii | JsonbArrayLength | NumNonnulls | NumNulls | Cardinality | WidthBucket => DbType::I32,
+        Strpos | Ascii | JsonbArrayLength | NumNonnulls | NumNulls | Cardinality | WidthBucket | VectorDims => DbType::I32,
+        L2Distance | CosineDistance | InnerProduct | NegativeInnerProduct | L1Distance | VectorNorm => DbType::F64,
+        Knn => DbType::BOOL,
         Factorial => DbType::DECIMAL,
         StartsWith | PgInputIsValid => DbType::BOOL,
         TickDigit => DbType::I32,
@@ -1391,6 +1418,15 @@ fn mysql_leading_number(text: &str) -> f64 {
     t[..stop].parse::<f64>().unwrap_or(0.0)
 }
 
+/// A vector argument: a `real[]` value's numbers, or `'[1,2,3]'` text's.
+fn vector_of(v: &Value) -> Result<Vec<f32>, String> {
+    match v {
+        Value::Data { bytes, db_type: DbType::ARRAY } => crate::core::vector::parse_array(bytes)
+            .ok_or_else(|| "a vector is a one-dimensional array of numbers without a NULL".to_string()),
+        other => crate::core::vector::parse_text(&text_of(other)),
+    }
+}
+
 fn text_value(text: String) -> Value {
     data(text.into_bytes(), DbType::STRING)
 }
@@ -1734,6 +1770,20 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             text_value(c.to_string())
         }
         StartsWith => data(vec![u8::from(s(0).starts_with(&s(1)))], DbType::BOOL),
+        L2Distance | CosineDistance | InnerProduct | NegativeInnerProduct | L1Distance => {
+            use crate::core::vector::Metric;
+            let metric = match func {
+                L2Distance => Metric::L2,
+                CosineDistance => Metric::Cosine,
+                InnerProduct => Metric::Inner,
+                NegativeInnerProduct => Metric::NegativeInner,
+                _ => Metric::L1,
+            };
+            float_value(crate::core::vector::distance(metric, &vector_of(&args[0])?, &vector_of(&args[1])?)?)
+        }
+        VectorDims => int_value(vector_of(&args[0])?.len() as i64),
+        VectorNorm => float_value(crate::core::vector::norm(&vector_of(&args[0])?)),
+        Knn => data(vec![1], DbType::BOOL),
         PgInputIsValid => data(vec![u8::from(crate::core::rql::expr::input_is_valid(&s(0), &s(1))?)], DbType::BOOL),
         TickDigit => int_value(tick_offset(&s(0))),
         MysqlNumber => float_value(mysql_leading_number(&s(0))),

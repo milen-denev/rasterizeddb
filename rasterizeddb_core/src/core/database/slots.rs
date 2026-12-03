@@ -382,6 +382,7 @@ const ENGINE_CATALOGUE_TABLES: &[&str] = &[
     crate::core::rql::sequence_catalog::SEQUENCE_TABLE,
     crate::core::rql::user_types::TYPE_TABLE,
     crate::core::rql::views::VIEW_TABLE,
+    crate::core::rql::declared_partitions::PART_TABLE,
     "__rdb_routines",
     "__rdb_mysql_on_update",
     // The front ends' name tables, asked after on every MySQL / TDS

@@ -73,6 +73,7 @@ const VIEWS: &[&str] = &[
     "pg_publication",
     "pg_publication_rel",
     "pg_publication_namespace",
+    "pg_publication_tables",
     "pg_trigger",
     "pg_rewrite",
     "pg_depend",
@@ -2068,7 +2069,7 @@ async fn build(
                  restart_lsn BIGINT, confirmed_flush_lsn BIGINT)",
                 temp
             ),
-            Vec::new(),
+            slot_rows(&temp, database),
         ),
         // One row per uniqueness constraint. This engine maintains its own
         // access paths and has no user-visible indexes, so the only entries are
@@ -2173,6 +2174,33 @@ async fn build(
                     ));
                 }
                 for g in indexes.gin().iter() {
+                    if let Some(source) = g.text.as_ref().filter(|s| s.ann) {
+                        defs.push((
+                            g.decl.name.clone(),
+                            format!(
+                                "CREATE INDEX {} ON {}.{} USING hnsw ({} {})",
+                                pg_ident(&g.decl.name),
+                                SCHEMA,
+                                pg_ident(name),
+                                source.columns.first().and_then(|wo| column_name(*wo)).unwrap_or_default(),
+                                g.metric().map_or("vector_l2_ops", |m| m.opclass())
+                            ),
+                        ));
+                        continue;
+                    }
+                    if let Some(source) = g.text.as_ref().filter(|s| s.trigram) {
+                        defs.push((
+                            g.decl.name.clone(),
+                            format!(
+                                "CREATE INDEX {} ON {}.{} USING gin ({} gin_trgm_ops)",
+                                pg_ident(&g.decl.name),
+                                SCHEMA,
+                                pg_ident(name),
+                                source.columns.first().and_then(|wo| column_name(*wo)).unwrap_or_default()
+                            ),
+                        ));
+                        continue;
+                    }
                     if let Some(source) = &g.text {
                         // As PostgreSQL prints an expression index: the
                         // configuration cast to regconfig, each column
@@ -2898,5 +2926,35 @@ mod qualified_only_tests {
         ] {
             assert_eq!(super::constraint_key_positions(sql), None, "{sql}");
         }
+    }
+}
+
+/// `pg_replication_slots`: this database's logical slots. The positions are
+/// numbers here, not `pg_lsn` text.
+fn slot_rows(temp: &str, database: &Arc<Database>) -> Vec<String> {
+    #[cfg(feature = "logical_replication")]
+    {
+        crate::core::cdc::slots()
+            .into_iter()
+            .filter(|s| s.database == database.name)
+            .map(|s| {
+                format!(
+                    "INSERT INTO {temp} (slot_name, plugin, slot_type, datoid, database, temporary, active, \
+                     restart_lsn, confirmed_flush_lsn) VALUES ('{}', '{}', 'logical', {}, '{}', FALSE, {}, {}, {})",
+                    escape(&s.name),
+                    escape(&s.plugin),
+                    oid_of(&s.database),
+                    escape(&s.database),
+                    if s.active { "TRUE" } else { "FALSE" },
+                    s.confirmed,
+                    s.confirmed
+                )
+            })
+            .collect()
+    }
+    #[cfg(not(feature = "logical_replication"))]
+    {
+        let _ = (temp, database);
+        Vec::new()
     }
 }

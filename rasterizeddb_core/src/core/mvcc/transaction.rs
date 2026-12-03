@@ -384,6 +384,15 @@ pub struct TransactionManager {
     /// Which aborted ids every table has been proven free of. See
     /// [`ForgetRegistry`].
     forget: Arc<ForgetRegistry>,
+    /// What the serializable transactions read and wrote ([`super::ssi`]).
+    /// Empty, and one relaxed load to ask, unless a session runs at
+    /// `SERIALIZABLE`.
+    pub ssi: super::ssi::Ssi,
+    /// Logical replication slots open on this database (`core::cdc`).
+    /// While there is one, updates in place are off: the change stream
+    /// reads the versions a transaction stamped, and an overwrite in place
+    /// stamps none.
+    pub change_stream_slots: std::sync::atomic::AtomicUsize,
     /// The durable mark every id handed out stays below. Taken by `begin`
     /// between the in-place latch and `inner`, and by nothing else. See
     /// [`IdReservation`].
@@ -774,6 +783,8 @@ impl TransactionManager {
             settle_window: AtomicU64::new(super::status::DEFAULT_SETTLE_WINDOW),
             settling: std::sync::atomic::AtomicBool::new(false),
             forget: Arc::new(ForgetRegistry::default()),
+            ssi: super::ssi::Ssi::default(),
+            change_stream_slots: std::sync::atomic::AtomicUsize::new(0),
             reservation_written: parking_lot::Mutex::new(if reservation.is_durable() { reservation.reserved() } else { 0 }),
             reservation_raising: std::sync::atomic::AtomicBool::new(false),
             reservation: parking_lot::Mutex::new(reservation),
@@ -964,6 +975,11 @@ impl TransactionManager {
         // quorum.
         #[cfg(feature = "sharding_raft")]
         if crate::core::shard::capture::active() {
+            return None;
+        }
+        // Off while this database has a replication slot (see
+        // `change_stream_slots`).
+        if self.change_stream_slots.load(std::sync::atomic::Ordering::Relaxed) != 0 {
             return None;
         }
         let mut in_place = lock(&self.in_place);

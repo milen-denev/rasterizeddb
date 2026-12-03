@@ -1506,6 +1506,9 @@ fn pool_has_placement(_pool: &StoragePool, _table_name: &str) -> bool {
 pub struct Database {
     /// The names of the views this database may hold (`rql::views`).
     pub(crate) views: crate::core::rql::views::ViewRegistry,
+    /// The partitioned parents statements are checked for
+    /// (`rql::declared_partitions`).
+    pub(crate) declared_partitions: crate::core::rql::declared_partitions::Registry,
     pub(crate) types: crate::core::rql::user_types::TypeRegistry,
     /// The domains' names (`rql::domains`).
     pub(crate) domains: crate::core::rql::user_types::TypeRegistry,
@@ -2185,6 +2188,7 @@ impl Database {
             #[cfg(test)]
             legacy_numeric_slot: std::sync::atomic::AtomicBool::new(false),
             views: crate::core::rql::views::ViewRegistry::default(),
+            declared_partitions: Default::default(),
             types: crate::core::rql::user_types::TypeRegistry::default(),
             domains: crate::core::rql::user_types::TypeRegistry::default(),
             functions: crate::core::rql::functions::FunctionRegistry::default(),
@@ -2492,7 +2496,26 @@ impl Database {
         // The replication record, ahead of the commit: on failure nothing
         // has been committed, and the caller aborts.
         self.prepare_replication(tx, &mut family)?;
+        // The change stream's place in the commit order, taken before the
+        // commit is visible (a later writer of the same rows prepares after
+        // it) and released once it is.
+        #[cfg(feature = "logical_replication")]
+        let streamed = if crate::core::cdc::active() {
+            let members: Vec<(crate::core::mvcc::TxId, bool)> = self
+                .transactions
+                .family_of(tx)
+                .into_iter()
+                .map(|id| (id, self.transactions.outcome(id) != crate::core::mvcc::TxOutcome::Aborted))
+                .collect();
+            crate::core::cdc::prepare_for(self, tx, &members)
+        } else {
+            None
+        };
         let committed = self.commit_family(tx, family);
+        #[cfg(feature = "logical_replication")]
+        if let Some(streamed) = streamed {
+            streamed.release();
+        }
         #[cfg(feature = "sharding_raft")]
         if let Some(index) = certified {
             crate::core::shard::certified::own_settled(index);
@@ -2653,6 +2676,9 @@ impl Database {
 
     fn commit_family(&self, tx: crate::core::mvcc::TxId, family: TransactionFamily) -> TransactionFamily {
         self.transactions.commit(tx);
+        // After the commit, so "committed before another began" implies
+        // "visible to its snapshot" (`mvcc::ssi`, Order with the snapshot).
+        self.transactions.ssi.committed(tx);
         // A row lock outlives nothing: whatever this transaction held is
         // another transaction's the moment it ends. Its owner's table locks
         // are not released here (finding L4): the outcome is not durable yet,
@@ -2738,6 +2764,7 @@ impl Database {
         // relying on that would make this quietly wrong the day something does.
         let family = self.family_of(tx);
         self.transactions.abort(tx);
+        self.transactions.ssi.aborted(tx);
         // Rows only, as in `commit_transaction`. An autocommit attempt that
         // conflicted ends here, and its statement's owner keeps its table
         // locks and graph node for the next attempt (finding L4).
@@ -2746,6 +2773,12 @@ impl Database {
         // the capture map for the life of the process.
         self.replication.on_abort_family(&family.ids());
         crate::core::rql::deferred_constraints::forget(self.id, tx);
+        #[cfg(feature = "logical_replication")]
+        if crate::core::cdc::active() {
+            for id in family.ids() {
+                crate::core::cdc::discard(self.id, id);
+            }
+        }
     }
 
     /// Opens replication's two files and settles what a crash left in them.
@@ -7960,6 +7993,16 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
         return error_response(
             "view statements are not supported over the native protocol yet; use the PostgreSQL protocol for this \
              statement",
+        );
+    }
+    // Declarative partitioning (`rql::declared_partitions`) is the session
+    // path's too: a parent's statements are rewritten there.
+    if crate::core::rql::declared_partitions::parse_statement(stmt).is_some()
+        || crate::core::rql::declared_partitions::names_a_known_parent(&database, stmt)
+    {
+        return error_response(
+            "range and list partitioned tables are not supported over the native protocol yet; use the PostgreSQL \
+             protocol for this statement",
         );
     }
     if crate::core::rql::views::names_a_known_view(&database, stmt) {

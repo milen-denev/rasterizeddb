@@ -177,10 +177,18 @@ pub fn parse_create(sql: &str) -> Option<Result<CreateIndex, String>> {
     let open = after_on.find('(')?;
     let mut head = after_on[..open].trim();
     let mut method = None;
+    let mut gist = false;
     if let Some(using_at) = crate::core::rql::join::find_keyword(head, "USING", 0) {
         let m = head[using_at + "USING".len()..].trim();
         method = match Method::parse(m) {
             Some(m) => Some(m),
+            // pg_trgm's other access method: `gist (c gist_trgm_ops)` is
+            // built as the same trigram index; any other gist class is
+            // refused below.
+            None if m.eq_ignore_ascii_case("gist") => {
+                gist = true;
+                Some(Method::GinOps)
+            }
             None => {
                 return Some(Err(format!(
                     "index method '{m}' is not supported; use btree or hash, or leave USING out to have one chosen"
@@ -252,13 +260,35 @@ pub fn parse_create(sql: &str) -> Option<Result<CreateIndex, String>> {
     // quietly read as the default.
     if method == Some(Method::GinOps) {
         method = match opclasses.first().cloned().flatten().as_deref() {
+            Some("gin_trgm_ops" | "gist_trgm_ops") => Some(Method::GinTrgm),
+            _ if gist => {
+                return Some(Err(
+                    "index method 'gist' is not supported, except with gist_trgm_ops; use btree or hash, or leave USING \
+                     out to have one chosen"
+                        .to_string(),
+                ));
+            }
             None | Some("jsonb_ops") => Some(Method::GinOps),
             Some("jsonb_path_ops") => Some(Method::GinPathOps),
             Some(other) => {
                 return Some(Err(format!(
-                    "operator class \"{other}\" is not supported for gin; use jsonb_ops or jsonb_path_ops"
+                    "operator class \"{other}\" is not supported for gin; use jsonb_ops, jsonb_path_ops or gin_trgm_ops"
                 )));
             }
+        };
+    }
+    if let Some(Method::Ann { .. }) = method {
+        method = match opclasses.first().cloned().flatten().as_deref() {
+            None => method,
+            Some(class) => match crate::core::vector_graph::AnnMetric::from_opclass(class) {
+                Some(metric) => Some(Method::Ann { metric }),
+                None => {
+                    return Some(Err(format!(
+                        "operator class \"{class}\" is not supported for a vector index; use vector_l2_ops, \
+                         vector_cosine_ops, vector_ip_ops or vector_l1_ops"
+                    )));
+                }
+            },
         };
     }
     if columns.len() > super::decl::MAX_COLUMNS {
@@ -553,7 +583,10 @@ mod tests {
         assert_eq!(ok("CREATE INDEX g ON docs USING gin (doc)").method, Some(Method::GinOps));
         assert_eq!(ok("CREATE INDEX g ON docs USING GIN (doc jsonb_ops)").method, Some(Method::GinOps));
         assert_eq!(ok("CREATE INDEX g ON docs USING gin (doc jsonb_path_ops)").method, Some(Method::GinPathOps));
-        assert!(matches!(parse_create("CREATE INDEX g ON docs USING gin (doc gin_trgm_ops)"), Some(Err(_))));
+        assert_eq!(ok("CREATE INDEX g ON docs USING gin (doc gin_trgm_ops)").method, Some(Method::GinTrgm));
+        assert_eq!(ok("CREATE INDEX g ON docs USING gist (doc gist_trgm_ops)").method, Some(Method::GinTrgm));
+        assert!(matches!(parse_create("CREATE INDEX g ON docs USING gist (doc)"), Some(Err(_))));
+        assert!(matches!(parse_create("CREATE INDEX g ON docs USING gin (doc array_ops)"), Some(Err(_))));
         // A B-tree still sets its class aside.
         assert_eq!(ok("CREATE INDEX b ON t (name text_pattern_ops)").method, None);
     }

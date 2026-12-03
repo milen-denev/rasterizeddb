@@ -2402,6 +2402,33 @@ const ITEM_PATH: u8 = 3;
 /// tagged apart all the same.
 const ITEM_LEXEME: u8 = 4;
 
+/// A trigram (`gin (column gin_trgm_ops)`): three bytes of a text value,
+/// ASCII letters lowered.
+const ITEM_TRIGRAM: u8 = 5;
+
+/// The version of how a text value becomes trigram items
+/// ([`gin_trigram_items`]): raise it with any change that moves one, and
+/// persisted trigram indexes rebuild.
+pub const TRIGRAM_DERIVE_VERSION: u32 = 1;
+
+/// The item a trigram index keys three bytes by, after
+/// `u8::to_ascii_lowercase` of each: what `LIKE`'s matcher compares when it
+/// folds (`row::common::like_match`), and a superset of what it compares
+/// when it does not.
+pub fn gin_trigram_item(bytes: [u8; 3]) -> u64 {
+    let mut h = item_hasher();
+    h.u8(ITEM_TRIGRAM);
+    h.bytes(&[bytes[0].to_ascii_lowercase(), bytes[1].to_ascii_lowercase(), bytes[2].to_ascii_lowercase()]);
+    h.finish()
+}
+
+/// Every trigram item of `text`, appended to `out` (not deduplicated).
+pub fn gin_trigram_items(text: &[u8], out: &mut Vec<u64>) {
+    for w in text.windows(3) {
+        out.push(gin_trigram_item([w[0], w[1], w[2]]));
+    }
+}
+
 /// The seed every item is hashed under. Part of the derivation that
 /// `gin::ITEM_DERIVE_VERSION` versions.
 const ITEM_SEED: u64 = 0x6a73_6f6e_6769_6e00;

@@ -1437,8 +1437,9 @@ get a serialization failure rather than duplicating it.
 
 Isolation levels: `READ COMMITTED` (default) takes a fresh snapshot per
 statement; `REPEATABLE READ` fixes one for the transaction. `SERIALIZABLE` is
-accepted and behaves as `REPEATABLE READ` — it does **not** detect write skew,
-which needs predicate locking. `READ UNCOMMITTED` behaves as `READ COMMITTED`.
+serializable snapshot isolation: a transaction that would complete a write
+skew fails with 40001 (tracked by table, and by key for `column = constant`
+statements, so with more false conflicts than PostgreSQL; `docs/mvcc.md` §9). `READ UNCOMMITTED` behaves as `READ COMMITTED`.
 
 A failure inside a block poisons it: later statements are refused with `25P02`
 until the block is closed, and committing a poisoned block rolls it back. A
@@ -1485,7 +1486,6 @@ change to the committed version if the row still qualifies (or skips it).
 `REPEATABLE READ` still raises `40001`. The wait ends at `lock_timeout`
 (`55P03`), `statement_timeout`, a cancel, or a deadlock (`40P01`).
 
-Not built: write-skew detection under `SERIALIZABLE`. See `docs/mvcc.md`.
 
 ### Row locks (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, `NOWAIT`)
 
@@ -1618,8 +1618,9 @@ source) all run now and are no longer gaps. What is still missing:
   call or an earlier cast (`(a + 1)::regtype`, `f(a)::regtype`,
   `a::int::regtype`).
 - **DDL**: `CREATE TABLE … (LIKE t INCLUDING …)`, `UNIQUE NULLS NOT DISTINCT`,
-  `PARTITION BY RANGE`/`LIST` (tables partition by `HASH` only), and
-  `UPDATE … SET a[1] = …`.
+  and `UPDATE … SET a[1] = …`. `PARTITION BY RANGE`/`LIST` is built with
+  limits (one key column, no sub-partitioning, no key updates):
+  `docs/declarative-partitioning.md`.
 - **Queries**: a set operation of a `date` column and a `timestamp` column
   is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
   the date a timestamp; a string constant in the *first* branch beside a
@@ -1718,3 +1719,14 @@ Refused by name rather than run in part:
 - **One statement per request.** `INSERT …; INSERT …` is refused whole. Before
   2026-11-16 the first statement ran and the second was dropped with a success
   reply.
+
+## Added surfaces
+
+- **Logical replication**: publications, logical replication slots and a
+  `pgoutput` / `test_decoding` walsender; slots live in memory
+  (`docs/logical-replication.md`).
+- **Vector search**: pgvector's type, operators and functions; `USING hnsw`
+  / `ivfflat` build an in-memory HNSW graph, rebuilt when the table opens
+  (`docs/vector-search.md`).
+- **Trigram index**: `CREATE INDEX … USING gin (col gin_trgm_ops)` serves
+  `LIKE` / `ILIKE '%text%'` (`docs/indexes.md`).

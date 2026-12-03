@@ -123,8 +123,9 @@ const CONSTRUCTORS: [(&str, &str); 17] = [
 
 /// Fns that change nothing: lookups, planning, sizes, keys, readiness and
 /// epochs read, and the read-only view.
-const READ_ONLY: [(&str, &str); 84] = [
+const READ_ONLY: [(&str, &str); 85] = [
     ("GinIndex", "is_paged"),
+    ("GinIndex", "metric"),
     ("GinIndex", "list"),
     ("GinIndex", "list_len"),
     ("LiveIndex", "method"),

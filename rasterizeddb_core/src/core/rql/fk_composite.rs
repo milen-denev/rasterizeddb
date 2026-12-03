@@ -125,7 +125,7 @@ async fn tuples_now_fut(
     limit: Option<u64>,
     side: KeySide,
 ) -> Result<Vec<Vec<Vec<u8>>>, String> {
-    let Some(relation) = database.relation_for(table_name, owner(), TableMode::AccessShare).await? else {
+    let Some(relation) = database.relation_for_check(table_name, owner(), TableMode::AccessShare).await? else {
         return Err(format!("relation \"{}\" does not exist", table_name));
     };
     if let crate::core::database::Relation::Plain(table) = &relation {

@@ -3564,7 +3564,7 @@ built.
 
 | Refused | Reason |
 |---|---|
-| `PARTITION BY RANGE` or `LIST`; `DEFAULT` partitions | not designed |
+| `PARTITION BY RANGE` or `LIST`; `DEFAULT` partitions | built above the engine, as named tables: `docs/declarative-partitioning.md` |
 | `PARTITION OF … FOR VALUES WITH (MODULUS m, REMAINDER r)`, `ATTACH`, `DETACH` | the child would hold different rows than in PostgreSQL. A later phase may accept `PARTITION OF` as a **write-only alias** (`INSERT` and `COPY` route through the parent, as a `pg_dump` restore needs; `SELECT`, `UPDATE`, `DELETE` stay refused). |
 | A key breaking §1.4 or §1.5, or over three columns; a unique key without every key column (0A000, PostgreSQL's code for its "unique constraint on partitioned table must include all partitioning columns") | §1.4, §1.5, §1b |
 | A key column dropped, retyped or made nullable (42P16, PostgreSQL's "cannot drop column … because it is part of the partition key"); a partition count out of range (22023) | §1.5 |
