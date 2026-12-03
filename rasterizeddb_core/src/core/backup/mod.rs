@@ -205,6 +205,10 @@ fn excluded_file(name: &str) -> bool {
         || crate::core::index_store::file_gate::INDEX_STORE_SUFFIXES
             .iter()
             .any(|s| name.ends_with(s))
+        // A vector index's saved graph: a cache an open confirms row by
+        // row, and builds without.
+        || name.ends_with(crate::core::index::paged::GRAPH_SUFFIX)
+        || name.ends_with(crate::core::index::paged::GRAPH_TMP_SUFFIX)
 }
 
 /// A staging copy: every `.partial` file here is written, synced and renamed

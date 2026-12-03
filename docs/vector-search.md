@@ -15,8 +15,8 @@ CREATE INDEX ON items USING hnsw (embedding vector_cosine_ops);
 
 | | |
 |---|---|
-| `vector`, `vector(n)` | a column type: stored as `real[]`; `vector(n)` adds a check that the value has `n` dimensions |
-| `'[1,2,3]'` | a vector literal (the array form `'{1,2,3}'` reads too) |
+| `vector`, `vector(n)` | a column type of its own, stored as four bytes an element (pgvector's binary form); `vector(n)` adds a check that the value has `n` dimensions |
+| `'[1,2,3]'` | a vector literal (the array form `'{1,2,3}'` reads too); a value prints as `[1,2,3]` |
 | `a <-> b`, `l2_distance(a, b)` | Euclidean distance |
 | `a <=> b`, `cosine_distance(a, b)` | cosine distance |
 | `a <#> b` | negative inner product; `inner_product(a, b)` is the product |
@@ -65,7 +65,7 @@ in the statement before the index is looked for. So:
 - results are always real, visible rows with their true distances; what
   can be missed is a true neighbour the walk did not reach;
 - without a `WHERE`, the walk is `max(400, 4 × candidates)` wide and the
-  nearest `max(128, 8·k)` candidates are read;
+  nearest `max(64, 4·k)` candidates are read;
 - with a `WHERE`, which drops candidates after the index chose them,
   `64·k` (at least 2,000, at most 20,000) are read. A very selective
   filter can keep fewer than `k` of them, and the query then returns fewer
@@ -79,13 +79,18 @@ in the statement before the index is looked for. So:
 - **Memory.** The graph lives in memory and keeps its own copy of every
   indexed vector as 4-byte floats: about `4·dimensions + 300` bytes a row.
   A million 1,536-dimension embeddings is about 6.5 GB.
-- **It is not stored.** The graph is rebuilt from the rows whenever the
-  table is opened, and `CREATE INDEX` returns while it is being built.
-  Until the build is done queries are answered exactly by the scan, and are
-  correct but slow. Building is single-threaded: 100,000 vectors of 128
-  dimensions take 10 to 20 seconds, and the time grows with both the row
-  count and the dimensions, so a large table pays minutes after each
-  restart.
+- **Its shape is saved, its vectors are not.** `CREATE INDEX` returns
+  while the graph is being built (single-threaded: 100,000 vectors of 128
+  dimensions take about 20 seconds), and until the build is done queries
+  are answered exactly by the scan. Once built, the graph's links are
+  written to `<table>.<index>.hnsw` beside the table (about 120 bytes a
+  row, whatever the dimensions), and again whenever a fifth of it is new.
+  At the next start each saved node is confirmed against its row as the
+  table's rows are read, by a hash of the vector: a row that changed, went
+  or came since the save is linked afresh, so a stale or damaged file costs
+  time and never an answer. With the file, the 100,000-row index above is
+  ready 0.3 seconds after a restart instead of 20. `--vector-index-cache
+  off` turns the file off. It is left out of backups; a restore builds.
 - **Writes.** An insert or an update of the column adds a node (a graph
   search of its own, a fraction of a millisecond); inserts into one index
   take turns. Deleted rows stay in the graph as tombstones until the next
@@ -96,26 +101,40 @@ not used; there is no `hnsw.ef_search`.
 
 ### Measured
 
-100,000 vectors of 128 dimensions, `LIMIT 10`, 50 queries, in process on a
-release build (`vector_recall_measurement`, an ignored test; no network, no
-client):
+100,000 vectors of 128 dimensions in 1,000 loose clusters, 50 queries with
+`LIMIT 10`, each server over the wire with `psql` on one machine (an
+i9-11900K with other work running): pgvector 0.8 on PostgreSQL 17 in Docker
+at its defaults (`maintenance_work_mem` 1 GB for the build), and this
+server's release build.
 
-| data | recall@10 | exact scan | with the index |
-|---|---|---|---|
-| 1,000 tight clusters | 1.00 | ~1,000 ms | 2.3 ms |
-| 1,000 loose clusters | 1.00 | ~1,000 ms | 2.7 ms |
-| uniform random (no structure; the worst case for any such index) | 0.84 | ~1,000 ms | 2.9 ms |
+| | PostgreSQL + pgvector | here |
+|---|---|---|
+| load (200 inserts of 500 rows) | 10.1 s | 8-12 s |
+| table on disk | 58 MB | 58 MB |
+| exact search, no index | 58 ms | 126 ms |
+| HNSW build | 20 s | 18-27 s |
+| indexed search | 0.6 ms (`ef_search` 40), 2.2 ms (400) | 1.1 ms |
+| recall@10 with the index | 1.00 | 1.00 |
+| index ready after a restart | at once | 0.3 s |
 
-Real embeddings behave like the clustered rows. These numbers have not
-been set beside pgvector on the same data and machine.
+The exact answers were identical on all 50 queries. One data set and one
+machine: read the ratios, not the numbers.
+
+Recall on harder data, in process (`vector_recall_measurement`, an ignored
+test), before the candidate count was halved to what it is now: 1.00 on
+1,000 tight clusters, 1.00 on 1,000 loose ones, 0.84 on uniform random
+vectors, which have no structure and are the worst case for any such index.
 
 ## Limits
 
-- Elements are stored as text inside the array, as every array's are: a
-  1,536-dimension embedding takes roughly 12-18 kB, about twice pgvector's.
+- A `real[]` column is read as a vector too, but stores its elements as
+  text, as every array does: three times the space and a slower scan. Use
+  `vector`.
+- Vectors compare for equality; `<`, `>` and `ORDER BY` a vector column
+  order by the stored bytes, not element by element as pgvector does.
 - At most 16,000 dimensions.
 - `halfvec`, `sparsevec`, `bit` distances, vector arithmetic (`+`, `-`,
   `*`), `avg(vector)` and `sum(vector)` are not built.
-- The exact scan is slow, about a second per 100,000 rows of 128
-  dimensions, because every element is parsed from text for every row.
-- No comparison with pgvector has been run; measure on your data.
+- The exact scan is about twice as slow as PostgreSQL's (see above).
+- The type's OID is fixed (8490) where pgvector's is assigned at `CREATE
+  EXTENSION`; clients that look `vector` up in `pg_type` by name find it.

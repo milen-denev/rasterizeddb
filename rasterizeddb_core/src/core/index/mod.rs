@@ -1625,6 +1625,13 @@ impl TableIndexes {
     /// began or ended since the caller read it. Returns whether it did.
     pub fn set_ready_at(&self, _proof: Proof<'_>, epoch: u64) -> bool {
         crate::core::index_store::census::mutation(_proof, self as *const Self as usize, "TableIndexes::set_ready_at");
+        // Before the indexes are published: a vector graph restored from
+        // its file drops what no row confirmed, so no query walks it.
+        if self.epoch() == epoch {
+            for g in &self.gin {
+                g.build_finished(_proof);
+            }
+        }
         self.state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |s| (s >> 1 == epoch).then_some(s | 1))
             .is_ok()

@@ -1418,8 +1418,9 @@ fn mysql_leading_number(text: &str) -> f64 {
     t[..stop].parse::<f64>().unwrap_or(0.0)
 }
 
-/// A vector argument: a `real[]` value's numbers, or `'[1,2,3]'` text's.
-fn vector_of(v: &Value) -> Result<Vec<f32>, String> {
+/// A vector argument's numbers written over `out`: a `vector`'s, a
+/// `real[]`'s, or `'[1,2,3]'` text's.
+fn vector_into(v: &Value, out: &mut Vec<f32>) -> Result<(), String> {
     thread_local! {
         /// The last vector written as text, and its numbers: a query's
         /// vector is the same text for every row it is compared with.
@@ -1427,10 +1428,13 @@ fn vector_of(v: &Value) -> Result<Vec<f32>, String> {
     }
     match v {
         Value::Data { bytes, db_type: DbType::VECTOR } => {
-            crate::core::vector::decode(bytes).ok_or_else(|| "a stored vector is damaged".to_string())
+            crate::core::vector::decode_into(bytes, out).ok_or_else(|| "a stored vector is damaged".to_string())
         }
-        Value::Data { bytes, db_type: DbType::ARRAY } => crate::core::vector::parse_array(bytes)
-            .ok_or_else(|| "a vector is a one-dimensional array of numbers without a NULL".to_string()),
+        Value::Data { bytes, db_type: DbType::ARRAY } => {
+            *out = crate::core::vector::parse_array(bytes)
+                .ok_or_else(|| "a vector is a one-dimensional array of numbers without a NULL".to_string())?;
+            Ok(())
+        }
         other => {
             let text = text_of(other);
             LAST_TEXT.with(|last| {
@@ -1439,10 +1443,19 @@ fn vector_of(v: &Value) -> Result<Vec<f32>, String> {
                     last.1 = crate::core::vector::parse_text(&text)?;
                     last.0 = text;
                 }
-                Ok(last.1.clone())
+                out.clear();
+                out.extend_from_slice(&last.1);
+                Ok(())
             })
         }
     }
+}
+
+/// [`vector_into`], as a list of its own.
+fn vector_of(v: &Value) -> Result<Vec<f32>, String> {
+    let mut out = Vec::new();
+    vector_into(v, &mut out)?;
+    Ok(out)
 }
 
 fn text_value(text: String) -> Value {
@@ -1797,7 +1810,18 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 NegativeInnerProduct => Metric::NegativeInner,
                 _ => Metric::L1,
             };
-            float_value(crate::core::vector::distance(metric, &vector_of(&args[0])?, &vector_of(&args[1])?)?)
+            thread_local! {
+                /// Both operands' numbers, kept between rows: a distance
+                /// over a table allocates nothing.
+                static OPERANDS: std::cell::RefCell<(Vec<f32>, Vec<f32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+            }
+            float_value(OPERANDS.with(|both| {
+                let mut both = both.borrow_mut();
+                let (a, b) = &mut *both;
+                vector_into(&args[0], a)?;
+                vector_into(&args[1], b)?;
+                crate::core::vector::distance(metric, a, b)
+            })?)
         }
         VectorDims => int_value(vector_of(&args[0])?.len() as i64),
         VectorNorm => float_value(crate::core::vector::norm(&vector_of(&args[0])?)),

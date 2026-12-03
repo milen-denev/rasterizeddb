@@ -24,6 +24,19 @@
 /// (`pg_type`); this one is fixed, in a range PostgreSQL leaves unused.
 pub const VECTOR_OID: u32 = 8490;
 
+/// Whether a vector index saves its graph's shape beside the table and
+/// reads it back at the next open (`--vector-index-cache`, on by default).
+/// Off, every open builds the graph from the rows.
+static GRAPH_CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_graph_cache(on: bool) {
+    GRAPH_CACHE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn graph_cache() -> bool {
+    GRAPH_CACHE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The most dimensions a vector may have, as pgvector's type.
 pub const MAX_DIMS: usize = 16_000;
 
@@ -35,7 +48,7 @@ pub const ANN_DERIVE_VERSION: u32 = 2;
 /// statement has a `WHERE` of its own, which drops candidates after the
 /// index chose them, so more are asked for.
 pub fn candidates_for(k: usize, filtered: bool) -> usize {
-    if filtered { k.saturating_mul(64).clamp(2_000, 20_000) } else { k.saturating_mul(8).clamp(128, 10_000) }
+    if filtered { k.saturating_mul(64).clamp(2_000, 20_000) } else { k.saturating_mul(4).clamp(64, 10_000) }
 }
 
 fn parse_f32(text: &[u8]) -> Option<f32> {
@@ -161,41 +174,36 @@ pub enum Metric {
     Inner,
 }
 
+/// Eight running sums, so the loop is not held to one addition at a time.
+#[inline]
+fn fold8(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32) -> f32 {
+    let mut acc = [0f32; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for i in 0..8 {
+            acc[i] += f(x[i], y[i]);
+        }
+    }
+    let mut sum: f32 = acc.iter().sum();
+    for (x, y) in ra.iter().zip(rb) {
+        sum += f(*x, *y);
+    }
+    sum
+}
+
 /// The distance between `a` and `b`.
 pub fn distance(metric: Metric, a: &[f32], b: &[f32]) -> Result<f64, String> {
     if a.len() != b.len() {
         return Err(format!("different vector dimensions {} and {}", a.len(), b.len()));
     }
     Ok(match metric {
-        Metric::L2 => {
-            let mut sum = 0f32;
-            for (x, y) in a.iter().zip(b) {
-                let d = x - y;
-                sum += d * d;
-            }
-            (sum as f64).sqrt()
-        }
-        Metric::L1 => {
-            let mut sum = 0f32;
-            for (x, y) in a.iter().zip(b) {
-                sum += (x - y).abs();
-            }
-            sum as f64
-        }
-        Metric::Inner | Metric::NegativeInner => {
-            let mut sum = 0f32;
-            for (x, y) in a.iter().zip(b) {
-                sum += x * y;
-            }
-            if metric == Metric::Inner { sum as f64 } else { -(sum as f64) }
-        }
+        Metric::L2 => (fold8(a, b, |x, y| (x - y) * (x - y)) as f64).sqrt(),
+        Metric::L1 => fold8(a, b, |x, y| (x - y).abs()) as f64,
+        Metric::Inner => fold8(a, b, |x, y| x * y) as f64,
+        Metric::NegativeInner => -(fold8(a, b, |x, y| x * y) as f64),
         Metric::Cosine => {
-            let (mut dot, mut na, mut nb) = (0f32, 0f32, 0f32);
-            for (x, y) in a.iter().zip(b) {
-                dot += x * y;
-                na += x * x;
-                nb += y * y;
-            }
+            let (dot, na, nb) = (fold8(a, b, |x, y| x * y), fold8(a, a, |x, y| x * y), fold8(b, b, |x, y| x * y));
             let similarity = dot as f64 / ((na as f64) * (nb as f64)).sqrt();
             // A zero vector has no direction: NaN, as pgvector answers.
             if similarity.is_nan() { f64::NAN } else { 1.0 - similarity.clamp(-1.0, 1.0) }

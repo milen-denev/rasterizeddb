@@ -813,6 +813,27 @@ impl Drop for RunWriter {
 // Store
 // ---------------------------------------------------------------------------
 
+/// The suffix of a vector index's saved graph, and of the file it is
+/// written to before it is renamed.
+pub const GRAPH_SUFFIX: &str = ".hnsw";
+pub const GRAPH_TMP_SUFFIX: &str = ".hnsw.tmp";
+
+/// Unlinks the saved graphs of the stem `stem` in `dir`: what a DROP, and a
+/// RENAME's or MOVE's source, leaves of them. They are a cache, read only
+/// when each node's row confirms it, so a leftover costs disk and nothing
+/// else.
+pub fn remove_graph_files(dir: &Path, stem: &str) {
+    let prefix = format!("{stem}.");
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(&prefix) && (name.ends_with(GRAPH_SUFFIX) || name.ends_with(GRAPH_TMP_SUFFIX)) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// Where a table's paged indexes keep their runs.
 #[derive(Debug, Clone)]
 pub struct Placement {
@@ -823,6 +844,20 @@ pub struct Placement {
 impl Placement {
     pub fn for_table(location: &Path, stem: &str) -> Placement {
         Placement { dir: location.join(format!("{stem}.idxr")) }
+    }
+
+    /// Where the vector index `index` saves its graph's shape:
+    /// `<location>/<stem>.<index>.hnsw`, beside the table and outside
+    /// [`Self::dir`], which a paged store empties when it opens.
+    pub fn graph_file(&self, index: &str) -> PathBuf {
+        let stem = self.dir.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let safe: String = index.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '-' }).collect();
+        // Two names that differ only in what was replaced do not share a file.
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for b in index.as_bytes() {
+            hash = (hash ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.dir.with_file_name(format!("{stem}.{safe}-{:08x}{GRAPH_SUFFIX}", hash as u32))
     }
 }
 
