@@ -38,6 +38,9 @@ pub(crate) struct Token {
     pub(crate) space: bool,
     /// Its bytes in the source, for naming a result column as written.
     pub(crate) span: (usize, usize),
+    /// A T-SQL `N'…'` string: nvarchar, whose bytes are UTF-16LE
+    /// (`CAST(N'A' AS varbinary)` is 0x4100). Set by the SQL Server lexer.
+    pub(crate) national: bool,
 }
 
 impl Token {
@@ -46,6 +49,7 @@ impl Token {
             tok,
             space: true,
             span: (0, 0),
+            national: false,
         }
     }
 

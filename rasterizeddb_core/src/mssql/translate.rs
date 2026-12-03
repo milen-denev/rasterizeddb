@@ -98,6 +98,8 @@ impl TsqlError {
 pub(crate) struct ParamSlot {
     pub(crate) index: usize,
     pub(crate) string: bool,
+    /// Declared varchar (sent as BIGVARCHAR), not nvarchar.
+    pub(crate) ansi: bool,
 }
 
 /// What the translation reads from the session.
@@ -118,6 +120,10 @@ pub(crate) trait Env {
         None
     }
     fn variable(&self, name: &str) -> Option<Value>;
+    /// Whether variable `name` was declared varchar/char/text.
+    fn variable_is_ansi(&self, _name: &str) -> bool {
+        false
+    }
     fn param(&self, name: &str) -> Option<ParamSlot>;
     fn system(&self, name: &str) -> Option<Value>;
     fn function(&self, name: &str) -> Option<Value>;
@@ -2131,6 +2137,132 @@ fn cast_type(ty: &[Token]) -> Vec<Token> {
     }
 }
 
+/// CAST / CONVERT between text and binary as SQL Server does them, or
+/// `None` to leave the cast to the engine: text to varbinary takes the
+/// text's bytes (`bytes_of`), binary to text reads them (`binary_to_text`).
+fn binary_cast(value: &[Token], form: Option<ByteForm>, target_type: &[Token], style: Option<u32>, target: &str) -> Option<String> {
+    let v = render_text(value);
+    match form? {
+        ByteForm::Varchar | ByteForm::Nvarchar if target == "bytea" => Some(bytes_of(&v, form?)),
+        ByteForm::Binary if target != "bytea" => binary_to_text(&v, target_type, style, target),
+        _ => None,
+    }
+}
+
+/// The bytes a value has when SQL Server converts it to binary or hashes
+/// it: varchar's are one byte a character (code page 1252, read as
+/// Latin-1), nvarchar's UTF-16LE (`CAST(N'A' AS varbinary)` is 0x4100).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ByteForm {
+    Binary,
+    Varchar,
+    Nvarchar,
+}
+
+/// What `expr` (untranslated) is, for its bytes; `None` when unknown.
+/// Literals, parameters and variables are exact. A text column is taken as
+/// nvarchar: the engine keeps no varchar/nvarchar distinction for columns,
+/// and nvarchar is what .NET clients and EF schemas use. A known
+/// difference: HASHBYTES / CAST AS varbinary over a varchar column gives
+/// UTF-16LE bytes where SQL Server gives single-byte ones.
+fn byte_form(expr: &[Token], cx: &Cx) -> Option<ByteForm> {
+    use crate::core::db_type::DbType as D;
+    let of_type = |ty: &[Token]| {
+        let w = ty.first()?.upper()?;
+        Some(match w.as_str() {
+            "VARBINARY" | "BINARY" | "IMAGE" => ByteForm::Binary,
+            "NVARCHAR" | "NCHAR" | "NTEXT" | "SYSNAME" => ByteForm::Nvarchar,
+            "VARCHAR" | "CHAR" | "TEXT" => ByteForm::Varchar,
+            _ => return None,
+        })
+    };
+    match expr {
+        [t] => match &t.tok {
+            Tok::Hex(_) => Some(ByteForm::Binary),
+            Tok::Str(_) => Some(if t.national { ByteForm::Nvarchar } else { ByteForm::Varchar }),
+            Tok::UserVar(name) => {
+                // A parameter's and a variable's declared type is known:
+                // varchar's bytes are single-byte, nvarchar's UTF-16LE.
+                let text = |ansi: bool| if ansi { ByteForm::Varchar } else { ByteForm::Nvarchar };
+                if let Some(p) = cx.env.param(name) {
+                    return p.string.then_some(text(p.ansi));
+                }
+                match cx.env.variable(name)? {
+                    Value::Bytes(_) => Some(ByteForm::Binary),
+                    v if v.is_string() => Some(text(cx.env.variable_is_ansi(name))),
+                    _ => None,
+                }
+            }
+            _ => match column_db_type(expr, cx)? {
+                D::BYTEA => Some(ByteForm::Binary),
+                D::STRING | D::CHAR => Some(ByteForm::Nvarchar),
+                _ => None,
+            },
+        },
+        [_, d, _] if d.is_op(".") => match column_db_type(expr, cx)? {
+            D::BYTEA => Some(ByteForm::Binary),
+            D::STRING | D::CHAR => Some(ByteForm::Nvarchar),
+            _ => None,
+        },
+        [name, open, ..] if open.is_op("(") && matching_paren(expr, 1) == Some(expr.len() - 1) => {
+            let inner = &expr[2..expr.len() - 1];
+            match name.upper()?.as_str() {
+                "CAST" | "TRY_CAST" => of_type(&inner[find_top(inner, 0, &["AS"])? + 1..]),
+                "CONVERT" | "TRY_CONVERT" => of_type(split_commas(inner).first()?),
+                "HASHBYTES" => Some(ByteForm::Binary),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `value` (translated) as the bytes SQL Server gives it.
+fn bytes_of(value: &str, form: ByteForm) -> String {
+    match form {
+        ByteForm::Binary => value.to_string(),
+        ByteForm::Varchar => format!("convert_to(CAST(({value}) AS text), 'LATIN1')"),
+        ByteForm::Nvarchar => format!("convert_to(CAST(({value}) AS text), 'UTF16LE')"),
+    }
+}
+
+/// The engine type of one column of the current statement's relations.
+fn column_db_type(arg: &[Token], cx: &Cx) -> Option<crate::core::db_type::DbType> {
+    let (qualifier, name) = match arg {
+        [c] => (None, c.ident()),
+        [q, d, c] if d.is_op(".") => (q.ident().map(str::to_lowercase), c.ident()),
+        _ => return None,
+    };
+    let name = name?.to_lowercase();
+    let mut found = cx.relations.iter().filter(|(l, _)| qualifier.as_ref().is_none_or(|q| q == l)).filter_map(|(_, t)| {
+        let view = cx.env.database().schema_view(&name_key(t.as_deref()?))?;
+        let f = view.schema().fields.iter().find(|f| !f.is_deleted && f.name == name)?.db_type.clone();
+        Some(f)
+    });
+    match (found.next(), found.next()) {
+        (Some(t), None) => Some(t),
+        _ => None,
+    }
+}
+
+/// A binary value converted to text, as SQL Server converts it: the bytes
+/// read as characters (varchar: one a byte; nvarchar: UTF-16LE), or with
+/// CONVERT style 1 / 2 their hex digits, `0x1E2F` / `1E2F`. The engine's
+/// bytea text form (`\x1e2f`) was what came back.
+fn binary_to_text(value: &str, target_type: &[Token], style: Option<u32>, target: &str) -> Option<String> {
+    let national = target_type.first()?.upper().is_some_and(|w| matches!(w.as_str(), "NVARCHAR" | "NCHAR" | "NTEXT" | "SYSNAME"));
+    if !(national || target_type.first()?.upper().is_some_and(|w| matches!(w.as_str(), "VARCHAR" | "CHAR" | "TEXT"))) {
+        return None;
+    }
+    let text = match style {
+        Some(1) => format!("'0x' || upper(encode(({value}), 'hex'))"),
+        Some(2) => format!("upper(encode(({value}), 'hex'))"),
+        _ if national => format!("convert_from(({value}), 'UTF16LE')"),
+        _ => format!("convert_from(({value}), 'LATIN1')"),
+    };
+    Some(format!("CAST(({text}) AS {target})"))
+}
+
 /// `TRY_CAST(v AS t)` / `TRY_CONVERT(t, v)`: NULL where the cast would
 /// fail. Guarded by whether `v`'s text reads as a `t`
 /// (`pg_input_is_valid`), so a value converted from another type is judged
@@ -2361,6 +2493,31 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
         // character), binary its bytes, a number its fixed width. Counted
         // as UTF-8 it was 4 for N'Zoë' (SQL Server 6), and apps size their
         // limits by it.
+        // HASHBYTES(algorithm, value): the digest of the value's bytes as
+        // SQL Server has them (`bytes_of`: N'pw' hashes its UTF-16LE).
+        "HASHBYTES" => {
+            let r = raw();
+            if r.len() != 2 {
+                return Err(TsqlError::new(174, "The hashbytes function requires 2 argument(s)."));
+            }
+            let algorithm = text_arg(&r[0]).map(|a| a.trim().to_ascii_uppercase());
+            let form = byte_form(&r[1], cx).unwrap_or(ByteForm::Nvarchar);
+            let value = bytes_of(&render_text(&rewrite_expr(r[1].clone(), cx)?), form);
+            let sql = match algorithm.as_deref() {
+                Some("MD5") => format!("decode(md5({value}), 'hex')"),
+                Some("SHA" | "SHA1") => format!("sha1({value})"),
+                Some("SHA2_256") => format!("sha256({value})"),
+                Some("SHA2_512") => format!("sha512({value})"),
+                Some("MD2" | "MD4") => return Err(TsqlError::unsupported("HASHBYTES with MD2 or MD4")),
+                _ => {
+                    return Err(TsqlError::new(
+                        8116,
+                        "Argument data type is invalid for argument 1 of hashbytes function.",
+                    ));
+                }
+            };
+            vec![Token::raw(sql)]
+        }
         "DATALENGTH" => {
             let a = args(cx)?;
             arity(&a, &[1])?;
@@ -2680,9 +2837,12 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
         "CAST" | "TRY_CAST" => {
             let at =
                 find_top(inner, 0, &["AS"]).ok_or_else(|| TsqlError::syntax("CAST needs AS"))?;
+            let form = byte_form(&inner[..at], cx);
             let value = rewrite_expr(inner[..at].to_vec(), cx)?;
             let target = map_type(&cast_type(&inner[at + 1..]))?;
-            if upper == "TRY_CAST" {
+            if upper == "CAST" && let Some(sql) = binary_cast(&value, form, &inner[at + 1..], None, &target) {
+                vec![Token::raw(sql)]
+            } else if upper == "TRY_CAST" {
                 try_cast(&value, &target)
             } else {
                 let mut out = vec![Token::raw("CAST"), Token::op("(")];
@@ -2701,8 +2861,12 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                 ));
             }
             let target = map_type(&cast_type(&r[0]))?;
+            let form = byte_form(&r[1], cx);
             let value = rewrite_expr(r[1].clone(), cx)?;
             let style = r.get(2).and_then(|s| render_text(s).parse::<u32>().ok());
+            if upper == "CONVERT" && let Some(sql) = binary_cast(&value, form, &r[0], style, &target) {
+                return Ok(Some(vec![Token::raw(sql)]));
+            }
             let pattern = match (style, target.as_str()) {
                 (Some(s), t) if t == "text" || t.starts_with("varchar") => match s {
                     23 => Some("YYYY-MM-DD"),
@@ -3758,15 +3922,25 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             );
             values(rows, cols, fallback)
         }
-        ("sys", view @ ("check_constraints" | "extended_properties")) => {
+        // No computed columns are kept as such: Directus's schema reader
+        // LEFT JOINs computed_columns and was refused (208) without it.
+        ("sys", view @ ("check_constraints" | "extended_properties" | "computed_columns")) => {
             let cols: &[&str] = match view {
                 "check_constraints" => &["object_id", "name", "parent_object_id", "parent_column_id", "definition", "type", "type_desc", "is_disabled", "schema_id"],
+                "computed_columns" => &[
+                    "object_id", "name", "column_id", "system_type_id", "user_type_id", "max_length", "precision", "scale",
+                    "is_nullable", "is_computed", "definition", "is_persisted", "uses_database_collation",
+                ],
                 _ => &["class", "class_desc", "major_id", "minor_id", "name", "value"],
             };
             let numeric = |c: &str| {
                 c.ends_with("_id")
                     || c.starts_with("is_")
-                    || matches!(c, "class" | "key_ordinal" | "partition_ordinal" | "delete_referential_action" | "update_referential_action")
+                    || matches!(
+                        c,
+                        "class" | "key_ordinal" | "partition_ordinal" | "delete_referential_action" | "update_referential_action"
+                            | "max_length" | "precision" | "scale"
+                    )
             };
             format!(
                 "(SELECT {} WHERE 1 = 0)",
@@ -8881,10 +9055,12 @@ mod tests {
                 "p0" => Some(ParamSlot {
                     index: 0,
                     string: false,
+                    ansi: false,
                 }),
                 "p1" => Some(ParamSlot {
                     index: 1,
                     string: true,
+                    ansi: false,
                 }),
                 _ => None,
             }

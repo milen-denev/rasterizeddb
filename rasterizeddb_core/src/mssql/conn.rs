@@ -75,7 +75,7 @@ enum BatchEnd {
 /// table the batch only ALTERs is compiled as it was, so not deferred).
 fn batch_end(e: &TsqlError, stmt: &Stmt, created: &[String]) -> BatchEnd {
     match e.number {
-        102 | 156 | 170 | 195 | 4121 => BatchEnd::Compile,
+        102 | 156 | 170 | 195 | 402 | 4121 => BatchEnd::Compile,
         207 if !stmt_names_any(stmt, created) => BatchEnd::Compile,
         207 | 208 => BatchEnd::Stop,
         241 | 245 | 8114 => BatchEnd::Doom,
@@ -175,6 +175,9 @@ enum Flow {
 struct Var {
     value: Value,
     string: bool,
+    /// Declared varchar/char/text (single-byte), not nvarchar: its bytes
+    /// for HASHBYTES and CAST AS varbinary.
+    ansi: bool,
     /// The declared type, for converting assigned values.
     numeric: bool,
 }
@@ -238,7 +241,9 @@ impl NameCache {
 
 /// A declared parameter: its name (without @), whether it is a string, the
 /// engine type sent for it (0: inferred), and whether it is a number.
-type Decl = (String, bool, u32, bool);
+/// A parameter: name, string, engine oid, numeric, and single-byte text
+/// (`varchar`, as SqlClient's AnsiString declares it; sent as BIGVARCHAR).
+type Decl = (String, bool, u32, bool, bool);
 
 struct ParamCtx {
     /// (name without @, string type, engine type)
@@ -823,6 +828,9 @@ impl Env for Scope<'_> {
     fn variable(&self, name: &str) -> Option<Value> {
         self.s.vars.get(name).map(|v| v.value.clone())
     }
+    fn variable_is_ansi(&self, name: &str) -> bool {
+        self.s.vars.get(name).is_some_and(|v| v.ansi)
+    }
     fn param_text(&self, name: &str) -> Option<Option<String>> {
         let p = self.params?;
         let k = p.decls.iter().position(|d| d.0 == name)?;
@@ -846,6 +854,7 @@ impl Env for Scope<'_> {
         Some(ParamSlot {
             index,
             string: p.decls[k].1,
+            ansi: p.decls[k].4,
         })
     }
     fn system(&self, name: &str) -> Option<Value> {
@@ -932,6 +941,8 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         "42601" => (102, 15),
         "42P07" => (2714, 16),
         "42701" => (2705, 16),
+        // `float % int`: SQL Server's 402, raised compiling the batch.
+        "42883" if n.message.starts_with("operator does not exist") => (402, 16),
         "42883" => (195, 15),
         "42501" => (229, 14),
         "3D000" => (911, 16),
@@ -942,7 +953,9 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         "22001" => (2628, 16),
         "22003" => (8115, 16),
         "22012" => (8134, 16),
-        "22P02" | "22007" | "22008" => (245, 16),
+        "22P02" => (245, 16),
+        // A date or time that is none: SQL Server's 241.
+        "22007" | "22008" => (241, 16),
         "0A000" => (40000, 16),
         "25P02" | "25P03" => (3998, 16),
         _ => (50000, 16),
@@ -1053,7 +1066,8 @@ fn parse_declarations(text: &str) -> Result<Vec<Decl>, TsqlError> {
             ty.as_str(),
             "TINYINT" | "SMALLINT" | "INT" | "BIGINT" | "DECIMAL" | "NUMERIC" | "MONEY" | "SMALLMONEY" | "FLOAT" | "REAL"
         );
-        out.push((name.clone(), string, oid, number));
+        let ansi = matches!(ty.as_str(), "CHAR" | "VARCHAR" | "TEXT");
+        out.push((name.clone(), string, oid, number, ansi));
     }
     Ok(out)
 }
@@ -2859,6 +2873,7 @@ impl Session {
                     value: Value::Null,
                     string,
                     numeric,
+                    ansi: matches!(ty.as_str(), "CHAR" | "VARCHAR" | "TEXT"),
                 },
             );
             if let Some(eq) = part.iter().position(|t| t.is_op("=")) {
@@ -3865,6 +3880,7 @@ impl Session {
                     tok: Tok::Quoted(name),
                     space: t.space,
                     span: t.span,
+                    national: false,
                 }
             })
             .collect();
@@ -4525,12 +4541,18 @@ impl Session {
         let mut bound = Ok(());
         for (k, p) in def.params.iter().enumerate() {
             let (string, numeric) = routines::type_flags(&p.ty);
+            let ansi = p
+                .ty
+                .split(|c: char| c == '(' || c.is_whitespace())
+                .next()
+                .is_some_and(|w| matches!(w.to_ascii_uppercase().as_str(), "CHAR" | "VARCHAR" | "TEXT"));
             self.vars.insert(
                 p.name.clone(),
                 Var {
                     value: Value::Null,
                     string,
                     numeric,
+                    ansi,
                 },
             );
             if let Err(e) = self.assign(&p.name, values[k].take().unwrap_or(Value::Null)) {
