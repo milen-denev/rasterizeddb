@@ -1234,6 +1234,37 @@ async fn mysql_wordpress_multi_delete_and_text_arithmetic() {
     // Not a product: `SELECT *` and `COUNT(*)` keep working.
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wp_postmeta").fetch_one(&mut c).await.unwrap();
     assert_eq!(n, 3);
+
+    // The posts list's month dropdown: DISTINCT ordered by a NOT NULL column
+    // it does not select (MySQL without ONLY_FULL_GROUP_BY, as WordPress
+    // sets it), its DESC sent with MySQL's NULLS LAST.
+    c.execute("SET SESSION sql_mode = 'NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'").await.unwrap();
+    c.execute("CREATE TABLE wp_posts (ID BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, post_date DATETIME NOT NULL, post_type VARCHAR(20) NOT NULL)")
+        .await
+        .unwrap();
+    c.execute("INSERT INTO wp_posts (post_date, post_type) VALUES ('2026-03-01 10:00:00', 'post'), ('2026-05-02 10:00:00', 'post'), ('2026-05-09 10:00:00', 'post'), ('2025-12-24 10:00:00', 'post')")
+        .await
+        .unwrap();
+    let months: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT DISTINCT YEAR( post_date ) AS year, MONTH( post_date ) AS month FROM wp_posts \
+         WHERE post_type = 'post' ORDER BY post_date DESC",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(months, [(2026, 5), (2026, 3), (2025, 12)]);
+
+    // A SELECT with no FROM over two subqueries, one counting a derived
+    // table with a join inside (WooCommerce's HPOS sync count): not
+    // correlated, though its qualifiers name the derived table's relations.
+    let n: i64 = sqlx::query_scalar(
+        "SELECT( COALESCE(( SELECT COUNT(1) FROM wp_posts posts LEFT JOIN wp_postmeta pm ON posts.ID = pm.post_id WHERE pm.post_id IS NULL ), 0) \
+         + ( SELECT COUNT(1) FROM ( SELECT pm.meta_id FROM wp_postmeta pm JOIN wp_posts posts ON posts.ID = pm.post_id ) x ) ) count",
+    )
+    .fetch_one(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(n, 4, "4 posts without meta, no post with any");
 }
 
 /// A primary key is PRIMARY in SHOW INDEX and SHOW CREATE TABLE, composite
