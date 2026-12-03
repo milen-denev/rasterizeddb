@@ -45,14 +45,24 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
 
+/// A key noted for COMMIT: the child table it is declared on, its name, and
+/// whether a child-side write noted it (else only a parent's delete or
+/// update did), which decides how a violation is worded.
+#[derive(Clone, Debug)]
+pub struct Pending {
+    pub table: String,
+    pub name: String,
+    pub child_side: bool,
+}
+
 #[derive(Default)]
 struct Block {
     /// `SET CONSTRAINTS ALL …`: deferred or immediate, for every deferrable key.
     all: Option<bool>,
     /// `SET CONSTRAINTS name, … …`, by lower-cased name.
     named: HashMap<String, bool>,
-    /// `(child table, key name)` noted for COMMIT, each once.
-    pending: Vec<(String, String)>,
+    /// Keys noted for COMMIT, each once.
+    pending: Vec<Pending>,
 }
 
 /// Open blocks, by (database, top-level transaction).
@@ -99,6 +109,17 @@ fn is_deferred(block: &Block, fk: &ForeignKey) -> bool {
 /// skipped, and the key is validated at COMMIT. `false` otherwise: the caller
 /// refuses the write, as it always did.
 pub fn defer(database: &Database, tx: TxId, table: &str, fk: &ForeignKey) -> bool {
+    note(database, tx, table, fk, true)
+}
+
+/// [`defer`] for a parent's `NO ACTION` delete or update: a violation it
+/// leaves is worded as PostgreSQL words a parent's ("update or delete on
+/// table … is still referenced").
+pub fn defer_parent(database: &Database, tx: TxId, child_table: &str, fk: &ForeignKey) -> bool {
+    note(database, tx, child_table, fk, false)
+}
+
+fn note(database: &Database, tx: TxId, table: &str, fk: &ForeignKey, child_side: bool) -> bool {
     if !enabled() || !fk.deferral.deferrable() {
         return false;
     }
@@ -109,8 +130,13 @@ pub fn defer(database: &Database, tx: TxId, table: &str, fk: &ForeignKey) -> boo
     if !is_deferred(block, fk) {
         return false;
     }
-    if !block.pending.iter().any(|(t, n)| t.eq_ignore_ascii_case(table) && n.eq_ignore_ascii_case(&fk.name)) {
-        block.pending.push((table.to_string(), fk.name.clone()));
+    match block
+        .pending
+        .iter_mut()
+        .find(|p| p.table.eq_ignore_ascii_case(table) && p.name.eq_ignore_ascii_case(&fk.name))
+    {
+        Some(p) => p.child_side |= child_side,
+        None => block.pending.push(Pending { table: table.to_string(), name: fk.name.clone(), child_side }),
     }
     true
 }
@@ -119,7 +145,7 @@ pub fn defer(database: &Database, tx: TxId, table: &str, fk: &ForeignKey) -> boo
 /// is in no block (PostgreSQL warns and does nothing). Otherwise the noted
 /// keys that became immediate, which the caller validates now
 /// ([`validate_all`]): PostgreSQL checks them as the statement runs.
-pub fn set_constraints(database: &Database, tx: TxId, names: Option<&[String]>, deferred: bool) -> Option<Vec<(String, String)>> {
+pub fn set_constraints(database: &Database, tx: TxId, names: Option<&[String]>, deferred: bool) -> Option<Vec<Pending>> {
     let mut blocks = BLOCKS.lock();
     let block = blocks.get_mut(&key(database, tx))?;
     match names {
@@ -136,23 +162,23 @@ pub fn set_constraints(database: &Database, tx: TxId, names: Option<&[String]>, 
     if deferred {
         return Some(Vec::new());
     }
-    let (now, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut block.pending).into_iter().partition(|(_, name)| {
-        names.is_none_or(|names| names.iter().any(|n| n.eq_ignore_ascii_case(name)))
+    let (now, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut block.pending).into_iter().partition(|p| {
+        names.is_none_or(|names| names.iter().any(|n| n.eq_ignore_ascii_case(&p.name)))
     });
     block.pending = keep;
     Some(now)
 }
 
 /// The keys noted for COMMIT, taken.
-pub fn take_pending(database: &Database, tx: TxId) -> Vec<(String, String)> {
+pub fn take_pending(database: &Database, tx: TxId) -> Vec<Pending> {
     BLOCKS.lock().get_mut(&key(database, tx)).map(|b| std::mem::take(&mut b.pending)).unwrap_or_default()
 }
 
 /// Validates each noted key; the first violation, worded as PostgreSQL words
 /// a deferred one, is the error.
-pub async fn validate_all(database: &Arc<Database>, tx: TxId, keys: &[(String, String)]) -> Result<(), String> {
-    for (table, name) in keys {
-        validate(database, tx, table, name).await?;
+pub async fn validate_all(database: &Arc<Database>, tx: TxId, keys: &[Pending]) -> Result<(), String> {
+    for p in keys {
+        validate(database, tx, &p.table, &p.name, p.child_side).await?;
     }
     Ok(())
 }
@@ -164,7 +190,7 @@ fn ident(name: &str) -> String {
 /// Whether every row of `table` that references through key `name` finds its
 /// parent, as `tx` sees them. A key or table dropped since it was noted has
 /// nothing left to hold.
-pub async fn validate(database: &Arc<Database>, tx: TxId, table: &str, name: &str) -> Result<(), String> {
+pub async fn validate(database: &Arc<Database>, tx: TxId, table: &str, name: &str, child_side: bool) -> Result<(), String> {
     let Some(view) = database.schema_view(table) else {
         return Ok(());
     };
@@ -178,14 +204,33 @@ pub async fn validate(database: &Arc<Database>, tx: TxId, table: &str, name: &st
         return Ok(());
     };
     drop(view);
-    let violation = || {
-        format!(
-            "insert or update on table \"{}\" violates foreign key constraint \"{}\": a key in ({}) is not present in table \"{}\"",
-            table,
-            fk.name,
-            fk.column_list(),
-            fk.parent_table
-        )
+    // Worded as PostgreSQL words the check that fails at COMMIT, the key's
+    // values (`shown`, text) in the detail part pgwire sends as DETAIL.
+    let violation = |shown: Option<String>| {
+        let key = shown.map(|v| format!("({})=({})", fk.column_list(), v));
+        if child_side {
+            match key {
+                Some(k) => format!(
+                    "insert or update on table \"{}\" violates foreign key constraint \"{}\": key {} is not present in table \"{}\"",
+                    table, fk.name, k, fk.parent_table
+                ),
+                None => format!(
+                    "insert or update on table \"{}\" violates foreign key constraint \"{}\": a key in ({}) is not present in table \"{}\"",
+                    table, fk.name, fk.column_list(), fk.parent_table
+                ),
+            }
+        } else {
+            match key {
+                Some(k) => format!(
+                    "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\": key {} is still referenced from table \"{}\"",
+                    fk.parent_table, fk.name, table, k, table
+                ),
+                None => format!(
+                    "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
+                    fk.parent_table, fk.name, table
+                ),
+            }
+        }
     };
     let count = |sql: String| async move {
         crate::core::rql::executor::run_statement_affected(&sql, database, tx).await
@@ -205,7 +250,8 @@ pub async fn validate(database: &Arc<Database>, tx: TxId, table: &str, name: &st
         let wanted = count(format!("SELECT DISTINCT {c} FROM {child} WHERE {c} IS NOT NULL")).await;
         match (locked, wanted) {
             (Ok(locked), Ok(wanted)) if locked >= wanted => return Ok(()),
-            (Ok(_), Ok(_)) => return Err(violation()),
+            // Short: the query below names the key.
+            (Ok(_), Ok(_)) => {}
             (Err(e), _) | (_, Err(e)) => {
                 log::warn!("deferred foreign key \"{}\" checked without locking its parents: {}", fk.name, e);
             }
@@ -221,13 +267,23 @@ pub async fn validate(database: &Arc<Database>, tx: TxId, table: &str, name: &st
         .collect::<Vec<_>>()
         .join(" AND ");
     let first_parent = ident(fk.parent_columns.first().map(String::as_str).unwrap_or(""));
-    let orphans = count(format!(
-        "SELECT 1 FROM {child} c LEFT JOIN {parent} p ON {on} WHERE {all_set} AND p.{first_parent} IS NULL LIMIT 1"
-    ))
+    // The first such key, as text (`a, b` for a composite one), for the
+    // message's detail.
+    let shown = fk
+        .columns
+        .iter()
+        .map(|c| format!("(c.{})::text", ident(c)))
+        .collect::<Vec<_>>()
+        .join(" || ', ' || ");
+    let orphan = crate::core::rql::executor::first_text(
+        &format!("SELECT {shown} FROM {child} c LEFT JOIN {parent} p ON {on} WHERE {all_set} AND p.{first_parent} IS NULL LIMIT 1"),
+        database,
+        tx,
+    )
     .await
     .map_err(|e| format!("foreign key \"{}\" could not be checked: {}", fk.name, e))?;
-    if orphans > 0 {
-        return Err(violation());
+    if orphan.is_some() {
+        return Err(violation(orphan));
     }
     // MATCH FULL: a key partly NULL holds nowhere.
     if fk.match_full && fk.is_composite() {
@@ -243,6 +299,43 @@ pub async fn validate(database: &Arc<Database>, tx: TxId, table: &str, name: &st
                 table, fk.name
             ));
         }
+    }
+    Ok(())
+}
+
+/// The names a `SET CONSTRAINTS name, …` lists, checked as PostgreSQL checks
+/// them before acting: a foreign key that is not `DEFERRABLE`, or another
+/// constraint (a key or index of the name; only foreign keys defer here), is
+/// 42809 "constraint … is not deferrable"; a name nothing holds is 42704.
+pub fn check_named(database: &Database, names: &[String]) -> Result<(), (&'static str, String)> {
+    for name in names {
+        let mut deferrable = false;
+        let mut other = false;
+        database.each_schema(|table, schema| {
+            if table.starts_with(crate::core::database::block_ddl::ASIDE_PREFIX) {
+                return;
+            }
+            for fk in schema.foreign_keys.iter().filter(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name)) {
+                if fk.deferral.deferrable() {
+                    deferrable = true;
+                } else {
+                    other = true;
+                }
+            }
+            let pkey = format!("{}_pkey", schema.name);
+            if pkey.eq_ignore_ascii_case(name)
+                || schema.secondary_indexes.iter().any(|i| !i.is_deleted && i.name.eq_ignore_ascii_case(name))
+            {
+                other = true;
+            }
+        });
+        if deferrable {
+            continue;
+        }
+        if other {
+            return Err(("42809", format!("constraint \"{name}\" is not deferrable")));
+        }
+        return Err(("42704", format!("constraint \"{name}\" does not exist")));
     }
     Ok(())
 }

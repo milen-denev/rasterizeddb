@@ -4264,3 +4264,81 @@ async fn tiberius_datetime2_column_renamed_and_its_name_reused() {
     let r = batch(&mut c, "SELECT COUNT(*) FROM ed_rn WHERE created_on = '2026-01-01T10:00:00.1234567' AND uploaded_on = created_on").await.unwrap();
     assert_eq!(int(&r[0]), [1]);
 }
+
+/// `SELECT … INTO ##t` run through `sp_executesql` (every parameterised
+/// query): a global temp table outlives the call and the next statement reads
+/// it, while a `#t` made there goes with the call, as in SQL Server
+/// (Directus's column inspection over SQL Server, through tedious).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_global_temp_table_outlives_sp_executesql() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE gx (id int PRIMARY KEY); INSERT INTO gx VALUES (1), (2), (3)").await.unwrap();
+    c.query("SELECT id INTO ##gx_copy FROM gx WHERE id > @P1", &[&1i32]).await.unwrap().into_results().await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM ##gx_copy").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+    batch(&mut c, "DROP TABLE ##gx_copy").await.unwrap();
+    c.query("SELECT id INTO #gx_local FROM gx WHERE id > @P1", &[&1i32]).await.unwrap().into_results().await.unwrap();
+    assert!(batch(&mut c, "SELECT COUNT(*) FROM #gx_local").await.is_err(), "a #table made in sp_executesql goes with it");
+}
+
+/// A batch ends on an error as SQL Server 2022's does (autocommit, XACT_ABORT
+/// off; each expectation checked against it): a compile error runs none of
+/// the batch; 208, a column of a table the batch itself creates, and 245
+/// stop it keeping what ran; 2627 and 8134 fail only their statement. The
+/// batch's own transaction (what makes "none of it ran" true) is not the
+/// client's; inside the client's, the batch is a savepoint.
+#[tokio::test(flavor = "multi_thread")]
+async fn tiberius_batch_ends_as_sql_server_ends_it() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE bu (id int PRIMARY KEY)").await.unwrap();
+    async fn ids(c: &mut Client<Compat<tokio::net::TcpStream>>) -> Vec<i32> {
+        int(&batch(c, "SELECT id FROM bu ORDER BY id").await.unwrap()[0])
+    }
+    async fn fails(c: &mut Client<Compat<tokio::net::TcpStream>>, sql: &str) {
+        batch(c, sql).await.expect_err(sql);
+    }
+
+    // a) a missing table fails when its statement runs: 1 stays, 2 never runs.
+    fails(&mut c, "INSERT INTO bu VALUES (1); SELECT * FROM nosuch_t; INSERT INTO bu VALUES (2)").await;
+    // b) a missing column of a table that exists: nothing runs.
+    fails(&mut c, "INSERT INTO bu VALUES (3); SELECT nocol FROM bu; INSERT INTO bu VALUES (4)").await;
+    // c) ... of a table the batch creates: deferred, as a).
+    fails(&mut c, "CREATE TABLE bu_y (id int); INSERT INTO bu VALUES (5); SELECT nocol FROM bu_y; INSERT INTO bu VALUES (6)").await;
+    assert!(batch(&mut c, "SELECT COUNT(*) FROM bu_y").await.is_ok(), "bu_y stays");
+    // An unknown function compiles out the batch, its DDL too.
+    fails(&mut c, "CREATE TABLE bu_z (id int); INSERT INTO bu VALUES (7); SELECT nosuch_fn(1)").await;
+    assert!(batch(&mut c, "SELECT COUNT(*) FROM bu_z").await.is_err(), "bu_z never made");
+    // e) a duplicate key fails its statement only.
+    fails(&mut c, "INSERT INTO bu VALUES (8); INSERT INTO bu VALUES (1); INSERT INTO bu VALUES (9)").await;
+    // f) a conversion error stops the batch, keeping what ran.
+    fails(&mut c, "INSERT INTO bu VALUES (10); SELECT CAST('x' AS int); INSERT INTO bu VALUES (11)").await;
+    // g) a division by zero fails its statement only.
+    fails(&mut c, "INSERT INTO bu VALUES (12); SELECT 1 / 0; INSERT INTO bu VALUES (13)").await;
+    // A date that is no date stops the batch as f) does.
+    fails(&mut c, "INSERT INTO bu VALUES (14); SELECT CAST('2026-13-45' AS datetime2); INSERT INTO bu VALUES (15)").await;
+    // An overflow fails its statement only.
+    fails(&mut c, "INSERT INTO bu VALUES (16); SELECT CAST(1e30 AS int); INSERT INTO bu VALUES (17)").await;
+    // A table the batch only ALTERs is compiled as it stood: nothing runs.
+    fails(&mut c, "ALTER TABLE bu_y ADD b int; INSERT INTO bu VALUES (30); SELECT nocol FROM bu_y; INSERT INTO bu VALUES (31)").await;
+    assert!(batch(&mut c, "SELECT b FROM bu_y").await.is_err(), "the ALTER was undone");
+    assert_eq!(ids(&mut c).await, [1, 5, 8, 9, 10, 12, 13, 14, 16, 17]);
+
+    // In the client's transaction: 208 stops the batch and the transaction
+    // stays open; a compile error runs nothing of the batch; a conversion
+    // error rolls the whole transaction back.
+    batch(&mut c, "BEGIN TRANSACTION; INSERT INTO bu VALUES (20)").await.unwrap();
+    fails(&mut c, "INSERT INTO bu VALUES (21); SELECT * FROM nosuch_t; INSERT INTO bu VALUES (22)").await;
+    assert_eq!(int(&batch(&mut c, "SELECT @@TRANCOUNT").await.unwrap()[0]), [1]);
+    fails(&mut c, "INSERT INTO bu VALUES (23); SELECT nocol FROM bu").await;
+    assert_eq!(int(&batch(&mut c, "SELECT COUNT(*) FROM bu WHERE id IN (20, 21, 22, 23)").await.unwrap()[0]), [2]);
+    fails(&mut c, "INSERT INTO bu VALUES (24); SELECT CAST('x' AS int); INSERT INTO bu VALUES (25)").await;
+    assert_eq!(int(&batch(&mut c, "SELECT @@TRANCOUNT").await.unwrap()[0]), [0]);
+    fails(&mut c, "COMMIT").await;
+
+    // The batch's own transaction is not the client's.
+    let r = batch(&mut c, "INSERT INTO bu VALUES (40); SELECT @@TRANCOUNT").await.unwrap();
+    assert_eq!(int(&r[0]), [0]);
+    assert_eq!(ids(&mut c).await, [1, 5, 8, 9, 10, 12, 13, 14, 16, 17, 40]);
+}
