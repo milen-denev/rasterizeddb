@@ -8414,6 +8414,7 @@ async fn backfill_into<S: StorageIO>(
     // Slots whose row could not be read: never given codes, so the prefix
     // that keeps them candidates must not be cleared (below).
     let mut unread: u64 = 0;
+    let mut first_unread: Option<(u64, String)> = None;
     #[cfg(test)]
     let failing = backfill_test_hooks::failing_slots(io_rows.get_location());
 
@@ -8436,17 +8437,20 @@ async fn backfill_into<S: StorageIO>(
         let injected = failing.contains(&(offset / ROW_POINTER_RECORD_LEN as u64));
         #[cfg(not(test))]
         let injected = false;
-        if injected
-            || pointer
-                .fetch_row_reuse_async(&**io_rows, &fetch, &mut row)
-                .await
-                .is_err()
-        {
+        let fetched = if injected {
+            Err(std::io::Error::other("injected"))
+        } else {
+            pointer.fetch_row_reuse_async(&**io_rows, &fetch, &mut row).await.map_err(|e| std::io::Error::other(format!("{e:?}")))
+        };
+        if let Err(e) = fetched {
             // Unreadable here is not unreadable to a query, which may read
             // it later (the index build keeps such a slot for the same
             // reason). Skipped, it would read as having no value once the
             // prefix clears, and the filter would prune it: a row the query
             // matches, silently missing. So it stays a candidate.
+            if first_unread.is_none() {
+                first_unread = Some((offset / ROW_POINTER_RECORD_LEN as u64, e.to_string()));
+            }
             unread += 1;
             continue;
         }
@@ -8478,9 +8482,12 @@ async fn backfill_into<S: StorageIO>(
     // backfill. A scan from a later slot needs nothing: the frontier stops
     // at the first slot it did not index (`valid_upto`).
     if unread > 0 {
+        // Named, with the first failure: the count alone said neither which
+        // table nor why (a cloud shard logged it at every open).
+        let (slot, why) = first_unread.unwrap_or_default();
         log::warn!(
-            "Filter backfill could not read {} rows from slot {}; the filter prunes none of them",
-            unread, start_slot
+            "Filter backfill of {} could not read {} rows from slot {} (the first at slot {}: {}); the filter prunes none of them",
+            io_rows.get_name(), unread, start_slot, slot, why
         );
     } else if start_slot == 0 && !filters.clear_unindexed_prefix_at(Proof::from(&build), epoch) {
         return Err(renumbered());
