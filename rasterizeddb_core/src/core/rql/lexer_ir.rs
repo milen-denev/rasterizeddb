@@ -403,6 +403,7 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
         | DbType::LSEG
         | DbType::BOX
         | DbType::PATH
+        | DbType::VECTOR
         | DbType::POLYGON
         | DbType::CIRCLE
         | DbType::INT4RANGE

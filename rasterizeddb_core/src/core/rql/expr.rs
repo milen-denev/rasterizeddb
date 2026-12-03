@@ -791,6 +791,7 @@ pub(crate) fn cast_target(name: &str) -> Option<DbType> {
             "LSEG" => DbType::LSEG,
             "BOX" => DbType::BOX,
             "PATH" => DbType::PATH,
+            "VECTOR" => DbType::VECTOR,
             "POLYGON" => DbType::POLYGON,
             "CIRCLE" => DbType::CIRCLE,
             "INT4RANGE" => DbType::INT4RANGE,

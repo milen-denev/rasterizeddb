@@ -381,7 +381,7 @@ impl GinIndex {
                 // is NULL). One that cannot be read, or that the graph
                 // cannot place, is a candidate of every search.
                 let placed = match source.columns.first().and_then(|c| get(*c)) {
-                    Some(raw) if !raw.is_empty() => match (crate::core::vector::parse_array(raw), &self.graph) {
+                    Some(raw) if !raw.is_empty() => match (crate::core::vector::stored_floats(raw), &self.graph) {
                         (Some(v), Some(graph)) => graph.insert(slot, &v),
                         _ => false,
                     },

@@ -69,6 +69,7 @@ pub fn family_of(t: &DbType) -> Result<KeyFamily, String> {
         | DbType::LSEG
         | DbType::BOX
         | DbType::PATH
+        | DbType::VECTOR
         | DbType::POLYGON
         | DbType::CIRCLE
         | DbType::INT4RANGE

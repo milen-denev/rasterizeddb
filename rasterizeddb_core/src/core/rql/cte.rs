@@ -606,6 +606,7 @@ fn sql_type_of(db_type: &DbType) -> Option<&'static str> {
         DbType::LSEG => "LSEG",
         DbType::BOX => "BOX",
         DbType::PATH => "PATH",
+        DbType::VECTOR => "VECTOR",
         DbType::POLYGON => "POLYGON",
         DbType::CIRCLE => "CIRCLE",
         DbType::INT4RANGE => "INT4RANGE",

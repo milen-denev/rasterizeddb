@@ -1415,10 +1415,28 @@ fn mysql_leading_number(text: &str) -> f64 {
 
 /// A vector argument: a `real[]` value's numbers, or `'[1,2,3]'` text's.
 fn vector_of(v: &Value) -> Result<Vec<f32>, String> {
+    thread_local! {
+        /// The last vector written as text, and its numbers: a query's
+        /// vector is the same text for every row it is compared with.
+        static LAST_TEXT: std::cell::RefCell<(String, Vec<f32>)> = const { std::cell::RefCell::new((String::new(), Vec::new())) };
+    }
     match v {
+        Value::Data { bytes, db_type: DbType::VECTOR } => {
+            crate::core::vector::decode(bytes).ok_or_else(|| "a stored vector is damaged".to_string())
+        }
         Value::Data { bytes, db_type: DbType::ARRAY } => crate::core::vector::parse_array(bytes)
             .ok_or_else(|| "a vector is a one-dimensional array of numbers without a NULL".to_string()),
-        other => crate::core::vector::parse_text(&text_of(other)),
+        other => {
+            let text = text_of(other);
+            LAST_TEXT.with(|last| {
+                let mut last = last.borrow_mut();
+                if last.0 != text || last.1.is_empty() {
+                    last.1 = crate::core::vector::parse_text(&text)?;
+                    last.0 = text;
+                }
+                Ok(last.1.clone())
+            })
+        }
     }
 }
 
