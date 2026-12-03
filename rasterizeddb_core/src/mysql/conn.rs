@@ -5216,6 +5216,7 @@ impl Session {
             tok: Tok::Quoted(name),
             space: t.space,
             span: t.span,
+            national: false,
         };
         // CREATE TEMPORARY TABLE [IF NOT EXISTS] name …
         if kw(&tokens, 0, "CREATE") && kw(&tokens, 1, "TEMPORARY") && kw(&tokens, 2, "TABLE") {
@@ -5344,6 +5345,7 @@ impl Session {
                         tok: Tok::Quoted(table.clone()),
                         space: t.space,
                         span: t.span,
+                        national: false,
                     });
                     continue;
                 }

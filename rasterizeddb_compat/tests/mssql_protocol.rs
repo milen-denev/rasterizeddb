@@ -4342,3 +4342,81 @@ async fn tiberius_batch_ends_as_sql_server_ends_it() {
     assert_eq!(int(&r[0]), [0]);
     assert_eq!(ids(&mut c).await, [1, 5, 8, 9, 10, 12, 13, 14, 16, 17, 40]);
 }
+
+/// `1e0` is a float in T-SQL, so `1e0 / 3` divides as floats; and
+/// sys.computed_columns exists (Directus's schema reader LEFT JOINs it).
+#[tokio::test(flavor = "multi_thread")]
+async fn tiberius_exponent_literal_is_float_and_computed_columns_exists() {
+    let s = start();
+    let mut c = connect(&s).await;
+    let r = batch(&mut c, "SELECT 1e0 / 3").await.unwrap();
+    let v = r[0][0].get::<f64, _>(0).expect("a float");
+    assert!((v - 1.0 / 3.0).abs() < 1e-12, "{v}");
+    batch(&mut c, "CREATE TABLE cc_t (id int PRIMARY KEY)").await.unwrap();
+    let r = batch(
+        &mut c,
+        "SELECT c.name, cc.is_computed, cc.definition FROM sys.columns c \
+         LEFT JOIN sys.computed_columns AS cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id \
+         WHERE c.object_id = OBJECT_ID('cc_t')",
+    )
+    .await
+    .unwrap();
+    assert_eq!(r[0].len(), 1);
+}
+
+/// Text and binary convert as in SQL Server 2022 (rasterizeddb-ed's
+/// probes): nvarchar's bytes are UTF-16LE, binary read as varchar is its
+/// characters, CONVERT styles 1/2 print hex, and HASHBYTES hashes those
+/// bytes. The engine's bytea text form (`\x41`) leaked into all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn tiberius_binary_conversions_and_hashbytes() {
+    let s = start();
+    let mut c = connect(&s).await;
+    let bytes = |r: &[Vec<tiberius::Row>]| r[0][0].get::<&[u8], _>(0).map(<[u8]>::to_vec);
+    let text = |r: &[Vec<tiberius::Row>]| r[0][0].get::<&str, _>(0).map(str::to_string);
+    let hex = |b: Option<Vec<u8>>| b.map(|b| b.iter().map(|x| format!("{x:02X}")).collect::<String>());
+
+    let r = batch(&mut c, "SELECT CAST(N'AB' AS varbinary(10))").await.unwrap();
+    assert_eq!(bytes(&r), Some(vec![0x41, 0x00, 0x42, 0x00]));
+    let r = batch(&mut c, "SELECT CAST('AB' AS varbinary(10))").await.unwrap();
+    assert_eq!(bytes(&r), Some(vec![0x41, 0x42]));
+    let r = batch(&mut c, "SELECT CAST(0x41 AS varchar(5))").await.unwrap();
+    assert_eq!(text(&r).as_deref(), Some("A"));
+    let r = batch(&mut c, "SELECT CONVERT(varchar(20), 0x1E2F, 1)").await.unwrap();
+    assert_eq!(text(&r).as_deref(), Some("0x1E2F"));
+    let r = batch(&mut c, "SELECT CONVERT(varchar(20), 0x1E2F, 2)").await.unwrap();
+    assert_eq!(text(&r).as_deref(), Some("1E2F"));
+    // A round trip through nvarchar's bytes.
+    let r = batch(&mut c, "SELECT CAST(CAST(N'héllo' AS varbinary(40)) AS nvarchar(20))").await.unwrap();
+    assert_eq!(text(&r).as_deref(), Some("héllo"));
+
+    let r = batch(&mut c, "SELECT HASHBYTES('SHA2_256', 'pw')").await.unwrap();
+    assert_eq!(hex(bytes(&r)).as_deref(), Some("30C952FAB122C3F9759F02A6D95C3758B246B4FEE239957B2D4FEE46E26170C4"));
+    let r = batch(&mut c, "SELECT HASHBYTES('SHA2_256', N'pw')").await.unwrap();
+    assert_eq!(hex(bytes(&r)).as_deref(), Some("96936E717BB7C5DECA64C3B19D5A1FDA0A45B95386E37BA86ECFD9F0F7D57A8F"));
+    let r = batch(&mut c, "SELECT HASHBYTES('MD5', N'pw')").await.unwrap();
+    assert_eq!(hex(bytes(&r)).as_deref(), Some("D29E9E1676C2B9D01B1E10ADCE084822"));
+    let r = batch(&mut c, "SELECT HASHBYTES('SHA1', 'pw')").await.unwrap();
+    assert_eq!(hex(bytes(&r)).as_deref(), Some("1A91D62F7CA67399625A4368A6AB5D4A3BAA6073"));
+    // A column: nvarchar's bytes, as .NET schemas declare text.
+    batch(&mut c, "CREATE TABLE hb (id int PRIMARY KEY, pw nvarchar(20)); INSERT INTO hb VALUES (1, N'pw')").await.unwrap();
+    let r = batch(&mut c, "SELECT HASHBYTES('SHA2_256', pw) FROM hb").await.unwrap();
+    assert_eq!(hex(bytes(&r)).as_deref(), Some("96936E717BB7C5DECA64C3B19D5A1FDA0A45B95386E37BA86ECFD9F0F7D57A8F"));
+
+    // Parameters and variables by their declared type: varchar's bytes are
+    // single-byte, nvarchar's UTF-16LE.
+    const VARCHAR_PW: &str = "30C952FAB122C3F9759F02A6D95C3758B246B4FEE239957B2D4FEE46E26170C4";
+    const NVARCHAR_PW: &str = "96936E717BB7C5DECA64C3B19D5A1FDA0A45B95386E37BA86ECFD9F0F7D57A8F";
+    for (sql, want) in [
+        ("EXEC sp_executesql N'SELECT HASHBYTES(''SHA2_256'', @p)', N'@p varchar(10)', @p = 'pw'", VARCHAR_PW),
+        ("EXEC sp_executesql N'SELECT HASHBYTES(''SHA2_256'', @p)', N'@p nvarchar(10)', @p = N'pw'", NVARCHAR_PW),
+        ("DECLARE @v varchar(10) = 'pw'; SELECT HASHBYTES('SHA2_256', @v)", VARCHAR_PW),
+        ("DECLARE @v nvarchar(10) = N'pw'; SELECT HASHBYTES('SHA2_256', @v)", NVARCHAR_PW),
+    ] {
+        let r = batch(&mut c, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let r: Vec<Vec<tiberius::Row>> = r.into_iter().filter(|rows| !rows.is_empty()).collect();
+        assert_eq!(hex(bytes(&r)).as_deref(), Some(want), "{sql}");
+    }
+    let r = c.query("SELECT HASHBYTES('SHA2_256', @P1)", &[&"pw"]).await.unwrap().into_results().await.unwrap();
+    assert_eq!(hex(bytes(&r)).as_deref(), Some(NVARCHAR_PW), "a String parameter is nvarchar");
+}

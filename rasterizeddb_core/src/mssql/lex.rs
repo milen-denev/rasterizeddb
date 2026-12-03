@@ -122,6 +122,7 @@ pub(crate) fn lex(sql: &str) -> Result<Vec<Token>, LexError> {
             continue;
         }
         let start = i;
+        let mut national = false;
         let tok = match c {
             b'\'' => {
                 let (v, e) = quoted(b, i, b'\'', b'\'')?;
@@ -131,6 +132,7 @@ pub(crate) fn lex(sql: &str) -> Result<Vec<Token>, LexError> {
             b'N' | b'n' if i + 1 < n && b[i + 1] == b'\'' => {
                 let (v, e) = quoted(b, i + 1, b'\'', b'\'')?;
                 i = e;
+                national = true;
                 Tok::Str(v.into_bytes())
             }
             b'[' => {
@@ -179,6 +181,7 @@ pub(crate) fn lex(sql: &str) -> Result<Vec<Token>, LexError> {
                         i += 1;
                     }
                 }
+                let mut float = false;
                 if i < n && (b[i] == b'e' || b[i] == b'E') {
                     let mut j = i + 1;
                     if j < n && (b[j] == b'+' || b[j] == b'-') {
@@ -186,12 +189,20 @@ pub(crate) fn lex(sql: &str) -> Result<Vec<Token>, LexError> {
                     }
                     if j < n && b[j].is_ascii_digit() {
                         i = j;
+                        float = true;
                         while i < n && b[i].is_ascii_digit() {
                             i += 1;
                         }
                     }
                 }
-                Tok::Num(sql[s..i].to_string())
+                // `1e30` is a float in T-SQL (SQL_VARIANT_PROPERTY BaseType
+                // float, `1e0 / 3` float division); PostgreSQL reads it as
+                // numeric, so it is cast.
+                if float {
+                    Tok::Num(format!("CAST({} AS double precision)", &sql[s..i]))
+                } else {
+                    Tok::Num(sql[s..i].to_string())
+                }
             }
             c if is_word_byte(c) => {
                 let s = i;
@@ -243,6 +254,7 @@ pub(crate) fn lex(sql: &str) -> Result<Vec<Token>, LexError> {
             tok,
             space,
             span: (start, i),
+            national,
         });
         space = false;
     }
@@ -299,6 +311,8 @@ mod tests {
             ]
         );
         assert_eq!(toks("/* a /* b */ c */ 1--x"), vec![Tok::Num("1".into())]);
+        assert_eq!(toks("1e30"), vec![Tok::Num("CAST(1e30 AS double precision)".into())]);
+        assert_eq!(toks("1.5"), vec![Tok::Num("1.5".into())]);
         assert_eq!(toks("0x0aFF"), vec![Tok::Hex(vec![0x0a, 0xff])]);
     }
 }
