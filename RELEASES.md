@@ -1,14 +1,42 @@
 # Releases
 
-## 1.2.0 (unreleased)
+## Unreleased
 
 ### Silent wrong answers fixed
 
+- An `UPDATE` with a correlated subquery in its `SET` and an `EXISTS` in its `WHERE`, and an `UPDATE` or `DELETE` whose `WHERE` held a counted correlated subquery beside an `EXISTS`, wrote nothing and answered `UPDATE 0` / `DELETE 0`.
+- `pg_constraint.conindid` of a foreign key did not name the parent's unique index, so pgjdbc's `getImportedKeys` returned no rows: Liquibase, Flyway and Hibernate saw no foreign keys. It now names the index, the primary key first.
+
+### Statements that failed, now answered
+
+- `coalesce(s, 'none') = $1`, `(dt::text) = $1` and `CASE … THEN 'a' … END = $1`, bound to a value that looks like a number, failed with "operator does not exist: text = integer".
+- `(doc->>'k')::numeric < 1.5 AND (a < 0) IS NULL` (a cast JSON path beside a truth test) failed with "operator does not exist: text < numeric".
+
+### Speed
+
+- pgjdbc's foreign-key metadata (`getImportedKeys`, `getExportedKeys`, `getCrossReference`) joins on key columns instead of building cross products: about 350 ms per table and 2.8 s for exported keys before, and out of memory over a whole schema.
+- Result rows are sent in 16 KB frames instead of one write each (3–4% fewer instructions for a 1,000-row query).
+
+### New features
+
+- `SET CONFIG query_stats.introspection = on` (off by default) records catalogue reads in `SHOW QUERIES` and `pg_stat_statements`, to diagnose what an application's installer asks.
+
+## 1.2.0 (2026-12-02)
+
+### Silent wrong answers fixed
+
+- `FOR UPDATE SKIP LOCKED` inside a derived table did not skip the rows another transaction held.
+- A scan that met another transaction's in-flight insert failed the statement; it now skips a row the snapshot cannot see, and fails with 40001 only for one it can.
 - SQL Server front end: a value written to a `datetime` column (a literal too: `'… 52.138'`) was kept to the millisecond as written, where SQL Server keeps 1/300 s ticks (`.137`), and `smalldatetime` kept its seconds, where SQL Server rounds to the minute; `INFORMATION_SCHEMA` reported both as `datetime2`. Columns created from this release round as SQL Server does and are reported by their declared names. **An existing `datetime` or `smalldatetime` column keeps the old rounding**: the stored column does not record which of `datetime` and `datetime2(3)` it was declared as. Convert one with `ALTER TABLE t ALTER COLUMN c DATETIME [NULL]` (or `SMALLDATETIME`) over the SQL Server protocol, which also rounds the values already stored.
 - An `UPDATE` of a row another transaction held with `SELECT … FOR [NO KEY] UPDATE` failed at once, and an application that retried later could lose the write (n8n's second scheduler). It now waits for the holder and re-evaluates the row, as PostgreSQL does (see Behaviour changes).
 
 ### Statements that failed, now answered
 
+- n8n's outbox drain: `CURRENT_TIMESTAMP(3) - make_interval(secs => $1)` is folded, and its parameters are typed `float8` / `int4`. A constant `make_interval(…)` is folded anywhere in a predicate.
+- `count`, `max` and `min` with no `FROM` (over the implicit single row); `count(*)::type` over a derived table is described as its cast type.
+- `to_regproc` and `to_regprocedure` answer the name or `NULL`, and `SHOW wal_level` returns `replica` (Keycloak's checks).
+- SQL Server front end: `COALESCE` / `ISNULL` of a `bit` beside a number, in any position and with a `NULL` argument or `CAST(NULL AS bit)`.
+- A timestamp shifted before 4714 BC, or overflowing in a scanned `WHERE`, fails with 22008 "timestamp out of range" instead of giving year -32816 or 22003 "integer out of range".
 - `GROUP BY c` over a case-insensitive column (a MySQL `_ci` collation, a SQL Server `nvarchar`) with an expression over `c` in the select list (`CASE c WHEN 'Admin' THEN 4 … END`, `UPPER(c)`) failed with 42803 "must appear in the GROUP BY clause". Grafana ignored the error and showed 0 admins and 0 editors on MySQL.
 - `INSERT … ON CONFLICT … DO UPDATE … RETURNING (xmax = 0) AS inserted`, the usual way to tell an inserted row from an updated one (n8n's workflow statistics, Hasura, Prisma), failed: there is no `xmax` column. In an `INSERT`'s `RETURNING` it now reads 0 for a row the insert wrote and non-zero for one the conflict updated, in a data-modifying CTE too.
 - SQL Server front end: a `FOREIGN KEY` referencing a primary key over an `nvarchar` (case-insensitive) column added by `ALTER TABLE` failed with 42830, and the form without a referenced column list with XX000; dropping such a primary key and adding it back failed with 42710. `sys.key_constraints` was always empty; it now lists primary keys and unique constraints. Keycloak's SQL Server migrations stopped at the first and at 1.3.0.
@@ -17,8 +45,15 @@
 - A `JOIN` whose right side is itself a join (nested, or in parentheses), a `FROM` that starts with a parenthesised join, and the same inside a derived table (NPoco and Umbraco write these).
 - A bare alias after an expression (`SELECT v > 0 applied`).
 
+### Speed
+
+- A table-name lookup that missed scanned every table, and three such misses ran on every statement (MySQL select lists among them).
+- A new table file is synced with one directory `fsync` instead of three.
+- Auto-compaction's wait for a checkpoint is bounded by `auto_compact.checkpoint_wait_ms` (default 250).
+
 ### New features
 
+- `/metrics` keeps the warnings a profiled start prints (no backup, no replica, no TLS, trust logins) as `rdb_profile_advisory{gap=…}`. A lock wait logs who holds the lock; a retried write conflict is logged at debug level, not as an error.
 - **Certified multi-primary replication** (`--raft-mode certified`, feature `replication_certified`, in the default list and dormant until asked): every node takes writes; a transaction overlapping one committed concurrently on another node fails with 40001 before its client hears it committed, and every node holds the same rows. See `docs/certified-replication.md`.
 - **Strict replication** (`--replication-strict`, `REPLICATION SET strict on`, default off): a synchronous mode becomes a guarantee. A commit its peers miss within the ack timeout fails with 08007 instead of succeeding with a warning, and a node with too few peers streaming refuses writes (25006). `REPLICATION CHECK` now compares tables over 2 million rows, in primary-key slices.
 - **Row checksums** (`--data-checksums on`, off by default): tables created from then on keep a CRC-32 of each row in `<table>_crc.db`. See `docs/data-checksums.md`.

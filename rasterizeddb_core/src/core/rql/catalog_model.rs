@@ -441,6 +441,8 @@ pub(crate) struct Constraint {
     /// parent's attnums into `foreign_keys` once the model is complete.
     pub foreign_columns: Vec<String>,
     pub definition: String,
+    /// A foreign key's `DEFERRABLE` / `INITIALLY DEFERRED`.
+    pub deferral: crate::core::rql::foreign_key::Deferral,
 }
 
 /// A relation: a table (`r`), view (`v`), materialized view (`m`) or
@@ -1095,6 +1097,7 @@ fn table_indexes(
                     if primary { "PRIMARY KEY" } else { "UNIQUE" },
                     column_list
                 ),
+                deferral: Default::default(),
             });
         }
     }
@@ -1162,6 +1165,7 @@ fn table_indexes(
                 definition.push_str(&format!(" ({})", list(&fk.on_delete_columns)));
             }
         }
+        definition.push_str(fk.deferral.sql());
         constraints.push(Constraint {
             oid: oid_of(&format!("{name}.{}.con", fk.name)),
             name: fk.name.clone(),
@@ -1178,6 +1182,7 @@ fn table_indexes(
             match_type: if fk.match_full { "f" } else { "s" },
             foreign_columns: fk.parent_columns.clone(),
             definition,
+            deferral: fk.deferral,
         });
     }
     for check in schema.checks.iter().filter(|c| !c.is_deleted) {
@@ -1194,6 +1199,7 @@ fn table_indexes(
             match_type: " ",
             foreign_columns: Vec::new(),
             definition: format!("CHECK (({}))", check.expression.trim()),
+            deferral: Default::default(),
         });
     }
     (indexes, constraints)
@@ -2562,8 +2568,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         t("public"),
                         t(&rel.name),
                         t(kind),
-                        t("NO"),
-                        t("NO"),
+                        t(if c.deferral.deferrable() { "YES" } else { "NO" }),
+                        t(if c.deferral.initially_deferred() { "YES" } else { "NO" }),
                         t("YES"),
                         if matches!(c.contype, "p" | "u") { t("YES") } else { V::N },
                     ]);
@@ -2659,8 +2665,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         t(&c.name),
                         V::I(NS_PUBLIC),
                         t(c.contype),
-                        V::B(false),
-                        V::B(false),
+                        V::B(c.deferral.deferrable()),
+                        V::B(c.deferral.initially_deferred()),
                         V::B(true),
                         V::I(rel.oid),
                         V::I(0),

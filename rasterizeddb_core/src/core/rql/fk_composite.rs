@@ -407,6 +407,11 @@ async fn check_child_row_fut(
     values: &[String],
     tx: TxId,
 ) -> Result<(), String> {
+    // A deferred key waits for COMMIT, its MATCH FULL rule too
+    // (`deferred_constraints`).
+    if fk.deferral.deferrable() && crate::core::rql::deferred_constraints::defer(database, tx, table_name, fk) {
+        return Ok(());
+    }
     let Some(values) = referenced_values(table_name, fk, values)? else {
         return Ok(());
     };
@@ -804,6 +809,9 @@ async fn check_written_rows_fut(
     let schema = std::sync::Arc::new(view.schema().clone());
     drop(view);
     for fk in keys {
+        if fk.deferral.deferrable() && crate::core::rql::deferred_constraints::defer(database, tx, table_name, fk) {
+            continue;
+        }
         let fields = key_fields(&schema.fields, &fk.columns, table_name)?;
         let flags: Vec<Option<crate::core::row::schema::SchemaField>> = fields
             .iter()

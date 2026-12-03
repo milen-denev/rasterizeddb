@@ -1,6 +1,6 @@
 [package]
 name = "rasterizeddb_core"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2024"
 repository = "https://github.com/milen-denev/rasterizeddb"
 license = "GPL-3.0-only"
@@ -15,7 +15,7 @@ description = "The RasterizedDB server and engine: a SQL database speaking the P
 encoding_rs = { version = "0.8.44", optional = true }
 # route_v1 (XXH64, key frames, the range map) and the shard map: one copy
 # shared with the client and the gateway.
-rasterizeddb_router = { path = "../rasterizeddb_router", version = "1.0.0" }
+rasterizeddb_router = { path = "../rasterizeddb_router", version = "2.0.0" }
 # The message broker's batch format and wire protocol (feature `broker`),
 # shared with the client.
 rasterizeddb_mq = { path = "../rasterizeddb_mq", version = "1.0.1", optional = true }
@@ -30,7 +30,7 @@ aws-lc-rs = { version = "1.19", optional = true }
 # Wipes customer data keys (feature `tde`).
 zeroize = { version = "1", optional = true }
 # Per-shard Raft (sharding-plan.md B3): our own consensus core, no I/O.
-rasterizeddb_raft = { path = "../rasterizeddb_raft", version = "1.0.0", optional = true }
+rasterizeddb_raft = { path = "../rasterizeddb_raft", version = "2.0.0", optional = true }
 # `AT TIME ZONE`: zone rules from the system's tz database
 # (/usr/share/zoneinfo). Already in the tree through env_logger; no bundled
 # copy where the host has one, so the server answers with the zones its host
@@ -73,7 +73,7 @@ dashmap = "6.2"
 # `--log-level trace` in a release build shows at most debug.
 log = { version = "0.4", features = ["release_max_level_debug"] }
 libmimalloc-sys = "0.1"
-rastcp = { path = "../rastcp", version = "1.0.2" }
+rastcp = { path = "../rastcp", version = "1.0.3" }
 env_logger = "0.11"
 crc = "3.4"
 # CRC-32/ISO-HDLC with PCLMULQDQ: the WAL, replication log, backup archives and

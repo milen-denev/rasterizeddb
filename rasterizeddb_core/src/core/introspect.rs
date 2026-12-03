@@ -3061,6 +3061,14 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         help: "record catalogue reads (pg_catalog, information_schema) too; off keeps console polling out",
     },
     ConfigKey {
+        section: "foreign_keys",
+        key: "deferral",
+        hot: true,
+        set_with: "SET CONFIG foreign_keys.deferral = off",
+        options: "on|off",
+        help: "check DEFERRABLE INITIALLY DEFERRED keys (and SET CONSTRAINTS ... DEFERRED) at COMMIT; off checks every key at once",
+    },
+    ConfigKey {
         section: "vacuum",
         key: "enabled",
         hot: true,
@@ -3340,6 +3348,9 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             .to_string(),
             #[cfg(feature = "query_stats")]
             ("query_stats", "recent") => crate::core::query_stats::capacity().to_string(),
+            ("foreign_keys", "deferral") => {
+                if crate::core::rql::deferred_constraints::enabled() { "on" } else { "off" }.to_string()
+            }
             #[cfg(feature = "query_stats")]
             ("query_stats", "introspection") => {
                 if crate::core::query_stats::introspection_recorded() { "on" } else { "off" }.to_string()
@@ -3694,7 +3705,7 @@ async fn set_config_in(database: Option<&Arc<Database>>, key: &str, value: &str)
 /// database's: what a session's `SET CONFIG` saves, and what a start applies
 /// from the settings file ([`apply_saved_hot_keys`]). `replication.*` and
 /// `vacuum.enabled` act on an open database and are neither.
-const PROCESS_WIDE_SECTIONS: &[&str] = &["wal", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles"];
+const PROCESS_WIDE_SECTIONS: &[&str] = &["wal", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles", "foreign_keys"];
 
 /// Sets one process-wide hot key. Synchronous, so that a start can apply the
 /// saved ones before its runtime exists.
@@ -3758,6 +3769,17 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 crate::core::filter::sql::execute(&format!("SET FILTER {} = {}", name, value))?;
             Ok(lines.join("; "))
         }
+        "foreign_keys" => match name {
+            "deferral" => {
+                let on = parse_bool(value)?;
+                crate::core::rql::deferred_constraints::set_enabled(on);
+                Ok(format!(
+                    "deferred foreign keys are {}",
+                    if on { "now checked at COMMIT" } else { "now checked at once, like every other key" }
+                ))
+            }
+            _ => Err(format!("`{}` has no live setter", key)),
+        },
         "query_stats" => {
             #[cfg(not(feature = "query_stats"))]
             {
