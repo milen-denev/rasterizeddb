@@ -1512,6 +1512,21 @@ impl Session {
             }
         }
         let guarded = !ddl && self.bridge().in_block();
+        // A write answered by several statements (an UPDATE over a LEFT
+        // JOIN, a DELETE from several tables) is one statement to the
+        // client: under autocommit it runs in a transaction of its own, so a
+        // failure part way leaves nothing done.
+        let own_block = !ddl
+            && !guarded
+            && bound.is_none()
+            && forward.kind == Kind::Write
+            && forward.statements.iter().filter(|s| !s.is_empty()).count() > 1;
+        if own_block {
+            if let Err(e) = self.silent("BEGIN").await {
+                self.err(&results::error_from_engine(&e));
+                return Ok(false);
+            }
+        }
         if guarded {
             if let Err(e) = self
                 .silent(&format!("SAVEPOINT {STATEMENT_SAVEPOINT}"))
@@ -1543,7 +1558,10 @@ impl Session {
                         .exchange(Request::Simple(sql), rows_mode, capture, more)
                         .await?;
                     let failed = matches!(outcome, Outcome::Failed(_));
-                    if let Outcome::Done { tag, .. } = &outcome {
+                    // Not a key table's `CREATE TABLE … AS` (`SELECT n`).
+                    if let Outcome::Done { tag, .. } = &outcome
+                        && !tag.starts_with("SELECT")
+                    {
                         affected_total += tag_count(tag).unwrap_or(0);
                     }
                     last = Some(outcome);
@@ -1568,6 +1586,17 @@ impl Session {
             insert_id: None,
             returned: 0,
         });
+        let outcome = match outcome {
+            Outcome::Failed(notice) if own_block => {
+                let _ = self.silent("ROLLBACK").await;
+                Outcome::Failed(notice)
+            }
+            done if own_block => match self.silent("COMMIT").await {
+                Ok(_) => done,
+                Err(notice) => Outcome::Failed(notice),
+            },
+            other => other,
+        };
 
         match outcome {
             Outcome::Failed(notice) => {

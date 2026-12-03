@@ -2767,6 +2767,105 @@ fn update_left_join(tokens: &[Token], i: usize, set_at: usize, left: usize, cx: 
     Ok(forward)
 }
 
+/// Numbers the key tables of [`delete_several`], unique in the process.
+static MULTI_DELETE_KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `DELETE a, b FROM t a, t b WHERE …` (WordPress's sweep of expired
+/// transients, a row and its `_timeout_` row): MySQL picks every target row
+/// from the join before it deletes any, so deleting the targets one after
+/// another would read a join the first DELETE had already changed. The
+/// targets' primary keys are kept in a temporary table, then each target
+/// loses the rows its keys name. The session runs the statements as one
+/// transaction (`Session::forward`).
+fn delete_several(tokens: &[Token], targets: &[Vec<Token>], from_at: usize, cx: &mut Cx) -> Result<Forward, MyError> {
+    let where_at = find_top(tokens, from_at, &["WHERE"]);
+    if find_top(tokens, from_at, &["ORDER", "LIMIT"]).is_some() {
+        return Err(MyError::syntax("Incorrect usage of DELETE and ORDER BY or LIMIT"));
+    }
+    // A bound statement runs as one engine statement; these are several.
+    if tokens.iter().any(|t| matches!(t.tok, Tok::Param(_))) {
+        return Err(MyError::unsupported("a prepared DELETE from more than one table"));
+    }
+    let sources = &tokens[from_at + 1..where_at.unwrap_or(tokens.len())];
+    // Each relation of the FROM list: (table, the label it is read by).
+    let mut starts = vec![0usize];
+    let mut depth = 0usize;
+    for (k, t) in sources.iter().enumerate() {
+        if t.is_op("(") {
+            depth += 1;
+        } else if t.is_op(")") {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && (t.is_op(",") || t.is_word("JOIN") || t.is_word("STRAIGHT_JOIN")) {
+            starts.push(k + 1);
+        }
+    }
+    const NOT_A_LABEL: &[&str] = &["ON", "USING", "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "NATURAL", "STRAIGHT_JOIN", "OUTER"];
+    let mut relations: Vec<(String, String)> = Vec::new();
+    for start in starts {
+        let Some((table, mut after)) = table_name_at(sources, start) else { continue };
+        if kw(sources, after, "AS") {
+            after += 1;
+        }
+        let label = sources
+            .get(after)
+            .filter(|t| !NOT_A_LABEL.iter().any(|w| t.is_word(w)))
+            .and_then(|t| t.ident())
+            .map(str::to_lowercase)
+            .unwrap_or_else(|| table.clone());
+        relations.push((table, label));
+    }
+    let database = cx.env.database().clone();
+    let mut picked: Vec<(String, String, String)> = Vec::new();
+    for target in targets {
+        let mut name: &[Token] = target;
+        if name.len() >= 2 && name[name.len() - 1].is_op("*") && name[name.len() - 2].is_op(".") {
+            name = &name[..name.len() - 2];
+        }
+        let label = name.last().and_then(|t| t.ident()).map(str::to_lowercase).unwrap_or_default();
+        let Some((table, label)) = relations.iter().find(|(_, l)| *l == label).cloned() else {
+            return Err(MyError::new(1109, "42S02", format!("Unknown table '{label}' in MULTI DELETE")));
+        };
+        let Some(key) = primary_key(&database, &table) else {
+            return Err(MyError::unsupported("a multi-table DELETE of a table without a primary key"));
+        };
+        picked.push((table, label, key));
+    }
+    let keys = format!("rdb_multi_delete_{}", MULTI_DELETE_KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let mut select = vec![Token::word("SELECT")];
+    for (k, (_, label, key)) in picked.iter().enumerate() {
+        if k > 0 {
+            select.push(Token::op(","));
+        }
+        select.push(Token::new(Tok::Quoted(label.clone())));
+        select.push(Token::op("."));
+        select.push(Token::new(Tok::Quoted(key.clone())));
+        select.push(Token::word("AS"));
+        select.push(Token::word(&format!("k{k}")));
+    }
+    select.push(Token::word("FROM"));
+    select.extend(tokens[from_at + 1..].iter().cloned());
+    let mut found = false;
+    let select = rewrite_select(b"", select, cx, false, &mut found)?;
+    let mut statements = vec![format!("CREATE TEMP TABLE {} AS {}", ident_sql(&keys), render(&select)?)];
+    for (k, (table, _, key)) in picked.iter().enumerate() {
+        statements.push(format!(
+            "DELETE FROM {} WHERE {} IN (SELECT k{k} FROM {})",
+            ident_sql(table),
+            ident_sql(key),
+            ident_sql(&keys)
+        ));
+    }
+    statements.push(format!("DROP TABLE {}", ident_sql(&keys)));
+    Ok(Forward {
+        statements,
+        kind: Kind::Write,
+        found_rows: None,
+        params: 0,
+        deferred: Vec::new(),
+        system: Vec::new(),
+    })
+}
+
 fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
     let mut i = 1usize;
     while tokens
@@ -2782,8 +2881,8 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         let from_at =
             find_top(&tokens, i, &["FROM"]).ok_or_else(|| MyError::syntax("DELETE needs FROM"))?;
         let targets = split_commas(&tokens[i..from_at]);
-        if targets.len() != 1 {
-            return Err(MyError::unsupported("DELETE from more than one table"));
+        if targets.len() > 1 {
+            return delete_several(&tokens, &targets, from_at, cx);
         }
         let where_at = find_top(&tokens, from_at, &["WHERE"]);
         let sources = &tokens[from_at + 1..where_at.unwrap_or(tokens.len())];
@@ -4119,7 +4218,30 @@ fn having_as_filter(tokens: Vec<Token>) -> Vec<Token> {
 fn string_number_comparisons(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
     use crate::core::db_type::DbType;
     const COMPARE: [&str; 7] = ["=", "<>", "!=", "<", ">", "<=", ">="];
-    if !tokens.iter().any(|t| COMPARE.iter().any(|c| t.is_op(c))) {
+    // Arithmetic reads a string operand as its leading number too
+    // (WooCommerce's `meta_value = meta_value + 2.0`, a longtext column),
+    // and so do SUM and AVG (`SUM(postmeta.meta_value)`): both were refused
+    // ("'+' needs numeric operands", "function sum(text) does not exist").
+    // `*` counts only after a value (`SELECT *`, `COUNT(*)`, `t.*` are not
+    // products), or every such statement would pay the relation lookups.
+    let arithmetic_at = |k: usize| -> bool {
+        let t = &tokens[k];
+        if ["+", "-", "/", "%"].iter().any(|o| t.is_op(o)) {
+            return true;
+        }
+        t.is_op("*")
+            && k > 0
+            && match &tokens[k - 1].tok {
+                Tok::Num(_) | Tok::Quoted(_) => true,
+                Tok::Op(o) => o == ")",
+                Tok::Word(w) => !["SELECT", "DISTINCT", "ALL"].iter().any(|kw| w.eq_ignore_ascii_case(kw)),
+                _ => false,
+            }
+    };
+    let aggregate_at = |k: usize| -> bool {
+        (tokens[k].is_word("SUM") || tokens[k].is_word("AVG")) && tokens.get(k + 1).is_some_and(|p| p.is_op("("))
+    };
+    if !tokens.iter().enumerate().any(|(k, t)| COMPARE.iter().any(|c| t.is_op(c)) || arithmetic_at(k) || aggregate_at(k)) {
         return tokens;
     }
     // label -> table, from every FROM / JOIN / UPDATE item.
@@ -4205,6 +4327,34 @@ fn string_number_comparisons(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
     };
     // Spans of text columns to wrap.
     let mut wrap_spans: Vec<(usize, usize)> = Vec::new();
+    for k in 0..tokens.len() {
+        // `SUM(col)` / `AVG(col)` over a text column.
+        if aggregate_at(k)
+            && let Some((ty, s, e)) = column_at(k + 2)
+            && is_text(&ty)
+            && tokens.get(e).is_some_and(|c| c.is_op(")"))
+        {
+            wrap_spans.push((s, e));
+            continue;
+        }
+        // A text column on either side of an arithmetic operator (not date
+        // arithmetic: `col - INTERVAL 1 DAY` reads the text as a date).
+        if k > 0 && arithmetic_at(k) && !tokens.get(k + 1).is_some_and(|n| n.is_word("INTERVAL")) {
+            let left = (k.saturating_sub(3)..k).rev().find_map(|start| column_at(start).filter(|(_, _, end)| *end == k));
+            if let Some((ty, s, e)) = left
+                && is_text(&ty)
+            {
+                wrap_spans.push((s, e));
+            }
+            if let Some((ty, s, e)) = column_at(k + 1)
+                && is_text(&ty)
+                && !tokens.get(e).is_some_and(|n| n.is_op("(") || n.is_op("."))
+            {
+                wrap_spans.push((s, e));
+            }
+            continue;
+        }
+    }
     for (k, t) in tokens.iter().enumerate() {
         if !COMPARE.iter().any(|c| t.is_op(c)) || k == 0 {
             continue;

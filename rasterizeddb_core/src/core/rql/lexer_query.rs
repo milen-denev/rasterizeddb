@@ -1464,11 +1464,6 @@ fn resolve_order_spec(
         // The scan's placement is PostgreSQL's default (NULLs last ascending,
         // first descending), so spelling that default out is accepted; the
         // other placement is rewritten at the wire (`distinct_on`).
-        if term.nulls_first.is_some_and(|first| first != term.descending) {
-            return Err(
-                "ORDER BY ... NULLS FIRST/LAST is not supported in this position yet".to_string(),
-            );
-        }
         let bare = term
             .token
             .rsplit('.')
@@ -1479,6 +1474,20 @@ fn resolve_order_spec(
             .iter()
             .find(|f| f.name.eq_ignore_ascii_case(bare) && !f.is_deleted)
             .ok_or_else(|| format!("ORDER BY field '{}' not found in schema", term.token))?;
+        // A column that holds no NULL (no `__null_` flag column) places
+        // none, so any placement is honoured: the MySQL front end spells
+        // MySQL's `DESC … NULLS LAST` on every key, and WordPress's
+        // `SELECT DISTINCT YEAR(post_date) … ORDER BY post_date DESC` (a NOT
+        // NULL column) was refused.
+        let nullable = {
+            let flag = crate::core::rql::nullable::flag_column_name(&field.name);
+            schema.iter().any(|f| !f.is_deleted && f.name == flag)
+        };
+        if nullable && term.nulls_first.is_some_and(|first| first != term.descending) {
+            return Err(
+                "ORDER BY ... NULLS FIRST/LAST is not supported in this position yet".to_string(),
+            );
+        }
         keys.push((field.name.clone(), term.descending));
     }
     Ok(Some(crate::core::rql::order_by::render_spec(&keys)))
