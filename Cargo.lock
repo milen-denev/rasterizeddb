@@ -5455,11 +5455,11 @@ dependencies = [
 
 [[package]]
 name = "rasterizeddb_raft"
-version = "1.0.0"
+version = "2.0.0"
 
 [[package]]
 name = "rasterizeddb_router"
-version = "1.0.0"
+version = "2.0.0"
 
 [[package]]
 name = "rasterizeddb_server"

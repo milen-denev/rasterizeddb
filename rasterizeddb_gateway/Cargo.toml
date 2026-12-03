@@ -18,7 +18,7 @@ path = "src/main.rs"
 # catalogue (sharding-plan.md §4.9 G1).
 [dependencies]
 rastcp = { path = "../rastcp", version = "1.0.3" }
-rasterizeddb_router = { path = "../rasterizeddb_router", version = "1.0.0" }
+rasterizeddb_router = { path = "../rasterizeddb_router", version = "2.0.0" }
 tokio = { version = "1.54", features = ["rt", "net", "io-util", "time", "sync", "macros", "signal"] }
 rustls = { version = "0.23" }
 tokio-rustls = { version = "0.26", optional = true }

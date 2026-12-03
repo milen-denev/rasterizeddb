@@ -1,6 +1,6 @@
 [package]
 name = "rasterizeddb_router"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2024"
 description = "RasterizedDB's routing function (route_v1) and shard map, shared by the engine, the client and the gateway"
 repository = "https://github.com/milen-denev/rasterizeddb"
