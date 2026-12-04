@@ -477,6 +477,15 @@ async fn vectors_order_by_distance_with_and_without_an_index() {
         assert!(with.as_deref().is_some_and(|w| w.contains("vector_knn_candidate")), "{written}: {plain} -> {with:?}");
         assert_eq!(column(&ok(&db, &mut s, &inlined).await), exact, "{written}");
     }
+    // `SET hnsw.ef_search = 40`: the conjunct carries the width the graph
+    // is walked at, and never fewer candidates than the statement wants.
+    let plain = crate::core::rql::vector_sql::rewrite(probe).unwrap();
+    let narrow = crate::core::vector::with_search_width(40, || crate::core::rql::vector_sql::with_candidates(&db, &plain));
+    assert!(narrow.as_deref().is_some_and(|w| w.contains("'40:40'")), "{narrow:?}");
+    let few = crate::core::vector::with_search_width(4, || crate::core::rql::vector_sql::with_candidates(&db, &plain));
+    assert!(few.as_deref().is_some_and(|w| w.contains("'10:10'")), "{few:?}");
+    let unset = crate::core::rql::vector_sql::with_candidates(&db, &plain);
+    assert!(unset.as_deref().is_some_and(|w| w.contains("'64'")), "{unset:?}");
     // A filter beside the order still holds.
     let filtered = column(&ok(&db, &mut s, "SELECT id FROM items WHERE id < 100 ORDER BY embedding <-> '[0.25,-0.5,0.125]' LIMIT 5").await);
     assert_eq!(filtered.len(), 5);

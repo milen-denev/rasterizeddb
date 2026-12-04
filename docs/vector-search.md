@@ -108,7 +108,12 @@ in the statement before the index is looked for. So:
   rebuild.
 
 Index options (`WITH (m = …, ef_construction = …, lists = …)`) are read and
-not used; there is no `hnsw.ef_search`.
+not used.
+
+`SET hnsw.ef_search = n` (1 to 1000, pgvector's setting) walks the graph
+`n` wide for the session, or `SET LOCAL` for a transaction. Unset, the walk
+is at least 400 wide: slower than pgvector's default of 40 and with better
+recall on hard data.
 
 ### Measured
 
@@ -124,7 +129,7 @@ server's release build.
 | table on disk | 58 MB | 58 MB |
 | exact search, no index | 58 ms | 12 ms (58 ms with `--vector-nearest-scan off`) |
 | HNSW build | 20 s | 18-27 s |
-| indexed search | 0.6 ms (`ef_search` 40), 2.2 ms (400) | 1.1 ms |
+| indexed search | 0.6 ms (`ef_search` 40), 2.2 ms (400) | 0.6 ms (`ef_search` 40), 1.1 ms (unset, 400 wide) |
 | recall@10 with the index | 1.00 | 1.00 |
 | index ready after a restart | at once | 0.3 s |
 

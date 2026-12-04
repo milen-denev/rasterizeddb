@@ -346,6 +346,13 @@ pub fn with_candidates(database: &Database, sql: &str) -> Option<String> {
         return None;
     }
     let ef = crate::core::vector::candidates_for(wanted, single.condition.is_some());
+    // `SET hnsw.ef_search = n`: the graph is walked that wide, as pgvector
+    // walks it, and at least as many candidates as the statement wants are
+    // read (pgvector's 1 to 1000).
+    let ef = match crate::core::vector::search_width() {
+        0 => ef.to_string(),
+        width => format!("{}:{}", ef.min(width.max(wanted)), width.max(wanted)),
+    };
     let conjunct = format!("vector_knn_candidate({column_text}, {literal}, '{ef}', '{}') = TRUE", metric.tag());
     let mut out = sql.to_string();
     match single.condition {

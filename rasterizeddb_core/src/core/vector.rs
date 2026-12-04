@@ -51,6 +51,27 @@ pub fn nearest_scan() -> bool {
     NEAREST_SCAN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+thread_local! {
+    /// `hnsw.ef_search` of the session whose statement this thread is
+    /// rewriting, 0 when it set none ([`with_search_width`]).
+    static SEARCH_WIDTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` (a statement's text rewrites) with the session's
+/// `hnsw.ef_search` in reach of [`search_width`].
+pub fn with_search_width<T>(width: usize, f: impl FnOnce() -> T) -> T {
+    let before = SEARCH_WIDTH.with(|w| w.replace(width));
+    let out = f();
+    SEARCH_WIDTH.with(|w| w.set(before));
+    out
+}
+
+/// How wide the session asked a vector index to be searched, 0 for the
+/// index's own choice.
+pub fn search_width() -> usize {
+    SEARCH_WIDTH.with(|w| w.get())
+}
+
 /// What a scan is told about the sort its rows go to: one ascending
 /// distance key and the number of rows the statement can use.
 pub struct NearestKeep {

@@ -149,7 +149,9 @@ pub enum GinQuery {
     /// About the `ef` nearest rows to `query` (its numbers' bits) in an
     /// approximate vector index's graph. Never declined for its breadth:
     /// it is as broad as it is asked to be.
-    Nearest { query: Vec<u32>, ef: usize },
+    /// `width`: how wide the graph is walked (`hnsw.ef_search`), 0 for
+    /// this index's own choice.
+    Nearest { query: Vec<u32>, ef: usize, width: usize },
 }
 
 /// What a full-text index reduces a row to: the lexemes of
@@ -980,14 +982,16 @@ impl GinIndex {
                 out.dedup();
                 out
             }
-            GinQuery::Nearest { query, ef } => {
+            GinQuery::Nearest { query, ef, width } => {
                 // As many as asked for, however many rows there are: the
                 // caller orders them by their distance and keeps the best.
                 let query: Vec<f32> = query.iter().map(|bits| f32::from_bits(*bits)).collect();
                 // The graph is walked wider than the answer asked for: its own
                 // distances are exact, so the width buys recall for the price
                 // of the walk, and only the nearest `ef` rows are then read.
-                let width = ef.saturating_mul(4).max(400);
+                // A session that set `hnsw.ef_search` walks that wide, as
+                // pgvector does.
+                let width = if *width != 0 { *width } else { ef.saturating_mul(4).max(400) };
                 let mut out: Vec<u64> =
                     self.graph.as_ref()?.search(&query, width)?.into_iter().filter(|s| live(*s)).take(*ef).collect();
                 out.extend(self.unkeyed.read().iter().copied().filter(|s| live(*s)));
@@ -1219,7 +1223,7 @@ pub enum JsonOp {
     /// candidates wanted ([`nearest_leaf`]). Answered by an approximate
     /// vector index over the column built for that metric, with
     /// candidates: never every row that qualifies, since every row does.
-    Nearest { query: Vec<u32>, limit: usize, metric: crate::core::vector_graph::AnnMetric },
+    Nearest { query: Vec<u32>, limit: usize, width: usize, metric: crate::core::vector_graph::AnnMetric },
 }
 
 /// Reads the inverted-index predicates out of a tokenized `WHERE` clause.
@@ -1370,11 +1374,17 @@ fn nearest_leaf(expr: &crate::core::rql::expr::Expr) -> Option<JsonExpr> {
         let Expr::Column(field) = column else { return None };
         let column = field.write_order;
         let query = crate::core::vector::parse_text(&literal_text(query)?).ok()?;
-        let limit: usize = literal_text(limit)?.trim().parse().ok()?;
+        // `'candidates'`, or `'candidates:width'` from a session that set
+        // `hnsw.ef_search`.
+        let limit_text = literal_text(limit)?;
+        let (limit, width) = match limit_text.trim().split_once(':') {
+            Some((limit, width)) => (limit.parse::<usize>().ok()?, width.parse::<usize>().ok()?),
+            None => (limit_text.trim().parse::<usize>().ok()?, 0),
+        };
         let metric = crate::core::vector_graph::AnnMetric::from_tag(literal_text(metric)?.trim())?;
         Some(JsonExpr::Leaf {
             column: column as u32,
-            op: JsonOp::Nearest { query: query.iter().map(|x| x.to_bits()).collect(), limit, metric },
+            op: JsonOp::Nearest { query: query.iter().map(|x| x.to_bits()).collect(), limit, width, metric },
         })
     })();
     Some(leaf.unwrap_or(JsonExpr::Opaque))
@@ -1599,7 +1609,7 @@ impl GinIndex {
             JsonOp::Keys { keys, all } => Some(keys_query(keys, *all)),
             JsonOp::Lexeme { item, .. } => Some(GinQuery::All(vec![*item])),
             JsonOp::Trigrams(items) => Some(GinQuery::All(items.clone())),
-            JsonOp::Nearest { query, limit, .. } => Some(GinQuery::Nearest { query: query.clone(), ef: *limit }),
+            JsonOp::Nearest { query, limit, width, .. } => Some(GinQuery::Nearest { query: query.clone(), ef: *limit, width: *width }),
         }
     }
 }
