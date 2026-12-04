@@ -66,8 +66,10 @@
 //! [`Builder::index_residency`], [`Builder::join_memory_mb`],
 //! [`Builder::kv_max_memory`], …), durability
 //! ([`Builder::synchronous_commit`], [`Builder::wal_checkpoint_bytes`], …),
-//! threads, and through [`Builder::config`] every key `SHOW CONFIG KEYS`
-//! lists.
+//! safety ([`Builder::data_checksums`], [`Builder::write_min_free`],
+//! [`Builder::memory_limit`]), transactions ([`Builder::serializable`]),
+//! vector indexes ([`Builder::vector_index_cache`]), threads, and through
+//! [`Builder::config`] every key `SHOW CONFIG KEYS` lists.
 //!
 //! ```no_run
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
@@ -164,6 +166,19 @@ pub use rasterizeddb_core::core::index_store::load::settings::IndexStorage;
 pub use rasterizeddb_core::core::kv_cache::EvictionPolicy as KvEviction;
 /// A vector instruction set; see [`Builder::simd`].
 pub use rasterizeddb_core::simds::cpu::SimdLevel;
+
+/// What `SERIALIZABLE` means ([`Builder::serializable`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Serializable {
+    /// Serializable snapshot isolation: read/write dependencies among
+    /// serializable transactions are tracked, and one that would complete a
+    /// write skew fails with 40001.
+    #[default]
+    Ssi,
+    /// The level runs as `REPEATABLE READ`, as releases before 1.2.1 did,
+    /// with none of the tracking.
+    Snapshot,
+}
 
 /// The stack every engine thread gets, as in the server binary.
 const ENGINE_STACK: usize = 32 * 1024 * 1024;
@@ -535,6 +550,68 @@ impl Builder {
     /// Columns that already exist keep what they are. Read once.
     pub fn json_shadow_tables(mut self, on: bool) -> Self {
         self.settings.json_shadow_tables = Some(on);
+        self
+    }
+
+    /// Whether a table created from now on keeps a CRC-32 of each row it
+    /// writes, in `<table>_crc.db` (`--data-checksums`, default off), which
+    /// `rdb_verify_table` / `rdb_verify_database` check. Costs a 16-byte
+    /// logged write per row written and turns off the in-place column update
+    /// for those tables; tables created before keep none. Set at every
+    /// start. See the server's `docs/data-checksums.md`.
+    pub fn data_checksums(mut self, on: bool) -> Self {
+        self.settings.data_checksums = on;
+        self
+    }
+
+    /// What `SERIALIZABLE` means (`--serializable`, default
+    /// [`Serializable::Ssi`]). Set at every start.
+    pub fn serializable(mut self, mode: Serializable) -> Self {
+        self.settings.serializable = mode;
+        self
+    }
+
+    /// Whether a vector index's graph is saved beside its table
+    /// (`<table>.<index>.hnsw`) and read back at the next open, each node
+    /// confirmed against its row (`--vector-index-cache`, default on). Off,
+    /// every open builds the graph from the rows again, and queries are
+    /// answered exactly by a scan until it is built. Set at every start.
+    pub fn vector_index_cache(mut self, on: bool) -> Self {
+        self.settings.vector_index_cache = on;
+        self
+    }
+
+    /// How many bytes of committed changes one logical replication slot may
+    /// hold for a consumer that is behind before it is invalidated
+    /// (`--replication-slot-memory-mb`, default 256 MiB; at least 1 MiB). A
+    /// slot's backlog lives in memory. Set at every start.
+    pub fn logical_slot_memory(mut self, bytes: usize) -> Self {
+        self.settings.logical_slot_memory = bytes;
+        self
+    }
+
+    /// Refuses writes (SQLSTATE 53100) while the database directory's disk
+    /// has fewer free bytes than this, keeping the rest for the log,
+    /// checkpoints and the statements that free space; reads continue
+    /// (`--write-min-free`, default off). The free space is sampled once a
+    /// second by a thread that runs for the life of the process, so a later
+    /// start in the process must ask for the same floor on the same
+    /// directory, or none. Not for [`Builder::in_memory`].
+    pub fn write_min_free(mut self, bytes: u64) -> Self {
+        self.settings.write_min_free = Some(bytes);
+        self
+    }
+
+    /// Ends the longest-running statement (SQLSTATE 53200) when the
+    /// **process's** resident memory passes this, then every running one if
+    /// it stays above, before the kernel's out-of-memory killer ends the
+    /// process (`--memory-limit`, default off; Linux and Windows). `"8GiB"`,
+    /// a byte count, or `"90%"` of the memory the process may use. Embedded,
+    /// the resident memory is your application's as well as the engine's.
+    /// The guard runs for the life of the process: a later start must ask
+    /// for the same limit, or none.
+    pub fn memory_limit(mut self, limit: impl Into<String>) -> Self {
+        self.settings.memory_limit = Some(limit.into());
         self
     }
 

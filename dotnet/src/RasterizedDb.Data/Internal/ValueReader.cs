@@ -1333,12 +1333,19 @@ internal static class ValueReader
         if (typeof(T) == typeof(BigInteger)) { var v = BigInteger.Parse(ReadInt128Text(tag, raw), CultureInfo.InvariantCulture); return Unsafe.As<BigInteger, T>(ref v); }
         if (typeof(T) == typeof(char)) { var s = ReadString(tag, raw); var v = s.Length == 1 ? s[0] : throw new InvalidCastException($"\"{s}\" is not a single character"); return Unsafe.As<char, T>(ref v); }
         if (typeof(T) == typeof(RasterizedDbInterval)) { var v = ReadInterval(tag, raw); return Unsafe.As<RasterizedDbInterval, T>(ref v); }
+        if (typeof(T) == typeof(RasterizedDbVector)) { var v = ReadVector(tag, raw); return Unsafe.As<RasterizedDbVector, T>(ref v); }
         if (typeof(T) == typeof(ReadOnlyMemory<byte>)) { ReadOnlyMemory<byte> v = ReadBytes(tag, raw); return Unsafe.As<ReadOnlyMemory<byte>, T>(ref v); }
         if (typeof(T) == typeof(System.Text.Json.JsonDocument)) { return (T)(object)System.Text.Json.JsonDocument.Parse(JsonBytes(tag, raw).ToArray()); }
         if (typeof(T) == typeof(System.Text.Json.JsonElement)) { using var doc = System.Text.Json.JsonDocument.Parse(JsonBytes(tag, raw).ToArray()); var v = doc.RootElement.Clone(); return Unsafe.As<System.Text.Json.JsonElement, T>(ref v); }
         var reader = Composite<T>.Reader ?? throw new InvalidCastException($"this driver has no reader for {typeof(T)}");
         return reader(tag, raw);
     }
+
+    /// <summary>A <c>vector</c> column (its text, <c>[1,2.5]</c>), a <c>real[]</c> array, or text in either form.</summary>
+    private static RasterizedDbVector ReadVector(byte tag, ReadOnlySpan<byte> raw) =>
+        tag == Tag.Array ? RasterizedDbVector.Parse(ArrayText(tag, raw)) :
+        Tag.IsText(tag) ? RasterizedDbVector.Parse(Encoding.UTF8.GetString(raw)) :
+        throw Bad(tag, "a vector");
 
     private static ReadOnlySpan<byte> JsonBytes(byte tag, ReadOnlySpan<byte> raw) =>
         tag == Tag.Jsonb ? throw JsonbDocument() : Tag.IsText(tag) ? raw : throw Bad(tag, "JSON");

@@ -1109,6 +1109,8 @@ fn catalogue_type(sql_type: &str) -> Option<&'static str> {
         "INTERVAL" => "interval",
         "JSONB" => "jsonb",
         "JSON" => "json",
+        // pgvector's type, as PostgreSQL's catalogue names an extension's.
+        "VECTOR" => "USER-DEFINED",
         _ => return None,
     })
 }

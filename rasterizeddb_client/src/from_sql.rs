@@ -329,6 +329,21 @@ impl FromSql<'_> for Numeric {
     }
 }
 
+/// A `vector` column (its text, `[1,2.5]`), a `real[]` or `float8[]`
+/// array, or text in either form.
+impl FromSql<'_> for crate::types::Vector {
+    fn from_sql(t: u8, raw: &[u8]) -> Result<Self, String> {
+        if t == tag::ARRAY {
+            return array_from_sql::<f32>(t, raw).map(crate::types::Vector);
+        }
+        let s = text(t, raw, "a vector")?;
+        s.parse().map_err(|e: crate::Error| match e {
+            crate::Error::Param(m) => m,
+            other => other.to_string(),
+        })
+    }
+}
+
 /// A JSON document's text: a `json` column, or a `jsonb` one selected as
 /// `col::text`. A `jsonb` column read directly arrives as the engine's binary
 /// document, which is refused rather than returned as garbage.

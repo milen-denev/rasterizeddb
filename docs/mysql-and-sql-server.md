@@ -170,9 +170,26 @@ parameters are bound through the engine, never written into the SQL);
 transaction-manager requests (`SqlConnection.BeginTransaction`); the
 reset-connection flag of pooled connections; attention.
 
-**Batches** run as SQL Server runs them: statements need no `;`, an error
-ends its statement and the batch goes on (unless `XACT_ABORT`), and
-`DECLARE`/`SET @v`/`SELECT @v = …`, `IF … ELSE`, `BEGIN … END`, `WHILE`,
+**Batches** run as SQL Server runs them: statements need no `;`, and an
+error ends as much of the batch as SQL Server 2022's does (checked error by
+error against it, autocommit and `XACT_ABORT` off):
+
+| error | what runs | an open client transaction |
+|---|---|---|
+| a compile error (102, 156, 170 syntax; 195, 4121 unknown function; 207 on a table that existed before the batch) | none of the batch: a batch that writes runs inside a savepoint, rolled back | stays open |
+| 208, and 207 on a table the batch itself creates | the statements before it | stays open |
+| 245, 241, 8114 (conversion), 2714 (name taken) | the statements before it | rolled back whole: the next `COMMIT` is 3902 |
+| anything else (2627, 2601, 547, 515, 2628, 8152, 8115, …) | the rest of the batch goes on | stays open |
+
+A key, NULL or truncation error is followed by info message 3621 ("The
+statement has been terminated."), and the constraint errors carry SQL
+Server's wording (2627 ends "The duplicate key value is (1).", 547 names the
+table and column, 515 the column and `db.dbo.t`). Batches with transaction
+statements, `USE`, database, partition or branch DDL, `WAITFOR`, `DROP`,
+`XACT_ABORT ON` or `IMPLICIT_TRANSACTIONS` run statement by statement as
+before; `SET CONFIG mssql.batch_transaction = off` turns the savepoint off
+everywhere. A `##` global temporary table created inside `sp_executesql`
+outlives the call. `DECLARE`/`SET @v`/`SELECT @v = …`, `IF … ELSE`, `BEGIN … END`, `WHILE`,
 `BEGIN TRY … BEGIN CATCH` (with `ERROR_MESSAGE()` and friends), `PRINT`,
 `RAISERROR`, `THROW`, `RETURN`, `EXEC('…')` and `EXEC sp_executesql` work.
 `BEGIN TRAN` nests (`@@TRANCOUNT`) and the client is told of each
@@ -373,6 +390,23 @@ row's JSON in a plain join,
 + … FROM` over more than one row, and Windows authentication.
 `TRY_CAST`/`TRY_CONVERT` raise the conversion error where SQL Server would
 return NULL.
+
+**Known differences from SQL Server 2022**, measured and left as they are:
+
+- `0x1E = 0x1E00` is true in SQL Server (it pads the shorter binary with
+  zero bytes when comparing) and false here. `binary(n)` values are padded
+  at `CAST`, not when a column stores them, and the two would have to change
+  together.
+- Table columns declared `binary(n)` are described to clients as
+  `varbinary(max)`.
+- `10e0 % 3` returns a value here, where SQL Server fails with error 402
+  (no modulo of a `float`).
+- A float-to-integer overflow fails with 8115 here, SQL Server's 232.
+- `1.0/3` comes back at a different scale (the engine's NUMERIC rules, not
+  SQL Server's precision-and-scale arithmetic).
+- The "String or binary data would be truncated" error (2628) does not name
+  the table, column and value: the engine does not pass them to the front
+  end.
 
 ## Verified with
 

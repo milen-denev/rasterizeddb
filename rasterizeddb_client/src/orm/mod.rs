@@ -435,6 +435,7 @@ sql_type!(
     crate::Interval => "INTERVAL",
     crate::Numeric => "NUMERIC" as_text true,
     crate::Json => "JSONB" as_text true,
+    crate::Vector => "VECTOR",
     Vec<bool> => "BOOLEAN[]" as_text true,
     Vec<i16> => "SMALLINT[]" as_text true,
     Vec<i32> => "INTEGER[]" as_text true,

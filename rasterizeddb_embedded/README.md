@@ -52,7 +52,9 @@ let db = Builder::open("./data")
 | Memory | `low_memory` (a preset: 4 arenas, indexes on disk, 256 MiB a join), `malloc_arenas`, `idle_trim`, `tune_allocator`, `index_residency`, `index_cache_mb`, `index_delta_mb`, `join_memory_mb`, `batch_size`, `query_cache`, `query_cache_entries`, `kv_max_memory`, `kv_eviction` |
 | Durability | `synchronous_commit`, `wal_writer_delay`, `wal_checkpoint_bytes`, `wal_prealloc_kb`, `wal_truncate_damaged` (this start only), `kv_persist`, `kv_save_interval` |
 | Threads and CPU | `worker_threads`, `query_threads`, `simd`, `scan_prefilter` |
-| Storage | `index_storage`, `auto_compact`, `json_shadow_tables`, `settle_status`, `partition_open_budget`, `raise_descriptor_limit` |
+| Storage | `index_storage`, `auto_compact`, `json_shadow_tables`, `settle_status`, `partition_open_budget`, `raise_descriptor_limit`, `vector_index_cache` |
+| Safety | `data_checksums` (a CRC per row of new tables, checked by `rdb_verify_*`), `write_min_free` (refuse writes before the disk fills), `memory_limit` (end the longest statement before the OOM killer ends the process) |
+| Transactions and change capture | `serializable` (`Serializable::Ssi`, the default, or `Snapshot`), `logical_slot_memory` |
 | Everything else | `config(key, value)`: any key `SHOW CONFIG KEYS` lists (`filter.*`, `auto_compact.*`, `index_snapshot.*`, `partition.*`, `query_stats.*`, `vacuum.enabled`, …) |
 
 Three things to know:
@@ -61,6 +63,19 @@ Three things to know:
 - **Startup keys are read once.** `SET CONFIG` on one (`server.*`, `index.*`, `wal.checkpoint_bytes`, `wal.prealloc_kb`, `cache.enabled`, `cache.size`) saves it to `rasterizeddb.conf` in the database directory, and the next start on that directory applies it. A value given to the Builder wins over a saved one.
 - **One engine at a time in a process.** Settings are the process's, and `SET CONFIG` saves to the running engine's directory, so `start` refuses while another engine runs (`ErrorKind::AlreadyExists`); serve several databases from one engine with `CREATE DATABASE`. A start after a stop is fine, but a startup value the first engine fixed (batch size, worker permits, …) stays fixed: asking for another fails rather than running with a value nobody asked for.
 - **Your signals stay yours.** Starting turns the engine's own Ctrl+C/SIGTERM handling off for the process, including a replication listener started later by `REPLICATION ENABLE`. Stop the engine with `shutdown()` (or `shutdown_blocking()`), or by dropping it, which blocks until the log is checkpointed.
+
+`write_min_free` and `memory_limit` start a monitor thread that lives as long as the process, and `memory_limit` measures the whole process, your application included. A later start in the same process must ask for the same value or none.
+
+## What the engine offers, through the client
+
+Everything the server's SQL has works here, through `rasterizeddb_client`'s calls:
+
+- **Vector search**: `VECTOR(n)` columns, `<->` / `<=>` / `<#>` / `<+>` distances, the `Vector` parameter and result type, and HNSW indexes (`admin().create_index(&Index::on("items", &["embedding"]).using(IndexMethod::Hnsw(VectorOps::Cosine)))`). With `vector_index_cache` on (the default), a built graph is ready again 0.3 s after a restart instead of being rebuilt.
+- **Serializable transactions**: `Isolation::Serializable` is serializable snapshot isolation; run them through `client.transaction_with`, which retries `40001`.
+- **Deferred foreign keys**: `DEFERRABLE` keys, and `tx.defer_constraints(&[])` to check them at `COMMIT`.
+- **Trigram indexes** (`IndexMethod::Trigram`) for `LIKE '%text%'`; **range and list partitioning** (`PARTITION BY RANGE`/`LIST`, as SQL).
+- **Verification**: `admin().verify_database()` reads every row back and checks every index (and row checksums with `data_checksums`).
+- **Change data capture**: `admin().create_publication`, `create_logical_slot` and `slot_changes` follow committed row changes from inside the application.
 
 Memory the engine frees goes back to the operating system once it has been idle for a few seconds (`idle_trim`, on by default; glibc only).
 

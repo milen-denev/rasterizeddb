@@ -21,12 +21,32 @@
 
 ### Fixed
 
+- A `vector` column read over the native protocol (the Rust and .NET clients, the embedded engine) arrived as its stored bytes under the text tag, which no client could read. It is now sent as the text pgvector prints (`[1,2.5,-3]`), which clients of every version read as text.
 - A backup snapshot failed when a message broker segment file was removed while it was being copied (a broker reopening its partition after a restart); the snapshot now leaves the removed file out, as it does for a dropped table.
 - The scheduled restore check (`--s3-verify-hours`) waited a full interval after every start, so a server restarted more often than that never ran it. Its last run and outcome are now kept in the backup manifest, and the schedule continues from them after a restart.
 
 ### New features
 
+- **Serializable snapshot isolation:** `SERIALIZABLE` tracks read/write dependencies among serializable transactions and fails one with 40001 rather than let a write skew commit (see Behaviour changes). Reads are tracked by table, and by key for a single-table `column = constant` lookup, so it reports more false conflicts than PostgreSQL. See `docs/mvcc.md`.
+- **Vector search** (feature `vector`): pgvector's `vector` / `vector(n)` as a column type of its own, stored packed; `<->`, `<=>`, `<#>`, `<+>` and their functions; exact k-nearest-neighbour search; and `CREATE INDEX … USING hnsw (col vector_…_ops)` (`ivfflat` builds the same graph), whose shape is saved beside the table and confirmed row by row at the next open (`--vector-index-cache`, on by default). See `docs/vector-search.md`.
+- **Trigram indexes:** `CREATE INDEX … USING gin (col gin_trgm_ops)` serves `LIKE` / `ILIKE '%text%'`.
+- **Range and list partitioning:** `PARTITION BY RANGE` / `LIST` with named partitions, `DEFAULT`, `ATTACH` / `DETACH PARTITION`. See `docs/declarative-partitioning.md`.
+- **Logical replication / change data capture** (feature `logical_replication`): publications, in-memory replication slots, a `pgoutput` / `test_decoding` walsender and `pg_logical_slot_get_changes` / `_peek_changes`; `--replication-slot-memory-mb` (default 256) bounds a slow consumer. Slots do not survive a restart. See `docs/logical-replication.md`.
+- **Deferred foreign keys:** `DEFERRABLE [INITIALLY DEFERRED]` keys and `SET CONSTRAINTS {ALL | names} {DEFERRED | IMMEDIATE}`; a deferred key is checked at `COMMIT`, which names the missing key.
+- **SQL Server front end:** a batch ends on an error as SQL Server 2022's does, error by error (a compile error runs none of the batch; 208 stops it; 245/241/8114/2714 also roll back the client's transaction; the rest fail only their statement), with info message 3621 after key, NULL and truncation errors and SQL Server's wording for 2627, 547, 515, 2628 and 2714. `SET CONFIG mssql.batch_transaction = off` turns the batch savepoint off. A `##` table created inside `sp_executesql` outlives the call. The differences that remain are listed in `docs/mysql-and-sql-server.md`.
 - `SET CONFIG query_stats.introspection = on` (off by default) records catalogue reads in `SHOW QUERIES` and `pg_stat_statements`, to diagnose what an application's installer asks.
+
+### Clients
+
+- **Rust client:** `Vector` (pgvector's `vector`) as a parameter, a result and a model field (`VECTOR` column); `Index::search(SearchIndex::Trigram | Hnsw(VectorOps) | IvfFlat(VectorOps))` for trigram and vector indexes (`IndexMethod` is unchanged; a model's `#[rdb(index)]` still takes B-tree, hash and GIN only); `Transaction::defer_constraints` / `immediate_constraints`; `Admin::verify_table`, `verify_database`, `verify_backup`; `Admin::create_publication`, `create_logical_slot`, `slot_changes` and their drops. `Isolation::Serializable` is documented as SSI.
+- **Embedded:** `Builder::data_checksums`, `serializable(Serializable::Ssi | Snapshot)`, `vector_index_cache`, `logical_slot_memory`, `write_min_free` and `memory_limit` (the last two start a monitor for the life of the process).
+- **.NET:** `RasterizedDbVector` (parameter and `GetFieldValue<RasterizedDbVector>`); `RasterizedDbIndexMethod.Trigram`, `Hnsw` and `IvfFlat` with `RasterizedDbVectorOps`; `RasterizedDbTransaction.DeferConstraints` / `ImmediateConstraints`; `Admin.VerifyTable/Database/Backup`, publications and logical slots, each with a synchronous twin. EF Core: a `RasterizedDbVector` property is a `vector` column, and `L2Distance`, `CosineDistance`, `MaxInnerProduct` and `L1Distance` translate to the server's distance functions, which an HNSW index serves.
+
+### Behaviour changes
+
+- **`SERIALIZABLE` can now fail with 40001 where 1.2.0 committed.** Releases up to 1.2.0 ran it as `REPEATABLE READ`. An application that asks for it must retry 40001, as on PostgreSQL. `--serializable snapshot` restores the old behaviour.
+- **A foreign key violation (23503) carries the key in `DETAIL`**, as PostgreSQL sends it ("Key (cols)=(vals) is not present in table \"p\"."), with the referencing table in the table field; the message head no longer holds it. Code that parsed the message for the key reads `DETAIL` instead.
+- **SQL Server front end:** an error now ends as much of a batch as SQL Server's does (above), where 1.2.0 failed only the statement and went on. `SET CONFIG mssql.batch_transaction = off` turns off the savepoint a writing batch runs in.
 
 ## 1.2.0 (2026-12-02)
 

@@ -106,6 +106,7 @@ values travel apart, so the text is the same bytes every time.
 | `DateTime` (unspecified) | `timestamp`; reads back unspecified |
 | `DateOnly`, `TimeOnly`, `TimeSpan` | `date`, `time`, `interval` (`RasterizedDbInterval` for one holding months) |
 | `T[]`, `List<T>` | an array literal; arrays read back with `GetFieldValue<T[]>` |
+| `RasterizedDbVector` (or a `float[]` converted to one) | `vector`, written `'[1,2.5]'::vector`; read with `GetFieldValue<RasterizedDbVector>` |
 
 ## Transactions
 
@@ -114,6 +115,16 @@ values travel apart, so the text is the same bytes every time.
 (25P02) until it is rolled back. `RasterizedDbDataSource.ExecuteInTransactionAsync` runs a body again
 after a serialization failure or a deadlock (`DbException.IsTransient`), and never repeats a COMMIT
 whose outcome is unknown (`RasterizedDbException.CommitOutcomeUnknown`).
+
+`IsolationLevel.Serializable` is serializable snapshot isolation (server 1.2.1 and later): a transaction
+that would complete a write skew with another serializable one fails with 40001. The server tracks
+reads by table, and by key for `column = constant` lookups, which is coarser than PostgreSQL: expect
+retries, and run serializable work through `ExecuteInTransactionAsync`. `IsolationLevel.Snapshot` is
+`REPEATABLE READ`.
+
+A `DEFERRABLE` foreign key can wait for COMMIT: `transaction.DeferConstraints()` (`SET CONSTRAINTS ALL
+DEFERRED`, or the keys named) lets rows that reference each other be written in any order, and a
+missing parent then fails the COMMIT (23503). `ImmediateConstraints()` checks what was deferred so far.
 
 ## Commands without a connection
 
@@ -151,6 +162,8 @@ anything runs; an applied step whose text changed is an error.
 ```csharp
 var admin = connection.Admin;
 await admin.CreateIndexAsync(new RasterizedDbIndex("users", "email").Unique());
+await admin.CreateIndexAsync(new RasterizedDbIndex("users", "name").Using(RasterizedDbIndexMethod.Trigram));   // LIKE '%…%'
+await admin.CreateIndexAsync(new RasterizedDbIndex("items", "embedding").Hnsw(RasterizedDbVectorOps.Cosine)); // ORDER BY embedding <=> @q
 await admin.CreateRoleAsync(RasterizedDbRole.User("app").Password("…"));
 foreach (var table in await admin.TablesAsync()) { … }
 
@@ -162,6 +175,19 @@ var busy = await sessions.Query().Where((_, s) => s.Requests > 100).ToListAsync(
 
 var visitors = kv.Repository<Visitor, Guid>(v => v.Id);   // an object as a hash, a field per property
 await visitors.IncrementAsync(id, nameof(Visitor.Visits));
+```
+
+Verification and change data capture (superuser):
+
+```csharp
+foreach (var t in await admin.VerifyDatabaseAsync())        // every row read back, every index checked
+    if (!t.Ok) Console.WriteLine($"{t.Table}: {t.Result}");
+await admin.VerifyBackupAsync(RasterizedDbRestoreTarget.Latest);   // restore into scratch, verify, remove; throws on failure
+
+await admin.CreatePublicationAsync("orders_pub", ["orders"]);
+await admin.CreateLogicalSlotAsync("search_index");            // lives in the server's memory, not across restarts
+foreach (var change in await admin.SlotChangesAsync("search_index", consume: true, maxChanges: 1000))
+    Console.WriteLine($"{change.Lsn} {change.Data}");           // BEGIN n / table public.orders: INSERT: … / COMMIT n
 ```
 
 Every call has a synchronous twin without the `Async` (`admin.Tables()`, `kv.Set(…)`,
@@ -199,6 +225,12 @@ options.UseRasterizedDb(connectionString, o => o.EnableRetryOnFailure());
   reads tables, views, columns, primary and unique keys, foreign keys and indexes from
   `information_schema` and `pg_indexes` (the `public` schema). `test/scaffold-e2e.sh` runs the tool
   against a real server and uses the code it writes.
+- **Vector columns.** A `RasterizedDbVector` property is a `vector` column (`HasColumnType("vector(1536)")`
+  fixes its dimensions). `L2Distance`, `CosineDistance`, `MaxInnerProduct` and `L1Distance`
+  (`RasterizedDb.EntityFrameworkCore.RasterizedDbVectorExtensions`) translate to the server's distance
+  functions, so `db.Items.OrderBy(i => i.Embedding.CosineDistance(query)).Take(5)` is served by an HNSW
+  index built with `vector_cosine_ops`. A server before 1.2.1 cannot send a `vector` column over the native
+  protocol.
 - Not there yet: LINQ composed over a JSON collection or over an array's elements (`SelectMany`, a
   `Where` inside the array), spatial types.
 
