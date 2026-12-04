@@ -40,9 +40,11 @@ pub struct ShardArgs {
     #[arg(long = "gateway-ca", value_name = "PEM")]
     pub gateway_ca: Option<String>,
 
-    /// The authority's Ed25519 public key (64 hex digits): maps must carry
-    /// its signature (`<map>.sig`, `SHARD MAP INSTALL … SIGNATURE`).
-    #[arg(long = "authority-key", value_name = "HEX")]
+    /// The authority's public key, as `rdb-shard keygen` prints it: maps
+    /// must carry its signature (`<map>.sig`, `SHARD MAP INSTALL …
+    /// SIGNATURE`). ML-DSA-65 (3904 hex digits), or Ed25519 (64) for a key
+    /// made before; hex, or the path of a file holding it.
+    #[arg(long = "authority-key", value_name = "HEX|FILE")]
     pub authority_key: Option<String>,
 
     /// The CA the other shards' certificates are signed by, for coordinating

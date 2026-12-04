@@ -47,7 +47,7 @@ Extensions are allowed only if they are additive and old clients ignore them.
 
 ## 2. Cryptography
 
-- AES-256-GCM through the same crates the vault uses (`aes-gcm`, or AWS-LC
+- AES-256-GCM through AWS-LC, as the vault uses it (its validated module
   under `fips`). Use a random 96-bit nonce per wrap.
 - AAD = `rdb-kms-v1 | key_id | key_version | context` (length-prefixed).
 - The ciphertext carries a format byte, the key version and the nonce

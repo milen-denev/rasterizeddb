@@ -180,9 +180,9 @@ fn fill_random(out: &mut [u8]) -> Result<()> {
     random_bytes(out).map_err(|e| Error::Param(format!("no random bytes for a UUID: {e}")))
 }
 
-/// Fills `out` from the operating system's generator.
+/// Fills `out` from AWS-LC's generator (seeded from the operating system).
 pub(crate) fn random_bytes(out: &mut [u8]) -> std::io::Result<()> {
-    getrandom::fill(out).map_err(|e| std::io::Error::other(e.to_string()))
+    aws_lc_rs::rand::fill(out).map_err(|_| std::io::Error::other("AWS-LC's random generator failed"))
 }
 
 impl FromStr for Uuid {

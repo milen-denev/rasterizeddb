@@ -19732,10 +19732,12 @@ fn ensure_crypto_provider() {
         // Already installed by another component is not a failure.
         // In a `fips` build, the FIPS provider: approved suites and key
         // exchanges only, from the validated module.
+        // Either way with the process's key exchange groups (hybrid
+        // ML-KEM first unless `--tls-key-exchange` says otherwise).
         #[cfg(feature = "fips")]
-        let _ = rustls::crypto::default_fips_provider().install_default();
+        let _ = rastcp::tls::with_key_exchange(rustls::crypto::default_fips_provider()).install_default();
         #[cfg(not(feature = "fips"))]
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        rastcp::tls::install_default_provider();
     });
 }
 

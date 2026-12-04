@@ -22,48 +22,55 @@
 //! one named on a current CMVP certificate; that is a release decision, not
 //! something this code can check.
 //!
-//! Without the feature these functions are the RustCrypto implementations the
-//! server always used, byte for byte the same results.
+//! Without the feature the same functions run on AWS-LC's ordinary build:
+//! AWS-LC is the one cryptographic library in the tree (TLS, hashes, MACs,
+//! KDFs, AEAD, ML-KEM, ML-DSA), and `fips` only chooses its validated module.
+
+use aws_lc_rs::digest;
 
 /// SHA-256.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    #[cfg(feature = "fips")]
-    {
-        let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
-        d.as_ref().try_into().expect("SHA-256 is 32 bytes")
+    digest::digest(&digest::SHA256, data).as_ref().try_into().expect("SHA-256 is 32 bytes")
+}
+
+/// SHA-256 over input given in pieces.
+pub struct Sha256(digest::Context);
+
+impl Sha256 {
+    pub fn new() -> Sha256 {
+        Sha256(digest::Context::new(&digest::SHA256))
     }
-    #[cfg(not(feature = "fips"))]
-    {
-        use sha2::Digest;
-        sha2::Sha256::digest(data).into()
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
     }
+
+    pub fn finalize(self) -> [u8; 32] {
+        self.0.finish().as_ref().try_into().expect("SHA-256 is 32 bytes")
+    }
+}
+
+impl Default for Sha256 {
+    fn default() -> Sha256 {
+        Sha256::new()
+    }
+}
+
+/// `data`'s digest under `algorithm` (SHA-1, SHA-224 … SHA-512).
+pub fn digest(algorithm: &'static digest::Algorithm, data: &[u8]) -> Vec<u8> {
+    digest::digest(algorithm, data).as_ref().to_vec()
 }
 
 /// HMAC-SHA-256.
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    #[cfg(feature = "fips")]
-    {
-        let k = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key);
-        aws_lc_rs::hmac::sign(&k, data).as_ref().try_into().expect("HMAC-SHA-256 is 32 bytes")
-    }
-    #[cfg(not(feature = "fips"))]
-    {
-        use hmac::{KeyInit, Mac};
-        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
-        mac.update(data);
-        mac.finalize().into_bytes().into()
-    }
+    let k = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key);
+    aws_lc_rs::hmac::sign(&k, data).as_ref().try_into().expect("HMAC-SHA-256 is 32 bytes")
 }
 
 /// PBKDF2-HMAC-SHA-256 into `out`.
 pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
-    #[cfg(feature = "fips")]
-    {
-        let n = std::num::NonZeroU32::new(iterations.max(1)).expect("non-zero");
-        aws_lc_rs::pbkdf2::derive(aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA256, n, salt, password, out);
-    }
-    #[cfg(not(feature = "fips"))]
-    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password, salt, iterations, out);
+    let n = std::num::NonZeroU32::new(iterations.max(1)).expect("non-zero");
+    aws_lc_rs::pbkdf2::derive(aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA256, n, salt, password, out);
 }
 
 /// Whether this build is a FIPS build.
@@ -80,11 +87,14 @@ pub fn self_check() -> Result<(), String> {
     Ok(())
 }
 
-/// Makes rustls's FIPS provider the process's, before anything else installs
-/// one. Nothing in a build without `fips`.
+/// Makes the process's TLS provider, before anything else installs one:
+/// rustls's FIPS provider in a `fips` build, AWS-LC otherwise; both with the
+/// process's key exchange groups (`rastcp::tls::key_exchange`).
 pub fn install_tls_provider() {
     #[cfg(feature = "fips")]
-    let _ = rustls::crypto::default_fips_provider().install_default();
+    let _ = rastcp::tls::with_key_exchange(rustls::crypto::default_fips_provider()).install_default();
+    #[cfg(not(feature = "fips"))]
+    rastcp::tls::install_default_provider();
 }
 
 /// Refuses an authentication method a FIPS build does not offer.

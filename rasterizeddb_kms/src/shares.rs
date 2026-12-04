@@ -14,7 +14,7 @@
 //! escrow 0123456789abcdef      the escrow public key's fingerprint
 //! threshold 3
 //! share 2                      this share's number (the polynomial's x)
-//! data <192 hex characters>
+//! data <4864 hex characters>   (192 for a key made before AWS-LC)
 //! sum <16 hex characters>      SHA-256 of the lines above: a typing error shows
 //! ```
 //!
@@ -24,9 +24,12 @@
 
 use zeroize::Zeroizing;
 
-/// The escrow key file's content in bytes: ML-KEM's two seeds and X25519's
-/// secret.
-pub const SECRET_LEN: usize = 96;
+/// The escrow key file's content in bytes: ML-KEM-768's decapsulation key
+/// and X25519's secret.
+pub const SECRET_LEN: usize = rasterizeddb_enterprise::crypto::pqc::KEY_LEN;
+/// The same, for a key made before AWS-LC: ML-KEM's two seeds and X25519's
+/// secret. Its shares still combine; splitting again writes the new form.
+pub const LEGACY_SECRET_LEN: usize = rasterizeddb_enterprise::crypto::pqc::LEGACY_KEY_LEN;
 
 const HEAD: &str = "rdb-kms-escrow-share v1";
 
@@ -192,20 +195,14 @@ pub fn key_from_shares(paths: &[std::path::PathBuf]) -> Result<rasterizeddb_ente
     Ok(open_shares(paths)?.0)
 }
 
-/// The escrow key's 96 bytes from share files, checked the same way: for
-/// splitting it again among other holders, in memory.
-pub fn secret_from_shares(paths: &[std::path::PathBuf]) -> Result<Zeroizing<Vec<u8>>, String> {
-    Ok(open_shares(paths)?.1)
-}
-
 fn open_shares(paths: &[std::path::PathBuf]) -> Result<(rasterizeddb_enterprise::crypto::pqc::MlKemKey, Zeroizing<Vec<u8>>), String> {
     use rasterizeddb_enterprise::crypto::pqc::{MlKemKey, MlKemPublic};
     let shares = paths.iter().map(|p| Share::read(p)).collect::<Result<Vec<_>, _>>()?;
     let secret = combine(&shares)?;
-    if secret.len() != SECRET_LEN {
+    if secret.len() != SECRET_LEN && secret.len() != LEGACY_SECRET_LEN {
         return Err("the shares are not of an escrow key".to_string());
     }
-    let key = MlKemKey::from_hex(&hex(&secret), "the escrow shares")?;
+    let key = MlKemKey::from_bytes(&secret, "the escrow shares")?;
     let fp = MlKemPublic::from_hex(&key.public_hex(), "the escrow shares")?.fingerprint();
     if fp != shares[0].escrow {
         return Err(format!(
@@ -214,16 +211,6 @@ fn open_shares(paths: &[std::path::PathBuf]) -> Result<(rasterizeddb_enterprise:
         ));
     }
     Ok((key, secret))
-}
-
-/// The escrow key file's 96 bytes.
-pub fn read_key_file(path: &std::path::Path) -> Result<Zeroizing<Vec<u8>>, String> {
-    let text = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?);
-    let bytes = Zeroizing::new(crate::crypto::unhex(text.trim()).ok_or_else(|| format!("{}: not hex", path.display()))?);
-    if bytes.len() != SECRET_LEN {
-        return Err(format!("{}: an escrow key file holds 192 hex characters", path.display()));
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -243,7 +230,7 @@ mod tests {
 
     #[test]
     fn any_threshold_of_shares_gives_the_secret_and_fewer_do_not() {
-        let secret: Vec<u8> = (0..SECRET_LEN as u8).map(|i| i.wrapping_mul(37) ^ 0x5c).collect();
+        let secret: Vec<u8> = (0..SECRET_LEN).map(|i| (i as u8).wrapping_mul(37) ^ 0x5c).collect();
         let shares = split(&secret, "fp", 5, 3).unwrap();
         // Every 3 of the 5, in every order of choice.
         for a in 0..5 {

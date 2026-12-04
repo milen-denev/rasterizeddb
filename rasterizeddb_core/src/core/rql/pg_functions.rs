@@ -2661,19 +2661,19 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         RelationIsPublishable => data(vec![0], DbType::BOOL),
         ColumnIsUpdatable => data(vec![1], DbType::BOOL),
         Sha1 => {
-            use sha1::Digest;
-            data(sha1::Sha1::digest(bytea_argument(&args[0])).to_vec(), DbType::BYTEA)
+            let sha1 = &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY;
+            data(crate::core::fips::digest(sha1, &bytea_argument(&args[0])), DbType::BYTEA)
         }
         Sha224 | Sha256 | Sha384 | Sha512 => {
-            use sha2::Digest;
+            use aws_lc_rs::digest::{SHA224, SHA256, SHA384, SHA512};
             let input = bytea_argument(&args[0]);
-            let digest = match func {
-                Sha224 => sha2::Sha224::digest(&input).to_vec(),
-                Sha256 => sha2::Sha256::digest(&input).to_vec(),
-                Sha384 => sha2::Sha384::digest(&input).to_vec(),
-                _ => sha2::Sha512::digest(&input).to_vec(),
+            let algorithm = match func {
+                Sha224 => &SHA224,
+                Sha256 => &SHA256,
+                Sha384 => &SHA384,
+                _ => &SHA512,
             };
-            data(digest, DbType::BYTEA)
+            data(crate::core::fips::digest(algorithm, &input), DbType::BYTEA)
         }
         ConvertTo | ConvertFrom => {
             let encoding = s(1).to_ascii_uppercase().replace(['-', '_'], "");

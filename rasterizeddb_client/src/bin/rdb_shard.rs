@@ -20,7 +20,7 @@
 //! rdb-shard backup      --map MAP --out MANIFEST [--snapshot] [--home SHARD]
 //! rdb-shard restore     --manifest MANIFEST [--map MAP]
 //! rdb-shard resolve     --map MAP [--home SHARD] [--grace SECS]
-//! rdb-shard keygen      --key FILE
+//! rdb-shard keygen      --key FILE [--algorithm mldsa65|ed25519]
 //! rdb-shard sign        --map MAP --key FILE
 //! rdb-shard ddl         --map MAP --file DDL.sql --table TABLE [--table …]
 //!                       [--home SHARD] [--state STATE] [--frontend ADDR …]
@@ -254,11 +254,48 @@ fn write_map(path: &str, map: &ShardMap) -> std::result::Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))
 }
 
+/// An authority's key pair: ML-DSA-65 (FIPS 204), what `keygen` makes, or
+/// Ed25519, what it made before.
+enum AuthorityKey {
+    MlDsa65(aws_lc_rs::signature::PqdsaKeyPair),
+    Ed25519(aws_lc_rs::signature::Ed25519KeyPair),
+}
+
+impl AuthorityKey {
+    fn from_pkcs8(der: &[u8]) -> Option<AuthorityKey> {
+        use aws_lc_rs::signature::{Ed25519KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+        if let Ok(k) = PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, der) {
+            return Some(AuthorityKey::MlDsa65(k));
+        }
+        Ed25519KeyPair::from_pkcs8(der).ok().map(AuthorityKey::Ed25519)
+    }
+
+    fn sign(&self, msg: &[u8]) -> std::result::Result<Vec<u8>, String> {
+        match self {
+            AuthorityKey::MlDsa65(k) => {
+                let mut sig = vec![0u8; aws_lc_rs::signature::ML_DSA_65_SIGNING.signature_len()];
+                let n = k.sign(msg, &mut sig).map_err(|_| "ML-DSA-65 signing failed".to_string())?;
+                sig.truncate(n);
+                Ok(sig)
+            }
+            AuthorityKey::Ed25519(k) => Ok(k.sign(msg).as_ref().to_vec()),
+        }
+    }
+
+    fn public(&self) -> Vec<u8> {
+        use aws_lc_rs::signature::KeyPair;
+        match self {
+            AuthorityKey::MlDsa65(k) => k.public_key().as_ref().to_vec(),
+            AuthorityKey::Ed25519(k) => k.public_key().as_ref().to_vec(),
+        }
+    }
+}
+
 /// The authority's key pair from `--sign-key FILE` (PKCS#8, hex), if given;
 /// or from `--key FILE`, except in `move-tenant`, where `--key` is the
 /// tenant's value (read as a key file, it failed every engine move after
 /// the copy, before the hand-off).
-fn authority_key(args: &Args) -> std::result::Result<Option<aws_lc_rs::signature::Ed25519KeyPair>, String> {
+fn authority_key(args: &Args) -> std::result::Result<Option<AuthorityKey>, String> {
     let path = match args.opt("sign-key") {
         Some(p) => p,
         None if args.command == "move-tenant" => return Ok(None),
@@ -269,7 +306,9 @@ fn authority_key(args: &Args) -> std::result::Result<Option<aws_lc_rs::signature
     };
     let hex = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let der = unhex(hex.trim()).ok_or_else(|| format!("{path}: not a hex PKCS#8 key"))?;
-    aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(&der).map(Some).map_err(|_| format!("{path}: not an Ed25519 PKCS#8 key"))
+    AuthorityKey::from_pkcs8(&der)
+        .map(Some)
+        .ok_or_else(|| format!("{path}: not an ML-DSA-65 or Ed25519 PKCS#8 key"))
 }
 
 fn hex(b: &[u8]) -> String {
@@ -290,7 +329,7 @@ fn write_signed(args: &Args, path: &str, map: &ShardMap) -> std::result::Result<
     let Some(key) = authority_key(args)? else {
         return Ok(None);
     };
-    let sig = hex(key.sign(&map.to_binary()).as_ref());
+    let sig = hex(&key.sign(&map.to_binary())?);
     let sig_path = format!("{path}.sig");
     let tmp = format!("{sig_path}.tmp");
     std::fs::write(&tmp, format!("{sig}\n")).map_err(|e| format!("{tmp}: {e}"))?;
@@ -298,17 +337,30 @@ fn write_signed(args: &Args, path: &str, map: &ShardMap) -> std::result::Result<
     Ok(Some(sig))
 }
 
-/// `keygen --key FILE`: a new authority key pair; the public half printed,
-/// for every shard's `--authority-key`.
+/// `keygen --key FILE [--algorithm mldsa65|ed25519]`: a new authority key
+/// pair, ML-DSA-65 unless asked otherwise (Ed25519 only for shards that
+/// predate ML-DSA, which refuse a longer key). The public half is printed
+/// and written to `FILE.pub`, for every shard's `--authority-key`.
 fn keygen(args: &Args) -> std::result::Result<(), String> {
-    use aws_lc_rs::signature::KeyPair;
     let path = args.one("key")?;
     if std::path::Path::new(path).exists() {
         return Err(format!("{path} exists: refusing to replace an authority key"));
     }
-    let rng = aws_lc_rs::rand::SystemRandom::new();
-    let pkcs8 = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| "key generation failed".to_string())?;
-    let pair = aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|_| "key generation failed".to_string())?;
+    let pkcs8: Vec<u8> = match args.opt("algorithm").unwrap_or("mldsa65") {
+        "mldsa65" | "ml-dsa-65" => aws_lc_rs::signature::PqdsaKeyPair::generate(&aws_lc_rs::signature::ML_DSA_65_SIGNING)
+            .and_then(|k| k.to_pkcs8v1())
+            .map(|d| d.as_ref().to_vec())
+            .map_err(|_| "key generation failed".to_string())?,
+        "ed25519" => {
+            let rng = aws_lc_rs::rand::SystemRandom::new();
+            aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&rng)
+                .map(|d| d.as_ref().to_vec())
+                .map_err(|_| "key generation failed".to_string())?
+        }
+        other => return Err(format!("--algorithm {other:?}: mldsa65 or ed25519")),
+    };
+    let pair = AuthorityKey::from_pkcs8(&pkcs8).ok_or("key generation failed")?;
+    let text = format!("{}\n", hex(&pkcs8));
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -319,11 +371,21 @@ fn keygen(args: &Args) -> std::result::Result<(), String> {
             .mode(0o600)
             .open(path)
             .map_err(|e| format!("{path}: {e}"))?;
-        f.write_all(format!("{}\n", hex(pkcs8.as_ref())).as_bytes()).map_err(|e| format!("{path}: {e}"))?;
+        f.write_all(text.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
     }
     #[cfg(not(unix))]
-    std::fs::write(path, format!("{}\n", hex(pkcs8.as_ref()))).map_err(|e| format!("{path}: {e}"))?;
-    println!("authority key written to {path}; start every shard with --authority-key {}", hex(pair.public_key().as_ref()));
+    std::fs::write(path, text.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
+    let public = hex(&pair.public());
+    let public_path = format!("{path}.pub");
+    std::fs::write(&public_path, format!("{public}\n")).map_err(|e| format!("{public_path}: {e}"))?;
+    let algorithm = match pair {
+        AuthorityKey::MlDsa65(_) => "ML-DSA-65",
+        AuthorityKey::Ed25519(_) => "Ed25519",
+    };
+    println!(
+        "{algorithm} authority key written to {path}, its public half to {public_path}; start every shard with \
+         --authority-key {public_path} (or the hex: {public})"
+    );
     Ok(())
 }
 

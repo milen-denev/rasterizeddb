@@ -16,7 +16,7 @@ use std::io;
 use std::sync::Arc as StdArc;
 use std::sync::atomic::Ordering;
 
-use sha2::{Digest, Sha256};
+use crate::core::fips::Sha256;
 use tokio::io::AsyncWriteExt;
 
 use rclite::Arc;
@@ -112,10 +112,7 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     for p in parts {
         h.update(p);
     }
-    let out = h.finalize();
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&out);
-    a
+    h.finalize()
 }
 
 /// A prepared statement.

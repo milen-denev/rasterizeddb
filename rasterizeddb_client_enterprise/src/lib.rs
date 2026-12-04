@@ -381,7 +381,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 /// only shows internal consistency.
 #[cfg(feature = "ledger")]
 pub fn verify_receipt(lines: &[String], expected_head: Option<&str>) -> std::result::Result<ReceiptProof, String> {
-    use sha2::{Digest, Sha256};
+    use aws_lc_rs::digest::{Context, SHA256, digest};
     let bad = |why: &str| Err(format!("receipt does not verify: {why}"));
     if lines.first().map(String::as_str) != Some("receipt rdb-v1") {
         return bad("not a receipt rdb-v1");
@@ -401,13 +401,13 @@ pub fn verify_receipt(lines: &[String], expected_head: Option<&str>) -> std::res
         return bad("the entry does not contain the leaf");
     }
     let step = |prev: &[u8], digest: &[u8]| -> Vec<u8> {
-        let mut h = Sha256::new();
+        let mut h = Context::new(&SHA256);
         h.update(b"rdb-chain-v1");
         h.update(prev);
         h.update(digest);
-        h.finalize().to_vec()
+        h.finish().as_ref().to_vec()
     };
-    let mut hash = step(&prev_b, &Sha256::digest(&payload_b));
+    let mut hash = step(&prev_b, digest(&SHA256, &payload_b).as_ref());
     let mut last = 3;
     for line in &lines[3..] {
         let Some(d) = line.strip_prefix("after ") else { break };

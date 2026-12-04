@@ -23,10 +23,12 @@ pub struct Tls {
 }
 
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // With the key exchange every endpoint uses: hybrid ML-KEM-768 first
+    // unless RDB_TLS_KEY_EXCHANGE says otherwise.
     #[cfg(feature = "fips")]
-    return Arc::new(rustls::crypto::default_fips_provider());
+    return Arc::new(rastcp::tls::with_key_exchange(rustls::crypto::default_fips_provider()));
     #[cfg(not(feature = "fips"))]
-    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    Arc::new(rastcp::tls::default_provider())
 }
 
 fn build(trusted: &[Vec<u8>], chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>, require_client_cert: bool) -> Result<ServerConfig, String> {

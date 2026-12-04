@@ -7,31 +7,18 @@
 //! `tls-server-end-point`, the SHA-256 of the certificate the gateway
 //! presents, which works because the gateway terminates the client's TLS.
 
-use sha2::{Digest, Sha256};
-
 pub const MECHANISM: &str = "SCRAM-SHA-256";
 pub const MECHANISM_PLUS: &str = "SCRAM-SHA-256-PLUS";
 
+/// SHA-256, AWS-LC's.
 pub fn sha256(b: &[u8]) -> [u8; 32] {
-    Sha256::digest(b).into()
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b).as_ref().try_into().expect("SHA-256 is 32 bytes")
 }
 
+/// HMAC-SHA-256, AWS-LC's.
 pub fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        k[..32].copy_from_slice(&sha256(key));
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Sha256::new();
-    let mut outer = Sha256::new();
-    let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
-    let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
-    inner.update(&ipad);
-    inner.update(msg);
-    outer.update(&opad);
-    outer.update(inner.finalize());
-    outer.finalize().into()
+    let k = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key);
+    aws_lc_rs::hmac::sign(&k, msg).as_ref().try_into().expect("HMAC-SHA-256 is 32 bytes")
 }
 
 /// Constant-time equality.
@@ -237,34 +224,10 @@ pub fn nonce() -> String {
     b64_encode(&random_bytes::<18>())
 }
 
-/// Random bytes from the OS (getrandom through std's hasher seeds is not a
-/// CSPRNG; read /dev/urandom where it exists, else mix the clock and a
-/// counter through SHA-256, which is enough for nonces and cancel keys but
-/// is logged once as weaker).
+/// Random bytes from AWS-LC's generator (seeded from the operating system on
+/// every platform), for nonces and cancel keys.
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-            && f.read_exact(&mut out).is_ok()
-        {
-            return out;
-        }
-    }
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mut seed = Vec::new();
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    seed.extend_from_slice(&t.as_nanos().to_le_bytes());
-    seed.extend_from_slice(&COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_le_bytes());
-    seed.extend_from_slice(&std::process::id().to_le_bytes());
-    let mut i = 0;
-    while i < N {
-        seed.push(i as u8);
-        let h = sha256(&seed);
-        let n = (N - i).min(32);
-        out[i..i + n].copy_from_slice(&h[..n]);
-        i += n;
-    }
+    aws_lc_rs::rand::fill(&mut out).expect("AWS-LC's random generator failed");
     out
 }

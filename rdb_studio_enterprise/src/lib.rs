@@ -80,6 +80,9 @@ pub struct Shown {
     pub anchors: Vec<String>,
     pub anchor_mode: String,
     pub unanchored: String,
+    /// The ML-DSA-65 key anchors are checked with (`anchor verify key:`),
+    /// hex; empty when they are unsigned.
+    pub anchor_verify_key: String,
     /// `WARNING: …` lines, and `last anchor error`.
     pub warnings: Vec<String>,
     pub specials: Vec<Special>,
@@ -136,6 +139,8 @@ impl Shown {
                 out.warnings.push(w.to_string());
             } else if let Some(e) = l.strip_prefix("last anchor error: ") {
                 out.warnings.push(format!("last anchor error: {e}"));
+            } else if let Some(k) = l.strip_prefix("anchor verify key: ") {
+                out.anchor_verify_key = k.trim().to_string();
             } else if let Some(rest) = l.strip_prefix("anchors: ") {
                 if rest != "none" {
                     let (sinks, tail) = rest.split_once(" (").unwrap_or((rest, ""));

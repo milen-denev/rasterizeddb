@@ -245,7 +245,7 @@ impl Directory {
 
     fn create(&self, t: &str, words: &[&str], up: &[&str]) -> Result<Vec<String>, String> {
         let usage = "the statement is `CREATE TENANT name OWNER role PASSWORD '…' [LIMITS (…)] [FEATURES (…)] \
-                     [MODE managed | MODE customer KEY 'provider-uri' [APPROVER 'ed25519:…']]`";
+                     [MODE managed | MODE customer KEY 'provider-uri' [APPROVER 'mldsa65:…']]`";
         if up.get(3) != Some(&"OWNER") || up.get(5) != Some(&"PASSWORD") {
             return Err(usage.to_string());
         }

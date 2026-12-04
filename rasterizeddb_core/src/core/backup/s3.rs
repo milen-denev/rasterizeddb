@@ -12,7 +12,7 @@
 //! layer quietly turning one logical operation into five requests.
 //!
 //! It also costs nothing to carry. The transport is `rustls`/`tokio-rustls` and
-//! the signing is `sha2`/`hmac`/`base64` — all of which the pgwire listener
+//! the signing is AWS-LC's SHA-256 and HMAC, and `base64` — all of which the pgwire listener
 //! already required — so enabling `s3_backup` adds a compressor and a root
 //! certificate bundle, not a dependency tree.
 //!

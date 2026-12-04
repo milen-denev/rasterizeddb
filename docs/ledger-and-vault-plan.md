@@ -192,7 +192,7 @@ What that requires:
 - **Confidential VMs:** SEV-SNP or TDX with attestation-gated key release.
 - **AWS KMS and Vault transit providers.**
 
-**AES** runs on AES-NI or ARMv8 Crypto Extensions (via `aes-gcm`).
+**AES** runs on AES-NI or ARMv8 Crypto Extensions (AWS-LC's AES-256-GCM; AWS-LC is the tree's one cryptographic library).
 
 ## 4.5 Post-quantum (feature `pqc`)
 
@@ -209,7 +209,7 @@ unchanged.
   without re-encrypting a single value.
 
 **Not built yet:**
-- (built since) ML-DSA-65 (FIPS 204) signatures on anchors: `RDB_LEDGER_SIGNING_KEY` (seed file), `RDB_LEDGER_VERIFY_KEY` (public key for auditors).
+- (built since, on by default) ML-DSA-65 (FIPS 204) signatures on anchors: each database's own key (`signing.key` in its chain directory, made on the first anchor), or `RDB_LEDGER_SIGNING_KEY=<seed file>` for one kept elsewhere, or `RDB_LEDGER_SIGNING_KEY=off`; `RDB_LEDGER_VERIFY_KEY` (public key for auditors, also printed by `SHOW LEDGER` as `anchor verify key:`). Unsigned in `fips` builds.
 - A SHA-512 chain option.
 - Post-quantum TLS (rustls X25519MLKEM768), which belongs to the GPL
   listener.
@@ -234,9 +234,9 @@ aws-lc-rs is already rustls's provider here.
 **Enterprise:**
 - The ledger's leaf and chain hashes, the vault's AES-256-GCM, and its
   random numbers come from the module.
-- `mlkem:` providers, `mldsa65` keys and ML-DSA anchor signatures are
-  refused. The ML-KEM and ML-DSA code here is RustCrypto, not the validated
-  module.
+- `mldsa65` keys and ML-DSA anchor signatures run in the module (AWS-LC's
+  ML-DSA-65). `mlkem:` providers are refused: their ML-KEM is the module's,
+  but the hybrid with X25519 is not an approved key-establishment scheme.
 - In FIPS mode, keys belong in a FIPS 140-3 validated HSM through
   `pkcs11:`.
 
