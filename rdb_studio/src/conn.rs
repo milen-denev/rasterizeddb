@@ -542,13 +542,15 @@ fn verifying_connector(ca_file: &str) -> Result<tokio_postgres_rustls::MakeRustl
     Ok(tokio_postgres_rustls::MakeRustlsConnect::new(config))
 }
 
-/// rustls with `ring` named, rather than the process default: the build
-/// carries more than one provider, so there is no default to find unless
-/// `main` installed one first, and the live tests use this module without it.
+/// rustls with its provider named, rather than the process default: the
+/// build carries more than one provider, so there is no default to find
+/// unless `main` installed one first, and the live tests use this module
+/// without it. AWS-LC, for its hybrid ML-KEM-768 key exchange (`ring` has
+/// none), with the groups every endpoint in the tree uses.
 fn tls_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    rustls::ClientConfig::builder_with_provider(Arc::new(rastcp::tls::default_provider()))
         .with_safe_default_protocol_versions()
-        .expect("ring supports the default protocol versions")
+        .expect("AWS-LC supports the default protocol versions")
 }
 
 /// A TLS failure, named for what fixes it.
@@ -1160,7 +1162,7 @@ impl ServerCertVerifier for AcceptAnyServer {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rastcp::tls::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

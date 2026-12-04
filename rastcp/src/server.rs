@@ -520,7 +520,7 @@ impl TcpServerBuilder {
     /// Must be called from within a Tokio runtime: registering the listener
     /// with the reactor needs one.
     pub fn build_sync(self) -> Result<TcpServer, RastcpError> {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::tls::install_default_provider();
         
         let max_connections = normalize_max_connections(self.max_connections);
 

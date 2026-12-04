@@ -187,10 +187,10 @@ fn start_worker() {
 
 fn anchor_text(store_key: &str, seq: u64, head: &Hash, time: i64) -> String {
     let text = format!("rdb-anchor-v1\nstore {store_key}\nseq {seq}\nhead {}\ntime {time}\n", store::hex(head));
-    // Signed (ML-DSA-65) when a signing key is set: the signature covers
-    // every line above it.
+    // Signed (ML-DSA-65) unless signing is off (`sign`'s docs): the
+    // signature covers every line above it.
     #[cfg(feature = "pqc")]
-    if let Some(sig) = super::sign::sign(&text) {
+    if let Some(sig) = super::sign::sign(store_key, &text) {
         return text + &sig;
     }
     text
@@ -198,16 +198,16 @@ fn anchor_text(store_key: &str, seq: u64, head: &Hash, time: i64) -> String {
 
 /// Whether an anchor's signature, if it has one, holds: `Some(false)` for a
 /// bad one, `None` for none or no key to check it with.
-fn signature_holds(text: &str) -> Option<bool> {
+fn signature_holds(store_key: &str, text: &str) -> Option<bool> {
     let at = text.find("sig-mldsa65 ")?;
     #[cfg(feature = "pqc")]
     {
         let sig = text[at + "sig-mldsa65 ".len()..].trim();
-        super::sign::verify(&text[..at], sig)
+        super::sign::verify(store_key, &text[..at], sig)
     }
     #[cfg(not(feature = "pqc"))]
     {
-        let _ = at;
+        let _ = (at, store_key);
         None
     }
 }
@@ -301,7 +301,7 @@ fn read_sink(sink: &str, store_key: &str) -> Result<Vec<(u64, String, i64)>, Str
     // database wrote: it is reported as such rather than read.
     let mut out = Vec::new();
     for t in &texts {
-        if signature_holds(t) == Some(false) {
+        if signature_holds(store_key, t) == Some(false) {
             return Err("an anchor's ML-DSA signature does not verify: it was not written by this database's key".to_string());
         }
         out.extend(parse(t));
@@ -476,10 +476,12 @@ pub fn show_lines(store_key: &str) -> Vec<String> {
     }
     let s = states().lock();
     let st = s.get(store_key);
+    // The verify key on a line of its own: 3,904 hex characters.
     #[cfg(feature = "pqc")]
-    let signed = super::sign::public_hex().map_or_else(String::new, |k| format!(", signed ML-DSA-65 (verify key {k})"));
+    let key = super::sign::public_hex(store_key);
     #[cfg(not(feature = "pqc"))]
-    let signed = String::new();
+    let key: Option<String> = None;
+    let signed = if key.is_some() { ", signed ML-DSA-65" } else { ", unsigned" };
     let mut lines = vec![format!(
         "anchors: {} ({}{signed}), unanchored: {}",
         sinks.join(" "),
@@ -489,6 +491,9 @@ pub fn show_lines(store_key: &str) -> Vec<String> {
             |(seq, _, since)| format!("entry {seq} for {} s", since.elapsed().as_secs())
         )
     )];
+    if let Some(k) = key {
+        lines.push(format!("anchor verify key: {k}"));
+    }
     if let Some(e) = st.and_then(|st| st.last_error.as_ref()) {
         lines.push(format!("last anchor error: {e}"));
     }

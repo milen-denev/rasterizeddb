@@ -9,13 +9,6 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-#[cfg(not(feature = "fips"))]
-use hmac::{Hmac, KeyInit, Mac};
-#[cfg(not(feature = "fips"))]
-use sha2::{Digest, Sha256};
-
-#[cfg(not(feature = "fips"))]
-type HmacSha256 = Hmac<Sha256>;
 
 /// Iteration counts below this are refused.
 ///
@@ -153,40 +146,19 @@ impl ScramClient {
     }
 }
 
-/// HMAC-SHA-256: the AWS-LC FIPS module with feature `fips`.
+/// HMAC-SHA-256, AWS-LC's (its FIPS module with feature `fips`).
 fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
-    #[cfg(feature = "fips")]
-    {
-        let k = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key);
-        aws_lc_rs::hmac::sign(&k, data).as_ref().to_vec()
-    }
-    #[cfg(not(feature = "fips"))]
-    {
-        let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-        mac.update(data);
-        mac.finalize().into_bytes().to_vec()
-    }
+    let k = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key);
+    aws_lc_rs::hmac::sign(&k, data).as_ref().to_vec()
 }
 
 fn sha256(data: &[u8]) -> Vec<u8> {
-    #[cfg(feature = "fips")]
-    {
-        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data).as_ref().to_vec()
-    }
-    #[cfg(not(feature = "fips"))]
-    {
-        Sha256::digest(data).to_vec()
-    }
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data).as_ref().to_vec()
 }
 
 fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
-    #[cfg(feature = "fips")]
-    {
-        let n = std::num::NonZeroU32::new(iterations.max(1)).expect("non-zero");
-        aws_lc_rs::pbkdf2::derive(aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA256, n, salt, password, out);
-    }
-    #[cfg(not(feature = "fips"))]
-    pbkdf2::pbkdf2_hmac::<Sha256>(password, salt, iterations, out);
+    let n = std::num::NonZeroU32::new(iterations.max(1)).expect("non-zero");
+    aws_lc_rs::pbkdf2::derive(aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA256, n, salt, password, out);
 }
 
 /// Escapes a user name for the `n=` field, where `,` and `=` are structural.
@@ -225,8 +197,6 @@ fn field(message: &str, key: char) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "fips")]
-    use sha2::{Digest, Sha256};
     use super::*;
 
     #[test]
@@ -294,8 +264,8 @@ mod tests {
     fn a_proof_verifies_against_a_stored_verifier() {
         let salt = b"0123456789abcdef";
         let mut salted = [0u8; 32];
-        pbkdf2::pbkdf2_hmac::<Sha256>(b"hunter2", salt, 4096, &mut salted);
-        let stored_key = Sha256::digest(hmac(&salted, b"Client Key")).to_vec();
+        pbkdf2_sha256(b"hunter2", salt, 4096, &mut salted);
+        let stored_key = sha256(&hmac(&salted, b"Client Key"));
         let server_key = hmac(&salted, b"Server Key");
 
         let (mut client, client_first) = ScramClient::start("alice", "hunter2", b"bind").unwrap();
@@ -317,7 +287,7 @@ mod tests {
             .zip(&signature)
             .map(|(p, s)| p ^ s)
             .collect();
-        assert_eq!(Sha256::digest(&client_key).to_vec(), stored_key);
+        assert_eq!(sha256(&client_key), stored_key);
 
         let server_final = format!(
             "v={}",

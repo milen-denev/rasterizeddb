@@ -183,7 +183,7 @@ own; the partition `Record` kinds and `MapState` rules do not carry over
 (partitioning §3.2 says the same). That small refactor is one of phase 0's
 asks of partitioning (§16), needed by phase 1a's static map. In phase 1
 the map is a static operator-written file checked by CRC and digest; from phase
-2 it is signed with the authority's Ed25519 key and nodes refuse unsigned maps.
+2 it is signed with the authority's ML-DSA-65 key (Ed25519 for keys made before) and nodes refuse unsigned maps.
 Nodes and gateways refuse lower epochs, and **persist the highest epoch they
 have seen**; from phase 2 a gateway that lost its cache fetches a fresh map
 from the authority before routing writes.
@@ -1365,7 +1365,7 @@ lookups belong in a tenant-led index.
   only from an authenticated peer and **re-checks grants** against its own
   catalogue, kept identical by DDL fan-out; a stale catalogue refuses, never
   grants.
-- **The map is signed** (Ed25519) from phase 2; phase 1's static file is
+- **The map is signed** (ML-DSA-65; Ed25519 for older keys) from phase 2; phase 1's static file is
   unsigned and checked by CRC and digest (§2.2). Moves, relocation, force
   recovery and map edits need `cluster_admin`. The join token is separate.
 - **Statement text reaches two new surfaces**, the shard's log and ring, and

@@ -19,8 +19,9 @@
 //! - `mlkem:<path>` (feature `pqc`): a hybrid ML-KEM-768 + X25519 key pair
 //!   ([`pqc`]), for wrapping that stays sound against a quantum computer.
 //!
-//! AES itself runs on AES-NI (x86-64) or the ARMv8 Crypto Extensions,
-//! which the `aes` crate picks at run time.
+//! Every primitive is AWS-LC's (AES-256-GCM on AES-NI or the ARMv8 Crypto
+//! Extensions, its DRBG, ML-KEM, X25519, ML-DSA); `fips` switches it to the
+//! validated module.
 
 pub mod secure;
 
@@ -34,10 +35,6 @@ pub mod tpm;
 #[cfg(feature = "pqc")]
 pub mod pqc_sign;
 
-#[cfg(not(feature = "fips"))]
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-#[cfg(not(feature = "fips"))]
-use aes_gcm::{Aes256Gcm, Nonce};
 use zeroize::Zeroizing;
 
 pub type Dek = Zeroizing<[u8; 32]>;
@@ -84,51 +81,32 @@ pub fn new_dek() -> Result<Dek, String> {
     Ok(k)
 }
 
-/// Fills `buf` from the operating system's random source.
-#[allow(unreachable_code)]
+/// Fills `buf` from AWS-LC's generator: its CTR-DRBG, seeded from the
+/// operating system (the validated module's DRBG in a `fips` build).
 pub fn fill_random(buf: &mut [u8]) -> Result<(), String> {
-    // FIPS: the module's DRBG.
-    #[cfg(feature = "fips")]
-    return aws_lc_rs::rand::fill(buf).map_err(|_| "no random bytes from the FIPS module".to_string());
-    // Off Linux: the platform's source (BCryptGenRandom on Windows).
-    #[cfg(all(not(feature = "fips"), not(target_os = "linux")))]
-    return getrandom::fill(buf).map_err(|e| format!("no random bytes: {e}"));
-    #[cfg(all(not(feature = "fips"), target_os = "linux"))]
-    let mut done = 0;
-    #[cfg(all(not(feature = "fips"), target_os = "linux"))]
-    while done < buf.len() {
-        // getrandom(2): blocks only before the pool is first seeded.
-        let n = unsafe { libc::getrandom(buf[done..].as_mut_ptr().cast(), buf.len() - done, 0) };
-        if n < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(format!("no random bytes: {e}"));
-        }
-        done += n as usize;
-    }
-    Ok(())
+    aws_lc_rs::rand::fill(buf).map_err(|_| "no random bytes from AWS-LC's generator".to_string())
 }
 
-/// `nonce ‖ ciphertext ‖ tag` of `plain` under `key`, bound to `aad`: the
-/// FIPS module's AES-256-GCM in a `fips` build.
-#[cfg(feature = "fips")]
+/// `nonce ‖ ciphertext ‖ tag` of `plain` under `key`, bound to `aad`:
+/// AWS-LC's AES-256-GCM (the validated module's in a `fips` build). The
+/// expanded key lives in AWS-LC's context, which wipes it when dropped.
 pub fn seal(key: &[u8; 32], plain: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
     use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
     let k = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).map_err(|_| "bad key".to_string())?);
     let mut nonce = [0u8; 12];
     fill_random(&mut nonce)?;
-    let mut buf = plain.to_vec();
-    k.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buf)
+    let mut buf = Vec::with_capacity(12 + plain.len() + 16);
+    buf.extend_from_slice(&nonce);
+    buf.extend_from_slice(plain);
+    let tag = k
+        .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buf[12..])
         .map_err(|_| "encryption failed".to_string())?;
-    let mut out = nonce.to_vec();
-    out.extend_from_slice(&buf);
-    Ok(out)
+    buf.extend_from_slice(tag.as_ref());
+    Ok(buf)
 }
 
-/// [`seal`]'s inverse in a `fips` build.
-#[cfg(feature = "fips")]
+/// The plaintext of [`seal`]'s output, or an error when the key, the AAD or
+/// a single byte is wrong.
 pub fn open(key: &[u8; 32], sealed: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
     if sealed.len() < 12 + 16 {
@@ -143,36 +121,6 @@ pub fn open(key: &[u8; 32], sealed: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u
         .len();
     buf.truncate(n);
     Ok(buf)
-}
-
-/// `nonce ‖ ciphertext ‖ tag` of `plain` under `key`, bound to `aad`.
-#[cfg(not(feature = "fips"))]
-pub fn seal(key: &[u8; 32], plain: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
-    let mut nonce = [0u8; 12];
-    fill_random(&mut nonce)?;
-    let ct = cipher
-        .encrypt(&Nonce::from(nonce), Payload { msg: plain, aad })
-        .map_err(|_| "encryption failed".to_string())?;
-    let mut out = Vec::with_capacity(12 + ct.len());
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ct);
-    Ok(out)
-}
-
-/// The plaintext of [`seal`]'s output, or an error when the key, the AAD or
-/// a single byte is wrong.
-#[cfg(not(feature = "fips"))]
-pub fn open(key: &[u8; 32], sealed: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
-    if sealed.len() < 12 + 16 {
-        return Err("XX001: a sealed value is too short".to_string());
-    }
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
-    let (nonce, ct) = sealed.split_at(12);
-    cipher
-        .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad })
-        .map(Zeroizing::new)
-        .map_err(|_| "XX001: a sealed value does not authenticate: wrong key, or it was altered".to_string())
 }
 
 /// The provider a URI names.
@@ -195,11 +143,12 @@ pub fn provider(uri: &str) -> Result<Box<dyn KeyProvider>, String> {
             return Err("this build has no PKCS#11 key provider (feature `pkcs11`)".to_string());
         }
     }
-    // FIPS mode: only what the validated module (or a validated HSM behind
-    // PKCS#11) does. The ML-KEM implementation here is not inside it.
+    // FIPS mode: only approved schemes. ML-KEM-768 here is the validated
+    // module's, but this hybrid also derives its key from X25519 through a
+    // KDF of its own, which is not an approved key-establishment scheme.
     if cfg!(feature = "fips") && uri.starts_with("mlkem:") {
-        return Err("mlkem: keys are not offered in FIPS mode: the ML-KEM here is not the validated module's; \
-                    use pkcs11: with a FIPS 140-3 validated HSM"
+        return Err("mlkem: keys are not offered in FIPS mode: the hybrid with X25519 is not an approved \
+                    key-establishment scheme; use pkcs11: with a FIPS 140-3 validated HSM"
             .to_string());
     }
     if let Some(rest) = uri.strip_prefix("tpm:") {

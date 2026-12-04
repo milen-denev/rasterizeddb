@@ -2199,7 +2199,6 @@ impl BackupService {
         let dropped = dropped.clone();
 
         let producer = tokio::task::spawn_blocking(move || -> io::Result<Option<String>> {
-            use sha2::Digest;
             // Opened before anything reaches the sink: a file left out sends
             // no part, and the upload below then writes no object.
             let file = match std::fs::File::open(&path) {
@@ -2213,7 +2212,7 @@ impl BackupService {
             let mut encoder = new_encoder(sink, level, threads, long_range)?;
             encoder.set_pledged_src_size(Some(len))?;
             let mut file = std::io::BufReader::with_capacity(256 * 1024, file);
-            let mut digest = sha2::Sha256::new();
+            let mut digest = crate::core::fips::Sha256::new();
             let mut chunk = vec![0u8; 1024 * 1024];
             let mut remaining = len;
             while remaining > 0 {
@@ -3982,9 +3981,8 @@ pub async fn restore_from(
 /// A zstd encoder configured for this backup.
 /// Hex SHA-256 of the first `len` bytes of `path`.
 pub(crate) fn hash_prefix(path: &Path, len: u64) -> io::Result<String> {
-    use sha2::Digest;
     let mut file = std::io::BufReader::with_capacity(256 * 1024, std::fs::File::open(path)?);
-    let mut digest = sha2::Sha256::new();
+    let mut digest = crate::core::fips::Sha256::new();
     let mut chunk = vec![0u8; 1024 * 1024];
     let mut remaining = len;
     while remaining > 0 {

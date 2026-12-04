@@ -22,14 +22,15 @@ rasterizeddb_enterprise = { path = "../rasterizeddb_enterprise", version = "1.0.
 # The key store: an enterprise server on a unix socket, over the native protocol.
 rasterizeddb_client = { path = "../rasterizeddb_client", version = "1.2.0", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "signal"] }
-rustls = "0.23"
+rustls = { version = "0.23", features = ["prefer-post-quantum"] }
+# The TLS key exchange policy shared by every endpoint (hybrid ML-KEM first).
+rastcp = { path = "../rastcp", version = "1.0.3" }
 tokio-rustls = "0.26"
 # The service's own CA: client certificates from a CSR, its server certificate.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 x509-parser = "0.18"
 time = "0.3"
 socket2 = { version = "0.6", features = ["all"] }
-sha2 = "0.11"
 # HKDF (a key per wrap, the master key's subkeys) and HMAC (the metadata, the
 # audit rows, the lease): AWS-LC, already linked for TLS and the CA.
 aws-lc-rs = "1.19"

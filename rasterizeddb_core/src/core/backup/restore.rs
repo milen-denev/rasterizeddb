@@ -1061,10 +1061,9 @@ pub(super) async fn download_object_as(
     let (tx, rx) = kanal::bounded::<Vec<u8>>(4);
     let expected = object.clone();
     let writer = tokio::task::spawn_blocking(move || -> io::Result<u64> {
-        use sha2::Digest;
         let mut decoder = zstd::stream::read::Decoder::new(ChannelReader::new(rx))?;
         let mut out = io::BufWriter::with_capacity(256 * 1024, std::fs::File::create(&path)?);
-        let mut digest = sha2::Sha256::new();
+        let mut digest = crate::core::fips::Sha256::new();
         let mut chunk = vec![0u8; 1024 * 1024];
         let mut total = 0u64;
         loop {

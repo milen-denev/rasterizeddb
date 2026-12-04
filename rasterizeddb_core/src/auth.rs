@@ -14,7 +14,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use sha2::Digest;
+use md5::Digest;
 use subtle::ConstantTimeEq;
 
 
@@ -200,21 +200,30 @@ fn hex_lower(bytes: &[u8]) -> String {
 
 /// Random bytes for salts and nonces.
 ///
-/// From a cryptographic generator — `rand`'s thread RNG, ChaCha reseeded from
-/// the OS. `fastrand` is a wyrand PRNG whose state is recoverable from its
-/// output, so a client that saw a few nonces could predict the next salt.
+/// From AWS-LC's generator (its CTR-DRBG, seeded from the OS; the validated
+/// module's in a `fips` build). `fastrand` is a wyrand PRNG whose state is
+/// recoverable from its output, so a client that saw a few nonces could
+/// predict the next salt.
 pub(crate) fn fill_random(out: &mut [u8]) {
-    rand::fill(out);
+    aws_lc_rs::rand::fill(out).expect("AWS-LC's random generator failed");
 }
 
 /// A nonce built from the printable ASCII SCRAM allows, excluding `,`.
 fn make_nonce() -> String {
-    use rand::RngExt;
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut rng = rand::rng();
-    (0..SCRAM_NONCE_LEN)
-        .map(|_| ALPHABET[rng.random_range(..ALPHABET.len())] as char)
-        .collect()
+    // 62 symbols: bytes at or above 248 (4 × 62) are dropped, so every
+    // symbol is equally likely.
+    let mut out = String::with_capacity(SCRAM_NONCE_LEN);
+    let mut buf = [0u8; 64];
+    while out.len() < SCRAM_NONCE_LEN {
+        fill_random(&mut buf);
+        for &b in &buf {
+            if b < 248 && out.len() < SCRAM_NONCE_LEN {
+                out.push(ALPHABET[usize::from(b) % ALPHABET.len()] as char);
+            }
+        }
+    }
+    out
 }
 
 /// Verifies the response to an `md5` challenge.

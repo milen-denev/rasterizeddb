@@ -69,7 +69,8 @@ pub fn run(cfg: Config) -> Result<(), String> {
 pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     #[allow(unused_mut)]
     let mut cfg = cfg;
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // Hybrid ML-KEM-768 key exchange first (RDB_TLS_KEY_EXCHANGE).
+    rastcp::tls::install_default_provider();
     // The admin endpoint, the configuration API, the native front end and
     // the signal watcher share one small runtime of their own, off the
     // cores' paths.

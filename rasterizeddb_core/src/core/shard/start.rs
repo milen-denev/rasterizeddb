@@ -32,8 +32,9 @@ pub struct ShardConfig {
     pub shard_id: u32,
     /// When given, the map must name this cluster.
     pub cluster_id: Option<u128>,
-    /// When given, maps must carry this authority's Ed25519 signature.
-    pub authority_key: Option<[u8; 32]>,
+    /// When given, maps must carry this authority's signature (ML-DSA-65,
+    /// or Ed25519 for an older key).
+    pub authority_key: Option<Vec<u8>>,
 }
 
 /// A started shard.
@@ -173,8 +174,8 @@ pub fn start(config: &ShardConfig) -> Result<ShardStarted, String> {
         return Err("--role shard needs the write-ahead log, which is turned off".to_string());
     }
     let (map, map_path) = map_to_serve(config)?;
-    if let Some(key) = config.authority_key {
-        super::signing::set_authority(key);
+    if let Some(key) = &config.authority_key {
+        super::signing::set_authority(key.clone());
     }
     // The map chosen is checked as fully as a configured one: its signature,
     // cluster, placement and epoch.

@@ -39,7 +39,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use rasterizeddb_raft::{Index, NodeId};
-use sha2::{Digest, Sha256};
+use crate::core::fips::Sha256;
 
 /// The tag of a chunk request on the Raft link: never a Raft message's
 /// first byte (the codec's tags are small).
@@ -220,7 +220,7 @@ fn sha_of(path: &Path) -> Result<(u64, [u8; 32]), String> {
         h.update(&buf[..n]);
         len += n as u64;
     }
-    Ok((len, h.finalize().into()))
+    Ok((len, h.finalize()))
 }
 
 /// Every file under `dir`, relative and `/`-separated, sorted.

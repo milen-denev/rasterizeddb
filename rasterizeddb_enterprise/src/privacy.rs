@@ -4,8 +4,8 @@
 //! the customer's data):
 //!
 //! ```sql
-//! CREATE TENANT acme OWNER acme_admin PASSWORD '…' MODE customer KEY 'kms+https://…' APPROVER 'ed25519:…';
-//! ALTER TENANT acme SET MODE customer KEY 'kms+https://…' [APPROVER 'ed25519:…'] [APPROVAL 'rdbapprove1.…'];
+//! CREATE TENANT acme OWNER acme_admin PASSWORD '…' MODE customer KEY 'kms+https://…' APPROVER 'mldsa65:…';
+//! ALTER TENANT acme SET MODE customer KEY 'kms+https://…' [APPROVER 'mldsa65:…'] [APPROVAL 'rdbapprove1.…'];
 //! ALTER TENANT acme SET MODE managed APPROVAL 'rdbapprove1.…';
 //! ALTER TENANT acme RESET PASSWORD 'SCRAM-SHA-256$…' [APPROVAL 'rdbapprove1.…'];
 //! ```
@@ -46,7 +46,7 @@ pub enum Privacy {
     Customer {
         /// The key provider the data key is wrapped by.
         provider: String,
-        /// `ed25519:<base64>`, whose signature approves operator actions.
+        /// `mldsa65:<base64>` (or `ed25519:<base64>`), whose signature approves operator actions.
         approver: Option<String>,
     },
 }

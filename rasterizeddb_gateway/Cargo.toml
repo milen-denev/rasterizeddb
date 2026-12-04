@@ -20,10 +20,11 @@ path = "src/main.rs"
 rastcp = { path = "../rastcp", version = "1.0.3" }
 rasterizeddb_router = { path = "../rasterizeddb_router", version = "2.0.0" }
 tokio = { version = "1.54", features = ["rt", "net", "io-util", "time", "sync", "macros", "signal"] }
-rustls = { version = "0.23" }
+rustls = { version = "0.23", features = ["prefer-post-quantum"] }
 tokio-rustls = { version = "0.26", optional = true }
-# SCRAM-SHA-256 (G9) and the TLS end-point hash: rastcp's own.
-sha2 = "0.11"
+# SCRAM-SHA-256 (G9), the TLS end-point hash, random nonces and keys:
+# AWS-LC, rustls's provider and rastcp's own.
+aws-lc-rs = "1.19"
 # SO_REUSEPORT listeners, one per core (G2): rastcp's own.
 socket2 = { version = "0.6", features = ["all"] }
 log = "0.4"
@@ -44,10 +45,6 @@ serde_json = { version = "1", optional = true }
 # Test certificates (a CA and what it signs) for the forwards' TLS: rastcp's
 # own dependency, so nothing new in the build.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-
-# The configuration store's password off unix (`api::store_password`).
-[target.'cfg(not(unix))'.dependencies]
-getrandom = "0.3"
 
 [features]
 default = ["tls", "native", "fanout", "shard_compression", "config_api"]

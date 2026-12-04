@@ -537,6 +537,13 @@ struct Args {
     #[arg(long = "pg-tls", value_enum, default_value_t = PgTlsMode::Require)]
     pg_tls: PgTlsMode,
 
+    /// TLS key exchange for every listener and outgoing connection:
+    /// `hybrid` (default: ML-KEM-768 + X25519 first, classical for clients
+    /// that lack it), `pq-only` (refuse clients without ML-KEM) or `classic`
+    /// (no post-quantum protection). Default from RDB_TLS_KEY_EXCHANGE.
+    #[arg(long = "tls-key-exchange", value_name = "hybrid|pq-only|classic")]
+    tls_key_exchange: Option<String>,
+
     /// Path to PEM-encoded TLS certificate chain for pgwire (optional)
     #[arg(long = "pg-cert", value_name = "PATH")]
     pg_cert: Option<String>,
@@ -1929,6 +1936,16 @@ fn main() -> std::io::Result<()> {
         }
     }
 
+    // The TLS key exchange every listener and client in this process uses:
+    // hybrid ML-KEM-768 first unless told otherwise.
+    if let Some(kx) = &args.tls_key_exchange {
+        let set = rastcp::tls::KeyExchange::parse(kx).and_then(rastcp::tls::set_key_exchange);
+        if let Err(e) = set {
+            eprintln!("--tls-key-exchange: {e}");
+            std::process::exit(2);
+        }
+    }
+
     // FIPS mode, before any TLS or crypto is used: the module's self-tests
     // pass and the FIPS TLS provider is the process's, or nothing starts.
     if rasterizeddb_core::core::fips::ENABLED {
@@ -1936,8 +1953,13 @@ fn main() -> std::io::Result<()> {
             eprintln!("FIPS: {e}");
             std::process::exit(2);
         }
-        rasterizeddb_core::core::fips::install_tls_provider();
         log::info!("FIPS 140-3 mode: cryptography through the AWS-LC FIPS module");
+    }
+    rasterizeddb_core::core::fips::install_tls_provider();
+    match rastcp::tls::key_exchange() {
+        rastcp::tls::KeyExchange::Hybrid => log::info!("TLS key exchange: hybrid ML-KEM-768 first, classical for clients without it"),
+        rastcp::tls::KeyExchange::PqOnly => log::info!("TLS key exchange: hybrid ML-KEM-768 only; clients without it cannot connect"),
+        rastcp::tls::KeyExchange::Classic => log::warn!("TLS key exchange: classical only (--tls-key-exchange classic): not safe against a quantum computer"),
     }
 
     // Client certificates (`--pg-auth cert`, `--rdb-auth cert`): one CA and

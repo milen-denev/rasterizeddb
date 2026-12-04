@@ -11,7 +11,7 @@ categories = ["network-programming", "asynchronous"]
 
 [dependencies]
 tokio = { version = "1.54", features = ["full"] }
-rustls = { version = "0.23" }
+rustls = { version = "0.23", features = ["prefer-post-quantum"] }
 tokio-rustls = "0.26"
 rustls-pemfile = "2.2"
 thiserror = "2.0"
@@ -25,7 +25,9 @@ webpki-roots = { version = "1.0" }
 cacheguard = "0.1.0"
 xutex = "0.2.1"
 libc = "0.2"
-sha2 = "0.11"
+# SHA-256 (certificate fingerprints, channel binding): AWS-LC, already
+# rustls's provider.
+aws-lc-rs = "1.19"
 subtle = "2.6"
 
 [features]

@@ -15,33 +15,23 @@ publish = false
 rasterizeddb_core = { path = "../rasterizeddb_core", version = "1.2.0", default-features = false, features = ["sharding"] }
 log = "0.4"
 parking_lot = "0.13"
-# The ledger chain's hash and ids (both already in the tree).
-sha2 = { version = "0.11", optional = true }
+# The ledger's ids (the chain's hash is the core's AWS-LC SHA-256).
 fastrand = { version = "2.5", optional = true }
-# Encryption (plan §4): AES-256-GCM, keys zeroized, secure memory.
-aes-gcm = { version = "0.10", optional = true, features = ["zeroize"] }
-# Named only to turn on their `zeroize`: the expanded AES round keys (the
-# first two of AES-256's ARE the key) and the GHASH key are wiped when a
-# cipher is dropped, instead of being left on the stack after every seal.
-aes = { version = "0.8", optional = true, default-features = false, features = ["zeroize"] }
-ghash = { version = "0.5", optional = true, default-features = false, features = ["zeroize"] }
+# The one cryptographic library: AES-256-GCM (its context wipes the expanded
+# key when dropped), the DRBG, SHA-256, ML-KEM-768, X25519 and ML-DSA-65.
+# `fips` switches it to the validated module.
+aws-lc-rs = "1.19"
+# Keys zeroized, secure memory (plan §4).
 zeroize = { version = "1", optional = true }
 libc = { version = "0.2", optional = true }
-# Random bytes off Linux (Linux reads getrandom(2) through libc).
-getrandom = { version = "0.3", optional = true }
 base64 = "0.23"
 # Hardware key providers through PKCS#11 (HSMs, cloud HSMs, TPM 2.0 via
 # tpm2-pkcs11). The module is loaded at run time: no C library at link time.
 cryptoki = { version = "0.10", optional = true }
-# Post-quantum (feature `pqc`): ML-KEM-768 (FIPS 203) hybrid with X25519 for
-# wrapping data keys.
+# Only to open `mlkem:` key files made before AWS-LC (feature `pqc`): they
+# hold ML-KEM seeds, which AWS-LC cannot expand (crypto/pqc.rs). Nothing is
+# encrypted or wrapped with it.
 ml-kem = { version = "0.2", features = ["deterministic"], optional = true }
-x25519-dalek = { version = "3", features = ["static_secrets"], optional = true }
-# ML-DSA-65 (FIPS 204) signatures on ledger anchors.
-ml-dsa = { version = "0.1", optional = true }
-# FIPS 140-3 (feature `fips`): AES-256-GCM, SHA-256 and the DRBG from the
-# AWS-LC FIPS module, as the core's `fips` feature uses it.
-aws-lc-rs = { version = "1.19", optional = true }
 # TPM 2.0 sealed keys (feature `tpm`): the system's TSS2 libraries (libtss2-esys).
 tss-esapi = { version = "7", optional = true }
 # S3 anchors run the core's S3 client on a small runtime of their own.
@@ -58,25 +48,24 @@ tenant_isolation = []
 # Placement policies over shard labels (§4.10, "Enterprise segregation").
 segregation_policies = []
 # Ledger tables (docs/ledger-and-vault-plan.md §3): append-only under a
-# retention lock, the guard behind `ledger_hooks`, the hash chain. Its
-# crates (sha2, fastrand) are already in the tree.
-ledger = ["dep:sha2", "dep:fastrand"]
+# retention lock, the guard behind `ledger_hooks`, the hash chain.
+ledger = ["dep:fastrand"]
 # S3 Object Lock anchors (plan §3.4): the core's S3 client, which is the
 # `s3_backup` feature's.
 ledger_s3 = ["ledger", "rasterizeddb_core/s3_backup", "dep:tokio"]
 # Envelope encryption: AES-256-GCM data keys wrapped by a key-encryption
 # key from a provider (plan §4.4); secure memory for keys and secrets.
-encryption = ["dep:aes-gcm", "dep:aes", "dep:ghash", "dep:zeroize", "dep:libc", "dep:getrandom", "dep:windows-sys"]
+encryption = ["dep:zeroize", "dep:libc", "dep:windows-sys"]
 # Customer-controlled tenants (docs/customer-keys.md): `MODE customer KEY
 # '…'`, the operator's lock-out and the approved narrow path; the core's
 # `tde` does the encryption.
 customer_keys = ["rasterizeddb_core/tde"]
 # The PKCS#11 key provider: HSMs, cloud HSMs, TPM 2.0 (tpm2-pkcs11).
 pkcs11 = ["encryption", "dep:cryptoki"]
-# FIPS 140-3 mode: the ledger's hashes and the vault's AES-256-GCM and
-# randomness through the AWS-LC FIPS module; ML-KEM and ML-DSA (not inside it)
-# refused. Needs the core's `fips` (and its build tools: CMake, Go, Perl).
-fips = ["encryption", "dep:aws-lc-rs", "aws-lc-rs/fips", "rasterizeddb_core/fips"]
+# FIPS 140-3 mode: every primitive through the AWS-LC FIPS module; the
+# ML-KEM + X25519 hybrid (`mlkem:`) refused, not an approved scheme. Needs
+# the core's `fips` (and its build tools: CMake, Go, Perl).
+fips = ["encryption", "aws-lc-rs/fips", "rasterizeddb_core/fips"]
 # A vault key provider sealed by this machine's TPM 2.0 (`tpm:`): the KEK can
 # be unsealed only by the TPM that sealed it. Links the system TSS2 libraries.
 tpm = ["encryption", "dep:tss-esapi"]
@@ -84,9 +73,11 @@ tpm = ["encryption", "dep:tss-esapi"]
 vault = ["ledger", "encryption"]
 # Post-quantum options: the hybrid ML-KEM-768 + X25519 key provider
 # (`mlkem:<key file>`) and ML-DSA-65 anchor signatures (plan §4.5).
-pqc = ["encryption", "dep:ml-kem", "dep:ml-dsa", "dep:x25519-dalek", "dep:sha2"]
+pqc = ["encryption", "dep:ml-kem"]
 
 [dev-dependencies]
+# The ML-DSA signatures made before AWS-LC: a test checks they still verify.
+ml-dsa = "0.1"
 # The end-to-end test (tests/ledger_embedded.rs): the engine in-process, with
 # this crate's hooks installed the way an application installs them.
 rasterizeddb_embedded = { path = "../rasterizeddb_embedded" }

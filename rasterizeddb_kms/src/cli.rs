@@ -452,10 +452,10 @@ fn escrow_split(private: Option<&std::path::Path>, from_shares: &[PathBuf], coun
         use rasterizeddb_enterprise::crypto::pqc::MlKemPublic;
         let key = escrow_key(private, from_shares)?;
         let fp = MlKemPublic::from_hex(&key.public_hex(), "the escrow key")?.fingerprint();
-        let secret = match private {
-            Some(path) => shares::read_key_file(path)?,
-            None => shares::secret_from_shares(from_shares)?,
-        };
+        // Always the current form: a key made before AWS-LC is split anew
+        // as its expanded key (the same key, so the escrow's fingerprint and
+        // every wrap still hold).
+        let secret = key.content()?;
         let made = shares::split(&secret, &fp, count, threshold)?;
         std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
         let paths: Vec<PathBuf> = made.iter().map(|s| out_dir.join(format!("share-{}", s.index))).collect();

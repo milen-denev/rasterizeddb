@@ -24,9 +24,11 @@ rasterizeddb_mq = { path = "../rasterizeddb_mq", version = "1.0.1", optional = t
 flate2 = { version = "1", optional = true }
 snap = { version = "1", optional = true }
 lz4_flex = { version = "0.11", optional = true, default-features = false, features = ["frame", "std"] }
-# Ed25519 for signed cluster maps (sharding-plan.md B2); already in the tree
-# as rustls's crypto provider.
-aws-lc-rs = { version = "1.19", optional = true }
+# The one cryptographic library: TLS (as rustls's provider), SHA-1/2, HMAC,
+# PBKDF2 and HKDF (SCRAM, SigV4, backups, MySQL logins, sha*() functions),
+# AES-GCM (TDE), ML-DSA-65 and Ed25519 (signed cluster maps, tenant
+# approvals). `fips` switches it to the validated module.
+aws-lc-rs = "1.19"
 # Wipes customer data keys (feature `tde`).
 zeroize = { version = "1", optional = true }
 # Per-shard Raft (sharding-plan.md B3): our own consensus core, no I/O.
@@ -98,16 +100,12 @@ xutex = "0.2.1"
 branches = "0.5.1"
 
 # pgwire TLS
-rustls = "0.23"
+rustls = { version = "0.23", features = ["prefer-post-quantum"] }
 tokio-rustls = "0.26"
 rustls-pemfile = "2.2"
 
-# pgwire authentication: SCRAM-SHA-256, and MD5 for older clients.
-sha2 = "0.11"
-# HASHBYTES('SHA1', …) in the SQL Server front end.
-sha1 = "0.11"
-hmac = "0.13"
-pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+# MD5, which AWS-LC does not offer: pgwire's md5 logins and the md5() SQL
+# function, neither of them a security use.
 md-5 = "0.11"
 base64 = "0.23"
 subtle = "2.6"
@@ -236,13 +234,13 @@ ops_http = []
 # format; a build without the feature has none of the rest, and its stamping
 # hooks compile to nothing. No crate of its own: routing is
 # `rasterizeddb_router`'s.
-sharding = ["dep:aws-lc-rs", "dep:zstd"]
+sharding = ["dep:zstd"]
 
 # FIPS 140-3 mode (src/core/fips.rs): TLS through rustls's FIPS provider and
 # every security hash, MAC and KDF through the AWS-LC FIPS module; md5 logins
 # refused; the server refuses to start unless the module reports FIPS mode.
 # Off by default: AWS-LC's FIPS build needs CMake, Go and Perl.
-fips = ["dep:aws-lc-rs", "aws-lc-rs/fips", "rustls/fips"]
+fips = ["aws-lc-rs/fips", "rustls/fips"]
 
 # Per-shard Raft over row images (sharding-plan.md B3): each shard a
 # replicated group with automatic failover. Off until phase 3 meets its
@@ -388,7 +386,7 @@ broker_mqtt = ["broker"]
 # in-process PostgreSQL session, so it adds no crate of its own: SHA-256 and
 # TLS are the ones pgwire already uses. Dormant until a port or socket is
 # configured.
-mysql_wire = ["dep:aws-lc-rs", "dep:zeroize"]
+mysql_wire = ["dep:zeroize"]
 
 # The SQL Server (TDS) client protocol (`--mssql-port`, `--mssql-socket`),
 # built the same way as `mysql_wire`.
@@ -402,7 +400,7 @@ mssql_wire = ["dep:encoding_rs"]
 # record. Linux only at run time; elsewhere such a database is refused.
 # Needs the storage pools (a database's directory under its pool root) and
 # branching's `attach` (UNLOCK reopens a database without a restart).
-tde = ["dep:aws-lc-rs", "dep:zeroize", "dep:webpki-roots", "storage_pools", "db_branching"]
+tde = ["dep:zeroize", "dep:webpki-roots", "storage_pools", "db_branching"]
 
 # Snapshot + point-in-time backup to any S3-compatible object store.
 #

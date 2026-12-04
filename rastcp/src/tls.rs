@@ -23,16 +23,113 @@
 //! directions: verifying the server proves you reached the node you meant, and
 //! requiring a client certificate proves the caller is entitled to be there.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, Error, RootCertStore, SignatureScheme};
-use sha2::{Digest, Sha256};
 
 use crate::error::RastcpError;
+
+// ---- key exchange ---------------------------------------------------------
+//
+// Traffic recorded today can be decrypted once a quantum computer breaks the
+// key exchange that protected it ("harvest now, decrypt later"). The
+// signatures that authenticate a handshake only matter while the handshake
+// runs, so the key exchange is what has to be post-quantum first.
+//
+// Every TLS endpoint in the tree (the native port, pgwire, MySQL, TDS, the
+// gateway, the KMS, the importer's and the S3 client, Studio) takes its
+// provider from here, so one setting covers all of them.
+
+/// Which TLS key exchanges a process offers and accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyExchange {
+    /// The default. Hybrid ML-KEM-768 (FIPS 203) with X25519, or with P-256,
+    /// first; classical X25519, P-256 and P-384 after them, for peers that
+    /// have no ML-KEM (libpq on OpenSSL before 3.5, older JDBC and .NET).
+    /// A peer that has it always gets the hybrid.
+    Hybrid,
+    /// Only the hybrids. A peer without ML-KEM cannot connect.
+    PqOnly,
+    /// Only the classical groups, which makes the ClientHello about 1.2 KB
+    /// smaller. Not safe against a quantum computer.
+    Classic,
+}
+
+impl KeyExchange {
+    /// `hybrid`, `pq-only` or `classic`.
+    pub fn parse(s: &str) -> Result<KeyExchange, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hybrid" | "" => Ok(KeyExchange::Hybrid),
+            "pq-only" | "pq_only" | "pqonly" => Ok(KeyExchange::PqOnly),
+            "classic" | "classical" => Ok(KeyExchange::Classic),
+            other => Err(format!("TLS key exchange {other:?}: hybrid, pq-only or classic")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            KeyExchange::Hybrid => "hybrid",
+            KeyExchange::PqOnly => "pq-only",
+            KeyExchange::Classic => "classic",
+        }
+    }
+
+    /// The groups, most preferred first.
+    pub fn groups(self) -> Vec<&'static dyn SupportedKxGroup> {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let hybrid: [&'static dyn SupportedKxGroup; 2] = [kx_group::X25519MLKEM768, kx_group::SECP256R1MLKEM768];
+        let classic: [&'static dyn SupportedKxGroup; 3] = [kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+        match self {
+            KeyExchange::Hybrid => hybrid.into_iter().chain(classic).collect(),
+            KeyExchange::PqOnly => hybrid.to_vec(),
+            KeyExchange::Classic => classic.to_vec(),
+        }
+    }
+}
+
+static KEY_EXCHANGE: OnceLock<KeyExchange> = OnceLock::new();
+
+/// Sets the process's key exchange, before any TLS configuration is built.
+/// Fails when it was already set (or read) as something else.
+pub fn set_key_exchange(kx: KeyExchange) -> Result<(), String> {
+    let now = *KEY_EXCHANGE.get_or_init(|| kx);
+    if now == kx { Ok(()) } else { Err(format!("the TLS key exchange is already {}", now.name())) }
+}
+
+/// The process's key exchange: as set, else `RDB_TLS_KEY_EXCHANGE`, else
+/// hybrid. An unreadable `RDB_TLS_KEY_EXCHANGE` is logged and read as
+/// hybrid, so a typo never turns post-quantum key exchange off.
+pub fn key_exchange() -> KeyExchange {
+    *KEY_EXCHANGE.get_or_init(|| match std::env::var("RDB_TLS_KEY_EXCHANGE") {
+        Ok(v) => KeyExchange::parse(&v).unwrap_or_else(|e| {
+            log::error!("RDB_TLS_KEY_EXCHANGE: {e}; using hybrid");
+            KeyExchange::Hybrid
+        }),
+        Err(_) => KeyExchange::Hybrid,
+    })
+}
+
+/// `provider` with the process's key exchange groups.
+pub fn with_key_exchange(mut provider: CryptoProvider) -> CryptoProvider {
+    provider.kx_groups = key_exchange().groups();
+    provider
+}
+
+/// The provider every TLS configuration in the tree uses: AWS-LC, with the
+/// process's key exchange groups.
+pub fn default_provider() -> CryptoProvider {
+    with_key_exchange(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// Makes [`default_provider`] the process's, unless one is installed
+/// already (a FIPS build installs its own, through [`with_key_exchange`]).
+pub fn install_default_provider() {
+    let _ = default_provider().install_default();
+}
 
 /// A certificate's identity for pinning: SHA-256 over its DER encoding.
 ///
@@ -96,11 +193,15 @@ impl ClientAuth {
     }
 }
 
+/// SHA-256, AWS-LC's.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
+    d.as_ref().try_into().expect("SHA-256 is 32 bytes")
+}
+
 /// SHA-256 over a certificate's DER encoding.
 pub fn fingerprint(cert: &CertificateDer<'_>) -> Fingerprint {
-    let mut hasher = Sha256::new();
-    hasher.update(cert.as_ref());
-    hasher.finalize().into()
+    sha256(cert.as_ref())
 }
 
 /// Renders a fingerprint as lowercase hex, which is what the flags take.
@@ -187,7 +288,7 @@ fn provider() -> Arc<CryptoProvider> {
     // than panicking if some embedding never did.
     CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .unwrap_or_else(|| Arc::new(default_provider()))
 }
 
 /// Verifies that the certificate presented is one of a known set.
@@ -446,8 +547,8 @@ impl ReloadingCert {
         let certs = load_certificates(cert_path)?;
         let key = load_private_key(key_path)?;
         let leaf = certs.first().ok_or_else(|| RastcpError::CertificateLoading(format!("{cert_path} holds no certificate")))?;
-        let end_point: [u8; 32] = Sha256::digest(leaf.as_ref()).into();
-        let provider = CryptoProvider::get_default().cloned().unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        let end_point: [u8; 32] = sha256(leaf.as_ref());
+        let provider = CryptoProvider::get_default().cloned().unwrap_or_else(|| Arc::new(default_provider()));
         let key = rustls::sign::CertifiedKey::from_der(certs, key, &provider)
             .map_err(|e| RastcpError::CertificateLoading(format!("{cert_path} and {key_path}: {e}")))?;
         Ok(Loaded { key: Arc::new(key), end_point, stamp: (cm, cl, km, kl) })
@@ -608,5 +709,84 @@ mod tests {
 
     fn fastrand_like() -> u64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64
+    }
+}
+
+#[cfg(test)]
+mod key_exchange_tests {
+    use super::KeyExchange;
+    use rustls::{ClientConfig, ClientConnection, NamedGroup, ServerConfig, ServerConnection};
+    use std::sync::Arc;
+
+    fn provider(kx: KeyExchange) -> Arc<rustls::crypto::CryptoProvider> {
+        let mut p = rustls::crypto::aws_lc_rs::default_provider();
+        p.kx_groups = kx.groups();
+        Arc::new(p)
+    }
+
+    /// Runs a handshake in memory: the group agreed, or the error.
+    fn handshake(client: KeyExchange, server: KeyExchange) -> Result<NamedGroup, rustls::Error> {
+        let (certs, key) = crate::cert::generate_self_signed_cert().unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certs[0].clone()).unwrap();
+        let sc = ServerConfig::builder_with_provider(provider(server))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let cc = ClientConfig::builder_with_provider(provider(client))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut c = ClientConnection::new(Arc::new(cc), "localhost".try_into().unwrap()).unwrap();
+        let mut s = ServerConnection::new(Arc::new(sc)).unwrap();
+        for _ in 0..10 {
+            let mut buf = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut buf).unwrap();
+            }
+            let mut rd = buf.as_slice();
+            while !rd.is_empty() {
+                s.read_tls(&mut rd).unwrap();
+            }
+            s.process_new_packets()?;
+            let mut buf = Vec::new();
+            while s.wants_write() {
+                s.write_tls(&mut buf).unwrap();
+            }
+            let mut rd = buf.as_slice();
+            while !rd.is_empty() {
+                c.read_tls(&mut rd).unwrap();
+            }
+            c.process_new_packets()?;
+            if !c.is_handshaking() && !s.is_handshaking() {
+                break;
+            }
+        }
+        assert!(!c.is_handshaking());
+        Ok(c.negotiated_key_exchange_group().unwrap().name())
+    }
+
+    #[test]
+    fn hybrid_is_agreed_whenever_both_sides_have_it() {
+        assert_eq!(handshake(KeyExchange::Hybrid, KeyExchange::Hybrid).unwrap(), NamedGroup::X25519MLKEM768);
+        assert_eq!(handshake(KeyExchange::PqOnly, KeyExchange::Hybrid).unwrap(), NamedGroup::X25519MLKEM768);
+        assert_eq!(handshake(KeyExchange::Hybrid, KeyExchange::PqOnly).unwrap(), NamedGroup::X25519MLKEM768);
+    }
+
+    #[test]
+    fn hybrid_falls_back_for_a_classical_peer_and_pq_only_refuses_it() {
+        assert_eq!(handshake(KeyExchange::Classic, KeyExchange::Hybrid).unwrap(), NamedGroup::X25519);
+        assert!(handshake(KeyExchange::Classic, KeyExchange::PqOnly).is_err());
+    }
+
+    #[test]
+    fn key_exchange_names_parse() {
+        for kx in [KeyExchange::Hybrid, KeyExchange::PqOnly, KeyExchange::Classic] {
+            assert_eq!(KeyExchange::parse(kx.name()).unwrap(), kx);
+        }
+        assert!(KeyExchange::parse("off").is_err());
     }
 }

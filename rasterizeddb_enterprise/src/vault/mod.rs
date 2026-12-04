@@ -867,9 +867,6 @@ pub fn run(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<
                      hsm-aes256-gcm, hsm-ecdsa-p256"
                 ));
             }
-            if cfg!(feature = "fips") && kind == "mldsa65" {
-                return Err("0A000: mldsa65 keys are not offered in FIPS mode: this ML-DSA is not the validated module's".to_string());
-            }
             #[cfg(not(feature = "pqc"))]
             if kind == "mldsa65" {
                 return Err("0A000: mldsa65 keys need the `pqc` feature".to_string());

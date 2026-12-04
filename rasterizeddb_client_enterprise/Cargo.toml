@@ -14,7 +14,8 @@ authors = ["Milen Denev"]
 rasterizeddb_client = { path = "../rasterizeddb_client", version = "1.2.0", default-features = false }
 zeroize = "1"
 # Checking a ledger receipt on the client, against no one's word.
-sha2 = "0.11"
+# (SHA-256: AWS-LC, the client's one cryptographic library.)
+aws-lc-rs = "1.19"
 
 [features]
 default = ["vault", "ledger"]
