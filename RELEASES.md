@@ -22,6 +22,7 @@
 
 ### Fixed
 
+- **The memory guard keeps a small server up.** It ended the longest-running statement, but memory still held by that statement's work, or freed but not handed back, stayed above the limit, and the kernel's out-of-memory killer ended the server a few seconds later (a 1.9 GB cloud shard, three times in a morning). It now ends every running statement at the next sample if memory keeps growing after an end, and hands freed memory back to the system while it is over half the limit. A subquery or CTE built into a relation is filled in 4 MB chunks, so it no longer holds every row as SQL text at once, and a cancel takes effect between chunks.
 - A `vector` column read over the native protocol (the Rust and .NET clients, the embedded engine) arrived as its stored bytes under the text tag, which no client could read. It is now sent as the text pgvector prints (`[1,2.5,-3]`), which clients of every version read as text.
 - A backup snapshot failed when a message broker segment file was removed while it was being copied (a broker reopening its partition after a restart); the snapshot now leaves the removed file out, as it does for a dropped table.
 - The scheduled restore check (`--s3-verify-hours`) waited a full interval after every start, so a server restarted more often than that never ran it. Its last run and outcome are now kept in the backup manifest, and the schedule continues from them after a restart.
