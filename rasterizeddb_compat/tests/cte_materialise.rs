@@ -506,7 +506,6 @@ async fn a_join_with_a_shared_column_name_is_refused_not_misread() {
     for sql in [
         "WITH x AS (SELECT * FROM ja JOIN jb ON jb.aid = ja.id) SELECT * FROM x ORDER BY v",
         "SELECT * FROM (SELECT * FROM ja JOIN jb ON jb.aid = ja.id) s ORDER BY v",
-        "SELECT count(*) FROM (SELECT * FROM ja JOIN jb ON jb.aid = ja.id) s",
         "WITH x AS (SELECT * FROM ja JOIN jb ON jb.aid = ja.id) SELECT v, aid FROM x ORDER BY v",
         "WITH x AS (SELECT ja.id, jb.id FROM ja JOIN jb ON jb.aid = ja.id) SELECT * FROM x ORDER BY 1",
         "SELECT * FROM (SELECT ja.id, jb.id FROM ja JOIN jb ON jb.aid = ja.id) s ORDER BY 1",
@@ -524,6 +523,9 @@ async fn a_join_with_a_shared_column_name_is_refused_not_misread() {
 
     let mut wrong = Wrong::default();
     for (sql, want) in [
+        // Counted, its columns never read: PostgreSQL answers it too (the
+        // shared name is an error only where something names it).
+        ("SELECT count(*) FROM (SELECT * FROM ja JOIN jb ON jb.aid = ja.id) s", &["2"][..]),
         (
             "WITH x AS (SELECT ja.id, jb.id AS bid, v, aid FROM ja JOIN jb ON jb.aid = ja.id) SELECT * FROM x ORDER BY v",
             &["1|10|x|1", "2|20|y|2"][..],
