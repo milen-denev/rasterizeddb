@@ -249,6 +249,20 @@ fn intent_file(name: &str) -> bool {
     name.starts_with("__") && name.ends_with(".intent")
 }
 
+/// A paged index's sealed run (`<stem>.idxr/sealed/<name>.<n>.run`). A
+/// seal keeps an index's newest two and removes older ones, so one listed
+/// for a snapshot can be gone when the copy reaches it ("…/screen_invites.
+/// idxr/sealed/screen_invites_expiry.36.run was listed for the snapshot and
+/// is gone", 2026-12-04). Left out, nothing is lost: an index adopts a
+/// sealed run only after checking its length and checksum, and rebuilds
+/// from the rows when it is missing (`PagedStore::adopt`).
+fn paged_sealed_run(path: &Path) -> bool {
+    let named = |p: Option<&Path>| p.and_then(|p| p.file_name()).and_then(|n| n.to_str()).map(str::to_owned);
+    path.extension().is_some_and(|e| e == "run")
+        && named(path.parent()).as_deref() == Some(crate::core::index::paged::SEALED_DIR)
+        && named(path.parent().and_then(Path::parent)).is_some_and(|n| n.ends_with(".idxr"))
+}
+
 /// A message-broker partition's segment file, `broker/t<n>/p<n>/<base, 20
 /// digits>.seg` or `.idx` under a database directory (`core::broker::segment`).
 /// The broker writes them outside the log and removes them on its own: a
@@ -3668,6 +3682,14 @@ impl DroppedDuringCopy {
             );
             return Ok(());
         }
+        if paged_sealed_run(path) {
+            info!(
+                "{} was replaced by its index's next seal while the snapshot copied it; left \
+                 out, as an index rebuilds from its rows when its sealed run is missing",
+                path.display()
+            );
+            return Ok(());
+        }
         if broker_segment_file(path) {
             info!(
                 "{} was removed by the broker while the snapshot copied it; left out, as an \
@@ -4310,6 +4332,17 @@ mod tests {
     /// Persistent indexes §10 (B14): no snapshot carries an index-store
     /// file, so a restore never pairs a copied `CLEAN` with rows changed
     /// after it; the WAL'd `rdb.ixe` and every table file are kept.
+    #[test]
+    fn only_a_paged_indexs_sealed_run_may_vanish_from_a_snapshot() {
+        let p = |s: &str| super::paged_sealed_run(Path::new(s));
+        assert!(p("/d/kopa_production/screen_invites.idxr/sealed/screen_invites_expiry.36.run"));
+        assert!(p("db/__pt_1c_000003f4.idxr/sealed/idx_a.1.run"));
+        assert!(!p("/d/db/t.idxr/sealed/ix.1.tmp"), "not a run");
+        assert!(!p("/d/db/t.idxr/p1e8-858-ix/0.run"), "a working run is left out by the walk");
+        assert!(!p("/d/db/sealed/ix.1.run"), "not under an index's .idxr");
+        assert!(!p("/d/db/t.db"));
+    }
+
     #[test]
     fn a_paged_indexs_working_runs_are_left_out_and_its_sealed_runs_kept() {
         assert!(paged_working_dir("vynflow_production/__pt_1c03_000003f4.idxr/", "p1e8aa18ee07f833ce32e1-858-idx_notification_user_id"));
