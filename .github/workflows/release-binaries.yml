@@ -170,8 +170,10 @@ jobs:
         shell: bash
         run: |
           ext="${{ runner.os == 'Windows' && '.exe' || '' }}"
-          PGO_PACKAGE="$GATEWAY_BIN" PGO_BIN="$GATEWAY_BIN" PGO_FEATURES=all \
-            PGO_SHARD="target/${{ matrix.p.target }}/release/$PGO_BIN$ext" \
+          # The server this job just built, named before PGO_BIN becomes the
+          # gateway's for the script.
+          shard="target/${{ matrix.p.target }}/release/$PGO_BIN$ext"
+          PGO_PACKAGE="$GATEWAY_BIN" PGO_BIN="$GATEWAY_BIN" PGO_FEATURES=all PGO_SHARD="$shard" \
             bash .github/scripts/pgo-build.sh ${{ matrix.p.target }}
 
       - name: Build the gateway (release profile, no PGO)
