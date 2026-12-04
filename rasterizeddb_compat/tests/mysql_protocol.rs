@@ -1001,8 +1001,10 @@ async fn mysql_column_collations() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mysql_aggregates_over_a_boolean_still_answer() {
     let s = start(MyAuth::Trust);
+    // The role must exist: before pgwire seeds the bootstrap role any name
+    // gets in, after it only a real one — logging in as `anyone` raced.
     let mut c = sqlx::MySqlConnection::connect(&format!(
-        "mysql://anyone@127.0.0.1:{}/postgres?ssl-mode=disabled",
+        "mysql://rasterized@127.0.0.1:{}/postgres?ssl-mode=disabled",
         s.mysql_port
     ))
     .await
