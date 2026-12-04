@@ -568,7 +568,36 @@ impl Inner {
             (shard, session)
         };
         let map_epoch = self.shared.map.epoch();
-        let answer = match self.links.call(&self.shared, shard, &Request::Native { session, map_epoch, bytes: req }.encode(), Some((&self.database, 1))).await {
+        let native = Request::Native { session, map_epoch, bytes: req }.encode();
+        let call = self.links.call(&self.shared, shard, &native, Some((&self.database, 1)));
+        let answered = match self.shared.cfg.shard_statement_timeout {
+            None => Some(call.await),
+            Some(limit) => tokio::time::timeout(limit, call).await.ok(),
+        };
+        let Some(answered) = answered else {
+            // No answer in time (`shard_statement_timeout_secs`): the
+            // session is closed there and forgotten here, so the turn is
+            // given back; the next request opens a new one. An open block
+            // on it rolls back with it.
+            let limit = self.shared.cfg.shard_statement_timeout.unwrap_or_default().as_secs();
+            if let Phase::Open { sessions, .. } = &mut *self.phase.lock().await
+                && sessions.get(&shard) == Some(&session)
+            {
+                sessions.remove(&shard);
+            }
+            if self.in_block.swap(false, Ordering::AcqRel)
+                && let Some(w) = self.route.get()
+            {
+                w.transaction(false);
+            }
+            let close = Request::CloseSession { session }.encode();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.links.call(&self.shared, shard, &close, None)).await;
+            log::warn!("database {}: shard {shard} gave no answer in {limit} s; the native session was closed", self.database);
+            self.inflight.fetch_sub(1, Ordering::AcqRel);
+            self.idle.notify_waiters();
+            return error(&format!("57014: canceling statement: shard {shard} gave no answer within {limit} s (shard_statement_timeout_secs)"));
+        };
+        let answer = match answered {
             Ok(Response::NativeReply { bytes, in_block, .. }) => {
                 if self.in_block.swap(in_block, Ordering::AcqRel) != in_block
                     && let Some(w) = self.route.get()
