@@ -12,7 +12,7 @@ authors = ["Milen Denev"]
 publish = false
 
 [dependencies]
-rasterizeddb_core = { path = "../rasterizeddb_core", version = "1.2.0", default-features = false, features = ["sharding"] }
+rasterizeddb_core = { path = "../rasterizeddb_core", version = "1.2.1", default-features = false, features = ["sharding"] }
 log = "0.4"
 parking_lot = "0.13"
 # The ledger's ids (the chain's hash is the core's AWS-LC SHA-256).

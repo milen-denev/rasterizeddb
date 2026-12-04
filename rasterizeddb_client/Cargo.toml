@@ -1,6 +1,6 @@
 [package]
 name = "rasterizeddb_client"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 description = "A client SDK and ORM for RasterizedDB's native protocol that does not compile the engine"
 repository = "https://github.com/milen-denev/rasterizeddb"
@@ -27,7 +27,7 @@ cargo-args = ["-Zunstable-options", "-Zrustdoc-scrape-examples"]
 # the tests in `tests/` run them against a real server so the
 # copies cannot drift unnoticed.
 [dependencies]
-rastcp = { path = "../rastcp", version = "1.0.3" }
+rastcp = { path = "../rastcp", version = "1.0.4" }
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 libc = "0.2"
 # The one cryptographic library, already rustls's provider: SCRAM-SHA-256's
@@ -38,7 +38,7 @@ aws-lc-rs = "1.19"
 base64 = "0.23"
 # RowStream is a futures_core::Stream (the trait only, no executor).
 futures-core = { version = "0.3", default-features = false }
-rasterizeddb_client_derive = { path = "../rasterizeddb_client_derive", version = "1.2.0", optional = true }
+rasterizeddb_client_derive = { path = "../rasterizeddb_client_derive", version = "1.2.1", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 uuid = { version = "1", default-features = false, optional = true }
 serde = { version = "1", optional = true }
