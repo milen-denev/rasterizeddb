@@ -209,7 +209,7 @@ pub use transaction::{
     DEFAULT_TRANSACTION_RETRIES, Isolation, SERVER_IDLE_CLOSE, Transaction, TransactionFuture,
     TransactionOptions,
 };
-pub use types::{Date, Interval, Json, Numeric, Time, Timestamp, Uuid};
+pub use types::{Date, Interval, Json, Numeric, Time, Timestamp, Uuid, Vector};
 pub use value::Value;
 
 #[cfg(feature = "derive")]
@@ -222,7 +222,7 @@ pub mod prelude {
     pub use crate::{
         Client, Date, Error, Executor, FromRow, FromSql, Interval, Isolation, Json, Numeric,
         Options, Param, Result, Row, Rows, Time, Timestamp, ToSql, Transaction, TransactionOptions,
-        Uuid, Value, params,
+        Uuid, Value, Vector, params,
     };
     #[cfg(feature = "derive")]
     pub use crate::{Model, SqlEnum};

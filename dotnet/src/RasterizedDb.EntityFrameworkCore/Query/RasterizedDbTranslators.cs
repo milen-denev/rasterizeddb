@@ -20,6 +20,7 @@ public class RasterizedDbMethodCallTranslatorProvider : RelationalMethodCallTran
             new RasterizedDbMiscMethodTranslator(sql, dependencies.RelationalTypeMappingSource),
             new RasterizedDbArrayTranslator(sql),
             new RasterizedDbDateTimeMethodTranslator(sql, dependencies.RelationalTypeMappingSource),
+            new RasterizedDbVectorTranslator(sql, dependencies.RelationalTypeMappingSource),
         ]);
     }
 }
@@ -30,6 +31,44 @@ public class RasterizedDbMemberTranslatorProvider : RelationalMemberTranslatorPr
         : base(dependencies)
     {
         AddTranslators([new RasterizedDbMemberTranslator(dependencies.SqlExpressionFactory), new RasterizedDbArrayTranslator(dependencies.SqlExpressionFactory)]);
+    }
+}
+
+/// <summary><see cref="RasterizedDbVectorExtensions"/>'s distances as the server's vector functions.</summary>
+public class RasterizedDbVectorTranslator(ISqlExpressionFactory sql, IRelationalTypeMappingSource typeMappingSource) : IMethodCallTranslator
+{
+    public virtual SqlExpression? Translate(
+        SqlExpression? instance,
+        MethodInfo method,
+        IReadOnlyList<SqlExpression> arguments,
+        IDiagnosticsLogger<DbLoggerCategory.Query> logger)
+    {
+        if (method.DeclaringType != typeof(RasterizedDbVectorExtensions) || arguments.Count != 2)
+        {
+            return null;
+        }
+
+        var function = method.Name switch
+        {
+            nameof(RasterizedDbVectorExtensions.L2Distance) => "l2_distance",
+            nameof(RasterizedDbVectorExtensions.CosineDistance) => "cosine_distance",
+            nameof(RasterizedDbVectorExtensions.MaxInnerProduct) => "vector_negative_inner_product",
+            nameof(RasterizedDbVectorExtensions.L1Distance) => "l1_distance",
+            _ => null,
+        };
+        if (function is null)
+        {
+            return null;
+        }
+
+        var mapping = ExpressionExtensions.InferTypeMapping(arguments[0], arguments[1]) ?? typeMappingSource.FindMapping(typeof(RasterizedDb.Data.RasterizedDbVector));
+        return sql.Function(
+            function,
+            [sql.ApplyTypeMapping(arguments[0], mapping), sql.ApplyTypeMapping(arguments[1], mapping)],
+            nullable: true,
+            argumentsPropagateNullability: [true, true],
+            typeof(double),
+            typeMappingSource.FindMapping(typeof(double)));
     }
 }
 

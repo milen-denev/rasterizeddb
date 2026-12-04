@@ -12469,7 +12469,7 @@ pub(crate) fn native_retag(answer: Vec<u8>, fields: Option<&[(String, DbType)]>,
             (stored, declared),
             (DbType::DECIMAL, _)
                 | (DbType::STRING | DbType::JSONB, Some(DbType::JSONB))
-                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_)))
+                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR))
                 | (DbType::DATETIME, Some(DbType::TIMESTAMP))
         )
     };
@@ -12547,6 +12547,16 @@ pub(crate) fn native_retag(answer: Vec<u8>, fields: Option<&[(String, DbType)]>,
                     cell(&mut out, c.schema_id, c.data, &DbType::ARRAY);
                     changed = true;
                 }
+                // A `vector` is stored as pgvector's binary form; it goes out
+                // as the text pgvector prints (`[1,2.5,-3]`) under the text
+                // tag, which every client already reads.
+                (DbType::STRING, Some(DbType::VECTOR)) => match crate::core::vector::format_stored(c.data) {
+                    Some(t) => {
+                        cell(&mut out, c.schema_id, t.as_bytes(), &DbType::STRING);
+                        changed = true;
+                    }
+                    None => cell(&mut out, c.schema_id, c.data, &c.column_type),
+                },
                 (DbType::DATETIME, Some(DbType::TIMESTAMP)) => {
                     cell(&mut out, c.schema_id, c.data, &DbType::TIMESTAMP);
                     changed = true;
@@ -12582,7 +12592,7 @@ fn native_retag_by_rows(answer: Vec<u8>, fields: Option<&[(String, DbType)]>, sc
             (stored, declared),
             (DbType::DECIMAL, _)
                 | (DbType::STRING | DbType::JSONB, Some(DbType::JSONB))
-                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_)))
+                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR))
                 | (DbType::DATETIME, Some(DbType::TIMESTAMP))
         )
     };
@@ -12644,6 +12654,12 @@ fn native_retag_by_rows(answer: Vec<u8>, fields: Option<&[(String, DbType)]>, sc
                 (DbType::STRING, Some(DbType::ARRAY | DbType::ARRAYOF(_))) => {
                     cell.column_type = DbType::ARRAY;
                     changed = true;
+                }
+                (DbType::STRING, Some(DbType::VECTOR)) => {
+                    if let Some(t) = crate::core::vector::format_stored(cell.data.into_slice()) {
+                        cell.data = block(t.as_bytes());
+                        changed = true;
+                    }
                 }
                 (DbType::DATETIME, Some(DbType::TIMESTAMP)) => {
                     cell.column_type = DbType::TIMESTAMP;
@@ -12758,7 +12774,7 @@ fn declares_text_typed(database: &Database, table: &str) -> bool {
         t.schema()
             .fields
             .iter()
-            .any(|f| matches!(f.db_type, DbType::JSONB | DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_)))
+            .any(|f| matches!(f.db_type, DbType::JSONB | DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR))
     })
 }
 

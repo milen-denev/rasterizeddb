@@ -409,7 +409,124 @@ public readonly partial struct RasterizedDbAdmin
 
     /// <summary>Runs <c>REPLICATION &lt;statement&gt;</c> and returns its lines.</summary>
     public Task<List<string>> ReplicationAsync(string statement, CancellationToken cancellationToken = default) => Lines("REPLICATION " + statement, cancellationToken);
+
+    // ------------------------------------------------------------- verification
+
+    // The verification and logical slot functions are answered on the PostgreSQL path: sent in the text format.
+    private async Task<List<T>> TextQuery<T>(string sql, Func<RasterizedDbDataReader, T> read, CancellationToken cancellation)
+    {
+        using var command = new RasterizedDbCommand(sql, _connection) { ResultFormat = RasterizedDbResultFormat.Text };
+        await using var reader = await Read(command, cancellation).ConfigureAwait(false);
+        var list = new List<T>();
+        while (reader.Read())
+        {
+            list.Add(read(reader));
+        }
+
+        return list;
+    }
+
+    private static RasterizedDbVerifyReport VerifyRow(RasterizedDbDataReader r) => new(
+        Text(r, 0),
+        long.TryParse(Text(r, 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out var rows) ? rows : 0,
+        long.TryParse(Text(r, 2), NumberStyles.Integer, CultureInfo.InvariantCulture, out var columns) ? columns : 0,
+        Text(r, 3),
+        Text(r, 4),
+        Text(r, 5),
+        r.FieldCount > 6 ? Optional(r, 6) : null);
+
+    /// <summary>
+    /// <c>SELECT rdb_verify_table('table')</c> (superuser): every visible row read back and decoded, every index and the
+    /// filter checked against the rows, and each row's checksum where the table keeps them (<c>--data-checksums</c>).
+    /// </summary>
+    public async Task<RasterizedDbVerifyReport> VerifyTableAsync(string table, CancellationToken cancellationToken = default)
+    {
+        var rows = await TextQuery("SELECT rdb_verify_table(" + LiteralWriter.QuoteText(table) + ")", VerifyRow, cancellationToken).ConfigureAwait(false);
+        return rows.Count > 0 ? rows[0] : throw new RasterizedDbException(RasterizedDbErrorKind.Protocol, "rdb_verify_table answered no row");
+    }
+
+    /// <summary>
+    /// <c>SELECT rdb_verify_database()</c> (superuser): <see cref="VerifyTableAsync"/> over every table. The call succeeds
+    /// when a table fails: check <see cref="RasterizedDbVerifyReport.Ok"/> on each.
+    /// </summary>
+    public Task<List<RasterizedDbVerifyReport>> VerifyDatabaseAsync(CancellationToken cancellationToken = default) =>
+        TextQuery("SELECT rdb_verify_database()", VerifyRow, cancellationToken);
+
+    /// <summary>
+    /// <c>VERIFY BACKUP</c> (superuser, backups configured): restores <paramref name="target"/> into a scratch directory,
+    /// verifies every table of the copy and removes it. Throws if the restore or any table failed. Downloads a whole
+    /// snapshot and needs its size free on disk.
+    /// </summary>
+    public Task<List<RasterizedDbVerifyReport>> VerifyBackupAsync(RasterizedDbRestoreTarget target, string? scratchDirectory = null, CancellationToken cancellationToken = default)
+    {
+        var sql = "VERIFY BACKUP " + target.Sql + (scratchDirectory is null ? "" : " TO " + LiteralWriter.QuoteText(scratchDirectory));
+        return TextQuery(sql, VerifyRow, cancellationToken);
+    }
+
+    // ------------------------------------------------- logical replication (CDC)
+
+    /// <summary>
+    /// <c>CREATE PUBLICATION name FOR TABLE …</c>, or <c>FOR ALL TABLES</c> when no table is given (superuser; feature
+    /// <c>logical_replication</c>).
+    /// </summary>
+    public async Task CreatePublicationAsync(string name, IReadOnlyList<string>? tables = null, CancellationToken cancellationToken = default)
+    {
+        var sql = "CREATE PUBLICATION " + Ident(name) + (tables is null || tables.Count == 0
+            ? " FOR ALL TABLES"
+            : " FOR TABLE " + string.Join(", ", tables.Select(Ident)));
+        await TextQuery(sql, static _ => 0, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary><c>DROP PUBLICATION [IF EXISTS] name</c>.</summary>
+    public async Task DropPublicationAsync(string name, bool ifExists = false, CancellationToken cancellationToken = default) =>
+        await TextQuery("DROP PUBLICATION " + (ifExists ? "IF EXISTS " : "") + Ident(name), static _ => 0, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>The database's publications, by name (<c>pg_publication</c>).</summary>
+    public Task<List<string>> PublicationsAsync(CancellationToken cancellationToken = default) =>
+        TextQuery("SELECT pubname FROM pg_publication ORDER BY pubname", static r => Text(r, 0), cancellationToken);
+
+    /// <summary>
+    /// <c>pg_create_logical_replication_slot(name, 'test_decoding')</c>: a slot that queues every committed change of
+    /// this database from now on, for <see cref="SlotChangesAsync"/>. Returns the position it starts at. A slot lives in
+    /// the server's memory and is gone after a restart; one that falls more than <c>--replication-slot-memory-mb</c>
+    /// behind is invalidated. Drop a slot nobody reads.
+    /// </summary>
+    public async Task<string> CreateLogicalSlotAsync(string name, CancellationToken cancellationToken = default)
+    {
+        var sql = "SELECT * FROM pg_create_logical_replication_slot(" + LiteralWriter.QuoteText(BareWord(name, "a slot name")) + ", 'test_decoding')";
+        var rows = await TextQuery(sql, static r => r.FieldCount > 1 ? Text(r, 1) : string.Empty, cancellationToken).ConfigureAwait(false);
+        return rows.Count > 0 ? rows[0] : string.Empty;
+    }
+
+    /// <summary><c>pg_drop_replication_slot(name)</c>.</summary>
+    public async Task DropLogicalSlotAsync(string name, CancellationToken cancellationToken = default) =>
+        await TextQuery("SELECT pg_drop_replication_slot(" + LiteralWriter.QuoteText(BareWord(name, "a slot name")) + ")", static _ => 0, cancellationToken)
+            .ConfigureAwait(false);
+
+    /// <summary>
+    /// The changes a slot holds, in commit order, as <c>test_decoding</c> text (<c>BEGIN n</c>, a line per row change,
+    /// <c>COMMIT n</c>). With <paramref name="consume"/> they are taken from the slot, otherwise only read.
+    /// <paramref name="maxChanges"/> stops after the transaction that reaches it.
+    /// </summary>
+    public Task<List<RasterizedDbSlotChange>> SlotChangesAsync(string slot, bool consume = true, long? maxChanges = null, CancellationToken cancellationToken = default)
+    {
+        var function = consume ? "pg_logical_slot_get_changes" : "pg_logical_slot_peek_changes";
+        var limit = maxChanges is { } n ? n.ToString(CultureInfo.InvariantCulture) : "NULL";
+        var sql = $"SELECT * FROM {function}({LiteralWriter.QuoteText(BareWord(slot, "a slot name"))}, NULL, {limit})";
+        return TextQuery(sql, static r => new RasterizedDbSlotChange(Text(r, 0), Text(r, 1), Text(r, 2)), cancellationToken);
+    }
 }
+
+/// <summary>What a verification found in one table.</summary>
+public sealed record RasterizedDbVerifyReport(
+    string Table, long RowsDecoded, long Columns, string Indexes, string Checksums, string Result, string? SnapshotId)
+{
+    /// <summary>Whether the table passed.</summary>
+    public bool Ok => Result == "ok";
+}
+
+/// <summary>One line of a logical slot's changes.</summary>
+public sealed record RasterizedDbSlotChange(string Lsn, string Xid, string Data);
 
 // ----------------------------------------------------------------------- types
 
@@ -617,6 +734,28 @@ public enum RasterizedDbIndexMethod
     Gin,
     /// <summary>GIN with <c>jsonb_path_ops</c>.</summary>
     GinPathOps,
+    /// <summary>A trigram index over a text column (<c>USING gin (col gin_trgm_ops)</c>): serves <c>LIKE</c> / <c>ILIKE '%text%'</c>.</summary>
+    Trigram,
+    /// <summary>
+    /// An approximate nearest-neighbour graph over a <c>vector</c> column (<c>USING hnsw</c>), built for the distance
+    /// <see cref="RasterizedDbIndex.Ops"/> names; it serves <c>ORDER BY col &lt;op&gt; @q LIMIT k</c> for that operator only.
+    /// </summary>
+    Hnsw,
+    /// <summary><c>USING ivfflat</c>: accepted for pgvector compatibility; builds the same graph as <see cref="Hnsw"/>.</summary>
+    IvfFlat,
+}
+
+/// <summary>The distance a vector index is built for: its operator class.</summary>
+public enum RasterizedDbVectorOps
+{
+    /// <summary>Euclidean distance, <c>&lt;-&gt;</c> (<c>vector_l2_ops</c>, the default).</summary>
+    L2,
+    /// <summary>Cosine distance, <c>&lt;=&gt;</c> (<c>vector_cosine_ops</c>).</summary>
+    Cosine,
+    /// <summary>Negative inner product, <c>&lt;#&gt;</c> (<c>vector_ip_ops</c>).</summary>
+    InnerProduct,
+    /// <summary>Taxicab distance, <c>&lt;+&gt;</c> (<c>vector_l1_ops</c>).</summary>
+    L1,
 }
 
 /// <summary>An index to create: <c>new RasterizedDbIndex("users", "email").Unique()</c>.</summary>
@@ -624,6 +763,7 @@ public sealed class RasterizedDbIndex(string table, params string[] columns)
 {
     private string? _name;
     private RasterizedDbIndexMethod _method;
+    private RasterizedDbVectorOps _ops;
     private bool _unique;
     private bool _ifNotExists;
 
@@ -638,6 +778,29 @@ public sealed class RasterizedDbIndex(string table, params string[] columns)
         _method = method;
         return this;
     }
+
+    /// <summary><c>USING hnsw</c> for the distance <paramref name="ops"/> names.</summary>
+    public RasterizedDbIndex Hnsw(RasterizedDbVectorOps ops = RasterizedDbVectorOps.L2)
+    {
+        _method = RasterizedDbIndexMethod.Hnsw;
+        _ops = ops;
+        return this;
+    }
+
+    /// <summary>The distance a vector index (<see cref="RasterizedDbIndexMethod.Hnsw"/>, <see cref="RasterizedDbIndexMethod.IvfFlat"/>) is built for.</summary>
+    public RasterizedDbIndex Ops(RasterizedDbVectorOps ops)
+    {
+        _ops = ops;
+        return this;
+    }
+
+    internal static string OpClass(RasterizedDbVectorOps ops) => ops switch
+    {
+        RasterizedDbVectorOps.Cosine => "vector_cosine_ops",
+        RasterizedDbVectorOps.InnerProduct => "vector_ip_ops",
+        RasterizedDbVectorOps.L1 => "vector_l1_ops",
+        _ => "vector_l2_ops",
+    };
 
     /// <summary>A unique index is a UNIQUE constraint.</summary>
     public RasterizedDbIndex Unique()
@@ -661,7 +824,14 @@ public sealed class RasterizedDbIndex(string table, params string[] columns)
             throw new ArgumentException("an index needs at least one column");
         }
 
-        var list = string.Join(", ", columns.Select(RasterizedDbAdmin.Ident));
+        // An operator class after every column for the methods that need one; jsonb_path_ops after the last, as before.
+        var perColumn = _method switch
+        {
+            RasterizedDbIndexMethod.Trigram => "gin_trgm_ops",
+            RasterizedDbIndexMethod.Hnsw or RasterizedDbIndexMethod.IvfFlat => OpClass(_ops),
+            _ => null,
+        };
+        var list = string.Join(", ", columns.Select(c => perColumn is null ? RasterizedDbAdmin.Ident(c) : $"{RasterizedDbAdmin.Ident(c)} {perColumn}"));
         var exists = _ifNotExists ? "IF NOT EXISTS " : "";
         if (_unique)
         {
@@ -678,6 +848,9 @@ public sealed class RasterizedDbIndex(string table, params string[] columns)
             RasterizedDbIndexMethod.Hash => ("hash", ""),
             RasterizedDbIndexMethod.Gin => ("gin", ""),
             RasterizedDbIndexMethod.GinPathOps => ("gin", " jsonb_path_ops"),
+            RasterizedDbIndexMethod.Trigram => ("gin", ""),
+            RasterizedDbIndexMethod.Hnsw => ("hnsw", ""),
+            RasterizedDbIndexMethod.IvfFlat => ("ivfflat", ""),
             _ => ("btree", ""),
         };
         return $"CREATE INDEX {exists}{RasterizedDbAdmin.Ident(IndexName)} ON {RasterizedDbAdmin.Ident(table)} USING {method} ({list}{opclass})";

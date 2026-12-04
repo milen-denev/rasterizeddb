@@ -178,3 +178,30 @@ fn whether_an_answer_needs_a_retag_is_read_from_every_row() {
     assert!(matches!(answer_retag(&[2u8]), Retag::No));
     assert!(matches!(answer_retag(&[3u8, b'x']), Retag::No));
 }
+
+/// A `vector` column goes out as the text pgvector prints, under the text
+/// tag every native client reads, not as its stored bytes; a cell that is not
+/// a stored vector is passed on unchanged. The cell rewrite and the oracle
+/// agree.
+///
+/// Mutation: drop the `VECTOR` arm from `native_retag`: the stored bytes go
+/// out and the first assertion fails.
+#[test]
+fn a_vector_column_goes_out_as_its_text() {
+    let stored = crate::core::vector::encode(&[1.0, 2.5, -3.0]).expect("a vector");
+    let fields = [("id".to_string(), DbType::I64), ("v".to_string(), DbType::VECTOR)];
+    let body = vec![
+        vec![(DbType::I64, 1i64.to_le_bytes().to_vec()), (DbType::STRING, stored.clone())],
+        vec![(DbType::I64, 2i64.to_le_bytes().to_vec()), (DbType::NULL, Vec::new())],
+        vec![(DbType::I64, 3i64.to_le_bytes().to_vec()), (DbType::STRING, b"not a vector".to_vec())],
+    ];
+    let a = answer(&body);
+    let out = native_retag(a.clone(), Some(&fields), None);
+    assert_eq!(out, native_retag_by_rows(a, Some(&fields), None));
+    let expected = answer(&[
+        vec![(DbType::I64, 1i64.to_le_bytes().to_vec()), (DbType::STRING, b"[1,2.5,-3]".to_vec())],
+        body[1].clone(),
+        body[2].clone(),
+    ]);
+    assert_eq!(out, expected);
+}

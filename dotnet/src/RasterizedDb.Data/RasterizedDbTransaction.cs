@@ -99,6 +99,29 @@ public sealed class RasterizedDbTransaction : DbTransaction
     public override Task RollbackAsync(string savepointName, CancellationToken cancellationToken = default) =>
         Live().ExecuteInternal("ROLLBACK TO SAVEPOINT " + Checked(savepointName), true, cancellationToken).AsTask();
 
+    /// <summary>
+    /// <c>SET CONSTRAINTS ALL DEFERRED</c>, or of the keys named: the <c>DEFERRABLE</c> foreign keys are checked at COMMIT
+    /// instead of at each statement, so rows that reference each other can be written in any order. A violation then
+    /// fails the COMMIT (SQLSTATE 23503). A key declared <c>NOT DEFERRABLE</c> (the default) is unaffected.
+    /// </summary>
+    public void DeferConstraints(params string[] names) =>
+        Live().ExecuteInternal(SetConstraints(names, "DEFERRED"), false, default).GetAwaiter().GetResult();
+
+    /// <inheritdoc cref="DeferConstraints"/>
+    public Task DeferConstraintsAsync(IReadOnlyList<string>? names = null, CancellationToken cancellationToken = default) =>
+        Live().ExecuteInternal(SetConstraints(names, "DEFERRED"), true, cancellationToken).AsTask();
+
+    /// <summary><c>SET CONSTRAINTS … IMMEDIATE</c>: what was deferred so far is checked now, and the rest at each statement again.</summary>
+    public void ImmediateConstraints(params string[] names) =>
+        Live().ExecuteInternal(SetConstraints(names, "IMMEDIATE"), false, default).GetAwaiter().GetResult();
+
+    /// <inheritdoc cref="ImmediateConstraints"/>
+    public Task ImmediateConstraintsAsync(IReadOnlyList<string>? names = null, CancellationToken cancellationToken = default) =>
+        Live().ExecuteInternal(SetConstraints(names, "IMMEDIATE"), true, cancellationToken).AsTask();
+
+    private static string SetConstraints(IReadOnlyList<string>? names, string mode) =>
+        "SET CONSTRAINTS " + (names is null || names.Count == 0 ? "ALL" : string.Join(", ", names.Select(RasterizedDbAdmin.Ident))) + " " + mode;
+
     public override void Release(string savepointName) =>
         Live().ExecuteInternal("RELEASE SAVEPOINT " + Checked(savepointName), false, default).GetAwaiter().GetResult();
 

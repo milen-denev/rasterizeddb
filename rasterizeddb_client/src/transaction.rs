@@ -33,20 +33,26 @@ pub const DEFAULT_TRANSACTION_RETRIES: u32 = 2;
 
 /// A transaction's isolation level.
 ///
-/// The server has two behaviours: `ReadCommitted` takes a fresh snapshot per
-/// statement and waits for a concurrent writer of the same row, then goes on
-/// with what it committed; `RepeatableRead` reads one snapshot for the whole
-/// transaction, and a write to a row another transaction changed after that
-/// snapshot fails with `40001` ([`Error::is_serialization_failure`]).
-/// `Serializable` is accepted and runs as `RepeatableRead`: write skew
-/// between two transactions is not detected.
+/// `ReadCommitted` takes a fresh snapshot per statement and waits for a
+/// concurrent writer of the same row, then goes on with what it committed;
+/// `RepeatableRead` reads one snapshot for the whole transaction, and a
+/// write to a row another transaction changed after that snapshot fails with
+/// `40001` ([`Error::is_serialization_failure`]). `Serializable` is
+/// serializable snapshot isolation from server 1.2.1 on: it also tracks what
+/// concurrent serializable transactions read and write, and fails one with
+/// `40001` rather than let a write skew commit. Its tracking is coarser than
+/// PostgreSQL's (tables, and single keys of `column = constant` lookups), so
+/// expect retries: use [`Client::transaction_with`](crate::Client::transaction_with),
+/// which runs the closure again. A server started with `--serializable
+/// snapshot`, and servers before 1.2.1, run it as `RepeatableRead`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Isolation {
     /// The server's default.
     ReadCommitted,
     /// One snapshot for the transaction.
     RepeatableRead,
-    /// Accepted; runs as [`Isolation::RepeatableRead`].
+    /// Serializable snapshot isolation: write skew between serializable
+    /// transactions fails one of them with `40001`.
     Serializable,
 }
 
@@ -454,6 +460,39 @@ impl Transaction {
         self.exchange(&format!("ROLLBACK TO SAVEPOINT {name}"), Step::Statement)
             .await
             .map(|_| ())
+    }
+
+    /// `SET CONSTRAINTS ALL DEFERRED` (`names` empty) or `SET CONSTRAINTS
+    /// a, b DEFERRED`: the `DEFERRABLE` foreign keys named are checked at
+    /// COMMIT instead of at each statement, so rows that reference each
+    /// other can be written in any order. A violation then fails the COMMIT
+    /// (`23503`), and the transaction is rolled back. A key declared `NOT
+    /// DEFERRABLE` (the default) is unaffected.
+    pub async fn defer_constraints(&self, names: &[&str]) -> Result<()> {
+        self.set_constraints(names, "DEFERRED").await
+    }
+
+    /// `SET CONSTRAINTS … IMMEDIATE`: the keys named are checked at each
+    /// statement again, and what was deferred so far is checked now.
+    pub async fn immediate_constraints(&self, names: &[&str]) -> Result<()> {
+        self.set_constraints(names, "IMMEDIATE").await
+    }
+
+    async fn set_constraints(&self, names: &[&str], mode: &str) -> Result<()> {
+        let mut sql = String::from("SET CONSTRAINTS ");
+        if names.is_empty() {
+            sql.push_str("ALL");
+        } else {
+            for (i, name) in names.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(", ");
+                }
+                crate::params::push_ident(&mut sql, name)?;
+            }
+        }
+        sql.push(' ');
+        sql.push_str(mode);
+        self.exchange(&sql, Step::Statement).await.map(|_| ())
     }
 
     /// `RELEASE SAVEPOINT name`: keeps what was done since the savepoint and

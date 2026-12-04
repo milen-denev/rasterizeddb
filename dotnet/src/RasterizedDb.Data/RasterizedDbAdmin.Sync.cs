@@ -142,4 +142,31 @@ public readonly partial struct RasterizedDbAdmin
 
     public List<string> Replication(string statement) =>
         Blocking.ReplicationAsync(statement).GetAwaiter().GetResult();
+
+    public RasterizedDbVerifyReport VerifyTable(string table) =>
+        Blocking.VerifyTableAsync(table).GetAwaiter().GetResult();
+
+    public List<RasterizedDbVerifyReport> VerifyDatabase() =>
+        Blocking.VerifyDatabaseAsync().GetAwaiter().GetResult();
+
+    public List<RasterizedDbVerifyReport> VerifyBackup(RasterizedDbRestoreTarget target, string? scratchDirectory = null) =>
+        Blocking.VerifyBackupAsync(target, scratchDirectory).GetAwaiter().GetResult();
+
+    public void CreatePublication(string name, IReadOnlyList<string>? tables = null) =>
+        Blocking.CreatePublicationAsync(name, tables).GetAwaiter().GetResult();
+
+    public void DropPublication(string name, bool ifExists = false) =>
+        Blocking.DropPublicationAsync(name, ifExists).GetAwaiter().GetResult();
+
+    public List<string> Publications() =>
+        Blocking.PublicationsAsync().GetAwaiter().GetResult();
+
+    public string CreateLogicalSlot(string name) =>
+        Blocking.CreateLogicalSlotAsync(name).GetAwaiter().GetResult();
+
+    public void DropLogicalSlot(string name) =>
+        Blocking.DropLogicalSlotAsync(name).GetAwaiter().GetResult();
+
+    public List<RasterizedDbSlotChange> SlotChanges(string slot, bool consume = true, long? maxChanges = null) =>
+        Blocking.SlotChangesAsync(slot, consume, maxChanges).GetAwaiter().GetResult();
 }

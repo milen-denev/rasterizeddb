@@ -95,9 +95,42 @@ rollback.
 |---|---|
 | `ReadCommitted` (the default) | a snapshot per statement; a write to a row another transaction is writing waits for it, then goes on with what it committed |
 | `RepeatableRead` | one snapshot for the transaction; a write to a row another transaction changed after it fails with `40001` |
-| `Serializable` | accepted, and runs as `RepeatableRead`: write skew between transactions is not detected |
+| `Serializable` | serializable snapshot isolation: as `RepeatableRead`, and a transaction that would complete a write skew with another serializable one fails with `40001` |
 
 `read_only: true` makes every write fail with `25006`.
+
+`Serializable` tracks reads by table, and by key for a single-table
+statement whose `WHERE` has a `column = constant` (an integer or a UUID).
+That is coarser than PostgreSQL's predicate locks: two serializable
+transactions that scan and write the same table often have one retried even
+when they touched different rows. Run serializable work through
+[`client.transaction_with`](crate::Client::transaction_with), which retries
+`40001`, and raise `retries` if it is busy. A server started with
+`--serializable snapshot`, or one before 1.2.1, runs the level as
+`RepeatableRead`.
+
+## Deferred foreign keys
+
+A foreign key declared `DEFERRABLE` can be checked at `COMMIT` instead of
+at each statement, so rows that reference each other are written in any
+order:
+
+```rust,no_run
+# use rasterizeddb_client::prelude::*;
+# async fn demo(client: &Client) -> rasterizeddb_client::Result<()> {
+// CREATE TABLE emp (id BIGINT PRIMARY KEY, manager BIGINT
+//     REFERENCES emp (id) DEFERRABLE INITIALLY IMMEDIATE)
+let tx = client.begin().await?;
+tx.defer_constraints(&[]).await?; // SET CONSTRAINTS ALL DEFERRED
+tx.run("INSERT INTO emp VALUES (1, 2)").await?; // 2 does not exist yet
+tx.run("INSERT INTO emp VALUES (2, 1)").await?;
+tx.commit().await?; // checked here: a missing parent fails the COMMIT (23503)
+# Ok(()) }
+```
+
+A key declared `INITIALLY DEFERRED` waits for `COMMIT` without the call.
+[`immediate_constraints`](crate::Transaction::immediate_constraints) checks
+what was deferred so far, and the rest at each statement again.
 
 ## Savepoints
 

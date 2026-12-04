@@ -59,7 +59,23 @@ pub(crate) struct Settings {
     pub settle_status: Option<bool>,
     pub raise_descriptor_limit: bool,
     pub wal_truncate_damaged: bool,
+    pub data_checksums: bool,
+    pub serializable: crate::Serializable,
+    pub vector_index_cache: bool,
+    pub logical_slot_memory: usize,
+    pub write_min_free: Option<u64>,
+    pub memory_limit: Option<String>,
 }
+
+/// `--replication-slot-memory-mb`'s default, in bytes.
+pub(crate) const DEFAULT_SLOT_MEMORY: usize = 256 << 20;
+
+/// The write floor a start in this process asked for, and the directory it
+/// watches: the monitor runs for the life of the process.
+static WRITE_FLOOR: OnceLock<(u64, std::path::PathBuf)> = OnceLock::new();
+/// The memory limit a start in this process asked for: the guard runs for
+/// the life of the process.
+static MEMORY_LIMIT: OnceLock<u64> = OnceLock::new();
 
 impl Default for Settings {
     fn default() -> Self {
@@ -78,6 +94,12 @@ impl Default for Settings {
             settle_status: None,
             raise_descriptor_limit: false,
             wal_truncate_damaged: false,
+            data_checksums: false,
+            serializable: crate::Serializable::Ssi,
+            vector_index_cache: true,
+            logical_slot_memory: DEFAULT_SLOT_MEMORY,
+            write_min_free: None,
+            memory_limit: None,
         }
     }
 }
@@ -263,6 +285,41 @@ impl Settings {
         // Every start, off too: it is this start's decision, and an earlier
         // start in the process must not leave it on.
         rasterizeddb_core::core::wal::set_truncate_damaged(self.wal_truncate_damaged);
+        // The same for these: each start sets its own value or the default.
+        rasterizeddb_core::core::row_checksums::set_enabled(self.data_checksums);
+        rasterizeddb_core::core::mvcc::ssi::set_enforced(self.serializable == crate::Serializable::Ssi);
+        rasterizeddb_core::core::vector::set_graph_cache(self.vector_index_cache);
+        rasterizeddb_core::core::cdc::set_slot_budget(self.logical_slot_memory);
+
+        // The guards run on a thread of their own for the life of the
+        // process: a later start may ask for the same value, or none.
+        if let Some(floor) = self.write_min_free.filter(|f| *f > 0) {
+            let Some(dir) = directory else {
+                return Err(invalid("write_min_free guards a database directory; an in-memory database has none"));
+            };
+            let wanted = (floor, dir.to_path_buf());
+            if WRITE_FLOOR.get().is_none() {
+                rasterizeddb_core::core::write_floor::start(floor, vec![dir.display().to_string()]);
+            }
+            if !set_once(&WRITE_FLOOR, wanted) {
+                refused("write_min_free", &format!("{floor} bytes on {}", dir.display()), Origin::Builder)?;
+            }
+        }
+        if let Some(spec) = self.memory_limit.as_deref() {
+            let Some(limit) = rasterizeddb_core::core::memory_guard::parse_limit(spec) else {
+                return Err(invalid(format!(
+                    "memory_limit {spec:?} is not a size: write it as 8GiB, a byte count or a share like 90%"
+                )));
+            };
+            if limit > 0 {
+                if MEMORY_LIMIT.get().is_none() {
+                    rasterizeddb_core::core::memory_guard::start(limit);
+                }
+                if !set_once(&MEMORY_LIMIT, limit) {
+                    refused("memory_limit", spec, Origin::Builder)?;
+                }
+            }
+        }
         if self.raise_descriptor_limit {
             let (before, now, budget) = rasterizeddb_core::core::partition::budget::raise_descriptor_limit();
             log::info!("descriptors: soft limit {now} (was {before}); partition open budget {budget}");

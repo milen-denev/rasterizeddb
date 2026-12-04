@@ -96,6 +96,11 @@ pub fn push_text_form(out: &mut Vec<u8>, param: &Param<'_>) -> Result<bool> {
         Param::Date(v) => write!(out, "{v}").expect("vec"),
         Param::Time(v) => write!(out, "{v}").expect("vec"),
         Param::Interval(v) => write!(out, "{v}").expect("vec"),
+        Param::Vector(v) => {
+            let mut text = String::new();
+            crate::params::push_vector_text(&mut text, v)?;
+            out.extend_from_slice(text.as_bytes());
+        }
         Param::Array(a) => {
             let mut body = String::new();
             crate::params::push_array_body(&mut body, &a)?;

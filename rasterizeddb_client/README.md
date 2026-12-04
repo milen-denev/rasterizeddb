@@ -5,9 +5,14 @@ native protocol, without compiling the engine.
 
 - **SQL**: `$n` parameters rendered safely, typed rows (`fetch_all::<(i64, String)>`),
   every common PostgreSQL type including UUIDs, timestamps, intervals, exact
-  decimals, JSON and arrays.
-- **Administration**: S3 and directory stores, table placement, indexes,
-  partitions, roles, backups and configuration as typed calls.
+  decimals, JSON, arrays and pgvector's `vector` (`Vector`).
+- **Transactions**: isolation levels up to serializable (SSI, with a
+  retrying closure), savepoints, deferred foreign keys.
+- **Administration**: S3 and directory stores, table placement, indexes
+  (B-tree, hash, GIN, trigram, HNSW for vectors), partitions, roles,
+  backups, data verification (`verify_database`, `verify_backup`), change
+  data capture (publications and logical slots) and configuration as typed
+  calls.
 - **ORM**: `#[derive(Model)]`, a typed query builder, inserts and upserts
   that return what was stored, relations loaded without N+1, aggregates,
   keyset pages and streams, optimistic locking, server timestamps, soft

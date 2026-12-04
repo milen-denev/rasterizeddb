@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::params::{ArrayRef, Param};
-use crate::types::{Date, Interval, Json, Numeric, Time, Timestamp, Uuid};
+use crate::types::{Date, Interval, Json, Numeric, Time, Timestamp, Uuid, Vector};
 
 /// A value that can fill a `$n` placeholder.
 ///
@@ -149,6 +149,12 @@ impl ToSql for Numeric {
 impl ToSql for Json {
     fn to_param(&self) -> Param<'_> {
         Param::Json(self.as_str())
+    }
+}
+
+impl ToSql for Vector {
+    fn to_param(&self) -> Param<'_> {
+        Param::Vector(self.as_slice())
     }
 }
 

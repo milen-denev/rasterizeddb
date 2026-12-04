@@ -430,6 +430,71 @@ pub enum IndexMethod {
     GinPathOps,
 }
 
+/// A search index, for [`Index::search`]: one that serves a kind of search
+/// no B-tree can, and names an operator class after every column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SearchIndex {
+    /// A trigram index over a text column (`USING gin (col gin_trgm_ops)`):
+    /// serves `LIKE` / `ILIKE '%text%'`.
+    Trigram,
+    /// An approximate nearest-neighbour graph over a `vector` column
+    /// (`USING hnsw (col vector_…_ops)`), built for one distance: it serves
+    /// `ORDER BY col <op> $1 LIMIT k` for that distance's operator only.
+    /// See `docs/vector-search.md`.
+    Hnsw(VectorOps),
+    /// `USING ivfflat`: accepted for pgvector compatibility, and builds the
+    /// same graph as [`SearchIndex::Hnsw`].
+    IvfFlat(VectorOps),
+}
+
+impl SearchIndex {
+    /// The access method and the operator class each column is read with.
+    fn method_and_opclass(self) -> (&'static str, &'static str) {
+        match self {
+            SearchIndex::Trigram => ("gin", "gin_trgm_ops"),
+            SearchIndex::Hnsw(ops) => ("hnsw", ops.opclass()),
+            SearchIndex::IvfFlat(ops) => ("ivfflat", ops.opclass()),
+        }
+    }
+}
+
+/// The distance a vector index is built for: its operator class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VectorOps {
+    /// Euclidean distance, `<->` (`vector_l2_ops`, pgvector's default).
+    #[default]
+    L2,
+    /// Cosine distance, `<=>` (`vector_cosine_ops`).
+    Cosine,
+    /// Negative inner product, `<#>` (`vector_ip_ops`).
+    InnerProduct,
+    /// Taxicab distance, `<+>` (`vector_l1_ops`).
+    L1,
+}
+
+impl VectorOps {
+    /// The operator class's name.
+    pub fn opclass(self) -> &'static str {
+        match self {
+            VectorOps::L2 => "vector_l2_ops",
+            VectorOps::Cosine => "vector_cosine_ops",
+            VectorOps::InnerProduct => "vector_ip_ops",
+            VectorOps::L1 => "vector_l1_ops",
+        }
+    }
+
+    /// The distance operator the index serves.
+    pub fn operator(self) -> &'static str {
+        match self {
+            VectorOps::L2 => "<->",
+            VectorOps::Cosine => "<=>",
+            VectorOps::InnerProduct => "<#>",
+            VectorOps::L1 => "<+>",
+        }
+    }
+}
+
 /// An index definition, for [`Admin::create_index`].
 #[derive(Debug, Clone)]
 pub struct Index {
@@ -437,6 +502,7 @@ pub struct Index {
     columns: Vec<String>,
     name: Option<String>,
     method: IndexMethod,
+    search: Option<SearchIndex>,
     unique: bool,
     if_not_exists: bool,
 }
@@ -449,6 +515,7 @@ impl Index {
             columns: columns.iter().map(|c| c.to_string()).collect(),
             name: None,
             method: IndexMethod::BTree,
+            search: None,
             unique: false,
             if_not_exists: false,
         }
@@ -463,6 +530,14 @@ impl Index {
     /// How the index is built (B-tree when not set).
     pub fn using(mut self, method: IndexMethod) -> Self {
         self.method = method;
+        self.search = None;
+        self
+    }
+
+    /// Build a search index instead: trigram, or a vector graph. Replaces
+    /// any [`Index::using`]; the last of the two called wins.
+    pub fn search(mut self, kind: SearchIndex) -> Self {
+        self.search = Some(kind);
         self
     }
 
@@ -495,10 +570,17 @@ impl Index {
                 "an index needs at least one column".to_string(),
             ));
         }
+        // An operator class names how each column is read: given after
+        // every column for the methods that need one, after the last for
+        // `jsonb_path_ops` as before.
+        let per_column = self.search.map(|k| k.method_and_opclass().1);
         let columns = self
             .columns
             .iter()
-            .map(|c| ident(c))
+            .map(|c| ident(c).map(|c| match per_column {
+                Some(opclass) => format!("{c} {opclass}"),
+                None => c,
+            }))
             .collect::<Result<Vec<_>>>()?
             .join(", ");
         let name = ident(&self.index_name())?;
@@ -509,7 +591,7 @@ impl Index {
             ""
         };
         if self.unique {
-            if self.method != IndexMethod::BTree {
+            if self.method != IndexMethod::BTree || self.search.is_some() {
                 return Err(Error::Unsupported(
                     "a unique index is a UNIQUE constraint, which has no method".to_string(),
                 ));
@@ -518,11 +600,12 @@ impl Index {
                 "ALTER TABLE {table} ADD CONSTRAINT {exists}{name} UNIQUE ({columns})"
             ));
         }
-        let (method, opclass) = match self.method {
-            IndexMethod::BTree => ("btree", ""),
-            IndexMethod::Hash => ("hash", ""),
-            IndexMethod::Gin => ("gin", ""),
-            IndexMethod::GinPathOps => ("gin", " jsonb_path_ops"),
+        let (method, opclass) = match (self.search, self.method) {
+            (Some(kind), _) => (kind.method_and_opclass().0, ""),
+            (None, IndexMethod::BTree) => ("btree", ""),
+            (None, IndexMethod::Hash) => ("hash", ""),
+            (None, IndexMethod::Gin) => ("gin", ""),
+            (None, IndexMethod::GinPathOps) => ("gin", " jsonb_path_ops"),
         };
         Ok(format!(
             "CREATE INDEX {exists}{name} ON {table} USING {method} ({columns}{opclass})"
@@ -737,6 +820,45 @@ pub struct RestoreReport {
     pub records_applied: i64,
     /// Log records past the target, not applied.
     pub records_discarded: i64,
+}
+
+/// What [`Admin::verify_table`], [`Admin::verify_database`] and
+/// [`Admin::verify_backup`] found in one table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyReport {
+    /// The table.
+    pub table: String,
+    /// The visible rows read back and decoded.
+    pub rows_decoded: u64,
+    /// Its columns.
+    pub columns: u64,
+    /// The indexes' and the filter's verdict.
+    pub indexes: String,
+    /// The row checksums' verdict: `n matched, n unchecked, n mismatched`,
+    /// or `not kept` for a table created without `--data-checksums`.
+    pub checksums: String,
+    /// `ok`, or what was wrong.
+    pub result: String,
+    /// The snapshot a [`Admin::verify_backup`] restored.
+    pub snapshot_id: Option<String>,
+}
+
+impl VerifyReport {
+    /// Whether the table passed.
+    pub fn is_ok(&self) -> bool {
+        self.result == "ok"
+    }
+}
+
+/// One line of a logical slot's changes ([`Admin::slot_changes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotChange {
+    /// The transaction's position, as `X/X`.
+    pub lsn: String,
+    /// The transaction's id.
+    pub xid: String,
+    /// `BEGIN n`, a row change in `test_decoding`'s text, or `COMMIT n`.
+    pub data: String,
 }
 
 /// A role definition, for [`Admin::create_role`].
@@ -1636,6 +1758,180 @@ impl<'c> Admin<'c> {
         })
     }
 
+    // -------------------------------------------------------- verification
+
+    /// `SELECT rdb_verify_table('table')` (superuser): every visible row read
+    /// back and decoded, every index and the filter checked against the
+    /// rows, and each row's CRC where the table keeps them
+    /// (`--data-checksums`). A missing index entry is rebuilt in place and
+    /// reported. See `docs/mission-critical.md`.
+    pub async fn verify_table(&self, table: &str) -> Result<VerifyReport> {
+        let mut sql = String::from("SELECT rdb_verify_table(");
+        push_text(&mut sql, table)?;
+        sql.push(')');
+        let mut reports = self.verify_reports(&sql, false).await?;
+        reports
+            .pop()
+            .ok_or_else(|| Error::Protocol("rdb_verify_table answered no row".to_string()))
+    }
+
+    /// `SELECT rdb_verify_database()` (superuser): [`Admin::verify_table`]
+    /// over every table, a report each. Check [`VerifyReport::is_ok`] on
+    /// every one: the call succeeds when a table fails.
+    pub async fn verify_database(&self) -> Result<Vec<VerifyReport>> {
+        self.verify_reports("SELECT rdb_verify_database()", false).await
+    }
+
+    /// `VERIFY BACKUP` (superuser, backups configured): restores `target`
+    /// into a scratch directory (`scratch_dir`, or one beside the data
+    /// directory), verifies every table of the copy as
+    /// [`Admin::verify_database`] does, and removes it. **Fails** if the
+    /// restore or any table did; on success, a report per table, each
+    /// carrying the snapshot's id. Downloads a whole snapshot and needs its
+    /// size free on disk.
+    pub async fn verify_backup(
+        &self,
+        target: &RestoreTarget,
+        scratch_dir: Option<&str>,
+    ) -> Result<Vec<VerifyReport>> {
+        let mut sql = String::from("VERIFY BACKUP");
+        match target {
+            RestoreTarget::Latest => {}
+            RestoreTarget::Snapshot(id) => sql.push_str(&format!(" FROM SNAPSHOT {}", quote_text(id)?)),
+            RestoreTarget::Lsn(lsn) => sql.push_str(&format!(" AT LSN {lsn}")),
+            RestoreTarget::Time(t) => sql.push_str(&format!(" AT TIME {}", quote_text(t)?)),
+        }
+        if let Some(dir) = scratch_dir {
+            sql.push_str(&format!(" TO {}", quote_text(dir)?));
+        }
+        self.verify_reports(&sql, true).await
+    }
+
+    async fn verify_reports(&self, sql: &str, snapshot: bool) -> Result<Vec<VerifyReport>> {
+        let rows = self.simple_rows(sql).await?;
+        rows.into_iter()
+            .map(|r| {
+                let cell = |i: usize| r.get(i).cloned().flatten();
+                Ok(VerifyReport {
+                    table: cell(0).unwrap_or_default(),
+                    rows_decoded: cell(1).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    columns: cell(2).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    indexes: cell(3).unwrap_or_default(),
+                    checksums: cell(4).unwrap_or_default(),
+                    result: cell(5).unwrap_or_default(),
+                    snapshot_id: if snapshot { cell(6) } else { None },
+                })
+            })
+            .collect()
+    }
+
+    /// The rows of the one result of `sql`, sent as a simple query: as text,
+    /// on the PostgreSQL path, which answers the statements this section
+    /// sends (the verification functions and the logical slot functions).
+    async fn simple_rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        let answer = self.client.simple_query(sql).await?;
+        Ok(answer
+            .results
+            .into_iter()
+            .find_map(|r| match r {
+                crate::simple::SimpleResult::Rows { rows, .. } => Some(rows),
+                crate::simple::SimpleResult::Command { .. } => None,
+            })
+            .unwrap_or_default())
+    }
+
+    // --------------------------------------------- logical replication (CDC)
+
+    /// `CREATE PUBLICATION name FOR TABLE …`, or `FOR ALL TABLES` when
+    /// `tables` is empty (superuser; feature `logical_replication`). A
+    /// publication is stored; it names what a slot's consumer is sent. See
+    /// `docs/logical-replication.md`.
+    pub async fn create_publication(&self, name: &str, tables: &[&str]) -> Result<()> {
+        let mut sql = format!("CREATE PUBLICATION {} ", ident(name)?);
+        if tables.is_empty() {
+            sql.push_str("FOR ALL TABLES");
+        } else {
+            sql.push_str("FOR TABLE ");
+            let list = tables.iter().map(|t| ident(t)).collect::<Result<Vec<_>>>()?;
+            sql.push_str(&list.join(", "));
+        }
+        self.client.simple_query(&sql).await.map(drop)
+    }
+
+    /// `DROP PUBLICATION [IF EXISTS] name`.
+    pub async fn drop_publication(&self, name: &str, if_exists: bool) -> Result<()> {
+        let sql = format!(
+            "DROP PUBLICATION {}{}",
+            if if_exists { "IF EXISTS " } else { "" },
+            ident(name)?
+        );
+        self.client.simple_query(&sql).await.map(drop)
+    }
+
+    /// The database's publications (`pg_publication`), by name.
+    pub async fn publications(&self) -> Result<Vec<String>> {
+        let rows = self.simple_rows("SELECT pubname FROM pg_publication ORDER BY pubname").await?;
+        Ok(rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect())
+    }
+
+    /// `pg_create_logical_replication_slot(name, 'test_decoding')`: a slot
+    /// that queues every committed change of this database from now on,
+    /// for [`Admin::slot_changes`]. The position it starts at.
+    ///
+    /// **A slot lives in memory**: it and its backlog are gone after the
+    /// server restarts, and one that falls more than
+    /// `--replication-slot-memory-mb` behind is invalidated (`55000`).
+    /// Updates in place are off in a database that has a slot. Drop a slot
+    /// nobody reads.
+    pub async fn create_logical_slot(&self, name: &str) -> Result<String> {
+        let mut sql = String::from("SELECT * FROM pg_create_logical_replication_slot(");
+        push_text(&mut sql, bare_word(name, "slot name")?)?;
+        sql.push_str(", 'test_decoding')");
+        let rows = self.simple_rows(&sql).await?;
+        Ok(rows.into_iter().next().and_then(|r| r.into_iter().nth(1).flatten()).unwrap_or_default())
+    }
+
+    /// `pg_drop_replication_slot(name)`.
+    pub async fn drop_logical_slot(&self, name: &str) -> Result<()> {
+        let mut sql = String::from("SELECT pg_drop_replication_slot(");
+        push_text(&mut sql, bare_word(name, "slot name")?)?;
+        sql.push(')');
+        self.client.simple_query(&sql).await.map(drop)
+    }
+
+    /// The changes a slot holds, in commit order, as `test_decoding` text:
+    /// `BEGIN n`, then `table public.t: INSERT: id[bigint]:1 …` per row,
+    /// then `COMMIT n`. With `consume`, they are taken from the slot
+    /// (`pg_logical_slot_get_changes`), otherwise only read
+    /// (`pg_logical_slot_peek_changes`). `max_changes` stops after the
+    /// transaction that reaches it.
+    pub async fn slot_changes(
+        &self,
+        slot: &str,
+        consume: bool,
+        max_changes: Option<u64>,
+    ) -> Result<Vec<SlotChange>> {
+        let function = if consume { "pg_logical_slot_get_changes" } else { "pg_logical_slot_peek_changes" };
+        let mut sql = format!("SELECT * FROM {function}(");
+        push_text(&mut sql, bare_word(slot, "slot name")?)?;
+        match max_changes {
+            Some(n) => sql.push_str(&format!(", NULL, {n})")),
+            None => sql.push_str(", NULL, NULL)"),
+        }
+        let rows = self.simple_rows(&sql).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let mut r = r.into_iter();
+                SlotChange {
+                    lsn: r.next().flatten().unwrap_or_default(),
+                    xid: r.next().flatten().unwrap_or_default(),
+                    data: r.next().flatten().unwrap_or_default(),
+                }
+            })
+            .collect())
+    }
+
     // -------------------------------------------------------- replication
 
     /// Replication figures: `SHOW REPLICATION STATS`.
@@ -1795,6 +2091,34 @@ mod tests {
                 .to_sql()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn trigram_and_vector_indexes_name_their_operator_class() {
+        assert_eq!(
+            Index::on("users", &["name"]).search(SearchIndex::Trigram).to_sql().unwrap(),
+            "CREATE INDEX users_name_idx ON users USING gin (name gin_trgm_ops)"
+        );
+        assert_eq!(
+            Index::on("items", &["embedding"]).search(SearchIndex::Hnsw(VectorOps::default())).to_sql().unwrap(),
+            "CREATE INDEX items_embedding_idx ON items USING hnsw (embedding vector_l2_ops)"
+        );
+        assert_eq!(
+            Index::on("items", &["embedding"])
+                .name("by_cosine")
+                .search(SearchIndex::Hnsw(VectorOps::Cosine))
+                .if_not_exists()
+                .to_sql()
+                .unwrap(),
+            "CREATE INDEX IF NOT EXISTS by_cosine ON items USING hnsw (embedding vector_cosine_ops)"
+        );
+        assert_eq!(
+            Index::on("items", &["e"]).search(SearchIndex::IvfFlat(VectorOps::InnerProduct)).to_sql().unwrap(),
+            "CREATE INDEX items_e_idx ON items USING ivfflat (e vector_ip_ops)"
+        );
+        assert_eq!(VectorOps::L1.opclass(), "vector_l1_ops");
+        assert_eq!(VectorOps::L1.operator(), "<+>");
+        assert!(Index::on("items", &["e"]).unique().search(SearchIndex::Hnsw(VectorOps::L2)).to_sql().is_err());
     }
 
     #[test]
