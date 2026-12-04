@@ -1048,8 +1048,26 @@ async fn build_relation(
     if rows.is_empty() {
         return Ok(());
     }
-    let mut tuples: Vec<String> = Vec::with_capacity(rows.len());
-    for row in rows {
+    // Filled in INSERTs of about FILL_CHUNK_BYTES of literal text each, not
+    // one INSERT of every row: the single statement held the rows, their
+    // literals, the joined text and its parse at once, about six times the
+    // rows' size (160 MB of text took the server past a 2 GB machine's
+    // memory), and nothing in it looked at the statement's cancel signal, so
+    // the memory guard's 53200 came too late to stop it. Between chunks the
+    // signal is read, and the text of one chunk is all that is held.
+    let head = format!("INSERT INTO {} ({}) VALUES ", temp, labels.join(", "));
+    let mut text = String::new();
+    let fill = |text: String| async move {
+        crate::core::rql::executor::run_statement(&text, database, tx)
+            .await
+            .map_err(|e| format!("could not fill {}: {}", subject, e))
+    };
+    for (n, row) in rows.iter().enumerate() {
+        if n % 256 == 0 {
+            if let Some(reason) = crate::core::cancel::tripped() {
+                return Err(reason.eval_error().as_str().to_string());
+            }
+        }
         let mut parts: Vec<String> = Vec::with_capacity(labels.len());
         for (index, (cell, column)) in row.columns.iter().zip(columns.iter()).enumerate() {
             parts.push(cell_literal(column, cell).ok_or_else(|| {
@@ -1063,22 +1081,32 @@ async fn build_relation(
                 )
             })?);
         }
-        tuples.push(format!("({})", parts.join(", ")));
+        if text.is_empty() {
+            text.push_str(&head);
+        } else {
+            text.push_str(", ");
+        }
+        text.push('(');
+        text.push_str(&parts.join(", "));
+        text.push(')');
+        if text.len() >= FILL_CHUNK_BYTES {
+            fill(std::mem::take(&mut text)).await?;
+        }
     }
-    crate::core::rql::executor::run_statement(
-        &format!(
-            "INSERT INTO {} ({}) VALUES {}",
-            temp,
-            labels.join(", "),
-            tuples.join(", ")
-        ),
-        database,
-        tx,
-    )
-    .await
-    .map_err(|e| format!("could not fill {}: {}", subject, e))?;
+    if !text.is_empty() {
+        if let Some(reason) = crate::core::cancel::tripped() {
+            return Err(reason.eval_error().as_str().to_string());
+        }
+        fill(text).await?;
+    }
     Ok(())
 }
+
+/// The literal text one INSERT of [`build_relation`] carries before the next
+/// starts. Large enough that the statements' own cost is lost in the rows'
+/// (a 4 MB INSERT is thousands of narrow rows), small enough that a wide
+/// relation is never held as text all at once.
+const FILL_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// The prefix every materialised CTE and derived table's name carries.
 ///
