@@ -1337,7 +1337,7 @@ pub(crate) fn force_memory_under(dir: &Path) -> ForcedMemory {
 }
 
 /// The subdirectory of `<stem>.idxr/` holding sealed runs.
-const SEALED_DIR: &str = "sealed";
+pub(crate) const SEALED_DIR: &str = "sealed";
 
 fn safe_name(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()

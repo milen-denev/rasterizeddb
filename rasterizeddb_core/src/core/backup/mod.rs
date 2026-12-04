@@ -211,6 +211,17 @@ fn excluded_file(name: &str) -> bool {
         || name.ends_with(crate::core::index::paged::GRAPH_TMP_SUFFIX)
 }
 
+/// A directory under a paged index's `<stem>.idxr/` that a snapshot leaves
+/// out: every one but `sealed/`. Each is one process's working runs, merged
+/// and deleted as it writes, and the index's next open deletes it unread
+/// (`PagedStore::open`); `sealed/` is what a snapshot names. A merge that
+/// removed a run while the copy reached it failed the snapshot ("…idxr/
+/// p1e8aa…-858-idx_notification_user_id/0.run was listed for the snapshot
+/// and is gone", a shard in low-memory mode, 2026-12-04).
+fn paged_working_dir(prefix: &str, name: &str) -> bool {
+    prefix.ends_with(".idxr/") && name != crate::core::index::paged::SEALED_DIR
+}
+
 /// A staging copy: every `.partial` file here is written, synced and renamed
 /// over the file it stands for within one operation, and one an open finds
 /// (a write cut before its rename) is deleted or ignored unread. DDL intents
@@ -1924,6 +1935,9 @@ impl BackupService {
                     }
                     // A mode switch's copy in progress.
                     if prefix.is_empty() && name.starts_with(SWITCH_DIR_PREFIX) {
+                        continue;
+                    }
+                    if paged_working_dir(prefix, &name) {
                         continue;
                     }
                     // A customer-controlled database whose key is not held
@@ -4296,6 +4310,15 @@ mod tests {
     /// Persistent indexes §10 (B14): no snapshot carries an index-store
     /// file, so a restore never pairs a copied `CLEAN` with rows changed
     /// after it; the WAL'd `rdb.ixe` and every table file are kept.
+    #[test]
+    fn a_paged_indexs_working_runs_are_left_out_and_its_sealed_runs_kept() {
+        assert!(paged_working_dir("vynflow_production/__pt_1c03_000003f4.idxr/", "p1e8aa18ee07f833ce32e1-858-idx_notification_user_id"));
+        assert!(paged_working_dir("t.idxr/", "p1-1-pkey"));
+        assert!(!paged_working_dir("t.idxr/", "sealed"), "a snapshot names the sealed runs");
+        assert!(!paged_working_dir("db/", "p1-1-pkey"), "only under an .idxr directory");
+        assert!(!paged_working_dir("", "vynflow_production"));
+    }
+
     /// Mutation: `excluded_file` checks `EXCLUDED` only.
     #[test]
     fn index_store_files_are_left_out_of_snapshots() {
