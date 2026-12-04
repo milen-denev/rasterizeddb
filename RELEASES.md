@@ -15,6 +15,7 @@
 
 ### Speed
 
+- A paginator's count over a sorted query — `SELECT COUNT(*) FROM (SELECT … FROM t WHERE … ORDER BY …) AS sub`, as SeaORM's `paginate().num_items()`, Laravel and Rails send it — counts the inner `FROM` and `WHERE` directly. It copied every matching row, whole, into a temporary table and sorted it to count it: 1.3–1.5 s and about 160 MB for 9,738 rows of text and JSON, against 1.7 ms now, and enough memory to have the kernel end a 1.9 GB server.
 - pgjdbc's foreign-key metadata (`getImportedKeys`, `getExportedKeys`, `getCrossReference`) joins on key columns instead of building cross products: about 350 ms per table and 2.8 s for exported keys before, and out of memory over a whole schema.
 - Result rows are sent in 16 KB frames instead of one write each (3–4% fewer instructions for a 1,000-row query).
 - The gateway release binaries are built with profile-guided optimisation, and the glibc Linux ones with BOLT, as the server already was: trained on the server's workload sent through the gateway to a one-shard cluster.
