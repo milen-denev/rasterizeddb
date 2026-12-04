@@ -479,7 +479,7 @@ async fn gin_ddl_is_validated_and_listed() {
     for (sql, why) in [
         ("CREATE INDEX d_bad ON d USING gin (note)", "one jsonb column"),
         ("CREATE INDEX d_bad ON d USING gin (doc, note)", "one jsonb column"),
-        ("CREATE INDEX d_bad ON d USING gin (doc gin_trgm_ops)", "operator class"),
+        ("CREATE INDEX d_bad ON d USING gin (doc gin_trgm_ops)", "a trigram index covers one text column"),
     ] {
         let e = sqlx::raw_sql(AssertSqlSafe(sql)).execute(&pool).await.unwrap_err();
         assert!(e.to_string().contains(why), "{sql}: {e}");

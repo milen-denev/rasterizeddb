@@ -11,7 +11,13 @@ StartLimitIntervalSec=300
 StartLimitBurst=10
 
 [Service]
-Type=simple
+# The service says when every listener is open (READY=1) and, twice within
+# each WatchdogSec, that it is still turning: one that hangs is killed and
+# started again instead of holding the port.
+Type=notify
+NotifyAccess=main
+WatchdogSec=60
+TimeoutStartSec=120
 User=rdb-kms
 Group=rdb-kms
 # The admin socket's group (root and its members administer the service).
@@ -60,7 +66,8 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=@memlock memfd_secret
 SystemCallErrorNumber=EPERM
-# Nobody but the callers (the drop-in lists them; loopback for a health check).
+# Nobody but the callers (the drop-in lists them; loopback for a health check
+# and for the metrics on 127.0.0.1:9464).
 # A master key at OVHcloud KMS needs its address too (install.sh --master-allow).
 IPAddressDeny=any
 IPAddressAllow=localhost

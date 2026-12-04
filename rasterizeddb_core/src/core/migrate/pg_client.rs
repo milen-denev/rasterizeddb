@@ -475,9 +475,9 @@ impl PgConnection {
             }
         }
 
-        // aws-lc-rs is what `rastcp` installs; installing it twice is not an
+        // The provider `rastcp` installs; installing it twice is not an
         // error worth reporting, only the first call wins.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        rastcp::tls::install_default_provider();
 
         let config = match params.sslmode {
             SslMode::VerifyFull => {
@@ -1145,7 +1145,7 @@ impl AcceptAnyServer {
             // The process's provider: the FIPS one in a `fips` build.
             provider: rustls::crypto::CryptoProvider::get_default()
                 .cloned()
-                .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider())),
+                .unwrap_or_else(|| Arc::new(rastcp::tls::default_provider())),
         }
     }
 }

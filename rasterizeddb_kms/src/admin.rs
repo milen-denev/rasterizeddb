@@ -90,7 +90,32 @@ fn peer(stream: &UnixStream) -> Option<(u32, Vec<u32>)> {
             }
         }
     }
+    // The unit hides other users' processes from the service
+    // (ProtectProc=invisible), so /proc says nothing there: the groups the
+    // system's own database gives the user count as well.
+    groups.extend(database_groups(cred.uid(), cred.gid()));
     Some((cred.uid(), groups))
+}
+
+/// The groups the user database (NSS: /etc/passwd, /etc/group) gives `uid`.
+fn database_groups(uid: u32, gid: u32) -> Vec<u32> {
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: the buffers are ours and live through both calls; `pw_name`
+    // points into `buf`, used before it is dropped.
+    unsafe {
+        if libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut found) != 0 || found.is_null() {
+            return Vec::new();
+        }
+        let mut count: libc::c_int = 256;
+        let mut list = vec![0 as libc::gid_t; count as usize];
+        if libc::getgrouplist(pwd.pw_name, gid as libc::gid_t, list.as_mut_ptr(), &mut count) < 0 {
+            return Vec::new();
+        }
+        list.truncate(count.max(0) as usize);
+        list
+    }
 }
 
 pub async fn serve(service: Arc<Service>, listener: UnixListener, group: Option<u32>) {

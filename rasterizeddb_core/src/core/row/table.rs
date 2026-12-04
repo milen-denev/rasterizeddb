@@ -2474,20 +2474,34 @@ impl<S: StorageIO> Table<S> {
         floor: &mut RunningFloor,
     ) -> Option<Occupancy> {
         use crate::core::mvcc::transaction::TxOutcome;
-        let creator = manager.outcome(pointer.xmin);
+        let mut creator = manager.outcome(pointer.xmin);
         if pointer.deleted || creator == TxOutcome::Aborted {
             return None;
         }
+        #[cfg(test)]
+        occupancy_test_hook::between_reads();
         // "In progress" from a transaction this process is not running is one
         // that died with an earlier process (a crash leaves its outcome bits
         // unset): aborted, never in flight. Read as in flight, it held its
         // unique value for ever, and every later write of the value was
         // replayed on 40001 without end.
+        //
+        // The outcome is read again once `running` says no: the first read
+        // can predate a commit that has since finished, since a commit
+        // records its outcome and only then leaves `running`. Taken from the
+        // first read, a version committed between the two reads counted as
+        // a dead process's and was skipped, and a concurrent undelete wrote
+        // the same partial key a second time (`partial_unique_index`, CI
+        // 2026-12-02; reproduced by a 16-client undelete stress at round
+        // 286). Read after `running` is clear, `InProgress` is final.
         if creator == TxOutcome::InProgress
             && !manager.is_running(pointer.xmin)
             && !manager.is_running(manager.top_level(pointer.xmin))
         {
-            return None;
+            creator = manager.outcome(pointer.xmin);
+            if creator == TxOutcome::InProgress || creator == TxOutcome::Aborted {
+                return None;
+            }
         }
         if pointer.xmax != NO_TX && !visibility.deleted_by_reader(pointer.xmax) {
             if manager.outcome(pointer.xmax) == TxOutcome::Committed {
@@ -3703,12 +3717,20 @@ impl<S: StorageIO> Table<S> {
                         ),
                     ));
                 }
+                // The value, as a table-level key's message names it (the
+                // TDS front end shows it: `The duplicate key value is (1).`).
+                let rendered = crate::core::rql::subquery::stored_value_literal(field, value)
+                    .unwrap_or_else(|| format!("{:02x?}", value));
+                let updated = exclude_id.map(|id| format!("; the row being updated is {}", id)).unwrap_or_default();
                 violations.push(
                     vec![field.name.clone()],
                     format!(
-                        "duplicate key value violates unique constraint \"{}\" (row {} already holds it)",
+                        "duplicate key value violates unique constraint \"{}\" (row {} already holds it): {} = {}{}",
                         self.column_constraint_name(&field.name),
-                        existing
+                        existing,
+                        field.name,
+                        rendered,
+                        updated
                     ),
                 );
                 continue;
@@ -5666,6 +5688,20 @@ impl<S: StorageIO> Table<S> {
                 },
             );
         }
+        // The change stream carries it to the database's slots.
+        #[cfg(feature = "logical_replication")]
+        if crate::core::cdc::active()
+            && let Some(db) = crate::core::cdc::database_of_scope(&self.cache_scope)
+        {
+            crate::core::cdc::record(
+                db,
+                written_by,
+                crate::core::cdc::Raw::Insert {
+                    table: self.schema.name.clone(),
+                    new: crate::core::cdc::image_of_write(&row_write),
+                },
+            );
+        }
 
         // Index the new slot. The pointer record position IS the slot address
         // (dense fixed-stride file), so no mapping is needed.
@@ -7238,8 +7274,12 @@ impl<S: StorageIO> Table<S> {
             let capturing = crate::core::shard::capture::active();
             #[cfg(not(feature = "sharding_raft"))]
             let capturing = false;
+            #[cfg(feature = "logical_replication")]
+            let streaming = crate::core::cdc::active();
+            #[cfg(not(feature = "logical_replication"))]
+            let streaming = false;
             let before = match collect.as_ref() {
-                _ if collect.is_some() || capturing => {
+                _ if collect.is_some() || capturing || streaming => {
                     let mut row = Row::default();
                     let full_fetch = Self::build_full_row_fetch(&self.schema.fields);
                     if let Err(e) = pointer.fetch_row_reuse_async(&*d.io_rows, &full_fetch, &mut row).await {
@@ -7273,6 +7313,19 @@ impl<S: StorageIO> Table<S> {
                     crate::core::shard::capture::Op::Delete {
                         table: self.schema.name.clone(),
                         old: crate::core::shard::capture::image_of_row(row),
+                    },
+                );
+            }
+            #[cfg(feature = "logical_replication")]
+            if streaming
+                && let (Some(db), Some(row)) = (crate::core::cdc::database_of_scope(&self.cache_scope), before.as_ref())
+            {
+                crate::core::cdc::record(
+                    db,
+                    deleted_by,
+                    crate::core::cdc::Raw::Delete {
+                        table: self.schema.name.clone(),
+                        old: crate::core::cdc::image_of_row(row),
                     },
                 );
             }
@@ -8087,6 +8140,19 @@ impl<S: StorageIO> Table<S> {
                             },
                         );
                     }
+                    #[cfg(feature = "logical_replication")]
+                    if crate::core::cdc::active()
+                        && let Some(db) = crate::core::cdc::database_of_scope(&self.cache_scope)
+                    {
+                        crate::core::cdc::record(
+                            db,
+                            written_by,
+                            crate::core::cdc::Raw::Delete {
+                                table: self.schema.name.clone(),
+                                old: crate::core::cdc::image_of_row(&row),
+                            },
+                        );
+                    }
                     moves.push(row_write);
                     continue;
                 }
@@ -8195,6 +8261,20 @@ impl<S: StorageIO> Table<S> {
                         table: self.schema.name.clone(),
                         old: crate::core::shard::capture::image_of_row(&row),
                         new: crate::core::shard::capture::image_of_write(&row_write),
+                    },
+                );
+            }
+            #[cfg(feature = "logical_replication")]
+            if crate::core::cdc::active()
+                && let Some(db) = crate::core::cdc::database_of_scope(&self.cache_scope)
+            {
+                crate::core::cdc::record(
+                    db,
+                    written_by,
+                    crate::core::cdc::Raw::Update {
+                        table: self.schema.name.clone(),
+                        old: crate::core::cdc::image_of_row(&row),
+                        new: crate::core::cdc::image_of_write(&row_write),
                     },
                 );
             }
@@ -8414,6 +8494,7 @@ async fn backfill_into<S: StorageIO>(
     // Slots whose row could not be read: never given codes, so the prefix
     // that keeps them candidates must not be cleared (below).
     let mut unread: u64 = 0;
+    let mut first_unread: Option<(u64, String)> = None;
     #[cfg(test)]
     let failing = backfill_test_hooks::failing_slots(io_rows.get_location());
 
@@ -8436,17 +8517,20 @@ async fn backfill_into<S: StorageIO>(
         let injected = failing.contains(&(offset / ROW_POINTER_RECORD_LEN as u64));
         #[cfg(not(test))]
         let injected = false;
-        if injected
-            || pointer
-                .fetch_row_reuse_async(&**io_rows, &fetch, &mut row)
-                .await
-                .is_err()
-        {
+        let fetched = if injected {
+            Err(std::io::Error::other("injected"))
+        } else {
+            pointer.fetch_row_reuse_async(&**io_rows, &fetch, &mut row).await.map_err(|e| std::io::Error::other(format!("{e:?}")))
+        };
+        if let Err(e) = fetched {
             // Unreadable here is not unreadable to a query, which may read
             // it later (the index build keeps such a slot for the same
             // reason). Skipped, it would read as having no value once the
             // prefix clears, and the filter would prune it: a row the query
             // matches, silently missing. So it stays a candidate.
+            if first_unread.is_none() {
+                first_unread = Some((offset / ROW_POINTER_RECORD_LEN as u64, e.to_string()));
+            }
             unread += 1;
             continue;
         }
@@ -8478,9 +8562,12 @@ async fn backfill_into<S: StorageIO>(
     // backfill. A scan from a later slot needs nothing: the frontier stops
     // at the first slot it did not index (`valid_upto`).
     if unread > 0 {
+        // Named, with the first failure: the count alone said neither which
+        // table nor why (a cloud shard logged it at every open).
+        let (slot, why) = first_unread.unwrap_or_default();
         log::warn!(
-            "Filter backfill could not read {} rows from slot {}; the filter prunes none of them",
-            unread, start_slot
+            "Filter backfill of {} could not read {} rows from slot {} (the first at slot {}: {}); the filter prunes none of them",
+            io_rows.get_name(), unread, start_slot, slot, why
         );
     } else if start_slot == 0 && !filters.clear_unindexed_prefix_at(Proof::from(&build), epoch) {
         return Err(renumbered());
@@ -8983,6 +9070,59 @@ mod occupancy_floor_tests {
         assert!(Occupancy::superseded(Some(Occupancy::DeletedBy(missed)), &visibility));
         assert!(!Occupancy::superseded(Some(Occupancy::DeletedBy(seen)), &visibility));
         let _ = running;
+    }
+
+    /// A creator that commits between `occupancy`'s read of its outcome and
+    /// its look at the running set still holds its key. A commit records its
+    /// outcome and then leaves the running set, so the first read can say
+    /// `InProgress` and the second "not running": read as a dead process's
+    /// version, it was skipped, and two concurrent undeletes under a partial
+    /// unique index both went live (`partial_unique_index`). One that aborts
+    /// in that window holds nothing.
+    ///
+    /// Mutation: drop the second outcome read (the version comes back `None`).
+    #[test]
+    fn a_creator_finishing_between_the_reads_is_judged_by_its_outcome() {
+        let m = std::sync::Arc::new(TransactionManager::in_memory());
+        let committed = m.begin();
+        let aborted = m.begin();
+        let writer = m.begin();
+        let visibility = crate::core::mvcc::Visibility::for_snapshot(m.snapshot(writer), m.clone());
+
+        let committing = m.clone();
+        occupancy_test_hook::arm(move || committing.commit(committed));
+        let mut floor = RunningFloor::default();
+        assert_eq!(
+            T::occupancy(&m, &version(committed, NO_TX), writer, &visibility, &mut floor),
+            Some(Occupancy::Held),
+            "a version whose creator committed between the reads was skipped as a dead process's"
+        );
+
+        let aborting = m.clone();
+        occupancy_test_hook::arm(move || aborting.abort(aborted));
+        let mut floor = RunningFloor::default();
+        assert_eq!(T::occupancy(&m, &version(aborted, NO_TX), writer, &visibility, &mut floor), None);
+    }
+}
+
+/// A step run inside `occupancy` between its read of the creator's outcome
+/// and its look at the running set, for one call on this thread.
+#[cfg(test)]
+pub(crate) mod occupancy_test_hook {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn arm(step: impl FnOnce() + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(step)));
+    }
+
+    pub(super) fn between_reads() {
+        if let Some(step) = HOOK.with(|h| h.borrow_mut().take()) {
+            step();
+        }
     }
 }
 

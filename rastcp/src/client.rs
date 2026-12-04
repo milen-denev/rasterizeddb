@@ -33,7 +33,7 @@ const DEFAULT_MAX_IN_FLIGHT: usize = 128;
 /// message broker's native port): the same verifiers the rastcp dialer uses,
 /// no client certificate, no early data.
 pub fn tls_client_config(trust: &Trust) -> Result<ClientConfig, RastcpError> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    crate::tls::install_default_provider();
     let builder = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
     let wants_client_cert = match crate::tls::server_verifier(trust)? {
         Some(verifier) => builder.dangerous().with_custom_certificate_verifier(verifier),
@@ -357,7 +357,7 @@ impl TcpClientBuilder {
         }
 
         let alpn = version.identifier();
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::tls::install_default_provider();
 
         // `trust` when given; otherwise the older boolean, which chose between
         // the public roots and believing anything.

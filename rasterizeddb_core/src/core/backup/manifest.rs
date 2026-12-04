@@ -171,6 +171,16 @@ pub struct Manifest {
     /// carry.
     #[serde(default)]
     pub last_rollover_at: u64,
+    /// When the last `VERIFY BACKUP` finished (unix seconds, 0 for never),
+    /// and whether it passed. Kept here for the reason `last_rollover_at`
+    /// is: the scheduled check is measured from it across restarts (a shard
+    /// restarted more often than the check's interval never ran one), and
+    /// `/metrics` reports the last outcome after a restart instead of "never
+    /// verified", which read as a failure.
+    #[serde(default)]
+    pub last_verify_at: u64,
+    #[serde(default)]
+    pub last_verify_ok: bool,
     /// The lowest sequence a newly archived bundle may take.
     ///
     /// Retention deletes entries, so deriving the next sequence from
@@ -240,6 +250,8 @@ impl Manifest {
             source_location: String::new(),
             updated_at: super::timeutil::now_unix(),
             last_rollover_at: 0,
+            last_verify_at: 0,
+            last_verify_ok: false,
             segment_sequence_high: 0,
             snapshots: Vec::new(),
             segments: Vec::new(),

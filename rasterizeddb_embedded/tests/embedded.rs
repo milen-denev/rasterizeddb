@@ -102,3 +102,43 @@ fn loopback_without_a_password_is_refused() {
     let err = Builder::in_memory().start_blocking().err().expect("refused");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 }
+
+/// The 1.2.1 settings start an engine, and what they turn on works through
+/// the client: a vector round trip, and a checksummed table that verifies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn newer_settings_start_and_their_features_answer() {
+    use rasterizeddb_embedded::Serializable;
+    use rasterizeddb_embedded::client::{Vector, params};
+
+    let _one = one_engine();
+    let dir = tempfile::tempdir().unwrap();
+    let db = builder(Builder::open(dir.path()))
+        .worker_threads(2)
+        .data_checksums(true)
+        .serializable(Serializable::Ssi)
+        .vector_index_cache(false)
+        .logical_slot_memory(8 << 20)
+        .start()
+        .await
+        .unwrap();
+    let client = db.connect().await.unwrap();
+    client.execute("CREATE TABLE items (id BIGINT PRIMARY KEY, embedding VECTOR(2))", &[]).await.unwrap();
+    client.exec("INSERT INTO items VALUES ($1, $2)", params![1i64, Vector::from(vec![0.5, -2.0])]).await.unwrap();
+    let (v,): (Vector,) = client.fetch_one("SELECT embedding FROM items WHERE id = 1", params![]).await.unwrap();
+    assert_eq!(v.as_slice(), &[0.5, -2.0]);
+
+    let report = client.admin().verify_table("items").await.unwrap();
+    assert!(report.is_ok(), "{report:?}");
+    assert!(report.checksums.contains("1 matched"), "a table created under data_checksums keeps them: {report:?}");
+    drop(client);
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_memory_limit_that_is_no_size_is_refused() {
+    let _one = one_engine();
+    let err = builder(Builder::in_memory()).memory_limit("lots").start().await.err().expect("refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+    let err = builder(Builder::in_memory()).write_min_free(1 << 30).start().await.err().expect("refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+}

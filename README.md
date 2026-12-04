@@ -339,9 +339,9 @@ inserts, updates and deletes alike, and two transactions updating the same row
 get a serialization failure (`40001`) rather than one silently losing.
 
 `READ COMMITTED` (the default) takes a fresh snapshot per statement;
-`REPEATABLE READ` fixes one for the transaction. `SERIALIZABLE` is accepted and
-behaves as `REPEATABLE READ` — it does **not** detect write skew, which needs
-predicate locking.
+`REPEATABLE READ` fixes one for the transaction. `SERIALIZABLE` adds
+serializable snapshot isolation: a transaction that would complete a write
+skew fails with 40001 and is retried (`docs/mvcc.md` §9).
 
 Savepoints work — `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE` — which is
 what an ORM's nested transactions are built from. A failed statement poisons
@@ -1003,7 +1003,7 @@ These are not part of any release:
 
 - Sharding across nodes. A design exists in [docs/sharding.md](docs/sharding.md); nothing of it is built.
 - Compression of table files. Replication links and backups are compressed (zstd); the data files are not.
-- Vector and tensor types. Arrays are supported.
+- Tensor types, and pgvector's `halfvec` and `sparsevec`. Vectors are built: [docs/vector-search.md](docs/vector-search.md).
 - Immutable (append-only) tables.
 
 #### Clients

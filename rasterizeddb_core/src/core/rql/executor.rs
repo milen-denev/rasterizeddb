@@ -698,6 +698,17 @@ fn in_operand_is_real(text: &str, before: usize, sql: &str, database: &Arc<Datab
     })
 }
 
+/// The first column of a statement's first row, as text; `None` for no row
+/// (or a NULL). For a caller outside this module that wants one value back.
+pub(crate) async fn first_text(sql: &str, database: &Arc<Database>, tx: TxId) -> Result<Option<String>, String> {
+    let rows = run_subquery(sql, database, tx).await?;
+    Ok(rows
+        .first()
+        .and_then(|r| r.columns.first())
+        .filter(|c| c.column_type != crate::core::db_type::DbType::NULL)
+        .map(|c| String::from_utf8_lossy(c.data.into_slice()).into_owned()))
+}
+
 /// Runs one subquery and returns its rows.
 async fn run_subquery(
     sql: &str,
@@ -2274,7 +2285,22 @@ pub async fn substitute_in_subqueries(
             .copied()
             .flatten();
         let zoned = zoned_item.unwrap_or(false);
-        let literal = subquery::rows_to_scalar(&rows, document, exact, zoned)?;
+        // A `vector` column's value (`ORDER BY v <-> (SELECT v FROM t WHERE
+        // id = 5)`): a scan reports the cell as text, as it does a document,
+        // and its packed bytes were refused as a constant.
+        let vector = crate::core::rql::cte::declared_item_types(&found.inner_sql, database).first().cloned().flatten()
+            == Some(crate::core::db_type::DbType::VECTOR);
+        let vector_literal = match rows.as_slice() {
+            [row] if vector && row.columns.len() == 1 && row.columns[0].column_type != crate::core::db_type::DbType::NULL => {
+                crate::core::vector::format_stored(row.columns[0].data.into_slice())
+                    .map(|text| crate::core::value_codec::quote_sql(&text))
+            }
+            _ => None,
+        };
+        let literal = match vector_literal {
+            Some(literal) => literal,
+            None => subquery::rows_to_scalar(&rows, document, exact, zoned)?,
+        };
         // No row: NULL of the column's type, as PostgreSQL types it. Bare, it
         // was text, and a lateral built over it (`LEFT JOIN ua ON ua.id =
         // (SELECT id FROM ua WHERE …)` over an empty table, Grafana's user
@@ -2316,6 +2342,19 @@ pub async fn substitute_in_subqueries(
         let literal = if in_select_list(&current, found.start) {
             let column_type = rows.first().and_then(|r| r.columns.first()).map(|c| c.column_type.clone());
             select_list_typed_literal(literal, column_type.as_ref(), zoned_item)
+        } else if crate::pg_params::compared_in_a_where(&current[..found.start])
+            && rows.first().and_then(|r| r.columns.first()).is_some_and(|c| {
+                matches!(c.column_type, crate::core::db_type::DbType::DATETIME | crate::core::db_type::DbType::TIMESTAMP)
+                    && <[u8; 8]>::try_from(c.data.into_slice())
+                        .is_ok_and(|b| i64::from_le_bytes(b).rem_euclid(86_400_000_000) != 0)
+            })
+        {
+            // A timestamp off midnight a WHERE compares keeps its type, as a
+            // folded constant does (`fold_constants_in_predicate`): bare,
+            // `d = (SELECT max(ts) …)` over a `date` column read it as a date
+            // and matched the whole day, where PostgreSQL compares the
+            // column's midnight with it.
+            format!("{literal}::{}", if zoned { "timestamptz" } else { "timestamp" })
         } else {
             literal
         };
@@ -2758,6 +2797,10 @@ async fn check_foreign_keys_of(
     };
 
     for fk in foreign_keys.iter() {
+        // A deferred key waits for COMMIT (`deferred_constraints`).
+        if fk.deferral.deferrable() && crate::core::rql::deferred_constraints::defer(database, tx, table_name, fk) {
+            continue;
+        }
         // A one-column key here; a composite one is checked whole, when the
         // statement gives every column of it (an `UPDATE` assigning some of
         // them is checked on the rows it writes, `check_written_foreign_keys`).
@@ -3307,7 +3350,7 @@ async fn referenced_values_now(
     // A foreign key's other side, read: ACCESS SHARE (§7's "the FK parent
     // check"), taken here if the statement's set did not already hold it; a
     // partitioned table by its logical name.
-    let Some(relation) = database.relation_for(table_name, owner(), TableMode::AccessShare).await? else {
+    let Some(relation) = database.relation_for_check(table_name, owner(), TableMode::AccessShare).await? else {
         return Err(format!("relation \"{}\" does not exist", table_name));
     };
     if let crate::core::database::Relation::Plain(table) = &relation {
@@ -3386,8 +3429,13 @@ async fn referenced_values_now(
         }
         let query_fetch = crate::core::rql::join::fetch_for(&predicate_fields, schema);
 
+        // Each read here and in `relation_rows_as_of` is boxed: a table
+        // read's future is 8 to 10 KB, and inline it made every foreign-key
+        // helper's 11 KB and the statement dispatch's (`execute_with_need_inner`)
+        // 33 KB, which each statement allocates and copies whole. A statement
+        // on a table with no foreign key never reaches one.
         let rows = match &relation {
-            crate::core::database::Relation::Plain(table) => table
+            crate::core::database::Relation::Plain(table) => Box::pin(table
                 .query_row_with_visibility(
                     &rewritten,
                     &all_fields,
@@ -3396,7 +3444,7 @@ async fn referenced_values_now(
                     limit,
                     None,
                     table.visibility_now_for(tx),
-                )
+                ))
                 .await
                 .map_err(|e| e.to_string())?,
             crate::core::database::Relation::Partitioned(pt) => {
@@ -3440,10 +3488,12 @@ async fn referenced_values_now(
                         }
                     }
                 };
-                source
-                    .map_err(|e| e.to_string())?
-                    .query_rows(&rewritten, &all_fields, query_fetch, requested.clone(), limit, None, tx)
-                    .await
+                Box::pin(
+                    source
+                        .map_err(|e| e.to_string())?
+                        .query_rows(&rewritten, &all_fields, query_fetch, requested.clone(), limit, None, tx),
+                )
+                .await
                     .map_err(|e| e.to_string())?
             }
         };
@@ -3527,15 +3577,24 @@ pub(crate) mod fk_probe_hooks {
 
     pub(super) fn note(table: &str, side: KeySide) {
         let mut seen = SEEN.lock();
-        if seen.len() < 4096 {
-            seen.push((table.to_string(), side == KeySide::Parent));
+        // Bounded by dropping the oldest: every test of the binary notes
+        // here, and a list that stopped taking notes once full lost the
+        // probes of the test reading it.
+        if seen.len() >= 4096 {
+            seen.drain(..2048);
         }
+        seen.push((table.to_string(), side == KeySide::Parent));
     }
 
-    /// The `(table, parent side)` probes of partitioned tables since the
-    /// last call.
-    pub(crate) fn take() -> Vec<(String, bool)> {
-        std::mem::take(&mut *SEEN.lock())
+    /// The `(table, parent side)` probes of the partitioned table `table`
+    /// since the last call for it. Only that table's: the list is the whole
+    /// binary's, and a test that emptied it took the probes another test,
+    /// running beside it, was about to read.
+    pub(crate) fn take(table: &str) -> Vec<(String, bool)> {
+        let mut seen = SEEN.lock();
+        let (taken, kept) = std::mem::take(&mut *seen).into_iter().partition(|(t, _)| t == table);
+        *seen = kept;
+        taken
     }
 }
 
@@ -3555,7 +3614,7 @@ async fn relation_rows_as_of(
     tx: TxId,
 ) -> Result<Vec<crate::core::row::row::Row>, String> {
     match target {
-        crate::core::database::Relation::Plain(table) => table
+        crate::core::database::Relation::Plain(table) => Box::pin(table
             .query_row_with_visibility(
                 where_clause,
                 all_fields,
@@ -3564,15 +3623,17 @@ async fn relation_rows_as_of(
                 None,
                 None,
                 visibility.clone(),
-            )
+            ))
             .await
             .map_err(|e| e.to_string()),
         crate::core::database::Relation::Partitioned(pt) => {
-            crate::core::rql::row_source::RowSource::partitioned_with(pt.clone(), where_clause, visibility.clone())
-                .map_err(|e| e.to_string())?
-                .query_rows(where_clause, all_fields, query_row_fetch, requested, None, None, tx)
-                .await
-                .map_err(|e| e.to_string())
+            Box::pin(
+                crate::core::rql::row_source::RowSource::partitioned_with(pt.clone(), where_clause, visibility.clone())
+                    .map_err(|e| e.to_string())?
+                    .query_rows(where_clause, all_fields, query_row_fetch, requested, None, None, tx),
+            )
+            .await
+            .map_err(|e| e.to_string())
         }
     }
 }
@@ -3870,6 +3931,14 @@ async fn apply_on_delete(
             continue;
         };
         if referenced.stored.is_empty() {
+            continue;
+        }
+        // A deferred NO ACTION key is checked at COMMIT, over the child's
+        // final rows (`deferred_constraints`); RESTRICT never waits.
+        if fk.on_delete == ReferentialAction::NoAction
+            && fk.deferral.deferrable()
+            && crate::core::rql::deferred_constraints::defer_parent(database, tx, &child_table, &fk)
+        {
             continue;
         }
         let Some((fk_column, _)) = fk.single() else {
@@ -4832,6 +4901,13 @@ async fn apply_on_update(
         let Some(change) = changes.columns.iter().find(|c| c.of(&fk)) else {
             continue;
         };
+        // A deferred NO ACTION key is checked at COMMIT (`deferred_constraints`).
+        if fk.on_update == ReferentialAction::NoAction
+            && fk.deferral.deferrable()
+            && crate::core::rql::deferred_constraints::defer_parent(database, tx, &child_table, &fk)
+        {
+            continue;
+        }
         let Some((fk_column, _)) = fk.single() else {
             fk_composite::on_update(database, parent_table, &child_table, &fk, change, depth, tx).await?;
             continue;
@@ -9679,6 +9755,47 @@ fn has_subquery(sql: &str) -> bool {
             || crate::core::rql::subquery::find_scalar_subquery(sql).is_some())
 }
 
+/// `rewritten`, a write `rql::correlated` rewrote over a derived table
+/// (`UPDATE … FROM (…) __cu WHERE …`, `DELETE … USING (…) __cw WHERE …`),
+/// with the subqueries of its join condition folded into literals: the
+/// statement's own `EXISTS` or `IN (SELECT …)`, carried over beside the key
+/// join.
+///
+/// The joined write paths (`execute_update_from`, `execute_delete_using`)
+/// fold no subquery. Handed such a condition they matched no row, so
+/// `UPDATE p SET v = (SELECT max(a) FROM c WHERE c.p = p.id) WHERE EXISTS
+/// (SELECT 1 FROM c WHERE c.p = p.id)` wrote nothing and answered
+/// `UPDATE 0`.
+///
+/// Only the condition is folded, as the condition of a write to the target
+/// alone, and put back. The whole statement cannot go through
+/// [`execute_flattened`]: the derived table keeps its own subqueries, which
+/// are its to run, so the statement dispatched again still holds one and is
+/// flattened again without end.
+async fn fold_joined_condition(rewritten: String, delete: bool, database: &Arc<Database>, tx: TxId) -> Result<String, String> {
+    let Some(at) = [") __cu WHERE ", ") __cw WHERE "].iter().find_map(|mark| rewritten.rfind(mark).map(|at| at + mark.len()))
+    else {
+        return Ok(rewritten);
+    };
+    let (head, condition) = rewritten.split_at(at);
+    if !has_subquery(condition) {
+        return Ok(rewritten);
+    }
+    let unreadable = || "a correlated subquery in the write could not be read".to_string();
+    let (verb, target_end) = if delete {
+        ("DELETE FROM", crate::core::rql::join::find_keyword(head, "USING", 0))
+    } else {
+        ("UPDATE", crate::core::rql::join::find_keyword(head, "SET", 0))
+    };
+    let target = head.get(verb.len()..target_end.ok_or_else(unreadable)?).ok_or_else(unreadable)?.trim();
+    let alone = if delete { format!("DELETE FROM {target} WHERE ") } else { format!("UPDATE {target} SET __folded = 0 WHERE ") };
+    let folded = substitute_in_subqueries(&format!("{alone}{condition}"), database, tx).await?;
+    match folded.strip_prefix(alone.as_str()) {
+        Some(condition) => Ok(format!("{head}{condition}")),
+        None => Err(unreadable()),
+    }
+}
+
 /// Folds `sql`'s subqueries into literals and runs the statement that
 /// leaves, under the same transaction and depth.
 async fn execute_flattened(sql: &str, verb: &str, database: Arc<Database>, depth: usize, tx: TxId) -> Vec<u8> {
@@ -11885,6 +12002,27 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
                     "{}::float8",
                     crate::core::value_codec::quote_sql(&crate::core::value_codec::pg_float8_text(v))
                 ))
+            }
+            // A timestamp off midnight keeps its type (`now()`, `TIMESTAMP
+            // '…'`, a `timestamp` parameter): a `date` column is compared
+            // with it at its midnight, as a timestamp
+            // (`predicate_rewrite::date_columns_against_stamp_constants`).
+            // Folded bare, the literal was read as a date, its time of day
+            // dropped: `due < now()` missed today's rows and `due >= now()`
+            // kept them. At midnight the two readings agree, and it is bare.
+            crate::core::rql::expr::Value::Data {
+                bytes,
+                db_type: db_type @ (crate::core::db_type::DbType::TIMESTAMP | crate::core::db_type::DbType::DATETIME),
+            } if <[u8; 8]>::try_from(bytes.as_slice())
+                .is_ok_and(|b| i64::from_le_bytes(b).rem_euclid(86_400_000_000) != 0) =>
+            {
+                match crate::core::rql::subquery::value_to_literal(&db_type, &bytes) {
+                    Some(literal) => wrap(format!(
+                        "{literal}::{}",
+                        if db_type == crate::core::db_type::DbType::TIMESTAMP { "timestamp" } else { "timestamptz" }
+                    )),
+                    None => operand.to_string(),
+                }
             }
             crate::core::rql::expr::Value::Data { bytes, db_type } => {
                 match crate::core::rql::subquery::value_to_literal(&db_type, &bytes) {
@@ -21855,10 +21993,22 @@ fn sort_rows_by_expressions(
             let mut keyed: Vec<(Vec<crate::core::rql::expr::Value>, usize)> =
                 Vec::with_capacity(total);
             let mut spans: Vec<&[u8]> = Vec::with_capacity(total);
+            // A lone distance key (`ORDER BY v <-> '[…]' LIMIT k`, the exact
+            // nearest-neighbour scan) is read from the buffer: decoding each
+            // row first copied its vector only to measure it.
+            let lone = match (keys, wide.as_slice()) {
+                ([(expr, _, _)], [false]) => Some(expr),
+                _ => None,
+            };
             for (index, span) in crate::core::row::row::serialized_rows(rows_bytes).enumerate() {
                 let span = span.map_err(|e| e.to_string())?;
-                let row = Row::decode(span).map_err(|e| e.to_string())?;
-                keyed.push((eval_keys(&row)?, index));
+                match lone.and_then(|expr| crate::core::rql::expr::distance_of_serialized(expr, span, schema)) {
+                    Some(key) => keyed.push((vec![key?], index)),
+                    None => {
+                        let row = Row::decode(span).map_err(|e| e.to_string())?;
+                        keyed.push((eval_keys(&row)?, index));
+                    }
+                }
                 spans.push(span);
             }
             order_keyed_rows(&mut keyed, &directions, Some(cap));
@@ -24943,7 +25093,7 @@ async fn execute_with_need_inner(
         // which the row-level machinery below has anything to say about.
         #[cfg(feature = "s3_backup")]
         QueryPurpose::Backup(statement) => {
-            return crate::core::rql::backup_exec::execute(statement.clone()).await;
+            return Box::pin(crate::core::rql::backup_exec::execute(statement.clone())).await;
         }
         #[cfg(feature = "s3_backup")]
         QueryPurpose::BackupError(message) => {
@@ -24976,7 +25126,7 @@ async fn execute_with_need_inner(
                     }
                 };
             }
-            return match crate::replication::sql::execute(sql, &database).await {
+            return match Box::pin(crate::replication::sql::execute(sql, &database)).await {
                 Ok(lines) => {
                     info!("replication: {}", lines.join("; "));
                     crate::replication::sql::text_result(&lines)
@@ -25004,7 +25154,7 @@ async fn execute_with_need_inner(
         // Introspection, like the surfaces above: no table, no transaction, and
         // a result set describing the database rather than rows of a relation.
         QueryPurpose::Introspect(statement) => {
-            return crate::core::introspect::execute(statement, &database).await;
+            return Box::pin(crate::core::introspect::execute(statement, &database)).await;
         }
         QueryPurpose::IntrospectError(message) => {
             error!("introspection statement rejected: {}", message);
@@ -25130,7 +25280,7 @@ async fn execute_with_need_inner(
                         }
                     };
                 let created_name = create_table.table_name.clone();
-                let added = database.add_table(create_table).await;
+                let added = Box::pin(database.add_table(create_table)).await;
                 // Past its commit point a CREATE whose last sync failed has
                 // installed the table and reports the error: replication is
                 // told all the same, or the replica would lack a table every
@@ -25405,6 +25555,10 @@ async fn execute_with_need_inner(
             if let QueryPurpose::UpdateRow(sql) = &query {
                 match correlated_write_where(sql, &database, false) {
                     Some(Ok(WriteWhere::Joined(rewritten))) => {
+                        let rewritten = match Box::pin(fold_joined_condition(rewritten, false, &database, tx)).await {
+                            Ok(folded) => folded,
+                            Err(e) => return ddl_error(&e),
+                        };
                         return Box::pin(execute_update_from(&rewritten, &database, depth, tx)).await;
                     }
                     Some(Ok(WriteWhere::Plain(rewritten))) => {
@@ -25458,7 +25612,10 @@ async fn execute_with_need_inner(
                         None => return ddl_error(&format!("relation \"{target}\" does not exist")),
                     };
                     return match crate::core::rql::correlated::rewrite_update(sql, &key) {
-                        Some(Ok(rewritten)) => Box::pin(execute_update_from(&rewritten, &database, depth, tx)).await,
+                        Some(Ok(rewritten)) => match Box::pin(fold_joined_condition(rewritten, false, &database, tx)).await {
+                            Ok(folded) => Box::pin(execute_update_from(&folded, &database, depth, tx)).await,
+                            Err(e) => ddl_error(&e),
+                        },
                         Some(Err(e)) => ddl_error(&e),
                         None => ddl_error("a correlated subquery in UPDATE could not be read"),
                     };
@@ -25497,6 +25654,37 @@ async fn execute_with_need_inner(
                             &table.schema.generated,
                             false,
                         ) {
+                            // The constraint is a row's: an UPDATE that
+                            // matches none writes no NULL, and PostgreSQL
+                            // answers `UPDATE 0`. Refused before a row was
+                            // looked at, a migration's guarded
+                            // `SET c = NULL WHERE false`-shaped statement
+                            // failed 23502. One row is enough to tell; a
+                            // statement with a subquery keeps
+                            // the refusal.
+                            let plain = crate::core::rql::subquery::find_in_subquery(sql).is_none()
+                                && crate::core::rql::subquery::find_exists(sql).is_none()
+                                && crate::core::rql::subquery::find_scalar_subquery(sql).is_none()
+                                && !condition.trim().is_empty();
+                            let matches_none = plain
+                                && Box::pin(run_subquery_for(
+                                    &format!("SELECT 1 FROM {name} WHERE {condition} LIMIT 1"),
+                                    &database,
+                                    tx,
+                                    SubqueryNeed::Existence,
+                                ))
+                                .await
+                                .is_ok_and(|rows| rows.is_empty());
+                            if matches_none {
+                                // No row to return either: the empty row
+                                // set an UPDATE … RETURNING of nothing is.
+                                if crate::core::rql::lexer_ir::returning_split(sql).is_some() {
+                                    return vec![2u8];
+                                }
+                                let mut result = vec![0u8];
+                                result.extend_from_slice(&0u64.to_le_bytes());
+                                return result;
+                            }
                             error!("{}", e);
                             return ddl_error(&e);
                         }
@@ -26045,6 +26233,10 @@ async fn execute_with_need_inner(
             if let QueryPurpose::DeleteRow(sql) = &query {
                 match correlated_write_where(sql, &database, true) {
                     Some(Ok(WriteWhere::Joined(rewritten))) => {
+                        let rewritten = match Box::pin(fold_joined_condition(rewritten, true, &database, tx)).await {
+                            Ok(folded) => folded,
+                            Err(e) => return ddl_error(&e),
+                        };
                         return Box::pin(execute_delete_using(&rewritten, &database, depth, tx)).await;
                     }
                     Some(Ok(WriteWhere::Plain(rewritten))) => {
@@ -27495,8 +27687,42 @@ async fn execute_query_rows_body(
         });
     let shaped_by_scan = scan_shape.clone();
 
+    // `ORDER BY v <-> '[…]' LIMIT k` over one table: the scan is told the
+    // key and how many rows the statement can use, and its workers leave
+    // out rows that are not among that many nearest (`vector::NearestKeep`).
+    // Under the conditions `expr_sort_cap` (below) cuts the sort by; the
+    // sort still runs, over what the workers kept.
+    let nearest_keep: Option<std::sync::Arc<crate::core::vector::NearestKeep>> = match order_exprs.as_slice() {
+        [(key, false, None)]
+            if has_order_exprs
+                && crate::core::vector::nearest_scan()
+                && source.is_single()
+                && !distinct
+                && !has_distinct_on
+                && !has_windows
+                && row_lock.is_none()
+                && lock_fetch.is_none()
+                && !skip_locked
+                && crate::core::rql::expr::is_column_distance(key)
+                && !crate::core::rql::expr::output_is_wide(key) =>
+        {
+            written_limit
+                .and_then(|limit| usize::try_from(limit.saturating_add(offset)).ok())
+                .filter(|cap| *cap > 0 && *cap <= 100_000)
+                .map(|cap| {
+                    std::sync::Arc::new(crate::core::vector::NearestKeep {
+                        where_clause: query_row.where_clause.as_str().into(),
+                        key: key.clone(),
+                        schema: slot_schema.to_vec(),
+                        cap,
+                    })
+                })
+        }
+        _ => None,
+    };
+
     {
-        match crate::core::row::shaped::scope(scan_shape, source
+        match crate::core::vector::nearest_scope(nearest_keep, crate::core::row::shaped::scope(scan_shape, source
             .query_bytes_reporting(
                 &query_row.where_clause,
                 slot_schema,
@@ -27514,7 +27740,7 @@ async fn execute_query_rows_body(
                 if skip_locked || has_windows { None } else { query_row.limit },
                 query_row.order_by,
                 tx,
-            ))
+            )))
             .await
         {
             Ok((rows_bytes, scan_overfetched)) => {

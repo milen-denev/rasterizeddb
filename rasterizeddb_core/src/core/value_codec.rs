@@ -1377,6 +1377,21 @@ enum Level {
 /// stored as four elements `{a`, `b}`, `{c`, `d}`, and printed back as
 /// `{"{a","b}","{c","d}"}`.
 pub fn parse_nested_array(text: &str) -> Option<NestedArray> {
+    // pgvector's text for a vector, `[1, 2.5, -3]`: read as the array of
+    // its numbers, so a `vector` column (a `real[]`, `core::vector`) takes
+    // what pgvector's clients send. Numbers only: anything else in brackets
+    // is still no array.
+    let bracketed;
+    let text = match text.trim().strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        Some(inner)
+            if !inner.trim().is_empty()
+                && inner.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E' | b',' | b' ')) =>
+        {
+            bracketed = format!("{{{inner}}}");
+            bracketed.as_str()
+        }
+        _ => text,
+    };
     let chars: Vec<char> = text.trim().chars().collect();
     let mut at = 0usize;
     let level = parse_level(&chars, &mut at)?;
@@ -3272,6 +3287,7 @@ pub fn pg_input_type_name(db_type: &crate::core::db_type::DbType) -> &'static st
         DbType::LSEG => "lseg",
         DbType::BOX => "box",
         DbType::PATH => "path",
+        DbType::VECTOR => "vector",
         DbType::POLYGON => "polygon",
         DbType::CIRCLE => "circle",
         DbType::INT4RANGE => "int4range",
@@ -3435,6 +3451,7 @@ pub fn encode_literal(db_type: &crate::core::db_type::DbType, literal: &str) -> 
         DbType::LSEG => crate::core::pg_types::parse_lseg(text),
         DbType::BOX => crate::core::pg_types::parse_box(text),
         DbType::PATH => crate::core::pg_types::parse_path(text),
+        DbType::VECTOR => crate::core::vector::encode_text(text),
         DbType::POLYGON => crate::core::pg_types::parse_polygon(text),
         DbType::CIRCLE => crate::core::pg_types::parse_circle(text),
         DbType::INT4RANGE
@@ -3470,6 +3487,7 @@ pub fn has_text_literal(db_type: &crate::core::db_type::DbType) -> bool {
             | DbType::LSEG
             | DbType::BOX
             | DbType::PATH
+            | DbType::VECTOR
             | DbType::POLYGON
             | DbType::CIRCLE
             | DbType::INT4RANGE

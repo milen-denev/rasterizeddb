@@ -132,6 +132,12 @@ pub struct Config {
     pub native_database: String,
     pub drain: Duration,
     pub shard_timeout: Option<Duration>,
+    /// How long one statement waits for its shard's answer before the
+    /// gateway cancels it there and frees its turn under the database's
+    /// cap (`shard_statement_timeout_secs`, default 900; 0: no limit). A
+    /// shard that stops answering otherwise holds every turn it was given
+    /// until it is restarted, and the database refuses everything (53400).
+    pub shard_statement_timeout: Option<Duration>,
     pub server_version: String,
     pub retries: u32,
     /// How long a login of a paused route waits for it to open again
@@ -222,6 +228,7 @@ impl Default for Config {
             native_database: String::new(),
             drain: Duration::from_secs(30),
             shard_timeout: None,
+            shard_statement_timeout: Some(Duration::from_secs(900)),
             server_version: "17.0".to_string(),
             retries: 3,
             route_pause_wait: Duration::from_secs(30),
@@ -414,6 +421,10 @@ impl Config {
                 let ms = num(v)?;
                 self.shard_timeout = (ms > 0).then(|| Duration::from_millis(ms));
             }
+            "shard_statement_timeout_secs" => {
+                let secs = num(v)?;
+                self.shard_statement_timeout = (secs > 0).then(|| Duration::from_secs(secs));
+            }
             "server_version" => self.server_version = v.to_string(),
             "route_pause_wait_secs" => self.route_pause_wait = Duration::from_secs(num(v)?),
             "database_max_sessions" => self.database_max_sessions = num(v)? as usize,
@@ -505,5 +516,23 @@ impl Config {
             return self.workers;
         }
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::Config;
+
+    #[test]
+    fn a_statement_waits_fifteen_minutes_for_its_shard_by_default_and_zero_means_no_limit() {
+        let mut c = Config::default();
+        assert_eq!(c.shard_statement_timeout, Some(Duration::from_secs(900)));
+        c.set("shard_statement_timeout_secs", "30").unwrap();
+        assert_eq!(c.shard_statement_timeout, Some(Duration::from_secs(30)));
+        c.set("shard_statement_timeout_secs", "0").unwrap();
+        assert_eq!(c.shard_statement_timeout, None);
+        assert!(c.set("shard_statement_timeout_secs", "soon").is_err());
     }
 }

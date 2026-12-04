@@ -41,7 +41,12 @@ fi
 if [ -n "${S3_BUCKET:-}" ] && [ -f "$S/secrets/s3_secret_key" ]; then
   backup=(--s3-bucket "$S3_BUCKET" --s3-prefix "${S3_PREFIX:-shard$SHARD_ID}" --s3-region "${S3_REGION:-us-east-1}"
     --s3-snapshot-interval-secs "${S3_SNAPSHOT_SECS:-21600}" --s3-wal-flush-secs "${S3_WAL_FLUSH_SECS:-60}"
-    --s3-retain-snapshots "${S3_RETAIN:-14}" --s3-start-offline)
+    --s3-retain-snapshots "${S3_RETAIN:-14}" --s3-start-offline
+    # Restores the newest backup into a scratch copy beside the data
+    # directory every S3_VERIFY_HOURS and verifies every table (0: never). The
+    # portal's "Backups proven" reads its outcome; without it a backup that
+    # could not be restored went unnoticed.
+    --s3-verify-hours "${S3_VERIFY_HOURS:-24}")
   # No endpoint: AWS's regional one. MinIO, RustFS and the like want
   # path-style requests (S3_PATH_STYLE=1).
   [ -z "${S3_ENDPOINT:-}" ] || backup+=(--s3-endpoint "$S3_ENDPOINT")
@@ -131,6 +136,14 @@ fi
 #    a power loss can then lose the last WAL_WRITER_DELAY_MS [200] of
 #    commits (never part of one);
 #  - WAL_CHECKPOINT_MB: the log between checkpoints, over the sizing above.
+# Each machine-sized value above can also be set on its own (empty: sized
+# from the machine as above, or by LOW_MEMORY):
+#  - SHARD_THREADS, SHARD_MAX_CONNECTIONS, SHARD_MALLOC_ARENAS;
+#  - PARTITION_MAX_OPEN: partitions held open at once;
+#  - QUERY_CACHE_ENTRIES: the query cache's entry bound;
+#  - INDEX_RESIDENCY: memory, hybrid or disk (LOW_MEMORY's is disk);
+#  - INDEX_CACHE_MB: the block cache of hybrid or disk indexes;
+#  - KV_MAX_MEMORY (e.g. 256mb), KV_EVICTION: the key/value cache below.
 cores=$(nproc 2>/dev/null || echo 2)
 mem_mib=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 4194304) / 1024 ))
 onoff() { case "${1:-}" in 1|on|true|yes) echo "$2" ;; *) echo "$3" ;; esac; }
@@ -139,6 +152,7 @@ conns=$(( mem_mib / 4 )); [ "$conns" -ge 100 ] || conns=100; [ "$conns" -le 500 
 if [ "$mem_mib" -lt 8192 ]; then arenas=$(( cores * 2 )); ckpt_mb=64; else arenas=$(( cores * 4 )); ckpt_mb=256; fi
 if [ "$mem_mib" -lt 4096 ]; then parts=1024; qcache=25000; else parts=4096; qcache=100000; fi
 ckpt_mb=${WAL_CHECKPOINT_MB:-$ckpt_mb}
+parts=${PARTITION_MAX_OPEN:-$parts}; qcache=${QUERY_CACHE_ENTRIES:-$qcache}
 sizing=(--concurrent-threads "$threads" --max-connections "${SHARD_MAX_CONNECTIONS:-$conns}"
   --partition-max-open "$parts" --batch-size 10000 --simd auto --tune-allocator false
   --index-storage "${INDEX_STORAGE:-snapshot}"
@@ -163,22 +177,27 @@ sizing=(--concurrent-threads "$threads" --max-connections "${SHARD_MAX_CONNECTIO
 #  - WRITE_MIN_FREE_MB: writes that add rows stop with 53100 while the data
 #    disk has less free than this; 0 is off. Unset: the profile's, else off.
 [ -n "${WRITE_MIN_FREE_MB:-}" ] && sizing+=(--write-min-free "${WRITE_MIN_FREE_MB}MB")
-#  - MEMORY_LIMIT_PCT: past this share of memory the longest-running
+#  - MEMORY_LIMIT_PCT [90]: past this share of memory the longest-running
 #    statement is ended with 53200, before the out-of-memory killer ends the
-#    server; 0 is off. Unset: the profile's, else off.
-if [ -n "${MEMORY_LIMIT_PCT:-}" ]; then
-  if [ "$MEMORY_LIMIT_PCT" = 0 ]; then sizing+=(--memory-limit 0); else sizing+=(--memory-limit "${MEMORY_LIMIT_PCT}%"); fi
-fi
+#    server; 0 is off. The operator's, not the customer's: on a small machine
+#    the killer otherwise takes every database on it down (rdb-465b8dcf,
+#    2026-12-04). Always given, so it holds under every profile too.
+mem_limit=${MEMORY_LIMIT_PCT:-90}
+if [ "$mem_limit" = 0 ]; then sizing+=(--memory-limit 0); else sizing+=(--memory-limit "${mem_limit}%"); fi
 #  - OPS_PORT [9187]: /livez, /readyz and /metrics on loopback, which the
 #    host's rdb-agent polls and reports to the portal's watchdog. Explicit,
 #    so a profile's own --ops-listen (the same address) cannot disagree.
 sizing+=(--ops-listen "127.0.0.1:${OPS_PORT:-9187}")
-if [ "${LOW_MEMORY:-0}" = 1 ]; then
-  icache=$(( mem_mib / 32 )); [ "$icache" -ge 32 ] || icache=32
-  sizing+=(--malloc-arenas "${SHARD_MALLOC_ARENAS:-$cores}" --index-residency disk --index-cache-mb "$icache" --index-delta-mb 16)
-else
-  sizing+=(--malloc-arenas "${SHARD_MALLOC_ARENAS:-$arenas}" --index-residency memory)
-fi
+if [ "${LOW_MEMORY:-0}" = 1 ]; then residency=disk; arenas=$cores; else residency=memory; fi
+residency=${INDEX_RESIDENCY:-$residency}
+sizing+=(--malloc-arenas "${SHARD_MALLOC_ARENAS:-$arenas}" --index-residency "$residency")
+case "$residency" in
+  # Disk: 1/32 of the memory, at least 32 MiB; hybrid: 1/8, at least 64.
+  disk) icache=$(( mem_mib / 32 )); [ "$icache" -ge 32 ] || icache=32
+    sizing+=(--index-cache-mb "${INDEX_CACHE_MB:-$icache}" --index-delta-mb 16) ;;
+  hybrid) icache=$(( mem_mib / 8 )); [ "$icache" -ge 64 ] || icache=64
+    sizing+=(--index-cache-mb "${INDEX_CACHE_MB:-$icache}" --index-delta-mb 64) ;;
+esac
 echo "shard.sh: $cores core(s), $mem_mib MiB: ${sizing[*]}" >&2
 
 # Redis (the key/value cache), the message broker's own protocol, Kafka,

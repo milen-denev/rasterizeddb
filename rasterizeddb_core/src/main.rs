@@ -232,6 +232,34 @@ struct Args {
     #[arg(long = "ops-listen", value_name = "ADDR:PORT")]
     ops_listen: Option<std::net::SocketAddr>,
 
+    /// What `SERIALIZABLE` means: `ssi` (default) detects read/write
+    /// dependencies among serializable transactions and fails one with
+    /// 40001 rather than let write skew commit; `snapshot` runs the level
+    /// as `REPEATABLE READ`, as releases before 1.2 did, with none of the
+    /// tracking.
+    #[arg(long = "serializable", value_name = "ssi|snapshot", default_value = "ssi")]
+    serializable: String,
+
+    /// Megabytes of committed changes one logical replication slot may hold
+    /// for a consumer that is behind, before the slot is invalidated
+    /// (default: 256). A slot's backlog lives in memory.
+    #[cfg(feature = "logical_replication")]
+    #[arg(long = "replication-slot-memory-mb", value_name = "MB", default_value_t = 256)]
+    replication_slot_memory_mb: usize,
+
+    /// `off` builds every vector index's graph from the rows at each open.
+    /// `on` (the default) saves its shape beside the table
+    /// (`<table>.<index>.hnsw`) and reads it back, confirming each node
+    /// against its row.
+    #[arg(long = "vector-index-cache", value_name = "on|off", default_value = "on")]
+    vector_index_cache: String,
+
+    /// `off` hands every row of an un-indexed `ORDER BY distance LIMIT k`
+    /// to the sort. `on` (the default) has the scan leave out rows it
+    /// already knows are not among the `k` nearest.
+    #[arg(long = "vector-nearest-scan", value_name = "on|off", default_value = "on")]
+    vector_nearest_scan: String,
+
     /// Seconds between two looks at every table and open partition (default: 60)
     #[arg(long = "auto-compact-interval-secs", value_name = "SECS")]
     auto_compact_interval_secs: Option<u64>,
@@ -514,6 +542,13 @@ struct Args {
     /// pgwire TLS mode (default: require)
     #[arg(long = "pg-tls", value_enum, default_value_t = PgTlsMode::Require)]
     pg_tls: PgTlsMode,
+
+    /// TLS key exchange for every listener and outgoing connection:
+    /// `hybrid` (default: ML-KEM-768 + X25519 first, classical for clients
+    /// that lack it), `pq-only` (refuse clients without ML-KEM) or `classic`
+    /// (no post-quantum protection). Default from RDB_TLS_KEY_EXCHANGE.
+    #[arg(long = "tls-key-exchange", value_name = "hybrid|pq-only|classic")]
+    tls_key_exchange: Option<String>,
 
     /// Path to PEM-encoded TLS certificate chain for pgwire (optional)
     #[arg(long = "pg-cert", value_name = "PATH")]
@@ -1907,6 +1942,16 @@ fn main() -> std::io::Result<()> {
         }
     }
 
+    // The TLS key exchange every listener and client in this process uses:
+    // hybrid ML-KEM-768 first unless told otherwise.
+    if let Some(kx) = &args.tls_key_exchange {
+        let set = rastcp::tls::KeyExchange::parse(kx).and_then(rastcp::tls::set_key_exchange);
+        if let Err(e) = set {
+            eprintln!("--tls-key-exchange: {e}");
+            std::process::exit(2);
+        }
+    }
+
     // FIPS mode, before any TLS or crypto is used: the module's self-tests
     // pass and the FIPS TLS provider is the process's, or nothing starts.
     if rasterizeddb_core::core::fips::ENABLED {
@@ -1914,8 +1959,13 @@ fn main() -> std::io::Result<()> {
             eprintln!("FIPS: {e}");
             std::process::exit(2);
         }
-        rasterizeddb_core::core::fips::install_tls_provider();
         log::info!("FIPS 140-3 mode: cryptography through the AWS-LC FIPS module");
+    }
+    rasterizeddb_core::core::fips::install_tls_provider();
+    match rastcp::tls::key_exchange() {
+        rastcp::tls::KeyExchange::Hybrid => log::info!("TLS key exchange: hybrid ML-KEM-768 first, classical for clients without it"),
+        rastcp::tls::KeyExchange::PqOnly => log::info!("TLS key exchange: hybrid ML-KEM-768 only; clients without it cannot connect"),
+        rastcp::tls::KeyExchange::Classic => log::warn!("TLS key exchange: classical only (--tls-key-exchange classic): not safe against a quantum computer"),
     }
 
     // Client certificates (`--pg-auth cert`, `--rdb-auth cert`): one CA and
@@ -2405,6 +2455,35 @@ fn main() -> std::io::Result<()> {
                     eprintln!("{e}");
                     std::process::exit(2);
                 }
+            }
+        }
+
+        #[cfg(feature = "logical_replication")]
+        rasterizeddb_core::core::cdc::set_slot_budget(args.replication_slot_memory_mb.saturating_mul(1 << 20));
+
+        match args.vector_index_cache.trim().to_ascii_lowercase().as_str() {
+            "on" => {}
+            "off" => rasterizeddb_core::core::vector::set_graph_cache(false),
+            other => {
+                eprintln!("--vector-index-cache takes on or off, not {other:?}");
+                std::process::exit(2);
+            }
+        }
+        match args.vector_nearest_scan.trim().to_ascii_lowercase().as_str() {
+            "on" => {}
+            "off" => rasterizeddb_core::core::vector::set_nearest_scan(false),
+            other => {
+                eprintln!("--vector-nearest-scan takes on or off, not {other:?}");
+                std::process::exit(2);
+            }
+        }
+
+        match args.serializable.to_ascii_lowercase().as_str() {
+            "ssi" => {}
+            "snapshot" => rasterizeddb_core::core::mvcc::ssi::set_enforced(false),
+            other => {
+                eprintln!("--serializable {other}: expected ssi or snapshot");
+                std::process::exit(2);
             }
         }
 

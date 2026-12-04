@@ -96,6 +96,10 @@ pub struct AuditRow {
     pub mac: String,
 }
 
+/// The most audit rows one read returns: the caller pages with the last
+/// row's `seq`.
+pub const AUDIT_PAGE: i64 = 2000;
+
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 impl AuditRow {
@@ -134,8 +138,11 @@ impl AuditRow {
 const AUDIT_COLUMNS: &str =
     "seq, at_us, request_id, identity, credential, peer, key_id, key_version, context, operation, outcome, detail, epoch, prev_hash, hash, mac";
 
-/// The master key's record.
+/// A master key's record: one per generation (`id`), and outside a rekey
+/// only the one the metadata names.
+#[derive(Clone)]
 pub struct MasterRow {
+    pub id: u64,
     pub wrapped: Vec<u8>,
     pub provider: String,
     pub escrowed: Vec<u8>,
@@ -236,7 +243,7 @@ impl Store {
         }
         if !self.table_exists(AUDIT).await? {
             self.run(&format!(
-                "CREATE LEDGER TABLE {AUDIT} (seq BIGINT, at_us BIGINT, request_id TEXT, identity TEXT, credential TEXT, \
+                "CREATE LEDGER TABLE {AUDIT} (seq BIGINT PRIMARY KEY, at_us BIGINT, request_id TEXT, identity TEXT, credential TEXT, \
                  peer TEXT, key_id TEXT, key_version BIGINT, context TEXT, operation TEXT, outcome TEXT, detail TEXT, \
                  epoch BIGINT, prev_hash TEXT, hash TEXT, mac TEXT) NO DELETE UNTIL {audit_retention_days} DAYS AFTER INSERT"
             ))
@@ -247,22 +254,38 @@ impl Store {
 
     // ---- master key ---------------------------------------------------------
 
-    pub async fn master(&self) -> Result<Option<MasterRow>, String> {
-        let rows = self.run("SELECT wrapped, provider, escrowed, escrow_fp, check_value FROM kms_master WHERE id = 1").await?;
-        let Some(r) = rows.get(0) else { return Ok(None) };
-        let t = |i: usize| r.get_text(i).map(str::to_string).map_err(err);
-        Ok(Some(MasterRow {
-            wrapped: unhex(&t(0)?).ok_or("kms_master.wrapped is not hex")?,
-            provider: t(1)?,
-            escrowed: unhex(&t(2)?).ok_or("kms_master.escrowed is not hex")?,
-            escrow_fp: t(3)?,
-            check_value: t(4)?,
-        }))
+    /// Every master key record, the newest generation first. More than one
+    /// only while a rekey is under way, or after one that did not finish.
+    pub async fn masters(&self) -> Result<Vec<MasterRow>, String> {
+        let rows = self.run("SELECT id, wrapped, provider, escrowed, escrow_fp, check_value FROM kms_master").await?;
+        let mut out = Vec::new();
+        for r in rows.iter() {
+            let t = |i: usize| r.get_text(i).map(str::to_string).map_err(err);
+            out.push(MasterRow {
+                id: r.get_i64(0).map_err(err)?.max(0) as u64,
+                wrapped: unhex(&t(1)?).ok_or("kms_master.wrapped is not hex")?,
+                provider: t(2)?,
+                escrowed: unhex(&t(3)?).ok_or("kms_master.escrowed is not hex")?,
+                escrow_fp: t(4)?,
+                check_value: t(5)?,
+            });
+        }
+        out.sort_by(|a, b| b.id.cmp(&a.id));
+        Ok(out)
+    }
+
+    /// The record of one generation.
+    pub async fn master(&self, generation: u64) -> Result<Option<MasterRow>, String> {
+        Ok(self.masters().await?.into_iter().find(|m| m.id == generation))
+    }
+
+    pub async fn delete_master(&self, generation: u64) -> Result<(), String> {
+        self.exec("DELETE FROM kms_master WHERE id = $1", &[Param::I64(generation as i64)]).await.map(drop)
     }
 
     pub async fn insert_master(&self, m: &MasterRow) -> Result<(), String> {
         self.exec(
-            "INSERT INTO kms_master (id, wrapped, provider, escrowed, escrow_fp, check_value, created_at) VALUES (1, $1, $2, $3, $4, $5, $6)",
+            "INSERT INTO kms_master (id, wrapped, provider, escrowed, escrow_fp, check_value, created_at) VALUES ($7, $1, $2, $3, $4, $5, $6)",
             &[
                 Param::Text(&hex(&m.wrapped)),
                 Param::Text(&m.provider),
@@ -270,6 +293,7 @@ impl Store {
                 Param::Text(&m.escrow_fp),
                 Param::Text(&m.check_value),
                 Param::I64(crate::state::now_micros()),
+                Param::I64(m.id as i64),
             ],
         )
         .await
@@ -279,13 +303,14 @@ impl Store {
     pub async fn update_master(&self, m: &MasterRow) -> Result<(), String> {
         let n = self
             .exec(
-                "UPDATE kms_master SET wrapped = $1, provider = $2, escrowed = $3, escrow_fp = $4, check_value = $5 WHERE id = 1",
+                "UPDATE kms_master SET wrapped = $1, provider = $2, escrowed = $3, escrow_fp = $4, check_value = $5 WHERE id = $6",
                 &[
                     Param::Text(&hex(&m.wrapped)),
                     Param::Text(&m.provider),
                     Param::Text(&hex(&m.escrowed)),
                     Param::Text(&m.escrow_fp),
                     Param::Text(&m.check_value),
+                    Param::I64(m.id as i64),
                 ],
             )
             .await?;
@@ -414,6 +439,19 @@ impl Store {
         Ok(())
     }
 
+    /// Erases one secret: DELETE, then PURGE. A secret already deleted or
+    /// purged, or never there, is done.
+    pub async fn erase_secret(&self, vault: &str, name: &str) -> Result<(), String> {
+        for verb in ["DELETE", "PURGE"] {
+            match self.vault_lines(&format!("VAULT {vault} {verb} SECRET {}", lit(name)), false).await {
+                Ok(_) => {}
+                Err(e) if e.contains("is deleted") || e.contains("is purged") || e.contains("42704") || e.contains("no secret") => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// `VAULT v ROTATE KEY TO '<uri>'`: every data key of the vault rewrapped
     /// under a new root.
     pub async fn rotate_root(&self, vault: &str, uri: &str) -> Result<Vec<String>, String> {
@@ -421,22 +459,55 @@ impl Store {
         Ok(lines.iter().map(|l| l.to_string()).collect())
     }
 
-    /// `BACKUP WAL`: the store's log, up to now, archived off the host. Fails
-    /// (and so does the caller) when it could not be, or when the store has
-    /// no backup configured.
+    /// `BACKUP DATABASE`: the store as it is now, archived off the host.
+    /// Fails (and so does the caller) when it could not be, or when the store
+    /// has no backup configured.
     pub async fn backup_barrier(&self) -> Result<(), String> {
-        self.run("BACKUP WAL").await.map(drop).map_err(|e| format!("{e} (key_durability backup needs the store's S3 backup)"))
+        // A snapshot, not the log alone (`BACKUP WAL`): a vault keeps each
+        // secret's data key in a file beside its table, and the ledger its
+        // chain, and neither is in the log. A store restored from a
+        // snapshot taken before a key was made has the key's row and
+        // nothing to open it with. The store is small; a snapshot of it is
+        // a few requests.
+        let mut last = String::new();
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            match self.run("BACKUP DATABASE").await {
+                Ok(_) => return Ok(()),
+                Err(e) => last = e,
+            }
+        }
+        Err(format!("{last} (key_durability backup needs the store's S3 backup)"))
     }
 
     // ---- audit --------------------------------------------------------------
 
-    /// The last row's sequence number and hash (the chain's head).
-    pub async fn audit_head(&self) -> Result<(i64, String), String> {
-        let rows = self.run(&format!("SELECT seq, hash FROM {AUDIT} ORDER BY seq DESC LIMIT 1")).await?;
-        match rows.get(0) {
-            Some(r) => Ok((r.get_i64(0).map_err(err)?, r.get_text(1).map_err(err)?.to_string())),
-            None => Ok((0, GENESIS.to_string())),
+    /// The last row's sequence number, hash and metadata epoch (the chain's
+    /// head). `hint` is a row the caller knows of (this host's high-water
+    /// mark, the head it last saw): the rows from there on are read by the
+    /// table's key instead of the whole ledger. A hint past the head (a
+    /// store put back) finds nothing, and the whole table is read.
+    pub async fn audit_head(&self, hint: i64) -> Result<(i64, String, i64), String> {
+        let read = |rows: rasterizeddb_client::Rows| -> Result<Option<(i64, String, i64)>, String> {
+            match rows.get(0) {
+                Some(r) => Ok(Some((r.get_i64(0).map_err(err)?, r.get_text(1).map_err(err)?.to_string(), r.get_i64(2).map_err(err)?))),
+                None => Ok(None),
+            }
+        };
+        if hint > 0 {
+            let rows = self
+                .client
+                .query(&format!("SELECT seq, hash, epoch FROM {AUDIT} WHERE seq >= $1 ORDER BY seq DESC LIMIT 1"), &[Param::I64(hint)])
+                .await
+                .map_err(err)?;
+            if let Some(head) = read(rows)? {
+                return Ok(head);
+            }
         }
+        let rows = self.run(&format!("SELECT seq, hash, epoch FROM {AUDIT} ORDER BY seq DESC LIMIT 1")).await?;
+        Ok(read(rows)?.unwrap_or((0, GENESIS.to_string(), 0)))
     }
 
     /// The hash of row `seq`, if there is one.
@@ -477,20 +548,31 @@ impl Store {
     /// Rows after `after_seq`, oldest first, at most `limit`, of one key if
     /// named.
     pub async fn read_audit(&self, after_seq: i64, limit: i64, key: Option<&str>) -> Result<Vec<AuditRow>, String> {
+        self.audit_rows(after_seq, limit, key, false).await
+    }
+
+    /// The newest `limit` rows (of one key if named), oldest of them first.
+    pub async fn read_audit_newest(&self, limit: i64, key: Option<&str>) -> Result<Vec<AuditRow>, String> {
+        let mut rows = self.audit_rows(0, limit, key, true).await?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    async fn audit_rows(&self, after_seq: i64, limit: i64, key: Option<&str>, newest: bool) -> Result<Vec<AuditRow>, String> {
+        // A page is one message from the store (8 MiB at most), and a row
+        // with a long detail is over a kilobyte.
+        let limit = limit.clamp(1, AUDIT_PAGE);
+        let order = if newest { "ORDER BY seq DESC" } else { "ORDER BY seq" };
         let rows = match key {
             Some(k) => {
                 self.client
                     .query(
-                        &format!("SELECT {AUDIT_COLUMNS} FROM {AUDIT} WHERE seq > $1 AND key_id = $2 ORDER BY seq LIMIT {}", limit.max(1)),
+                        &format!("SELECT {AUDIT_COLUMNS} FROM {AUDIT} WHERE seq > $1 AND key_id = $2 {order} LIMIT {limit}"),
                         &[Param::I64(after_seq), Param::Text(k)],
                     )
                     .await
             }
-            None => {
-                self.client
-                    .query(&format!("SELECT {AUDIT_COLUMNS} FROM {AUDIT} WHERE seq > $1 ORDER BY seq LIMIT {}", limit.max(1)), &[Param::I64(after_seq)])
-                    .await
-            }
+            None => self.client.query(&format!("SELECT {AUDIT_COLUMNS} FROM {AUDIT} WHERE seq > $1 {order} LIMIT {limit}"), &[Param::I64(after_seq)]).await,
         }
         .map_err(err)?;
         let mut out = Vec::with_capacity(rows.len());
@@ -518,11 +600,6 @@ impl Store {
         Ok(out)
     }
 
-    /// The newest metadata epoch the audit has recorded.
-    pub async fn audit_max_epoch(&self) -> Result<i64, String> {
-        let rows = self.run(&format!("SELECT MAX(epoch) FROM {AUDIT}")).await?;
-        Ok(rows.get(0).and_then(|r| r.get_opt_i64(0).ok().flatten()).unwrap_or(0))
-    }
 
     /// The server's own check of the ledger's chain.
     pub async fn verify_ledger(&self) -> Result<Vec<String>, String> {
@@ -545,9 +622,20 @@ impl Store {
 
 /// Checks a run of rows read in order from the start: contiguous sequence
 /// numbers, each row's hash, each row's link to the one before, and (with a
-/// checker) each row's MAC.
-pub fn verify_chain(rows: &[AuditRow], mut prev_seq: i64, mut prev_hash: String, mac_ok: Option<&dyn Fn(&str, &str) -> bool>) -> Result<(), String> {
+/// checker) each row's MAC. The metadata epoch a row records never goes
+/// back along the chain (`prev_epoch`: the row before's, 0 at the start):
+/// that is what lets the head's epoch stand for the newest the audit saw.
+pub fn verify_chain(
+    rows: &[AuditRow],
+    mut prev_seq: i64,
+    mut prev_hash: String,
+    mut prev_epoch: i64,
+    mac_ok: Option<&dyn Fn(&str, &str) -> bool>,
+) -> Result<(), String> {
     for r in rows {
+        if r.epoch < prev_epoch {
+            return Err(format!("audit row {} records metadata epoch {}, older than the row before ({prev_epoch})", r.seq, r.epoch));
+        }
         if r.seq != prev_seq + 1 {
             return Err(format!("audit row {} follows {prev_seq}: rows are missing", r.seq));
         }
@@ -564,6 +652,7 @@ pub fn verify_chain(rows: &[AuditRow], mut prev_seq: i64, mut prev_hash: String,
         }
         prev_seq = r.seq;
         prev_hash = r.hash.clone();
+        prev_epoch = r.epoch;
     }
     Ok(())
 }
@@ -595,19 +684,28 @@ mod tests {
         let c = row(3, &b.hash);
         let rows = vec![a.clone(), b.clone(), c.clone()];
         let ok = |h: &str, m: &str| m == format!("mac-of-{h}");
-        verify_chain(&rows, 0, GENESIS.to_string(), Some(&ok)).unwrap();
+        verify_chain(&rows, 0, GENESIS.to_string(), 0, Some(&ok)).unwrap();
         let mut altered = rows.clone();
         altered[1].outcome = "denied".into();
-        assert!(verify_chain(&altered, 0, GENESIS.to_string(), None).unwrap_err().contains("altered"));
-        assert!(verify_chain(&[a.clone(), c.clone()], 0, GENESIS.to_string(), None).unwrap_err().contains("missing"));
+        assert!(verify_chain(&altered, 0, GENESIS.to_string(), 0, None).unwrap_err().contains("altered"));
+        assert!(verify_chain(&[a.clone(), c.clone()], 0, GENESIS.to_string(), 0, None).unwrap_err().contains("missing"));
         let mut relinked = c.clone();
         relinked.prev_hash = a.hash.clone();
         relinked.seq = 2;
         relinked.hash = relinked.compute_hash();
         // A row recomputed to fit still breaks the next link.
-        assert!(verify_chain(&[a.clone(), relinked.clone(), c], 0, GENESIS.to_string(), None).is_err());
+        assert!(verify_chain(&[a.clone(), relinked.clone(), c], 0, GENESIS.to_string(), 0, None).is_err());
         // And without the master key it cannot be signed.
-        assert!(verify_chain(&[a, relinked], 0, GENESIS.to_string(), Some(&ok)).unwrap_err().contains("forged"));
+        assert!(verify_chain(&[a.clone(), relinked], 0, GENESIS.to_string(), 0, Some(&ok)).unwrap_err().contains("forged"));
+        // An epoch that goes back is refused, even in rows that chain.
+        let mut up = row(1, GENESIS);
+        up.epoch = 5;
+        up.hash = up.compute_hash();
+        let mut down = row(2, &up.hash);
+        down.epoch = 4;
+        down.hash = down.compute_hash();
+        assert!(verify_chain(&[up, down], 0, GENESIS.to_string(), 0, None).unwrap_err().contains("older"));
+        drop(a);
         let mut e = b.clone();
         e.epoch = 9;
         assert_ne!(e.compute_hash(), b.hash, "the epoch is covered");

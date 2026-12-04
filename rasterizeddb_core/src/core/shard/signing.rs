@@ -2,20 +2,28 @@
 //!
 //! The authority signs a map's canonical bytes (`ShardMap::to_binary`, which
 //! carries the cluster, the epoch, every shard and range, and the digest)
-//! with Ed25519. A shard started with `--authority-key` refuses a map whose
-//! signature is missing or does not verify, at start and at `SHARD MAP
-//! INSTALL`, so nobody who can reach a shard's admin port alone can hand it
-//! a map. A map file's signature is the hex in `<map>.sig` beside it.
+//! with ML-DSA-65 (FIPS 204), which a quantum computer cannot forge. Keys
+//! made before it are Ed25519 and still accepted: the key's length says
+//! which (32 bytes Ed25519, 1952 ML-DSA-65). A shard started with
+//! `--authority-key` refuses a map whose signature is missing or does not
+//! verify, at start and at `SHARD MAP INSTALL`, so nobody who can reach a
+//! shard's admin port alone can hand it a map. A map file's signature is the
+//! hex in `<map>.sig` beside it.
 
 use std::sync::OnceLock;
 
-use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
+use aws_lc_rs::signature::{ED25519, ML_DSA_65, UnparsedPublicKey, VerificationAlgorithm};
 use rasterizeddb_router::ShardMap;
 
-static AUTHORITY: OnceLock<[u8; 32]> = OnceLock::new();
+static AUTHORITY: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// An Ed25519 public key's length.
+pub const ED25519_KEY_LEN: usize = 32;
+/// An ML-DSA-65 public key's length.
+pub const ML_DSA_65_KEY_LEN: usize = 1952;
 
 /// Sets the authority's public key; once, at start.
-pub fn set_authority(key: [u8; 32]) {
+pub fn set_authority(key: Vec<u8>) {
     let _ = AUTHORITY.set(key);
 }
 
@@ -24,10 +32,36 @@ pub fn required() -> bool {
     AUTHORITY.get().is_some()
 }
 
-/// Parses a public key written as 64 hex digits.
-pub fn parse_key(hex: &str) -> Result<[u8; 32], String> {
-    let bytes = parse_hex(hex.trim())?;
-    <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| "an Ed25519 public key is 32 bytes (64 hex digits)".to_string())
+/// The algorithm a public key of this length is for.
+fn algorithm(key: &[u8]) -> Option<&'static dyn VerificationAlgorithm> {
+    match key.len() {
+        ED25519_KEY_LEN => Some(&ED25519),
+        ML_DSA_65_KEY_LEN => Some(&ML_DSA_65),
+        _ => None,
+    }
+}
+
+/// Parses a public key: hex (3904 digits for ML-DSA-65, 64 for Ed25519),
+/// or the path of a file holding that hex.
+pub fn parse_key(value: &str) -> Result<Vec<u8>, String> {
+    let value = value.trim();
+    let bytes = match parse_hex(value) {
+        Ok(b) => b,
+        Err(_) => {
+            let text = std::fs::read_to_string(value)
+                .map_err(|e| format!("the authority key is neither hex nor a readable file ({value}: {e})"))?;
+            parse_hex(text.trim()).map_err(|e| format!("{value}: {e}"))?
+        }
+    };
+    if algorithm(&bytes).is_none() {
+        return Err(format!(
+            "an authority public key is ML-DSA-65 ({ML_DSA_65_KEY_LEN} bytes, {} hex digits) or Ed25519 \
+             ({ED25519_KEY_LEN} bytes, 64 hex digits), not {} bytes",
+            ML_DSA_65_KEY_LEN * 2,
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
 }
 
 pub fn parse_hex(hex: &str) -> Result<Vec<u8>, String> {
@@ -49,7 +83,8 @@ pub fn check(map: &ShardMap, signature: Option<&[u8]>) -> Result<(), String> {
             map.epoch()
         ));
     };
-    UnparsedPublicKey::new(&ED25519, key)
+    let alg = algorithm(key).ok_or("the authority's key has no known algorithm")?;
+    UnparsedPublicKey::new(alg, key.as_slice())
         .verify(&map.to_binary(), sig)
         .map_err(|_| format!("the cluster map at epoch {}'s signature does not verify against the authority's key", map.epoch()))
 }

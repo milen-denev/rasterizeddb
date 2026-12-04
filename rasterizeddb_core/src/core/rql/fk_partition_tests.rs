@@ -83,12 +83,12 @@ async fn a_check_of_a_partitioned_parent_reads_one_partition_per_key() {
 
     let (_, home) = reads_of(&db, "rt_p", "SELECT id FROM rt_p WHERE id = 5").await;
     assert_eq!(home.len(), 1, "a key's own partition: {home:?}");
-    crate::core::rql::executor::fk_probe_hooks::take();
+    crate::core::rql::executor::fk_probe_hooks::take("rt_p");
 
     let (out, reads) = reads_of(&db, "rt_p", "INSERT INTO rt_c (cid, pid) VALUES (1, 5)").await;
     ok(out, "insert");
     assert_eq!(reads, vec![home[0], home[0]], "the probe and its recheck, each in the key's partition");
-    let probes = crate::core::rql::executor::fk_probe_hooks::take();
+    let probes = crate::core::rql::executor::fk_probe_hooks::take("rt_p");
     assert!(
         probes.iter().filter(|(t, parent)| t == "rt_p" && *parent).count() >= 2,
         "the parent was probed as a partitioned parent: {probes:?}"
@@ -139,6 +139,7 @@ async fn a_check_that_cannot_route_is_refused_never_skipped() {
             parent_table: "nr_p".to_string(),
             parent_columns: vec!["alt".to_string()],
             match_full: false,
+            deferral: Default::default(),
             on_delete_columns: Vec::new(),
             on_delete: crate::core::rql::foreign_key::ReferentialAction::NoAction,
             on_update: crate::core::rql::foreign_key::ReferentialAction::NoAction,
@@ -482,18 +483,18 @@ async fn a_composite_check_of_a_partitioned_parent_reads_one_partition_per_tuple
         distinct(&all)
     };
     assert!(materialized.len() > 8, "the parent spans most partitions: {materialized:?}");
-    crate::core::rql::executor::fk_probe_hooks::take();
+    crate::core::rql::executor::fk_probe_hooks::take("cr_p");
 
     // i = 1 and i = 50. Its home partition, then the probe and recheck.
     for (d, c, id) in [(-39i64, 1i64, 1i64), (10, 0, 50)] {
         let (_, home) = reads_of(&db, "cr_p", &format!("SELECT id FROM cr_p WHERE d = {d} AND c = {c} AND id = {id}")).await;
         assert_eq!(home.len(), 1, "a tuple's own partition: {home:?}");
-        crate::core::rql::executor::fk_probe_hooks::take();
+        crate::core::rql::executor::fk_probe_hooks::take("cr_p");
         let (out, reads) =
             reads_of(&db, "cr_p", &format!("INSERT INTO cr_c VALUES ({d}, {c}, {id}, 1)")).await;
         ok(out, "insert");
         assert_eq!(reads, vec![home[0], home[0]], "the probe and its recheck, each in the tuple's partition");
-        let probes = crate::core::rql::executor::fk_probe_hooks::take();
+        let probes = crate::core::rql::executor::fk_probe_hooks::take("cr_p");
         assert!(
             probes.iter().filter(|(t, parent)| t == "cr_p" && *parent).count() >= 2,
             "the parent was probed as a partitioned parent: {probes:?}"
@@ -585,6 +586,7 @@ async fn a_composite_check_that_cannot_route_is_refused_never_skipped() {
             parent_table: "cn_p".to_string(),
             parent_columns: vec!["a".to_string(), "b".to_string()],
             match_full: false,
+            deferral: Default::default(),
             on_delete_columns: Vec::new(),
             on_delete: crate::core::rql::foreign_key::ReferentialAction::NoAction,
             on_update: crate::core::rql::foreign_key::ReferentialAction::NoAction,

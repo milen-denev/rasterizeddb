@@ -1048,7 +1048,7 @@ impl Producer {
         }
         let producer_id = if options.idempotent {
             let mut b = [0u8; 8];
-            let _ = getrandom::fill(&mut b);
+            let _ = crate::types::random_bytes(&mut b);
             u64::from_le_bytes(b) | 1
         } else {
             0

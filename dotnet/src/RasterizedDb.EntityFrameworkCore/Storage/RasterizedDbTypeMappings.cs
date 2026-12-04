@@ -352,6 +352,7 @@ public class RasterizedDbTypeMappingSource : RelationalTypeMappingSource
     private static readonly RasterizedDbDateOnlyTypeMapping Date = new();
     private static readonly RasterizedDbTimeOnlyTypeMapping Time = new();
     private static readonly RasterizedDbIntervalTypeMapping Interval = new();
+    private static readonly RasterizedDbVectorTypeMapping Vector = new();
 
     private static readonly Dictionary<Type, RelationalTypeMapping> ByClrType = new()
     {
@@ -372,6 +373,7 @@ public class RasterizedDbTypeMappingSource : RelationalTypeMappingSource
         [typeof(DateOnly)] = Date,
         [typeof(TimeOnly)] = Time,
         [typeof(TimeSpan)] = Interval,
+        [typeof(RasterizedDb.Data.RasterizedDbVector)] = Vector,
     };
 
     // The first mapping of each list is the one a column of that type gets when no CLR type is asked for.
@@ -414,6 +416,7 @@ public class RasterizedDbTypeMappingSource : RelationalTypeMappingSource
         ["time without time zone"] = [Time],
         ["time"] = [Time],
         ["interval"] = [Interval],
+        ["vector"] = [Vector],
     };
 
     public RasterizedDbTypeMappingSource(TypeMappingSourceDependencies dependencies, RelationalTypeMappingSourceDependencies relationalDependencies)

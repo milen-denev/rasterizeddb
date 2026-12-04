@@ -202,8 +202,11 @@ The enterprise tenancy policy adds:
   applies on pgwire, native, rshard (the gateway), redis, MySQL and TDS, and
   covers trust logins too.
 - **Approvals** (`core::tde::approval`).
-  - An approval is an Ed25519 signature, by the approver the tenant
-    registered (`APPROVER 'ed25519:<base64>'`), over:
+  - An approval is an ML-DSA-65 (FIPS 204) signature, by the approver the
+    tenant registered (`APPROVER 'mldsa65:<base64>'`), over the items below.
+    An Ed25519 approver (`'ed25519:<base64>'`) registered before is still
+    accepted, but a quantum computer could forge its signatures: register an
+    ML-DSA-65 one in its place. The signature covers:
     - the tenant;
     - the action (`reset-password`, `mode-managed` or `rekey`);
     - the SHA-256 of its argument;
@@ -289,7 +292,7 @@ ALTER DATABASE shop ALTER ROLE shop_admin PASSWORD 'SCRAM-SHA-256$…'   -- the 
 SHOW DATABASE ENCRYPTION                             -- database | mode (managed/customer/closed) | key_provider | detail
 
 -- enterprise, in the operator's database
-CREATE TENANT acme OWNER acme_admin PASSWORD '…' MODE customer KEY '…' APPROVER 'ed25519:…';
+CREATE TENANT acme OWNER acme_admin PASSWORD '…' MODE customer KEY '…' APPROVER 'mldsa65:…';
 ALTER TENANT acme SET MODE customer KEY '…' [APPROVER '…'] [APPROVAL 'rdbapprove1.…'];
 ALTER TENANT acme SET MODE managed APPROVAL 'rdbapprove1.…';
 ALTER TENANT acme RESET PASSWORD 'SCRAM-SHA-256$…' APPROVAL 'rdbapprove1.…';

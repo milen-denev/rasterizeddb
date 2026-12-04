@@ -152,6 +152,21 @@ pub enum PgFunc {
     StringToArray,
     ArrayToString,
     Cardinality,
+    /// pgvector's distances over `real[]` values or `'[…]'` text
+    /// (`core::vector`): `l2_distance` (`<->`), `cosine_distance` (`<=>`),
+    /// `inner_product`, `vector_negative_inner_product` (`<#>`),
+    /// `l1_distance` (`<+>`); and `vector_dims`, `vector_norm`.
+    L2Distance,
+    CosineDistance,
+    InnerProduct,
+    NegativeInnerProduct,
+    L1Distance,
+    VectorDims,
+    VectorNorm,
+    /// `vector_knn_candidate(column, '[…]', 'k')`: true of every row. What
+    /// `rql::vector_sql` adds to a nearest-neighbour query for an
+    /// approximate index to answer with candidates (`index::gin`).
+    Knn,
     /// `array_append(a, e)`, `array_prepend(e, a)`, `array_cat(a, b)`: one
     /// dimension, as `||` concatenates (`value_codec::array_cat`). Not
     /// strict: a NULL array is the empty one.
@@ -205,6 +220,7 @@ pub enum PgFunc {
     RegtypeName,
     /// `sha224`, `sha256`, `sha384`, `sha512` of a `bytea` (or text's bytes):
     /// the digest as `bytea`.
+    Sha1,
     Sha224,
     Sha256,
     Sha384,
@@ -311,6 +327,8 @@ fn range_bound_type(range: &DbType) -> DbType {
 /// Every name [`lookup`] answers, upper case: what routes a call to the
 /// evaluator from a select list or a `WHERE` (`expr::is_function`).
 pub const NAMES: &[&str] = &[
+    "L2_DISTANCE", "COSINE_DISTANCE", "INNER_PRODUCT", "VECTOR_NEGATIVE_INNER_PRODUCT", "L1_DISTANCE", "VECTOR_DIMS",
+    "VECTOR_NORM", "L2_NORM", "VECTOR_KNN_CANDIDATE",
     "LEFT", "RIGHT", "SUBSTR", "SUBSTRING", "STRPOS", "POSITION", "REVERSE", "REPEAT", "CONCAT", "CONCAT_WS",
     "SPLIT_PART", "SUBSTRING_INDEX", "TRANSLATE", "ASCII", "CHR", "STARTS_WITH", "INITCAP", "MD5", "TO_HEX", "RDB_ROUTE_BLOCK", "RDB_ROUTE_POINT", "RDB_SHARD_OF", "QUOTE_LITERAL",
     "FORMAT", "REGEXP_REPLACE", "CEIL", "CEILING", "FLOOR", "SIGN", "POWER", "POW", "SQRT", "CBRT", "EXP", "LN",
@@ -323,7 +341,7 @@ pub const NAMES: &[&str] = &[
     "PG_GET_FUNCTION_RESULT", "PG_GET_FUNCTION_ARGUMENTS", "PG_GET_FUNCTION_IDENTITY_ARGUMENTS", "PG_GET_EXPR",
     "PG_ENCODING_TO_CHAR", "OBJ_DESCRIPTION", "COL_DESCRIPTION", "SHOBJ_DESCRIPTION", "PG_RELATION_IS_PUBLISHABLE",
     "PG_COLUMN_IS_UPDATABLE", "__REGCLASS_NAME", "__REGTYPE_NAME", "PG_GET_STATISTICSOBJDEF_COLUMNS", "PG_GET_TRIGGERDEF",
-    "PG_GET_RULEDEF", "SHA224", "SHA256", "SHA384", "SHA512", "CONVERT_TO", "CONVERT_FROM",
+    "PG_GET_RULEDEF", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "CONVERT_TO", "CONVERT_FROM",
     "SIN", "COS", "TAN", "COT", "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH", "ASINH", "ACOSH", "ATANH",
     "ISFINITE", "GET_BYTE", "REGEXP_COUNT", "REGEXP_SUBSTR", "REGEXP_SPLIT_TO_ARRAY", "ARRAY_POSITION",
     "ARRAY_REMOVE", "ARRAY_REPLACE", "ARRAY_UPPER", "ARRAY_LOWER", "ARRAY_DIMS", "TRIM_ARRAY", "ARRAY_FILL",
@@ -489,6 +507,14 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "STRING_TO_ARRAY" => (StringToArray, &[2, 3]),
         "ARRAY_TO_STRING" => (ArrayToString, &[2, 3]),
         "CARDINALITY" => (Cardinality, &[1]),
+        "L2_DISTANCE" => (L2Distance, &[2]),
+        "COSINE_DISTANCE" => (CosineDistance, &[2]),
+        "INNER_PRODUCT" => (InnerProduct, &[2]),
+        "VECTOR_NEGATIVE_INNER_PRODUCT" => (NegativeInnerProduct, &[2]),
+        "L1_DISTANCE" => (L1Distance, &[2]),
+        "VECTOR_DIMS" => (VectorDims, &[1]),
+        "VECTOR_NORM" | "L2_NORM" => (VectorNorm, &[1]),
+        "VECTOR_KNN_CANDIDATE" => (Knn, &[3, 4]),
         "ARRAY_APPEND" => (ArrayAppend, &[2]),
         "ARRAY_PREPEND" => (ArrayPrepend, &[2]),
         "ARRAY_CAT" => (ArrayCat, &[2]),
@@ -513,6 +539,9 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "PG_GET_STATISTICSOBJDEF_COLUMNS" => (Description, &[1]),
         "PG_GET_TRIGGERDEF" => (Description, &[1, 2]),
         "PG_GET_RULEDEF" => (Description, &[1, 2]),
+        // Not PostgreSQL's (pgcrypto's digest(x, 'sha1')): SQL Server's
+        // HASHBYTES('SHA1', …) is written to it.
+        "SHA1" => (Sha1, &[1]),
         "SHA224" => (Sha224, &[1]),
         "SHA256" => (Sha256, &[1]),
         "SHA384" => (Sha384, &[1]),
@@ -607,7 +636,9 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
     use PgFunc::*;
     let first = || args.first().map(crate::core::rql::expr::static_type).unwrap_or(DbType::NULL);
     match func {
-        Strpos | Ascii | JsonbArrayLength | NumNonnulls | NumNulls | Cardinality | WidthBucket => DbType::I32,
+        Strpos | Ascii | JsonbArrayLength | NumNonnulls | NumNulls | Cardinality | WidthBucket | VectorDims => DbType::I32,
+        L2Distance | CosineDistance | InnerProduct | NegativeInnerProduct | L1Distance | VectorNorm => DbType::F64,
+        Knn => DbType::BOOL,
         Factorial => DbType::DECIMAL,
         StartsWith | PgInputIsValid => DbType::BOOL,
         TickDigit => DbType::I32,
@@ -640,7 +671,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         PgGetUserById | FormatType | PgGetIndexDef | PgGetConstraintDef | PgGetPartKeyDef | PgGetFunctionResult
         | PgGetFunctionArguments | PgGetExpr | PgEncodingToChar | Description | RegclassName | RegtypeName => DbType::STRING,
         RelationIsPublishable | ColumnIsUpdatable => DbType::BOOL,
-        Sha224 | Sha256 | Sha384 | Sha512 | ConvertTo => DbType::BYTEA,
+        Sha1 | Sha224 | Sha256 | Sha384 | Sha512 | ConvertTo => DbType::BYTEA,
         ConvertFrom => DbType::STRING,
         Div => DbType::DECIMAL,
         Gcd | Lcm => match first() {
@@ -654,6 +685,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         Decode => DbType::BYTEA,
         JsonBuildObject | JsonBuildArray | ToJson | JsonbSet | JsonbStripNulls | JsonbInsert => DbType::JSONB,
         Overlay if first() == DbType::BYTEA => DbType::BYTEA,
+        Substr if first() == DbType::BYTEA => DbType::BYTEA,
         JsonBuildObjectText | JsonBuildArrayText | ToJsonText => DbType::JSONTEXT,
         StringToArray | ArrayCtor | ArraySlice | ArrayCast | ArrayAppend | ArrayPrepend | ArrayCat => DbType::ARRAY,
         BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight | BitNot => bitwise_type(func, args),
@@ -1386,6 +1418,94 @@ fn mysql_leading_number(text: &str) -> f64 {
     t[..stop].parse::<f64>().unwrap_or(0.0)
 }
 
+/// A vector argument's numbers written over `out`: a `vector`'s, a
+/// `real[]`'s, or `'[1,2,3]'` text's.
+fn vector_into(v: &Value, out: &mut Vec<f32>) -> Result<(), String> {
+    match v {
+        Value::Data { bytes, db_type } => vector_bytes_into(bytes, db_type, out),
+        Value::Null => vector_bytes_into(&[], &DbType::STRING, out),
+    }
+}
+
+/// [`vector_into`] over a value's bytes where they lie.
+fn vector_bytes_into(bytes: &[u8], db_type: &DbType, out: &mut Vec<f32>) -> Result<(), String> {
+    thread_local! {
+        /// The last vector written as text, and its numbers: a query's
+        /// vector is the same text for every row it is compared with.
+        static LAST_TEXT: std::cell::RefCell<(String, Vec<f32>)> = const { std::cell::RefCell::new((String::new(), Vec::new())) };
+    }
+    match db_type {
+        DbType::VECTOR => {
+            crate::core::vector::decode_into(bytes, out).ok_or_else(|| "a stored vector is damaged".to_string())
+        }
+        DbType::ARRAY => {
+            *out = crate::core::vector::parse_array(bytes)
+                .ok_or_else(|| "a vector is a one-dimensional array of numbers without a NULL".to_string())?;
+            Ok(())
+        }
+        other => {
+            // A string's bytes are compared with the last text as they are:
+            // making the text of a query's vector once per row (its bytes
+            // checked as UTF-8 and copied) was a quarter of an exact scan.
+            let written = (*other == DbType::STRING).then_some(bytes);
+            LAST_TEXT.with(|last| {
+                let mut last = last.borrow_mut();
+                if last.1.is_empty() || written.is_none_or(|w| w != last.0.as_bytes()) {
+                    let text = text_of(&Value::Data { bytes: bytes.to_vec(), db_type: other.clone() });
+                    if last.0 != text || last.1.is_empty() {
+                        last.1 = crate::core::vector::parse_text(&text)?;
+                        last.0 = text;
+                    }
+                }
+                out.clear();
+                out.extend_from_slice(&last.1);
+                Ok(())
+            })
+        }
+    }
+}
+
+/// The distance function `func` is, if it is one.
+pub(crate) fn distance_metric(func: PgFunc) -> Option<crate::core::vector::Metric> {
+    use crate::core::vector::Metric;
+    Some(match func {
+        PgFunc::L2Distance => Metric::L2,
+        PgFunc::CosineDistance => Metric::Cosine,
+        PgFunc::InnerProduct => Metric::Inner,
+        PgFunc::NegativeInnerProduct => Metric::NegativeInner,
+        PgFunc::L1Distance => Metric::L1,
+        _ => return None,
+    })
+}
+
+/// The distance between two vector values read where their bytes lie (a
+/// row's cell, a statement's literal): a scan copies neither.
+pub(crate) fn distance_between(
+    metric: crate::core::vector::Metric,
+    a: (&[u8], &DbType),
+    b: (&[u8], &DbType),
+) -> Result<f64, String> {
+    thread_local! {
+        /// Both operands' numbers, kept between rows: a distance over a
+        /// table allocates nothing.
+        static OPERANDS: std::cell::RefCell<(Vec<f32>, Vec<f32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    OPERANDS.with(|both| {
+        let mut both = both.borrow_mut();
+        let (x, y) = &mut *both;
+        vector_bytes_into(a.0, a.1, x)?;
+        vector_bytes_into(b.0, b.1, y)?;
+        crate::core::vector::distance(metric, x, y)
+    })
+}
+
+/// [`vector_into`], as a list of its own.
+fn vector_of(v: &Value) -> Result<Vec<f32>, String> {
+    let mut out = Vec::new();
+    vector_into(v, &mut out)?;
+    Ok(out)
+}
+
 fn text_value(text: String) -> Value {
     data(text.into_bytes(), DbType::STRING)
 }
@@ -1636,7 +1756,6 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             })
         }
         Substr => {
-            let chars: Vec<char> = s(0).chars().collect();
             let start = int_of(&args[1], "the start")?;
             let end = match args.get(2) {
                 Some(len) => {
@@ -1649,6 +1768,15 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 None => i64::MAX,
             };
             let from = (start.max(1) - 1) as usize;
+            // A bytea is cut by its bytes and stays a bytea, as PostgreSQL
+            // cuts one: read as text, `substring('\x1e2f3a'::bytea from 1
+            // for 2)` cut the `\x…` spelling and answered '\x' (the TDS
+            // front end pads a binary(n) by cutting one).
+            if let Value::Data { bytes, db_type: DbType::BYTEA } = &args[0] {
+                let to = (end.max(1) - 1).min(bytes.len() as i64) as usize;
+                return Ok(data(if from >= to { Vec::new() } else { bytes[from..to].to_vec() }, DbType::BYTEA));
+            }
+            let chars: Vec<char> = s(0).chars().collect();
             let to = (end.max(1) - 1).min(chars.len() as i64) as usize;
             text_value(if from >= to { String::new() } else { chars[from..to].iter().collect() })
         }
@@ -1721,6 +1849,27 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             text_value(c.to_string())
         }
         StartsWith => data(vec![u8::from(s(0).starts_with(&s(1)))], DbType::BOOL),
+        L2Distance | CosineDistance | InnerProduct | NegativeInnerProduct | L1Distance => {
+            use crate::core::vector::Metric;
+            let metric = match func {
+                L2Distance => Metric::L2,
+                CosineDistance => Metric::Cosine,
+                InnerProduct => Metric::Inner,
+                NegativeInnerProduct => Metric::NegativeInner,
+                _ => Metric::L1,
+            };
+            fn bytes_of(v: &Value) -> (&[u8], DbType) {
+                match v {
+                    Value::Data { bytes, db_type } => (bytes.as_slice(), db_type.clone()),
+                    Value::Null => (&[], DbType::STRING),
+                }
+            }
+            let ((a, at), (b, bt)) = (bytes_of(&args[0]), bytes_of(&args[1]));
+            float_value(distance_between(metric, (a, &at), (b, &bt))?)
+        }
+        VectorDims => int_value(vector_of(&args[0])?.len() as i64),
+        VectorNorm => float_value(crate::core::vector::norm(&vector_of(&args[0])?)),
+        Knn => data(vec![1], DbType::BOOL),
         PgInputIsValid => data(vec![u8::from(crate::core::rql::expr::input_is_valid(&s(0), &s(1))?)], DbType::BOOL),
         TickDigit => int_value(tick_offset(&s(0))),
         MysqlNumber => float_value(mysql_leading_number(&s(0))),
@@ -2555,16 +2704,20 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         Description => Value::Null,
         RelationIsPublishable => data(vec![0], DbType::BOOL),
         ColumnIsUpdatable => data(vec![1], DbType::BOOL),
+        Sha1 => {
+            let sha1 = &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY;
+            data(crate::core::fips::digest(sha1, &bytea_argument(&args[0])), DbType::BYTEA)
+        }
         Sha224 | Sha256 | Sha384 | Sha512 => {
-            use sha2::Digest;
+            use aws_lc_rs::digest::{SHA224, SHA256, SHA384, SHA512};
             let input = bytea_argument(&args[0]);
-            let digest = match func {
-                Sha224 => sha2::Sha224::digest(&input).to_vec(),
-                Sha256 => sha2::Sha256::digest(&input).to_vec(),
-                Sha384 => sha2::Sha384::digest(&input).to_vec(),
-                _ => sha2::Sha512::digest(&input).to_vec(),
+            let algorithm = match func {
+                Sha224 => &SHA224,
+                Sha256 => &SHA256,
+                Sha384 => &SHA384,
+                _ => &SHA512,
             };
-            data(digest, DbType::BYTEA)
+            data(crate::core::fips::digest(algorithm, &input), DbType::BYTEA)
         }
         ConvertTo | ConvertFrom => {
             let encoding = s(1).to_ascii_uppercase().replace(['-', '_'], "");
@@ -2591,6 +2744,17 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                     return Ok(data(out, DbType::BYTEA));
                 }
                 return Ok(text_value(bytea_argument(&args[0]).iter().map(|b| char::from(*b)).collect()));
+            }
+            // UTF-16 little-endian: SQL Server's nvarchar bytes, for its
+            // front end's CAST(N'…' AS varbinary) and HASHBYTES. Not one of
+            // PostgreSQL's encodings.
+            if encoding == "UTF16LE" {
+                if func == ConvertTo {
+                    return Ok(data(s(0).encode_utf16().flat_map(u16::to_le_bytes).collect(), DbType::BYTEA));
+                }
+                let bytes = bytea_argument(&args[0]);
+                let units: Vec<u16> = bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect();
+                return Ok(text_value(String::from_utf16_lossy(&units)));
             }
             if encoding != "UTF8" && !ascii {
                 return Err(format!("conversion to or from encoding \"{}\" is not supported here", s(1)));

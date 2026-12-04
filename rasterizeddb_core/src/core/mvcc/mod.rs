@@ -71,6 +71,7 @@ pub(crate) fn fold_lock_name(name: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 pub mod row_locks;
+pub mod ssi;
 pub mod status;
 pub mod table_locks;
 pub mod transaction;

@@ -36,6 +36,105 @@ use super::{MsAuth, MsTls, Shared};
 const SERVER_NAME: &str = "rasterizeddb";
 const STATEMENT_SAVEPOINT: &str = "rdb_tds_statement";
 
+/// Whether a batch's errors end it as SQL Server's do (`BatchEnd`), and a
+/// batch that writes runs as one unit (`BatchUnit`) so that a compile error
+/// can leave it as if nothing ran: SQL Server compiles a batch whole and
+/// runs none of it then. Off: every statement commits on its own and the
+/// batch goes on after any error. `SET CONFIG mssql.batch_transaction`.
+static BATCH_TRANSACTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn batch_transaction() -> bool {
+    BATCH_TRANSACTION.load(Ordering::Relaxed)
+}
+
+pub fn set_batch_transaction(on: bool) {
+    BATCH_TRANSACTION.store(on, Ordering::Relaxed);
+}
+
+/// What an error does to the batch it ends in, as SQL Server 2022 does
+/// (autocommit, XACT_ABORT off; checked against it statement by statement).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BatchEnd {
+    /// Only the statement fails (2627, 547, 8134, ...): the batch goes on.
+    Statement,
+    /// Raised running the statement (208, a column of a table the batch
+    /// itself creates): what ran before stays, nothing after runs; a
+    /// client's transaction stays open.
+    Stop,
+    /// A conversion error (245, 241) or a name taken (2714): as `Stop` in
+    /// autocommit, but it rolls
+    /// back the client's open transaction whole.
+    Doom,
+    /// Raised compiling the batch (syntax, 195, a column of a table that
+    /// already existed): none of the batch runs, so what ran is undone.
+    Compile,
+}
+
+/// How error `e`, raised by statement `stmt`, ends its batch. A missing
+/// column is a compile error unless the statement names a table the batch
+/// creates: SQL Server defers compiling that statement to when it runs (a
+/// table the batch only ALTERs is compiled as it was, so not deferred).
+fn batch_end(e: &TsqlError, stmt: &Stmt, created: &[String]) -> BatchEnd {
+    match e.number {
+        102 | 156 | 170 | 195 | 402 | 4121 => BatchEnd::Compile,
+        207 if !stmt_names_any(stmt, created) => BatchEnd::Compile,
+        207 | 208 => BatchEnd::Stop,
+        // 2714: an object of that name exists (rasterizeddb-ed's b32 against
+        // SQL Server 2022: a CREATE TABLE ends the batch and the client's
+        // transaction as a conversion error does).
+        241 | 245 | 2714 | 8114 => BatchEnd::Doom,
+        _ => BatchEnd::Statement,
+    }
+}
+
+/// The tables a batch creates, lowercased, last name part.
+fn tables_made(tokens: &[Token]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, t) in tokens.iter().enumerate() {
+        if !t.is_word("TABLE") || !k.checked_sub(1).is_some_and(|p| tokens[p].is_word("CREATE")) {
+            continue;
+        }
+        let mut at = k + 1;
+        let mut name = None;
+        while let Some(i) = tokens.get(at).and_then(|t| t.ident()) {
+            name = Some(i.to_lowercase());
+            if !tokens.get(at + 1).is_some_and(|t| t.is_op(".")) {
+                break;
+            }
+            at += 2;
+        }
+        out.extend(name);
+    }
+    out
+}
+
+/// Whether a statement names any of `names` (lowercased).
+fn stmt_names_any(stmt: &Stmt, names: &[String]) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    let tokens = |ts: &[Token]| ts.iter().any(|t| t.ident().is_some_and(|i| names.iter().any(|n| i.eq_ignore_ascii_case(n))));
+    match stmt {
+        Stmt::Simple(ts) => tokens(ts),
+        Stmt::Block(body) => body.iter().any(|s| stmt_names_any(s, names)),
+        Stmt::If { condition, then, otherwise } => {
+            tokens(condition) || stmt_names_any(then, names) || otherwise.as_ref().is_some_and(|o| stmt_names_any(o, names))
+        }
+        Stmt::While { condition, body } => tokens(condition) || stmt_names_any(body, names),
+        Stmt::Try { body, catch } => body.iter().chain(catch.iter()).any(|s| stmt_names_any(s, names)),
+    }
+}
+
+/// How a batch is run as one unit, when it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BatchUnit {
+    /// The batch's own transaction: BEGIN before it, COMMIT after. The
+    /// client never sees it (no transaction ENVCHANGE, @@TRANCOUNT 0).
+    Transaction,
+    /// Inside the client's transaction: a savepoint, `rdb_tds_batch<depth>`.
+    Savepoint(u32),
+}
+
 const VERSION_TEXT: &str =
     "Microsoft SQL Server 2022 (RTM) - 16.0.4000.0 (X64) \n\tRasterizedDB (SQL Server protocol)";
 
@@ -80,6 +179,9 @@ enum Flow {
 struct Var {
     value: Value,
     string: bool,
+    /// Declared varchar/char/text (single-byte), not nvarchar: its bytes
+    /// for HASHBYTES and CAST AS varbinary.
+    ansi: bool,
     /// The declared type, for converting assigned values.
     numeric: bool,
 }
@@ -143,7 +245,9 @@ impl NameCache {
 
 /// A declared parameter: its name (without @), whether it is a string, the
 /// engine type sent for it (0: inferred), and whether it is a number.
-type Decl = (String, bool, u32, bool);
+/// A parameter: name, string, engine oid, numeric, and single-byte text
+/// (`varchar`, as SqlClient's AnsiString declares it; sent as BIGVARCHAR).
+type Decl = (String, bool, u32, bool, bool);
 
 struct ParamCtx {
     /// (name without @, string type, engine type)
@@ -227,6 +331,13 @@ struct Session {
     xact_abort: bool,
     implicit_transactions: bool,
     trancount: u32,
+    /// The unit the running batch is (`batch_unit`); `None` once a
+    /// transaction statement in it took over.
+    batch: Option<BatchUnit>,
+    /// A compile error ended the batch (`BatchEnd::Compile`).
+    batch_compile_error: bool,
+    /// The tables the running batch creates (`batch_end`).
+    batch_made: Vec<String>,
     savepoints: Vec<String>,
     descriptor: u64,
     next_descriptor: u64,
@@ -235,6 +346,9 @@ struct Session {
     last_error: Option<TsqlError>,
     /// The batch or RPC text being run, for the error log.
     current_text: String,
+    /// The table the running statement creates, as sent to the engine
+    /// (its 2714 names it).
+    creating: Option<String>,
     error_number: i32,
     prepared: HashMap<i32, Prepared>,
     next_handle: i32,
@@ -287,6 +401,8 @@ struct Session {
     /// The statement being forwarded's columns read with their 100 ns
     /// digit (`Forward::ticks`): sent as their SQL Server time type.
     ticks: Vec<(String, &'static str)>,
+    /// Its binary columns of a known length (`Forward::binary_lengths`).
+    binary_lengths: Vec<(String, tds::ColType)>,
     /// The statement being forwarded's verb (`INSERT`, `UPDATE`, …), as a
     /// constraint violation's message names it ([`Session::engine_error`]).
     verb: &'static str,
@@ -355,6 +471,9 @@ pub(crate) async fn serve_connection(
         xact_abort: false,
         implicit_transactions: false,
         trancount: 0,
+        batch: None,
+        batch_compile_error: false,
+        batch_made: Vec::new(),
         savepoints: Vec::new(),
         descriptor: 0,
         next_descriptor: 1,
@@ -362,6 +481,7 @@ pub(crate) async fn serve_connection(
         rowcount: 0,
         last_error: None,
         current_text: String::new(),
+        creating: None,
         error_number: 0,
         prepared: HashMap::new(),
         next_handle: 1,
@@ -387,6 +507,7 @@ pub(crate) async fn serve_connection(
         names: NameCache::default(),
         aliases: Vec::new(),
         ticks: Vec::new(),
+        binary_lengths: Vec::new(),
         verb: "INSERT",
         database_shown: String::new(),
         recovery: login_packet.recovery.is_some(),
@@ -718,6 +839,9 @@ impl Env for Scope<'_> {
     fn variable(&self, name: &str) -> Option<Value> {
         self.s.vars.get(name).map(|v| v.value.clone())
     }
+    fn variable_is_ansi(&self, name: &str) -> bool {
+        self.s.vars.get(name).is_some_and(|v| v.ansi)
+    }
     fn param_text(&self, name: &str) -> Option<Option<String>> {
         let p = self.params?;
         let k = p.decls.iter().position(|d| d.0 == name)?;
@@ -741,6 +865,7 @@ impl Env for Scope<'_> {
         Some(ParamSlot {
             index,
             string: p.decls[k].1,
+            ansi: p.decls[k].4,
         })
     }
     fn system(&self, name: &str) -> Option<Value> {
@@ -827,6 +952,8 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         "42601" => (102, 15),
         "42P07" => (2714, 16),
         "42701" => (2705, 16),
+        // `float % int`: SQL Server's 402, raised compiling the batch.
+        "42883" if n.message.starts_with("operator does not exist") => (402, 16),
         "42883" => (195, 15),
         "42501" => (229, 14),
         "3D000" => (911, 16),
@@ -837,7 +964,9 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         "22001" => (2628, 16),
         "22003" => (8115, 16),
         "22012" => (8134, 16),
-        "22P02" | "22007" | "22008" => (245, 16),
+        "22P02" => (245, 16),
+        // A date or time that is none: SQL Server's 241.
+        "22007" | "22008" => (241, 16),
         "0A000" => (40000, 16),
         "25P02" | "25P03" => (3998, 16),
         _ => (50000, 16),
@@ -857,6 +986,28 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         message.push_str(": ");
         message.push_str(d);
     }
+    // SQL Server's wording first where its message is fixed text, the
+    // engine's after it (rasterizeddb-ed's SQL Server 2022 diffs).
+    let lead = match number {
+        241 => Some("Conversion failed when converting date and/or time from character string.".to_string()),
+        // SQL Server 2022 names the table, column and value; the engine's
+        // message has none of them.
+        2628 => Some("String or binary data would be truncated.".to_string()),
+        8115 => {
+            let ty = match n.message.split_whitespace().next() {
+                Some("integer") => "int",
+                Some("smallint") => "smallint",
+                Some("bigint") => "bigint",
+                Some("numeric") => "numeric",
+                _ => "the target type",
+            };
+            Some(format!("Arithmetic overflow error converting expression to data type {ty}."))
+        }
+        _ => None,
+    };
+    if let Some(lead) = lead {
+        message = format!("{lead} ({message})");
+    }
     if !n.code.is_empty() {
         message.push_str(&format!(" (SQLSTATE {})", n.code));
     }
@@ -866,6 +1017,31 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         state: 1,
         message,
     }
+}
+
+/// The table a `CREATE TABLE [IF NOT EXISTS] name …` statement makes: its
+/// last name part, unquoted.
+fn created_table(sql: &str) -> Option<String> {
+    let mut words = sql.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("CREATE") {
+        return None;
+    }
+    let mut w = words.next()?;
+    if w.eq_ignore_ascii_case("TEMP") || w.eq_ignore_ascii_case("TEMPORARY") || w.eq_ignore_ascii_case("UNLOGGED") {
+        w = words.next()?;
+    }
+    if !w.eq_ignore_ascii_case("TABLE") {
+        return None;
+    }
+    let mut name = words.next()?;
+    if name.eq_ignore_ascii_case("IF") {
+        words.next()?;
+        words.next()?;
+        name = words.next()?;
+    }
+    let name = name.split('(').next()?;
+    let last = name.rsplit('.').next()?.trim_matches('"');
+    (!last.is_empty()).then(|| last.to_string())
 }
 
 /// The `"…"`-quoted names of an engine message, in order.
@@ -948,7 +1124,8 @@ fn parse_declarations(text: &str) -> Result<Vec<Decl>, TsqlError> {
             ty.as_str(),
             "TINYINT" | "SMALLINT" | "INT" | "BIGINT" | "DECIMAL" | "NUMERIC" | "MONEY" | "SMALLMONEY" | "FLOAT" | "REAL"
         );
-        out.push((name.clone(), string, oid, number));
+        let ansi = matches!(ty.as_str(), "CHAR" | "VARCHAR" | "TEXT");
+        out.push((name.clone(), string, oid, number, ansi));
     }
     Ok(out)
 }
@@ -1144,7 +1321,7 @@ impl Session {
                 }
             }
             // A transaction's application locks go with it.
-            if self.trancount == 0 && !self.bridge().in_block() {
+            if self.trancount == 0 && !self.in_user_block() {
                 super::applock::release_all(self.conn_id, Some(super::applock::Owner::Transaction));
             }
             self.tell_session_state(message.status & (tds::ST_RESET_CONNECTION | tds::ST_RESET_CONNECTION_SKIP_TRAN) != 0);
@@ -1213,6 +1390,11 @@ impl Session {
         }
         self.last_error = Some(e.clone());
         self.error_number = e.number;
+        // SQL Server follows a statement's key, foreign key, NULL and
+        // truncation errors with this message.
+        if matches!(e.number, 515 | 547 | 2601 | 2627 | 2628 | 8152) {
+            self.info_token(3621, "The statement has been terminated.");
+        }
     }
 
     fn info_token(&mut self, number: i32, text: &str) {
@@ -1475,6 +1657,10 @@ impl Session {
                                 Some("datetimeoffset") => Some(tds::ColType::DateTimeOffset),
                                 Some("time") => Some(tds::ColType::Time),
                                 Some(_) => Some(tds::ColType::DateTime2),
+                                None if f.type_oid == 17 => match self.binary_lengths.iter().find(|(n, _)| *n == f.name) {
+                                    Some((_, ty)) => Some(ty.clone()),
+                                    None => tds::column_type(f.type_oid, f.type_modifier),
+                                },
                                 None => tds::column_type(f.type_oid, f.type_modifier),
                             };
                             if ty.is_none() {
@@ -1581,6 +1767,8 @@ impl Session {
                             .into_owned()
                 }
                 b'E' if error.is_none() => error = Some(PgNotice::parse(frame.body)),
+                // `DROP … IF EXISTS` of nothing: SQL Server says nothing.
+                b'N' if PgNotice::parse(frame.body).message.ends_with("does not exist, skipping") => {}
                 b'N' => {
                     let n = PgNotice::parse(frame.body);
                     self.info_token(0, &n.message);
@@ -1684,8 +1872,14 @@ impl Session {
     }
 
     /// Tells the client of a transaction that began or ended in the engine.
+    /// Whether the client has a transaction open: the engine's block, unless
+    /// it is the batch's own (`BatchUnit::Transaction`).
+    fn in_user_block(&self) -> bool {
+        self.bridge.as_ref().is_some_and(|b| b.in_block()) && self.batch != Some(BatchUnit::Transaction)
+    }
+
     fn sync_transaction(&mut self, committed: bool) {
-        let open = self.bridge.as_ref().is_some_and(|b| b.in_block());
+        let open = self.in_user_block();
         if open && self.descriptor == 0 {
             self.descriptor = self.next_descriptor;
             self.next_descriptor += 1;
@@ -1701,12 +1895,20 @@ impl Session {
     }
 
     async fn begin(&mut self, isolation: Option<&str>) -> Result<(), TsqlError> {
+        // BEGIN TRANSACTION in a batch run as its own transaction: the
+        // client's transaction from here, holding what the batch did so far.
         if self.trancount == 0 {
-            let sql = match isolation {
-                Some(level) => format!("BEGIN ISOLATION LEVEL {level}"),
-                None => "BEGIN".into(),
-            };
-            self.silent(&sql).await.map_err(|e| self.engine_error(&e))?;
+            let adopt = self.batch == Some(BatchUnit::Transaction) && self.bridge().in_block();
+            // Either way the batch's unit is over: a fresh block holds no
+            // batch savepoint.
+            self.batch = None;
+            if !adopt {
+                let sql = match isolation {
+                    Some(level) => format!("BEGIN ISOLATION LEVEL {level}"),
+                    None => "BEGIN".into(),
+                };
+                self.silent(&sql).await.map_err(|e| self.engine_error(&e))?;
+            }
         }
         self.trancount += 1;
         self.sync_transaction(true);
@@ -1722,6 +1924,7 @@ impl Session {
         }
         self.trancount -= 1;
         if self.trancount == 0 {
+            self.batch = None;
             let tag = self
                 .silent("COMMIT")
                 .await
@@ -1744,18 +1947,21 @@ impl Session {
             let lower = n.to_lowercase();
             if let Some(pos) = self.savepoints.iter().rposition(|s| *s == lower) {
                 self.savepoints.truncate(pos + 1);
+                // A savepoint from before the batch takes the batch's own.
+                self.batch = None;
                 self.silent(&format!("ROLLBACK TO SAVEPOINT {}", ident_sql(&lower)))
                     .await
                     .map_err(|e| self.engine_error(&e))?;
                 return Ok(());
             }
         }
-        if self.trancount == 0 && !self.bridge().in_block() {
+        if self.trancount == 0 && !self.in_user_block() {
             return Err(TsqlError::new(
                 3903,
                 "The ROLLBACK TRANSACTION request has no corresponding BEGIN TRANSACTION.",
             ));
         }
+        self.batch = None;
         let r = self
             .silent("ROLLBACK")
             .await
@@ -1778,6 +1984,7 @@ impl Session {
         }
         if self.bridge().status == b'E' {
             log::warn!("SQL Server session: a failed transaction was found open; rolling it back");
+            self.batch = None;
             let _ = self.silent("ROLLBACK").await;
             self.sync_transaction(false);
         }
@@ -1822,6 +2029,7 @@ impl Session {
         let mut affected = 0u64;
         self.aliases = forward.aliases.clone();
         self.ticks = forward.ticks.clone();
+        self.binary_lengths = forward.binary_lengths.clone();
         // The statement's verb, as SQL Server's messages name it.
         self.verb = forward
             .statements
@@ -1831,6 +2039,7 @@ impl Session {
             .and_then(|s| s.split_whitespace().next())
             .and_then(|w| ["INSERT", "UPDATE", "DELETE", "MERGE"].into_iter().find(|v| w.eq_ignore_ascii_case(v)))
             .unwrap_or("INSERT");
+        self.creating = forward.statements.iter().find_map(|s| created_table(s));
         for sql in forward.statements.iter().filter(|s| !s.is_empty()) {
             let outcome = self
                 .exchange(sql, &bound, capture, forward.extra_column.as_ref())
@@ -1840,6 +2049,7 @@ impl Session {
                 Err(e) => {
                     self.aliases.clear();
                     self.ticks.clear();
+                    self.binary_lengths.clear();
                     return Err(e);
                 }
             };
@@ -1854,6 +2064,7 @@ impl Session {
         }
         self.aliases.clear();
         self.ticks.clear();
+        self.binary_lengths.clear();
         // The DDL's record in this front end's catalogue (its declared
         // names), once the DDL has run: the front end's own statements,
         // past the session's catalogue guard.
@@ -1883,6 +2094,7 @@ impl Session {
                 }
                 if guarded {
                     if n.code == "40001" || n.code == "40P01" {
+                        self.batch = None;
                         let _ = self.silent("ROLLBACK").await;
                     } else {
                         let _ = self
@@ -1893,6 +2105,7 @@ impl Session {
                             .await;
                     }
                 } else if self.xact_abort && self.bridge().in_block() {
+                    self.batch = None;
                     let _ = self.silent("ROLLBACK").await;
                 }
                 self.sync_transaction(false);
@@ -2011,18 +2224,115 @@ impl Session {
                 return Ok(Flow::Abort);
             }
         };
+        let outer = (self.batch, self.batch_compile_error);
+        let outer_made = std::mem::replace(&mut self.batch_made, tables_made(&tokens));
+        self.batch = self.begin_batch_unit(&tokens, &stmts).await;
+        self.batch_compile_error = false;
         self.scopes.push(LocalScope {
             owns_temps: params.is_some(),
             ..Default::default()
         });
         let r = self.run_list(text, &stmts, params).await;
         self.end_scope().await;
-        match r? {
-            Ok(flow) => Ok(flow),
-            Err(e) => {
+        let flow = match r {
+            Ok(Ok(flow)) => flow,
+            Ok(Err(e)) => {
+                // Only past a TRY (`try_depth`): whole statements were not
+                // classified, so only a plain compile error is undone.
+                self.batch_compile_error |= matches!(e.number, 102 | 156 | 170 | 195 | 4121);
                 self.error_token(&e);
                 self.statement_done(tds::DONE_ERROR, 0, 0);
-                Ok(Flow::Abort)
+                Flow::Abort
+            }
+            Err(io) => {
+                // The connection is gone: what the batch did goes with it,
+                // never left open as a transaction the client did not begin.
+                self.batch_compile_error = true;
+                self.end_batch_unit().await;
+                (self.batch, self.batch_compile_error) = outer;
+                self.batch_made = outer_made;
+                return Err(io);
+            }
+        };
+        self.end_batch_unit().await;
+        (self.batch, self.batch_compile_error) = outer;
+        self.batch_made = outer_made;
+        Ok(flow)
+    }
+
+    /// Begins the unit a batch runs as (`batch_transaction`), or `None` to
+    /// run it statement by statement as before: one statement, nothing
+    /// written, the knob off, XACT_ABORT or IMPLICIT_TRANSACTIONS on (each
+    /// has its own rule), or a statement a transaction cannot hold or that
+    /// manages the transaction itself.
+    async fn begin_batch_unit(&mut self, tokens: &[Token], stmts: &[Stmt]) -> Option<BatchUnit> {
+        if !batch_transaction() || self.xact_abort || self.implicit_transactions {
+            return None;
+        }
+        if stmts.len() < 2 && stmts.iter().all(|s| matches!(s, Stmt::Simple(_))) {
+            return None;
+        }
+        let has = |words: &[&str]| tokens.iter().any(|t| words.iter().any(|w| t.is_word(w)));
+        const WRITES: &[&str] =
+            &["INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "CREATE", "ALTER", "DROP", "EXEC", "EXECUTE", "INTO"];
+        // The transaction's own statements; what the engine refuses in a
+        // block (a database, a USE, a partition reshape, a branch); a wait,
+        // which would hold the batch's writes from other sessions; a DROP,
+        // which a block defers to COMMIT, so the table would stay visible
+        // to the rest of the batch (`IF OBJECT_ID(..) IS NULL` after it).
+        const OUTSIDE: &[&str] = &[
+            "TRAN", "TRANSACTION", "COMMIT", "ROLLBACK", "SAVE", "IMPLICIT_TRANSACTIONS", "XACT_ABORT", "USE",
+            "DATABASE", "BACKUP", "RESTORE", "PARTITION", "BRANCH", "IMPORT", "WAITFOR", "DROP",
+        ];
+        if !has(WRITES) || has(OUTSIDE) {
+            return None;
+        }
+        if self.bridge().in_block() {
+            let depth = self.scopes.len() as u32;
+            self.silent(&format!("SAVEPOINT rdb_tds_batch{depth}")).await.ok()?;
+            Some(BatchUnit::Savepoint(depth))
+        } else {
+            self.silent("BEGIN").await.ok()?;
+            Some(BatchUnit::Transaction)
+        }
+    }
+
+    /// Ends the batch's unit: kept, or undone after a compile-class error.
+    async fn end_batch_unit(&mut self) {
+        let Some(unit) = self.batch.take() else { return };
+        if !self.bridge().in_block() {
+            return;
+        }
+        let undo = self.batch_compile_error;
+        if undo {
+            // DDL the batch ran is gone with it.
+            self.names.dirty = true;
+        }
+        match unit {
+            BatchUnit::Transaction if undo => {
+                let _ = self.silent("ROLLBACK").await;
+            }
+            BatchUnit::Transaction => {
+                let failed = match self.silent("COMMIT").await {
+                    Ok(tag) if tag == "ROLLBACK" => Some(TsqlError::new(
+                        3998,
+                        "The batch's transaction was rolled back instead of committed: a statement in it had failed.",
+                    )),
+                    Ok(_) => None,
+                    // A deferred key, a serialization failure: found at COMMIT.
+                    Err(n) => Some(self.engine_error(&n)),
+                };
+                if let Some(e) = failed {
+                    self.names.dirty = true;
+                    self.error_token(&e);
+                    self.statement_done(tds::DONE_ERROR, 0, 0);
+                }
+            }
+            BatchUnit::Savepoint(depth) => {
+                if undo {
+                    let _ = self.silent(&format!("ROLLBACK TO SAVEPOINT rdb_tds_batch{depth}")).await;
+                }
+                let _ = self.silent(&format!("RELEASE SAVEPOINT rdb_tds_batch{depth}")).await;
             }
         }
     }
@@ -2049,8 +2359,33 @@ impl Session {
                             self.error_token(&e);
                             self.statement_done(tds::DONE_ERROR, 0, 0);
                         }
+                        // The batch ends as SQL Server's would; after a
+                        // compile error, what ran of it is undone
+                        // (`end_batch_unit`).
+                        if batch_transaction() {
+                            match batch_end(&e, s, &self.batch_made) {
+                                BatchEnd::Statement => {}
+                                BatchEnd::Stop => return Ok(Ok(Flow::Abort)),
+                                BatchEnd::Doom => {
+                                    // The client's transaction goes whole,
+                                    // the batch's unit with it.
+                                    if self.trancount > 0 || self.in_user_block() {
+                                        self.batch = None;
+                                        let _ = self.silent("ROLLBACK").await;
+                                        self.trancount = 0;
+                                        self.sync_transaction(false);
+                                    }
+                                    return Ok(Ok(Flow::Abort));
+                                }
+                                BatchEnd::Compile => {
+                                    self.batch_compile_error = true;
+                                    return Ok(Ok(Flow::Abort));
+                                }
+                            }
+                        }
                         if self.xact_abort || e.class >= 20 {
                             if self.bridge().in_block() {
+                                self.batch = None;
                                 let _ = self.silent("ROLLBACK").await;
                                 self.sync_transaction(false);
                             }
@@ -2611,6 +2946,7 @@ impl Session {
                     value: Value::Null,
                     string,
                     numeric,
+                    ansi: matches!(ty.as_str(), "CHAR" | "VARCHAR" | "TEXT"),
                 },
             );
             if let Some(eq) = part.iter().position(|t| t.is_op("=")) {
@@ -3108,7 +3444,7 @@ impl Session {
                 };
                 if owner == super::applock::Owner::Transaction
                     && self.trancount == 0
-                    && !self.bridge().in_block()
+                    && !self.in_user_block()
                 {
                     return Err(TsqlError::new(
                         1223,
@@ -3548,8 +3884,13 @@ const ROUTINE_SAVEPOINT: &str = "rdb_tds_routine";
 /// Procedures, table variables, cursors and the scopes they live in.
 impl Session {
     fn note_temp(&mut self, name: String) {
+        // A `##table` is every connection's and outlives the scope that made
+        // it, as in SQL Server (until its session ends): dropped with the
+        // `sp_executesql` that ran `SELECT … INTO ##t`, the next statement
+        // found no table (Directus's column inspection over SQL Server, 208).
+        let global = name.starts_with(&format!("{}tds_global_", crate::sqlcompat::TEMP_PREFIX));
         match self.scopes.last_mut() {
-            Some(scope) if scope.owns_temps => scope.drop.push(name),
+            Some(scope) if scope.owns_temps && !global => scope.drop.push(name),
             _ => {
                 if !self.session_temps.contains(&name) {
                     self.session_temps.push(name);
@@ -3612,6 +3953,7 @@ impl Session {
                     tok: Tok::Quoted(name),
                     space: t.space,
                     span: t.span,
+                    national: false,
                 }
             })
             .collect();
@@ -4272,12 +4614,18 @@ impl Session {
         let mut bound = Ok(());
         for (k, p) in def.params.iter().enumerate() {
             let (string, numeric) = routines::type_flags(&p.ty);
+            let ansi = p
+                .ty
+                .split(|c: char| c == '(' || c.is_whitespace())
+                .next()
+                .is_some_and(|w| matches!(w.to_ascii_uppercase().as_str(), "CHAR" | "VARCHAR" | "TEXT"));
             self.vars.insert(
                 p.name.clone(),
                 Var {
                     value: Value::Null,
                     string,
                     numeric,
+                    ansi,
                 },
             );
             if let Err(e) = self.assign(&p.name, values[k].take().unwrap_or(Value::Null)) {
@@ -4691,7 +5039,13 @@ impl Session {
         let database = &bridge.database;
         let db = if self.database_shown.is_empty() { bridge.database_name.clone() } else { self.database_shown.clone() };
         let names = &self.names;
-        let quoted = quoted_names(&n.message);
+        // A foreign key's parent is named in DETAIL ("Key (..)=(..) is not
+        // present in table \"p\"."), as PostgreSQL sends it.
+        let full = match &n.detail {
+            Some(d) => format!("{} {d}", n.message),
+            None => n.message.clone(),
+        };
+        let quoted = quoted_names(&full);
         let dbo = |t: &str| format!("dbo.{}", names.table_shown(t));
         let foreign_key = |table: &str, name: &str| {
             database.schema_view(table).and_then(|v| {
@@ -4785,6 +5139,43 @@ impl Session {
                         }
                     }
                 })
+            }
+            "23514" if n.message.starts_with("new row for relation") && quoted.len() >= 2 => {
+                let (table, check) = (quoted[0], quoted[1]);
+                // SQL Server names the column of a check over one column.
+                let column = database.schema_view(table).and_then(|v| {
+                    let schema = v.schema();
+                    let c = schema.checks.iter().find(|c| !c.is_deleted && c.name == check)?;
+                    let mut used: Vec<&str> = Vec::new();
+                    for word in c.expression.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')) {
+                        let column = schema.fields.iter().find(|f| !f.name.starts_with("__") && f.name.eq_ignore_ascii_case(word));
+                        if let Some(f) = column
+                            && !used.contains(&f.name.as_str())
+                        {
+                            used.push(f.name.as_str());
+                        }
+                    }
+                    (used.len() == 1).then(|| names.column_of(table, used[0]))
+                });
+                Some(format!(
+                    "The {verb} statement conflicted with the CHECK constraint \"{}\". The conflict occurred in database \"{db}\", table \"{}\"{}.",
+                    names.object_shown(check),
+                    dbo(table),
+                    column.map(|c| format!(", column '{c}'")).unwrap_or_default()
+                ))
+            }
+            "42P07" if !n.message.contains('"') => self
+                .creating
+                .as_deref()
+                .map(|t| format!("There is already an object named '{}' in the database.", names.table_shown(t))),
+            "23502" if e.number == 515 && n.message.starts_with("null value in column") && quoted.len() >= 2 => {
+                let (column, table) = (quoted[0], quoted[1]);
+                Some(format!(
+                    "Cannot insert the value NULL into column '{}', table '{db}.{}'; column does not allow nulls. {} fails.",
+                    names.column_of(table, column),
+                    dbo(table),
+                    if verb == "UPDATE" { "UPDATE" } else { "INSERT" }
+                ))
             }
             _ => None,
         };

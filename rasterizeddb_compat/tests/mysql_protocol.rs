@@ -1001,8 +1001,10 @@ async fn mysql_column_collations() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mysql_aggregates_over_a_boolean_still_answer() {
     let s = start(MyAuth::Trust);
+    // The role must exist: before pgwire seeds the bootstrap role any name
+    // gets in, after it only a real one — logging in as `anyone` raced.
     let mut c = sqlx::MySqlConnection::connect(&format!(
-        "mysql://anyone@127.0.0.1:{}/postgres?ssl-mode=disabled",
+        "mysql://rasterized@127.0.0.1:{}/postgres?ssl-mode=disabled",
         s.mysql_port
     ))
     .await
@@ -1174,6 +1176,97 @@ async fn mysql_negative_numbers_are_numbers() {
     assert_eq!(rows[1].try_get::<i64, _>(3).unwrap(), 4);
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM acl WHERE org_id = -1").fetch_one(&mut c).await.unwrap();
     assert_eq!(n, 1);
+}
+
+/// WordPress + WooCommerce shapes MySQL answers and the front end refused:
+/// a DELETE from two aliases of one table (the expired-transient sweep,
+/// which picks both rows before deleting either), arithmetic on a longtext
+/// column (`meta_value = meta_value + 2.000000`) and SUM over one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_wordpress_multi_delete_and_text_arithmetic() {
+    use sqlx::{Executor, Row};
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute(
+        "CREATE TABLE wp_options (option_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, \
+         option_name VARCHAR(191) NOT NULL UNIQUE, option_value LONGTEXT NOT NULL)",
+    )
+    .await
+    .unwrap();
+    c.execute(
+        "INSERT INTO wp_options (option_name, option_value) VALUES \
+         ('_transient_a', 'x'), ('_transient_timeout_a', '100'), \
+         ('_transient_b', 'y'), ('_transient_timeout_b', '900'), ('siteurl', 'http://h')",
+    )
+    .await
+    .unwrap();
+    let done = c
+        .execute(
+            "DELETE a, b FROM wp_options a, wp_options b \
+             WHERE a.option_name LIKE '\\_transient\\_%' \
+             AND a.option_name NOT LIKE '\\_transient\\_timeout\\_%' \
+             AND b.option_name = CONCAT( '_transient_timeout_', SUBSTRING( a.option_name, 12 ) ) \
+             AND b.option_value < 500",
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 2, "the transient and its timeout");
+    let left: Vec<String> = sqlx::query_scalar("SELECT option_name FROM wp_options ORDER BY option_id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(left, ["_transient_b", "_transient_timeout_b", "siteurl"]);
+    // Neither target may be a table the FROM list does not name.
+    let e = c.execute("DELETE a, z FROM wp_options a WHERE a.option_id = 0").await.unwrap_err();
+    assert_eq!(code(&e).0, Some(1109), "{e}");
+
+    c.execute("CREATE TABLE wp_postmeta (meta_id BIGINT AUTO_INCREMENT PRIMARY KEY, post_id BIGINT, meta_key VARCHAR(255), meta_value LONGTEXT)")
+        .await
+        .unwrap();
+    c.execute("INSERT INTO wp_postmeta (post_id, meta_key, meta_value) VALUES (19, 'total_sales', '0'), (20, '_refund_amount', '1.50'), (21, '_refund_amount', '2.25')")
+        .await
+        .unwrap();
+    c.execute("UPDATE wp_postmeta SET meta_value = meta_value + 2.000000 WHERE post_id = 19 AND meta_key='total_sales'").await.unwrap();
+    c.execute("UPDATE wp_postmeta SET meta_value = meta_value + 3 WHERE post_id = 19").await.unwrap();
+    let total: String = sqlx::query_scalar("SELECT meta_value FROM wp_postmeta WHERE post_id = 19").fetch_one(&mut c).await.unwrap();
+    assert_eq!(total, "5");
+    let row = sqlx::query("SELECT SUM( postmeta.meta_value ), AVG(meta_value) * 2 FROM wp_postmeta AS postmeta WHERE postmeta.meta_key = '_refund_amount'")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(row.try_get::<f64, _>(0).unwrap(), 3.75);
+    assert_eq!(row.try_get::<f64, _>(1).unwrap(), 3.75);
+    // Not a product: `SELECT *` and `COUNT(*)` keep working.
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wp_postmeta").fetch_one(&mut c).await.unwrap();
+    assert_eq!(n, 3);
+
+    // The posts list's month dropdown: DISTINCT ordered by a NOT NULL column
+    // it does not select (MySQL without ONLY_FULL_GROUP_BY, as WordPress
+    // sets it), its DESC sent with MySQL's NULLS LAST.
+    c.execute("SET SESSION sql_mode = 'NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'").await.unwrap();
+    c.execute("CREATE TABLE wp_posts (ID BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, post_date DATETIME NOT NULL, post_type VARCHAR(20) NOT NULL)")
+        .await
+        .unwrap();
+    c.execute("INSERT INTO wp_posts (post_date, post_type) VALUES ('2026-03-01 10:00:00', 'post'), ('2026-05-02 10:00:00', 'post'), ('2026-05-09 10:00:00', 'post'), ('2025-12-24 10:00:00', 'post')")
+        .await
+        .unwrap();
+    let months: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT DISTINCT YEAR( post_date ) AS year, MONTH( post_date ) AS month FROM wp_posts \
+         WHERE post_type = 'post' ORDER BY post_date DESC",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(months, [(2026, 5), (2026, 3), (2025, 12)]);
+
+    // A SELECT with no FROM over two subqueries, one counting a derived
+    // table with a join inside (WooCommerce's HPOS sync count): not
+    // correlated, though its qualifiers name the derived table's relations.
+    let n: i64 = sqlx::query_scalar(
+        "SELECT( COALESCE(( SELECT COUNT(1) FROM wp_posts posts LEFT JOIN wp_postmeta pm ON posts.ID = pm.post_id WHERE pm.post_id IS NULL ), 0) \
+         + ( SELECT COUNT(1) FROM ( SELECT pm.meta_id FROM wp_postmeta pm JOIN wp_posts posts ON posts.ID = pm.post_id ) x ) ) count",
+    )
+    .fetch_one(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(n, 4, "4 posts without meta, no post with any");
 }
 
 /// A primary key is PRIMARY in SHOW INDEX and SHOW CREATE TABLE, composite

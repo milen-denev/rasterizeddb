@@ -16,7 +16,7 @@ use std::io;
 use std::sync::Arc as StdArc;
 use std::sync::atomic::Ordering;
 
-use sha2::{Digest, Sha256};
+use crate::core::fips::Sha256;
 use tokio::io::AsyncWriteExt;
 
 use rclite::Arc;
@@ -112,10 +112,7 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     for p in parts {
         h.update(p);
     }
-    let out = h.finalize();
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&out);
-    a
+    h.finalize()
 }
 
 /// A prepared statement.
@@ -1512,6 +1509,21 @@ impl Session {
             }
         }
         let guarded = !ddl && self.bridge().in_block();
+        // A write answered by several statements (an UPDATE over a LEFT
+        // JOIN, a DELETE from several tables) is one statement to the
+        // client: under autocommit it runs in a transaction of its own, so a
+        // failure part way leaves nothing done.
+        let own_block = !ddl
+            && !guarded
+            && bound.is_none()
+            && forward.kind == Kind::Write
+            && forward.statements.iter().filter(|s| !s.is_empty()).count() > 1;
+        if own_block {
+            if let Err(e) = self.silent("BEGIN").await {
+                self.err(&results::error_from_engine(&e));
+                return Ok(false);
+            }
+        }
         if guarded {
             if let Err(e) = self
                 .silent(&format!("SAVEPOINT {STATEMENT_SAVEPOINT}"))
@@ -1543,7 +1555,10 @@ impl Session {
                         .exchange(Request::Simple(sql), rows_mode, capture, more)
                         .await?;
                     let failed = matches!(outcome, Outcome::Failed(_));
-                    if let Outcome::Done { tag, .. } = &outcome {
+                    // Not a key table's `CREATE TABLE … AS` (`SELECT n`).
+                    if let Outcome::Done { tag, .. } = &outcome
+                        && !tag.starts_with("SELECT")
+                    {
                         affected_total += tag_count(tag).unwrap_or(0);
                     }
                     last = Some(outcome);
@@ -1568,6 +1583,17 @@ impl Session {
             insert_id: None,
             returned: 0,
         });
+        let outcome = match outcome {
+            Outcome::Failed(notice) if own_block => {
+                let _ = self.silent("ROLLBACK").await;
+                Outcome::Failed(notice)
+            }
+            done if own_block => match self.silent("COMMIT").await {
+                Ok(_) => done,
+                Err(notice) => Outcome::Failed(notice),
+            },
+            other => other,
+        };
 
         match outcome {
             Outcome::Failed(notice) => {
@@ -2885,19 +2911,30 @@ impl Session {
     /// install) and Liquibase read them.
     async fn load_columns_view(&mut self, tokens: &[Token]) {
         self.columns_view = None;
-        let named = |w: &str| tokens.iter().any(|t| t.ident().is_some_and(|i| i.eq_ignore_ascii_case(w)));
-        if !named("information_schema") || !named("columns") {
-            return;
-        }
+        let wanted = match columns_scope(tokens) {
+            None => return,
+            Some(ColumnsScope::All) => None,
+            Some(ColumnsScope::Tables(t)) => Some(t),
+            // Translated again at each execute with the value in place.
+            Some(ColumnsScope::Unbound) => Some(Vec::new()),
+        };
         let guard = self.bridge().in_block();
         if guard {
             let _ = self.silent("SAVEPOINT rdb_mysql_columns").await;
         }
+        let only = wanted.as_ref().map_or_else(String::new, |w| {
+            let names: Vec<String> = w.iter().map(|n| translate::string_sql(n.as_bytes())).collect();
+            if names.is_empty() {
+                " WHERE 1 = 0".to_string()
+            } else {
+                format!(" WHERE lower(table_name) IN ({})", names.join(", "))
+            }
+        });
         let read = self
-            .fetch_system(
+            .fetch_system(&format!(
                 "SELECT table_name, column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, is_nullable \
-                 FROM information_schema.columns ORDER BY table_name, ordinal_position",
-            )
+                 FROM information_schema.columns{only} ORDER BY table_name, ordinal_position"
+            ))
             .await;
         if guard {
             if read.is_err() {
@@ -2976,6 +3013,101 @@ impl Session {
             format!("(SELECT * FROM (VALUES {}) AS v({cols}))", out.join(", "))
         });
     }
+}
+
+/// The tables a read of `information_schema.columns` can need rows of.
+#[derive(Debug, PartialEq)]
+enum ColumnsScope {
+    /// Any table: every table's rows are built.
+    All,
+    /// Only these (lowercased): the WHERE pins `table_name` to them.
+    Tables(Vec<String>),
+    /// `table_name = ?`: known only at execute.
+    Unbound,
+}
+
+/// What a statement reads of `information_schema.columns`; `None` when it
+/// does not name it. Building the view costs a derived-table row per column
+/// of the database (~1.3 s a statement in Gitea's 120 tables, which asks one
+/// table at a time, 234 times at start), so a lone read whose WHERE pins
+/// `table_name` gets that table's rows only. The narrowing only has to keep
+/// a superset: the WHERE still runs on what is built. Anything it cannot
+/// read for sure (a join, a subquery, a UNION, an OR or NOT) builds all.
+fn columns_scope(tokens: &[Token]) -> Option<ColumnsScope> {
+    let named = |w: &str| tokens.iter().any(|t| t.ident().is_some_and(|i| i.eq_ignore_ascii_case(w)));
+    if !named("information_schema") || !named("columns") {
+        return None;
+    }
+    let all = Some(ColumnsScope::All);
+    let selects = tokens.iter().filter(|t| t.is_word("SELECT")).count();
+    if selects != 1 || tokens.iter().any(|t| t.is_word("UNION") || t.is_word("JOIN")) {
+        return all;
+    }
+    // The top-level FROM ... WHERE: one relation, no subquery.
+    let mut depth = 0i32;
+    let (mut from, mut where_at) = (None, None);
+    for (k, t) in tokens.iter().enumerate() {
+        if t.is_op("(") {
+            depth += 1;
+        } else if t.is_op(")") {
+            depth -= 1;
+        } else if depth == 0 && t.is_word("FROM") && from.is_none() {
+            from = Some(k);
+        } else if depth == 0 && t.is_word("WHERE") && where_at.is_none() {
+            where_at = Some(k);
+        }
+    }
+    let (Some(from), Some(where_at)) = (from, where_at) else { return all };
+    if from > where_at || tokens[from + 1..where_at].iter().any(|t| t.is_op(",") || t.is_op("(")) {
+        return all;
+    }
+    let end = tokens[where_at..]
+        .iter()
+        .position(|t| ["ORDER", "GROUP", "HAVING", "LIMIT", "FOR", "LOCK", "INTO"].iter().any(|w| t.is_word(w)))
+        .map_or(tokens.len(), |p| where_at + p);
+    let clause = &tokens[where_at + 1..end];
+    if clause.iter().any(|t| {
+        ["OR", "XOR", "NOT", "BETWEEN", "CASE"].iter().any(|w| t.is_word(w)) || t.is_op("||") || t.is_op("!")
+    }) {
+        return all;
+    }
+    // A pin is a whole conjunct: `[q.]table_name = v` or `v = [q.]table_name`
+    // with an AND (or the clause's edge) on both sides, so neither
+    // `table_name = 'a' = 0` nor `IF(table_name = 'a', …)` counts.
+    let edge = |k: Option<usize>| k.is_none_or(|k| clause[k].is_word("AND") || clause[k].is_op("&&"));
+    let after = |k: usize| k >= clause.len() || clause[k].is_word("AND") || clause[k].is_op("&&");
+    // The start of the column reference ending at `k` (`q . table_name`).
+    let start = |k: usize| {
+        if k >= 2 && clause[k - 1].is_op(".") && clause[k - 2].ident().is_some() { k - 2 } else { k }
+    };
+    let mut tables = Vec::new();
+    let mut unbound = false;
+    for k in 0..clause.len() {
+        if !clause[k].ident().is_some_and(|i| i.eq_ignore_ascii_case("table_name")) {
+            continue;
+        }
+        let s = start(k);
+        let value = if edge(s.checked_sub(1)) && clause.get(k + 1).is_some_and(|t| t.is_op("=")) && after(k + 3) {
+            clause.get(k + 2)
+        } else if s >= 2 && clause[s - 1].is_op("=") && edge(s.checked_sub(3)) && after(k + 1) {
+            Some(&clause[s - 2])
+        } else {
+            None
+        };
+        match value.map(|t| &t.tok) {
+            Some(Tok::Str(s)) => tables.push(String::from_utf8_lossy(s).to_lowercase()),
+            Some(Tok::Param(_)) => unbound = true,
+            _ => {}
+        }
+    }
+    // Two pins are both true of a row; either one narrows enough.
+    if let Some(first) = tables.first() {
+        return Some(ColumnsScope::Tables(vec![first.clone()]));
+    }
+    if unbound {
+        return Some(ColumnsScope::Unbound);
+    }
+    all
 }
 
 /// SHOW COLUMNS' description of a table's columns from the engine's
@@ -3326,7 +3458,10 @@ impl Session {
         let reads_variables = tokens
             .iter()
             .any(|t| matches!(t.tok, Tok::UserVar(_) | Tok::SysVar(_)))
-            || super::fulltext::binds_search_string(&tokens);
+            || super::fulltext::binds_search_string(&tokens)
+            // `information_schema.columns ... table_name = ?`: its rows are
+            // built for the table the value names (`columns_scope`).
+            || columns_scope(&tokens) == Some(ColumnsScope::Unbound);
         if matches!(action, Action::Data) {
             self.load_on_update(&tokens).await;
             self.load_names(&tokens).await;
@@ -3864,6 +3999,7 @@ impl Session {
                     })
                     .collect();
                 let tokens = self.rename_temp_references(tokens);
+                self.load_columns_view(&tokens).await;
                 let forward = translate::translate(&prepared.sql, tokens, self, false)?;
                 let sql = forward.statements.last().cloned().unwrap_or_default();
                 let (fields, rows) = self
@@ -5106,6 +5242,7 @@ impl Session {
             tok: Tok::Quoted(name),
             space: t.space,
             span: t.span,
+            national: false,
         };
         // CREATE TEMPORARY TABLE [IF NOT EXISTS] name …
         if kw(&tokens, 0, "CREATE") && kw(&tokens, 1, "TEMPORARY") && kw(&tokens, 2, "TABLE") {
@@ -5234,6 +5371,7 @@ impl Session {
                         tok: Tok::Quoted(table.clone()),
                         space: t.space,
                         span: t.span,
+                        national: false,
                     });
                     continue;
                 }
@@ -5541,5 +5679,74 @@ fn insert_id_of(kind: &Kind, returned: Option<u64>) -> Option<u64> {
     match kind {
         Kind::Insert { auto: Some(_), .. } => returned,
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod columns_scope_tests {
+    use super::{columns_scope, ColumnsScope};
+
+    fn scope(sql: &str) -> Option<ColumnsScope> {
+        columns_scope(&super::lex::lex(sql.as_bytes(), Default::default()).unwrap())
+    }
+
+    fn tables(names: &[&str]) -> Option<ColumnsScope> {
+        Some(ColumnsScope::Tables(names.iter().map(|n| n.to_string()).collect()))
+    }
+
+    #[test]
+    fn a_pinned_table_narrows() {
+        // Gitea's (xorm's) per-table read, `||` in its select list and all.
+        let gitea = "SELECT `COLUMN_NAME`, (INSTR(VERSION(), 'maria') > 0 && (SUBSTRING_INDEX(VERSION(), '.', 1) > 10 || 1)) AS NEEDS_QUOTE \
+                     FROM `INFORMATION_SCHEMA`.`COLUMNS` WHERE `TABLE_SCHEMA` = ? AND `TABLE_NAME` = ? ORDER BY `COLUMNS`.ORDINAL_POSITION ASC";
+        assert_eq!(scope(gitea), Some(ColumnsScope::Unbound));
+        assert_eq!(
+            scope("SELECT column_name FROM information_schema.columns WHERE table_schema = 'db' AND table_name = 'Users'"),
+            tables(&["users"])
+        );
+        assert_eq!(scope("SELECT * FROM information_schema.columns c WHERE 'users' = c.table_name"), tables(&["users"]));
+        assert_eq!(
+            scope("SELECT * FROM information_schema.columns WHERE table_schema = DATABASE() && table_name = ? ORDER BY ordinal_position"),
+            Some(ColumnsScope::Unbound)
+        );
+    }
+
+    #[test]
+    fn anything_unsure_builds_all() {
+        let all = Some(ColumnsScope::All);
+        assert_eq!(scope("SELECT * FROM users WHERE id = 1"), None);
+        assert_eq!(scope("SELECT * FROM information_schema.columns"), all);
+        assert_eq!(scope("SELECT * FROM information_schema.columns WHERE table_name = 'a' OR table_name = 'b'"), all);
+        assert_eq!(scope("SELECT * FROM information_schema.columns WHERE NOT table_name = 'a'"), all);
+        assert_eq!(scope("SELECT * FROM information_schema.columns WHERE table_name IN ('a', 'b')"), all);
+        // Not a whole conjunct: true of other tables' rows too.
+        for not_a_pin in [
+            "(table_name = 'a')",
+            "table_name = 'a' = 0",
+            "0 = table_name = 'a'",
+            "table_name = 'a' IS FALSE",
+            "IF(table_name = 'a', 1, 1)",
+            "ordinal_position BETWEEN 1 AND table_name = 'a'",
+            "CASE WHEN table_name = 'a' THEN 1 ELSE 1 END",
+            "table_name = 'a' COLLATE utf8mb4_bin",
+        ] {
+            assert_eq!(scope(&format!("SELECT * FROM information_schema.columns WHERE {not_a_pin}")), all, "{not_a_pin}");
+        }
+        assert_eq!(
+            scope("SELECT c.column_name FROM information_schema.columns c JOIN information_schema.tables t ON t.table_name = c.table_name WHERE t.table_name = 'a'"),
+            all
+        );
+        assert_eq!(
+            scope("SELECT c.column_name FROM information_schema.columns c, information_schema.tables t WHERE t.table_name = 'a'"),
+            all
+        );
+        assert_eq!(
+            scope("SELECT * FROM information_schema.columns WHERE table_name = (SELECT 'a')"),
+            all
+        );
+        assert_eq!(
+            scope("SELECT column_name FROM information_schema.columns WHERE table_name = 'a' UNION SELECT column_name FROM information_schema.columns"),
+            all
+        );
     }
 }

@@ -704,6 +704,24 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
                 set(n, Some(TEXT), &mut oids);
                 continue;
             }
+            // `x::type <op> $n`, `coalesce(col, …) <op> $n`, `CASE … THEN 'a'
+            // … END <op> $n`: the expression's own type, where its tokens
+            // say it (`operand_type_before`). `coalesce(s, 'none') = $1` and
+            // `(dt::text) = $1` bound to a value that looks like a number
+            // were refused as `text = integer`.
+            match lo.checked_sub(2).and_then(|end| operand_type_before(&toks, end)) {
+                Some(Operand::Type(oid)) => {
+                    set(n, Some(oid), &mut oids);
+                    continue;
+                }
+                Some(Operand::ColumnAt(at)) => {
+                    if let Some(oid) = column_at(database, &rel, scratch, &toks, Some(at)) {
+                        set(n, Some(oid), &mut oids);
+                        continue;
+                    }
+                }
+                None => {}
+            }
             // `'x' <op> $n`, `$m <op> $n`: an unknown beside an unknown is
             // text, as PostgreSQL resolves it. Inlined as a number, `'Abc'
             // >= $1` bound to -1 compared 'Abc' with an integer.
@@ -858,6 +876,120 @@ fn text_call_before(toks: &[Tok], close: usize) -> bool {
         && text_call_before(toks, close - 1)
 }
 
+/// What the tokens of a comparison's left operand say its type is.
+#[derive(Debug, PartialEq)]
+enum Operand {
+    /// The type itself: a cast's, or text.
+    Type(i32),
+    /// The type of the column named at this token.
+    ColumnAt(usize),
+}
+
+/// The type of the operand ending at `end`, the token before a comparison
+/// operator, when it is one of:
+///
+/// - a cast, `x::ty` or `(x::ty)`, alone: `ty`;
+/// - `COALESCE`, `NULLIF`, `GREATEST` or `LEAST`, parenthesised or not: its
+///   first argument's column when that is a lone column, else text when an
+///   argument is a lone string literal;
+/// - a `CASE … END`, parenthesised or not, with a branch that is a lone
+///   string literal: text.
+///
+/// A cast inside a larger expression (`d - x::date`) says nothing of the
+/// whole, so an operator before the cast's operand, or beside it in its
+/// parentheses, is `None`.
+fn operand_type_before(toks: &[Tok], end: usize) -> Option<Operand> {
+    // The operand without the parentheses around it, when they are a group
+    // and not a call's.
+    let mut end = end;
+    let mut floor = 0usize;
+    while toks.get(end) == Some(&Tok::Close) {
+        let open = open_of(toks, end)?;
+        let call = open >= 1 && matches!(&toks[open - 1], Tok::Ident(..)) && !is_clause_word(&toks[open - 1]);
+        if call {
+            break;
+        }
+        floor = open + 1;
+        end = end.checked_sub(1)?;
+    }
+    match toks.get(end)? {
+        // `… ::ty`
+        Tok::Ident(None, ty) if end >= 2 && toks[end - 1] == Tok::Cast => {
+            let oid = cast_oid(ty, false)?;
+            // The cast's operand: a call or a group, or one token.
+            let mut start = end - 2;
+            if toks[start] == Tok::Close {
+                start = open_of(toks, start)?;
+                if start >= 1 && matches!(&toks[start - 1], Tok::Ident(..)) && !is_clause_word(&toks[start - 1]) {
+                    start -= 1;
+                }
+            }
+            let alone = start == floor
+                || !matches!(toks.get(start - 1), Some(Tok::Op(_)) | Some(Tok::Cast) | Some(Tok::Other));
+            alone.then_some(Operand::Type(oid))
+        }
+        // `f(…)`
+        Tok::Close => {
+            let open = open_of(toks, end)?;
+            let name = toks.get(open.checked_sub(1)?)?;
+            if !["COALESCE", "NULLIF", "GREATEST", "LEAST"].iter().any(|f| name.keyword(f)) {
+                return None;
+            }
+            let lone = |k: usize| {
+                matches!(toks.get(k - 1), Some(Tok::Open) | Some(Tok::Comma))
+                    && matches!(toks.get(k + 1), Some(Tok::Close) | Some(Tok::Comma))
+            };
+            if matches!(toks.get(open + 1), Some(Tok::Ident(..))) && lone(open + 1) && !is_clause_word(&toks[open + 1]) {
+                return Some(Operand::ColumnAt(open + 1));
+            }
+            let mut depth = 0usize;
+            for k in open + 1..end {
+                match &toks[k] {
+                    Tok::Open => depth += 1,
+                    Tok::Close => depth = depth.saturating_sub(1),
+                    Tok::Str if depth == 0 && lone(k) => return Some(Operand::Type(TEXT)),
+                    _ => {}
+                }
+            }
+            None
+        }
+        // `CASE … END`
+        t if t.keyword("END") => {
+            let mut depth = 0usize;
+            let mut text = false;
+            let mut k = end;
+            loop {
+                let t = &toks[k];
+                if t.keyword("END") {
+                    depth += 1;
+                } else if t.keyword("CASE") {
+                    depth -= 1;
+                    if depth == 0 {
+                        return (k >= floor && text).then_some(Operand::Type(TEXT));
+                    }
+                } else if depth == 1
+                    && (t.keyword("THEN") || t.keyword("ELSE"))
+                    && toks.get(k + 1) == Some(&Tok::Str)
+                    && toks.get(k + 2).is_some_and(|n| n.keyword("WHEN") || n.keyword("ELSE") || n.keyword("END"))
+                {
+                    text = true;
+                }
+                k = k.checked_sub(1)?;
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `t` is a word a parenthesis follows without being a call's.
+fn is_clause_word(t: &Tok) -> bool {
+    const CLAUSE_WORDS: [&str; 18] = [
+        "WHERE", "AND", "OR", "NOT", "ON", "HAVING", "SELECT", "WHEN", "THEN", "ELSE", "CASE", "SET", "RETURNING",
+        "BY", "USING", "DISTINCT", "IN", "ANY",
+    ];
+    CLAUSE_WORDS.iter().any(|w| t.keyword(w))
+}
+
 /// The `(` matching the `)` at `close`.
 fn open_of(toks: &[Tok], close: usize) -> Option<usize> {
     let mut depth = 0usize;
@@ -961,6 +1093,42 @@ mod tests {
         assert_eq!(rel.candidates(Some(params[0] - 2)), ["t", "c", "d"]);
         assert_eq!(rel.candidates(Some(params[1] - 2)), ["c", "d", "t"]);
         assert_eq!(rel.candidates(None), ["t", "c", "d"]);
+    }
+
+    #[test]
+    fn an_operand_names_its_type_where_its_tokens_say_it() {
+        // The operand before the first comparison with a parameter.
+        let typed = |sql: &str| {
+            let toks = tokenize(sql);
+            let at = toks.iter().position(|t| matches!(t, Tok::Param(_))).unwrap();
+            assert!(is_comparison(&toks[at - 1]), "{sql}");
+            operand_type_before(&toks, at - 2)
+        };
+        let text = Some(Operand::Type(TEXT));
+        assert_eq!(typed("SELECT id FROM t WHERE dt::text = $1"), text);
+        assert_eq!(typed("SELECT id FROM t WHERE (dt::text) = $1"), text);
+        assert_eq!(typed("SELECT id FROM t WHERE ((f(a, b)::text)) = $1"), text);
+        assert_eq!(typed("SELECT id FROM t WHERE (a + b)::bigint = $1"), Some(Operand::Type(20)));
+        assert_eq!(typed("SELECT id FROM t WHERE coalesce(s, v, 'none') = $1"), Some(Operand::ColumnAt(7)));
+        assert_eq!(typed("SELECT id FROM t WHERE (coalesce(lower(s), 'none')) = $1"), text);
+        assert_eq!(typed("SELECT id FROM t WHERE nullif(trim(s), '') <> $1"), text);
+        assert_eq!(
+            typed("SELECT id FROM t WHERE (CASE WHEN sm > 0 THEN 'pos' WHEN sm < 0 THEN 'neg' ELSE 'zero' END) >= $1"),
+            text
+        );
+        assert_eq!(typed("SELECT id FROM t WHERE CASE WHEN a THEN CASE WHEN b THEN 1 ELSE 2 END ELSE 'x' END = $1"), text);
+        // Nothing said: a cast inside a larger expression, a call's own
+        // argument, a function of no known type, branches that are no
+        // literal, arguments that are neither a column nor a literal.
+        assert_eq!(typed("SELECT id FROM t WHERE d - x::date = $1"), None);
+        assert_eq!(typed("SELECT id FROM t WHERE (d - x::date) = $1"), None);
+        assert_eq!(typed("SELECT id FROM t WHERE length(x::text) = $1"), None);
+        assert_eq!(typed("SELECT id FROM t WHERE x::text || y = $1"), None);
+        assert_eq!(typed("SELECT id FROM t WHERE f(s, 'none') = $1"), None);
+        assert_eq!(typed("SELECT id FROM t WHERE CASE WHEN a THEN 1 ELSE 2 END = $1"), None);
+        assert_eq!(typed("SELECT id FROM t WHERE CASE WHEN a THEN CASE WHEN b THEN 'x' ELSE 'y' END ELSE z END = $1"), None);
+        assert_eq!(typed("SELECT id FROM t WHERE coalesce(a + 1, b) = $1"), None);
+        assert_eq!(typed("SELECT id FROM t WHERE x::geometry = $1"), None);
     }
 
     #[test]

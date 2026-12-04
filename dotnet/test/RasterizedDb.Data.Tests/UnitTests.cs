@@ -278,3 +278,56 @@ public class ConnectionStringTests
         Assert.True(RasterizedDbException.FromServer("could not serialize (SQLSTATE 40001)").IsTransient);
     }
 }
+
+public class VectorAndIndexTests
+{
+    private static string Literal(object? value)
+    {
+        using var writer = new ByteWriter();
+        LiteralWriter.WriteObject(writer, value);
+        return Encoding.UTF8.GetString(writer.WrittenSpan);
+    }
+
+    [Fact]
+    public void A_vector_is_a_cast_literal_and_refuses_what_the_server_would()
+    {
+        Assert.Equal("'[1,2.5,-3]'::vector", Literal(new RasterizedDbVector([1f, 2.5f, -3f])));
+        Assert.Equal("'[0.1]'::vector", Literal(new RasterizedDbVector([0.1f])));
+        Assert.Throws<ArgumentException>(() => Literal(new RasterizedDbVector(Array.Empty<float>())));
+        Assert.Throws<ArgumentException>(() => Literal(new RasterizedDbVector([1f, float.NaN])));
+        Assert.Throws<ArgumentException>(() => Literal(new RasterizedDbVector(new float[RasterizedDbVector.MaxDimensions + 1])));
+    }
+
+    [Fact]
+    public void A_vector_parses_both_text_forms_and_reads_from_its_cell()
+    {
+        var v = new RasterizedDbVector([1f, 2.5f, -3f]);
+        Assert.Equal(v, RasterizedDbVector.Parse(" [1, 2.5,-3] "));
+        Assert.Equal(v, RasterizedDbVector.Parse("{1,2.5,-3}"));
+        Assert.Equal("[1,2.5,-3]", v.ToString());
+        foreach (var bad in new[] { "", "[]", "[1,,2]", "1,2", "[1,NaN]", "[a]" })
+        {
+            Assert.Throws<FormatException>(() => RasterizedDbVector.Parse(bad));
+        }
+
+        Assert.Equal(v, ValueReader.Read<RasterizedDbVector>(Tag.String, "[1,2.5,-3]"u8));
+        Assert.Throws<InvalidCastException>(() => ValueReader.Read<RasterizedDbVector>(Tag.I64, BitConverter.GetBytes(7L)));
+    }
+
+    [Fact]
+    public void Trigram_and_vector_indexes_name_their_operator_class()
+    {
+        Assert.Equal(
+            "CREATE INDEX users_name_idx ON users USING gin (name gin_trgm_ops)",
+            new RasterizedDbIndex("users", "name").Using(RasterizedDbIndexMethod.Trigram).ToSql());
+        Assert.Equal(
+            "CREATE INDEX items_embedding_idx ON items USING hnsw (embedding vector_l2_ops)",
+            new RasterizedDbIndex("items", "embedding").Hnsw().ToSql());
+        Assert.Equal(
+            "CREATE INDEX IF NOT EXISTS by_cos ON items USING hnsw (embedding vector_cosine_ops)",
+            new RasterizedDbIndex("items", "embedding").Name("by_cos").Hnsw(RasterizedDbVectorOps.Cosine).IfNotExists().ToSql());
+        Assert.Equal(
+            "CREATE INDEX items_e_idx ON items USING ivfflat (e vector_ip_ops)",
+            new RasterizedDbIndex("items", "e").Using(RasterizedDbIndexMethod.IvfFlat).Ops(RasterizedDbVectorOps.InnerProduct).ToSql());
+    }
+}

@@ -12,7 +12,9 @@ tokio = { version = "1", features = ["full"] }
 
 sea-orm = { version = "2.0", default-features = false, features = [
     "sqlx-postgres",
-    "runtime-tokio-rustls",
+    # The runtime alone: sqlx's own features below name the TLS provider
+    # (`runtime-tokio-rustls` would turn on rustls's `ring`).
+    "runtime-tokio",
     "macros",
     "with-chrono",
     "with-uuid",
@@ -25,10 +27,10 @@ sqlx = { version = "0.9", default-features = false, features = [
     # caching_sha2_password's RSA exchange, as a client on plain TCP logs in.
     "mysql-rsa",
     # 0.9 split the old `runtime-tokio-rustls` into the runtime and the TLS
-    # provider. `ring` is named explicitly to match what the rest of the
-    # workspace links, so one provider is built rather than two.
+    # provider. AWS-LC, the workspace's one cryptographic library, so `ring`
+    # is not built at all.
     "runtime-tokio",
-    "tls-rustls-ring",
+    "tls-rustls-aws-lc-rs",
     "chrono",
     "uuid",
     "rust_decimal",

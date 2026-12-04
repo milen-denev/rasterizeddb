@@ -27,7 +27,8 @@ name: Release - server and Studio executables
 # build runs pgo_train's workload (both protocols, loads, point reads and
 # writes, scans, aggregates, joins, transactions), and the release build uses
 # that profile. Linux binaries are then BOLTed, trained the same way
-# (.github/scripts/pgo-build.sh).
+# (.github/scripts/pgo-build.sh). The gateway trains on the same workload,
+# sent through it to the optimised server started as a one-shard cluster.
 #
 # Linux builds link glibc dynamically and run on glibc 2.39 or newer
 # (Ubuntu 24.04, Debian 13, RHEL 10). Run it by hand to build and test
@@ -61,8 +62,9 @@ jobs:
   build:
     name: ${{ matrix.edition }} ${{ matrix.p.name }}
     runs-on: ${{ matrix.p.runner }}
-    # Three release builds with fat LTO (instrumented, optimised, plus the
-    # training driver) and two training runs.
+    # Five release builds with fat LTO (the server and the gateway each
+    # instrumented and optimised, plus the training driver) and four
+    # training runs.
     timeout-minutes: 300
     strategy:
       fail-fast: false
@@ -151,15 +153,33 @@ jobs:
         shell: bash
         run: cargo build --locked --release --target ${{ matrix.p.target }} -p "$PGO_PACKAGE" --bin "$PGO_BIN" --features "$PGO_FEATURES"
 
-      # The gateway: every feature (all are its defaults), no PGO.
-      - name: Build the gateway (release profile)
+      # The gateway: every feature (all are its defaults). With PGO, trained
+      # in front of the server just built, started as a one-shard cluster
+      # (pgo_train --gateway); BOLT on Linux as the server.
+      - name: The edition's gateway
         shell: bash
         run: |
           if [ "${{ matrix.edition }}" = enterprise ]; then
-            cargo build --locked --release --target ${{ matrix.p.target }} -p rasterizeddb_gateway_enterprise --bin rasterizeddb_gateway_enterprise --all-features
+            echo "GATEWAY_BIN=rasterizeddb_gateway_enterprise" >> "$GITHUB_ENV"
           else
-            cargo build --locked --release --target ${{ matrix.p.target }} -p rasterizeddb_gateway --bin rasterizeddb_gateway --all-features
+            echo "GATEWAY_BIN=rasterizeddb_gateway" >> "$GITHUB_ENV"
           fi
+
+      - name: Build the gateway (release profile, fat LTO, PGO; BOLT on Linux)
+        if: github.event_name != 'workflow_dispatch' || inputs.pgo
+        shell: bash
+        run: |
+          ext="${{ runner.os == 'Windows' && '.exe' || '' }}"
+          # The server this job just built, named before PGO_BIN becomes the
+          # gateway's for the script.
+          shard="target/${{ matrix.p.target }}/release/$PGO_BIN$ext"
+          PGO_PACKAGE="$GATEWAY_BIN" PGO_BIN="$GATEWAY_BIN" PGO_FEATURES=all PGO_SHARD="$shard" \
+            bash .github/scripts/pgo-build.sh ${{ matrix.p.target }}
+
+      - name: Build the gateway (release profile, no PGO)
+        if: github.event_name == 'workflow_dispatch' && !inputs.pgo
+        shell: bash
+        run: cargo build --locked --release --target ${{ matrix.p.target }} -p "$GATEWAY_BIN" --bin "$GATEWAY_BIN" --all-features
 
       - name: Smoke test the release binary
         shell: bash

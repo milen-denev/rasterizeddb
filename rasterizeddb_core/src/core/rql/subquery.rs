@@ -476,7 +476,13 @@ pub fn outer_refs(inner_sql: &str) -> Vec<(String, String)> {
         .filter_map(|k| crate::core::rql::join::find_keyword(after_from, k, 0))
         .min()
         .unwrap_or(after_from.len());
-    let own = inner_names(after_from[..end].trim());
+    let mut own = inner_names(after_from[..end].trim());
+    // The relations its nested queries name are its own too: `(SELECT
+    // COUNT(1) FROM (SELECT o.id FROM orders o JOIN posts p ON …) x)` reads
+    // `o.id` and `p.ID` inside the derived table, and with only `x` counted
+    // the subquery was taken for a correlated one and refused (WooCommerce's
+    // HPOS sync count, in a SELECT with no FROM).
+    own.extend(nested_from_names(inner_sql, from_at));
 
     let bytes = inner_sql.as_bytes();
     let mut i = 0usize;
@@ -1367,7 +1373,7 @@ pub fn multi_exists_predicate(
         let mut terms: Vec<String> = Vec::with_capacity(row.columns.len());
         for (at, (outer, column)) in spec.outer_refs.iter().zip(row.columns.iter()).enumerate() {
             let exact = exact_text.get(at).copied().unwrap_or(true);
-            let literal = subquery_literal(&column.column_type, column.data.into_slice(), exact)
+            let literal = compared_subquery_literal(&column.column_type, column.data.into_slice(), exact)
                 .ok_or_else(|| {
                     format!(
                         "the EXISTS subquery returned a {} value that cannot be compared",
@@ -1414,6 +1420,79 @@ pub fn multi_exists_predicate(
 /// A joined `EXISTS` has several. Without the full set, a term qualified by the
 /// second relation reads as `Unknown` rather than `Inner`, and the correlation
 /// is never found.
+/// The relations named by every FROM list of `sql` other than the one at
+/// `top` (its own): those of its derived tables and nested subqueries, each
+/// list read up to its clause's end within its parentheses.
+fn nested_from_names(sql: &str, top: usize) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let mut names = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let word_start = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let is_from = word_start
+            && i != top
+            && bytes.len() >= i + 4
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"FROM")
+            && bytes.get(i + 4).is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'));
+        if is_from {
+            // The end of the group the list is in.
+            let mut depth = 0i32;
+            let mut close = bytes.len();
+            let mut k = i + 4;
+            while k < bytes.len() {
+                match bytes[k] {
+                    b'\'' => {
+                        k += 1;
+                        while k < bytes.len() && bytes[k] != b'\'' {
+                            k += 1;
+                        }
+                    }
+                    b'(' => depth += 1,
+                    b')' => {
+                        if depth == 0 {
+                            close = k;
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+                k += 1;
+            }
+            let list = &sql[i + 4..close];
+            let end = ["WHERE", "GROUP", "ORDER", "LIMIT", "HAVING", "UNION", "INTERSECT", "EXCEPT", "WINDOW"]
+                .iter()
+                .filter_map(|kw| crate::core::rql::join::find_keyword(list, kw, 0))
+                .min()
+                .unwrap_or(list.len());
+            names.extend(inner_names(list[..end].trim()));
+            i += 4;
+            continue;
+        }
+        i += 1;
+    }
+    names
+}
+
 fn inner_names(relation_text: &str) -> Vec<String> {
     use crate::core::rql::join::find_keyword;
     // Split at `JOIN` and cut each piece at its `ON`, both only outside
@@ -1887,6 +1966,7 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
         DbType::LSEG => value_codec::quote_sql(&crate::core::pg_types::format_lseg(bytes)?),
         DbType::BOX => value_codec::quote_sql(&crate::core::pg_types::format_box(bytes)?),
         DbType::PATH => value_codec::quote_sql(&crate::core::pg_types::format_path(bytes)?),
+        DbType::VECTOR => value_codec::quote_sql(&crate::core::vector::format_stored(bytes)?),
         DbType::POLYGON => value_codec::quote_sql(&crate::core::pg_types::format_polygon(bytes)?),
         DbType::CIRCLE => value_codec::quote_sql(&crate::core::pg_types::format_circle(bytes)?),
         DbType::INT4RANGE
@@ -1982,6 +2062,25 @@ pub fn subquery_literal(db_type: &DbType, bytes: &[u8], exact_text: bool) -> Opt
     })
 }
 
+/// [`subquery_literal`] for a value a column is compared with (`IN`, a
+/// quantified comparison, `EXISTS`): a timestamp off midnight keeps its type,
+/// as a folded constant does (`executor::fold_constants_in_predicate`), so a
+/// `date` column is compared with it as a timestamp. Bare, `d IN (SELECT ts
+/// …)` read it as a date and matched the whole day. A scalar subquery's value
+/// is not written so: it also stands in select lists, typed by other means.
+pub fn compared_subquery_literal(db_type: &DbType, bytes: &[u8], exact_text: bool) -> Option<String> {
+    let literal = subquery_literal(db_type, bytes, exact_text)?;
+    Some(
+        if matches!(db_type, DbType::TIMESTAMP | DbType::DATETIME)
+            && <[u8; 8]>::try_from(bytes).is_ok_and(|b| i64::from_le_bytes(b).rem_euclid(86_400_000_000) != 0)
+        {
+            format!("{literal}::{}", if *db_type == DbType::TIMESTAMP { "timestamp" } else { "timestamptz" })
+        } else {
+            literal
+        },
+    )
+}
+
 /// A value list from [`rows_to_value_list`] with the NULL it left out put
 /// back: `()` is `(NULL)`, `(1, 2)` is `(1, 2, NULL)`.
 pub fn list_with_null(list: &str) -> String {
@@ -2047,7 +2146,7 @@ pub fn quantified_predicate(
         if !seen.insert((db_type.to_byte(), key)) {
             continue;
         }
-        let literal = subquery_literal(&db_type, bytes, exact_text)
+        let literal = compared_subquery_literal(&db_type, bytes, exact_text)
             .ok_or_else(|| format!("subquery returned a {} value that cannot be compared", db_type))?;
         values.push((Value::Data { bytes: bytes.to_vec(), db_type }, literal));
     }
@@ -2213,7 +2312,7 @@ pub fn rows_to_row_list(rows: &[Row], arity: usize, document: &[bool], exact_tex
             } else {
                 column.column_type.clone()
             };
-            let literal = subquery_literal(&db_type, bytes, exact_text.get(at).copied().unwrap_or(true))
+            let literal = compared_subquery_literal(&db_type, bytes, exact_text.get(at).copied().unwrap_or(true))
                 .ok_or_else(|| format!("subquery returned a {db_type} value that cannot be compared"))?;
             key.push(1);
             key.extend_from_slice(&(literal.len() as u32).to_le_bytes());
@@ -2290,7 +2389,7 @@ pub fn rows_to_value_list_as(
         if !seen.insert((db_type.to_byte(), key)) {
             continue;
         }
-        let literal = subquery_literal(&db_type, bytes, exact_text).ok_or_else(|| {
+        let literal = compared_subquery_literal(&db_type, bytes, exact_text).ok_or_else(|| {
             format!(
                 "subquery returned a {} value that cannot be compared",
                 db_type
@@ -2416,6 +2515,20 @@ mod correlation_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn names_of_nested_queries_are_the_subquerys_own() {
+        // WooCommerce's HPOS sync count: the qualifiers name the derived
+        // table's relations, not the outer row.
+        assert!(!is_correlated(
+            "SELECT COUNT(1) FROM (SELECT orders.id FROM wp_wc_orders orders JOIN wp_posts posts ON posts.ID = orders.id \
+             WHERE orders.date_updated_gmt < posts.post_modified_gmt) x"
+        ));
+        assert!(!is_correlated("SELECT 1 FROM a WHERE a.k IN (SELECT b.k FROM b WHERE b.v > 0)"));
+        // An outer row read inside the derived table is still one.
+        assert!(is_correlated("SELECT COUNT(*) FROM (SELECT * FROM t2 WHERE t2.a = o.a) x"));
+        assert!(is_correlated("SELECT b.v FROM b WHERE b.k = o.k"));
+    }
     use super::*;
 
     /// A correlation in an inner join's `ON` moves to the `WHERE`, where the

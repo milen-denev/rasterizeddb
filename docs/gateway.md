@@ -52,6 +52,7 @@ the file. A dash in a key means the same as an underscore.
 | `native_listen`, `native_role`, `native_database` | off | The native front end (below). |
 | `drain_secs` | `30` | How long a SIGTERM drain waits for open sessions. |
 | `shard_timeout_ms` | `0` (none) | A request timeout towards shards. |
+| `shard_statement_timeout_secs` | `900` | How long one statement waits for its shard's answer. Past it the gateway cancels the statement on the shard, closes that session there, frees its turn under `database_max_in_flight` and answers `57014` (inside a transaction the session ends: its outcome is unknown). A native session is closed; the statement already running there runs to its end. `0`: no limit. |
 | `server_version` | `17.0` | What clients see in `server_version`. |
 | `retries` | `3` | How many times a before-effect refusal is retried. |
 | `session_pool` | `0` (off) | How many idle shard sessions each core keeps for its next clients (below). |

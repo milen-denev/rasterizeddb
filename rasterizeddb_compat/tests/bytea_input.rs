@@ -262,3 +262,24 @@ async fn bytea_compares_by_its_bytes_and_is_indexed() {
     let dup = pool.execute("INSERT INTO ku VALUES ('\\x01')").await.expect_err("still unique after a restart");
     assert!(dup.to_string().contains("duplicate"), "{dup}");
 }
+
+/// `substring` of a bytea cuts its bytes and is a bytea, as PostgreSQL's:
+/// read as text it cut the `\x…` spelling (`substring('\x1e2f3a'::bytea
+/// from 1 for 2)` was the text '\x').
+#[tokio::test(flavor = "multi_thread")]
+async fn substring_of_a_bytea_cuts_its_bytes() {
+    let (_server, pool) = setup().await;
+    pool.execute(r"INSERT INTO blobs VALUES (1, '\x1e2f3a4b')").await.expect("insert");
+    for (sql, want) in [
+        (r"SELECT substring(b from 2 for 2) FROM blobs WHERE id = 1", &[0x2f, 0x3a][..]),
+        (r"SELECT substr(b, 3) FROM blobs WHERE id = 1", &[0x3a, 0x4b]),
+        (r"SELECT substring('\x1e2f3a'::bytea from 1 for 2)", &[0x1e, 0x2f]),
+        (r"SELECT substr('\x1e'::bytea || decode(repeat('00', 3), 'hex'), 1, 4)", &[0x1e, 0, 0, 0]),
+        (r"SELECT substring(b from 9) FROM blobs WHERE id = 1", &[]),
+    ] {
+        let got: Vec<u8> = sqlx::query(AssertSqlSafe(sql)).fetch_one(&pool).await.unwrap_or_else(|e| panic!("{sql}: {e}")).get(0);
+        assert_eq!(got, want, "{sql}");
+    }
+    let md5: String = sqlx::query_scalar(r"SELECT md5(substr('\x1e'::bytea || decode('000000', 'hex'), 1, 4))").fetch_one(&pool).await.unwrap();
+    assert_eq!(md5, "8a4125781c9514d730499f0dc44b660c");
+}

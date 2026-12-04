@@ -40,6 +40,7 @@ client
 | [`Interval`](crate::Interval), `Duration` | `'1 mons 2 days 3 microseconds'` | `INTERVAL` | `INTERVAL` |
 | [`Json`](crate::Json) | `'{"a":1}'` | `JSON`, `JSONB` | see below |
 | `Vec<T>`, `&[T]`, `[T; N]` | `'{1,2,NULL}'` | `T[]` | see below |
+| [`Vector`](crate::Vector) | `'[1.0,2.5]'::vector` | `VECTOR`, `VECTOR(n)` | `STRING` (its text), `ARRAY` |
 | `Option<T>` | `NULL` when `None` | any nullable column | `NULL` is `None` |
 | [`Value`](crate::Value) | its variant | any | any |
 
@@ -74,6 +75,39 @@ let (price, doc, tags): (Numeric, Json, Vec<String>) = client
     .await?;
 # let _ = (price, doc, tags); Ok(()) }
 ```
+
+## Vectors
+
+A [`Vector`](crate::Vector) is pgvector's `vector`: an embedding of up to
+16,000 `f32`s. It is written `'[…]'::vector`, so it works as a value for a
+`vector` column and as the query side of a distance operator alike:
+
+```rust,no_run
+# use rasterizeddb_client::prelude::*;
+# async fn demo(client: &Client) -> rasterizeddb_client::Result<()> {
+client.run("CREATE TABLE items (id BIGINT PRIMARY KEY, embedding VECTOR(3))").await?;
+client.exec("INSERT INTO items VALUES ($1, $2)", params![1i64, Vector::from(vec![1.0, 2.0, 3.0])]).await?;
+
+let query = Vector::from(vec![3.0, 1.0, 2.0]);
+let nearest: Vec<(i64, f64)> = client
+    .fetch_all(
+        "SELECT id, embedding <-> $1 FROM items ORDER BY embedding <-> $1 LIMIT 5",
+        params![query],
+    )
+    .await?;
+let (v,): (Vector,) = client.fetch_one("SELECT embedding FROM items WHERE id = 1", params![]).await?;
+# let _ = (nearest, v); Ok(()) }
+```
+
+The server sends a `vector` column as the text pgvector prints (`[1,2,3]`).
+A server before 1.2.1 sent its stored bytes instead, which no client could
+read: select it as `embedding::text` there. An element that is NaN or
+infinite, an empty vector, or one past 16,000 elements is refused before
+anything is sent. An index for the distances is
+[`SearchIndex::Hnsw`](crate::admin::SearchIndex::Hnsw); see the
+[Administration](crate::guide::admin) chapter and the server's
+`docs/vector-search.md`. In a model, a `Vector` field is a `VECTOR` column;
+`#[rdb(sql_type = "VECTOR(1536)")]` fixes its dimensions.
 
 ## Floats
 

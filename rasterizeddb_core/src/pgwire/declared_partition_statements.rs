@@ -1,0 +1,1533 @@
+//! Declarative `RANGE` and `LIST` partitioning on the wire: the partition
+//! statements, DDL on a parent carried to its partitions, and every other
+//! statement that names a parent rewritten for the partitions it can reach
+//! (`core::rql::declared_partitions` holds the catalogue, the bounds and the
+//! routing).
+//!
+//! A statement reaches this module only when its text may name a parent
+//! (`declared_partitions::may_name_a_parent`), so a database with none pays
+//! one catalogue-bit test per statement.
+
+use super::trigger_exec::{cast_of, field, literal, query, quote_ident, visible_fields};
+use super::view_statements::{run_internal, run_internal_ddl};
+use super::*;
+use crate::core::mvcc::table_locks::TableMode;
+use crate::core::row::schema::{SchemaField, TableSchema};
+use crate::core::rql::declared_partitions::{
+    self as dp, Bound, Edge, Kind, Parent, ParentDdl, Partition, Scalar, Statement, Strategy, WrittenBound,
+};
+use crate::core::rql::lock_set::{self, Tok};
+
+type Failure = (String, String);
+
+fn refuse(code: &str, message: impl Into<String>) -> Failure {
+    (code.to_string(), message.into())
+}
+
+fn engine(message: String) -> Failure {
+    (sqlstate_for(&message).to_string(), message)
+}
+
+/// The rows one multi-row `INSERT` of a fan-out carries at most.
+const ROWS_PER_INSERT: usize = 256;
+
+/// The expressions one `SELECT` computes at most, for key values.
+const VALUES_PER_QUERY: usize = 200;
+
+/// A parent with what its statements are planned from.
+struct Loaded {
+    parent: Parent,
+    kind: Kind,
+    /// The key column's type, as a cast.
+    cast: &'static str,
+    schema: TableSchema,
+    fields: Vec<SchemaField>,
+}
+
+async fn load(database: &Arc<Database>, state: &SessionState, name: &str) -> Result<Option<Loaded>, Failure> {
+    if !database.has_table(dp::PART_TABLE) {
+        return Ok(None);
+    }
+    let Some(view) = database.schema_view(name) else {
+        return Ok(None);
+    };
+    let schema = view.schema().clone();
+    drop(view);
+    let fields = visible_fields(&schema);
+    let parent = dp::load(database, name, |key| field(&fields, key).and_then(Kind::of), state.current_tx())
+        .await
+        .map_err(engine)?;
+    Ok(parent.and_then(|parent| {
+        let key = field(&fields, &parent.key)?;
+        let kind = Kind::of(key)?;
+        let cast = cast_of(key).unwrap_or(kind.cast());
+        Some(Loaded { parent, kind, cast, schema, fields })
+    }))
+}
+
+fn read_only(state: &SessionState) -> bool {
+    state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only)
+}
+
+/// Opens a block for a statement that runs several, unless one is open.
+async fn begin_own(database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<bool, Failure>> {
+    if state.transaction.is_some() {
+        return Ok(Ok(false));
+    }
+    Ok(match run_internal(database, state, "BEGIN").await? {
+        Ok(_) => Ok(true),
+        Err(e) => Err(engine(e)),
+    })
+}
+
+/// Ends the block [`begin_own`] opened and answers the statement: `tag` and
+/// what `out` holds, or the failure.
+async fn finish<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    own_block: bool,
+    result: Result<String, Failure>,
+    out: &[u8],
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut result = result;
+    if own_block {
+        let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        let ended = run_internal(database, state, end).await?;
+        if result.is_ok()
+            && let Err(e) = ended
+        {
+            result = Err(engine(e));
+        }
+    }
+    match result {
+        Ok(tag) => {
+            stream.write_all(out).await?;
+            send_command_complete(stream, &tag).await
+        }
+        Err((code, message)) => {
+            if state.transaction.is_some() {
+                fail_statement(state, stream, &code, &message).await
+            } else {
+                send_error_response(stream, &code, &message).await
+            }
+        }
+    }
+}
+
+/// Runs `sql` as this session's own, with the parent rewrites off: a
+/// statement this module wrote for a table by its own name.
+async fn run_plain(database: &Arc<Database>, state: &mut SessionState, sql: &str, ddl: bool) -> io::Result<Result<String, Failure>> {
+    let was = std::mem::replace(&mut state.partition_internal, true);
+    let ran = if ddl { run_internal_ddl(database, state, sql).await } else { run_internal(database, state, sql).await };
+    state.partition_internal = was;
+    Ok(ran?.map_err(engine))
+}
+
+// ---------------------------------------------------------------------------
+// Key values
+// ---------------------------------------------------------------------------
+
+/// Whether a timestamp literal names its zone.
+fn names_a_zone(text: &str) -> bool {
+    let t = text.trim();
+    t.ends_with(['Z', 'z']) || t.get(10..).is_some_and(|rest| rest.contains(['+', '-']))
+}
+
+/// The key value a plain literal's inside is, when that does not depend on
+/// the session (its time zone) or on how the engine reads the text: `None`
+/// asks the engine.
+fn read_plain(kind: Kind, inner: &str) -> Option<Scalar> {
+    match kind {
+        Kind::TimestampTz if !names_a_zone(inner) => None,
+        Kind::Timestamp if names_a_zone(inner) => None,
+        Kind::Date if inner.trim().len() > 10 => None,
+        _ => Scalar::parse(kind, inner),
+    }
+}
+
+/// `expressions`, each cast to `cast`, as the engine prints them.
+async fn evaluate(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    expressions: &[String],
+    cast: &str,
+) -> io::Result<Result<Vec<Option<String>>, Failure>> {
+    let mut out = Vec::with_capacity(expressions.len());
+    for chunk in expressions.chunks(VALUES_PER_QUERY) {
+        let items: Vec<String> = chunk.iter().map(|e| format!("CAST(({e}) AS {cast})")).collect();
+        match query(database, state, &format!("SELECT {}", items.join(", "))).await? {
+            Ok(rows) => {
+                let mut row = rows.rows.into_iter().next().unwrap_or_default();
+                row.resize(chunk.len(), None);
+                out.extend(row);
+            }
+            Err(e) => return Ok(Err(engine(e))),
+        }
+    }
+    Ok(Ok(out))
+}
+
+fn printed(kind: Kind, value: &str) -> String {
+    match kind {
+        Kind::Int => value.to_string(),
+        _ => crate::auth::quote(value),
+    }
+}
+
+/// A written bound as its values: the bound, and its catalogue text.
+async fn bound_of(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    loaded: &Loaded,
+    name: &str,
+    written: &WrittenBound,
+) -> io::Result<Result<(Bound, String, String), Failure>> {
+    let kind = loaded.kind;
+    let unreadable = |v: &str| refuse("22P02", format!("the partition bound value {v:?} cannot be read as the key column's type"));
+    match (written, loaded.parent.strategy) {
+        (WrittenBound::Default, _) => Ok(Ok((Bound::Default, "DEFAULT".to_string(), "DEFAULT".to_string()))),
+        (WrittenBound::Range { from, to }, Strategy::Range) => {
+            let edge_kind = |text: &str| {
+                if text.eq_ignore_ascii_case("MINVALUE") {
+                    1u8
+                } else if text.eq_ignore_ascii_case("MAXVALUE") {
+                    2
+                } else {
+                    0
+                }
+            };
+            let edges = [edge_kind(from), edge_kind(to)];
+            let expressions: Vec<String> =
+                [from, to].iter().zip(edges).filter(|(_, e)| *e == 0).map(|(text, _)| text.to_string()).collect();
+            let mut computed = match evaluate(database, state, &expressions, loaded.cast).await? {
+                Ok(values) => values.into_iter(),
+                Err(e) => return Ok(Err(e)),
+            };
+            let mut values: Vec<Option<String>> = Vec::new();
+            let mut ends: Vec<Edge> = Vec::new();
+            let mut shown: Vec<String> = Vec::new();
+            for edge in edges {
+                match edge {
+                    1 => {
+                        values.push(None);
+                        ends.push(Edge::Min);
+                        shown.push("MINVALUE".to_string());
+                    }
+                    2 => {
+                        values.push(None);
+                        ends.push(Edge::Max);
+                        shown.push("MAXVALUE".to_string());
+                    }
+                    _ => {
+                        let Some(value) = computed.next().flatten() else {
+                            return Ok(Err(refuse("42601", "cannot specify NULL in range bound")));
+                        };
+                        let Some(scalar) = Scalar::parse(kind, &value) else {
+                            return Ok(Err(unreadable(&value)));
+                        };
+                        shown.push(printed(kind, &value));
+                        values.push(Some(value));
+                        ends.push(Edge::Value(scalar));
+                    }
+                }
+            }
+            let (to_edge, from_edge) = (ends.pop().unwrap_or(Edge::Max), ends.pop().unwrap_or(Edge::Min));
+            let empty = match (&from_edge, &to_edge) {
+                (Edge::Max, _) | (_, Edge::Min) => true,
+                (Edge::Value(lo), Edge::Value(hi)) => lo >= hi,
+                _ => false,
+            };
+            if empty {
+                return Ok(Err(refuse("42P17", format!("empty range bound specified for partition \"{name}\""))));
+            }
+            let text = format!("FOR VALUES FROM ({}) TO ({})", shown[0], shown[1]);
+            let stored = dp::encode_bound(&text, &values, &edges);
+            Ok(Ok((Bound::Range { from: from_edge, to: to_edge }, stored, text)))
+        }
+        (WrittenBound::List(items), Strategy::List) => {
+            let is_null = |text: &str| text.trim().eq_ignore_ascii_case("NULL");
+            let expressions: Vec<String> = items.iter().filter(|i| !is_null(i)).cloned().collect();
+            let computed = match evaluate(database, state, &expressions, loaded.cast).await? {
+                Ok(values) => values,
+                Err(e) => return Ok(Err(e)),
+            };
+            let null = items.iter().any(|i| is_null(i)) || computed.iter().any(Option::is_none);
+            let mut scalars = Vec::new();
+            let mut values: Vec<Option<String>> = Vec::new();
+            let mut shown = Vec::new();
+            for value in computed.into_iter().flatten() {
+                if value.contains('\n') {
+                    return Ok(Err(refuse("0A000", "a list partition value with a line break is not supported")));
+                }
+                let Some(scalar) = Scalar::parse(kind, &value) else {
+                    return Ok(Err(unreadable(&value)));
+                };
+                if !scalars.contains(&scalar) {
+                    scalars.push(scalar);
+                    shown.push(printed(kind, &value));
+                    values.push(Some(value));
+                }
+            }
+            if null {
+                shown.push("NULL".to_string());
+                values.push(None);
+            }
+            let text = format!("FOR VALUES IN ({})", shown.join(", "));
+            let edges = vec![0u8; values.len()];
+            let stored = dp::encode_bound(&text, &values, &edges);
+            Ok(Ok((Bound::List { values: scalars, null }, stored, text)))
+        }
+        (WrittenBound::Range { .. }, Strategy::List) => {
+            Ok(Err(refuse("42P17", "invalid bound specification for a list partition: expected FOR VALUES IN (…)")))
+        }
+        (WrittenBound::List(_), Strategy::Range) => {
+            Ok(Err(refuse("42P17", "invalid bound specification for a range partition: expected FOR VALUES FROM (…) TO (…)")))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The partition statements
+// ---------------------------------------------------------------------------
+
+/// The unique constraint of `schema` that leaves the key column out, if
+/// any: each partition keeps its own rows unique, so a constraint is the
+/// whole table's only when the key is part of it (PostgreSQL's rule).
+fn unique_without_key(schema: &TableSchema, key: &str) -> Option<String> {
+    let has = |columns: &[String]| columns.iter().any(|c| c.eq_ignore_ascii_case(key));
+    if let Some(pk) = &schema.primary_key {
+        let columns: Vec<String> = pk.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
+        if !columns.is_empty() && !has(&columns) {
+            return Some("PRIMARY KEY".to_string());
+        }
+    }
+    if let Some(k) = schema.unique_keys.iter().find(|k| !k.is_deleted && !has(&k.columns)) {
+        return Some(format!("unique constraint \"{}\"", k.name));
+    }
+    schema
+        .fields
+        .iter()
+        .find(|f| !f.is_deleted && f.is_unique && !f.name.eq_ignore_ascii_case(key))
+        .map(|f| format!("UNIQUE on column \"{}\"", f.name))
+}
+
+fn unique_refusal(what: &str, key: &str) -> Failure {
+    refuse(
+        "0A000",
+        format!(
+            "{what} on a partitioned table must include the partition key column \"{key}\": each partition keeps \
+             its own rows unique"
+        ),
+    )
+}
+
+/// The owner's alone, as `ALTER TABLE` of the parent is.
+async fn owner_refusal(database: &Arc<Database>, state: &SessionState, table: &str) -> Option<Failure> {
+    if state.view_internal {
+        return None;
+    }
+    let probe = format!("ALTER TABLE {} RENAME COLUMN a TO b", quote_ident(table));
+    privilege_statements::check(database, state, &probe).await.map(|(code, message)| (code.to_string(), message))
+}
+
+/// `CREATE TABLE … PARTITION BY`, `… PARTITION OF`, `ATTACH` and `DETACH
+/// PARTITION`.
+pub(super) async fn handle_statement<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    statement: Statement,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if read_only(state) {
+        let verb = match statement {
+            Statement::CreateParent { .. } | Statement::CreatePartition { .. } => "CREATE TABLE",
+            _ => "ALTER TABLE",
+        };
+        return fail_statement(state, stream, "25006", &read_only_message(verb)).await;
+    }
+    crate::core::rql::prepared::note_rewritten();
+    let (tag, exists) = match &statement {
+        Statement::CreateParent { name, if_not_exists, .. } | Statement::CreatePartition { name, if_not_exists, .. } => {
+            ("CREATE TABLE", (*if_not_exists && database.has_table(name)).then(|| name.clone()))
+        }
+        _ => ("ALTER TABLE", None),
+    };
+    if let Some(name) = exists {
+        crate::core::notice::push("NOTICE", "42P07", format!("relation \"{name}\" already exists, skipping"));
+        return send_command_complete(stream, tag).await;
+    }
+    let own_block = match begin_own(database, state).await? {
+        Ok(own) => own,
+        Err((code, message)) => return send_error_response(stream, &code, &message).await,
+    };
+    let result = Box::pin(run_statement_steps(database, state, statement)).await?;
+    finish(database, state, stream, own_block, result.map(|()| tag.to_string()), &[]).await
+}
+
+async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState, statement: Statement) -> io::Result<Result<(), Failure>> {
+    macro_rules! step {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            }
+        };
+    }
+    match statement {
+        Statement::CreateParent { name, strategy, key, table_sql, .. } => {
+            step!(run_plain(database, state, &table_sql, true).await?);
+            let Some(view) = database.schema_view(&name) else {
+                return Ok(Err(refuse("XX000", format!("the table \"{name}\" was not created"))));
+            };
+            let schema = view.schema().clone();
+            drop(view);
+            let fields = visible_fields(&schema);
+            let Some(column) = field(&fields, &key) else {
+                return Ok(Err(refuse("42703", format!("column \"{key}\" named in partition key does not exist"))));
+            };
+            let Some(kind) = Kind::of(column) else {
+                return Ok(Err(refuse(
+                    "0A000",
+                    format!(
+                        "a column of this type cannot be a partition key here: \"{key}\" must be an integer, date, \
+                         timestamp, timestamptz, text or uuid column"
+                    ),
+                )));
+            };
+            if strategy == Strategy::Range && !kind.ordered() {
+                return Ok(Err(refuse(
+                    "0A000",
+                    format!("PARTITION BY RANGE needs an integer, date, timestamp or timestamptz column; \"{key}\" is {}", kind.cast()),
+                )));
+            }
+            if let Some(what) = unique_without_key(&schema, &column.name) {
+                return Ok(Err(unique_refusal(&what, &column.name)));
+            }
+            let key = column.name.clone();
+            step!(dp::store_parent(database, &name, strategy, &key, &[table_sql], state.current_tx()).await.map_err(engine));
+            Ok(Ok(()))
+        }
+        Statement::CreatePartition { name, parent, bound, .. } => {
+            let Some(loaded) = step!(load(database, state, &parent).await) else {
+                return Ok(Err(not_partitioned(database, &parent)));
+            };
+            if let Some(e) = owner_refusal(database, state, &loaded.parent.name).await {
+                return Ok(Err(e));
+            }
+            if database.has_table(&name) {
+                return Ok(Err(refuse("42P07", format!("relation \"{name}\" already exists"))));
+            }
+            let (bound, stored, text) = step!(bound_of(database, state, &loaded, &name, &bound).await?);
+            step!(admit(database, state, &loaded, &name, &bound, &text).await?);
+            for statement in &loaded.parent.recipe {
+                step!(run_plain(database, state, &dp::retarget(statement, &loaded.parent.name, &name), true).await?);
+            }
+            // The parent's sequences number every partition's rows: a
+            // partition made from the recipe has sequences of its own.
+            for default in loaded.schema.defaults.iter().filter(|d| !d.is_deleted && d.identity.is_none()) {
+                if !crate::core::sql_scan::contains_ignore_ascii_case(&default.expression, b"nextval") {
+                    continue;
+                }
+                let sql = format!(
+                    "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {}",
+                    quote_ident(&name),
+                    quote_ident(&default.column),
+                    default.expression
+                );
+                step!(run_plain(database, state, &sql, true).await?);
+            }
+            step!(dp::store_partition(database, &loaded.parent, &name, &stored, state.current_tx()).await.map_err(engine));
+            Ok(Ok(()))
+        }
+        Statement::Attach { parent, name, bound } => {
+            let Some(loaded) = step!(load(database, state, &parent).await) else {
+                return Ok(Err(not_partitioned(database, &parent)));
+            };
+            if let Some(e) = owner_refusal(database, state, &loaded.parent.name).await {
+                return Ok(Err(e));
+            }
+            if let Some(e) = owner_refusal(database, state, &name).await {
+                return Ok(Err(e));
+            }
+            let Some(view) = database.schema_view(&name) else {
+                return Ok(Err(refuse("42P01", format!("relation \"{name}\" does not exist"))));
+            };
+            let theirs = visible_fields(view.schema());
+            drop(view);
+            let tx = state.current_tx();
+            if step!(dp::parent_of(database, &name, tx).await.map_err(engine)).is_some() {
+                return Ok(Err(refuse("42809", format!("\"{name}\" is already a partition"))));
+            }
+            if step!(load(database, state, &name).await).is_some() {
+                return Ok(Err(refuse("0A000", "attaching a partitioned table as a partition (sub-partitioning) is not supported")));
+            }
+            let same = theirs.len() == loaded.fields.len()
+                && theirs.iter().zip(&loaded.fields).all(|(a, b)| {
+                    a.name.eq_ignore_ascii_case(&b.name) && a.db_type == b.db_type && a.without_time_zone == b.without_time_zone
+                });
+            if !same {
+                return Ok(Err(refuse(
+                    "42804",
+                    format!(
+                        "table \"{name}\" must have the same columns as \"{}\", in the same order and of the same types, \
+                         to be attached",
+                        loaded.parent.name
+                    ),
+                )));
+            }
+            let (bound, stored, text) = step!(bound_of(database, state, &loaded, &name, &bound).await?);
+            step!(admit(database, state, &loaded, &name, &bound, &text).await?);
+            // Every row it holds must be one the bound takes.
+            let partition = Partition { name: name.clone(), bound, written: text };
+            let condition = loaded.parent.condition(&partition, &quote_ident(&loaded.parent.key), loaded.cast);
+            let table = quote_ident(&name);
+            let all = step!(count(database, state, &format!("SELECT count(*) FROM {table}")).await?);
+            let within = step!(count(database, state, &format!("SELECT count(*) FROM {table} WHERE {condition}")).await?);
+            if all != within {
+                return Ok(Err(refuse("23514", format!("partition constraint of relation \"{name}\" is violated by some row"))));
+            }
+            step!(dp::store_partition(database, &loaded.parent, &name, &stored, tx).await.map_err(engine));
+            Ok(Ok(()))
+        }
+        Statement::Detach { parent, name } => {
+            let Some(loaded) = step!(load(database, state, &parent).await) else {
+                return Ok(Err(not_partitioned(database, &parent)));
+            };
+            if let Some(e) = owner_refusal(database, state, &loaded.parent.name).await {
+                return Ok(Err(e));
+            }
+            if !loaded.parent.partitions.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) {
+                return Ok(Err(refuse(
+                    "42P01",
+                    format!("relation \"{name}\" is not a partition of relation \"{}\"", loaded.parent.name),
+                )));
+            }
+            step!(dp::detach(database, &name, state.current_tx()).await.map_err(engine));
+            Ok(Ok(()))
+        }
+    }
+}
+
+fn not_partitioned(database: &Database, name: &str) -> Failure {
+    // A hash-partitioned table's partitions are the engine's own: there is
+    // nothing to name, attach or detach, which is a feature refusal, not a
+    // table that is not partitioned.
+    if database.partitioned_table(name).is_some() {
+        return refuse(
+            "0A000",
+            format!(
+                "PARTITION OF, ATTACH PARTITION and DETACH PARTITION are not supported on \"{name}\": \
+                 it is partitioned by HASH, whose partitions the engine keeps; they apply to RANGE and LIST partitioning"
+            ),
+        );
+    }
+    if database.has_table(name) {
+        refuse("42809", format!("\"{name}\" is not partitioned"))
+    } else {
+        refuse("42P01", format!("relation \"{name}\" does not exist"))
+    }
+}
+
+async fn count(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<String, Failure>> {
+    Ok(match query(database, state, sql).await? {
+        Ok(rows) => Ok(rows.rows.first().and_then(|r| r.first()).cloned().flatten().unwrap_or_default()),
+        Err(e) => Err(engine(e)),
+    })
+}
+
+/// Whether the parent can take a new partition `name` with `bound`: no
+/// overlap, room for it, and no row of the default partition that the new
+/// one would take.
+async fn admit(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    loaded: &Loaded,
+    name: &str,
+    bound: &Bound,
+    text: &str,
+) -> io::Result<Result<(), Failure>> {
+    let parent = &loaded.parent;
+    if parent.partitions.len() >= dp::MAX_PARTITIONS {
+        return Ok(Err(refuse(
+            "54000",
+            format!("\"{}\" has {} partitions, the most a table may have", parent.name, dp::MAX_PARTITIONS),
+        )));
+    }
+    if let Some(other) = parent.overlapping(bound) {
+        let message = if *bound == Bound::Default {
+            format!("partition \"{name}\" conflicts with existing default partition \"{}\"", other.name)
+        } else {
+            format!("partition \"{name}\" would overlap partition \"{}\"", other.name)
+        };
+        return Ok(Err(refuse("42P17", message)));
+    }
+    if *bound == Bound::Default {
+        return Ok(Ok(()));
+    }
+    if let Some(default) = parent.partitions.iter().find(|p| p.bound == Bound::Default) {
+        let new = Partition { name: name.to_string(), bound: bound.clone(), written: text.to_string() };
+        let condition = parent.condition(&new, &quote_ident(&parent.key), loaded.cast);
+        let sql = format!("SELECT count(*) FROM {} WHERE {condition}", quote_ident(&default.name));
+        match count(database, state, &sql).await? {
+            Ok(n) if n == "0" => {}
+            Ok(_) => {
+                return Ok(Err(refuse(
+                    "23514",
+                    format!("updated partition constraint for default partition \"{}\" would be violated by some row", default.name),
+                )));
+            }
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    Ok(Ok(()))
+}
+
+// ---------------------------------------------------------------------------
+// Statements on a parent that are not reads or writes of its rows
+// ---------------------------------------------------------------------------
+
+/// The table a trigger or policy statement is on.
+fn object_table(stmt: &str) -> Option<(&'static str, String)> {
+    let head = stmt.trim_start().as_bytes();
+    if !(head.len() > 6 && (head[..6].eq_ignore_ascii_case(b"CREATE") || head[..5].eq_ignore_ascii_case(b"ALTER"))) {
+        return None;
+    }
+    let (toks, _) = lock_set::tokens_spanned(stmt);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let what = if !kw(0, "CREATE") && !kw(0, "ALTER") {
+        return None;
+    } else if toks.iter().take(4).any(|t| lock_set::is_kw(t, "TRIGGER")) {
+        "a trigger"
+    } else if kw(1, "POLICY") {
+        "a row-level security policy"
+    } else if kw(1, "TABLE") && toks.iter().any(|t| lock_set::is_kw(t, "SECURITY")) && toks.iter().any(|t| lock_set::is_kw(t, "LEVEL")) {
+        let (name, _, _) = lock_set::relation_span_at(&toks, if kw(2, "IF") { 4 } else { 2 })?;
+        return Some(("row-level security", name));
+    } else {
+        return None;
+    };
+    let on = (1..toks.len()).find(|&i| kw(i, "ON") && lock_set::depth_at(&toks, i) == 0)?;
+    let (name, _, _) = lock_set::relation_span_at(&toks, on + 1)?;
+    Some((what, name))
+}
+
+/// Whether `ALTER TABLE` `stmt` would drop, rename or retype `key`.
+fn alters_key(stmt: &str, key: &str) -> bool {
+    let (toks, _) = lock_set::tokens_spanned(stmt);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let is_key = |i: usize| match toks.get(i) {
+        Some(Tok::Word { text, quoted }) => lock_set::word_text(text, *quoted).eq_ignore_ascii_case(key),
+        _ => false,
+    };
+    (0..toks.len()).any(|i| {
+        let mut at = i + 1;
+        if kw(at, "COLUMN") {
+            at += 1;
+        }
+        if kw(i, "DROP") {
+            if kw(at, "IF") && kw(at + 1, "EXISTS") {
+                at += 2;
+            }
+            // `DROP CONSTRAINT k` and `DROP NOT NULL` name no column here.
+            return is_key(at);
+        }
+        if kw(i, "RENAME") {
+            return is_key(at) && kw(at + 1, "TO");
+        }
+        if kw(i, "ALTER") && i > 0 {
+            return is_key(at) && (kw(at + 1, "TYPE") || (kw(at + 1, "SET") && kw(at + 2, "DATA")));
+        }
+        false
+    })
+}
+
+/// The columns a `CREATE [UNIQUE] INDEX` is on: the words of its first
+/// parenthesised list.
+fn index_names_column(stmt: &str, key: &str) -> bool {
+    let (toks, _) = lock_set::tokens_spanned(stmt);
+    let Some(open) = toks.iter().position(|t| *t == Tok::Punct('(')) else {
+        return false;
+    };
+    let close = lock_set::past_parens(&toks, open);
+    toks[open..close.min(toks.len())].iter().any(|t| match t {
+        Tok::Word { text, quoted } => lock_set::word_text(text, *quoted).eq_ignore_ascii_case(key),
+        _ => false,
+    })
+}
+
+/// What is asked of a parent other than its rows: DDL carried to its
+/// partitions, and what a parent does not take (a trigger, a policy, a
+/// `COPY … FROM`). `Ok(true)` when the statement was answered here.
+pub(super) async fn intercept<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, stmt: &str) -> io::Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if let Some((what, table)) = object_table(stmt) {
+        return match load(database, state, &table).await {
+            Ok(Some(_)) => {
+                let message = format!(
+                    "{what} on the partitioned table \"{table}\" is not supported: statements on it are run on its \
+                     partitions, so set it on each partition"
+                );
+                fail_statement(state, stream, "0A000", &message).await?;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err((code, message)) => {
+                fail_statement(state, stream, &code, &message).await?;
+                Ok(true)
+            }
+        };
+    }
+    let Some(ddl) = dp::parent_ddl(stmt) else {
+        return Ok(false);
+    };
+    let table = match &ddl {
+        ParentDdl::Alter { table } | ParentDdl::Rename { table, .. } | ParentDdl::CreateIndex { table } | ParentDdl::Truncate { table } => {
+            table.clone()
+        }
+    };
+    let loaded = match load(database, state, &table).await {
+        Ok(Some(loaded)) => loaded,
+        Ok(None) => return Ok(false),
+        Err((code, message)) => {
+            fail_statement(state, stream, &code, &message).await?;
+            return Ok(true);
+        }
+    };
+    // The rename is the engine's; the catalogue follows it afterwards
+    // (`after_table_ddl`).
+    if matches!(ddl, ParentDdl::Rename { .. }) {
+        return Ok(false);
+    }
+    crate::core::rql::prepared::note_rewritten();
+    let key = loaded.parent.key.clone();
+    let refusal = match &ddl {
+        _ if read_only(state) => Some(refuse("25006", read_only_message("this statement"))),
+        ParentDdl::Alter { .. } if alters_key(stmt, &key) => Some(refuse(
+            "0A000",
+            format!("the partition key column \"{key}\" cannot be dropped, renamed or retyped"),
+        )),
+        ParentDdl::CreateIndex { .. }
+            if lock_set::tokens_spanned(stmt).0.get(1).is_some_and(|t| lock_set::is_kw(t, "UNIQUE")) && !index_names_column(stmt, &key) =>
+        {
+            Some(unique_refusal("a unique index", &key))
+        }
+        _ => None,
+    };
+    let refusal = match refusal {
+        Some(r) => Some(r),
+        // Before the catalogue guards, which hold the owner's check.
+        None if !state.view_internal => {
+            privilege_statements::check(database, state, stmt).await.map(|(code, message)| (code.to_string(), message))
+        }
+        None => None,
+    };
+    if let Some((code, message)) = refusal {
+        fail_statement(state, stream, &code, &message).await?;
+        return Ok(true);
+    }
+    let own_block = match begin_own(database, state).await? {
+        Ok(own) => own,
+        Err((code, message)) => {
+            send_error_response(stream, &code, &message).await?;
+            return Ok(true);
+        }
+    };
+    let result = Box::pin(carry_ddl(database, state, stmt, &ddl, &loaded)).await?;
+    finish(database, state, stream, own_block, result, &[]).await?;
+    Ok(true)
+}
+
+async fn carry_ddl(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt: &str,
+    ddl: &ParentDdl,
+    loaded: &Loaded,
+) -> io::Result<Result<String, Failure>> {
+    let parent = &loaded.parent;
+    let stmt = stmt.trim().trim_end_matches(';').trim_end();
+    let truncate = matches!(ddl, ParentDdl::Truncate { .. });
+    for partition in &parent.partitions {
+        let theirs = if truncate {
+            format!("TRUNCATE TABLE {}", quote_ident(&partition.name))
+        } else {
+            dp::retarget(stmt, &parent.name, &partition.name)
+        };
+        if let Err(e) = run_plain(database, state, &theirs, !truncate).await? {
+            return Ok(Err(e));
+        }
+    }
+    if truncate {
+        return Ok(Ok("TRUNCATE TABLE".to_string()));
+    }
+    let tag = match run_plain(database, state, stmt, true).await? {
+        Ok(tag) => tag,
+        Err(e) => return Ok(Err(e)),
+    };
+    if matches!(ddl, ParentDdl::Alter { .. })
+        && let Some(view) = database.schema_view(&parent.name)
+    {
+        let found = unique_without_key(view.schema(), &parent.key);
+        drop(view);
+        if let Some(what) = found {
+            return Ok(Err(unique_refusal(&what, &parent.key)));
+        }
+    }
+    let mut recipe = parent.recipe.clone();
+    recipe.push(stmt.to_string());
+    if let Err(e) = dp::store_recipe(database, &parent.name, &recipe, state.current_tx()).await {
+        return Ok(Err(engine(e)));
+    }
+    let tag = if tag.is_empty() {
+        if matches!(ddl, ParentDdl::CreateIndex { .. }) { "CREATE INDEX".to_string() } else { "ALTER TABLE".to_string() }
+    } else {
+        tag
+    };
+    Ok(Ok(tag))
+}
+
+/// `DROP TABLE` naming a parent, as the `DROP TABLE` of its partitions and
+/// then itself: PostgreSQL drops a parent's partitions with it. `None` for
+/// any other statement.
+pub(super) async fn widen_drop(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<String> {
+    let head = stmt.trim_start().as_bytes();
+    if !(head.len() > 4 && head[..4].eq_ignore_ascii_case(b"DROP")) || !database.has_table(dp::PART_TABLE) {
+        return None;
+    }
+    let crate::core::rql::views::TableDdl::Drop { names, if_exists, cascade } = crate::core::rql::views::table_ddl(stmt)? else {
+        return None;
+    };
+    if !dp::may_name_a_parent(database, stmt).await {
+        return None;
+    }
+    let mut all: Vec<String> = Vec::new();
+    let mut widened = false;
+    for name in &names {
+        if let Ok(Some(loaded)) = load(database, state, name).await {
+            for partition in &loaded.parent.partitions {
+                if !all.iter().chain(names.iter()).any(|n| n.eq_ignore_ascii_case(&partition.name)) {
+                    all.push(partition.name.clone());
+                    widened = true;
+                }
+            }
+        }
+        all.push(name.clone());
+    }
+    widened.then(|| {
+        format!(
+            "DROP TABLE {}{}{}",
+            if if_exists { "IF EXISTS " } else { "" },
+            all.iter().map(|n| quote_ident(n)).collect::<Vec<_>>().join(", "),
+            if cascade { " CASCADE" } else { "" }
+        )
+    })
+}
+
+/// After a table DDL statement ran: a dropped table's catalogue rows go,
+/// and a renamed one's follow it.
+pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, ddl: &crate::core::rql::views::TableDdl) {
+    use crate::core::rql::views::TableDdl;
+    if !database.has_table(dp::PART_TABLE) {
+        return;
+    }
+    let done = match ddl {
+        TableDdl::Alter { name, rename_to: Some(to) } => dp::rename(database, name, to, tx).await,
+        _ => Ok(()),
+    };
+    if let Err(e) = done {
+        crate::core::notice::push("WARNING", "01000", format!("the partition catalogue did not follow the statement: {e}"));
+    }
+}
+
+/// `COPY` of a parent: `TO` reads it as a query does, `FROM` is refused.
+pub(super) async fn copy_of_parent(
+    database: &Arc<Database>,
+    state: &SessionState,
+    copy: &mut copy::Copy,
+) -> Result<(), Failure> {
+    let Some(table) = copy.table.clone() else {
+        return Ok(());
+    };
+    if !database.declared_partitions.contains(&table) {
+        return Ok(());
+    }
+    let Some(loaded) = load(database, state, &table).await? else {
+        return Ok(());
+    };
+    if copy.from {
+        return Err(refuse(
+            "0A000",
+            format!(
+                "COPY … FROM into the partitioned table \"{}\" is not supported: copy into its partitions, or INSERT",
+                loaded.parent.name
+            ),
+        ));
+    }
+    let columns = if copy.columns.is_empty() {
+        loaded.fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ")
+    } else {
+        copy.columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ")
+    };
+    copy.query = Some(format!("SELECT {columns} FROM {}", quote_ident(&loaded.parent.name)));
+    copy.table = None;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Reads and writes
+// ---------------------------------------------------------------------------
+
+/// What a statement that names a parent becomes.
+pub(super) enum Rewrite {
+    /// It names none, or reads only parents with nothing to read.
+    Unchanged,
+    /// One statement, in place of it.
+    Text(String),
+    /// Several, run in one block; their counts add up under `verb`.
+    Many { statements: Vec<String>, verb: &'static str },
+}
+
+/// The constraints a statement's `WHERE` puts on the key, each one this
+/// module can read; a conjunct it cannot read narrows nothing.
+fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<(&'static str, Scalar)> {
+    conjuncts
+        .iter()
+        .filter(|c| c.column.eq_ignore_ascii_case(&loaded.parent.key))
+        .filter(|c| loaded.kind.ordered() || c.op == "=")
+        .filter_map(|c| {
+            let text = if c.negative { format!("-{}", c.literal) } else { c.literal.clone() };
+            let inner = dp::plain_literal(&text)??;
+            read_plain(loaded.kind, &inner).map(|v| (c.op, v))
+        })
+        .collect()
+}
+
+/// Whether `stmt` names `name` as a qualifier (`name.column`) outside the
+/// bytes of `target`.
+fn qualifies_with(stmt: &str, name: &str, target: &std::ops::Range<usize>) -> bool {
+    let (toks, spans) = lock_set::tokens_spanned(stmt);
+    toks.iter().enumerate().any(|(i, t)| match t {
+        Tok::Word { text, quoted } => {
+            toks.get(i + 1) == Some(&Tok::Punct('.'))
+                && !(spans[i].start >= target.start && spans[i].end <= target.end)
+                && lock_set::word_text(text, *quoted).eq_ignore_ascii_case(name)
+        }
+        _ => false,
+    })
+}
+
+/// The columns an `UPDATE` assigns.
+fn assigned_columns(stmt: &str) -> Vec<String> {
+    let (toks, _) = lock_set::tokens_spanned(stmt);
+    let Some(set) = (0..toks.len()).find(|&i| lock_set::is_kw(&toks[i], "SET") && lock_set::depth_at(&toks, i) == 0) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut at = set + 1;
+    let mut depth = 0usize;
+    let mut start_of_item = true;
+    while at < toks.len() {
+        match &toks[at] {
+            Tok::Punct('(') => {
+                if start_of_item && depth == 0 {
+                    // `(a, b) = (…)`.
+                    let close = lock_set::past_parens(&toks, at);
+                    for t in &toks[at..close.min(toks.len())] {
+                        if let Tok::Word { text, quoted } = t {
+                            out.push(lock_set::word_text(text, *quoted));
+                        }
+                    }
+                    at = close;
+                    start_of_item = false;
+                    continue;
+                }
+                depth += 1;
+            }
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            Tok::Punct(',') if depth == 0 => {
+                start_of_item = true;
+                at += 1;
+                continue;
+            }
+            t @ Tok::Word { text, quoted } if depth == 0 => {
+                if lock_set::is_kw(t, "WHERE") || lock_set::is_kw(t, "FROM") || lock_set::is_kw(t, "RETURNING") {
+                    break;
+                }
+                if start_of_item {
+                    // `column`, or `alias.column`.
+                    let name = match (toks.get(at + 1), toks.get(at + 2)) {
+                        (Some(Tok::Punct('.')), Some(Tok::Word { text, quoted })) => lock_set::word_text(text, *quoted),
+                        _ => lock_set::word_text(text, *quoted),
+                    };
+                    out.push(name);
+                }
+            }
+            _ => {}
+        }
+        start_of_item = false;
+        at += 1;
+    }
+    out
+}
+
+/// The partitions' rows as one relation: `partitions` read one after the
+/// other, each filtered by `condition` when the statement's own `WHERE`
+/// can be applied to each (it is applied again outside).
+fn union_of(loaded: &Loaded, partitions: &[&Partition], alias: &str, condition: Option<&str>) -> String {
+    let columns = loaded.fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
+    let branches: Vec<String> = partitions
+        .iter()
+        .map(|p| match condition {
+            Some(condition) => format!("SELECT {columns} FROM {} AS {alias} WHERE {condition}", quote_ident(&p.name)),
+            None => format!("SELECT {columns} FROM {}", quote_ident(&p.name)),
+        })
+        .collect();
+    format!("({})", branches.join(" UNION ALL "))
+}
+
+/// Plans `stmt`, which may name a parent: [`rewrite_once`], and again on
+/// what it wrote while that still reads a parent (the routed `INSERT` of
+/// values that read one).
+pub(super) async fn rewrite(database: &Arc<Database>, state: &mut SessionState, stmt: &str) -> io::Result<Result<Rewrite, Failure>> {
+    let mut text: Option<String> = None;
+    for _ in 0..3 {
+        let planned = match rewrite_once(database, state, text.as_deref().unwrap_or(stmt)).await? {
+            Ok(planned) => planned,
+            Err(e) => return Ok(Err(e)),
+        };
+        match planned {
+            Rewrite::Text(next) => text = Some(next),
+            Rewrite::Unchanged => break,
+            many => return Ok(Ok(many)),
+        }
+    }
+    Ok(Ok(text.map_or(Rewrite::Unchanged, Rewrite::Text)))
+}
+
+async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: &str) -> io::Result<Result<Rewrite, Failure>> {
+    let ctes = crate::core::rql::views::cte_names(stmt);
+    let refs: Vec<lock_set::RelationRef> = lock_set::relation_references(stmt)
+        .into_iter()
+        .filter(|r| !ctes.contains(&r.name.to_ascii_lowercase()))
+        .filter(|r| database.declared_partitions.contains(&r.name))
+        .collect();
+    if refs.is_empty() {
+        return Ok(Ok(Rewrite::Unchanged));
+    }
+    let mut parents: Vec<Loaded> = Vec::new();
+    for r in &refs {
+        if parents.iter().any(|l| l.parent.name.eq_ignore_ascii_case(&r.name)) {
+            continue;
+        }
+        match load(database, state, &r.name).await {
+            Ok(Some(loaded)) => parents.push(loaded),
+            Ok(None) => {}
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    if parents.is_empty() {
+        return Ok(Ok(Rewrite::Unchanged));
+    }
+    // Planned here every time: never from a parse learned for the parent.
+    crate::core::rql::prepared::note_rewritten();
+    let of = |name: &str| parents.iter().find(|l| l.parent.name.eq_ignore_ascii_case(name));
+    let first = stmt.trim_start().split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("").to_ascii_uppercase();
+    let verb: Option<&'static str> = match first.as_str() {
+        "INSERT" => Some("INSERT"),
+        "UPDATE" => Some("UPDATE"),
+        "DELETE" => Some("DELETE"),
+        _ => None,
+    };
+    let reads_only = matches!(first.as_str(), "SELECT" | "VALUES" | "TABLE");
+    let written: Vec<&lock_set::RelationRef> =
+        refs.iter().filter(|r| !reads_only && r.mode != TableMode::AccessShare && of(&r.name).is_some()).collect();
+    let target = match (written.as_slice(), verb) {
+        ([], _) => None,
+        ([one], Some(_)) if stmt[..one.span.start].matches(|c: char| c == '(').count() == 0 => Some(*one),
+        _ => {
+            return Ok(Err(refuse(
+                "0A000",
+                "this statement writes a partitioned table from inside another statement (a WITH query, MERGE): \
+                 write it with a plain INSERT, UPDATE or DELETE",
+            )));
+        }
+    };
+    let single = lock_set::single_relation(stmt);
+    // Every read of a parent, as its partitions.
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for r in &refs {
+        if target.is_some_and(|t| t.span == r.span) {
+            continue;
+        }
+        let Some(loaded) = of(&r.name) else { continue };
+        let narrowed = single.as_ref().filter(|s| reads_only && refs.len() == 1 && s.name.eq_ignore_ascii_case(&r.name));
+        let reachable = match narrowed {
+            Some(s) => loaded.parent.reachable(&constraints(loaded, &s.conjuncts)),
+            None => loaded.parent.partitions.iter().collect(),
+        };
+        let own_alias = quote_ident(&r.name);
+        let text = match reachable.as_slice() {
+            // Nothing to read: the parent itself, which holds no row.
+            [] => continue,
+            [one] => {
+                if r.aliased {
+                    quote_ident(&one.name)
+                } else {
+                    format!("{} AS {own_alias}", quote_ident(&one.name))
+                }
+            }
+            many => {
+                let pushed = narrowed.and_then(|s| {
+                    let condition = stmt.get(s.condition.clone()?)?.trim();
+                    (!condition.is_empty()).then(|| (s.alias.clone().unwrap_or_else(|| own_alias.clone()), condition))
+                });
+                let union = match &pushed {
+                    Some((alias, condition)) => union_of(loaded, many, alias, Some(*condition)),
+                    None => union_of(loaded, many, &own_alias, None),
+                };
+                if r.aliased { union } else { format!("{union} AS {own_alias}") }
+            }
+        };
+        edits.push((r.span.clone(), text));
+    }
+    let apply = |edits: &[(std::ops::Range<usize>, String)]| {
+        let mut sorted: Vec<&(std::ops::Range<usize>, String)> = edits.iter().collect();
+        sorted.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+        let mut text = stmt.to_string();
+        for (span, with) in sorted {
+            text.replace_range(span.clone(), with);
+        }
+        text
+    };
+    let Some(target) = target else {
+        if edits.is_empty() {
+            return Ok(Ok(Rewrite::Unchanged));
+        }
+        return Ok(Ok(Rewrite::Text(apply(&edits))));
+    };
+    let loaded = of(&target.name).expect("a written parent is loaded");
+    let verb = verb.expect("a target has a verb");
+    if read_only(state) {
+        return Ok(Err(refuse("25006", read_only_message(verb))));
+    }
+    if verb == "INSERT" {
+        // Its source may read parents: those reads are rewritten when the
+        // statements made here run.
+        return Box::pin(route_insert(database, state, stmt, target, loaded)).await;
+    }
+    if verb == "UPDATE" && assigned_columns(stmt).iter().any(|c| c.eq_ignore_ascii_case(&loaded.parent.key)) {
+        return Ok(Err(refuse(
+            "0A000",
+            format!(
+                "UPDATE of the partition key column \"{}\" is not supported: a row that changes partition is deleted \
+                 and inserted",
+                loaded.parent.key
+            ),
+        )));
+    }
+    let reachable = match single.as_ref().filter(|s| s.name.eq_ignore_ascii_case(&target.name)) {
+        Some(s) => loaded.parent.reachable(&constraints(loaded, &s.conjuncts)),
+        None => loaded.parent.partitions.iter().collect(),
+    };
+    let keep_name = !target.aliased && qualifies_with(stmt, &target.name, &target.span);
+    let mut statements: Vec<String> = reachable
+        .iter()
+        .map(|p| {
+            let mut all = edits.clone();
+            let name = if keep_name {
+                format!("{} AS {}", quote_ident(&p.name), quote_ident(&target.name))
+            } else {
+                quote_ident(&p.name)
+            };
+            all.push((target.span.clone(), name));
+            apply(&all)
+        })
+        .collect();
+    Ok(Ok(match statements.len() {
+        // No partition can hold such a row: the parent, which holds none,
+        // answers with its count of zero and its RETURNING's columns.
+        0 if edits.is_empty() => Rewrite::Unchanged,
+        0 => Rewrite::Text(apply(&edits)),
+        1 => Rewrite::Text(statements.remove(0)),
+        _ => Rewrite::Many { statements, verb },
+    }))
+}
+
+/// An `INSERT`'s parts, by where they are in its text.
+struct InsertShape {
+    /// The bytes of the column list's parentheses, and its names.
+    columns: Option<(std::ops::Range<usize>, Vec<String>)>,
+    /// Where a column list would go when there is none.
+    list_at: usize,
+    source: InsertSource,
+    /// Where `ON CONFLICT` or `RETURNING` begins, or the text's end.
+    tail: usize,
+}
+
+enum InsertSource {
+    /// `VALUES (…), (…)`: the bytes inside each tuple's parentheses, and
+    /// where the first `(` is.
+    Values { tuples: Vec<std::ops::Range<usize>>, first: usize },
+    /// `DEFAULT VALUES`, from here.
+    Defaults { at: usize },
+    /// A query, in these bytes.
+    Query(std::ops::Range<usize>),
+}
+
+fn insert_shape(stmt: &str, target: &lock_set::RelationRef) -> Option<InsertShape> {
+    let (toks, spans) = lock_set::tokens_spanned(stmt);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    // Past the target's own tokens.
+    let mut at = spans.iter().position(|s| s.start >= target.span.end)?;
+    if kw(at, "AS") {
+        at += 2;
+    }
+    let mut columns = None;
+    let opens_query = |i: usize| kw(i + 1, "SELECT") || kw(i + 1, "WITH") || kw(i + 1, "VALUES") || toks.get(i + 1) == Some(&Tok::Punct('('));
+    if toks.get(at) == Some(&Tok::Punct('(')) && !opens_query(at) {
+        let close = lock_set::past_parens(&toks, at);
+        let names = toks[at..close.min(toks.len())]
+            .iter()
+            .filter_map(|t| match t {
+                Tok::Word { text, quoted } => Some(if *quoted { lock_set::word_text(text, true) } else { text.to_ascii_lowercase() }),
+                _ => None,
+            })
+            .collect();
+        columns = Some((spans[at].start..spans.get(close - 1)?.end, names));
+        at = close;
+    }
+    let list_at = spans.get(at)?.start;
+    if kw(at, "OVERRIDING") {
+        at += 3;
+    }
+    let end = stmt.trim_end().trim_end_matches(';').len();
+    let tail_from = |from: usize| {
+        (from..toks.len())
+            .find(|&i| lock_set::depth_at(&toks, i) == 0 && (kw(i, "RETURNING") || (kw(i, "ON") && kw(i + 1, "CONFLICT"))))
+            .map_or(end, |i| spans[i].start)
+    };
+    if kw(at, "DEFAULT") && kw(at + 1, "VALUES") {
+        return Some(InsertShape { columns, list_at, source: InsertSource::Defaults { at: spans[at].start }, tail: tail_from(at + 2) });
+    }
+    if kw(at, "VALUES") {
+        let mut tuples = Vec::new();
+        let mut i = at + 1;
+        let first = spans.get(i)?.start;
+        loop {
+            if toks.get(i) != Some(&Tok::Punct('(')) {
+                return None;
+            }
+            let close = lock_set::past_parens(&toks, i);
+            tuples.push(spans[i].end..spans.get(close - 1)?.start);
+            i = close;
+            if toks.get(i) == Some(&Tok::Punct(',')) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let tail = spans.get(i).map_or(end, |s| s.start.min(end));
+        return Some(InsertShape { columns, list_at, source: InsertSource::Values { tuples, first }, tail });
+    }
+    let tail = tail_from(at);
+    Some(InsertShape { columns, list_at, source: InsertSource::Query(spans.get(at)?.start..tail), tail })
+}
+
+fn no_partition(parent: &Parent, value: Option<&str>) -> Failure {
+    refuse(
+        "23514",
+        format!(
+            "no partition of relation \"{}\" found for row (partition key \"{}\" is {})",
+            parent.name,
+            parent.key,
+            value.map_or("null".to_string(), |v| format!("'{v}'"))
+        ),
+    )
+}
+
+async fn route_insert(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt: &str,
+    target: &lock_set::RelationRef,
+    loaded: &Loaded,
+) -> io::Result<Result<Rewrite, Failure>> {
+    let parent = &loaded.parent;
+    let Some(shape) = insert_shape(stmt, target) else {
+        return Ok(Err(refuse("0A000", format!("this form of INSERT into the partitioned table \"{}\" is not supported", parent.name))));
+    };
+    let key_name = quote_ident(&parent.key);
+    let default = loaded
+        .schema
+        .defaults
+        .iter()
+        .find(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(&parent.key))
+        .map(|d| d.expression.clone());
+    let all_columns: Vec<String> = loaded.fields.iter().map(|f| f.name.clone()).collect();
+    let named: Vec<String> = shape.columns.as_ref().map_or_else(|| all_columns.clone(), |(_, names)| names.clone());
+    let key_at = named.iter().position(|c| c.eq_ignore_ascii_case(&parent.key));
+    let key_cast = loaded.cast;
+    let key_literal = |value: &Option<String>| literal(value, Some(key_cast));
+
+    // Each row as its tuple's pieces, the key among them or to be added.
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    // What the tuples have of the named columns when there is no list.
+    let mut width = named.len();
+    match &shape.source {
+        InsertSource::Values { tuples, .. } => {
+            for span in tuples {
+                let pieces: Vec<String> =
+                    crate::core::sql_scan::split_top_level(&stmt[span.clone()], b',').into_iter().map(|p| p.trim().to_string()).collect();
+                if shape.columns.is_none() {
+                    width = width.min(pieces.len());
+                }
+                rows.push(pieces);
+            }
+        }
+        InsertSource::Defaults { .. } => {
+            width = 0;
+            rows.push(Vec::new());
+        }
+        InsertSource::Query(span) => {
+            let found = match query(database, state, &stmt[span.clone()]).await? {
+                Ok(found) => found,
+                Err(e) => return Ok(Err(engine(e))),
+            };
+            if found.names.len() > named.len() {
+                return Ok(Err(refuse("42601", "INSERT has more expressions than target columns")));
+            }
+            if shape.columns.is_none() {
+                width = found.names.len();
+            }
+            for row in found.rows {
+                rows.push(
+                    row.iter()
+                        .zip(&named)
+                        .map(|(value, column)| literal(value, field(&loaded.fields, column).and_then(cast_of)))
+                        .collect(),
+                );
+            }
+        }
+    }
+    let from_query = matches!(shape.source, InsertSource::Query(_));
+    // The key's place in a tuple, when the tuples carry it.
+    let carried = key_at.filter(|at| *at < width);
+    // Read each key: here when it is a plain literal, else by the engine.
+    let mut keys: Vec<Option<Option<Scalar>>> = Vec::with_capacity(rows.len());
+    let mut texts: Vec<Option<String>> = vec![None; rows.len()];
+    let mut asked: Vec<(usize, String)> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let written = carried.and_then(|at| row.get(at)).filter(|e| !e.eq_ignore_ascii_case("DEFAULT"));
+        let expression = match written {
+            Some(e) => e.clone(),
+            None => match &default {
+                Some(d) => d.clone(),
+                None => "NULL".to_string(),
+            },
+        };
+        let known = match dp::plain_literal(&expression) {
+            Some(None) => Some(None),
+            Some(Some(inner)) => read_plain(loaded.kind, &inner).map(|scalar| {
+                texts[i] = Some(inner);
+                Some(scalar)
+            }),
+            None => None,
+        };
+        // Known here: the tuple is kept as it is, and a key it leaves out
+        // is the same default when the engine stores the row.
+        match known {
+            Some(key) => keys.push(Some(key)),
+            None => {
+                keys.push(None);
+                asked.push((i, expression));
+            }
+        }
+    }
+    let mut changed = vec![false; rows.len()];
+    if !asked.is_empty() {
+        let expressions: Vec<String> = asked.iter().map(|(_, e)| e.clone()).collect();
+        let values = match evaluate(database, state, &expressions, key_cast).await? {
+            Ok(values) => values,
+            Err(e) => return Ok(Err(e)),
+        };
+        for ((i, _), value) in asked.iter().zip(values) {
+            let key = match &value {
+                None => None,
+                Some(text) => match Scalar::parse(loaded.kind, text) {
+                    Some(scalar) => Some(scalar),
+                    None => {
+                        return Ok(Err(refuse("22P02", format!("the partition key value {text:?} cannot be read as the key column's type"))));
+                    }
+                },
+            };
+            keys[*i] = Some(key);
+            // The value routed is the value stored.
+            let text = key_literal(&value);
+            match carried {
+                Some(at) if rows[*i].len() > at => rows[*i][at] = text,
+                _ => rows[*i].push(text),
+            }
+            texts[*i] = value;
+            changed[*i] = true;
+        }
+    }
+    // A key the tuples leave out is one default for every row: computed, it
+    // was appended to each, and the column list must name it.
+    let appended = carried.is_none() && changed.iter().any(|c| *c);
+    let mut groups: Vec<(&Partition, Vec<String>)> = Vec::new();
+    for (i, row) in rows.into_iter().enumerate() {
+        let key = keys[i].clone().flatten();
+        let Some(partition) = parent.route(key.as_ref()) else {
+            return Ok(Err(no_partition(parent, texts[i].as_deref())));
+        };
+        let routed = format!("({})", row.join(", "));
+        match groups.iter_mut().find(|(p, _)| p.name == partition.name) {
+            Some((_, list)) => list.push(routed),
+            None => groups.push((partition, vec![routed])),
+        }
+    }
+    // The text around the tuples, for a partition's name.
+    let tail = &stmt[shape.tail..];
+    let keep_name = !target.aliased && qualifies_with(stmt, &target.name, &target.span);
+    let head = |partition: &Partition| {
+        let mut text = stmt[..target.span.start].to_string();
+        text.push_str(&quote_ident(&partition.name));
+        if keep_name {
+            text.push_str(&format!(" AS {}", quote_ident(&target.name)));
+        }
+        let listed = |names: &[String]| names.iter().map(|n| quote_ident(n)).collect::<Vec<_>>().join(", ");
+        let source_at = match &shape.source {
+            InsertSource::Values { first, .. } => *first,
+            InsertSource::Defaults { at } => *at,
+            InsertSource::Query(span) => span.start,
+        };
+        let rebuilt = from_query || matches!(shape.source, InsertSource::Defaults { .. });
+        match &shape.columns {
+            Some((span, names)) => {
+                text.push_str(&stmt[target.span.end..span.end - 1]);
+                if appended {
+                    text.push_str(&format!(", {key_name}"));
+                }
+                let _ = names;
+                text.push(')');
+                text.push_str(&stmt[span.end..source_at]);
+                if rebuilt {
+                    text.push_str(" VALUES ");
+                }
+            }
+            None => {
+                text.push_str(&stmt[target.span.end..shape.list_at]);
+                if appended || rebuilt {
+                    let mut names: Vec<String> = all_columns.iter().take(width).cloned().collect();
+                    if appended {
+                        names.push(parent.key.clone());
+                    }
+                    if names.is_empty() {
+                        // `DEFAULT VALUES` with nothing computed.
+                        text.push_str(&stmt[shape.list_at..source_at]);
+                        text.push_str("DEFAULT VALUES");
+                        return text;
+                    }
+                    text.push_str(&format!(" ({}) ", listed(&names)));
+                }
+                text.push_str(&stmt[shape.list_at..source_at]);
+                if rebuilt {
+                    text.push_str(" VALUES ");
+                }
+            }
+        }
+        text
+    };
+    let mut statements = Vec::new();
+    for (partition, rows) in &groups {
+        let head = head(partition);
+        if head.ends_with("DEFAULT VALUES") {
+            statements.push(format!("{head} {tail}"));
+            continue;
+        }
+        for chunk in rows.chunks(if from_query { ROWS_PER_INSERT } else { usize::MAX }) {
+            statements.push(format!("{head}{} {tail}", chunk.join(", ")));
+        }
+    }
+    Ok(Ok(match statements.len() {
+        1 => Rewrite::Text(statements.remove(0)),
+        _ => Rewrite::Many { statements, verb: "INSERT" },
+    }))
+}
+
+/// Runs the statements of a [`Rewrite::Many`] in one block and answers as
+/// the one statement they stand for: one description, every row, one count.
+pub(super) async fn run_many<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    statements: Vec<String>,
+    verb: &'static str,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let own_block = match begin_own(database, state).await? {
+        Ok(own) => own,
+        Err((code, message)) => return send_error_response(stream, &code, &message).await,
+    };
+    let mut out = Vec::<u8>::new();
+    let mut described = false;
+    let mut total: u64 = 0;
+    let mut result: Result<(), Failure> = Ok(());
+    for sql in &statements {
+        let mut sink = std::io::Cursor::new(Vec::<u8>::new());
+        // The session's own statement still (its row-level security and its
+        // triggers apply to the partition), only not planned here again and
+        // not asked for the parent's privilege twice.
+        let was = std::mem::replace(&mut state.partition_internal, true);
+        let was_capturing = std::mem::replace(&mut state.native_capture, false);
+        let kept_result = state.native_result.take();
+        let ran = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, omit_description))).await;
+        state.native_capture = was_capturing;
+        state.native_result = kept_result;
+        state.partition_internal = was;
+        ran?;
+        if state.statement_failed {
+            let message = state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string());
+            result = Err(engine(message));
+            break;
+        }
+        let bytes = sink.get_ref();
+        let mut at = 0;
+        while at + 5 <= bytes.len() {
+            let len = u32::from_be_bytes([bytes[at + 1], bytes[at + 2], bytes[at + 3], bytes[at + 4]]) as usize;
+            let end = (at + 1 + len).min(bytes.len());
+            let message = &bytes[at..end];
+            match bytes[at] {
+                b'T' => {
+                    if !described {
+                        out.extend_from_slice(message);
+                        described = true;
+                    }
+                }
+                b'C' => {
+                    let tag = String::from_utf8_lossy(&message[5..]);
+                    total += tag.trim_end_matches('\0').rsplit(' ').next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+                }
+                // An empty query's or a ready's are not this statement's.
+                b'Z' | b'I' => {}
+                _ => out.extend_from_slice(message),
+            }
+            at = end.max(at + 5);
+        }
+    }
+    let tag = if verb == "INSERT" { format!("INSERT 0 {total}") } else { format!("{verb} {total}") };
+    finish(database, state, stream, own_block, result.map(|()| tag), &out).await
+}

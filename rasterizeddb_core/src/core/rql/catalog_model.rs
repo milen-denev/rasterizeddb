@@ -160,6 +160,9 @@ const BUILTIN_TYPES: &[BuiltinType] = &[
     BuiltinType(600, "point", 16, 'b', 'G', 1017, 0),
     BuiltinType(601, "lseg", 32, 'b', 'G', 1018, 0),
     BuiltinType(602, "path", -1, 'b', 'G', 1019, 0),
+    // pgvector's type, at the fixed OID `core::vector::VECTOR_OID`: clients
+    // find it here by name.
+    BuiltinType(8490, "vector", -1, 'b', 'U', 0, 0),
     BuiltinType(603, "box", 32, 'b', 'G', 1020, 0),
     BuiltinType(604, "polygon", -1, 'b', 'G', 1027, 0),
     BuiltinType(628, "line", 24, 'b', 'G', 629, 0),
@@ -441,6 +444,8 @@ pub(crate) struct Constraint {
     /// parent's attnums into `foreign_keys` once the model is complete.
     pub foreign_columns: Vec<String>,
     pub definition: String,
+    /// A foreign key's `DEFERRABLE` / `INITIALLY DEFERRED`.
+    pub deferral: crate::core::rql::foreign_key::Deferral,
 }
 
 /// A relation: a table (`r`), view (`v`), materialized view (`m`) or
@@ -650,6 +655,8 @@ pub(crate) struct Model {
     pub enums: Vec<crate::core::rql::user_types::EnumType>,
     /// `pg_description`: (objoid, classoid, objsubid, description).
     pub descriptions: Vec<(i64, i64, i32, String)>,
+    /// Publications, as `pg_publication` lists them.
+    pub publications: Vec<crate::core::rql::publications::Publication>,
 }
 
 impl Model {
@@ -683,6 +690,11 @@ impl Model {
 }
 
 /// The oid a name has, as every catalogue view gives it.
+/// A publication's oid.
+pub fn publication_oid(name: &str) -> i64 {
+    oid_of(&format!("publication:{name}"))
+}
+
 pub fn oid_of(name: &str) -> i64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in name.as_bytes() {
@@ -1095,6 +1107,7 @@ fn table_indexes(
                     if primary { "PRIMARY KEY" } else { "UNIQUE" },
                     column_list
                 ),
+                deferral: Default::default(),
             });
         }
     }
@@ -1102,7 +1115,7 @@ fn table_indexes(
     for decl in schema
         .secondary_indexes
         .iter()
-        .filter(|d| !d.is_deleted && d.method.opclass().is_some())
+        .filter(|d| !d.is_deleted && (d.method.opclass().is_some() || d.method.is_trgm() || d.method.is_ann()))
     {
         let Some(resolved) = decl
             .columns
@@ -1112,9 +1125,11 @@ fn table_indexes(
         else {
             continue;
         };
-        let class = match decl.method.opclass() {
-            Some(crate::core::jsonb::GinOpclass::PathOps) => " jsonb_path_ops",
-            _ => "",
+        let class = match (decl.method.opclass(), decl.method) {
+            (Some(crate::core::jsonb::GinOpclass::PathOps), _) => " jsonb_path_ops".to_string(),
+            (None, _) if decl.method.is_trgm() => " gin_trgm_ops".to_string(),
+            (None, crate::core::index::decl::Method::Ann { metric }) => format!(" {}", metric.opclass()),
+            _ => String::new(),
         };
         indexes.push(Index {
             oid: index_oid(name, &decl.name),
@@ -1162,6 +1177,7 @@ fn table_indexes(
                 definition.push_str(&format!(" ({})", list(&fk.on_delete_columns)));
             }
         }
+        definition.push_str(fk.deferral.sql());
         constraints.push(Constraint {
             oid: oid_of(&format!("{name}.{}.con", fk.name)),
             name: fk.name.clone(),
@@ -1178,6 +1194,7 @@ fn table_indexes(
             match_type: if fk.match_full { "f" } else { "s" },
             foreign_columns: fk.parent_columns.clone(),
             definition,
+            deferral: fk.deferral,
         });
     }
     for check in schema.checks.iter().filter(|c| !c.is_deleted) {
@@ -1194,6 +1211,7 @@ fn table_indexes(
             match_type: " ",
             foreign_columns: Vec::new(),
             definition: format!("CHECK (({}))", check.expression.trim()),
+            deferral: Default::default(),
         });
     }
     (indexes, constraints)
@@ -1324,6 +1342,45 @@ pub(crate) async fn build_model(
                 .unwrap_or_default();
         }
     }
+    // A foreign key's `conindid`: the parent's unique index over exactly the
+    // referenced columns, the primary key first, as PostgreSQL records the
+    // index the key depends on. It was 0, and pgjdbc's getImportedKeys joins
+    // `pkic.oid = con.conindid`, so every JDBC schema tool (Liquibase,
+    // Flyway, Hibernate validate) saw no foreign keys at all.
+    let unique_indexes: HashMap<i64, Vec<(Vec<i64>, i64, bool)>> = rels
+        .iter()
+        .map(|r| {
+            (
+                r.oid,
+                r.indexes
+                    .iter()
+                    .filter(|i| i.unique || i.primary)
+                    .map(|i| {
+                        let mut keys = i.keys.clone();
+                        keys.sort_unstable();
+                        (keys, i.oid, i.primary)
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    for rel in rels.iter_mut() {
+        for con in rel.constraints.iter_mut().filter(|c| c.contype == "f" && c.index == 0) {
+            let mut wanted = con.foreign_keys.clone();
+            wanted.sort_unstable();
+            if wanted.is_empty() {
+                continue;
+            }
+            if let Some(candidates) = unique_indexes.get(&con.foreign_table) {
+                con.index = candidates
+                    .iter()
+                    .filter(|(keys, _, _)| *keys == wanted)
+                    .max_by_key(|(_, _, primary)| *primary)
+                    .map(|(_, oid, _)| *oid)
+                    .unwrap_or(0);
+            }
+        }
+    }
     for view in gathered
         .views
         .iter()
@@ -1440,7 +1497,8 @@ pub(crate) async fn build_model(
     }
     let comments = Box::pin(crate::core::rql::comments::load(database, tx)).await;
     let descriptions = crate::core::rql::comments::description_rows(database, &comments);
-    Model { database: database.name.clone(), rels, roles, memberships, grants, default_acls, policies, procs, enums, descriptions }
+    let publications = Box::pin(crate::core::rql::publications::load(database, tx)).await.unwrap_or_default();
+    Model { database: database.name.clone(), rels, roles, memberships, grants, default_acls, policies, procs, enums, descriptions, publications }
 }
 
 /// PostgreSQL's letter for a privilege in an aclitem.
@@ -1822,6 +1880,7 @@ pub(crate) const NEW_VIEWS: &[&str] = &[
     "pg_attribute",
     "pg_attrdef",
     "pg_constraint",
+    "pg_rdb_constraint_keys",
     "pg_am",
     "pg_roles",
     "pg_authid",
@@ -1836,6 +1895,7 @@ pub(crate) const NEW_VIEWS: &[&str] = &[
     "pg_publication",
     "pg_publication_rel",
     "pg_publication_namespace",
+    "pg_publication_tables",
     "pg_trigger",
     "pg_rewrite",
     "pg_depend",
@@ -2015,6 +2075,11 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("update_rule", STRING),
             ("delete_rule", STRING),
         ],
+        // One row per key position of a constraint: what pgjdbc's
+        // `generate_series(1, 32) pos(n)` with `con.conkey[pos.n]` computes,
+        // as plain columns a join can key on (`catalog_views::
+        // constraint_key_positions`).
+        "pg_rdb_constraint_keys" => &[("conoid", I64), ("n", I32), ("conkey", I16), ("confkey", I16)],
         "pg_constraint" => &[
             ("oid", I64),
             ("conname", STRING),
@@ -2164,6 +2229,13 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("prattrs", STRING),
         ],
         "pg_publication_namespace" => &[("oid", I64), ("pnpubid", I64), ("pnnspid", I64)],
+        "pg_publication_tables" => &[
+            ("pubname", STRING),
+            ("schemaname", STRING),
+            ("tablename", STRING),
+            ("attnames", STRING),
+            ("rowfilter", STRING),
+        ],
         "pg_trigger" => &[
             ("oid", I64),
             ("tgrelid", I64),
@@ -2517,8 +2589,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         t("public"),
                         t(&rel.name),
                         t(kind),
-                        t("NO"),
-                        t("NO"),
+                        t(if c.deferral.deferrable() { "YES" } else { "NO" }),
+                        t(if c.deferral.initially_deferred() { "YES" } else { "NO" }),
                         t("YES"),
                         if matches!(c.contype, "p" | "u") { t("YES") } else { V::N },
                     ]);
@@ -2588,6 +2660,22 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             }
             rows
         }
+        "pg_rdb_constraint_keys" => model
+            .rels
+            .iter()
+            .flat_map(|rel| rel.constraints.iter())
+            .flat_map(|c| {
+                let len = c.keys.len().max(c.foreign_keys.len());
+                (0..len).map(move |i| {
+                    vec![
+                        V::I(c.oid),
+                        V::I(i as i64 + 1),
+                        c.keys.get(i).map_or(V::N, |k| V::I(*k)),
+                        c.foreign_keys.get(i).map_or(V::N, |k| V::I(*k)),
+                    ]
+                })
+            })
+            .collect(),
         "pg_constraint" => model
             .rels
             .iter()
@@ -2598,8 +2686,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         t(&c.name),
                         V::I(NS_PUBLIC),
                         t(c.contype),
-                        V::B(false),
-                        V::B(false),
+                        V::B(c.deferral.deferrable()),
+                        V::B(c.deferral.initially_deferred()),
                         V::B(true),
                         V::I(rel.oid),
                         V::I(0),
@@ -2937,9 +3025,51 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             .iter()
             .map(|(objoid, classoid, sub, text)| vec![V::I(*objoid), V::I(*classoid), V::I(i64::from(*sub)), t(text)])
             .collect(),
+        "pg_publication" => model
+            .publications
+            .iter()
+            .map(|p| {
+                vec![
+                    V::I(publication_oid(&p.name)),
+                    t(&p.name),
+                    V::I(10),
+                    V::B(p.all_tables),
+                    V::B(true),
+                    V::B(true),
+                    V::B(true),
+                    V::B(false),
+                    V::B(false),
+                ]
+            })
+            .collect(),
+        "pg_publication_rel" => model
+            .publications
+            .iter()
+            .flat_map(|p| {
+                p.tables.iter().map(move |table| {
+                    vec![
+                        V::I(oid_of(&format!("pubrel:{}:{table}", p.name))),
+                        V::I(publication_oid(&p.name)),
+                        V::I(oid_of(table)),
+                        V::N,
+                        V::N,
+                    ]
+                })
+            })
+            .collect(),
+        "pg_publication_tables" => model
+            .publications
+            .iter()
+            .flat_map(|p| {
+                let tables: Vec<String> = if p.all_tables {
+                    model.rels.iter().filter(|r| r.kind == "r" || r.kind == "p").map(|r| r.name.clone()).collect()
+                } else {
+                    p.tables.clone()
+                };
+                tables.into_iter().map(move |table| vec![t(&p.name), t("public"), t(table), V::N, V::N])
+            })
+            .collect(),
         "pg_statistic_ext"
-        | "pg_publication"
-        | "pg_publication_rel"
         | "pg_publication_namespace"
         | "pg_trigger"
         | "pg_rewrite"

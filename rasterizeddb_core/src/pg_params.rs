@@ -64,6 +64,8 @@ pub const OID_TSRANGE: i32 = 3908;
 pub const OID_TSTZRANGE: i32 = 3910;
 pub const OID_DATERANGE: i32 = 3912;
 pub const OID_INT8RANGE: i32 = 3926;
+/// `vector` (`core::vector::VECTOR_OID`).
+pub const OID_VECTOR: i32 = crate::core::vector::VECTOR_OID as i32;
 
 /// Postgres timestamps count microseconds from 2000-01-01, Unix epoch counts
 /// seconds from 1970-01-01. This is the gap, in microseconds.
@@ -275,6 +277,57 @@ pub fn inline_params(sql: &str, params: &[BoundParam]) -> Result<String, String>
                 if typed_text && params[n - 1].value.as_deref().is_some_and(|v| v.last() == Some(&b' ')) {
                     out.push_str("::text");
                 }
+                // A timestamp off midnight that a WHERE compares keeps its
+                // type too, typed by its cast or by the client: a `date`
+                // column is compared with it at its midnight, as a timestamp
+                // (`predicate_rewrite::date_columns_against_stamp_constants`),
+                // and every other column drops the cast again. Bare, `due <
+                // $1::timestamp` read the value as a date and missed that
+                // day's rows. Anywhere else (a `VALUES`, a `SET`) the column
+                // written supplies the type, as before.
+                let stamp = match consumed_cast {
+                    Some(cast) if cast.eq_ignore_ascii_case("timestamp") => Some("timestamp"),
+                    Some(cast) if cast.eq_ignore_ascii_case("timestamptz") => Some("timestamptz"),
+                    Some(_) => None,
+                    None => match params[n - 1].oid {
+                        OID_TIMESTAMP => Some("timestamp"),
+                        OID_TIMESTAMPTZ => Some("timestamptz"),
+                        _ => None,
+                    },
+                };
+                if let Some(stamp) = stamp
+                    && out[value_at..].starts_with('\'')
+                    && !sql[i..].trim_start().starts_with("::")
+                    && compared_in_a_where(&out[..value_at])
+                    && crate::core::value_codec::parse_timestamp_us(&crate::core::value_codec::unquote_sql(&out[value_at..]))
+                        .is_some_and(|us| us.rem_euclid(86_400_000_000) != 0)
+                {
+                    out.push_str("::");
+                    out.push_str(stamp);
+                }
+                // A boolean compared with a condition in parentheses,
+                // `(a > 1) <> $1`, is written as the keyword: the pass that
+                // reads a compared condition (`expand_truth_tests`) reads
+                // `true` and `false`, and the engine's `1` after the group
+                // was refused ("unexpected Op"). A column compares with `1`
+                // as before.
+                let truth = match &out[value_at..] {
+                    "1" | "'t'" | "'true'" => Some("true"),
+                    "0" | "'f'" | "'false'" => Some("false"),
+                    _ => None,
+                };
+                let boolean = match consumed_cast {
+                    Some(cast) => cast.eq_ignore_ascii_case("boolean") || cast.eq_ignore_ascii_case("bool"),
+                    None => params[n - 1].oid == OID_BOOL || (params[n - 1].oid == 0 && out[value_at..].starts_with('\'')),
+                };
+                if let Some(truth) = truth
+                    && boolean
+                    && !sql[i..].trim_start().starts_with("::")
+                    && after_a_compared_condition(&out[..value_at])
+                {
+                    out.truncate(value_at);
+                    out.push_str(truth);
+                }
                 copied = i;
             }
             // A lone `-` or `/`.
@@ -284,6 +337,85 @@ pub fn inline_params(sql: &str, params: &[BoundParam]) -> Result<String, String>
 
     out.push_str(&sql[copied..]);
     Ok(out)
+}
+
+/// Whether a value written after `before` is an operand of a comparison in
+/// a `WHERE`: the text ends in a comparison operator, in the `BETWEEN` or
+/// `AND` a bound follows, or in the word a condition opens after (the value
+/// is then the comparison's first operand), and a `WHERE` stands before it.
+pub(crate) fn compared_in_a_where(before: &str) -> bool {
+    let before = before.trim_end();
+    let operator = before.ends_with(['=', '<', '>']) && !before.ends_with(":=") && !before.ends_with("=>");
+    // Bytes, not a slice of the text: the cut may fall inside a multibyte
+    // character (`WITΔH`), which a byte comparison simply does not match.
+    let bytes = before.as_bytes();
+    let word = |w: &str| {
+        bytes.len() > w.len()
+            && bytes[bytes.len() - w.len()..].eq_ignore_ascii_case(w.as_bytes())
+            && !is_identifier_byte(bytes[bytes.len() - w.len() - 1])
+    };
+    (operator || ["between", "and", "or", "not", "where"].into_iter().any(word))
+        && crate::core::sql_scan::contains_ignore_ascii_case(before, b"where")
+}
+
+/// Whether `before` ends in `(condition) =`, `<>` or `!=`: a group in
+/// parentheses that is a condition (it holds a comparison and is neither a
+/// call's arguments nor a subquery), then an equality operator.
+fn after_a_compared_condition(before: &str) -> bool {
+    let before = before.trim_end();
+    let Some(group) = ["<>", "!=", "="].iter().find_map(|op| before.strip_suffix(op)) else {
+        return false;
+    };
+    let group = group.trim_end();
+    let bytes = group.as_bytes();
+    if bytes.last() != Some(&b')') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut open = None;
+    // Quoted text is passed over: a doubled quote toggles twice.
+    let (mut single, mut double) = (false, false);
+    for at in (0..bytes.len()).rev() {
+        match bytes[at] {
+            b'\'' if !double => single = !single,
+            b'"' if !single => double = !double,
+            _ if single || double => {}
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(at);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(open) = open else { return false };
+    let inside = group[open + 1..group.len() - 1].trim();
+    // By bytes, as in `compared_in_a_where`: a str slice could cut a
+    // multibyte character.
+    let word = |text: &str, w: &str| {
+        let t = text.as_bytes();
+        t.len() >= w.len()
+            && t[t.len() - w.len()..].eq_ignore_ascii_case(w.as_bytes())
+            && (t.len() == w.len() || !is_identifier_byte(t[t.len() - w.len() - 1]))
+    };
+    // What stands before the group: nothing, another parenthesis, or the
+    // word a condition follows. An identifier there makes it a call.
+    let head = group[..open].trim_end();
+    let free = head.is_empty()
+        || head.ends_with('(')
+        || ["where", "and", "or", "not", "on", "when", "having"].into_iter().any(|w| word(head, w));
+    // A comparison outside quotes, so `(a || '=')` stays text.
+    let mut quoted = false;
+    let compares = inside.bytes().any(|b| {
+        if b == b'\'' {
+            quoted = !quoted;
+        }
+        !quoted && matches!(b, b'=' | b'<' | b'>')
+    });
+    free && !inside.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")) && compares
 }
 
 /// The text of each parameter `inline_params` writes unquoted because it is
@@ -730,7 +862,7 @@ fn binary_param_literal(oid: i32, raw: &[u8]) -> Result<String, String> {
         OID_TIMETZ | OID_INTERVAL | OID_MACADDR | OID_MACADDR8 | OID_BIT | OID_VARBIT
         | OID_POINT | OID_LSEG | OID_PATH | OID_BOX | OID_POLYGON | OID_LINE | OID_CIRCLE
         | OID_INT4RANGE | OID_INT8RANGE | OID_NUMRANGE | OID_TSRANGE | OID_TSTZRANGE
-        | OID_DATERANGE => {
+        | OID_DATERANGE | OID_VECTOR => {
             let text = wire_type_text(oid, raw)
                 .ok_or_else(|| format!("binary parameter of type OID {} is malformed", oid))?;
             Ok(quote_literal(&text))
@@ -801,6 +933,7 @@ fn wire_type_text(oid: i32, raw: &[u8]) -> Option<String> {
             pg::format_circle(raw)
         }
         OID_PATH => pg::format_path(raw),
+        OID_VECTOR => crate::core::vector::format_stored(raw),
         OID_POLYGON => pg::format_polygon(raw),
         OID_INT4RANGE => pg::format_range(&DbType::INT4RANGE, raw),
         OID_INT8RANGE => pg::format_range(&DbType::INT8RANGE, raw),
@@ -1209,6 +1342,23 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    /// The word tests before a bound value compare bytes: a text ending in
+    /// a multibyte character, cut anywhere, is answered and never panics
+    /// (a `str` slice inside `Δ` or `😀` panicked the connection's handler).
+    #[test]
+    fn the_word_checks_take_text_ending_in_a_multibyte_character() {
+        for tail in ["Δ", "😀", "ЩЕ", "AΔ", "A😀NY", "WHERE b >Δ", "WHERE (a = 1) =😀"] {
+            for prefix in ["", "W", "WH", "WHE", "SELECT * FROM t WHERE b > ", "SELECT * FROM t WHERE (a = 1) ="] {
+                let text = format!("{prefix}{tail}");
+                let _ = super::compared_in_a_where(&text);
+                let _ = super::after_a_compared_condition(&text);
+                let _ = super::after_a_compared_condition(&format!("WHERE ({text}) ="));
+            }
+        }
+        assert!(super::compared_in_a_where("SELECT * FROM t WHERE b >"));
+        assert!(!super::compared_in_a_where("SELECT * FROM t WHERE b Δ"));
+    }
+
     use super::*;
 
     /// A `timestamptz` value sent as text goes in as its UTC time and a
@@ -1225,6 +1375,61 @@ mod tests {
             inline_params("SELECT $1::timestamptz, $2::timestamp, $3::text", &[text(0, zoned), text(0, zoned), text(0, zoned)])
                 .unwrap(),
             "SELECT '2024-01-01 08:00:00+00', '2024-01-01 10:00:00', '2024-01-01 10:00:00+02'"
+        );
+    }
+
+    /// A timestamp off midnight that a `WHERE` compares keeps its type, by
+    /// its cast or the client's; at midnight, and anywhere else, it is bare.
+    #[test]
+    fn a_boolean_compared_with_a_condition_is_the_keyword() {
+        let b = |v: &str| BoundParam { oid: OID_BOOL, format: 0, value: Some(v.as_bytes().to_vec()) };
+        let u = |v: &str| BoundParam { oid: 0, format: 0, value: Some(v.as_bytes().to_vec()) };
+        for (sql, param, expected) in [
+            ("SELECT id FROM t WHERE (n > 1) <> $1", b("t"), "SELECT id FROM t WHERE (n > 1) <> true"),
+            ("SELECT id FROM t WHERE (n > 1) = $1", b("f"), "SELECT id FROM t WHERE (n > 1) = false"),
+            ("SELECT id FROM t WHERE x = 2 AND (n > 1 OR m < 3) != $1", b("t"), "SELECT id FROM t WHERE x = 2 AND (n > 1 OR m < 3) != true"),
+            ("SELECT id FROM t WHERE (n > 1) = $1::boolean", u("true"), "SELECT id FROM t WHERE (n > 1) = true"),
+            ("SELECT id FROM t WHERE (n > 1) = $1", u("false"), "SELECT id FROM t WHERE (n > 1) = false"),
+            // A column, a call and a subquery compare with the value as before.
+            ("SELECT id FROM t WHERE b <> $1", b("t"), "SELECT id FROM t WHERE b <> 1"),
+            ("SELECT id FROM t WHERE coalesce(b, n = 1) = $1", b("t"), "SELECT id FROM t WHERE coalesce(b, n = 1) = 1"),
+            ("SELECT id FROM t WHERE (SELECT b FROM u WHERE k = 1) = $1", b("t"), "SELECT id FROM t WHERE (SELECT b FROM u WHERE k = 1) = 1"),
+            ("SELECT id FROM t WHERE (a || b) = $1", u("true"), "SELECT id FROM t WHERE (a || b) = 'true'"),
+            ("SELECT id FROM t WHERE (a || '=') = $1", u("true"), "SELECT id FROM t WHERE (a || '=') = 'true'"),
+            ("SELECT id FROM t WHERE n > 0 AND (s < 'c)' OR n = 5) = $1", b("t"), "SELECT id FROM t WHERE n > 0 AND (s < 'c)' OR n = 5) = true"),
+            ("UPDATE t SET b = $1 WHERE id = 1", b("t"), "UPDATE t SET b = 1 WHERE id = 1"),
+        ] {
+            assert_eq!(inline_params(sql, &[param]).unwrap(), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_compared_timestamp_parameter_keeps_its_type() {
+        let noon = "2024-01-02 12:00:00";
+        assert_eq!(
+            inline_params("SELECT id FROM t WHERE d < $1::timestamp AND e >= $2", &[text(0, noon), text(OID_TIMESTAMPTZ, noon)]).unwrap(),
+            "SELECT id FROM t WHERE d < '2024-01-02 12:00:00'::timestamp AND e >= '2024-01-02 12:00:00+00'::timestamptz"
+        );
+        assert_eq!(
+            inline_params("SELECT id FROM t WHERE d BETWEEN $1 AND $2", &[text(OID_TIMESTAMP, noon), text(OID_TIMESTAMP, "2024-01-03 00:00:00")])
+                .unwrap(),
+            "SELECT id FROM t WHERE d BETWEEN '2024-01-02 12:00:00'::timestamp AND '2024-01-03 00:00:00'"
+        );
+        assert_eq!(
+            inline_params("UPDATE t SET ts = $1::timestamp, u = $2 WHERE id = $3", &[text(0, noon), text(OID_TIMESTAMP, noon), text(0, "5")]).unwrap(),
+            "UPDATE t SET ts = '2024-01-02 12:00:00', u = '2024-01-02 12:00:00' WHERE id = 5"
+        );
+        assert_eq!(
+            inline_params("INSERT INTO t (ts) VALUES ($1)", &[text(OID_TIMESTAMP, noon)]).unwrap(),
+            "INSERT INTO t (ts) VALUES ('2024-01-02 12:00:00')"
+        );
+        assert_eq!(
+            inline_params("SELECT id FROM t WHERE $1::timestamp > d OR NOT $2 <= d", &[text(0, noon), text(OID_TIMESTAMP, noon)]).unwrap(),
+            "SELECT id FROM t WHERE '2024-01-02 12:00:00'::timestamp > d OR NOT '2024-01-02 12:00:00'::timestamp <= d"
+        );
+        assert_eq!(
+            inline_params("SELECT id FROM t WHERE d < $1", &[text(0, noon)]).unwrap(),
+            "SELECT id FROM t WHERE d < '2024-01-02 12:00:00'"
         );
     }
 

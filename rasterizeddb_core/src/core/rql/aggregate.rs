@@ -943,6 +943,14 @@ impl SelectItem {
             {
                 DbType::TIMESTAMP
             }
+            // And of an expression that yields one: `max(greatest(ts, d))`,
+            // `min(coalesce(ts, d))`, `max(ts + interval '1 day')` were
+            // described and shown as `timestamptz`.
+            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max, arg_expr: Some(arg), .. }
+                if self.result_type() == DbType::DATETIME && crate::core::rql::expr::yields_timestamp(&arg.expr) =>
+            {
+                DbType::TIMESTAMP
+            }
             _ => self.result_type(),
         }
     }

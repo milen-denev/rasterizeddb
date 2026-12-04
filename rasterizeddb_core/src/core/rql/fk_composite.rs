@@ -125,7 +125,7 @@ async fn tuples_now_fut(
     limit: Option<u64>,
     side: KeySide,
 ) -> Result<Vec<Vec<Vec<u8>>>, String> {
-    let Some(relation) = database.relation_for(table_name, owner(), TableMode::AccessShare).await? else {
+    let Some(relation) = database.relation_for_check(table_name, owner(), TableMode::AccessShare).await? else {
         return Err(format!("relation \"{}\" does not exist", table_name));
     };
     if let crate::core::database::Relation::Plain(table) = &relation {
@@ -407,6 +407,11 @@ async fn check_child_row_fut(
     values: &[String],
     tx: TxId,
 ) -> Result<(), String> {
+    // A deferred key waits for COMMIT, its MATCH FULL rule too
+    // (`deferred_constraints`).
+    if fk.deferral.deferrable() && crate::core::rql::deferred_constraints::defer(database, tx, table_name, fk) {
+        return Ok(());
+    }
     let Some(values) = referenced_values(table_name, fk, values)? else {
         return Ok(());
     };
@@ -804,6 +809,9 @@ async fn check_written_rows_fut(
     let schema = std::sync::Arc::new(view.schema().clone());
     drop(view);
     for fk in keys {
+        if fk.deferral.deferrable() && crate::core::rql::deferred_constraints::defer(database, tx, table_name, fk) {
+            continue;
+        }
         let fields = key_fields(&schema.fields, &fk.columns, table_name)?;
         let flags: Vec<Option<crate::core::row::schema::SchemaField>> = fields
             .iter()

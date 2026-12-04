@@ -104,8 +104,7 @@ pub fn sql_text(s: &str) -> String {
 }
 
 fn sha256(b: &[u8]) -> [u8; 32] {
-    use sha2::Digest;
-    sha2::Sha256::digest(b).into()
+    crate::scram::sha256(b)
 }
 
 /// An embedded store's password off unix: `<dir>.login`, made on first use.
@@ -121,7 +120,7 @@ pub fn store_password(dir: &std::path::Path) -> Result<String, String> {
         Err(e) => return Err(format!("{}: {e}", path.display())),
     }
     let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| format!("a password for the configuration store: {e}"))?;
+    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| "no random bytes for the configuration store's password".to_string())?;
     let password: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     std::fs::write(&path, &password).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(password)

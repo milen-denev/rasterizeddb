@@ -34,6 +34,18 @@ pub enum Method {
     /// columns. `simple` is the `simple` configuration, `false` every other
     /// (each of which is `english` here). See [`super::gin`].
     GinTsvector { simple: bool },
+    /// Inverted, over the three-byte sequences of one text column
+    /// (`gin (name gin_trgm_ops)`, pg_trgm's class; `gist (name
+    /// gist_trgm_ops)` is read as the same): narrows `LIKE` and `ILIKE`
+    /// patterns that hold a run of three or more literal bytes, a leading
+    /// `%` included. See [`super::gin`].
+    GinTrgm,
+    /// Approximate nearest neighbours over one `real[]` (`vector`) column:
+    /// `USING hnsw (v vector_l2_ops)` or `USING ivfflat (…)`, with any of
+    /// pgvector's operator classes, which says the distance it is built
+    /// for. An HNSW graph (`core::vector_graph`), kept in memory: `ORDER BY
+    /// v <-> '[…]' LIMIT k` orders its candidates.
+    Ann { metric: crate::core::vector_graph::AnnMetric },
 }
 
 impl Method {
@@ -41,7 +53,8 @@ impl Method {
         match self {
             Method::BTree => "btree",
             Method::Hash => "hash",
-            Method::GinOps | Method::GinPathOps | Method::GinTsvector { .. } => "gin",
+            Method::GinOps | Method::GinPathOps | Method::GinTsvector { .. } | Method::GinTrgm => "gin",
+            Method::Ann { .. } => "hnsw",
         }
     }
 
@@ -56,12 +69,22 @@ impl Method {
 
     /// Whether this is an inverted index rather than one key per row.
     pub fn is_gin(self) -> bool {
-        self.opclass().is_some() || self.is_text()
+        self.opclass().is_some() || self.is_text() || self.is_trgm() || self.is_ann()
     }
 
     /// Whether this is a full-text inverted index ([`Method::GinTsvector`]).
     pub fn is_text(self) -> bool {
         matches!(self, Method::GinTsvector { .. })
+    }
+
+    /// Whether this is an approximate vector index ([`Method::Ann`]).
+    pub fn is_ann(self) -> bool {
+        matches!(self, Method::Ann { .. })
+    }
+
+    /// Whether this is a trigram inverted index ([`Method::GinTrgm`]).
+    pub fn is_trgm(self) -> bool {
+        matches!(self, Method::GinTrgm)
     }
 
     pub fn parse(text: &str) -> Option<Method> {
@@ -71,6 +94,10 @@ impl Method {
             // The operator class, which picks between the two, follows the
             // column; `jsonb_ops` is PostgreSQL's default.
             "gin" => Some(Method::GinOps),
+            // pgvector's access methods: one approximate index here.
+            // The operator class after the column says which distance; L2
+            // is pgvector's default.
+            "hnsw" | "ivfflat" => Some(Method::Ann { metric: crate::core::vector_graph::AnnMetric::L2 }),
             _ => None,
         }
     }
@@ -83,6 +110,13 @@ impl Method {
             Method::GinPathOps => 4,
             Method::GinTsvector { simple: false } => 5,
             Method::GinTsvector { simple: true } => 6,
+            Method::GinTrgm => 7,
+            Method::Ann { metric } => match metric {
+                crate::core::vector_graph::AnnMetric::Cosine => 8,
+                crate::core::vector_graph::AnnMetric::L2 => 9,
+                crate::core::vector_graph::AnnMetric::Ip => 10,
+                crate::core::vector_graph::AnnMetric::L1 => 11,
+            },
         }
     }
 
@@ -94,6 +128,11 @@ impl Method {
             4 => Some(Method::GinPathOps),
             5 => Some(Method::GinTsvector { simple: false }),
             6 => Some(Method::GinTsvector { simple: true }),
+            7 => Some(Method::GinTrgm),
+            8 => Some(Method::Ann { metric: crate::core::vector_graph::AnnMetric::Cosine }),
+            9 => Some(Method::Ann { metric: crate::core::vector_graph::AnnMetric::L2 }),
+            10 => Some(Method::Ann { metric: crate::core::vector_graph::AnnMetric::Ip }),
+            11 => Some(Method::Ann { metric: crate::core::vector_graph::AnnMetric::L1 }),
             _ => None,
         }
     }

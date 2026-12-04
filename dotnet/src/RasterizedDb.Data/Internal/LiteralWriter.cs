@@ -106,6 +106,11 @@ internal static class LiteralWriter
             case RasterizedDbInterval v:
                 WriteInterval(w, v);
                 break;
+            case RasterizedDbVector v:
+                v.Validate();
+                WriteText(w, v.ToString());
+                w.Write("::vector"u8);
+                break;
             case byte v:
                 w.WriteInt64Text(v);
                 break;

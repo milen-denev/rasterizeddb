@@ -16,8 +16,10 @@
 //! - `mechanism=gcm` (AES-256-GCM on the token, the default: the widest
 //!   supported, SoftHSM and the cloud HSMs included), `mechanism=kwp` (AES
 //!   key wrap with padding, RFC 5649, where the token encrypts with it) or
-//!   `mechanism=cbc` (AES-CBC-PAD with a random IV), for tokens with neither,
-//!   as some TPM stacks are. A vault keeps the mechanism it was made with.
+//!   `mechanism=cbc` (AES-CBC with a random IV, over the key and a SHA-256
+//!   check of it: a changed or foreign wrap is refused), for tokens with
+//!   neither, as tpm2-pkcs11 is. A vault keeps the mechanism it was made
+//!   with. (A wrap made as AES-CBC-PAD by an earlier build still unwraps.)
 
 use std::collections::HashMap;
 
@@ -79,6 +81,32 @@ impl Pkcs11Key {
             .into_iter()
             .find(|s| context.get_token_info(*s).is_ok_and(|i| i.label().trim() == token))
             .ok_or_else(|| format!("pkcs11: no token labelled {token}"))?;
+        // A token that does not offer the wrapping mechanism says so here,
+        // with what it does offer, and not at the first wrap (tpm2-pkcs11
+        // has no AES-GCM: `mechanism=cbc`). Asked one mechanism at a time:
+        // the whole list holds vendor types the binding logs as errors.
+        {
+            use cryptoki::error::{Error, RvError};
+            use cryptoki::mechanism::MechanismType as T;
+            let all = [(T::AES_GCM, "gcm"), (T::AES_KEY_WRAP_PAD, "kwp"), (T::AES_CBC, "cbc")];
+            let name = match mech {
+                Mech::Gcm => "gcm",
+                Mech::Kwp => "kwp",
+                Mech::Cbc => "cbc",
+            };
+            // Only the token's own "no such mechanism" counts: any other
+            // failure of the question is left for the first wrap to report.
+            let missing = |t: T| matches!(context.get_mechanism_info(slot, t), Err(Error::Pkcs11(RvError::MechanismInvalid, _)));
+            let wanted = all.iter().find(|(_, n)| *n == name).unwrap().0;
+            if missing(wanted) {
+                let has: Vec<&str> = all.iter().filter(|(t, n)| *n != name && context.get_mechanism_info(slot, *t).is_ok()).map(|(_, n)| *n).collect();
+                return Err(if has.is_empty() {
+                    format!("pkcs11: token {token} offers none of AES-GCM, AES key wrap with padding or AES-CBC: it cannot wrap keys")
+                } else {
+                    format!("pkcs11: token {token} does not offer mechanism={name}; it offers {}: add `;mechanism={}` to the key's URI", has.join(", "), has[0])
+                });
+            }
+        }
         // Read-write: keys used in place are generated on the token.
         let session = context.open_rw_session(slot).map_err(|e| format!("pkcs11 session: {e}"))?;
         // Login is per application in PKCS#11: a second provider on the same
@@ -129,7 +157,15 @@ impl KeyProvider for Pkcs11Key {
             Mech::Cbc => {
                 let mut iv = [0u8; 16];
                 fill_random(&mut iv)?;
-                let ct = s.0.encrypt(&Mechanism::AesCbcPad(iv), kek(&s)?, dek).map_err(err)?;
+                // No padding (tpm2-pkcs11's does not decrypt): the key and its
+                // check are four whole blocks.
+                let mut plain = Zeroizing::new([0u8; 64]);
+                plain[..32].copy_from_slice(dek);
+                plain[32..].copy_from_slice(&cbc_check(dek));
+                let ct = s.0.encrypt(&Mechanism::AesCbc(iv), kek(&s)?, &plain[..]).map_err(err)?;
+                if ct.len() != 64 {
+                    return Err("pkcs11 wrap: the token's AES-CBC did not return four blocks".to_string());
+                }
                 let mut out = iv.to_vec();
                 out.extend_from_slice(&ct);
                 Ok(out)
@@ -157,7 +193,23 @@ impl KeyProvider for Pkcs11Key {
                     return Err(short());
                 }
                 let (iv, ct) = wrapped.split_at(16);
-                s.0.decrypt(&Mechanism::AesCbcPad(iv.try_into().unwrap()), kek(&s)?, ct).map_err(err)?
+                if ct.len() == 64 {
+                    let plain = Zeroizing::new(s.0.decrypt(&Mechanism::AesCbc(iv.try_into().unwrap()), kek(&s)?, ct).map_err(err)?);
+                    if plain.len() != 64 {
+                        return Err("XX001: an unwrapped data key is not 32 bytes".to_string());
+                    }
+                    let key: [u8; 32] = plain[..32].try_into().unwrap();
+                    let key = Zeroizing::new(key);
+                    // Every byte compared, whatever the first difference.
+                    let diff = cbc_check(&key).iter().zip(&plain[32..]).fold(0u8, |d, (a, b)| d | (a ^ b));
+                    if diff != 0 {
+                        return Err("XX001: the wrapped data key does not pass its check: it was changed, or wrapped under another key".to_string());
+                    }
+                    key.to_vec()
+                } else {
+                    // An earlier build's AES-CBC-PAD wrap.
+                    s.0.decrypt(&Mechanism::AesCbcPad(iv.try_into().unwrap()), kek(&s)?, ct).map_err(err)?
+                }
             }
             Mech::Kwp => s.0.decrypt(&Mechanism::AesKeyWrapPad, kek(&s)?, wrapped).map_err(err)?,
         });
@@ -168,6 +220,15 @@ impl KeyProvider for Pkcs11Key {
         k.copy_from_slice(&plain);
         Ok(k)
     }
+}
+
+/// The check beside a key wrapped with AES-CBC (which authenticates
+/// nothing by itself): SHA-256 over a domain and the key.
+fn cbc_check(key: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Zeroizing::new(Vec::with_capacity(64));
+    buf.extend_from_slice(b"rdb-pkcs11-cbc-wrap-v2\0");
+    buf.extend_from_slice(key);
+    rasterizeddb_core::core::fips::sha256(&buf)
 }
 
 /// How data keys are wrapped on the token.
@@ -350,6 +411,20 @@ mod tests {
         let dek = crate::crypto::new_dek().unwrap();
         let wrapped = k.wrap(&dek).unwrap();
         assert_eq!(*k.unwrap(&wrapped).unwrap(), *dek);
+
+        // mechanism=cbc (what tpm2-pkcs11 needs): the key and its check, and
+        // a wrap changed anywhere is refused, where bare CBC would hand back
+        // another key.
+        let cbc = Pkcs11Key::open(&format!("{uri};mechanism=cbc")).unwrap();
+        let w = cbc.wrap(&dek).unwrap();
+        assert_eq!(w.len(), 16 + 64);
+        assert_eq!(*cbc.unwrap(&w).unwrap(), *dek);
+        for at in [0, 15, 16, 47, 48, 79] {
+            let mut bad = w.clone();
+            bad[at] ^= 1;
+            assert!(cbc.unwrap(&bad).is_err(), "byte {at} changed");
+        }
+        assert!(cbc.unwrap(&w[..16]).is_err());
 
         let label = format!("rdb:test:{}", std::process::id());
         k.generate_aes(&label).unwrap();

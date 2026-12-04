@@ -1150,6 +1150,10 @@ impl ConcurrentProcessor {
         // What becomes of each emitted row in bytes mode (`row::shaped`):
         // with one, every row a worker writes is written shaped.
         shape: Option<std::sync::Arc<crate::core::row::shaped::RowShape>>,
+        // Bytes mode, when the rows go to an `ORDER BY distance LIMIT k`
+        // sort (`vector::NearestKeep`): a worker takes back a row it knows
+        // is not among the `k` nearest.
+        nearest: Option<std::sync::Arc<crate::core::vector::NearestKeep>>,
         // Returned with the handles, not instead of them: the workers are
         // already running and must be joined before the error is reported.
         // `Some` means a pointer read failed and the scan stopped short, so the
@@ -1249,6 +1253,7 @@ impl ConcurrentProcessor {
             let bytes_mode = tx_bytes_clone.is_some();
             let direct_rows = direct_rows_on();
             let shape_ref = shape.clone();
+            let nearest_ref = nearest.clone();
             let tx_rp_clone = tx_rp.as_ref().map(|s| s.clone());
             let schema_ref = Arc::clone(&schema_arc);
             let compiled_plan_ref = compiled_plan.as_ref().map(Arc::clone);
@@ -1321,6 +1326,7 @@ impl ConcurrentProcessor {
                 // `bytes_mode`.
                 let mut acc_rows: Vec<Row> = Vec::new();
                 let mut acc_bytes: Vec<u8> = Vec::new();
+                let mut nearest = nearest_ref.filter(|_| bytes_mode).map(crate::core::vector::NearestWorker::new);
                 let mut acc_ptrs: Vec<RowPointer> = Vec::new();
                 // Key-only rows plus the pointer to read the payload back from,
                 // used in place of `acc_rows` while a top-N is deferring it.
@@ -1488,6 +1494,13 @@ impl ConcurrentProcessor {
                                 if let Some(shape) = shape_ref.as_deref() {
                                     reshape_last(&mut acc_bytes, row_mark, shape, &mut shape_scratch);
                                 }
+                            }
+                            if let Some(near) = nearest.as_mut() {
+                                if near.turns_away(&acc_bytes[row_mark..]) {
+                                    acc_bytes.truncate(row_mark);
+                                }
+                            }
+                            if direct || likely(bytes_mode) {
                             } else if let (Some(_), Some(top)) = (deferred_ref.as_ref(), top_n_ref.as_ref()) {
                                 Self::keep_for_top_n(
                                     top,
@@ -1800,6 +1813,13 @@ impl ConcurrentProcessor {
                                     if let Some(shape) = shape_ref.as_deref() {
                                         reshape_last(&mut acc_bytes, row_mark, shape, &mut shape_scratch);
                                     }
+                                }
+                                if let Some(near) = nearest.as_mut() {
+                                    if near.turns_away(&acc_bytes[row_mark..]) {
+                                        acc_bytes.truncate(row_mark);
+                                    }
+                                }
+                                if direct || likely(bytes_mode) {
                                 } else if let (Some(_), Some(top)) =
                                     (deferred_ref.as_ref(), top_n_ref.as_ref())
                                 {
@@ -2003,7 +2023,9 @@ impl ConcurrentProcessor {
             if run_inline {
                 inline_worker = Some(Box::pin(worker));
             } else {
-                worker_handles.push(task::spawn(worker));
+                // Boxed, as the batch tasks of `process_row_pointers` are:
+                // the stage of a spawned task is moved whole several times.
+                worker_handles.push(task::spawn(Box::pin(worker)));
             }
         }
 
@@ -2639,6 +2661,7 @@ impl ConcurrentProcessor {
             Some(Arc::clone(&counter)),
             None,
             None,
+            None,
         )
         .await;
 
@@ -2766,6 +2789,7 @@ impl ConcurrentProcessor {
             None,
             None,
             Some(sink.clone()),
+            None,
             None,
         )
         .await;
@@ -2950,6 +2974,7 @@ impl ConcurrentProcessor {
             // not set `stopped_early`, and caches a complete match set.
             Self::top_n_spec(&schema_arc, &order_by, limit),
             // Rows are the answer here.
+            None,
             None,
             None,
             None,
@@ -3195,6 +3220,7 @@ impl ConcurrentProcessor {
             None,
             None,
             shape.clone(),
+            crate::core::vector::nearest_for(where_query),
         )
         .await;
 
@@ -3427,7 +3453,11 @@ impl ConcurrentProcessor {
             // batch needs its own so the task can own it.
             let visibility_ref = visibility.clone();
 
-            let batch_handle = task::spawn(crate::core::statement_clock::inherit(async move {
+            // Boxed before it is spawned: a task's stage is as large as its
+            // future, and tokio moves the stage whole when the task is
+            // made, when it finishes and when its output is read. Inline,
+            // this 7 KB future was copied eight times a batch.
+            let batch_handle = task::spawn(Box::pin(crate::core::statement_clock::inherit(async move {
                 // Owned permit acquired in the outer loop; held until task completion.
                 let _batch_permit = batch_permit;
 
@@ -3662,7 +3692,7 @@ impl ConcurrentProcessor {
                 let elapsed_ns = batch_read_start.elapsed().as_nanos() as u64;
                 reading_time_total_clone
                     .fetch_add(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
-            }));
+            })));
 
             batch_handles.push(batch_handle);
         }
@@ -3849,6 +3879,7 @@ pub(crate) fn compare_bytes_as_type(
         | DbType::LSEG
         | DbType::BOX
         | DbType::PATH
+        | DbType::VECTOR
         | DbType::POLYGON
         | DbType::CIRCLE => a.cmp(b),
         // A range orders by its lower bound then its upper, which is what

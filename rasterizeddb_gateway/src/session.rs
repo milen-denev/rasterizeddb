@@ -461,6 +461,35 @@ impl Session {
         self.login.slot.limit().statement().await
     }
 
+    /// A statement its shard did not answer within
+    /// `shard_statement_timeout_secs`: cancelled there and its virtual
+    /// session closed (the shard's late answer is dropped by the mux), so
+    /// the statement's turn under the database's cap is given back. Inside
+    /// a transaction the session ends, since the transaction's state on the
+    /// shard is unknown.
+    async fn statement_timed_out(&mut self, link: &crate::core::Link, shard: u32, limit: std::time::Duration) -> Outcome {
+        self.core.counters.borrow_mut().lost_08007 += 1;
+        if let Some(vs) = self.vs.remove(&shard) {
+            let grace = std::time::Duration::from_secs(5);
+            let cancel = Request::Cancel { backend_key: vs.backend_key }.encode();
+            let _ = tokio::time::timeout(grace, link.call(&self.core, &cancel)).await;
+            let close = Request::CloseSession { session: vs.id }.encode();
+            let _ = tokio::time::timeout(grace, link.call(&self.core, &close)).await;
+            if let Ok(mut t) = self.login.cancel.lock() {
+                t.retain(|&(s, k)| (s, k) != (shard, vs.backend_key));
+            }
+        }
+        let secs = limit.as_secs();
+        log::warn!("database {}: shard {shard} gave no answer in {secs} s; the statement was cancelled there", self.login.database);
+        let message = format!("canceling statement: shard {shard} gave no answer within {secs} s (shard_statement_timeout_secs)");
+        if self.txn.status != b'I' {
+            pg::error(&mut self.out, "FATAL", "57014", &format!("{message}; the transaction's outcome is unknown"));
+            return Outcome::Close;
+        }
+        self.error_ready("57014", &message);
+        Outcome::Done { error: true }
+    }
+
     pub(crate) fn error_ready(&mut self, sqlstate: &str, message: &str) {
         // A shard forgot one of this session's virtual sessions: outside a
         // transaction every one is reopened on next use, so the error is not
@@ -1601,7 +1630,16 @@ impl Session {
         payload.extend_from_slice(msgs);
         Request::finish_pg(&mut payload);
         let req = payload;
-        let first = link.call(&self.core, &req).await;
+        let first = match self.core.shared.cfg.shard_statement_timeout {
+            None => link.call(&self.core, &req).await,
+            Some(limit) => match tokio::time::timeout(limit, link.call(&self.core, &req)).await {
+                Ok(r) => r,
+                Err(_) => {
+                    self.core.give_back(req);
+                    return Ok(self.statement_timed_out(&link, shard, limit).await);
+                }
+            },
+        };
         self.core.give_back(req);
 
         let mut resp = match first {

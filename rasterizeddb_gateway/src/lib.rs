@@ -69,7 +69,8 @@ pub fn run(cfg: Config) -> Result<(), String> {
 pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     #[allow(unused_mut)]
     let mut cfg = cfg;
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // Hybrid ML-KEM-768 key exchange first (RDB_TLS_KEY_EXCHANGE).
+    rastcp::tls::install_default_provider();
     // The admin endpoint, the configuration API, the native front end and
     // the signal watcher share one small runtime of their own, off the
     // cores' paths.
@@ -258,7 +259,21 @@ async fn wait_for_signal() {
             _ = int.recv() => {}
         }
     }
-    #[cfg(not(unix))]
+    // Ctrl+Break as well as Ctrl+C: Ctrl+Break is the event a process can
+    // send to another console process group alone, and the release build's
+    // training run (pgo_train) stops the gateway with it.
+    #[cfg(windows)]
+    {
+        let Ok(mut brk) = tokio::signal::windows::ctrl_break() else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = brk.recv() => {}
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = tokio::signal::ctrl_c().await;
     }
@@ -338,9 +353,12 @@ fn worker(
         // The native front end on every core, as the PostgreSQL one: its
         // own listener (SO_REUSEPORT), its own links and mux connections, and
         // its sessions never leave the core. On the side runtime it was one
-        // thread for every native client.
+        // thread for every native client. Off unix there is no SO_REUSEPORT
+        // to share the port, so the first core alone serves it there.
         #[cfg(feature = "native")]
-        if let Some(addr) = core.shared.cfg.native_listen {
+        if let Some(addr) = core.shared.cfg.native_listen
+            && (cfg!(unix) || id == 0)
+        {
             let s = core.shared.clone();
             tokio::task::spawn_local(native::serve(s.clone(), addr, s.cfg.native_role.clone(), s.cfg.native_database.clone()));
         }

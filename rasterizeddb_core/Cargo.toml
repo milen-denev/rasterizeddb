@@ -1,6 +1,6 @@
 [package]
 name = "rasterizeddb_core"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 repository = "https://github.com/milen-denev/rasterizeddb"
 license = "GPL-3.0-only"
@@ -15,7 +15,7 @@ description = "The RasterizedDB server and engine: a SQL database speaking the P
 encoding_rs = { version = "0.8.44", optional = true }
 # route_v1 (XXH64, key frames, the range map) and the shard map: one copy
 # shared with the client and the gateway.
-rasterizeddb_router = { path = "../rasterizeddb_router", version = "1.0.0" }
+rasterizeddb_router = { path = "../rasterizeddb_router", version = "2.0.0" }
 # The message broker's batch format and wire protocol (feature `broker`),
 # shared with the client.
 rasterizeddb_mq = { path = "../rasterizeddb_mq", version = "1.0.1", optional = true }
@@ -24,13 +24,15 @@ rasterizeddb_mq = { path = "../rasterizeddb_mq", version = "1.0.1", optional = t
 flate2 = { version = "1", optional = true }
 snap = { version = "1", optional = true }
 lz4_flex = { version = "0.11", optional = true, default-features = false, features = ["frame", "std"] }
-# Ed25519 for signed cluster maps (sharding-plan.md B2); already in the tree
-# as rustls's crypto provider.
-aws-lc-rs = { version = "1.19", optional = true }
+# The one cryptographic library: TLS (as rustls's provider), SHA-1/2, HMAC,
+# PBKDF2 and HKDF (SCRAM, SigV4, backups, MySQL logins, sha*() functions),
+# AES-GCM (TDE), ML-DSA-65 and Ed25519 (signed cluster maps, tenant
+# approvals). `fips` switches it to the validated module.
+aws-lc-rs = "1.19"
 # Wipes customer data keys (feature `tde`).
 zeroize = { version = "1", optional = true }
 # Per-shard Raft (sharding-plan.md B3): our own consensus core, no I/O.
-rasterizeddb_raft = { path = "../rasterizeddb_raft", version = "1.0.0", optional = true }
+rasterizeddb_raft = { path = "../rasterizeddb_raft", version = "2.0.0", optional = true }
 # `AT TIME ZONE`: zone rules from the system's tz database
 # (/usr/share/zoneinfo). Already in the tree through env_logger; no bundled
 # copy where the host has one, so the server answers with the zones its host
@@ -73,7 +75,7 @@ dashmap = "6.2"
 # `--log-level trace` in a release build shows at most debug.
 log = { version = "0.4", features = ["release_max_level_debug"] }
 libmimalloc-sys = "0.1"
-rastcp = { path = "../rastcp", version = "1.0.3" }
+rastcp = { path = "../rastcp", version = "1.0.4" }
 env_logger = "0.11"
 crc = "3.4"
 # CRC-32/ISO-HDLC with PCLMULQDQ: the WAL, replication log, backup archives and
@@ -98,14 +100,12 @@ xutex = "0.2.1"
 branches = "0.5.1"
 
 # pgwire TLS
-rustls = "0.23"
+rustls = { version = "0.23", features = ["prefer-post-quantum"] }
 tokio-rustls = "0.26"
 rustls-pemfile = "2.2"
 
-# pgwire authentication: SCRAM-SHA-256, and MD5 for older clients.
-sha2 = "0.11"
-hmac = "0.13"
-pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+# MD5, which AWS-LC does not offer: pgwire's md5 logins and the md5() SQL
+# function, neither of them a security use.
 md-5 = "0.11"
 base64 = "0.23"
 subtle = "2.6"
@@ -206,8 +206,18 @@ name = "kv_table_bench"
 required-features = ["kv_storage"]
 
 [features]
-default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified"]
+default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified", "vector", "logical_replication"]
 enable_long_row = []
+
+# Vector search (src/core/vector.rs): pgvector's `vector` type, distance
+# operators and `USING hnsw` / `USING ivfflat` indexes, read by a rewrite of the
+# statement text (src/core/rql/vector_sql.rs). In the default list and dormant:
+# a statement with no `<->`-family operator and no word `vector` is untouched.
+# Without the feature the syntax is refused as before. No crate of its own.
+vector = []
+# Logical change stream: replication slots, publications and the pgoutput
+# walsender (docs/logical-replication.md). Dormant without a slot.
+logical_replication = []
 
 # Liveness, readiness and Prometheus metrics over HTTP (src/ops_http.rs) for
 # an orchestrator and a pager. In the default list and dormant: no socket and
@@ -224,13 +234,13 @@ ops_http = []
 # format; a build without the feature has none of the rest, and its stamping
 # hooks compile to nothing. No crate of its own: routing is
 # `rasterizeddb_router`'s.
-sharding = ["dep:aws-lc-rs", "dep:zstd"]
+sharding = ["dep:zstd"]
 
 # FIPS 140-3 mode (src/core/fips.rs): TLS through rustls's FIPS provider and
 # every security hash, MAC and KDF through the AWS-LC FIPS module; md5 logins
 # refused; the server refuses to start unless the module reports FIPS mode.
 # Off by default: AWS-LC's FIPS build needs CMake, Go and Perl.
-fips = ["dep:aws-lc-rs", "aws-lc-rs/fips", "rustls/fips"]
+fips = ["aws-lc-rs/fips", "rustls/fips"]
 
 # Per-shard Raft over row images (sharding-plan.md B3): each shard a
 # replicated group with automatic failover. Off until phase 3 meets its
@@ -376,7 +386,7 @@ broker_mqtt = ["broker"]
 # in-process PostgreSQL session, so it adds no crate of its own: SHA-256 and
 # TLS are the ones pgwire already uses. Dormant until a port or socket is
 # configured.
-mysql_wire = ["dep:aws-lc-rs", "dep:zeroize"]
+mysql_wire = ["dep:zeroize"]
 
 # The SQL Server (TDS) client protocol (`--mssql-port`, `--mssql-socket`),
 # built the same way as `mysql_wire`.
@@ -390,7 +400,7 @@ mssql_wire = ["dep:encoding_rs"]
 # record. Linux only at run time; elsewhere such a database is refused.
 # Needs the storage pools (a database's directory under its pool root) and
 # branching's `attach` (UNLOCK reopens a database without a restart).
-tde = ["dep:aws-lc-rs", "dep:zeroize", "dep:webpki-roots", "storage_pools", "db_branching"]
+tde = ["dep:zeroize", "dep:webpki-roots", "storage_pools", "db_branching"]
 
 # Snapshot + point-in-time backup to any S3-compatible object store.
 #

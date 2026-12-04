@@ -39,7 +39,7 @@
 use crate::core::mvcc::table_locks::TableMode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Tok<'a> {
+pub(crate) enum Tok<'a> {
     /// An identifier or keyword, borrowed from the statement; `quoted` for
     /// `"…"`, whose text is what is between the quotes (a doubled quote
     /// still doubled: see [`word_text`]).
@@ -54,7 +54,7 @@ fn tokens(sql: &str) -> Vec<Tok<'_>> {
 }
 
 /// [`tokens`], with each token's byte range in `sql` beside it.
-fn tokens_spanned(sql: &str) -> (Vec<Tok<'_>>, Vec<std::ops::Range<usize>>) {
+pub(crate) fn tokens_spanned(sql: &str) -> (Vec<Tok<'_>>, Vec<std::ops::Range<usize>>) {
     let b = sql.as_bytes();
     let mut out = Vec::with_capacity(sql.len() / 4 + 4);
     let mut spans: Vec<std::ops::Range<usize>> = Vec::with_capacity(sql.len() / 4 + 4);
@@ -166,7 +166,7 @@ fn tokens_spanned(sql: &str) -> (Vec<Tok<'_>>, Vec<std::ops::Range<usize>>) {
 }
 
 /// A word's name: a quoted identifier with its doubled quotes undone.
-fn word_text(text: &str, quoted: bool) -> String {
+pub(crate) fn word_text(text: &str, quoted: bool) -> String {
     if quoted && text.contains("\"\"") {
         text.replace("\"\"", "\"")
     } else {
@@ -203,7 +203,7 @@ fn skip_quoted(b: &[u8], i: usize, quote: u8, backslash: bool) -> usize {
     b.len()
 }
 
-fn is_kw(t: &Tok<'_>, kw: &str) -> bool {
+pub(crate) fn is_kw(t: &Tok<'_>, kw: &str) -> bool {
     matches!(t, Tok::Word { text, quoted: false } if text.eq_ignore_ascii_case(kw))
 }
 
@@ -234,7 +234,7 @@ fn relation_at(toks: &[Tok<'_>], i: usize) -> Option<(String, usize)> {
 
 /// [`relation_at`], with the index of the name's first token (past `ONLY`
 /// and `LATERAL`).
-fn relation_span_at(toks: &[Tok<'_>], mut i: usize) -> Option<(String, usize, usize)> {
+pub(crate) fn relation_span_at(toks: &[Tok<'_>], mut i: usize) -> Option<(String, usize, usize)> {
     while toks.get(i).is_some_and(|t| is_kw(t, "ONLY") || is_kw(t, "LATERAL")) {
         i += 1;
     }
@@ -260,7 +260,7 @@ fn relation_span_at(toks: &[Tok<'_>], mut i: usize) -> Option<(String, usize, us
 }
 
 /// Past an optional alias (`AS a`, `a`, `a (c1, c2)`) after a relation.
-fn skip_alias(toks: &[Tok<'_>], mut i: usize) -> usize {
+pub(crate) fn skip_alias(toks: &[Tok<'_>], mut i: usize) -> usize {
     if toks.get(i).is_some_and(|t| is_kw(t, "AS")) {
         i += 1;
     }
@@ -275,7 +275,7 @@ fn skip_alias(toks: &[Tok<'_>], mut i: usize) -> usize {
     i
 }
 
-fn past_parens(toks: &[Tok<'_>], open: usize) -> usize {
+pub(crate) fn past_parens(toks: &[Tok<'_>], open: usize) -> usize {
     let mut depth = 0usize;
     let mut i = open;
     while i < toks.len() {
@@ -361,6 +361,397 @@ pub fn is_single_target_write(sql: &str) -> bool {
         i += 1;
     }
     froms == usize::from(delete)
+}
+
+/// What a statement's text says of its reads and writes, for
+/// `mvcc::ssi`'s hint: only ever narrower than its lock modes when the text
+/// proves it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SsiShape {
+    /// It can write: anything but a query.
+    pub writes: bool,
+    /// Its one target: a plain `INSERT … VALUES`'s table, or the single
+    /// relation of a `SELECT`, `UPDATE` or `DELETE` that names no other.
+    pub target: Option<String>,
+    /// A plain `INSERT … VALUES` (no `SELECT`, no `ON CONFLICT`): it reads
+    /// nothing of its target.
+    pub insert_only: bool,
+    /// A top-level conjunct `column = literal` of the single relation's
+    /// `WHERE`: the column (lowercased unless quoted), the literal's text,
+    /// and whether a minus precedes it. An `UPDATE` has one only when its
+    /// `SET` does not name the column.
+    pub point: Option<(String, String, bool)>,
+}
+
+/// [`SsiShape`] of `sql`; `None` for a statement whose accesses are taken
+/// from its lock modes alone (a DDL, a data-modifying `WITH`, anything not
+/// recognised).
+pub fn ssi_shape(sql: &str) -> Option<SsiShape> {
+    let (toks, spans) = tokens_spanned(sql);
+    let has = |kw: &str| toks.iter().any(|t| is_kw(t, kw));
+    let count = |kw: &str| toks.iter().filter(|t| is_kw(t, kw)).count();
+    let first = toks.first()?;
+    if is_kw(first, "WITH") || *first == Tok::Punct('(') {
+        // A query unless a body writes; `FOR UPDATE` says no as well, which
+        // costs precision only.
+        if ["INSERT", "UPDATE", "DELETE", "MERGE", "INTO"].iter().any(|kw| has(kw)) {
+            return None;
+        }
+        return Some(SsiShape::default());
+    }
+    if is_kw(first, "TABLE") || is_kw(first, "VALUES") {
+        return Some(SsiShape::default());
+    }
+    if is_kw(first, "SELECT") {
+        if has("INTO") {
+            return None;
+        }
+        let mut shape = SsiShape::default();
+        let single = count("SELECT") == 1
+            && count("FROM") == 1
+            && !["UNION", "INTERSECT", "EXCEPT", "JOIN", "WITH", "LATERAL", "TABLESAMPLE"].iter().any(|kw| has(kw));
+        if single
+            && let Some(from) = toks.iter().position(|t| is_kw(t, "FROM"))
+            && depth_at(&toks, from) == 0
+            && let Some((name, next)) = relation_at(&toks, from + 1)
+        {
+            let after = skip_alias(&toks, next);
+            if toks.get(after).is_none_or(|t| reserved(t) && !is_kw(t, "JOIN")) && toks.get(after) != Some(&Tok::Punct(','))
+            {
+                shape.point = point_conjunct(sql, &toks, &spans, after);
+                shape.target = Some(name);
+            }
+        }
+        return Some(shape);
+    }
+    if ["SELECT", "WITH"].iter().any(|kw| has(kw)) {
+        return None;
+    }
+    if is_kw(first, "INSERT") {
+        if !toks.get(1).is_some_and(|t| is_kw(t, "INTO")) || has("CONFLICT") || !has("VALUES") {
+            return None;
+        }
+        let (name, _) = relation_at(&toks, 2)?;
+        return Some(SsiShape { writes: true, target: Some(name), insert_only: true, point: None });
+    }
+    if is_kw(first, "UPDATE") {
+        if has("FROM") || toks.get(1).is_some_and(|t| is_kw(t, "ONLY")) {
+            return None;
+        }
+        let (name, next) = relation_at(&toks, 1)?;
+        let set = skip_alias(&toks, next);
+        if !toks.get(set).is_some_and(|t| is_kw(t, "SET")) {
+            return None;
+        }
+        let mut shape = SsiShape { writes: true, target: Some(name), insert_only: false, point: None };
+        let Some(where_at) = (set..toks.len()).find(|i| is_kw(&toks[*i], "WHERE") && depth_at(&toks, *i) == 0) else {
+            return Some(shape);
+        };
+        if let Some((column, literal, negative)) = point_conjunct(sql, &toks, &spans, where_at) {
+            // A `SET` that names the column could move a row to another
+            // key: then the statement writes more than the key says.
+            let assigned = toks[set..where_at].iter().any(|t| match t {
+                Tok::Word { text, quoted } => column_key(text, *quoted) == column,
+                _ => false,
+            });
+            if !assigned {
+                shape.point = Some((column, literal, negative));
+            }
+        }
+        return Some(shape);
+    }
+    if is_kw(first, "DELETE") {
+        if !toks.get(1).is_some_and(|t| is_kw(t, "FROM")) || has("USING") || toks.get(2).is_some_and(|t| is_kw(t, "ONLY")) {
+            return None;
+        }
+        let (name, next) = relation_at(&toks, 2)?;
+        let after = skip_alias(&toks, next);
+        let mut shape = SsiShape { writes: true, target: Some(name), insert_only: false, point: None };
+        if toks.get(after).is_some_and(|t| is_kw(t, "WHERE")) {
+            shape.point = point_conjunct(sql, &toks, &spans, after);
+        }
+        return Some(shape);
+    }
+    None
+}
+
+/// A column's name as [`SsiShape::point`] spells it.
+fn column_key(text: &str, quoted: bool) -> String {
+    if quoted { word_text(text, true) } else { text.to_ascii_lowercase() }
+}
+
+/// How many parentheses are open at `toks[at]`.
+pub(crate) fn depth_at(toks: &[Tok<'_>], at: usize) -> usize {
+    let mut depth = 0usize;
+    for t in &toks[..at] {
+        match t {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth
+}
+
+/// One top-level conjunct `[alias.]column <op> literal` of a `WHERE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyConjunct {
+    /// Lowercased unless quoted.
+    pub column: String,
+    /// `=`, `<`, `<=`, `>` or `>=`.
+    pub op: &'static str,
+    /// The literal's text as written (quotes included).
+    pub literal: String,
+    /// A minus precedes the literal.
+    pub negative: bool,
+}
+
+/// The first top-level conjunct `[alias.]column = literal` of the `WHERE`
+/// at `toks[where_at]`; see [`key_conjuncts`].
+fn point_conjunct(
+    sql: &str,
+    toks: &[Tok<'_>],
+    spans: &[std::ops::Range<usize>],
+    where_at: usize,
+) -> Option<(String, String, bool)> {
+    key_conjuncts(sql, toks, spans, where_at)
+        .into_iter()
+        .find(|c| c.op == "=")
+        .map(|c| (c.column, c.literal, c.negative))
+}
+
+/// Every top-level conjunct `[alias.]column <op> literal` of the `WHERE`
+/// at `toks[where_at]`, if `toks[where_at]` is `WHERE` and its condition
+/// has no top-level `OR` (or `BETWEEN`, whose `AND` joins no conjuncts);
+/// none otherwise. A conjunct must stand whole between `WHERE`/`AND` and
+/// `AND`/the clause's end, so `NOT a = 1`, `a = 1 IS TRUE` and
+/// `a = 1::text` are none. Every row the statement can match satisfies
+/// each conjunct returned.
+pub(crate) fn key_conjuncts(
+    sql: &str,
+    toks: &[Tok<'_>],
+    spans: &[std::ops::Range<usize>],
+    where_at: usize,
+) -> Vec<KeyConjunct> {
+    const ENDS_WHERE: &[&str] =
+        &["GROUP", "ORDER", "LIMIT", "OFFSET", "HAVING", "WINDOW", "RETURNING", "FOR", "FETCH", "UNION", "INTERSECT", "EXCEPT"];
+    let mut found = Vec::new();
+    if !toks.get(where_at).is_some_and(|t| is_kw(t, "WHERE")) {
+        return found;
+    }
+    // The condition's extent, at the statement's own depth.
+    let mut end = toks.len();
+    let mut depth = 0usize;
+    for (i, t) in toks.iter().enumerate().skip(where_at + 1) {
+        match t {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            Tok::Punct(';') if depth == 0 => {
+                end = i;
+                break;
+            }
+            t if depth == 0 && ENDS_WHERE.iter().any(|kw| is_kw(t, kw)) => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let condition = &toks[where_at + 1..end];
+    let mut depth = 0usize;
+    let mut starts: Vec<usize> = vec![0];
+    for (i, t) in condition.iter().enumerate() {
+        match t {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            t if depth == 0 && (is_kw(t, "OR") || is_kw(t, "BETWEEN")) => return Vec::new(),
+            t if depth == 0 && is_kw(t, "AND") => starts.push(i + 1),
+            _ => {}
+        }
+    }
+    starts.push(condition.len() + 1);
+    for pair in starts.windows(2) {
+        let conjunct = &condition[pair[0]..(pair[1] - 1).min(condition.len())];
+        let base = where_at + 1 + pair[0];
+        // `column`, or `alias . column`.
+        let (column, rest) = match conjunct {
+            [Tok::Word { .. }, Tok::Punct('.'), Tok::Word { text, quoted }, rest @ ..] => ((*text, *quoted), rest),
+            [Tok::Word { text, quoted }, rest @ ..] => ((*text, *quoted), rest),
+            _ => continue,
+        };
+        let (op, rest): (&'static str, &[Tok<'_>]) = match rest {
+            [Tok::Punct('<'), Tok::Punct('='), rest @ ..] => ("<=", rest),
+            [Tok::Punct('>'), Tok::Punct('='), rest @ ..] => (">=", rest),
+            [Tok::Punct('='), rest @ ..] => ("=", rest),
+            [Tok::Punct('<'), rest @ ..] => ("<", rest),
+            [Tok::Punct('>'), rest @ ..] => (">", rest),
+            _ => continue,
+        };
+        let (negative, tail) = match rest {
+            [Tok::Other] => (false, 1),
+            [Tok::Punct('-'), Tok::Other] => (true, 1),
+            _ => continue,
+        };
+        let literal_index = base + conjunct.len() - tail;
+        let Some(literal) = spans.get(literal_index).and_then(|span| sql.get(span.clone())) else {
+            continue;
+        };
+        found.push(KeyConjunct {
+            column: column_key(column.0, column.1),
+            op,
+            literal: literal.trim().to_string(),
+            negative,
+        });
+    }
+    found
+}
+
+/// A statement that names one relation and nothing else that could hold
+/// rows: a `SELECT` with one `FROM` item and no join, set operation or
+/// subquery, a plain `UPDATE … SET … [WHERE …]`, or a plain `DELETE FROM …
+/// [WHERE …]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SingleRelation {
+    pub name: String,
+    /// The `WHERE`'s top-level `column <op> literal` conjuncts.
+    pub conjuncts: Vec<KeyConjunct>,
+    /// An `UPDATE`'s words between `SET` and `WHERE` (lowercased unless
+    /// quoted): every column it could assign, and more.
+    pub set_words: Vec<String>,
+    /// The bytes of its name in the statement (a qualified name whole).
+    pub name_span: std::ops::Range<usize>,
+    /// The alias it is given, as written.
+    pub alias: Option<String>,
+    /// The bytes of the `WHERE`'s condition, when there is one.
+    pub condition: Option<std::ops::Range<usize>>,
+}
+
+/// The bytes of the condition of the `WHERE` at `toks[where_at]`: up to the
+/// clause that ends it at the statement's own depth.
+fn condition_span(toks: &[Tok<'_>], spans: &[std::ops::Range<usize>], where_at: usize, sql_len: usize) -> Option<std::ops::Range<usize>> {
+    const ENDS_WHERE: &[&str] =
+        &["GROUP", "ORDER", "LIMIT", "OFFSET", "HAVING", "WINDOW", "RETURNING", "FOR", "FETCH", "UNION", "INTERSECT", "EXCEPT"];
+    if !toks.get(where_at).is_some_and(|t| is_kw(t, "WHERE")) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut end = sql_len;
+    for (i, t) in toks.iter().enumerate().skip(where_at + 1) {
+        match t {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            Tok::Punct(';') if depth == 0 => {
+                end = spans[i].start;
+                break;
+            }
+            t if depth == 0 && ENDS_WHERE.iter().any(|kw| is_kw(t, kw)) => {
+                end = spans[i].start;
+                break;
+            }
+            _ => {}
+        }
+    }
+    Some(spans.get(where_at)?.end..end)
+}
+
+/// The alias between `toks[next]` (just past a relation's name) and
+/// `toks[after]` (just past its alias), as written.
+fn alias_between(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>], next: usize, after: usize) -> Option<String> {
+    if after <= next {
+        return None;
+    }
+    let at = if toks.get(next).is_some_and(|t| is_kw(t, "AS")) { next + 1 } else { next };
+    if at >= after {
+        return None;
+    }
+    sql.get(spans.get(at)?.clone()).map(str::to_string)
+}
+
+/// Where the name of the relation at `toks[i]` begins, in bytes.
+fn name_start(toks: &[Tok<'_>], spans: &[std::ops::Range<usize>], i: usize) -> usize {
+    relation_span_at(toks, i).and_then(|(_, start, _)| spans.get(start)).map_or(0, |span| span.start)
+}
+
+/// [`SingleRelation`] of `sql`, or `None` when it is no such statement.
+pub fn single_relation(sql: &str) -> Option<SingleRelation> {
+    let (toks, spans) = tokens_spanned(sql);
+    let has = |kw: &str| toks.iter().any(|t| is_kw(t, kw));
+    let count = |kw: &str| toks.iter().filter(|t| is_kw(t, kw)).count();
+    let first = toks.first()?;
+    if is_kw(first, "SELECT") {
+        if count("SELECT") != 1
+            || count("FROM") != 1
+            || ["UNION", "INTERSECT", "EXCEPT", "JOIN", "WITH", "LATERAL", "TABLESAMPLE", "INTO"].iter().any(|kw| has(kw))
+        {
+            return None;
+        }
+        let from = toks.iter().position(|t| is_kw(t, "FROM"))?;
+        if depth_at(&toks, from) != 0 {
+            return None;
+        }
+        let (name, next) = relation_at(&toks, from + 1)?;
+        let after = skip_alias(&toks, next);
+        if toks.get(after) == Some(&Tok::Punct(',')) || toks.get(after) == Some(&Tok::Punct('(')) {
+            return None;
+        }
+        return Some(SingleRelation {
+            name,
+            conjuncts: key_conjuncts(sql, &toks, &spans, after),
+            set_words: Vec::new(),
+            name_span: name_start(&toks, &spans, from + 1)..spans[next - 1].end,
+            alias: alias_between(sql, &toks, &spans, next, after),
+            condition: condition_span(&toks, &spans, after, sql.len()),
+        });
+    }
+    if ["SELECT", "WITH"].iter().any(|kw| has(kw)) {
+        return None;
+    }
+    if is_kw(first, "UPDATE") {
+        if has("FROM") {
+            return None;
+        }
+        let (name, next) = relation_at(&toks, 1)?;
+        let set = skip_alias(&toks, next);
+        if !toks.get(set).is_some_and(|t| is_kw(t, "SET")) {
+            return None;
+        }
+        let where_at = (set..toks.len()).find(|i| is_kw(&toks[*i], "WHERE") && depth_at(&toks, *i) == 0);
+        let set_end = where_at
+            .or_else(|| (set..toks.len()).find(|i| is_kw(&toks[*i], "RETURNING") && depth_at(&toks, *i) == 0))
+            .unwrap_or(toks.len());
+        let set_words = toks[set + 1..set_end]
+            .iter()
+            .filter_map(|t| match t {
+                Tok::Word { text, quoted } => Some(column_key(text, *quoted)),
+                _ => None,
+            })
+            .collect();
+        let conjuncts = where_at.map(|at| key_conjuncts(sql, &toks, &spans, at)).unwrap_or_default();
+        return Some(SingleRelation {
+            name,
+            conjuncts,
+            set_words,
+            name_span: name_start(&toks, &spans, 1)..spans[next - 1].end,
+            alias: alias_between(sql, &toks, &spans, next, set),
+            condition: where_at.and_then(|at| condition_span(&toks, &spans, at, sql.len())),
+        });
+    }
+    if is_kw(first, "DELETE") {
+        if !toks.get(1).is_some_and(|t| is_kw(t, "FROM")) || has("USING") {
+            return None;
+        }
+        let (name, next) = relation_at(&toks, 2)?;
+        let after = skip_alias(&toks, next);
+        return Some(SingleRelation {
+            name,
+            conjuncts: key_conjuncts(sql, &toks, &spans, after),
+            set_words: Vec::new(),
+            name_span: name_start(&toks, &spans, 2)..spans[next - 1].end,
+            alias: alias_between(sql, &toks, &spans, next, after),
+            condition: condition_span(&toks, &spans, after, sql.len()),
+        });
+    }
+    None
 }
 
 /// Words that end a `FROM`/`USING` list at its own depth: after one, a comma

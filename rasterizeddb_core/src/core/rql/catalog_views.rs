@@ -58,6 +58,7 @@ const VIEWS: &[&str] = &[
     "pg_attribute",
     "pg_attrdef",
     "pg_constraint",
+    "pg_rdb_constraint_keys",
     "pg_am",
     "pg_roles",
     "pg_authid",
@@ -72,6 +73,7 @@ const VIEWS: &[&str] = &[
     "pg_publication",
     "pg_publication_rel",
     "pg_publication_namespace",
+    "pg_publication_tables",
     "pg_trigger",
     "pg_rewrite",
     "pg_depend",
@@ -412,6 +414,8 @@ pub async fn materialize(
     }
     let unquoted = unquote_catalog_names(sql);
     let sql = unquoted.as_deref().unwrap_or(sql);
+    let positions = constraint_key_positions(sql);
+    let sql = positions.as_deref().unwrap_or(sql);
     let shortcut = empty_answer(sql);
     let sql = shortcut.as_deref().unwrap_or(sql);
     let mut wanted: Vec<String> = Vec::new();
@@ -455,6 +459,9 @@ pub async fn materialize(
     // One model for every relation of the statement built from it, and for
     // the functions that read the catalogue by oid while it runs
     // (`catalog_model::publish`).
+    // Where a catalogue statement's time goes, at debug: the model, then each
+    // relation built. Keycloak's install spent ~60 s in these.
+    let started = std::time::Instant::now();
     let model = if wanted.iter().any(|v| from_model(v)) {
         let model = std::sync::Arc::new(model_for(database, tx).await?);
         crate::core::rql::catalog_model::publish(database.id, model.clone());
@@ -462,8 +469,13 @@ pub async fn materialize(
     } else {
         None
     };
+    let model_us = started.elapsed().as_micros();
+    let mut built_us: Vec<(&str, u128)> = Vec::new();
     for view in &wanted {
-        match build(view, database, tx, catalog, model.as_deref()).await {
+        let at = std::time::Instant::now();
+        let result = build(view, database, tx, catalog, model.as_deref()).await;
+        built_us.push((view.as_str(), at.elapsed().as_micros()));
+        match result {
             Ok(temp) => {
                 rewritten = replace_relation(&rewritten, view, &temp);
                 temps.push(temp);
@@ -477,7 +489,154 @@ pub async fn materialize(
         }
     }
 
+    log::debug!("catalogue built in {} us: model {} us, {:?}", started.elapsed().as_micros(), model_us, built_us);
     Ok(Some(Materialized { rewritten, temps }))
+}
+
+/// pgjdbc's foreign-key queries (getImportedKeys, getExportedKeys,
+/// getCrossReference) pair each constraint with key positions through
+/// `pg_catalog.generate_series(1, 32) pos(n)` and read `con.conkey[pos.n]`
+/// and `con.confkey[pos.n]`. A subscript over two relations is no key the
+/// join planner can use, so it took cross products: 350 ms for one table,
+/// 2.8 s filtered on the referenced table, and "the join would hold more
+/// than 29826161 rows" over a whole schema (PG 18: ~6 ms).
+///
+/// Rewritten onto `pg_rdb_constraint_keys`, one row per constraint key
+/// position: `pos` becomes that relation, the subscripts its `conkey` and
+/// `confkey` columns, and `pos.conoid = con.oid AND pos.n <= 32` joins the
+/// WHERE. Equal answers: past an array's end the subscript is NULL, and each
+/// one is required to sit in an equality, which NULL fails, so those rows
+/// went in neither form. Left as written when any of that does not hold: an
+/// alias other than one `pg_constraint`, a subscript outside an equality, a
+/// top-level OR (the added conjuncts would bind to one side of it).
+fn constraint_key_positions(sql: &str) -> Option<String> {
+    let lower = sql.to_ascii_lowercase();
+    let call = lower.find("generate_series(")?;
+    let mut start = call;
+    if lower[..call].ends_with("pg_catalog.") {
+        start -= "pg_catalog.".len();
+    }
+    let open = call + "generate_series".len();
+    let close = open + lower[open..].find(')')?;
+    let (first, last) = lower[open + 1..close].split_once(',')?;
+    if first.trim() != "1" {
+        return None;
+    }
+    let bound: u32 = last.trim().parse().ok()?;
+    // ` pos(n)` after the call.
+    let rest = &lower[close + 1..];
+    let alias_at = close + 1 + (rest.len() - rest.trim_start().len());
+    let alias_len = lower[alias_at..].bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+    if alias_len == 0 {
+        return None;
+    }
+    let alias = &lower[alias_at..alias_at + alias_len];
+    let after_alias = &lower[alias_at + alias_len..];
+    let column_open = alias_at + alias_len + (after_alias.len() - after_alias.trim_start().len());
+    if lower.as_bytes().get(column_open) != Some(&b'(') {
+        return None;
+    }
+    let column_close = column_open + lower[column_open..].find(')')?;
+    if lower[column_open + 1..column_close].trim() != "n" {
+        return None;
+    }
+    let call_end = column_close + 1;
+
+    // Every `X.conkey[alias.n]` / `X.confkey[alias.n]`, of one X, each beside
+    // an `=` that is not `<=`, `>=` or `!=`; no other subscript by the alias.
+    let subscript = format!("[{alias}.n]");
+    let bytes = lower.as_bytes();
+    let mut constraint: Option<&str> = None;
+    let mut uses: Vec<(usize, usize, &str)> = Vec::new();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find(&subscript) {
+        let at = from + at;
+        let column = ["conkey", "confkey"].into_iter().find(|c| lower[..at].ends_with(&format!(".{c}")))?;
+        let dot = at - column.len() - 1;
+        let owner_len = lower[..dot].bytes().rev().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+        if owner_len == 0 {
+            return None;
+        }
+        let owner = &lower[dot - owner_len..dot];
+        if constraint.is_some_and(|c| c != owner) {
+            return None;
+        }
+        constraint = Some(owner);
+        let begin = dot - owner_len;
+        let end = at + subscript.len();
+        let before = lower[..begin].trim_end();
+        let after = lower[end..].trim_start();
+        let eq_before = before.ends_with('=') && !before[..before.len() - 1].ends_with(['<', '>', '!']);
+        let eq_after = after.starts_with('=');
+        if !(eq_before || eq_after) {
+            return None;
+        }
+        uses.push((begin, end, column));
+        from = end;
+    }
+    let constraint = constraint?;
+    // The owner is `pg_constraint`, under that alias.
+    let declared = [format!("pg_constraint {constraint}"), format!("pg_constraint as {constraint}")];
+    if !declared.iter().any(|d| {
+        lower.match_indices(d.as_str()).any(|(i, _)| {
+            lower[i + d.len()..].bytes().next().is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+        })
+    }) {
+        return None;
+    }
+    // One top-level WHERE, with no top-level OR in what follows it.
+    let mut depth = 0i32;
+    let mut where_at = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len());
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ if depth == 0 => {
+                let word = |w: &str| {
+                    lower[i..].starts_with(w)
+                        && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+                        && bytes.get(i + w.len()).is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                };
+                if word("where") {
+                    if where_at.is_some() {
+                        return None;
+                    }
+                    where_at = Some(i);
+                } else if where_at.is_some() && word("or") {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let where_at = where_at?;
+    if where_at < call_end {
+        return None;
+    }
+
+    // Applied from the back, so earlier offsets hold.
+    let mut edits: Vec<(usize, usize, String)> = uses
+        .iter()
+        .map(|(begin, end, column)| (*begin, *end, format!("{alias}.{column}")))
+        .collect();
+    edits.push((
+        where_at,
+        where_at + "where".len(),
+        format!("WHERE {alias}.conoid = {constraint}.oid AND {alias}.n <= {bound} AND"),
+    ));
+    edits.push((start, call_end, format!("pg_rdb_constraint_keys {alias}")));
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+    let mut out = sql.to_string();
+    for (begin, end, text) in edits {
+        out.replace_range(begin..end, &text);
+    }
+    Some(out)
 }
 
 /// The `regclass` and `regtype` casts of a catalogue statement, as this
@@ -1352,6 +1511,7 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
         DbType::LSEG => info("lseg", "lseg"),
         DbType::BOX => info("box", "box"),
         DbType::PATH => info("path", "path"),
+        DbType::VECTOR => info("USER-DEFINED", "vector"),
         DbType::POLYGON => info("polygon", "polygon"),
         DbType::CIRCLE => info("circle", "circle"),
         DbType::INT4RANGE => info("int4range", "int4range"),
@@ -1910,7 +2070,7 @@ async fn build(
                  restart_lsn BIGINT, confirmed_flush_lsn BIGINT)",
                 temp
             ),
-            Vec::new(),
+            slot_rows(&temp, database),
         ),
         // One row per uniqueness constraint. This engine maintains its own
         // access paths and has no user-visible indexes, so the only entries are
@@ -2015,6 +2175,33 @@ async fn build(
                     ));
                 }
                 for g in indexes.gin().iter() {
+                    if let Some(source) = g.text.as_ref().filter(|s| s.ann) {
+                        defs.push((
+                            g.decl.name.clone(),
+                            format!(
+                                "CREATE INDEX {} ON {}.{} USING hnsw ({} {})",
+                                pg_ident(&g.decl.name),
+                                SCHEMA,
+                                pg_ident(name),
+                                source.columns.first().and_then(|wo| column_name(*wo)).unwrap_or_default(),
+                                g.metric().map_or("vector_l2_ops", |m| m.opclass())
+                            ),
+                        ));
+                        continue;
+                    }
+                    if let Some(source) = g.text.as_ref().filter(|s| s.trigram) {
+                        defs.push((
+                            g.decl.name.clone(),
+                            format!(
+                                "CREATE INDEX {} ON {}.{} USING gin ({} gin_trgm_ops)",
+                                pg_ident(&g.decl.name),
+                                SCHEMA,
+                                pg_ident(name),
+                                source.columns.first().and_then(|wo| column_name(*wo)).unwrap_or_default()
+                            ),
+                        ));
+                        continue;
+                    }
                     if let Some(source) = &g.text {
                         // As PostgreSQL prints an expression index: the
                         // configuration cast to regconfig, each column
@@ -2715,5 +2902,60 @@ mod qualified_only_tests {
     fn the_keyword_survives_the_rewrite() {
         let sql = "SHOW COLUMNS FROM \"rdb_roles\"";
         assert_eq!(replace_relation(sql, "columns", "__cat_columns_1"), sql);
+    }
+
+    #[test]
+    fn constraint_key_positions_become_columns() {
+        let sql = "SELECT pos.n AS KEY_SEQ FROM pg_catalog.pg_attribute pka, pg_catalog.pg_constraint con, \
+                   pg_catalog.generate_series(1, 32) pos(n) WHERE pka.attnum = con.confkey[pos.n] \
+                   AND con.conkey[pos.n] = 2 AND (con.contype = 'f' OR con.contype = 'F') ORDER BY pos.n";
+        assert_eq!(
+            super::constraint_key_positions(sql).as_deref(),
+            Some(
+                "SELECT pos.n AS KEY_SEQ FROM pg_catalog.pg_attribute pka, pg_catalog.pg_constraint con, \
+                 pg_rdb_constraint_keys pos WHERE pos.conoid = con.oid AND pos.n <= 32 AND pka.attnum = pos.confkey \
+                 AND pos.conkey = 2 AND (con.contype = 'f' OR con.contype = 'F') ORDER BY pos.n"
+            )
+        );
+        // Left as written: a subscript outside an equality, a top-level OR,
+        // a subscript of something that is not the constraint.
+        for sql in [
+            "SELECT con.conkey[pos.n] FROM pg_constraint con, generate_series(1, 32) pos(n) WHERE con.conkey[pos.n] > 0",
+            "SELECT 1 FROM pg_constraint con, generate_series(1, 32) pos(n) WHERE a = con.conkey[pos.n] OR b = 1",
+            "SELECT 1 FROM pg_index i, generate_series(1, 32) pos(n) WHERE a = i.indkey[pos.n]",
+            "SELECT 1 FROM pg_constraint con, generate_series(0, 32) pos(n) WHERE a = con.conkey[pos.n]",
+        ] {
+            assert_eq!(super::constraint_key_positions(sql), None, "{sql}");
+        }
+    }
+}
+
+/// `pg_replication_slots`: this database's logical slots. The positions are
+/// numbers here, not `pg_lsn` text.
+fn slot_rows(temp: &str, database: &Arc<Database>) -> Vec<String> {
+    #[cfg(feature = "logical_replication")]
+    {
+        crate::core::cdc::slots()
+            .into_iter()
+            .filter(|s| s.database == database.name)
+            .map(|s| {
+                format!(
+                    "INSERT INTO {temp} (slot_name, plugin, slot_type, datoid, database, temporary, active, \
+                     restart_lsn, confirmed_flush_lsn) VALUES ('{}', '{}', 'logical', {}, '{}', FALSE, {}, {}, {})",
+                    escape(&s.name),
+                    escape(&s.plugin),
+                    oid_of(&s.database),
+                    escape(&s.database),
+                    if s.active { "TRUE" } else { "FALSE" },
+                    s.confirmed,
+                    s.confirmed
+                )
+            })
+            .collect()
+    }
+    #[cfg(not(feature = "logical_replication"))]
+    {
+        let _ = (temp, database);
+        Vec::new()
     }
 }

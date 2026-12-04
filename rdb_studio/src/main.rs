@@ -19,8 +19,9 @@ fn main() -> iced::Result {
     // rustls picks a provider from its features, but only when exactly one is
     // enabled. Installing it explicitly means a later dependency turning on a
     // second backend produces a clear failure here rather than a panic inside
-    // the first TLS handshake.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // the first TLS handshake. AWS-LC with the tree's key exchange policy:
+    // hybrid ML-KEM-768 first (RDB_TLS_KEY_EXCHANGE).
+    rastcp::tls::install_default_provider();
 
     let opening = std::env::args().nth(1);
 

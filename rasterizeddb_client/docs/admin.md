@@ -50,13 +50,17 @@ can carry (both quote kinds, a newline) is refused here, without echoing it.
 ## Indexes and partitions
 
 ```rust,no_run
-use rasterizeddb_client::admin::{Index, IndexMethod};
+use rasterizeddb_client::admin::{Index, IndexMethod, SearchIndex, VectorOps};
 
 # async fn demo(client: &rasterizeddb_client::Client) -> rasterizeddb_client::Result<()> {
 let admin = client.admin();
 admin.create_index(&Index::on("users", &["email"]).unique().if_not_exists()).await?;
 admin.create_index(&Index::on("users", &["team"]).using(IndexMethod::Hash).if_not_exists()).await?;
 admin.create_index(&Index::on("docs", &["body"]).using(IndexMethod::GinPathOps)).await?;
+// LIKE / ILIKE '%text%' over a text column:
+admin.create_index(&Index::on("users", &["name"]).search(SearchIndex::Trigram)).await?;
+// ORDER BY embedding <=> $1 LIMIT k over a vector column:
+admin.create_index(&Index::on("items", &["embedding"]).search(SearchIndex::Hnsw(VectorOps::Cosine))).await?;
 admin.index_checkpoint("users").await?; // seal the indexes so a restart loads them
 
 admin.partition_by_hash("events", &["tenant_id"], Some(64)).await?;
@@ -65,6 +69,18 @@ for p in admin.partitions("events").await? {
 }
 # Ok(()) }
 ```
+
+A vector index is built for one distance and serves only that distance's
+operator ([`VectorOps::operator`](crate::admin::VectorOps::operator)): an
+index built with `VectorOps::Cosine` answers `<=>`, and a query ordered by
+`<->` over the same column is answered exactly, by a scan. `CREATE INDEX`
+returns while the graph is built; until then queries are answered exactly.
+
+A table partitioned by range or list is declared, not converted:
+`CREATE TABLE … PARTITION BY RANGE (…)` and `CREATE TABLE … PARTITION OF …
+FOR VALUES …`, through [`Client::run`](crate::Client::run) (the server's
+`docs/declarative-partitioning.md`). `partition_by_hash` converts an
+existing table.
 
 ## Looking around
 
@@ -102,3 +118,55 @@ let report = admin.restore(&RestoreTarget::Latest, "/srv/restore-test").await?;
 let peers = admin.replication_peers().await?;
 # let _ = (bytes, report, peers); Ok(()) }
 ```
+
+## Verifying the data
+
+```rust,no_run
+use rasterizeddb_client::admin::RestoreTarget;
+
+# async fn demo(client: &rasterizeddb_client::Client) -> rasterizeddb_client::Result<()> {
+let admin = client.admin();
+// Every value of every table read back; indexes and row checksums checked.
+for t in admin.verify_database().await? {
+    if !t.is_ok() {
+        eprintln!("{}: {}", t.table, t.result);
+    }
+}
+let users = admin.verify_table("users").await?;
+
+// Restore the newest backup into a scratch directory, verify it, remove it.
+// Fails when the restore or any table did.
+let restored = admin.verify_backup(&RestoreTarget::Latest, None).await?;
+# let _ = (users, restored); Ok(()) }
+```
+
+All three need a superuser. `verify_database` succeeds when a table fails:
+check [`VerifyReport::is_ok`](crate::admin::VerifyReport::is_ok) on each.
+Row checksums exist for tables created while the server ran with
+`--data-checksums on`.
+
+## Change data capture
+
+A database's committed row changes, for a search index, a cache or a
+warehouse to follow (feature `logical_replication`, superuser):
+
+```rust,no_run
+# async fn demo(client: &rasterizeddb_client::Client) -> rasterizeddb_client::Result<()> {
+let admin = client.admin();
+admin.create_publication("orders_pub", &["orders"]).await?;
+admin.create_logical_slot("search_index").await?;
+// … later, and in a loop:
+for change in admin.slot_changes("search_index", true, Some(1_000)).await? {
+    // "BEGIN 42", "table public.orders: INSERT: id[bigint]:7 …", "COMMIT 42"
+    println!("{} {}", change.lsn, change.data);
+}
+admin.drop_logical_slot("search_index").await?;
+# Ok(()) }
+```
+
+A slot lives in the server's memory: it and its backlog are gone when the
+server restarts (create it again and copy the tables afresh), and one that
+falls more than `--replication-slot-memory-mb` behind is invalidated. A
+consumer that speaks PostgreSQL's streaming protocol (`pgoutput`, Debezium)
+connects to the PostgreSQL listener instead; see the server's
+`docs/logical-replication.md`.

@@ -1026,6 +1026,7 @@ pub const INDEX_STORE_SUFFIXES: [&str; 4] = [".ixm", ".ixm.tmp", ".ixs", ".ixs.t
 /// the name, unless the same table comes back to it, which is why it is
 /// removed here.
 pub fn remove_files(dir: &Path, stem: &str) {
+    crate::core::index::paged::remove_graph_files(dir, stem);
     for suffix in INDEX_STORE_SUFFIXES {
         let path = dir.join(format!("{stem}{suffix}"));
         if !path.exists() {

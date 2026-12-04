@@ -10,6 +10,8 @@ description = "The release build's training run: drives a server binary through 
 rasterizeddb_client = { path = "../rasterizeddb_client", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "process"] }
 tokio-postgres = "0.7.18"
+# The CA and certificates of the one-shard cluster a gateway run builds.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

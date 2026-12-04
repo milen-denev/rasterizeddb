@@ -63,6 +63,10 @@ pub enum Param<'a> {
     /// `= ANY($1)`: `Param::Array(ArrayRef::new(&[1i64, 2]))`, or any
     /// `Vec<T>` or `&[T]` through [`ToSql`].
     Array(ArrayRef<'a>),
+    /// A `vector` (pgvector's type), written `'[1.0,2.5]'::vector`. At least
+    /// one element, none of them NaN or infinite, at most
+    /// [`Vector::MAX_DIMS`](crate::Vector::MAX_DIMS).
+    Vector(&'a [f32]),
 }
 
 /// A borrowed slice of [`ToSql`] values, whatever their type, for
@@ -140,6 +144,7 @@ impl fmt::Debug for Param<'_> {
             Param::Time(v) => f.debug_tuple("Time").field(v).finish(),
             Param::Interval(v) => f.debug_tuple("Interval").field(v).finish(),
             Param::Json(v) => f.debug_tuple("Json").field(v).finish(),
+            Param::Vector(v) => f.debug_tuple("Vector").field(v).finish(),
             Param::Array(a) => {
                 let mut list = f.debug_list();
                 for i in 0..a.len() {
@@ -523,7 +528,42 @@ pub fn push_param(out: &mut String, param: &Param<'_>) -> Result<()> {
             push_array_body(&mut literal, &a)?;
             push_text(out, &literal)?;
         }
+        Param::Vector(v) => {
+            out.push('\'');
+            push_vector_text(out, v)?;
+            out.push_str("'::vector");
+        }
     }
+    Ok(())
+}
+
+/// A vector as pgvector's text, `[1.0,2.5]`: each element in the shortest
+/// form that reads back as the same `f32`. Refuses what the server would.
+pub(crate) fn push_vector_text(out: &mut String, v: &[f32]) -> Result<()> {
+    if v.is_empty() {
+        return Err(Error::Param("a vector needs at least one element".into()));
+    }
+    if v.len() > crate::types::Vector::MAX_DIMS {
+        return Err(Error::Param(format!(
+            "a vector has at most {} elements, not {}",
+            crate::types::Vector::MAX_DIMS,
+            v.len()
+        )));
+    }
+    out.reserve(v.len() * 8 + 2);
+    out.push('[');
+    for (i, x) in v.iter().enumerate() {
+        if !x.is_finite() {
+            return Err(Error::Param(format!(
+                "element {i} of a vector is {x}: a vector holds finite numbers only"
+            )));
+        }
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{x:?}");
+    }
+    out.push(']');
     Ok(())
 }
 
@@ -583,6 +623,7 @@ pub(crate) fn push_array_body(out: &mut String, array: &ArrayRef<'_>) -> Result<
                     }
                     Param::Time(t) => text = t.to_string(),
                     Param::Interval(iv) => text = iv.to_string(),
+                    Param::Vector(v) => push_vector_text(&mut text, v)?,
                     _ => unreachable!("every other variant is handled above"),
                 }
                 out.push('"');
@@ -993,6 +1034,22 @@ mod tests {
 
     fn r(sql: &str, params: &[Param<'_>]) -> String {
         render(sql, params).unwrap()
+    }
+
+    #[test]
+    fn a_vector_is_a_cast_literal_and_refuses_what_the_server_would() {
+        let v = [1.0f32, 2.5, -3.0];
+        assert_eq!(r("SELECT $1", &[Param::Vector(&v)]), "SELECT '[1.0,2.5,-3.0]'::vector");
+        // The shortest text that reads back as the same f32.
+        assert_eq!(r("SELECT $1", &[Param::Vector(&[0.1f32])]), "SELECT '[0.1]'::vector");
+        assert!(render("SELECT $1", &[Param::Vector(&[])]).is_err());
+        assert!(render("SELECT $1", &[Param::Vector(&[1.0, f32::NAN])]).is_err());
+        assert!(render("SELECT $1", &[Param::Vector(&[f32::INFINITY])]).is_err());
+        let too_many = vec![0.0f32; crate::Vector::MAX_DIMS + 1];
+        assert!(render("SELECT $1", &[Param::Vector(&too_many)]).is_err());
+        // Through ToSql, and as an array's element.
+        let vector = crate::Vector::from(vec![1.0, 2.0]);
+        assert_eq!(render_dyn("SELECT $1", &[&vector]).unwrap(), "SELECT '[1.0,2.0]'::vector");
     }
 
     #[test]

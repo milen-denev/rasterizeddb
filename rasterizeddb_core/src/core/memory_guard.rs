@@ -15,6 +15,16 @@
 //! Before judging again it asks the allocator to hand freed pages back, so
 //! the memory an ended statement let go of counts as gone.
 //!
+//! Two things keep it ahead of a statement that grows fast. Freed memory is
+//! handed back to the system whenever the resident size passes half the
+//! limit (at most every TRIM_EVERY), since glibc otherwise keeps up to its
+//! trim threshold (a gigabyte here, see `tune_allocator`) of freed pages,
+//! which on a small machine is most of the room the next statement has. And
+//! when the size is still climbing by ESCALATE_GROWTH after a statement was
+//! ended, the rest are ended at the next look rather than after GRACE: on a
+//! 2 GB machine three wide statements went from the limit to the kernel's
+//! killer in under a second.
+//!
 //! Off unless set; one thread reading `/proc/self/statm` (the working set on
 //! Windows) ten times a second when on. On Linux and Windows only:
 //! elsewhere the flag is accepted, a warning says the guard does not run,
@@ -38,6 +48,15 @@ const SAMPLE: Duration = Duration::from_millis(100);
 const GRACE: Duration = Duration::from_secs(1);
 /// How long the guard waits when it found nothing to end.
 const IDLE_BACKOFF: Duration = Duration::from_secs(9);
+/// How often, at most, freed memory is handed back while the resident size is
+/// over half the limit; once a hand-back frees little, TRIM_IDLE instead.
+const TRIM_EVERY: Duration = Duration::from_secs(2);
+const TRIM_IDLE: Duration = Duration::from_secs(30);
+/// What a hand-back must free to be worth repeating at TRIM_EVERY.
+const TRIM_WORTH: u64 = 32 << 20;
+/// Growth since a statement was ended, as a share of the limit, past which
+/// the rest are ended at once instead of after GRACE.
+const ESCALATE_GROWTH: u64 = 20;
 
 /// Starts the guard at `limit` bytes; 0 does nothing.
 pub fn start(limit: u64) {
@@ -55,9 +74,20 @@ pub fn start(limit: u64) {
         // When the guard last ended a statement, and whether it then ended
         // the rest.
         let mut acted: Option<(Instant, bool)> = None;
+        // The resident size when the guard last ended statements.
+        let mut acted_at_rss = 0u64;
+        // When freed memory may next be handed back.
+        let mut trim_after = Instant::now();
         loop {
             std::thread::sleep(SAMPLE);
-            let Some(rss) = resident_bytes() else { continue };
+            let Some(mut rss) = resident_bytes() else { continue };
+            if rss > limit / 2 && Instant::now() >= trim_after {
+                crate::release_freed_memory();
+                let after = resident_bytes().unwrap_or(rss);
+                let freed = rss.saturating_sub(after);
+                trim_after = Instant::now() + if freed >= TRIM_WORTH { TRIM_EVERY } else { TRIM_IDLE };
+                rss = after;
+            }
             RSS.store(rss, Ordering::Relaxed);
             if rss <= limit {
                 if acted.take().is_some() {
@@ -68,6 +98,9 @@ pub fn start(limit: u64) {
             let now = Instant::now();
             let everyone = match acted {
                 None => false,
+                // Still climbing well past where a statement was ended: the
+                // ended one has not stopped, or others grow with it.
+                Some((_, false)) if rss >= acted_at_rss.saturating_add(limit / ESCALATE_GROWTH) => true,
                 Some((at, _)) if now.duration_since(at) < GRACE => continue,
                 Some(_) => {
                     // What the ended statements freed, handed back before
@@ -85,6 +118,7 @@ pub fn start(limit: u64) {
                 }
             };
             let ended = end_statements(everyone);
+            acted_at_rss = rss;
             if ended > 0 {
                 CANCELS.fetch_add(ended as u64, Ordering::Relaxed);
                 log::error!(

@@ -970,6 +970,13 @@ pub struct LocalStorageProvider {
     _locked: AtomicBool,
     // true when there is data in temp_file waiting to be flushed
     temp_has_data: AtomicBool,
+    /// The main file's directory entry is known durable: this handle created
+    /// the file and synced its directory, or a landing synced it since. A
+    /// landing (`land_staged_durably`) then skips its own directory sync,
+    /// which repeated the creation's for every file a copy made (an ALTER's
+    /// backup, a rename). A file found already there counts as unknown, and
+    /// its first landing syncs the directory.
+    entry_synced: AtomicBool,
     // used to temporarily block appends during flush
     append_blocked: AtomicBool,
     /// Shared across clones so all handles to a file commit as one group.
@@ -1023,6 +1030,7 @@ impl Clone for LocalStorageProvider {
             hash: CRC.checksum(format!("{}+++{}", self.location, self.table_name).as_bytes()),
             _locked: AtomicBool::new(false).into(),
             temp_has_data: AtomicBool::new(self.temp_has_data.load(Ordering::Relaxed)).into(),
+            entry_synced: AtomicBool::new(self.entry_synced.load(Ordering::Acquire)),
             append_blocked: AtomicBool::new(false).into(),
             commit: self.commit.clone(),
         }
@@ -1287,9 +1295,12 @@ impl LocalStorageProvider {
             if created_temp {
                 _ = std::fs::File::create(&temp_file_str).unwrap();
             }
+            let mut entry_synced = false;
             if created_main || created_temp {
                 // Both entries are in one directory: one flush covers them.
-                crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&temp_file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str)));
+                let synced = crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str));
+                entry_synced = created_main && synced.is_ok();
+                crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&temp_file_str), synced);
             }
 
             let temp_file = std::fs::File::options()
@@ -1365,6 +1376,7 @@ impl LocalStorageProvider {
                 _locked: AtomicBool::new(false).into(),
                 temp_file_len: AtomicU64::new(temp_len).into(),
                 temp_has_data: AtomicBool::new(false).into(),
+                entry_synced: AtomicBool::new(entry_synced),
                 append_blocked: AtomicBool::new(false).into(),
                 commit: Default::default(),
             };
@@ -1502,6 +1514,7 @@ impl LocalStorageProvider {
                 _locked: AtomicBool::new(false).into(),
                 temp_file_len: AtomicU64::new(temp_len).into(),
                 temp_has_data: AtomicBool::new(false).into(),
+                entry_synced: AtomicBool::new(false),
                 append_blocked: AtomicBool::new(false).into(),
                 commit: Default::default(),
             };
@@ -1588,8 +1601,12 @@ impl LocalStorageProvider {
             self.flush_temp_to_main().await?;
         }
         // The flush synced the file's data; the entry naming a newly created
-        // file is only durable once its directory is.
-        crate::core::wal::sync_parent_dir(std::path::Path::new(&self.file_str))?;
+        // file is only durable once its directory is. Once is enough: a
+        // handle that created the file synced it then (`entry_synced`).
+        if !self.entry_synced.load(Ordering::Acquire) {
+            crate::core::wal::sync_parent_dir(std::path::Path::new(&self.file_str))?;
+            self.entry_synced.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -2811,6 +2828,7 @@ impl StorageIO for LocalStorageProvider {
             hash: CRC.checksum(format!("{}+++{}", final_location, "temp.db").as_bytes()),
             _locked: AtomicBool::new(false).into(),
             temp_has_data: AtomicBool::new(false).into(),
+            entry_synced: AtomicBool::new(false),
             append_blocked: AtomicBool::new(false).into(),
             commit: Default::default(),
         };
@@ -2944,6 +2962,8 @@ impl StorageIO for LocalStorageProvider {
         if created_main || created_temp {
             crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str))?;
         }
+        // Returned above when the sync failed.
+        let entry_synced = created_main;
 
         let temp_file = std::fs::File::options()
             .create(true)
@@ -2986,6 +3006,7 @@ impl StorageIO for LocalStorageProvider {
             hash: CRC.checksum(format!("{}+++{}", final_location, name).as_bytes()),
             _locked: AtomicBool::new(false).into(),
             temp_has_data: AtomicBool::new(false).into(),
+            entry_synced: AtomicBool::new(entry_synced),
             append_blocked: AtomicBool::new(false).into(),
             commit: Default::default(),
         };

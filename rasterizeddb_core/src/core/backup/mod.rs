@@ -205,6 +205,21 @@ fn excluded_file(name: &str) -> bool {
         || crate::core::index_store::file_gate::INDEX_STORE_SUFFIXES
             .iter()
             .any(|s| name.ends_with(s))
+        // A vector index's saved graph: a cache an open confirms row by
+        // row, and builds without.
+        || name.ends_with(crate::core::index::paged::GRAPH_SUFFIX)
+        || name.ends_with(crate::core::index::paged::GRAPH_TMP_SUFFIX)
+}
+
+/// A directory under a paged index's `<stem>.idxr/` that a snapshot leaves
+/// out: every one but `sealed/`. Each is one process's working runs, merged
+/// and deleted as it writes, and the index's next open deletes it unread
+/// (`PagedStore::open`); `sealed/` is what a snapshot names. A merge that
+/// removed a run while the copy reached it failed the snapshot ("…idxr/
+/// p1e8aa…-858-idx_notification_user_id/0.run was listed for the snapshot
+/// and is gone", a shard in low-memory mode, 2026-12-04).
+fn paged_working_dir(prefix: &str, name: &str) -> bool {
+    prefix.ends_with(".idxr/") && name != crate::core::index::paged::SEALED_DIR
 }
 
 /// A staging copy: every `.partial` file here is written, synced and renamed
@@ -232,6 +247,50 @@ fn staging_copy(name: &str) -> bool {
 /// the log carries.
 fn intent_file(name: &str) -> bool {
     name.starts_with("__") && name.ends_with(".intent")
+}
+
+/// A paged index's sealed run (`<stem>.idxr/sealed/<name>.<n>.run`). A
+/// seal keeps an index's newest two and removes older ones, so one listed
+/// for a snapshot can be gone when the copy reaches it ("…/screen_invites.
+/// idxr/sealed/screen_invites_expiry.36.run was listed for the snapshot and
+/// is gone", 2026-12-04). Left out, nothing is lost: an index adopts a
+/// sealed run only after checking its length and checksum, and rebuilds
+/// from the rows when it is missing (`PagedStore::adopt`).
+fn paged_sealed_run(path: &Path) -> bool {
+    let named = |p: Option<&Path>| p.and_then(|p| p.file_name()).and_then(|n| n.to_str()).map(str::to_owned);
+    path.extension().is_some_and(|e| e == "run")
+        && named(path.parent()).as_deref() == Some(crate::core::index::paged::SEALED_DIR)
+        && named(path.parent().and_then(Path::parent)).is_some_and(|n| n.ends_with(".idxr"))
+}
+
+/// A message-broker partition's segment file, `broker/t<n>/p<n>/<base, 20
+/// digits>.seg` or `.idx` under a database directory (`core::broker::segment`).
+/// The broker writes them outside the log and removes them on its own: a
+/// partition's first open since a restart deletes its newest `.idx` to
+/// rebuild it, and retention or a topic's removal deletes whole old
+/// segments. One gone while the snapshot copies it is left out: an index is
+/// a hint rebuilt at open, and a segment gone is what the restore would have
+/// after retention. A restart's lazy broker open racing the snapshot taken
+/// at start failed the snapshot ("…/broker/t12/p0/000….idx was listed for
+/// the snapshot and is gone"). The broker's metadata logs (`flog`, `<stem>.
+/// <generation>.log`) are not covered: a compaction that removed the old
+/// generation after the listing could leave the snapshot with neither, and
+/// failing it, to be retried, is the safe answer there.
+fn broker_segment_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".seg").or_else(|| name.strip_suffix(".idx")) else {
+        return false;
+    };
+    if stem.len() != 20 || !stem.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut up = path.ancestors().skip(1).filter_map(|a| a.file_name().and_then(|n| n.to_str()));
+    let numbered = |n: Option<&str>, prefix: char| {
+        n.and_then(|n| n.strip_prefix(prefix)).is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    };
+    numbered(up.next(), 'p') && numbered(up.next(), 't') && up.next() == Some("broker")
 }
 
 /// How long after a `Replaced` fence the snapshot it calls for starts.
@@ -1892,6 +1951,9 @@ impl BackupService {
                     if prefix.is_empty() && name.starts_with(SWITCH_DIR_PREFIX) {
                         continue;
                     }
+                    if paged_working_dir(prefix, &name) {
+                        continue;
+                    }
                     // A customer-controlled database whose key is not held
                     // cannot be read, and is not sealed: left out, and said.
                     #[cfg(feature = "tde")]
@@ -2137,7 +2199,6 @@ impl BackupService {
         let dropped = dropped.clone();
 
         let producer = tokio::task::spawn_blocking(move || -> io::Result<Option<String>> {
-            use sha2::Digest;
             // Opened before anything reaches the sink: a file left out sends
             // no part, and the upload below then writes no object.
             let file = match std::fs::File::open(&path) {
@@ -2151,7 +2212,7 @@ impl BackupService {
             let mut encoder = new_encoder(sink, level, threads, long_range)?;
             encoder.set_pledged_src_size(Some(len))?;
             let mut file = std::io::BufReader::with_capacity(256 * 1024, file);
-            let mut digest = sha2::Sha256::new();
+            let mut digest = crate::core::fips::Sha256::new();
             let mut chunk = vec![0u8; 1024 * 1024];
             let mut remaining = len;
             while remaining > 0 {
@@ -3293,8 +3354,25 @@ impl BackupService {
             let service = self.clone();
             let interval = Duration::from_secs(service.config.verify_interval_secs);
             tokio::spawn(async move {
+                // The last outcome survives a restart in `/metrics`, and the
+                // first check is measured from the last one (`first_delay`).
+                // Sleeping a whole interval from every start, a shard
+                // restarted more often than the interval never ran a check,
+                // and reported "never verified" as a failed one.
+                {
+                    let manifest = service.manifest.lock().await;
+                    if manifest.last_verify_at > 0 {
+                        VERIFY_LAST_AT.store(manifest.last_verify_at, Ordering::Relaxed);
+                        VERIFY_LAST_OK.store(manifest.last_verify_ok, Ordering::Relaxed);
+                    }
+                }
+                let mut delay = match service.last_verify_at().await {
+                    Some(last) => first_delay(interval, last),
+                    None => interval,
+                };
                 loop {
-                    tokio::time::sleep(interval).await;
+                    tokio::time::sleep(delay).await;
+                    delay = interval;
                     if service.shutting_down.load(Ordering::Acquire) {
                         return;
                     }
@@ -3603,6 +3681,22 @@ impl DroppedDuringCopy {
             );
             return Ok(());
         }
+        if paged_sealed_run(path) {
+            info!(
+                "{} was replaced by its index's next seal while the snapshot copied it; left \
+                 out, as an index rebuilds from its rows when its sealed run is missing",
+                path.display()
+            );
+            return Ok(());
+        }
+        if broker_segment_file(path) {
+            info!(
+                "{} was removed by the broker while the snapshot copied it; left out, as an \
+                 index is rebuilt at open and an old segment is what retention removes",
+                path.display()
+            );
+            return Ok(());
+        }
         Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
@@ -3779,7 +3873,30 @@ impl BackupService {
             Ok(_) => VERIFY_PASSED.fetch_add(1, Ordering::Relaxed),
             Err(_) => VERIFY_FAILED.fetch_add(1, Ordering::Relaxed),
         };
+        // Recorded for the schedule and for `/metrics` after a restart (see
+        // `Manifest::last_verify_at`). Best-effort, as a rollover's stamp is:
+        // the check itself is done, and a stamp that did not land costs one
+        // check sooner than asked for.
+        {
+            let mut manifest = self.manifest.lock().await;
+            manifest.last_verify_at = now;
+            manifest.last_verify_ok = outcome.is_ok();
+        }
+        if let Err(e) = self.publish_manifest().await {
+            warn!("Backup verification finished but its outcome could not be recorded: {e}");
+        }
         outcome
+    }
+
+    /// When the scheduled check last ran, as the manifest records it: the
+    /// last `VERIFY BACKUP`, or for a catalogue that has none, the newest
+    /// snapshot (a check before any would only fail), or `None`.
+    async fn last_verify_at(&self) -> Option<u64> {
+        let manifest = self.manifest.lock().await;
+        match manifest.last_verify_at {
+            0 => manifest.snapshots_newest_first().first().map(|s| s.finished_at),
+            recorded => Some(recorded),
+        }
     }
 
     async fn verify_inner(
@@ -3864,9 +3981,8 @@ pub async fn restore_from(
 /// A zstd encoder configured for this backup.
 /// Hex SHA-256 of the first `len` bytes of `path`.
 pub(crate) fn hash_prefix(path: &Path, len: u64) -> io::Result<String> {
-    use sha2::Digest;
     let mut file = std::io::BufReader::with_capacity(256 * 1024, std::fs::File::open(path)?);
-    let mut digest = sha2::Sha256::new();
+    let mut digest = crate::core::fips::Sha256::new();
     let mut chunk = vec![0u8; 1024 * 1024];
     let mut remaining = len;
     while remaining > 0 {
@@ -4183,9 +4299,57 @@ mod bundle_tests {
 mod tests {
     use super::*;
 
+    /// A broker partition's `.idx` or `.seg` removed while the snapshot
+    /// copied it is left out (a partition's first open after a restart
+    /// deletes its newest `.idx`, which failed a production snapshot); the
+    /// broker's metadata logs, table files and look-alikes outside a
+    /// `broker/t<n>/p<n>` directory still fail it, as does any error other
+    /// than a missing file.
+    /// Mutation: `leave_out` without the broker branch (the first two fail).
+    #[test]
+    fn a_broker_segment_file_removed_during_the_copy_is_left_out() {
+        let copy = DroppedDuringCopy::new(&[], &HashMap::new());
+        let gone = || io::Error::from(io::ErrorKind::NotFound);
+        let partition = Path::new("/data/db1/broker/t12/p0");
+        assert!(copy.leave_out(&partition.join("00000000000000000000.idx"), gone()).is_ok());
+        assert!(copy.leave_out(&partition.join("00000000000000004096.seg"), gone()).is_ok());
+        for path in [
+            "/data/db1/broker/meta.3.log",
+            "/data/db1/broker/t12/p0/sub-x.1.log",
+            "/data/db1/t12/p0/00000000000000000000.idx",
+            "/data/db1/broker/t12/00000000000000000000.idx",
+            "/data/db1/broker/t12/p0/0000000000000000000.idx",
+            "/data/db1/users.db",
+        ] {
+            assert!(copy.leave_out(Path::new(path), gone()).is_err(), "{path} was excused");
+        }
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(copy.leave_out(&partition.join("00000000000000000000.idx"), denied).is_err());
+    }
+
     /// Persistent indexes §10 (B14): no snapshot carries an index-store
     /// file, so a restore never pairs a copied `CLEAN` with rows changed
     /// after it; the WAL'd `rdb.ixe` and every table file are kept.
+    #[test]
+    fn only_a_paged_indexs_sealed_run_may_vanish_from_a_snapshot() {
+        let p = |s: &str| super::paged_sealed_run(Path::new(s));
+        assert!(p("/d/kopa_production/screen_invites.idxr/sealed/screen_invites_expiry.36.run"));
+        assert!(p("db/__pt_1c_000003f4.idxr/sealed/idx_a.1.run"));
+        assert!(!p("/d/db/t.idxr/sealed/ix.1.tmp"), "not a run");
+        assert!(!p("/d/db/t.idxr/p1e8-858-ix/0.run"), "a working run is left out by the walk");
+        assert!(!p("/d/db/sealed/ix.1.run"), "not under an index's .idxr");
+        assert!(!p("/d/db/t.db"));
+    }
+
+    #[test]
+    fn a_paged_indexs_working_runs_are_left_out_and_its_sealed_runs_kept() {
+        assert!(paged_working_dir("vynflow_production/__pt_1c03_000003f4.idxr/", "p1e8aa18ee07f833ce32e1-858-idx_notification_user_id"));
+        assert!(paged_working_dir("t.idxr/", "p1-1-pkey"));
+        assert!(!paged_working_dir("t.idxr/", "sealed"), "a snapshot names the sealed runs");
+        assert!(!paged_working_dir("db/", "p1-1-pkey"), "only under an .idxr directory");
+        assert!(!paged_working_dir("", "vynflow_production"));
+    }
+
     /// Mutation: `excluded_file` checks `EXCLUDED` only.
     #[test]
     fn index_store_files_are_left_out_of_snapshots() {

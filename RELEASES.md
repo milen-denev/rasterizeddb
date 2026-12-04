@@ -1,14 +1,74 @@
 # Releases
 
-## 1.2.0 (unreleased)
+## Unreleased
 
 ### Silent wrong answers fixed
 
+- A unique key could be written twice under concurrent load: if the transaction holding the key committed exactly while another statement checked for it, the check mistook its row for a crashed transaction's and let the second write through. Seen as two live rows on a partial unique index (`… WHERE deleted_at IS NULL`) after concurrent undeletes; any unique or primary key could be hit. In 1.2.0 and earlier.
+- An `UPDATE` with a correlated subquery in its `SET` and an `EXISTS` in its `WHERE`, and an `UPDATE` or `DELETE` whose `WHERE` held a counted correlated subquery beside an `EXISTS`, wrote nothing and answered `UPDATE 0` / `DELETE 0`.
+- `pg_constraint.conindid` of a foreign key did not name the parent's unique index, so pgjdbc's `getImportedKeys` returned no rows: Liquibase, Flyway and Hibernate saw no foreign keys. It now names the index, the primary key first.
+
+### Statements that failed, now answered
+
+- `coalesce(s, 'none') = $1`, `(dt::text) = $1` and `CASE … THEN 'a' … END = $1`, bound to a value that looks like a number, failed with "operator does not exist: text = integer".
+- `(doc->>'k')::numeric < 1.5 AND (a < 0) IS NULL` (a cast JSON path beside a truth test) failed with "operator does not exist: text < numeric".
+
+### Speed
+
+- A paginator's count over a sorted query — `SELECT COUNT(*) FROM (SELECT … FROM t WHERE … ORDER BY …) AS sub`, as SeaORM's `paginate().num_items()`, Laravel and Rails send it — counts the inner `FROM` and `WHERE` directly. It copied every matching row, whole, into a temporary table and sorted it to count it: 1.3–1.5 s and about 160 MB for 9,738 rows of text and JSON, against 1.7 ms now, and enough memory to have the kernel end a 1.9 GB server.
+- pgjdbc's foreign-key metadata (`getImportedKeys`, `getExportedKeys`, `getCrossReference`) joins on key columns instead of building cross products: about 350 ms per table and 2.8 s for exported keys before, and out of memory over a whole schema.
+- Result rows are sent in 16 KB frames instead of one write each (3–4% fewer instructions for a 1,000-row query).
+- The gateway release binaries are built with profile-guided optimisation, and the glibc Linux ones with BOLT, as the server already was: trained on the server's workload sent through the gateway to a one-shard cluster.
+
+### Fixed
+
+- **A shard that stops answering no longer locks its databases out at the gateway.** A statement held its turn under `database_max_in_flight` until its shard answered, and the gateway waited for ever, so a hung shard used up every turn and its databases refused everything, `select 1` included (53400), until something was restarted. A statement now waits at most `shard_statement_timeout_secs` (default 900, 0 for no limit): the gateway then cancels it on the shard, closes that session there, gives the turn back and answers `57014`.
+- **A snapshot no longer fails on a disk-resident index's merge.** With indexes on disk or hybrid (`--index-residency`, a cloud server's low-memory mode), a snapshot or `BACKUP ROLLOVER` copied each index's working runs, which the index merges and deletes as it writes, and failed when one went before the copy reached it ("…idxr/…/0.run was listed for the snapshot and is gone"). Snapshots leave the working runs out, as the index's next open deletes them unread, and keep its sealed runs; they are smaller too. A sealed run replaced by the index's next seal during the copy is left out too ("…idxr/sealed/…36.run was listed for the snapshot and is gone"): a restored index rebuilds from its rows when its sealed run is missing.
+- **The memory guard keeps a small server up.** It ended the longest-running statement, but memory still held by that statement's work, or freed but not handed back, stayed above the limit, and the kernel's out-of-memory killer ended the server a few seconds later (a 1.9 GB cloud shard, three times in a morning). It now ends every running statement at the next sample if memory keeps growing after an end, and hands freed memory back to the system while it is over half the limit. A subquery or CTE built into a relation is filled in 4 MB chunks, so it no longer holds every row as SQL text at once, and a cancel takes effect between chunks.
+- A `vector` column read over the native protocol (the Rust and .NET clients, the embedded engine) arrived as its stored bytes under the text tag, which no client could read. It is now sent as the text pgvector prints (`[1,2.5,-3]`), which clients of every version read as text.
+- A backup snapshot failed when a message broker segment file was removed while it was being copied (a broker reopening its partition after a restart); the snapshot now leaves the removed file out, as it does for a dropped table.
+- The scheduled restore check (`--s3-verify-hours`) waited a full interval after every start, so a server restarted more often than that never ran it. Its last run and outcome are now kept in the backup manifest, and the schedule continues from them after a restart.
+
+### New features
+
+- **Serializable snapshot isolation:** `SERIALIZABLE` tracks read/write dependencies among serializable transactions and fails one with 40001 rather than let a write skew commit (see Behaviour changes). Reads are tracked by table, and by key for a single-table `column = constant` lookup, so it reports more false conflicts than PostgreSQL. See `docs/mvcc.md`.
+- **Vector search** (feature `vector`): pgvector's `vector` / `vector(n)` as a column type of its own, stored packed; `<->`, `<=>`, `<#>`, `<+>` and their functions; exact k-nearest-neighbour search; and `CREATE INDEX … USING hnsw (col vector_…_ops)` (`ivfflat` builds the same graph), whose shape is saved beside the table and confirmed row by row at the next open (`--vector-index-cache`, on by default). See `docs/vector-search.md`.
+- **Trigram indexes:** `CREATE INDEX … USING gin (col gin_trgm_ops)` serves `LIKE` / `ILIKE '%text%'`.
+- **Range and list partitioning:** `PARTITION BY RANGE` / `LIST` with named partitions, `DEFAULT`, `ATTACH` / `DETACH PARTITION`. See `docs/declarative-partitioning.md`.
+- **Logical replication / change data capture** (feature `logical_replication`): publications, in-memory replication slots, a `pgoutput` / `test_decoding` walsender and `pg_logical_slot_get_changes` / `_peek_changes`; `--replication-slot-memory-mb` (default 256) bounds a slow consumer. Slots do not survive a restart. See `docs/logical-replication.md`.
+- **Deferred foreign keys:** `DEFERRABLE [INITIALLY DEFERRED]` keys and `SET CONSTRAINTS {ALL | names} {DEFERRED | IMMEDIATE}`; a deferred key is checked at `COMMIT`, which names the missing key.
+- **SQL Server front end:** a batch ends on an error as SQL Server 2022's does, error by error (a compile error runs none of the batch; 208 stops it; 245/241/8114/2714 also roll back the client's transaction; the rest fail only their statement), with info message 3621 after key, NULL and truncation errors and SQL Server's wording for 2627, 547, 515, 2628 and 2714. `SET CONFIG mssql.batch_transaction = off` turns the batch savepoint off. A `##` table created inside `sp_executesql` outlives the call. The differences that remain are listed in `docs/mysql-and-sql-server.md`.
+- `SET CONFIG query_stats.introspection = on` (off by default) records catalogue reads in `SHOW QUERIES` and `pg_stat_statements`, to diagnose what an application's installer asks.
+
+### Clients
+
+- **Rust client:** `Vector` (pgvector's `vector`) as a parameter, a result and a model field (`VECTOR` column); `Index::search(SearchIndex::Trigram | Hnsw(VectorOps) | IvfFlat(VectorOps))` for trigram and vector indexes (`IndexMethod` is unchanged; a model's `#[rdb(index)]` still takes B-tree, hash and GIN only); `Transaction::defer_constraints` / `immediate_constraints`; `Admin::verify_table`, `verify_database`, `verify_backup`; `Admin::create_publication`, `create_logical_slot`, `slot_changes` and their drops. `Isolation::Serializable` is documented as SSI.
+- **Embedded:** `Builder::data_checksums`, `serializable(Serializable::Ssi | Snapshot)`, `vector_index_cache`, `logical_slot_memory`, `write_min_free` and `memory_limit` (the last two start a monitor for the life of the process).
+- **.NET:** `RasterizedDbVector` (parameter and `GetFieldValue<RasterizedDbVector>`); `RasterizedDbIndexMethod.Trigram`, `Hnsw` and `IvfFlat` with `RasterizedDbVectorOps`; `RasterizedDbTransaction.DeferConstraints` / `ImmediateConstraints`; `Admin.VerifyTable/Database/Backup`, publications and logical slots, each with a synchronous twin. EF Core: a `RasterizedDbVector` property is a `vector` column, and `L2Distance`, `CosineDistance`, `MaxInnerProduct` and `L1Distance` translate to the server's distance functions, which an HNSW index serves.
+
+### Behaviour changes
+
+- **`SERIALIZABLE` can now fail with 40001 where 1.2.0 committed.** Releases up to 1.2.0 ran it as `REPEATABLE READ`. An application that asks for it must retry 40001, as on PostgreSQL. `--serializable snapshot` restores the old behaviour.
+- **A foreign key violation (23503) carries the key in `DETAIL`**, as PostgreSQL sends it ("Key (cols)=(vals) is not present in table \"p\"."), with the referencing table in the table field; the message head no longer holds it. Code that parsed the message for the key reads `DETAIL` instead.
+- **SQL Server front end:** an error now ends as much of a batch as SQL Server's does (above), where 1.2.0 failed only the statement and went on. `SET CONFIG mssql.batch_transaction = off` turns off the savepoint a writing batch runs in.
+- **Cloud shards run with a 90% memory guard by default** (`--memory-limit 90%` from `docker/cloud/scripts/shard.sh`; `MEMORY_LIMIT_PCT=0` turns it off). Past 90% of the machine's memory the longest-running statement fails with 53200, where before the kernel's out-of-memory killer ended the server and every database on it. The machine-sized values (threads, arenas, open partitions, query cache entries, index residency and cache, key/value memory and eviction) can each be set on their own in `shard.env`.
+
+## 1.2.0 (2026-12-02)
+
+### Silent wrong answers fixed
+
+- `FOR UPDATE SKIP LOCKED` inside a derived table did not skip the rows another transaction held.
+- A scan that met another transaction's in-flight insert failed the statement; it now skips a row the snapshot cannot see, and fails with 40001 only for one it can.
 - SQL Server front end: a value written to a `datetime` column (a literal too: `'… 52.138'`) was kept to the millisecond as written, where SQL Server keeps 1/300 s ticks (`.137`), and `smalldatetime` kept its seconds, where SQL Server rounds to the minute; `INFORMATION_SCHEMA` reported both as `datetime2`. Columns created from this release round as SQL Server does and are reported by their declared names. **An existing `datetime` or `smalldatetime` column keeps the old rounding**: the stored column does not record which of `datetime` and `datetime2(3)` it was declared as. Convert one with `ALTER TABLE t ALTER COLUMN c DATETIME [NULL]` (or `SMALLDATETIME`) over the SQL Server protocol, which also rounds the values already stored.
 - An `UPDATE` of a row another transaction held with `SELECT … FOR [NO KEY] UPDATE` failed at once, and an application that retried later could lose the write (n8n's second scheduler). It now waits for the holder and re-evaluates the row, as PostgreSQL does (see Behaviour changes).
 
 ### Statements that failed, now answered
 
+- n8n's outbox drain: `CURRENT_TIMESTAMP(3) - make_interval(secs => $1)` is folded, and its parameters are typed `float8` / `int4`. A constant `make_interval(…)` is folded anywhere in a predicate.
+- `count`, `max` and `min` with no `FROM` (over the implicit single row); `count(*)::type` over a derived table is described as its cast type.
+- `to_regproc` and `to_regprocedure` answer the name or `NULL`, and `SHOW wal_level` returns `replica` (Keycloak's checks).
+- SQL Server front end: `COALESCE` / `ISNULL` of a `bit` beside a number, in any position and with a `NULL` argument or `CAST(NULL AS bit)`.
+- A timestamp shifted before 4714 BC, or overflowing in a scanned `WHERE`, fails with 22008 "timestamp out of range" instead of giving year -32816 or 22003 "integer out of range".
 - `GROUP BY c` over a case-insensitive column (a MySQL `_ci` collation, a SQL Server `nvarchar`) with an expression over `c` in the select list (`CASE c WHEN 'Admin' THEN 4 … END`, `UPPER(c)`) failed with 42803 "must appear in the GROUP BY clause". Grafana ignored the error and showed 0 admins and 0 editors on MySQL.
 - `INSERT … ON CONFLICT … DO UPDATE … RETURNING (xmax = 0) AS inserted`, the usual way to tell an inserted row from an updated one (n8n's workflow statistics, Hasura, Prisma), failed: there is no `xmax` column. In an `INSERT`'s `RETURNING` it now reads 0 for a row the insert wrote and non-zero for one the conflict updated, in a data-modifying CTE too.
 - SQL Server front end: a `FOREIGN KEY` referencing a primary key over an `nvarchar` (case-insensitive) column added by `ALTER TABLE` failed with 42830, and the form without a referenced column list with XX000; dropping such a primary key and adding it back failed with 42710. `sys.key_constraints` was always empty; it now lists primary keys and unique constraints. Keycloak's SQL Server migrations stopped at the first and at 1.3.0.
@@ -17,8 +77,15 @@
 - A `JOIN` whose right side is itself a join (nested, or in parentheses), a `FROM` that starts with a parenthesised join, and the same inside a derived table (NPoco and Umbraco write these).
 - A bare alias after an expression (`SELECT v > 0 applied`).
 
+### Speed
+
+- A table-name lookup that missed scanned every table, and three such misses ran on every statement (MySQL select lists among them).
+- A new table file is synced with one directory `fsync` instead of three.
+- Auto-compaction's wait for a checkpoint is bounded by `auto_compact.checkpoint_wait_ms` (default 250).
+
 ### New features
 
+- `/metrics` keeps the warnings a profiled start prints (no backup, no replica, no TLS, trust logins) as `rdb_profile_advisory{gap=…}`. A lock wait logs who holds the lock; a retried write conflict is logged at debug level, not as an error.
 - **Certified multi-primary replication** (`--raft-mode certified`, feature `replication_certified`, in the default list and dormant until asked): every node takes writes; a transaction overlapping one committed concurrently on another node fails with 40001 before its client hears it committed, and every node holds the same rows. See `docs/certified-replication.md`.
 - **Strict replication** (`--replication-strict`, `REPLICATION SET strict on`, default off): a synchronous mode becomes a guarantee. A commit its peers miss within the ack timeout fails with 08007 instead of succeeding with a warning, and a node with too few peers streaming refuses writes (25006). `REPLICATION CHECK` now compares tables over 2 million rows, in primary-key slices.
 - **Row checksums** (`--data-checksums on`, off by default): tables created from then on keep a CRC-32 of each row in `<table>_crc.db`. See `docs/data-checksums.md`.

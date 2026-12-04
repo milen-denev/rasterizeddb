@@ -45,6 +45,9 @@ mod type_statements;
 mod routine_statements;
 mod trigger_exec;
 mod merge_exec;
+mod declared_partition_statements;
+#[cfg(feature = "logical_replication")]
+mod logical_replication;
 mod copy;
 pub(crate) mod notify;
 mod explain;
@@ -54,6 +57,7 @@ mod advisory;
 mod pg_dump;
 mod sql_prepare;
 mod privilege_statements;
+mod ssi_hint;
 #[cfg(test)]
 mod prepared_partition_tests;
 mod statement_intern;
@@ -73,6 +77,10 @@ mod ddl_rewrite_tests;
 mod temp_relation_tests;
 #[cfg(test)]
 mod block_error_tests;
+#[cfg(test)]
+mod feature_round_tests;
+#[cfg(all(test, feature = "vector"))]
+mod vector_recall_tests;
 #[cfg(test)]
 mod engine_bug_tests;
 #[cfg(test)]
@@ -3066,8 +3074,14 @@ where
                         // in a block even alone.
                         // Never one a block refuses (a partition restructure's
                         // `FOR (…), FOR (…)` is commas, not actions).
+                        // A lone statement of a session whose default
+                        // is SERIALIZABLE is a serializable transaction
+                        // too, and only a block is recorded (`mvcc::ssi`).
                         opens_an_implicit_block(&sql)
-                            && (batch || certified_ddl(&sql) || crate::core::sql_scan::is_multi_action_alter(&sql))
+                            && (batch
+                                || state.default_isolation == IsolationLevel::Serializable
+                                || certified_ddl(&sql)
+                                || crate::core::sql_scan::is_multi_action_alter(&sql))
                     })
                 {
                     open_implicit_block(database, state);
@@ -3313,6 +3327,10 @@ struct SessionState {
     /// materialized view's table DDL, a rename's): the view guards on table
     /// DDL let it through (`rql::views`).
     view_internal: bool,
+    /// A statement `declared_partition_statements` wrote for a partition or
+    /// for the parent itself: not carried to the partitions again, and not
+    /// asked for the privilege the statement it stands for was asked for.
+    partition_internal: bool,
     /// A session of the engine's own (a branch merge's [`branch_merge`]
     /// side): the catalogue guard lets its statements reach the `__rdb_*`
     /// catalogues and `rdb_roles` (`privileges::catalog_refusal`). Never set
@@ -3518,15 +3536,40 @@ impl Default for IsolationLevel {
 /// PostgreSQL does — a dirty read is permitted by the standard, not required,
 /// and this engine cannot produce one.
 ///
-/// `SERIALIZABLE` is accepted and behaves as `REPEATABLE READ`. That is
-/// **weaker than the name promises**: write skew between two transactions
-/// reading a set and each writing a row the other's predicate would have
-/// matched is not detected, because detecting it needs predicate locking. The
-/// first-updater-wins rule catches conflicts on the *same row* only.
+/// `SERIALIZABLE` is `REPEATABLE READ`'s snapshot plus the dependency
+/// tracking of `core::mvcc::ssi`, which fails a transaction (40001) rather
+/// than let write skew commit. Under `--serializable snapshot` it is parsed
+/// as `REPEATABLE READ`, as it ran before that module ([`serializable_level`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IsolationLevel {
     ReadCommitted,
     RepeatableRead,
+    Serializable,
+}
+
+impl IsolationLevel {
+    /// Whether the level reads under one snapshot for the transaction.
+    fn pins_snapshot(self) -> bool {
+        self != IsolationLevel::ReadCommitted
+    }
+}
+
+/// The level `SERIALIZABLE` asks for: itself, or `REPEATABLE READ` when the
+/// server was started with `--serializable snapshot`.
+fn serializable_level() -> IsolationLevel {
+    if crate::core::mvcc::ssi::enforced() { IsolationLevel::Serializable } else { IsolationLevel::RepeatableRead }
+}
+
+/// Fixes the snapshot of the block `id` at `level`, if the level has one. A
+/// serializable block is recorded first: `ssi::begin` comes before the
+/// snapshot (see that module's "Order with the snapshot").
+fn fix_snapshot(database: &Database, id: TxId, level: IsolationLevel) {
+    if level == IsolationLevel::Serializable {
+        database.transactions.ssi.begin(id);
+    }
+    if level.pins_snapshot() {
+        database.transactions.pin_snapshot(id);
+    }
 }
 
 /// The characteristics named on a `BEGIN`, `START TRANSACTION`, `SET
@@ -3560,7 +3603,7 @@ impl TransactionModes {
                         return Err("ISOLATION must be followed by LEVEL".to_string());
                     }
                     let (level, width) = match (words.get(i + 2), words.get(i + 3)) {
-                        (Some(&"serializable"), _) => (IsolationLevel::RepeatableRead, 1),
+                        (Some(&"serializable"), _) => (serializable_level(), 1),
                         (Some(&"repeatable"), Some(&"read")) => (IsolationLevel::RepeatableRead, 2),
                         (Some(&"read"), Some(&"committed"))
                         | (Some(&"read"), Some(&"uncommitted")) => {
@@ -3765,6 +3808,7 @@ impl SessionState {
             message_us: crate::core::statement_clock::wall_us(),
             statement_error: None,
             view_internal: false,
+            partition_internal: false,
             system_catalog: false,
             system_statement: false,
             system_next: false,
@@ -6338,8 +6382,16 @@ pub(crate) async fn describe_query(
     // list was not a column the parser could type: the portal answered
     // NoData, Execute sent rows anyway, and a client read "server sent data
     // without prior row description".
+    //
+    // Not over a catalogue relation: its subquery cannot run until the
+    // relation is built, which the catalogue arm below does before it
+    // describes. Tried here, every prepared pgjdbc/Hibernate lookup such as
+    // `oid IN (SELECT pg_class.oid FROM pg_class JOIN pg_namespace …)` logged
+    // "Cannot plan join: relation 'pg_class' does not exist" (38 per Keycloak
+    // install) and fell through to that arm anyway.
     let substituted;
     let stmt = if stmt.as_bytes().get(..6).is_some_and(|w| w.eq_ignore_ascii_case(b"SELECT"))
+        && crate::core::rql::catalog_views::view_of_statement(stmt).is_none()
         && (crate::core::rql::subquery::find_in_subquery(stmt).is_some()
             || crate::core::rql::subquery::find_exists(stmt).is_some()
             || crate::core::rql::subquery::find_scalar_subquery(stmt).is_some())
@@ -8408,6 +8460,15 @@ where
     state.statement_error = None;
     // What an error's position counts in (`error_position`).
     state.error_text.clear();
+    // A partitioned parent is dropped with its partitions
+    // (`declared_partition_statements::widen_drop`): here, before the
+    // block path defers the drop.
+    let widened_drop = if state.partition_internal {
+        None
+    } else {
+        Box::pin(declared_partition_statements::widen_drop(database, state, stmt)).await
+    };
+    let stmt = widened_drop.as_deref().unwrap_or(stmt);
     state.error_text.push_str(stmt);
     // No client statement reaches the engine's catalogues, on any path a
     // statement takes from here (a block's deferred DROP included).
@@ -8524,7 +8585,13 @@ where
                                 }
                             }
                             if ddl.is_some() && !read_only {
-                                match deferred_drops(database, root, stmt) {
+                                // A temporary table under its real name
+                                // (`temp_tables::rewrite`): checked as the
+                                // session's name, it was 42P01, so no block
+                                // could drop one (MySQL's multi-table DELETE
+                                // keeps its keys in one).
+                                let temp_named = temp_tables::rewrite(&state.temp_tables, stmt);
+                                match deferred_drops(database, root, temp_named.as_deref().unwrap_or(stmt)) {
                                     Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
                                     Some(Ok(drops)) => {
                                         if let Err(e) = database.block_drop_defer(root, drops).await {
@@ -8541,7 +8608,13 @@ where
                                 // drop then takes, so a ROLLBACK can still
                                 // bring it back (`block_ddl::set_aside`).
                                 if let Some(name) = created_over_pending_drop(database, root, stmt) {
-                                    if let Err(e) = crate::core::database::block_ddl::set_aside(database, root, &name).await {
+                                    // Boxed: `set_aside` renames a table,
+                                    // and its future (12 KB) held inline
+                                    // made every statement's 13 KB, in a
+                                    // block or not, which is copied whole
+                                    // each time a layer above wraps it:
+                                    // about 40 KB of copying a statement.
+                                    if let Err(e) = Box::pin(crate::core::database::block_ddl::set_aside(database, root, &name)).await {
                                         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                                     }
                                 }
@@ -9656,8 +9729,37 @@ fn settle_index(database: &Arc<Database>, prepared: &mut PreparedSelect, check: 
     l.index = if ok { LearnedIndex::Ready(check.plan.clone()) } else { LearnedIndex::None };
 }
 
-/// One statement: its cached parse when it has one, its text otherwise.
+/// One statement, with what its text says it reads and writes when it runs
+/// in a serializable block (`mvcc::ssi`'s hint). Transaction control and a
+/// statement of a failed block get none: a refusal there would fail the
+/// rollback's own table accesses.
 async fn run_statement<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    result_formats: &[i16],
+    omit_description: bool,
+    prepared: Option<PreparedRun>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if state.transaction.as_ref().is_some_and(|t| t.level == IsolationLevel::Serializable && !t.failed)
+        && ssi_hint::recorded_statement(stmt)
+    {
+        let hint = ssi_hint::of(database, stmt);
+        return Box::pin(crate::core::mvcc::ssi::scope(
+            hint,
+            run_statement_plain(database, state, stream, stmt, result_formats, omit_description, prepared),
+        ))
+        .await;
+    }
+    run_statement_plain(database, state, stream, stmt, result_formats, omit_description, prepared).await
+}
+
+/// One statement: its cached parse when it has one, its text otherwise.
+async fn run_statement_plain<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
@@ -9956,6 +10058,16 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Cow::Owned(flat) = crate::core::sql_scan::flatten_whitespace(&stmt) {
         stmt = Cow::Owned(flat);
     }
+    // pgvector's type and operators (`rql::vector_sql`), first: nothing
+    // below reads `<->` or `vector(3)`. Then a nearest-neighbour query over
+    // an indexed column is given the conjunct its index answers.
+    #[cfg(feature = "vector")]
+    {
+        let vectors = crate::core::rql::vector_sql::rewrite(&stmt);
+        take(&mut stmt, vectors);
+        let candidates = crate::core::rql::vector_sql::with_candidates(database, &stmt);
+        take(&mut stmt, candidates);
+    }
     // `pg_catalog.` qualifiers, `OPERATOR(pg_catalog.~)`, a byte-order
     // `COLLATE` and the visibility tests, as `psql` and drivers write them
     // (`sql_scan::catalog_syntax`).
@@ -10246,6 +10358,14 @@ where
             }
         }
     }
+    // A dropped parent's or partition's rows in the partition catalogue.
+    if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+        && let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
+        && let Err(e) = crate::core::rql::declared_partitions::forget(database, names, state.current_tx()).await
+    {
+        fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+        return Ok(true);
+    }
     if database.has_table(crate::core::rql::triggers::TRIGGER_TABLE)
         && let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
     {
@@ -10311,6 +10431,7 @@ where
     }
     if ran.is_ok() && !state.statement_failed && let Some(ddl) = crate::core::rql::views::table_ddl(stmt) {
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
+        declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
     }
     ran
 }
@@ -10583,7 +10704,11 @@ where
     let stmt = join_locked.as_ref().map_or(stmt, |(_, plain)| plain.as_str());
     // The text-only rewrites, shared with the native protocol
     // (`rewrite_statement_text`).
-    let rewritten = match rewrite_statement_text(database, stmt) {
+    let search_width = show_parameter(state, "hnsw.ef_search")
+        .and_then(|v| v.trim().trim_matches('\'').parse::<usize>().ok())
+        .filter(|w| (1..=1000).contains(w))
+        .unwrap_or(0);
+    let rewritten = match crate::core::vector::with_search_width(search_width, || rewrite_statement_text(database, stmt)) {
         Ok(text) => text,
         Err((code, message)) => {
             fail_statement(state, stream, code, &message).await?;
@@ -10664,6 +10789,33 @@ where
     // `pg_dump` writes after each: the privilege statement they are, before
     // the view and sequence statements, which read only their own `ALTER`
     // forms and refused these ("ALTER VIEW supports only RENAME TO here").
+    // Declarative partitioning (`rql::declared_partitions`): its own
+    // statements, then what a parent is asked besides its rows (DDL carried
+    // to its partitions; a trigger or a policy, which it does not take).
+    #[cfg(feature = "logical_replication")]
+    if let Some(parsed) = crate::core::rql::publications::parse(stmt) {
+        return Box::pin(logical_replication::handle_publication(database, state, stream, parsed)).await;
+    }
+    if let Some(parsed) = crate::core::rql::declared_partitions::parse_statement(stmt) {
+        let parsed = match parsed {
+            Ok(statement) if !state.view_internal => match privilege_statements::check(database, state, stmt).await {
+                Some((code, message)) => Err((code, message)),
+                None => Ok(statement),
+            },
+            other => other,
+        };
+        return match parsed {
+            Ok(statement) => Box::pin(declared_partition_statements::handle_statement(database, state, stream, statement)).await,
+            Err((code, message)) => fail_statement(state, stream, code, &message).await,
+        };
+    }
+    if !state.partition_internal
+        && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+        && crate::core::rql::declared_partitions::may_name_a_parent(database, stmt).await
+        && Box::pin(declared_partition_statements::intercept(database, state, stream, stmt)).await?
+    {
+        return Ok(());
+    }
     // Row-level security (R3): policies, and switching it on a table.
     if (crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"POLICY")
         || crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"ROW LEVEL SECURITY"))
@@ -10696,10 +10848,14 @@ where
         return fail_statement(state, stream, code, &message).await;
     }
     if let Some(parsed) = crate::core::rql::user_types::parse_type_statement(stmt) {
-        return type_statements::handle_type_statement(database, state, stream, parsed).await;
+        // Boxed, as each rare statement's handler below and in
+        // `execute_single_statement_inner` is: held inline, the largest of
+        // them (14 to 24 KB) set the size of every text statement's future,
+        // which is allocated and copied whole several times a statement.
+        return Box::pin(type_statements::handle_type_statement(database, state, stream, parsed)).await;
     }
     if let Some(parsed) = crate::core::rql::domains::parse_domain_statement(stmt) {
-        return type_statements::handle_domain_statement(database, state, stream, parsed).await;
+        return Box::pin(type_statements::handle_domain_statement(database, state, stream, parsed)).await;
     }
     if let Some(parsed) = crate::core::rql::functions::parse_routine_statement(stmt) {
         return routine_statements::handle_routine_statement(database, state, stream, parsed).await;
@@ -10734,7 +10890,15 @@ where
     // `COPY … FROM STDIN` / `TO STDOUT` (`copy`).
     if let Some(parsed) = copy::parse_copy(stmt) {
         return match parsed {
-            Ok(statement) => copy::run_copy(database, state, stream, statement).await,
+            Ok(mut statement) => {
+                if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+                    && let Err((code, message)) =
+                        declared_partition_statements::copy_of_parent(database, state, &mut statement).await
+                {
+                    return fail_statement(state, stream, &code, &message).await;
+                }
+                copy::run_copy(database, state, stream, statement).await
+            }
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
         };
     }
@@ -10785,6 +10949,7 @@ where
     // A non-superuser's privileges on what the statement names, views as
     // views (`rql::privileges`).
     if crate::core::rql::views::table_ddl(stmt).is_none()
+        && !state.partition_internal
         && let Some((code, message)) = privilege_statements::check(database, state, stmt).await
     {
         fail_statement(state, stream, code, &message).await?;
@@ -10856,6 +11021,43 @@ where
     } else {
         stmt
     };
+    // Read here: the role's name is borrowed from the session, which the
+    // partition rewrite below takes whole.
+    let role_scoped = sequence_role.is_some();
+    // A partitioned parent (`rql::declared_partitions`), after the views: a
+    // view may read one. A read becomes the partitions its WHERE can reach,
+    // a write is routed to them.
+    let partition_text;
+    let stmt = if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+        && crate::core::rql::declared_partitions::may_name_a_parent(database, stmt).await
+    {
+        use declared_partition_statements::Rewrite;
+        match Box::pin(declared_partition_statements::rewrite(database, state, stmt)).await? {
+            Ok(Rewrite::Unchanged) => stmt,
+            Ok(Rewrite::Text(text)) => {
+                partition_text = text;
+                partition_text.as_str()
+            }
+            Ok(Rewrite::Many { statements, verb }) => {
+                return Box::pin(declared_partition_statements::run_many(
+                    database,
+                    state,
+                    stream,
+                    statements,
+                    verb,
+                    result_formats,
+                    omit_description,
+                ))
+                .await;
+            }
+            Err((code, message)) => {
+                fail_statement(state, stream, &code, &message).await?;
+                return Ok(());
+            }
+        }
+    } else {
+        stmt
+    };
     // Again on what the function bodies and views became: one made before
     // the guard existed may read a catalogue. Then every read of
     // `rdb_roles` left is given its masked projection, last, so nothing
@@ -10881,7 +11083,7 @@ where
     // row at a time.
     let rls_text;
     let mut rls_check: Option<(String, String)> = None;
-    let stmt = if sequence_role.is_some() {
+    let stmt = if role_scoped {
         let role = state.principal.name.clone();
         let actor = crate::core::rql::policies::Actor { role: &role, superuser: false };
         let substitute = |pred: &str| -> String {
@@ -11573,13 +11775,13 @@ where
     // `SELECT rdb_index_check('t')` (docs/persistent-indexes.md §4 Audit;
     // B18): the audit's check on demand, answered above the engine.
     if let Some(name) = parse_index_check(stmt) {
-        return run_index_check(database, state, stream, name, omit_description).await;
+        return Box::pin(run_index_check(database, state, stream, name, omit_description)).await;
     }
 
     // `SELECT rdb_verify_table('t')` / `SELECT rdb_verify_database()`
     // (core/verify.rs): every value read back, indexes and filter checked.
     if let Some(target) = parse_verify(stmt) {
-        return run_verify(database, state, stream, target, omit_description).await;
+        return Box::pin(run_verify(database, state, stream, target, omit_description)).await;
     }
 
     if handle_builtin_query(state, stream, stmt, omit_description).await? {
@@ -11649,7 +11851,7 @@ where
     // is handed one database and cannot see the catalogue.
     #[cfg(feature = "pg_import")]
     if crate::core::migrate::sql::is_import_statement(stmt) {
-        return handle_import_statement(state, stream, stmt, omit_description).await;
+        return Box::pin(handle_import_statement(state, stream, stmt, omit_description)).await;
     }
 
     // `CREATE`/`DROP DATABASE` act on the catalogue rather than on the database
@@ -11688,7 +11890,7 @@ where
         match parsed {
             Err(e) => fail_statement(state, stream, "42601", &e).await?,
             Ok(statement) => {
-                handle_database_statement(state, stream, statement, omit_description).await?
+                Box::pin(handle_database_statement(state, stream, statement, omit_description)).await?
             }
         }
         return Ok(());
@@ -12271,7 +12473,7 @@ pub(crate) fn native_retag(answer: Vec<u8>, fields: Option<&[(String, DbType)]>,
             (stored, declared),
             (DbType::DECIMAL, _)
                 | (DbType::STRING | DbType::JSONB, Some(DbType::JSONB))
-                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_)))
+                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR))
                 | (DbType::DATETIME, Some(DbType::TIMESTAMP))
         )
     };
@@ -12349,6 +12551,16 @@ pub(crate) fn native_retag(answer: Vec<u8>, fields: Option<&[(String, DbType)]>,
                     cell(&mut out, c.schema_id, c.data, &DbType::ARRAY);
                     changed = true;
                 }
+                // A `vector` is stored as pgvector's binary form; it goes out
+                // as the text pgvector prints (`[1,2.5,-3]`) under the text
+                // tag, which every client already reads.
+                (DbType::STRING, Some(DbType::VECTOR)) => match crate::core::vector::format_stored(c.data) {
+                    Some(t) => {
+                        cell(&mut out, c.schema_id, t.as_bytes(), &DbType::STRING);
+                        changed = true;
+                    }
+                    None => cell(&mut out, c.schema_id, c.data, &c.column_type),
+                },
                 (DbType::DATETIME, Some(DbType::TIMESTAMP)) => {
                     cell(&mut out, c.schema_id, c.data, &DbType::TIMESTAMP);
                     changed = true;
@@ -12384,7 +12596,7 @@ fn native_retag_by_rows(answer: Vec<u8>, fields: Option<&[(String, DbType)]>, sc
             (stored, declared),
             (DbType::DECIMAL, _)
                 | (DbType::STRING | DbType::JSONB, Some(DbType::JSONB))
-                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_)))
+                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR))
                 | (DbType::DATETIME, Some(DbType::TIMESTAMP))
         )
     };
@@ -12446,6 +12658,12 @@ fn native_retag_by_rows(answer: Vec<u8>, fields: Option<&[(String, DbType)]>, sc
                 (DbType::STRING, Some(DbType::ARRAY | DbType::ARRAYOF(_))) => {
                     cell.column_type = DbType::ARRAY;
                     changed = true;
+                }
+                (DbType::STRING, Some(DbType::VECTOR)) => {
+                    if let Some(t) = crate::core::vector::format_stored(cell.data.into_slice()) {
+                        cell.data = block(t.as_bytes());
+                        changed = true;
+                    }
                 }
                 (DbType::DATETIME, Some(DbType::TIMESTAMP)) => {
                     cell.column_type = DbType::TIMESTAMP;
@@ -12560,7 +12778,7 @@ fn declares_text_typed(database: &Database, table: &str) -> bool {
         t.schema()
             .fields
             .iter()
-            .any(|f| matches!(f.db_type, DbType::JSONB | DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_)))
+            .any(|f| matches!(f.db_type, DbType::JSONB | DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR))
     })
 }
 
@@ -13783,6 +14001,12 @@ async fn handle_simple_query<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // A walsender command or a slot function (`logical_replication`): not
+    // SQL the statement path reads.
+    #[cfg(feature = "logical_replication")]
+    if logical_replication::is_command(query) {
+        return Box::pin(logical_replication::handle_command(database, state, stream, query)).await;
+    }
     // The simple query protocol may carry several statements separated by ';'.
     // Splitting on the character alone cut inside string literals and comments:
     // a migration whose comment ended a sentence with a semicolon — "identifies
@@ -13823,6 +14047,7 @@ where
     // Never one a block refuses: a partition restructure's `FOR (…), FOR (…)`
     // is commas, not actions.
     if (statements.len() > 1
+        || (state.default_isolation == IsolationLevel::Serializable && !statements.is_empty())
         || statements.first().is_some_and(|stmt| certified_ddl(stmt))
         || (statements.len() == 1 && crate::core::sql_scan::is_multi_action_alter(&statements[0])))
         && statements.iter().all(|stmt| opens_an_implicit_block(stmt))
@@ -13969,6 +14194,32 @@ fn savepoint_name(rest: &str) -> Option<String> {
     }
 }
 
+/// The arguments of `SET CONSTRAINTS` (lower-cased): `None` for `ALL`, or
+/// the constraint names (unquoted, schema dropped), and whether `DEFERRED`.
+fn set_constraints_args(rest: &str) -> Option<(Option<Vec<String>>, bool)> {
+    let rest = rest.trim().trim_end_matches(';').trim();
+    let (list, mode) = rest.rsplit_once(char::is_whitespace)?;
+    let deferred = match mode {
+        "deferred" => true,
+        "immediate" => false,
+        _ => return None,
+    };
+    let list = list.trim();
+    if list == "all" {
+        return Some((None, deferred));
+    }
+    let mut names = Vec::new();
+    for name in list.split(',') {
+        let name = name.trim();
+        let last = name.rsplit('.').next().unwrap_or(name).trim().trim_matches('"');
+        if last.is_empty() {
+            return None;
+        }
+        names.push(last.to_string());
+    }
+    Some((Some(names), deferred))
+}
+
 /// Answers `BEGIN` / `COMMIT` / `ROLLBACK` against the transaction manager.
 ///
 /// These used to be accepted and ignored, which is the most dangerous thing a
@@ -13983,9 +14234,8 @@ fn open_block(
     read_only: bool,
 ) {
     let id = database.transactions.begin();
-    if level == IsolationLevel::RepeatableRead {
-        database.transactions.pin_snapshot(id);
-    }
+    fix_snapshot(database, id, level);
+    crate::core::rql::deferred_constraints::begin_block(database, id);
     state.transaction = Some(SessionTransaction {
         id,
         notifies: Vec::new(),
@@ -14125,6 +14375,36 @@ async fn commit_block_inner(
             "40001",
             "could not serialize access: a transaction committed on another node wrote the same rows; retry".to_string(),
         ));
+    }
+    // Foreign keys deferred to COMMIT (`deferred_constraints`), checked
+    // against the block's final rows; a violation rolls it back.
+    let deferred = crate::core::rql::deferred_constraints::take_pending(database, t.id);
+    if !deferred.is_empty() {
+        if let Err(message) = crate::core::rql::deferred_constraints::validate_all(database, t.id, &deferred).await {
+            database.block_ddl_abort(t.id).await;
+            let wrote = database.transactions.wrote_family(t.id);
+            database.abort_transaction(t.id);
+            if wrote {
+                flush_outcomes(database);
+            }
+            t.owner.release();
+            let code = match sqlstate_for(&message) {
+                "XX000" => "23503",
+                code => code,
+            };
+            return Err((code, message));
+        }
+    }
+    crate::core::rql::deferred_constraints::end_block(database, t.id);
+    // A serializable block that is the pivot of a dangerous structure
+    // (`mvcc::ssi`): it rolls back instead. Passing marks it as committing,
+    // and a failure further down ends in `abort_transaction`, which forgets
+    // it.
+    if !database.transactions.ssi.precommit(t.id) {
+        database.block_ddl_abort(t.id).await;
+        database.abort_transaction(t.id);
+        t.owner.release();
+        return Err(("40001", crate::core::mvcc::ssi::FAILURE.to_string()));
     }
     let wrote = database.transactions.wrote_family(t.id);
 
@@ -14777,9 +15057,7 @@ where
             }
             if let Some(level) = modes.level.filter(|level| *level != t.level) {
                 t.level = level;
-                if level == IsolationLevel::RepeatableRead {
-                    database.transactions.pin_snapshot(t.id);
-                }
+                fix_snapshot(database, t.id, level);
             }
         } else if state.transaction.is_some() {
             // PostgreSQL warns and carries on rather than failing: nesting is
@@ -14908,9 +15186,7 @@ where
                             return Ok(true);
                         }
                         t.level = level;
-                        if level == IsolationLevel::RepeatableRead {
-                            database.transactions.pin_snapshot(t.id);
-                        }
+                        fix_snapshot(database, t.id, level);
                     }
                     if let Some(read_only) = modes.read_only {
                         t.read_only = read_only;
@@ -14929,6 +15205,55 @@ where
             }
         }
         send_command_complete(stream, "SET").await?;
+        return Ok(true);
+    }
+
+    // `SET CONSTRAINTS {ALL | name, ...} {DEFERRED | IMMEDIATE}`: when the
+    // open block checks its deferrable foreign keys (`deferred_constraints`).
+    // IMMEDIATE checks what was put off for those keys now, as PostgreSQL does.
+    if let Some(rest) = strip_keyword(&lower, "set constraints") {
+        let Some((names, deferred)) = set_constraints_args(rest) else {
+            send_error_response(stream, "42601", "syntax error in SET CONSTRAINTS").await?;
+            return Ok(true);
+        };
+        if block_aborted {
+            send_error_response(
+                stream,
+                "25P02",
+                "current transaction is aborted, commands ignored until end of transaction block",
+            )
+            .await?;
+            return Ok(true);
+        }
+        let in_block = state.transaction.as_ref().map(|t| t.id);
+        if in_block.is_none() {
+            send_notice(stream, "25P01", "SET CONSTRAINTS can only be used in transaction blocks").await?;
+        }
+        // Each name checked first, in a block or not (PostgreSQL's order):
+        // one that is not a deferrable key fails the statement.
+        if let Some(names) = names.as_deref()
+            && let Err((code, message)) = crate::core::rql::deferred_constraints::check_named(database, names)
+        {
+            fail_statement(state, stream, code, &message).await?;
+            return Ok(true);
+        }
+        let Some(tx) = in_block else {
+            send_command_complete(stream, "SET CONSTRAINTS").await?;
+            return Ok(true);
+        };
+        let now = crate::core::rql::deferred_constraints::set_constraints(database, tx, names.as_deref(), deferred)
+            .unwrap_or_default();
+        if !now.is_empty() {
+            if let Err(message) = crate::core::rql::deferred_constraints::validate_all(database, tx, &now).await {
+                let code = match sqlstate_for(&message) {
+                    "XX000" => "23503",
+                    code => code,
+                };
+                fail_statement(state, stream, code, &message).await?;
+                return Ok(true);
+            }
+        }
+        send_command_complete(stream, "SET CONSTRAINTS").await?;
         return Ok(true);
     }
 
@@ -15595,7 +15920,7 @@ fn isolation_change_refusal(t: &SessionTransaction, level: IsolationLevel) -> Op
         None
     } else if t.queried {
         Some("SET TRANSACTION ISOLATION LEVEL must be called before any query")
-    } else if t.level == IsolationLevel::RepeatableRead {
+    } else if t.level.pins_snapshot() {
         Some("cannot change the isolation level of a transaction that has already fixed its snapshot")
     } else {
         None
@@ -15609,7 +15934,8 @@ fn isolation_change_refusal(t: &SessionTransaction, level: IsolationLevel) -> Op
 fn parse_isolation_setting(value: &str) -> Option<IsolationLevel> {
     let v = value.trim().trim_matches('\'').trim_matches('"');
     match v.to_ascii_lowercase().as_str() {
-        "serializable" | "repeatable read" => Some(IsolationLevel::RepeatableRead),
+        "serializable" => Some(serializable_level()),
+        "repeatable read" => Some(IsolationLevel::RepeatableRead),
         "read committed" | "read uncommitted" => Some(IsolationLevel::ReadCommitted),
         _ => None,
     }
@@ -15745,9 +16071,7 @@ where
         }
         if t.level != level {
             t.level = level;
-            if level == IsolationLevel::RepeatableRead {
-                t.database.transactions.pin_snapshot(t.id);
-            }
+            fix_snapshot(&t.database, t.id, level);
         }
     } else {
         let Some(read_only) = parse_bool_setting(&value) else {
@@ -16919,6 +17243,7 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
     let level_name = |level: IsolationLevel| match level {
         IsolationLevel::ReadCommitted => "read committed",
         IsolationLevel::RepeatableRead => "repeatable read",
+        IsolationLevel::Serializable => "serializable",
     };
     let on_off = |b: bool| if b { "on" } else { "off" };
     let value = match key {
@@ -17418,13 +17743,19 @@ where
             tokio::task::yield_now().await;
         }
 
-        frame.clear();
+        // Rows gather in `frame` and go to the stream a batch at a time:
+        // one write a row was a `write_all` future and a pass through every
+        // layer of the stream for each, for bytes that only move to the
+        // stream's own buffer.
+        if frame.len() >= ROW_BATCH_BYTES {
+            stream.write_all(&frame).await?;
+            frame.clear();
+        }
         let span = span.map_err(invalid)?;
         // All fixed-width numbers in binary, no NULL: one permute or one
         // MOVBE a value instead of a dispatch a cell. See `fixed_rows`.
         if let Some(shape) = fixed_shape.as_ref() {
             if shape.encode(span, &mut frame) {
-                stream.write_all(&frame).await?;
                 continue;
             }
         }
@@ -17453,12 +17784,18 @@ where
         let count: i16 = columns.try_into().unwrap_or(i16::MAX);
         frame[count_at..count_at + 2].copy_from_slice(&count.to_be_bytes());
         wire_out::finish_message(&mut frame, start)?;
+    }
+    if !frame.is_empty() {
         stream.write_all(&frame).await?;
     }
 
     send_command_complete(stream, command_tag).await?;
     Ok(())
 }
+
+/// How many bytes of DataRows [`send_serialized_query_result`] gathers
+/// before it writes them to the stream.
+const ROW_BATCH_BYTES: usize = 16 * 1024;
 
 #[cfg(test)]
 mod serialized_result_tests {
@@ -17866,6 +18203,7 @@ fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Op
         | DbType::LSEG
         | DbType::BOX
         | DbType::PATH
+        | DbType::VECTOR
         | DbType::POLYGON
         | DbType::CIRCLE
         | DbType::INT4RANGE
@@ -18456,6 +18794,10 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
             Some(s) => s,
             None => return None,
         },
+        DbType::VECTOR => match crate::core::vector::format_stored(bytes) {
+            Some(s) => s,
+            None => return None,
+        },
         DbType::POLYGON => match crate::core::pg_types::format_polygon(bytes) {
             Some(s) => s,
             None => return None,
@@ -18818,6 +19160,48 @@ fn quoted_constraint(message: &str) -> Option<&str> {
     Some(&message[at..at + end]).filter(|n| !n.is_empty())
 }
 
+/// A foreign key violation's message split as PostgreSQL sends it.
+struct ForeignKeyFields<'m> {
+    /// The message without the key.
+    message: &'m str,
+    /// `Key (cols)=(vals) is …`, ended by a full stop.
+    detail: Option<String>,
+    /// The referencing table (PostgreSQL's TABLE NAME for both wordings).
+    table: String,
+}
+
+/// The engine's two wordings: `insert or update on table "c" violates foreign
+/// key constraint "f": key (a)=(1) is not present in table "p"`, and `update
+/// or delete on table "p" violates foreign key constraint "f" on table "c"`
+/// with an optional `: key (a)=(1) is still referenced from table "c"`.
+/// `None` for any other text.
+fn foreign_key_fields(message: &str) -> Option<ForeignKeyFields<'_>> {
+    let quoted_after = |text: &str, lead: &str| -> Option<String> {
+        let rest = text.strip_prefix(lead)?;
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    };
+    let (head, detail) = match message.find(": key (") {
+        Some(at) => {
+            let key = &message[at + ": key ".len()..];
+            (&message[..at], Some(format!("Key {key}.")))
+        }
+        None => (message, None),
+    };
+    let table = if head.starts_with("insert or update on table \"") {
+        quoted_after(head, "insert or update on table \"")?
+    } else if head.starts_with("update or delete on table \"") && head.contains("\" violates foreign key constraint \"") {
+        let at = head.rfind(" on table \"")?;
+        quoted_after(&head[at..], " on table \"")?
+    } else {
+        return None;
+    };
+    if !head.contains(" violates foreign key constraint \"") {
+        return None;
+    }
+    Some(ForeignKeyFields { message: head, detail, table })
+}
+
 async fn send_error_response<S>(stream: &mut S, sqlstate: &str, message: &str) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -18849,9 +19233,26 @@ where
     payload.extend_from_slice(sqlstate.as_bytes());
     payload.push(0);
 
+    // A foreign key's violation as PostgreSQL lays it out: the key in DETAIL
+    // (`Key (a)=(20) is not present in table "p".`), and the referencing
+    // table and its schema as fields of their own, which ORMs read.
+    let fk = (sqlstate == "23503").then(|| foreign_key_fields(message)).flatten();
     payload.push(b'M');
-    payload.extend_from_slice(message.as_bytes());
+    payload.extend_from_slice(fk.as_ref().map_or(message, |f| f.message).as_bytes());
     payload.push(0);
+    if let Some(f) = &fk {
+        if let Some(detail) = &f.detail {
+            payload.push(b'D');
+            payload.extend_from_slice(detail.as_bytes());
+            payload.push(0);
+        }
+        payload.push(b's');
+        payload.extend_from_slice(b"public");
+        payload.push(0);
+        payload.push(b't');
+        payload.extend_from_slice(f.table.as_bytes());
+        payload.push(0);
+    }
 
     if let Some(position) = position {
         payload.push(b'P');
@@ -19335,10 +19736,12 @@ fn ensure_crypto_provider() {
         // Already installed by another component is not a failure.
         // In a `fips` build, the FIPS provider: approved suites and key
         // exchanges only, from the validated module.
+        // Either way with the process's key exchange groups (hybrid
+        // ML-KEM first unless `--tls-key-exchange` says otherwise).
         #[cfg(feature = "fips")]
-        let _ = rustls::crypto::default_fips_provider().install_default();
+        let _ = rastcp::tls::with_key_exchange(rustls::crypto::default_fips_provider()).install_default();
         #[cfg(not(feature = "fips"))]
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        rastcp::tls::install_default_provider();
     });
 }
 
@@ -21064,5 +21467,29 @@ mod mission_critical_parse_tests {
         assert!(matches!(parse_verify("SELECT rdb_verify_table(t)"), Some(Err(_))));
         assert_eq!(parse_verify("SELECT rdb_verify_databases()"), None);
         assert_eq!(parse_verify("SELECT 1"), None);
+    }
+}
+
+#[cfg(test)]
+mod foreign_key_field_tests {
+    use super::foreign_key_fields;
+
+    #[test]
+    fn a_foreign_key_violation_is_split_as_postgresql_sends_it() {
+        let f = foreign_key_fields(r#"insert or update on table "c" violates foreign key constraint "c_a_fk": key (a)=(20) is not present in table "p""#).unwrap();
+        assert_eq!(f.message, r#"insert or update on table "c" violates foreign key constraint "c_a_fk""#);
+        assert_eq!(f.detail.as_deref(), Some(r#"Key (a)=(20) is not present in table "p"."#));
+        assert_eq!(f.table, "c");
+
+        let f = foreign_key_fields(r#"update or delete on table "p" violates foreign key constraint "cd_a" on table "cd": key (a)=(10) is still referenced from table "cd""#).unwrap();
+        assert_eq!(f.message, r#"update or delete on table "p" violates foreign key constraint "cd_a" on table "cd""#);
+        assert_eq!(f.detail.as_deref(), Some(r#"Key (a)=(10) is still referenced from table "cd"."#));
+        assert_eq!(f.table, "cd");
+
+        let f = foreign_key_fields(r#"update or delete on table "p" violates foreign key constraint "f" on table "c""#).unwrap();
+        assert_eq!(f.detail, None);
+        assert_eq!(f.table, "c");
+
+        assert!(foreign_key_fields("duplicate key value violates unique constraint \"k\"").is_none());
     }
 }

@@ -1,6 +1,7 @@
 /// Step 1
 pub mod lexer_s1;
 pub(crate) mod no_from;
+pub(crate) mod count_over_derived;
 
 // Create Table
 pub mod lexer_ct;
@@ -66,6 +67,7 @@ pub mod expr;
 pub(crate) mod pg_numeric;
 pub(crate) mod pg_numeric_math;
 pub mod foreign_key;
+pub mod deferred_constraints;
 pub mod join;
 pub mod lock_set;
 pub mod json_map;
@@ -97,6 +99,9 @@ pub mod type_modifier;
 pub mod unique_key;
 pub mod window;
 pub mod views;
+pub mod vector_sql;
+pub mod declared_partitions;
+pub mod publications;
 pub mod sequence_catalog;
 pub mod functions;
 pub mod triggers;

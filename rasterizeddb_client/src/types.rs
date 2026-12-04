@@ -1,5 +1,5 @@
 //! Values with no Rust standard type: UUIDs, points in time, calendar dates,
-//! times of day, intervals, exact decimals and JSON documents.
+//! times of day, intervals, exact decimals, JSON documents and vectors.
 //!
 //! Each one parses and prints the text form PostgreSQL uses, which is also the
 //! literal the server reads back, and each one knows the bytes the native
@@ -14,7 +14,7 @@
 //! | [`Time`] | 30 | `i64` µs since midnight, big-endian |
 //! | [`Interval`] | 24 | `i64` µs, `i32` days, `i32` months, big-endian |
 //!
-//! [`Numeric`] and [`Json`] carry text. The server sends a `NUMERIC` with its
+//! [`Numeric`], [`Json`] and [`Vector`] carry text. The server sends a `NUMERIC` with its
 //! scale and a `JSONB` document as its JSON text; a server that predates that
 //! sends a `NUMERIC(p, s)` with no scale and a document in the engine's own
 //! encoding, which are refused rather than guessed: select them as
@@ -180,9 +180,9 @@ fn fill_random(out: &mut [u8]) -> Result<()> {
     random_bytes(out).map_err(|e| Error::Param(format!("no random bytes for a UUID: {e}")))
 }
 
-/// Fills `out` from the operating system's generator.
+/// Fills `out` from AWS-LC's generator (seeded from the operating system).
 pub(crate) fn random_bytes(out: &mut [u8]) -> std::io::Result<()> {
-    getrandom::fill(out).map_err(|e| std::io::Error::other(e.to_string()))
+    aws_lc_rs::rand::fill(out).map_err(|_| std::io::Error::other("AWS-LC's random generator failed"))
 }
 
 impl FromStr for Uuid {
@@ -941,5 +941,151 @@ mod tests {
         for no in ["", ".", "1..2", "1e", "--1", "1;", "1 ", "0x10", "1e+"] {
             assert!(Numeric::new(no).is_err(), "{no}");
         }
+    }
+}
+
+// -------------------------------------------------------------------- Vector
+
+/// pgvector's `vector`: an embedding, a list of `f32`.
+///
+/// A parameter is written `'[1.0,2.5]'::vector`, so it works beside a
+/// `vector` column and in a distance (`embedding <-> $1`) alike. A result
+/// reads from a `vector` column (which a server from 1.2.1 on sends as the
+/// text pgvector prints, `[1,2.5]`), from a `real[]` / `float8[]` array, or
+/// from text in either form.
+///
+/// ```
+/// use rasterizeddb_client::Vector;
+/// let v = Vector::from(vec![1.0, 2.5, -3.0]);
+/// assert_eq!(v.to_string(), "[1.0,2.5,-3.0]");
+/// assert_eq!("[1, 2.5, -3]".parse::<Vector>().unwrap(), v);
+/// assert_eq!(v.dims(), 3);
+/// ```
+#[derive(Clone, PartialEq, Default, Debug)]
+pub struct Vector(pub Vec<f32>);
+
+impl Vector {
+    /// The most elements a `vector` holds, as pgvector's type.
+    pub const MAX_DIMS: usize = 16_000;
+
+    /// From its elements.
+    pub fn new(elements: impl Into<Vec<f32>>) -> Self {
+        Vector(elements.into())
+    }
+
+    /// Its elements.
+    pub fn as_slice(&self) -> &[f32] {
+        &self.0
+    }
+
+    /// Its elements, owned.
+    pub fn into_vec(self) -> Vec<f32> {
+        self.0
+    }
+
+    /// How many elements it has.
+    pub fn dims(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl From<Vec<f32>> for Vector {
+    fn from(v: Vec<f32>) -> Self {
+        Vector(v)
+    }
+}
+
+impl From<&[f32]> for Vector {
+    fn from(v: &[f32]) -> Self {
+        Vector(v.to_vec())
+    }
+}
+
+impl From<Vector> for Vec<f32> {
+    fn from(v: Vector) -> Self {
+        v.0
+    }
+}
+
+impl AsRef<[f32]> for Vector {
+    fn as_ref(&self) -> &[f32] {
+        &self.0
+    }
+}
+
+impl fmt::Display for Vector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[")?;
+        for (i, x) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{x:?}")?;
+        }
+        f.write_str("]")
+    }
+}
+
+impl FromStr for Vector {
+    type Err = Error;
+
+    /// `[1,2.5,-3]` (pgvector's text) or `{1,2.5,-3}` (an array's). Elements
+    /// must be finite numbers; there must be at least one.
+    fn from_str(s: &str) -> Result<Self> {
+        let t = s.trim();
+        let bad = || Error::Param(format!("{t:?} is not a vector"));
+        let inner = t
+            .strip_prefix('[')
+            .and_then(|r| r.strip_suffix(']'))
+            .or_else(|| t.strip_prefix('{').and_then(|r| r.strip_suffix('}')))
+            .ok_or_else(bad)?;
+        if inner.trim().is_empty() {
+            return Err(Error::Param("a vector needs at least one element".into()));
+        }
+        let mut out = Vec::with_capacity(inner.len() / 4 + 1);
+        for piece in inner.split(',') {
+            let x: f32 = piece.trim().trim_matches('"').parse().map_err(|_| bad())?;
+            if !x.is_finite() {
+                return Err(bad());
+            }
+            out.push(x);
+        }
+        if out.len() > Self::MAX_DIMS {
+            return Err(Error::Param(format!(
+                "a vector has at most {} elements, not {}",
+                Self::MAX_DIMS,
+                out.len()
+            )));
+        }
+        Ok(Vector(out))
+    }
+}
+
+#[cfg(test)]
+mod vector_tests {
+    use super::Vector;
+    use crate::from_sql::FromSql;
+    use crate::row::tag;
+
+    #[test]
+    fn vectors_print_and_parse_both_text_forms() {
+        let v = Vector::from(vec![1.0, 2.5, -3.0]);
+        assert_eq!(v.to_string(), "[1.0,2.5,-3.0]");
+        assert_eq!(" [1, 2.5,-3] ".parse::<Vector>().unwrap(), v);
+        assert_eq!("{1,2.5,-3}".parse::<Vector>().unwrap(), v);
+        assert_eq!("[1e-3]".parse::<Vector>().unwrap().as_slice(), &[0.001]);
+        for bad in ["", "[]", "[1,,2]", "1,2", "[1,NaN]", "[inf]", "(1,2)", "[a]"] {
+            assert!(bad.parse::<Vector>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_vector_reads_from_its_text_and_from_an_array() {
+        // A vector column, as a server from 1.2.1 sends it.
+        assert_eq!(Vector::from_sql(tag::STRING, b"[1,2.5,-3]").unwrap().as_slice(), &[1.0, 2.5, -3.0]);
+        // Stored bytes from an older server are refused, not misread.
+        let stored = [0u8, 2, 0, 0, 0x3f, 0x80, 0, 0, 0x40, 0, 0, 0];
+        assert!(Vector::from_sql(tag::STRING, &stored).is_err());
+        assert!(Vector::from_sql(tag::I64, &7i64.to_le_bytes()).is_err());
     }
 }
