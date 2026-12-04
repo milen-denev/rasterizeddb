@@ -254,6 +254,12 @@ struct Args {
     #[arg(long = "vector-index-cache", value_name = "on|off", default_value = "on")]
     vector_index_cache: String,
 
+    /// `off` hands every row of an un-indexed `ORDER BY distance LIMIT k`
+    /// to the sort. `on` (the default) has the scan leave out rows it
+    /// already knows are not among the `k` nearest.
+    #[arg(long = "vector-nearest-scan", value_name = "on|off", default_value = "on")]
+    vector_nearest_scan: String,
+
     /// Seconds between two looks at every table and open partition (default: 60)
     #[arg(long = "auto-compact-interval-secs", value_name = "SECS")]
     auto_compact_interval_secs: Option<u64>,
@@ -2438,6 +2444,14 @@ fn main() -> std::io::Result<()> {
             "off" => rasterizeddb_core::core::vector::set_graph_cache(false),
             other => {
                 eprintln!("--vector-index-cache takes on or off, not {other:?}");
+                std::process::exit(2);
+            }
+        }
+        match args.vector_nearest_scan.trim().to_ascii_lowercase().as_str() {
+            "on" => {}
+            "off" => rasterizeddb_core::core::vector::set_nearest_scan(false),
+            other => {
+                eprintln!("--vector-nearest-scan takes on or off, not {other:?}");
                 std::process::exit(2);
             }
         }

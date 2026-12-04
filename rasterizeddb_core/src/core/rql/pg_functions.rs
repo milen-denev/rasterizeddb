@@ -1421,27 +1421,41 @@ fn mysql_leading_number(text: &str) -> f64 {
 /// A vector argument's numbers written over `out`: a `vector`'s, a
 /// `real[]`'s, or `'[1,2,3]'` text's.
 fn vector_into(v: &Value, out: &mut Vec<f32>) -> Result<(), String> {
+    match v {
+        Value::Data { bytes, db_type } => vector_bytes_into(bytes, db_type, out),
+        Value::Null => vector_bytes_into(&[], &DbType::STRING, out),
+    }
+}
+
+/// [`vector_into`] over a value's bytes where they lie.
+fn vector_bytes_into(bytes: &[u8], db_type: &DbType, out: &mut Vec<f32>) -> Result<(), String> {
     thread_local! {
         /// The last vector written as text, and its numbers: a query's
         /// vector is the same text for every row it is compared with.
         static LAST_TEXT: std::cell::RefCell<(String, Vec<f32>)> = const { std::cell::RefCell::new((String::new(), Vec::new())) };
     }
-    match v {
-        Value::Data { bytes, db_type: DbType::VECTOR } => {
+    match db_type {
+        DbType::VECTOR => {
             crate::core::vector::decode_into(bytes, out).ok_or_else(|| "a stored vector is damaged".to_string())
         }
-        Value::Data { bytes, db_type: DbType::ARRAY } => {
+        DbType::ARRAY => {
             *out = crate::core::vector::parse_array(bytes)
                 .ok_or_else(|| "a vector is a one-dimensional array of numbers without a NULL".to_string())?;
             Ok(())
         }
         other => {
-            let text = text_of(other);
+            // A string's bytes are compared with the last text as they are:
+            // making the text of a query's vector once per row (its bytes
+            // checked as UTF-8 and copied) was a quarter of an exact scan.
+            let written = (*other == DbType::STRING).then_some(bytes);
             LAST_TEXT.with(|last| {
                 let mut last = last.borrow_mut();
-                if last.0 != text || last.1.is_empty() {
-                    last.1 = crate::core::vector::parse_text(&text)?;
-                    last.0 = text;
+                if last.1.is_empty() || written.is_none_or(|w| w != last.0.as_bytes()) {
+                    let text = text_of(&Value::Data { bytes: bytes.to_vec(), db_type: other.clone() });
+                    if last.0 != text || last.1.is_empty() {
+                        last.1 = crate::core::vector::parse_text(&text)?;
+                        last.0 = text;
+                    }
                 }
                 out.clear();
                 out.extend_from_slice(&last.1);
@@ -1449,6 +1463,40 @@ fn vector_into(v: &Value, out: &mut Vec<f32>) -> Result<(), String> {
             })
         }
     }
+}
+
+/// The distance function `func` is, if it is one.
+pub(crate) fn distance_metric(func: PgFunc) -> Option<crate::core::vector::Metric> {
+    use crate::core::vector::Metric;
+    Some(match func {
+        PgFunc::L2Distance => Metric::L2,
+        PgFunc::CosineDistance => Metric::Cosine,
+        PgFunc::InnerProduct => Metric::Inner,
+        PgFunc::NegativeInnerProduct => Metric::NegativeInner,
+        PgFunc::L1Distance => Metric::L1,
+        _ => return None,
+    })
+}
+
+/// The distance between two vector values read where their bytes lie (a
+/// row's cell, a statement's literal): a scan copies neither.
+pub(crate) fn distance_between(
+    metric: crate::core::vector::Metric,
+    a: (&[u8], &DbType),
+    b: (&[u8], &DbType),
+) -> Result<f64, String> {
+    thread_local! {
+        /// Both operands' numbers, kept between rows: a distance over a
+        /// table allocates nothing.
+        static OPERANDS: std::cell::RefCell<(Vec<f32>, Vec<f32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    OPERANDS.with(|both| {
+        let mut both = both.borrow_mut();
+        let (x, y) = &mut *both;
+        vector_bytes_into(a.0, a.1, x)?;
+        vector_bytes_into(b.0, b.1, y)?;
+        crate::core::vector::distance(metric, x, y)
+    })
 }
 
 /// [`vector_into`], as a list of its own.
@@ -1810,18 +1858,14 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 NegativeInnerProduct => Metric::NegativeInner,
                 _ => Metric::L1,
             };
-            thread_local! {
-                /// Both operands' numbers, kept between rows: a distance
-                /// over a table allocates nothing.
-                static OPERANDS: std::cell::RefCell<(Vec<f32>, Vec<f32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+            fn bytes_of(v: &Value) -> (&[u8], DbType) {
+                match v {
+                    Value::Data { bytes, db_type } => (bytes.as_slice(), db_type.clone()),
+                    Value::Null => (&[], DbType::STRING),
+                }
             }
-            float_value(OPERANDS.with(|both| {
-                let mut both = both.borrow_mut();
-                let (a, b) = &mut *both;
-                vector_into(&args[0], a)?;
-                vector_into(&args[1], b)?;
-                crate::core::vector::distance(metric, a, b)
-            })?)
+            let ((a, at), (b, bt)) = (bytes_of(&args[0]), bytes_of(&args[1]));
+            float_value(distance_between(metric, (a, &at), (b, &bt))?)
         }
         VectorDims => int_value(vector_of(&args[0])?.len() as i64),
         VectorNorm => float_value(crate::core::vector::norm(&vector_of(&args[0])?)),

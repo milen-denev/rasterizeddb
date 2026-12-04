@@ -8703,6 +8703,98 @@ fn path_value(document: &[u8], steps: &[crate::core::jsonb::Step], as_text: bool
 }
 
 /// Evaluates `expr` for one row.
+/// A vector distance between a row's vector cell and a written vector (or
+/// two of either), computed over the bytes where they are. `None` for any
+/// other call, which is evaluated as every call is.
+///
+/// Evaluated as a call, each row's vector and the statement's were both
+/// copied into values first: two allocations and a kilobyte and a half moved
+/// per row of an exact nearest-neighbour scan.
+fn distance_in_place(func: &TextFunc, args: &[Expr], row: &Row, schema: &[SchemaField]) -> Option<Result<Value, String>> {
+    distance_over(func, args, schema, |id| {
+        row.columns.iter().find(|c| u64::from(c.schema_id) == id).map(|c| (c.data.into_slice(), &c.column_type))
+    })
+    .map(distance_value)
+}
+
+/// A distance as the value a call answers: a float, or NULL.
+fn distance_value(d: Result<Option<f64>, String>) -> Result<Value, String> {
+    d.map(|d| match d {
+        Some(d) => Value::Data { bytes: d.to_le_bytes().to_vec(), db_type: DbType::F64 },
+        None => Value::Null,
+    })
+}
+
+/// Whether `expr` is a vector distance between a column and a written
+/// vector: the one sort key a scan can keep the nearest rows by.
+pub(crate) fn is_column_distance(expr: &Expr) -> bool {
+    let Expr::Call(TextFunc::Pg(func), args) = expr else { return false };
+    crate::core::rql::pg_functions::distance_metric(*func).is_some()
+        && matches!(
+            args.as_slice(),
+            [Expr::Column(f), Expr::Literal { db_type: DbType::STRING | DbType::VECTOR, .. }]
+                | [Expr::Literal { db_type: DbType::STRING | DbType::VECTOR, .. }, Expr::Column(f)]
+                if f.db_type == DbType::VECTOR
+        )
+}
+
+/// [`distance_in_place`] over a serialized row that was never decoded: a
+/// sort key that is a distance is read from the scan's buffer, the row's
+/// vector not copied into a row first. `None` when `expr` is not that.
+pub(crate) fn distance_of_serialized(expr: &Expr, span: &[u8], schema: &[SchemaField]) -> Option<Result<Value, String>> {
+    distance_of_serialized_number(expr, span, schema).map(distance_value)
+}
+
+/// [`distance_of_serialized`] as a number (`None` inside for NULL).
+pub(crate) fn distance_of_serialized_number(expr: &Expr, span: &[u8], schema: &[SchemaField]) -> Option<Result<Option<f64>, String>> {
+    let Expr::Call(func, args) = expr else { return None };
+    // Decided before the row is read, so a damaged row is the caller's error.
+    let TextFunc::Pg(pg) = func else { return None };
+    crate::core::rql::pg_functions::distance_metric(*pg)?;
+    let cells: smallvec::SmallVec<[crate::core::row::row::SerializedCell<'_>; 8]> =
+        crate::core::row::row::serialized_cells(span).ok()?.collect::<std::io::Result<_>>().ok()?;
+    distance_over(func, args, schema, |id| {
+        cells.iter().find(|c| u64::from(c.schema_id) == id).map(|c| (c.data, &c.column_type))
+    })
+}
+
+/// The distance call `func(args)` over cells found by column id.
+fn distance_over<'a>(
+    func: &TextFunc,
+    args: &'a [Expr],
+    schema: &[SchemaField],
+    cell: impl Fn(u64) -> Option<(&'a [u8], &'a DbType)>,
+) -> Option<Result<Option<f64>, String>> {
+    let TextFunc::Pg(func) = func else { return None };
+    let metric = crate::core::rql::pg_functions::distance_metric(*func)?;
+    let [a, b] = args else { return None };
+    let mut null = false;
+    let mut operand = |e: &'a Expr| -> Option<(&'a [u8], &'a DbType)> {
+        match e {
+            Expr::Literal { bytes, db_type: db_type @ (DbType::STRING | DbType::VECTOR) } => Some((bytes.as_slice(), db_type)),
+            Expr::Column(field) if field.db_type == DbType::VECTOR => {
+                if let Some(flag) = crate::core::rql::nullable::flag_field(&field.name, schema) {
+                    if cell(flag.write_order).is_some_and(|(bytes, _)| crate::core::rql::nullable::flag_is_set(bytes)) {
+                        null = true;
+                        return Some((&[], &DbType::VECTOR));
+                    }
+                }
+                // A scan types a variable-width cell as text; the column's
+                // declared type says what its bytes are.
+                let (bytes, stored) = cell(field.write_order)?;
+                matches!(stored, DbType::VECTOR | DbType::STRING).then_some((bytes, &DbType::VECTOR))
+            }
+            _ => None,
+        }
+    };
+    let (a, at) = operand(a)?;
+    let (b, bt) = operand(b)?;
+    if null {
+        return Some(Ok(None));
+    }
+    Some(crate::core::rql::pg_functions::distance_between(metric, (a, at), (b, bt)).map(Some))
+}
+
 pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, String> {
     Ok(match expr {
         Expr::Null => Value::Null,
@@ -8829,6 +8921,9 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             }
         }
         Expr::Call(func, args) => {
+            if let Some(answer) = distance_in_place(func, args, row, schema) {
+                return answer;
+            }
             let mut values = Vec::with_capacity(args.len());
             for arg in args {
                 values.push(eval(arg, row, schema)?);
