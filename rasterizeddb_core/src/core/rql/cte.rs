@@ -3389,6 +3389,14 @@ async fn materialize_derived_inner(
         current = format!("{}{} {}{}", &current[..item.start], temp, item.alias, &current[item.end..]);
     }
 
+    // A paginator's `count(*)` over a derived table that only filters and
+    // orders: the count of its FROM and WHERE, with nothing materialised
+    // (`count_over_derived`).
+    if let Some(counted) = crate::core::rql::count_over_derived::rewrite(&current) {
+        current = counted;
+        found_any = true;
+    }
+
     // Bounded: each pass replaces one derived table with a name, so the count
     // strictly decreases. The cap is a backstop against a rewrite that fails to
     // shrink rather than a real limit on how many a statement may have.
