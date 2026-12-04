@@ -262,8 +262,42 @@ jobs:
           rm -rf "$debug/incremental"
           df -h . || true
 
+      # Run in batches, each batch's test executables deleted before the next
+      # links: the 386 suites at ~275 MB apiece are ~106 GB, more than the
+      # ~101 GB an ubuntu runner has left here, so one `cargo test` over all
+      # of them ran the disk out mid-run (run 47272185551, ENOSPC in
+      # insert_update_fairness). A failed batch does not stop the later ones;
+      # the step fails at the end if any did.
       - name: Compatibility suite (PostgreSQL / MySQL / SQL Server drivers)
-        run: cargo test --locked --target ${{ matrix.target }} -p rasterizeddb_compat --no-fail-fast
+        shell: bash
+        run: |
+          target=${{ matrix.target }}
+          debug="target/$target/debug"
+          sweep() {
+            for dir in "$debug"/deps "$debug"/build/rasterizeddb_compat/*/out; do
+              [ -d "$dir" ] || continue
+              find "$dir" -maxdepth 1 -regextype posix-extended -type f ! -name 'build_script_*' ! -name 'build-script-*' \
+                -regex '.*/[a-z0-9_]+-[0-9a-f]{16}(\.exe|\.pdb)?' \
+                \( -name '*.exe' -o -name '*.pdb' -o -perm -u+x \) -delete
+            done
+            df -h . | tail -1 || true
+          }
+          failed=0
+          cargo test --locked --target "$target" -p rasterizeddb_compat --no-fail-fast --lib --bins || failed=1
+          cargo test --locked --target "$target" -p rasterizeddb_compat --no-fail-fast --doc || failed=1
+          sweep
+          mapfile -t suites < <(ls rasterizeddb_compat/tests/*.rs | xargs -n1 basename | sed 's/\.rs$//' | sort)
+          [ ${#suites[@]} -gt 0 ] || { echo "no compat suites found"; exit 1; }
+          batch=64
+          for ((i = 0; i < ${#suites[@]}; i += batch)); do
+            args=()
+            for name in "${suites[@]:i:batch}"; do args+=(--test "$name"); done
+            echo "::group::compat suites $((i + 1))-$((i + ${#args[@]} / 2)) of ${#suites[@]}"
+            cargo test --locked --target "$target" -p rasterizeddb_compat --no-fail-fast "${args[@]}" || failed=1
+            echo "::endgroup::"
+            sweep
+          done
+          exit $failed
 
   # The SDK crates promise semver: a patch or minor release must not break
   # code written against the last release. Compared with the release tags'
