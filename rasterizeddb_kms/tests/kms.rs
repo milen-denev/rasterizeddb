@@ -693,6 +693,12 @@ fn the_store_holds_only_sealed_and_signed_state() {
     let marker = kms.dir.join("state").join("accept-store-rollback");
     std::fs::write(&marker, "").unwrap();
     kms.start();
+    // Removed after the start's audit row, which follows the listeners: the
+    // sockets answer a moment before, so wait for it (up to 10 s).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while marker.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     assert!(!marker.exists(), "the marker is used once");
     let rows = kms.ok(&["audit", "--limit", "100000"]);
     assert!(rows.as_array().unwrap().iter().any(|r| r["operation"] == "start" && r["detail"].as_str().unwrap().contains("ACCEPTED")));
