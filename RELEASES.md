@@ -47,6 +47,7 @@
 - **`SERIALIZABLE` can now fail with 40001 where 1.2.0 committed.** Releases up to 1.2.0 ran it as `REPEATABLE READ`. An application that asks for it must retry 40001, as on PostgreSQL. `--serializable snapshot` restores the old behaviour.
 - **A foreign key violation (23503) carries the key in `DETAIL`**, as PostgreSQL sends it ("Key (cols)=(vals) is not present in table \"p\"."), with the referencing table in the table field; the message head no longer holds it. Code that parsed the message for the key reads `DETAIL` instead.
 - **SQL Server front end:** an error now ends as much of a batch as SQL Server's does (above), where 1.2.0 failed only the statement and went on. `SET CONFIG mssql.batch_transaction = off` turns off the savepoint a writing batch runs in.
+- **Cloud shards run with a 90% memory guard by default** (`--memory-limit 90%` from `docker/cloud/scripts/shard.sh`; `MEMORY_LIMIT_PCT=0` turns it off). Past 90% of the machine's memory the longest-running statement fails with 53200, where before the kernel's out-of-memory killer ended the server and every database on it. The machine-sized values (threads, arenas, open partitions, query cache entries, index residency and cache, key/value memory and eviction) can each be set on their own in `shard.env`.
 
 ## 1.2.0 (2026-12-02)
 
