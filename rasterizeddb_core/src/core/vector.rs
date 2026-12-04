@@ -37,6 +37,148 @@ pub fn graph_cache() -> bool {
     GRAPH_CACHE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether a scan feeding `ORDER BY distance LIMIT k` leaves out the rows
+/// its own workers already know are not among the `k` nearest
+/// (`--vector-nearest-scan`, on by default). Off, every row is handed to the
+/// sort, as before.
+static NEAREST_SCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_nearest_scan(on: bool) {
+    NEAREST_SCAN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn nearest_scan() -> bool {
+    NEAREST_SCAN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+thread_local! {
+    /// `hnsw.ef_search` of the session whose statement this thread is
+    /// rewriting, 0 when it set none ([`with_search_width`]).
+    static SEARCH_WIDTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` (a statement's text rewrites) with the session's
+/// `hnsw.ef_search` in reach of [`search_width`].
+pub fn with_search_width<T>(width: usize, f: impl FnOnce() -> T) -> T {
+    let before = SEARCH_WIDTH.with(|w| w.replace(width));
+    let out = f();
+    SEARCH_WIDTH.with(|w| w.set(before));
+    out
+}
+
+/// How wide the session asked a vector index to be searched, 0 for the
+/// index's own choice.
+pub fn search_width() -> usize {
+    SEARCH_WIDTH.with(|w| w.get())
+}
+
+/// What a scan is told about the sort its rows go to: one ascending
+/// distance key and the number of rows the statement can use.
+pub struct NearestKeep {
+    pub where_clause: Box<str>,
+    pub key: crate::core::rql::expr::Expr,
+    pub schema: Vec<crate::core::row::schema::SchemaField>,
+    pub cap: usize,
+}
+
+tokio::task_local! {
+    static NEAREST: Option<std::sync::Arc<NearestKeep>>;
+}
+
+/// Runs `fut` with `keep` in scope (as `row::shaped::scope` does a shape).
+pub fn nearest_scope<F: std::future::Future>(
+    keep: Option<std::sync::Arc<NearestKeep>>,
+    fut: F,
+) -> impl std::future::Future<Output = F::Output> {
+    NEAREST.scope(keep, fut)
+}
+
+/// The hint in scope if it is for this read: this clause. The scope is one
+/// table's read (the executor sets it around a single source), and the scan
+/// knows that table by its cache scope, not its name, so the name is not
+/// compared; a row without the key's column is never turned away.
+pub(crate) fn nearest_for(where_clause: &str) -> Option<std::sync::Arc<NearestKeep>> {
+    NEAREST
+        .try_with(|k| k.as_ref().filter(|k| *k.where_clause == *where_clause).cloned())
+        .ok()
+        .flatten()
+}
+
+/// One scan worker's view of the `cap` nearest rows it has written.
+///
+/// A row is turned away only when `cap` rows this worker kept are strictly
+/// nearer, so no row of the statement's page is ever lost; what a worker
+/// keeps is more than the page, and the sort that follows picks from it. A
+/// distance that is NULL, NaN or an error is never turned away: the sort
+/// places or reports it as it always did.
+pub(crate) struct NearestWorker {
+    keep: std::sync::Arc<NearestKeep>,
+    /// The `cap` smallest distances so far, the largest on top.
+    held: std::collections::BinaryHeap<Held>,
+    turned_away: u64,
+}
+
+/// Rows scans have left out of a nearest-rows sort, since the process began.
+pub static NEAREST_TURNED_AWAY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Drop for NearestWorker {
+    fn drop(&mut self) {
+        if self.turned_away != 0 {
+            NEAREST_TURNED_AWAY.fetch_add(self.turned_away, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+struct Held(f64);
+
+impl PartialEq for Held {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0).is_eq()
+    }
+}
+impl Eq for Held {}
+impl PartialOrd for Held {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Held {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl NearestWorker {
+    pub(crate) fn new(keep: std::sync::Arc<NearestKeep>) -> Self {
+        NearestWorker { held: std::collections::BinaryHeap::with_capacity(keep.cap.min(4096) + 1), keep, turned_away: 0 }
+    }
+
+    /// Whether the serialized row `span`, just written, can be taken back.
+    pub(crate) fn turns_away(&mut self, span: &[u8]) -> bool {
+        let Some(Ok(Some(d))) = crate::core::rql::expr::distance_of_serialized_number(&self.keep.key, span, &self.keep.schema) else {
+            return false;
+        };
+        if d.is_nan() {
+            return false;
+        }
+        if self.held.len() < self.keep.cap {
+            self.held.push(Held(d));
+            return false;
+        }
+        match self.held.peek() {
+            Some(worst) if d > worst.0 => {
+                self.turned_away += 1;
+                true
+            }
+            _ => {
+                self.held.push(Held(d));
+                self.held.pop();
+                false
+            }
+        }
+    }
+}
+
 /// The most dimensions a vector may have, as pgvector's type.
 pub const MAX_DIMS: usize = 16_000;
 

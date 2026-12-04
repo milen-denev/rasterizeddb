@@ -2285,7 +2285,22 @@ pub async fn substitute_in_subqueries(
             .copied()
             .flatten();
         let zoned = zoned_item.unwrap_or(false);
-        let literal = subquery::rows_to_scalar(&rows, document, exact, zoned)?;
+        // A `vector` column's value (`ORDER BY v <-> (SELECT v FROM t WHERE
+        // id = 5)`): a scan reports the cell as text, as it does a document,
+        // and its packed bytes were refused as a constant.
+        let vector = crate::core::rql::cte::declared_item_types(&found.inner_sql, database).first().cloned().flatten()
+            == Some(crate::core::db_type::DbType::VECTOR);
+        let vector_literal = match rows.as_slice() {
+            [row] if vector && row.columns.len() == 1 && row.columns[0].column_type != crate::core::db_type::DbType::NULL => {
+                crate::core::vector::format_stored(row.columns[0].data.into_slice())
+                    .map(|text| crate::core::value_codec::quote_sql(&text))
+            }
+            _ => None,
+        };
+        let literal = match vector_literal {
+            Some(literal) => literal,
+            None => subquery::rows_to_scalar(&rows, document, exact, zoned)?,
+        };
         // No row: NULL of the column's type, as PostgreSQL types it. Bare, it
         // was text, and a lateral built over it (`LEFT JOIN ua ON ua.id =
         // (SELECT id FROM ua WHERE …)` over an empty table, Grafana's user
@@ -21978,10 +21993,22 @@ fn sort_rows_by_expressions(
             let mut keyed: Vec<(Vec<crate::core::rql::expr::Value>, usize)> =
                 Vec::with_capacity(total);
             let mut spans: Vec<&[u8]> = Vec::with_capacity(total);
+            // A lone distance key (`ORDER BY v <-> '[…]' LIMIT k`, the exact
+            // nearest-neighbour scan) is read from the buffer: decoding each
+            // row first copied its vector only to measure it.
+            let lone = match (keys, wide.as_slice()) {
+                ([(expr, _, _)], [false]) => Some(expr),
+                _ => None,
+            };
             for (index, span) in crate::core::row::row::serialized_rows(rows_bytes).enumerate() {
                 let span = span.map_err(|e| e.to_string())?;
-                let row = Row::decode(span).map_err(|e| e.to_string())?;
-                keyed.push((eval_keys(&row)?, index));
+                match lone.and_then(|expr| crate::core::rql::expr::distance_of_serialized(expr, span, schema)) {
+                    Some(key) => keyed.push((vec![key?], index)),
+                    None => {
+                        let row = Row::decode(span).map_err(|e| e.to_string())?;
+                        keyed.push((eval_keys(&row)?, index));
+                    }
+                }
                 spans.push(span);
             }
             order_keyed_rows(&mut keyed, &directions, Some(cap));
@@ -27660,8 +27687,42 @@ async fn execute_query_rows_body(
         });
     let shaped_by_scan = scan_shape.clone();
 
+    // `ORDER BY v <-> '[…]' LIMIT k` over one table: the scan is told the
+    // key and how many rows the statement can use, and its workers leave
+    // out rows that are not among that many nearest (`vector::NearestKeep`).
+    // Under the conditions `expr_sort_cap` (below) cuts the sort by; the
+    // sort still runs, over what the workers kept.
+    let nearest_keep: Option<std::sync::Arc<crate::core::vector::NearestKeep>> = match order_exprs.as_slice() {
+        [(key, false, None)]
+            if has_order_exprs
+                && crate::core::vector::nearest_scan()
+                && source.is_single()
+                && !distinct
+                && !has_distinct_on
+                && !has_windows
+                && row_lock.is_none()
+                && lock_fetch.is_none()
+                && !skip_locked
+                && crate::core::rql::expr::is_column_distance(key)
+                && !crate::core::rql::expr::output_is_wide(key) =>
+        {
+            written_limit
+                .and_then(|limit| usize::try_from(limit.saturating_add(offset)).ok())
+                .filter(|cap| *cap > 0 && *cap <= 100_000)
+                .map(|cap| {
+                    std::sync::Arc::new(crate::core::vector::NearestKeep {
+                        where_clause: query_row.where_clause.as_str().into(),
+                        key: key.clone(),
+                        schema: slot_schema.to_vec(),
+                        cap,
+                    })
+                })
+        }
+        _ => None,
+    };
+
     {
-        match crate::core::row::shaped::scope(scan_shape, source
+        match crate::core::vector::nearest_scope(nearest_keep, crate::core::row::shaped::scope(scan_shape, source
             .query_bytes_reporting(
                 &query_row.where_clause,
                 slot_schema,
@@ -27679,7 +27740,7 @@ async fn execute_query_rows_body(
                 if skip_locked || has_windows { None } else { query_row.limit },
                 query_row.order_by,
                 tx,
-            ))
+            )))
             .await
         {
             Ok((rows_bytes, scan_overfetched)) => {

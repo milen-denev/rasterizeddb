@@ -10704,7 +10704,11 @@ where
     let stmt = join_locked.as_ref().map_or(stmt, |(_, plain)| plain.as_str());
     // The text-only rewrites, shared with the native protocol
     // (`rewrite_statement_text`).
-    let rewritten = match rewrite_statement_text(database, stmt) {
+    let search_width = show_parameter(state, "hnsw.ef_search")
+        .and_then(|v| v.trim().trim_matches('\'').parse::<usize>().ok())
+        .filter(|w| (1..=1000).contains(w))
+        .unwrap_or(0);
+    let rewritten = match crate::core::vector::with_search_width(search_width, || rewrite_statement_text(database, stmt)) {
         Ok(text) => text,
         Err((code, message)) => {
             fail_statement(state, stream, code, &message).await?;

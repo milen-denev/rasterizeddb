@@ -319,6 +319,87 @@ async fn a_vector_column_stores_and_prints_as_pgvector_does() {
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM (SELECT DISTINCT e FROM v) d").await, "2");
 }
 
+/// An un-indexed `ORDER BY distance LIMIT k` has its scan leave out the
+/// rows that are not among the nearest: the answers are those of the scan
+/// that hands every row to the sort, over ties, NULLs, a WHERE, an OFFSET
+/// and a vector read from a subquery.
+#[cfg(feature = "vector")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_nearest_rows_of_a_scan_are_those_of_the_full_sort() {
+    use std::sync::atomic::Ordering;
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE near (id INT PRIMARY KEY, grp INT, e vector(4))").await;
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        // Few distinct values, so distances tie.
+        (seed % 7) as f32 - 3.0
+    };
+    let mut vectors: Vec<Option<[f32; 4]>> = Vec::new();
+    for chunk in 0..6 {
+        let mut values = Vec::new();
+        for i in 0..500 {
+            let id = chunk * 500 + i;
+            let v = [next(), next(), next(), next()];
+            if id % 97 == 0 {
+                vectors.push(None);
+                values.push(format!("({id}, {}, NULL)", id % 5));
+            } else {
+                vectors.push(Some(v));
+                values.push(format!("({id}, {}, '[{},{},{},{}]')", id % 5, v[0], v[1], v[2], v[3]));
+            }
+        }
+        ok(&db, &mut s, &format!("INSERT INTO near (id, grp, e) VALUES {}", values.join(","))).await;
+    }
+    let queries = [
+        "SELECT id FROM near ORDER BY e <-> '[0.5,0.25,-1,2]', id LIMIT 7",
+        // Which of two rows at one distance comes first is not decided.
+        "SELECT e <-> '[0.5,0.25,-1,2]' FROM near ORDER BY e <-> '[0.5,0.25,-1,2]' LIMIT 1",
+        "SELECT e <-> '[1,1,1,1]' FROM near ORDER BY e <-> '[1,1,1,1]' LIMIT 40",
+        "SELECT e <=> '[1,2,3,4]' FROM near WHERE grp = 3 ORDER BY e <=> '[1,2,3,4]' LIMIT 25 OFFSET 10",
+        "SELECT e <#> '[1,2,3,4]' FROM near ORDER BY '[1,2,3,4]' <#> e LIMIT 12",
+        "SELECT e <+> '[0,0,0,0]' FROM near ORDER BY e <+> '[0,0,0,0]' LIMIT 3000",
+        "SELECT e <-> '[0,0,0,0]' FROM near ORDER BY e <-> '[0,0,0,0]' DESC LIMIT 5",
+        "SELECT e <-> (SELECT e FROM near WHERE id = 5) FROM near ORDER BY e <-> (SELECT e FROM near WHERE id = 5) LIMIT 9",
+        "SELECT count(*) FROM (SELECT id FROM near ORDER BY e <-> '[3,3,3,3]' LIMIT 2990) x",
+    ];
+    let mut answers = Vec::new();
+    for on in [true, false] {
+        crate::core::vector::set_nearest_scan(on);
+        let before = crate::core::vector::NEAREST_TURNED_AWAY.load(Ordering::Relaxed);
+        let mut got = Vec::new();
+        for query in queries {
+            got.push(ok(&db, &mut s, query).await);
+        }
+        let turned_away = crate::core::vector::NEAREST_TURNED_AWAY.load(Ordering::Relaxed) - before;
+        if on {
+            assert!(turned_away > 2000, "the scan left out {turned_away} rows");
+        }
+        answers.push(got);
+    }
+    crate::core::vector::set_nearest_scan(true);
+    assert_eq!(answers[0], answers[1]);
+    // And against the distances worked out here.
+    let mut exact: Vec<f64> = vectors
+        .iter()
+        .flatten()
+        .map(|v| v.iter().map(|x| ((x - 1.0) * (x - 1.0)) as f64).sum::<f64>().sqrt())
+        .collect();
+    exact.sort_by(f64::total_cmp);
+    let got: Vec<f64> = column(&answers[0][2]).iter().map(|d| d.parse().unwrap()).collect();
+    assert_eq!(got.len(), 40);
+    for (g, e) in got.iter().zip(&exact) {
+        assert!((g - e).abs() < 1e-5, "{g} against {e}");
+    }
+    // A vector of another width is still an error, whichever row holds it.
+    ok(&db, &mut s, "CREATE TABLE loose (id INT PRIMARY KEY, e vector)").await;
+    ok(&db, &mut s, "INSERT INTO loose (id, e) VALUES (1, '[1,2]'), (2, '[1,2]'), (3, '[1,2]'), (4, '[1,2,3]')").await;
+    q(&db, &mut s, "SELECT id FROM loose ORDER BY e <-> '[1,1]' LIMIT 1").await.expect_err("different dimensions");
+}
+
 #[cfg(feature = "vector")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vectors_order_by_distance_with_and_without_an_index() {
@@ -396,6 +477,15 @@ async fn vectors_order_by_distance_with_and_without_an_index() {
         assert!(with.as_deref().is_some_and(|w| w.contains("vector_knn_candidate")), "{written}: {plain} -> {with:?}");
         assert_eq!(column(&ok(&db, &mut s, &inlined).await), exact, "{written}");
     }
+    // `SET hnsw.ef_search = 40`: the conjunct carries the width the graph
+    // is walked at, and never fewer candidates than the statement wants.
+    let plain = crate::core::rql::vector_sql::rewrite(probe).unwrap();
+    let narrow = crate::core::vector::with_search_width(40, || crate::core::rql::vector_sql::with_candidates(&db, &plain));
+    assert!(narrow.as_deref().is_some_and(|w| w.contains("'40:40'")), "{narrow:?}");
+    let few = crate::core::vector::with_search_width(4, || crate::core::rql::vector_sql::with_candidates(&db, &plain));
+    assert!(few.as_deref().is_some_and(|w| w.contains("'10:10'")), "{few:?}");
+    let unset = crate::core::rql::vector_sql::with_candidates(&db, &plain);
+    assert!(unset.as_deref().is_some_and(|w| w.contains("'64'")), "{unset:?}");
     // A filter beside the order still holds.
     let filtered = column(&ok(&db, &mut s, "SELECT id FROM items WHERE id < 100 ORDER BY embedding <-> '[0.25,-0.5,0.125]' LIMIT 5").await);
     assert_eq!(filtered.len(), 5);

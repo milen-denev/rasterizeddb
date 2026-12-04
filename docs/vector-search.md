@@ -34,6 +34,17 @@ of every row the `WHERE` keeps and returns the true nearest `k`. That is the
 right answer for tens of thousands of rows and for any query whose filter is
 selective.
 
+The scan does not hand every row to the sort. When the only sort key is the
+distance between a `vector` column and a written vector, ascending, with a
+`LIMIT`, each scan worker keeps the `k` smallest distances it has seen and
+leaves out a row that is farther than all of them; the sort then orders the
+few rows that are left. The answer is the full sort's (two rows at exactly
+the same distance may come in either order, as in PostgreSQL).
+`--vector-nearest-scan off` hands every row to the sort, as before.
+
+The vector may come from a subquery: `ORDER BY embedding <-> (SELECT
+embedding FROM items WHERE id = 5) LIMIT 10`.
+
 ## The approximate index
 
 `USING hnsw` builds a hierarchical navigable small world graph, the
@@ -97,7 +108,12 @@ in the statement before the index is looked for. So:
   rebuild.
 
 Index options (`WITH (m = …, ef_construction = …, lists = …)`) are read and
-not used; there is no `hnsw.ef_search`.
+not used.
+
+`SET hnsw.ef_search = n` (1 to 1000, pgvector's setting) walks the graph
+`n` wide for the session, or `SET LOCAL` for a transaction. Unset, the walk
+is at least 400 wide: slower than pgvector's default of 40 and with better
+recall on hard data.
 
 ### Measured
 
@@ -111,9 +127,9 @@ server's release build.
 |---|---|---|
 | load (200 inserts of 500 rows) | 10.1 s | 8-12 s |
 | table on disk | 58 MB | 58 MB |
-| exact search, no index | 58 ms | 126 ms |
+| exact search, no index | 58 ms | 12 ms (58 ms with `--vector-nearest-scan off`) |
 | HNSW build | 20 s | 18-27 s |
-| indexed search | 0.6 ms (`ef_search` 40), 2.2 ms (400) | 1.1 ms |
+| indexed search | 0.6 ms (`ef_search` 40), 2.2 ms (400) | 0.6 ms (`ef_search` 40), 1.1 ms (unset, 400 wide) |
 | recall@10 with the index | 1.00 | 1.00 |
 | index ready after a restart | at once | 0.3 s |
 
@@ -135,6 +151,5 @@ vectors, which have no structure and are the worst case for any such index.
 - At most 16,000 dimensions.
 - `halfvec`, `sparsevec`, `bit` distances, vector arithmetic (`+`, `-`,
   `*`), `avg(vector)` and `sum(vector)` are not built.
-- The exact scan is about twice as slow as PostgreSQL's (see above).
 - The type's OID is fixed (8490) where pgvector's is assigned at `CREATE
   EXTENSION`; clients that look `vector` up in `pg_type` by name find it.
