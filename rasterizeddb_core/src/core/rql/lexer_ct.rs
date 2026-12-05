@@ -212,17 +212,37 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                 }
             }
         }
-        // Table name is up to the next whitespace or '('
-        let paren_idx = after_create_table
-            .find('(')
-            .unwrap_or(after_create_table.len());
-        let mut table_name = after_create_table[..paren_idx].trim();
-        if let Some(ws_idx) = table_name.find(char::is_whitespace) {
-            table_name = &table_name[..ws_idx];
+        // Table name is up to the next whitespace or '(' outside double
+        // quotes: `"x, y"` and `"a(b"` are one name each. Cut at the space or
+        // the parenthesis, the first was created as `x,` and could then be
+        // named by nothing, GRANT included; a SELECT answered from `x,`.
+        let name_end = {
+            let bytes = after_create_table.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'(' {
+                i = if bytes[i] == b'"' { crate::core::sql_scan::quoted_end(bytes, i, b'"') } else { i + 1 };
+            }
+            i.min(bytes.len())
+        };
+        let table_name = crate::core::sql_scan::last_name_segment(&after_create_table[..name_end]);
+        let table_name = if table_name.len() >= 2 && table_name.starts_with('"') && table_name.ends_with('"') {
+            table_name[1..table_name.len() - 1].replace("\"\"", "\"")
+        } else {
+            table_name.trim_matches('"').to_string()
+        };
+        // The statements that name a table afterwards (INSERT, UPDATE, DROP,
+        // …) read a name up to a space or `(` too, so a table under such a
+        // name could be created and then named by nothing: refused, as a
+        // name holding `"` is.
+        if table_name.contains(|c: char| c.is_whitespace() || c == '(' || c == ')') {
+            rejection.replace(format!(
+                "a table name containing a space or a parenthesis ({:?}) is not supported yet; \
+                 name the table without one",
+                table_name
+            ));
+            return None;
         }
-        let table_name = crate::core::sql_scan::last_name_segment(table_name)
-            .trim_matches('"')
-            .to_string();
+        let name_end_in_sql = after_create_table.as_ptr() as usize - sql.as_ptr() as usize + name_end;
         // Find the part between the first '(' and the last ')'.
         //
         // Not the column list's matching `)`, though `top_level_pieces` could
@@ -230,7 +250,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
         // COMMIT`) keep what this has always done with them, which for a
         // parenthesised one is a separate latent bug, pinned by
         // `other_trailers_behave_as_they_did_before`.
-        let start = sql.find('(')?;
+        let start = name_end_in_sql + sql[name_end_in_sql..].find('(')?;
         let end = sql.rfind(')')?;
         let columns_str = &sql[start + 1..end];
         let mut columns = Vec::new();
