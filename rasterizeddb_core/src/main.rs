@@ -96,7 +96,7 @@ enum Protocol {
 #[derive(Parser, Debug)]
 #[command(
     name = "rasterizeddb_core",
-    version,
+    version = rasterizeddb_core::VERSION,
     about = "RasterizedDB Core Server"
 )]
 struct Args {
