@@ -86,6 +86,8 @@ mod engine_bug_tests;
 #[cfg(test)]
 mod correlated_subquery_tests;
 #[cfg(test)]
+mod cross_join_order_tests;
+#[cfg(test)]
 mod derived_pushdown_tests;
 #[cfg(test)]
 mod vacuum_snapshot_tests;
@@ -10285,6 +10287,22 @@ pub(crate) fn rewrite_statement_text<'a>(
         return Err((
             "0A000",
             format!("a quoted identifier containing a double quote is not supported yet: {}", name),
+        ));
+    }
+
+    // `[name]` is SQL Server's quoting, read here as a name with brackets
+    // in it ("relation 'featurevalues]' does not exist"): refused, saying
+    // what to write.
+    if let Some(name) = crate::core::sql_scan::tsql_bracket_name(&stmt) {
+        let inner = name.trim_start_matches('[').trim_end_matches(']');
+        return Err((
+            "42601",
+            format!(
+                "{name} is SQL Server's quoting, and this connection reads PostgreSQL's: write \"{}\" \
+                 (a table created over the SQL Server protocol keeps a dot in its name as U+2024, \
+                 one dot leader, lowercased), or send the statement over the SQL Server protocol",
+                inner.replace('.', "\u{2024}").to_lowercase()
+            ),
         ));
     }
 

@@ -1377,6 +1377,50 @@ pub fn skip_quoted(bytes: &[u8], i: usize) -> Option<usize> {
     }
 }
 
+/// The first name in `sql` quoted SQL Server's way, `[name]`, where
+/// PostgreSQL's grammar has no `[` (after `FROM`, `JOIN`, `INTO`, `UPDATE`
+/// or `TABLE`, or as `].[`), as written with its brackets; `None` when there
+/// is none. Strings, quoted identifiers and comments are skipped.
+///
+/// Such a statement sent over PostgreSQL's protocol or the native one (rdb
+/// Studio's) was read as names with brackets in them: `FROM
+/// [dbo].[DenevCloud.ERP.FeatureValues]` failed with "relation
+/// 'featurevalues]' does not exist". It is refused where it enters, saying
+/// what to write instead.
+pub fn tsql_bracket_name(sql: &str) -> Option<&str> {
+    let bytes = sql.as_bytes();
+    memchr::memchr(b'[', bytes)?;
+    const BEFORE: [&[u8]; 5] = [b"FROM", b"JOIN", b"INTO", b"UPDATE", b"TABLE"];
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] != b'[' {
+            i += 1;
+            continue;
+        }
+        let dotted = i >= 2 && bytes[i - 1] == b'.' && bytes[i - 2] == b']';
+        let mut j = i;
+        while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+            j -= 1;
+        }
+        let spaced = j < i;
+        let mut k = j;
+        while k > 0 && is_identifier_byte(bytes[k - 1]) {
+            k -= 1;
+        }
+        let keyword = spaced && (k == 0 || !is_identifier_byte(bytes[k - 1])) && BEFORE.iter().any(|w| bytes[k..j].eq_ignore_ascii_case(w));
+        if dotted || keyword {
+            let close = memchr::memchr(b']', &bytes[i..]).map_or(bytes.len(), |p| i + p + 1);
+            return sql.get(i..close);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// The first quoted identifier in `sql` holding a doubled quote (`"a""b"`,
 /// the name `a"b`), as written; `None` when there is none. Strings, escape
 /// strings, dollar quotes and comments are skipped.
@@ -5484,6 +5528,26 @@ mod tests {
         );
         assert!(super::has_zoned_timestamp_literal("a > '2024-01-01 09:00:00+05'"));
         assert!(!super::has_zoned_timestamp_literal("a > '2024-01-01 09:00:00'"));
+    }
+
+    #[test]
+    fn tsql_bracket_names_are_found_where_postgresql_has_no_bracket() {
+        use super::tsql_bracket_name as found;
+        assert_eq!(found("SELECT DISTINCT [f].[StringValue] FROM [dbo].[DenevCloud.ERP.FeatureValues] AS [f]"), Some("[StringValue]"));
+        assert_eq!(found("select * from [DenevCloud.ERP.Products]"), Some("[DenevCloud.ERP.Products]"));
+        assert_eq!(found("SELECT 1 FROM t JOIN\n  [x] ON true"), Some("[x]"));
+        for fine in [
+            "SELECT a[1], b[2:3] FROM t",
+            "SELECT ARRAY[1,2]",
+            "SELECT '{}'::int[] FROM t",
+            "SELECT 'FROM [x]' FROM t",
+            "SELECT \"FROM [x]\" FROM t",
+            "SELECT 1 -- FROM [x]\n",
+            "SELECT x FROM t WHERE v <-> '[1,2]' < 3",
+            "SELECT 1",
+        ] {
+            assert_eq!(found(fine), None, "{fine}");
+        }
     }
 
     #[test]

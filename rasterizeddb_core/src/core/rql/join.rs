@@ -1408,6 +1408,86 @@ pub fn next_to_scan(plan: &JoinPlan, scanned: &[Option<RowSet>]) -> Option<(usiz
         .map(|i| (i, None))
 }
 
+/// The order [`combine`] joins the relations in: their own order, except
+/// that a relation joined by a cross join (`a CROSS JOIN b`, `FROM a, b`
+/// with no equality between them) waits until the inner joins that do not
+/// need it are done, and joins then, as late as a join keyed on it allows.
+///
+/// `FROM brands b CROSS JOIN featurevalues m JOIN features mt ON mt.id =
+/// m.featureid JOIN eligible e ON e.id = m.productid` built brands × every
+/// feature value first and only then dropped the values the two joins
+/// reject: a statement that ran for ever at 100% CPU. Every product is the
+/// same set of tuples in whatever order it is built, so only its size
+/// changes: the cross join now multiplies what the inner joins kept. When
+/// the first relation is the one cross-joined, the plan starts from the
+/// second.
+///
+/// Only where every join is inner or cross and no relation's `ON` reads
+/// the tuples built so far (`left_condition`, `pair_condition`, a `RIGHT`
+/// or `FULL` join's `match_condition`, an anti-join): those depend on what
+/// is joined before them. The tuple layout never changes, only the order
+/// the slots are filled in.
+fn execution_order(plan: &JoinPlan) -> Vec<usize> {
+    let n = plan.relations.len();
+    let natural = || (0..n).collect::<Vec<usize>>();
+    if n < 3 {
+        return natural();
+    }
+    let reorderable = plan.relations.iter().enumerate().all(|(i, r)| {
+        let plain = r.left_condition.is_none()
+            && r.pair_condition.is_none()
+            && r.match_condition.is_none()
+            && !r.require_unmatched;
+        let kind_ok = match &r.join {
+            None => i == 0,
+            Some(j) => matches!(j.kind, JoinKind::Inner | JoinKind::Cross) && (j.kind == JoinKind::Cross || j.left_rel < i),
+        };
+        plain && kind_ok
+    });
+    if !reorderable {
+        return natural();
+    }
+    let is_cross = |i: usize| plan.relations[i].join.as_ref().is_some_and(|j| j.kind == JoinKind::Cross);
+    let needed_by_later = |i: usize| {
+        plan.relations[i + 1..]
+            .iter()
+            .any(|r| r.join.as_ref().is_some_and(|j| j.kind == JoinKind::Inner && j.left_rel == i))
+    };
+    // Start from the second relation when the first is only cross-joined to
+    // it and the joins after are keyed on the second.
+    let seed = if is_cross(1) && needed_by_later(1) && !needed_by_later(0) { 1 } else { 0 };
+    let deferred = |i: usize| i != seed && (is_cross(i) || i == 0);
+    let mut order = Vec::with_capacity(n);
+    let mut done = vec![false; n];
+    order.push(seed);
+    done[seed] = true;
+    for i in 0..n {
+        if done[i] || deferred(i) {
+            continue;
+        }
+        if let Some(j) = &plan.relations[i].join
+            && j.kind == JoinKind::Inner
+            && !done[j.left_rel]
+        {
+            // Keyed on a deferred relation: it joins now, just before.
+            order.push(j.left_rel);
+            done[j.left_rel] = true;
+        }
+        order.push(i);
+        done[i] = true;
+    }
+    for (i, d) in done.iter_mut().enumerate() {
+        if !*d {
+            order.push(i);
+            *d = true;
+        }
+    }
+    if order != natural() {
+        log::debug!("join order {order:?}: cross joins after the inner joins that do not need them");
+    }
+    order
+}
+
 /// Executes the join over already-scanned per-relation rows.
 ///
 /// `scanned[i]` holds the rows of `plan.relations[i]`. Relations must be joined
@@ -1435,15 +1515,28 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
     }
 
     let width = plan.relations.len();
-    let mut combined: Vec<u32> = Vec::with_capacity(scanned[0].len() * width);
-    for r in 0..scanned[0].len() {
-        combined.push(r as u32);
-        combined.extend(std::iter::repeat_n(NO_ROW, width - 1));
+    let order = execution_order(plan);
+    let seed = order[0];
+    let mut combined: Vec<u32> = Vec::with_capacity(scanned[seed].len() * width);
+    for r in 0..scanned[seed].len() {
+        let at = combined.len();
+        combined.extend(std::iter::repeat_n(NO_ROW, width));
+        combined[at + seed] = r as u32;
     }
+    // The relation the reordered plan no longer starts from is joined as
+    // the cross join its successor made it (`execution_order`).
+    let crossed = JoinedRelation {
+        kind: JoinKind::Cross,
+        left_rel: seed,
+        keys: Vec::new(),
+    };
 
-    for (idx, relation) in plan.relations.iter().enumerate().skip(1) {
-        let Some(join) = relation.join.as_ref() else {
-            continue;
+    for &idx in &order[1..] {
+        let relation = &plan.relations[idx];
+        let join = match relation.join.as_ref() {
+            Some(join) if idx != 0 => join,
+            _ if idx == 0 => &crossed,
+            _ => continue,
         };
 
         // A cross join pairs every combined row with every row of this
