@@ -102,9 +102,9 @@ impl Database {
         let root = self.partition_root().map_err(|e| e.to_string())?;
         // Every file table records where it is; one anywhere but the root (a
         // pool location, a key/value or memory backend) would move.
-        let root_key = crate::core::partition::files::dir_key(&root.to_string_lossy());
+        let root_str = root.to_string_lossy();
         if let Some(spec) = super::super::pool_spec_of(&self.storage, name)
-            .filter(|spec| crate::core::partition::files::dir_key(spec) != root_key)
+            .filter(|spec| !crate::core::partition::files::same_dir(spec, &root_str))
         {
             return Err(format!(
                 "table \"{name}\" has a storage placement recorded ({spec}); a partitioned table lives in the \

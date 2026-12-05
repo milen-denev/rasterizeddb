@@ -415,6 +415,13 @@ impl LedgerHooks for LedgerGuard {
     fn statement(&self, store_key: &str, request: LedgerRequest<'_>) -> Result<LedgerReply, String> {
         statements::run(self, store_key, request)
     }
+
+    /// Where the chain, the vault keyrings and audit log and the signing key
+    /// are: `RDB_LEDGER_DIR`'s directory for the store when one is set, so
+    /// a backup ships them from there.
+    fn sidecar_dir(&self, store_key: &str) -> std::path::PathBuf {
+        store::chain_dir(store_key)
+    }
 }
 
 mod statements;

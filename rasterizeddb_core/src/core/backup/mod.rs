@@ -99,6 +99,7 @@ mod upload_window_tests;
 pub mod restore;
 pub mod s3;
 pub mod standby;
+mod sidecars;
 #[cfg(test)]
 mod standby_tests;
 /// An in-process S3 for tests; see its module docs.
@@ -632,6 +633,9 @@ pub struct BackupService {
     snapshot_lock: tokio::sync::Mutex<()>,
     /// One archive flush at a time, so two do not claim the same segments.
     archive_lock: tokio::sync::Mutex<()>,
+    /// What each database's ledger and vault sidecars were shipped through
+    /// (`sidecars`). Used under `archive_lock`.
+    sidecars: sidecars::Tracker,
     /// Both flags are padded. They are polled on the archive path and set
     /// almost never, and unpadded they sat next to three `tokio::sync::Mutex`
     /// fields — each of which carries its own atomic state that the locking
@@ -775,6 +779,7 @@ impl BackupService {
             manifest: tokio::sync::Mutex::new(manifest),
             snapshot_lock: tokio::sync::Mutex::new(()),
             archive_lock: tokio::sync::Mutex::new(()),
+            sidecars: Default::default(),
             shutting_down: AtomicBool::new(false).into(),
             archiving_suspended: AtomicBool::new(false).into(),
             attached: std::sync::Mutex::new(Vec::new()),
@@ -1689,6 +1694,16 @@ impl BackupService {
                 )));
             }
             manifest.snapshots.push(entry.clone());
+        }
+
+        // A whole copy of every database's ledger and vault files, at or
+        // above this snapshot's first sequence, so a restore from it has
+        // them wherever they live: a snapshot copies only those inside the
+        // database's directory (`sidecars`).
+        {
+            let _one_at_a_time = self.archive_lock.lock().await;
+            let databases: Vec<String> = streams.iter().map(|(key, _)| key.clone()).collect();
+            self.ship_sidecars_locked(&databases, true).await;
         }
 
         self.prune().await?;
@@ -2664,6 +2679,93 @@ impl BackupService {
     /// its own put a transaction's outcome in the archive without the rows its
     /// location's log still held, and a restore came back with a later commit
     /// and without an earlier one.
+    /// The directory holding `database`'s ledger and vault sidecars.
+    fn sidecar_dir_of(&self, database: &str) -> PathBuf {
+        let store = if database.is_empty() {
+            self.location.clone()
+        } else {
+            Path::new(&self.location).join(database).to_string_lossy().into_owned()
+        };
+        crate::core::ledger_hooks::sidecar_dir(&store)
+    }
+
+    /// Ships what changed in the sidecar directories of `databases` (with
+    /// `full`, each whole) and records each shipment in the catalogue, for
+    /// the caller to publish. Under `archive_lock`. Returns how many were
+    /// recorded; a database that fails is reported, and its changes go with
+    /// its next shipment.
+    async fn ship_sidecars_locked(self: &Arc<Self>, databases: &[String], full: bool) -> u32 {
+        if full {
+            self.sidecars.reset();
+        }
+        let mut shipped = 0;
+        for database in databases {
+            if database.starts_with(LOCATION_KEY_PREFIX) {
+                continue;
+            }
+            let dir = self.sidecar_dir_of(database);
+            if !dir.is_dir() {
+                continue;
+            }
+            match self.ship_sidecars_of(database, &dir, full).await {
+                Ok(true) => shipped += 1,
+                Ok(false) => {}
+                Err(e) => warn!(
+                    "Backup of {}: the ledger and vault files of {} ({}) were not shipped this pass: {e}. \
+                     A restore past the last snapshot lacks their changes until a later shipment.",
+                    self.location,
+                    if database.is_empty() { "the default database" } else { database.as_str() },
+                    dir.display()
+                ),
+            }
+        }
+        shipped
+    }
+
+    async fn ship_sidecars_of(self: &Arc<Self>, database: &str, dir: &Path, full: bool) -> io::Result<bool> {
+        let this = self.clone();
+        let (name, at) = (database.to_string(), dir.to_path_buf());
+        let capture = tokio::task::spawn_blocking(move || this.sidecars.capture(&name, &at, full))
+            .await
+            .map_err(|e| io::Error::other(format!("sidecar capture panicked: {e}")))??;
+        let Some(mut capture) = capture else {
+            return Ok(false);
+        };
+        let seal = self.customer_key(database)?;
+        let sequence = self.next_segment_sequence().await;
+        let key = self.config.key(&sidecars::object_suffix(database, sequence));
+        let body = std::mem::take(&mut capture.body);
+        let (level, threads, long_range) = (self.config.segment_level, self.compression_threads(), self.config.long_range);
+        let compressed = tokio::task::spawn_blocking(move || compress_bundle(&body, level, threads, long_range))
+            .await
+            .map_err(|e| io::Error::other(format!("sidecar compressor panicked: {e}")))??;
+        #[cfg(feature = "tde")]
+        let compressed = match &seal {
+            Some(seal_key) => crate::core::tde::envelope::seal(
+                seal_key,
+                crate::core::tde::envelope::Kind::LogBundle,
+                &sidecars::seal_context(database, sequence),
+                &compressed,
+            )?,
+            None => compressed,
+        };
+        #[cfg(not(feature = "tde"))]
+        let _ = &seal;
+        let compressed_bytes = compressed.len() as u64;
+        self.client.put_object(&key, &compressed).await?;
+        self.manifest.lock().await.record_sidecars(manifest::SidecarShipment {
+            database: database.to_string(),
+            sequence,
+            key,
+            archived_at: timeutil::now_unix(),
+            files: capture.files.clone(),
+            compressed_bytes,
+            full,
+        });
+        self.sidecars.commit(capture);
+        Ok(true)
+    }
+
     async fn flush_staged_segments(self: &Arc<Self>) -> io::Result<ArchiveReport> {
         if let Err(e) = self.require_catalogue() {
             // Staging goes on growing while nothing may be uploaded.
@@ -2865,13 +2967,22 @@ impl BackupService {
             return Err(e);
         }
 
+        // The ledger and vault files of every database whose log went up:
+        // what they need for the commits just archived (`sidecars`).
+        let uploaded_databases: Vec<String> = staged_names
+            .iter()
+            .filter(|name| report.bundles > 0 && !name.starts_with(LOCATION_KEY_PREFIX))
+            .cloned()
+            .collect();
+        let shipped = self.ship_sidecars_locked(&uploaded_databases, false).await;
+
         // Only now: every bundle holding records through the cut is recorded.
         let recorded = match cut {
             Some(lsns) => self.record_cut(lsns, &staged_names).await,
             None => false,
         };
 
-        if report.bundles > 0 || recorded {
+        if report.bundles > 0 || recorded || shipped > 0 {
             self.publish_manifest().await?;
             info!(
                 "Archived {} log segments in {} bundle(s), {} -> {} bytes, through LSN {}",
@@ -3106,7 +3217,21 @@ impl BackupService {
             // survivor replays is behind every snapshot kept.
             let kept: std::collections::HashSet<u64> = manifest.segments.iter().map(|s| s.sequence).collect();
             manifest.fences.retain(|f| kept.contains(&f.segment_sequence));
-            plan.doomed
+            // A sidecar shipment below every kept snapshot's first sequence
+            // is applied by no restore: each starts from its snapshot's
+            // full shipment, which is at or above it.
+            let mut doomed = plan.doomed;
+            let floors: Option<Vec<u64>> = manifest.snapshots.iter().map(|s| s.first_segment_sequence).collect();
+            if let Some(floor) = floors.and_then(|f| f.into_iter().min()) {
+                manifest.sidecars.retain(|s| {
+                    let keep = s.sequence >= floor;
+                    if !keep {
+                        doomed.push(s.key.clone());
+                    }
+                    keep
+                });
+            }
+            doomed
         };
 
         // Catalogue first. An object that outlives its entry is orphaned
@@ -4767,6 +4892,7 @@ mod tests {
             manifest: tokio::sync::Mutex::new(Manifest::new("rdb-test".to_string())),
             snapshot_lock: tokio::sync::Mutex::new(()),
             archive_lock: tokio::sync::Mutex::new(()),
+            sidecars: Default::default(),
             shutting_down: CacheGuard::new(AtomicBool::new(false)),
             archiving_suspended: CacheGuard::new(AtomicBool::new(false)),
             attached: std::sync::Mutex::new(Vec::new()),
@@ -4840,6 +4966,7 @@ mod tests {
             manifest: tokio::sync::Mutex::new(Manifest::new("rdb-test".to_string())),
             snapshot_lock: tokio::sync::Mutex::new(()),
             archive_lock: tokio::sync::Mutex::new(()),
+            sidecars: Default::default(),
             shutting_down: CacheGuard::new(AtomicBool::new(false)),
             archiving_suspended: CacheGuard::new(AtomicBool::new(false)),
             attached: std::sync::Mutex::new(Vec::new()),

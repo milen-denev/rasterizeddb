@@ -1021,8 +1021,23 @@ impl StorageManager {
             return Some(normalize(recorded));
         }
         let recorded = normalize(recorded);
-        let now = self.state.read().aliases.iter().find(|(from, _)| *from == recorded).map(|(_, to)| to.clone())?;
-        self.holds_partitions_at(&now).then_some(now)
+        let aliased = self.state.read().aliases.iter().find(|(from, _)| *from == recorded).map(|(_, to)| to.clone());
+        if let Some(now) = aliased {
+            return self.holds_partitions_at(&now).then_some(now);
+        }
+        // The same directory under another spelling (a symlink, a bind
+        // mount): the pool's own spelling of it, so a respelled pool file or
+        // root does not refuse every table placed there (E1).
+        let same = |p: &str| crate::core::partition::files::same_on_disk(Path::new(p), Path::new(&recorded));
+        if let Some(root) = self.root.as_deref().filter(|r| same(r)) {
+            return Some(root.to_string());
+        }
+        self.state
+            .read()
+            .locations
+            .iter()
+            .find(|l| l.role == LocationRole::Primary && same(&l.path))
+            .map(|l| l.path.clone())
     }
 
     pub fn holds_partitions_at(&self, path: &str) -> bool {

@@ -341,7 +341,6 @@ pub async fn rebalance_partitions(database: &Arc<Database>, dry_run: bool) -> Re
 /// [`rebalance_partitions`]'s plan, moving nothing.
 async fn plan_partitions(database: &Arc<Database>, pool: &StorageManager) -> Result<Vec<PartitionMove>, String> {
     let reports = pool.locations();
-    let key = |path: &str| crate::core::partition::files::dir_key(path);
     // Every materialized partition, where it is and how big; sorted, so a
     // DRY RUN and the run after it plan the same moves.
     let mut parts: Vec<(String, u32, String, u64)> = Vec::new();
@@ -371,8 +370,15 @@ async fn plan_partitions(database: &Arc<Database>, pool: &StorageManager) -> Res
     if usable.is_empty() {
         return Ok(Vec::new());
     }
-    // A partition's directory as the pool names the location it is in.
-    let named = |dir: &str| reports.iter().map(|r| r.location.path.clone()).find(|p| key(p) == key(dir));
+    // A partition's directory as the pool names the location it is in,
+    // under any spelling: one left unmatched read as stranded and was
+    // "evacuated", which could copy it onto itself and delete the source.
+    let named = |dir: &str| {
+        reports
+            .iter()
+            .map(|r| r.location.path.clone())
+            .find(|p| crate::core::partition::files::same_dir(p, dir))
+    };
     let floor = pool.min_free_bytes();
     let mut free: std::collections::HashMap<String, u64> = reports
         .iter()
