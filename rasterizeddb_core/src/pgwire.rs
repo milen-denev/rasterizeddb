@@ -3353,6 +3353,10 @@ struct SessionState {
     /// own transaction state) leaves the journal with a statement and no
     /// reason.
     statement_error: Option<String>,
+    /// The SQLSTATE the failed statement was answered with, beside
+    /// `statement_error`: a statement run inside another (a partition's
+    /// part of a parent's) reports it as its own.
+    statement_sqlstate: Option<String>,
     /// A statement this session runs for a view statement of its own (a
     /// materialized view's table DDL, a rename's): the view guards on table
     /// DDL let it through (`rql::views`).
@@ -3845,6 +3849,7 @@ impl SessionState {
             error_in_batch: false,
             message_us: crate::core::statement_clock::wall_us(),
             statement_error: None,
+            statement_sqlstate: None,
             view_internal: false,
             partition_internal: false,
             system_catalog: false,
@@ -7647,6 +7652,7 @@ where
     state.statement_failed = true;
     state.error_in_batch = true;
     state.statement_error = Some(message.to_string());
+    state.statement_sqlstate = Some(sqlstate.to_string());
     if let Some(t) = state.transaction.as_mut() {
         t.failed = true;
         if let Some(mark) = t.ddl_mark.take() {
@@ -8497,6 +8503,7 @@ where
     // statements dropped without a reply.
     state.statement_failed = false;
     state.statement_error = None;
+    state.statement_sqlstate = None;
     // What an error's position counts in (`error_position`).
     state.error_text.clear();
     // A partitioned parent is dropped with its partitions
@@ -9870,6 +9877,7 @@ where
                 state.deferred_conflict = false;
                 state.statement_failed = false;
                 state.statement_error = None;
+                state.statement_sqlstate = None;
                 let ran = crate::core::rql::statement_snapshot::write_scope(execute_single_statement(
                     database,
                     state,
@@ -9994,6 +10002,7 @@ where
     // so left the previous statement's flag standing for them.
     state.statement_failed = false;
     state.statement_error = None;
+    state.statement_sqlstate = None;
 
     #[cfg(not(feature = "query_stats"))]
     {
@@ -10874,6 +10883,15 @@ where
     {
         return Ok(());
     }
+    // `DROP INDEX` names an index, not its table: one a parent made is
+    // carried to its partitions and leaves the parent's recipe.
+    if !state.partition_internal
+        && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+        && crate::core::rql::declared_partitions::dropped_indexes(stmt).is_some()
+        && Box::pin(declared_partition_statements::drop_parent_index(database, state, stream, stmt)).await?
+    {
+        return Ok(());
+    }
     // Row-level security (R3): policies, and switching it on a table.
     if (crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"POLICY")
         || crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"ROW LEVEL SECURITY"))
@@ -11096,13 +11114,14 @@ where
                 partition_text = text;
                 partition_text.as_str()
             }
-            Ok(Rewrite::Many { statements, verb }) => {
+            Ok(Rewrite::Many { statements, verb, counted }) => {
                 return Box::pin(declared_partition_statements::run_many(
                     database,
                     state,
                     stream,
                     statements,
                     verb,
+                    counted,
                     result_formats,
                     omit_description,
                 ))

@@ -972,6 +972,56 @@ pub fn parent_ddl(sql: &str) -> Option<ParentDdl> {
     None
 }
 
+/// The indexes `DROP INDEX [CONCURRENTLY] [IF EXISTS] a, b [CASCADE]`
+/// names, lowercased as the catalogue keeps them; `None` for any other
+/// statement.
+pub fn dropped_indexes(sql: &str) -> Option<Vec<String>> {
+    let (toks, _) = lock_set::tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    if !(kw(0, "DROP") && kw(1, "INDEX")) {
+        return None;
+    }
+    let mut at = 2;
+    if kw(at, "CONCURRENTLY") {
+        at += 1;
+    }
+    if kw(at, "IF") && kw(at + 1, "EXISTS") {
+        at += 2;
+    }
+    let mut names = Vec::new();
+    loop {
+        let (name, next) = name_at(&toks, at)?;
+        names.push(name.to_ascii_lowercase());
+        if toks.get(next) != Some(&Tok::Punct(',')) {
+            break;
+        }
+        at = next + 1;
+    }
+    Some(names)
+}
+
+/// The name `CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] name ON …`
+/// gives its index, lowercased; `None` when it gives none.
+pub fn created_index(sql: &str) -> Option<String> {
+    let (toks, _) = lock_set::tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let mut at = if kw(1, "UNIQUE") { 2 } else { 1 };
+    if !(kw(0, "CREATE") && kw(at, "INDEX")) {
+        return None;
+    }
+    at += 1;
+    if kw(at, "CONCURRENTLY") {
+        at += 1;
+    }
+    if kw(at, "IF") && kw(at + 1, "NOT") && kw(at + 2, "EXISTS") {
+        at += 3;
+    }
+    if kw(at, "ON") {
+        return None;
+    }
+    name_at(&toks, at).map(|(name, _)| name.to_ascii_lowercase())
+}
+
 // ---------------------------------------------------------------------------
 // Storage
 // ---------------------------------------------------------------------------
@@ -1025,7 +1075,7 @@ pub(crate) async fn rows(database: &Arc<Database>, sql: &str, tx: Option<TxId>) 
         .collect())
 }
 
-async fn parent_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<String>, String> {
+pub(crate) async fn parent_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<String>, String> {
     let sql = format!("SELECT name FROM {PART_TABLE} WHERE parent = ''");
     Ok(rows(database, &sql, tx).await?.into_iter().filter_map(|r| r.into_iter().next()).collect())
 }

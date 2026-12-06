@@ -41,9 +41,16 @@ Above the engine, as views are (`rql::declared_partitions`,
   - an `INSERT` is routed row by row (23514 when no partition takes a row
     and there is no `DEFAULT`);
   - an `UPDATE` or `DELETE` runs on each partition it can reach, in one
-    transaction.
+    transaction. An `UPDATE` that assigns the key moves a row its new value
+    puts outside its partition, as PostgreSQL does: after the updates, each
+    partition's rows outside its bound are inserted through the parent
+    (routed as any insert, 23514 where no partition takes one) and deleted
+    where they were, in the same transaction. The count and `RETURNING` are
+    the update's.
 - `ALTER TABLE`, `CREATE INDEX` and `TRUNCATE` on the parent run on every
-  partition; `DROP TABLE parent` drops them all.
+  partition; `DROP TABLE parent` drops them all. `DROP INDEX` of an index
+  made on the parent drops each partition's copy too, and a partition made
+  afterwards does not get it.
 
 A `RANGE` key is an integer, `date`, `timestamp` or `timestamptz` column;
 a `LIST` key may also be `text` or `uuid`. `MINVALUE` and `MAXVALUE` are
@@ -53,14 +60,10 @@ read. Ranges are checked for overlap when a partition is made or attached.
 
 - One key column; no expressions, no sub-partitioning, no `HASH` here
   (`PARTITION BY HASH` is the engine's own, see `docs/partitioning.md`).
-- An `UPDATE` that assigns the key column is refused (0A000): delete and
-  insert the row.
 - A unique or primary key must include the partition key, as in PostgreSQL;
   uniqueness is per partition.
 - Triggers, row-level security policies and `COPY … FROM` on the parent are
   refused; use them on the partitions. `COPY parent TO` works.
-- `DROP INDEX` of an index made on the parent is not carried to the
-  partitions: drop each partition's.
 - The catalogues show the parent and its partitions as plain tables
   (`pg_inherits`, `pg_partitioned_table` do not list them), so `pg_dump`
   writes them as independent tables.

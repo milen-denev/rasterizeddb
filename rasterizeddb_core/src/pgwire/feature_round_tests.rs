@@ -223,8 +223,12 @@ async fn range_partitions_route_prune_and_follow_ddl() {
     // Writes through the parent.
     ok(&db, &mut s, "UPDATE ev SET body = 'z' WHERE id = 1").await;
     assert_eq!(one(&db, &mut s, "SELECT body FROM ev_jan").await, "z");
-    let e = q(&db, &mut s, "UPDATE ev SET at = '2026-02-02' WHERE id = 1").await.expect_err("a key update");
-    assert_eq!(sqlstate_of(&e), "0A000", "{e}");
+    // A key update moves the row, and back.
+    ok(&db, &mut s, "UPDATE ev SET at = '2026-02-02' WHERE id = 1").await;
+    assert_eq!(one(&db, &mut s, "SELECT COUNT(*) FROM ev_jan").await, "0");
+    assert_eq!(one(&db, &mut s, "SELECT body FROM ev_feb WHERE id = 1").await, "z");
+    ok(&db, &mut s, "UPDATE ev SET at = '2026-01-15' WHERE id = 1").await;
+    assert_eq!(one(&db, &mut s, "SELECT COUNT(*) FROM ev_jan").await, "1");
     ok(&db, &mut s, "DELETE FROM ev WHERE at < '2026-02-01'").await;
     assert_eq!(one(&db, &mut s, "SELECT COUNT(*) FROM ev_jan").await, "0");
     assert_eq!(one(&db, &mut s, "SELECT COUNT(*) FROM ev").await, "3");
@@ -250,6 +254,75 @@ async fn range_partitions_route_prune_and_follow_ddl() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_update_moves_rows_between_partitions() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE o (id INT, region TEXT, qty INT, PRIMARY KEY (id, region)) PARTITION BY LIST (region)").await;
+    ok(&db, &mut s, "CREATE TABLE o_eu PARTITION OF o FOR VALUES IN ('de', 'fr')").await;
+    ok(&db, &mut s, "CREATE TABLE o_us PARTITION OF o FOR VALUES IN ('us')").await;
+    ok(&db, &mut s, "INSERT INTO o VALUES (1, 'de', 10), (2, 'fr', 20), (3, 'us', 30)").await;
+    let where_is = async |s: &mut _| {
+        column(&ok(&db, s, "SELECT 'eu:' || id FROM o_eu UNION ALL SELECT 'us:' || id FROM o_us ORDER BY 1").await)
+    };
+    // Two rows leave, one stays; the count is the rows updated, and
+    // RETURNING shows the new values.
+    let back = ok(&db, &mut s, "UPDATE o SET region = CASE WHEN id = 1 THEN 'us' ELSE 'fr' END, qty = qty + 1 RETURNING id, region").await;
+    assert_eq!(back.len(), 3, "{back:?}");
+    assert_eq!(where_is(&mut s).await, ["eu:2", "eu:3", "us:1"]);
+    assert_eq!(column(&ok(&db, &mut s, "SELECT qty FROM o WHERE id = 1").await), ["11"]);
+    // A row no partition takes: 23514, and nothing moved or changed.
+    let e = q(&db, &mut s, "UPDATE o SET region = 'jp' WHERE id = 3").await.expect_err("no partition for jp");
+    assert_eq!(sqlstate_of(&e), "23514", "{e}");
+    assert_eq!(where_is(&mut s).await, ["eu:2", "eu:3", "us:1"]);
+    assert_eq!(column(&ok(&db, &mut s, "SELECT region FROM o WHERE id = 3").await), ["fr"]);
+    // With a default it lands there; a NULL key too.
+    ok(&db, &mut s, "CREATE TABLE o_rest PARTITION OF o DEFAULT").await;
+    ok(&db, &mut s, "UPDATE o SET region = 'jp' WHERE id = 3").await;
+    assert_eq!(column(&ok(&db, &mut s, "SELECT id FROM o_rest").await), ["3"]);
+    // A move into a row the target already holds is its unique violation.
+    ok(&db, &mut s, "INSERT INTO o VALUES (1, 'de', 5)").await;
+    let e = q(&db, &mut s, "UPDATE o SET region = 'us' WHERE id = 1 AND region = 'de'").await.expect_err("duplicate key");
+    assert_eq!(sqlstate_of(&e), "23505", "{e}");
+    assert_eq!(column(&ok(&db, &mut s, "SELECT region FROM o WHERE id = 1 ORDER BY region").await), ["de", "us"]);
+    // Inside a block that rolls back, the move goes with it.
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "UPDATE o SET region = 'de' WHERE id = 2").await;
+    assert_eq!(column(&ok(&db, &mut s, "SELECT region FROM o WHERE id = 2").await), ["de"]);
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(column(&ok(&db, &mut s, "SELECT region FROM o_eu WHERE id = 2").await), ["fr"]);
+    assert_eq!(one(&db, &mut s, "SELECT COUNT(*) FROM o").await, "4");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drop_index_on_a_parent_reaches_its_partitions() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE m (id INT, at DATE NOT NULL, body TEXT) PARTITION BY RANGE (at)").await;
+    ok(&db, &mut s, "CREATE TABLE m_jan PARTITION OF m FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')").await;
+    ok(&db, &mut s, "CREATE INDEX m_body_idx ON m (body)").await;
+    ok(&db, &mut s, "CREATE INDEX m_id_idx ON m (id)").await;
+    ok(&db, &mut s, "CREATE TABLE m_feb PARTITION OF m FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')").await;
+    let indexes = async |s: &mut _| {
+        column(&ok(&db, s, "SELECT indexname FROM pg_indexes WHERE tablename LIKE 'm%' ORDER BY indexname").await)
+    };
+    let before = indexes(&mut s).await;
+    assert!(before.contains(&"m_jan_body_idx".to_string()) && before.contains(&"m_feb_body_idx".to_string()), "{before:?}");
+    ok(&db, &mut s, "DROP INDEX m_body_idx").await;
+    let after = indexes(&mut s).await;
+    assert!(after.iter().all(|i| !i.contains("body")), "{after:?}");
+    assert!(after.contains(&"m_jan_id_idx".to_string()), "the other index stays: {after:?}");
+    // A partition made now does not get it back; it gets the other.
+    ok(&db, &mut s, "CREATE TABLE m_mar PARTITION OF m FOR VALUES FROM ('2026-03-01') TO ('2026-04-01')").await;
+    let now = indexes(&mut s).await;
+    assert!(now.iter().all(|i| !i.contains("body")) && now.contains(&"m_mar_id_idx".to_string()), "{now:?}");
+    // An index of a plain table is the engine's as before.
+    ok(&db, &mut s, "CREATE TABLE plain (x INT)").await;
+    ok(&db, &mut s, "CREATE INDEX plain_x ON plain (x)").await;
+    ok(&db, &mut s, "DROP INDEX plain_x").await;
+    ok(&db, &mut s, "DROP INDEX IF EXISTS m_body_idx").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_partitions_route_by_value() {
     let db = db().await;
     let mut s = session(&db);

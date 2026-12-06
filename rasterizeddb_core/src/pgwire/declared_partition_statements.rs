@@ -746,6 +746,102 @@ where
     Ok(true)
 }
 
+/// `DROP INDEX` of an index made on a parent: each partition's copy goes
+/// first (`IF EXISTS`: a partition may have dropped its own), then the
+/// parent's, and the `CREATE INDEX` leaves the recipe, so a partition made
+/// later does not have it. `Ok(false)` when it names no parent's index.
+pub(super) async fn drop_parent_index<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, stmt: &str) -> io::Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some(names) = dp::dropped_indexes(stmt) else {
+        return Ok(false);
+    };
+    let parents = match dp::parent_names(database, state.current_tx()).await {
+        Ok(parents) => parents,
+        Err(_) => return Ok(false),
+    };
+    // Each parent that made one of the named indexes, with those it made.
+    let mut found: Vec<(Vec<String>, Loaded)> = Vec::new();
+    for parent in parents {
+        let loaded = match load(database, state, &parent).await {
+            Ok(Some(loaded)) => loaded,
+            Ok(None) => continue,
+            Err((code, message)) => {
+                fail_statement(state, stream, &code, &message).await?;
+                return Ok(true);
+            }
+        };
+        let made: Vec<String> = names
+            .iter()
+            .filter(|name| loaded.parent.recipe.iter().any(|step| dp::created_index(step).as_deref() == Some(name.as_str())))
+            .cloned()
+            .collect();
+        if !made.is_empty() {
+            found.push((made, loaded));
+        }
+    }
+    if found.is_empty() {
+        return Ok(false);
+    }
+    crate::core::rql::prepared::note_rewritten();
+    if read_only(state) {
+        fail_statement(state, stream, "25006", &read_only_message("this statement")).await?;
+        return Ok(true);
+    }
+    if !state.view_internal
+        && let Some((code, message)) = privilege_statements::check(database, state, stmt).await
+    {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
+    let own_block = match begin_own(database, state).await? {
+        Ok(own) => own,
+        Err((code, message)) => {
+            send_error_response(stream, &code, &message).await?;
+            return Ok(true);
+        }
+    };
+    let result = Box::pin(drop_parent_index_steps(database, state, stmt, &found)).await?;
+    finish(database, state, stream, own_block, result, &[]).await?;
+    Ok(true)
+}
+
+async fn drop_parent_index_steps(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt: &str,
+    found: &[(Vec<String>, Loaded)],
+) -> io::Result<Result<String, Failure>> {
+    for (indexes, loaded) in found {
+        for index in indexes {
+            for partition in &loaded.parent.partitions {
+                let theirs = dp::own_name(index, &loaded.parent.name, &partition.name);
+                if let Err(e) = run_plain(database, state, &format!("DROP INDEX IF EXISTS {}", quote_ident(&theirs)), true).await? {
+                    return Ok(Err(e));
+                }
+            }
+        }
+    }
+    let tag = match run_plain(database, state, stmt.trim().trim_end_matches(';'), true).await? {
+        Ok(tag) => tag,
+        Err(e) => return Ok(Err(e)),
+    };
+    for (indexes, loaded) in found {
+        let recipe: Vec<String> = loaded
+            .parent
+            .recipe
+            .iter()
+            .filter(|step| dp::created_index(step).is_none_or(|made| !indexes.contains(&made)))
+            .cloned()
+            .collect();
+        if let Err(e) = dp::store_recipe(database, &loaded.parent.name, &recipe, state.current_tx()).await {
+            return Ok(Err(engine(e)));
+        }
+    }
+    Ok(Ok(if tag.is_empty() { "DROP INDEX".to_string() } else { tag }))
+}
+
 async fn carry_ddl(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -892,8 +988,10 @@ pub(super) enum Rewrite {
     Unchanged,
     /// One statement, in place of it.
     Text(String),
-    /// Several, run in one block; their counts add up under `verb`.
-    Many { statements: Vec<String>, verb: &'static str },
+    /// Several, run in one block; the first `counted` statements' counts
+    /// add up under `verb` (the rest move rows a key `UPDATE` sent to
+    /// another partition, and are not the statement's own).
+    Many { statements: Vec<String>, verb: &'static str, counted: usize },
 }
 
 /// The constraints a statement's `WHERE` puts on the key, each one this
@@ -1124,16 +1222,7 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
         // statements made here run.
         return Box::pin(route_insert(database, state, stmt, target, loaded)).await;
     }
-    if verb == "UPDATE" && assigned_columns(stmt).iter().any(|c| c.eq_ignore_ascii_case(&loaded.parent.key)) {
-        return Ok(Err(refuse(
-            "0A000",
-            format!(
-                "UPDATE of the partition key column \"{}\" is not supported: a row that changes partition is deleted \
-                 and inserted",
-                loaded.parent.key
-            ),
-        )));
-    }
+    let moves_key = verb == "UPDATE" && assigned_columns(stmt).iter().any(|c| c.eq_ignore_ascii_case(&loaded.parent.key));
     let reachable = match single.as_ref().filter(|s| s.name.eq_ignore_ascii_case(&target.name)) {
         Some(s) => loaded.parent.reachable(&constraints(loaded, &s.conjuncts)),
         None => loaded.parent.partitions.iter().collect(),
@@ -1152,13 +1241,38 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
             apply(&all)
         })
         .collect();
+    // An `UPDATE` of the key: a row it leaves outside its partition's
+    // bound moves, as PostgreSQL moves it. After every partition's update,
+    // each partition's strays go through the parent (routed as an INSERT
+    // is, 23514 where none takes them) and are deleted where they were,
+    // in the one block. A partition's own rows meet its condition, so a
+    // row moved in is never moved again.
+    if moves_key && !statements.is_empty() {
+        let counted = statements.len();
+        let columns = loaded.fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
+        let key = quote_ident(&loaded.parent.key);
+        for p in &reachable {
+            let own = loaded.parent.condition(p, &key, loaded.cast);
+            let stray = format!("NOT COALESCE({own}, FALSE)");
+            statements.push(format!(
+                "INSERT INTO {} ({columns}) SELECT {columns} FROM {} WHERE {stray}",
+                quote_ident(&loaded.parent.name),
+                quote_ident(&p.name)
+            ));
+            statements.push(format!("DELETE FROM {} WHERE {stray}", quote_ident(&p.name)));
+        }
+        return Ok(Ok(Rewrite::Many { statements, verb, counted }));
+    }
     Ok(Ok(match statements.len() {
         // No partition can hold such a row: the parent, which holds none,
         // answers with its count of zero and its RETURNING's columns.
         0 if edits.is_empty() => Rewrite::Unchanged,
         0 => Rewrite::Text(apply(&edits)),
         1 => Rewrite::Text(statements.remove(0)),
-        _ => Rewrite::Many { statements, verb },
+        _ => {
+            let counted = statements.len();
+            Rewrite::Many { statements, verb, counted }
+        }
     }))
 }
 
@@ -1460,7 +1574,10 @@ async fn route_insert(
     }
     Ok(Ok(match statements.len() {
         1 => Rewrite::Text(statements.remove(0)),
-        _ => Rewrite::Many { statements, verb: "INSERT" },
+        _ => {
+            let counted = statements.len();
+            Rewrite::Many { statements, verb: "INSERT", counted }
+        }
     }))
 }
 
@@ -1472,6 +1589,7 @@ pub(super) async fn run_many<S>(
     stream: &mut S,
     statements: Vec<String>,
     verb: &'static str,
+    counted: usize,
     result_formats: &[i16],
     omit_description: bool,
 ) -> io::Result<()>
@@ -1486,7 +1604,8 @@ where
     let mut described = false;
     let mut total: u64 = 0;
     let mut result: Result<(), Failure> = Ok(());
-    for sql in &statements {
+    for (at_statement, sql) in statements.iter().enumerate() {
+        let own_count = at_statement < counted;
         let mut sink = std::io::Cursor::new(Vec::<u8>::new());
         // The session's own statement still (its row-level security and its
         // triggers apply to the partition), only not planned here again and
@@ -1501,7 +1620,12 @@ where
         ran?;
         if state.statement_failed {
             let message = state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string());
-            result = Err(engine(message));
+            // Its own code, as answered: worked out again from the words it
+            // was XX000 for a routing failure's 23514.
+            result = Err(match state.statement_sqlstate.clone() {
+                Some(code) if code != "XX000" => (code, message),
+                _ => engine(message),
+            });
             break;
         }
         let bytes = sink.get_ref();
@@ -1517,6 +1641,7 @@ where
                         described = true;
                     }
                 }
+                b'C' if !own_count => {}
                 b'C' => {
                     let tag = String::from_utf8_lossy(&message[5..]);
                     total += tag.trim_end_matches('\0').rsplit(' ').next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
