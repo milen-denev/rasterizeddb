@@ -97,6 +97,7 @@ impl LogHarness {
                 uncompressed_bytes: bytes.len() as u64,
                 segment_count: 1,
                 files: vec!["rows.db".to_string()],
+                last_commit_micros: None,
             };
             self.sequence += 1;
             file.push(&entry, &bytes).unwrap();
@@ -310,6 +311,7 @@ fn config(prefix: &str) -> BackupConfig {
         retain_snapshots: 0,
         staging_max_bytes: 0,
         incremental_min_bytes: 0,
+        incremental_chunk_bytes: 0,
     }
 }
 

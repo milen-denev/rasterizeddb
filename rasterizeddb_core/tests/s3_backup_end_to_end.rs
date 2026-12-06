@@ -114,6 +114,7 @@ fn config(prefix: &str) -> Option<BackupConfig> {
         retain_snapshots: 0,
         staging_max_bytes: 0,
         incremental_min_bytes: 0,
+        incremental_chunk_bytes: 0,
     })
 }
 
@@ -582,6 +583,49 @@ e2e_test!(recovers_to_a_point_in_time, config, {
         count_in_restored(&rewound, "SELECT * FROM ledger").await,
         30,
         "recovery to LSN {good_lsn} must stop before the later writes"
+    );
+});
+
+e2e_test!(recovers_to_an_instant_inside_one_archived_bundle, config, {
+    // The commits on both sides of the instant reach the archive in one
+    // bundle, archived after it. Placed by when bundles were archived, the
+    // restore had no bundle at or before the instant and kept none of the
+    // good rows; placed by each commit's time, it keeps exactly them.
+    let root = fresh_root();
+    let live = root.join("live");
+    std::fs::create_dir_all(&live).unwrap();
+
+    let database = Arc::new(Database::new(live.to_str().unwrap()).await);
+    run(&database, "CREATE TABLE ledger (id INT, note STRING)").await;
+    let service = BackupService::connect(config.clone(), live.to_str().unwrap())
+        .await
+        .expect("connect");
+    service.snapshot_now().await.expect("snapshot");
+
+    for i in 0..30 {
+        run(&database, &format!("INSERT INTO ledger (id, note) VALUES ({i}, 'good')")).await;
+    }
+    // The instant: a whole second after the good rows, before the bad.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let wait = std::time::Duration::from_micros(1_000_000 - now.subsec_micros() as u64 + 50_000);
+    tokio::time::sleep(wait).await;
+    let instant = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    for i in 30..60 {
+        run(&database, &format!("INSERT INTO ledger (id, note) VALUES ({i}, 'oops')")).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    service.archive_wal_now().await.expect("archive");
+
+    let rewound = root.join("restored-at-time");
+    rasterizeddb_core::core::backup::restore_from(&config, &rewound, RecoveryTarget::Time(instant))
+        .await
+        .expect("restore to an instant");
+    assert_eq!(count_in_restored(&rewound, "SELECT * FROM ledger WHERE note = 'good'").await, 30);
+    assert_eq!(
+        count_in_restored(&rewound, "SELECT * FROM ledger WHERE note = 'oops'").await,
+        0,
+        "recovery to {instant} must stop before the commits after it"
     );
 });
 
@@ -1662,6 +1706,7 @@ async fn incremental_source(live: &Path) -> Arc<Database> {
 fn incremental(config: BackupConfig) -> BackupConfig {
     BackupConfig {
         incremental_min_bytes: 4096,
+        incremental_chunk_bytes: 0,
         ..config
     }
 }
@@ -1747,6 +1792,66 @@ e2e_test!(
             .expect("restore");
         assert_eq!(count_in_restored(&target, "SELECT * FROM big").await, 400);
         assert_eq!(count_in_restored(&target, "SELECT * FROM small").await, 29);
+    }
+);
+
+e2e_test!(
+    a_grown_table_uploads_only_its_changed_pieces,
+    config,
+    {
+        let config = BackupConfig { incremental_chunk_bytes: 4096, ..incremental(config) };
+        let root = fresh_root();
+        let live = root.join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        let database = incremental_source(&live).await;
+
+        let service = BackupService::connect(config.clone(), live.to_str().unwrap())
+            .await
+            .expect("connect");
+        let first = service.snapshot_now().await.expect("first snapshot");
+
+        // The big table grows at its end; most of its file is unchanged.
+        let more: Vec<String> = (400..450).map(|i| format!("({i}, '{}')", "y".repeat(100))).collect();
+        run(&database, &format!("INSERT INTO big (id, payload) VALUES {}", more.join(", "))).await;
+        let second = service.snapshot_now().await.expect("second snapshot");
+
+        let (bytes, manifest) = read_manifest(&config).await;
+        let s1 = manifest.snapshots.iter().find(|s| s.id == first.id).unwrap();
+        let s2 = manifest.snapshots.iter().find(|s| s.id == second.id).unwrap();
+        let pieces = |s: &rasterizeddb_core::core::backup::manifest::SnapshotEntry| -> Vec<String> {
+            s.objects.iter().flat_map(|o| o.pieces.iter().map(|p| p.key.clone())).collect()
+        };
+        assert!(pieces(s1).len() > 4, "the big table was not stored in pieces: {:?}", s1.objects);
+        let first_prefix = format!("snapshots/{}/", first.id);
+        let (reused, fresh): (Vec<String>, Vec<String>) =
+            pieces(s2).into_iter().partition(|k| k.contains(&first_prefix));
+        assert!(
+            reused.len() > fresh.len(),
+            "a table that only grew re-uploaded most of itself: {} reused, {} new",
+            reused.len(),
+            fresh.len()
+        );
+        assert!(
+            rasterizeddb_core::core::backup::manifest::Manifest::decode_understanding(&bytes, 6).is_err(),
+            "a version-6 reader accepted a catalogue with pieced files"
+        );
+
+        // The first snapshot retired: every piece the second restores from stays.
+        service.prune_keeping(1).await.expect("prune");
+        let left = keys_under(&config, "snapshots/").await;
+        for key in pieces(s2) {
+            assert!(left.contains(&key), "retention deleted {key}, which the survivor needs");
+        }
+
+        drop(service);
+        drop(database);
+        remove_tree(&live).await;
+        let target = root.join("restored");
+        rasterizeddb_core::core::backup::restore_from(&config, &target, RecoveryTarget::Latest)
+            .await
+            .expect("restore");
+        assert_eq!(count_in_restored(&target, "SELECT * FROM big").await, 450);
+        assert_eq!(count_in_restored(&target, "SELECT * FROM small").await, 1);
     }
 );
 
@@ -2157,6 +2262,7 @@ e2e_test!(a_restore_reproduces_every_state_file, config, {
     // 3. Incremental snapshots and a rollover, restored.
     let incremental_config = BackupConfig {
         incremental_min_bytes: 4096,
+        incremental_chunk_bytes: 0,
         prefix: format!("{}-incremental", config.prefix),
         ..config.clone()
     };

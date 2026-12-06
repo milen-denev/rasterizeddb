@@ -546,6 +546,7 @@ pub(super) fn apply_replay(
         &named,
         !state.replayed,
         state.generation.as_deref(),
+        None,
     )
     .map_err(|e| {
             if e.kind() == io::ErrorKind::InvalidData {

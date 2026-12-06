@@ -55,7 +55,7 @@ use serde::{Deserialize, Serialize};
 /// ([`SEALED_NAMES_PREFIX`]) and its bundles and snapshot entries are
 /// envelopes under its key (docs/customer-keys.md §4). A version-5 reader
 /// would create files named after the sealed lists and replay ciphertext.
-pub const MANIFEST_VERSION: u32 = 6;
+pub const MANIFEST_VERSION: u32 = 7;
 
 /// A `files` entry of a snapshot or a bundle that stands for a customer-
 /// controlled database's file names: `~sealed-names/<db>/<base64>`, the
@@ -349,7 +349,9 @@ impl Manifest {
     /// build can still restore from.
     pub fn required_version(&self) -> u32 {
         let sealed = |files: &[String]| files.iter().any(|f| f.starts_with(SEALED_NAMES_PREFIX));
-        if self.snapshots.iter().any(|s| sealed(&s.files)) || self.segments.iter().any(|s| sealed(&s.files)) {
+        if self.snapshots.iter().any(|s| s.objects.iter().any(|o| !o.pieces.is_empty())) {
+            7
+        } else if self.snapshots.iter().any(|s| sealed(&s.files)) || self.segments.iter().any(|s| sealed(&s.files)) {
             6
         } else if self.fences.iter().any(|f| !self.fence_is_a_beginning(f)) {
             5
@@ -416,8 +418,14 @@ impl Manifest {
         let mut out = std::collections::HashMap::new();
         for snapshot in &self.snapshots {
             for object in &snapshot.objects {
-                out.entry((object.sha256.clone(), object.len))
-                    .or_insert_with(|| object.key.clone());
+                if object.pieces.is_empty() {
+                    out.entry((object.sha256.clone(), object.len))
+                        .or_insert_with(|| object.key.clone());
+                }
+                for piece in &object.pieces {
+                    out.entry((piece.sha256.clone(), piece.len))
+                        .or_insert_with(|| piece.key.clone());
+                }
             }
         }
         out
@@ -498,6 +506,33 @@ impl Manifest {
     /// By sequence alone, which is the order the bundles were archived in and
     /// therefore the order their records were written in. Commit sequences
     /// cannot order these: each database counts its own.
+    /// The commit sequence `RESTORE … AT TIME unix` replays `database`
+    /// through, to be cut there by commit time (`wal::TimeCut`).
+    ///
+    /// Without commit times a bundle's commits can only be placed by when it
+    /// was archived, so the last bundle archived at or before the instant
+    /// was the end, and every commit made before the instant but archived
+    /// after it was left out ([`RecoveryTarget::Time`]). With them, the
+    /// bundles archived after the instant are taken as well, up to the
+    /// first holding a commit stamped after it, and the replay's time cut
+    /// leaves out what came later. A bundle without stamps (an older build,
+    /// `--wal-commit-time off`) ends the walk: its commits cannot be placed.
+    pub fn time_ceiling(&self, snapshot: &SnapshotEntry, database: &str, unix: u64) -> Option<u64> {
+        let mut ceiling = RecoveryTarget::Time(unix).resolve_lsn_for(self, snapshot, database)?;
+        let instant = unix.saturating_mul(1_000_000);
+        for segment in self.segments_for(database).into_iter().filter(|s| s.archived_at > unix) {
+            if segment.last_lsn == 0 {
+                continue;
+            }
+            let Some(stamp) = segment.last_commit_micros else { break };
+            ceiling = ceiling.max(segment.last_lsn);
+            if stamp > instant {
+                break;
+            }
+        }
+        Some(ceiling)
+    }
+
     pub fn segments_for(&self, database: &str) -> Vec<&SegmentEntry> {
         let mut ordered: Vec<&SegmentEntry> = self
             .segments
@@ -676,6 +711,35 @@ pub struct FileObject {
     pub len: u64,
     /// Hex SHA-256 of the uncompressed bytes. Checked on restore.
     pub sha256: String,
+    /// The object holding the zstd-compressed bytes. Empty when the file is
+    /// stored in [`FileObject::pieces`].
+    pub key: String,
+    /// The file as consecutive pieces, each its own object, when it was
+    /// larger than one piece (`--s3-incremental-chunk-mb`). A later snapshot
+    /// then uploads only the pieces whose bytes changed: a table that only
+    /// grew costs its last piece and the new ones, not the whole file.
+    ///
+    /// With pieces, `sha256` is empty and every piece is checked on its own:
+    /// together they are exactly the file's `len` bytes. Version 7.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pieces: Vec<Piece>,
+}
+
+impl FileObject {
+    /// Every object this file is restored from.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        let whole = self.pieces.is_empty().then_some(self.key.as_str());
+        whole.into_iter().chain(self.pieces.iter().map(|p| p.key.as_str()))
+    }
+}
+
+/// One stretch of a [`FileObject`] stored as its own compressed object.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Piece {
+    /// Uncompressed length.
+    pub len: u64,
+    /// Hex SHA-256 of the uncompressed bytes. Checked on restore.
+    pub sha256: String,
     /// The object holding the zstd-compressed bytes.
     pub key: String,
 }
@@ -803,6 +867,13 @@ pub struct SegmentEntry {
     /// Absent from a catalogue written before it existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// The latest commit time stamped in the bundle, Unix microseconds
+    /// (`wal::scan_commit_times`). `None` for a bundle whose log carries no
+    /// stamps (written before them, or with `--wal-commit-time off`), whose
+    /// commits `AT TIME` can then place only by when the bundle was
+    /// archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_commit_micros: Option<u64>,
 }
 
 impl SnapshotEntry {
@@ -975,13 +1046,13 @@ impl Manifest {
         // incremental snapshot may be built on objects an older one wrote.
         let still_referenced: std::collections::HashSet<&str> = survivors
             .iter()
-            .flat_map(|s| s.objects.iter().map(|o| o.key.as_str()))
+            .flat_map(|s| s.objects.iter().flat_map(FileObject::keys))
             .collect();
         let mut doomed: Vec<String> = Vec::new();
         for snapshot in &retired {
-            for object in &snapshot.objects {
-                if !still_referenced.contains(object.key.as_str()) && !doomed.contains(&object.key) {
-                    doomed.push(object.key.clone());
+            for key in snapshot.objects.iter().flat_map(FileObject::keys) {
+                if !still_referenced.contains(key) && !doomed.iter().any(|d| d == key) {
+                    doomed.push(key.to_string());
                 }
             }
         }
@@ -1066,12 +1137,12 @@ pub enum RecoveryTarget {
     /// Through this commit sequence, inclusive. Exact: the cut is taken on the
     /// commit marker, so a transaction is wholly in or wholly out.
     Lsn(u64),
-    /// Through the last archive flush at or before this instant.
+    /// Through the last commit at or before this instant (Unix seconds).
     ///
-    /// Coarser than an LSN by construction. Log records carry no timestamp —
-    /// stamping each one would cost a clock read on the write path — so time is
-    /// only known at the granularity of a bundle, and the target resolves to
-    /// the end of the last bundle archived at or before it.
+    /// Exact where the log carries commit times (`wal::FLAG_TIME`): the
+    /// restore replays through [`Manifest::time_ceiling`] and cuts there by
+    /// time. Where it does not, it resolves here, to the end of the last
+    /// bundle archived at or before the instant.
     Time(u64),
     /// This snapshot exactly, with no log replay beyond making it consistent.
     Snapshot(String),
@@ -1227,7 +1298,60 @@ mod tests {
             len: 10,
             sha256: format!("hash-of-{key}"),
             key: key.to_string(),
+            pieces: Vec::new(),
         }
+    }
+
+    fn pieced(name: &str, keys: &[&str]) -> FileObject {
+        FileObject {
+            name: name.to_string(),
+            len: 10 * keys.len() as u64,
+            sha256: String::new(),
+            key: String::new(),
+            pieces: keys
+                .iter()
+                .map(|key| Piece { len: 10, sha256: format!("hash-of-{key}"), key: key.to_string() })
+                .collect(),
+        }
+    }
+
+    /// A pieced file's pieces are kept while any survivor restores from them,
+    /// and reusable one by one.
+    #[test]
+    fn retention_and_reuse_see_every_piece() {
+        let mut m = manifest();
+        let mut old = sequenced("old", 1_000, 0);
+        old.objects = vec![pieced("t.db", &["snapshots/old/0.0.zst", "snapshots/old/0.1.zst"])];
+        let mut new = sequenced("new", 2_000, 1);
+        // The first piece unchanged, the second rewritten.
+        new.objects = vec![pieced("t.db", &["snapshots/old/0.0.zst", "snapshots/new/0.1.zst"])];
+        m.snapshots = vec![old, new];
+
+        let reusable = m.reusable_objects();
+        assert_eq!(
+            reusable.get(&("hash-of-snapshots/old/0.0.zst".to_string(), 10)).map(String::as_str),
+            Some("snapshots/old/0.0.zst")
+        );
+        assert!(reusable.contains_key(&("hash-of-snapshots/new/0.1.zst".to_string(), 10)));
+
+        let plan = m.plan_retention(1);
+        assert!(plan.doomed.contains(&"snapshots/old/0.1.zst".to_string()), "{:?}", plan.doomed);
+        assert!(!plan.doomed.contains(&"snapshots/old/0.0.zst".to_string()), "{:?}", plan.doomed);
+        assert!(!plan.doomed.iter().any(|d| d.is_empty()), "{:?}", plan.doomed);
+    }
+
+    /// A reader that knows whole-file objects but not pieces would restore a
+    /// pieced file from its empty `key`: refused instead.
+    #[test]
+    fn a_reader_without_pieces_refuses_a_pieced_catalogue() {
+        let mut m = manifest();
+        m.snapshots[0].objects = vec![object("a.db", "snapshots/s1/0.zst")];
+        assert_eq!(m.required_version(), 2);
+        m.snapshots[0].objects.push(pieced("t.db", &["snapshots/s1/1.0.zst"]));
+        assert_eq!(m.required_version(), 7);
+        let bytes = m.encode();
+        assert!(Manifest::decode_understanding(&bytes, 6).is_err());
+        assert_eq!(Manifest::decode(&bytes).unwrap().snapshots[0].objects, m.snapshots[0].objects);
     }
 
     /// Retiring a snapshot must not delete an object a survivor still
@@ -1361,7 +1485,37 @@ mod tests {
             uncompressed_bytes: 1,
             segment_count: 1,
             files: Vec::new(),
+            last_commit_micros: None,
         }
+    }
+
+    /// `AT TIME` with commit times: bundles archived after the instant are
+    /// replayed up to the first holding a later commit (the replay cuts it
+    /// there); an unstamped bundle ends the walk.
+    #[test]
+    fn a_time_target_reaches_commits_archived_after_it() {
+        let mut m = Manifest::new("test".to_string());
+        m.snapshots.push(snapshot("s", 100, 10));
+        let mut stamped = |sequence: u64, first: u64, last: u64, at: u64, stamp: Option<u64>| {
+            let mut b = bundle("", sequence, first, last);
+            b.archived_at = at;
+            b.last_commit_micros = stamp;
+            m.segments.push(b);
+        };
+        stamped(1, 11, 20, 150, Some(149_000_000));
+        // Holds commits made at 199-201 s, archived at 260.
+        stamped(2, 21, 30, 260, Some(201_000_000));
+        stamped(3, 31, 40, 320, Some(310_000_000));
+        let snap = m.snapshots[0].clone();
+        // Coarse: the last bundle archived by 200 s ends at 20.
+        assert_eq!(RecoveryTarget::Time(200).resolve_lsn_for(&m, &snap, ""), Some(20));
+        // Exact: bundle 2 holds commits at or before 200 s.
+        assert_eq!(m.time_ceiling(&snap, "", 200), Some(30));
+        // Bundle 3's first commit could be before 300 s: taken, then cut.
+        assert_eq!(m.time_ceiling(&snap, "", 300), Some(40));
+        // An unstamped bundle cannot be placed: the walk stops before it.
+        m.segments[1].last_commit_micros = None;
+        assert_eq!(m.time_ceiling(&snap, "", 200), Some(20));
     }
 
     fn fence(database: &str, segment_sequence: u64, kind: &str, generation: &str, lsn: u64) -> ArchivedFence {
@@ -1436,6 +1590,7 @@ mod tests {
                 uncompressed_bytes: 2,
                 segment_count: 1,
                 files: Vec::new(),
+                last_commit_micros: None,
             },
             SegmentEntry {
                 sequence: 1,
@@ -1448,6 +1603,7 @@ mod tests {
                 uncompressed_bytes: 2,
                 segment_count: 1,
                 files: Vec::new(),
+                last_commit_micros: None,
             },
         ];
         m
@@ -1640,6 +1796,7 @@ mod tests {
             uncompressed_bytes: 2,
             segment_count: 1,
             files: Vec::new(),
+            last_commit_micros: None,
         });
 
         let plan = m.plan_retention(1);
@@ -1786,6 +1943,7 @@ mod tests {
             uncompressed_bytes: 2,
             segment_count: 1,
             files: Vec::new(),
+            last_commit_micros: None,
         });
         assert_eq!(m.segment_sequence_high, 8);
         assert_eq!(m.next_segment_sequence(), 8);
@@ -1856,6 +2014,7 @@ mod tests {
                 uncompressed_bytes: 2,
                 segment_count: 1,
                 files: Vec::new(),
+                last_commit_micros: None,
             },
             SegmentEntry {
                 sequence: 1,
@@ -1868,6 +2027,7 @@ mod tests {
                 uncompressed_bytes: 2,
                 segment_count: 1,
                 files: Vec::new(),
+                last_commit_micros: None,
             },
             SegmentEntry {
                 sequence: 2,
@@ -1880,6 +2040,7 @@ mod tests {
                 uncompressed_bytes: 2,
                 segment_count: 1,
                 files: Vec::new(),
+                last_commit_micros: None,
             },
         ];
         m

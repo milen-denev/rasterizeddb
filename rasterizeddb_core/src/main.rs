@@ -934,6 +934,13 @@ struct Args {
     #[arg(long = "query-cache-bytes", value_name = "SIZE")]
     query_cache_bytes: Option<String>,
 
+    /// Stamp each commit in the write-ahead log with its time (default on;
+    /// one 36-byte record per millisecond that has commits), so `RESTORE …
+    /// AT TIME` stops at the last commit at or before the instant. Off, it
+    /// stops at the last log bundle archived by then.
+    #[arg(long = "wal-commit-time", value_name = "on|off")]
+    wal_commit_time: Option<String>,
+
     // --- replication ------------------------------------------------------
     /// Replicate committed transactions to and from the configured peers.
     /// Every node accepts writes; see `--node-id` and `--peer`.
@@ -1724,6 +1731,7 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "statement-memory" => args.statement_memory.clone(),
             "memory-guard-drop-caches" => args.memory_guard_drop_caches.clone(),
             "query-cache-bytes" => args.query_cache_bytes.clone(),
+            "wal-commit-time" => args.wal_commit_time.clone(),
             #[cfg(feature = "sharding_raft")]
             "raft-mode" => (args.shard.raft_mode != "leader").then(|| args.shard.raft_mode.clone()),
             #[cfg(feature = "sharding_raft")]
@@ -1781,6 +1789,7 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "statement-memory" => args.statement_memory = Some(value.to_string()),
             "memory-guard-drop-caches" => args.memory_guard_drop_caches = Some(value.to_string()),
             "query-cache-bytes" => args.query_cache_bytes = Some(value.to_string()),
+            "wal-commit-time" => args.wal_commit_time = Some(value.to_string()),
             #[cfg(feature = "sharding_raft")]
             "raft-mode" => args.shard.raft_mode = value.to_string(),
             #[cfg(feature = "sharding_raft")]
@@ -2264,6 +2273,16 @@ fn main() -> std::io::Result<()> {
             Some(bytes) => query_cache::set_byte_budget(bytes),
             None => {
                 eprintln!("--query-cache-bytes {budget:?} is not a size: write it as 256MB, 1GiB or a byte count");
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Some(on) = args.wal_commit_time.as_deref() {
+        match on.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "yes" => rasterizeddb_core::core::wal::set_commit_times(true),
+            "off" | "false" | "0" | "no" => rasterizeddb_core::core::wal::set_commit_times(false),
+            _ => {
+                eprintln!("--wal-commit-time {on:?}: write on or off");
                 std::process::exit(2);
             }
         }
