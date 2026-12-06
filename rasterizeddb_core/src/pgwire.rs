@@ -3648,6 +3648,13 @@ impl TransactionModes {
                 }
                 "deferrable" => i += 1,
                 "not" if words.get(i + 1) == Some(&"deferrable") => i += 2,
+                // `SET TRANSACTION SNAPSHOT 'id'`: a snapshot exported by
+                // another session (Debezium's table copy, from its slot's
+                // creation). None is exported here: the transaction takes
+                // its own, and a row committed between the slot and the copy
+                // reaches the consumer twice, which applying by key absorbs
+                // (docs/logical-replication.md).
+                "snapshot" if words.get(i + 1).is_some_and(|w| w.starts_with('\'') && w.ends_with('\'') && w.len() >= 2) => i += 2,
                 other => return Err(format!("unrecognised transaction mode {:?}", other)),
             }
         }
@@ -17392,9 +17399,9 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
         // server's otherwise.
         "synchronous_commit" => on_off(state.synchronous_commit()).to_string(),
         "wal_writer_delay" => format!("{}ms", crate::wal_writer_delay_ms()),
-        // PostgreSQL's default, and what physical replication needs; there
-        // is no logical decoding here. Keycloak reads it at every start.
-        "wal_level" => "replica".to_string(),
+        // Keycloak reads it at every start; a logical replication consumer
+        // (Debezium) refuses to stream below `logical`.
+        "wal_level" => if cfg!(feature = "logical_replication") { "logical" } else { "replica" }.to_string(),
         // Reported as this session set it. It used to answer a hardcoded "0"
         // whatever had been set, which reads as "no timeout configured" — so a
         // client that set one, and an operator checking whether statements were

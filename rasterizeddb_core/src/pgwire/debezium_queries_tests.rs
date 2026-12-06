@@ -34,6 +34,28 @@ async fn debeziums_catalogue_queries_answer() {
     assert!(text.contains('/'), "{text}");
     let tx = ok(&db, &mut s, TXID).await;
     assert!(tx[0][0].as_deref().is_some_and(|t| t.parse::<u64>().is_ok()), "{tx:?}");
+
+    // It refuses to stream below `logical`.
+    #[cfg(feature = "logical_replication")]
+    assert_eq!(ok(&db, &mut s, "SHOW wal_level").await[0][0].as_deref(), Some("logical"));
+    // Its table copy, in the snapshot its slot exported.
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").await;
+    ok(&db, &mut s, "SET TRANSACTION SNAPSHOT '00000003-00000002-1'").await;
+    ok(&db, &mut s, "SELECT \"id\", \"item\" FROM \"public\".\"orders\"").await;
+    ok(&db, &mut s, "ROLLBACK").await;
+    // A slot's positions as `pg_lsn` text, which it parses.
+    #[cfg(feature = "logical_replication")]
+    {
+        ok(&db, &mut s, "SELECT pg_create_logical_replication_slot('dbz_queries_slot', 'pgoutput')").await;
+        let slots = ok(&db, &mut s, "select * from pg_replication_slots where slot_name = 'dbz_queries_slot'").await;
+        assert_eq!(slots.len(), 1);
+        let text = ok(&db, &mut s, "SELECT confirmed_flush_lsn, restart_lsn FROM pg_replication_slots WHERE slot_name = 'dbz_queries_slot'").await;
+        for cell in &text[0] {
+            assert!(cell.as_deref().and_then(crate::core::cdc::parse_lsn).is_some(), "{text:?}");
+        }
+        ok(&db, &mut s, "SELECT pg_drop_replication_slot('dbz_queries_slot')").await;
+    }
 }
 
 const ROLES: &str = r#"SELECT oid, rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication FROM pg_roles WHERE pg_has_role('rasterized', oid, 'member')"#;

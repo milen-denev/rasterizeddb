@@ -114,7 +114,8 @@ before stamping it (an update already does). In a database that has a slot:
   name. A consumer that creates the slot first and then copies the tables
   sees every change at least once; a row committed between the two may be
   seen both in the copy and in the stream, so apply changes idempotently
-  (by key).
+  (by key). `SET TRANSACTION SNAPSHOT '…'` (Debezium's table copy) is
+  accepted and takes the transaction's own snapshot, with the same overlap.
 - `TRUNCATE` and schema changes are not streamed. A table's `Relation`
   message is sent again when its columns change.
 - Protocol version 1: no streaming of transactions in progress, no
@@ -122,7 +123,6 @@ before stamping it (an update already does). In a database that has a slot:
 - No row filters, no column lists, no `FOR TABLES IN SCHEMA` (refused, not
   ignored). Every publication carries inserts, updates and deletes.
 - Engine tables (`__…`) and temporary relations are never streamed.
-- `pg_replication_slots` reports positions as numbers, not `pg_lsn` text.
 - A table partitioned with `PARTITION BY RANGE`/`LIST` is streamed as its
   partitions, under their own names (publish them, or `FOR ALL TABLES`).
 - Tested against a protocol-level client and `test_decoding` output, not

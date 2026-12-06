@@ -206,8 +206,8 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("active_pid", I64),
             ("xmin", I64),
             ("catalog_xmin", I64),
-            ("restart_lsn", I64),
-            ("confirmed_flush_lsn", I64),
+            ("restart_lsn", STRING),
+            ("confirmed_flush_lsn", STRING),
         ],
         "pg_indexes" => &[
             ("schemaname", STRING),
@@ -2073,7 +2073,7 @@ async fn build(
                 "CREATE TABLE {} (slot_name TEXT, plugin TEXT, slot_type TEXT, \
                  datoid BIGINT, database TEXT, temporary BOOL, active BOOL, \
                  active_pid BIGINT, xmin BIGINT, catalog_xmin BIGINT, \
-                 restart_lsn BIGINT, confirmed_flush_lsn BIGINT)",
+                 restart_lsn TEXT, confirmed_flush_lsn TEXT)",
                 temp
             ),
             slot_rows(&temp, database),
@@ -2936,8 +2936,8 @@ mod qualified_only_tests {
     }
 }
 
-/// `pg_replication_slots`: this database's logical slots. The positions are
-/// numbers here, not `pg_lsn` text.
+/// `pg_replication_slots`: this database's logical slots, positions as
+/// `pg_lsn` prints them (`X/Y`: Debezium parses them so).
 fn slot_rows(temp: &str, database: &Arc<Database>) -> Vec<String> {
     #[cfg(feature = "logical_replication")]
     {
@@ -2947,15 +2947,15 @@ fn slot_rows(temp: &str, database: &Arc<Database>) -> Vec<String> {
             .map(|s| {
                 format!(
                     "INSERT INTO {temp} (slot_name, plugin, slot_type, datoid, database, temporary, active, \
-                     restart_lsn, confirmed_flush_lsn) VALUES ('{}', '{}', 'logical', {}, '{}', {}, {}, {}, {})",
+                     restart_lsn, confirmed_flush_lsn) VALUES ('{}', '{}', 'logical', {}, '{}', {}, {}, '{}', '{}')",
                     escape(&s.name),
                     escape(&s.plugin),
                     oid_of(&s.database),
                     escape(&s.database),
                     if s.temporary { "TRUE" } else { "FALSE" },
                     if s.active { "TRUE" } else { "FALSE" },
-                    s.confirmed,
-                    s.confirmed
+                    crate::core::cdc::lsn_text(s.confirmed),
+                    crate::core::cdc::lsn_text(s.confirmed)
                 )
             })
             .collect()
