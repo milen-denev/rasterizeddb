@@ -94,6 +94,8 @@ mod statement_memory_tests;
 #[cfg(all(test, feature = "logical_replication"))]
 mod durable_slot_tests;
 #[cfg(test)]
+mod debezium_queries_tests;
+#[cfg(test)]
 mod derived_pushdown_tests;
 #[cfg(test)]
 mod vacuum_snapshot_tests;
@@ -4753,7 +4755,7 @@ async fn description_now(
                 true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
                 false => None,
             };
-            let with_session = session_rewrite(state, query, acl.as_deref().map(Vec::as_slice)).ok().flatten();
+            let with_session = session_rewrite(state, query, acl.as_deref().map(Vec::as_slice), database).ok().flatten();
             let query = with_session.as_deref().unwrap_or(query);
             // `EXECUTE p(…)` is described as the statement it runs.
             let bound = match sql_prepare::parse(query) {
@@ -10766,7 +10768,7 @@ where
         true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
         false => None,
     };
-    let with_session = match session_rewrite(state, stmt, acl.as_deref().map(Vec::as_slice)) {
+    let with_session = match session_rewrite(state, stmt, acl.as_deref().map(Vec::as_slice), database) {
         Ok(text) => text,
         Err((code, message)) => {
             fail_statement(state, stream, code, &message).await?;
@@ -11131,7 +11133,7 @@ where
         let actor = crate::core::rql::policies::Actor { role: &role, superuser: false };
         let substitute = |pred: &str| -> String {
             let probe = format!("SELECT {pred}");
-            match session_rewrite(state, &probe, None) {
+            match session_rewrite(state, &probe, None, database) {
                 Ok(Some(text)) => text.strip_prefix("SELECT ").map(str::to_string).unwrap_or(text),
                 _ => pred.to_string(),
             }
@@ -15818,6 +15820,7 @@ fn session_rewrite(
     state: &SessionState,
     sql: &str,
     acl: Option<&[crate::core::rql::privileges::AclRow]>,
+    database: &Database,
 ) -> Result<Option<String>, (&'static str, String)> {
     let setting = |key: &str| show_parameter(state, key);
     session_values::rewrite(
@@ -15829,6 +15832,7 @@ fn session_rewrite(
             acl,
             database: &state.database_name,
             backend_pid: state.backend_pid,
+            xact: state.current_tx().map_or_else(|| database.transactions.next_id(), |tx| database.transactions.top_level(tx)),
             setting: &setting,
         },
     )

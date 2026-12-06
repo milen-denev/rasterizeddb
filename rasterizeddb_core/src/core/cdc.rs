@@ -31,7 +31,7 @@
 //! `TRUNCATE` and schema changes are not streamed; a table's `Relation`
 //! message is sent again when its columns change.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -782,8 +782,8 @@ struct Order {
     /// the microseconds of the clock at the first use.
     base: u64,
     next: u64,
-    /// Prepared, not yet committed.
-    pending: BTreeSet<u64>,
+    /// Prepared, not yet committed: place → database.
+    pending: BTreeMap<u64, u64>,
     /// Committed, held back by an earlier one still pending.
     ready: BTreeMap<u64, (u64, Arc<Transaction>)>,
 }
@@ -793,18 +793,30 @@ static ORDER: LazyLock<Mutex<Order>> = LazyLock::new(|| {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or(1 << 40);
-    Mutex::new(Order { base, next: 1, pending: BTreeSet::new(), ready: BTreeMap::new() })
+    Mutex::new(Order { base, next: 1, pending: BTreeMap::new(), ready: BTreeMap::new() })
 });
 
 impl Order {
-    /// Hands every committed transaction no pending one precedes to its
-    /// database's slots.
+    /// Hands every committed transaction no pending one of its own
+    /// database precedes to that database's slots. Order matters within a
+    /// database only: a slow commit (a durable slot's spool fsync) in one
+    /// does not hold back another's stream.
     fn flush(&mut self) {
-        while let Some((&seq, _)) = self.ready.first_key_value() {
-            if self.pending.first().is_some_and(|&p| p < seq) {
-                break;
-            }
-            let (database, t) = self.ready.remove(&seq).expect("the first key was seen");
+        if self.ready.is_empty() {
+            return;
+        }
+        let mut first_pending: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+        for (&seq, &database) in &self.pending {
+            first_pending.entry(database).or_insert(seq);
+        }
+        let go: Vec<u64> = self
+            .ready
+            .iter()
+            .filter(|(seq, (database, _))| first_pending.get(database).is_none_or(|p| p > *seq))
+            .map(|(seq, _)| *seq)
+            .collect();
+        for seq in go {
+            let (database, t) = self.ready.remove(&seq).expect("listed above");
             RELEASED.entry(database).and_modify(|r| *r = (*r).max(t.lsn)).or_insert(t.lsn);
             for slot in SLOTS.iter().filter(|s| s.database == database && s.created_at <= t.lsn) {
                 slot.push(&t);
@@ -887,7 +899,7 @@ pub fn prepare(
         let mut o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
         let seq = o.next;
         o.next += 1;
-        o.pending.insert(seq);
+        o.pending.insert(seq, database);
         (seq, o.base + seq)
     };
     let xid = root as u32;
@@ -1232,5 +1244,24 @@ mod tests {
         prepare(db, 15, &[(15, true)], describe, decode).unwrap().unwrap().release();
         assert_eq!(slot.pending(0, 10).unwrap().len(), 2);
         drop_slot("order_test_slot").unwrap();
+    }
+
+    #[test]
+    fn another_databases_pending_commit_does_not_hold_the_stream() {
+        let (a, b) = (0xC0DE_0002u64, 0xC0DE_0003u64);
+        let slot = create_slot("order_test_other_db", "test_decoding", a, "a", None, None).unwrap();
+        let _b_slot = create_slot("order_test_other_db_b", "test_decoding", b, "b", None, None).unwrap();
+        let r = rel(true);
+        let describe = |_: &str| Some(r.clone());
+        let decode = |_: &str, image: &Image| Some(vec![Some(String::from_utf8(image[0].2.clone()).unwrap()), None]);
+        record(b, 21, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"b".to_vec())] });
+        record(a, 22, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"a".to_vec())] });
+        // Database b's commit takes its place first and is slow.
+        let slow = prepare(b, 21, &[(21, true)], describe, decode).unwrap().unwrap();
+        prepare(a, 22, &[(22, true)], describe, decode).unwrap().unwrap().release();
+        assert_eq!(slot.pending(0, 10).unwrap().len(), 1, "a's commit is streamed without waiting for b's");
+        slow.release();
+        drop_slot("order_test_other_db").unwrap();
+        drop_slot("order_test_other_db_b").unwrap();
     }
 }

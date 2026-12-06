@@ -2383,8 +2383,11 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::I(0),
                     V::I(r.elem),
                     V::I(r.array),
-                    t(format!("{}in", r.name.trim_start_matches('_'))),
-                    t(format!("{}out", r.name.trim_start_matches('_'))),
+                    // An array type's are `array_in` / `array_out`, as in
+                    // PostgreSQL: pgjdbc's type cache tells arrays by
+                    // `typinput = 'array_in'::regproc`.
+                    t(if r.elem != 0 && r.name.starts_with('_') { "array_in".to_string() } else { format!("{}in", r.name) }),
+                    t(if r.elem != 0 && r.name.starts_with('_') { "array_out".to_string() } else { format!("{}out", r.name) }),
                     V::I(r.receive),
                     V::I(0),
                     t(if r.len == 8 {

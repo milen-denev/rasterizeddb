@@ -668,6 +668,12 @@ fn rewrite_reg_casts(sql: &str) -> String {
         Ok(re) => re.replace_all(&sql, "$1$2(VALUES ($3)) AS pg_partition_ancestors(relid)").into_owned(),
         Err(_) => sql,
     };
+    // A function named as `regproc` (`typinput = 'array_in'::regproc`,
+    // pgjdbc's type cache): `pg_type.typinput` and its kin hold the name.
+    let sql = match regex::Regex::new(r"(?i)'(?:pg_catalog\.)?([a-z0-9_]+)'\s*::\s*(?:pg_catalog\s*\.\s*)?regproc\b") {
+        Ok(re) => re.replace_all(&sql, "'$1'").into_owned(),
+        Err(_) => sql,
+    };
     let sql = match regex::Regex::new(r"(?i)::\s*pg_catalog\s*\.\s*(reg(?:class|type|namespace|role))\b") {
         Ok(re) => re.replace_all(&sql, "::$1").into_owned(),
         Err(_) => sql,
