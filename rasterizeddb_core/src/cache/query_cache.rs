@@ -139,8 +139,24 @@ pub fn set_byte_budget(bytes: u64) {
 /// The byte budget in force.
 pub fn byte_budget() -> u64 {
     match BYTE_BUDGET.load(Ordering::Relaxed) {
-        0 => DEFAULT_BYTE_BUDGET,
+        0 => default_budget(),
         b => b,
+    }
+}
+
+/// [`DEFAULT_BYTE_BUDGET`], or a sixteenth of the memory this process may
+/// use when that is less: on a 2 GB machine a fixed 256 MiB was an eighth
+/// of it, kept at rest, and the server sat at its memory limit with no
+/// statement running.
+fn default_budget() -> u64 {
+    static DEFAULT: OnceLock<u64> = OnceLock::new();
+    *DEFAULT.get_or_init(|| sized_default(crate::core::memory_guard::available_memory()))
+}
+
+fn sized_default(memory: Option<u64>) -> u64 {
+    match memory {
+        Some(m) if m > 0 => DEFAULT_BYTE_BUDGET.min(m / 16).max(16 << 20),
+        _ => DEFAULT_BYTE_BUDGET,
     }
 }
 
@@ -451,6 +467,14 @@ pub fn clear_cache(cache: &QueryCache) {
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn the_default_budget_follows_a_small_machines_memory() {
+        assert_eq!(sized_default(None), DEFAULT_BYTE_BUDGET);
+        assert_eq!(sized_default(Some(64 << 30)), DEFAULT_BYTE_BUDGET, "a large machine keeps 256 MiB");
+        assert_eq!(sized_default(Some(1914 << 20)), (1914 << 20) / 16, "a 2 GB shard: about 120 MiB");
+        assert_eq!(sized_default(Some(128 << 20)), 16 << 20, "never under 16 MiB");
+    }
 
     fn pointers(n: usize) -> Vec<RowPointer> {
         let mut v = Vec::with_capacity(n * 2);
