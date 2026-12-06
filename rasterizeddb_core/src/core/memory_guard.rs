@@ -6,10 +6,12 @@
 //! ends every session, and on a primary it is a failover and a log replay.
 //! Ending the statement that is growing costs its one client.
 //!
-//! Which statement grows is not known (nothing counts memory per statement:
-//! that would be an atomic on every allocation), so the guard reads the
-//! process's resident size every 100 ms and, above the limit, ends the
-//! client statement that has run longest, the usual culprit. Still above the
+//! Which statement grows is estimated, not measured (an exact count would be
+//! an atomic on every allocation): statements charge what their scans,
+//! groups and results hold at coarse points (`cancel::StatementCancel::charge`).
+//! The guard reads the process's resident size every 100 ms and, above the
+//! limit, ends the client statement that charged the most, or the one that
+//! has run longest when none charged anything. Still above the
 //! limit a second later, it ends every running client statement. Internal
 //! work (replication and Raft apply, vacuum, checkpoints) is never chosen.
 //! Before judging again it asks the allocator to hand freed pages back, so
@@ -161,9 +163,16 @@ fn end_among(mut running: Vec<std::sync::Arc<crate::core::cancel::StatementCance
         }
         return running.len();
     }
-    match running.iter().min_by_key(|s| s.started()) {
-        Some(oldest) => {
-            oldest.flag(CancelReason::OutOfMemory);
+    // The statement holding the most, by what it charged
+    // (`StatementCancel::charge`); the oldest when none charged anything (a
+    // statement whose memory is in no charged structure).
+    let chosen = match running.iter().max_by_key(|s| s.charged()) {
+        Some(most) if most.charged() > 0 => Some(most),
+        _ => running.iter().min_by_key(|s| s.started()),
+    };
+    match chosen {
+        Some(s) => {
+            s.flag(CancelReason::OutOfMemory);
             1
         }
         None => 0,
@@ -306,8 +315,21 @@ mod tests {
         }
     }
 
-    /// The oldest running statement is the one ended, then everyone; the
-    /// error is 53200's words.
+    /// The statement that charged the most is ended first, whatever its age.
+    #[test]
+    fn the_statement_holding_the_most_is_ended_first() {
+        let old = Arc::new(StatementCancel::new(None));
+        std::thread::sleep(Duration::from_millis(5));
+        let big = Arc::new(StatementCancel::new(None));
+        big.charge(64 << 20);
+        old.charge(1 << 20);
+        assert_eq!(end_among(vec![old.clone(), big.clone()], false), 1);
+        assert_eq!(big.tripped(), Some(CancelReason::OutOfMemory));
+        assert_eq!(old.tripped(), None);
+    }
+
+    /// The oldest running statement is the one ended (none charged), then
+    /// everyone; the error is 53200's words.
     #[test]
     fn the_oldest_statement_is_ended_first() {
         // Chosen among these two only: the process-wide list holds other

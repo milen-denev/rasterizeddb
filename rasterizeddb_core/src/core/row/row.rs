@@ -75,6 +75,17 @@ pub struct Row {
 }
 
 impl Row {
+    /// About what this row holds in memory: its header, its columns, and
+    /// their bytes. For a statement's memory charge
+    /// (`cancel::StatementCancel::charge`), never for anything exact.
+    pub fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Row>()
+            + if self.columns.spilled() { self.columns.len() * std::mem::size_of::<Column>() } else { 0 }
+            + self.columns.iter().map(|c| c.data.len()).sum::<usize>()
+    }
+}
+
+impl Row {
     pub fn clone_row(row: &Row) -> Row {
         let columns = row.columns.iter().map(|col| col.deep_clone()).collect();
         Row {

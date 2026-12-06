@@ -915,6 +915,13 @@ struct Args {
     #[arg(long = "memory-limit", value_name = "SIZE|N%")]
     memory_limit: Option<String>,
 
+    /// End a statement (53200) once what it holds (its scans' rows, its
+    /// groups) passes this, instead of letting it grow until the memory guard
+    /// or the kernel steps in. `256MB`, `1GiB` or bytes; `0` is off (default
+    /// off). A session can set its own with `SET statement_memory`.
+    #[arg(long = "statement-memory", value_name = "SIZE")]
+    statement_memory: Option<String>,
+
     // --- replication ------------------------------------------------------
     /// Replicate committed transactions to and from the configured peers.
     /// Every node accepts writes; see `--node-id` and `--peer`.
@@ -1702,6 +1709,7 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "data-checksums" => args.data_checksums.clone(),
             "write-min-free" => args.write_min_free.clone(),
             "memory-limit" => args.memory_limit.clone(),
+            "statement-memory" => args.statement_memory.clone(),
             #[cfg(feature = "sharding_raft")]
             "raft-mode" => (args.shard.raft_mode != "leader").then(|| args.shard.raft_mode.clone()),
             #[cfg(feature = "sharding_raft")]
@@ -1756,6 +1764,7 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "data-checksums" => args.data_checksums = Some(value.to_string()),
             "write-min-free" => args.write_min_free = Some(value.to_string()),
             "memory-limit" => args.memory_limit = Some(value.to_string()),
+            "statement-memory" => args.statement_memory = Some(value.to_string()),
             #[cfg(feature = "sharding_raft")]
             "raft-mode" => args.shard.raft_mode = value.to_string(),
             #[cfg(feature = "sharding_raft")]
@@ -2420,6 +2429,16 @@ fn main() -> std::io::Result<()> {
                 }
                 None => {
                     eprintln!("--memory-limit {limit:?} is not a size: write it as 8GiB, a byte count or a share like 90%");
+                    std::process::exit(2);
+                }
+            }
+        }
+
+        if let Some(budget) = args.statement_memory.as_deref() {
+            match rasterizeddb_core::core::write_floor::parse_size(budget) {
+                Some(bytes) => rasterizeddb_core::core::cancel::set_default_memory_budget(bytes),
+                None => {
+                    eprintln!("--statement-memory {budget:?} is not a size: write it as 256MB, 1GiB or a byte count");
                     std::process::exit(2);
                 }
             }

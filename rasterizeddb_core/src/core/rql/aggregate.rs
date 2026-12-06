@@ -3197,7 +3197,17 @@ pub struct Folder<'p> {
     /// ahash rather than SipHash: randomly seeded, so a client choosing key
     /// values still cannot aim collisions at it.
     state: ahash::RandomState,
+    /// The statement the groups are charged to (`statement_memory`, the
+    /// memory guard), taken where the folder is made: it may fold in a task
+    /// the statement's task-local does not reach.
+    cancel: Option<std::sync::Arc<crate::core::cancel::StatementCancel>>,
+    /// Bytes of groups made since the last charge, charged every
+    /// [`CHARGE_EVERY_GROUPS`] groups.
+    uncharged: u64,
 }
+
+/// How many new groups are charged at once: one atomic add per this many.
+const CHARGE_EVERY_GROUPS: usize = 1024;
 
 impl<'p> Folder<'p> {
     pub fn new(plan: &'p AggregatePlan) -> Self {
@@ -3385,6 +3395,8 @@ impl<'p> Folder<'p> {
             memo_full: false,
             index: hashbrown::HashTable::new(),
             state: ahash::RandomState::new(),
+            cancel: crate::core::cancel::current(),
+            uncharged: 0,
         }
     }
 
@@ -3401,6 +3413,16 @@ impl<'p> Folder<'p> {
             shown.push(self.plain.as_slice().into());
         }
         self.accs.extend(self.template.iter().cloned());
+        if let Some(cancel) = self.cancel.as_ref() {
+            self.uncharged += (self.key.len()
+                + self.plain.len()
+                + std::mem::size_of::<Box<[u8]>>()
+                + self.stride * std::mem::size_of::<Acc>()
+                + 2 * std::mem::size_of::<u32>()) as u64;
+            if (at + 1) % CHARGE_EVERY_GROUPS == 0 {
+                cancel.charge(std::mem::take(&mut self.uncharged));
+            }
+        }
         match byte_cell {
             Some(cell) => self.byte_groups[cell] = at as u32,
             None => {
