@@ -49,6 +49,15 @@ pub const CANCELLED: &str = "out of memory: the server passed its memory limit (
 static LIMIT: AtomicU64 = AtomicU64::new(0);
 static RSS: AtomicU64 = AtomicU64::new(0);
 static CANCELS: AtomicU64 = AtomicU64::new(0);
+/// Whether the guard drops the caches before ending a statement
+/// (`--memory-guard-drop-caches`, default on).
+static DROP_CACHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// `--memory-guard-drop-caches`: `false` leaves the caches alone, so past the
+/// limit a statement is ended at once, as before the caches were dropped.
+pub fn set_drop_caches(on: bool) {
+    DROP_CACHES.store(on, Ordering::Relaxed);
+}
 
 /// How often the resident size is read.
 const SAMPLE: Duration = Duration::from_millis(100);
@@ -97,7 +106,7 @@ pub fn start(limit: u64) {
                 trim_after = Instant::now() + if freed >= TRIM_WORTH { TRIM_EVERY } else { TRIM_IDLE };
                 rss = after;
             }
-            if rss > limit {
+            if rss > limit && DROP_CACHES.load(Ordering::Relaxed) {
                 let cached = crate::cache::query_cache::cached_bytes();
                 if let Some(after) = shed(rss, cached, crate::cache::query_cache::clear, resident_bytes) {
                     log::warn!(

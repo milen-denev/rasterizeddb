@@ -624,6 +624,22 @@ impl Builder {
         self
     }
 
+    /// Whether the memory guard drops the query cache, and hands freed
+    /// pages back, before it ends a statement
+    /// (`--memory-guard-drop-caches`, default on). Process-wide.
+    pub fn memory_guard_drop_caches(mut self, on: bool) -> Self {
+        self.settings.memory_guard_drop_caches = Some(on);
+        self
+    }
+
+    /// The query cache's byte budget (`--query-cache-bytes`); `0` is
+    /// automatic: 256 MiB, or a sixteenth of the memory this process may
+    /// use when that is less. Process-wide.
+    pub fn query_cache_bytes(mut self, bytes: u64) -> Self {
+        self.settings.query_cache_bytes = Some(bytes);
+        self
+    }
+
     /// Settles long-finished transaction outcomes so the status log's
     /// memory stops growing with every transaction ever run
     /// (`--settle-status-at-open`, default on; `false` is the kill switch).
