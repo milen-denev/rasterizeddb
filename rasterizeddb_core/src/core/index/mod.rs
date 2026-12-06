@@ -2614,6 +2614,9 @@ pub fn choose_method(requested: Option<Method>, types: &[DbType]) -> Result<Meth
         }
         Some(m @ Method::Ann { .. }) => match types {
             [DbType::VECTOR | DbType::HALFVEC | DbType::ARRAY] => Ok(m),
+            [DbType::SPARSEVEC] => Err(
+                "a vector index over a sparsevec column is not supported yet: its nearest-neighbour queries are answered exactly".to_string(),
+            ),
             [t] => Err(format!("a vector index is not supported on a {t:?} column: it covers one vector column")),
             _ => Err("a vector index is not supported over several columns: it covers one vector column".to_string()),
         },

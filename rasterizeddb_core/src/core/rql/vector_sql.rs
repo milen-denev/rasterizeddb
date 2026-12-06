@@ -34,6 +34,7 @@ fn may_have_vectors(sql: &str) -> bool {
     OPERATORS.iter().any(|(op, _)| sql.contains(op))
         || crate::core::sql_scan::contains_ignore_ascii_case(sql, b"vector")
         || crate::core::sql_scan::contains_ignore_ascii_case(sql, b"halfvec")
+        || crate::core::sql_scan::contains_ignore_ascii_case(sql, b"sparsevec")
 }
 
 /// `sql` with pgvector's type and operators written as the engine reads
@@ -59,6 +60,8 @@ pub fn rewrite(sql: &str) -> Option<String> {
             "vector"
         } else if text.eq_ignore_ascii_case("halfvec") {
             "halfvec"
+        } else if text.eq_ignore_ascii_case("sparsevec") {
+            "sparsevec"
         } else {
             continue;
         };
@@ -87,7 +90,8 @@ pub fn rewrite(sql: &str) -> Option<String> {
             edits.push((range, ty.to_string()));
         } else if column {
             if let Some(n) = width
-                && (n == 0 || n > crate::core::vector::MAX_DIMS)
+                && (n == 0
+                    || n > if ty == "sparsevec" { crate::core::vector::SPARSE_MAX_DIMS } else { crate::core::vector::MAX_DIMS })
             {
                 continue;
             }
@@ -545,6 +549,10 @@ mod tests {
             "CREATE TABLE h (id int, e halfvec CHECK (vector_dims(e) = 2))"
         );
         assert_eq!(r("SELECT '[1,2]'::halfvec(2)"), "SELECT '[1,2]'::halfvec");
+        assert_eq!(
+            r("CREATE TABLE s (id int, e sparsevec(30522))"),
+            "CREATE TABLE s (id int, e sparsevec CHECK (vector_dims(e) = 30522))"
+        );
         assert_eq!(r("SELECT CAST('[1,2,3]' AS vector)"), "SELECT CAST('[1,2,3]' AS vector)");
         // A column or a table of that name is left alone.
         assert_eq!(r("SELECT vector FROM t"), "SELECT vector FROM t");

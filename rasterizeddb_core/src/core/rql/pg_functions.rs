@@ -1435,6 +1435,10 @@ fn vector_bytes_into(bytes: &[u8], db_type: &DbType, out: &mut Vec<f32>) -> Resu
         static LAST_TEXT: std::cell::RefCell<(String, Vec<f32>)> = const { std::cell::RefCell::new((String::new(), Vec::new())) };
     }
     match db_type {
+        DbType::SPARSEVEC => {
+            *out = crate::core::vector::Sparse::decode(bytes).ok_or("a stored sparsevec is damaged")?.to_dense()?;
+            Ok(())
+        }
         DbType::VECTOR | DbType::HALFVEC => {
             crate::core::vector::decode_into(bytes, out).ok_or_else(|| "a stored vector is damaged".to_string())
         }
@@ -1490,6 +1494,9 @@ pub(crate) fn distance_between(
         /// table allocates nothing.
         static OPERANDS: std::cell::RefCell<(Vec<f32>, Vec<f32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
+    if *a.1 == DbType::SPARSEVEC || *b.1 == DbType::SPARSEVEC {
+        return crate::core::vector::Sparse::distance(metric, &sparse_of(a.0, a.1)?, &sparse_of(b.0, b.1)?);
+    }
     OPERANDS.with(|both| {
         let mut both = both.borrow_mut();
         let (x, y) = &mut *both;
@@ -1497,6 +1504,21 @@ pub(crate) fn distance_between(
         vector_bytes_into(b.0, b.1, y)?;
         crate::core::vector::distance(metric, x, y)
     })
+}
+
+/// A `sparsevec` operand: a stored one, `'{1:2}/3'` text, or a dense
+/// vector's elements that are not zero.
+fn sparse_of(bytes: &[u8], db_type: &DbType) -> Result<crate::core::vector::Sparse, String> {
+    use crate::core::vector::Sparse;
+    match db_type {
+        DbType::SPARSEVEC => Sparse::decode(bytes).ok_or_else(|| "a stored sparsevec is damaged".to_string()),
+        DbType::STRING => Sparse::parse(std::str::from_utf8(bytes).map_err(|e| e.to_string())?),
+        other => {
+            let mut dense = Vec::new();
+            vector_bytes_into(bytes, other, &mut dense)?;
+            Sparse::from_dense(&dense)
+        }
+    }
 }
 
 /// [`vector_into`], as a list of its own.
@@ -1866,6 +1888,16 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             }
             let ((a, at), (b, bt)) = (bytes_of(&args[0]), bytes_of(&args[1]));
             float_value(distance_between(metric, (a, &at), (b, &bt))?)
+        }
+        // A `sparsevec`'s without its zeros: its width may pass a vector's.
+        VectorDims | VectorNorm if matches!(args[0].db_type(), Some(DbType::SPARSEVEC)) => {
+            let Value::Data { bytes, .. } = &args[0] else { unreachable!() };
+            let sparse = crate::core::vector::Sparse::decode(bytes).ok_or("a stored sparsevec is damaged")?;
+            if matches!(func, VectorDims) {
+                int_value(sparse.dims as i64)
+            } else {
+                float_value(crate::core::vector::norm(&sparse.val))
+            }
         }
         VectorDims => int_value(vector_of(&args[0])?.len() as i64),
         VectorNorm => float_value(crate::core::vector::norm(&vector_of(&args[0])?)),

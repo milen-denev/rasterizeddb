@@ -158,6 +158,11 @@ impl AggFunc {
                 AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every if f.db_type != DbType::BOOL => {
                     return Err(format!("function {}({}) does not exist", self.name(), shown()));
                 }
+                // pgvector has no `sum` or `avg` of a `sparsevec`; the
+                // exact accumulator answered NULL over one.
+                AggFunc::Sum | AggFunc::Avg if f.db_type == DbType::SPARSEVEC => {
+                    return Err(format!("function {}(sparsevec) does not exist", self.name()));
+                }
                 // Text is no number: `sum` and `avg` answered NULL over it.
                 AggFunc::Sum | AggFunc::Avg if f.db_type == DbType::STRING => {
                     return Err(format!("function {}({}) does not exist", self.name(), shown()));

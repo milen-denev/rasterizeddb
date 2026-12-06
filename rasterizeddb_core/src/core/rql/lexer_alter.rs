@@ -947,6 +947,7 @@ pub fn parse_column_type(tokens: &[&str]) -> Result<(DbType, usize), String> {
         "PATH" => DbType::PATH,
         "VECTOR" => DbType::VECTOR,
         "HALFVEC" => DbType::HALFVEC,
+        "SPARSEVEC" => DbType::SPARSEVEC,
         "POLYGON" => DbType::POLYGON,
         "CIRCLE" => DbType::CIRCLE,
         "INT4RANGE" => DbType::INT4RANGE,

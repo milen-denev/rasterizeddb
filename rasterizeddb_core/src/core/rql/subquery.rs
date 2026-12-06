@@ -1966,7 +1966,7 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
         DbType::LSEG => value_codec::quote_sql(&crate::core::pg_types::format_lseg(bytes)?),
         DbType::BOX => value_codec::quote_sql(&crate::core::pg_types::format_box(bytes)?),
         DbType::PATH => value_codec::quote_sql(&crate::core::pg_types::format_path(bytes)?),
-        DbType::VECTOR | DbType::HALFVEC => value_codec::quote_sql(&crate::core::vector::format_stored(bytes)?),
+        DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC => value_codec::quote_sql(&crate::core::vector::format_stored(bytes)?),
         DbType::POLYGON => value_codec::quote_sql(&crate::core::pg_types::format_polygon(bytes)?),
         DbType::CIRCLE => value_codec::quote_sql(&crate::core::pg_types::format_circle(bytes)?),
         DbType::INT4RANGE

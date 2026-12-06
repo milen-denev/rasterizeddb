@@ -112,6 +112,7 @@ fn class(t: &DbType) -> Class {
         | DbType::DATERANGE
         | DbType::VECTOR
         | DbType::HALFVEC
+        | DbType::SPARSEVEC
         | DbType::UNKNOWN
         | DbType::NULL
         | DbType::START
@@ -119,7 +120,7 @@ fn class(t: &DbType) -> Class {
     }
 }
 
-const ALL: [DbType; 53] = [
+const ALL: [DbType; 54] = [
     DbType::I8,
     DbType::I16,
     DbType::I32,
@@ -170,6 +171,7 @@ const ALL: [DbType; 53] = [
     DbType::DATERANGE,
     DbType::VECTOR,
     DbType::HALFVEC,
+    DbType::SPARSEVEC,
     DbType::UNKNOWN,
     DbType::NULL,
     DbType::START,
@@ -792,7 +794,7 @@ fn every_type_is_classified_and_covered() {
     let count = |c| ALL.iter().filter(|t| class(t) == c).count();
     assert_eq!(
         (count(Class::Fingerprinted), count(Class::BoundsOnly), count(Class::Excluded)),
-        (18, 1, 34)
+        (18, 1, 35)
     );
 
     let rendered = render();
@@ -1537,4 +1539,5 @@ excluded TIMESTAMP zonemap=false
 excluded JSONTEXT zonemap=false
 excluded VECTOR zonemap=false
 excluded HALFVEC zonemap=false
+excluded SPARSEVEC zonemap=false
 "#;

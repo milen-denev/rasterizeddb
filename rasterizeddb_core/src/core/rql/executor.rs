@@ -2290,7 +2290,7 @@ pub async fn substitute_in_subqueries(
         // and its packed bytes were refused as a constant.
         let vector = matches!(
             crate::core::rql::cte::declared_item_types(&found.inner_sql, database).first().cloned().flatten(),
-            Some(crate::core::db_type::DbType::VECTOR | crate::core::db_type::DbType::HALFVEC)
+            Some(crate::core::db_type::DbType::VECTOR | crate::core::db_type::DbType::HALFVEC | crate::core::db_type::DbType::SPARSEVEC)
         );
         let vector_literal = match rows.as_slice() {
             [row] if vector && row.columns.len() == 1 && row.columns[0].column_type != crate::core::db_type::DbType::NULL => {

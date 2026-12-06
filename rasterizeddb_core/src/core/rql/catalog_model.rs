@@ -164,6 +164,7 @@ const BUILTIN_TYPES: &[BuiltinType] = &[
     // find it here by name.
     BuiltinType(8490, "vector", -1, 'b', 'U', 0, 0),
     BuiltinType(8492, "halfvec", -1, 'b', 'U', 0, 0),
+    BuiltinType(8494, "sparsevec", -1, 'b', 'U', 0, 0),
     BuiltinType(603, "box", 32, 'b', 'G', 1020, 0),
     BuiltinType(604, "polygon", -1, 'b', 'G', 1027, 0),
     BuiltinType(628, "line", 24, 'b', 'G', 629, 0),

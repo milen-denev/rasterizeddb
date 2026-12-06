@@ -85,3 +85,35 @@ async fn halfvec_stores_halves_and_measures_like_a_vector() {
     super::vector_filter_tests::wait_for_index(&db, "h").await;
     assert_eq!(one(&mut s, "SELECT id FROM h ORDER BY e <-> '[0,5,6]' LIMIT 2").await, ["2", "1"]);
 }
+
+/// pgvector's `sparsevec`: only the elements that are not zero, with the
+/// four distances, casts to and from `vector`, and its refusals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sparsevec_keeps_what_is_not_zero_and_measures_exactly() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE sp (id INT PRIMARY KEY, e sparsevec(30522))").await;
+    ok(&db, &mut s, "INSERT INTO sp VALUES (1, '{1:1,30522:2}/30522'), (2, '{5:3,1:0.5}/30522'), (3, NULL)").await;
+    let one = async |s: &mut _, sql: &str| column(&ok(&db, s, sql).await);
+    assert_eq!(one(&mut s, "SELECT e FROM sp WHERE id = 2").await, ["{1:0.5,5:3}/30522"]);
+    assert_eq!(one(&mut s, "SELECT vector_dims(e) FROM sp WHERE id = 1").await, ["30522"]);
+    assert_eq!(one(&mut s, "SELECT e <#> '{5:1}/30522' FROM sp WHERE id = 2").await, ["-3"]);
+    assert_eq!(one(&mut s, "SELECT e <-> '{1:1}/30522' FROM sp WHERE id = 1").await, ["2"]);
+    assert_eq!(one(&mut s, "SELECT e <+> '{}/30522' FROM sp WHERE id = 2").await, ["3.5"]);
+    assert_eq!(one(&mut s, "SELECT id FROM sp WHERE e IS NOT NULL ORDER BY e <=> '{5:1}/30522' LIMIT 1").await, ["2"]);
+    assert_eq!(one(&mut s, "SELECT inner_product(e, e) FROM sp WHERE id = 1").await, ["5"]);
+    // To and from `vector`.
+    assert_eq!(one(&mut s, "SELECT '[0,2,0,1.5]'::vector::sparsevec").await, ["{2:2,4:1.5}/4"]);
+    assert_eq!(one(&mut s, "SELECT '{2:2}/3'::sparsevec::vector").await, ["[0,2,0]"]);
+    // Its refusals.
+    let refused = async |s: &mut _, sql: &str| q(&db, s, sql).await.expect_err(sql);
+    assert!(refused(&mut s, "INSERT INTO sp VALUES (4, '{1:1}/3')").await.contains("violates check constraint"));
+    assert!(refused(&mut s, "SELECT '{1:1,1:2}/3'::sparsevec").await.contains("duplicates"));
+    assert!(refused(&mut s, "SELECT '{4:1}/3'::sparsevec").await.contains("index out of bounds"));
+    assert!(refused(&mut s, "SELECT e <-> '{1:1}/5' FROM sp WHERE id = 1").await.contains("different sparsevec dimensions"));
+    assert!(refused(&mut s, "SELECT e + e FROM sp").await.contains("operator does not exist: sparsevec + sparsevec"));
+    assert!(refused(&mut s, "SELECT sum(e) FROM sp").await.contains("function sum(sparsevec) does not exist"));
+    assert!(refused(&mut s, "SELECT e::vector FROM sp WHERE id = 1").await.contains("more than 16000 dimensions"));
+    assert_eq!(one(&mut s, "SELECT typname FROM pg_type WHERE oid = 8494").await, ["sparsevec"]);
+    assert!(refused(&mut s, "CREATE INDEX ON sp USING hnsw (e sparsevec_l2_ops)").await.contains("sparsevec column is not supported yet"));
+}

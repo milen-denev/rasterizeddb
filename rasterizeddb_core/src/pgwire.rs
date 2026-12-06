@@ -12531,7 +12531,7 @@ pub(crate) fn native_retag(answer: Vec<u8>, fields: Option<&[(String, DbType)]>,
             (stored, declared),
             (DbType::DECIMAL, _)
                 | (DbType::STRING | DbType::JSONB, Some(DbType::JSONB))
-                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC))
+                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
                 | (DbType::DATETIME, Some(DbType::TIMESTAMP))
         )
     };
@@ -12612,7 +12612,7 @@ pub(crate) fn native_retag(answer: Vec<u8>, fields: Option<&[(String, DbType)]>,
                 // A `vector` is stored as pgvector's binary form; it goes out
                 // as the text pgvector prints (`[1,2.5,-3]`) under the text
                 // tag, which every client already reads.
-                (DbType::STRING, Some(DbType::VECTOR | DbType::HALFVEC)) => match crate::core::vector::format_stored(c.data) {
+                (DbType::STRING, Some(DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC)) => match crate::core::vector::format_stored(c.data) {
                     Some(t) => {
                         cell(&mut out, c.schema_id, t.as_bytes(), &DbType::STRING);
                         changed = true;
@@ -12654,7 +12654,7 @@ fn native_retag_by_rows(answer: Vec<u8>, fields: Option<&[(String, DbType)]>, sc
             (stored, declared),
             (DbType::DECIMAL, _)
                 | (DbType::STRING | DbType::JSONB, Some(DbType::JSONB))
-                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC))
+                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
                 | (DbType::DATETIME, Some(DbType::TIMESTAMP))
         )
     };
@@ -12717,7 +12717,7 @@ fn native_retag_by_rows(answer: Vec<u8>, fields: Option<&[(String, DbType)]>, sc
                     cell.column_type = DbType::ARRAY;
                     changed = true;
                 }
-                (DbType::STRING, Some(DbType::VECTOR | DbType::HALFVEC)) => {
+                (DbType::STRING, Some(DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC)) => {
                     if let Some(t) = crate::core::vector::format_stored(cell.data.into_slice()) {
                         cell.data = block(t.as_bytes());
                         changed = true;
@@ -12836,7 +12836,7 @@ fn declares_text_typed(database: &Database, table: &str) -> bool {
         t.schema()
             .fields
             .iter()
-            .any(|f| matches!(f.db_type, DbType::JSONB | DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC))
+            .any(|f| matches!(f.db_type, DbType::JSONB | DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
     })
 }
 
@@ -18325,6 +18325,7 @@ fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Op
         | DbType::PATH
         | DbType::VECTOR
         | DbType::HALFVEC
+        | DbType::SPARSEVEC
         | DbType::POLYGON
         | DbType::CIRCLE
         | DbType::INT4RANGE
@@ -18915,7 +18916,7 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
             Some(s) => s,
             None => return None,
         },
-        DbType::VECTOR | DbType::HALFVEC => match crate::core::vector::format_stored(bytes) {
+        DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC => match crate::core::vector::format_stored(bytes) {
             Some(s) => s,
             None => return None,
         },

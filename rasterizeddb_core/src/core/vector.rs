@@ -27,6 +27,14 @@ pub const VECTOR_OID: u32 = 8490;
 /// The type OID `halfvec` is described with: fixed, as [`VECTOR_OID`].
 pub const HALFVEC_OID: u32 = 8492;
 
+/// The type OID `sparsevec` is described with: fixed, as [`VECTOR_OID`].
+pub const SPARSEVEC_OID: u32 = 8494;
+
+/// The most dimensions a `sparsevec` has, and the most elements it stores
+/// that are not zero: pgvector's.
+pub const SPARSE_MAX_DIMS: usize = 1_000_000_000;
+pub const SPARSE_MAX_NNZ: usize = 16_000;
+
 /// Whether a vector index saves its graph's shape beside the table and
 /// reads it back at the next open (`--vector-index-cache`, on by default).
 /// Off, every open builds the graph from the rows.
@@ -377,6 +385,202 @@ pub fn decode_into(raw: &[u8], out: &mut Vec<f32>) -> Option<()> {
     Some(())
 }
 
+/// A `sparsevec`: its dimensions, and its elements that are not zero by
+/// position (from zero, ascending, each once).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sparse {
+    pub dims: usize,
+    pub idx: Vec<u32>,
+    pub val: Vec<f32>,
+}
+
+/// The header of a stored `sparsevec`: zero dimensions where a `vector`'s
+/// count is, so no `vector` decoder takes it for one, then the mark.
+const SPARSE_MARK: [u8; 4] = [0, 0, 0, 2];
+
+impl Sparse {
+    /// `{1:1.5,3:2}/5`, pgvector's text: positions from one, in any order,
+    /// none twice; zeros are dropped, as pgvector drops them.
+    pub fn parse(text: &str) -> Result<Sparse, String> {
+        let t = text.trim();
+        let malformed = || format!("invalid input syntax for type sparsevec: \"{}\"", if t.len() > 60 { &t[..60] } else { t });
+        let (body, dims) = t.rsplit_once('/').ok_or_else(malformed)?;
+        let dims: i64 = dims.trim().parse().map_err(|_| malformed())?;
+        if dims < 1 {
+            return Err("sparsevec must have at least 1 dimension".to_string());
+        }
+        if dims as usize > SPARSE_MAX_DIMS {
+            return Err(format!("sparsevec cannot have more than {SPARSE_MAX_DIMS} dimensions"));
+        }
+        let inner = body.trim().strip_prefix('{').and_then(|r| r.strip_suffix('}')).ok_or_else(malformed)?;
+        let mut pairs: Vec<(u32, f32)> = Vec::new();
+        if !inner.trim().is_empty() {
+            for piece in inner.split(',') {
+                let (i, v) = piece.split_once(':').ok_or_else(malformed)?;
+                let i: i64 = i.trim().parse().map_err(|_| malformed())?;
+                let v = parse_f32(v.trim().as_bytes()).ok_or_else(malformed)?;
+                if i < 1 || i > dims {
+                    return Err(format!("sparsevec index out of bounds: {i}"));
+                }
+                if v != 0.0 {
+                    pairs.push(((i - 1) as u32, v));
+                }
+            }
+        }
+        pairs.sort_unstable_by_key(|p| p.0);
+        if pairs.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err("sparsevec indices must not contain duplicates".to_string());
+        }
+        if pairs.len() > SPARSE_MAX_NNZ {
+            return Err(format!("sparsevec cannot have more than {SPARSE_MAX_NNZ} non-zero elements"));
+        }
+        Ok(Sparse { dims: dims as usize, idx: pairs.iter().map(|p| p.0).collect(), val: pairs.iter().map(|p| p.1).collect() })
+    }
+
+    /// A dense vector's elements that are not zero.
+    pub fn from_dense(v: &[f32]) -> Result<Sparse, String> {
+        let (mut idx, mut val) = (Vec::new(), Vec::new());
+        for (i, x) in v.iter().enumerate() {
+            if *x != 0.0 {
+                idx.push(i as u32);
+                val.push(*x);
+            }
+        }
+        if idx.len() > SPARSE_MAX_NNZ {
+            return Err(format!("sparsevec cannot have more than {SPARSE_MAX_NNZ} non-zero elements"));
+        }
+        Ok(Sparse { dims: v.len(), idx, val })
+    }
+
+    /// Every element, zeros too; refused past what a `vector` holds.
+    pub fn to_dense(&self) -> Result<Vec<f32>, String> {
+        if self.dims > MAX_DIMS {
+            return Err(format!("vector cannot have more than {MAX_DIMS} dimensions"));
+        }
+        let mut out = vec![0f32; self.dims];
+        for (i, v) in self.idx.iter().zip(&self.val) {
+            out[*i as usize] = *v;
+        }
+        Ok(out)
+    }
+
+    /// As stored: the mark, the dimensions and the count as big-endian
+    /// `u32`s, then the positions, then the values (big-endian `f32`).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + self.idx.len() * 8);
+        out.extend_from_slice(&SPARSE_MARK);
+        out.extend_from_slice(&(self.dims as u32).to_be_bytes());
+        out.extend_from_slice(&(self.idx.len() as u32).to_be_bytes());
+        for i in &self.idx {
+            out.extend_from_slice(&i.to_be_bytes());
+        }
+        for v in &self.val {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        out
+    }
+
+    /// A stored `sparsevec`; `None` for any other bytes.
+    pub fn decode(raw: &[u8]) -> Option<Sparse> {
+        if raw.get(..4)? != SPARSE_MARK {
+            return None;
+        }
+        let u = |at: usize| raw.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+        let (dims, nnz) = (u(4)? as usize, u(8)? as usize);
+        if dims == 0 || dims > SPARSE_MAX_DIMS || nnz > SPARSE_MAX_NNZ || raw.len() != 12 + nnz * 8 {
+            return None;
+        }
+        let idx: Vec<u32> = (0..nnz).map(|k| u(12 + k * 4)).collect::<Option<_>>()?;
+        let val = raw[12 + nnz * 4..].chunks_exact(4).map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect();
+        (idx.windows(2).all(|w| w[0] < w[1]) && idx.last().is_none_or(|l| (*l as usize) < dims)).then_some(Sparse { dims, idx, val })
+    }
+
+    /// pgvector's text: `{1:1.5,3:2}/5`.
+    pub fn format(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(self.idx.len() * 10 + 8);
+        out.push('{');
+        for (k, (i, v)) in self.idx.iter().zip(&self.val).enumerate() {
+            if k > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{}:{v}", i + 1);
+        }
+        let _ = write!(out, "}}/{}", self.dims);
+        out
+    }
+
+    /// The distance between two sparse vectors, walking both lists of
+    /// elements once: pgvector's sparsevec distances.
+    pub fn distance(metric: Metric, a: &Sparse, b: &Sparse) -> Result<f64, String> {
+        if a.dims != b.dims {
+            return Err(format!("different sparsevec dimensions {} and {}", a.dims, b.dims));
+        }
+        let (mut i, mut j) = (0, 0);
+        let (mut dot, mut l2, mut l1) = (0f64, 0f64, 0f64);
+        while i < a.idx.len() || j < b.idx.len() {
+            let (x, y) = match (a.idx.get(i), b.idx.get(j)) {
+                (Some(p), Some(q)) if p == q => {
+                    i += 1;
+                    j += 1;
+                    (a.val[i - 1], b.val[j - 1])
+                }
+                (Some(p), Some(q)) if p < q => {
+                    i += 1;
+                    (a.val[i - 1], 0.0)
+                }
+                (Some(_), None) => {
+                    i += 1;
+                    (a.val[i - 1], 0.0)
+                }
+                _ => {
+                    j += 1;
+                    (0.0, b.val[j - 1])
+                }
+            };
+            let (x, y) = (x as f64, y as f64);
+            dot += x * y;
+            l2 += (x - y) * (x - y);
+            l1 += (x - y).abs();
+        }
+        Ok(match metric {
+            Metric::L2 => l2.sqrt(),
+            Metric::L1 => l1,
+            Metric::Inner => dot,
+            Metric::NegativeInner => -dot,
+            Metric::Cosine => {
+                let na: f64 = a.val.iter().map(|x| (*x as f64) * (*x as f64)).sum();
+                let nb: f64 = b.val.iter().map(|x| (*x as f64) * (*x as f64)).sum();
+                let similarity = dot / (na * nb).sqrt();
+                if similarity.is_nan() { f64::NAN } else { 1.0 - similarity.clamp(-1.0, 1.0) }
+            }
+        })
+    }
+}
+
+/// `'{1:1,3:2}/5'` as a stored `sparsevec`.
+pub fn encode_sparse_text(text: &str) -> Option<Vec<u8>> {
+    Sparse::parse(text).ok().map(|s| s.encode())
+}
+
+/// A `sparsevec` received in pgvector's binary form (dims, nnz, unused as
+/// `i32`, then the positions as `i32`, then the values), as stored.
+pub fn sparse_from_wire(raw: &[u8]) -> Option<Vec<u8>> {
+    let i = |at: usize| raw.get(at..at + 4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let (dims, nnz) = (usize::try_from(i(0)?).ok()?, usize::try_from(i(4)?).ok()?);
+    if raw.len() != 12 + nnz * 8 {
+        return None;
+    }
+    let idx: Vec<u32> = (0..nnz).map(|k| i(12 + k * 4).and_then(|v| u32::try_from(v).ok())).collect::<Option<_>>()?;
+    let val: Vec<f32> = raw[12 + nnz * 4..].chunks_exact(4).map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect();
+    if val.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let s = Sparse { dims, idx, val };
+    let stored = s.encode();
+    Sparse::decode(&stored).map(|_| stored)
+}
+
 /// A stored value as pgvector's binary send form: a `halfvec`'s header
 /// carries zero where the stored one marks the width.
 pub fn wire_form(raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
@@ -418,6 +622,9 @@ pub fn encode_text(text: &str) -> Option<Vec<u8>> {
 
 /// A stored `vector` as pgvector prints it: `[1,2.5,-3]`.
 pub fn format_stored(raw: &[u8]) -> Option<String> {
+    if let Some(sparse) = Sparse::decode(raw) {
+        return Some(sparse.format());
+    }
     let v = decode(raw)?;
     let mut out = String::with_capacity(v.len() * 8 + 2);
     out.push('[');
@@ -595,6 +802,45 @@ mod tests {
         let full = encode(&[1.0, 2.0]).unwrap();
         assert!(!is_half(&full) && is_half(&stored));
         assert!(half_from_wire(&full).is_none());
+    }
+
+    #[test]
+    fn sparse_vectors_read_print_and_measure_as_pgvector() {
+        let a = Sparse::parse("{3:2, 1:1.5}/5").unwrap();
+        assert_eq!(a, Sparse { dims: 5, idx: vec![0, 2], val: vec![1.5, 2.0] });
+        assert_eq!(a.format(), "{1:1.5,3:2}/5");
+        assert_eq!(Sparse::parse("{}/3").unwrap().format(), "{}/3");
+        assert_eq!(Sparse::parse("{2:0}/3").unwrap().idx, Vec::<u32>::new(), "zeros are dropped");
+        assert!(Sparse::parse("{1:1,1:2}/3").unwrap_err().contains("duplicates"));
+        assert!(Sparse::parse("{4:1}/3").unwrap_err().contains("out of bounds"));
+        assert!(Sparse::parse("{0:1}/3").unwrap_err().contains("out of bounds"));
+        assert!(Sparse::parse("{1:1}").is_err() && Sparse::parse("[1,2]").is_err() && Sparse::parse("{1:x}/2").is_err());
+        assert!(Sparse::parse("{}/0").is_err());
+        let stored = a.encode();
+        assert_eq!(Sparse::decode(&stored).unwrap(), a);
+        assert_eq!(format_stored(&stored).unwrap(), "{1:1.5,3:2}/5");
+        // Never taken for a vector, nor a vector for one.
+        assert!(stored_dims(&stored).is_none() && decode(&stored).is_none());
+        assert!(Sparse::decode(&encode(&[1.0, 2.0]).unwrap()).is_none());
+        // The distances agree with the dense ones.
+        let b = Sparse::parse("{2:4,3:-1,5:0.5}/5").unwrap();
+        let (da, db) = (a.to_dense().unwrap(), b.to_dense().unwrap());
+        for m in [Metric::L2, Metric::L1, Metric::Inner, Metric::NegativeInner, Metric::Cosine] {
+            let (s, d) = (Sparse::distance(m, &a, &b).unwrap(), distance(m, &da, &db).unwrap());
+            assert!((s - d).abs() < 1e-6, "{m:?}: {s} vs {d}");
+        }
+        assert!(Sparse::distance(Metric::L2, &a, &Sparse::parse("{}/4").unwrap()).is_err());
+        assert_eq!(Sparse::from_dense(&da).unwrap(), a);
+        assert!(Sparse { dims: 20_000, idx: vec![], val: vec![] }.to_dense().is_err());
+        // pgvector's binary form.
+        let mut wire = Vec::new();
+        for v in [5i32, 2, 0, 0, 2] {
+            wire.extend_from_slice(&v.to_be_bytes());
+        }
+        wire.extend_from_slice(&1.5f32.to_be_bytes());
+        wire.extend_from_slice(&2f32.to_be_bytes());
+        assert_eq!(sparse_from_wire(&wire).unwrap(), stored);
+        assert!(sparse_from_wire(&wire[..wire.len() - 1]).is_none());
     }
 
     #[test]

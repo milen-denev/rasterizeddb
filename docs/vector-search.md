@@ -17,6 +17,7 @@ CREATE INDEX ON items USING hnsw (embedding vector_cosine_ops);
 |---|---|
 | `vector`, `vector(n)` | a column type of its own, stored as four bytes an element (pgvector's binary form); `vector(n)` adds a check that the value has `n` dimensions |
 | `halfvec`, `halfvec(n)` | pgvector's half-precision vector: two bytes an element, so half the space; every element is rounded to the nearest IEEE half and one past ±65504 is refused. Every operator, function, aggregate and index takes it (`halfvec_l2_ops` and the others), and it casts to and from `vector` |
+| `sparsevec`, `sparsevec(n)` | pgvector's sparse vector, written `'{1:0.5,30522:2}/30522'` (positions from one): only the elements that are not zero are stored, up to 16,000 of them in up to 1,000,000,000 dimensions. The four distances, `vector_dims`, `l2_norm`, and casts to and from `vector` |
 | `'[1,2,3]'` | a vector literal (the array form `'{1,2,3}'` reads too); a value prints as `[1,2,3]` |
 | `a <-> b`, `l2_distance(a, b)` | Euclidean distance |
 | `a <=> b`, `cosine_distance(a, b)` | cosine distance |
@@ -155,8 +156,11 @@ vectors, which have no structure and are the worst case for any such index.
 - Vectors compare for equality; `<`, `>` and `ORDER BY` a vector column
   order by the stored bytes, not element by element as pgvector does.
 - At most 16,000 dimensions.
-- `sparsevec` and the `bit` distances (`<~>`, `<%>`) are not built.
-- `halfvec` keeps its type OID (8492) fixed, as `vector`'s.
+- The `bit` distances (`<~>`, `<%>`) are not built.
+- An approximate index over a `sparsevec` column is refused: its
+  nearest-neighbour queries are exact scans.
+- `halfvec` and `sparsevec` keep their type OIDs (8492, 8494) fixed, as
+  `vector`'s.
 - A value computed from a `vector` and a `halfvec` together is a `vector`,
   where pgvector asks for a cast.
 - The type's OID is fixed (8490) where pgvector's is assigned at `CREATE
