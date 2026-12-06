@@ -7,7 +7,6 @@
 
 use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{ok, send, session};
-use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quoted_name_with_a_space_or_parenthesis_is_refused_not_cut() {

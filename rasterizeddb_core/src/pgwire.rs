@@ -91,6 +91,8 @@ mod cross_join_order_tests;
 mod quoted_table_name_tests;
 #[cfg(test)]
 mod statement_memory_tests;
+#[cfg(all(test, feature = "logical_replication"))]
+mod durable_slot_tests;
 #[cfg(test)]
 mod derived_pushdown_tests;
 #[cfg(test)]

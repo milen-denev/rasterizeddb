@@ -7,7 +7,6 @@
 
 use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{ok, session};
-use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_production_cross_join_statement_answers_over_pgwire() {

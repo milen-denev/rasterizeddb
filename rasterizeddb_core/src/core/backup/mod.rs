@@ -193,6 +193,10 @@ const EXCLUDED: &[&str] = &[
     // holds them, and until a promotion makes one a database here it is not
     // this one's data. Every walk that skips this list skips them.
     standby::STANDBY_DIR,
+    // The change stream's durable slots and spool (`core::cdc_spool`): this
+    // server's consumers' places, not the data. A copy restored elsewhere
+    // would open slots its consumers never made there.
+    "rdb_cdc",
 ];
 
 /// Whether a file is left out of every snapshot: [`EXCLUDED`], and the

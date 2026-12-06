@@ -2941,11 +2941,12 @@ fn slot_rows(temp: &str, database: &Arc<Database>) -> Vec<String> {
             .map(|s| {
                 format!(
                     "INSERT INTO {temp} (slot_name, plugin, slot_type, datoid, database, temporary, active, \
-                     restart_lsn, confirmed_flush_lsn) VALUES ('{}', '{}', 'logical', {}, '{}', FALSE, {}, {}, {})",
+                     restart_lsn, confirmed_flush_lsn) VALUES ('{}', '{}', 'logical', {}, '{}', {}, {}, {}, {})",
                     escape(&s.name),
                     escape(&s.plugin),
                     oid_of(&s.database),
                     escape(&s.database),
+                    if s.temporary { "TRUE" } else { "FALSE" },
                     if s.active { "TRUE" } else { "FALSE" },
                     s.confirmed,
                     s.confirmed

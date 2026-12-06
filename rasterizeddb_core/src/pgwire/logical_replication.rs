@@ -173,14 +173,15 @@ where
     if is(0, "CREATE_REPLICATION_SLOT") {
         let name = word(1).to_string();
         let mut at = 2;
-        if is(at, "TEMPORARY") {
+        let temporary = is(at, "TEMPORARY");
+        if temporary {
             at += 1;
         }
         if !is(at, "LOGICAL") {
             return Ok(Err(("0A000", "only logical replication slots are supported".to_string())));
         }
         let plugin = word(at + 1).to_string();
-        let slot = match cdc::create_slot(&name, &plugin, database.id, &database.name, Some(database.transactions.clone())) {
+        let slot = match cdc::create_slot(&name, &plugin, database.id, &database.name, Some(database.transactions.clone()), durable_dir(database, temporary)) {
             Ok(slot) => slot,
             Err(e) => {
                 let code = if e.contains("already exists") { "42710" } else { "42602" };
@@ -239,6 +240,15 @@ where
     slot_function(database, stream, text).await
 }
 
+/// Where a durable slot of `database` keeps itself; `None` for a temporary
+/// one, and for every slot of a database in memory.
+fn durable_dir(database: &Arc<Database>, temporary: bool) -> Option<std::path::PathBuf> {
+    if temporary {
+        return None;
+    }
+    database.location.as_deref().map(|l| std::path::Path::new(l).join("rdb_cdc"))
+}
+
 /// The arguments of the first call of `function` in `text`, as words.
 fn call_arguments(text: &str, function: &str) -> Option<Vec<String>> {
     let lower = text.to_ascii_lowercase();
@@ -271,9 +281,10 @@ where
 {
     if let Some(args) = call_arguments(text, "pg_create_logical_replication_slot") {
         let (Some(name), Some(plugin)) = (args.first(), args.get(1)) else {
-            return Ok(Err(("42883", "pg_create_logical_replication_slot(slot_name, plugin)".to_string())));
+            return Ok(Err(("42883", "pg_create_logical_replication_slot(slot_name, plugin [, temporary])".to_string())));
         };
-        return Ok(match cdc::create_slot(name, plugin, database.id, &database.name, Some(database.transactions.clone())) {
+        let temporary = args.get(2).is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "true" | "t" | "on" | "yes" | "1"));
+        return Ok(match cdc::create_slot(name, plugin, database.id, &database.name, Some(database.transactions.clone()), durable_dir(database, temporary)) {
             Ok(slot) => {
                 let row = vec![Some(slot.name.clone()), Some(cdc::lsn_text(slot.created_at))];
                 text_rows(stream, &["slot_name", "lsn"], &[row]).await?;
