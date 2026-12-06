@@ -68,6 +68,7 @@ pub(crate) struct Settings {
     pub statement_memory: Option<u64>,
     pub memory_guard_drop_caches: Option<bool>,
     pub query_cache_bytes: Option<u64>,
+    pub wal_commit_time: Option<bool>,
 }
 
 /// `--replication-slot-memory-mb`'s default, in bytes.
@@ -106,6 +107,7 @@ impl Default for Settings {
             statement_memory: None,
             memory_guard_drop_caches: None,
             query_cache_bytes: None,
+            wal_commit_time: None,
         }
     }
 }
@@ -331,6 +333,9 @@ impl Settings {
         }
         if let Some(on) = self.memory_guard_drop_caches {
             rasterizeddb_core::core::memory_guard::set_drop_caches(on);
+        }
+        if let Some(on) = self.wal_commit_time {
+            rasterizeddb_core::core::wal::set_commit_times(on);
         }
         if let Some(bytes) = self.query_cache_bytes {
             rasterizeddb_core::cache::query_cache::set_byte_budget(bytes);

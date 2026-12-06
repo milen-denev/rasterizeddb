@@ -192,11 +192,26 @@ filesystem to be atomic and cheap.
 wholly applied or wholly absent — a record whose transaction commits past the
 ceiling is left out even though the record itself was written before it.
 
-Cutting on a wall-clock instant is coarser by construction. Log records carry
-no timestamp, because stamping each one would put a clock read on the write
-path, so time is only known at the granularity a bundle was uploaded at, and
-`AT TIME` resolves to the end of the last flush at or before it. If you need
-exactness, use `AT LSN`.
+`AT TIME` is exact to the millisecond. A commit whose millisecond differs
+from the last stamped one is preceded in the log by a 36-byte time record
+(framed in the same write as its commit marker, so one clock read per commit
+and no extra system call), and every commit's time is that of the last stamp
+at or before it. A restore to an instant takes the bundles archived before
+it and, past those, every bundle up to the first holding a commit stamped
+after it (each archived bundle records its latest stamp), then replays them
+leaving out every commit stamped after the instant, never below the
+snapshot's window end, which the copy needs to be consistent at all.
+
+Before the stamps, `AT TIME` resolved to the end of the last bundle archived
+at or before the instant, which left out commits made before it but archived
+after it. That is still what a log without stamps gets: one written by an
+older build, or with `--wal-commit-time off`. A bundle without stamps ends
+the walk, since its commits cannot be placed in time. A snapshot that keeps
+tables on storage locations stops every log at one archived restore point
+(`LogCut`), so it keeps that point's granularity. And a generation fence
+(a `CREATE DATABASE` over a dropped name, a branch swapped in) committed
+after the instant but in the same bundle as a commit before it refuses the
+restore; restore to a time before that bundle, or to its LSN.
 
 ## 7. Command line
 

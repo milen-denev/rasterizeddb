@@ -97,6 +97,7 @@ impl LogHarness {
                 uncompressed_bytes: bytes.len() as u64,
                 segment_count: 1,
                 files: vec!["rows.db".to_string()],
+                last_commit_micros: None,
             };
             self.sequence += 1;
             file.push(&entry, &bytes).unwrap();

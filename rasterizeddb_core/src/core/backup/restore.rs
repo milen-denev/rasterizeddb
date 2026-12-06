@@ -370,9 +370,21 @@ async fn build(
             );
         }
     }
-    let ceiling_for = |database: &str| match &cut {
-        Some(cut) => cut.ceiling_for(database),
-        None => target.resolve_lsn_for(&manifest, snapshot, database),
+    let ceiling_for = |database: &str| match (&cut, &target) {
+        (Some(cut), _) => cut.ceiling_for(database),
+        // Exact where the log carries commit times: replayed through the
+        // first bundle holding a commit after the instant, then cut at it.
+        (None, RecoveryTarget::Time(unix)) => manifest.time_ceiling(snapshot, database, *unix),
+        (None, _) => target.resolve_lsn_for(&manifest, snapshot, database),
+    };
+    // The cut that goes with it. A snapshot whose logs stop together at an
+    // archived restore point (`LogCut`) keeps that point's granularity.
+    let time_cut_for = |database: &str| match (&cut, &target) {
+        (None, RecoveryTarget::Time(unix)) => Some(crate::core::wal::TimeCut {
+            micros: unix.saturating_mul(1_000_000),
+            floor: snapshot.window_for(database).map_or(0, |w| w.end_lsn),
+        }),
+        _ => None,
     };
     let ceiling = ceiling_for("");
 
@@ -603,6 +615,7 @@ async fn build(
                 &named,
                 true,
                 holding.as_deref(),
+                time_cut_for(&database),
             )?;
             if let Some(fence) = span.stopped_at {
                 return Err(io::Error::new(
@@ -1327,7 +1340,7 @@ pub(super) fn replay(
     copied_at: u64,
     named: &[String],
 ) -> io::Result<crate::core::wal::RecoveryStats> {
-    replay_into(replay_path, target_dir, ceiling, copied_at, named, true, None).map(|(stats, _)| stats)
+    replay_into(replay_path, target_dir, ceiling, copied_at, named, true, None, None).map(|(stats, _)| stats)
 }
 
 /// [`replay`], cutting torn tails first only when `cut_torn` says to.
@@ -1345,6 +1358,7 @@ pub(super) fn replay_into(
     named: &[String],
     cut_torn: bool,
     holding: Option<&str>,
+    until: Option<crate::core::wal::TimeCut>,
 ) -> io::Result<(crate::core::wal::RecoveryStats, crate::core::wal::ReplaySpan)> {
     // Only the records of the generation the target is brought to: see
     // `crate::core::database::generation`.
@@ -1410,12 +1424,13 @@ pub(super) fn replay_into(
         crate::core::torn_tail::cut_torn_tails(target_dir, &Default::default())?;
     }
 
-    let stats = crate::core::wal::Wal::recover_span(
+    let stats = crate::core::wal::Wal::recover_span_until(
         replay_path,
         |id| resolver.get(&id).cloned(),
         ceiling,
         copied_at,
         &span,
+        until,
     )?;
     Ok((stats, span))
 }
@@ -1535,6 +1550,7 @@ mod tests {
             uncompressed_bytes: 2,
             segment_count: 1,
             files: Vec::new(),
+            last_commit_micros: None,
         });
         m
     }

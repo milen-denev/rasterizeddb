@@ -640,6 +640,14 @@ impl Builder {
         self
     }
 
+    /// Whether commits are stamped with their time in the write-ahead log
+    /// (`--wal-commit-time`, default on), which makes a restore `AT TIME`
+    /// exact. Process-wide.
+    pub fn wal_commit_time(mut self, on: bool) -> Self {
+        self.settings.wal_commit_time = Some(on);
+        self
+    }
+
     /// Settles long-finished transaction outcomes so the status log's
     /// memory stops growing with every transaction ever run
     /// (`--settle-status-at-open`, default on; `false` is the kill switch).

@@ -441,6 +441,7 @@ mod tests {
             uncompressed_bytes: 0,
             segment_count: 1,
             files: Vec::new(),
+            last_commit_micros: None,
         };
         let shipment = |sequence| SidecarShipment {
             database: String::new(),

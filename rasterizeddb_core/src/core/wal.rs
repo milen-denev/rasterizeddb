@@ -129,6 +129,54 @@ const FLAG_TRUNCATE: u8 = 1 << 2;
 /// to file id 0, which names no file.
 const FLAG_FENCE: u8 = 1 << 3;
 
+/// A commit time: `txn` carries the Unix time in microseconds and `offset`
+/// the commit sequence of the marker it is framed with, which follows it.
+/// Written when a commit's millisecond differs from the last one stamped,
+/// so every commit's time is known to the millisecond: that of the last
+/// stamp at or before its sequence. What lets `RESTORE … AT TIME` stop at
+/// the last commit at or before the instant (`Wal::recover_span_until`).
+///
+/// A build that predates it reads a zero-length write to file id 0, which
+/// names no file, under a transaction that never commits, and applies
+/// nothing, as with [`FLAG_FENCE`].
+const FLAG_TIME: u8 = 1 << 4;
+
+/// Whether commits are stamped with their time ([`FLAG_TIME`];
+/// `--wal-commit-time`, default on). Off, `AT TIME` is resolved to the
+/// archive's bundles, as before the stamps.
+static COMMIT_TIMES: AtomicBool = AtomicBool::new(true);
+
+/// `--wal-commit-time on|off`.
+pub fn set_commit_times(on: bool) {
+    COMMIT_TIMES.store(on, Ordering::Relaxed);
+}
+
+/// Whether commits are being stamped with their time.
+pub fn commit_times() -> bool {
+    #[cfg(test)]
+    if !test_hooks::STAMP_COMMITS.with(|s| s.get()) {
+        return false;
+    }
+    COMMIT_TIMES.load(Ordering::Relaxed)
+}
+
+/// Where `RESTORE … AT TIME` stops a replay: no commit stamped after
+/// `micros` (Unix microseconds) is applied, except at or below `floor`, the
+/// commit sequence the restored copy needs to be consistent at all (its
+/// snapshot's window end), which is replayed whatever its time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeCut {
+    pub micros: u64,
+    pub floor: u64,
+}
+
+/// The Unix time in microseconds.
+fn now_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64)
+}
+
 /// What a [`FLAG_FENCE`] says about the records before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FenceKind {
@@ -391,6 +439,12 @@ pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
 pub struct RecoveryStats {
     /// Records replayed into data files.
     pub applied: u64,
+    /// The latest commit time stamped in what was read, Unix microseconds
+    /// ([`FLAG_TIME`]); 0 when the log carries no stamps.
+    pub last_commit_micros: u64,
+    /// A commit was left out because it was stamped after the instant asked
+    /// for ([`Wal::recover_span_until`]).
+    pub stopped_at_time: bool,
     /// Highest commit sequence seen in the log. A reopened log resumes from
     /// here, so the sequence stays monotonic across restarts.
     pub last_commit_lsn: u64,
@@ -518,6 +572,10 @@ pub struct Wal {
     /// costs no extra bytes. It is the point-in-time token that snapshot reads,
     /// replication and point-in-time recovery all need; nothing consumes it yet.
     commit_lsn: AtomicU64,
+    /// The time of the last [`FLAG_TIME`] stamp, in microseconds, written
+    /// under the writer lock. Stamps never go back: a clock stepped back
+    /// stamps the last time again rather than an earlier one.
+    last_stamp_micros: AtomicU64,
     /// Bytes appended since the last checkpoint, for triggering the next one.
     bytes_since_checkpoint: AtomicU64,
     /// Set while a checkpoint runs, so a burst of writers past the threshold
@@ -713,7 +771,7 @@ fn log_extent(path: &Path, len: u64) -> Option<LogExtent> {
         match scan.next() {
             // A commit marker names no file, and a barrier describes no bytes.
             Ok(Some(h)) if h.flags & FLAG_COMMIT != 0 && h.file_id == 0 => {}
-            Ok(Some(h)) if h.flags & (FLAG_FORGET | FLAG_FENCE) != 0 => {}
+            Ok(Some(h)) if h.flags & (FLAG_FORGET | FLAG_FENCE | FLAG_TIME) != 0 => {}
             Ok(Some(h)) => {
                 ids.insert(h.file_id);
             }
@@ -1097,6 +1155,7 @@ impl Wal {
             sync_handle: Mutex::new(Some(sync_handle)),
             next_txn: AtomicU64::new(resume_txn),
             commit_lsn: AtomicU64::new(resume_lsn),
+            last_stamp_micros: AtomicU64::new(0),
             bytes_since_checkpoint: AtomicU64::new(end),
             checkpointing: AtomicBool::new(false),
             checkpoint_holds: AtomicU64::new(0),
@@ -2122,6 +2181,26 @@ impl Wal {
         }
     }
 
+    /// The [`FLAG_TIME`] record to frame before commit `lsn`'s marker, when
+    /// commits are stamped and this one's millisecond is not the last
+    /// stamp's. Under the writer lock; [`Wal::stamped_locked`] records it
+    /// once written.
+    fn stamp_due_locked(&self, lsn: u64) -> Option<[u8; HEADER_LEN]> {
+        if !commit_times() {
+            return None;
+        }
+        let last = self.last_stamp_micros.load(Ordering::Relaxed);
+        let now = now_micros().max(last);
+        (now / 1000 != last / 1000).then(|| time_header(now, lsn))
+    }
+
+    /// Records a [`Wal::stamp_due_locked`] stamp as written.
+    fn stamped_locked(&self, stamp: &Option<[u8; HEADER_LEN]>) {
+        if let Some(t) = stamp {
+            self.last_stamp_micros.store(u64::from_le_bytes(t[8..16].try_into().unwrap()), Ordering::Relaxed);
+        }
+    }
+
     /// Writes the zero-payload record that marks `txn` as committed.
     fn log_commit_marker(&self, txn: u64) -> io::Result<u64> {
         self.log_commit_marker_at(txn).map(|(seq, _)| seq)
@@ -2137,23 +2216,30 @@ impl Wal {
             // marker already written — what a checkpoint records as staged.
             let lsn = self.commit_lsn.fetch_add(1, Ordering::AcqRel) + 1;
             let header = marker_header(txn, lsn);
+            let stamp = self.stamp_due_locked(lsn);
+            let mut bufs: [io::IoSlice<'_>; 2] = match &stamp {
+                Some(t) => [io::IoSlice::new(t), io::IoSlice::new(&header)],
+                None => [io::IoSlice::new(&header), io::IoSlice::new(&[])],
+            };
+            let records = 1 + u64::from(stamp.is_some());
             #[cfg(test)]
             let written = if test_hooks::FAIL_COMMIT_MARKER.with(|f| f.replace(false)) {
                 Err(io::Error::other("injected commit-marker failure"))
             } else {
-                self.append_locked(&mut file, &mut [io::IoSlice::new(&header)])
+                self.append_locked(&mut file, &mut bufs)
             };
             #[cfg(not(test))]
-            let written = self.append_locked(&mut file, &mut [io::IoSlice::new(&header)]);
+            let written = self.append_locked(&mut file, &mut bufs);
             if let Err(e) = written {
                 // Handed out under this lock, so nothing has taken a later
                 // one: give it back rather than leave a hole in the sequence.
                 self.commit_lsn.fetch_sub(1, Ordering::AcqRel);
                 return Err(e);
             }
+            self.stamped_locked(&stamp);
             self.write_pos
-                .fetch_add(HEADER_LEN as u64, Ordering::Relaxed);
-            (self.issued.fetch_add(1, Ordering::AcqRel) + 1, lsn)
+                .fetch_add(records * HEADER_LEN as u64, Ordering::Relaxed);
+            (self.issued.fetch_add(records, Ordering::AcqRel) + records, lsn)
         };
 
         self.bytes_since_checkpoint
@@ -2224,18 +2310,22 @@ impl Wal {
         }
         let txn = self.begin();
         let header = record_header_flagged(flags, txn, file_id, offset, bytes);
-        let framed = (2 * HEADER_LEN + bytes.len()) as u64;
+        let mut framed = (2 * HEADER_LEN + bytes.len()) as u64;
 
         let seq = {
             let mut file = self.writer.lock();
             // Under the lock, as in `log_commit_marker`.
             let lsn = self.commit_lsn.fetch_add(1, Ordering::AcqRel) + 1;
             let marker = marker_header(txn, lsn);
+            let stamp = self.stamp_due_locked(lsn);
+            let extra = u64::from(stamp.is_some());
+            framed += extra * HEADER_LEN as u64;
             if let Err(e) = self.append_locked(
                 &mut file,
                 &mut [
                     io::IoSlice::new(&header),
                     io::IoSlice::new(bytes),
+                    io::IoSlice::new(stamp.as_ref().map_or(&[][..], |t| &t[..])),
                     io::IoSlice::new(&marker),
                 ],
             ) {
@@ -2247,9 +2337,10 @@ impl Wal {
                 self.mark_dirty_locked(file_id);
             }
             self.write_pos.fetch_add(framed, Ordering::Relaxed);
-            // Two records, bumped under the lock like their bytes: the marker's
-            // sequence is the second.
-            self.issued.fetch_add(2, Ordering::AcqRel) + 2
+            self.stamped_locked(&stamp);
+            // Two records (three with a stamp), bumped under the lock like
+            // their bytes: the marker's sequence is the last.
+            self.issued.fetch_add(2 + extra, Ordering::AcqRel) + 2 + extra
         };
 
         self.bytes_since_checkpoint
@@ -3082,7 +3173,7 @@ impl Wal {
         resolve: impl Fn(u64) -> Option<PathBuf>,
         upto: Option<u64>,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, None, None)
+        Self::replay_log(path.as_ref(), resolve, upto, None, None, None)
     }
 
     /// [`Wal::recover_upto`] over files restored from a copy taken when the
@@ -3109,7 +3200,7 @@ impl Wal {
         upto: Option<u64>,
         copied_at: u64,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), None)
+        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), None, None)
     }
 
     /// [`Wal::recover_restoring`] over only the records `span` selects
@@ -3122,7 +3213,33 @@ impl Wal {
         copied_at: u64,
         span: &ReplaySpan,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), Some(span))
+        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), Some(span), None)
+    }
+
+    /// [`Wal::recover_span`] that also leaves out every commit stamped after
+    /// the instant `until` names ([`FLAG_TIME`], [`TimeCut`]): `RESTORE … AT
+    /// TIME`, cut at the last commit at or before it. A log without stamps
+    /// (written before them, or with `--wal-commit-time off`) is cut by
+    /// `upto` alone; [`RecoveryStats::last_commit_micros`] is then 0.
+    pub fn recover_span_until(
+        path: impl AsRef<Path>,
+        resolve: impl Fn(u64) -> Option<PathBuf>,
+        upto: Option<u64>,
+        copied_at: u64,
+        span: &ReplaySpan,
+        until: Option<TimeCut>,
+    ) -> io::Result<RecoveryStats> {
+        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), Some(span), until)
+    }
+
+    /// [`Wal::recover_upto`] with [`Wal::recover_span_until`]'s time cut.
+    pub fn recover_until(
+        path: impl AsRef<Path>,
+        resolve: impl Fn(u64) -> Option<PathBuf>,
+        upto: Option<u64>,
+        until: Option<TimeCut>,
+    ) -> io::Result<RecoveryStats> {
+        Self::replay_log(path.as_ref(), resolve, upto, None, None, until)
     }
 
     /// [`Wal::recover_upto`], and with `copied_at`, [`Wal::recover_restoring`].
@@ -3132,6 +3249,7 @@ impl Wal {
         upto: Option<u64>,
         copied_at: Option<u64>,
         span: Option<&ReplaySpan>,
+        until: Option<TimeCut>,
     ) -> io::Result<RecoveryStats> {
         let inside = |ordinal: u64| span.is_none_or(|s| s.contains(ordinal));
         let mut stats = RecoveryStats::default();
@@ -3164,9 +3282,20 @@ impl Wal {
         {
             let mut scan = LogScanner::open(path)?;
             let mut ordinal = 0u64;
+            // The time of the commits from here on: the last stamp read.
+            let mut stamped: u64 = 0;
             while let Some(h) = scan.next()? {
                 let at = ordinal;
                 ordinal += 1;
+                // Before the transaction ids are counted: its `txn` is a
+                // time, not an id.
+                if h.flags & FLAG_TIME != 0 {
+                    if inside(at) {
+                        stamped = h.txn;
+                        stats.last_commit_micros = stats.last_commit_micros.max(h.txn);
+                    }
+                    continue;
+                }
                 stats.last_txn = stats.last_txn.max(h.txn);
                 if !inside(at) {
                     continue;
@@ -3177,6 +3306,12 @@ impl Wal {
                     let resolved = awaiting.remove(&h.txn);
                     // A marker carries its commit sequence in `offset`.
                     if upto.is_some_and(|ceiling| h.offset > ceiling) {
+                        continue;
+                    }
+                    // Committed after the instant asked for: stamps never go
+                    // back, so neither does any commit after it.
+                    if until.is_some_and(|cut| stamped > cut.micros && h.offset > cut.floor) {
+                        stats.stopped_at_time = true;
                         continue;
                     }
                     committed.insert(h.txn);
@@ -3239,7 +3374,7 @@ impl Wal {
                 // Commit markers, barriers and fences are control records:
                 // they describe no bytes and must not be replayed as if they
                 // did.
-                if h.flags & (FLAG_COMMIT | FLAG_FORGET | FLAG_FENCE) != 0 {
+                if h.flags & (FLAG_COMMIT | FLAG_FORGET | FLAG_FENCE | FLAG_TIME) != 0 {
                     continue;
                 }
                 if !inside(at) {
@@ -3496,6 +3631,20 @@ pub(crate) fn barriers_in(path: &Path) -> usize {
 
 /// The zero-payload record that marks `txn` committed, carrying `lsn`.
 #[inline]
+/// A [`FLAG_TIME`] record: commit `lsn` happened at `micros`.
+fn time_header(micros: u64, lsn: u64) -> [u8; HEADER_LEN] {
+    let mut header = [0u8; HEADER_LEN];
+    header[0..4].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
+    header[4] = FORMAT_VERSION;
+    header[5] = FLAG_TIME;
+    header[8..16].copy_from_slice(&micros.to_le_bytes());
+    header[24..32].copy_from_slice(&lsn.to_le_bytes());
+    let mut digest = CRC.digest();
+    digest.update(&header[0..HEADER_CRC_LEN]);
+    header[HEADER_CRC_LEN..HEADER_LEN].copy_from_slice(&digest.finalize().to_le_bytes());
+    header
+}
+
 fn marker_header(txn: u64, lsn: u64) -> [u8; HEADER_LEN] {
     let mut header = [0u8; HEADER_LEN];
     header[0..4].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
@@ -3536,6 +3685,9 @@ fn write_all_vectored(file: &mut File, mut bufs: &mut [io::IoSlice<'_>]) -> io::
 #[cfg(test)]
 pub(crate) mod test_hooks {
     thread_local! {
+        /// Under test, commits are stamped ([`super::FLAG_TIME`]) only on a
+        /// thread that asks: the log-layout tests pin every record's bytes.
+        pub(crate) static STAMP_COMMITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// `--wal-truncate-damaged` for recoveries on this thread alone, so
         /// a test of it does not reach the tests running beside it.
         pub static TRUNCATE_DAMAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -4046,6 +4198,30 @@ pub fn scan_commit_range(bytes: &[u8]) -> (u64, u64, u64) {
     (first, last, commits)
 }
 
+/// The latest commit time stamped in a run of log records ([`FLAG_TIME`]),
+/// Unix microseconds; `None` when it carries no stamps.
+pub fn scan_commit_times(bytes: &[u8]) -> Option<u64> {
+    let mut last: Option<u64> = None;
+    let mut offset = 0usize;
+    while offset + HEADER_LEN <= bytes.len() {
+        let header = &bytes[offset..offset + HEADER_LEN];
+        let magic = u32::from_le_bytes(header[0..4].try_into().expect("4 bytes"));
+        if magic != RECORD_MAGIC || header[4] != FORMAT_VERSION {
+            break;
+        }
+        let len = u32::from_le_bytes(header[32..36].try_into().expect("4 bytes")) as usize;
+        if len > MAX_RECORD_PAYLOAD || offset + HEADER_LEN + len > bytes.len() {
+            break;
+        }
+        if header[5] & FLAG_TIME != 0 {
+            let micros = u64::from_le_bytes(header[8..16].try_into().expect("8 bytes"));
+            last = Some(last.map_or(micros, |l| l.max(micros)));
+        }
+        offset += HEADER_LEN + len;
+    }
+    last
+}
+
 /// The ids of every file a run of log records writes to, read from the
 /// framing alone, as [`scan_commit_range`] reads it. A backup records the
 /// names behind them with each archived bundle, so a restore can create a
@@ -4063,7 +4239,7 @@ pub fn scan_file_ids(bytes: &[u8]) -> std::collections::BTreeSet<u64> {
         if len > MAX_RECORD_PAYLOAD || offset + HEADER_LEN + len > bytes.len() {
             break;
         }
-        if header[5] & (FLAG_COMMIT | FLAG_FENCE) == 0 {
+        if header[5] & (FLAG_COMMIT | FLAG_FENCE | FLAG_TIME) == 0 {
             ids.insert(u64::from_le_bytes(header[16..24].try_into().expect("8 bytes")));
         }
         offset += HEADER_LEN + len;
@@ -4100,7 +4276,10 @@ pub fn open_transactions(path: &Path) -> io::Result<OpenTransactions> {
     loop {
         let at = scan.consumed;
         let Some(h) = scan.next()? else { break };
-        if h.flags & FLAG_COMMIT != 0 {
+        if h.flags & FLAG_TIME != 0 {
+            // A stamp is no transaction's: one held open would keep the
+            // standby's bytes from it for good.
+        } else if h.flags & FLAG_COMMIT != 0 {
             committed.insert(h.txn);
         } else {
             first_at.entry(h.txn).or_insert((at, ordinal));
@@ -4282,7 +4461,7 @@ pub fn file_starts(path: &Path) -> io::Result<std::collections::HashMap<u64, u64
     while let Some(h) = scan.next()? {
         // A cut writes nothing, so it says nothing about where the log's
         // coverage of the file begins.
-        if h.flags & (FLAG_COMMIT | FLAG_FORGET | FLAG_FENCE | FLAG_TRUNCATE) != 0 {
+        if h.flags & (FLAG_COMMIT | FLAG_FORGET | FLAG_FENCE | FLAG_TRUNCATE | FLAG_TIME) != 0 {
             continue;
         }
         let start = starts.entry(h.file_id).or_insert(h.offset);
@@ -4375,6 +4554,51 @@ mod tests {
 
     fn resolver(p: PathBuf) -> impl Fn(u64) -> Option<PathBuf> {
         move |_| Some(p.clone())
+    }
+
+    /// `RESTORE … AT TIME`: each commit's time is in the log, so a replay
+    /// stops at the last commit at or before an instant; a stamp is no
+    /// transaction (its `txn` is a time), so it neither raises the id a
+    /// reopened log resumes from nor is left open for a standby to keep.
+    #[test]
+    fn a_replay_stops_at_the_last_commit_at_or_before_an_instant() {
+        let dir = temp_dir();
+        let wal_path = dir.path().join(DEFAULT_WAL_NAME);
+        let data = dir.path().join("t.db");
+        let id = file_id_for_name("t.db");
+        test_hooks::STAMP_COMMITS.with(|s| s.set(true));
+        let wal = Wal::open(&wal_path).unwrap();
+        wal.log_and_commit(id, 0, b"aaaa").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let instant = now_micros();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        wal.log_and_commit(id, 4, b"bbbb").unwrap();
+        let txn = wal.begin();
+        wal.log(txn, id, 8, b"cccc").unwrap();
+        wal.commit_txn(txn).unwrap();
+
+        let bytes = std::fs::read(&wal_path).unwrap();
+        assert!(scan_commit_times(&bytes).is_some_and(|t| t > instant), "the commits are stamped");
+        assert!(open_transactions(&wal_path).unwrap().open.is_empty(), "a stamp is no open transaction");
+
+        let cut = TimeCut { micros: instant, floor: 0 };
+        let stats = Wal::recover_until(&wal_path, resolver(data.clone()), None, Some(cut)).unwrap();
+        assert_eq!(std::fs::read(&data).unwrap(), b"aaaa", "only the commit before the instant");
+        assert!(stats.stopped_at_time);
+        assert!(stats.last_txn < 1_000, "a stamp's time is not a transaction id: {}", stats.last_txn);
+        assert!(stats.last_commit_micros > instant);
+
+        // Below the floor (the copy's consistency point) a commit is replayed
+        // whatever its time.
+        std::fs::remove_file(&data).unwrap();
+        let cut = TimeCut { micros: instant, floor: 2 };
+        Wal::recover_until(&wal_path, resolver(data.clone()), None, Some(cut)).unwrap();
+        assert_eq!(std::fs::read(&data).unwrap(), b"aaaabbbb");
+
+        // Without a cut, everything.
+        std::fs::remove_file(&data).unwrap();
+        Wal::recover_until(&wal_path, resolver(data.clone()), None, None).unwrap();
+        assert_eq!(std::fs::read(&data).unwrap(), b"aaaabbbbcccc");
     }
 
     #[test]

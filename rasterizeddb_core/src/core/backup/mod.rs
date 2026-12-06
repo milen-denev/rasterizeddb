@@ -2853,6 +2853,7 @@ impl BackupService {
                     }
 
                     let (first_lsn, last_lsn, commits) = crate::core::wal::scan_commit_range(&body);
+                    let last_commit_micros = crate::core::wal::scan_commit_times(&body);
                     let fences = crate::core::wal::scan_fences(&body);
                     let uncompressed = body.len() as u64;
                     let files = self.file_names_in(&database, &body);
@@ -2920,6 +2921,7 @@ impl BackupService {
                             uncompressed_bytes: uncompressed,
                             segment_count: group.len() as u32,
                             files,
+                            last_commit_micros,
                         });
                     }
 

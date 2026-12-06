@@ -585,6 +585,49 @@ e2e_test!(recovers_to_a_point_in_time, config, {
     );
 });
 
+e2e_test!(recovers_to_an_instant_inside_one_archived_bundle, config, {
+    // The commits on both sides of the instant reach the archive in one
+    // bundle, archived after it. Placed by when bundles were archived, the
+    // restore had no bundle at or before the instant and kept none of the
+    // good rows; placed by each commit's time, it keeps exactly them.
+    let root = fresh_root();
+    let live = root.join("live");
+    std::fs::create_dir_all(&live).unwrap();
+
+    let database = Arc::new(Database::new(live.to_str().unwrap()).await);
+    run(&database, "CREATE TABLE ledger (id INT, note STRING)").await;
+    let service = BackupService::connect(config.clone(), live.to_str().unwrap())
+        .await
+        .expect("connect");
+    service.snapshot_now().await.expect("snapshot");
+
+    for i in 0..30 {
+        run(&database, &format!("INSERT INTO ledger (id, note) VALUES ({i}, 'good')")).await;
+    }
+    // The instant: a whole second after the good rows, before the bad.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let wait = std::time::Duration::from_micros(1_000_000 - now.subsec_micros() as u64 + 50_000);
+    tokio::time::sleep(wait).await;
+    let instant = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    for i in 30..60 {
+        run(&database, &format!("INSERT INTO ledger (id, note) VALUES ({i}, 'oops')")).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    service.archive_wal_now().await.expect("archive");
+
+    let rewound = root.join("restored-at-time");
+    rasterizeddb_core::core::backup::restore_from(&config, &rewound, RecoveryTarget::Time(instant))
+        .await
+        .expect("restore to an instant");
+    assert_eq!(count_in_restored(&rewound, "SELECT * FROM ledger WHERE note = 'good'").await, 30);
+    assert_eq!(
+        count_in_restored(&rewound, "SELECT * FROM ledger WHERE note = 'oops'").await,
+        0,
+        "recovery to {instant} must stop before the commits after it"
+    );
+});
+
 e2e_test!(
     a_snapshot_taken_under_concurrent_writes_still_restores,
     config,
