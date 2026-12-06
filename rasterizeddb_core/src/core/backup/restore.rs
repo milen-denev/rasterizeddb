@@ -1077,6 +1077,9 @@ pub(super) async fn download_object_as(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    if !object.pieces.is_empty() {
+        return download_pieces(client, object, &path).await;
+    }
     let (tx, rx) = kanal::bounded::<Vec<u8>>(4);
     let expected = object.clone();
     let writer = tokio::task::spawn_blocking(move || -> io::Result<u64> {
@@ -1119,6 +1122,69 @@ pub(super) async fn download_object_as(
         .map_err(|e| io::Error::other(format!("object writer panicked: {e}")))?;
     download?;
     written
+}
+
+/// Writes a file stored in pieces to `path`: each piece fetched in order,
+/// appended, and checked against the length and hash the catalogue gives it,
+/// and the whole against the file's length.
+async fn download_pieces(client: &S3Client, object: &manifest::FileObject, path: &Path) -> io::Result<u64> {
+    let out = std::sync::Arc::new(parking_lot::Mutex::new(io::BufWriter::with_capacity(
+        256 * 1024,
+        std::fs::File::create(path)?,
+    )));
+    let mut total = 0u64;
+    for piece in &object.pieces {
+        let (tx, rx) = kanal::bounded::<Vec<u8>>(4);
+        let expected = piece.clone();
+        let name = object.name.clone();
+        let sink = out.clone();
+        let writer = tokio::task::spawn_blocking(move || -> io::Result<u64> {
+            let mut decoder = zstd::stream::read::Decoder::new(ChannelReader::new(rx))?;
+            let mut digest = crate::core::fips::Sha256::new();
+            let mut chunk = vec![0u8; 1024 * 1024];
+            let mut written = 0u64;
+            let mut out = sink.lock();
+            loop {
+                let n = decoder.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                digest.update(&chunk[..n]);
+                out.write_all(&chunk[..n])?;
+                written += n as u64;
+            }
+            let sha256 = super::to_hex(&digest.finalize());
+            if written != expected.len || sha256 != expected.sha256 {
+                return Err(io::Error::other(format!(
+                    "object {} for {} does not match the catalogue: {} bytes with SHA-256 {}, \
+                     expected {} bytes with {}",
+                    expected.key, name, written, sha256, expected.len, expected.sha256
+                )));
+            }
+            Ok(written)
+        });
+        let download = client
+            .get_object_streaming(&piece.key, |chunk| {
+                tx.send(chunk.to_vec())
+                    .map_err(|_| io::Error::other("the object writer stopped accepting data"))
+            })
+            .await;
+        // Dropped, never closed: see `download_snapshot`.
+        drop(tx);
+        let written = writer
+            .await
+            .map_err(|e| io::Error::other(format!("object writer panicked: {e}")))?;
+        download?;
+        total += written?;
+    }
+    out.lock().flush()?;
+    if total != object.len {
+        return Err(io::Error::other(format!(
+            "the pieces of {} add up to {total} bytes, the catalogue says {}",
+            object.name, object.len
+        )));
+    }
+    Ok(total)
 }
 
 /// Fetches every segment bundle the snapshot may need and concatenates them.

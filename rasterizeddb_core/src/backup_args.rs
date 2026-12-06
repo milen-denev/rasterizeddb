@@ -172,6 +172,15 @@ pub struct BackupArgs {
     #[arg(long = "s3-incremental-min-mb", value_name = "MIB", default_value_t = 0)]
     pub incremental_min_mb: u64,
 
+    /// With `--s3-incremental-min-mb` set, store a file larger than this many
+    /// MiB as pieces of this size, so a later snapshot uploads only the
+    /// pieces that changed (default: 32). 0 keeps one object per file,
+    /// re-uploaded whole when any byte changes.
+    ///
+    /// A catalogue holding pieced files is manifest version 7.
+    #[arg(long = "s3-incremental-chunk-mb", value_name = "MIB", default_value_t = 32)]
+    pub incremental_chunk_mb: u64,
+
     /// Staged log bytes after which archiving is suspended, in MiB
     /// (default: 4096). 0 disables the ceiling.
     ///
@@ -346,6 +355,7 @@ impl BackupArgs {
             verify_interval_secs: self.verify_hours.saturating_mul(3600),
             staging_max_bytes: self.staging_max_mb * 1024 * 1024,
             incremental_min_bytes: self.incremental_min_mb.saturating_mul(1024 * 1024),
+            incremental_chunk_bytes: self.incremental_chunk_mb.saturating_mul(1024 * 1024),
         })
     }
 

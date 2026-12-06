@@ -311,6 +311,7 @@ fn config(prefix: &str) -> BackupConfig {
         retain_snapshots: 0,
         staging_max_bytes: 0,
         incremental_min_bytes: 0,
+        incremental_chunk_bytes: 0,
     }
 }
 

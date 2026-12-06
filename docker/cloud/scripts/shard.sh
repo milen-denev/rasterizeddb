@@ -46,7 +46,13 @@ if [ -n "${S3_BUCKET:-}" ] && [ -f "$S/secrets/s3_secret_key" ]; then
     # directory every S3_VERIFY_HOURS and verifies every table (0: never). The
     # portal's "Backups proven" reads its outcome; without it a backup that
     # could not be restored went unnoticed.
-    --s3-verify-hours "${S3_VERIFY_HOURS:-24}")
+    --s3-verify-hours "${S3_VERIFY_HOURS:-24}"
+    # Files of at least S3_INCREMENTAL_MB leave the snapshot archive and are
+    # stored in S3_INCREMENTAL_CHUNK_MB pieces; a later snapshot uploads only
+    # the pieces that changed (0: every snapshot is one full archive). The
+    # catalogue then needs a build that knows pieces (manifest version 7).
+    --s3-incremental-min-mb "${S3_INCREMENTAL_MB:-64}"
+    --s3-incremental-chunk-mb "${S3_INCREMENTAL_CHUNK_MB:-32}")
   # No endpoint: AWS's regional one. MinIO, RustFS and the like want
   # path-style requests (S3_PATH_STYLE=1).
   [ -z "${S3_ENDPOINT:-}" ] || backup+=(--s3-endpoint "$S3_ENDPOINT")

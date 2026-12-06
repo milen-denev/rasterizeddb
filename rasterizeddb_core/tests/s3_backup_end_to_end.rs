@@ -114,6 +114,7 @@ fn config(prefix: &str) -> Option<BackupConfig> {
         retain_snapshots: 0,
         staging_max_bytes: 0,
         incremental_min_bytes: 0,
+        incremental_chunk_bytes: 0,
     })
 }
 
@@ -1705,6 +1706,7 @@ async fn incremental_source(live: &Path) -> Arc<Database> {
 fn incremental(config: BackupConfig) -> BackupConfig {
     BackupConfig {
         incremental_min_bytes: 4096,
+        incremental_chunk_bytes: 0,
         ..config
     }
 }
@@ -1790,6 +1792,66 @@ e2e_test!(
             .expect("restore");
         assert_eq!(count_in_restored(&target, "SELECT * FROM big").await, 400);
         assert_eq!(count_in_restored(&target, "SELECT * FROM small").await, 29);
+    }
+);
+
+e2e_test!(
+    a_grown_table_uploads_only_its_changed_pieces,
+    config,
+    {
+        let config = BackupConfig { incremental_chunk_bytes: 4096, ..incremental(config) };
+        let root = fresh_root();
+        let live = root.join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        let database = incremental_source(&live).await;
+
+        let service = BackupService::connect(config.clone(), live.to_str().unwrap())
+            .await
+            .expect("connect");
+        let first = service.snapshot_now().await.expect("first snapshot");
+
+        // The big table grows at its end; most of its file is unchanged.
+        let more: Vec<String> = (400..450).map(|i| format!("({i}, '{}')", "y".repeat(100))).collect();
+        run(&database, &format!("INSERT INTO big (id, payload) VALUES {}", more.join(", "))).await;
+        let second = service.snapshot_now().await.expect("second snapshot");
+
+        let (bytes, manifest) = read_manifest(&config).await;
+        let s1 = manifest.snapshots.iter().find(|s| s.id == first.id).unwrap();
+        let s2 = manifest.snapshots.iter().find(|s| s.id == second.id).unwrap();
+        let pieces = |s: &rasterizeddb_core::core::backup::manifest::SnapshotEntry| -> Vec<String> {
+            s.objects.iter().flat_map(|o| o.pieces.iter().map(|p| p.key.clone())).collect()
+        };
+        assert!(pieces(s1).len() > 4, "the big table was not stored in pieces: {:?}", s1.objects);
+        let first_prefix = format!("snapshots/{}/", first.id);
+        let (reused, fresh): (Vec<String>, Vec<String>) =
+            pieces(s2).into_iter().partition(|k| k.contains(&first_prefix));
+        assert!(
+            reused.len() > fresh.len(),
+            "a table that only grew re-uploaded most of itself: {} reused, {} new",
+            reused.len(),
+            fresh.len()
+        );
+        assert!(
+            rasterizeddb_core::core::backup::manifest::Manifest::decode_understanding(&bytes, 6).is_err(),
+            "a version-6 reader accepted a catalogue with pieced files"
+        );
+
+        // The first snapshot retired: every piece the second restores from stays.
+        service.prune_keeping(1).await.expect("prune");
+        let left = keys_under(&config, "snapshots/").await;
+        for key in pieces(s2) {
+            assert!(left.contains(&key), "retention deleted {key}, which the survivor needs");
+        }
+
+        drop(service);
+        drop(database);
+        remove_tree(&live).await;
+        let target = root.join("restored");
+        rasterizeddb_core::core::backup::restore_from(&config, &target, RecoveryTarget::Latest)
+            .await
+            .expect("restore");
+        assert_eq!(count_in_restored(&target, "SELECT * FROM big").await, 450);
+        assert_eq!(count_in_restored(&target, "SELECT * FROM small").await, 1);
     }
 );
 
@@ -2200,6 +2262,7 @@ e2e_test!(a_restore_reproduces_every_state_file, config, {
     // 3. Incremental snapshots and a rollover, restored.
     let incremental_config = BackupConfig {
         incremental_min_bytes: 4096,
+        incremental_chunk_bytes: 0,
         prefix: format!("{}-incremental", config.prefix),
         ..config.clone()
     };

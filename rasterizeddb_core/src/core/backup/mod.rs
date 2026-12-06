@@ -70,7 +70,7 @@
 //! roughly 600 requests a day regardless of how busy the database is.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -390,6 +390,16 @@ pub struct BackupConfig {
     /// snapshots wrote (retention keeps them while referenced), and files
     /// outside the archive lose long-distance matching against each other.
     pub incremental_min_bytes: u64,
+    /// With `incremental_min_bytes` set, a file larger than this is stored as
+    /// pieces of this size, each its own object, and a later snapshot
+    /// uploads only the pieces whose bytes changed. 0 stores every such file
+    /// as one object, re-uploaded whole when any byte of it changed.
+    ///
+    /// Tables grow at their end and are rewritten in place a row at a time,
+    /// so a large table with a modest write rate changes few of its pieces
+    /// between snapshots. The price is one object per piece: more requests,
+    /// and a catalogue entry for each (manifest version 7).
+    pub incremental_chunk_bytes: u64,
 }
 
 impl BackupConfig {
@@ -1684,17 +1694,16 @@ impl BackupService {
             let live: std::collections::HashSet<&str> = manifest
                 .snapshots
                 .iter()
-                .flat_map(|s| s.objects.iter().map(|o| o.key.as_str()))
+                .flat_map(|s| s.objects.iter().flat_map(manifest::FileObject::keys))
                 .collect();
-            if let Some(gone) = entry
-                .objects
-                .iter()
-                .find(|o| !o.key.starts_with(&own_prefix) && !live.contains(o.key.as_str()))
-            {
+            if let Some((gone, name)) = entry.objects.iter().find_map(|o| {
+                o.keys()
+                    .find(|key| !key.starts_with(&own_prefix) && !live.contains(key))
+                    .map(|key| (key, &o.name))
+            }) {
                 return Err(io::Error::other(format!(
-                    "snapshot {id} reused {} for {}, but retention removed it while the \
-                     snapshot ran; the snapshot is abandoned and the next one will upload it",
-                    gone.key, gone.name
+                    "snapshot {id} reused {gone} for {name}, but retention removed it while the \
+                     snapshot ran; the snapshot is abandoned and the next one will upload it"
                 )));
             }
             manifest.snapshots.push(entry.clone());
@@ -2158,6 +2167,17 @@ impl BackupService {
                 archived.push((name.clone(), path.clone()));
                 continue;
             }
+            let piece = self.config.incremental_chunk_bytes;
+            if piece > 0 && len > piece {
+                if let Some((object, stored)) =
+                    self.store_pieces(id, index, name, path, len, piece, &reusable, dropped).await?
+                {
+                    uncompressed += len;
+                    compressed += stored;
+                    objects.push(object);
+                }
+                continue;
+            }
             let hashed_path = path.clone();
             let hashed = tokio::task::spawn_blocking(move || hash_prefix(&hashed_path, len))
                 .await
@@ -2177,12 +2197,13 @@ impl BackupService {
                     len,
                     sha256,
                     key: key.clone(),
+                    pieces: Vec::new(),
                 });
                 continue;
             }
 
             let key = self.config.key(&format!("snapshots/{id}/{index:06}.zst"));
-            let Some((sha256, stored)) = self.upload_file_object(&key, path, len, dropped).await?
+            let Some((sha256, stored)) = self.upload_file_object(&key, path, 0, len, dropped).await?
             else {
                 uncompressed -= len;
                 continue;
@@ -2193,9 +2214,74 @@ impl BackupService {
                 len,
                 sha256,
                 key,
+                pieces: Vec::new(),
             });
         }
         Ok((archived, objects, uncompressed, compressed))
+    }
+
+    /// Stores the first `len` bytes of `path` as pieces of `piece` bytes,
+    /// reusing every piece an earlier snapshot stored with the same bytes.
+    /// Returns the object and the compressed bytes newly uploaded, or `None`
+    /// for a file a `DROP` took away first (see [`DroppedDuringCopy`]).
+    ///
+    /// Two passes over a piece that is not reused, as in
+    /// [`Self::store_large_files`]: the recorded hash is the one taken while
+    /// compressing, so each piece's entry describes its object exactly. The
+    /// pieces of one file are read at different moments, which a fuzzy copy
+    /// allows: each was read after the checkpoint that opens the replay
+    /// window, the same as a single slow sequential read.
+    #[allow(clippy::too_many_arguments)]
+    async fn store_pieces(
+        self: &Arc<Self>,
+        id: &str,
+        index: usize,
+        name: &str,
+        path: &Path,
+        len: u64,
+        piece: u64,
+        reusable: &HashMap<(String, u64), String>,
+        dropped: &DroppedDuringCopy,
+    ) -> io::Result<Option<(manifest::FileObject, u64)>> {
+        let mut pieces = Vec::new();
+        let mut compressed = 0u64;
+        let mut offset = 0u64;
+        while offset < len {
+            let want = piece.min(len - offset);
+            let hashed_path = path.to_path_buf();
+            let hashed = tokio::task::spawn_blocking(move || hash_range(&hashed_path, offset, want))
+                .await
+                .map_err(|e| io::Error::other(format!("snapshot hasher panicked: {e}")))?;
+            let sha256 = match hashed {
+                Ok(sha256) => sha256,
+                Err(e) => {
+                    dropped.leave_out(path, e)?;
+                    return Ok(None);
+                }
+            };
+            let number = pieces.len();
+            if let Some(key) = reusable.get(&(sha256.clone(), want)) {
+                pieces.push(manifest::Piece { len: want, sha256, key: key.clone() });
+            } else {
+                let key = self.config.key(&format!("snapshots/{id}/{index:06}.{number:06}.zst"));
+                let Some((sha256, stored)) =
+                    self.upload_file_object(&key, path, offset, want, dropped).await?
+                else {
+                    return Ok(None);
+                };
+                compressed += stored;
+                pieces.push(manifest::Piece { len: want, sha256, key });
+            }
+            offset += want;
+        }
+        let object = manifest::FileObject {
+            name: name.to_string(),
+            len,
+            sha256: String::new(),
+            key: String::new(),
+            pieces,
+        };
+        Ok(Some((object, compressed)))
     }
 
     /// Compresses the first `len` bytes of `path` into `key`, hashing exactly
@@ -2206,6 +2292,7 @@ impl BackupService {
         self: &Arc<Self>,
         key: &str,
         path: &Path,
+        offset: u64,
         len: u64,
         dropped: &DroppedDuringCopy,
     ) -> io::Result<Option<(String, u64)>> {
@@ -2220,13 +2307,16 @@ impl BackupService {
         let producer = tokio::task::spawn_blocking(move || -> io::Result<Option<String>> {
             // Opened before anything reaches the sink: a file left out sends
             // no part, and the upload below then writes no object.
-            let file = match std::fs::File::open(&path) {
+            let mut file = match std::fs::File::open(&path) {
                 Ok(file) => file,
                 Err(e) => {
                     dropped.leave_out(&path, e)?;
                     return Ok(None);
                 }
             };
+            if offset > 0 {
+                file.seek(std::io::SeekFrom::Start(offset))?;
+            }
             let sink = PartSink::new(tx, part_size);
             let mut encoder = new_encoder(sink, level, threads, long_range)?;
             encoder.set_pledged_src_size(Some(len))?;
@@ -4112,7 +4202,16 @@ pub async fn restore_from(
 /// A zstd encoder configured for this backup.
 /// Hex SHA-256 of the first `len` bytes of `path`.
 pub(crate) fn hash_prefix(path: &Path, len: u64) -> io::Result<String> {
-    let mut file = std::io::BufReader::with_capacity(256 * 1024, std::fs::File::open(path)?);
+    hash_range(path, 0, len)
+}
+
+/// SHA-256 of the `len` bytes of `path` starting at `offset`.
+pub(crate) fn hash_range(path: &Path, offset: u64, len: u64) -> io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    if offset > 0 {
+        file.seek(std::io::SeekFrom::Start(offset))?;
+    }
+    let mut file = std::io::BufReader::with_capacity(256 * 1024, file);
     let mut digest = crate::core::fips::Sha256::new();
     let mut chunk = vec![0u8; 1024 * 1024];
     let mut remaining = len;
@@ -4727,6 +4826,7 @@ mod tests {
             verify_interval_secs: 0,
             staging_max_bytes: 4 * 1024 * 1024 * 1024,
             incremental_min_bytes: 0,
+            incremental_chunk_bytes: 0,
         }
     }
 
