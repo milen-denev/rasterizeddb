@@ -39,6 +39,7 @@ const T_EXTREME: u8 = 7;
 const T_DISTINCT: u8 = 8;
 const T_COLLECT: u8 = 9;
 const T_BOOLS: u8 = 10;
+const T_VECTOR_SUM: u8 = 11;
 
 /// The refusal for a partial that does not fit the coordinator's plan.
 fn mismatch(what: &str) -> String {
@@ -68,6 +69,15 @@ pub(crate) fn encode_acc(acc: &Acc, out: &mut Vec<u8>) {
             out.push(T_FLOAT_SUM);
             put_u64(out, total.to_bits());
             put_i64(out, *n);
+        }
+        Acc::VectorSum { total, n, mismatch } => {
+            out.push(T_VECTOR_SUM);
+            put_i64(out, *n);
+            put_u64(out, mismatch.map_or(u64::MAX, |m| m as u64));
+            put_u64(out, total.len() as u64);
+            for t in total {
+                put_u64(out, t.to_bits());
+            }
         }
         Acc::IntervalSum { months, days, micros, n } => {
             out.push(T_INTERVAL_SUM);
@@ -197,6 +207,20 @@ pub(crate) fn decode_acc(template: &Acc, r: &mut Reader<'_>) -> Result<Acc, Stri
             expect(tag, T_FLOAT_SUM)?;
             *total = f64::from_bits(r.u64()?);
             *n = r.i64()?;
+        }
+        Acc::VectorSum { total, n, mismatch } => {
+            expect(tag, T_VECTOR_SUM)?;
+            *n = r.i64()?;
+            let m = r.u64()?;
+            *mismatch = (m != u64::MAX).then_some(m as usize);
+            let len = r.u64()? as usize;
+            if len > crate::core::vector::MAX_DIMS {
+                return Err(self::mismatch("a vector sum is wider than any vector"));
+            }
+            total.clear();
+            for _ in 0..len {
+                total.push(f64::from_bits(r.u64()?));
+            }
         }
         Acc::IntervalSum { months, days, micros, n } => {
             expect(tag, T_INTERVAL_SUM)?;
@@ -405,6 +429,25 @@ mod tests {
             assert!(r.done(), "every byte read");
             for cut in 0..out.len() {
                 assert!(decode_acc(&Acc::Count(0), &mut Reader::new(&out[..cut])).is_err(), "cut at {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_vector_sum_round_trips_with_its_mismatch() {
+        let template = Acc::VectorSum { total: Vec::new(), n: 0, mismatch: None };
+        for (total, n, mismatch) in [(vec![], 0, None), (vec![1.5, -2.0, 1e30], 7, None), (vec![3.0], 2, Some(4))] {
+            let mut out = Vec::new();
+            encode_acc(&Acc::VectorSum { total: total.clone(), n, mismatch }, &mut out);
+            let mut r = Reader::new(&out);
+            let back = decode_acc(&template, &mut r).unwrap();
+            assert!(
+                matches!(&back, Acc::VectorSum { total: t, n: m, mismatch: x } if *t == total && *m == n && *x == mismatch),
+                "{back:?}"
+            );
+            assert!(r.done(), "every byte read");
+            for cut in 0..out.len() {
+                assert!(decode_acc(&template, &mut Reader::new(&out[..cut])).is_err(), "cut at {cut}");
             }
         }
     }

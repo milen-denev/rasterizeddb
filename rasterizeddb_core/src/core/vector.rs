@@ -353,6 +353,39 @@ pub fn distance(metric: Metric, a: &[f32], b: &[f32]) -> Result<f64, String> {
     })
 }
 
+/// pgvector's element-by-element `+`, `-` and `*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elementwise {
+    Add,
+    Sub,
+    Mul,
+}
+
+/// `a op b` element by element: pgvector's `vector_add`, `vector_sub`,
+/// `vector_mul`. A result past `real`'s range is its overflow error, and a
+/// nonzero product that rounds to zero its underflow, as pgvector checks.
+pub fn elementwise(op: Elementwise, a: &[f32], b: &[f32]) -> Result<Vec<f32>, String> {
+    if a.len() != b.len() {
+        return Err(format!("different vector dimensions {} and {}", a.len(), b.len()));
+    }
+    let mut out = Vec::with_capacity(a.len());
+    for (x, y) in a.iter().zip(b) {
+        let v = match op {
+            Elementwise::Add => x + y,
+            Elementwise::Sub => x - y,
+            Elementwise::Mul => x * y,
+        };
+        if v.is_infinite() {
+            return Err("value out of range: overflow".to_string());
+        }
+        if op == Elementwise::Mul && v == 0.0 && *x != 0.0 && *y != 0.0 {
+            return Err("value out of range: underflow".to_string());
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
 /// The Euclidean length of `a`.
 pub fn norm(a: &[f32]) -> f64 {
     a.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt()
@@ -396,5 +429,16 @@ mod tests {
         assert!(distance(Metric::Cosine, &[0.0, 0.0], &[0.0, 1.0]).unwrap().is_nan());
         assert!(distance(Metric::L2, &a, &[1.0]).is_err());
         assert_eq!(norm(&[3.0, 4.0]), 5.0);
+    }
+
+    #[test]
+    fn arithmetic_is_element_by_element_and_checked() {
+        let (a, b) = ([1.0f32, 2.0, 3.0], [4.0f32, 5.0, 6.0]);
+        assert_eq!(elementwise(Elementwise::Add, &a, &b).unwrap(), [5.0, 7.0, 9.0]);
+        assert_eq!(elementwise(Elementwise::Sub, &a, &b).unwrap(), [-3.0, -3.0, -3.0]);
+        assert_eq!(elementwise(Elementwise::Mul, &a, &b).unwrap(), [4.0, 10.0, 18.0]);
+        assert!(elementwise(Elementwise::Add, &a, &[1.0]).unwrap_err().contains("different vector dimensions"));
+        assert!(elementwise(Elementwise::Mul, &[f32::MAX], &[2.0]).unwrap_err().contains("overflow"));
+        assert!(elementwise(Elementwise::Mul, &[1e-30], &[1e-30]).unwrap_err().contains("underflow"));
     }
 }

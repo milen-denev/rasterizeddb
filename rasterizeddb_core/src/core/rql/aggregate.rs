@@ -270,6 +270,7 @@ impl AggFunc {
             AggFunc::Min | AggFunc::Max => arg.cloned().unwrap_or(DbType::I64),
             AggFunc::Sum => match arg {
                 Some(DbType::INTERVAL) => DbType::INTERVAL,
+                Some(DbType::VECTOR) => DbType::VECTOR,
                 Some(DbType::F32) => DbType::F32,
                 Some(DbType::F64) => DbType::F64,
                 Some(
@@ -294,6 +295,7 @@ impl AggFunc {
             | AggFunc::VarPop => match arg {
                 Some(DbType::F32) | Some(DbType::F64) => DbType::F64,
                 Some(DbType::INTERVAL) if *self == AggFunc::Avg => DbType::INTERVAL,
+                Some(DbType::VECTOR) if *self == AggFunc::Avg => DbType::VECTOR,
                 _ => DbType::DECIMAL,
             },
             AggFunc::StringAgg => DbType::STRING,
@@ -1357,6 +1359,16 @@ pub(crate) enum Acc {
         micros: i128,
         n: i64,
     },
+    /// `SUM`/`AVG` over vectors: element by element, in double precision
+    /// as pgvector's `vector_accum` keeps them. `dims` is the first value's
+    /// width (0 before one), and `mismatch` a later value of another width,
+    /// reported when the result is asked for: pgvector's "expected N
+    /// dimensions, not M". Over a vector the exact accumulator answered NULL.
+    VectorSum {
+        total: Vec<f64>,
+        n: i64,
+        mismatch: Option<usize>,
+    },
     /// `stddev`/`variance` over exact values, as PostgreSQL's
     /// `NumericAggState`: the count, sum and sum of squares, exactly. `sum`
     /// stands at `scale` places (the most any value had) and `sum_sq` at
@@ -1547,6 +1559,7 @@ impl Acc {
             AggFunc::Sum | AggFunc::Avg => match arg.map(|f| &f.db_type) {
                 Some(DbType::F32) | Some(DbType::F64) => Acc::FloatSum { total: 0.0, n: 0 },
                 Some(DbType::INTERVAL) => Acc::IntervalSum { months: 0, days: 0, micros: 0, n: 0 },
+                Some(DbType::VECTOR) => Acc::VectorSum { total: Vec::new(), n: 0, mismatch: None },
                 other => {
                     let scaled = matches!(other, Some(DbType::DECIMAL));
                     let declared = arg.and_then(|f| f.scale);
@@ -1799,6 +1812,22 @@ impl Acc {
                     *n += 1;
                 }
             }
+            Acc::VectorSum { total, n, mismatch } => {
+                let Some(v) = bytes.and_then(crate::core::vector::decode) else {
+                    return;
+                };
+                if *n == 0 {
+                    total.clear();
+                    total.resize(v.len(), 0.0);
+                } else if v.len() != total.len() {
+                    mismatch.get_or_insert(v.len());
+                    return;
+                }
+                for (t, x) in total.iter_mut().zip(&v) {
+                    *t += *x as f64;
+                }
+                *n += 1;
+            }
             Acc::IntervalSum { months, days, micros, n } => {
                 let Some(iv) = bytes.and_then(crate::core::pg_types::decode_interval) else {
                     return;
@@ -2036,6 +2065,23 @@ impl Acc {
                 *total += *t2;
                 *n += *n2;
             }
+            (Acc::VectorSum { total, n, mismatch }, Acc::VectorSum { total: t2, n: n2, mismatch: m2 }) => {
+                if mismatch.is_none() {
+                    *mismatch = *m2;
+                }
+                if *n2 == 0 {
+                } else if *n == 0 {
+                    total.clone_from(t2);
+                    *n = *n2;
+                } else if t2.len() != total.len() {
+                    mismatch.get_or_insert(t2.len());
+                } else {
+                    for (t, x) in total.iter_mut().zip(t2) {
+                        *t += *x;
+                    }
+                    *n += *n2;
+                }
+            }
             (
                 Acc::IntervalSum { months, days, micros, n },
                 Acc::IntervalSum { months: m2, days: d2, micros: u2, n: n2 },
@@ -2099,7 +2145,10 @@ impl Acc {
         match self {
             Acc::Extreme { best: None, .. } => Ok(None),
             // SUM and AVG over no rows at all are NULL in SQL; COUNT is not.
-            Acc::ExactSum { n: 0, .. } | Acc::FloatSum { n: 0, .. } | Acc::IntervalSum { n: 0, .. }
+            Acc::ExactSum { n: 0, .. }
+            | Acc::FloatSum { n: 0, .. }
+            | Acc::IntervalSum { n: 0, .. }
+            | Acc::VectorSum { n: 0, mismatch: None, .. }
                 if !matches!(func, AggFunc::Count) =>
             {
                 Ok(None)
@@ -2488,6 +2537,24 @@ impl Acc {
                     }
                     _ => return encode_exact(*total, result_type),
                 }
+            }
+            Acc::VectorSum { total, n, mismatch } => {
+                if let Some(other) = mismatch {
+                    return Err(format!("expected {} dimensions, not {other}", total.len()));
+                }
+                let mut out = Vec::with_capacity(total.len());
+                for t in total {
+                    let v = match func {
+                        AggFunc::Avg if *n > 0 => *t / *n as f64,
+                        _ => *t,
+                    };
+                    let v = v as f32;
+                    if v.is_infinite() {
+                        return Err("value out of range: overflow".to_string());
+                    }
+                    out.push(v);
+                }
+                crate::core::vector::encode(&out).ok_or("a vector aggregate has no value")?
             }
             Acc::IntervalSum { months, days, micros, n } => {
                 let out_of_range = || "interval out of range".to_string();

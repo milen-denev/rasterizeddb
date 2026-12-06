@@ -1500,7 +1500,7 @@ pub(crate) fn distance_between(
 }
 
 /// [`vector_into`], as a list of its own.
-fn vector_of(v: &Value) -> Result<Vec<f32>, String> {
+pub(crate) fn vector_of(v: &Value) -> Result<Vec<f32>, String> {
     let mut out = Vec::new();
     vector_into(v, &mut out)?;
     Ok(out)

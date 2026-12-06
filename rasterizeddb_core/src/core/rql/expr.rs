@@ -4167,6 +4167,10 @@ pub fn static_type(expr: &Expr) -> DbType {
             if crate::core::rql::pg_functions::is_range(&ty(lhs)) {
                 return ty(lhs);
             }
+            // `vector op vector` is a vector (`vector_arith`).
+            if ty(lhs) == DbType::VECTOR || ty(rhs) == DbType::VECTOR {
+                return DbType::VECTOR;
+            }
             let timestamp = |e: &Expr| matches!(ty(e), DbType::DATETIME);
             // The same ranks as `wider_integer`, unsigned types one up.
             let rank = |e: &Expr| match ty(e) {
@@ -4336,6 +4340,32 @@ pub fn at_display_scale(value: Value, scale: Option<u32>) -> Result<Value, Strin
     }
 }
 
+/// `a op b` with a vector on at least one side: pgvector defines `+`, `-`
+/// and `*` of two vectors, element by element, and nothing else. An untyped
+/// literal (`'[1,2,3]'`) or a `real[]` beside a vector is read as one.
+fn vector_arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> {
+    use crate::core::vector::Elementwise;
+    let vectorish = |v: &Value| matches!(v.db_type(), Some(DbType::VECTOR | DbType::STRING | DbType::ARRAY));
+    let element = match op {
+        ArithOp::Add => Some(Elementwise::Add),
+        ArithOp::Sub => Some(Elementwise::Sub),
+        ArithOp::Mul => Some(Elementwise::Mul),
+        _ => None,
+    };
+    let (Some(element), true, true) = (element, vectorish(a), vectorish(b)) else {
+        let name = |v: &Value| match v.db_type() {
+            Some(t) => crate::core::value_codec::pg_input_type_name(t),
+            None => "unknown",
+        };
+        return Err(format!("operator does not exist: {} {} {}", name(a), op.symbol(), name(b)));
+    };
+    let x = crate::core::rql::pg_functions::vector_of(a)?;
+    let y = crate::core::rql::pg_functions::vector_of(b)?;
+    let out = crate::core::vector::elementwise(element, &x, &y)?;
+    let bytes = crate::core::vector::encode(&out).ok_or("a vector result could not be stored")?;
+    Ok(Value::Data { bytes, db_type: DbType::VECTOR })
+}
+
 /// Applies a binary arithmetic operator to two non-NULL values.
 ///
 /// Integers stay integers and floats stay floats; a mixed pair is done in
@@ -4345,6 +4375,11 @@ pub fn at_display_scale(value: Value, scale: Option<u32>) -> Result<Value, Strin
 /// because reading scaled cents as a plain `i64` would return a number that is
 /// wrong by a factor of the scale and report success.
 pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> {
+    // `+`, `-`, `*` of two vectors: element by element, as pgvector's
+    // `vector_add`, `vector_sub`, `vector_mul`.
+    if matches!(a.db_type(), Some(DbType::VECTOR)) || matches!(b.db_type(), Some(DbType::VECTOR)) {
+        return vector_arith(a, op, b);
+    }
     // `*`, `+`, `-` of two ranges: their intersection, union, difference.
     if let (Value::Data { bytes: x, db_type: t }, Value::Data { bytes: y, db_type: u }) = (a, b)
         && (crate::core::rql::pg_functions::is_range(t) || crate::core::rql::pg_functions::is_range(u))

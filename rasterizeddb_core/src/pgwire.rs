@@ -83,6 +83,8 @@ mod feature_round_tests;
 mod vector_recall_tests;
 #[cfg(all(test, feature = "vector"))]
 mod vector_filter_tests;
+#[cfg(all(test, feature = "vector"))]
+mod vector_arith_tests;
 #[cfg(test)]
 mod engine_bug_tests;
 #[cfg(test)]

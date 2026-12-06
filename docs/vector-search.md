@@ -22,6 +22,8 @@ CREATE INDEX ON items USING hnsw (embedding vector_cosine_ops);
 | `a <#> b` | negative inner product; `inner_product(a, b)` is the product |
 | `a <+> b`, `l1_distance(a, b)` | taxicab distance |
 | `vector_dims(a)`, `vector_norm(a)` / `l2_norm(a)` | |
+| `a + b`, `a - b`, `a * b` | element by element, as pgvector; two widths are "different vector dimensions", a result past `real` is an overflow error |
+| `sum(a)`, `avg(a)` | element by element, a vector (`avg` is the centroid); NULLs skipped, vectors of two widths an error |
 | `CREATE INDEX … USING hnsw (col [opclass])`, `USING ivfflat (…)` | an approximate index |
 
 The operators are rewritten to the functions before a statement is planned,
@@ -152,7 +154,6 @@ vectors, which have no structure and are the worst case for any such index.
 - Vectors compare for equality; `<`, `>` and `ORDER BY` a vector column
   order by the stored bytes, not element by element as pgvector does.
 - At most 16,000 dimensions.
-- `halfvec`, `sparsevec`, `bit` distances, vector arithmetic (`+`, `-`,
-  `*`), `avg(vector)` and `sum(vector)` are not built.
+- `halfvec`, `sparsevec` and `bit` distances are not built.
 - The type's OID is fixed (8490) where pgvector's is assigned at `CREATE
   EXTENSION`; clients that look `vector` up in `pg_type` by name find it.
