@@ -62,6 +62,7 @@ pub(crate) struct Settings {
     pub data_checksums: bool,
     pub serializable: crate::Serializable,
     pub vector_index_cache: bool,
+    pub vector_index_quantize: bool,
     pub logical_slot_memory: usize,
     pub write_min_free: Option<u64>,
     pub memory_limit: Option<String>,
@@ -101,6 +102,7 @@ impl Default for Settings {
             data_checksums: false,
             serializable: crate::Serializable::Ssi,
             vector_index_cache: true,
+            vector_index_quantize: false,
             logical_slot_memory: DEFAULT_SLOT_MEMORY,
             write_min_free: None,
             memory_limit: None,
@@ -297,6 +299,7 @@ impl Settings {
         rasterizeddb_core::core::row_checksums::set_enabled(self.data_checksums);
         rasterizeddb_core::core::mvcc::ssi::set_enforced(self.serializable == crate::Serializable::Ssi);
         rasterizeddb_core::core::vector::set_graph_cache(self.vector_index_cache);
+        rasterizeddb_core::core::vector::set_graph_quantize(self.vector_index_quantize);
         rasterizeddb_core::core::cdc::set_slot_budget(self.logical_slot_memory);
 
         // The guards run on a thread of their own for the life of the

@@ -581,6 +581,16 @@ impl Builder {
         self
     }
 
+    /// Whether a vector index keeps its vectors in memory at one byte an
+    /// element instead of four (`--vector-index-quantize`, default off): a
+    /// quarter of the memory, the rows a search proposes still ordered by
+    /// their exact distances. Read when an index is built or opened; set
+    /// at every start.
+    pub fn vector_index_quantize(mut self, on: bool) -> Self {
+        self.settings.vector_index_quantize = on;
+        self
+    }
+
     /// How many bytes of committed changes one logical replication slot may
     /// hold for a consumer that is behind before it is invalidated
     /// (`--replication-slot-memory-mb`, default 256 MiB; at least 1 MiB). A

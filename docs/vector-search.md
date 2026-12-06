@@ -97,6 +97,15 @@ in the statement before the index is looked for. So:
 - **Memory.** The graph lives in memory and keeps its own copy of every
   indexed vector as 4-byte floats: about `4·dimensions + 300` bytes a row.
   A million 1,536-dimension embeddings is about 6.5 GB.
+  `--vector-index-quantize on` (embedded: `vector_index_quantize`) keeps
+  one signed byte an element instead, with a scale per row: about
+  `dimensions + 304` bytes a row, 1.8 GB for that million. The walk compares
+  the query, kept whole, with the bytes, so the rows it proposes move a
+  little (recall at 10 stays above 0.93 in the tests, against 0.95 whole);
+  the rows proposed are still ordered by their exact distances from the
+  table. Read when an index is built or opened: restart to change an
+  existing one. A `halfvec` column is indexed at four bytes an element
+  unless quantised: its graph holds the floats it reads.
 - **Its shape is saved, its vectors are not.** `CREATE INDEX` returns
   while the graph is being built (single-threaded: 100,000 vectors of 128
   dimensions take about 20 seconds), and until the build is done queries

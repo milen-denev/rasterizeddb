@@ -254,6 +254,14 @@ struct Args {
     #[arg(long = "vector-index-cache", value_name = "on|off", default_value = "on")]
     vector_index_cache: String,
 
+    /// `on` keeps a vector index's vectors in memory at one byte an element
+    /// instead of four (a scale per row): a quarter of the memory, at a
+    /// small cost in which rows a search proposes. The rows it proposes are
+    /// still ordered by their exact distances. `off` (the default) keeps
+    /// them whole. Read when an index is built or opened.
+    #[arg(long = "vector-index-quantize", value_name = "on|off", default_value = "off")]
+    vector_index_quantize: String,
+
     /// `off` hands every row of an un-indexed `ORDER BY distance LIMIT k`
     /// to the sort. `on` (the default) has the scan leave out rows it
     /// already knows are not among the `k` nearest.
@@ -2539,6 +2547,14 @@ fn main() -> std::io::Result<()> {
             "off" => rasterizeddb_core::core::vector::set_graph_cache(false),
             other => {
                 eprintln!("--vector-index-cache takes on or off, not {other:?}");
+                std::process::exit(2);
+            }
+        }
+        match args.vector_index_quantize.trim().to_ascii_lowercase().as_str() {
+            "off" => {}
+            "on" => rasterizeddb_core::core::vector::set_graph_quantize(true),
+            other => {
+                eprintln!("--vector-index-quantize takes on or off, not {other:?}");
                 std::process::exit(2);
             }
         }

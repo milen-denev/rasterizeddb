@@ -48,6 +48,20 @@ pub fn graph_cache() -> bool {
     GRAPH_CACHE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether a vector index keeps its vectors quantised to one byte an
+/// element (`--vector-index-quantize`, off by default): a quarter of the
+/// memory, its search proposing slightly different rows. Read when a graph
+/// is made, so a change reaches an index at its next build or open.
+static GRAPH_QUANTIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_graph_quantize(on: bool) {
+    GRAPH_QUANTIZE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn graph_quantize() -> bool {
+    GRAPH_QUANTIZE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether a scan feeding `ORDER BY distance LIMIT k` leaves out the rows
 /// its own workers already know are not among the `k` nearest
 /// (`--vector-nearest-scan`, on by default). Off, every row is handed to the

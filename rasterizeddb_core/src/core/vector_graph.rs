@@ -170,11 +170,135 @@ fn l1(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+/// Every node's vector, in node order: as `f32`s, or quantised to one
+/// signed byte an element with a scale for each node (a quarter of the
+/// memory). A walk compares the query, kept whole, with the bytes; the
+/// rows a search proposes are ordered by their exact distances after it,
+/// so quantising moves which rows are proposed, never what is answered.
+struct Store {
+    quantized: bool,
+    floats: Vec<f32>,
+    codes: Vec<i8>,
+    scales: Vec<f32>,
+}
+
+thread_local! {
+    /// A node's vector decoded, to compare it with another's.
+    static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Store {
+    fn new(quantized: bool) -> Store {
+        Store { quantized, floats: Vec::new(), codes: Vec::new(), scales: Vec::new() }
+    }
+
+    /// `n` nodes of zeros, for a restored graph whose rows come later.
+    fn zeros(&mut self, n: usize, dims: usize) -> Option<()> {
+        if self.quantized {
+            self.codes = vec![0i8; n.checked_mul(dims)?];
+            self.scales = vec![0f32; n];
+        } else {
+            self.floats = vec![0f32; n.checked_mul(dims)?];
+        }
+        Some(())
+    }
+
+    fn quantize(v: &[f32], out: &mut [i8]) -> f32 {
+        let most = v.iter().fold(0f32, |m, x| m.max(x.abs()));
+        if most == 0.0 {
+            out.iter_mut().for_each(|c| *c = 0);
+            return 0.0;
+        }
+        let scale = most / 127.0;
+        for (c, x) in out.iter_mut().zip(v) {
+            *c = (x / scale).round().clamp(-127.0, 127.0) as i8;
+        }
+        scale
+    }
+
+    fn push(&mut self, v: &[f32]) {
+        if self.quantized {
+            let at = self.codes.len();
+            self.codes.resize(at + v.len(), 0);
+            let scale = Store::quantize(v, &mut self.codes[at..]);
+            self.scales.push(scale);
+        } else {
+            self.floats.extend_from_slice(v);
+        }
+    }
+
+    fn set(&mut self, node: usize, dims: usize, v: &[f32]) {
+        if self.quantized {
+            self.scales[node] = Store::quantize(v, &mut self.codes[node * dims..(node + 1) * dims]);
+        } else {
+            self.floats[node * dims..(node + 1) * dims].copy_from_slice(v);
+        }
+    }
+
+    /// Node `node`'s vector written over `out`: exact, or as quantised.
+    fn decode_into(&self, node: usize, dims: usize, out: &mut Vec<f32>) {
+        out.clear();
+        if self.quantized {
+            let scale = self.scales[node];
+            out.extend(self.codes[node * dims..(node + 1) * dims].iter().map(|c| *c as f32 * scale));
+        } else {
+            out.extend_from_slice(&self.floats[node * dims..(node + 1) * dims]);
+        }
+    }
+
+    /// The distance from `q` to node `node`.
+    fn distance(&self, metric: AnnMetric, q: &[f32], node: usize, dims: usize) -> f32 {
+        if !self.quantized {
+            return distance(metric, q, &self.floats[node * dims..(node + 1) * dims]);
+        }
+        let (codes, scale) = (&self.codes[node * dims..(node + 1) * dims], self.scales[node]);
+        match metric {
+            AnnMetric::L2 => fold_q(q, codes, |x, c| {
+                let d = x - c * scale;
+                d * d
+            }),
+            AnnMetric::L1 => fold_q(q, codes, |x, c| (x - c * scale).abs()),
+            AnnMetric::Cosine => 1.0 - scale * fold_q(q, codes, |x, c| x * c),
+            AnnMetric::Ip => -scale * fold_q(q, codes, |x, c| x * c),
+        }
+    }
+
+    /// The distance between nodes `a` and `b`.
+    fn between(&self, metric: AnnMetric, a: usize, b: usize, dims: usize) -> f32 {
+        if !self.quantized {
+            return distance(metric, &self.floats[a * dims..(a + 1) * dims], &self.floats[b * dims..(b + 1) * dims]);
+        }
+        SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            self.decode_into(a, dims, &mut scratch);
+            self.distance(metric, &scratch, b, dims)
+        })
+    }
+}
+
+/// `f` summed over a query and a node's codes, eight sums at a time.
+#[inline]
+fn fold_q(q: &[f32], codes: &[i8], f: impl Fn(f32, f32) -> f32) -> f32 {
+    let mut acc = [0f32; 8];
+    let (cq, cc) = (q.chunks_exact(8), codes.chunks_exact(8));
+    let (rq, rc) = (cq.remainder(), cc.remainder());
+    for (x, c) in cq.zip(cc) {
+        for i in 0..8 {
+            acc[i] += f(x[i], c[i] as f32);
+        }
+    }
+    let mut sum: f32 = acc.iter().sum();
+    for (x, c) in rq.iter().zip(rc) {
+        sum += f(*x, *c as f32);
+    }
+    sum
+}
+
 struct Inner {
     /// 0 until the first vector sets it.
     dims: usize,
-    /// Node `i`'s vector at `i * dims`; normalised under cosine.
-    vectors: Vec<f32>,
+    /// Node `i`'s vector; normalised under cosine.
+    vectors: Store,
     slots: Vec<u64>,
     dead: Vec<bool>,
     by_slot: HashMap<u64, u32>,
@@ -204,10 +328,15 @@ struct Inner {
 }
 
 impl Inner {
+    /// An empty graph, quantised as `--vector-index-quantize` says.
     fn new() -> Inner {
+        Inner::with(crate::core::vector::graph_quantize())
+    }
+
+    fn with(quantized: bool) -> Inner {
         Inner {
             dims: 0,
-            vectors: Vec::new(),
+            vectors: Store::new(quantized),
             slots: Vec::new(),
             dead: Vec::new(),
             by_slot: HashMap::new(),
@@ -246,9 +375,14 @@ impl Inner {
         (0..self.slots.len() as u32).filter(|&n| !self.absent[n as usize]).max_by_key(|&n| self.level[n as usize])
     }
 
-    fn vector(&self, node: u32) -> &[f32] {
-        let at = node as usize * self.dims;
-        &self.vectors[at..at + self.dims]
+    /// The distance from `q` to `node`.
+    fn distance_to(&self, metric: AnnMetric, q: &[f32], node: u32) -> f32 {
+        self.vectors.distance(metric, q, node as usize, self.dims)
+    }
+
+    /// The distance between nodes `a` and `b`.
+    fn between(&self, metric: AnnMetric, a: u32, b: u32) -> f32 {
+        self.vectors.between(metric, a as usize, b as usize, self.dims)
     }
 
     fn links(&self, node: u32, layer: usize) -> &[u32] {
@@ -319,7 +453,7 @@ fn search_layer(inner: &Inner, metric: AnnMetric, q: &[f32], entries: &[(Dist, u
             if mark(seen, next) || inner.absent[next as usize] {
                 continue;
             }
-            let dn = Dist(distance(metric, q, inner.vector(next)));
+            let dn = Dist(inner.distance_to(metric, q, next));
             if best.len() < ef || best.peek().is_some_and(|worst| dn < worst.0) {
                 frontier.push(Reverse((dn, next)));
                 best.push((dn, next));
@@ -345,7 +479,7 @@ fn select(inner: &Inner, metric: AnnMetric, candidates: &[(Dist, u32)], m: usize
         if kept.len() >= m {
             break;
         }
-        let spread = kept.iter().all(|&k| Dist(distance(metric, inner.vector(c), inner.vector(k))) > d);
+        let spread = kept.iter().all(|&k| Dist(inner.between(metric, c, k)) > d);
         if spread { kept.push(c) } else { passed.push(c) }
     }
     for c in passed {
@@ -379,6 +513,12 @@ const SAVED_MAGIC: &[u8; 8] = b"RDBHNSW1";
 impl Graph {
     pub fn new(metric: AnnMetric) -> Graph {
         Graph { metric, inner: RwLock::new(Inner::new()), unsaved: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    /// [`Self::new`], quantised or not whatever the knob says.
+    #[cfg(test)]
+    fn with_quantized(metric: AnnMetric, quantized: bool) -> Graph {
+        Graph { metric, inner: RwLock::new(Inner::with(quantized)), unsaved: std::sync::atomic::AtomicU64::new(0) }
     }
 
     /// Nodes added or removed since the last [`Self::saved`] or
@@ -481,7 +621,7 @@ impl Graph {
         let mut inner = Inner::new();
         inner.dims = dims;
         inner.rng = rng;
-        inner.vectors = vec![0f32; n.checked_mul(dims)?];
+        inner.vectors.zeros(n, dims)?;
         inner.base = vec![0u32; n.checked_mul(M0)?];
         inner.base_len = vec![0u8; n];
         inner.dead = vec![false; n];
@@ -564,10 +704,14 @@ impl Graph {
             rows.extend(
                 (0..nodes)
                     .filter(|&id| !inner.absent[id] && !inner.dead[id])
-                    .map(|id| (inner.slots[id], inner.vectors[id * dims..(id + 1) * dims].to_vec())),
+                    .map(|id| {
+                        let mut v = Vec::with_capacity(dims);
+                        inner.vectors.decode_into(id, dims, &mut v);
+                        (inner.slots[id], v)
+                    }),
             );
             let deferred = std::mem::take(&mut inner.deferred);
-            *inner = Inner::new();
+            *inner = Inner::with(inner.vectors.quantized);
             rows.extend(deferred);
         } else {
             rows.extend(std::mem::take(&mut inner.deferred));
@@ -595,7 +739,8 @@ impl Graph {
     }
 
     pub fn clear(&self) {
-        *self.inner.write() = Inner::new();
+        let mut inner = self.inner.write();
+        *inner = Inner::with(inner.vectors.quantized);
     }
 
     /// `v` as the graph compares it: itself, or its unit vector under
@@ -634,7 +779,7 @@ impl Graph {
             // links and all.
             if inner.hashes[at] == hash_of(&q) {
                 let dims = inner.dims;
-                inner.vectors[at * dims..(at + 1) * dims].copy_from_slice(&q);
+                inner.vectors.set(at, dims, &q);
                 inner.absent[at] = false;
                 inner.absent_n -= 1;
                 inner.live += 1;
@@ -654,7 +799,7 @@ impl Graph {
         }
         let id = inner.slots.len() as u32;
         let level = inner.random_level();
-        inner.vectors.extend_from_slice(&q);
+        inner.vectors.push(&q);
         inner.slots.push(slot);
         inner.dead.push(false);
         inner.absent.push(false);
@@ -680,7 +825,7 @@ impl Graph {
             return true;
         };
         let mut seen = vec![0u64; inner.slots.len() / 64 + 1];
-        let mut nearest = vec![(Dist(distance(metric, &q, inner.vector(entry))), entry)];
+        let mut nearest = vec![(Dist(inner.distance_to(metric, &q, entry)), entry)];
         // Down to the node's own top layer, one step at a time.
         for layer in (level + 1..=top).rev() {
             seen.iter_mut().for_each(|w| *w = 0);
@@ -704,7 +849,7 @@ impl Graph {
                     // A link to a node not there yet is the first to go.
                     theirs.retain(|&t| !inner.absent[t as usize]);
                     let mut ranked: Vec<(Dist, u32)> =
-                        theirs.iter().map(|&t| (Dist(distance(metric, inner.vector(n), inner.vector(t))), t)).collect();
+                        theirs.iter().map(|&t| (Dist(inner.between(metric, n, t)), t)).collect();
                     ranked.sort_unstable();
                     theirs = select(&inner, metric, &ranked, most);
                 }
@@ -749,7 +894,7 @@ impl Graph {
         let ef = ef.max(1).saturating_mul(walked).div_ceil(inner.live.max(1));
         let ef = ef.clamp(1, walked.max(1));
         let mut seen = vec![0u64; nodes / 64 + 1];
-        let mut nearest = vec![(Dist(distance(self.metric, &q, inner.vector(entry))), entry)];
+        let mut nearest = vec![(Dist(inner.distance_to(self.metric, &q, entry)), entry)];
         for layer in (1..=top).rev() {
             seen.iter_mut().for_each(|w| *w = 0);
             nearest = search_layer(&inner, self.metric, &q, &nearest, 1, layer, &mut seen);
@@ -811,6 +956,66 @@ mod tests {
             }
             let recall = hits as f64 / asked as f64;
             assert!(recall >= 0.95, "{metric:?}: recall {recall}");
+        }
+    }
+
+    /// Quantised to a byte an element, the graph still proposes nearly
+    /// every true neighbour among its candidates (which the engine then
+    /// orders exactly), under every metric, and keeps a quarter of the bytes.
+    #[test]
+    fn a_quantised_graph_still_proposes_the_nearest() {
+        for metric in [AnnMetric::L2, AnnMetric::Cosine, AnnMetric::Ip, AnnMetric::L1] {
+            let mut rng = Rng(0xDEAD_BEEF_1234_5678);
+            let data: Vec<Vec<f32>> = (0..4000).map(|_| rng.vector(64)).collect();
+            let graph = Graph::with_quantized(metric, true);
+            for (i, v) in data.iter().enumerate() {
+                assert!(graph.insert(i as u64, v));
+            }
+            {
+                let inner = graph.inner.read();
+                assert!(inner.vectors.floats.is_empty() && inner.vectors.codes.len() == 4000 * 64);
+            }
+            let (mut hits, mut asked) = (0usize, 0usize);
+            for _ in 0..40 {
+                let q = rng.vector(64);
+                let truth = exact(metric, &data, &q, 10);
+                let got = graph.search(&q, 100).unwrap();
+                hits += truth.iter().filter(|t| got.contains(t)).count();
+                asked += truth.len();
+            }
+            let recall = hits as f64 / asked as f64;
+            assert!(recall >= 0.93, "{metric:?}: recall {recall}");
+            // Saved and restored, it stays quantised and confirms its rows.
+            let bytes = graph.saved();
+            let back = Graph::restore(metric, &bytes).unwrap();
+            {
+                let mut inner = back.inner.write();
+                inner.vectors.quantized = true;
+                inner.vectors.floats.clear();
+                inner.vectors.zeros(4000, 64).unwrap();
+            }
+            for (i, v) in data.iter().enumerate() {
+                assert!(back.insert(i as u64, v));
+            }
+            assert!(!back.build_finished() || back.unsaved() == 0, "every row confirmed its node");
+            assert_eq!(back.len(), 4000);
+        }
+    }
+
+    #[test]
+    fn quantised_distances_are_close_to_the_exact_ones() {
+        let mut rng = Rng(7);
+        for metric in [AnnMetric::L2, AnnMetric::Cosine, AnnMetric::Ip, AnnMetric::L1] {
+            let mut store = Store::new(true);
+            let v = rng.vector(100);
+            store.push(&v);
+            store.push(&[0.0; 100]);
+            let q = rng.vector(100);
+            let (exact, quantised) = (distance(metric, &q, &v), store.distance(metric, &q, 0, 100));
+            assert!((exact - quantised).abs() <= 0.02 * exact.abs().max(1.0), "{metric:?}: {exact} vs {quantised}");
+            // A zero vector has a zero scale and zero codes.
+            assert_eq!(store.scales[1], 0.0);
+            assert!(store.between(metric, 0, 1, 100).is_finite());
         }
     }
 
