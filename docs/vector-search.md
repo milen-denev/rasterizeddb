@@ -78,10 +78,13 @@ in the statement before the index is looked for. So:
 - without a `WHERE`, the walk is `max(400, 4 × candidates)` wide and the
   nearest `max(64, 4·k)` candidates are read;
 - with a `WHERE`, which drops candidates after the index chose them,
-  `64·k` (at least 2,000, at most 20,000) are read. A very selective
-  filter can keep fewer than `k` of them, and the query then returns fewer
-  than `k` rows although more match: for such a filter leave the column
-  without this index, and the scan answers exactly;
+  `64·k` (at least 2,000, at most 20,000) are read;
+- when the candidates leave the page short — fewer rows than `LIMIT` plus
+  `OFFSET` — the statement is answered again by the scan, exactly, as it
+  is without the index. A very selective filter, or deleted rows the graph
+  still holds, can drop every candidate while other rows match; such a
+  query costs the walk and then the scan, and returns every row it should.
+  A query that has fewer matching rows than its `LIMIT` always pays both;
 - any other shape (`GROUP BY`, `DISTINCT`, a join, a second order key) is
   answered exactly, by the scan.
 
@@ -105,7 +108,7 @@ in the statement before the index is looked for. So:
 - **Writes.** An insert or an update of the column adds a node (a graph
   search of its own, a fraction of a millisecond); inserts into one index
   take turns. Deleted rows stay in the graph as tombstones until the next
-  rebuild.
+  rebuild; a page they leave short is answered by the scan (above).
 
 Index options (`WITH (m = …, ef_construction = …, lists = …)`) are read and
 not used.

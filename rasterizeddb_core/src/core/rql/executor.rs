@@ -9889,6 +9889,10 @@ pub fn set_row_retrim(on: bool) {
 /// Results whose rows were rewritten from their cells. For tests and diagnostics.
 pub static ROW_RETRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Nearest-neighbour pages the approximate index left short and the scan
+/// answered exactly instead (`vector_sql::without_candidates`).
+pub static KNN_EXACT_RESCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Statements answered from the one row. For tests and diagnostics.
 pub static EXTREMUM_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -27721,8 +27725,35 @@ async fn execute_query_rows_body(
         _ => None,
     };
 
+    // A nearest-neighbour page answered from an approximate index's
+    // candidates (`vector_sql::with_candidates`) that came out short: the
+    // filter, or rows deleted since the graph took them, dropped candidates
+    // while other rows match. Scanned again without them, which is the
+    // exact answer the statement has without the index.
+    let knn_exact: Option<(String, usize)> = if scan_shape.is_none()
+        && row_lock.is_none()
+        && lock_fetch.is_none()
+        && !skip_locked
+        && !has_windows
+        && !distinct
+        && !has_distinct_on
     {
-        match crate::core::vector::nearest_scope(nearest_keep, crate::core::row::shaped::scope(scan_shape, source
+        written_limit
+            .and_then(|limit| usize::try_from(limit.saturating_add(offset)).ok())
+            .and_then(|cap| Some((crate::core::rql::vector_sql::without_candidates(&query_row.where_clause)?, cap)))
+    } else {
+        None
+    };
+    let knn_retry = knn_exact.as_ref().map(|_| {
+        (
+            query_row.query_row_fetch.clone(),
+            query_row.requested_row_fetch.clone(),
+            query_row.order_by.clone(),
+            nearest_keep.clone(),
+        )
+    });
+    {
+        let mut scanned = crate::core::vector::nearest_scope(nearest_keep, crate::core::row::shaped::scope(scan_shape, source
             .query_bytes_reporting(
                 &query_row.where_clause,
                 slot_schema,
@@ -27741,7 +27772,32 @@ async fn execute_query_rows_body(
                 query_row.order_by,
                 tx,
             )))
-            .await
+            .await;
+        if let (Some((exact_where, cap)), Some((query_fetch, requested_fetch, order_by, keep))) = (&knn_exact, knn_retry)
+            && let Ok((rows, _)) = &scanned
+            && crate::core::row::row::serialized_rows(rows).take(*cap).count() < *cap
+        {
+            KNN_EXACT_RESCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let keep = keep.map(|k| {
+                std::sync::Arc::new(crate::core::vector::NearestKeep {
+                    where_clause: exact_where.as_str().into(),
+                    key: k.key.clone(),
+                    schema: k.schema.clone(),
+                    cap: k.cap,
+                })
+            });
+            scanned = crate::core::vector::nearest_scope(keep, source.query_bytes_reporting(
+                exact_where,
+                slot_schema,
+                query_fetch,
+                requested_fetch,
+                query_row.limit,
+                order_by,
+                tx,
+            ))
+            .await;
+        }
+        match scanned
         {
             Ok((rows_bytes, scan_overfetched)) => {
                 info!(

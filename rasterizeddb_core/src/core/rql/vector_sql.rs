@@ -365,9 +365,159 @@ pub fn with_candidates(database: &Database, sql: &str) -> Option<String> {
     Some(out)
 }
 
+/// `where_clause` with the conjunct [`with_candidates`] added made `TRUE`,
+/// or `None` when it has none: the same rows, answered by the scan rather
+/// than from the index's candidates.
+///
+/// The executor asks for it when the candidates left the page short (fewer
+/// rows than `LIMIT` and `OFFSET` want). A filter that keeps few of the rows
+/// near the query vector, or deleted rows the graph still proposes, can take
+/// out every candidate while other rows match; the page is then answered
+/// exactly, as it is without the index.
+pub fn without_candidates(where_clause: &str) -> Option<String> {
+    lifted_without_candidates(where_clause).or_else(|| written_without_candidates(where_clause))
+}
+
+const KNN_NAME: &[u8] = b"vector_knn_candidate";
+
+/// The conjunct as the executor holds it: lifted for the expression
+/// evaluator (`predicate_rewrite::LIFTED_OPEN`) and compared with `1`.
+fn lifted_without_candidates(where_clause: &str) -> Option<String> {
+    use crate::core::tokenizer::predicate_rewrite::{LIFTED_OPEN, read_lifted};
+    let bytes = where_clause.as_bytes();
+    let mut quoted = false;
+    for (at, &b) in bytes.iter().enumerate() {
+        if b == b'\'' {
+            quoted = !quoted;
+        }
+        if quoted || b != LIFTED_OPEN {
+            continue;
+        }
+        let Some((text, end)) = read_lifted(where_clause, at) else { continue };
+        let call = text.trim_start().as_bytes();
+        if call.len() < KNN_NAME.len() || !call[..KNN_NAME.len()].eq_ignore_ascii_case(KNN_NAME) {
+            continue;
+        }
+        let after = where_clause[end..].trim_start().strip_prefix('=')?.trim_start();
+        let rest = if let Some(rest) = after.strip_prefix('1') {
+            rest
+        } else if after.len() >= 4 && after[..4].eq_ignore_ascii_case("TRUE") {
+            &after[4..]
+        } else {
+            return None;
+        };
+        if rest.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+            return None;
+        }
+        let stop = where_clause.len() - rest.len();
+        let mut out = String::with_capacity(where_clause.len());
+        out.push_str(&where_clause[..at]);
+        out.push_str("1 = 1");
+        out.push_str(&where_clause[stop..]);
+        return Some(out);
+    }
+    None
+}
+
+/// The conjunct as [`with_candidates`] wrote it.
+fn written_without_candidates(where_clause: &str) -> Option<String> {
+    const NAME: &[u8] = KNN_NAME;
+    let bytes = where_clause.as_bytes();
+    let mut quoted = false;
+    let mut at = 0;
+    let start = loop {
+        let b = *bytes.get(at)?;
+        if b == b'\'' {
+            quoted = !quoted;
+        } else if !quoted
+            && bytes.len() - at >= NAME.len()
+            && bytes[at..at + NAME.len()].eq_ignore_ascii_case(NAME)
+            && (at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_'))
+        {
+            break at;
+        }
+        at += 1;
+    };
+    // To the call's closing parenthesis, quotes respected.
+    let mut at = start + NAME.len();
+    while bytes.get(at)?.is_ascii_whitespace() {
+        at += 1;
+    }
+    if bytes[at] != b'(' {
+        return None;
+    }
+    let (mut depth, mut quoted) = (0usize, false);
+    let close = loop {
+        match *bytes.get(at)? {
+            b'\'' => quoted = !quoted,
+            b'(' if !quoted => depth += 1,
+            b')' if !quoted => {
+                depth -= 1;
+                if depth == 0 {
+                    break at;
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    };
+    // Then `= TRUE`.
+    let rest = &where_clause[close + 1..];
+    let trimmed = rest.trim_start();
+    let after_eq = trimmed.strip_prefix('=')?.trim_start();
+    if after_eq.len() < 4 || !after_eq[..4].eq_ignore_ascii_case("TRUE") {
+        return None;
+    }
+    let end = where_clause.len() - after_eq.len() + 4;
+    if where_clause[end..].bytes().next().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let mut out = String::with_capacity(where_clause.len());
+    out.push_str(&where_clause[..start]);
+    out.push_str("TRUE");
+    out.push_str(&where_clause[end..]);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_candidate_conjunct_is_taken_out_whole() {
+        let with = "(cat = 'a)' ) AND vector_knn_candidate(embedding, '[1,2,3]', '2000', 'l2') = TRUE ";
+        assert_eq!(without_candidates(with).as_deref(), Some("(cat = 'a)' ) AND TRUE "));
+        assert_eq!(
+            without_candidates("VECTOR_KNN_CANDIDATE (e, '[1]', '64:400', 'cos')=true").as_deref(),
+            Some("TRUE")
+        );
+        // A string that merely says it, or another function, is left alone.
+        assert_eq!(without_candidates("note = 'vector_knn_candidate(x) = TRUE'"), None);
+        assert_eq!(without_candidates("my_vector_knn_candidate(e) = TRUE"), None);
+        assert_eq!(without_candidates("id = 1"), None);
+    }
+
+    #[test]
+    fn the_lifted_conjunct_is_taken_out_whole() {
+        let lift = |text: &str| {
+            let mut out = String::from('\u{2}');
+            for b in text.bytes() {
+                out.push(char::from(b'g' + (b >> 4)));
+                out.push(char::from(b'g' + (b & 15)));
+            }
+            out.push_str("\u{1f} embedding __null_embedding \u{3}");
+            out
+        };
+        let knn = lift("vector_knn_candidate(embedding, '[0.5,0.5]', '2000', 'l2')");
+        assert_eq!(
+            without_candidates(&format!("( (__null_cat = 0 AND cat = 'rare') ) AND {knn} = 1")).as_deref(),
+            Some("( (__null_cat = 0 AND cat = 'rare') ) AND 1 = 1")
+        );
+        assert_eq!(without_candidates(&format!("{knn} = 1")).as_deref(), Some("1 = 1"));
+        // Another lifted expression is not the conjunct.
+        assert_eq!(without_candidates(&format!("{} = 1", lift("lower(name)"))), None);
+        assert_eq!(without_candidates(&format!("{knn} = 10")), None);
+    }
 
     fn r(sql: &str) -> String {
         rewrite(sql).unwrap_or_else(|| sql.to_string())
