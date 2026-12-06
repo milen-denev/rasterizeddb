@@ -2412,6 +2412,7 @@ where
         },
         startup_lock_timeout(parameters),
         startup_shape_change(parameters),
+        startup_statement_memory(parameters),
     );
     SESSION_CANCEL
         .scope(
@@ -2523,15 +2524,22 @@ fn startup_lock_timeout(parameters: &HashMap<String, String>) -> Option<u64> {
     startup_time_setting(parameters, "lock_timeout")
 }
 
+/// `statement_memory` as the StartupMessage (or the role's `ALTER ROLE …
+/// SET`) asked for it, in bytes: `options=-c statement_memory=256MB`.
+fn startup_statement_memory(parameters: &HashMap<String, String>) -> Option<u64> {
+    startup_setting(parameters, "statement_memory", parse_memory_setting)
+}
+
 /// The settings `ALTER ROLE … SET` takes (R2): the ones a session reads at
 /// its start, where the role's value stands in for one the client did not
 /// send. Any other parameter is refused rather than kept and ignored.
-pub(crate) const ROLE_SETTINGS: &[&str] = &["statement_timeout", "lock_timeout", ShapeChangeMode::SETTING];
+pub(crate) const ROLE_SETTINGS: &[&str] = &["statement_timeout", "lock_timeout", "statement_memory", ShapeChangeMode::SETTING];
 
 /// Whether `value` is one `param` (of [`ROLE_SETTINGS`]) takes.
 pub(crate) fn role_setting_valid(param: &str, value: &str) -> bool {
     match param {
         "statement_timeout" | "lock_timeout" => parse_statement_timeout(value).is_some(),
+        "statement_memory" => parse_memory_setting(value).is_some(),
         p if p == ShapeChangeMode::SETTING => ShapeChangeMode::parse(value).is_some(),
         _ => false,
     }
@@ -2779,7 +2787,8 @@ async fn run_message_loop<S>(
     stream: &mut S,
     // `statement_timeout` and `lock_timeout` from the StartupMessage.
     // And `rdb.shape_change` (Q2), when the StartupMessage named one.
-    startup_timeouts: (Option<u64>, Option<u64>, Option<ShapeChangeMode>),
+    // And `statement_memory`, in bytes, when it named one.
+    startup_timeouts: (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>),
     // The process id `BackendKeyData` gave the session.
     backend_pid: i32,
 ) -> io::Result<()>
@@ -2796,6 +2805,7 @@ where
     if let Some(mode) = startup_timeouts.2 {
         state.shape_change = mode;
     }
+    state.statement_memory = startup_timeouts.3;
     state.startup_settings = startup_timeouts;
     // A connection that drops mid-transaction must not leave it running: it
     // would hold back reclamation forever and its versions would never resolve.
@@ -3429,7 +3439,7 @@ struct SessionState {
     /// What the StartupMessage set (`statement_timeout`, `lock_timeout`,
     /// `rdb.shape_change`): the values `RESET ALL` returns them to, as in
     /// PostgreSQL, where a connection option is the session's default.
-    startup_settings: (Option<u64>, Option<u64>, Option<ShapeChangeMode>),
+    startup_settings: (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>),
     /// The session serves a native-protocol connection's transaction block
     /// (`native_session`), not a PostgreSQL client: a statement's engine
     /// answer is kept whole in `native_result` instead of being encoded as
@@ -3841,7 +3851,7 @@ impl SessionState {
             backend_pid: 0,
             shape_change: ShapeChangeMode::default(),
             stale_plan: false,
-            startup_settings: (None, None, None),
+            startup_settings: (None, None, None, None),
             native_capture: false,
             native_result: None,
         }
@@ -3857,7 +3867,8 @@ impl SessionState {
     /// made earlier in the block no longer puts its old value back at the
     /// block's end, as in PostgreSQL.
     fn reset_all(&mut self) {
-        let (statement_timeout, lock_timeout, shape_change) = self.startup_settings;
+        let (statement_timeout, lock_timeout, shape_change, statement_memory) = self.startup_settings;
+        self.statement_memory = statement_memory;
         self.default_isolation = IsolationLevel::default();
         self.default_read_only = false;
         self.statement_timeout_ms = statement_timeout;

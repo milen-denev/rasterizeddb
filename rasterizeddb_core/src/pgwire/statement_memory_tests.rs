@@ -44,3 +44,23 @@ async fn a_statement_past_its_memory_budget_fails_with_53200() {
     assert_eq!(pg_rows(&db, &mut s, "SELECT id, pad FROM wide").await.len(), 40_000);
     assert!(send(&db, &mut s, "SET statement_memory = 'lots'").await.is_err());
 }
+
+/// The budget as a role's default and as a connection option, the way
+/// `statement_timeout` is: `ALTER ROLE … SET statement_memory`, then a
+/// session of that role starts under it; `RESET ALL` returns to it.
+#[test]
+fn statement_memory_is_a_role_and_startup_setting() {
+    assert!(ROLE_SETTINGS.contains(&"statement_memory"));
+    assert!(role_setting_valid("statement_memory", "256MB"));
+    assert!(role_setting_valid("statement_memory", "0"));
+    assert!(!role_setting_valid("statement_memory", "lots"));
+    let mut parameters = HashMap::new();
+    parameters.insert("options".to_string(), "-c statement_memory=256MB".to_string());
+    assert_eq!(startup_statement_memory(&parameters), Some(256 << 20));
+    let mut parameters = HashMap::new();
+    parameters.insert("statement_memory".to_string(), "1024".to_string());
+    assert_eq!(startup_statement_memory(&parameters), Some(1 << 20));
+    assert_eq!(format_memory_setting(256 << 20), "256MB");
+    assert_eq!(format_memory_setting(3 << 30), "3GB");
+    assert_eq!(format_memory_setting(1536), "1536B");
+}

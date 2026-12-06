@@ -615,6 +615,15 @@ impl Builder {
         self
     }
 
+    /// Ends a statement (SQLSTATE 53200) once what it holds (its scans'
+    /// rows, its groups) passes `bytes`, instead of letting it grow
+    /// (`--statement-memory`, default off; `0` is off). A process-wide
+    /// default: the last start to set it decides.
+    pub fn statement_memory(mut self, bytes: u64) -> Self {
+        self.settings.statement_memory = Some(bytes);
+        self
+    }
+
     /// Settles long-finished transaction outcomes so the status log's
     /// memory stops growing with every transaction ever run
     /// (`--settle-status-at-open`, default on; `false` is the kill switch).
