@@ -762,6 +762,13 @@ fn column_type(field: &SchemaField, schema: &TableSchema) -> (i64, i64, i64) {
     (oid, modifier, len)
 }
 
+/// A column's type oid and modifier, as `pg_attribute` gives them
+/// (`atttypid`, `atttypmod`).
+pub(crate) fn column_type_and_modifier(field: &SchemaField, schema: &TableSchema) -> (i64, i64) {
+    let (oid, modifier, _) = column_type(field, schema);
+    (oid, modifier)
+}
+
 /// A column's type oid, as `pg_attribute.atttypid` gives it.
 pub(crate) fn column_type_oid(field: &SchemaField, schema: &TableSchema) -> i64 {
     column_type(field, schema).0

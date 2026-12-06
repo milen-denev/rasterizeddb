@@ -198,3 +198,32 @@ async fn a_copied_directory_does_not_open_the_originals_slots() {
     drop(db);
     crate::core::wal::remove_for(&path);
 }
+
+/// A change names its columns' types as the catalogue does, modifiers and
+/// all: a consumer that read `pg_attribute` for its snapshot (Debezium) and
+/// then streams sees the same `numeric(10,2)`, not a scale-less `numeric`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_carries_the_columns_declared_modifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&path).unwrap();
+    let db = open(&path).await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE priced (id INT PRIMARY KEY, label VARCHAR(20), price NUMERIC(10,2))").await;
+    ok(&db, &mut s, "SELECT pg_create_logical_replication_slot('cdc_modifiers', 'test_decoding', true)").await;
+    ok(&db, &mut s, "INSERT INTO priced (id, label, price) VALUES (1, 'a', 1.5)").await;
+    let rows = ok(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('cdc_modifiers', NULL, NULL)").await;
+    assert_eq!(
+        changes(&rows),
+        ["table public.priced: INSERT: id[integer]:1 label[character varying(20)]:'a' price[numeric(10,2)]:1.50"],
+        "{rows:?}"
+    );
+    let schema = db.relation("priced").unwrap().schema().clone();
+    let rel = crate::core::cdc::describe(&schema);
+    let price = rel.columns.iter().find(|c| c.name == "price").unwrap();
+    assert_eq!((price.type_oid, price.typmod), (1700, (10 << 16 | 2) + 4));
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('cdc_modifiers')").await;
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&path);
+}

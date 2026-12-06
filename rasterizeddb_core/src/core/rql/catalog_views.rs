@@ -2954,7 +2954,13 @@ fn slot_rows(temp: &str, database: &Arc<Database>) -> Vec<String> {
                     escape(&s.database),
                     if s.temporary { "TRUE" } else { "FALSE" },
                     if s.active { "TRUE" } else { "FALSE" },
-                    crate::core::cdc::lsn_text(s.confirmed),
+                    // `confirmed` is the first position not yet confirmed;
+                    // the last transaction the consumer has is below it.
+                    // PostgreSQL's `restart_lsn` trails the confirmed one,
+                    // and Debezium takes an offset (its last commit's
+                    // position) above `restart_lsn` for one the server no
+                    // longer has: a fresh snapshot under `when_needed`.
+                    crate::core::cdc::lsn_text(s.confirmed.saturating_sub(1)),
                     crate::core::cdc::lsn_text(s.confirmed)
                 )
             })

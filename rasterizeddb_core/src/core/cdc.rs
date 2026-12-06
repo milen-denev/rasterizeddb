@@ -234,11 +234,16 @@ pub fn describe(schema: &TableSchema) -> RelationDesc {
     let columns: Vec<Column> = crate::core::rql::nullable::visible_fields(&schema.fields)
         .iter()
         .map(|f| {
+            // As the catalogue describes the column, so a consumer that
+            // reads `pg_attribute` during its snapshot and the relation
+            // message while streaming sees one type: a `numeric(10,2)`
+            // keeps its scale, a `varchar(20)` its length.
+            let (oid, modifier) = crate::core::rql::catalog_model::column_type_and_modifier(f, schema);
             let ty = f.literal_type();
             Column {
                 name: f.name.clone(),
-                type_oid: ty.pg_oid(),
-                typmod: ty.pg_typmod(),
+                type_oid: u32::try_from(oid).unwrap_or_else(|_| ty.pg_oid()),
+                typmod: if modifier >= 0 { modifier as i32 } else { ty.pg_typmod() },
                 key: key.iter().any(|k| k.eq_ignore_ascii_case(&f.name)),
             }
         })
@@ -1096,7 +1101,10 @@ fn text_tuple(out: &mut String, rel: &RelationDesc, t: &Tuple, only_keys: bool) 
         out.push(' ');
         out.push_str(&c.name);
         out.push('[');
-        out.push_str(type_name(c.type_oid));
+        match crate::core::rql::catalog_model::format_type(i64::from(c.type_oid), Some(i64::from(c.typmod))) {
+            Some(name) => out.push_str(&name),
+            None => out.push_str(type_name(c.type_oid)),
+        }
         out.push_str("]:");
         match t.get(i).and_then(|v| v.as_ref()) {
             None => out.push_str("null"),

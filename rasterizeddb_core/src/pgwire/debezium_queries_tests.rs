@@ -51,9 +51,10 @@ async fn debeziums_catalogue_queries_answer() {
         let slots = ok(&db, &mut s, "select * from pg_replication_slots where slot_name = 'dbz_queries_slot'").await;
         assert_eq!(slots.len(), 1);
         let text = ok(&db, &mut s, "SELECT confirmed_flush_lsn, restart_lsn FROM pg_replication_slots WHERE slot_name = 'dbz_queries_slot'").await;
-        for cell in &text[0] {
-            assert!(cell.as_deref().and_then(crate::core::cdc::parse_lsn).is_some(), "{text:?}");
-        }
+        let lsns: Vec<u64> = text[0].iter().map(|c| c.as_deref().and_then(crate::core::cdc::parse_lsn).expect("an lsn")).collect();
+        // Debezium's offset check: restart_lsn <= the last commit it stored
+        // <= confirmed_flush_lsn.
+        assert!(lsns[1] < lsns[0], "restart_lsn trails confirmed_flush_lsn: {text:?}");
         ok(&db, &mut s, "SELECT pg_drop_replication_slot('dbz_queries_slot')").await;
     }
 }
