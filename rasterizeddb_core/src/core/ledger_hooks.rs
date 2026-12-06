@@ -173,7 +173,25 @@ pub trait LedgerHooks: Send + Sync + 'static {
     /// A ledger statement (`VERIFY LEDGER`, `ALTER LEDGER TABLE`, `SHOW
     /// LEDGER`, `ACKNOWLEDGE LEDGER ROLLBACK`), with what core read for it.
     fn statement(&self, store: &str, request: LedgerRequest<'_>) -> Result<LedgerReply, String>;
+
+    /// The directory holding `store`'s sidecar files (its chain, vault
+    /// keyrings and audit log, signing key, anchor marks), which the log
+    /// does not carry, so backups ship it beside the log
+    /// ([`crate::core::backup`]'s sidecar shipments). Whether it exists yet
+    /// does not matter. The default is `rdb_ledger/` in the store.
+    fn sidecar_dir(&self, store: &str) -> std::path::PathBuf {
+        default_sidecar_dir(store)
+    }
 }
+
+/// `rdb_ledger/` in `store`: where a ledger keeps its sidecars unless it was
+/// configured elsewhere.
+pub fn default_sidecar_dir(store: &str) -> std::path::PathBuf {
+    std::path::Path::new(store).join(SIDECAR_SUBDIR)
+}
+
+/// The sidecar directory's name inside a database directory, by default.
+pub const SIDECAR_SUBDIR: &str = "rdb_ledger";
 
 /// One set of hooks installed here and kept by its crate too (a leaked
 /// `&'static`), so the crate's other hooks share its state.
@@ -231,6 +249,9 @@ impl<T: LedgerHooks> LedgerHooks for &'static T {
     }
     fn statement(&self, store: &str, request: LedgerRequest<'_>) -> Result<LedgerReply, String> {
         (**self).statement(store, request)
+    }
+    fn sidecar_dir(&self, store: &str) -> std::path::PathBuf {
+        (**self).sidecar_dir(store)
     }
 }
 
@@ -389,6 +410,15 @@ pub fn rewind_pending(tx: TxId, mark: usize) {
 pub fn discard(tx: TxId) {
     if let Some(h) = HOOKS.get() {
         h.discard(tx);
+    }
+}
+
+/// [`LedgerHooks::sidecar_dir`]: `rdb_ledger/` in `store` without
+/// installed hooks, which is where a build that once had them kept it.
+pub fn sidecar_dir(store: &str) -> std::path::PathBuf {
+    match HOOKS.get() {
+        Some(h) => h.sidecar_dir(store),
+        None => default_sidecar_dir(store),
     }
 }
 

@@ -206,8 +206,8 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("active_pid", I64),
             ("xmin", I64),
             ("catalog_xmin", I64),
-            ("restart_lsn", I64),
-            ("confirmed_flush_lsn", I64),
+            ("restart_lsn", STRING),
+            ("confirmed_flush_lsn", STRING),
         ],
         "pg_indexes" => &[
             ("schemaname", STRING),
@@ -666,6 +666,12 @@ fn rewrite_reg_casts(sql: &str) -> String {
         r"(?i)(,|\bFROM|\bJOIN)(\s*)(?:pg_catalog\s*\.\s*)?pg_partition_ancestors\s*\(\s*'?(\d+)'?\s*\)",
     ) {
         Ok(re) => re.replace_all(&sql, "$1$2(VALUES ($3)) AS pg_partition_ancestors(relid)").into_owned(),
+        Err(_) => sql,
+    };
+    // A function named as `regproc` (`typinput = 'array_in'::regproc`,
+    // pgjdbc's type cache): `pg_type.typinput` and its kin hold the name.
+    let sql = match regex::Regex::new(r"(?i)'(?:pg_catalog\.)?([a-z0-9_]+)'\s*::\s*(?:pg_catalog\s*\.\s*)?regproc\b") {
+        Ok(re) => re.replace_all(&sql, "'$1'").into_owned(),
         Err(_) => sql,
     };
     let sql = match regex::Regex::new(r"(?i)::\s*pg_catalog\s*\.\s*(reg(?:class|type|namespace|role))\b") {
@@ -2067,7 +2073,7 @@ async fn build(
                 "CREATE TABLE {} (slot_name TEXT, plugin TEXT, slot_type TEXT, \
                  datoid BIGINT, database TEXT, temporary BOOL, active BOOL, \
                  active_pid BIGINT, xmin BIGINT, catalog_xmin BIGINT, \
-                 restart_lsn BIGINT, confirmed_flush_lsn BIGINT)",
+                 restart_lsn TEXT, confirmed_flush_lsn TEXT)",
                 temp
             ),
             slot_rows(&temp, database),
@@ -2930,8 +2936,8 @@ mod qualified_only_tests {
     }
 }
 
-/// `pg_replication_slots`: this database's logical slots. The positions are
-/// numbers here, not `pg_lsn` text.
+/// `pg_replication_slots`: this database's logical slots, positions as
+/// `pg_lsn` prints them (`X/Y`: Debezium parses them so).
 fn slot_rows(temp: &str, database: &Arc<Database>) -> Vec<String> {
     #[cfg(feature = "logical_replication")]
     {
@@ -2941,14 +2947,21 @@ fn slot_rows(temp: &str, database: &Arc<Database>) -> Vec<String> {
             .map(|s| {
                 format!(
                     "INSERT INTO {temp} (slot_name, plugin, slot_type, datoid, database, temporary, active, \
-                     restart_lsn, confirmed_flush_lsn) VALUES ('{}', '{}', 'logical', {}, '{}', FALSE, {}, {}, {})",
+                     restart_lsn, confirmed_flush_lsn) VALUES ('{}', '{}', 'logical', {}, '{}', {}, {}, '{}', '{}')",
                     escape(&s.name),
                     escape(&s.plugin),
                     oid_of(&s.database),
                     escape(&s.database),
+                    if s.temporary { "TRUE" } else { "FALSE" },
                     if s.active { "TRUE" } else { "FALSE" },
-                    s.confirmed,
-                    s.confirmed
+                    // `confirmed` is the first position not yet confirmed;
+                    // the last transaction the consumer has is below it.
+                    // PostgreSQL's `restart_lsn` trails the confirmed one,
+                    // and Debezium takes an offset (its last commit's
+                    // position) above `restart_lsn` for one the server no
+                    // longer has: a fresh snapshot under `when_needed`.
+                    crate::core::cdc::lsn_text(s.confirmed.saturating_sub(1)),
+                    crate::core::cdc::lsn_text(s.confirmed)
                 )
             })
             .collect()

@@ -1377,6 +1377,50 @@ pub fn skip_quoted(bytes: &[u8], i: usize) -> Option<usize> {
     }
 }
 
+/// The first name in `sql` quoted SQL Server's way, `[name]`, where
+/// PostgreSQL's grammar has no `[` (after `FROM`, `JOIN`, `INTO`, `UPDATE`
+/// or `TABLE`, or as `].[`), as written with its brackets; `None` when there
+/// is none. Strings, quoted identifiers and comments are skipped.
+///
+/// Such a statement sent over PostgreSQL's protocol or the native one (rdb
+/// Studio's) was read as names with brackets in them: `FROM
+/// [dbo].[DenevCloud.ERP.FeatureValues]` failed with "relation
+/// 'featurevalues]' does not exist". It is refused where it enters, saying
+/// what to write instead.
+pub fn tsql_bracket_name(sql: &str) -> Option<&str> {
+    let bytes = sql.as_bytes();
+    memchr::memchr(b'[', bytes)?;
+    const BEFORE: [&[u8]; 5] = [b"FROM", b"JOIN", b"INTO", b"UPDATE", b"TABLE"];
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] != b'[' {
+            i += 1;
+            continue;
+        }
+        let dotted = i >= 2 && bytes[i - 1] == b'.' && bytes[i - 2] == b']';
+        let mut j = i;
+        while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+            j -= 1;
+        }
+        let spaced = j < i;
+        let mut k = j;
+        while k > 0 && is_identifier_byte(bytes[k - 1]) {
+            k -= 1;
+        }
+        let keyword = spaced && (k == 0 || !is_identifier_byte(bytes[k - 1])) && BEFORE.iter().any(|w| bytes[k..j].eq_ignore_ascii_case(w));
+        if dotted || keyword {
+            let close = memchr::memchr(b']', &bytes[i..]).map_or(bytes.len(), |p| i + p + 1);
+            return sql.get(i..close);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// The first quoted identifier in `sql` holding a doubled quote (`"a""b"`,
 /// the name `a"b`), as written; `None` when there is none. Strings, escape
 /// strings, dollar quotes and comments are skipped.
@@ -3565,7 +3609,8 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
     if !contains_ignore_ascii_case(sql, b"_pg_expandarray") {
         return None;
     }
-    let mut text = sql.to_string();
+    let composite = expand_array_composites(sql);
+    let mut text = composite.unwrap_or_else(|| sql.to_string());
     let mut counter = 0usize;
     let mut expanded: Vec<(String, String)> = Vec::new();
     for _ in 0..8 {
@@ -3665,6 +3710,99 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
         }
     }
     Some(text)
+}
+
+/// `information_schema._pg_expandarray(a) AS k`, the whole record as a
+/// select item, read outside as `(q.k).x` and `(q.k).n` (pgjdbc 42.7's
+/// getPrimaryKeys: `… AS KEYS … WHERE result.A_ATTNUM = (result.KEYS).x`,
+/// which Debezium asks for every table): the item becomes its two fields,
+/// `(…).x AS k__x, (…).n AS k__n`, for [`expand_array_calls`] to expand, and
+/// each `(q.k).x` reads `q.k__x`. `None` when there is no such item.
+fn expand_array_composites(sql: &str) -> Option<String> {
+    let mut text = sql.to_string();
+    let mut changed = false;
+    let mut names: Vec<String> = Vec::new();
+    let mut from = 0;
+    for _ in 0..8 {
+        let lower = text.to_ascii_lowercase();
+        let Some(rel) = lower[from..].find("_pg_expandarray") else { break };
+        let name_at = from + rel;
+        let call_open = name_at + "_pg_expandarray".len();
+        from = call_open;
+        if text.as_bytes().get(call_open) != Some(&b'(') {
+            continue;
+        }
+        let start = if lower[..name_at].ends_with("information_schema.") { name_at - "information_schema.".len() } else { name_at };
+        // Already a field read: `(…_pg_expandarray(a)).n`.
+        if lower[..start].trim_end().ends_with('(') {
+            continue;
+        }
+        let Some(call_close) = matching_close(&text, call_open) else { break };
+        let after = &text[call_close + 1..];
+        let trimmed = after.trim_start();
+        let Some(rest) = trimmed.strip_prefix("AS ").or_else(|| trimmed.strip_prefix("as ")).or_else(|| trimmed.strip_prefix("As ")) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let alias_len = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+        if alias_len == 0 {
+            continue;
+        }
+        let alias = &rest[..alias_len];
+        let alias_end = call_close + 1 + (after.len() - rest.len()) + alias_len;
+        let call = &text[start..=call_close];
+        let replaced = format!("({call}).x AS {alias}__x, ({call}).n AS {alias}__n");
+        names.push(alias.to_ascii_lowercase());
+        from = start + replaced.len();
+        text = format!("{}{}{}", &text[..start], replaced, &text[alias_end..]);
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+    // `(q.k).x`, `(k).n`: the field columns.
+    for name in &names {
+        for field in ["x", "n"] {
+            loop {
+                let lower = text.to_ascii_lowercase();
+                let Some(at) = find_field_read(&lower, name, field) else { break };
+                let (open, close) = at;
+                let inner = text[open + 1..close].trim().to_string();
+                text = format!("{}{}__{}{}", &text[..open], inner, field, &text[close + 3..]);
+            }
+        }
+    }
+    Some(text)
+}
+
+/// Where `(…k).f` is in `lower`: its parentheses, for a `k` that is a whole
+/// name, alone or qualified.
+fn find_field_read(lower: &str, name: &str, field: &str) -> Option<(usize, usize)> {
+    let needle = format!("{name}).{field}");
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(&needle) {
+        let at = from + rel;
+        from = at + 1;
+        let close = at + name.len();
+        let after_field = close + 2 + field.len();
+        if lower.as_bytes().get(after_field).is_some_and(|b| is_identifier_byte(*b)) {
+            continue;
+        }
+        if at > 0 && is_identifier_byte(lower.as_bytes()[at - 1]) {
+            continue;
+        }
+        let before = &lower[..at];
+        let open = before.rfind('(')?;
+        let qualifier = &before[open + 1..];
+        if !qualifier.trim().is_empty() && !qualifier.trim().ends_with('.') {
+            continue;
+        }
+        if !qualifier.trim().trim_end_matches('.').bytes().all(is_identifier_byte) {
+            continue;
+        }
+        return Some((open, close));
+    }
+    None
 }
 
 /// A cast to `regclass` or `regtype` of a computed operand — a parenthesised
@@ -5484,6 +5622,26 @@ mod tests {
         );
         assert!(super::has_zoned_timestamp_literal("a > '2024-01-01 09:00:00+05'"));
         assert!(!super::has_zoned_timestamp_literal("a > '2024-01-01 09:00:00'"));
+    }
+
+    #[test]
+    fn tsql_bracket_names_are_found_where_postgresql_has_no_bracket() {
+        use super::tsql_bracket_name as found;
+        assert_eq!(found("SELECT DISTINCT [f].[StringValue] FROM [dbo].[DenevCloud.ERP.FeatureValues] AS [f]"), Some("[StringValue]"));
+        assert_eq!(found("select * from [DenevCloud.ERP.Products]"), Some("[DenevCloud.ERP.Products]"));
+        assert_eq!(found("SELECT 1 FROM t JOIN\n  [x] ON true"), Some("[x]"));
+        for fine in [
+            "SELECT a[1], b[2:3] FROM t",
+            "SELECT ARRAY[1,2]",
+            "SELECT '{}'::int[] FROM t",
+            "SELECT 'FROM [x]' FROM t",
+            "SELECT \"FROM [x]\" FROM t",
+            "SELECT 1 -- FROM [x]\n",
+            "SELECT x FROM t WHERE v <-> '[1,2]' < 3",
+            "SELECT 1",
+        ] {
+            assert_eq!(found(fine), None, "{fine}");
+        }
     }
 
     #[test]

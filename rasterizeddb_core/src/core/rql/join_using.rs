@@ -357,7 +357,71 @@ fn rewrite_subqueries(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
     Ok(Some(out))
 }
 
-/// [`rewrite_statement`] for the statement's own FROM.
+/// `a JOIN b USING (c, …)` as `a JOIN b ON a.c = b.c AND …` where the
+/// columns of a side are not known here (a derived table, a CTE) but are not
+/// needed: one inner join, no bare `*`, and no merged column read without
+/// its qualifier anywhere in the statement, so which side a bare `c` would
+/// mean never arises. pgjdbc's type cache joins its schema search path so
+/// (`join (select s.r, … as nspname from generate_series(…) as s(r)) as r
+/// using (nspname)`), and it was "JOIN of '__cte_r_…' is missing its ON
+/// condition". `None` for anything else.
+fn qualified_using(sql: &str, from_start: usize, from_end: usize) -> Option<String> {
+    let from_text = &sql[from_start..from_end];
+    let join = find_keyword(from_text, "JOIN", 0)?;
+    if find_keyword(from_text, "JOIN", join + 4).is_some() {
+        return None;
+    }
+    let before = from_text[..join].trim_end();
+    // Only an inner join: a merged column's side matters for the others.
+    let last_word = before.rsplit(|c: char| c.is_whitespace() || c == ')').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(last_word.as_str(), "LEFT" | "RIGHT" | "FULL" | "OUTER" | "CROSS" | "NATURAL") {
+        return None;
+    }
+    let before = before.strip_suffix("INNER").or_else(|| before.strip_suffix("inner")).unwrap_or(before).trim_end();
+    let using_at = find_keyword(from_text, "USING", join)?;
+    let list = from_text[using_at + 5..].trim_start();
+    if !list.starts_with('(') {
+        return None;
+    }
+    let close = crate::core::sql_scan::matching_close(list, 0)?;
+    if !list[close + 1..].trim().is_empty() {
+        return None;
+    }
+    let columns: Vec<String> = list[1..close].split(',').map(unquote).collect();
+    if columns.iter().any(|c| c.is_empty()) {
+        return None;
+    }
+    // Each side's label: the alias after a derived table, or the table's.
+    let label = |side: &str| -> Option<String> {
+        let side = side.trim();
+        let words: Vec<&str> = side.rsplit(|c: char| c.is_whitespace() || c == ')').filter(|w| !w.is_empty()).collect();
+        let last = *words.first()?;
+        if !last.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'"' || b == b'.') {
+            return None;
+        }
+        Some(unquote(last.rsplit('.').next().unwrap_or(last)))
+    };
+    let left = label(before)?;
+    let right = label(&from_text[join + 4..using_at])?;
+    // Nothing reads a merged column bare, and no bare `*` would list both.
+    let outside = format!("{} {}", &sql[..from_start], &sql[from_end..]);
+    let sentinel: Vec<(String, String)> = columns.iter().map(|c| (c.clone(), "\u{1}".to_string())).collect();
+    if replace_bare(&outside, &sentinel).contains('\u{1}') {
+        return None;
+    }
+    let select_list = &sql[..from_start];
+    if select_list.split(',').any(|item| {
+        let t = item.trim();
+        t == "*" || t.ends_with(" *") || t.eq_ignore_ascii_case("SELECT *") || t.to_ascii_uppercase().ends_with("SELECT *")
+    }) {
+        return None;
+    }
+    let on: Vec<String> = columns.iter().map(|c| format!("{}.{} = {}.{}", quote(&left), quote(c), quote(&right), quote(c))).collect();
+    let new_from = format!("{} ON {}", from_text[..using_at].trim_end(), on.join(" AND "));
+    Some(format!("{} {} {}", &sql[..from_start], new_from, &sql[from_end..]))
+}
+
+/// [`rewrite_statement`] for the statement's own FROM./// [`rewrite_statement`] for the statement's own FROM.
 fn rewrite_top(
     sql: &str,
     columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
@@ -382,10 +446,15 @@ fn rewrite_top(
     {
         return None;
     }
-    let relations = split_from(from_text)?;
+    let Some(relations) = split_from(from_text) else {
+        return qualified_using(trimmed, from + 4, from + 4 + end).map(Ok);
+    };
     // The output columns so far: each name and what it reads.
     let first = &relations[0];
-    let mut columns: Vec<(String, String)> = columns_of(&first.table)?
+    let Some(first_columns) = columns_of(&first.table) else {
+        return qualified_using(trimmed, from + 4, from + 4 + end).map(Ok);
+    };
+    let mut columns: Vec<(String, String)> = first_columns
         .into_iter()
         .map(|c| (c.clone(), format!("{}.{}", quote(&first.label), quote(&c))))
         .collect();

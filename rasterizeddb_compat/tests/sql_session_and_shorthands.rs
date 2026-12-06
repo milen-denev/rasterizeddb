@@ -2102,7 +2102,10 @@ async fn keycloak_aurora_probe_and_wal_level() {
     assert_eq!(rows(&c, "SELECT to_regproc('pg_catalog.aurora_version') IS NOT NULL").await, ["f"]);
     assert_eq!(rows(&c, "SELECT to_regproc('pg_catalog.now')").await, ["now"]);
     assert_eq!(rows(&c, "SELECT to_regproc('pg_catalog.now') IS NOT NULL").await, ["t"]);
-    assert_eq!(rows(&c, "SHOW wal_level").await, ["replica"]);
+    // `logical` where the server streams changes (`logical_replication`,
+    // a default feature), `replica` otherwise: Keycloak takes either.
+    let level = rows(&c, "SHOW wal_level").await;
+    assert!(level == ["logical"] || level == ["replica"], "{level:?}");
 }
 
 /// `count(*)::int` over a derived table is an integer, as described and as

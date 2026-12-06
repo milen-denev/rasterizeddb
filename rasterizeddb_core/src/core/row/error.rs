@@ -135,6 +135,8 @@ pub enum EvalError {
     DistributedDeadlock,
     /// The server passed `--memory-limit` and ended this statement (53200).
     OutOfMemory,
+    /// This statement held more than its `statement_memory` budget (53200).
+    StatementMemory,
     /// A timestamp moved past PostgreSQL's range (before 4714 BC): 22008,
     /// not the integer overflow it was reported as.
     TimestampOutOfRange,
@@ -195,6 +197,7 @@ impl EvalError {
                 "deadlock detected: this transaction closed a cycle of lock waits across shards and was chosen to end"
             }
             EvalError::OutOfMemory => crate::core::memory_guard::CANCELLED,
+            EvalError::StatementMemory => crate::core::cancel::OVER_BUDGET,
             EvalError::TimestampOutOfRange => "timestamp out of range",
             EvalError::ExpressionFailed => "an expression in the WHERE clause could not be evaluated",
             EvalError::InexactNumeric => {
@@ -225,6 +228,7 @@ impl EvalError {
             EvalError::DistributedDeadlock => 15,
             EvalError::OutOfMemory => 16,
             EvalError::TimestampOutOfRange => 17,
+            EvalError::StatementMemory => 18,
         }
     }
 
@@ -247,6 +251,7 @@ impl EvalError {
             15 => Some(EvalError::DistributedDeadlock),
             16 => Some(EvalError::OutOfMemory),
             17 => Some(EvalError::TimestampOutOfRange),
+            18 => Some(EvalError::StatementMemory),
             _ => None,
         }
     }

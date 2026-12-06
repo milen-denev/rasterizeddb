@@ -65,6 +65,7 @@ pub(crate) struct Settings {
     pub logical_slot_memory: usize,
     pub write_min_free: Option<u64>,
     pub memory_limit: Option<String>,
+    pub statement_memory: Option<u64>,
 }
 
 /// `--replication-slot-memory-mb`'s default, in bytes.
@@ -100,6 +101,7 @@ impl Default for Settings {
             logical_slot_memory: DEFAULT_SLOT_MEMORY,
             write_min_free: None,
             memory_limit: None,
+            statement_memory: None,
         }
     }
 }
@@ -319,6 +321,9 @@ impl Settings {
                     refused("memory_limit", spec, Origin::Builder)?;
                 }
             }
+        }
+        if let Some(bytes) = self.statement_memory {
+            rasterizeddb_core::core::cancel::set_default_memory_budget(bytes);
         }
         if self.raise_descriptor_limit {
             let (before, now, budget) = rasterizeddb_core::core::partition::budget::raise_descriptor_limit();

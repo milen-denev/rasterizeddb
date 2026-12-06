@@ -2249,6 +2249,9 @@ impl Database {
         // The plain tables went into the map before the database existed.
         database.rebuild_fk_reverse();
         database.finish_block_ddl_recovery(block_ddl_drops).await;
+        // Durable replication slots, open again at their confirmed positions.
+        #[cfg(feature = "logical_replication")]
+        crate::core::cdc::recover(&database);
         Ok(database)
     }
 
@@ -2507,7 +2510,7 @@ impl Database {
                 .into_iter()
                 .map(|id| (id, self.transactions.outcome(id) != crate::core::mvcc::TxOutcome::Aborted))
                 .collect();
-            crate::core::cdc::prepare_for(self, tx, &members)
+            crate::core::cdc::prepare_for(self, tx, &members)?
         } else {
             None
         };

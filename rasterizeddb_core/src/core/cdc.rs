@@ -12,21 +12,32 @@
 //! and nothing else. With a slot, in-place writes are off for its database
 //! (as under Raft), so every update passes the capture site.
 //!
-//! Version 1 keeps slots and their backlog in memory:
+//! Two kinds of slot:
 //!
-//! - a slot does not survive a restart; its consumer creates it again and
-//!   takes a fresh copy of the tables;
-//! - a slot whose consumer falls further behind than the memory budget
-//!   ([`set_slot_budget`]) is invalidated ("lost") rather than allowed to
-//!   hold the server's memory, as PostgreSQL does with
-//!   `max_slot_wal_keep_size`.
+//! - **durable** (the default, as in PostgreSQL): kept in the database's
+//!   directory with its confirmed position, and its database's committed
+//!   transactions spooled to disk before their commits are visible
+//!   (`cdc_spool`). It survives a restart and a crash, at its confirmed
+//!   position; a consumer that falls further behind than the memory budget
+//!   ([`set_slot_budget`]) reads from the spool rather than losing the
+//!   slot. Its cost: a write and a (shared) fsync per streamed commit.
+//! - **temporary** (`CREATE_REPLICATION_SLOT … TEMPORARY`, or the third
+//!   argument of `pg_create_logical_replication_slot`, and every slot of a
+//!   database in memory): memory only, as in version 1. It is gone at a
+//!   restart, and invalidated ("lost") when its consumer falls further
+//!   behind than the budget, as PostgreSQL does with
+//!   `max_slot_wal_keep_size`. No spool, no fsync.
 //!
 //! `TRUNCATE` and schema changes are not streamed; a table's `Relation`
 //! message is sent again when its columns change.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+
+use crate::core::cdc_spool::{self, Cursor, Spool, StoredSlot};
 
 use dashmap::DashMap;
 
@@ -61,6 +72,15 @@ static BUFFER: LazyLock<DashMap<(u64, TxId), Vec<(u64, Raw)>>> = LazyLock::new(D
 static SLOTS: LazyLock<DashMap<String, Arc<Slot>>> = LazyLock::new(DashMap::new);
 /// What a slot may hold before it is invalidated, in bytes.
 static SLOT_BUDGET: AtomicUsize = AtomicUsize::new(256 << 20);
+/// The spool of each database with a durable slot.
+static SPOOLS: LazyLock<DashMap<u64, Arc<Spool>>> = LazyLock::new(DashMap::new);
+/// Per database, the highest position handed to its slots: every position
+/// at or below it is decided (handed over, or given up).
+static RELEASED: LazyLock<DashMap<u64, u64>> = LazyLock::new(DashMap::new);
+
+fn released(database: u64) -> u64 {
+    RELEASED.get(&database).map_or(0, |r| *r)
+}
 
 /// Whether any slot exists: what the capture sites ask first.
 #[inline]
@@ -188,6 +208,22 @@ pub struct Transaction {
     bytes: usize,
 }
 
+impl Transaction {
+    /// A transaction read back from the spool.
+    pub(crate) fn rebuilt(lsn: u64, xid: u32, commit_micros: i64, changes: Vec<Change>) -> Transaction {
+        let bytes = 64 + changes.iter().map(change_bytes).sum::<usize>();
+        Transaction { lsn, xid, commit_micros, changes, bytes }
+    }
+}
+
+fn change_bytes(change: &Change) -> usize {
+    match change {
+        Change::Insert { new, .. } => tuple_bytes(new),
+        Change::Delete { old, .. } => tuple_bytes(old),
+        Change::Update { old, new, .. } => tuple_bytes(old) + tuple_bytes(new),
+    }
+}
+
 fn tuple_bytes(t: &Tuple) -> usize {
     t.iter().map(|c| 8 + c.as_ref().map_or(0, |s| s.len())).sum::<usize>() + 24
 }
@@ -198,11 +234,16 @@ pub fn describe(schema: &TableSchema) -> RelationDesc {
     let columns: Vec<Column> = crate::core::rql::nullable::visible_fields(&schema.fields)
         .iter()
         .map(|f| {
+            // As the catalogue describes the column, so a consumer that
+            // reads `pg_attribute` during its snapshot and the relation
+            // message while streaming sees one type: a `numeric(10,2)`
+            // keeps its scale, a `varchar(20)` its length.
+            let (oid, modifier) = crate::core::rql::catalog_model::column_type_and_modifier(f, schema);
             let ty = f.literal_type();
             Column {
                 name: f.name.clone(),
-                type_oid: ty.pg_oid(),
-                typmod: ty.pg_typmod(),
+                type_oid: u32::try_from(oid).unwrap_or_else(|_| ty.pg_oid()),
+                typmod: if modifier >= 0 { modifier as i32 } else { ty.pg_typmod() },
                 key: key.iter().any(|k| k.eq_ignore_ascii_case(&f.name)),
             }
         })
@@ -249,8 +290,13 @@ pub struct Slot {
     /// Wakes the consumer when a transaction arrives.
     pub wake: tokio::sync::Notify,
     /// The database's transaction manager, whose in-place gate the slot
-    /// holds shut while it lives. `None` in a unit test.
+    /// holds shut while it lives, and whose log says which spooled
+    /// transactions committed. `None` in a unit test.
     transactions: Option<Arc<crate::core::mvcc::TransactionManager>>,
+    /// A durable slot's spool directory; `None`: temporary.
+    pub durable: Option<PathBuf>,
+    /// This slot's memory budget in bytes; 0: the server's.
+    budget: AtomicUsize,
 }
 
 impl Slot {
@@ -274,6 +320,13 @@ struct SlotQueue {
     /// Everything before this position is confirmed by the consumer.
     confirmed: u64,
     lost: bool,
+    /// A durable slot reading from the spool: nothing is kept in memory
+    /// until a read reaches the stream's head.
+    spilled: bool,
+    /// What memory holds starts here: earlier positions are read from the
+    /// spool.
+    memory_from: u64,
+    cursor: Option<Cursor>,
 }
 
 /// A slot as `pg_replication_slots` shows it.
@@ -285,30 +338,89 @@ pub struct SlotInfo {
     pub confirmed: u64,
     pub backlog_bytes: usize,
     pub lost: bool,
+    pub temporary: bool,
+    /// Reading from the spool rather than from memory.
+    pub spilled: bool,
 }
 
 impl Slot {
     /// The transactions at or after `from` (and after what is confirmed),
-    /// oldest first, at most `limit`. `Err` when the slot was invalidated.
+    /// oldest first, at most `limit`. `Err` when the slot was invalidated,
+    /// or its spool could not be read.
     pub fn pending(&self, from: u64, limit: usize) -> Result<Vec<Arc<Transaction>>, String> {
-        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.lost {
             return Err(lost_message(&self.name));
         }
-        let from = from.max(q.confirmed);
-        Ok(q.transactions.iter().filter(|t| t.lsn >= from).take(limit).cloned().collect())
+        let from = from.max(q.confirmed).max(self.created_at);
+        if self.durable.is_none() {
+            return Ok(q.transactions.iter().filter(|t| t.lsn >= from).take(limit).cloned().collect());
+        }
+        if q.spilled {
+            // The horizon is read under the queue's lock: a transaction
+            // past it is pushed after this read lets go, and one at or
+            // below it that is pushed later is in the spool already.
+            let horizon = released(self.database);
+            let q = &mut *q;
+            let (got, end) = self.read_spool(from, horizon, limit, &mut q.cursor)?;
+            if end {
+                q.spilled = false;
+                q.memory_from = horizon + 1;
+                q.transactions.clear();
+                q.bytes = 0;
+            }
+            return Ok(got);
+        }
+        let mut out = Vec::new();
+        if from < q.memory_from {
+            // Read from the spool before memory took over (a peek, or a
+            // consumer starting again from what it confirmed).
+            let upto = q.memory_from - 1;
+            let q = &mut *q;
+            out = self.read_spool(from, upto, limit, &mut q.cursor)?.0;
+        }
+        let rest = limit.saturating_sub(out.len());
+        out.extend(q.transactions.iter().filter(|t| t.lsn >= from).take(rest).cloned());
+        Ok(out)
+    }
+
+    fn read_spool(&self, from: u64, upto: u64, limit: usize, cursor: &mut Option<Cursor>) -> Result<(Vec<Arc<Transaction>>, bool), String> {
+        let Some(spool) = SPOOLS.get(&self.database).map(|s| s.value().clone()) else {
+            return Err(format!("replication slot \"{}\": its change stream spool is not open", self.name));
+        };
+        let transactions = self.transactions.clone();
+        let keep = move |root: u64| {
+            transactions
+                .as_ref()
+                .is_none_or(|t| t.outcome(root) == crate::core::mvcc::TxOutcome::Committed)
+        };
+        spool
+            .read(from, upto, limit, cursor, keep)
+            .map(|(got, end)| (got.into_iter().map(Arc::new).collect(), end))
+            .map_err(|e| format!("replication slot \"{}\": its change stream spool could not be read: {e}", self.name))
     }
 
     /// The consumer has everything before `position`.
     pub fn confirm(&self, position: u64) {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if position <= q.confirmed {
-            return;
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if position <= q.confirmed {
+                return;
+            }
+            q.confirmed = position;
+            while q.transactions.front().is_some_and(|t| t.lsn < position) {
+                let t = q.transactions.pop_front().expect("a front was seen");
+                q.bytes = q.bytes.saturating_sub(t.bytes);
+            }
         }
-        q.confirmed = position;
-        while q.transactions.front().is_some_and(|t| t.lsn < position) {
-            let t = q.transactions.pop_front().expect("a front was seen");
-            q.bytes = q.bytes.saturating_sub(t.bytes);
+        if self.durable.is_some() {
+            // Kept, and the spool trimmed to what every durable slot of the
+            // database still needs. A position lost to a crash before this
+            // only sends its transactions again.
+            if let Err(e) = persist_slots(self.database, false) {
+                log::warn!("replication slot \"{}\": its confirmed position could not be kept: {e}", self.name);
+            }
+            prune(self.database);
         }
     }
 
@@ -318,19 +430,32 @@ impl Slot {
 
     fn push(&self, t: &Arc<Transaction>) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.lost {
+        if q.lost || q.spilled || t.lsn < q.memory_from {
+            drop(q);
+            self.wake.notify_waiters();
+            self.wake.notify_one();
             return;
         }
         q.bytes += t.bytes;
         q.transactions.push_back(t.clone());
-        if q.bytes > SLOT_BUDGET.load(Ordering::Relaxed) {
-            q.lost = true;
+        if q.bytes > self.memory_budget() {
             q.transactions = VecDeque::new();
             q.bytes = 0;
-            log::warn!(
-                "replication slot \"{}\" fell further behind than the slot memory budget and was invalidated",
-                self.name
-            );
+            if self.durable.is_some() {
+                // Read from the spool until the consumer catches up.
+                q.spilled = true;
+                q.cursor = None;
+                log::info!(
+                    "replication slot \"{}\" fell further behind than the slot memory budget: it reads from the spool until its consumer catches up",
+                    self.name
+                );
+            } else {
+                q.lost = true;
+                log::warn!(
+                    "replication slot \"{}\" fell further behind than the slot memory budget and was invalidated",
+                    self.name
+                );
+            }
         }
         drop(q);
         self.wake.notify_waiters();
@@ -347,7 +472,52 @@ impl Slot {
             confirmed: q.confirmed,
             backlog_bytes: q.bytes,
             lost: q.lost,
+            temporary: self.durable.is_none(),
+            spilled: q.spilled,
         }
+    }
+
+    fn memory_budget(&self) -> usize {
+        match self.budget.load(Ordering::Relaxed) {
+            0 => SLOT_BUDGET.load(Ordering::Relaxed),
+            own => own,
+        }
+    }
+
+    /// Sets this slot's own memory budget (tests: a spill without a
+    /// quarter-gigabyte backlog).
+    pub fn set_memory_budget(&self, bytes: usize) {
+        self.budget.store(bytes, Ordering::Relaxed);
+    }
+
+    fn stored(&self) -> StoredSlot {
+        StoredSlot { name: self.name.clone(), plugin: self.plugin.clone(), created_at: self.created_at, confirmed: self.confirmed() }
+    }
+}
+
+/// Rewrites database `database`'s `slots` file from its durable slots.
+fn persist_slots(database: u64, durable_name: bool) -> io::Result<()> {
+    let Some(spool) = SPOOLS.get(&database).map(|s| s.value().clone()) else { return Ok(()) };
+    let mut stored: Vec<StoredSlot> = SLOTS
+        .iter()
+        .filter(|s| s.database == database && s.durable.as_deref() == Some(spool.dir.as_path()))
+        .map(|s| s.stored())
+        .collect();
+    stored.sort_by(|a, b| a.name.cmp(&b.name));
+    // One writer at a time: two confirms racing must not leave the older
+    // file in place.
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let owner = spool.dir.parent().unwrap_or(&spool.dir);
+    cdc_spool::write_slots(&spool.dir, owner, &stored, durable_name)
+}
+
+/// Deletes the spool segments every durable slot of `database` confirmed.
+fn prune(database: u64) {
+    let Some(spool) = SPOOLS.get(&database).map(|s| s.value().clone()) else { return };
+    let least = SLOTS.iter().filter(|s| s.database == database && s.durable.is_some()).map(|s| s.confirmed()).min();
+    if let Some(least) = least {
+        spool.prune_below(least);
     }
 }
 
@@ -364,12 +534,16 @@ pub fn position() -> u64 {
 }
 
 /// Creates a slot at the current position.
+///
+/// `durable`: the database's spool directory (`<database>/rdb_cdc`), for a
+/// slot that survives a restart; `None` for a temporary one.
 pub fn create_slot(
     name: &str,
     plugin: &str,
     database: u64,
     database_name: &str,
     transactions: Option<Arc<crate::core::mvcc::TransactionManager>>,
+    durable: Option<PathBuf>,
 ) -> Result<Arc<Slot>, String> {
     let valid = !name.is_empty() && name.len() <= 63 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
     if !valid {
@@ -379,6 +553,15 @@ pub fn create_slot(
     }
     if !plugin.eq_ignore_ascii_case("pgoutput") && !plugin.eq_ignore_ascii_case("test_decoding") {
         return Err(format!("could not access output plugin \"{plugin}\": pgoutput and test_decoding are the ones built in"));
+    }
+    if SLOTS.contains_key(name) {
+        return Err(format!("replication slot \"{name}\" already exists"));
+    }
+    // A durable slot's spool is open before its position is read: a commit
+    // that takes a place after that position finds the spool (`prepare`
+    // looks for it under the order's lock).
+    if let Some(dir) = &durable {
+        spool_for(database, dir).map_err(|e| format!("replication slot \"{name}\" could not be made durable in {}: {e}", dir.display()))?;
     }
     // Under the order's lock: no commit is handed out between reading the
     // position and the slot being there to take it.
@@ -390,20 +573,62 @@ pub fn create_slot(
         database_name: database_name.to_string(),
         plugin: plugin.to_ascii_lowercase(),
         created_at: at,
-        queue: Mutex::new(SlotQueue { confirmed: at, ..SlotQueue::default() }),
+        queue: Mutex::new(SlotQueue { confirmed: at, memory_from: at, ..SlotQueue::default() }),
         streaming: AtomicBool::new(false),
         wake: tokio::sync::Notify::new(),
         transactions,
+        durable: durable.clone(),
+        budget: AtomicUsize::new(0),
     });
     match SLOTS.entry(name.to_string()) {
-        dashmap::mapref::entry::Entry::Occupied(_) => return Err(format!("replication slot \"{name}\" already exists")),
+        dashmap::mapref::entry::Entry::Occupied(_) => {
+            drop(o);
+            if durable.is_some() {
+                retire_spool_if_unused(database);
+            }
+            return Err(format!("replication slot \"{name}\" already exists"));
+        }
         dashmap::mapref::entry::Entry::Vacant(v) => {
             v.insert(slot.clone());
         }
     }
     slot.count(true);
     drop(o);
+    if durable.is_some()
+        && let Err(e) = persist_slots(database, true)
+    {
+        if let Some((_, removed)) = SLOTS.remove(name) {
+            removed.count(false);
+        }
+        retire_spool_if_unused(database);
+        return Err(format!("replication slot \"{name}\" could not be kept: {e}"));
+    }
     Ok(slot)
+}
+
+/// The spool of `database` in `dir`, opened if it is not.
+fn spool_for(database: u64, dir: &Path) -> io::Result<Arc<Spool>> {
+    if let Some(s) = SPOOLS.get(&database) {
+        return Ok(s.value().clone());
+    }
+    let opened = Arc::new(Spool::open(dir)?);
+    Ok(SPOOLS.entry(database).or_insert(opened).value().clone())
+}
+
+/// After the last durable slot of `database` went: its spool is closed
+/// and its directory deleted.
+fn retire_spool_if_unused(database: u64) {
+    if SLOTS.iter().any(|s| s.database == database && s.durable.is_some()) {
+        return;
+    }
+    if let Some((_, spool)) = SPOOLS.remove(&database) {
+        spool.retire();
+        if let Err(e) = std::fs::remove_dir_all(&spool.dir)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            log::warn!("change stream: could not delete {}: {e}", spool.dir.display());
+        }
+    }
 }
 
 pub fn slot(name: &str) -> Option<Arc<Slot>> {
@@ -419,6 +644,17 @@ pub fn drop_slot(name: &str) -> Result<(), String> {
     }
     if let Some((_, removed)) = SLOTS.remove(name) {
         removed.count(false);
+        if removed.durable.is_some() {
+            if let Err(e) = persist_slots(removed.database, true) {
+                // Back, so that what is on disk and what is live agree.
+                if SLOTS.insert(name.to_string(), removed.clone()).is_none() {
+                    removed.count(true);
+                }
+                return Err(format!("replication slot \"{name}\" could not be dropped: {e}"));
+            }
+            retire_spool_if_unused(removed.database);
+            prune(removed.database);
+        }
     }
     if !active() {
         BUFFER.clear();
@@ -433,6 +669,108 @@ pub fn drop_database(database: u64) {
         if let Some((_, removed)) = SLOTS.remove(&name) {
             removed.count(false);
         }
+    }
+    // The directory goes with the database.
+    if let Some((_, spool)) = SPOOLS.remove(&database) {
+        spool.retire();
+    }
+    RELEASED.remove(&database);
+}
+
+/// The durable slots kept in a database's directory, live again: at the
+/// end of its opening, before any statement. Each starts reading from the
+/// spool at its confirmed position, past which the commit order resumes.
+pub fn recover(database: &crate::core::database::Database) {
+    let Some(location) = database.location.as_deref() else { return };
+    let dir = Path::new(location).join("rdb_cdc");
+    let stored = match cdc_spool::read_slots(&dir) {
+        // Written for another directory that is still there: a branch or a
+        // copy of a database whose consumers' places stayed with it. (One
+        // that is gone was moved here: its slots move with it.)
+        Ok(Some(kept))
+            if kept
+                .owner
+                .as_deref()
+                .is_some_and(|o| o.exists() && !crate::core::partition::files::same_on_disk(o, Path::new(location))) =>
+        {
+            log::info!(
+                "change stream: {} is a copy of {}: its replication slots stay with the original and are removed here",
+                database.name,
+                kept.owner.as_deref().map(|o| o.display().to_string()).unwrap_or_default()
+            );
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                log::warn!("change stream: could not delete {}: {e}", dir.display());
+            }
+            return;
+        }
+        Ok(Some(kept)) => kept.slots,
+        Ok(None) => {
+            // A spool without slots: a drop cut short. Nothing reads it.
+            if dir.exists()
+                && let Err(e) = std::fs::remove_dir_all(&dir)
+            {
+                log::warn!("change stream: could not delete {}: {e}", dir.display());
+            }
+            return;
+        }
+        Err(e) => {
+            log::error!("change stream: the replication slots of {} could not be read, and are not open: {e}", database.name);
+            return;
+        }
+    };
+    // This directory's earlier opening in this process (a reopened
+    // database) gives way.
+    let stale: Vec<u64> = SPOOLS.iter().filter(|s| s.dir == dir && *s.key() != database.id).map(|s| *s.key()).collect();
+    for old in stale {
+        SPOOLS.remove(&old);
+    }
+    let spool = match Spool::open(&dir) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            log::error!("change stream: the spool of {} could not be opened, and its replication slots are not: {e}", database.name);
+            return;
+        }
+    };
+    let top = spool.max_lsn().unwrap_or(0).max(stored.iter().map(|s| s.confirmed.max(s.created_at)).max().unwrap_or(0));
+    SPOOLS.insert(database.id, spool);
+    RELEASED.entry(database.id).and_modify(|r| *r = (*r).max(top)).or_insert(top);
+    {
+        let mut o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        if o.base + o.next <= top {
+            o.base = top + 1 - o.next + 1;
+        }
+    }
+    for kept in stored {
+        if let Some(existing) = slot(&kept.name) {
+            if existing.durable.as_deref() == Some(dir.as_path()) {
+                if let Some((_, removed)) = SLOTS.remove(&kept.name) {
+                    removed.count(false);
+                }
+            } else {
+                log::error!(
+                    "change stream: replication slot \"{}\" of {} is not open: another database of this server has a slot of that name",
+                    kept.name,
+                    database.name
+                );
+                continue;
+            }
+        }
+        let slot = Arc::new(Slot {
+            name: kept.name.clone(),
+            database: database.id,
+            database_name: database.name.clone(),
+            plugin: kept.plugin.clone(),
+            created_at: kept.created_at,
+            queue: Mutex::new(SlotQueue { confirmed: kept.confirmed, spilled: true, ..SlotQueue::default() }),
+            streaming: AtomicBool::new(false),
+            wake: tokio::sync::Notify::new(),
+            transactions: Some(database.transactions.clone()),
+            durable: Some(dir.clone()),
+            budget: AtomicUsize::new(0),
+        });
+        SLOTS.insert(kept.name.clone(), slot.clone());
+        slot.count(true);
+        log::info!("change stream: replication slot \"{}\" of {} is open again at {}", kept.name, database.name, lsn_text(kept.confirmed));
     }
 }
 
@@ -449,8 +787,8 @@ struct Order {
     /// the microseconds of the clock at the first use.
     base: u64,
     next: u64,
-    /// Prepared, not yet committed.
-    pending: BTreeSet<u64>,
+    /// Prepared, not yet committed: place → database.
+    pending: BTreeMap<u64, u64>,
     /// Committed, held back by an earlier one still pending.
     ready: BTreeMap<u64, (u64, Arc<Transaction>)>,
 }
@@ -460,18 +798,31 @@ static ORDER: LazyLock<Mutex<Order>> = LazyLock::new(|| {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or(1 << 40);
-    Mutex::new(Order { base, next: 1, pending: BTreeSet::new(), ready: BTreeMap::new() })
+    Mutex::new(Order { base, next: 1, pending: BTreeMap::new(), ready: BTreeMap::new() })
 });
 
 impl Order {
-    /// Hands every committed transaction no pending one precedes to its
-    /// database's slots.
+    /// Hands every committed transaction no pending one of its own
+    /// database precedes to that database's slots. Order matters within a
+    /// database only: a slow commit (a durable slot's spool fsync) in one
+    /// does not hold back another's stream.
     fn flush(&mut self) {
-        while let Some((&seq, _)) = self.ready.first_key_value() {
-            if self.pending.first().is_some_and(|&p| p < seq) {
-                break;
-            }
-            let (database, t) = self.ready.remove(&seq).expect("the first key was seen");
+        if self.ready.is_empty() {
+            return;
+        }
+        let mut first_pending: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+        for (&seq, &database) in &self.pending {
+            first_pending.entry(database).or_insert(seq);
+        }
+        let go: Vec<u64> = self
+            .ready
+            .iter()
+            .filter(|(seq, (database, _))| first_pending.get(database).is_none_or(|p| p > *seq))
+            .map(|(seq, _)| *seq)
+            .collect();
+        for seq in go {
+            let (database, t) = self.ready.remove(&seq).expect("listed above");
+            RELEASED.entry(database).and_modify(|r| *r = (*r).max(t.lsn)).or_insert(t.lsn);
             for slot in SLOTS.iter().filter(|s| s.database == database && s.created_at <= t.lsn) {
                 slot.push(&t);
             }
@@ -491,15 +842,19 @@ pub struct Prepared {
 /// commit order for them. `members` pairs each id with whether its writes
 /// survive; every member's buffer is emptied either way. `schema_of` names
 /// a table's schema as it is now. `None` when there is nothing to stream.
+///
+/// Where the database has a durable slot the transaction is spooled and
+/// made durable here, before its commit is visible; `Err`: it could not
+/// be, and the commit must not happen.
 pub fn prepare(
     database: u64,
     root: TxId,
     members: &[(TxId, bool)],
     schema_of: impl Fn(&str) -> Option<Arc<RelationDesc>>,
     decode_with: impl Fn(&str, &Image) -> Option<Tuple>,
-) -> Option<Prepared> {
+) -> io::Result<Option<Prepared>> {
     if BUFFER.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut all: Vec<(u64, Raw)> = Vec::new();
     for &(tx, survived) in members {
@@ -510,7 +865,7 @@ pub fn prepare(
         }
     }
     if all.is_empty() || !has_slot(database) {
-        return None;
+        return Ok(None);
     }
     all.sort_by_key(|(seq, _)| *seq);
     let mut rels: Vec<(String, Arc<RelationDesc>)> = Vec::new();
@@ -535,35 +890,49 @@ pub fn prepare(
             },
         };
         let Some(change) = change else { continue };
-        bytes += match &change {
-            Change::Insert { new, .. } => tuple_bytes(new),
-            Change::Delete { old, .. } => tuple_bytes(old),
-            Change::Update { old, new, .. } => tuple_bytes(old) + tuple_bytes(new),
-        };
+        bytes += change_bytes(&change);
         changes.push(change);
     }
     if changes.is_empty() {
-        return None;
+        return Ok(None);
     }
     let commit_micros = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as i64)
         .unwrap_or(0);
-    let mut o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-    let seq = o.next;
-    o.next += 1;
-    o.pending.insert(seq);
-    let lsn = o.base + seq;
-    drop(o);
-    Some(Prepared {
-        seq,
-        database,
-        transaction: Some(Transaction { lsn, xid: root as u32, commit_micros, changes, bytes }),
-    })
+    let place = || {
+        let mut o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = o.next;
+        o.next += 1;
+        o.pending.insert(seq, database);
+        (seq, o.base + seq)
+    };
+    let xid = root as u32;
+    // Looked for under the order's lock (see `create_slot`).
+    let spool = {
+        let _o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        SPOOLS.get(&database).map(|s| s.value().clone())
+    };
+    let Some(spool) = spool else {
+        let (seq, lsn) = place();
+        return Ok(Some(Prepared { seq, database, transaction: Some(Transaction { lsn, xid, commit_micros, changes, bytes }) }));
+    };
+    // The place is taken under the spool's append lock: records are in
+    // position order in their files. A failed append drops what `place`
+    // made, which gives the place up.
+    let encoded = cdc_spool::encode_changes(xid, commit_micros, &changes);
+    let (prepared, mark) = spool.append(|| {
+        let (seq, lsn) = place();
+        let prepared = Prepared { seq, database, transaction: Some(Transaction { lsn, xid, commit_micros, changes, bytes }) };
+        (prepared, lsn, root, encoded)
+    })?;
+    // Dropped on failure, as above.
+    spool.sync(mark)?;
+    Ok(Some(prepared))
 }
 
 /// [`prepare`] against a database's live schemas.
-pub fn prepare_for(database: &crate::core::database::Database, root: TxId, members: &[(TxId, bool)]) -> Option<Prepared> {
+pub fn prepare_for(database: &crate::core::database::Database, root: TxId, members: &[(TxId, bool)]) -> io::Result<Option<Prepared>> {
     prepare(
         database.id,
         root,
@@ -732,7 +1101,10 @@ fn text_tuple(out: &mut String, rel: &RelationDesc, t: &Tuple, only_keys: bool) 
         out.push(' ');
         out.push_str(&c.name);
         out.push('[');
-        out.push_str(type_name(c.type_oid));
+        match crate::core::rql::catalog_model::format_type(i64::from(c.type_oid), Some(i64::from(c.typmod))) {
+            Some(name) => out.push_str(&name),
+            None => out.push_str(type_name(c.type_oid)),
+        }
         out.push_str("]:");
         match t.get(i).and_then(|v| v.as_ref()) {
             None => out.push_str("null"),
@@ -853,14 +1225,14 @@ mod tests {
         // Two transactions of a database with a slot; the second prepared
         // commits first and must not overtake the first.
         let db = 0xC0DE_0001u64;
-        let slot = create_slot("order_test_slot", "test_decoding", db, "d", None).unwrap();
+        let slot = create_slot("order_test_slot", "test_decoding", db, "d", None, None).unwrap();
         let r = rel(true);
         let describe = |_: &str| Some(r.clone());
         let decode = |_: &str, image: &Image| Some(vec![Some(String::from_utf8(image[0].2.clone()).unwrap()), None]);
         record(db, 11, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"1".to_vec())] });
         record(db, 12, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"2".to_vec())] });
-        let first = prepare(db, 11, &[(11, true)], describe, decode).unwrap();
-        let second = prepare(db, 12, &[(12, true)], describe, decode).unwrap();
+        let first = prepare(db, 11, &[(11, true)], describe, decode).unwrap().unwrap();
+        let second = prepare(db, 12, &[(12, true)], describe, decode).unwrap().unwrap();
         second.release();
         assert!(slot.pending(0, 10).unwrap().is_empty());
         first.release();
@@ -873,12 +1245,31 @@ mod tests {
         // A rolled-back member's rows are dropped, and an abandoned place
         // does not hold the stream.
         record(db, 13, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"3".to_vec())] });
-        assert!(prepare(db, 13, &[(13, false)], describe, decode).is_none());
+        assert!(prepare(db, 13, &[(13, false)], describe, decode).unwrap().is_none());
         record(db, 14, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"4".to_vec())] });
         drop(prepare(db, 14, &[(14, true)], describe, decode));
         record(db, 15, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"5".to_vec())] });
-        prepare(db, 15, &[(15, true)], describe, decode).unwrap().release();
+        prepare(db, 15, &[(15, true)], describe, decode).unwrap().unwrap().release();
         assert_eq!(slot.pending(0, 10).unwrap().len(), 2);
         drop_slot("order_test_slot").unwrap();
+    }
+
+    #[test]
+    fn another_databases_pending_commit_does_not_hold_the_stream() {
+        let (a, b) = (0xC0DE_0002u64, 0xC0DE_0003u64);
+        let slot = create_slot("order_test_other_db", "test_decoding", a, "a", None, None).unwrap();
+        let _b_slot = create_slot("order_test_other_db_b", "test_decoding", b, "b", None, None).unwrap();
+        let r = rel(true);
+        let describe = |_: &str| Some(r.clone());
+        let decode = |_: &str, image: &Image| Some(vec![Some(String::from_utf8(image[0].2.clone()).unwrap()), None]);
+        record(b, 21, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"b".to_vec())] });
+        record(a, 22, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"a".to_vec())] });
+        // Database b's commit takes its place first and is slow.
+        let slow = prepare(b, 21, &[(21, true)], describe, decode).unwrap().unwrap();
+        prepare(a, 22, &[(22, true)], describe, decode).unwrap().unwrap().release();
+        assert_eq!(slot.pending(0, 10).unwrap().len(), 1, "a's commit is streamed without waiting for b's");
+        slow.release();
+        drop_slot("order_test_other_db").unwrap();
+        drop_slot("order_test_other_db_b").unwrap();
     }
 }

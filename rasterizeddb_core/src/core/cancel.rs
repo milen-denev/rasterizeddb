@@ -26,7 +26,7 @@
 //! *before* it sets the stop flag, and the ordering is the point.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::time::Instant;
 
 use crate::core::row::error::EvalError;
@@ -46,6 +46,9 @@ pub enum CancelReason {
     /// The server passed `--memory-limit` and chose this statement to end
     /// (`core::memory_guard`).
     OutOfMemory,
+    /// The statement's charged memory passed its `statement_memory` budget
+    /// ([`StatementCancel::charge`]).
+    MemoryBudget,
 }
 
 impl CancelReason {
@@ -57,6 +60,7 @@ impl CancelReason {
             CancelReason::UserRequest => EvalError::UserCanceled,
             CancelReason::Deadlock => EvalError::DistributedDeadlock,
             CancelReason::OutOfMemory => EvalError::OutOfMemory,
+            CancelReason::MemoryBudget => EvalError::StatementMemory,
         }
     }
 }
@@ -98,8 +102,35 @@ pub struct StatementCancel {
     /// scoped to exactly the statement, and a scope of its own would wrap
     /// (and copy) the statement's future once more.
     notices: Option<parking_lot::Mutex<Vec<crate::core::notice::Notice>>>,
-    /// When the statement began: the memory guard ends the oldest first.
+    /// When the statement began: the memory guard ends the oldest first
+    /// among statements that charged nothing.
     started: Instant,
+    /// Bytes this statement has charged ([`Self::charge`]): what its scans
+    /// accumulated, its groups, its materialized results. An estimate taken
+    /// at coarse points (per scan batch, per thousand groups), never per
+    /// allocation, so it costs an atomic add per batch.
+    charged: AtomicU64,
+    /// Past this many charged bytes the statement ends with 53200; 0 is no
+    /// budget (`statement_memory`, `--statement-memory`).
+    budget: u64,
+}
+
+/// What a statement over its `statement_memory` budget fails with.
+pub const OVER_BUDGET: &str = "out of memory: this statement held more than its statement_memory budget \
+                               (SET statement_memory, --statement-memory); narrow it, or raise the budget";
+
+/// The server's `--statement-memory`, in bytes; 0 is none. Every statement
+/// starts with it; a session's `SET statement_memory` replaces it.
+static DEFAULT_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the budget every statement starts with (`--statement-memory`).
+pub fn set_default_memory_budget(bytes: u64) {
+    DEFAULT_BUDGET.store(bytes, Ordering::Relaxed);
+}
+
+/// The budget every statement starts with; 0 is none.
+pub fn default_memory_budget() -> u64 {
+    DEFAULT_BUDGET.load(Ordering::Relaxed)
 }
 
 /// Wire bytes a statement's reply ends with, kept back until the statement's
@@ -138,6 +169,39 @@ impl StatementCancel {
             held_reply: None,
             notices: None,
             started: Instant::now(),
+            charged: AtomicU64::new(0),
+            budget: DEFAULT_BUDGET.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Bounds the memory this statement may charge (bytes; 0 is no bound),
+    /// in place of the server's `--statement-memory`.
+    pub fn with_memory_budget(mut self, bytes: u64) -> Self {
+        self.budget = bytes;
+        self
+    }
+
+    /// This statement's budget in bytes; 0 is none.
+    pub fn memory_budget(&self) -> u64 {
+        self.budget
+    }
+
+    /// Bytes this statement has charged so far.
+    pub fn charged(&self) -> u64 {
+        self.charged.load(Ordering::Relaxed)
+    }
+
+    /// Adds `bytes` to what this statement holds. Past its budget it is
+    /// flagged ([`CancelReason::MemoryBudget`]): the scan stops at its next
+    /// batch check and the statement fails with 53200, never with a short
+    /// answer.
+    pub fn charge(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let now = self.charged.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
+        if self.budget > 0 && now > self.budget {
+            self.flag(CancelReason::MemoryBudget);
         }
     }
 
@@ -225,6 +289,7 @@ impl StatementCancel {
             CancelReason::UserRequest => 3,
             CancelReason::Deadlock => 4,
             CancelReason::OutOfMemory => 5,
+            CancelReason::MemoryBudget => 6,
         };
         // First writer wins: the first reason is the true one, and a later
         // deadline should not relabel a client that had already gone.
@@ -244,6 +309,7 @@ impl StatementCancel {
             3 => return Some(CancelReason::UserRequest),
             4 => return Some(CancelReason::Deadlock),
             5 => return Some(CancelReason::OutOfMemory),
+            6 => return Some(CancelReason::MemoryBudget),
             _ => {}
         }
         if let Some(at) = self.deadline {
@@ -289,6 +355,20 @@ tokio::task_local! {
 /// This statement's cancel signal, or `None` outside a statement.
 pub fn current() -> Option<Arc<StatementCancel>> {
     STATEMENT_CANCEL.try_with(Arc::clone).ok()
+}
+
+/// Charges `bytes` to the current statement ([`StatementCancel::charge`]),
+/// and fails with the reason it must stop, if it must: a loop that holds
+/// what it builds (groups, a materialized result) stops at its own pace
+/// rather than at the next scan batch. Nothing outside a statement.
+pub fn charge(bytes: u64) -> Result<(), EvalError> {
+    match STATEMENT_CANCEL.try_with(|c| {
+        c.charge(bytes);
+        c.tripped()
+    }) {
+        Ok(Some(reason)) => Err(reason.eval_error()),
+        _ => Ok(()),
+    }
 }
 
 /// Why the current statement should stop, if there is a signal and it tripped.
@@ -741,5 +821,29 @@ mod cancel_request_tests {
         let key = a.key;
         drop(a);
         assert!(!cancel_request(pid, key));
+    }
+}
+
+#[cfg(test)]
+mod memory_budget_tests {
+    use super::*;
+
+    /// Charges add up; past the budget the statement is flagged with the
+    /// budget's reason, whose error is 53200's words. No budget, no flag.
+    #[test]
+    fn charges_past_the_budget_flag_the_statement() {
+        let unbounded = StatementCancel::new(None).with_memory_budget(0);
+        unbounded.charge(1 << 40);
+        assert_eq!(unbounded.tripped(), None);
+        assert_eq!(unbounded.charged(), 1 << 40);
+
+        let bounded = StatementCancel::new(None).with_memory_budget(1000);
+        bounded.charge(600);
+        assert_eq!(bounded.tripped(), None);
+        bounded.charge(600);
+        assert_eq!(bounded.tripped(), Some(CancelReason::MemoryBudget));
+        let err = CancelReason::MemoryBudget.eval_error();
+        assert_eq!(EvalError::from_code(err.to_code()), Some(err));
+        assert!(err.as_str().starts_with("out of memory: this statement held more than"));
     }
 }

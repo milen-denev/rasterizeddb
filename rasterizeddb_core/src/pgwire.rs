@@ -86,6 +86,16 @@ mod engine_bug_tests;
 #[cfg(test)]
 mod correlated_subquery_tests;
 #[cfg(test)]
+mod cross_join_order_tests;
+#[cfg(test)]
+mod quoted_table_name_tests;
+#[cfg(test)]
+mod statement_memory_tests;
+#[cfg(all(test, feature = "logical_replication"))]
+mod durable_slot_tests;
+#[cfg(test)]
+mod debezium_queries_tests;
+#[cfg(test)]
 mod derived_pushdown_tests;
 #[cfg(test)]
 mod vacuum_snapshot_tests;
@@ -2406,6 +2416,7 @@ where
         },
         startup_lock_timeout(parameters),
         startup_shape_change(parameters),
+        startup_statement_memory(parameters),
     );
     SESSION_CANCEL
         .scope(
@@ -2517,15 +2528,22 @@ fn startup_lock_timeout(parameters: &HashMap<String, String>) -> Option<u64> {
     startup_time_setting(parameters, "lock_timeout")
 }
 
+/// `statement_memory` as the StartupMessage (or the role's `ALTER ROLE …
+/// SET`) asked for it, in bytes: `options=-c statement_memory=256MB`.
+fn startup_statement_memory(parameters: &HashMap<String, String>) -> Option<u64> {
+    startup_setting(parameters, "statement_memory", parse_memory_setting)
+}
+
 /// The settings `ALTER ROLE … SET` takes (R2): the ones a session reads at
 /// its start, where the role's value stands in for one the client did not
 /// send. Any other parameter is refused rather than kept and ignored.
-pub(crate) const ROLE_SETTINGS: &[&str] = &["statement_timeout", "lock_timeout", ShapeChangeMode::SETTING];
+pub(crate) const ROLE_SETTINGS: &[&str] = &["statement_timeout", "lock_timeout", "statement_memory", ShapeChangeMode::SETTING];
 
 /// Whether `value` is one `param` (of [`ROLE_SETTINGS`]) takes.
 pub(crate) fn role_setting_valid(param: &str, value: &str) -> bool {
     match param {
         "statement_timeout" | "lock_timeout" => parse_statement_timeout(value).is_some(),
+        "statement_memory" => parse_memory_setting(value).is_some(),
         p if p == ShapeChangeMode::SETTING => ShapeChangeMode::parse(value).is_some(),
         _ => false,
     }
@@ -2773,7 +2791,8 @@ async fn run_message_loop<S>(
     stream: &mut S,
     // `statement_timeout` and `lock_timeout` from the StartupMessage.
     // And `rdb.shape_change` (Q2), when the StartupMessage named one.
-    startup_timeouts: (Option<u64>, Option<u64>, Option<ShapeChangeMode>),
+    // And `statement_memory`, in bytes, when it named one.
+    startup_timeouts: (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>),
     // The process id `BackendKeyData` gave the session.
     backend_pid: i32,
 ) -> io::Result<()>
@@ -2790,6 +2809,7 @@ where
     if let Some(mode) = startup_timeouts.2 {
         state.shape_change = mode;
     }
+    state.statement_memory = startup_timeouts.3;
     state.startup_settings = startup_timeouts;
     // A connection that drops mid-transaction must not leave it running: it
     // would hold back reclamation forever and its versions would never resolve.
@@ -3263,6 +3283,10 @@ struct SessionState {
     /// and zero both mean no bound, PostgreSQL's default (§7: a bounded
     /// default would fail long migrations under load).
     lock_timeout_ms: Option<u64>,
+    /// `SET statement_memory` for this session, in bytes: past it a
+    /// statement ends with 53200 (`cancel::StatementCancel::charge`). `None`
+    /// takes the server's `--statement-memory`; zero is no budget.
+    statement_memory: Option<u64>,
     /// `SET partition_trace = on`: a NOTICE per statement naming the
     /// partitions it routed to and why (docs/partitioning.md §2).
     partition_trace: bool,
@@ -3419,7 +3443,7 @@ struct SessionState {
     /// What the StartupMessage set (`statement_timeout`, `lock_timeout`,
     /// `rdb.shape_change`): the values `RESET ALL` returns them to, as in
     /// PostgreSQL, where a connection option is the session's default.
-    startup_settings: (Option<u64>, Option<u64>, Option<ShapeChangeMode>),
+    startup_settings: (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>),
     /// The session serves a native-protocol connection's transaction block
     /// (`native_session`), not a PostgreSQL client: a statement's engine
     /// answer is kept whole in `native_result` instead of being encoded as
@@ -3624,6 +3648,13 @@ impl TransactionModes {
                 }
                 "deferrable" => i += 1,
                 "not" if words.get(i + 1) == Some(&"deferrable") => i += 2,
+                // `SET TRANSACTION SNAPSHOT 'id'`: a snapshot exported by
+                // another session (Debezium's table copy, from its slot's
+                // creation). None is exported here: the transaction takes
+                // its own, and a row committed between the slot and the copy
+                // reaches the consumer twice, which applying by key absorbs
+                // (docs/logical-replication.md).
+                "snapshot" if words.get(i + 1).is_some_and(|w| w.starts_with('\'') && w.ends_with('\'') && w.len() >= 2) => i += 2,
                 other => return Err(format!("unrecognised transaction mode {:?}", other)),
             }
         }
@@ -3798,6 +3829,7 @@ impl SessionState {
             default_read_only: false,
             statement_timeout_ms: None,
             lock_timeout_ms: None,
+            statement_memory: None,
             partition_trace: false,
             synchronous_commit: None,
             statement_tx: None,
@@ -3830,7 +3862,7 @@ impl SessionState {
             backend_pid: 0,
             shape_change: ShapeChangeMode::default(),
             stale_plan: false,
-            startup_settings: (None, None, None),
+            startup_settings: (None, None, None, None),
             native_capture: false,
             native_result: None,
         }
@@ -3846,7 +3878,8 @@ impl SessionState {
     /// made earlier in the block no longer puts its old value back at the
     /// block's end, as in PostgreSQL.
     fn reset_all(&mut self) {
-        let (statement_timeout, lock_timeout, shape_change) = self.startup_settings;
+        let (statement_timeout, lock_timeout, shape_change, statement_memory) = self.startup_settings;
+        self.statement_memory = statement_memory;
         self.default_isolation = IsolationLevel::default();
         self.default_read_only = false;
         self.statement_timeout_ms = statement_timeout;
@@ -4729,7 +4762,7 @@ async fn description_now(
                 true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
                 false => None,
             };
-            let with_session = session_rewrite(state, query, acl.as_deref().map(Vec::as_slice)).ok().flatten();
+            let with_session = session_rewrite(state, query, acl.as_deref().map(Vec::as_slice), database).ok().flatten();
             let query = with_session.as_deref().unwrap_or(query);
             // `EXECUTE p(…)` is described as the statement it runs.
             let bound = match sql_prepare::parse(query) {
@@ -8502,6 +8535,9 @@ where
     let cancel = {
         let mut base = crate::core::cancel::StatementCancel::new(deadline)
             .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0));
+        if let Some(bytes) = state.statement_memory {
+            base = base.with_memory_budget(bytes);
+        }
         if holds_reply {
             base = base.holding_reply();
         }
@@ -10288,6 +10324,22 @@ pub(crate) fn rewrite_statement_text<'a>(
         ));
     }
 
+    // `[name]` is SQL Server's quoting, read here as a name with brackets
+    // in it ("relation 'featurevalues]' does not exist"): refused, saying
+    // what to write.
+    if let Some(name) = crate::core::sql_scan::tsql_bracket_name(&stmt) {
+        let inner = name.trim_start_matches('[').trim_end_matches(']');
+        return Err((
+            "42601",
+            format!(
+                "{name} is SQL Server's quoting, and this connection reads PostgreSQL's: write \"{}\" \
+                 (a table created over the SQL Server protocol keeps a dot in its name as U+2024, \
+                 one dot leader, lowercased), or send the statement over the SQL Server protocol",
+                inner.replace('.', "\u{2024}").to_lowercase()
+            ),
+        ));
+    }
+
     // `INSERT INTO t WITH … SELECT …` puts its CTEs after the target; they are
     // moved to the front, where everything below expects a `WITH` to be.
     let hoisted = crate::core::rql::cte::hoist_insert_with(&stmt);
@@ -10723,7 +10775,7 @@ where
         true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
         false => None,
     };
-    let with_session = match session_rewrite(state, stmt, acl.as_deref().map(Vec::as_slice)) {
+    let with_session = match session_rewrite(state, stmt, acl.as_deref().map(Vec::as_slice), database) {
         Ok(text) => text,
         Err((code, message)) => {
             fail_statement(state, stream, code, &message).await?;
@@ -11088,7 +11140,7 @@ where
         let actor = crate::core::rql::policies::Actor { role: &role, superuser: false };
         let substitute = |pred: &str| -> String {
             let probe = format!("SELECT {pred}");
-            match session_rewrite(state, &probe, None) {
+            match session_rewrite(state, &probe, None, database) {
                 Ok(Some(text)) => text.strip_prefix("SELECT ").map(str::to_string).unwrap_or(text),
                 _ => pred.to_string(),
             }
@@ -13399,8 +13451,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("out of memory: the join would hold more than") {
         return "53200";
     }
-    // A statement the memory guard ended (`core::memory_guard`).
-    if has("out of memory: the server passed its memory limit") {
+    // A statement the memory guard ended (`core::memory_guard`), or one
+    // past its own `statement_memory` (`core::cancel::OVER_BUDGET`).
+    if has("out of memory: the server passed its memory limit") || has("out of memory: this statement held more than") {
         return "53200";
     }
     // A reshape the map cannot do (docs/partitioning.md §6.2, P7: two
@@ -15530,6 +15583,30 @@ fn parse_statement_timeout(value: &str) -> Option<u64> {
     n.checked_mul(multiplier)
 }
 
+/// A memory setting as PostgreSQL writes one (`work_mem`): `256MB`, `1GB`,
+/// `512kB`, or a bare number of kilobytes; quoted or not. Bytes.
+fn parse_memory_setting(value: &str) -> Option<u64> {
+    let v = value.trim().trim_matches('\'').trim();
+    if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+        return v.parse::<u64>().ok()?.checked_mul(1024);
+    }
+    crate::core::write_floor::parse_size(v)
+}
+
+/// Bytes in the largest unit that divides them, as PostgreSQL shows a
+/// memory setting (`256MB`); `0` for none.
+fn format_memory_setting(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0".to_string();
+    }
+    for (shift, unit) in [(40, "TB"), (30, "GB"), (20, "MB"), (10, "kB")] {
+        if bytes % (1u64 << shift) == 0 {
+            return format!("{}{unit}", bytes >> shift);
+        }
+    }
+    format!("{bytes}B")
+}
+
 fn strip_setting(lower: &str, key: &str) -> Option<Option<String>> {
     let s = lower.trim().trim_end_matches(';').trim();
 
@@ -15750,6 +15827,7 @@ fn session_rewrite(
     state: &SessionState,
     sql: &str,
     acl: Option<&[crate::core::rql::privileges::AclRow]>,
+    database: &Database,
 ) -> Result<Option<String>, (&'static str, String)> {
     let setting = |key: &str| show_parameter(state, key);
     session_values::rewrite(
@@ -15761,6 +15839,7 @@ fn session_rewrite(
             acl,
             database: &state.database_name,
             backend_pid: state.backend_pid,
+            xact: state.current_tx().map_or_else(|| database.transactions.next_id(), |tx| database.transactions.top_level(tx)),
             setting: &setting,
         },
     )
@@ -15896,6 +15975,7 @@ fn plain_setting_kept(key: &str) -> bool {
             | "wal_writer_delay"
             | "statement_timeout"
             | "lock_timeout"
+            | "statement_memory"
             | "partition_trace"
             | "idle_in_transaction_session_timeout"
             | "idle_session_timeout"
@@ -16503,6 +16583,35 @@ where
                         stream,
                         "22023",
                         &format!("parameter \"partition_trace\" requires a Boolean value: \"{}\"", value),
+                    )
+                    .await?;
+                }
+            },
+        }
+        return Ok(true);
+    }
+
+    // `statement_memory` bounds what one statement may hold (53200 past it;
+    // `0` is no bound): a real setting, as `lock_timeout` is.
+    if let Some(rest) = strip_setting(&s_lower, "statement_memory") {
+        match rest {
+            None => {
+                state.statement_memory = None;
+                send_command_complete(stream, "SET").await?;
+            }
+            Some(value) => match parse_memory_setting(&value) {
+                Some(bytes) => {
+                    state.statement_memory = Some(bytes);
+                    send_command_complete(stream, "SET").await?;
+                }
+                None => {
+                    send_error_response(
+                        stream,
+                        "22023",
+                        &format!(
+                            "invalid value for parameter \"statement_memory\": \"{}\" (write it as 256MB, 1GB, or kilobytes; 0 is no budget)",
+                            value
+                        ),
                     )
                     .await?;
                 }
@@ -17290,9 +17399,9 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
         // server's otherwise.
         "synchronous_commit" => on_off(state.synchronous_commit()).to_string(),
         "wal_writer_delay" => format!("{}ms", crate::wal_writer_delay_ms()),
-        // PostgreSQL's default, and what physical replication needs; there
-        // is no logical decoding here. Keycloak reads it at every start.
-        "wal_level" => "replica".to_string(),
+        // Keycloak reads it at every start; a logical replication consumer
+        // (Debezium) refuses to stream below `logical`.
+        "wal_level" => if cfg!(feature = "logical_replication") { "logical" } else { "replica" }.to_string(),
         // Reported as this session set it. It used to answer a hardcoded "0"
         // whatever had been set, which reads as "no timeout configured" — so a
         // client that set one, and an operator checking whether statements were
@@ -17310,6 +17419,11 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
             Some(ms) if ms > 0 => format_time_setting(Duration::from_millis(ms)),
             _ => "0".to_string(),
         },
+        // The budget this session's statements run under: its own, else the
+        // server's `--statement-memory`.
+        "statement_memory" => format_memory_setting(
+            state.statement_memory.unwrap_or_else(crate::core::cancel::default_memory_budget),
+        ),
         // Enforced per session (see `idle_limit`), and reported as this
         // session has them.
         "idle_in_transaction_session_timeout" => {

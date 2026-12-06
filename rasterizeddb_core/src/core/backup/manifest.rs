@@ -204,6 +204,60 @@ pub struct Manifest {
     /// were archived. See [`ArchivedFence`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fences: Vec<ArchivedFence>,
+    /// Each database's ledger and vault sidecar files as shipped beside its
+    /// log, oldest first. See [`SidecarShipment`]. An older build ignores
+    /// the list and restores without them, as it always did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidecars: Vec<SidecarShipment>,
+}
+
+/// One shipment of a database's sidecar directory: the ledger chain, the
+/// vault keyrings and audit log, the signing key, the anchor marks
+/// (`rdb_ledger/`, or the directory `RDB_LEDGER_DIR` gives). None of it is
+/// in the log, which carries only rows: before these existed, a restore to a
+/// point after the last snapshot had a vault's newer secrets without their
+/// data keys, so they could never be read again (`backup::sidecars`).
+///
+/// A snapshot is followed by a full shipment of every database; each log
+/// flush ships what changed since, under the same lock, so they never
+/// interleave. Applied in [`Self::sequence`] order onto the snapshot's copy
+/// by a restore and by a standby's promotion.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SidecarShipment {
+    /// As in [`SegmentEntry::database`].
+    pub database: String,
+    /// Allocated from the bundles' counter after the capture, so a shipment
+    /// sorts after every bundle whose commits it covers, and one a snapshot's
+    /// full shipment made is at or above that snapshot's
+    /// [`SnapshotEntry::first_segment_sequence`].
+    pub sequence: u64,
+    pub key: String,
+    pub archived_at: u64,
+    /// Every file in the object, in the order their bytes are concatenated.
+    pub files: Vec<SidecarFile>,
+    pub compressed_bytes: u64,
+    /// Whether it is a whole copy of the directory (taken after a snapshot)
+    /// rather than the changes since the last shipment.
+    #[serde(default)]
+    pub full: bool,
+}
+
+/// One file of a [`SidecarShipment`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SidecarFile {
+    /// Relative to the sidecar directory, `/`-separated.
+    pub name: String,
+    /// Where its bytes go. A whole file is written from 0 and replaces what
+    /// is there; otherwise they are the bytes appended since the last
+    /// shipment, from this offset.
+    pub offset: u64,
+    /// How many bytes of the object are this file's.
+    pub len: u64,
+    #[serde(default)]
+    pub whole: bool,
+    /// The file was deleted (a vault dropped); it carries no bytes.
+    #[serde(default)]
+    pub removed: bool,
 }
 
 /// A generation fence in an archived bundle
@@ -257,6 +311,7 @@ impl Manifest {
             segments: Vec::new(),
             cuts: Vec::new(),
             fences: Vec::new(),
+            sidecars: Vec::new(),
         }
     }
 
@@ -409,6 +464,14 @@ impl Manifest {
     pub fn record_segment(&mut self, segment: SegmentEntry) {
         self.segment_sequence_high = self.segment_sequence_high.max(segment.sequence + 1);
         self.segments.push(segment);
+    }
+
+    /// Records a sidecar shipment, moving the high-water mark past it as
+    /// [`Self::record_segment`] does: it took its sequence from the same
+    /// counter.
+    pub fn record_sidecars(&mut self, shipment: SidecarShipment) {
+        self.segment_sequence_high = self.segment_sequence_high.max(shipment.sequence + 1);
+        self.sidecars.push(shipment);
     }
 
     /// The newest snapshot that is a legal starting point for `target`.

@@ -641,6 +641,12 @@ async fn build(
             );
         }
 
+        // The ledger and vault files the log does not carry, as shipped
+        // beside it up to the target (`sidecars`).
+        let final_store = if database.is_empty() { final_dir.to_path_buf() } else { final_dir.join(&database) };
+        restore_sidecars(client, &manifest, snapshot, &database, ceiling_for(&database), &into, &final_store, target_dir)
+            .await?;
+
         // The replay file has done its job, and leaving a log-shaped file in
         // the directory would have the next start-up replay it a second time.
         let _ = std::fs::remove_file(&replay_path);
@@ -1151,6 +1157,100 @@ async fn download_segments(
         .sync_data()?;
 
     Ok((needed.len() as u32, replay_path, named))
+}
+
+/// Where `final_store`'s ledger and vault sidecars go while it is built in
+/// `building`: inside it when the ledger keeps them in the database's
+/// directory (they move with it when it is published), else the directory
+/// the ledger names for the store (`RDB_LEDGER_DIR`), written directly.
+pub(super) fn sidecar_destination(building: &Path, final_store: &Path) -> PathBuf {
+    let named = crate::core::ledger_hooks::sidecar_dir(&final_store.to_string_lossy());
+    match named.strip_prefix(final_store) {
+        Ok(rel) => building.join(rel),
+        Err(_) => named,
+    }
+}
+
+/// Applies `database`'s sidecar shipments from `snapshot`'s first sequence
+/// through the bundle that reaches `ceiling`, onto `into` (the database as
+/// restored so far, `final_store` once published). A shipment that cannot
+/// be applied whole is reported, not fatal: the rows are restored either
+/// way, and the report says which ledger or vault file is behind.
+pub(super) async fn restore_sidecars(
+    client: &S3Client,
+    manifest: &Manifest,
+    snapshot: &SnapshotEntry,
+    database: &str,
+    ceiling: Option<u64>,
+    into: &Path,
+    final_store: &Path,
+    records_root: &Path,
+) -> io::Result<u32> {
+    let Some(floor) = snapshot.first_segment_sequence else {
+        return Ok(0);
+    };
+    let segments = manifest.segments_for(database);
+    let shipments = super::sidecars::shipments_for(&manifest.sidecars, database, floor, &segments, ceiling);
+    if shipments.is_empty() {
+        return Ok(0);
+    }
+    let dir = sidecar_destination(into, final_store);
+    // Written straight into a directory outside the database: what is there
+    // belongs to whatever ran there before, and is kept aside, not merged.
+    if !dir.starts_with(into)
+        && std::fs::read_dir(&dir).map(|mut d| d.next().is_some()).unwrap_or(false)
+    {
+        let aside = dir.with_file_name(format!(
+            "{}.before-restore-{}",
+            dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            timeutil::now_unix()
+        ));
+        std::fs::rename(&dir, &aside)?;
+        warn!("The ledger files that were in {} are kept in {}", dir.display(), aside.display());
+    }
+    let mut applied = 0;
+    for shipment in shipments {
+        let body = fetch_sidecars(client, shipment, records_root).await?;
+        let problems = super::sidecars::apply(&dir, shipment, &body)?;
+        for problem in problems {
+            warn!(
+                "Restoring the ledger and vault files of {}: {problem}",
+                if database.is_empty() { "the default database" } else { database }
+            );
+        }
+        applied += 1;
+    }
+    Ok(applied)
+}
+
+/// One sidecar shipment's bytes, opened under the database's key when it is
+/// customer-controlled, as [`fetch_bundle`] does a bundle.
+async fn fetch_sidecars(
+    client: &S3Client,
+    shipment: &manifest::SidecarShipment,
+    #[allow(unused_variables)] records_root: &Path,
+) -> io::Result<Vec<u8>> {
+    let stored = client.get_object(&shipment.key).await?;
+    #[cfg(feature = "tde")]
+    let stored = if !shipment.database.is_empty()
+        && crate::core::tde::is_customer_controlled(records_root, &shipment.database)
+    {
+        use crate::core::tde::envelope;
+        let key = crate::core::tde::backup_key_for(records_root, &shipment.database)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+        if !envelope::is_sealed(&stored) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("sidecar shipment {} of customer-controlled \"{}\" is not sealed", shipment.key, shipment.database),
+            ));
+        }
+        envelope::open(&key, envelope::Kind::LogBundle, &super::sidecars::seal_context(&shipment.database, shipment.sequence), &stored)?
+    } else {
+        stored
+    };
+    tokio::task::spawn_blocking(move || zstd::stream::decode_all(&stored[..]))
+        .await
+        .map_err(|e| io::Error::other(format!("sidecar decompressor panicked: {e}")))?
 }
 
 /// One bundle's log records: [`fetch_segment`], or for a customer-controlled

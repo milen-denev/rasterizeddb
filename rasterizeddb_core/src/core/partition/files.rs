@@ -509,6 +509,41 @@ pub(crate) fn dir_key(path: &str) -> String {
     }
 }
 
+/// Whether two spellings name one directory: equal [`dir_key`]s, or the
+/// same directory on disk (`/data/db`, `db`, `./db/` and a symlink or bind
+/// mount of it). Every decision that a directory is the root, or is a given
+/// storage location, goes through this and never through comparing keys:
+/// a `--location` respelled between starts (absolute and relative, a `./`)
+/// made the root look like a foreign location, and the startup reaper then
+/// deleted every partition's data file in it.
+///
+/// Costs two `stat`s when the keys differ, so it belongs on DDL, open and
+/// reaper paths, not per row.
+pub(crate) fn same_dir(a: &str, b: &str) -> bool {
+    let (a, b) = (dir_key(a), dir_key(b));
+    a == b || same_on_disk(Path::new(&a), Path::new(&b))
+}
+
+/// Whether `a` and `b` are one file or directory on disk. False when
+/// either cannot be read.
+pub(crate) fn same_on_disk(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(x), Ok(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
 /// What the startup reaper did (§12).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReapReport {
@@ -648,6 +683,7 @@ pub(crate) struct LiveMap {
 /// so a live uid's other files there are left alone.
 fn reapable(
     root: &Path,
+    db_root: &Path,
     here: Option<&str>,
     live: &std::collections::HashMap<u64, Result<LiveMap, String>>,
     now: &dyn Fn(&str) -> String,
@@ -693,11 +729,14 @@ fn reapable(
                     // partition on a moved disk read as unplaced and was
                     // deleted at the first open (phase 4b).
                     Some(loc) => match (live_map.state.locations().get(loc as usize), here) {
-                        (Some(path), Some(here)) => dir_key(&now(path)) == here,
+                        (Some(path), Some(here)) => same_dir(&now(path), here),
                         _ => false,
                     },
                 };
                 if !placed_here {
+                    if let Some(why) = only_copy(root, db_root, live_map, pid, now, &name) {
+                        return Ok(Err(why));
+                    }
                     doomed.push((rank, name));
                 }
             }
@@ -712,6 +751,59 @@ fn reapable(
     Ok(Ok(doomed.into_iter().map(|(_, n)| n).collect()))
 }
 
+/// Why `name` in `dir`, a data file of partition `pid` that the live map
+/// does not place in `dir`, must not be deleted: the map places the
+/// partition in a directory (the root, or a location that is a path) and no
+/// other copy of the file is there. That is the partition's only copy, and
+/// `dir` is its home under another spelling, or the map is wrong; either
+/// way deleting it loses rows, and keeping it costs a leak the next start
+/// retries. `None` when deleting is safe: the partition is unmaterialized
+/// (a materialize a crash cut short) or retired (its rows are in its
+/// targets), its location is a key/value store, or the copy the map names
+/// exists and is another file.
+fn only_copy(
+    dir: &Path,
+    db_root: &Path,
+    live_map: &LiveMap,
+    pid: u32,
+    now: &dyn Fn(&str) -> String,
+    name: &str,
+) -> Option<String> {
+    let part = live_map.state.part(pid).filter(|p| !p.retired)?;
+    let home = match part.location? {
+        0 => db_root.to_path_buf(),
+        loc => {
+            let recorded = live_map.state.locations().get(loc as usize)?;
+            if super::store::store_spec(recorded).is_some() {
+                return None;
+            }
+            std::path::PathBuf::from(dir_key(&now(recorded)))
+        }
+    };
+    let there = home.join(name);
+    let here = dir.join(name);
+    match there.try_exists() {
+        Ok(true) if !same_on_disk(&there, &here) => None,
+        Ok(true) => Some(format!(
+            "{} is partition {pid}'s data file and {} is the same directory as {} (its home under another \
+             spelling); it is the only copy",
+            here.display(),
+            dir.display(),
+            home.display()
+        )),
+        Ok(false) => Some(format!(
+            "{} is partition {pid}'s only data file: its map places it in {}, which has no copy",
+            here.display(),
+            home.display()
+        )),
+        Err(e) => Some(format!(
+            "{} is partition {pid}'s data file and whether {} holds a copy cannot be checked: {e}",
+            here.display(),
+            home.display()
+        )),
+    }
+}
+
 /// Runs the startup reaper over `root` (§12): finds what [`reapable`]
 /// allows, hands the names to `void` (which voids the logs' records for
 /// them; a failure keeps every file, since deleted files with live records
@@ -723,7 +815,7 @@ pub(crate) fn reap(
     live: &std::collections::HashMap<u64, Result<LiveMap, String>>,
     void: impl FnOnce(&[String]) -> io::Result<()>,
 ) -> ReapReport {
-    reap_in(root, None, live, &|p: &str| p.to_string(), void)
+    reap_in(root, root, None, live, &|p: &str| p.to_string(), void)
 }
 
 /// [`reap`] over `dir`, another storage location of the pool (phase 4),
@@ -732,24 +824,32 @@ pub(crate) fn reap(
 ///
 /// `now` is where a location a map recorded is now (the pool's restore
 /// aliases, `StorageManager::partition_dir_now`), itself when unmoved.
+///
+/// `db_root` is the database's root. A `dir` that is the root under
+/// another spelling deletes nothing ([`same_dir`]).
 pub(crate) fn reap_at(
     dir: &Path,
+    db_root: &Path,
     live: &std::collections::HashMap<u64, Result<LiveMap, String>>,
     now: &dyn Fn(&str) -> String,
     void: impl FnOnce(&[String]) -> io::Result<()>,
 ) -> ReapReport {
+    if same_dir(&dir.to_string_lossy(), &db_root.to_string_lossy()) {
+        return ReapReport::default();
+    }
     let here = dir_key(&dir.to_string_lossy());
-    reap_in(dir, Some(&here), live, now, void)
+    reap_in(dir, db_root, Some(&here), live, now, void)
 }
 
 fn reap_in(
     root: &Path,
+    db_root: &Path,
     here: Option<&str>,
     live: &std::collections::HashMap<u64, Result<LiveMap, String>>,
     now: &dyn Fn(&str) -> String,
     void: impl FnOnce(&[String]) -> io::Result<()>,
 ) -> ReapReport {
-    let names = match reapable(root, here, live, now) {
+    let names = match reapable(root, db_root, here, live, now) {
         Ok(Ok(names)) => names,
         Ok(Err(why)) => {
             return ReapReport {

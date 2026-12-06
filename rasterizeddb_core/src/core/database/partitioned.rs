@@ -239,14 +239,17 @@ pub(super) fn reap_at_startup(
         .collect();
     // Other storage locations first (phase 4): partitions before the parent
     // files that say what they were, as a DROP orders them.
-    let root_key = files::dir_key(location);
+    // The root under any spelling is skipped: compared by key alone, a
+    // `--location` respelled since db_storage.cfg was written (absolute vs
+    // relative, `./db/`) reaped the root as a foreign location and deleted
+    // every partition's data file.
     let mut report = files::ReapReport::default();
     for dir in super::pool_table_paths(pool) {
-        if files::dir_key(&dir) == root_key {
+        if files::same_dir(&dir, location) {
             continue;
         }
         let now = |recorded: &str| super::pool_partition_dir_now(pool, recorded).unwrap_or_else(|| recorded.to_string());
-        let at = files::reap_at(Path::new(&dir), &live, &now, |names| {
+        let at = files::reap_at(Path::new(&dir), root, &live, &now, |names| {
             let Some(wal) = crate::core::wal::wal_for(&dir) else {
                 return Ok(());
             };
@@ -529,10 +532,10 @@ impl Placement for PoolPlacement {
     }
 
     fn others(&self) -> Vec<PathBuf> {
-        let root = self.0.root().map(files::dir_key);
+        let root = self.0.root();
         super::pool_table_paths(&self.0)
             .into_iter()
-            .filter(|p| Some(files::dir_key(p)) != root)
+            .filter(|p| !root.as_deref().is_some_and(|r| files::same_dir(p, r)))
             .map(PathBuf::from)
             .collect()
     }
@@ -946,9 +949,9 @@ impl Database {
                 store.remove(&name).await;
             }
         }
-        let root_key = files::dir_key(&root.to_string_lossy());
+        let root_str = root.to_string_lossy();
         for dir in super::pool_table_paths(&self.storage) {
-            if files::dir_key(&dir) == root_key {
+            if files::same_dir(&dir, &root_str) {
                 continue;
             }
             let at = Path::new(&dir);

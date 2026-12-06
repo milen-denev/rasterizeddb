@@ -393,3 +393,57 @@ async fn the_dealer_balances_by_policy() {
     close(db, &d);
     crate::core::wal::remove_for(&path_str(&third));
 }
+
+/// E1. The root opened through another spelling (a symlink to it), and the
+/// second location named in the pool file through another (a symlink, then
+/// `dir/./`), are the same directories: the startup reaper takes neither
+/// for a foreign location, keeps every partition's files, and every row
+/// reads back. Before, a respelled root read the root's own partitions as
+/// strays the map placed elsewhere and deleted them.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_respelled_root_or_location_keeps_every_partition() {
+    let d = dirs();
+    let db = open_pool(&d, PlacementPolicy::RoundRobin).await;
+    let uid = create(&db, "acct", 2).await;
+    let t = partitioned(&db, "acct");
+    fill(&db, &t, 0..32).await;
+    let (root_files, disk_files) = (uid_files(&d.root, uid), uid_files(&d.disk, uid));
+    assert_eq!((data_pids(&d.root, uid).len(), data_pids(&d.disk, uid).len()), (1, 1));
+    drop(t);
+    close(db, &d);
+
+    let base = d.root.parent().unwrap().to_path_buf();
+    let root_alias = base.join("root_alias");
+    let disk_alias = base.join("disk_alias");
+    std::os::unix::fs::symlink(&d.root, &root_alias).unwrap();
+    std::os::unix::fs::symlink(&d.disk, &disk_alias).unwrap();
+    let cfg = d.root.join(crate::core::storage::POOL_FILE);
+    let original = std::fs::read_to_string(&cfg).unwrap();
+    let disk = path_str(&d.disk);
+    assert!(original.contains(&disk), "the pool file does not name the location: {original}");
+
+    for (root_spelling, disk_spelling) in [
+        (path_str(&root_alias), disk.clone()),
+        (path_str(&d.root), path_str(&disk_alias)),
+        (format!("{}/./", path_str(&d.root)), format!("{disk}/./")),
+    ] {
+        std::fs::write(&cfg, original.replace(&disk, &disk_spelling)).unwrap();
+        init();
+        let db = Database::new_named(&root_spelling, false, "placetests").await;
+        // An open may add the schema's sidecar files; it must take none.
+        for (dir, had) in [(&d.root, &root_files), (&d.disk, &disk_files)] {
+            let now = uid_files(dir, uid);
+            let lost: Vec<&String> = had.iter().filter(|n| !now.contains(n)).collect();
+            assert!(lost.is_empty(), "{root_spelling} / {disk_spelling}: {} lost {lost:?}", dir.display());
+        }
+        let t = partitioned(&db, "acct");
+        assert_eq!(count(&t).await, 32, "{root_spelling} / {disk_spelling}");
+        drop(t);
+        drop(db);
+        crate::core::wal::remove_for(&root_spelling);
+        crate::core::wal::remove_for(&disk_spelling);
+        crate::core::wal::remove_for(&path_str(&d.root));
+        crate::core::wal::remove_for(&disk);
+    }
+}

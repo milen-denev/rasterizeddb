@@ -1205,3 +1205,78 @@ async fn a_fence_during_a_snapshot_gets_a_snapshot_of_its_own() {
     }
     pair.close();
 }
+
+// ---- E3: the ledger's sidecar files ride with the log -------------------------
+
+/// `name → bytes` of every file in `dir`, sorted (missing → empty).
+fn sidecar_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+        .map(|d| {
+            d.flatten()
+                .filter(|e| e.path().is_file())
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap()))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// E3. The vault key files and the chain beside a database (the ledger's
+/// sidecar directory) were not in the per-minute log backup: a restore past
+/// the last snapshot, or a promoted standby, had rows whose keys were gone.
+/// They now ship after each log flush — appends as tails, rewrites whole,
+/// removals recorded — and a restore to the latest point, and a promotion,
+/// rebuild the directory as it stood when the last shipped bundle was cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ledger_sidecars_reach_a_restore_and_a_promotion() {
+    let mut pair = Pair::new("sidecars").await;
+    let live_shop = pair.base.path().join("live").join("shop");
+    let sidecars = crate::core::ledger_hooks::default_sidecar_dir(&path_str(&live_shop));
+    std::fs::create_dir_all(&sidecars).unwrap();
+    std::fs::write(sidecars.join("chain.log"), b"entry-1;").unwrap();
+    std::fs::write(sidecars.join("vault-1.keys"), b"key one").unwrap();
+    std::fs::write(sidecars.join("vault-2.keys"), b"key two").unwrap();
+    pair.write(3).await;
+    pair.ship().await;
+
+    let standby = pair.standby().await;
+    let seeded = standby.follow("shop", &pair.primary_prefix).await.expect("follow");
+    assert_eq!(seeded.state, "following", "{seeded:?}");
+
+    // An append, a rewrite (rename over), a new file and a removal.
+    {
+        use std::io::Write;
+        let mut chain = std::fs::OpenOptions::new().append(true).open(sidecars.join("chain.log")).unwrap();
+        chain.write_all(b"entry-2;entry-3;").unwrap();
+    }
+    std::fs::write(sidecars.join("vault-2.keys.tmp"), b"key two, rotated").unwrap();
+    std::fs::rename(sidecars.join("vault-2.keys.tmp"), sidecars.join("vault-2.keys")).unwrap();
+    std::fs::write(sidecars.join("vault-3.keys"), b"key three").unwrap();
+    std::fs::remove_file(sidecars.join("vault-1.keys")).unwrap();
+    pair.write(3).await;
+    pair.ship().await;
+    let want = sidecar_files(&sidecars);
+    assert_eq!(
+        want.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        ["chain.log", "vault-2.keys", "vault-3.keys"]
+    );
+
+    // A restore past the last snapshot.
+    let target = pair.base.path().join("restore-latest");
+    super::restore_from(&config(&pair.primary_prefix), &target, super::manifest::RecoveryTarget::Latest)
+        .await
+        .expect("restore");
+    let restored = crate::core::ledger_hooks::default_sidecar_dir(&path_str(&target.join("shop")));
+    assert_eq!(sidecar_files(&restored), want, "the restore's sidecars");
+    crate::core::wal::remove_for(&path_str(&target.join("shop")));
+    crate::core::wal::remove_for(&path_str(&target));
+
+    // A promotion.
+    standby.round_now("shop").await.expect("round");
+    standby.promote("shop").await.expect("promote");
+    let promoted = crate::core::ledger_hooks::default_sidecar_dir(&path_str(&pair.follower_root.join("shop")));
+    assert_eq!(sidecar_files(&promoted), want, "the promoted copy's sidecars");
+    drop(standby);
+    pair.close();
+}

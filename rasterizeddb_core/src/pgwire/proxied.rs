@@ -223,6 +223,7 @@ where
         startup_statement_timeout(&parameters),
         startup_lock_timeout(&parameters),
         startup_shape_change(&parameters),
+        startup_statement_memory(&parameters),
     );
     let principal = Principal {
         name: login.user,
