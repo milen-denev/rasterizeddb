@@ -922,6 +922,18 @@ struct Args {
     #[arg(long = "statement-memory", value_name = "SIZE")]
     statement_memory: Option<String>,
 
+    /// Past --memory-limit, drop the query cache and hand the freed pages
+    /// back before ending any statement (default on). `off` ends a statement
+    /// at once and keeps the cache.
+    #[arg(long = "memory-guard-drop-caches", value_name = "on|off")]
+    memory_guard_drop_caches: Option<String>,
+
+    /// The query cache's byte budget (with --enable-cache). `256MB`, `1GiB`
+    /// or bytes; `0` or unset is automatic: 256 MiB, or a sixteenth of the
+    /// memory this process may use when that is less.
+    #[arg(long = "query-cache-bytes", value_name = "SIZE")]
+    query_cache_bytes: Option<String>,
+
     // --- replication ------------------------------------------------------
     /// Replicate committed transactions to and from the configured peers.
     /// Every node accepts writes; see `--node-id` and `--peer`.
@@ -1710,6 +1722,8 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "write-min-free" => args.write_min_free.clone(),
             "memory-limit" => args.memory_limit.clone(),
             "statement-memory" => args.statement_memory.clone(),
+            "memory-guard-drop-caches" => args.memory_guard_drop_caches.clone(),
+            "query-cache-bytes" => args.query_cache_bytes.clone(),
             #[cfg(feature = "sharding_raft")]
             "raft-mode" => (args.shard.raft_mode != "leader").then(|| args.shard.raft_mode.clone()),
             #[cfg(feature = "sharding_raft")]
@@ -1765,6 +1779,8 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "write-min-free" => args.write_min_free = Some(value.to_string()),
             "memory-limit" => args.memory_limit = Some(value.to_string()),
             "statement-memory" => args.statement_memory = Some(value.to_string()),
+            "memory-guard-drop-caches" => args.memory_guard_drop_caches = Some(value.to_string()),
+            "query-cache-bytes" => args.query_cache_bytes = Some(value.to_string()),
             #[cfg(feature = "sharding_raft")]
             "raft-mode" => args.shard.raft_mode = value.to_string(),
             #[cfg(feature = "sharding_raft")]
@@ -2243,6 +2259,25 @@ fn main() -> std::io::Result<()> {
     let cache_size = args.cache_size.unwrap_or(query_cache::DEFAULT_ENTRIES);
     let enable_cache = args.enable_cache.unwrap_or(false);
     query_cache::set_entries(cache_size);
+    if let Some(budget) = args.query_cache_bytes.as_deref() {
+        match rasterizeddb_core::core::write_floor::parse_size(budget) {
+            Some(bytes) => query_cache::set_byte_budget(bytes),
+            None => {
+                eprintln!("--query-cache-bytes {budget:?} is not a size: write it as 256MB, 1GiB or a byte count");
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Some(on) = args.memory_guard_drop_caches.as_deref() {
+        match on.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "yes" => rasterizeddb_core::core::memory_guard::set_drop_caches(true),
+            "off" | "false" | "0" | "no" => rasterizeddb_core::core::memory_guard::set_drop_caches(false),
+            _ => {
+                eprintln!("--memory-guard-drop-caches {on:?}: write on or off");
+                std::process::exit(2);
+            }
+        }
+    }
 
     // `init` sizes the slot array itself; the cache is only reachable once the
     // flag is set, so building it first keeps a query from ever seeing a

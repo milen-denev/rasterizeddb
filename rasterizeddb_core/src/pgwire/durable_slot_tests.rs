@@ -227,3 +227,4 @@ async fn a_change_carries_the_columns_declared_modifiers() {
     drop(db);
     crate::core::wal::remove_for(&path);
 }
+

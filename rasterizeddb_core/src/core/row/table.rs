@@ -1893,7 +1893,12 @@ impl<S: StorageIO> Table<S> {
         if filters.is_some() {
             filters_ready.store(!needs_backfill, AtomicOrdering::Release);
         }
+        // Here, before the backfill's task: it tells a reclaimed old version
+        // from an unreadable row by its deleter's outcome.
+        let versions: StdArc<ArcSwapOption<TransactionManager>> =
+            StdArc::new(ArcSwapOption::empty());
         if let Some(filters) = filters.clone().filter(|_| needs_backfill) {
+            let versions_task = versions.clone();
             let ready = filters_ready.clone();
             let alive = maintenance_alive.clone();
             let io_pointers_task = io_pointers.clone();
@@ -1922,6 +1927,7 @@ impl<S: StorageIO> Table<S> {
                         &fields,
                         resume,
                         Some(&readers_task),
+                        Some(&versions_task),
                     )
                     .await
                     {
@@ -1951,8 +1957,6 @@ impl<S: StorageIO> Table<S> {
         let vacuum_stats = StdArc::new(VacuumStats::default());
         let write_generation = StdArc::new(CacheGuard::new(AtomicU64::new(0)));
         let dead_stamps = StdArc::new(AtomicU64::new(0));
-        let versions: StdArc<ArcSwapOption<TransactionManager>> =
-            StdArc::new(ArcSwapOption::empty());
         // Restored from the snapshot when the filter was loaded (§2), before
         // vacuum's first tick: its codes below the bound are already empty.
         let cleared_below = StdArc::new(CacheGuard::new(AtomicU64::new(cleared_at_open)));
@@ -4787,6 +4791,7 @@ impl<S: StorageIO> Table<S> {
             &self.schema.fields,
             start_slot,
             d.free_space.is_enabled().then_some(&d.readers),
+            Some(&self.versions),
         )
         .await
     }
@@ -8444,6 +8449,10 @@ async fn backfill_into<S: StorageIO>(
     // Epoch registry to register against, or `None` when reclamation is off and
     // nothing can move under the scan.
     readers: Option<&StdArc<ReaderRegistry>>,
+    // The table's transaction manager, once versioning is on: a row that
+    // cannot be read whose deleter committed is an old version whose bytes
+    // reclamation reused (below).
+    versions: Option<&StdArc<ArcSwapOption<TransactionManager>>>,
 ) -> Result<u64> {
     // Held for the whole sweep. This reads rows by pointer just as a query does,
     // and is the one such reader that is not a query.
@@ -8495,6 +8504,9 @@ async fn backfill_into<S: StorageIO>(
     // that keeps them candidates must not be cleared (below).
     let mut unread: u64 = 0;
     let mut first_unread: Option<(u64, String)> = None;
+    // The deleters of rows that could not be read and have one: an old
+    // version whose bytes were reclaimed is skipped, not unread (below).
+    let mut superseded: Vec<TxId> = Vec::new();
     #[cfg(test)]
     let failing = backfill_test_hooks::failing_slots(io_rows.get_location());
 
@@ -8523,6 +8535,24 @@ async fn backfill_into<S: StorageIO>(
             pointer.fetch_row_reuse_async(&**io_rows, &fetch, &mut row).await.map_err(|e| std::io::Error::other(format!("{e:?}")))
         };
         if let Err(e) = fetched {
+            // An old version (an UPDATE's or DELETE's) whose deleter
+            // committed, that reclamation has since freed and reused: the
+            // bytes at its pointer are another row's. No snapshot that can
+            // still be taken sees it, and a query skips it by its xmax before
+            // reading, so it is left all-zero ("matches nothing") like a
+            // deleted pointer. Counted unread instead, it kept the filter's
+            // unindexed prefix for good: on a production shard 899 of 927
+            // slots of one table, and every busy table's filter pruned
+            // nothing after each restart.
+            // Judged after the scan: the open's backfill can start before
+            // the table's versioning is switched on.
+            if pointer.xmax != 0 {
+                if first_unread.is_none() {
+                    first_unread = Some((offset / ROW_POINTER_RECORD_LEN as u64, e.to_string()));
+                }
+                superseded.push(pointer.xmax);
+                continue;
+            }
             // Unreadable here is not unreadable to a query, which may read
             // it later (the index build keeps such a slot for the same
             // reason). Skipped, it would read as having no value once the
@@ -8556,6 +8586,9 @@ async fn backfill_into<S: StorageIO>(
         return Err(renumbered());
     }
 
+    let reclaimed = settle_superseded(versions, &superseded).await;
+    unread += superseded.len() as u64 - reclaimed;
+
     // Only a scan that started at the beginning, and read every row, can
     // vouch for the prefix. With a row unread the prefix stays: every slot
     // below it is a candidate (correct, unpruned) until the next open's
@@ -8573,10 +8606,34 @@ async fn backfill_into<S: StorageIO>(
         return Err(renumbered());
     }
     info!(
-        "Filter backfill indexed {} rows from slot {}",
-        indexed, start_slot
+        "Filter backfill indexed {} rows from slot {} ({} reclaimed old versions skipped)",
+        indexed, start_slot, reclaimed
     );
     Ok(indexed)
+}
+
+/// How many of `deleters` (of rows the backfill could not read) committed:
+/// those rows are old versions whose bytes reclamation reused. Waits up to
+/// ten seconds for the table's versioning to be switched on (an open's
+/// backfill starts before it); without it, none.
+async fn settle_superseded(versions: Option<&StdArc<ArcSwapOption<TransactionManager>>>, deleters: &[TxId]) -> u64 {
+    let Some(versions) = versions.filter(|_| !deleters.is_empty()) else {
+        return 0;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let manager = loop {
+        if let Some(m) = versions.load_full() {
+            break m;
+        }
+        if std::time::Instant::now() >= deadline {
+            return 0;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    deleters
+        .iter()
+        .filter(|&&x| manager.outcome(x) == crate::core::mvcc::transaction::TxOutcome::Committed)
+        .count() as u64
 }
 
 /// Fills `indexes` from every version on disk.

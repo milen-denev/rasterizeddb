@@ -94,6 +94,8 @@ mod statement_memory_tests;
 #[cfg(all(test, feature = "logical_replication"))]
 mod durable_slot_tests;
 #[cfg(test)]
+mod backfill_reclaimed_tests;
+#[cfg(test)]
 mod debezium_queries_tests;
 #[cfg(test)]
 mod derived_pushdown_tests;

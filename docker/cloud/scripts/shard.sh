@@ -141,6 +141,9 @@ fi
 #  - SHARD_THREADS, SHARD_MAX_CONNECTIONS, SHARD_MALLOC_ARENAS;
 #  - PARTITION_MAX_OPEN: partitions held open at once;
 #  - QUERY_CACHE_ENTRIES: the query cache's entry bound;
+#  - QUERY_CACHE_MB: the query cache's byte budget (empty: the server's
+#    automatic one, 256 MiB or a sixteenth of memory; LOW_MEMORY's is a
+#    thirty-second);
 #  - INDEX_RESIDENCY: memory, hybrid or disk (LOW_MEMORY's is disk);
 #  - INDEX_CACHE_MB: the block cache of hybrid or disk indexes;
 #  - KV_MAX_MEMORY (e.g. 256mb), KV_EVICTION: the key/value cache below.
@@ -177,19 +180,29 @@ sizing=(--concurrent-threads "$threads" --max-connections "${SHARD_MAX_CONNECTIO
 #  - WRITE_MIN_FREE_MB: writes that add rows stop with 53100 while the data
 #    disk has less free than this; 0 is off. Unset: the profile's, else off.
 [ -n "${WRITE_MIN_FREE_MB:-}" ] && sizing+=(--write-min-free "${WRITE_MIN_FREE_MB}MB")
-#  - MEMORY_LIMIT_PCT [90]: past this share of memory the longest-running
-#    statement is ended with 53200, before the out-of-memory killer ends the
-#    server; 0 is off. The operator's, not the customer's: on a small machine
-#    the killer otherwise takes every database on it down (rdb-465b8dcf,
-#    2026-12-04). Always given, so it holds under every profile too.
-mem_limit=${MEMORY_LIMIT_PCT:-90}
+#  - MEMORY_LIMIT_PCT [90; 80 under 4 GiB]: past this share of memory the
+#    query cache is dropped, then the longest-running statement is ended
+#    with 53200, before the out-of-memory killer ends the server; 0 is off.
+#    The operator's, not the customer's: on a small machine the killer
+#    otherwise takes every database on it down (rdb-465b8dcf, 2026-12-04;
+#    on 2026-12-05 the killer struck at 1.68 GB, 90% of that 1.9 GB host,
+#    where the kernel and the agent leave no room above the limit). Always
+#    given, so it holds under every profile too.
+#  - MEMORY_GUARD_DROP_CACHES [on]: off ends a statement at once instead of
+#    dropping the query cache first.
+if [ "$mem_mib" -lt 4096 ]; then mem_default=80; else mem_default=90; fi
+mem_limit=${MEMORY_LIMIT_PCT:-$mem_default}
 if [ "$mem_limit" = 0 ]; then sizing+=(--memory-limit 0); else sizing+=(--memory-limit "${mem_limit}%"); fi
+sizing+=(--memory-guard-drop-caches "$(onoff "${MEMORY_GUARD_DROP_CACHES:-on}" on off)")
 #  - OPS_PORT [9187]: /livez, /readyz and /metrics on loopback, which the
 #    host's rdb-agent polls and reports to the portal's watchdog. Explicit,
 #    so a profile's own --ops-listen (the same address) cannot disagree.
 sizing+=(--ops-listen "127.0.0.1:${OPS_PORT:-9187}")
 if [ "${LOW_MEMORY:-0}" = 1 ]; then residency=disk; arenas=$cores; else residency=memory; fi
 residency=${INDEX_RESIDENCY:-$residency}
+if [ -n "${QUERY_CACHE_MB:-}" ]; then sizing+=(--query-cache-bytes "${QUERY_CACHE_MB}MB")
+elif [ "${LOW_MEMORY:-0}" = 1 ]; then qbytes=$(( mem_mib / 32 )); [ "$qbytes" -ge 16 ] || qbytes=16
+  sizing+=(--query-cache-bytes "${qbytes}MB"); fi
 sizing+=(--malloc-arenas "${SHARD_MALLOC_ARENAS:-$arenas}" --index-residency "$residency")
 case "$residency" in
   # Disk: 1/32 of the memory, at least 32 MiB; hybrid: 1/8, at least 64.

@@ -360,7 +360,7 @@ async fn rebuild_in_place<S: StorageIO>(parts: &AuditParts<S>, findings: &Findin
     }
     if let Some(f) = filters {
         let epoch = f.renumber_epoch();
-        match backfill_into(f, &seal.io_pointers, &seal.io_rows, &parts.fields, 0, Some(&parts.readers)).await {
+        match backfill_into(f, &seal.io_pointers, &seal.io_rows, &parts.fields, 0, Some(&parts.readers), None).await {
             Ok(_) if f.renumber_epoch() == epoch => seal.filters_ready.store(true, Ordering::Release),
             Ok(_) => ready = false,
             Err(e) => {
