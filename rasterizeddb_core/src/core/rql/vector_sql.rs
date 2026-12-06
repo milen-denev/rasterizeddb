@@ -31,7 +31,9 @@ const OPERATORS: [(&str, &str); 4] = [
 const ORDERING: [&str; 4] = ["l2_distance", "cosine_distance", "vector_negative_inner_product", "l1_distance"];
 
 fn may_have_vectors(sql: &str) -> bool {
-    OPERATORS.iter().any(|(op, _)| sql.contains(op)) || crate::core::sql_scan::contains_ignore_ascii_case(sql, b"vector")
+    OPERATORS.iter().any(|(op, _)| sql.contains(op))
+        || crate::core::sql_scan::contains_ignore_ascii_case(sql, b"vector")
+        || crate::core::sql_scan::contains_ignore_ascii_case(sql, b"halfvec")
 }
 
 /// `sql` with pgvector's type and operators written as the engine reads
@@ -53,9 +55,13 @@ pub fn rewrite(sql: &str) -> Option<String> {
     // The type.
     for i in 0..toks.len() {
         let Some(Tok::Word { text, quoted: false }) = toks.get(i) else { continue };
-        if !text.eq_ignore_ascii_case("vector") {
+        let ty = if text.eq_ignore_ascii_case("vector") {
+            "vector"
+        } else if text.eq_ignore_ascii_case("halfvec") {
+            "halfvec"
+        } else {
             continue;
-        }
+        };
         // Its width, `(n)`, and where the type's text ends.
         let (width, end_tok) = if punct(i + 1, '(') && punct(i + 3, ')') {
             let n = sql.get(spans[i + 2].clone()).and_then(|t| t.trim().parse::<usize>().ok());
@@ -78,7 +84,7 @@ pub fn rewrite(sql: &str) -> Option<String> {
             && !retype
             && (punct(i - 2, '(') || punct(i - 2, ',') || kw(i - 2, "COLUMN") || kw(i - 2, "ADD") || kw(i - 2, "EXISTS"));
         if cast || retype {
-            edits.push((range, "vector".to_string()));
+            edits.push((range, ty.to_string()));
         } else if column {
             if let Some(n) = width
                 && (n == 0 || n > crate::core::vector::MAX_DIMS)
@@ -89,8 +95,8 @@ pub fn rewrite(sql: &str) -> Option<String> {
             edits.push((
                 range,
                 match width {
-                    Some(n) => format!("vector CHECK (vector_dims({name}) = {n})"),
-                    None => "vector".to_string(),
+                    Some(n) => format!("{ty} CHECK (vector_dims({name}) = {n})"),
+                    None => ty.to_string(),
                 },
             ));
         }
@@ -534,6 +540,11 @@ mod tests {
             "ALTER TABLE items ADD COLUMN e vector CHECK (vector_dims(e) = 1536)"
         );
         assert_eq!(r("SELECT '[1,2,3]'::vector(3)"), "SELECT '[1,2,3]'::vector");
+        assert_eq!(
+            r("CREATE TABLE h (id int, e halfvec(2))"),
+            "CREATE TABLE h (id int, e halfvec CHECK (vector_dims(e) = 2))"
+        );
+        assert_eq!(r("SELECT '[1,2]'::halfvec(2)"), "SELECT '[1,2]'::halfvec");
         assert_eq!(r("SELECT CAST('[1,2,3]' AS vector)"), "SELECT CAST('[1,2,3]' AS vector)");
         // A column or a table of that name is left alone.
         assert_eq!(r("SELECT vector FROM t"), "SELECT vector FROM t");

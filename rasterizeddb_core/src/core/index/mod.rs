@@ -2480,7 +2480,7 @@ pub fn for_schema_in(schema: &crate::core::row::schema::TableSchema, placement: 
         if decl.method.is_ann() {
             // One live vector column (or an array of numbers).
             let column = match decl.columns.as_slice() {
-                [wo] => live(*wo).filter(|f| matches!(f.db_type, DbType::VECTOR | DbType::ARRAY)).map(|f| f.write_order as u32),
+                [wo] => live(*wo).filter(|f| matches!(f.db_type, DbType::VECTOR | DbType::HALFVEC | DbType::ARRAY)).map(|f| f.write_order as u32),
                 _ => None,
             };
             match column {
@@ -2613,7 +2613,7 @@ pub fn choose_method(requested: Option<Method>, types: &[DbType]) -> Result<Meth
             Ok(m)
         }
         Some(m @ Method::Ann { .. }) => match types {
-            [DbType::VECTOR | DbType::ARRAY] => Ok(m),
+            [DbType::VECTOR | DbType::HALFVEC | DbType::ARRAY] => Ok(m),
             [t] => Err(format!("a vector index is not supported on a {t:?} column: it covers one vector column")),
             _ => Err("a vector index is not supported over several columns: it covers one vector column".to_string()),
         },

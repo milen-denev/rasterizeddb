@@ -1518,6 +1518,7 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
         DbType::BOX => info("box", "box"),
         DbType::PATH => info("path", "path"),
         DbType::VECTOR => info("USER-DEFINED", "vector"),
+        DbType::HALFVEC => info("USER-DEFINED", "halfvec"),
         DbType::POLYGON => info("polygon", "polygon"),
         DbType::CIRCLE => info("circle", "circle"),
         DbType::INT4RANGE => info("int4range", "int4range"),

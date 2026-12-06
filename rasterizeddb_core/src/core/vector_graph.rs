@@ -49,11 +49,12 @@ impl AnnMetric {
     }
 
     pub fn from_opclass(name: &str) -> Option<AnnMetric> {
+        // `halfvec_*_ops` are the same distances over a `halfvec` column.
         Some(match name.to_ascii_lowercase().as_str() {
-            "vector_l2_ops" => AnnMetric::L2,
-            "vector_cosine_ops" => AnnMetric::Cosine,
-            "vector_ip_ops" => AnnMetric::Ip,
-            "vector_l1_ops" => AnnMetric::L1,
+            "vector_l2_ops" | "halfvec_l2_ops" => AnnMetric::L2,
+            "vector_cosine_ops" | "halfvec_cosine_ops" => AnnMetric::Cosine,
+            "vector_ip_ops" | "halfvec_ip_ops" => AnnMetric::Ip,
+            "vector_l1_ops" | "halfvec_l1_ops" => AnnMetric::L1,
             _ => return None,
         })
     }

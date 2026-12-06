@@ -24,6 +24,9 @@
 /// (`pg_type`); this one is fixed, in a range PostgreSQL leaves unused.
 pub const VECTOR_OID: u32 = 8490;
 
+/// The type OID `halfvec` is described with: fixed, as [`VECTOR_OID`].
+pub const HALFVEC_OID: u32 = 8492;
+
 /// Whether a vector index saves its graph's shape beside the table and
 /// reads it back at the next open (`--vector-index-cache`, on by default).
 /// Off, every open builds the graph from the rows.
@@ -249,28 +252,158 @@ pub fn encode(v: &[f32]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Whether `raw` is a stored `vector`, and of how many dimensions. An
-/// array's bytes never are: they start with a dimension count of at most 6
-/// as a big-endian `i32`, which read as this header is no dimensions.
+/// The header's second `u16` of a stored `halfvec`: two bytes an element.
+/// A `vector`'s is zero, as pgvector's binary form has it; on the wire a
+/// `halfvec` is sent with zero there too (`wire_form`).
+const HALF: [u8; 2] = [0, 1];
+
+/// A `halfvec` value as it is stored: the header of [`encode`] with the
+/// second `u16` one, then every element a big-endian IEEE half. An element
+/// past a half's range is pgvector's error.
+pub fn encode_half(v: &[f32]) -> Result<Vec<u8>, String> {
+    if v.is_empty() {
+        return Err("halfvec must have at least 1 dimension".to_string());
+    }
+    if v.len() > MAX_DIMS {
+        return Err(format!("halfvec cannot have more than {MAX_DIMS} dimensions"));
+    }
+    let mut out = Vec::with_capacity(4 + v.len() * 2);
+    out.extend_from_slice(&(v.len() as u16).to_be_bytes());
+    out.extend_from_slice(&HALF);
+    for x in v {
+        let h = f32_to_f16(*x);
+        if h & 0x7c00 == 0x7c00 {
+            return Err(format!("\"{x}\" is out of range for type halfvec"));
+        }
+        out.extend_from_slice(&h.to_be_bytes());
+    }
+    Ok(out)
+}
+
+/// `x` as the nearest IEEE half (ties to even); past the range, infinity.
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let man = bits & 0x7f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        // A subnormal half, or zero.
+        if e < -10 {
+            return sign;
+        }
+        let m = man | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let half = m >> shift;
+        let rest = m & ((1 << shift) - 1);
+        let mid = 1 << (shift - 1);
+        let round = rest > mid || (rest == mid && half & 1 == 1);
+        return sign | (half + round as u32) as u16;
+    }
+    let half = ((e as u32) << 10) | (man >> 13);
+    let rest = man & 0x1fff;
+    let round = rest > 0x1000 || (rest == 0x1000 && half & 1 == 1);
+    // A carry out of the mantissa raises the exponent, to infinity at most.
+    sign | (half + round as u32) as u16
+}
+
+/// The IEEE half `h` as an `f32`, exactly.
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x3ff) as u32;
+    let bits = match (exp, man) {
+        (0, 0) => sign,
+        (0, _) => {
+            // Subnormal: normalise.
+            let mut e = 127 - 15 + 1;
+            let mut m = man;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x3ff) << 13)
+        }
+        (0x1f, _) => sign | 0x7f80_0000 | (man << 13),
+        _ => sign | ((exp + 127 - 15) << 23) | (man << 13),
+    };
+    f32::from_bits(bits)
+}
+
+/// Whether `raw` is a stored `vector` or `halfvec`, and of how many
+/// dimensions. An array's bytes never are: they start with a dimension
+/// count of at most 6 as a big-endian `i32`, which read as this header is
+/// no dimensions.
 #[inline]
 pub fn stored_dims(raw: &[u8]) -> Option<usize> {
     let dims = u16::from_be_bytes([*raw.first()?, *raw.get(1)?]) as usize;
-    (dims > 0 && raw.get(2..4) == Some(&[0, 0]) && raw.len() == 4 + dims * 4).then_some(dims)
+    let width = match raw.get(2..4)? {
+        [0, 0] => 4,
+        [0, 1] => 2,
+        _ => return None,
+    };
+    (dims > 0 && raw.len() == 4 + dims * width).then_some(dims)
 }
 
-/// A stored `vector`'s numbers.
+/// Whether stored `raw` is a `halfvec`'s.
+#[inline]
+pub fn is_half(raw: &[u8]) -> bool {
+    raw.get(2..4) == Some(&HALF)
+}
+
+/// A stored `vector`'s (or `halfvec`'s) numbers.
 pub fn decode(raw: &[u8]) -> Option<Vec<f32>> {
-    stored_dims(raw)?;
-    Some(raw[4..].chunks_exact(4).map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect())
+    let mut out = Vec::new();
+    decode_into(raw, &mut out)?;
+    Some(out)
 }
 
-/// A stored `vector`'s numbers written over `out`, without an allocation
-/// when `out` has the room.
+/// A stored `vector`'s (or `halfvec`'s) numbers written over `out`, without
+/// an allocation when `out` has the room.
 pub fn decode_into(raw: &[u8], out: &mut Vec<f32>) -> Option<()> {
     stored_dims(raw)?;
     out.clear();
-    out.extend(raw[4..].chunks_exact(4).map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]])));
+    if is_half(raw) {
+        out.extend(raw[4..].chunks_exact(2).map(|c| f16_to_f32(u16::from_be_bytes([c[0], c[1]]))));
+    } else {
+        out.extend(raw[4..].chunks_exact(4).map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]])));
+    }
     Some(())
+}
+
+/// A stored value as pgvector's binary send form: a `halfvec`'s header
+/// carries zero where the stored one marks the width.
+pub fn wire_form(raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if is_half(raw) && raw.len() >= 4 {
+        let mut out = raw.to_vec();
+        out[2..4].copy_from_slice(&[0, 0]);
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
+}
+
+/// A `halfvec` received in pgvector's binary form, as stored.
+pub fn half_from_wire(raw: &[u8]) -> Option<Vec<u8>> {
+    let dims = u16::from_be_bytes([*raw.first()?, *raw.get(1)?]) as usize;
+    if dims == 0 || dims > MAX_DIMS || raw.get(2..4) != Some(&[0, 0]) || raw.len() != 4 + dims * 2 {
+        return None;
+    }
+    let mut out = raw.to_vec();
+    out[2..4].copy_from_slice(&HALF);
+    // NaN and infinity are not elements.
+    out[4..].chunks_exact(2).all(|c| u16::from_be_bytes([c[0], c[1]]) & 0x7c00 != 0x7c00).then_some(out)
+}
+
+/// `'[1,2,3]'` as a stored `halfvec`.
+pub fn encode_half_text(text: &str) -> Option<Vec<u8>> {
+    encode_half(&parse_text(text).ok()?).ok()
 }
 
 /// The numbers of a stored `vector` or of a stored array of numbers.
@@ -429,6 +562,39 @@ mod tests {
         assert!(distance(Metric::Cosine, &[0.0, 0.0], &[0.0, 1.0]).unwrap().is_nan());
         assert!(distance(Metric::L2, &a, &[1.0]).is_err());
         assert_eq!(norm(&[3.0, 4.0]), 5.0);
+    }
+
+    #[test]
+    fn halves_round_to_nearest_even_and_read_back_exactly() {
+        // Every half reads back as itself.
+        for h in 0u16..=0xffff {
+            if h & 0x7c00 == 0x7c00 {
+                continue;
+            }
+            assert_eq!(f32_to_f16(f16_to_f32(h)), h, "{h:#06x}");
+        }
+        assert_eq!(f16_to_f32(f32_to_f16(1.0)), 1.0);
+        assert_eq!(f16_to_f32(f32_to_f16(0.1)), 0.099975586);
+        assert_eq!(f16_to_f32(f32_to_f16(65504.0)), 65504.0);
+        assert_eq!(f32_to_f16(65520.0), 0x7c00, "rounds past the largest half");
+        assert_eq!(f16_to_f32(f32_to_f16(1e-8)), 0.0);
+        assert_eq!(f16_to_f32(f32_to_f16(6e-8)), 5.9604645e-8, "the least subnormal");
+        // Ties go to even: 2049 lies halfway between 2048 and 2050.
+        assert_eq!(f16_to_f32(f32_to_f16(2049.0)), 2048.0);
+        assert_eq!(f16_to_f32(f32_to_f16(2051.0)), 2052.0);
+        let stored = encode_half(&[1.0, -2.5, 0.1]).unwrap();
+        assert_eq!(stored.len(), 4 + 6);
+        assert_eq!(stored_dims(&stored), Some(3));
+        assert_eq!(decode(&stored).unwrap(), [1.0, -2.5, 0.099975586]);
+        assert_eq!(format_stored(&stored).unwrap(), "[1,-2.5,0.099975586]");
+        assert!(encode_half(&[70000.0]).unwrap_err().contains("out of range for type halfvec"));
+        let wire = wire_form(&stored);
+        assert_eq!(&wire[2..4], &[0, 0]);
+        assert_eq!(half_from_wire(&wire).unwrap(), stored);
+        // A vector's bytes are not a halfvec's, nor the other way.
+        let full = encode(&[1.0, 2.0]).unwrap();
+        assert!(!is_half(&full) && is_half(&stored));
+        assert!(half_from_wire(&full).is_none());
     }
 
     #[test]

@@ -792,6 +792,7 @@ pub(crate) fn cast_target(name: &str) -> Option<DbType> {
             "BOX" => DbType::BOX,
             "PATH" => DbType::PATH,
             "VECTOR" => DbType::VECTOR,
+            "HALFVEC" => DbType::HALFVEC,
             "POLYGON" => DbType::POLYGON,
             "CIRCLE" => DbType::CIRCLE,
             "INT4RANGE" => DbType::INT4RANGE,
@@ -4167,9 +4168,13 @@ pub fn static_type(expr: &Expr) -> DbType {
             if crate::core::rql::pg_functions::is_range(&ty(lhs)) {
                 return ty(lhs);
             }
-            // `vector op vector` is a vector (`vector_arith`).
+            // `vector op vector` is a vector, `halfvec op halfvec` a
+            // halfvec (`vector_arith`).
             if ty(lhs) == DbType::VECTOR || ty(rhs) == DbType::VECTOR {
                 return DbType::VECTOR;
+            }
+            if ty(lhs) == DbType::HALFVEC || ty(rhs) == DbType::HALFVEC {
+                return DbType::HALFVEC;
             }
             let timestamp = |e: &Expr| matches!(ty(e), DbType::DATETIME);
             // The same ranks as `wider_integer`, unsigned types one up.
@@ -4345,7 +4350,7 @@ pub fn at_display_scale(value: Value, scale: Option<u32>) -> Result<Value, Strin
 /// literal (`'[1,2,3]'`) or a `real[]` beside a vector is read as one.
 fn vector_arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> {
     use crate::core::vector::Elementwise;
-    let vectorish = |v: &Value| matches!(v.db_type(), Some(DbType::VECTOR | DbType::STRING | DbType::ARRAY));
+    let vectorish = |v: &Value| matches!(v.db_type(), Some(DbType::VECTOR | DbType::HALFVEC | DbType::STRING | DbType::ARRAY));
     let element = match op {
         ArithOp::Add => Some(Elementwise::Add),
         ArithOp::Sub => Some(Elementwise::Sub),
@@ -4362,6 +4367,12 @@ fn vector_arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> {
     let x = crate::core::rql::pg_functions::vector_of(a)?;
     let y = crate::core::rql::pg_functions::vector_of(b)?;
     let out = crate::core::vector::elementwise(element, &x, &y)?;
+    // Two halfvecs (or a halfvec and a literal) make a halfvec.
+    let full = matches!(a.db_type(), Some(DbType::VECTOR)) || matches!(b.db_type(), Some(DbType::VECTOR));
+    if !full {
+        let bytes = crate::core::vector::encode_half(&out)?;
+        return Ok(Value::Data { bytes, db_type: DbType::HALFVEC });
+    }
     let bytes = crate::core::vector::encode(&out).ok_or("a vector result could not be stored")?;
     Ok(Value::Data { bytes, db_type: DbType::VECTOR })
 }
@@ -4377,7 +4388,7 @@ fn vector_arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> {
 pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> {
     // `+`, `-`, `*` of two vectors: element by element, as pgvector's
     // `vector_add`, `vector_sub`, `vector_mul`.
-    if matches!(a.db_type(), Some(DbType::VECTOR)) || matches!(b.db_type(), Some(DbType::VECTOR)) {
+    if matches!(a.db_type(), Some(DbType::VECTOR | DbType::HALFVEC)) || matches!(b.db_type(), Some(DbType::VECTOR | DbType::HALFVEC)) {
         return vector_arith(a, op, b);
     }
     // `*`, `+`, `-` of two ranges: their intersection, union, difference.
@@ -8767,9 +8778,9 @@ pub(crate) fn is_column_distance(expr: &Expr) -> bool {
     crate::core::rql::pg_functions::distance_metric(*func).is_some()
         && matches!(
             args.as_slice(),
-            [Expr::Column(f), Expr::Literal { db_type: DbType::STRING | DbType::VECTOR, .. }]
-                | [Expr::Literal { db_type: DbType::STRING | DbType::VECTOR, .. }, Expr::Column(f)]
-                if f.db_type == DbType::VECTOR
+            [Expr::Column(f), Expr::Literal { db_type: DbType::STRING | DbType::VECTOR | DbType::HALFVEC, .. }]
+                | [Expr::Literal { db_type: DbType::STRING | DbType::VECTOR | DbType::HALFVEC, .. }, Expr::Column(f)]
+                if matches!(f.db_type, DbType::VECTOR | DbType::HALFVEC)
         )
 }
 
@@ -8806,8 +8817,9 @@ fn distance_over<'a>(
     let mut null = false;
     let mut operand = |e: &'a Expr| -> Option<(&'a [u8], &'a DbType)> {
         match e {
-            Expr::Literal { bytes, db_type: db_type @ (DbType::STRING | DbType::VECTOR) } => Some((bytes.as_slice(), db_type)),
-            Expr::Column(field) if field.db_type == DbType::VECTOR => {
+            Expr::Literal { bytes, db_type: db_type @ (DbType::STRING | DbType::VECTOR | DbType::HALFVEC) } => Some((bytes.as_slice(), db_type)),
+            // A `halfvec`'s header says its width: read as a `vector`.
+            Expr::Column(field) if matches!(field.db_type, DbType::VECTOR | DbType::HALFVEC) => {
                 if let Some(flag) = crate::core::rql::nullable::flag_field(&field.name, schema) {
                     if cell(flag.write_order).is_some_and(|(bytes, _)| crate::core::rql::nullable::flag_is_set(bytes)) {
                         null = true;
@@ -8817,7 +8829,7 @@ fn distance_over<'a>(
                 // A scan types a variable-width cell as text; the column's
                 // declared type says what its bytes are.
                 let (bytes, stored) = cell(field.write_order)?;
-                matches!(stored, DbType::VECTOR | DbType::STRING).then_some((bytes, &DbType::VECTOR))
+                matches!(stored, DbType::VECTOR | DbType::HALFVEC | DbType::STRING).then_some((bytes, &DbType::VECTOR))
             }
             _ => None,
         }
@@ -9623,6 +9635,17 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
     };
     if db_type == *target {
         return Ok(Value::Data { bytes, db_type });
+    }
+    // Between `vector`, `halfvec` and `real[]`: the numbers, re-stored at
+    // the target's width (a value past a half's range is that error).
+    if matches!(target, DbType::VECTOR | DbType::HALFVEC) && matches!(db_type, DbType::VECTOR | DbType::HALFVEC | DbType::ARRAY) {
+        let numbers = crate::core::rql::pg_functions::vector_of(&Value::Data { bytes, db_type })?;
+        let bytes = if *target == DbType::HALFVEC {
+            crate::core::vector::encode_half(&numbers)?
+        } else {
+            crate::core::vector::encode(&numbers).ok_or("a vector cannot be empty")?
+        };
+        return Ok(Value::Data { bytes, db_type: target.clone() });
     }
     // To `json`: text checked to be one document and kept as written; a
     // `jsonb` document as its text. A value travels as the `STRING` a `json`

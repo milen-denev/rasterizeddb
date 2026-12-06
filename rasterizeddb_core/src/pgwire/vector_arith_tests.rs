@@ -4,7 +4,6 @@
 
 use super::feature_round_tests::{column, db, ok, q};
 use super::owner_tests::session;
-use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vectors_add_subtract_and_multiply_element_by_element() {
@@ -51,4 +50,38 @@ async fn sum_and_avg_of_vectors_are_vectors() {
     assert!(q(&db, &mut s, mixed).await.expect_err("refused").contains("expected 3 dimensions, not 2"));
     // A centroid is a vector a distance takes.
     assert_eq!(column(&ok(&db, &mut s, "SELECT id FROM v WHERE e IS NOT NULL ORDER BY e <-> (SELECT avg(e) FROM v) LIMIT 1").await), ["2"]);
+}
+
+/// pgvector's `halfvec`: two bytes an element, the same operators, casts
+/// to and from `vector`, and an approximate index over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn halfvec_stores_halves_and_measures_like_a_vector() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE h (id INT PRIMARY KEY, e halfvec(3))").await;
+    ok(&db, &mut s, "INSERT INTO h VALUES (1, '[1,2,3]'), (2, '[0.1,5,6]'), (3, NULL)").await;
+    let one = async |s: &mut _, sql: &str| column(&ok(&db, s, sql).await);
+    // Kept at half precision, printed as pgvector prints it.
+    assert_eq!(one(&mut s, "SELECT e FROM h WHERE id = 2").await, ["[0.099975586,5,6]"]);
+    assert_eq!(one(&mut s, "SELECT e <-> '[1,2,4]' FROM h WHERE id = 1").await, ["1"]);
+    assert_eq!(one(&mut s, "SELECT id FROM h WHERE e IS NOT NULL ORDER BY e <-> '[0,5,6]' LIMIT 1").await, ["2"]);
+    assert_eq!(one(&mut s, "SELECT vector_dims(e) FROM h WHERE id = 1").await, ["3"]);
+    assert_eq!(one(&mut s, "SELECT e + e FROM h WHERE id = 1").await, ["[2,4,6]"]);
+    assert_eq!(one(&mut s, "SELECT avg(e) FROM h").await, ["[0.5498047,3.5,4.5]"], "avg(halfvec) is a halfvec");
+    // To and from `vector`.
+    assert_eq!(one(&mut s, "SELECT '[0.1,2]'::vector::halfvec").await, ["[0.099975586,2]"]);
+    assert_eq!(one(&mut s, "SELECT e::vector FROM h WHERE id = 1").await, ["[1,2,3]"]);
+    // The width check and the range check.
+    assert!(q(&db, &mut s, "INSERT INTO h VALUES (4, '[1,2]')").await.is_err(), "two dimensions in halfvec(3)");
+    assert!(q(&db, &mut s, "INSERT INTO h VALUES (4, '[1,2,70000]')").await.is_err(), "past a half's range");
+    let e = q(&db, &mut s, "SELECT '[70000]'::halfvec").await.expect_err("refused");
+    assert!(e.contains("out of range for type halfvec"), "{e}");
+    let e = q(&db, &mut s, "INSERT INTO h VALUES (5, '[1,2,70000]')").await.expect_err("refused");
+    assert!(e.contains("out of range for type halfvec"), "{e}");
+    // The catalogue names the type.
+    assert_eq!(one(&mut s, "SELECT typname FROM pg_type WHERE oid = 8492").await, ["halfvec"]);
+    // An approximate index over the column answers as the scan does.
+    ok(&db, &mut s, "CREATE INDEX h_ann ON h USING hnsw (e halfvec_l2_ops)").await;
+    super::vector_filter_tests::wait_for_index(&db, "h").await;
+    assert_eq!(one(&mut s, "SELECT id FROM h ORDER BY e <-> '[0,5,6]' LIMIT 2").await, ["2", "1"]);
 }

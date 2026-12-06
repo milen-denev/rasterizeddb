@@ -1435,7 +1435,7 @@ fn vector_bytes_into(bytes: &[u8], db_type: &DbType, out: &mut Vec<f32>) -> Resu
         static LAST_TEXT: std::cell::RefCell<(String, Vec<f32>)> = const { std::cell::RefCell::new((String::new(), Vec::new())) };
     }
     match db_type {
-        DbType::VECTOR => {
+        DbType::VECTOR | DbType::HALFVEC => {
             crate::core::vector::decode_into(bytes, out).ok_or_else(|| "a stored vector is damaged".to_string())
         }
         DbType::ARRAY => {

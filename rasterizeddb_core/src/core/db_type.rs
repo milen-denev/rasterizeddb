@@ -160,6 +160,9 @@ pub enum DbType {
     /// binary form (`core::vector`), four bytes an element after a four-byte
     /// header. Variable-width, and physically a `STRING`.
     VECTOR,
+    /// pgvector's `halfvec`: a [`DbType::VECTOR`] at two bytes an element,
+    /// its header marking the width (`core::vector::encode_half`).
+    HALFVEC,
     /// Sentinel / UNKNOWN type. Used for forward-compat and internal meta records.
     UNKNOWN,
     NULL,
@@ -201,6 +204,7 @@ impl DbType {
             | DbType::VARBIT
             | DbType::PATH
             | DbType::VECTOR
+            | DbType::HALFVEC
             | DbType::POLYGON
             | DbType::INT4RANGE
             | DbType::INT8RANGE
@@ -233,6 +237,7 @@ impl DbType {
                 | DbType::VARBIT
                 | DbType::PATH
                 | DbType::VECTOR
+                | DbType::HALFVEC
                 | DbType::POLYGON
                 | DbType::INT4RANGE
                 | DbType::INT8RANGE
@@ -297,6 +302,7 @@ impl DbType {
             DbType::TSTZRANGE => 43,
             DbType::DATERANGE => 44,
             DbType::VECTOR => 48,
+            DbType::HALFVEC => 49,
             DbType::UNKNOWN => 252,
             // Never written to disk: it exists only so the wire layer can say
             // `jsonb`, and so a rebuilt document keeps its JSON-ness while it
@@ -370,6 +376,7 @@ impl DbType {
             43 => DbType::TSTZRANGE,
             44 => DbType::DATERANGE,
             48 => DbType::VECTOR,
+            49 => DbType::HALFVEC,
             23 => DbType::JSON,
             45 => DbType::BPCHAR(0),
             252 => DbType::UNKNOWN,
@@ -412,6 +419,7 @@ impl DbType {
             | DbType::VARBIT
             | DbType::PATH
             | DbType::VECTOR
+            | DbType::HALFVEC
             | DbType::POLYGON
             | DbType::INT4RANGE
             | DbType::INT8RANGE
@@ -495,6 +503,7 @@ impl DbType {
             DbType::DATERANGE => 3912,
             DbType::INT8RANGE => 3926,
             DbType::VECTOR => crate::core::vector::VECTOR_OID,
+            DbType::HALFVEC => crate::core::vector::HALFVEC_OID,
             _ => 25, // fallback TEXT
         }
     }

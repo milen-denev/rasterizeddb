@@ -271,6 +271,7 @@ impl AggFunc {
             AggFunc::Sum => match arg {
                 Some(DbType::INTERVAL) => DbType::INTERVAL,
                 Some(DbType::VECTOR) => DbType::VECTOR,
+                Some(DbType::HALFVEC) => DbType::HALFVEC,
                 Some(DbType::F32) => DbType::F32,
                 Some(DbType::F64) => DbType::F64,
                 Some(
@@ -296,6 +297,7 @@ impl AggFunc {
                 Some(DbType::F32) | Some(DbType::F64) => DbType::F64,
                 Some(DbType::INTERVAL) if *self == AggFunc::Avg => DbType::INTERVAL,
                 Some(DbType::VECTOR) if *self == AggFunc::Avg => DbType::VECTOR,
+                Some(DbType::HALFVEC) if *self == AggFunc::Avg => DbType::HALFVEC,
                 _ => DbType::DECIMAL,
             },
             AggFunc::StringAgg => DbType::STRING,
@@ -1559,7 +1561,7 @@ impl Acc {
             AggFunc::Sum | AggFunc::Avg => match arg.map(|f| &f.db_type) {
                 Some(DbType::F32) | Some(DbType::F64) => Acc::FloatSum { total: 0.0, n: 0 },
                 Some(DbType::INTERVAL) => Acc::IntervalSum { months: 0, days: 0, micros: 0, n: 0 },
-                Some(DbType::VECTOR) => Acc::VectorSum { total: Vec::new(), n: 0, mismatch: None },
+                Some(DbType::VECTOR | DbType::HALFVEC) => Acc::VectorSum { total: Vec::new(), n: 0, mismatch: None },
                 other => {
                     let scaled = matches!(other, Some(DbType::DECIMAL));
                     let declared = arg.and_then(|f| f.scale);
@@ -2554,7 +2556,11 @@ impl Acc {
                     }
                     out.push(v);
                 }
-                crate::core::vector::encode(&out).ok_or("a vector aggregate has no value")?
+                if *result_type == DbType::HALFVEC {
+                    crate::core::vector::encode_half(&out)?
+                } else {
+                    crate::core::vector::encode(&out).ok_or("a vector aggregate has no value")?
+                }
             }
             Acc::IntervalSum { months, days, micros, n } => {
                 let out_of_range = || "interval out of range".to_string();

@@ -2288,8 +2288,10 @@ pub async fn substitute_in_subqueries(
         // A `vector` column's value (`ORDER BY v <-> (SELECT v FROM t WHERE
         // id = 5)`): a scan reports the cell as text, as it does a document,
         // and its packed bytes were refused as a constant.
-        let vector = crate::core::rql::cte::declared_item_types(&found.inner_sql, database).first().cloned().flatten()
-            == Some(crate::core::db_type::DbType::VECTOR);
+        let vector = matches!(
+            crate::core::rql::cte::declared_item_types(&found.inner_sql, database).first().cloned().flatten(),
+            Some(crate::core::db_type::DbType::VECTOR | crate::core::db_type::DbType::HALFVEC)
+        );
         let vector_literal = match rows.as_slice() {
             [row] if vector && row.columns.len() == 1 && row.columns[0].column_type != crate::core::db_type::DbType::NULL => {
                 crate::core::vector::format_stored(row.columns[0].data.into_slice())

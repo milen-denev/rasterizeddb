@@ -8,7 +8,7 @@ use super::feature_round_tests::{column, db, ok};
 use super::owner_tests::{Session, session};
 use super::*;
 
-async fn wait_for_index(db: &Arc<Database>, table: &str) {
+pub(super) async fn wait_for_index(db: &Arc<Database>, table: &str) {
     let t = db.table_for_tests(table).expect("the table");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
     while t.indexes().unwrap().is_some_and(|ix| !ix.is_ready()) {
