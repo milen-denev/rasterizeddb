@@ -648,6 +648,34 @@ async fn publications_are_stored_and_listed() {
     assert!(ok(&db, &mut s, "SELECT pubname FROM pg_publication").await.is_empty());
 }
 
+/// The forms that read the publication relations through a join, a UNION or
+/// a subquery (psql's `\d`, pgjdbc) answer from them once a publication
+/// exists. They were taken for relations that are always empty and answered
+/// with no rows: `\d pa` listed no publication for a published table.
+#[cfg(feature = "logical_replication")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joined_publication_relations_list_what_exists() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE pj (id INT PRIMARY KEY)").await;
+    // None yet: the shortcut still answers, with no rows and no error.
+    let joined = "SELECT p.pubname FROM pg_catalog.pg_publication p JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid ORDER BY 1";
+    assert!(ok(&db, &mut s, joined).await.is_empty());
+    let unioned = "SELECT pubname FROM pg_catalog.pg_publication p WHERE p.puballtables UNION SELECT p.pubname FROM pg_catalog.pg_publication p JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid ORDER BY 1";
+    assert!(ok(&db, &mut s, unioned).await.is_empty());
+    ok(&db, &mut s, "CREATE PUBLICATION pub_j FOR TABLE pj").await;
+    ok(&db, &mut s, "CREATE PUBLICATION pub_every FOR ALL TABLES").await;
+    assert_eq!(column(&ok(&db, &mut s, joined).await), ["pub_j"]);
+    assert_eq!(column(&ok(&db, &mut s, unioned).await), ["pub_every", "pub_j"]);
+    // psql 17's `\d pj` publication footer, as it sends it.
+    let oid = one(&db, &mut s, "SELECT oid FROM pg_class WHERE relname = 'pj'").await;
+    let footer = format!(
+        "SELECT pubname\n     , NULL\n     , NULL\nFROM pg_catalog.pg_publication p\n     JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid\n     JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid\nWHERE pc.oid ='{oid}' and pg_catalog.pg_relation_is_publishable('{oid}')\nUNION\nSELECT pubname\n     , pg_get_expr(pr.prqual, c.oid)\n     , (CASE WHEN pr.prattrs IS NOT NULL THEN\n         (SELECT string_agg(attname, ', ')\n           FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s,\n                pg_catalog.pg_attribute\n          WHERE attrelid = pr.prrelid AND attnum = prattrs[s])\n        ELSE NULL END) FROM pg_catalog.pg_publication p\n     JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid\n     JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid\nWHERE pr.prrelid = '{oid}'\nUNION\nSELECT pubname\n     , NULL\n     , NULL\nFROM pg_catalog.pg_publication p\nWHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('{oid}')\nORDER BY 1;"
+    );
+    let rows = ok(&db, &mut s, &footer).await;
+    assert_eq!(column(&rows), ["pub_every", "pub_j"], "{rows:?}");
+}
+
 /// The walsender: `START_REPLICATION` streams a published table's changes
 /// as pgoutput, leaves an unpublished table out, takes the consumer's
 /// confirmation and ends at its `CopyDone`.

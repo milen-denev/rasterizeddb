@@ -1907,6 +1907,12 @@ pub fn regclass_name(oid: i64) -> String {
         .unwrap_or_else(|| oid.to_string())
 }
 
+/// `pg_relation_is_publishable(oid)`: the oid names an ordinary or a
+/// partitioned table (not a view, sequence or index).
+pub fn relation_is_publishable(oid: i64) -> bool {
+    lookup().is_some_and(|m| m.rels.iter().any(|r| r.oid == oid && matches!(r.kind, "r" | "p")))
+}
+
 // ------------------------------------------------------------------ relations
 
 pub(crate) const NEW_VIEWS: &[&str] = &[

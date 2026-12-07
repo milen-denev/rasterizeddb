@@ -381,8 +381,9 @@ impl Builder {
     }
 
     /// What an open does with the B-tree, hash and path indexes
-    /// (`--index-storage`): rebuild them from rows (the default), or load
-    /// the snapshot a clean shutdown wrote. Hot:
+    /// (`--index-storage`): load the snapshot a clean shutdown or checkpoint
+    /// wrote, extended after a crash (the default), or rebuild them from
+    /// rows. Hot:
     /// `index_snapshot.index_storage`.
     pub fn index_storage(self, storage: IndexStorage) -> Self {
         self.config("index_snapshot.index_storage", storage.name())
@@ -592,9 +593,11 @@ impl Builder {
     }
 
     /// How many bytes of committed changes one logical replication slot may
-    /// hold for a consumer that is behind before it is invalidated
-    /// (`--replication-slot-memory-mb`, default 256 MiB; at least 1 MiB). A
-    /// slot's backlog lives in memory. Set at every start.
+    /// hold in memory for a consumer that is behind
+    /// (`--replication-slot-memory-mb`, default 256 MiB; at least 1 MiB).
+    /// Past it a durable slot reads from its spool on disk until the
+    /// consumer catches up; a temporary slot is invalidated. Set at every
+    /// start.
     pub fn logical_slot_memory(mut self, bytes: usize) -> Self {
         self.settings.logical_slot_memory = bytes;
         self
@@ -612,7 +615,8 @@ impl Builder {
         self
     }
 
-    /// Ends the longest-running statement (SQLSTATE 53200) when the
+    /// Ends the statement holding the most memory (SQLSTATE 53200; the
+    /// oldest when none has charged any) when the
     /// **process's** resident memory passes this, then every running one if
     /// it stays above, before the kernel's out-of-memory killer ends the
     /// process (`--memory-limit`, default off; Linux and Windows). `"8GiB"`,

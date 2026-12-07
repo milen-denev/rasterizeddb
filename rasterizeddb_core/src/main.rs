@@ -241,8 +241,9 @@ struct Args {
     serializable: String,
 
     /// Megabytes of committed changes one logical replication slot may hold
-    /// for a consumer that is behind, before the slot is invalidated
-    /// (default: 256). A slot's backlog lives in memory.
+    /// in memory for a consumer that is behind (default: 256). Past it a
+    /// durable slot reads from its on-disk spool until the consumer catches
+    /// up; a temporary slot is invalidated.
     #[cfg(feature = "logical_replication")]
     #[arg(long = "replication-slot-memory-mb", value_name = "MB", default_value_t = 256)]
     replication_slot_memory_mb: usize,
@@ -915,8 +916,8 @@ struct Args {
     #[arg(long = "write-min-free", value_name = "SIZE")]
     write_min_free: Option<String>,
 
-    /// End the longest-running statement (53200) when the server's resident
-    /// memory passes this, then every running one if it stays above, before
+    /// End the statement holding the most memory (the oldest when none has
+    /// charged any) with 53200 when the server's resident memory passes this, then every running one if it stays above, before
     /// the kernel's out-of-memory killer ends the server. `8GiB`, bytes, or
     /// `N%` of the memory this process may use; `0` is off (default off; the
     /// mission-critical profile sets 90%). Linux and Windows.

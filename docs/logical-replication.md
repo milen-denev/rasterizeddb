@@ -125,5 +125,7 @@ before stamping it (an update already does). In a database that has a slot:
 - Engine tables (`__…`) and temporary relations are never streamed.
 - A table partitioned with `PARTITION BY RANGE`/`LIST` is streamed as its
   partitions, under their own names (publish them, or `FOR ALL TABLES`).
-- Tested against a protocol-level client and `test_decoding` output, not
-  yet against Debezium or a PostgreSQL subscriber.
+- Tested against a protocol-level client, `test_decoding` output and
+  Debezium Server 3.0.7 (snapshot, then streamed inserts, updates and
+  deletes, across a server restart); not yet against a PostgreSQL
+  subscriber.

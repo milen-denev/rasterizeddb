@@ -156,7 +156,7 @@ pub fn start(limit: u64) {
                     "resident memory {} is over the limit {} (--memory-limit): ended {}",
                     human(rss),
                     human(limit),
-                    if everyone { format!("all {ended} running statements") } else { "the longest-running statement".into() }
+                    if everyone { format!("all {ended} running statements") } else { "the statement holding the most memory".into() }
                 );
             }
             // Over the limit with no client statement to end (the caches, a
@@ -190,7 +190,8 @@ fn shed(rss: u64, cached: u64, drop: impl FnOnce(), measure: impl FnOnce() -> Op
     Some(measure().unwrap_or(rss))
 }
 
-/// Ends the longest-running client statement, or every one; how many.
+/// Ends the client statement holding the most memory (the oldest when none
+/// charged any), or every one; how many.
 fn end_statements(everyone: bool) -> usize {
     end_among(crate::core::cancel::running_statements(), everyone)
 }
