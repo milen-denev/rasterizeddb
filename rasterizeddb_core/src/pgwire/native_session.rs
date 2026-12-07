@@ -484,6 +484,11 @@ pub(crate) struct NativeSession {
     /// ignored them: a role held to `statement_timeout = 5s` over the
     /// PostgreSQL protocol ran unbounded over this one.
     role_settings: tokio::sync::OnceCell<super::StartupSettings>,
+    /// This connection's statements that took the native path as a
+    /// non-superuser ([`NATIVE_ROLE_FAST_PATH_TAKEN`] counts the process's).
+    /// A test reads its own session's here: the process-wide count also
+    /// moves with every other test running beside it.
+    fast_path_taken: std::sync::atomic::AtomicU64,
     /// The connection is `rastcp/2`, which may not hold a block.
     multiplexed: bool,
     /// Whether a block is open: read without the lock, so a statement
@@ -577,6 +582,7 @@ impl NativeSession {
             authenticated,
             trust_admin: tokio::sync::OnceCell::new(),
             role_settings: tokio::sync::OnceCell::new(),
+            fast_path_taken: std::sync::atomic::AtomicU64::new(0),
             multiplexed,
             in_block: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
@@ -792,6 +798,7 @@ impl NativeSession {
         );
         if unpoliced {
             NATIVE_ROLE_FAST_PATH_TAKEN.fetch_add(1, Ordering::Relaxed);
+            self.fast_path_taken.fetch_add(1, Ordering::Relaxed);
         }
         unpoliced
     }
@@ -1890,10 +1897,6 @@ fn text_rows(columns: &[i32], rows: &[Vec<Option<Vec<u8>>>]) -> Vec<u8> {
     answer
 }
 
-/// Whether `stmt`'s first word is a verb that reads or writes rows
-/// (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `WITH`, `VALUES`, `TABLE`), which
-/// no schema-object statement begins with. Anything else, a leading comment
-/// or parenthesis included, answers false and is looked at in full.
 static NATIVE_ROLE_FAST_PATH: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
 
 fn native_role_fast_path_switch() -> &'static std::sync::atomic::AtomicBool {
@@ -1906,6 +1909,14 @@ fn native_role_fast_path_switch() -> &'static std::sync::atomic::AtomicBool {
 /// ([`NativeSession::checked_on_native_path`]). For tests and diagnostics.
 pub static NATIVE_ROLE_FAST_PATH_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+impl NativeSession {
+    /// How many of this connection's statements took the native path as a
+    /// non-superuser. For tests and diagnostics.
+    pub(crate) fn fast_path_taken(&self) -> u64 {
+        self.fast_path_taken.load(Ordering::Relaxed)
+    }
+}
+
 fn native_role_fast_path_on() -> bool {
     native_role_fast_path_switch().load(Ordering::Relaxed)
 }
@@ -1917,6 +1928,10 @@ pub fn set_native_role_fast_path(on: bool) {
     native_role_fast_path_switch().store(on, Ordering::Relaxed);
 }
 
+/// Whether `stmt`'s first word is a verb that reads or writes rows
+/// (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `WITH`, `VALUES`, `TABLE`), which
+/// no schema-object statement begins with. Anything else, a leading comment
+/// or parenthesis included, answers false and is looked at in full.
 pub(crate) fn begins_with_data_verb(stmt: &str) -> bool {
     let word = stmt
         .trim_start()
