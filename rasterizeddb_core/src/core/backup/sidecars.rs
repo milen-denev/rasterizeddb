@@ -34,24 +34,31 @@ use log::warn;
 use super::manifest::{SidecarFile, SidecarShipment};
 
 /// What tells a file replaced by a rename from the one it replaced: the
-/// device and inode on Unix, the creation time elsewhere.
+/// device and inode on Unix, the volume serial and file index on Windows.
+/// Not the creation time: NTFS tunnelling gives a file renamed over a name
+/// the creation time of the file it replaced, so a keyring rewritten by
+/// rename would read as the same file (unchanged at the same length, an
+/// append when longer, which a restore would splice onto the old bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Identity(u64, u64);
 
-fn identity(meta: &std::fs::Metadata) -> Identity {
+#[allow(unused_variables)] // each platform reads one of the two
+fn identity(file: &std::fs::File, meta: &std::fs::Metadata) -> io::Result<Identity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Identity(meta.dev(), meta.ino())
+        Ok(Identity(meta.dev(), meta.ino()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let created = meta
-            .created()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos() as u64);
-        Identity(created, 0)
+        let (volume, index) = crate::core::sync_path::volume_and_index_of(file)?;
+        Ok(Identity(volume, index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // No identity to be had: every capture ships each file whole.
+        let _ = meta;
+        Ok(Identity(u64::MAX, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)))
     }
 }
 
@@ -143,7 +150,7 @@ impl Tracker {
                 Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
             };
             let meta = file.metadata()?;
-            let mark = Mark { identity: identity(&meta), len: meta.len() };
+            let mark = Mark { identity: identity(&file, &meta)?, len: meta.len() };
             let from = match before.get(&name) {
                 Some(was) if *was == mark => {
                     marks.insert(name, mark);

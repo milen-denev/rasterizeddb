@@ -150,6 +150,15 @@ pub fn rename_when_released(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(windows)]
 pub fn volume_and_index(path: &Path) -> io::Result<(u64, u64)> {
     use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let file = File::options().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
+    volume_and_index_of(&file)
+}
+
+/// [`volume_and_index`] of a file already open: the file that handle reads,
+/// whatever its name points at by now.
+#[cfg(windows)]
+pub fn volume_and_index_of(file: &File) -> io::Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     #[repr(C)]
     #[allow(non_snake_case)]
@@ -168,8 +177,6 @@ pub fn volume_and_index(path: &Path) -> io::Result<(u64, u64)> {
     unsafe extern "system" {
         fn GetFileInformationByHandle(file: *mut std::ffi::c_void, info: *mut ByHandleFileInformation) -> i32;
     }
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    let file = File::options().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
     // SAFETY: the handle is open for the call and `info` is a plain struct
     // the call fills.
     let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
