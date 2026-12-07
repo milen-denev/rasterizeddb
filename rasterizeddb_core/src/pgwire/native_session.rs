@@ -1912,6 +1912,7 @@ pub static NATIVE_ROLE_FAST_PATH_TAKEN: std::sync::atomic::AtomicU64 = std::sync
 impl NativeSession {
     /// How many of this connection's statements took the native path as a
     /// non-superuser. For tests and diagnostics.
+    #[cfg(test)]
     pub(crate) fn fast_path_taken(&self) -> u64 {
         self.fast_path_taken.load(Ordering::Relaxed)
     }
