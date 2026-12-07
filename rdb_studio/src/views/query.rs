@@ -262,6 +262,7 @@ fn toolbar(studio: &Studio) -> Element<'_, Message> {
             has_table.then_some(Message::InsertTemplate(template)),
         ));
     }
+    templates = templates.push(Space::new().width(Fill)).push(ef_search(studio, idle));
 
     container(
         column![
@@ -299,6 +300,41 @@ fn toolbar(studio: &Studio) -> Element<'_, Message> {
     .width(Fill)
     .style(theme::header)
     .into()
+}
+
+/// `hnsw.ef_search`: how wide a vector index's graph is walked, so how many
+/// true neighbours a `ORDER BY v <-> … LIMIT k` finds against how long it
+/// takes. Set on the editor's session, so it holds for what the editor runs.
+///
+/// Over the native protocol a server keeps no setting between autocommit
+/// statements, and the SET would be accepted and forgotten; the box says so
+/// rather than offering a control that does nothing.
+fn ef_search<'a>(studio: &'a Studio, idle: bool) -> Element<'a, Message> {
+    let native = studio
+        .session
+        .as_ref()
+        .is_some_and(|s| s.transport == crate::model::Transport::Native);
+    let mut line = row![
+        text("hnsw.ef_search").size(10).font(theme::MONO).color(theme::TEXT_DIM),
+        iced::widget::text_input("default", &studio.ef_search)
+            .on_input(Message::EfSearch)
+            .padding([2, 6])
+            .size(11)
+            .font(theme::MONO)
+            .style(theme::input)
+            .width(Length::Fixed(70.0)),
+        small_button("SET", (idle && !native).then_some(Message::ApplyEfSearch)),
+    ]
+    .spacing(6)
+    .align_y(Center);
+    if native {
+        line = line.push(
+            text("over the PostgreSQL protocol only: native keeps no session setting")
+                .size(10)
+                .color(theme::TEXT_FAINT),
+        );
+    }
+    line.into()
 }
 
 /// Where the editor's own transaction stands, when it is in one: a block left

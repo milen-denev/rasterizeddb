@@ -28,19 +28,19 @@ install -Dm755 rdb-studio ~/.local/bin/rdb-studio      # the desktop file runs `
 | **Dashboard** | What is the database *doing*, as a live line per metric, plus where the space is going |
 | **Overview** | Every statistic the server reports, grouped, with the six that matter as tiles |
 | **Tables** | Every table with its sizes and what is holding it — memory, files, S3 — and one table's columns, indexes, partitions and statistics |
-| **Schema** | The foreign keys as a layered map, each line anchored at the column it joins |
+| **Schema** | The foreign keys as a layered map, each line anchored at the column it joins; a key checked at COMMIT (`DEFERRABLE`) is dashed |
 | **Data** | A page of rows, editable in place, with insert and delete, a `WHERE` filter, and CSV import |
-| **Query** | Several statements at a time, each reporting separately, with timings, a row limit, cancel, notices, completion and a history you can prune |
+| **Query** | Several statements at a time, each reporting separately, with timings, a row limit, cancel, notices, completion and a history you can prune; and `hnsw.ef_search` for the editor's session (over the PostgreSQL protocol: native keeps no session setting) |
 | **Activity** | What the *server* has been running, what each cost, how many rows it had to read to answer, and how much of the time went on relations it had to build first |
 | **Bench** | How fast one statement runs: queries per second and end-to-end latency (mean, median, p90/p95/p99/p99.9, min, max) over N connections of its own, with warm-up, simple or prepared protocol, and runs kept side by side to compare |
-| **Backup** | What is stored in S3, whether archiving is healthy, and restoring from it |
+| **Backup** | What is stored in S3, whether archiving is healthy, restoring from it, and `VERIFY BACKUP`: the same target restored into a scratch directory, every table read back, and the copy removed |
 | **Branches** | Each branch of a database, making one (now or at a past point), and per branch what a merge would do, then merge, reset, promote or drop |
 | **Storage** | Which directories the database writes into, how full each is, and which one holds each table |
-| **Replication** | Whether it is on, who it is talking to, and how far behind they are |
+| **Replication** | Whether it is on, who it is talking to, how far behind they are, whether their data agrees (`REPLICATION CHECK`), and the change-data-capture slots reading the stream, with a drop for an idle one |
 | **Migrate** | Importing a live PostgreSQL database into this one |
 | **Keys** | RasterizedDB's key/value store: keys scanned a page at a time by pattern, each value read by its type, with its expiry |
 | **Roles** | Who may log in: create a role, set its password, drop it (password hashes are never read) |
-| **Config** | Every runtime knob: the ones a running server can change applied live, restart-only ones saved for the next start where the server can save them, fixed choices as dropdowns |
+| **Config** | Every runtime knob: the ones a running server can change applied live, restart-only ones saved for the next start where the server can save them, fixed choices as dropdowns; and the start-up profile (`--profile`) the server runs under, with what it set |
 
 Databases and tables are created and dropped from the sidebar; columns are
 added, renamed, retyped, made (non-)nullable and dropped from the table detail
@@ -63,7 +63,13 @@ for a partitioned table) and **STATISTICS**.
   afterwards, because a RasterizedDB server before `fc3849c` answered both with
   success and kept the index; the status bar says so when that happens.
 - **CHECK INDEXES** (RasterizedDB) runs `rdb_index_check`, the audit of a
-  table's indexes against its rows, and reports its verdict.
+  table's indexes against its rows, and reports its verdict. **VERIFY** runs
+  `rdb_verify_table`: every value read back, the indexes and filter checked,
+  and the row checksums where the table keeps them (superuser only).
+- **NEW INDEX** also builds a **VECTOR (HNSW)** index over a `vector` or
+  `halfvec` column, for one distance: L2 (`<->`), cosine (`<=>`), inner
+  product (`<#>`) or L1 (`<+>`). The column picker offers `VECTOR(n)`,
+  `HALFVEC(n)` and `SPARSEVEC(n)`.
 - **NEW TABLE** can partition by hash (RasterizedDB): up to three key columns,
   leading column first, and a partition count. A key column is made NOT NULL as
   it is picked, and marking several columns PK makes a composite primary key,
@@ -71,6 +77,14 @@ for a partitioned table) and **STATISTICS**.
   slice of the hash space, whether it has files yet, and its size. ADD COLUMN
   and NEW INDEX work on a partitioned table as on a plain one: the server
   applies them to every partition. Only the partition key is fixed.
+- **NEW TABLE** can also partition by **RANGE** (up to 32 key columns,
+  compared as a row) or **LIST** (one column), PostgreSQL's declarative
+  partitioning. The parent holds no rows; its pane gets a PARTITIONS lens
+  (from `SHOW DECLARED PARTITIONS`) listing each partition with its bound,
+  with NEW PARTITION (`FOR VALUES FROM … TO …`, `IN (…)` or `DEFAULT`),
+  DETACH and DROP. A partition's pane names its parent and bound.
+- Each table and column shows its comment. COMMENT on the pane, or the
+  column's EDIT dialog, writes `COMMENT ON … IS …`; emptied, it is removed.
 - A table whose row slots outnumber its live rows ten to one or more — a small
   table updated in a loop, where each update leaves a dead version behind —
   says so above its columns, with both counts. The figures are `SHOW TABLE
