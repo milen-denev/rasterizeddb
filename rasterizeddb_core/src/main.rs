@@ -408,8 +408,8 @@ struct Args {
     filter_checkpoint_secs: Option<u64>,
 
     /// What an open does with the B-tree, hash and path indexes:
-    /// `rebuild` them from rows (the default), or load the `snapshot` a
-    /// clean shutdown, `rdb_index_checkpoint` or the idle checkpoint wrote
+    /// load the `snapshot` a clean shutdown, `rdb_index_checkpoint` or the
+    /// idle checkpoint wrote (the default), or `rebuild` them from rows
     /// (docs/persistent-indexes.md §4). The startup value of `SET CONFIG
     /// index_snapshot.index_storage`; it must be set here for the opens at
     /// startup to load.

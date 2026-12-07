@@ -78,7 +78,10 @@ pub(super) fn spawn_after_load<S: StorageIO>(parts: AuditParts<S>) {
     }
     tokio::spawn(async move {
         parts.seal.gate.loads().settled().await;
-        let loaded = load::Origin::of(parts.seal.index_origin.load(Ordering::Acquire)) == load::Origin::Loaded;
+        let loaded = matches!(
+            load::Origin::of(parts.seal.index_origin.load(Ordering::Acquire)),
+            load::Origin::Loaded | load::Origin::Extended
+        );
         if !loaded || parts.gone() || !audit::chosen(parts.seal.gate.dir()) {
             return;
         }
@@ -304,7 +307,9 @@ async fn run<S: StorageIO>(parts: &AuditParts<S>, kind: Kind) -> Outcome {
 }
 
 /// A mismatch (module documentation of `index_store::audit`): a ticket, so
-/// `DIRTY` is durable and the bad snapshot never loads again; under it,
+/// `DIRTY` is durable, and the snapshot unlinked, so the bad snapshot never
+/// loads again, nor is extended after a crash (`DIRTY_TRACKED` alone would
+/// leave it a delta base); under it,
 /// what failed is demoted and cleared; then it is rebuilt from rows as the
 /// open's build and backfill do, into the installed structures, which
 /// writes keep feeding meanwhile (a write that lands after the build passed
@@ -321,6 +326,13 @@ async fn rebuild_in_place<S: StorageIO>(parts: &AuditParts<S>, findings: &Findin
     };
     if parts.gone() {
         return false;
+    }
+    if let Err(e) = seal.gate.forfeit_snapshot().await {
+        error!(
+            "{}: the audit could not unlink the bad index snapshot ({e}); a crash before the next clean point may \
+             load it again",
+            seal.name
+        );
     }
     let indexes = seal.indexes.as_ref().filter(|_| findings.missing_entries > 0);
     let filters = seal.filters.as_ref().filter(|_| findings.filter_misses > 0);
@@ -346,7 +358,7 @@ async fn rebuild_in_place<S: StorageIO>(parts: &AuditParts<S>, findings: &Findin
     let mut ready = true;
     if let (Some(ix), Some(epoch)) = (indexes, epoch) {
         let build = gate::build_token();
-        match build_indexes(ix, &seal.io_pointers, &seal.io_rows, &parts.fields, Some(&parts.readers)).await {
+        match build_indexes(ix, &seal.io_pointers, &seal.io_rows, &parts.fields, Some(&parts.readers), 0).await {
             Ok(_) if ix.set_ready_at(Proof::from(&build), epoch) => {}
             Ok(_) => {
                 info!("{}: the audit's rebuild overlapped a compaction; its result is not used", seal.name);

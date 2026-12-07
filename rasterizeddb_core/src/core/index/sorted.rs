@@ -69,6 +69,9 @@ pub enum SortedReject {
     PartOrder,
     /// The stream ended without its unkeyed slots or its presence bits.
     Truncated,
+    /// Entry `at` of a gin index's section has a key that is not the eight
+    /// bytes of an item ([`SortedLoad::into_items`]).
+    KeyWidth { at: usize },
 }
 
 /// A stream being checked, on its way into an index's `load_sorted`.
@@ -341,6 +344,30 @@ impl SortedLoad<KeyBuf> {
     #[cfg(test)]
     pub(crate) fn into_parts_for_test(self) -> Result<(Vec<u64>, Vec<u64>), SortedReject> {
         self.into_parts().map(|(_, unkeyed, present)| (unkeyed, present))
+    }
+
+    /// A gin index's stream, from a section that carries each item as its
+    /// eight big-endian bytes (`index_store::load::capture_sections`): the
+    /// bytes order as the items do, so the checks already made hold for
+    /// the items. A key of any other width refuses the whole stream.
+    pub fn into_items(self) -> Result<SortedLoad<u64>, SortedReject> {
+        let mut at = 0usize;
+        let mut segments = Vec::with_capacity(self.segments.len());
+        for segment in self.segments {
+            let mut items = Vec::with_capacity(segment.len());
+            for (key, slots) in segment {
+                let bytes: [u8; 8] = key.as_slice().try_into().map_err(|_| SortedReject::KeyWidth { at })?;
+                items.push((u64::from_be_bytes(bytes), slots));
+                at += 1;
+            }
+            segments.push(items);
+        }
+        Ok(SortedLoad {
+            n_slots: self.n_slots,
+            segments,
+            unkeyed: self.unkeyed,
+            present: self.present,
+        })
     }
 
     /// Takes the next part of a B-tree, hash or path index's stream.

@@ -2070,3 +2070,37 @@ async fn between_takes_arithmetic_bounds_and_date_is_a_cast() {
         assert_eq!(got, want, "{sql}");
     }
 }
+
+/// An ON condition in parentheses keeps its join keys. `LEFT JOIN n ON
+/// (n.w = o.w AND o.d = n.d AND o.id = n.id)`, as go-tpc's TPC-C check 3.3.2.5
+/// writes it, read the parenthesised group as one filter term: no key, so a
+/// cross join under a filter, refused as too large past a few thousand rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parenthesised_on_condition_keeps_its_keys() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE pj_o (w INT, d INT, id INT, carrier INT, PRIMARY KEY (w, d, id))").await;
+    ok(&db, &mut s, "CREATE TABLE pj_n (nw INT, nd INT, nid INT, PRIMARY KEY (nw, nd, nid))").await;
+    // 30,000 x 10,000 rows: past the guard as a cross join, trivial as a hash join.
+    let orders: Vec<String> = (1..=30_000)
+        .map(|g| format!("(1, {}, {g}, {})", g % 10, if g % 3 == 0 { "NULL".to_string() } else { "1".to_string() }))
+        .collect();
+    for chunk in orders.chunks(5_000) {
+        ok(&db, &mut s, &format!("INSERT INTO pj_o VALUES {}", chunk.join(", "))).await;
+    }
+    let new: Vec<String> = (1..=30_000).filter(|g| g % 3 == 0).map(|g| format!("(1, {}, {g})", g % 10)).collect();
+    for chunk in new.chunks(5_000) {
+        ok(&db, &mut s, &format!("INSERT INTO pj_n VALUES {}", chunk.join(", "))).await;
+    }
+    for sql in [
+        "SELECT count(*) FROM pj_o LEFT JOIN pj_n ON (nw=w AND d=nd AND id=nid) WHERE w = 1 \
+         AND ((carrier IS NULL AND nid IS NULL) OR (carrier IS NOT NULL AND nid IS NOT NULL))",
+        "SELECT count(*) FROM pj_o o LEFT JOIN pj_n n ON (n.nw = o.w) AND (o.d = n.nd) AND (o.id = n.nid) WHERE o.w = 1 \
+         AND ((o.carrier IS NULL AND n.nid IS NULL) OR (o.carrier IS NOT NULL AND n.nid IS NOT NULL))",
+    ] {
+        // Every order without a carrier has a new_order row and every other
+        // has none, so no row is inconsistent: the check counts 0.
+        assert_eq!(one(&db, &mut s, sql).await, vec![r(&[Some("0")])], "{sql}");
+    }
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pj_o JOIN pj_n ON (id = nid)").await, vec![r(&[Some("10000")])]);
+}

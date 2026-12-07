@@ -454,6 +454,7 @@ async fn sealed<T: SealTarget>(t: &T, gate: &Arc<FileGate>, kind: SealKind) -> R
     }
     // Step 7.
     gate.set_vouched(true);
+    gate.snapshot_published();
     word.unseal(SealEnd::Published);
     Ok(())
 }

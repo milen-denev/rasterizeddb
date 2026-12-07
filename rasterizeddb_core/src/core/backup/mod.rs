@@ -3783,7 +3783,10 @@ fn staged_lengths_in(
                 walk(&entry.path(), &format!("{prefix}{name}/"), lengths)?;
                 continue;
             }
-            if !name.ends_with(".tmp") {
+            // A configuration rewrite (`db_storage.cfg.tmp`, …) is renamed
+            // over its file, not folded into it, and the copy skips it
+            // (`staging_copy`): its going is no torn append.
+            if !name.ends_with(".tmp") || staging_copy(name) {
                 continue;
             }
             lengths.insert(
@@ -3801,7 +3804,9 @@ fn staged_lengths_in(
         for entry in std::fs::read_dir(path)?.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name.ends_with(".tmp") && entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+            if name.ends_with(".tmp")
+                && !staging_copy(name)
+                && entry.file_type().map(|t| t.is_file()).unwrap_or(false)
             {
                 lengths.insert(
                     format!("{key}/{name}"),
@@ -5153,6 +5158,31 @@ mod tests {
         std::fs::remove_file(disk2.path().join("t.db.tmp")).unwrap();
         let gone = staged_lengths_in(root.path(), &locations).unwrap();
         folded_while_copying(&before, &gone).unwrap_err();
+    }
+
+    /// A configuration file's rewrite renamed into place during the copy is
+    /// no fold: the CI smoke test's first snapshot, taken while a new key/value
+    /// store wrote `db_storage.cfg`, failed on its `.tmp` going away.
+    #[test]
+    fn a_config_rewrite_renamed_during_the_copy_is_no_fold() {
+        let root = tempfile::tempdir().unwrap();
+        let disk2 = tempfile::tempdir().unwrap();
+        let path = disk2.path().to_str().unwrap().to_string();
+        let locations = vec![(location_key(&path), path)];
+        for dir in [root.path(), disk2.path()] {
+            for name in ["db_storage.cfg.tmp", "db_kv.cfg.tmp", "status.settled.tmp"] {
+                std::fs::write(dir.join(name), vec![1u8; 217]).unwrap();
+            }
+        }
+        let before = staged_lengths_in(root.path(), &locations).unwrap();
+        assert!(before.is_empty(), "{before:?}");
+        for dir in [root.path(), disk2.path()] {
+            for name in ["db_storage.cfg", "db_kv.cfg", "status.settled"] {
+                std::fs::rename(dir.join(format!("{name}.tmp")), dir.join(name)).unwrap();
+            }
+        }
+        let after = staged_lengths_in(root.path(), &locations).unwrap();
+        folded_while_copying(&before, &after).unwrap();
     }
 
     /// One database's unparsable pool file costs that database's locations and

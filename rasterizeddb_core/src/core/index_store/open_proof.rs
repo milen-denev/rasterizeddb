@@ -12,15 +12,27 @@
 //! |---|---|---|
 //! | 1 | the file set has a directory (P33) | `Excluded` |
 //! | 2 | no `_flt.db` evidence beside `.ixm`, and no legacy pair (§5) | `FltEvidence` |
-//! | 3 | the word is `Clean` (the log ends `CLEAN`, nothing wrote since) | `NotClean` |
+//! | 3 | the word is `Clean` (the log ends `CLEAN`, nothing wrote since), or `Dirty` with a crash delta's base (below) | `NotClean` |
 //! | 4 | the slot epoch is the recovered `rdb.ixe` record's | `EpochUnproven` |
 //! | 5 | `.ixm` reads, as this incarnation's log | `NoLog`, `LogUnreadable`, `ForeignLog` |
-//! | 6 | its last good record is `CLEAN` with no byte after it (B9's `proven_clean`) | `LogNotClean`, `TrailingBytes` |
-//! | 7 | the `CLEAN`'s identity equals the files and the binary, field by field: incarnation, slot epoch, slot count, pointer and row file lengths, the version tuple (`FILTER_DERIVE_VERSION` and `persist::FORMAT_VER` among it), shape hash, filter configuration hash | `Identity(field)` |
+//! | 6 | its last good record is `CLEAN` with no byte after it (B9's `proven_clean`), or, on a `Dirty` word, `CLEAN` then `DIRTY_TRACKED` with no byte after (`delta_base`) | `LogNotClean`, `TrailingBytes` |
+//! | 7 | the `CLEAN`'s identity equals the files and the binary, field by field: incarnation, slot epoch, slot count, pointer and row file lengths, the version tuple (`FILTER_DERIVE_VERSION` and `persist::FORMAT_VER` among it), shape hash, filter configuration hash; for a delta's base the slot count and the two lengths may have grown | `Identity(field)` |
 //! | 8 | `.ixs` opens, and its length is the `CLEAN`'s | `NoSnapshot`, `SnapshotUnreadable`, `SnapshotLength` |
 //! | 9 | read once as a stream (B17: never held whole), its header crc32c, every section's crc32c and the footer xxh64 verify | `SnapshotCorrupt`, `SnapshotUnreadable` |
 //! | 10 | its footer is the `CLEAN`'s, and its header's identity is the `CLEAN`'s | `Footer`, `SnapshotIdentity(field)` |
 //! | 11 | it holds a FILTER section exactly when the table has a filter | `NoFilterSection`, `UnexpectedFilterSection` |
+//!
+//! # A crash delta
+//!
+//! A log ending `CLEAN`, `DIRTY_TRACKED` (`marker`'s module documentation)
+//! with `.ixs` still in place is a snapshot that no write since changed
+//! under: every slot it holds still holds what it captured, or a version
+//! retired since, which a stale entry tolerates (§0). The proof then hands
+//! the load [`Proven::delta_from`], the captured slot count: the filter
+//! backfills from there (its sealed image resumes at that slot), and the
+//! index load indexes the slots from there before the indexes are ready.
+//! Nothing is vouched: the word stays `Dirty`, so the next clean point
+//! seals again.
 //!
 //! The load itself (`TableFilters::load_sealed`) then checks the section's
 //! own superblock and column list; a rejection there is `FilterLoad`. The
@@ -163,11 +175,16 @@ pub struct Proven {
     /// The INDEX sections' entries, checked with the rest of the file; the
     /// index load reads each again against its crc32c (B17).
     pub index: Vec<SectionEntry>,
-    /// Whether the snapshot holds a GIN section (none is written in phase
-    /// 2: a table with a gin index rebuilds its indexes).
-    pub has_gin: bool,
+    /// The GIN sections' entries, one per gin index in `for_schema` order
+    /// (phase 3): each item as its eight big-endian bytes, in the INDEX
+    /// section layout.
+    pub gin: Vec<SectionEntry>,
     /// Where the snapshot is, for that read.
     pub source: snapshot::SnapshotSource,
+    /// A crash delta's base (module documentation): the slot count the
+    /// snapshot was captured over, from which the load indexes the rest.
+    /// `None` for a clean snapshot.
+    pub delta_from: Option<u64>,
 }
 
 /// Runs the checks of the module documentation against `expected`, the
@@ -186,27 +203,38 @@ fn prove_now(gate: &FileGate, flt: &FltAtOpen, expected: &Identity, has_filter: 
         return Err(Reject::FltEvidence);
     }
     let state = gate.state();
-    if state != GateState::Clean {
+    if !matches!(state, GateState::Clean | GateState::Dirty) {
         return Err(Reject::NotClean(state));
     }
+    // A `Dirty` word is refused as `NotClean`, as before the crash delta,
+    // unless its log is this incarnation's delta base: what else is wrong
+    // with the log only matters to a `Clean` one.
+    let dirty = state == GateState::Dirty;
+    let not_clean = |r: Reject| if dirty { Reject::NotClean(state) } else { r };
     if !gate.epoch_proven() {
-        return Err(Reject::EpochUnproven);
+        return Err(not_clean(Reject::EpochUnproven));
     }
     let log = match std::fs::read(&ixm) {
         Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Reject::NoLog),
-        Err(e) => return Err(Reject::LogUnreadable(e.to_string())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(not_clean(Reject::NoLog)),
+        Err(e) => return Err(not_clean(Reject::LogUnreadable(e.to_string()))),
     };
-    let scan = marker::scan(&log).map_err(|e| Reject::LogUnreadable(e.to_string()))?;
+    let scan = marker::scan(&log).map_err(|e| not_clean(Reject::LogUnreadable(e.to_string())))?;
     if scan.incarnation != expected.incarnation || scan.incarnation != gate.incarnation() {
-        return Err(Reject::ForeignLog);
+        return Err(not_clean(Reject::ForeignLog));
     }
-    let clean = match scan.proven_clean() {
-        Some(c) => *c,
-        None if scan.state() == marker::LogState::Clean => return Err(Reject::TrailingBytes(scan.trailing())),
-        None => return Err(Reject::LogNotClean),
+    let (clean, delta_from) = match (state, scan.proven_clean(), scan.delta_base()) {
+        (GateState::Clean, Some(c), _) => (*c, None),
+        (GateState::Dirty, _, Some(c)) => (*c, Some(c.identity.n_slots)),
+        (GateState::Dirty, _, None) => return Err(Reject::NotClean(state)),
+        _ if scan.state() == marker::LogState::Clean => return Err(Reject::TrailingBytes(scan.trailing())),
+        _ => return Err(Reject::LogNotClean),
     };
-    if let Some(field) = clean.identity.first_mismatch(expected) {
+    let mismatch = match delta_from {
+        None => clean.identity.first_mismatch(expected),
+        Some(_) => clean.identity.first_mismatch_grown(expected),
+    };
+    if let Some(field) = mismatch {
         return Err(Reject::Identity(field));
     }
     // Streamed once, front to back, never held whole (§4 "The load"): only
@@ -241,12 +269,13 @@ fn prove_now(gate: &FileGate, flt: &FltAtOpen, expected: &Identity, has_filter: 
     let section = snap.kept.into_iter().next().map(|(_, b)| b);
     let index: Vec<SectionEntry> =
         snap.header.sections.iter().filter(|e| e.kind == SectionKind::Index).copied().collect();
-    let has_gin = snap.header.sections.iter().any(|e| e.kind == SectionKind::Gin);
+    let gin: Vec<SectionEntry> = snap.header.sections.iter().filter(|e| e.kind == SectionKind::Gin).copied().collect();
     let proven = |filter| Proven {
         filter,
         index,
-        has_gin,
+        gin,
         source: snapshot::SnapshotSource::File(ixs.clone()),
+        delta_from,
     };
     match (section, has_filter) {
         (Some(b), true) => Ok(proven(Some(b))),

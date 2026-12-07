@@ -994,6 +994,11 @@ async fn a_row_the_backfill_cannot_read_stays_a_candidate() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn closed_partitions_are_never_reported_ready() {
     let dir = tempfile::tempdir().unwrap();
+    // Under `snapshot` a fan-out whose partitions' snapshots prove loadable
+    // opens them full (`PartitionOpen::load_if_proven`), and they load:
+    // ready, rightly. The scan-only case needs nothing to load.
+    use crate::core::index_store::load::{settings::IndexStorage, storage_override};
+    let _rebuild = storage_override::set(dir.path(), IndexStorage::Rebuild);
     let db = open(dir.path()).await;
     populated(&db).await;
     exec(&db, "CREATE INDEX pt_v ON pt (v)").await;
@@ -2277,7 +2282,7 @@ async fn an_upgrade_after_a_renumbering_builds_rather_than_loads() {
     let mine: Vec<_> = expected().into_iter().filter(|r| r.0 == 3).collect();
     assert_eq!(rows(&db, "tenant_id = 3").await, mine);
     settled(&part).await;
-    assert_ne!(part.index_origin(), Origin::Loaded, "a renumbered file set loaded the snapshot its open had proved");
+    assert!(!matches!(part.index_origin(), Origin::Loaded | Origin::Extended), "a renumbered file set loaded the snapshot its open had proved");
     for v in [301i64, 302, 303, 304] {
         assert_eq!(rows(&db, &format!("v = {v}")).await, rows(&db, &format!("v + 0 = {v}")).await, "v = {v}");
     }

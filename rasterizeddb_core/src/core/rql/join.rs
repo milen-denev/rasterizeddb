@@ -2806,7 +2806,35 @@ fn split_on_condition(on: &str) -> Result<(String, String, Vec<String>), String>
     let mut equality: Option<(String, String)> = None;
     let mut extra: Vec<String> = Vec::new();
 
-    for term in split_conjuncts(on) {
+    // `ON (o.w = n.w AND o.id = n.id)` and `ON (a.x = b.y)`: parentheses
+    // around the whole condition, or around one conjunct, hide nothing. Read
+    // as one term, the parenthesised equality was never taken for the key,
+    // and the join was planned as a cross join under a filter and refused
+    // for its size (go-tpc's TPC-C consistency check 3.3.2.5). A group whose
+    // parentheses enclose a single term that is not a conjunction (an `OR`)
+    // keeps them, as before.
+    let mut terms: Vec<String> = Vec::new();
+    let mut pending: Vec<String> = split_conjuncts(on);
+    pending.reverse();
+    while let Some(term) = pending.pop() {
+        let trimmed = term.trim();
+        let wrapped = trimmed.starts_with('(')
+            && crate::core::rql::expr::matching_paren(trimmed, 0) == Some(trimmed.len() - 1);
+        if wrapped {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            let parts = split_conjuncts(inner);
+            let single_group = parts.len() == 1 && parts[0].trim().starts_with('(');
+            if parts.len() > 1 || single_group || is_column_equality(inner) {
+                for part in parts.into_iter().rev() {
+                    pending.push(part);
+                }
+                continue;
+            }
+        }
+        terms.push(trimmed.to_string());
+    }
+
+    for term in terms {
         let term = term.trim().to_string();
         if term.is_empty() {
             continue;
@@ -2863,6 +2891,17 @@ fn split_on_condition(on: &str) -> Result<(String, String, Vec<String>), String>
         return Ok((String::new(), String::new(), extra));
     };
     Ok((left, right, extra))
+}
+
+/// Whether `term` is `x = y` with a column reference on each side: the shape
+/// a join key takes, inside parentheses or not.
+fn is_column_equality(term: &str) -> bool {
+    let Some(eq) = term.find('=') else { return false };
+    let (lhs, rhs) = (term[..eq].trim(), term[eq + 1..].trim());
+    !matches!(term.as_bytes().get(eq.wrapping_sub(1)), Some(b'<' | b'>' | b'!'))
+        && !rhs.starts_with('=')
+        && is_column_reference(lhs)
+        && is_column_reference(rhs)
 }
 
 /// What a `WHERE` conjunct on the null-supplying side of an outer join means.
@@ -7217,6 +7256,13 @@ mod tests {
 
     #[test]
     fn on_still_works_with_a_single_term() {
+        // Parentheses around the condition or a conjunct hide no key.
+        for on in ["(a.x = b.y)", "((a.x = b.y))", "(a.x = b.y AND b.z = 5)", "(b.z = 5) AND (a.x = b.y)"] {
+            let (l, r, _) = split_on_condition(on).unwrap();
+            assert_eq!((l.as_str(), r.as_str()), ("a.x", "b.y"), "{on}");
+        }
+        let (_, _, extra) = split_on_condition("(a.x = b.y AND b.z = 5)").unwrap();
+        assert_eq!(extra, vec!["b.z = 5".to_string()]);
         let (l, r, extra) = split_on_condition("a.x = b.y").unwrap();
         assert_eq!((l.as_str(), r.as_str()), ("a.x", "b.y"));
         assert!(extra.is_empty());

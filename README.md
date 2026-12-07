@@ -600,9 +600,12 @@ how a service running as another user is given access.
 
 Measured on one machine with 64-byte requests, a unix socket doubled the
 requests one connection could carry (81,000 to 160,000 a second, median
-latency 12 µs to 5 µs). A single point query's median latency fell from 67 µs
-to 56 µs. Under heavy concurrent load the query engine, not the transport, is
-the limit, and the two perform the same.
+latency 12 µs to 5 µs). That is the transport alone, an echo with no query
+behind it. A single point query's median latency fell from 67 µs to 56 µs.
+Under heavy concurrent load the query engine, not the transport, is the limit,
+and the two perform the same. For whole workloads (TPC-C, TPC-H, YCSB, mixed
+and concurrent writes, data larger than memory, recovery after a crash) beside
+PostgreSQL, see [docs/performance.md](docs/performance.md).
 
 ### rdb_studio — the desktop console
 
@@ -652,8 +655,17 @@ and why the surface is statements rather than an `information_schema`.
 ### Multi-primary replication
 
 Every node accepts reads and writes. A transaction committed on one is shipped
-to the others and applied there, so the cluster converges without any node being
-designated the writer and without a failover step when one goes away.
+to the others and applied there, with no node designated the writer and no
+failover step when one goes away.
+
+It is asynchronous and eventually consistent, not serializable across nodes:
+two nodes that change the same row at the same time both commit, and can end up
+holding different values (`REPLICATION CHECK` finds them). Where nodes may write
+the same rows, use certified mode (`--raft-mode certified`), which fails the
+later of two overlapping transactions with `40001` on every node.
+[docs/replication-guarantees.md](docs/replication-guarantees.md) goes through
+partitions, conflicts, long disconnections, duplicate delivery and partial
+failures, with the tests behind each answer.
 
 ```sh
 # node 1

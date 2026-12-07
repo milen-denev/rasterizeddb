@@ -25,6 +25,20 @@
 //! | `HEADER` (1) | `RZIXMRK1` ‖ `MARKER_FORMAT_VER` u32 ‖ incarnation u128 (28 bytes) |
 //! | `DIRTY` (2) | none |
 //! | `CLEAN` (3) | identity (92 bytes, [`super::identity`]) ‖ snapshot length u64 ‖ footer xxh64 u64 |
+//! | `DIRTY_TRACKED` (4) | none |
+//!
+//! `DIRTY_TRACKED` is `DIRTY` with a promise, written by every binary since
+//! 2026-12-07 in its place: until the next `CLEAN`, a write that changes the
+//! indexed bytes of a slot the snapshot holds (an overwrite in place) makes
+//! the unlink of `.ixs` durable first (`FileGate::forfeit_snapshot`). So a
+//! log that ends `CLEAN`, `DIRTY_TRACKED` with `.ixs` still there proves
+//! that every slot below the `CLEAN`'s count holds what the snapshot
+//! captured or was retired since, which a stale entry tolerates: a crashed
+//! open loads the snapshot and indexes only the slots after it
+//! ([`MarkerScan::delta_base`], docs/persistent-indexes.md §4 "Crash
+//! delta"). A binary before it reads the kind as a bad frame, so the log
+//! proves nothing to it and it rebuilds; a plain `DIRTY` (its writes, which
+//! made no such promise) is never a delta base.
 //!
 //! # Reading: to the first bad frame
 //!
@@ -66,6 +80,7 @@ pub const FRAME_HEAD: usize = 4 + 4 + 1 + 8;
 const KIND_HEADER: u8 = 1;
 const KIND_DIRTY: u8 = 2;
 const KIND_CLEAN: u8 = 3;
+const KIND_DIRTY_TRACKED: u8 = 4;
 const HEADER_BODY: usize = 8 + 4 + 16;
 const CLEAN_BODY: usize = IDENTITY_LEN + 8 + 8;
 
@@ -87,6 +102,8 @@ pub enum MarkerRecord {
     Header { format_ver: u32, incarnation: u128 },
     Dirty,
     Clean(CleanRecord),
+    /// `DIRTY`, with the promise of the module documentation.
+    DirtyTracked,
 }
 
 /// A record that may be appended.
@@ -94,6 +111,7 @@ pub enum MarkerRecord {
 pub enum Append {
     Dirty,
     Clean(CleanRecord),
+    DirtyTracked,
 }
 
 impl From<Append> for MarkerRecord {
@@ -101,6 +119,7 @@ impl From<Append> for MarkerRecord {
         match a {
             Append::Dirty => MarkerRecord::Dirty,
             Append::Clean(c) => MarkerRecord::Clean(c),
+            Append::DirtyTracked => MarkerRecord::DirtyTracked,
         }
     }
 }
@@ -136,6 +155,7 @@ pub fn encode_record(seq: u64, record: &MarkerRecord) -> Vec<u8> {
             (KIND_HEADER, b)
         }
         MarkerRecord::Dirty => (KIND_DIRTY, Vec::new()),
+        MarkerRecord::DirtyTracked => (KIND_DIRTY_TRACKED, Vec::new()),
         MarkerRecord::Clean(c) => {
             let mut b = Vec::with_capacity(CLEAN_BODY);
             c.identity.encode_into(&mut b);
@@ -221,6 +241,7 @@ fn frame_at(bytes: &[u8], off: usize, seq: u64) -> Result<(MarkerRecord, usize),
             }
         }
         KIND_DIRTY if body.is_empty() => MarkerRecord::Dirty,
+        KIND_DIRTY_TRACKED if body.is_empty() => MarkerRecord::DirtyTracked,
         KIND_CLEAN if body.len() == CLEAN_BODY => {
             let mut b = Reader::new(body, WHAT);
             MarkerRecord::Clean(CleanRecord {
@@ -229,7 +250,9 @@ fn frame_at(bytes: &[u8], off: usize, seq: u64) -> Result<(MarkerRecord, usize),
                 footer: b.u64()?,
             })
         }
-        KIND_HEADER | KIND_DIRTY | KIND_CLEAN => return Err(bad_body("body length does not fit the kind")),
+        KIND_HEADER | KIND_DIRTY | KIND_CLEAN | KIND_DIRTY_TRACKED => {
+            return Err(bad_body("body length does not fit the kind"));
+        }
         _ => return Err(bad_body("unknown record kind")),
     };
     Ok((record, off + 8 + len))
@@ -293,7 +316,21 @@ impl MarkerScan {
     pub fn state(&self) -> LogState {
         match self.last().record {
             MarkerRecord::Clean(_) => LogState::Clean,
-            MarkerRecord::Header { .. } | MarkerRecord::Dirty => LogState::Dirty,
+            MarkerRecord::Header { .. } | MarkerRecord::Dirty | MarkerRecord::DirtyTracked => LogState::Dirty,
+        }
+    }
+
+    /// The `CLEAN` a crashed open may load and extend (module
+    /// documentation): the log ends `CLEAN`, `DIRTY_TRACKED`, with no byte
+    /// after. Trailing bytes may be a durable record that rotted, so they
+    /// prove nothing, as for [`Self::proven_clean`].
+    pub fn delta_base(&self) -> Option<&CleanRecord> {
+        if self.trailing() != 0 {
+            return None;
+        }
+        match self.records.as_slice() {
+            [.., ScannedRecord { record: MarkerRecord::Clean(c), .. }, ScannedRecord { record: MarkerRecord::DirtyTracked, .. }] => Some(c),
+            _ => None,
         }
     }
 

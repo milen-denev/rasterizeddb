@@ -2107,7 +2107,6 @@ async fn describe_of_returning_carries_the_column_typmod() {
 /// row-level security goes to pgwire's path and shows the role its rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_non_superuser_answers_the_same_on_the_native_path() {
-    use std::sync::atomic::Ordering;
     let (_dir, database) = database().await;
     let context = context(&database, true);
     let admin = crate::pgwire::NativeSession::new(database.clone(), "rasterized", true, true, false);
@@ -2167,9 +2166,11 @@ async fn a_non_superuser_answers_the_same_on_the_native_path() {
         crate::pgwire::set_native_role_fast_path(false);
         let before = ask(sql).await;
         crate::pgwire::set_native_role_fast_path(true);
-        let taken = crate::pgwire::NATIVE_ROLE_FAST_PATH_TAKEN.load(Ordering::Relaxed);
+        // This session's count: the process-wide one moves with every test
+        // running beside this one.
+        let taken = reader.fast_path_taken();
         let after = ask(sql).await;
-        let took = crate::pgwire::NATIVE_ROLE_FAST_PATH_TAKEN.load(Ordering::Relaxed) > taken;
+        let took = reader.fast_path_taken() > taken;
         assert_eq!(after, before, "{sql}: {} against {}", text(&after), text(&before));
         assert_eq!(after.first() == Some(&3), refused, "{sql}: {}", text(&after));
         if refused {
