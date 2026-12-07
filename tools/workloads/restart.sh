@@ -72,7 +72,10 @@ for round in $(seq "$rounds"); do
     "$here/servers.sh" stop rdb
     how=clean
   else
-    ( go_tpc tpcc run -D "$db" --warehouses "$wh" -T 8 --time "$((secs + 60))s" --interval 1000s >/dev/null 2>&1 || true ) &
+    # go-tpc does not give up on a connection the kill cut: bounded.
+    ( timeout -s KILL $((secs + 30)) taskset -c "$CLIENT_CPUS" "$GO_TPC" tpcc run -D "$db" --warehouses "$wh" -T 8 \
+        --time "$((secs + 60))s" --interval 1000s -d postgres -H 127.0.0.1 -P "$port" -U "$user" \
+        --conn-params sslmode=disable >/dev/null 2>&1 || true ) &
     bench=$!
     sleep $((secs / 2))
     "$here/servers.sh" kill rdb
@@ -89,7 +92,9 @@ for round in $(seq "$rounds"); do
   missing=$(check_all)
   verify=0
   for d in "$db" fts; do
-    bad=$(sqld "$d" "SELECT rdb_verify_database()" 2>&1 | awk -F'|' '$NF != "ok" { n++; print > "/dev/stderr" } END { print n + 0 }' || true)
+    # Rows only (table|rows_decoded|columns|indexes|checksums|result): a
+    # notice such as "gin indexes are not compared" goes to stderr.
+    bad=$(sqld "$d" "SELECT rdb_verify_database()" 2>/dev/null | awk -F'|' 'NF >= 6 && $NF != "ok" { n++; print > "/dev/stderr" } END { print n + 0 }' || true)
     verify=$((verify + bad))
   done
   by_index=$(sqld fts "SELECT count(*) FROM docs WHERE to_tsvector('english', body) @@ to_tsquery('english', 'alpha')")

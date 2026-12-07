@@ -10,7 +10,8 @@
 #
 # Environment: WORK (data root, default /mnt/rdb-scratch/bench), RDB_BIN,
 # PG_IMAGE (default postgres:18, the glibc build), SERVER_CPUS (default 0-7),
-# RDB_ARGS (extra rasterizeddb_core arguments), PG_ARGS (extra postgres -c settings).
+# RDB_ARGS (extra rasterizeddb_core arguments), RDB_LOG_LEVEL (default error),
+# PG_ARGS (extra postgres -c settings).
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 cmd=$1; which=$2; shift 2
@@ -31,7 +32,7 @@ start:rdb)
   # data set really is larger than the memory the server may use.
   [ -n "$mem" ] && run=(systemd-run --user --scope --quiet -p MemoryMax="$mem" -p MemorySwapMax=0 "${run[@]}")
   # shellcheck disable=SC2086
-  "${run[@]}" "$RDB_BIN" --location "$WORK/rdb" --protocol both --log-level error \
+  "${run[@]}" "$RDB_BIN" --location "$WORK/rdb" --protocol both --log-level "${RDB_LOG_LEVEL:-error}" \
     --rdb-socket "$WORK/sock/rdb.sock" --rdb-tcp off --rdb-socket-auth trust \
     --pg-socket-dir "$WORK/sock" --pg-port 5998 --pg-addr 127.0.0.1 --pg-auth trust --pg-socket-auth trust --pg-tls disable \
     ${RDB_ARGS:-} >>"$WORK/rdb.log" 2>&1 &
