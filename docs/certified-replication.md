@@ -2,7 +2,7 @@
 
 Status (2026-12-01): built behind the Cargo feature `replication_certified`
 (in the default list, dormant until `--raft-mode certified`). Tested by
-`tools/certified/cluster_test.py`: seven scenarios on three real nodes.
+`tools/certified/cluster_test.py`: thirteen scenarios on three real nodes, run by hand (not in CI).
 
 ## 1. Why
 
