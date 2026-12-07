@@ -885,6 +885,35 @@ pub(crate) struct ColumnOrigin {
     pub typmod: i32,
 }
 
+/// Each `RETURNING` item of `table`'s write `sql` that echoes a column, as
+/// its type and modifier; `None` for an item that computes. As PostgreSQL
+/// describes it: no table or column number (a write's targets are not marked
+/// with their origin), but the column's own typmod, so `RETURNING price` over
+/// a `numeric(10,2)` is described with its precision and scale, not -1, and
+/// a client can read the value at that scale.
+pub(crate) fn returning_origins(database: &Database, table: &str, sql: &str) -> Option<Vec<Option<ColumnOrigin>>> {
+    let relation = database.relation(table)?;
+    let schema = relation.schema();
+    let items = crate::core::rql::lexer_ir::returning_items(sql, &schema.fields)?.ok()?;
+    let columns = origin_columns(&schema);
+    Some(
+        items
+            .iter()
+            .map(|item| match item {
+                crate::core::rql::lexer_ir::ReturningItem::Column(field) => {
+                    columns.iter().find(|c| c.name.eq_ignore_ascii_case(&field.name)).map(|c| ColumnOrigin {
+                        table_oid: 0,
+                        attnum: 0,
+                        type_oid: c.type_oid as i32,
+                        typmod: c.typmod as i32,
+                    })
+                }
+                crate::core::rql::lexer_ir::ReturningItem::Computed { .. } => None,
+            })
+            .collect(),
+    )
+}
+
 /// Each result column of `sql`, a SELECT whose items are columns of the
 /// tables it names (`*`, `t.*`, `col`, `t.col`, aliased or not), as the
 /// table and column it reads; `None` for an item that computes. `None`

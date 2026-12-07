@@ -8256,8 +8256,11 @@ async fn run_native_statement(query: &str, database: Arc<Database>) -> Vec<u8> {
     // finding L3): never `FROZEN_TX`, and one per statement.
     let response = execute_as(crate::core::mvcc::owner::OwnerKind::Native, query_purpose, database.clone()).await;
     // The rows typed by their columns (`pgwire::native_retag`), from the
-    // statement's description, read only when a cell may need it.
-    if read
+    // statement's description, read only when a cell may need it. A write's
+    // `RETURNING` rows too: they are read from storage as a SELECT's are, and
+    // went out as stored, a NUMERIC without its scale and a `jsonb` as the
+    // engine's binary document.
+    if (read || response.first() == Some(&2))
         && crate::pgwire::native_answer_needs_retag(&response, &database, query)
         && let Some(purpose) = recognize_query_purpose(query)
     {

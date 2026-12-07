@@ -1740,9 +1740,15 @@ tokio::task_local! {
 }
 
 /// Runs `fut` with `sql` as the statement [`send_row_description`] reads
-/// column origins from, when it is a SELECT.
+/// column origins from, when it is a SELECT or a write with `RETURNING`.
 async fn describing<F: std::future::Future>(database: &Arc<Database>, sql: &str, fut: F) -> F::Output {
-    if sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+    let word = sql.trim_start().get(..6);
+    let write = word.is_some_and(|w| {
+        w.eq_ignore_ascii_case("INSERT") || w.eq_ignore_ascii_case("UPDATE") || w.eq_ignore_ascii_case("DELETE")
+    });
+    if word.is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
+        || (write && crate::core::rql::join::find_keyword(sql, "RETURNING", 0).is_some())
+    {
         DESCRIBED.scope((database.clone(), StdArc::from(sql)), fut).await
     } else {
         fut.await
@@ -19522,7 +19528,18 @@ where
     let origins = DESCRIBED
         .try_with(|(database, sql)| {
             let flat = crate::core::sql_scan::flatten_whitespace(sql);
-            crate::core::rql::catalog_model::column_origins(database, &flat)
+            if flat.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+                return crate::core::rql::catalog_model::column_origins(database, &flat);
+            }
+            // A write's `RETURNING`: each echoed column's type and modifier.
+            let purpose = recognize_query_purpose(&flat)?;
+            let table = match &purpose {
+                QueryPurpose::UpdateRow(sql) => sql.split_whitespace().nth(1)?.trim_matches('"').to_string(),
+                QueryPurpose::DeleteRow(sql) => sql.split_whitespace().nth(2)?.trim_matches('"').to_string(),
+                QueryPurpose::InsertRow(ir) => ir.table_name.clone(),
+                _ => return None,
+            };
+            crate::core::rql::catalog_model::returning_origins(database, &table, &flat)
         })
         .ok()
         .flatten()

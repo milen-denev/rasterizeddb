@@ -1851,3 +1851,104 @@ async fn native_errors_end_with_their_sqlstate() {
         assert_eq!(message.matches("(SQLSTATE ").count(), 1, "{sql}: {message}");
     }
 }
+
+/// `RETURNING` rows are typed as a `SELECT` of the same columns is, in
+/// autocommit and inside a block: a NUMERIC carries its column's scale and a
+/// `jsonb` is its JSON text, not the engine's stored bytes.
+#[tokio::test]
+async fn returning_rows_are_typed_as_a_select_is() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, false);
+    let ask = |sql: &'static str| {
+        let context = context.clone();
+        let session = &session;
+        async move {
+            process_native_request(
+                context,
+                std::sync::Arc::new(rastcp::session::Principal::new("svc", true)),
+                Some(session),
+                sql.as_bytes().to_vec(),
+            )
+            .await
+        }
+    };
+    let cells = |answer: &[u8]| -> Vec<(crate::core::db_type::DbType, Vec<u8>)> {
+        assert_eq!(answer.first(), Some(&2), "{}", text(answer));
+        crate::core::row::row::vec_into_rows(&answer[1..])
+            .expect("rows")
+            .iter()
+            .flat_map(|r| r.columns.iter().map(|c| (c.column_type.clone(), c.data.into_slice().to_vec())).collect::<Vec<_>>())
+            .collect()
+    };
+    let made = ask("CREATE TABLE r (id BIGINT PRIMARY KEY, n NUMERIC(10,2), j JSONB)").await;
+    assert_ne!(made.first(), Some(&3), "{}", text(&made));
+    let select = "SELECT n, j FROM r WHERE id = 1";
+
+    let inserted = cells(&ask("INSERT INTO r VALUES (1, 12.5, '{\"a\":1}') RETURNING n, j").await);
+    assert_eq!(inserted, cells(&ask(select).await));
+    assert_eq!(inserted[0].1.len(), 17, "a NUMERIC carries its scale: {inserted:?}");
+    assert_eq!(inserted[0].1[16], 2);
+    assert_eq!(inserted[1].0, crate::core::db_type::DbType::JSON);
+    assert_eq!(String::from_utf8_lossy(&inserted[1].1), "{\"a\": 1}");
+
+    let updated = cells(&ask("UPDATE r SET n = 3.25, j = '[1,2]' WHERE id = 1 RETURNING n, j").await);
+    assert_eq!(updated, cells(&ask(select).await));
+
+    // Inside a block the session's path answers; the same.
+    let begun = ask("BEGIN").await;
+    assert_ne!(begun.first(), Some(&3), "{}", text(&begun));
+    let in_block = cells(&ask("UPDATE r SET n = 7.5 WHERE id = 1 RETURNING n, j").await);
+    assert_eq!(in_block, cells(&ask(select).await));
+    assert_eq!(in_block[0].1.len(), 17, "{in_block:?}");
+    let deleted = cells(&ask("DELETE FROM r WHERE id = 1 RETURNING n, j").await);
+    assert_eq!(deleted, in_block);
+    assert_ne!(ask("ROLLBACK").await.first(), Some(&3));
+
+    let deleted = cells(&ask("DELETE FROM r WHERE id = 1 RETURNING n, j").await);
+    assert_eq!(deleted, updated);
+}
+
+/// DESCRIBE of a write with `RETURNING` gives each echoed column its typmod,
+/// as PostgreSQL does (no table or column number): `numeric(10,2)` is
+/// 655366, so a client can read the value at its scale; a computed item -1.
+#[tokio::test]
+async fn describe_of_returning_carries_the_column_typmod() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    ok(&context, "CREATE TABLE d (id BIGINT PRIMARY KEY, n NUMERIC(10,2), v VARCHAR(20))").await;
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, true);
+    // (name, table oid, attnum, type oid, typmod) of each described column.
+    let described = |answer: &[u8]| -> Vec<(String, i32, i16, i32, i32)> {
+        assert_eq!(answer.get(1), Some(&b'T'), "{answer:?}");
+        let body = &answer[6..];
+        let count = i16::from_be_bytes([body[0], body[1]]) as usize;
+        let mut at = 2;
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let nul = body[at..].iter().position(|b| *b == 0).unwrap();
+            let name = String::from_utf8_lossy(&body[at..at + nul]).to_string();
+            at += nul + 1;
+            let i32_at = |p: usize| i32::from_be_bytes(body[p..p + 4].try_into().unwrap());
+            let table = i32_at(at);
+            let attnum = i16::from_be_bytes([body[at + 4], body[at + 5]]);
+            let oid = i32_at(at + 6);
+            let typmod = i32_at(at + 12);
+            at += 18;
+            out.push((name, table, attnum, oid, typmod));
+        }
+        out
+    };
+    for sql in [
+        "INSERT INTO d VALUES (1, 2.5, 'x') RETURNING id, n, v, n * 2",
+        "UPDATE d SET n = 1 WHERE id = 1 RETURNING id, n, v, n * 2",
+        "DELETE FROM d WHERE id = 1 RETURNING id, n, v, n * 2",
+    ] {
+        let columns = described(&session.describe(sql).await);
+        let typmods: Vec<i32> = columns.iter().map(|c| c.4).collect();
+        assert_eq!(typmods, [-1, (10 << 16) + 2 + 4, 20 + 4, -1], "{sql}: {columns:?}");
+        assert!(columns.iter().all(|c| c.1 == 0 && c.2 == 0), "{sql}: {columns:?}");
+        assert_eq!(columns[2].3, 1043, "varchar keeps its type: {columns:?}");
+    }
+    assert_eq!(count(&context, "d").await, 0, "describing ran nothing");
+}
