@@ -390,6 +390,7 @@ fn memory() -> String {
 fn origin_name(o: Origin) -> &'static str {
     match o {
         Origin::Loaded => "loaded",
+        Origin::Extended => "extended",
         Origin::Built => "built",
         Origin::FellBack => "fellback",
         Origin::Pending => "pending",
