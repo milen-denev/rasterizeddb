@@ -187,7 +187,7 @@ sizing=(--concurrent-threads "$threads" --max-connections "${SHARD_MAX_CONNECTIO
 #    disk has less free than this; 0 is off. Unset: the profile's, else off.
 [ -n "${WRITE_MIN_FREE_MB:-}" ] && sizing+=(--write-min-free "${WRITE_MIN_FREE_MB}MB")
 #  - MEMORY_LIMIT_PCT [90; 80 under 4 GiB]: past this share of memory the
-#    query cache is dropped, then the longest-running statement is ended
+#    query cache is dropped, then the statement holding the most memory is ended
 #    with 53200, before the out-of-memory killer ends the server; 0 is off.
 #    The operator's, not the customer's: on a small machine the killer
 #    otherwise takes every database on it down (rdb-465b8dcf, 2026-12-04;

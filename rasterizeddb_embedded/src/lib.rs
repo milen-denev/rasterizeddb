@@ -593,9 +593,11 @@ impl Builder {
     }
 
     /// How many bytes of committed changes one logical replication slot may
-    /// hold for a consumer that is behind before it is invalidated
-    /// (`--replication-slot-memory-mb`, default 256 MiB; at least 1 MiB). A
-    /// slot's backlog lives in memory. Set at every start.
+    /// hold in memory for a consumer that is behind
+    /// (`--replication-slot-memory-mb`, default 256 MiB; at least 1 MiB).
+    /// Past it a durable slot reads from its spool on disk until the
+    /// consumer catches up; a temporary slot is invalidated. Set at every
+    /// start.
     pub fn logical_slot_memory(mut self, bytes: usize) -> Self {
         self.settings.logical_slot_memory = bytes;
         self
