@@ -36,8 +36,22 @@ export interface ClientConfig {
   url?: string;
   host?: string;
   port?: number;
+  /**
+   * Several servers to try in order, for failover: `['db1:61170', 'db2']` or
+   * `[{ host: 'db1', port: 61170 }]`. A connection goes to the first that
+   * answers, starting from the last one that did. In a URL:
+   * `rasterizeddb://user:pass@db1:61170,db2:61170/app`.
+   */
+  hosts?: readonly (string | HostAddress)[];
   /** A unix socket path. */
   socket?: string;
+  /**
+   * Read replicas. Each takes this client's settings (user, password, TLS,
+   * pool) with its own address over them. Statements run there only when
+   * asked: `query(…, { replica: true })`, `client.replica()`, or the ORM's
+   * reads outside a transaction. A replica may lag behind the primary.
+   */
+  replicas?: readonly (string | ClientConfig)[];
   user?: string;
   password?: string;
   database?: string;
@@ -64,8 +78,15 @@ export interface ClientConfig {
   transport?: Transport;
 }
 
+export interface HostAddress {
+  host: string;
+  port?: number;
+}
+
 export interface ResolvedConfig {
   connection: ConnectionSettings;
+  /** Where connections go, in the order tried; one entry unless `hosts` named several. */
+  hosts: { host?: string; port?: number; socket?: string }[];
   pool: Required<PoolOptions>;
   statementTimeout: number | undefined;
   bigint: BigIntMode;
@@ -84,6 +105,16 @@ export function parseUrl(url: string): Partial<ClientConfig> {
     const rest = parseUrl(`rasterizeddb+unix://${unix[4]}${unix[5] ? '?' + unix[5] : ''}`.replace('+unix://', '+unix://localhost'));
     if (unix[2]) rest.user = decodeURIComponent(unix[2]);
     if (unix[3]) rest.password = decodeURIComponent(unix[3]);
+    return rest;
+  }
+  // Several hosts, `scheme://user:pass@h1:p1,h2:p2/db`: WHATWG URLs take one.
+  const several = /^([a-z+]+:\/\/)([^@/?]*@)?([^/?]*,[^/?]*)(.*)$/i.exec(url);
+  if (several) {
+    const hosts = several[3]!.split(',').filter(Boolean);
+    const rest = parseUrl(`${several[1]}${several[2] ?? ''}${hosts[0]}${several[4]}`);
+    delete rest.host;
+    delete rest.port;
+    rest.hosts = hosts;
     return rest;
   }
   let u: URL;
@@ -138,7 +169,13 @@ export function resolveConfig(input: ClientConfig | string, transport: Transport
   const fromUrl = given.url ? parseUrl(given.url) : {};
   const c: ClientConfig = { ...fromUrl, ...stripUndefined(given), tls: { ...fromUrl.tls, ...given.tls }, pool: { ...fromUrl.pool, ...given.pool } };
   const t = c.transport ?? transport;
-  if (!c.socket && !c.host) c.host = '127.0.0.1';
+  const hosts: { host?: string; port?: number; socket?: string }[] = c.socket
+    ? [{ socket: c.socket }]
+    : c.hosts?.length
+      ? c.hosts.map(hostAddress)
+      : [{ host: c.host ?? '127.0.0.1', port: c.port ?? 61170 }];
+  if (!c.socket && !c.host) c.host = hosts[0]!.host;
+  if (!c.socket && c.port === undefined) c.port = hosts[0]!.port;
   const login = c.login ?? (c.password !== undefined ? 'password' : 'trust');
   if (login === 'password' && (c.user === undefined || c.password === undefined)) {
     throw new RasterizedDbError('usage', 'a password login needs user and password');
@@ -167,6 +204,7 @@ export function resolveConfig(input: ClientConfig | string, transport: Transport
       onNotice: c.onNotice,
       transport: t,
     },
+    hosts,
     pool: {
       max: Math.max(1, p.max ?? 10),
       multiplex: (p.multiplex ?? true) && t.multiplex,
@@ -178,8 +216,28 @@ export function resolveConfig(input: ClientConfig | string, transport: Transport
     bigint: c.bigint ?? 'bigint',
     numeric: c.numeric ?? 'string',
     log: c.log,
-    where: c.socket ?? `${c.host}:${c.port ?? 61170}`,
+    where: c.socket ?? hosts.map((h) => `${h.host}:${h.port}`).join(','),
   };
+}
+
+function hostAddress(h: string | HostAddress): { host: string; port: number } {
+  if (typeof h !== 'string') return { host: h.host, port: h.port ?? 61170 };
+  // `[::1]:61170`, `db1:61170`, `db1`.
+  const m = /^\[([^\]]+)\](?::(\d+))?$|^([^:]+)(?::(\d+))?$/.exec(h);
+  if (!m) return { host: h, port: 61170 };
+  return { host: (m[1] ?? m[3])!, port: Number(m[2] ?? m[4] ?? 61170) };
+}
+
+/**
+ * A replica's settings: the primary's, without its address, under the
+ * replica's own.
+ */
+export function replicaConfig(primary: ClientConfig, replica: string | ClientConfig): ClientConfig {
+  const base: ClientConfig = { ...(primary.url ? parseUrl(primary.url) : {}), ...stripUndefined(primary) };
+  for (const k of ['url', 'host', 'port', 'hosts', 'socket', 'replicas'] as const) delete base[k];
+  const own = typeof replica === 'string' ? parseUrl(replica) : { ...(replica.url ? parseUrl(replica.url) : {}), ...stripUndefined(replica) };
+  delete own.url;
+  return { ...base, ...own, tls: { ...base.tls, ...own.tls }, pool: { ...base.pool, ...own.pool } };
 }
 
 function stripUndefined<T extends object>(o: T): Partial<T> {

@@ -414,3 +414,25 @@ export function textParser(oid: number, o: DecodeOptions): ElementParser | undef
     }
   }
 }
+
+/**
+ * An interval as PostgreSQL writes it (`1 year 2 mons 3 days 04:05:06.5`,
+ * `-00:00:01`, `@ 1 day ago` is not read).
+ */
+export function parseIntervalText(t: string): Interval {
+  let months = 0, days = 0, micros = 0;
+  const re = /(-?\d+)\s+(years?|mons?|days?)|([+-]?)(\d+):(\d\d):(\d\d)(?:\.(\d{1,6}))?/g;
+  for (let m = re.exec(t); m; m = re.exec(t)) {
+    if (m[1] !== undefined) {
+      const n = Number(m[1]);
+      if (m[2]!.startsWith('year')) months += n * 12;
+      else if (m[2]!.startsWith('mon')) months += n;
+      else days += n;
+    } else {
+      const sign = m[3] === '-' ? -1 : 1;
+      const frac = m[7] ? Number(m[7].padEnd(6, '0')) : 0;
+      micros += sign * ((Number(m[4]) * 3600 + Number(m[5]) * 60 + Number(m[6])) * 1_000_000 + frac);
+    }
+  }
+  return { months, days, microseconds: micros };
+}

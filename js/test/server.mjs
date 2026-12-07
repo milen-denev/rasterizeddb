@@ -82,6 +82,26 @@ export async function scramServer() {
   return scram;
 }
 
+const named = new Map();
+
+/** Another trust server of its own, by name (a replica, say). */
+export async function namedTrustServer(name) {
+  if (!named.has(name)) named.set(name, start(name, ['--rdb-tcp', 'off', '--rdb-socket-auth', 'trust']));
+  return { socket: await named.get(name) };
+}
+
+let tcpTrust;
+
+/** A trust server on TCP (TLS with a self-signed certificate) too. */
+export async function tcpTrustServer() {
+  tcpTrust ??= (async () => {
+    const port = await freePort();
+    const socket = await start('tcptrust', ['--rdb-socket-auth', 'trust', '--rdb-auth', 'trust', '--rdb-addr', '127.0.0.1', '--rdb-port', String(port)], undefined, port);
+    return { socket, port };
+  })();
+  return tcpTrust;
+}
+
 export function stopServers() {
   for (const { child, dir } of started.splice(0)) {
     try {

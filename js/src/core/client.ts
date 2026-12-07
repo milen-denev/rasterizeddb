@@ -5,9 +5,12 @@
  * run at once on one socket and requests made in the same turn of the event
  * loop leave in one write. Transactions take a connection of their own.
  */
+import { Writer, utf8 } from './bytes.js';
 import { Connection } from './connection.js';
 import { RasterizedDbError } from './errors.js';
-import { resolveConfig, type ClientConfig, type ResolvedConfig } from './config.js';
+import { replicaConfig, resolveConfig, type ClientConfig, type ResolvedConfig } from './config.js';
+import { quoteIdent } from './literals.js';
+import { scanSql } from './sqlscan.js';
 import {
   Answer, arrayRow, readRows, readSimple, renderStatement, rowBuilder, takeNotices, u64At, writeStatement,
   type ColumnInfo, type RowBuilder, type Statement,
@@ -26,6 +29,29 @@ export interface QueryOptions {
   timeout?: number;
   /** Overrides how integers and NUMERIC are returned. */
   decode?: DecodeOptions;
+  /** Runs on a read replica, when the client has any (outside transactions only). */
+  replica?: boolean;
+}
+
+export interface StreamOptions extends Omit<QueryOptions, 'build'> {
+  /** Rows fetched per request. Default 1000. */
+  pageSize?: number;
+}
+
+export interface BulkInsertOptions {
+  /** Rows per INSERT. Default: as many as fit about 30 000 values, at most 1000. */
+  batchSize?: number;
+  signal?: AbortSignal;
+}
+
+export interface ServerVersion {
+  /** `1.2.0`. */
+  version: string;
+  major: number;
+  minor: number;
+  patch: number;
+  /** What `version()` says. */
+  text: string;
 }
 
 export interface QueryResult<R = Record<string, unknown>> {
@@ -49,6 +75,27 @@ export interface TransactionOptions {
   maxWait?: number;
   /** Milliseconds the whole transaction may take before it is rolled back. Default none. */
   timeout?: number;
+}
+
+/** How long a stopped statement's answer is waited for, after the cancel was first sent, before it is given up. */
+const CANCEL_GRACE_MS = 5_000;
+
+const TOKEN_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+
+function cancelToken(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(20));
+  let t = 'js';
+  for (const b of bytes) t += TOKEN_CHARS[b % TOKEN_CHARS.length];
+  return t;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => unref(setTimeout(r, ms)));
+}
+
+/** Whether an answer reports a statement stopped by a cancel (SQLSTATE 57014). */
+function wasCanceled(answer: Uint8Array): boolean {
+  return utf8(answer, 0, Math.min(answer.length, 64 * 1024)).includes('57014');
 }
 
 const ISOLATION: Record<string, IsolationLevel> = {
@@ -101,9 +148,33 @@ class Pool {
     unref(this.timer);
   }
 
-  private open(protocol: 'rastcp/1' | 'rastcp/2'): Promise<Connection> {
+  /** Which of several hosts answered last; tried first next time. */
+  private preferred = 0;
+
+  private async open(protocol: 'rastcp/1' | 'rastcp/2'): Promise<Connection> {
     this.startTimer();
-    return Connection.open(this.config.connection, protocol);
+    const hosts = this.config.hosts;
+    if (hosts.length <= 1) return Connection.open(this.config.connection, protocol);
+    const errors: string[] = [];
+    for (let i = 0; i < hosts.length; i++) {
+      const at = (this.preferred + i) % hosts.length;
+      const h = hosts[at]!;
+      try {
+        const c = await Connection.open({ ...this.config.connection, host: h.host, port: h.port, socket: h.socket }, protocol);
+        this.preferred = at;
+        return c;
+      } catch (e) {
+        // A refused login would be refused by the next host too.
+        if (e instanceof RasterizedDbError && (e.kind === 'auth' || e.kind === 'usage')) throw e;
+        errors.push(`${h.socket ?? `${h.host}:${h.port}`}: ${(e as Error).message}`);
+      }
+    }
+    throw new RasterizedDbError('transport', `no server answered: ${errors.join('; ')}`);
+  }
+
+  /** A connection opened outside the pool's count: for cancel requests. */
+  openSide(protocol: 'rastcp/1' | 'rastcp/2'): Promise<Connection> {
+    return this.open(protocol);
   }
 
   /** A multiplexed connection with room, opening another when all are busy. */
@@ -229,11 +300,27 @@ export class Client implements Executor {
   private exec: Promise<boolean> | undefined;
   /** Column names by statement text, from DESCRIBE; null when the server could not say. */
   private readonly described = new Map<string, Description | null>();
+  /** Whether the server takes `\x01CANCELABLE:`; settled by its first probe. */
+  private cancelable: Promise<boolean> | undefined;
+  /** Where cancel requests go when statements are not multiplexed. */
+  private side: Promise<Connection> | undefined;
+  private version: Promise<ServerVersion> | undefined;
+  /** Read replicas, each a client of its own. */
+  readonly replicas: Client[];
+  private nextReplica = 0;
 
   constructor(config: ClientConfig | string, transport: Transport) {
     this.config = resolveConfig(config, transport);
     this.decode = { bigint: this.config.bigint, numeric: this.config.numeric };
     this.pool = new Pool(this.config);
+    const given = typeof config === 'string' ? { url: config } : config;
+    this.replicas = (given.replicas ?? []).map((r) => new Client(replicaConfig(given, r), transport));
+  }
+
+  /** A read replica, in turn; the client itself when it has none. */
+  replica(): Client {
+    if (!this.replicas.length) return this;
+    return this.replicas[this.nextReplica++ % this.replicas.length]!;
   }
 
   /** Opens a connection now, so the first statement does not pay for it. */
@@ -245,6 +332,130 @@ export class Client implements Executor {
 
   async close(): Promise<void> {
     this.pool.close();
+    const side = this.side;
+    this.side = undefined;
+    side?.then((c) => c.close(), () => {});
+    await Promise.all(this.replicas.map((r) => r.close()));
+  }
+
+  /** The server's version, from `version()`; asked once. */
+  serverVersion(): Promise<ServerVersion> {
+    this.version ??= (async () => {
+      const r = await this.query<{ v: string }>({ sql: 'SELECT version() AS v' });
+      const text = String(r.rows[0]?.v ?? '');
+      const m = /RasterizedDB (\d+)\.(\d+)\.(\d+)/.exec(text);
+      if (!m) return { version: '0.0.0', major: 0, minor: 0, patch: 0, text };
+      return { version: `${m[1]}.${m[2]}.${m[3]}`, major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), text };
+    })().catch((e) => {
+      this.version = undefined;
+      throw e;
+    });
+    return this.version;
+  }
+
+  // ------------------------------------------------------------ cancel
+
+  /** A connection for requests beside the statements: a multiplexed one, or one kept aside. */
+  private sideConnection(): Promise<Connection> {
+    if (this.config.pool.multiplex) return this.pool.multiplexed();
+    if (!this.side) {
+      const opening = this.pool.openSide('rastcp/1');
+      this.side = opening;
+      opening.then(
+        (c) => (c.onBroken = () => this.side === opening && (this.side = undefined)),
+        () => this.side === opening && (this.side = undefined),
+      );
+    }
+    return this.side;
+  }
+
+  private cancelSupported(): Promise<boolean> {
+    if (!this.cancelable) {
+      this.cancelable = (async () => {
+        const c = await this.sideConnection();
+        const a = await c.request((w) => {
+          w.ascii(`\x01CANCELABLE:${cancelToken()};`);
+          w.ascii('SELECT 1');
+        });
+        return a[takeNotices(a, undefined)] === Answer.Rows;
+      })().catch(() => {
+        this.cancelable = undefined;
+        return false;
+      });
+    }
+    return this.cancelable;
+  }
+
+  /** Asks the server to stop the statement under `token`, again and again, until it is answered. */
+  private async cancelUntil(token: string, done: () => boolean): Promise<void> {
+    for (let delay = 0, tries = 0; !done() && tries < 60; tries++) {
+      if (delay) await sleep(delay);
+      if (done()) return;
+      try {
+        const c = await this.sideConnection();
+        const a = await c.request((w) => w.ascii(`\x01CANCEL;${token}`), { timeout: CANCEL_GRACE_MS });
+        const at = takeNotices(a, undefined);
+        if (a[at] === Answer.Simple && readSimple(a, at + 1, this.decode, undefined).results.some((r) => r.command === 'CANCEL 1')) return;
+      } catch {
+        // The grace timer still ends the wait.
+      }
+      delay = Math.min(200, delay ? delay * 2 : 5);
+    }
+  }
+
+  /**
+   * Sends one request. With a signal or a timeout, on a server that can stop
+   * statements, the request is sent cancelable: an abort or a timeout asks the
+   * server to stop it, and the answer is still read, so the connection (and a
+   * transaction on it) lives on. `stopped` is the error to report then.
+   */
+  private async send(
+    conn: Connection,
+    build: (w: Writer, token: string | undefined) => void,
+    options: { signal?: AbortSignal; timeout?: number } | undefined,
+  ): Promise<{ answer: Uint8Array; stopped: RasterizedDbError | undefined }> {
+    const signal = options?.signal;
+    const timeout = options?.timeout ?? this.config.statementTimeout;
+    if (!signal && !timeout) return { answer: await conn.request((w) => build(w, undefined)), stopped: undefined };
+    if (signal?.aborted) throw new RasterizedDbError('aborted', 'the statement was aborted before it was sent', undefined, { cause: signal.reason });
+    if (!(await this.cancelSupported())) {
+      return { answer: await conn.request((w) => build(w, undefined), { signal, timeout }), stopped: undefined };
+    }
+    const token = cancelToken();
+    const hard = new AbortController();
+    let why: 'aborted' | 'timeout' | undefined;
+    let settled = false;
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stop = (reason: 'aborted' | 'timeout') => {
+      if (settled || why) return;
+      why = reason;
+      void this.cancelUntil(token, () => settled);
+      grace = setTimeout(() => hard.abort(), CANCEL_GRACE_MS);
+    };
+    const onAbort = () => stop('aborted');
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (timeout) timer = setTimeout(() => stop('timeout'), timeout);
+    const stoppedError = (canceled: boolean, cause?: unknown) =>
+      new RasterizedDbError(
+        why!,
+        (why === 'timeout' ? `no answer came within ${timeout} ms; ` : 'the statement was aborted; ') +
+          (canceled ? 'the server stopped it' : cause ? 'the server did not answer the cancel in time, so the answer was given up and whether it ran is unknown' : 'it had already finished, and what it did stands'),
+        canceled ? '57014' : undefined,
+        { cause: cause ?? signal?.reason },
+      );
+    try {
+      const answer = await conn.request((w) => build(w, token), { signal: hard.signal });
+      return { answer, stopped: why ? stoppedError(wasCanceled(answer)) : undefined };
+    } catch (e) {
+      if (why) throw stoppedError(false, e);
+      throw e;
+    } finally {
+      settled = true;
+      if (grace) clearTimeout(grace);
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
   }
 
   private execSupported(conn: Connection | undefined): Promise<boolean> {
@@ -290,8 +501,15 @@ export class Client implements Executor {
         if (known) build = known.build;
         else if (known === undefined) describe = this.describe(conn, statement.sql); // sent beside the statement
       }
-      const timeout = options?.timeout ?? this.config.statementTimeout;
-      const answer = await conn.request((w) => writeStatement(w, statement, exec), { timeout, signal: options?.signal });
+      const { answer, stopped } = await this.send(
+        conn,
+        (w, token) => {
+          if (token) w.ascii(`\x01CANCELABLE:${token};`);
+          writeStatement(w, statement, exec);
+        },
+        options,
+      );
+      if (stopped) throw stopped;
       let at = takeNotices(answer, this.config.connection.onNotice);
       const kind = answer[at++];
       let result: QueryResult<R>;
@@ -386,12 +604,13 @@ export class Client implements Executor {
   /** The simple-query form: rendered text, names and types from the server. Several statements are fine. */
   async runSimple<R>(conn: Connection, statement: Statement, options?: QueryOptions): Promise<QueryResult<R>> {
     const text = renderStatement(statement);
-    const answer = await conn.request(
-      (w) => {
-        w.ascii('\x01SIMPLE;');
+    const { answer, stopped } = await this.send(
+      conn,
+      (w, token) => {
+        w.ascii(token ? `\x01SIMPLE:cancel=${token};` : '\x01SIMPLE;');
         w.utf8(text);
       },
-      { timeout: options?.timeout ?? this.config.statementTimeout, signal: options?.signal },
+      options,
     );
     const at = takeNotices(answer, this.config.connection.onNotice);
     if (answer[at] !== Answer.Simple) {
@@ -399,8 +618,11 @@ export class Client implements Executor {
       throw new RasterizedDbError('unsupported', 'this server does not answer the simple-query form over the native protocol');
     }
     const scan = readSimple(answer, at + 1, this.decode, this.config.connection.onNotice, (options?.rowMode ?? 'object') === 'object');
-    if (scan.error) throw scan.error;
+    // Before the error is thrown: a script that failed inside its BEGIN leaves
+    // an aborted block, and the pool must not hand that connection on.
     conn.inBlock = scan.status === 'T' || scan.status === 'E';
+    if (stopped) throw stopped;
+    if (scan.error) throw scan.error;
     const withRows = scan.results.filter((r) => r.columns);
     const last = withRows[withRows.length - 1] ?? scan.results[scan.results.length - 1];
     const affected = scan.results.reduce((n, r) => n + (r.columns ? 0 : r.affected), 0);
@@ -410,6 +632,7 @@ export class Client implements Executor {
   // ------------------------------------------------------------- public
 
   async query<R = Record<string, unknown>>(statement: Statement | Sql, options?: QueryOptions): Promise<QueryResult<R>> {
+    if (options?.replica && this.replicas.length) return this.replica().query<R>(statement, { ...options, replica: false });
     const st = toStatement(statement);
     if (this.config.pool.multiplex) return this.run<R>(await this.pool.multiplexed(), st, options);
     const conn = await this.pool.acquire();
@@ -424,13 +647,39 @@ export class Client implements Executor {
    * Runs SQL text holding any number of statements, as one implicit
    * transaction (the simple-query form). For scripts and migrations.
    */
-  async script(text: string): Promise<QueryResult> {
+  async script(text: string, options?: Pick<QueryOptions, 'signal' | 'timeout'>): Promise<QueryResult> {
     const conn = await this.pool.acquire();
     try {
-      return await this.runSimple(conn, { sql: text });
+      return await this.runSimple(conn, { sql: text }, options);
     } finally {
       this.pool.release(conn);
     }
+  }
+
+  /**
+   * Rows of a query, a page at a time, without holding them all: `for await
+   * (const row of client.stream(sql`SELECT … ORDER BY id`))`. The pages are
+   * read in one REPEATABLE READ transaction, so they are of one snapshot.
+   * The statement needs an ORDER BY that puts every row in one place (end it
+   * with a unique key), and no LIMIT or OFFSET of its own.
+   */
+  async *stream<R = Record<string, unknown>>(statement: Statement | Sql, options?: StreamOptions): AsyncGenerator<R, void, undefined> {
+    const tx = await this.begin({ isolationLevel: 'RepeatableRead' });
+    try {
+      yield* pages<R>(tx, toStatement(statement), options);
+      await tx.commit();
+    } finally {
+      if (!tx.done) await tx.rollback();
+    }
+  }
+
+  /**
+   * Inserts rows in batches of multi-row INSERTs, in one transaction, and
+   * returns how many went in. `rows` may be an array, any iterable, or an
+   * async iterable (a file being read, a stream).
+   */
+  async bulkInsert(table: string, columns: readonly string[], rows: Iterable<readonly unknown[]> | AsyncIterable<readonly unknown[]>, options?: BulkInsertOptions): Promise<number> {
+    return this.transaction((tx) => tx.bulkInsert(table, columns, rows, options));
   }
 
   /**
@@ -496,6 +745,71 @@ export class Transaction implements Executor {
     return this.client.run<R>(this.conn, toStatement(statement), options);
   }
 
+  private savepoints = 0;
+
+  /**
+   * Runs `fn` under a savepoint: what it did is undone when it throws, and
+   * the transaction goes on. Nests.
+   */
+  async savepoint<T>(fn: (tx: Transaction) => Promise<T>): Promise<T> {
+    const name = `rdb_sp_${++this.savepoints}`;
+    await this.query({ sql: `SAVEPOINT ${name}` });
+    let result: T;
+    try {
+      result = await fn(this);
+    } catch (e) {
+      try {
+        await this.query({ sql: `ROLLBACK TO SAVEPOINT ${name}` });
+        await this.query({ sql: `RELEASE SAVEPOINT ${name}` });
+      } catch {
+        // The transaction is failed; its own rollback ends it.
+      }
+      throw e;
+    }
+    await this.query({ sql: `RELEASE SAVEPOINT ${name}` });
+    return result;
+  }
+
+  /** A nested transaction: a savepoint. */
+  transaction<T>(fn: (tx: Transaction) => Promise<T>): Promise<T> {
+    return this.savepoint(fn);
+  }
+
+  /** Rows of a query a page at a time, inside this transaction (see Client.stream). */
+  stream<R = Record<string, unknown>>(statement: Statement | Sql, options?: StreamOptions): AsyncGenerator<R, void, undefined> {
+    return pages<R>(this, toStatement(statement), options);
+  }
+
+  /** Inserts rows in batches, inside this transaction (see Client.bulkInsert). */
+  async bulkInsert(table: string, columns: readonly string[], rows: Iterable<readonly unknown[]> | AsyncIterable<readonly unknown[]>, options?: BulkInsertOptions): Promise<number> {
+    if (!columns.length) throw new RasterizedDbError('usage', 'bulkInsert needs at least one column');
+    const per = Math.max(1, Math.min(options?.batchSize ?? 1000, Math.floor(30_000 / columns.length)));
+    const head = `INSERT INTO ${table.split('.').map(quoteIdent).join('.')} (${columns.map(quoteIdent).join(', ')}) VALUES `;
+    const tuple = (at: number) => '(' + columns.map((_, i) => '$' + (at * columns.length + i + 1)).join(', ') + ')';
+    const texts = new Map<number, string>();
+    const textFor = (n: number) => {
+      let t = texts.get(n);
+      if (!t) texts.set(n, (t = head + Array.from({ length: n }, (_, i) => tuple(i)).join(', ')));
+      return t;
+    };
+    let count = 0;
+    let batch: unknown[] = [];
+    let n = 0;
+    const flush = async () => {
+      if (!n) return;
+      count += (await this.query({ sql: textFor(n), params: batch }, { signal: options?.signal })).affected;
+      batch = [];
+      n = 0;
+    };
+    for await (const row of rows as AsyncIterable<readonly unknown[]>) {
+      if (row.length !== columns.length) throw new RasterizedDbError('usage', `a row of ${row.length} values for ${columns.length} columns`);
+      for (const v of row) batch.push(v);
+      if (++n === per) await flush();
+    }
+    await flush();
+    return count;
+  }
+
   async commit(): Promise<void> {
     if (this.done) throw new RasterizedDbError('usage', 'the transaction has already ended');
     this.done = true;
@@ -521,5 +835,32 @@ export class Transaction implements Executor {
       }
     }
     this.release(this.conn);
+  }
+}
+
+/** Strings, quoted names and comments blanked out, to look for keywords in the rest. */
+function codeOf(sql: string): string {
+  return sql.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|\/\*[\s\S]*?\*\//g, (m) => ' '.repeat(m.length));
+}
+
+async function* pages<R>(exec: Executor, st: Statement, options: StreamOptions | undefined): AsyncGenerator<R, void, undefined> {
+  const size = Math.max(1, options?.pageSize ?? 1000);
+  const sql = st.sql.replace(/[\s;]+$/, '');
+  const code = codeOf(sql);
+  if (!/\border\s+by\b/i.test(code)) {
+    throw new RasterizedDbError('usage', 'stream needs an ORDER BY that puts every row in one place (end it with a unique key), or pages could repeat or skip rows');
+  }
+  if (/\b(limit|offset|fetch\s+first)\b/i.test(code.slice(code.search(/\border\s+by\b(?![\s\S]*\border\s+by\b)/i)))) {
+    throw new RasterizedDbError('usage', 'stream adds its own LIMIT and OFFSET; leave them out of the statement');
+  }
+  const params = [...(st.params ?? [])];
+  const n = Math.max(params.length, scanSql(sql).paramCount);
+  while (params.length < n) params.push(null);
+  const text = `${sql} LIMIT $${n + 1} OFFSET $${n + 2}`;
+  const { pageSize: _, ...query } = options ?? {};
+  for (let offset = 0; ; offset += size) {
+    const r = await exec.query<R>({ sql: text, params: [...params, size, offset] }, query);
+    for (const row of r.rows) yield row;
+    if (r.rows.length < size) return;
   }
 }

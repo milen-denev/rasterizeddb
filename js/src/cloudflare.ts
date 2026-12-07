@@ -5,14 +5,14 @@
  */
 import { Client } from './core/client.js';
 import type { ClientConfig } from './core/config.js';
-import { createOrm, type OrmClient } from './orm/client.js';
+import { createOrm, type OrmClient, type OrmOptions } from './orm/client.js';
 import type { AnySchema } from './orm/schema.js';
 import { cloudflareTransport } from './transport/cloudflare.js';
 
 export * from './core.js';
 export { cloudflareTransport };
 
-export function createClient<const S extends AnySchema = {}>(config: ClientConfig & { schema?: S }): OrmClient<S> {
+export function createClient<const S extends AnySchema = {}>(config: ClientConfig & OrmOptions & { schema?: S }): OrmClient<S> {
   return createOrm({ ...config, schema: (config.schema ?? {}) as S }, cloudflareTransport);
 }
 

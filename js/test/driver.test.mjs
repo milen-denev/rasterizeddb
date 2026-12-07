@@ -162,3 +162,15 @@ test('without multiplexing every statement takes a pooled connection', { skip },
     await c.close();
   }
 });
+
+test('a script that fails inside its BEGIN does not leave its aborted block to the next user', { skip }, async () => {
+  const c = connect({ socket: (await trustServer()).socket, pool: { max: 1 } });
+  try {
+    await c.script('CREATE TABLE ab (id INT PRIMARY KEY)');
+    await assert.rejects(c.script('BEGIN; INSERT INTO ab VALUES (1); INSERT INTO ab VALUES (1); COMMIT'), (e) => e.sqlState === '23505' || e.kind === 'server');
+    assert.deepEqual((await c.script('SELECT count(*) AS n FROM ab')).rows, [{ n: 0n }]);
+    await c.transaction(async (tx) => tx.query(sql`INSERT INTO ab VALUES (${2})`));
+  } finally {
+    await c.close();
+  }
+});

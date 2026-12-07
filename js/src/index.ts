@@ -3,7 +3,7 @@
  */
 import { Client } from './core/client.js';
 import type { ClientConfig } from './core/config.js';
-import { createOrm, type OrmClient } from './orm/client.js';
+import { createOrm, type OrmClient, type OrmOptions } from './orm/client.js';
 import type { AnySchema } from './orm/schema.js';
 import { nodeTransport } from './transport/node.js';
 
@@ -17,7 +17,7 @@ export { nodeTransport };
  * const db = createClient({ url: process.env.DATABASE_URL, schema });
  * ```
  */
-export function createClient<const S extends AnySchema = {}>(config: ClientConfig & { schema?: S }): OrmClient<S> {
+export function createClient<const S extends AnySchema = {}>(config: ClientConfig & OrmOptions & { schema?: S }): OrmClient<S> {
   return createOrm({ ...config, schema: (config.schema ?? {}) as S }, nodeTransport);
 }
 

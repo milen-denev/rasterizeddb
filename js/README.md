@@ -54,18 +54,111 @@ Result types come from the schema: `page` above is `{ id: string; title: string;
 
 **Model methods:** `findUnique`, `findUniqueOrThrow`, `findFirst`, `findFirstOrThrow`, `findMany` (with `cursor`, negative `take`, `distinct`), `create`, `createMany`, `createManyAndReturn`, `update`, `updateMany`, `upsert`, `delete`, `deleteMany`, `count`, `aggregate` and `groupBy`.
 
-**Filters:** `equals`, `not`, `in`, `notIn`, `lt`/`lte`/`gt`/`gte`, `contains`/`startsWith`/`endsWith` (with `mode: 'insensitive'`), `AND`/`OR`/`NOT`, and relation filters `some`/`every`/`none`/`is`/`isNot`.
+**Reads** take `where`, `orderBy`, `skip`, `take`, `cursor`, `distinct`, and one of `select`, `include` or `omit`. `relationLoadStrategy: 'join'` reads a row and its relations in one statement, with the relations nested as JSON. The default, `'query'`, sends one statement per relation level. Both return the same result.
+
+**Filters:**
+
+- `equals`, `not`, `in`, `notIn`, `lt`/`lte`/`gt`/`gte`;
+- `contains`/`startsWith`/`endsWith`, with `mode: 'insensitive'`;
+- `search`: full-text search in `to_tsquery` syntax (`'cat & (dog | fox)'`). Sort by its rank with `orderBy: { _relevance: { fields: ['title'], search: 'cat', sort: 'desc' } }`;
+- on JSON columns: `path`, then `equals`, `not`, `string_contains`/`string_starts_with`/`string_ends_with`, `array_contains`/`array_starts_with`/`array_ends_with`, `lt`/`lte`/`gt`/`gte`;
+- `AND`/`OR`/`NOT`, and relation filters `some`/`every`/`none`/`is`/`isNot`.
+
+```ts
+await db.user.findMany({ where: { meta: { path: ['plan', 'tier'], equals: 'pro' } } });
+```
 
 **Updates:** `set`, `increment`, `decrement`, `multiply`, `divide` and `push`.
 
+**Nested writes**, in `create`, `update` and `upsert`, as in Prisma:
+
+| Relation | Writes |
+|---|---|
+| list (`many`) | `create`, `createMany`, `connect`, `connectOrCreate`; in updates also `set`, `disconnect`, `delete`, `deleteMany`, `update`, `updateMany`, `upsert` |
+| single (`one`) | `create`, `connect`, `connectOrCreate`; in updates also `disconnect`, `delete`, `update`, `upsert` |
+
+A write with nested writes runs in one transaction. A nested create may leave out the foreign key: the parent fills it.
+
+```ts
+await db.user.update({
+  where: { id: 1 },
+  data: {
+    posts: {
+      create: { title: 'Draft' },
+      updateMany: { where: { published: false }, data: { published: true } },
+      disconnect: { id: 7 },
+    },
+  },
+});
+```
+
+**Leaving fields out.** `omit: { password: true }` on a read leaves the field out of the result and its type. To leave it out of every read, give `omit` to `createClient`: `createClient({ url, schema, omit: { user: { password: true } } })`. A read that names the field in `select` or `omit: { password: false }` still gets it.
+
+**Enums:**
+
+```ts
+import { enumType } from 'rasterizeddb';
+
+const Role = enumType('role', ['USER', 'ADMIN']);
+const schema = { member: model('members', { id: int().id(), role: Role.column().default('USER') }) };
+// member.role is 'USER' | 'ADMIN'; Role.ADMIN is 'ADMIN'
+```
+
+`$push` creates the type and adds new values to it.
+
 **Client methods:**
 
-- `$transaction(async (tx) => …)`, or `$transaction([q1, q2])`: queries do not run until awaited, so an array of them runs as one transaction;
+- `$transaction(async (tx) => …)`, or `$transaction([q1, q2])`: queries do not run until awaited, so an array of them runs as one transaction. Both take `{ isolationLevel }`. A `$transaction(fn)` inside a transaction runs `fn` under a savepoint;
 - `$queryRaw` and `$executeRaw` (tagged templates), plus their `…Unsafe` forms;
 - `$executeScript`;
-- `$push` and `$pushSql` (the DDL as text);
+- `$push`, `$diff` and `$pushSql`, and `$migrateDeploy` (see [Schema changes](#schema-changes));
+- `$extends` and `$use` (see [Extensions](#extensions));
+- `$replica()` and `$primary()` (see [Replicas](#replicas-and-several-hosts));
 - `$connect` and `$disconnect`;
 - `$client`, which gives you the driver underneath.
+
+### Schema changes
+
+`$push()` reads the database's tables, columns, constraints, indexes and enums, and brings them to the schema: it creates what is missing and alters what differs. `$diff()` returns the same statements without running them.
+
+```ts
+const diff = await db.$diff();
+// { statements: ['ALTER TABLE "users" ADD COLUMN "age" INTEGER', …], dataLoss: [], warnings: [] }
+
+await db.$push({ renameColumns: { users: { full_name: 'name' } } });
+await db.$push({ acceptDataLoss: true, dropTables: true });
+```
+
+- **Data loss.** `$push` refuses changes that lose data, such as a dropped column or a narrowed type, and names them in the error. Pass `acceptDataLoss: true` to run them anyway.
+- **Tables.** It drops tables the schema does not name only with `dropTables: true`.
+- **Renames.** Without `renameColumns` or `renameTables`, a rename reads as a dropped column plus a new one.
+
+For reviewed SQL files instead, `$migrateDeploy([{ name, sql }, …])` applies each migration once, in order. Each one runs in its own transaction and is recorded in `_rdb_migrations` with a checksum. A recorded migration whose SQL has changed is refused.
+
+### Extensions
+
+`$extends` returns a new client. The client it came from is unchanged.
+
+```ts
+const xdb = db.$extends({
+  result: { user: { label: { needs: { email: true, name: true }, compute: (u) => u.name ?? u.email } } },
+  model: { user: { byEmail(email: string) { return db.user.findUnique({ where: { email } }); } } },
+  client: { $now: () => new Date() },
+  query: {
+    $allModels: {
+      async $allOperations({ model, operation, args, query }) {
+        const t = performance.now();
+        try { return await query(args); } finally { console.log(model, operation, performance.now() - t); }
+      },
+    },
+  },
+});
+const u = await xdb.user.findFirstOrThrow(); // u.label: string
+```
+
+- **Computed fields** are typed, and `select` can ask for them.
+- **Query hooks.** They can change `args`, or answer without calling `query`.
+- **`$use((params, next) => next(params))`** adds a Prisma-style middleware to the client it is called on. Middleware runs outside every extension, and the first one added runs outermost.
 
 **Errors** use Prisma's codes: `P2002` unique violation, `P2003` foreign key, `P2011` not-null, `P2025` record not found (`NotFoundError`). Every error is a `RasterizedDbError`, with `kind`, `sqlState` and `code` fields.
 
@@ -111,8 +204,43 @@ Outside a transaction, statements share a few multiplexed connections (`rastcp/2
 `query` takes these options:
 
 - `rowMode: 'array'`;
-- `signal` (an `AbortSignal`);
-- `timeout`.
+- `signal` (an `AbortSignal`) and `timeout`. Either one cancels the statement on the server (SQLSTATE `57014`), and the connection stays usable. Inside a transaction, a cancelled statement aborts the transaction, as in PostgreSQL;
+- `replica: true`: run on a read replica (see below).
+
+**Savepoints:** `tx.savepoint(async (sp) => …)` rolls back only its own work when `fn` throws.
+
+**Many rows in:** `bulkInsert(table, columns, rows)` takes an array or an (async) iterable of rows. It sends multi-row `INSERT`s, about 30 000 values each, in one transaction, and returns the number of rows inserted.
+
+```ts
+await db.bulkInsert('events', ['id', 'kind', 'at'], readRows(), { batchSize: 500 });
+```
+
+**Many rows out:** `stream(sql, { pageSize })` is an async iterator over the rows of a query. It reads a page at a time, inside one `REPEATABLE READ` transaction, so every page comes from the same snapshot. The query needs an `ORDER BY` that picks a single order, and no `LIMIT` or `OFFSET`.
+
+```ts
+for await (const row of db.stream(sql`SELECT * FROM events ORDER BY id`, { pageSize: 5000 })) {
+  …
+}
+```
+
+**Other calls:**
+
+- `script(text)` runs statements separated by `;` as one implicit transaction.
+- `serverVersion()` returns `{ version, major, minor, patch, text }`.
+
+### Replicas and several hosts
+
+```ts
+const db = connect({
+  url: 'rasterizeddb://app:secret@db1.example,db2.example:61170/shop', // tried in order
+  replicas: ['rasterizeddb://app:secret@ro1.example/shop', { host: 'ro2.example' }],
+});
+```
+
+- **`hosts`.** A new connection tries the hosts in order. It keeps to the host that last answered, and moves on only when a host cannot be reached. A failed login does not move it on.
+- **`replicas`.** Each replica inherits the client's settings unless it overrides them. Replicas take turns.
+- **Driver routing.** The driver runs a statement on a replica only when you pass `replica: true`, and never inside a transaction.
+- **ORM routing.** The ORM sends reads outside transactions to the replicas by default. `db.$primary()` gives a client that reads from the primary. `db.$replica()` gives one that runs everything on a replica.
 
 ### Connecting
 
@@ -120,6 +248,8 @@ Outside a transaction, statements share a few multiplexed connections (`rastcp/2
 |---|---|
 | `url` | `rasterizeddb://user:pass@host:port/db?trust=pinned&fingerprint=…`, `rasterizeddb+unix:///run/rdb.sock?database=db`, or `unix:/run/rdb.sock` |
 | `host`, `port` (default 61170), `socket` | where the server is |
+| `hosts` | several servers, tried in order: `['db1:61170', { host: 'db2' }]` |
+| `replicas` | read replicas: URLs or configs that inherit this one |
 | `user`, `password` | log in with SCRAM-SHA-256, bound to the TLS session (`tls-exporter`) |
 | `database`, `role` | the database, and the role a trust connection runs as |
 | `tls` | `{ trust: 'system' \| 'ca' \| 'pinned' \| 'any', ca, fingerprints, cert, key, servername }`; TLS 1.3 only |
@@ -139,6 +269,10 @@ import { RasterizedDbDialect } from 'rasterizeddb/kysely';
 
 const db = new Kysely<Database>({ dialect: new RasterizedDbDialect({ client: connect(url) }) });
 ```
+
+- **Streaming.** `.stream()` uses the driver's `stream` when the query has an `ORDER BY` and no `LIMIT`. Otherwise it reads everything first.
+- **Introspection.** `db.introspection` reads `information_schema`.
+- **Migrations.** Kysely's `Migrator` works. The dialect locks migrations with a row lock (`SELECT … FOR UPDATE` on Kysely's lock table) instead of advisory locks, which the native protocol lacks. Concurrent migrators wait for each other.
 
 ## Drizzle
 
@@ -163,6 +297,10 @@ Both are optional peer dependencies. Install `kysely` (≥ 0.27) or `drizzle-orm
 | `rasterizeddb/core` | Everything with no runtime imports, for writing your own transport. |
 
 ## Known server limits (RasterizedDB ≤ 1.2)
+
+- **No LISTEN/NOTIFY, COPY or server-side cursors over the native protocol.** Those exist only on the PostgreSQL listener. Use `bulkInsert` and `stream` instead.
+- **`information_schema` reports enum columns as `text`, and every array as `_text`.** `$diff` reads the real types from `pg_type` instead.
+- **`generate_series` in `FROM` is not supported.**
 
 - **`RETURNING` returns stored cell images.**
   - A `NUMERIC(p,s)` column comes back without its scale.

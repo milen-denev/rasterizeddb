@@ -28,7 +28,27 @@ type StringFilter = {
   contains?: string;
   startsWith?: string;
   endsWith?: string;
+  /** Full-text search in PostgreSQL's to_tsquery syntax: `'cat & (dog | fox)'`. */
+  search?: string;
   /** `insensitive` compares without regard to case. */
+  mode?: 'default' | 'insensitive';
+};
+
+/** Prisma's JSON filters; `path` names the value inside the document they test. */
+export type JsonFilter = {
+  path?: readonly string[] | string;
+  equals?: unknown;
+  not?: unknown;
+  string_contains?: string;
+  string_starts_with?: string;
+  string_ends_with?: string;
+  array_contains?: unknown;
+  array_starts_with?: unknown;
+  array_ends_with?: unknown;
+  gt?: number | string;
+  gte?: number | string;
+  lt?: number | string;
+  lte?: number | string;
   mode?: 'default' | 'insensitive';
 };
 
@@ -50,7 +70,7 @@ export type ScalarFilter<T> = {
   gte?: T;
 } & ([T] extends [string] ? StringFilter : {}) & ([T] extends [readonly (infer E)[]] ? ArrayFilter<E> : {});
 
-type FieldWhere<C> = ValueOf<C> | ScalarFilter<BaseOf<C>>;
+type FieldWhere<C> = ValueOf<C> | ScalarFilter<BaseOf<C>> | JsonFilter;
 
 type RelationWhere<S extends AnySchema, R> =
   R extends Relation<'many', any, any>
@@ -70,9 +90,14 @@ export type Where<S extends AnySchema, M> = {
 // ------------------------------------------------------------- ordering
 
 export type SortOrder = 'asc' | 'desc';
-export type OrderBy<M> =
-  | { [K in keyof FieldsOf<M>]?: SortOrder | { sort: SortOrder; nulls?: 'first' | 'last' } }
-  | readonly { [K in keyof FieldsOf<M>]?: SortOrder | { sort: SortOrder; nulls?: 'first' | 'last' } }[];
+type OrderByItem<M> = { [K in keyof FieldsOf<M>]?: SortOrder | { sort: SortOrder; nulls?: 'first' | 'last' } } & {
+  /** Sorts by full-text rank of `search` over `fields`. */
+  _relevance?: { fields: keyof FieldsOf<M> | readonly (keyof FieldsOf<M>)[]; search: string; sort: SortOrder };
+};
+export type OrderBy<M> = OrderByItem<M> | readonly OrderByItem<M>[];
+
+/** Fields to leave out of a read: `omit: { password: true }`. */
+export type Omit_<M> = { [K in keyof FieldsOf<M>]?: boolean };
 
 // ------------------------------------------------------ select & include
 
@@ -93,13 +118,14 @@ type RelationArgs<S extends AnySchema, R> =
     ? {
         select?: Select<S, TargetOf<S, R>>;
         include?: Include<S, TargetOf<S, R>>;
+        omit?: Omit_<TargetOf<S, R>>;
         where?: Where<S, TargetOf<S, R>>;
         orderBy?: OrderBy<TargetOf<S, R>>;
         take?: number;
         skip?: number;
         distinct?: readonly (keyof FieldsOf<TargetOf<S, R>>)[];
       }
-    : { select?: Select<S, TargetOf<S, R>>; include?: Include<S, TargetOf<S, R>> };
+    : { select?: Select<S, TargetOf<S, R>>; include?: Include<S, TargetOf<S, R>>; omit?: Omit_<TargetOf<S, R>> };
 
 // --------------------------------------------------------------- results
 
@@ -140,10 +166,12 @@ export type Payload<S extends AnySchema, M, A> = Simplify<
       : Row<M>
     : A extends { include: infer Inc }
       ? Inc extends object
-        ? Row<M> & IncludePayload<S, M, Inc>
-        : Row<M>
-      : Row<M>
+        ? OmitPayload<M, A> & IncludePayload<S, M, Inc>
+        : OmitPayload<M, A>
+      : OmitPayload<M, A>
 >;
+
+type OmitPayload<M, A> = A extends { omit: infer O } ? Omit<Row<M>, { [K in keyof O]: O[K] extends true ? K : never }[keyof O]> : Row<M>;
 
 // --------------------------------------------------------------- inputs
 
@@ -152,10 +180,42 @@ type OptionalKeys<M> = {
 }[keyof FieldsOf<M>];
 type RequiredKeys<M> = Exclude<keyof FieldsOf<M>, OptionalKeys<M>>;
 
+type OneOrMany<T> = T | readonly T[];
+/** The relation's `references`: the parent fills them in a nested create, so they are optional there. */
+type RefsOf<R> = R extends Relation<any, any, any, infer F> ? F : never;
+type Loosen<T, K> = Simplify<Omit<T, K & keyof T> & Partial<Pick<T, K & keyof T>>>;
+/** A create nested under relation R: R's referencing fields may be left out. */
+type ChildCreate<S extends AnySchema, R> = Loosen<CreateInput<S, TargetOf<S, R>>, RefsOf<R>>;
+type ChildCreateMany<S extends AnySchema, R> = Loosen<CreateManyInput<TargetOf<S, R>>, RefsOf<R>>;
+type ConnectOrCreate<S extends AnySchema, R> = { where: Where<S, TargetOf<S, R>>; create: ChildCreate<S, R> };
+
 type NestedCreate<S extends AnySchema, R> =
   R extends Relation<'many', any, any>
-    ? { create?: CreateInput<S, TargetOf<S, R>> | readonly CreateInput<S, TargetOf<S, R>>[]; connect?: Where<S, TargetOf<S, R>> | readonly Where<S, TargetOf<S, R>>[] }
-    : { create?: CreateInput<S, TargetOf<S, R>>; connect?: Where<S, TargetOf<S, R>> };
+    ? {
+        create?: OneOrMany<ChildCreate<S, R>>;
+        createMany?: { data: OneOrMany<ChildCreateMany<S, R>>; skipDuplicates?: boolean };
+        connect?: OneOrMany<Where<S, TargetOf<S, R>>>;
+        connectOrCreate?: OneOrMany<ConnectOrCreate<S, R>>;
+      }
+    : { create?: ChildCreate<S, R>; connect?: Where<S, TargetOf<S, R>>; connectOrCreate?: ConnectOrCreate<S, R> };
+
+type NestedUpdate<S extends AnySchema, R> =
+  R extends Relation<'many', any, any>
+    ? NestedCreate<S, R> & {
+        set?: readonly Where<S, TargetOf<S, R>>[];
+        disconnect?: OneOrMany<Where<S, TargetOf<S, R>>>;
+        delete?: OneOrMany<Where<S, TargetOf<S, R>>>;
+        deleteMany?: OneOrMany<Where<S, TargetOf<S, R>>>;
+        update?: OneOrMany<{ where: Where<S, TargetOf<S, R>>; data: UpdateInput<S, TargetOf<S, R>> }>;
+        updateMany?: OneOrMany<{ where?: Where<S, TargetOf<S, R>>; data: UpdateInput<S, TargetOf<S, R>> }>;
+        upsert?: OneOrMany<{ where: Where<S, TargetOf<S, R>>; create: ChildCreate<S, R>; update: UpdateInput<S, TargetOf<S, R>> }>;
+      }
+    : NestedCreate<S, R> & {
+        disconnect?: boolean;
+        delete?: boolean;
+        update?: UpdateInput<S, TargetOf<S, R>> | { data: UpdateInput<S, TargetOf<S, R>> };
+        upsert?: { create: ChildCreate<S, R>; update: UpdateInput<S, TargetOf<S, R>> };
+      };
 
 /** `data` of a create: required fields, optional ones, and nested writes. */
 export type CreateInput<S extends AnySchema, M> = {
@@ -180,14 +240,25 @@ type FieldUpdate<C> =
   | (BaseOf<C> extends number | bigint ? NumberOps<BaseOf<C>> : never)
   | (BaseOf<C> extends readonly (infer E)[] ? { push?: E | readonly E[] } : never);
 
-export type UpdateInput<M> = { [K in keyof FieldsOf<M>]?: FieldUpdate<FieldsOf<M>[K]> };
+/** `data` of an update: fields, their operations (`increment` …), and nested writes on relations. */
+export type UpdateInput<S extends AnySchema, M> = { [K in keyof FieldsOf<M>]?: FieldUpdate<FieldsOf<M>[K]> } & {
+  [K in keyof RelationsOf<M>]?: NestedUpdate<S, RelationsOf<M>[K]>;
+};
+
+/** `data` of updateMany: fields only. */
+export type ScalarUpdateInput<M> = { [K in keyof FieldsOf<M>]?: FieldUpdate<FieldsOf<M>[K]> };
 
 // ---------------------------------------------------------------- args
+
+/** How relations are read: a statement each (`query`), or nested in one (`join`). */
+export type RelationLoadStrategy = 'query' | 'join';
 
 export interface FindManyArgs<S extends AnySchema, M> {
   where?: Where<S, M>;
   select?: Select<S, M>;
   include?: Include<S, M>;
+  omit?: Omit_<M>;
+  relationLoadStrategy?: RelationLoadStrategy;
   orderBy?: OrderBy<M>;
   /** Rows to return; negative takes from the end of the order. */
   take?: number;
@@ -203,12 +274,15 @@ export interface FindUniqueArgs<S extends AnySchema, M> {
   where: Where<S, M>;
   select?: Select<S, M>;
   include?: Include<S, M>;
+  omit?: Omit_<M>;
+  relationLoadStrategy?: RelationLoadStrategy;
 }
 
 export interface CreateArgs<S extends AnySchema, M> {
   data: CreateInput<S, M>;
   select?: Select<S, M>;
   include?: Include<S, M>;
+  omit?: Omit_<M>;
 }
 
 export interface CreateManyArgs<M> {
@@ -219,33 +293,37 @@ export interface CreateManyArgs<M> {
 
 export interface CreateManyAndReturnArgs<S extends AnySchema, M> extends CreateManyArgs<M> {
   select?: Select<S, M>;
+  omit?: Omit_<M>;
 }
 
 export interface UpdateArgs<S extends AnySchema, M> {
   where: Where<S, M>;
-  data: UpdateInput<M>;
+  data: UpdateInput<S, M>;
   select?: Select<S, M>;
   include?: Include<S, M>;
+  omit?: Omit_<M>;
 }
 
 export interface UpdateManyArgs<S extends AnySchema, M> {
   where?: Where<S, M>;
-  data: UpdateInput<M>;
+  data: ScalarUpdateInput<M>;
 }
 
 export interface UpsertArgs<S extends AnySchema, M> {
   /** Fields of a unique key: the row that is updated when it exists. */
   where: Where<S, M>;
-  create: CreateManyInput<M>;
-  update: UpdateInput<M>;
+  create: CreateInput<S, M>;
+  update: UpdateInput<S, M>;
   select?: Select<S, M>;
   include?: Include<S, M>;
+  omit?: Omit_<M>;
 }
 
 export interface DeleteArgs<S extends AnySchema, M> {
   where: Where<S, M>;
   select?: Select<S, M>;
   include?: Include<S, M>;
+  omit?: Omit_<M>;
 }
 
 export interface DeleteManyArgs<S extends AnySchema, M> {

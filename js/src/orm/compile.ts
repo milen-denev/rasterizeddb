@@ -4,10 +4,11 @@
  * the same shape is the same text, and the server answers it from a parse it
  * has already made.
  */
+import { fromHex } from '../core/bytes.js';
 import { RasterizedDbError } from '../core/errors.js';
 import { IntervalValue, quoteIdent } from '../core/literals.js';
 import { rowBuilder, type RowBuilder } from '../core/protocol.js';
-import type { ElementParser } from '../core/values.js';
+import { parseArrayText, parseIntervalText, type ElementParser } from '../core/values.js';
 import type { AnySchema, ColumnKind, FieldInfo, Model, RelationConfig } from './schema.js';
 
 const usage = (m: string) => new RasterizedDbError('usage', m);
@@ -67,16 +68,82 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return p === Object.prototype || p === null;
 }
 
-const FILTER_KEYS = new Set([
-  'equals', 'not', 'in', 'notIn', 'lt', 'lte', 'gt', 'gte', 'contains', 'startsWith', 'endsWith', 'mode', 'has', 'hasEvery', 'hasSome', 'isEmpty',
+const JSON_FILTER_KEYS = new Set([
+  'equals', 'not', 'path', 'mode', 'gt', 'gte', 'lt', 'lte',
+  'string_contains', 'string_starts_with', 'string_ends_with', 'array_contains', 'array_starts_with', 'array_ends_with',
 ]);
+
+const isJson = (f: FieldInfo) => (f.config.kind === 'json' || f.config.kind === 'jsonb') && !f.config.array;
 
 function isFilter(f: FieldInfo, v: unknown): v is Record<string, unknown> {
   if (!isPlainObject(v)) return false;
   const keys = Object.keys(v);
   // A JSON column's plain object is a value unless it reads as a filter.
-  if (f.config.kind === 'json' || f.config.kind === 'jsonb') return keys.length > 0 && keys.every((k) => FILTER_KEYS.has(k));
+  if (isJson(f)) return keys.length > 0 && keys.every((k) => JSON_FILTER_KEYS.has(k));
   return true;
+}
+
+/**
+ * Prisma's JSON filters: `{ meta: { path: ['a', 'b'], equals: 1 } }`,
+ * `string_contains`, `array_contains`, `gt` …. A `path` names the value
+ * inside the document the other parts test.
+ */
+function jsonWhere(ctx: Ctx, alias: string, f: FieldInfo, v: Record<string, unknown>): string {
+  const p = ctx.params;
+  const base = f.config.kind === 'json' ? `${col(alias, f)}::jsonb` : col(alias, f);
+  const path = v.path === undefined ? undefined : Array.isArray(v.path) ? v.path.map(String) : String(v.path).split('.');
+  const pathParam = path ? p.add(path) : undefined;
+  const target = path ? `(${base} #> ${pathParam})` : base;
+  const text = path ? `(${base} #>> ${pathParam})` : `(${base} #>> '{}')`;
+  const insensitive = v.mode === 'insensitive';
+  const doc = (x: unknown) => `${p.add(JSON.stringify(x))}::jsonb`;
+  const parts: string[] = [];
+  for (const [op, arg] of Object.entries(v)) {
+    if (arg === undefined) continue;
+    switch (op) {
+      case 'path':
+      case 'mode':
+        break;
+      case 'equals':
+        parts.push(arg === null ? `${target} IS NULL` : `${target} = ${doc(arg)}`);
+        break;
+      case 'not':
+        parts.push(arg === null ? `${target} IS NOT NULL` : `${target} <> ${doc(arg)}`);
+        break;
+      case 'string_contains':
+      case 'string_starts_with':
+      case 'string_ends_with': {
+        const s = escapeLike(String(arg));
+        const pattern = op === 'string_contains' ? `%${s}%` : op === 'string_starts_with' ? `${s}%` : `%${s}`;
+        parts.push(`(jsonb_typeof(${target}) = 'string' AND ${text} ${insensitive ? 'ILIKE' : 'LIKE'} ${p.add(pattern)})`);
+        break;
+      }
+      case 'array_contains':
+        parts.push(`(jsonb_typeof(${target}) = 'array' AND ${target} @> ${doc(Array.isArray(arg) ? arg : [arg])})`);
+        break;
+      case 'array_starts_with':
+        parts.push(`(jsonb_typeof(${target}) = 'array' AND ${target} -> 0 = ${doc(arg)})`);
+        break;
+      case 'array_ends_with':
+        parts.push(`(jsonb_typeof(${target}) = 'array' AND ${target} -> -1 = ${doc(arg)})`);
+        break;
+      case 'gt':
+      case 'gte':
+      case 'lt':
+      case 'lte': {
+        const sym = { gt: '>', gte: '>=', lt: '<', lte: '<=' }[op];
+        if (typeof arg === 'number' || typeof arg === 'bigint') {
+          parts.push(`(CASE WHEN jsonb_typeof(${target}) = 'number' THEN (${text})::numeric END) ${sym} ${p.add(arg)}`);
+        } else {
+          parts.push(`(jsonb_typeof(${target}) = 'string' AND ${text} ${sym} ${p.add(String(arg))})`);
+        }
+        break;
+      }
+      default:
+        throw usage(`unknown JSON filter "${op}" on ${f.name}`);
+    }
+  }
+  return parts.length === 0 ? 'TRUE' : parts.length === 1 ? parts[0]! : `(${parts.join(' AND ')})`;
 }
 
 function escapeLike(s: string): string {
@@ -88,6 +155,7 @@ function fieldWhere(ctx: Ctx, alias: string, f: FieldInfo, v: unknown): string {
   const p = ctx.params;
   if (v === null) return `${c} IS NULL`;
   if (!isFilter(f, v)) return `${c} = ${p.add(toParam(f, v))}`;
+  if (isJson(f)) return jsonWhere(ctx, alias, f, v);
   const parts: string[] = [];
   const insensitive = v.mode === 'insensitive';
   for (const [op, arg] of Object.entries(v)) {
@@ -126,6 +194,10 @@ function fieldWhere(ctx: Ctx, alias: string, f: FieldInfo, v: unknown): string {
         parts.push(`${c} ${insensitive ? 'ILIKE' : 'LIKE'} ${p.add(pattern)}`);
         break;
       }
+      case 'search':
+        // Full-text search, PostgreSQL's to_tsquery syntax: `cat & (dog | fox)`.
+        parts.push(`to_tsvector(${c}) @@ to_tsquery(${p.add(String(arg))})`);
+        break;
       case 'has':
         parts.push(arg === null ? `NULL = ANY(${c})` : `${p.add(arg)} = ANY(${c})`);
         break;
@@ -206,7 +278,13 @@ export function compileWhere(ctx: Ctx, m: Model, alias: string, where: Record<st
   return parts.join(' AND ');
 }
 
-export type OrderSpec = { field: FieldInfo; desc: boolean; nulls?: 'first' | 'last' };
+/** One ORDER BY term: a field, or (`_relevance`) a full-text rank. */
+export type OrderSpec = {
+  field: FieldInfo;
+  desc: boolean;
+  nulls?: 'first' | 'last';
+  relevance?: { fields: FieldInfo[]; search: string };
+};
 
 export function orderSpecs(m: Model, orderBy: unknown): OrderSpec[] {
   if (!orderBy) return [];
@@ -214,7 +292,11 @@ export function orderSpecs(m: Model, orderBy: unknown): OrderSpec[] {
   for (const entry of Array.isArray(orderBy) ? orderBy : [orderBy]) {
     for (const [key, dir] of Object.entries(entry as Record<string, unknown>)) {
       if (dir === undefined) continue;
-      if (typeof dir === 'string') out.push({ field: m.field(key), desc: dir === 'desc' });
+      if (key === '_relevance') {
+        const r = dir as { fields: string | string[]; search: string; sort: string };
+        const fields = (Array.isArray(r.fields) ? r.fields : [r.fields]).map((n) => m.field(n));
+        out.push({ field: fields[0]!, desc: r.sort === 'desc', relevance: { fields, search: r.search } });
+      } else if (typeof dir === 'string') out.push({ field: m.field(key), desc: dir === 'desc' });
       else {
         const d = dir as { sort: string; nulls?: 'first' | 'last' };
         out.push({ field: m.field(key), desc: d.sort === 'desc', nulls: d.nulls });
@@ -224,19 +306,24 @@ export function orderSpecs(m: Model, orderBy: unknown): OrderSpec[] {
   return out;
 }
 
-export function compileOrder(alias: string | undefined, specs: OrderSpec[], flip = false): string {
+/** The expression a spec sorts by. */
+export function orderExpr(ctx: Ctx | undefined, alias: string | undefined, s: OrderSpec): string {
+  if (!s.relevance) return col(alias, s.field);
+  if (!ctx) throw usage('_relevance cannot be used here');
+  const doc = s.relevance.fields.length === 1 ? col(alias, s.relevance.fields[0]!) : `concat_ws(' ', ${s.relevance.fields.map((f) => col(alias, f)).join(', ')})`;
+  return `ts_rank(to_tsvector(${doc}), to_tsquery(${ctx.params.add(s.relevance.search)}))`;
+}
+
+export function orderTerm(expr: string, s: OrderSpec, flip: boolean): string {
+  const desc = s.desc !== flip;
+  let nulls = s.nulls;
+  if (flip && nulls) nulls = nulls === 'first' ? 'last' : 'first';
+  return `${expr} ${desc ? 'DESC' : 'ASC'}${nulls ? ` NULLS ${nulls.toUpperCase()}` : ''}`;
+}
+
+export function compileOrder(alias: string | undefined, specs: OrderSpec[], flip = false, ctx?: Ctx): string {
   if (!specs.length) return '';
-  return (
-    ' ORDER BY ' +
-    specs
-      .map((s) => {
-        const desc = s.desc !== flip;
-        let nulls = s.nulls;
-        if (flip && nulls) nulls = nulls === 'first' ? 'last' : 'first';
-        return `${col(alias, s.field)} ${desc ? 'DESC' : 'ASC'}${nulls ? ` NULLS ${nulls.toUpperCase()}` : ''}`;
-      })
-      .join(', ')
-  );
+  return ' ORDER BY ' + specs.map((s) => orderTerm(orderExpr(ctx, alias, s), s, flip)).join(', ');
 }
 
 // ------------------------------------------------------------- selection
@@ -287,10 +374,17 @@ export function builderFor(m: Model, columns: FieldInfo[]): RowBuilder {
 }
 
 /** Which columns and relations a read of `m` with these arguments needs. */
-export function plan(schema: AnySchema, m: Model, args: { select?: unknown; include?: unknown } | undefined): Plan {
+export function plan(
+  schema: AnySchema,
+  m: Model,
+  args: { select?: unknown; include?: unknown; omit?: unknown } | undefined,
+  globalOmit?: Record<string, boolean | undefined>,
+): Plan {
   const select = args?.select as Record<string, unknown> | undefined;
   const include = args?.include as Record<string, unknown> | undefined;
   if (select && include) throw usage('select and include cannot be used together; nest include inside select');
+  if (select && args?.omit) throw usage('select and omit cannot be used together');
+  const omit = select ? undefined : { ...globalOmit, ...(args?.omit as Record<string, boolean | undefined> | undefined) };
   const columns: FieldInfo[] = [];
   const relations: RelationPlan[] = [];
   let counts: string[] = [];
@@ -310,7 +404,8 @@ export function plan(schema: AnySchema, m: Model, args: { select?: unknown; incl
     for (const [key, v] of Object.entries(select)) if (v && m.fields.has(key)) columns.push(m.fields.get(key)!);
     takeRelations(select);
   } else {
-    columns.push(...m.fields.values());
+    for (const f of m.fields.values()) if (!omit?.[f.name]) columns.push(f);
+    if (omit) for (const k of Object.keys(omit)) m.field(k);
     if (include) takeRelations(include);
   }
   const hidden: string[] = [];
@@ -349,4 +444,153 @@ export function readExpr(alias: string | undefined, f: FieldInfo): string {
 
 export function selectList(alias: string | undefined, p: Plan): string {
   return p.columns.map((c) => readExpr(alias, c)).join(', ');
+}
+
+// --------------------------------------------- one statement (relationLoadStrategy: 'join')
+
+/** A relation read inside its parent's statement, and the relations read inside it. */
+export interface JoinNode {
+  plan: Plan;
+  children: Map<string, JoinNode>;
+}
+
+/** The global omit of a model, by the model. */
+export type OmitFor = (m: Model) => Record<string, boolean | undefined> | undefined;
+
+const nameLiteral = (s: string) => `'${s.replaceAll("'", "''")}'`;
+
+/** A field as a value inside json_build_object: a JSON column as itself, anything else as its text. */
+function jsonField(alias: string, f: FieldInfo): string {
+  return isJson(f) ? col(alias, f) : `(${col(alias, f)})::text`;
+}
+
+function buildObject(pairs: string[]): string {
+  // json_build_object takes at most 100 arguments.
+  if (pairs.length <= 100) return `json_build_object(${pairs.join(', ')})`;
+  const chunks: string[] = [];
+  for (let i = 0; i < pairs.length; i += 100) chunks.push(`jsonb_build_object(${pairs.slice(i, i + 100).join(', ')})`);
+  return `(${chunks.join(' || ')})`;
+}
+
+/** Whether a plan's relations can all be read in one statement (distinct inside them cannot). */
+export function joinable(schema: AnySchema, p: Plan): boolean {
+  return p.relations.every((r) => {
+    if (r.args.distinct) return false;
+    const target = schema[r.rel.target]!;
+    return joinable(schema, plan(schema, target, r.args));
+  });
+}
+
+/**
+ * One row of `m` as a JSON object, with its relations nested in it, and the
+ * lateral joins that read those relations. (Each relation and count is a
+ * lateral join rather than a subquery inside json_build_object: the server
+ * cannot rewrite a correlated subquery that sits in a function's arguments.)
+ */
+function jsonObject(ctx: Ctx, m: Model, alias: string, node: JoinNode, omitFor: OmitFor): { obj: string; joins: string } {
+  const pairs: string[] = [];
+  const joins: string[] = [];
+  for (const c of node.plan.columns) pairs.push(nameLiteral(c.name), jsonField(alias, c));
+  for (const r of node.plan.relations) {
+    const j = relationJoin(ctx, m, alias, r, node, omitFor);
+    joins.push(j.join);
+    pairs.push(nameLiteral(r.name), j.value);
+  }
+  if (node.plan.counts.length) {
+    const counts: string[] = [];
+    for (const n of node.plan.counts) {
+      const j = countJoin(ctx, m, alias, n);
+      joins.push(j.join);
+      counts.push(nameLiteral(n), j.value);
+    }
+    pairs.push("'_count'", buildObject(counts));
+  }
+  return { obj: buildObject(pairs), joins: joins.map((j) => ' ' + j).join('') };
+}
+
+function countJoin(ctx: Ctx, m: Model, alias: string, name: string): { join: string; value: string } {
+  const rel = m.relations.get(name)!;
+  const target = ctx.schema[rel.target]!;
+  const a = nextAlias(ctx);
+  const j = nextAlias(ctx);
+  return {
+    join: `LEFT JOIN LATERAL (SELECT count(*) AS v FROM ${q(target.table)} AS ${q(a)} WHERE ${joinOn(alias, m, rel, a, target)}) AS ${q(j)} ON true`,
+    value: `${q(j)}.v`,
+  };
+}
+
+/**
+ * A relation of the row `alias` as one JSON value (an object or null for a
+ * one relation, an array for a many), read by a lateral join. Records the
+ * relation's plan in `parent`.
+ */
+export function relationJoin(ctx: Ctx, m: Model, alias: string, r: RelationPlan, parent: JoinNode, omitFor: OmitFor): { join: string; value: string } {
+  const target = ctx.schema[r.rel.target]!;
+  const a = nextAlias(ctx);
+  const node: JoinNode = { plan: plan(ctx.schema, target, r.args, omitFor(target)), children: new Map() };
+  parent.children.set(r.name, node);
+  let where = joinOn(alias, m, r.rel, a, target);
+  const w = compileWhere(ctx, target, a, r.args.where as Record<string, unknown> | undefined);
+  if (w) where += ` AND ${w}`;
+  const { obj, joins } = jsonObject(ctx, target, a, node, omitFor);
+  const from = `${q(target.table)} AS ${q(a)}${joins}`;
+  let sub: string;
+  if (r.rel.kind === 'one') sub = `SELECT ${obj} AS v FROM ${from} WHERE ${where} LIMIT 1`;
+  else {
+    let specs = orderSpecs(target, r.args.orderBy);
+    let take = r.args.take as number | undefined;
+    const skip = r.args.skip as number | undefined;
+    if (take === undefined && !skip) {
+      const order = specs.length ? ` ${compileOrder(a, specs, false, ctx).trim()}` : '';
+      sub = `SELECT coalesce(json_agg(${obj}${order}), '[]'::json) AS v FROM ${from} WHERE ${where}`;
+    } else {
+      // A page of the children: numbered in order, then gathered in that order.
+      if (!specs.length) specs = target.primaryKey.map((k) => ({ field: target.field(k), desc: false }));
+      const backwards = take !== undefined && take < 0;
+      if (backwards) take = -take!;
+      const order = compileOrder(a, specs, backwards, ctx);
+      let inner = `SELECT ${obj} AS j, row_number() OVER (${order.trim()}) AS rn FROM ${from} WHERE ${where}${order}`;
+      if (take !== undefined) inner += ` LIMIT ${ctx.params.add(take)}`;
+      if (skip) inner += ` OFFSET ${ctx.params.add(skip)}`;
+      const s = nextAlias(ctx);
+      sub = `SELECT coalesce(json_agg(${q(s)}.j ORDER BY ${q(s)}.rn${backwards ? ' DESC' : ''}), '[]'::json) AS v FROM (${inner}) AS ${q(s)}`;
+    }
+  }
+  const j = nextAlias(ctx);
+  return { join: `LEFT JOIN LATERAL (${sub}) AS ${q(j)} ON true`, value: `${q(j)}.v` };
+}
+
+const TEXT_VALUE: Partial<Record<ColumnKind, ElementParser>> = {
+  ...ELEMENT,
+  real: (t) => (t === 'NaN' ? NaN : t === 'Infinity' ? Infinity : t === '-Infinity' ? -Infinity : Number(t)),
+  double: (t) => (t === 'NaN' ? NaN : t === 'Infinity' ? Infinity : t === '-Infinity' ? -Infinity : Number(t)),
+  interval: (t) => parseIntervalText(t),
+  bytes: (t) => (t.startsWith('\\x') ? fromHex(t.slice(2)) : new TextEncoder().encode(t)),
+};
+
+/** A field's value from the JSON a joined read made of it. */
+function fromJson(f: FieldInfo, v: unknown): unknown {
+  if (v === null || v === undefined) return null;
+  if (isJson(f)) return v;
+  const t = String(v);
+  const parse = TEXT_VALUE[f.config.kind];
+  if (f.config.array) return parseArrayText(t, parse);
+  return parse ? parse(t) : t;
+}
+
+/** Turns the JSON of a joined relation into rows, as a read of their own would give them. */
+export function fromJoined(node: JoinNode, value: unknown): unknown {
+  if (typeof value === 'string') value = JSON.parse(value);
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) return value.map((v) => fromJoined(node, v));
+  const obj = value as Record<string, unknown>;
+  for (const c of node.plan.columns) obj[c.name] = fromJson(c, obj[c.name]);
+  for (const [name, child] of node.children) obj[name] = fromJoined(child, obj[name]) ?? (node.plan.model.relations.get(name)!.kind === 'many' ? [] : null);
+  if (node.plan.counts.length) {
+    const counts = (obj._count ?? {}) as Record<string, unknown>;
+    for (const n of node.plan.counts) counts[n] = Number(counts[n] ?? 0);
+    obj._count = counts;
+  }
+  for (const h of node.plan.hidden) delete obj[h];
+  return obj;
 }

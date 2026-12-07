@@ -19,13 +19,14 @@
  * ```
  */
 import { RasterizedDbError } from '../core/errors.js';
+import { quoteIdent } from '../core/literals.js';
 import type { Interval } from '../core/values.js';
 
 export type ColumnKind =
   | 'int' | 'smallint' | 'bigint' | 'real' | 'double' | 'decimal'
   | 'text' | 'varchar' | 'boolean' | 'uuid'
   | 'timestamptz' | 'timestamp' | 'date' | 'time' | 'interval'
-  | 'json' | 'jsonb' | 'bytes';
+  | 'json' | 'jsonb' | 'bytes' | 'enum';
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
@@ -46,6 +47,8 @@ export interface ColumnConfig {
   defaultSql?: string;
   /** A default this client computes when a create leaves the field out. */
   defaultFn?: () => unknown;
+  /** The enum type of an `enum` column. */
+  enumType?: EnumType<string>;
 }
 
 declare const brand: unique symbol;
@@ -156,6 +159,39 @@ export const json = <T = JsonValue>() => column<T>('json', 'JSON');
 export const jsonb = <T = JsonValue>() => column<T>('jsonb', 'JSONB');
 export const bytes = () => column<Uint8Array>('bytes', 'BYTEA');
 
+/**
+ * A database enum type (`CREATE TYPE … AS ENUM`), Prisma's `enum`:
+ *
+ * ```ts
+ * const Role = enumType('role', ['USER', 'ADMIN']);
+ * const user = model('users', { role: Role.column().default('USER') });
+ * Role.USER; // 'USER'
+ * ```
+ */
+export class EnumType<V extends string = string> {
+  constructor(
+    readonly name: string,
+    readonly values: readonly V[],
+  ) {
+    if (!values.length) throw new RasterizedDbError('usage', `enum ${name} has no values`);
+    for (const v of values) (this as unknown as Record<string, string>)[v] ??= v;
+  }
+  /** A column of this type. */
+  column(): Column<V, false, false> {
+    return new Column({
+      kind: 'enum', sqlType: this.name.split('.').map(quoteIdent).join('.'), nullable: false, primaryKey: false, unique: false,
+      autoincrement: false, updatedAt: false, array: false, enumType: this as EnumType<string>,
+    });
+  }
+}
+
+export function enumType<const V extends string>(name: string, values: readonly V[]): EnumType<V> & { readonly [K in V]: K } {
+  return new EnumType(name, values) as EnumType<V> & { readonly [K in V]: K };
+}
+
+/** A column of an enum type: `enumColumn(Role)`, the same as `Role.column()`. */
+export const enumColumn = <V extends string>(e: EnumType<V>) => e.column();
+
 // ------------------------------------------------------------ relations
 
 export interface RelationConfig {
@@ -170,17 +206,23 @@ export interface RelationConfig {
 }
 
 /** A relation to another model of the schema, named by its key in the schema. */
-export class Relation<K extends 'one' | 'many' = 'one' | 'many', Target extends string = string, Opt extends boolean = boolean> {
-  declare readonly [brand]: { kind: K; target: Target; optional: Opt };
+export class Relation<
+  K extends 'one' | 'many' = 'one' | 'many',
+  Target extends string = string,
+  Opt extends boolean = boolean,
+  Refs extends string = string,
+> {
+  declare readonly [brand]: { kind: K; target: Target; optional: Opt; references: Refs };
   constructor(readonly config: RelationConfig) {}
 
   /** The related row may be missing: the field reads `null` then. */
-  optional(): Relation<K, Target, true> {
+  optional(): Relation<K, Target, true, Refs> {
     return new Relation({ ...this.config, optional: true });
   }
 }
 
 type Keys = string | readonly string[];
+type KeyNames<R> = R extends readonly (infer E extends string)[] ? E : R extends string ? R : never;
 const list = (k: Keys): string[] => (typeof k === 'string' ? [k] : [...k]);
 
 /**
@@ -188,15 +230,18 @@ const list = (k: Keys): string[] => (typeof k === 'string' ? [k] : [...k]);
  * `references` of the target (a foreign key here), or the reverse side of a
  * one-to-one.
  */
-export function one<const Target extends string>(
+export function one<const Target extends string, const R extends Keys>(
   target: Target,
-  on: { fields: Keys; references: Keys; onDelete?: RelationConfig['onDelete'] },
-): Relation<'one', Target, false> {
+  on: { fields: Keys; references: R; onDelete?: RelationConfig['onDelete'] },
+): Relation<'one', Target, false, KeyNames<R>> {
   return new Relation({ kind: 'one', target, fields: list(on.fields), references: list(on.references), optional: false, onDelete: on.onDelete });
 }
 
 /** Rows of `target` whose `references` hold this model's `fields`. */
-export function many<const Target extends string>(target: Target, on: { fields: Keys; references: Keys }): Relation<'many', Target, false> {
+export function many<const Target extends string, const R extends Keys>(
+  target: Target,
+  on: { fields: Keys; references: R },
+): Relation<'many', Target, false, KeyNames<R>> {
   return new Relation({ kind: 'many', target, fields: list(on.fields), references: list(on.references), optional: false });
 }
 
@@ -259,6 +304,21 @@ export function model<const D extends ModelDefinition>(table: string, definition
 }
 
 export type AnySchema = Record<string, Model<any>>;
+
+/** The enum types a schema's columns use, by name. */
+export function enumsOf(schema: AnySchema): Map<string, EnumType<string>> {
+  const out = new Map<string, EnumType<string>>();
+  for (const m of Object.values(schema)) {
+    for (const f of m.fields.values()) {
+      const e = f.config.enumType;
+      if (!e) continue;
+      const seen = out.get(e.name);
+      if (seen && seen.values.join('\0') !== e.values.join('\0')) throw new RasterizedDbError('usage', `two enums are named ${e.name}, with different values`);
+      out.set(e.name, e);
+    }
+  }
+  return out;
+}
 
 /** Checks that every relation names a model and fields that exist. */
 export function validateSchema(schema: AnySchema): void {

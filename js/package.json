@@ -1,6 +1,6 @@
 {
   "name": "rasterizeddb",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "RasterizedDB client and ORM for JavaScript and TypeScript: native protocol, multiplexed, Prisma-style API, Kysely and Drizzle adapters. Node.js, Bun, Deno and Cloudflare Workers.",
   "license": "GPL-3.0-only",
   "type": "module",
@@ -90,6 +90,7 @@
     "drizzle-orm": "^0.45.4",
     "kysely": "^0.29.9",
     "pg": "^8.23.1",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "ws": "^8.23.1"
   }
 }

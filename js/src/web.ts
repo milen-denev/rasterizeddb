@@ -6,7 +6,7 @@
 import { Client } from './core/client.js';
 import type { ClientConfig } from './core/config.js';
 import { RasterizedDbError } from './core/errors.js';
-import { createOrm, type OrmClient } from './orm/client.js';
+import { createOrm, type OrmClient, type OrmOptions } from './orm/client.js';
 import type { AnySchema } from './orm/schema.js';
 import type { Transport } from './transport/types.js';
 import { websocketTransport } from './transport/websocket.js';
@@ -19,7 +19,7 @@ function transportOf(config: ClientConfig): Transport {
   return config.transport;
 }
 
-export function createClient<const S extends AnySchema = {}>(config: ClientConfig & { schema?: S }): OrmClient<S> {
+export function createClient<const S extends AnySchema = {}>(config: ClientConfig & OrmOptions & { schema?: S }): OrmClient<S> {
   return createOrm({ ...config, schema: (config.schema ?? {}) as S }, transportOf(config));
 }
 
