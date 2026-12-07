@@ -7342,13 +7342,59 @@ async fn process_native_request_for(
             );
         };
         let inner = inner.to_vec();
-        return Box::pin(crate::pgwire::with_session_cancel(
-            registration.session(),
-            process_native_request_plain(context, principal, session, inner, notices),
-        ))
-        .await;
+        return with_sqlstate(
+            Box::pin(crate::pgwire::with_session_cancel(
+                registration.session(),
+                process_native_request_plain(context, principal, session, inner, notices),
+            ))
+            .await,
+        );
     }
-    process_native_request_plain(context, principal, session, request_vec, notices).await
+    with_sqlstate(process_native_request_plain(context, principal, session, request_vec, notices).await)
+}
+
+/// `answer` with its error, if it is one without a code, ended by
+/// `(SQLSTATE xxxxx)`: the code pgwire sends for the same message
+/// (`pgwire::sqlstate_of_message`). The native error has no field for a code, and
+/// only the transaction machinery and a few refusals wrote one, so a client
+/// could not tell a unique violation (23505) or a missing table (42P01) from
+/// anything else but by the words. An answer carrying notices
+/// ([`crate::pgwire::NOTICES_ANSWER`]'s form) has its error after them.
+fn with_sqlstate(mut answer: Vec<u8>) -> Vec<u8> {
+    let mut at = 0;
+    if answer.first() == Some(&crate::pgwire::NATIVE_NOTICES_ANSWER) {
+        let Some(count) = answer.get(1..5).map(|b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4]))) else {
+            return answer;
+        };
+        at = 5;
+        for _ in 0..count as usize * 3 {
+            match answer[at..].iter().position(|b| *b == 0) {
+                Some(nul) => at += nul + 1,
+                None => return answer,
+            }
+        }
+    }
+    if answer.get(at) != Some(&3u8) {
+        return answer;
+    }
+    let Ok(message) = std::str::from_utf8(&answer[at + 1..]) else {
+        return answer;
+    };
+    if has_sqlstate(message) {
+        return answer;
+    }
+    let code = crate::pgwire::sqlstate_of_message(message);
+    answer.extend_from_slice(format!(" (SQLSTATE {code})").as_bytes());
+    answer
+}
+
+/// Whether `message` ends with `(SQLSTATE xxxxx)`, as the clients read it.
+fn has_sqlstate(message: &str) -> bool {
+    message
+        .trim_end()
+        .strip_suffix(')')
+        .and_then(|rest| rest.rfind("(SQLSTATE ").map(|at| &rest[at + "(SQLSTATE ".len()..]))
+        .is_some_and(|code| code.len() == 5 && code.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// [`process_native_request_for`], past the cancelable form: the request as

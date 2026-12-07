@@ -1811,3 +1811,43 @@ async fn a_partitioned_parent_answers_over_a_native_connection() {
     assert_ne!(answer.first(), Some(&3), "{}", text(&answer));
     assert_eq!(count(&context, "ev").await, 2);
 }
+
+/// Every native error ends with the SQLSTATE pgwire sends for it, so a
+/// client tells a unique violation or a missing table by its code, not its
+/// words; one that carried a code already keeps it, once.
+#[tokio::test]
+async fn native_errors_end_with_their_sqlstate() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, true);
+    let ask = |sql: &'static str| {
+        let context = context.clone();
+        let session = &session;
+        async move {
+            process_native_request(
+                context,
+                std::sync::Arc::new(rastcp::session::Principal::new("svc", true)),
+                Some(session),
+                sql.as_bytes().to_vec(),
+            )
+            .await
+        }
+    };
+    for sql in ["CREATE TABLE u (id BIGINT PRIMARY KEY, n TEXT)", "INSERT INTO u VALUES (1, 'a')"] {
+        let answer = ask(sql).await;
+        assert_ne!(answer.first(), Some(&3), "{sql}: {}", text(&answer));
+    }
+    for (sql, code) in [
+        ("INSERT INTO u VALUES (1, 'b')", "23505"),
+        ("SELECT * FROM no_such_table", "42P01"),
+        ("SELECT nosuch FROM u", "42703"),
+        ("SELEC 1", "42601"),
+        ("INSERT INTO u VALUES (2, 'x'); INSERT INTO u VALUES (3, 'y')", "XX000"),
+    ] {
+        let answer = ask(sql).await;
+        assert_eq!(answer.first(), Some(&3), "{sql}: {}", text(&answer));
+        let message = text(&answer);
+        assert!(message.ends_with(&format!("(SQLSTATE {code})")), "{sql}: {message}");
+        assert_eq!(message.matches("(SQLSTATE ").count(), 1, "{sql}: {message}");
+    }
+}

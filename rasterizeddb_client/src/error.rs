@@ -210,12 +210,11 @@ impl Error {
 
     /// The SQLSTATE the server gave, when it gave one.
     ///
-    /// Statements run inside a transaction are answered by the server's
-    /// transaction machinery, which ends each error message with
-    /// `(SQLSTATE xxxxx)`; that code is returned. A statement outside a
-    /// transaction mostly carries no code (the native protocol has no field
-    /// for it), and this is `None`; one stopped at the statement timeout
-    /// carries `57014` either way.
+    /// The server ends each error message with `(SQLSTATE xxxxx)`, the
+    /// code PostgreSQL's protocol would carry for it (`23505` for a unique
+    /// violation, `42P01` for a missing table); that code is returned. A
+    /// server older than 1.3 coded only errors inside a transaction and a
+    /// few others, and this is `None` for the rest.
     pub fn sqlstate(&self) -> Option<&str> {
         let message = self.server_message()?;
         let rest = message.strip_suffix(')')?;

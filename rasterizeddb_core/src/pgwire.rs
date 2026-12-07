@@ -141,7 +141,8 @@ pub(crate) use native_session::{
 pub(crate) use native_session::{
     split_cancelable as native_split_cancelable,
     DATABASE_PREFIX as NATIVE_DATABASE_PREFIX, MARK as NATIVE_MARK, ROLE_PREFIX as NATIVE_ROLE_PREFIX,
-    NOTICES_PREFIX as NATIVE_NOTICES_PREFIX, answer_marked as native_answer_marked,
+    NOTICES_PREFIX as NATIVE_NOTICES_PREFIX, NOTICES_ANSWER as NATIVE_NOTICES_ANSWER,
+    answer_marked as native_answer_marked,
     simple_complete as native_simple_complete, simple_error as native_simple_error,
     engine_notices_answer as native_engine_notices_answer, with_notices as native_with_notices,
 };
@@ -7678,7 +7679,19 @@ where
     // `SIMILAR TO` matcher refuses is PostgreSQL's `2201B` instead.
     // Likewise a LIKE pattern ending in its escape (`22025`) and an ESCAPE
     // clause that is not one character (`22019`).
-    let sqlstate = if sqlstate != "42601" {
+    let sqlstate = refine_syntax_sqlstate(sqlstate, message);
+    // An undefined column in PostgreSQL's words (`error_position::pg_wording`).
+    let worded = if sqlstate == "42703" { error_position::pg_wording(&state.error_text, message) } else { None };
+    let message = worded.as_deref().unwrap_or(message);
+    let position = state.error_base.and_then(|base| error_position::find(&state.error_text, message).map(|p| p + base));
+    send_error_response_at(stream, sqlstate, message, position).await
+}
+
+/// The code a failure the planning paths report as a syntax error (42601)
+/// has by its words: an input error, a regular expression, a refused shape,
+/// a name that is no column, function or type. Any other code is kept.
+pub(crate) fn refine_syntax_sqlstate<'a>(sqlstate: &'a str, message: &str) -> &'a str {
+    if sqlstate != "42601" {
         sqlstate
     } else if crate::core::rql::expr::is_input_error(message) {
         // A constant that is not a value of the type it meets (`n = 'q'`):
@@ -7747,12 +7760,34 @@ where
         "42703"
     } else {
         sqlstate
-    };
-    // An undefined column in PostgreSQL's words (`error_position::pg_wording`).
-    let worded = if sqlstate == "42703" { error_position::pg_wording(&state.error_text, message) } else { None };
-    let message = worded.as_deref().unwrap_or(message);
-    let position = state.error_base.and_then(|base| error_position::find(&state.error_text, message).map(|p| p + base));
-    send_error_response_at(stream, sqlstate, message, position).await
+    }
+}
+
+/// The code pgwire reports for an engine error with `message`, from its
+/// words alone: [`sqlstate_for`], an enum label (22P02) or a domain check
+/// (23514) as `fail_statement` words them, and [`refine_syntax_sqlstate`].
+/// For the native protocol, whose error has no field for a code.
+pub(crate) fn sqlstate_of_message(message: &str) -> &'static str {
+    if crate::core::rql::user_types::violation(message).is_some() {
+        return "22P02";
+    }
+    if crate::core::rql::domains::violation(message).is_some() {
+        return "23514";
+    }
+    if message.starts_with("Unrecognized query") {
+        // The native path's word for text no statement reader takes:
+        // PostgreSQL's syntax_error.
+        return "42601";
+    }
+    match sqlstate_for(message) {
+        // The planner's own words (an unknown column, a function, a type),
+        // which pgwire gets as 42601 from the planning path and refines.
+        "XX000" => match refine_syntax_sqlstate("42601", message) {
+            "42601" => "XX000",
+            refined => refined,
+        },
+        code => refine_syntax_sqlstate(code, message),
+    }
 }
 
 /// Whether a select item the reader could not resolve (`Column
