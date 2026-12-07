@@ -1755,3 +1755,59 @@ async fn a_learned_exec_statement_skips_only_what_its_text_decides() {
     let shadowed = exec(point, &["5"]).await;
     assert!(text(&shadowed).contains("temporary"), "the temporary table is not what was read: {}", text(&shadowed));
 }
+
+/// A range or list partitioned table over a native connection: its
+/// statements reach pgwire's path (`NativeSession::needs_session_path`), so
+/// the parent routes, prunes and moves rows as it does over PostgreSQL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partitioned_parent_answers_over_a_native_connection() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, true);
+    let ask = |sql: &'static str| {
+        let context = context.clone();
+        let session = &session;
+        async move {
+            process_native_request(
+                context,
+                std::sync::Arc::new(rastcp::session::Principal::new("svc", true)),
+                Some(session),
+                sql.as_bytes().to_vec(),
+            )
+            .await
+        }
+    };
+    for sql in [
+        "CREATE TABLE ev (id BIGINT, y INT NOT NULL, m INT NOT NULL, PRIMARY KEY (id, y, m)) PARTITION BY RANGE (y, m)",
+        "CREATE TABLE ev_a PARTITION OF ev FOR VALUES FROM (2026, 1) TO (2026, 7)",
+        "CREATE TABLE ev_b PARTITION OF ev FOR VALUES FROM (2026, 7) TO (2027, MINVALUE)",
+        "INSERT INTO ev VALUES (1, 2026, 2), (2, 2026, 9), (3, 2026, 6)",
+        "UPDATE ev SET m = 10 WHERE id = 3",
+        "CREATE INDEX ev_id ON ev (id)",
+    ] {
+        let answer = ask(sql).await;
+        assert_ne!(answer.first(), Some(&3), "{sql}: {}", text(&answer));
+    }
+    let answer = ask("SELECT id FROM ev WHERE y = 2026 AND m >= 7 ORDER BY id").await;
+    assert_eq!(answer.first(), Some(&2), "{}", text(&answer));
+    let ids: Vec<i64> = crate::core::row::row::vec_into_rows(&answer[1..])
+        .expect("rows")
+        .iter()
+        .map(|r| {
+            let cell = &r.columns[0];
+            i64::from_le_bytes(cell.data.into_slice()[..8].try_into().expect("8 bytes"))
+        })
+        .collect();
+    assert_eq!(ids, [2, 3]);
+    // The moved row is in its new partition and out of its old one.
+    assert_eq!(count(&context, "ev_b").await, 2);
+    assert_eq!(count(&context, "ev_a").await, 1);
+    // A row no partition takes is refused with its code.
+    let answer = ask("INSERT INTO ev VALUES (4, 2030, 1)").await;
+    assert_eq!(answer.first(), Some(&3));
+    assert!(text(&answer).contains("23514"), "{}", text(&answer));
+    // DETACH leaves a plain table the native path reads on its own.
+    let answer = ask("ALTER TABLE ev DETACH PARTITION ev_a").await;
+    assert_ne!(answer.first(), Some(&3), "{}", text(&answer));
+    assert_eq!(count(&context, "ev").await, 2);
+}

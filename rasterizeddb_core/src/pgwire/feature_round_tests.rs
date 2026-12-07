@@ -729,3 +729,73 @@ async fn pgoutput_streams_a_publication() {
     assert!(!slot.streaming.load(Ordering::Relaxed));
     ok(&db, &mut s, "DROP_REPLICATION_SLOT frt_out_slot").await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_range_key_of_several_columns_routes_and_prunes_as_a_row() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE sales (y INT NOT NULL, m INT NOT NULL, amount INT, PRIMARY KEY (y, m, amount)) PARTITION BY RANGE (y, m)").await;
+    ok(&db, &mut s, "CREATE TABLE s2025 PARTITION OF sales FOR VALUES FROM (2025, MINVALUE) TO (2026, MINVALUE)").await;
+    ok(&db, &mut s, "CREATE TABLE s26a PARTITION OF sales FOR VALUES FROM (2026, 1) TO (2026, 7)").await;
+    ok(&db, &mut s, "CREATE TABLE s26b PARTITION OF sales FOR VALUES FROM (2026, 7) TO (2027, MINVALUE)").await;
+    // Rows go by the pair, compared as a row: (2026, 6) before (2026, 7).
+    ok(&db, &mut s, "INSERT INTO sales VALUES (2025, 12, 1), (2026, 6, 2), (2026, 7, 3), (2026, 12, 4)").await;
+    // A key column left to its default (here none, so NULL) is no range's.
+    ok(&db, &mut s, "CREATE TABLE s_rest PARTITION OF sales DEFAULT").await;
+    ok(&db, &mut s, "INSERT INTO sales (y, m, amount) VALUES (2024, 3, 5)").await;
+    let where_is = async |s: &mut _| {
+        column(
+            &ok(
+                &db,
+                s,
+                "SELECT 'a:' || amount FROM s2025 UNION ALL SELECT 'b:' || amount FROM s26a UNION ALL \
+                 SELECT 'c:' || amount FROM s26b UNION ALL SELECT 'd:' || amount FROM s_rest ORDER BY 1",
+            )
+            .await,
+        )
+    };
+    assert_eq!(where_is(&mut s).await, ["a:1", "b:2", "c:3", "c:4", "d:5"]);
+    // Computed key values route as their stored values.
+    ok(&db, &mut s, "INSERT INTO sales VALUES (2025 + 1, 3 * 2, 6)").await;
+    assert_eq!(column(&ok(&db, &mut s, "SELECT amount FROM s26a ORDER BY 1").await), ["2", "6"]);
+    // Reads through the parent: whole, by the pair, by the first column.
+    assert_eq!(one(&db, &mut s, "SELECT COUNT(*) FROM sales").await, "6");
+    assert_eq!(column(&ok(&db, &mut s, "SELECT amount FROM sales WHERE y = 2026 AND m = 7").await), ["3"]);
+    assert_eq!(column(&ok(&db, &mut s, "SELECT amount FROM sales WHERE y = 2026 ORDER BY 1").await), ["2", "3", "4", "6"]);
+    assert_eq!(column(&ok(&db, &mut s, "SELECT amount FROM sales WHERE m = 12 ORDER BY 1").await), ["1", "4"]);
+    // An update of either key column moves the row.
+    ok(&db, &mut s, "UPDATE sales SET m = 8 WHERE amount = 2").await;
+    assert_eq!(where_is(&mut s).await, ["a:1", "b:6", "c:2", "c:3", "c:4", "d:5"]);
+    // Overlap is judged as rows: (2026, 6)..(2026, 8) meets s26a and s26b.
+    let e = q(&db, &mut s, "CREATE TABLE bad PARTITION OF sales FOR VALUES FROM (2026, 6) TO (2026, 8)").await.expect_err("overlap");
+    assert_eq!(sqlstate_of(&e), "42P17", "{e}");
+    // One value a column, and nothing after MINVALUE but MINVALUE.
+    let e = q(&db, &mut s, "CREATE TABLE bad PARTITION OF sales FOR VALUES FROM (2030) TO (2031)").await.expect_err("arity");
+    assert_eq!(sqlstate_of(&e), "42P16", "{e}");
+    let e = q(&db, &mut s, "CREATE TABLE bad PARTITION OF sales FOR VALUES FROM (MINVALUE, 1) TO (2020, 1)").await.expect_err("minvalue");
+    assert_eq!(sqlstate_of(&e), "42P16", "{e}");
+    let e = q(&db, &mut s, "CREATE TABLE bad PARTITION OF sales FOR VALUES FROM (2030, 5) TO (2030, 5)").await.expect_err("empty");
+    assert_eq!(sqlstate_of(&e), "42P17", "{e}");
+    // A unique key must hold every key column.
+    let e = q(&db, &mut s, "CREATE UNIQUE INDEX sales_y ON sales (y, amount)").await.expect_err("unique without m");
+    assert_eq!(sqlstate_of(&e), "0A000", "{e}");
+    let e = q(&db, &mut s, "ALTER TABLE sales DROP COLUMN m").await.expect_err("key column");
+    assert_eq!(sqlstate_of(&e), "0A000", "{e}");
+    // Attach checks every row against the pair.
+    ok(&db, &mut s, "CREATE TABLE s27 (y INT NOT NULL, m INT NOT NULL, amount INT, PRIMARY KEY (y, m, amount))").await;
+    ok(&db, &mut s, "INSERT INTO s27 VALUES (2027, 2, 7)").await;
+    ok(&db, &mut s, "DROP TABLE s_rest").await;
+    let e = q(&db, &mut s, "ALTER TABLE sales ATTACH PARTITION s27 FOR VALUES FROM (2027, 3) TO (2028, MINVALUE)")
+        .await
+        .expect_err("a row below the bound");
+    assert_eq!(sqlstate_of(&e), "23514", "{e}");
+    ok(&db, &mut s, "ALTER TABLE sales ATTACH PARTITION s27 FOR VALUES FROM (2027, MINVALUE) TO (2028, MINVALUE)").await;
+    assert_eq!(column(&ok(&db, &mut s, "SELECT amount FROM sales WHERE y = 2027").await), ["7"]);
+    // No partition: both values in the refusal.
+    let e = q(&db, &mut s, "INSERT INTO sales VALUES (2030, 1, 8)").await.expect_err("no partition");
+    assert_eq!(sqlstate_of(&e), "23514", "{e}");
+    assert!(e.to_string().contains("(\"y\", \"m\") is ('2030', '1')"), "{e}");
+    // LIST takes one column, as in PostgreSQL.
+    let e = q(&db, &mut s, "CREATE TABLE l (a INT, b INT) PARTITION BY LIST (a, b)").await.expect_err("list of two");
+    assert_eq!(sqlstate_of(&e), "42P16", "{e}");
+}
