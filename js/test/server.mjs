@@ -107,7 +107,14 @@ export function stopServers() {
     try {
       child.kill('SIGTERM');
     } catch {}
-    setTimeout(() => rmSync(dir, { recursive: true, force: true }), 500).unref();
+    // The watcher removes the directory once the server has exited; this is
+    // only a fallback, and the server may still be writing there, so a
+    // failure here is not an error of the test.
+    setTimeout(() => {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      } catch {}
+    }, 500).unref();
   }
 }
 
