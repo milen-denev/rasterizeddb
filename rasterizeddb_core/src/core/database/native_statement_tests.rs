@@ -2038,3 +2038,64 @@ async fn a_non_superuser_answers_the_same_on_the_native_path() {
     let rows = crate::core::row::row::vec_into_rows(&ask("SELECT id FROM docs ORDER BY id").await[1..]).expect("rows");
     assert_eq!(rows.len(), 1);
 }
+
+/// `ALTER ROLE … SET statement_timeout` reaches a native connection of that
+/// role, as it reaches one over pgwire: a statement waiting on a lock stops
+/// with 57014 once the role's timeout passes, while a role without the
+/// setting goes on waiting.
+///
+/// Mutations: the native path ignores the role's settings (the wait outlasts
+/// the bound); the setting is read for the wrong role (`patient` stops too).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_statement_timeout_reaches_the_native_path() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    let holder = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, false);
+    for sql in [
+        "CREATE TABLE role_t (id BIGINT); INSERT INTO role_t (id) VALUES (1)",
+        "CREATE ROLE slow LOGIN PASSWORD 'pw'",
+        "CREATE ROLE patient LOGIN PASSWORD 'pw'",
+        "ALTER ROLE slow SET statement_timeout = '300ms'",
+        "GRANT SELECT ON role_t TO slow",
+        "GRANT SELECT ON role_t TO patient",
+    ] {
+        let said = simple(&context, Some(&holder), sql).await;
+        assert!(said.errors.is_empty(), "{sql}: {said:?}");
+    }
+    async fn send(context: &NativeContext, session: &(&str, std::sync::Arc<crate::pgwire::NativeSession>), sql: &str) -> Vec<u8> {
+        let (user, session) = session;
+        process_native_request(
+            context.clone(),
+            std::sync::Arc::new(rastcp::session::Principal::new(*user, false)),
+            Some(&**session),
+            sql.as_bytes().to_vec(),
+        )
+        .await
+    }
+    let slow = ("slow", std::sync::Arc::new(crate::pgwire::NativeSession::new(database.clone(), "slow", false, true, false)));
+    let patient = ("patient", std::sync::Arc::new(crate::pgwire::NativeSession::new(database.clone(), "patient", false, true, false)));
+    // Unlocked, both read the row.
+    assert_eq!(send(&context, &slow, "SELECT id FROM role_t").await[0], 2);
+    assert_eq!(send(&context, &patient, "SELECT id FROM role_t").await[0], 2);
+
+    let said = simple(&context, Some(&holder), "BEGIN; LOCK TABLE role_t IN ACCESS EXCLUSIVE MODE").await;
+    assert!(said.errors.is_empty(), "{said:?}");
+    let waiting = {
+        let (context, patient) = (context.clone(), patient.clone());
+        tokio::spawn(async move { send(&context, &patient, "SELECT id FROM role_t").await })
+    };
+    let started = std::time::Instant::now();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), send(&context, &slow, "SELECT id FROM role_t"))
+        .await
+        .expect("the role's statement_timeout did not stop the wait");
+    assert_eq!(answer[0], 3, "{answer:?}");
+    assert!(answer.ends_with(b"(SQLSTATE 57014)"), "{}", String::from_utf8_lossy(&answer));
+    assert!(started.elapsed() >= std::time::Duration::from_millis(250), "{:?}", started.elapsed());
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!waiting.is_finished(), "a role without the setting stopped waiting");
+
+    let said = simple(&context, Some(&holder), "COMMIT").await;
+    assert!(said.errors.is_empty(), "{said:?}");
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), waiting).await.unwrap().unwrap();
+    assert_eq!(answer[0], 2, "{}", String::from_utf8_lossy(&answer));
+}

@@ -7412,6 +7412,11 @@ async fn process_native_request_plain(
     // process whose clients are all native (an embedded engine, a
     // native-only server) was never trimmed and kept its high-water mark.
     let _running = crate::idle_trim::statement();
+    // The role's `ALTER ROLE … SET` values, read at the connection's first
+    // request (`NativeSession::role_settings`); a lookup only that once.
+    if let Some(session) = session {
+        session.role_settings().await;
+    }
     // Every branch but the plain statement's is boxed where it is awaited:
     // an async fn's future is as large as its largest await, so the rare
     // branches (the session's path, the role statements, the checkpoint),
@@ -7875,7 +7880,10 @@ async fn run_native_query_in(
             // The signal scopes the statement's boxed future, not a copy of
             // it: moved into a scope by value, the statement's future (tens
             // of kilobytes) was copied on every request.
-            let signal = statement_signal(statement_timeout, notices);
+            let signal = {
+                let base = session.statement_cancel(statement_timeout);
+                StdArc::new(if notices { base.collecting_notices() } else { base })
+            };
             // For a cancelable request: the statement a `CANCEL` carrying its
             // token stops, for as long as it runs and no longer (the guard
             // clears the slot on every way out).

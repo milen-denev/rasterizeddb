@@ -477,6 +477,13 @@ pub(crate) struct NativeSession {
     /// itself: a listener that asks for no credential made every caller an
     /// administrator.
     trust_admin: tokio::sync::OnceCell<bool>,
+    /// The role's `ALTER ROLE … SET` values (`statement_timeout`,
+    /// `lock_timeout`, `statement_memory`, `rdb.shape_change`), read once at
+    /// the connection's first request, as PostgreSQL reads them when a
+    /// session starts ([`Self::role_settings`]). A native connection
+    /// ignored them: a role held to `statement_timeout = 5s` over the
+    /// PostgreSQL protocol ran unbounded over this one.
+    role_settings: tokio::sync::OnceCell<super::StartupSettings>,
     /// The connection is `rastcp/2`, which may not hold a block.
     multiplexed: bool,
     /// Whether a block is open: read without the lock, so a statement
@@ -569,6 +576,7 @@ impl NativeSession {
             superuser,
             authenticated,
             trust_admin: tokio::sync::OnceCell::new(),
+            role_settings: tokio::sync::OnceCell::new(),
             multiplexed,
             in_block: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
@@ -1352,6 +1360,39 @@ impl NativeSession {
         }
     }
 
+    /// The role's settings ([`Self::role_settings`]'s field), read from the
+    /// role catalogue the first time.
+    pub(crate) async fn role_settings(&self) -> super::StartupSettings {
+        *self
+            .role_settings
+            .get_or_init(|| async {
+                super::role_startup_settings(&crate::auth::role_settings(&self.database, &self.user).await)
+            })
+            .await
+    }
+
+    /// The signal of a statement on the native autocommit path under this
+    /// role's settings: its `statement_timeout` (else `listener`, the
+    /// listener's bound), its `lock_timeout` and its `statement_memory`, as
+    /// pgwire's `execute_recorded` builds one from the session's.
+    pub(crate) fn statement_cancel(
+        &self,
+        listener: Option<std::time::Duration>,
+    ) -> crate::core::cancel::StatementCancel {
+        let (timeout, lock_timeout, _, memory) = self.role_settings.get().copied().unwrap_or_default();
+        let timeout = match timeout {
+            Some(0) => None,
+            Some(ms) => Some(std::time::Duration::from_millis(ms)),
+            None => listener,
+        };
+        let mut signal = crate::core::cancel::StatementCancel::new(timeout.map(|t| std::time::Instant::now() + t))
+            .with_lock_timeout(lock_timeout.unwrap_or(0));
+        if let Some(bytes) = memory {
+            signal = signal.with_memory_budget(bytes);
+        }
+        signal
+    }
+
     fn new_state(&self) -> SessionState {
         let catalog = self
             .catalog
@@ -1371,6 +1412,20 @@ impl NativeSession {
         // The listener's bound on a statement; a block's own SET replaces it.
         if self.statement_timeout_ms.is_some() {
             state.statement_timeout_ms = self.statement_timeout_ms;
+        }
+        // The role's own settings over the listener's, as a PostgreSQL
+        // session starts with them; `RESET ALL` comes back to them.
+        if let Some(settings) = self.role_settings.get().copied() {
+            let (timeout, lock_timeout, shape_change, memory) = settings;
+            if timeout.is_some() {
+                state.statement_timeout_ms = timeout;
+            }
+            state.lock_timeout_ms = lock_timeout;
+            if let Some(mode) = shape_change {
+                state.shape_change = mode;
+            }
+            state.statement_memory = memory;
+            state.startup_settings = (state.statement_timeout_ms, lock_timeout, shape_change, memory);
         }
         // The connection's, not the statement's.
         state.sequence_values = self.sequence_values.clone();

@@ -2586,6 +2586,22 @@ async fn with_role_settings<'a>(
     std::borrow::Cow::Owned(merged)
 }
 
+/// A role's `ALTER ROLE … SET` values as a session's startup settings
+/// (`statement_timeout`, `lock_timeout`, `rdb.shape_change`,
+/// `statement_memory`), read as a StartupMessage carrying them is read: for
+/// a native connection, which has no StartupMessage to merge them into.
+pub(crate) type StartupSettings = (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>);
+
+pub(crate) fn role_startup_settings(settings: &[(String, String)]) -> StartupSettings {
+    let parameters: HashMap<String, String> = settings.iter().cloned().collect();
+    (
+        startup_statement_timeout(&parameters),
+        startup_lock_timeout(&parameters),
+        startup_shape_change(&parameters),
+        startup_statement_memory(&parameters),
+    )
+}
+
 /// A time setting (`name`, milliseconds) from the StartupMessage: the
 /// parameter on its own, or `-c name=value` inside `options`.
 fn startup_time_setting(parameters: &HashMap<String, String>, setting_name: &str) -> Option<u64> {
@@ -3483,7 +3499,7 @@ struct SessionState {
 /// pgjdbc and npgsql heal from 0A000 by preparing again and fail on a
 /// `RowDescription` they did not ask for. `auto` answers each by what it does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ShapeChangeMode {
+pub(crate) enum ShapeChangeMode {
     /// Behaviour-based (slice B8b): a statement's first stale use answers as
     /// `error` (0A000 with `R=RevalidateCachedQuery`); executed again without
     /// a new Parse (a driver that does not re-prepare, sqlx), it answers as
