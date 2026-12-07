@@ -1952,3 +1952,89 @@ async fn describe_of_returning_carries_the_column_typmod() {
     }
     assert_eq!(count(&context, "d").await, 0, "describing ran nothing");
 }
+
+/// A non-superuser's statements answer the same on the native path as on
+/// pgwire's (`NativeSession::checked_on_native_path`): what its grants
+/// allow runs natively and returns the same rows; what they refuse is
+/// refused; a column grant reaches only its columns; a table under
+/// row-level security goes to pgwire's path and shows the role its rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_superuser_answers_the_same_on_the_native_path() {
+    use std::sync::atomic::Ordering;
+    let (_dir, database) = database().await;
+    let context = context(&database, true);
+    let admin = crate::pgwire::NativeSession::new(database.clone(), "rasterized", true, true, false);
+    let reader = crate::pgwire::NativeSession::new(database.clone(), "reader", false, true, false);
+    for sql in [
+        "CREATE ROLE reader LOGIN PASSWORD 'pw'",
+        "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+        "CREATE TABLE u (id INT PRIMARY KEY)",
+        "INSERT INTO u VALUES (1)",
+        "CREATE TABLE c (id INT PRIMARY KEY, secret TEXT)",
+        "INSERT INTO c VALUES (1, 's')",
+        "CREATE TABLE docs (id INT PRIMARY KEY, owner_name TEXT)",
+        "INSERT INTO docs VALUES (1, 'reader'), (2, 'someone')",
+        "GRANT SELECT, UPDATE ON t TO reader",
+        "GRANT SELECT (id) ON c TO reader",
+        "GRANT SELECT ON docs TO reader",
+        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY own ON docs USING (owner_name = current_user)",
+    ] {
+        let said = read_simple(
+            &process_native_request(
+                context.clone(),
+                std::sync::Arc::new(rastcp::session::Principal::new("rasterized", true)),
+                Some(&admin),
+                simple_request(sql),
+            )
+            .await,
+        );
+        assert!(said.errors.is_empty(), "{sql}: {:?}", said.errors);
+    }
+    let ask = |sql: &'static str| {
+        let context = context.clone();
+        let reader = &reader;
+        async move {
+            process_native_request(
+                context,
+                std::sync::Arc::new(rastcp::session::Principal::new("reader", false)),
+                Some(reader),
+                sql.as_bytes().to_vec(),
+            )
+            .await
+        }
+    };
+    // (statement, whether it is the native path's, whether it is refused)
+    for (sql, native, refused) in [
+        ("SELECT id, name FROM t WHERE id = 1", true, false),
+        ("SELECT name FROM t ORDER BY id", true, false),
+        ("UPDATE t SET name = 'c' WHERE id = 2", true, false),
+        ("SELECT id FROM c WHERE id = 1", true, false),
+        ("SELECT secret FROM c", false, true),
+        ("SELECT id FROM u", false, true),
+        ("INSERT INTO t VALUES (3, 'x')", false, true),
+        ("DELETE FROM t WHERE id = 1", false, true),
+        ("SELECT id FROM docs ORDER BY id", false, false),
+    ] {
+        crate::pgwire::set_native_role_fast_path(false);
+        let before = ask(sql).await;
+        crate::pgwire::set_native_role_fast_path(true);
+        let taken = crate::pgwire::NATIVE_ROLE_FAST_PATH_TAKEN.load(Ordering::Relaxed);
+        let after = ask(sql).await;
+        let took = crate::pgwire::NATIVE_ROLE_FAST_PATH_TAKEN.load(Ordering::Relaxed) > taken;
+        assert_eq!(after, before, "{sql}: {} against {}", text(&after), text(&before));
+        assert_eq!(after.first() == Some(&3), refused, "{sql}: {}", text(&after));
+        if refused {
+            assert!(text(&after).contains("42501") || text(&after).contains("permission denied"), "{sql}: {}", text(&after));
+        }
+        if native {
+            assert!(took, "{sql} ran on the native path");
+        } else if !refused {
+            assert!(!took, "{sql} went to pgwire's path");
+        }
+    }
+    // Row-level security showed the role its own row alone.
+    let rows = crate::core::row::row::vec_into_rows(&ask("SELECT id FROM docs ORDER BY id").await[1..]).expect("rows");
+    assert_eq!(rows.len(), 1);
+}

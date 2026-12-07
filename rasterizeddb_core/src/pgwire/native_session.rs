@@ -731,7 +731,61 @@ impl NativeSession {
         {
             return true;
         }
-        !self.resolve_admin().await
+        !self.resolve_admin().await && !self.checked_on_native_path(stmt).await
+    }
+
+    /// Whether a statement of this connection's role, which does not
+    /// administer, may run on the native path anyway: a plain `SELECT`,
+    /// `INSERT`, `UPDATE` or `DELETE` that the role's privileges allow
+    /// (`privilege_statements::check_role`, the check pgwire's path makes)
+    /// and that no row-level security policy reads (`policies::context`).
+    /// Anything else, a refusal included, goes to pgwire's path, which
+    /// answers it as it always has.
+    ///
+    /// Every statement of such a role ran on pgwire's path, in a session
+    /// made for it (`run_alone`), just to be checked: three times what the
+    /// same statement cost a superuser, so a non-superuser native client was
+    /// slower than PostgreSQL's protocol on a point query. pgwire's learned
+    /// parses make the same two checks and nothing more
+    /// (`watch_step`). Off with `RDB_NATIVE_ROLE_FAST_PATH=0`
+    /// ([`set_native_role_fast_path`]).
+    pub(crate) async fn checked_on_native_path(&self, stmt: &str) -> bool {
+        use crate::core::rql::lexer_s1::QueryPurpose;
+        if !native_role_fast_path_on() || !begins_with_data_verb(stmt) {
+            return false;
+        }
+        // The functions pgwire's path answers itself, some of them a
+        // superuser's alone (`pg_stat_statements_reset()`), and the engine's
+        // own catalogues: the session path's.
+        if crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"pg_stat")
+            || crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"rdb_")
+            || crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"pg_authid")
+        {
+            return false;
+        }
+        if !matches!(
+            crate::core::rql::lexer_s1::recognize_query_purpose(stmt),
+            Some(QueryPurpose::QueryRows(_) | QueryPurpose::InsertRow(_) | QueryPurpose::UpdateRow(_) | QueryPurpose::DeleteRow(_))
+        ) {
+            return false;
+        }
+        if super::privilege_statements::check_role(&self.database, &self.user, None, stmt).await.is_some() {
+            return false;
+        }
+        let unpoliced = matches!(
+            crate::core::rql::policies::context(
+                &self.database,
+                stmt,
+                &crate::core::rql::policies::Actor { role: &self.user, superuser: false },
+                None,
+            )
+            .await,
+            Ok(None)
+        );
+        if unpoliced {
+            NATIVE_ROLE_FAST_PATH_TAKEN.fetch_add(1, Ordering::Relaxed);
+        }
+        unpoliced
     }
 
     /// What a watched statement's plain run teaches its template. The
@@ -923,7 +977,7 @@ impl NativeSession {
         // (`privilege_statements::check` fails closed), which the native
         // path, checking nothing, would have run. Or the owner a new relation
         // is given. A superuser's other statements stay on the native path.
-        if !self.resolve_admin().await
+        if (!self.resolve_admin().await && !self.checked_on_native_path(stmt).await)
             || (upper_head.starts_with("CREATE") && database.has_table(crate::core::rql::privileges::ACL_TABLE))
         {
             return true;
@@ -1785,6 +1839,29 @@ fn text_rows(columns: &[i32], rows: &[Vec<Option<Vec<u8>>>]) -> Vec<u8> {
 /// (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `WITH`, `VALUES`, `TABLE`), which
 /// no schema-object statement begins with. Anything else, a leading comment
 /// or parenthesis included, answers false and is looked at in full.
+static NATIVE_ROLE_FAST_PATH: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+
+fn native_role_fast_path_switch() -> &'static std::sync::atomic::AtomicBool {
+    NATIVE_ROLE_FAST_PATH.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var("RDB_NATIVE_ROLE_FAST_PATH").map_or(true, |v| v != "0" && v != "off"))
+    })
+}
+
+/// Statements of a non-superuser that ran on the native path
+/// ([`NativeSession::checked_on_native_path`]). For tests and diagnostics.
+pub static NATIVE_ROLE_FAST_PATH_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn native_role_fast_path_on() -> bool {
+    native_role_fast_path_switch().load(Ordering::Relaxed)
+}
+
+/// Turns on or off the native path for a non-superuser's checked statements
+/// ([`NativeSession::checked_on_native_path`]); off, each runs on pgwire's
+/// path in a session of its own, as before.
+pub fn set_native_role_fast_path(on: bool) {
+    native_role_fast_path_switch().store(on, Ordering::Relaxed);
+}
+
 pub(crate) fn begins_with_data_verb(stmt: &str) -> bool {
     let word = stmt
         .trim_start()
