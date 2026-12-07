@@ -3005,12 +3005,20 @@ fn is_constant_term(term: &str) -> bool {
     let mut word = String::new();
     let mut ok = true;
 
-    let finish_word = |word: &mut String, ok: &mut bool| {
+    // `next` is the character that ended the word. A word just before `(`
+    // that names a function this engine knows is a call, constant when its
+    // arguments are (they are scanned as words too): psql's `\d` footer asks
+    // `pg_relation_is_publishable('<oid>')` beside a join. `pg_catalog.`
+    // qualifies such a call; a relation qualifier is followed by a column
+    // name, which still fails.
+    let finish_word = |word: &mut String, ok: &mut bool, next: char| {
         if !word.is_empty() {
             // A numeric literal is a value, not a reference —  is the
             // constant this function was originally written for.
             let is_number = word.parse::<f64>().is_ok();
-            if !is_number && !OPERATOR_WORDS.iter().any(|k| k.eq_ignore_ascii_case(word)) {
+            let is_call = next == '(' && crate::core::rql::pg_functions::lookup(&word.to_ascii_uppercase(), 0).is_some();
+            let is_schema = next == '.' && word.eq_ignore_ascii_case("pg_catalog");
+            if !is_number && !is_call && !is_schema && !OPERATOR_WORDS.iter().any(|k| k.eq_ignore_ascii_case(word)) {
                 *ok = false;
             }
             word.clear();
@@ -3026,12 +3034,12 @@ fn is_constant_term(term: &str) -> bool {
             }
             None => {
                 if c == '\'' || c == '"' {
-                    finish_word(&mut word, &mut ok);
+                    finish_word(&mut word, &mut ok, c);
                     quote = Some(c);
                 } else if c.is_alphanumeric() || c == '_' {
                     word.push(c);
                 } else {
-                    finish_word(&mut word, &mut ok);
+                    finish_word(&mut word, &mut ok, c);
                 }
             }
         }
@@ -3039,7 +3047,7 @@ fn is_constant_term(term: &str) -> bool {
             return false;
         }
     }
-    finish_word(&mut word, &mut ok);
+    finish_word(&mut word, &mut ok, ' ');
     ok
 }
 
@@ -4547,7 +4555,10 @@ pub fn plan(
                     predicates[rel].push(conjunct);
                 }
             }
-            0 if is_constant_term(&conjunct) => {
+            0 if is_constant_term(&conjunct)
+                && !crate::core::rql::replicated_values::calls_volatile(&conjunct)
+                && !crate::core::rql::generated::moves_a_sequence(&conjunct) =>
+            {
                 // A term of pure literals — `1 = 1` / `1 = 0` — references no
                 // relation but is still meaningful. These arise from resolving a
                 // correlated `EXISTS` whose subquery returned nothing, where the
@@ -7873,6 +7884,8 @@ mod constant_term_tests {
             "'a' = 'b' AND 'c' != 'd'",
             "TRUE",
             "'x' CONTAINS 'y'",
+            "pg_catalog.pg_relation_is_publishable('16384')",
+            "strpos('abc', 'b') = 2",
         ] {
             assert!(is_constant_term(term), "{} should be constant", term);
         }
@@ -7887,6 +7900,9 @@ mod constant_term_tests {
             "nam ILIKE '%x%'",
             "id = 1",
             "'a' = other_column",
+            "pg_catalog.pg_relation_is_publishable(c.oid)",
+            "strpos(name, 'b') = 2",
+            "no_such_function('a')",
             "lower('X') = 'x'",
         ] {
             assert!(!is_constant_term(term), "{} should not be constant", term);

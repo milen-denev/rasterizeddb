@@ -381,8 +381,9 @@ impl Builder {
     }
 
     /// What an open does with the B-tree, hash and path indexes
-    /// (`--index-storage`): rebuild them from rows (the default), or load
-    /// the snapshot a clean shutdown wrote. Hot:
+    /// (`--index-storage`): load the snapshot a clean shutdown or checkpoint
+    /// wrote, extended after a crash (the default), or rebuild them from
+    /// rows. Hot:
     /// `index_snapshot.index_storage`.
     pub fn index_storage(self, storage: IndexStorage) -> Self {
         self.config("index_snapshot.index_storage", storage.name())
@@ -612,7 +613,8 @@ impl Builder {
         self
     }
 
-    /// Ends the longest-running statement (SQLSTATE 53200) when the
+    /// Ends the statement holding the most memory (SQLSTATE 53200; the
+    /// oldest when none has charged any) when the
     /// **process's** resident memory passes this, then every running one if
     /// it stays above, before the kernel's out-of-memory killer ends the
     /// process (`--memory-limit`, default off; Linux and Windows). `"8GiB"`,

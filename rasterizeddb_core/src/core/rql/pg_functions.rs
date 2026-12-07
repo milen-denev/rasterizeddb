@@ -209,7 +209,8 @@ pub enum PgFunc {
     /// `obj_description`, `col_description`, `shobj_description`: no object
     /// here has a comment, so NULL.
     Description,
-    /// `pg_relation_is_publishable`: nothing is published here.
+    /// `pg_relation_is_publishable(oid)`: whether the oid names a table a
+    /// publication can carry (an ordinary or partitioned table).
     RelationIsPublishable,
     /// `pg_column_is_updatable`: a table's column is, a view's is not (views
     /// here are read-only); answered for the relation the oid names.
@@ -2734,7 +2735,7 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         PgGetExpr => text_value(s(0)),
         PgEncodingToChar => text_value(if int_of(&args[0], "the encoding")? == 6 { "UTF8" } else { "" }.to_string()),
         Description => Value::Null,
-        RelationIsPublishable => data(vec![0], DbType::BOOL),
+        RelationIsPublishable => data(vec![crate::core::rql::catalog_model::relation_is_publishable(int_of(&args[0], "the relation's oid")?) as u8], DbType::BOOL),
         ColumnIsUpdatable => data(vec![1], DbType::BOOL),
         Sha1 => {
             let sha1 = &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY;
