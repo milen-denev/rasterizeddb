@@ -73,6 +73,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     let legend = row![
         swatch(theme::RUST, "foreign key"),
         swatch(theme::WARN, "JSON column → shadow table"),
+        text("dashed: DEFERRABLE, checked at COMMIT").size(11).color(theme::TEXT_FAINT),
         Space::new().width(Fill),
         text(format!(
             "{} tables · {} relationships",
@@ -448,10 +449,13 @@ fn draw_edge(frame: &mut Frame, edge: &Relationship, nodes: &HashMap<&str, &Tabl
             end,
         );
     });
-    frame.stroke(
-        &path,
-        Stroke::default().with_color(colour).with_width(1.4),
-    );
+    // A key checked at COMMIT is dashed: within a transaction its child may
+    // point at nothing for a while, which is the fact to see on the map.
+    let mut stroke = Stroke::default().with_color(colour).with_width(1.4);
+    if !edge.deferral.is_empty() {
+        stroke.line_dash = canvas::LineDash { segments: &[5.0, 4.0], offset: 0 };
+    }
+    frame.stroke(&path, stroke);
 
     // A dot at the parent end, which is what says which way the reference
     // points without needing an arrowhead that would be three pixels wide.
@@ -513,6 +517,7 @@ mod tests {
             to_column: "id".into(),
             constraint: String::new(),
             on_delete: String::new(),
+            deferral: String::new(),
         }
     }
 

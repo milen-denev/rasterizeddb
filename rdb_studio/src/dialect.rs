@@ -37,7 +37,7 @@ use crate::model::{
     BrokerSubscription, BrokerTopic,
     BackupEntry, BranchDiffRow, BranchForm, BranchInfo, BranchPointKind, ColumnInfo,
     ConfigEntry, DatabaseInfo, Flavor, KvStore, Grid, IndexInfo, IndexOwner, MergePolicy, PartitionInfo,
-    PeerStatus, Relationship, RestoreReport, RebalanceStep, RestoreTarget, RoleInfo, ShardInfo, ShardsSnapshot, Stat,
+    PeerStatus, Relationship, RestoreReport, RebalanceStep, RestoreTarget, ReplicationSlot, StartupProfile, VerifyRow, DeclaredPartition, RoleInfo, ShardInfo, ShardsSnapshot, Stat,
     StatementRecord, StatementShape, StorageLocation, TableInfo, TableLoad, TablePlacement,
 };
 
@@ -1246,6 +1246,253 @@ pub fn parse_backups(grid: &Grid) -> Vec<BackupEntry> {
         .collect()
 }
 
+/// `VERIFY BACKUP` (RasterizedDB): restores `target` into a scratch directory
+/// beside the data directory, checks every table of the copy, and removes it.
+///
+/// No `TO`: the server's own scratch place is beside the data directory, and
+/// one inside it is refused, so a directory typed for a restore is not reused.
+pub fn verify_backup_sql(target: &RestoreTarget) -> Result<String, String> {
+    let mut sql = "VERIFY BACKUP".to_string();
+    match target {
+        RestoreTarget::Latest => {}
+        RestoreTarget::Snapshot(id) if id.trim().is_empty() => {
+            return Err("choose a snapshot, or pick a different recovery target".to_string());
+        }
+        RestoreTarget::Snapshot(id) => {
+            sql.push_str(&format!(" FROM SNAPSHOT {}", quote_literal(id.trim())))
+        }
+        RestoreTarget::Lsn(lsn) => sql.push_str(&format!(" AT LSN {}", lsn)),
+        RestoreTarget::Time(instant) if instant.trim().is_empty() => {
+            return Err("a point-in-time check needs an instant, as in 2026-08-20T10:00:00Z"
+                .to_string());
+        }
+        RestoreTarget::Time(instant) => {
+            sql.push_str(&format!(" AT TIME {}", quote_literal(instant.trim())))
+        }
+    }
+    Ok(sql)
+}
+
+/// `rdb_verify_table` (RasterizedDB): every value of every visible row read
+/// back, the indexes and filter checked against the rows, and the row
+/// checksums where the table keeps them. Superuser only.
+pub fn verify_table_sql(table: &str) -> String {
+    format!("SELECT rdb_verify_table({})", quote_literal(table))
+}
+
+/// The rows of a verify, in the order the server sent them.
+pub fn parse_verify_rows(grid: &Grid) -> Vec<VerifyRow> {
+    (0..grid.rows.len())
+        .map(|row| {
+            let field = |name: &str| grid.value(row, name).unwrap_or_default().to_string();
+            VerifyRow {
+                table: field("table"),
+                rows_decoded: field("rows_decoded"),
+                columns: field("columns"),
+                indexes: field("indexes"),
+                checksums: field("checksums"),
+                result: field("result"),
+            }
+        })
+        .collect()
+}
+
+/// One verify row, as a status line.
+pub fn verify_summary(row: &VerifyRow) -> String {
+    format!(
+        "{}: {} rows decoded over {} columns · indexes: {} · checksums: {} — {}",
+        row.table, row.rows_decoded, row.columns, row.indexes, row.checksums, row.result
+    )
+}
+
+/// `SHOW PROFILES`' rows, one per setting, folded into one entry a profile
+/// in the order the server lists them. A server from before profiles answers
+/// an unknown `SHOW` as a runtime parameter: no `profile` column, no entries.
+pub fn parse_profiles(grid: &Grid) -> Vec<StartupProfile> {
+    if grid.column_index("profile").is_none() {
+        return Vec::new();
+    }
+    let truthy = |v: Option<&str>| matches!(v.map(str::trim), Some("t" | "true" | "1" | "on"));
+    let mut out: Vec<StartupProfile> = Vec::new();
+    for row in 0..grid.rows.len() {
+        let name = grid.value(row, "profile").unwrap_or_default().to_string();
+        if out.last().map(|p| p.name != name).unwrap_or(true) {
+            out.push(StartupProfile {
+                name: name.clone(),
+                title: grid.value(row, "title").unwrap_or_default().to_string(),
+                active: truthy(grid.value(row, "active")),
+                summary: grid.value(row, "summary").unwrap_or_default().to_string(),
+                tradeoff: grid.value(row, "tradeoff").unwrap_or_default().to_string(),
+                settings: Vec::new(),
+            });
+        }
+        if let Some(profile) = out.last_mut() {
+            let setting = grid.value(row, "setting").unwrap_or_default().to_string();
+            if !setting.is_empty() {
+                profile.settings.push((
+                    setting,
+                    grid.value(row, "value").unwrap_or_default().to_string(),
+                    truthy(grid.value(row, "required")),
+                    grid.value(row, "why").unwrap_or_default().to_string(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Every `PARTITION BY RANGE | LIST` parent and partition (RasterizedDB).
+/// The catalogue behind it is a protected table, so this statement is the
+/// way in; an older server refuses it, which reads as none.
+pub const DECLARED_PARTITIONS_SQL: &str = "SHOW DECLARED PARTITIONS";
+
+pub fn parse_declared_partitions(grid: &Grid) -> Vec<DeclaredPartition> {
+    if grid.column_index("parent").is_none() {
+        return Vec::new();
+    }
+    (0..grid.rows.len())
+        .map(|row| {
+            let field = |name: &str| grid.value(row, name).unwrap_or_default().trim().to_string();
+            DeclaredPartition {
+                parent: field("parent"),
+                partition: field("partition"),
+                strategy: field("strategy"),
+                key_columns: field("key_columns"),
+                bound: field("bound"),
+            }
+        })
+        .filter(|p| !p.parent.is_empty())
+        .collect()
+}
+
+/// A bound's one value as SQL: `MINVALUE`, `MAXVALUE` and `NULL` as words, a
+/// number bare, anything else a string literal (a date, a timestamp, text).
+/// A value typed with its quotes keeps them as its delimiters, not as text.
+pub fn bound_value(value: &str) -> Result<String, String> {
+    let v = value.trim();
+    if v.is_empty() {
+        return Err("a bound needs a value for every key column".to_string());
+    }
+    let upper = v.to_ascii_uppercase();
+    if matches!(upper.as_str(), "MINVALUE" | "MAXVALUE" | "NULL") {
+        return Ok(upper);
+    }
+    let digits = v.strip_prefix('-').unwrap_or(v);
+    let numeric = !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && digits.chars().filter(|c| *c == '.').count() <= 1
+        && !digits.starts_with('.')
+        && !digits.ends_with('.');
+    if numeric {
+        return Ok(v.to_string());
+    }
+    let inner = if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+        v[1..v.len() - 1].replace("''", "'")
+    } else {
+        v.to_string()
+    };
+    Ok(quote_literal(&inner))
+}
+
+/// Splits a LIST bound's values at commas outside quotes: `'de', 'fr'` and
+/// `de, fr` are both two values.
+pub fn split_list_values(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if quoted && chars.peek() == Some(&'\'') => {
+                current.push_str("''");
+                chars.next();
+            }
+            '\'' => {
+                quoted = !quoted;
+                current.push(c);
+            }
+            ',' if !quoted => {
+                out.push(std::mem::take(&mut current));
+            }
+            _ => current.push(c),
+        }
+    }
+    out.push(current);
+    out.into_iter().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect()
+}
+
+/// One table's comment and its columns', from `pg_description`, which both
+/// servers keep: `objsubid` 0 is the table's own.
+pub fn comments_sql(table: &str) -> String {
+    format!(
+        "SELECT d.objsubid AS sub, coalesce(a.attname::text, '') AS column_name, \
+         d.description AS comment \
+         FROM pg_description d \
+         JOIN pg_class c ON c.oid = d.objoid \
+         LEFT JOIN pg_attribute a ON a.attrelid = d.objoid AND a.attnum = d.objsubid \
+         WHERE c.relname = {} AND d.classoid = 1259",
+        quote_literal(table)
+    )
+}
+
+/// The table's comment, and each commented column's by name.
+pub fn parse_comments(grid: &Grid) -> (Option<String>, std::collections::HashMap<String, String>) {
+    let mut table = None;
+    let mut columns = std::collections::HashMap::new();
+    for row in 0..grid.rows.len() {
+        let Some(body) = grid.value(row, "comment").map(str::to_string) else { continue };
+        match grid.number(row, "sub").unwrap_or(0) {
+            0 => table = Some(body),
+            _ => {
+                let name = grid.value(row, "column_name").unwrap_or_default().to_string();
+                if !name.is_empty() {
+                    columns.insert(name, body);
+                }
+            }
+        }
+    }
+    (table, columns)
+}
+
+/// `COMMENT ON TABLE | COLUMN … IS …`; an empty comment removes it (`IS
+/// NULL`), as PostgreSQL's does.
+pub fn comment_sql(table: &str, column: Option<&str>, body: &str) -> String {
+    let target = match column {
+        Some(column) => format!("COLUMN {}.{}", quote_ident(table), quote_ident(column)),
+        None => format!("TABLE {}", quote_ident(table)),
+    };
+    let body = if body.trim().is_empty() { "NULL".to_string() } else { quote_literal(body) };
+    format!("COMMENT ON {} IS {}", target, body)
+}
+
+/// Every logical replication slot. The same view and columns on both
+/// servers; RasterizedDB lists its CDC slots there.
+pub fn replication_slots_sql() -> &'static str {
+    "SELECT slot_name, plugin, database, temporary, active, restart_lsn, confirmed_flush_lsn \
+     FROM pg_replication_slots ORDER BY slot_name"
+}
+
+pub fn parse_replication_slots(grid: &Grid) -> Vec<ReplicationSlot> {
+    let truthy = |v: Option<&str>| matches!(v.map(str::trim), Some("t" | "true" | "TRUE" | "1" | "on"));
+    (0..grid.rows.len())
+        .map(|row| ReplicationSlot {
+            name: grid.value(row, "slot_name").unwrap_or_default().to_string(),
+            plugin: grid.value(row, "plugin").unwrap_or_default().to_string(),
+            database: grid.value(row, "database").unwrap_or_default().to_string(),
+            temporary: truthy(grid.value(row, "temporary")),
+            active: truthy(grid.value(row, "active")),
+            restart_lsn: grid.value(row, "restart_lsn").unwrap_or_default().to_string(),
+            confirmed_flush_lsn: grid.value(row, "confirmed_flush_lsn").unwrap_or_default().to_string(),
+        })
+        .filter(|slot| !slot.name.is_empty())
+        .collect()
+}
+
+/// Drops a slot. Refused by both servers while a consumer is attached.
+pub fn drop_replication_slot_sql(name: &str) -> String {
+    format!("SELECT pg_drop_replication_slot({})", quote_literal(name))
+}
+
 pub fn parse_restore_report(grid: &Grid) -> Option<RestoreReport> {
     if grid.rows.is_empty() {
         return None;
@@ -2274,6 +2521,7 @@ pub fn parse_relationships(grid: &Grid) -> Vec<Relationship> {
             to_column: grid.value(row, "to_column").unwrap_or_default().to_string(),
             constraint: grid.value(row, "constraint_name").unwrap_or_default().to_string(),
             on_delete: grid.value(row, "on_delete").unwrap_or_default().to_string(),
+            deferral: grid.value(row, "deferral").unwrap_or_default().trim().to_string(),
         })
         .collect()
 }
@@ -2577,6 +2825,10 @@ SELECT metric, value, detail FROM (
 ) s ORDER BY ord";
 
 /// One table's columns. Column names match `SHOW COLUMNS FROM`.
+///
+/// `is_unique` is a unique index over that column alone and the whole table:
+/// a member of a composite key, or a column unique only `WHERE deleted_at IS
+/// NULL`, is not unique by itself, and the data browser addresses rows by it.
 const PG_COLUMNS: &str = "\
 SELECT
   a.attnum::text                                              AS position,
@@ -2586,7 +2838,8 @@ SELECT
   '0'                                                         AS offset,
   (NOT a.attnotnull)::text                                    AS nullable,
   EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid
-            AND i.indisunique AND a.attnum = ANY (i.indkey))::text AS is_unique,
+            AND i.indisunique AND i.indpred IS NULL AND i.indnatts = 1
+            AND i.indkey[0] = a.attnum)::text                 AS is_unique,
   EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid
             AND i.indisprimary AND a.attnum = ANY (i.indkey))::text AS is_primary_key,
   coalesce(pg_get_expr(d.adbin, d.adrelid), '')               AS default_expression,
@@ -2650,7 +2903,9 @@ SELECT
     WHEN 'n' THEN 'SET NULL'  WHEN 'd' THEN 'SET DEFAULT' ELSE '' END AS on_delete,
   CASE c.confupdtype
     WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT' WHEN 'c' THEN 'CASCADE'
-    WHEN 'n' THEN 'SET NULL'  WHEN 'd' THEN 'SET DEFAULT' ELSE '' END AS on_update
+    WHEN 'n' THEN 'SET NULL'  WHEN 'd' THEN 'SET DEFAULT' ELSE '' END AS on_update,
+  CASE WHEN c.condeferred THEN 'DEFERRABLE INITIALLY DEFERRED'
+       WHEN c.condeferrable THEN 'DEFERRABLE' ELSE '' END AS deferral
 FROM pg_constraint c
 JOIN pg_class child  ON child.oid  = c.conrelid
 JOIN pg_class parent ON parent.oid = c.confrelid
@@ -3433,6 +3688,116 @@ mod tests {
         assert!(restore_sql("   ", &RestoreTarget::Latest).is_err());
         assert!(restore_sql("/tmp/x", &RestoreTarget::Snapshot(String::new())).is_err());
         assert!(restore_sql("/tmp/x", &RestoreTarget::Time("  ".into())).is_err());
+    }
+
+    /// VERIFY BACKUP takes the restore form's target but never its directory.
+    #[test]
+    fn verify_backup_follows_the_target() {
+        assert_eq!(verify_backup_sql(&RestoreTarget::Latest).unwrap(), "VERIFY BACKUP");
+        assert_eq!(
+            verify_backup_sql(&RestoreTarget::Snapshot("snap-1".into())).unwrap(),
+            "VERIFY BACKUP FROM SNAPSHOT 'snap-1'"
+        );
+        assert_eq!(verify_backup_sql(&RestoreTarget::Lsn(42)).unwrap(), "VERIFY BACKUP AT LSN 42");
+        assert_eq!(
+            verify_backup_sql(&RestoreTarget::Time("2026-12-01T10:00:00Z".into())).unwrap(),
+            "VERIFY BACKUP AT TIME '2026-12-01T10:00:00Z'"
+        );
+        assert!(verify_backup_sql(&RestoreTarget::Snapshot(" ".into())).is_err());
+        assert!(verify_backup_sql(&RestoreTarget::Time("".into())).is_err());
+        assert_eq!(verify_table_sql("it's"), "SELECT rdb_verify_table('it''s')");
+    }
+
+    #[test]
+    fn verify_rows_read_their_verdict() {
+        let grid = index_grid(
+            &["table", "rows_decoded", "columns", "indexes", "checksums", "result", "snapshot_id"],
+            &[
+                &["a", "10", "3", "ok", "not kept", "ok", "snap-1"],
+                &["b", "5", "2", "ok", "1 mismatch", "FAILED: checksum mismatch", "snap-1"],
+            ],
+        );
+        let rows = parse_verify_rows(&grid);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].ok());
+        assert!(!rows[1].ok());
+        assert!(verify_summary(&rows[1]).contains("FAILED"));
+    }
+
+    /// One entry a profile, its settings in order; an older server's answer
+    /// (a runtime parameter's one column) is no profiles, not a broken one.
+    #[test]
+    fn profiles_fold_by_name() {
+        let cols = ["profile", "title", "active", "setting", "value", "required", "why", "summary", "tradeoff"];
+        let grid = index_grid(
+            &cols,
+            &[
+                &["mission-critical", "Mission critical", "true", "--data-checksums", "on", "false", "w1", "s", "t"],
+                &["mission-critical", "Mission critical", "true", "--raft-mode", "certified", "true", "w2", "s", "t"],
+                &["throughput", "Throughput", "false", "--wal-sync", "group", "false", "w3", "s2", "t2"],
+            ],
+        );
+        let profiles = parse_profiles(&grid);
+        assert_eq!(profiles.len(), 2);
+        assert!(profiles[0].active && !profiles[1].active);
+        assert_eq!(profiles[0].settings.len(), 2);
+        assert!(profiles[0].settings[1].2);
+        assert!(parse_profiles(&index_grid(&["profiles"], &[&[""]])).is_empty());
+    }
+
+    #[test]
+    fn declared_partitions_and_comments_parse() {
+        let grid = index_grid(
+            &["parent", "partition", "strategy", "key_columns", "bound"],
+            &[&["ev", "", "range", "y, m", ""], &["ev", "ev_a", "range", "y, m", "FOR VALUES FROM (1) TO (2)"]],
+        );
+        let rows = parse_declared_partitions(&grid);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].partition.is_empty() && rows[1].partition == "ev_a");
+        assert!(parse_declared_partitions(&index_grid(&["declared"], &[&[""]])).is_empty());
+
+        let grid = index_grid(
+            &["sub", "column_name", "comment"],
+            &[&["0", "", "orders by day"], &["2", "total", "in cents"]],
+        );
+        let (table, columns) = parse_comments(&grid);
+        assert_eq!(table.as_deref(), Some("orders by day"));
+        assert_eq!(columns.get("total").map(String::as_str), Some("in cents"));
+        assert_eq!(comment_sql("t", None, ""), "COMMENT ON TABLE \"t\" IS NULL");
+        assert_eq!(comment_sql("t", Some("c"), "x"), "COMMENT ON COLUMN \"t\".\"c\" IS 'x'");
+    }
+
+    #[test]
+    fn bound_values_are_quoted_unless_numbers_or_words() {
+        assert_eq!(bound_value("2026").unwrap(), "2026");
+        assert_eq!(bound_value("-1.5").unwrap(), "-1.5");
+        assert_eq!(bound_value("minvalue").unwrap(), "MINVALUE");
+        assert_eq!(bound_value("2026-01-01").unwrap(), "'2026-01-01'");
+        assert_eq!(bound_value("'2026-01-01'").unwrap(), "'2026-01-01'");
+        assert_eq!(bound_value("1.").unwrap(), "'1.'");
+        assert!(bound_value(" ").is_err());
+        assert_eq!(split_list_values("'a,b', c"), ["'a,b'", "c"]);
+    }
+
+    #[test]
+    fn a_deferred_key_is_read_from_the_map() {
+        let grid = index_grid(
+            &["kind", "from_table", "from_column", "to_table", "to_column", "constraint_name", "on_delete", "deferral"],
+            &[&["fk", "kid", "p", "par", "id", "kid_p", "NO ACTION", "DEFERRABLE INITIALLY DEFERRED"]],
+        );
+        assert_eq!(parse_relationships(&grid)[0].deferral, "DEFERRABLE INITIALLY DEFERRED");
+    }
+
+    #[test]
+    fn slots_read_both_spellings_of_true() {
+        let grid = index_grid(
+            &["slot_name", "plugin", "database", "temporary", "active", "restart_lsn", "confirmed_flush_lsn"],
+            &[&["dbz", "pgoutput", "app", "f", "true", "0/10", "0/20"]],
+        );
+        let slots = parse_replication_slots(&grid);
+        assert_eq!(slots.len(), 1);
+        assert!(!slots[0].temporary && slots[0].active);
+        assert_eq!(drop_replication_slot_sql("dbz"), "SELECT pg_drop_replication_slot('dbz')");
     }
 
     /// Only `Latest` replays everything; the warning hangs off this.

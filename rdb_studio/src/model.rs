@@ -498,27 +498,52 @@ impl RowKey {
     /// a column flagged as the primary key, then any `UNIQUE NOT NULL` column.
     /// A composite key is deliberately not used — the browser addresses rows
     /// with one predicate, and half of a two-column key identifies a set.
-    pub fn choose(declared: &str, columns: &[ColumnInfo]) -> Option<RowKey> {
+    ///
+    /// A column's `primary_key` / `unique` flag says it is *in* such a key,
+    /// not that it is one: PostgreSQL's catalogue flags every member of a
+    /// composite key. So a flag is trusted only when it is the only one of
+    /// its kind, or when `indexes` holds a unique index over that column alone.
+    /// Before this, `PRIMARY KEY (order_id, line_no)` addressed rows by
+    /// `order_id`, and editing one line updated every line of the order.
+    pub fn choose(declared: &str, columns: &[ColumnInfo], indexes: &[IndexInfo]) -> Option<RowKey> {
         let declared = declared.trim();
-        if !declared.is_empty() && !declared.contains(',') {
+        let composite_declared = declared.contains(',');
+        if !declared.is_empty() && !composite_declared {
             return Some(RowKey {
                 column: declared.to_string(),
                 source: KeySource::PrimaryKey,
             });
         }
 
-        if let Some(column) = columns.iter().find(|c| c.primary_key) {
+        let alone_in_index = |name: &str| {
+            indexes.iter().any(|index| {
+                // A partial index is unique only over the rows it covers.
+                index.unique && !index.definition.to_ascii_uppercase().contains(" WHERE ") && {
+                    let parts: Vec<&str> = index.columns.split(',').collect();
+                    parts.len() == 1
+                        && parts[0].trim().trim_matches('"').eq_ignore_ascii_case(name)
+                }
+            })
+        };
+
+        let primaries: Vec<&ColumnInfo> = columns.iter().filter(|c| c.primary_key).collect();
+        if !composite_declared && primaries.len() == 1 {
             return Some(RowKey {
-                column: column.name.clone(),
+                column: primaries[0].name.clone(),
                 source: KeySource::PrimaryKey,
             });
         }
 
         // A nullable unique column is not a key: SQL lets it hold any number of
-        // NULLs, so `WHERE c IS NULL` can match many rows.
-        columns
+        // NULLs, so `WHERE c IS NULL` can match many rows. A composite unique
+        // key flags two or more columns, so a lone flag is one column's own;
+        // otherwise an index over that column alone has to say so.
+        let uniques: Vec<&ColumnInfo> = columns.iter().filter(|c| c.unique).collect();
+        uniques
             .iter()
-            .find(|c| c.unique && !c.nullable)
+            .copied()
+            .filter(|c| !c.nullable)
+            .find(|c| uniques.len() == 1 || alone_in_index(&c.name))
             .map(|column| RowKey {
                 column: column.name.clone(),
                 source: KeySource::UniqueColumn,
@@ -631,6 +656,24 @@ pub struct Relationship {
     pub to_column: String,
     pub constraint: String,
     pub on_delete: String,
+    /// `DEFERRABLE` or `DEFERRABLE INITIALLY DEFERRED` for a foreign key
+    /// checked at COMMIT; empty for one checked at once, and from a server
+    /// that does not say.
+    pub deferral: String,
+}
+
+/// One row of `SHOW DECLARED PARTITIONS` (RasterizedDB): a `PARTITION BY
+/// RANGE | LIST` parent (`partition` empty) or one of its partitions.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DeclaredPartition {
+    pub parent: String,
+    pub partition: String,
+    /// `range` or `list`.
+    pub strategy: String,
+    /// The key columns, `y, m`.
+    pub key_columns: String,
+    /// `FOR VALUES …` or `DEFAULT`, as written; empty on a parent's row.
+    pub bound: String,
 }
 
 /// The schema, as a graph to draw.
@@ -1071,7 +1114,7 @@ mod tests {
     /// A declared primary key wins, and says so.
     #[test]
     fn the_declared_key_is_preferred() {
-        let key = RowKey::choose("id", &[column("id", true, true, false)]).unwrap();
+        let key = RowKey::choose("id", &[column("id", true, true, false)], &[]).unwrap();
         assert_eq!(key.column, "id");
         assert_eq!(key.source, KeySource::PrimaryKey);
     }
@@ -1085,7 +1128,7 @@ mod tests {
             column("name", false, false, true),
             column("email", false, true, false),
         ];
-        let key = RowKey::choose("", &columns).unwrap();
+        let key = RowKey::choose("", &columns, &[]).unwrap();
         assert_eq!(key.column, "email");
         assert_eq!(key.source, KeySource::UniqueColumn);
         assert!(
@@ -1098,18 +1141,49 @@ mod tests {
     /// NULLs, so matching on one can hit many rows.
     #[test]
     fn a_nullable_unique_column_is_not_a_key() {
-        assert!(RowKey::choose("", &[column("email", false, true, true)]).is_none());
+        assert!(RowKey::choose("", &[column("email", false, true, true)], &[]).is_none());
     }
 
     /// Half of a two-column key identifies a set, not a row.
     #[test]
     fn a_composite_key_is_not_used() {
-        assert!(RowKey::choose("tenant_id, id", &[]).is_none());
+        assert!(RowKey::choose("tenant_id, id", &[], &[]).is_none());
+    }
+
+    /// PostgreSQL flags every member of a composite key: neither half is a
+    /// key, however the flags read.
+    #[test]
+    fn a_member_of_a_composite_key_is_not_a_key() {
+        let pk = [column("order_id", true, true, false), column("line_no", true, true, false)];
+        assert!(RowKey::choose("", &pk, &[]).is_none());
+        assert!(RowKey::choose("order_id, line_no", &pk, &[]).is_none());
+        let unique = [column("a", false, true, false), column("b", false, true, false)];
+        assert!(RowKey::choose("", &unique, &[]).is_none());
+        // A unique index over `b` alone proves `b` is one.
+        let index = IndexInfo {
+            name: "t_b_key".into(),
+            method: "btree".into(),
+            columns: "\"b\"".into(),
+            unique: true,
+            owner: IndexOwner::Unique,
+            definition: String::new(),
+        };
+        let key = RowKey::choose("", &unique, std::slice::from_ref(&index)).unwrap();
+        assert_eq!(key.column, "b");
+        // Beside a composite primary key, a unique column needs its index:
+        // it could itself be half of a key shared with a key column.
+        let mixed = [pk[0].clone(), pk[1].clone(), column("sku", false, true, false)];
+        assert!(RowKey::choose("order_id, line_no", &mixed, &[]).is_none());
+        let sku = IndexInfo { columns: "sku".into(), ..index.clone() };
+        assert_eq!(
+            RowKey::choose("order_id, line_no", &mixed, std::slice::from_ref(&sku)).unwrap().column,
+            "sku"
+        );
     }
 
     #[test]
     fn a_table_with_nothing_unique_has_no_key() {
-        assert!(RowKey::choose("", &[column("a", false, false, true)]).is_none());
+        assert!(RowKey::choose("", &[column("a", false, false, true)], &[]).is_none());
     }
 
     fn snapshot(status: Vec<(&str, &str)>, supported: bool, catalogue: Result<Vec<BackupEntry>, String>) -> BackupSnapshot {
@@ -1614,6 +1688,25 @@ pub struct ReplicationSnapshot {
     /// The server refused it to this login (42501): a cloud database's, or
     /// any login in strict tenant mode, which reaches its own database only.
     pub restricted: bool,
+    /// Logical replication (CDC) slots, from `pg_replication_slots`.
+    pub slots: Vec<ReplicationSlot>,
+}
+
+/// A logical replication slot: a change-data-capture consumer's place in the
+/// stream (Debezium, a `pgoutput` subscriber).
+///
+/// On RasterizedDB a slot that is not `TEMPORARY` is durable: it survives a
+/// restart, and while one exists every commit is spooled to disk for it, so
+/// an abandoned durable slot grows a spool nobody reads.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ReplicationSlot {
+    pub name: String,
+    pub plugin: String,
+    pub database: String,
+    pub temporary: bool,
+    pub active: bool,
+    pub restart_lsn: String,
+    pub confirmed_flush_lsn: String,
 }
 
 impl ReplicationSnapshot {
@@ -2201,6 +2294,57 @@ pub struct RestoreReport {
     /// does not have**, and the reason a restore report is shown at all rather
     /// than a "done".
     pub records_discarded: u64,
+}
+
+/// A start-up profile (`--profile NAME`, RasterizedDB), from `SHOW PROFILES`:
+/// a named set of flags for one way of running the server.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StartupProfile {
+    pub name: String,
+    pub title: String,
+    /// The server was started with it.
+    pub active: bool,
+    pub summary: String,
+    /// What it costs.
+    pub tradeoff: String,
+    /// `(flag, value, required, why)`. A required setting refuses a flag that
+    /// contradicts it; the rest fill only what nothing else gave.
+    pub settings: Vec<(String, String, bool, String)>,
+}
+
+/// One table's verdict from `rdb_verify_table`, `rdb_verify_database` or
+/// `VERIFY BACKUP` (RasterizedDB), which all answer the same columns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifyRow {
+    pub table: String,
+    pub rows_decoded: String,
+    pub columns: String,
+    /// The index check's verdict, in the server's words.
+    pub indexes: String,
+    /// The row checksums' verdict; "not kept" for a table made without
+    /// `--data-checksums`.
+    pub checksums: String,
+    /// `ok`, or `FAILED: …` with the reasons.
+    pub result: String,
+}
+
+impl VerifyRow {
+    pub fn ok(&self) -> bool {
+        self.result.trim().eq_ignore_ascii_case("ok")
+    }
+}
+
+/// What the last `VERIFY BACKUP` said.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifyBackupReport {
+    pub statement: String,
+    /// The snapshot that was restored and checked.
+    pub snapshot_id: String,
+    /// One row per table; empty when the statement failed.
+    pub tables: Vec<VerifyRow>,
+    /// Why the statement failed, when it did. A failure is the finding: the
+    /// server refuses the whole statement when any table fails.
+    pub failure: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

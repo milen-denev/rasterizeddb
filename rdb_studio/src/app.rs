@@ -86,6 +86,15 @@ pub struct Studio {
     pub schema_cache: iced::widget::canvas::Cache,
 
     pub config: Vec<ConfigEntry>,
+    /// `SHOW PROFILES` (RasterizedDB); empty where the server has none.
+    pub startup_profiles: Vec<StartupProfile>,
+    /// Every RANGE / LIST parent and partition (`SHOW DECLARED PARTITIONS`).
+    pub declared: Vec<DeclaredPartition>,
+    /// The selected table's comment, and its columns' by name.
+    pub table_comment: Option<String>,
+    pub column_comments: HashMap<String, String>,
+    /// `hnsw.ef_search` as typed in the Query page; blank is the default.
+    pub ef_search: String,
     pub config_filter: String,
     /// Edits not yet applied, keyed by `section.key`. Held separately from the
     /// entries so that a refresh landing mid-edit does not discard what the
@@ -221,6 +230,9 @@ pub struct Studio {
     pub replication: Option<ReplicationSnapshot>,
     pub peer_name: String,
     pub peer_address: String,
+    /// `REPLICATION CHECK`'s lines, from the last run.
+    pub replication_check: Option<Result<Vec<String>, String>>,
+    pub replication_checking: bool,
 
     // --- storage placement
     /// Everything the storage page reads, or `None` before the first load.
@@ -250,6 +262,8 @@ pub struct Studio {
     pub restore_time: String,
     pub restore_running: bool,
     pub restore_report: Option<RestoreReport>,
+    pub verify_running: bool,
+    pub verify_report: Option<VerifyBackupReport>,
 
     /// Set when the server does not look like the dialect the connection says
     /// it is. Sticky rather than a passing status line: every panel will fail
@@ -433,6 +447,10 @@ pub enum Modal {
     CreateDatabase { name: String, error: Option<String> },
     AddColumn { table: String, column: NewColumn, error: Option<String> },
     CreateIndex { table: String, index: NewIndex, error: Option<String> },
+    /// A partition of a RANGE or LIST parent.
+    CreatePartition { parent: String, form: NewPartition, error: Option<String> },
+    /// A table's comment (`COMMENT ON TABLE`); a column's is in EditColumn.
+    Comment { table: String, body: String, error: Option<String> },
     Confirm { title: String, body: String, statement: String, refresh: Refresh },
     /// Renaming a column, changing its type, or whether it takes NULL.
     EditColumn { table: String, edit: ColumnEdit, error: Option<String> },
@@ -477,6 +495,9 @@ pub struct ColumnEdit {
     /// empty for none or when the server does not say.
     pub original_compression: String,
     pub compression: String,
+    /// The column's comment, and what it is being changed to.
+    pub original_comment: String,
+    pub comment: String,
 }
 
 impl ColumnEdit {
@@ -492,7 +513,16 @@ impl ColumnEdit {
             nullable: column.nullable,
             original_compression: compression.to_string(),
             compression: compression.to_string(),
+            original_comment: String::new(),
+            comment: String::new(),
         }
+    }
+
+    /// The column's current comment, which the dialog starts from.
+    pub fn with_comment(mut self, comment: &str) -> Self {
+        self.original_comment = comment.to_string();
+        self.comment = comment.to_string();
+        self
     }
 
     /// The statements the change takes, as one script: the type and the
@@ -511,6 +541,7 @@ impl ColumnEdit {
         if data_type.contains(';') || data_type.contains("--") || data_type.contains("/*") {
             return Err("a type is one type name, like NUMERIC(12,2)".to_string());
         }
+        let raw_table = table;
         let table = dialect::quote_ident(table);
         let column = dialect::quote_ident(&self.original);
         let mut statements = Vec::new();
@@ -541,6 +572,14 @@ impl ColumnEdit {
             statements.push(format!(
                 "ALTER TABLE {table} RENAME COLUMN {column} TO {}",
                 dialect::quote_ident(name)
+            ));
+        }
+        // Last, under the name the column has by then.
+        if self.comment.trim() != self.original_comment.trim() {
+            statements.push(dialect::comment_sql(
+                raw_table,
+                Some(name),
+                &self.comment,
             ));
         }
         if statements.is_empty() {
@@ -643,10 +682,45 @@ impl NewColumn {
     }
 }
 
+/// How a partitioned table chooses a row's partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PartitionStrategy {
+    /// The engine's own: unnamed file sets chosen by a hash of the key.
+    #[default]
+    Hash,
+    /// Named partitions, each a range of the key (`FOR VALUES FROM … TO …`).
+    Range,
+    /// Named partitions, each a list of the key's values (`FOR VALUES IN …`).
+    List,
+}
+
+impl PartitionStrategy {
+    pub const ALL: [PartitionStrategy; 3] =
+        [PartitionStrategy::Hash, PartitionStrategy::Range, PartitionStrategy::List];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            PartitionStrategy::Hash => "HASH",
+            PartitionStrategy::Range => "RANGE",
+            PartitionStrategy::List => "LIST",
+        }
+    }
+
+    /// The most key columns the server takes for it.
+    pub fn max_key(&self) -> usize {
+        match self {
+            PartitionStrategy::Hash => MAX_PARTITION_KEY,
+            PartitionStrategy::Range => 32,
+            PartitionStrategy::List => 1,
+        }
+    }
+}
+
 /// How a new table is spread over partitions. RasterizedDB only.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Partitioning {
     pub enabled: bool,
+    pub strategy: PartitionStrategy,
     /// Positions in the dialog's column list, in key order. Positions rather
     /// than names, because a column can be renamed after it was picked; the
     /// list is renumbered when a column is removed.
@@ -668,17 +742,67 @@ pub enum IndexKind {
     Document,
     /// One field of a document, `((doc->>'k'))`.
     Path,
+    /// Nearest neighbours over one `vector` or `halfvec` column, by an HNSW
+    /// graph built for one distance (`USING hnsw (v vector_l2_ops)`).
+    Vector,
 }
 
 impl IndexKind {
-    pub const ALL: [IndexKind; 3] = [IndexKind::Columns, IndexKind::Document, IndexKind::Path];
+    pub const ALL: [IndexKind; 4] =
+        [IndexKind::Columns, IndexKind::Document, IndexKind::Path, IndexKind::Vector];
 
     pub fn label(&self) -> &'static str {
         match self {
             IndexKind::Columns => "COLUMNS",
             IndexKind::Document => "DOCUMENT (GIN)",
             IndexKind::Path => "DOCUMENT PATH",
+            IndexKind::Vector => "VECTOR (HNSW)",
         }
+    }
+}
+
+/// The distance a vector index is built for. An index serves only the
+/// operator of its own distance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorMetric {
+    L2,
+    Cosine,
+    InnerProduct,
+    L1,
+}
+
+impl VectorMetric {
+    pub const ALL: [VectorMetric; 4] =
+        [VectorMetric::L2, VectorMetric::Cosine, VectorMetric::InnerProduct, VectorMetric::L1];
+
+    /// The operator class's suffix, after `vector_` or `halfvec_`.
+    fn opclass_suffix(&self) -> &'static str {
+        match self {
+            VectorMetric::L2 => "l2_ops",
+            VectorMetric::Cosine => "cosine_ops",
+            VectorMetric::InnerProduct => "ip_ops",
+            VectorMetric::L1 => "l1_ops",
+        }
+    }
+
+    pub fn help(&self) -> &'static str {
+        match self {
+            VectorMetric::L2 => "ORDER BY v <-> '[…]' LIMIT k: Euclidean distance",
+            VectorMetric::Cosine => "ORDER BY v <=> '[…]' LIMIT k: cosine distance, for embeddings compared by angle",
+            VectorMetric::InnerProduct => "ORDER BY v <#> '[…]' LIMIT k: negative inner product, for normalised embeddings",
+            VectorMetric::L1 => "ORDER BY v <+> '[…]' LIMIT k: taxicab distance",
+        }
+    }
+}
+
+impl std::fmt::Display for VectorMetric {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            VectorMetric::L2 => "L2 (<->)",
+            VectorMetric::Cosine => "cosine (<=>)",
+            VectorMetric::InnerProduct => "inner product (<#>)",
+            VectorMetric::L1 => "L1 (<+>)",
+        })
     }
 }
 
@@ -742,6 +866,11 @@ pub struct NewIndex {
     /// The field, as dot-separated keys: `status`, `user.id`.
     pub path: String,
     pub unique: bool,
+    /// The `vector` or `halfvec` column a vector index is over.
+    pub vector: String,
+    /// `vector` or `halfvec`: the operator class's prefix.
+    pub vector_type: String,
+    pub metric: VectorMetric,
 }
 
 impl NewIndex {
@@ -755,6 +884,9 @@ impl NewIndex {
             path_ops: false,
             path: String::new(),
             unique: false,
+            vector: String::new(),
+            vector_type: "vector".to_string(),
+            metric: VectorMetric::L2,
         }
     }
 }
@@ -771,12 +903,15 @@ pub enum IndexEdit {
     PathOps(bool),
     Path(String),
     Unique(bool),
+    Vector(String),
+    Metric(VectorMetric),
 }
 
 /// One change to the partitioning half of the table dialog.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PartitionEdit {
     Enabled(bool),
+    Strategy(PartitionStrategy),
     /// Adds the column at this position to the key, or takes it out.
     Key(usize),
     Count(String),
@@ -787,7 +922,89 @@ pub enum PartitionEdit {
 pub enum DetailSection {
     Indexes,
     Partitions,
+    /// A RANGE or LIST parent's named partitions.
+    Declared,
     Statistics,
+}
+
+/// What a new partition's bound is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundKind {
+    Range,
+    List,
+    /// The partition for every row no other takes.
+    Default,
+}
+
+/// A new partition of a RANGE or LIST parent, as its dialog holds it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewPartition {
+    pub name: String,
+    pub kind: BoundKind,
+    /// The parent's key columns, in key order.
+    pub keys: Vec<String>,
+    /// `FROM` and `TO`, one value a key column.
+    pub from: Vec<String>,
+    pub to: Vec<String>,
+    /// A LIST bound's values, separated by commas.
+    pub values: String,
+}
+
+impl NewPartition {
+    pub fn of(parent: &DeclaredPartition) -> Self {
+        let keys: Vec<String> =
+            parent.key_columns.split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
+        NewPartition {
+            name: String::new(),
+            kind: if parent.strategy.eq_ignore_ascii_case("list") { BoundKind::List } else { BoundKind::Range },
+            from: vec![String::new(); keys.len()],
+            to: vec![String::new(); keys.len()],
+            keys,
+            values: String::new(),
+        }
+    }
+}
+
+/// One change to the new-partition dialog.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundEdit {
+    Name(String),
+    /// Whether it is the DEFAULT partition, or a bound of the parent's kind.
+    Default(bool),
+    From(usize, String),
+    To(usize, String),
+    Values(String),
+}
+
+/// `CREATE TABLE … PARTITION OF parent FOR VALUES …` from the dialog.
+pub fn create_partition_sql(parent: &str, form: &NewPartition) -> Result<String, String> {
+    let name = form.name.trim();
+    if name.is_empty() {
+        return Err("the partition needs a name".to_string());
+    }
+    let bound = match form.kind {
+        BoundKind::Default => "DEFAULT".to_string(),
+        BoundKind::Range => {
+            let side = |values: &[String]| -> Result<String, String> {
+                Ok(values.iter().map(|v| dialect::bound_value(v)).collect::<Result<Vec<_>, _>>()?.join(", "))
+            };
+            format!("FOR VALUES FROM ({}) TO ({})", side(&form.from)?, side(&form.to)?)
+        }
+        BoundKind::List => {
+            let values = dialect::split_list_values(&form.values);
+            if values.is_empty() {
+                return Err("a list partition needs at least one value".to_string());
+            }
+            let written = values.iter().map(|v| dialect::bound_value(v)).collect::<Result<Vec<_>, _>>()?;
+            format!("FOR VALUES IN ({})", written.join(", "))
+        }
+    };
+    Ok(format!(
+        "CREATE TABLE {} PARTITION OF {} {}",
+        dialect::quote_ident(name),
+        dialect::quote_ident(parent),
+        bound
+    ))
 }
 
 /// What to reload after a statement succeeds.
@@ -869,6 +1086,15 @@ pub enum Message {
     PartitionsLoaded(String, Result<Vec<PartitionInfo>, String>),
     SchemaLoaded(Result<SchemaGraph, String>),
     ConfigLoaded(Result<Vec<ConfigEntry>, String>),
+    ProfilesLoaded(Vec<StartupProfile>),
+    DeclaredLoaded(Vec<DeclaredPartition>),
+    /// The table they were read for, and the answer (none when the server
+    /// could not say: comments are a nicety, never an error).
+    CommentsLoaded(String, Option<Grid>),
+    BoundForm(BoundEdit),
+    EfSearch(String),
+    /// `SET hnsw.ef_search` (or RESET) on the editor's session.
+    ApplyEfSearch,
     RolesLoaded(Result<Vec<RoleInfo>, String>),
     RoleAccessLoaded(Box<crate::model::RoleAccess>),
     /// Show (or, with `None`, close) one role's detail.
@@ -903,6 +1129,14 @@ pub enum Message {
     RestoreTime(String),
     RunRestore,
     RestoreFinished(String, Duration, Result<Grid, String>),
+    /// `VERIFY BACKUP` of the target the restore form describes.
+    RunVerifyBackup,
+    /// Asks before dropping a logical replication slot.
+    DropReplicationSlot(String),
+    /// `REPLICATION CHECK` against every peer.
+    RunReplicationCheck,
+    ReplicationCheckFinished(String, Duration, Result<Grid, String>),
+    VerifyBackupFinished(String, Duration, Result<Grid, String>),
 
     // --- importing another database
     ImportField(ImportField, String),
@@ -1157,6 +1391,9 @@ pub enum Message {
     ShowEmptyPartitions(bool),
     CheckIndexes,
     IndexCheckFinished(String, Duration, Result<Grid, String>),
+    /// `rdb_verify_table` of the selected table.
+    VerifyTable,
+    VerifyTableFinished(String, Duration, Result<Grid, String>),
 }
 
 /// The things that can be done to a backup destination.
@@ -1315,6 +1552,10 @@ pub enum ModalKind {
     CreateIndex,
     /// A table's `row_compression`, and a rewrite of its rows under it.
     RowCompression,
+    /// A new partition of the selected RANGE or LIST parent.
+    CreatePartition,
+    /// The selected table's comment.
+    TableComment,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1333,6 +1574,8 @@ pub enum ModalField {
     Default,
     /// A column's type, as written.
     DataType,
+    /// A table's or column's comment.
+    Comment,
     Password,
     Login,
     Superuser,
@@ -1407,6 +1650,11 @@ impl Studio {
             schema_zoom: 1.0,
             schema_cache: iced::widget::canvas::Cache::new(),
             config: Vec::new(),
+            startup_profiles: Vec::new(),
+            declared: Vec::new(),
+            table_comment: None,
+            column_comments: HashMap::new(),
+            ef_search: String::new(),
             config_filter: String::new(),
             config_edits: HashMap::new(),
             data: Grid::default(),
@@ -1475,6 +1723,8 @@ impl Studio {
             rebalance_plan: None,
             replication: None,
             peer_name: String::new(),
+            replication_check: None,
+            replication_checking: false,
             peer_address: String::new(),
             storage: None,
             storage_path: String::new(),
@@ -1493,6 +1743,8 @@ impl Studio {
             restore_time: String::new(),
             restore_running: false,
             restore_report: None,
+            verify_running: false,
+            verify_report: None,
         };
 
         let opening = named.is_some();
@@ -1585,6 +1837,24 @@ impl Studio {
             .collect()
     }
 
+    /// The selected table's `vector` and `halfvec` columns, with which of the
+    /// two each is: an index over one takes that type's operator class.
+    /// `sparsevec` is left out, as the server builds no index over it.
+    pub fn vector_columns(&self) -> Vec<(String, String)> {
+        self.columns
+            .iter()
+            .filter_map(|c| {
+                let ty = c.data_type.to_ascii_lowercase();
+                let base = ty.split('(').next().unwrap_or("").trim();
+                match base {
+                    "vector" => Some((c.name.clone(), "vector".to_string())),
+                    "halfvec" => Some((c.name.clone(), "halfvec".to_string())),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     /// The tables the sidebar shows, after the filter box.
     pub fn filtered_tables(&self) -> Vec<&TableInfo> {
         let needle = self.table_filter.to_ascii_lowercase();
@@ -1636,7 +1906,7 @@ impl Studio {
             .find(|t| &t.name == table)
             .map(|t| t.primary_key.as_str())
             .unwrap_or("");
-        RowKey::choose(declared, &self.columns)
+        RowKey::choose(declared, &self.columns, &self.indexes)
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -1843,6 +2113,8 @@ impl Studio {
                 self.backup = None;
                 self.activity = None;
                 self.replication = None;
+                self.replication_check = None;
+                self.replication_checking = false;
                 self.shards = None;
                 self.rebalance_plan = None;
                 self.storage = None;
@@ -1851,6 +2123,45 @@ impl Studio {
                 self.db_stats.clear();
                 self.schema = SchemaGraph::default();
                 self.data = Grid::default();
+                // Everything else read from the server goes too. A selection
+                // kept across a reconnect matched a same-named table on the
+                // next server, so TablesLoaded saw no change and never reloaded
+                // the pane: it showed the old server's columns and indexes.
+                self.selected_table = None;
+                self.table_stats.clear();
+                self.columns.clear();
+                self.indexes.clear();
+                self.partitions.clear();
+                self.data_total = None;
+                self.data_page = 0;
+                self.data_keyset = Keyset::default();
+                self.data_filter_applied = None;
+                self.editing = None;
+                self.inserting = None;
+                self.config.clear();
+                self.config_edits.clear();
+                self.startup_profiles.clear();
+                self.declared.clear();
+                self.table_comment = None;
+                self.column_comments.clear();
+                self.databases.clear();
+                self.branches = None;
+                self.branch_diff = None;
+                self.broker = None;
+                self.broker_browse = None;
+                #[cfg(feature = "enterprise")]
+                {
+                    self.ledger = None;
+                }
+                self.restore_report = None;
+                self.verify_report = None;
+                self.import_report.clear();
+                // A rate is this reading against the last one; the next
+                // server's first counter against this one's last is a spike
+                // that never happened.
+                self.metrics.clear();
+                self.sampled_at = None;
+                self.metrics_error = None;
                 self.status = Status::Idle;
                 Task::none()
             }
@@ -1924,6 +2235,11 @@ impl Studio {
                     self.columns.clear();
                     self.indexes.clear();
                     self.partitions.clear();
+                    self.table_comment = None;
+                    self.column_comments.clear();
+                    if self.detail_section == DetailSection::Declared {
+                        self.detail_section = DetailSection::Indexes;
+                    }
                 }
                 // No `load_page` here: it is issued once the columns land, so
                 // the key it orders by is this table's. See `ColumnsLoaded`.
@@ -2003,7 +2319,18 @@ impl Studio {
                 if self.selected_table.as_deref() != Some(table.as_str()) {
                     return Task::none();
                 }
+                let key_before = self.row_key();
                 let task = self.absorb(result, |studio, indexes| studio.indexes = indexes);
+                // A key proven only by an index (a unique column among other
+                // unique ones) is known from here on: the page fetched with
+                // the columns went out without it, so it is fetched again,
+                // ordered and editable.
+                let task = if self.row_key() != key_before {
+                    self.data_page = 0;
+                    Task::batch([task, self.load_page()])
+                } else {
+                    task
+                };
                 if let Some((dropped_from, index)) = self.verify_gone.take()
                     && dropped_from == table
                     && self.indexes.iter().any(|i| i.name == index)
@@ -2029,7 +2356,7 @@ impl Studio {
                 // is better than none — `row_key` then finds no key and the
                 // query goes out without an ORDER BY.
                 let task = self.absorb(result, |studio, columns| studio.columns = columns);
-                Task::batch([task, self.load_page(), self.load_indexes()])
+                Task::batch([task, self.load_page(), self.load_indexes(), self.load_comments()])
             }
             Message::SchemaLoaded(result) => self.absorb(result, |studio, schema| {
                 studio.schema = schema;
@@ -2119,6 +2446,67 @@ impl Studio {
                 }
                 self.statement(sql, Refresh::Roles)
             }
+            Message::DeclaredLoaded(declared) => {
+                self.declared = declared;
+                Task::none()
+            }
+            Message::CommentsLoaded(table, grid) => {
+                if self.selected_table.as_deref() == Some(table.as_str()) {
+                    let (comment, columns) = grid.map(|g| dialect::parse_comments(&g)).unwrap_or_default();
+                    self.table_comment = comment;
+                    self.column_comments = columns;
+                }
+                Task::none()
+            }
+            Message::BoundForm(change) => {
+                if let Some(Modal::CreatePartition { parent, form, .. }) = &mut self.modal {
+                    match change {
+                        BoundEdit::Name(v) => form.name = v,
+                        BoundEdit::Default(on) => {
+                            let list = self
+                                .declared
+                                .iter()
+                                .any(|p| p.partition.is_empty() && &p.parent == parent && p.strategy.eq_ignore_ascii_case("list"));
+                            form.kind = match (on, list) {
+                                (true, _) => BoundKind::Default,
+                                (false, true) => BoundKind::List,
+                                (false, false) => BoundKind::Range,
+                            };
+                        }
+                        BoundEdit::From(at, v) => {
+                            if let Some(slot) = form.from.get_mut(at) {
+                                *slot = v;
+                            }
+                        }
+                        BoundEdit::To(at, v) => {
+                            if let Some(slot) = form.to.get_mut(at) {
+                                *slot = v;
+                            }
+                        }
+                        BoundEdit::Values(v) => form.values = v,
+                    }
+                }
+                Task::none()
+            }
+            Message::EfSearch(v) => {
+                self.ef_search = digits(&v);
+                Task::none()
+            }
+            Message::ApplyEfSearch => {
+                let sql = match self.ef_search.trim().parse::<u32>() {
+                    Err(_) if self.ef_search.trim().is_empty() => "RESET hnsw.ef_search".to_string(),
+                    Ok(n) if (1..=1000).contains(&n) => format!("SET hnsw.ef_search = {}", n),
+                    _ => {
+                        self.status = Status::Failed("hnsw.ef_search takes 1 to 1000".to_string());
+                        return Task::none();
+                    }
+                };
+                self.run_sql(sql)
+            }
+            Message::ProfilesLoaded(profiles) => {
+                self.startup_profiles = profiles;
+                Task::none()
+            }
             Message::ConfigLoaded(result) => {
                 if result.as_ref().is_err_and(|e| dialect::refused_to_login(e)) {
                     self.operator_refused = true;
@@ -2179,6 +2567,61 @@ impl Studio {
             }
             Message::RestoreTime(v) => { self.restore_time = v; Task::none() }
             Message::RunRestore => self.confirm_restore(),
+            Message::RunVerifyBackup => {
+                let Some(session) = self.session.clone() else { return Task::none() };
+                let sql = match dialect::verify_backup_sql(&self.restore_target()) {
+                    Ok(sql) => sql,
+                    Err(e) => {
+                        self.status = Status::Failed(e);
+                        return Task::none();
+                    }
+                };
+                self.verify_running = true;
+                self.verify_report = None;
+                self.status = Status::Busy(
+                    "verifying the backup — restoring a copy and reading every table".to_string(),
+                );
+                Task::perform(
+                    async move {
+                        let started = Instant::now();
+                        let result = session.query(&sql).await;
+                        (sql, started.elapsed(), result)
+                    },
+                    |(sql, elapsed, result)| Message::VerifyBackupFinished(sql, elapsed, result),
+                )
+            }
+            Message::VerifyBackupFinished(sql, elapsed, result) => {
+                self.verify_running = false;
+                match result {
+                    Ok(grid) => {
+                        self.record(sql.clone(), elapsed, RunOutcome::Ok { statements: 1, rows: grid.rows.len(), affected: 0 });
+                        let tables = dialect::parse_verify_rows(&grid);
+                        let snapshot_id = grid.value(0, "snapshot_id").unwrap_or_default().to_string();
+                        let failed = tables.iter().filter(|t| !t.ok()).count();
+                        self.status = if failed == 0 {
+                            Status::Done(format!(
+                                "backup verified: {} tables restored and read back in {}",
+                                tables.len(),
+                                duration(elapsed)
+                            ))
+                        } else {
+                            Status::Failed(format!("backup verify: {} of {} tables failed", failed, tables.len()))
+                        };
+                        self.verify_report = Some(VerifyBackupReport { statement: sql, snapshot_id, tables, failure: None });
+                    }
+                    Err(e) => {
+                        self.record(sql.clone(), elapsed, RunOutcome::Failed(e.clone()));
+                        self.status = Status::Failed(e.clone());
+                        self.verify_report = Some(VerifyBackupReport {
+                            statement: sql,
+                            snapshot_id: String::new(),
+                            tables: Vec::new(),
+                            failure: Some(e),
+                        });
+                    }
+                }
+                Task::none()
+            }
             Message::RestoreFinished(sql, elapsed, Ok(grid)) => {
                 self.restore_running = false;
                 self.record(sql, elapsed, RunOutcome::Ok { statements: 1, rows: 0, affected: 0 });
@@ -2932,6 +3375,56 @@ impl Studio {
                 });
                 Task::none()
             }
+            Message::RunReplicationCheck => {
+                let Some(session) = self.session.clone() else { return Task::none() };
+                self.replication_checking = true;
+                self.status = Status::Busy("comparing every table with the peers".to_string());
+                let sql = "REPLICATION CHECK".to_string();
+                Task::perform(
+                    async move {
+                        let started = Instant::now();
+                        let result = session.query(&sql).await;
+                        (sql, started.elapsed(), result)
+                    },
+                    |(sql, elapsed, result)| Message::ReplicationCheckFinished(sql, elapsed, result),
+                )
+            }
+            Message::ReplicationCheckFinished(sql, elapsed, result) => {
+                self.replication_checking = false;
+                match result {
+                    Ok(grid) => {
+                        self.record(sql, elapsed, RunOutcome::Ok { statements: 1, rows: grid.rows.len(), affected: 0 });
+                        // One line a row, in the first column, whatever the
+                        // server named it.
+                        let lines: Vec<String> = grid
+                            .rows
+                            .iter()
+                            .map(|row| row.iter().flatten().cloned().collect::<Vec<_>>().join("  "))
+                            .collect();
+                        self.status = Status::Done(format!("data check finished in {}", duration(elapsed)));
+                        self.replication_check = Some(Ok(lines));
+                    }
+                    Err(e) => {
+                        self.record(sql, elapsed, RunOutcome::Failed(e.clone()));
+                        self.status = Status::Failed(e.clone());
+                        self.replication_check = Some(Err(e));
+                    }
+                }
+                Task::none()
+            }
+            Message::DropReplicationSlot(slot) => {
+                self.modal = Some(Modal::Confirm {
+                    title: format!("Drop slot {}", slot),
+                    body: format!(
+                        "The consumer reading through {slot} loses its place: whatever it has not \
+                         confirmed is gone for it, and it has to start over from a fresh snapshot. \
+                         Drop a slot whose consumer is gone, not one that is only slow."
+                    ),
+                    statement: dialect::drop_replication_slot_sql(&slot),
+                    refresh: Refresh::Replication,
+                });
+                Task::none()
+            }
             Message::DropPeer(peer) => {
                 self.modal = Some(Modal::Confirm {
                     title: format!("Drop {}", peer),
@@ -3583,6 +4076,18 @@ impl Studio {
                         ),
                         error: None,
                     },
+                    ModalKind::CreatePartition => {
+                        let parent = self.selected_table.clone().unwrap_or_default();
+                        let Some(row) = self.declared_parent(&parent).cloned() else {
+                            return Task::none();
+                        };
+                        Modal::CreatePartition { parent, form: NewPartition::of(&row), error: None }
+                    }
+                    ModalKind::TableComment => Modal::Comment {
+                        table: self.selected_table.clone().unwrap_or_default(),
+                        body: self.table_comment.clone().unwrap_or_default(),
+                        error: None,
+                    },
                     ModalKind::CreateIndex => Modal::CreateIndex {
                         table: self.selected_table.clone().unwrap_or_default(),
                         index: NewIndex::new(
@@ -3607,6 +4112,7 @@ impl Studio {
             }
             Message::IndexForm(edit) => {
                 let documents = self.document_columns();
+                let vectors = self.vector_columns();
                 if let Some(Modal::CreateIndex { index, .. }) = &mut self.modal {
                     match edit {
                         IndexEdit::Name(v) => index.name = v,
@@ -3615,7 +4121,20 @@ impl Studio {
                             if index.document.is_empty() {
                                 index.document = documents.first().cloned().unwrap_or_default();
                             }
+                            if index.vector.is_empty() {
+                                if let Some((name, ty)) = vectors.first() {
+                                    index.vector = name.clone();
+                                    index.vector_type = ty.clone();
+                                }
+                            }
                         }
+                        IndexEdit::Vector(v) => {
+                            if let Some((_, ty)) = vectors.iter().find(|(name, _)| *name == v) {
+                                index.vector_type = ty.clone();
+                            }
+                            index.vector = v;
+                        }
+                        IndexEdit::Metric(m) => index.metric = m,
                         IndexEdit::Method(method) => index.method = method,
                         IndexEdit::Column(column) => {
                             match index.columns.iter().position(|c| *c == column) {
@@ -3635,18 +4154,32 @@ impl Studio {
                 if let Some(Modal::CreateTable { columns, partitioning, .. }) = &mut self.modal {
                     match edit {
                         PartitionEdit::Enabled(v) => partitioning.enabled = v,
+                        PartitionEdit::Strategy(strategy) => {
+                            partitioning.strategy = strategy;
+                            partitioning.key.truncate(strategy.max_key());
+                        }
                         PartitionEdit::Count(v) => partitioning.count = digits(&v),
                         PartitionEdit::Key(at) => {
+                            let strategy = partitioning.strategy;
                             if let Some(found) = partitioning.key.iter().position(|k| *k == at) {
                                 partitioning.key.remove(found);
-                            } else if partitioning.key.len() < MAX_PARTITION_KEY
-                                && let Some(column) = columns.get_mut(at)
-                            {
-                                // A key column must be NOT NULL: a NULL hashes
-                                // like 0 or '' and `IS NULL` could never route.
-                                // Ticking it here, visibly, beats a refusal.
-                                column.nullable = false;
-                                partitioning.key.push(at);
+                            } else if let Some(column) = columns.get_mut(at) {
+                                // A LIST key is one column: picking another
+                                // replaces it.
+                                if strategy == PartitionStrategy::List {
+                                    partitioning.key.clear();
+                                }
+                                if partitioning.key.len() < strategy.max_key() {
+                                    // A hash key column must be NOT NULL: a
+                                    // NULL hashes like 0 or '' and `IS NULL`
+                                    // could never route. Ticking it here,
+                                    // visibly, beats a refusal. A RANGE or
+                                    // LIST key's NULL goes to DEFAULT.
+                                    if strategy == PartitionStrategy::Hash {
+                                        column.nullable = false;
+                                    }
+                                    partitioning.key.push(at);
+                                }
                             }
                         }
                     }
@@ -3733,9 +4266,10 @@ impl Studio {
                     .find(|(column, _)| column == &name)
                     .map(|(_, method)| method)
                     .unwrap_or_default();
+                let comment = self.column_comments.get(&name).cloned().unwrap_or_default();
                 self.modal = Some(Modal::EditColumn {
                     table,
-                    edit: ColumnEdit::of(info, &compression),
+                    edit: ColumnEdit::of(info, &compression).with_comment(&comment),
                     error: None,
                 });
                 self.modal_pending = false;
@@ -3833,6 +4367,39 @@ impl Studio {
                 Task::none()
             }
             Message::IndexCheckFinished(sql, elapsed, Err(e)) => {
+                self.record(sql, elapsed, RunOutcome::Failed(e.clone()));
+                self.status = Status::Failed(e);
+                Task::none()
+            }
+            Message::VerifyTable => {
+                let (Some(session), Some(table)) = (self.session.clone(), self.selected_table.clone())
+                else {
+                    return Task::none();
+                };
+                self.status = Status::Busy(format!("verifying {} — every value is read back", table));
+                let sql = dialect::verify_table_sql(&table);
+                Task::perform(
+                    async move {
+                        let started = Instant::now();
+                        let result = session.query(&sql).await;
+                        (sql, started.elapsed(), result)
+                    },
+                    |(sql, elapsed, result)| Message::VerifyTableFinished(sql, elapsed, result),
+                )
+            }
+            Message::VerifyTableFinished(sql, elapsed, Ok(grid)) => {
+                self.record(sql, elapsed, RunOutcome::Ok { statements: 1, rows: grid.rows.len(), affected: 0 });
+                let rows = dialect::parse_verify_rows(&grid);
+                self.status = match rows.first() {
+                    None => Status::Done("the verify returned nothing".to_string()),
+                    Some(row) if row.ok() => Status::Done(dialect::verify_summary(row)),
+                    // The statement succeeds with a FAILED verdict in its row:
+                    // that is a finding, and it must not read as a green "done".
+                    Some(row) => Status::Failed(dialect::verify_summary(row)),
+                };
+                Task::none()
+            }
+            Message::VerifyTableFinished(sql, elapsed, Err(e)) => {
                 self.record(sql, elapsed, RunOutcome::Failed(e.clone()));
                 self.status = Status::Failed(e);
                 Task::none()
@@ -4113,6 +4680,7 @@ impl Studio {
         let flavor = session.flavor;
         let stats_sql = dialect::replication_stats_sql(flavor).to_string();
         let peers_sql = dialect::replication_peers_sql(flavor).to_string();
+        let slots_sql = dialect::replication_slots_sql();
 
         Task::perform(
             async move {
@@ -4129,7 +4697,13 @@ impl Studio {
                     Ok(grid) if grid.column_index("peer").is_some() => dialect::parse_peers(&grid),
                     _ => Vec::new(),
                 };
-                Box::new(ReplicationSnapshot { stats, supported, peers, restricted: false })
+                let slots = match session.query(slots_sql).await {
+                    Ok(grid) if grid.column_index("slot_name").is_some() => {
+                        dialect::parse_replication_slots(&grid)
+                    }
+                    _ => Vec::new(),
+                };
+                Box::new(ReplicationSnapshot { stats, supported, peers, restricted: false, slots })
             },
             Message::ReplicationLoaded,
         )
@@ -4385,8 +4959,9 @@ impl Studio {
         }
         if matches!(target, RestoreTarget::Time(_)) {
             body.push_str(
-                "\n\nA time target resolves to the end of the last log bundle archived at or \
-                 before that instant, so the cut can land earlier than you asked.",
+                "\n\nA server whose log carries commit times stops at the last commit at or \
+                 before that instant. An older one cuts at the end of the last log bundle \
+                 archived by then, which can land earlier than you asked.",
             );
         }
         body.push_str("\n\nThe running database is not touched.");
@@ -4423,10 +4998,61 @@ impl Studio {
     fn load_tables(&self) -> Task<Message> {
         let Some(session) = self.session.clone() else { return Task::none() };
         let sql = dialect::tables_sql(session.flavor).to_string();
+        // The RANGE / LIST parents with the table list, so the pane knows
+        // which table is one; an older server refuses it, and there are none.
+        let declared = if session.flavor == Flavor::Rasterized {
+            let session = session.clone();
+            Task::perform(
+                async move {
+                    session
+                        .query(dialect::DECLARED_PARTITIONS_SQL)
+                        .await
+                        .map(|g| dialect::parse_declared_partitions(&g))
+                        .unwrap_or_default()
+                },
+                Message::DeclaredLoaded,
+            )
+        } else {
+            Task::none()
+        };
+        Task::batch([
+            Task::perform(
+                async move { session.query(&sql).await.map(|g| dialect::parse_tables(&g)) },
+                Message::TablesLoaded,
+            ),
+            declared,
+        ])
+    }
+
+    /// The selected table's comments. A server that keeps none answers with
+    /// an error or nothing, and either reads as no comment.
+    fn load_comments(&self) -> Task<Message> {
+        let (Some(session), Some(table)) = (self.session.clone(), self.selected_table.clone()) else {
+            return Task::none();
+        };
+        let sql = dialect::comments_sql(&table);
         Task::perform(
-            async move { session.query(&sql).await.map(|g| dialect::parse_tables(&g)) },
-            Message::TablesLoaded,
+            async move {
+                let grid = session.query(&sql).await.ok();
+                (table, grid)
+            },
+            |(table, grid)| Message::CommentsLoaded(table, grid),
         )
+    }
+
+    /// The RANGE / LIST parent row of `table`, when it is one.
+    pub fn declared_parent(&self, table: &str) -> Option<&DeclaredPartition> {
+        self.declared.iter().find(|p| p.partition.is_empty() && p.parent == table)
+    }
+
+    /// The partitions of the parent `table`, by name.
+    pub fn declared_partitions_of(&self, table: &str) -> Vec<&DeclaredPartition> {
+        self.declared.iter().filter(|p| !p.partition.is_empty() && p.parent == table).collect()
+    }
+
+    /// `table`'s own row when it is a partition of a RANGE / LIST parent.
+    pub fn declared_partition(&self, table: &str) -> Option<&DeclaredPartition> {
+        self.declared.iter().find(|p| p.partition == table)
     }
 
     fn load_databases(&self) -> Task<Message> {
@@ -4651,10 +5277,24 @@ impl Studio {
             return Task::done(Message::ConfigLoaded(Err(dialect::RESTRICTED_CONFIG.to_string())));
         }
         let sql = dialect::config_sql(session.flavor).to_string();
-        Task::perform(
-            async move { session.query(&sql).await.map(|g| dialect::parse_config(&g)) },
-            Message::ConfigLoaded,
-        )
+        let profiles = if session.flavor == Flavor::Rasterized {
+            let session = session.clone();
+            Task::perform(
+                async move {
+                    session.query("SHOW PROFILES").await.map(|g| dialect::parse_profiles(&g)).unwrap_or_default()
+                },
+                Message::ProfilesLoaded,
+            )
+        } else {
+            Task::none()
+        };
+        Task::batch([
+            Task::perform(
+                async move { session.query(&sql).await.map(|g| dialect::parse_config(&g)) },
+                Message::ConfigLoaded,
+            ),
+            profiles,
+        ])
     }
 
     /// One page of the selected table, and — on the first page only — the exact
@@ -4987,8 +5627,10 @@ impl Studio {
                 ModalField::Name => edit.name = value,
                 ModalField::DataType => edit.data_type = value,
                 ModalField::Compression => edit.compression = value,
+                ModalField::Comment => edit.comment = value,
                 _ => {}
             },
+            Some(Modal::Comment { body, .. }) if field == ModalField::Comment => *body = value,
             Some(Modal::RowCompression { edit, .. }) if field == ModalField::Compression => {
                 edit.setting = value
             }
@@ -5189,6 +5831,23 @@ impl Studio {
                 }
             },
 
+            Modal::CreatePartition { parent, form, .. } => match create_partition_sql(&parent, &form) {
+                Ok(sql) => self.modal_statement(
+                    Modal::CreatePartition { parent, form, error: None },
+                    sql,
+                    Refresh::Tables,
+                ),
+                Err(e) => {
+                    self.modal = Some(Modal::CreatePartition { parent, form, error: Some(e) });
+                    Task::none()
+                }
+            },
+
+            Modal::Comment { table, body, .. } => {
+                let sql = dialect::comment_sql(&table, None, &body);
+                self.modal_statement(Modal::Comment { table, body, error: None }, sql, Refresh::CurrentTable)
+            }
+
             Modal::CreateIndex { table, index, .. } => match create_index_sql(&table, &index) {
                 Ok(sql) => self.modal_statement(
                     Modal::CreateIndex { table, index, error: None },
@@ -5236,7 +5895,9 @@ impl Studio {
             | Modal::RowCompression { error, .. }
             | Modal::CreateRole { error, .. }
             | Modal::RolePassword { error, .. }
-            | Modal::CreateIndex { error, .. },
+            | Modal::CreateIndex { error, .. }
+            | Modal::CreatePartition { error, .. }
+            | Modal::Comment { error, .. },
         ) = &mut self.modal
         {
             *error = Some(message);
@@ -5414,17 +6075,27 @@ pub fn create_table_with(
 /// cannot route, a unique key missing a key column — the server explains
 /// better, and the dialog stays open to show it.
 fn partition_clause(columns: &[NewColumn], partitioning: &Partitioning) -> Result<String, String> {
+    let strategy = partitioning.strategy;
     if partitioning.key.is_empty() {
-        return Err("pick the partition key: one to three columns".to_string());
+        return Err(match strategy {
+            PartitionStrategy::Hash => "pick the partition key: one to three columns",
+            PartitionStrategy::Range => "pick the range key: one or more columns, leading first",
+            PartitionStrategy::List => "pick the list key: one column",
+        }
+        .to_string());
     }
-    if partitioning.key.len() > MAX_PARTITION_KEY {
-        return Err(format!("a partition key has at most {} columns", MAX_PARTITION_KEY));
+    if partitioning.key.len() > strategy.max_key() {
+        return Err(format!("a {} key has at most {} columns", strategy.label(), strategy.max_key()));
     }
     let mut key = Vec::new();
     for at in &partitioning.key {
         let Some(column) = columns.get(*at).filter(|c| !c.name.trim().is_empty()) else {
             return Err("a partition key column has no name".to_string());
         };
+        if strategy != PartitionStrategy::Hash {
+            key.push(dialect::quote_ident(column.name.trim()));
+            continue;
+        }
         if column.nullable && !column.primary_key {
             return Err(format!(
                 "partition key column `{}` must be NOT NULL: a NULL could never be routed",
@@ -5432,6 +6103,11 @@ fn partition_clause(columns: &[NewColumn], partitioning: &Partitioning) -> Resul
             ));
         }
         key.push(dialect::quote_ident(column.name.trim()));
+    }
+    if strategy != PartitionStrategy::Hash {
+        // Its partitions are made afterwards, each a table of its own (NEW
+        // PARTITION on the parent's pane).
+        return Ok(format!(" PARTITION BY {} ({})", strategy.label(), key.join(", ")));
     }
     let mut clause = format!(" PARTITION BY HASH ({})", key.join(", "));
     let count = partitioning.count.trim();
@@ -5502,6 +6178,19 @@ pub fn create_index_sql(table: &str, index: &NewIndex) -> Result<String, String>
                 expression.push_str(&format!("{}{}", arrow, dialect::quote_literal(key)));
             }
             Ok(format!("CREATE INDEX {}ON {} (({}))", name, on, expression))
+        }
+        IndexKind::Vector => {
+            if index.vector.trim().is_empty() {
+                return Err("this table has no vector or halfvec column to index".to_string());
+            }
+            Ok(format!(
+                "CREATE INDEX {}ON {} USING hnsw ({} {}_{})",
+                name,
+                on,
+                dialect::quote_ident(index.vector.trim()),
+                index.vector_type,
+                index.metric.opclass_suffix()
+            ))
         }
     }
 }
@@ -6192,7 +6881,7 @@ mod tests {
             NewColumn { primary_key: true, ..column("id", "BIGINT") },
             NewColumn { nullable: false, ..column("group_id", "BIGINT") },
         ];
-        let partitioning = Partitioning { enabled: true, key: vec![0, 2], count: "128".into() };
+        let partitioning = Partitioning { enabled: true, key: vec![0, 2], count: "128".into(), ..Partitioning::default() };
         let sql = create_table_with("assets", &columns, &partitioning).unwrap();
         assert!(
             sql.ends_with(") PARTITION BY HASH (\"tenant_id\", \"group_id\") PARTITIONS 128"),
@@ -6203,10 +6892,96 @@ mod tests {
         assert!(create_table_with("assets", &columns, &partitioning).unwrap().ends_with("\"group_id\")"));
     }
 
+    /// RANGE takes several key columns and LIST one; neither is a hash's
+    /// NOT NULL rule (a NULL key goes to DEFAULT) nor has a count.
+    #[test]
+    fn range_and_list_parents_are_declared_without_partitions() {
+        let columns = [column("y", "INTEGER"), column("m", "INTEGER"), column("region", "TEXT")];
+        let range = Partitioning {
+            enabled: true,
+            strategy: PartitionStrategy::Range,
+            key: vec![0, 1],
+            count: "64".into(),
+        };
+        let sql = create_table_with("sales", &columns, &range).unwrap();
+        assert!(sql.ends_with(") PARTITION BY RANGE (\"y\", \"m\")"), "{sql}");
+        let list = Partitioning { strategy: PartitionStrategy::List, key: vec![2], ..range.clone() };
+        assert!(create_table_with("sales", &columns, &list).unwrap().ends_with("PARTITION BY LIST (\"region\")"));
+        let two = Partitioning { key: vec![0, 1], ..list };
+        assert!(create_table_with("sales", &columns, &two).is_err());
+    }
+
+    #[test]
+    fn a_partition_is_written_from_its_bound() {
+        let parent = DeclaredPartition {
+            parent: "sales".into(),
+            strategy: "range".into(),
+            key_columns: "y, m".into(),
+            ..DeclaredPartition::default()
+        };
+        let mut form = NewPartition::of(&parent);
+        assert_eq!(form.keys, ["y", "m"]);
+        assert!(create_partition_sql("sales", &form).unwrap_err().contains("name"));
+        form.name = "sales_h1".into();
+        assert!(create_partition_sql("sales", &form).is_err(), "empty bounds");
+        form.from = vec!["2026".into(), "1".into()];
+        form.to = vec!["2026".into(), "maxvalue".into()];
+        assert_eq!(
+            create_partition_sql("sales", &form).unwrap(),
+            "CREATE TABLE \"sales_h1\" PARTITION OF \"sales\" FOR VALUES FROM (2026, 1) TO (2026, MAXVALUE)"
+        );
+        form.kind = BoundKind::Default;
+        assert!(create_partition_sql("sales", &form).unwrap().ends_with(" DEFAULT"));
+
+        let list = DeclaredPartition { strategy: "list".into(), key_columns: "region".into(), ..parent };
+        let mut form = NewPartition::of(&list);
+        assert_eq!(form.kind, BoundKind::List);
+        form.name = "eu".into();
+        form.values = "de, 'fr', 'it''s', 7, null".into();
+        assert!(
+            create_partition_sql("orders", &form)
+                .unwrap()
+                .ends_with("FOR VALUES IN ('de', 'fr', 'it''s', 7, NULL)"),
+            "{:?}",
+            create_partition_sql("orders", &form)
+        );
+        form.values = " , ".into();
+        assert!(create_partition_sql("orders", &form).is_err());
+    }
+
+    /// A column's comment goes last, under the name it has by then; an
+    /// emptied one is removed.
+    #[test]
+    fn a_column_comment_follows_a_rename() {
+        let info = ColumnInfo {
+            position: 1,
+            name: "n".into(),
+            data_type: "TEXT".into(),
+            nullable: true,
+            unique: false,
+            primary_key: false,
+            default: String::new(),
+            indexed: false,
+            json_table: String::new(),
+        };
+        let mut edit = ColumnEdit::of(&info, "").with_comment("old");
+        assert!(edit.statements("t").is_err(), "nothing changed");
+        edit.name = "name".into();
+        edit.comment = "the person's name".into();
+        let sql = edit.statements("t").unwrap();
+        assert!(
+            sql.ends_with("RENAME COLUMN \"n\" TO \"name\";\nCOMMENT ON COLUMN \"t\".\"name\" IS 'the person''s name'"),
+            "{sql}"
+        );
+        edit.name = "n".into();
+        edit.comment = "  ".into();
+        assert_eq!(edit.statements("t").unwrap(), "COMMENT ON COLUMN \"t\".\"n\" IS NULL");
+    }
+
     #[test]
     fn a_partition_key_the_server_would_refuse_is_caught_in_the_dialog() {
         let nullable = [column("k", "BIGINT")];
-        let on = |key: Vec<usize>, count: &str| Partitioning { enabled: true, key, count: count.into() };
+        let on = |key: Vec<usize>, count: &str| Partitioning { enabled: true, key, count: count.into(), ..Partitioning::default() };
         assert!(create_table_with("t", &nullable, &on(vec![0], "8")).unwrap_err().contains("NOT NULL"));
         let fine = [NewColumn { nullable: false, ..column("k", "BIGINT") }];
         assert!(create_table_with("t", &fine, &on(vec![], "8")).is_err());
@@ -6255,6 +7030,17 @@ mod tests {
         index.document.clear();
         index.path = "a".into();
         assert!(create_index_sql("orders", &index).is_err());
+
+        index = NewIndex { kind: IndexKind::Vector, vector: "emb".into(), ..NewIndex::new(String::new()) };
+        assert_eq!(
+            create_index_sql("docs", &index).unwrap(),
+            "CREATE INDEX ON \"docs\" USING hnsw (\"emb\" vector_l2_ops)"
+        );
+        index.vector_type = "halfvec".into();
+        index.metric = VectorMetric::Cosine;
+        assert!(create_index_sql("docs", &index).unwrap().ends_with("(\"emb\" halfvec_cosine_ops)"));
+        index.vector.clear();
+        assert!(create_index_sql("docs", &index).is_err());
     }
 
     /// The server refuses this too, but only after the dialog has closed and

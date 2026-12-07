@@ -636,6 +636,9 @@ fn modal_view<'a>(modal: &'a Modal, studio: &'a Studio) -> Element<'a, Message> 
             field("Compression (zstd, zstd(1) to zstd(22), none; empty is the default)", &edit.compression, |v| {
                 Message::ModalField(crate::app::ModalField::Compression, v)
             }),
+            field("Comment (empty removes it)", &edit.comment, |v| {
+                Message::ModalField(crate::app::ModalField::Comment, v)
+            }),
             text(match edit.statements(table) {
                 Ok(sql) => format!("Will run:\n{}", sql),
                 Err(why) => why,
@@ -695,6 +698,24 @@ fn modal_view<'a>(modal: &'a Modal, studio: &'a Studio) -> Element<'a, Message> 
 
         Modal::CreateIndex { table, index, error } => index_dialog(studio, table, index, error),
 
+        Modal::CreatePartition { parent, form, error } => partition_dialog(parent, form, error, pending),
+
+        Modal::Comment { table, body, error } => column![
+            dialog_title(format!("Comment on {}", table)),
+            field("Comment (empty removes it)", body, |v| {
+                Message::ModalField(crate::app::ModalField::Comment, v)
+            }),
+            text(format!("Will run:  {}", crate::dialect::comment_sql(table, None, body)))
+                .size(11)
+                .font(theme::MONO)
+                .color(theme::TEXT_FAINT),
+            error_line(error),
+            dialog_actions("SAVE", pending),
+        ]
+        .spacing(12)
+        .width(560)
+        .into(),
+
         Modal::CreateTable { name, columns, partitioning, error } => {
             let options = crate::types::choices(flavor);
             let mut list = column![].spacing(8);
@@ -703,7 +724,7 @@ fn modal_view<'a>(modal: &'a Modal, studio: &'a Studio) -> Element<'a, Message> 
                 match col.choice.0.params {
                     crate::types::Params::None => {}
                     crate::types::Params::Length(_) => {
-                        params = params.push(param_box("length", &col.length, move |v| {
+                        params = params.push(param_box(crate::types::length_label(col.choice), &col.length, move |v| {
                             Message::ModalColumnField(index, crate::app::ModalField::Length, v)
                         }));
                     }
@@ -857,11 +878,11 @@ fn partition_section<'a>(
     columns: &'a [crate::app::NewColumn],
     partitioning: &'a crate::app::Partitioning,
 ) -> Element<'a, Message> {
-    use crate::app::PartitionEdit;
+    use crate::app::{PartitionEdit, PartitionStrategy};
     if flavor != Flavor::Rasterized {
         return Space::new().height(0).into();
     }
-    let enable = toggle("Partition by hash", partitioning.enabled, |v| {
+    let enable = toggle("Partition", partitioning.enabled, |v| {
         Message::PartitionForm(PartitionEdit::Enabled(v))
     });
     if !partitioning.enabled {
@@ -876,8 +897,18 @@ fn partition_section<'a>(
         .into();
     }
 
+    let mut strategies = row![].spacing(6);
+    for strategy in PartitionStrategy::ALL {
+        strategies = strategies.push(chip(
+            strategy.label(),
+            (partitioning.strategy == strategy).then_some(0),
+            Some(Message::PartitionForm(PartitionEdit::Strategy(strategy))),
+        ));
+    }
     let mut key = row![].spacing(6).align_y(Center);
-    let full = partitioning.key.len() >= crate::app::MAX_PARTITION_KEY;
+    // A LIST key is one column, and picking another replaces it.
+    let full = partitioning.strategy != PartitionStrategy::List
+        && partitioning.key.len() >= partitioning.strategy.max_key();
     for (at, column) in columns.iter().enumerate() {
         if column.name.trim().is_empty() {
             continue;
@@ -887,8 +918,33 @@ fn partition_section<'a>(
         key = key.push(chip(column.name.trim(), order, press));
     }
 
+    if partitioning.strategy != PartitionStrategy::Hash {
+        return column![
+            enable,
+            strategies,
+            row![
+                text("KEY").size(10).font(theme::MONO).color(theme::TEXT_DIM).width(Length::Fixed(80.0)),
+                scrollable(key).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(4).scroller_width(4)
+                )),
+            ]
+            .spacing(6)
+            .align_y(Center),
+            text(if partitioning.strategy == PartitionStrategy::Range {
+                "Named partitions, each a range of the key: up to 32 integer, date or timestamp columns, compared as a row. Made afterwards with NEW PARTITION on the table's pane; dropping one drops its rows at once, which is what retention wants. Every PRIMARY KEY and UNIQUE must contain the key."
+            } else {
+                "Named partitions, each a list of one column's values (an integer, date, timestamp, text or UUID). Made afterwards with NEW PARTITION on the table's pane. Every PRIMARY KEY and UNIQUE must contain the key."
+            })
+            .size(10)
+            .color(theme::TEXT_FAINT),
+        ]
+        .spacing(6)
+        .into();
+    }
+
     column![
         enable,
+        strategies,
         row![
             text("KEY").size(10).font(theme::MONO).color(theme::TEXT_DIM).width(Length::Fixed(80.0)),
             scrollable(key).direction(scrollable::Direction::Horizontal(
@@ -920,6 +976,84 @@ fn partition_section<'a>(
     .into()
 }
 
+/// A new partition of a RANGE or LIST parent: its name and bound.
+fn partition_dialog<'a>(
+    parent: &'a str,
+    form: &'a crate::app::NewPartition,
+    error: &'a Option<String>,
+    pending: bool,
+) -> Element<'a, Message> {
+    use crate::app::{BoundEdit, BoundKind};
+    let edit = Message::BoundForm;
+    let mut body = column![
+        dialog_title(format!("New partition of {}", parent)),
+        field("Name", &form.name, move |v| edit(BoundEdit::Name(v))),
+        toggle("DEFAULT: every row no other partition takes", form.kind == BoundKind::Default, move |v| {
+            edit(BoundEdit::Default(v))
+        }),
+    ]
+    .spacing(12);
+    match form.kind {
+        BoundKind::Default => {}
+        BoundKind::Range => {
+            let mut grid = column![
+                row![
+                    text("KEY").size(10).font(theme::MONO).color(theme::TEXT_DIM).width(Length::Fixed(140.0)),
+                    text("FROM (inclusive)").size(10).font(theme::MONO).color(theme::TEXT_DIM).width(Fill),
+                    text("TO (exclusive)").size(10).font(theme::MONO).color(theme::TEXT_DIM).width(Fill),
+                ]
+                .spacing(8),
+            ]
+            .spacing(4);
+            for (at, key) in form.keys.iter().enumerate() {
+                grid = grid.push(
+                    row![
+                        text(key.clone()).size(12).font(theme::MONO).width(Length::Fixed(140.0)),
+                        text_input("2026-01-01  or  MINVALUE", &form.from[at])
+                            .on_input(move |v| edit(BoundEdit::From(at, v)))
+                            .padding([5, 8])
+                            .size(12)
+                            .font(theme::MONO)
+                            .style(theme::input)
+                            .width(Fill),
+                        text_input("2026-02-01  or  MAXVALUE", &form.to[at])
+                            .on_input(move |v| edit(BoundEdit::To(at, v)))
+                            .padding([5, 8])
+                            .size(12)
+                            .font(theme::MONO)
+                            .style(theme::input)
+                            .width(Fill),
+                    ]
+                    .spacing(8)
+                    .align_y(Center),
+                );
+            }
+            body = body.push(grid).push(
+                text("A number is written as it is and anything else quoted, so a date is typed as \
+                      2026-01-01. Keys compare as a row: the first column that differs decides.")
+                    .size(10)
+                    .color(theme::TEXT_FAINT),
+            );
+        }
+        BoundKind::List => {
+            body = body.push(field(
+                &format!("Values of {}, separated by commas", form.keys.join(", ")),
+                &form.values,
+                move |v| edit(BoundEdit::Values(v)),
+            ));
+        }
+    }
+    let preview = match crate::app::create_partition_sql(parent, form) {
+        Ok(sql) => format!("Will be written as:  {}", sql),
+        Err(reason) => format!("Not ready: {}", reason),
+    };
+    body.push(text(preview).size(11).font(theme::MONO).color(theme::TEXT_FAINT))
+        .push(error_line(error))
+        .push(dialog_actions("CREATE PARTITION", pending))
+        .width(640)
+        .into()
+}
+
 /// The new-index dialog.
 fn index_dialog<'a>(
     studio: &'a Studio,
@@ -927,13 +1061,18 @@ fn index_dialog<'a>(
     index: &'a crate::app::NewIndex,
     error: &'a Option<String>,
 ) -> Element<'a, Message> {
-    use crate::app::{IndexEdit, IndexKind, IndexMethod};
+    use crate::app::{IndexEdit, IndexKind, IndexMethod, VectorMetric};
     let edit = Message::IndexForm;
     let documents = studio.document_columns();
+    let vectors: Vec<String> = studio.vector_columns().into_iter().map(|(name, _)| name).collect();
 
     let mut kinds = row![].spacing(6);
     for kind in IndexKind::ALL {
-        let usable = kind == IndexKind::Columns || !documents.is_empty();
+        let usable = match kind {
+            IndexKind::Columns => true,
+            IndexKind::Document | IndexKind::Path => !documents.is_empty(),
+            IndexKind::Vector => !vectors.is_empty(),
+        };
         kinds = kinds.push(chip(
             kind.label(),
             (index.kind == kind).then_some(0),
@@ -1047,6 +1186,37 @@ fn index_dialog<'a>(
                 .spacing(4),
             );
         }
+        // Its controls follow below.
+        IndexKind::Vector => {}
+    }
+
+    if index.kind == IndexKind::Vector {
+        form = form.push(
+            column![
+                text("Vector column and distance").size(11).font(theme::MONO).color(theme::TEXT_DIM),
+                row![
+                    pick_list(vectors, Some(index.vector.clone()).filter(|v| !v.is_empty()), move |v| {
+                        edit(IndexEdit::Vector(v))
+                    })
+                    .placeholder("vector column")
+                    .padding([6, 8])
+                    .text_size(13)
+                    .width(Length::Fixed(200.0)),
+                    pick_list(VectorMetric::ALL, Some(index.metric), move |m| edit(IndexEdit::Metric(m)))
+                        .padding([6, 8])
+                        .text_size(13)
+                        .width(Length::Fixed(200.0)),
+                ]
+                .spacing(10)
+                .align_y(Center),
+                text(index.metric.help()).size(10).color(theme::TEXT_FAINT),
+                text("An HNSW graph kept in memory and rebuilt when the table opens; it serves only \
+                      its own distance's operator. hnsw.ef_search widens the walk for recall.")
+                    .size(10)
+                    .color(theme::TEXT_FAINT),
+            ]
+            .spacing(4),
+        );
     }
 
     let preview = match crate::app::create_index_sql(table, index) {
@@ -1246,7 +1416,7 @@ fn type_picker<'a>(
     match column.choice.0.params {
         crate::types::Params::None => {}
         crate::types::Params::Length(_) => {
-            controls = controls.push(param_box("length", &column.length, move |v| {
+            controls = controls.push(param_box(crate::types::length_label(column.choice), &column.length, move |v| {
                 on_param(crate::app::ModalField::Length, v)
             }));
         }

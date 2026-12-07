@@ -906,7 +906,7 @@ impl NativeSession {
             return true;
         }
         // The schema-object statements below each begin with CREATE, DROP,
-        // ALTER, CALL, MERGE, GRANT or REVOKE, so a statement that begins
+        // ALTER, CALL, MERGE, GRANT, REVOKE or COMMENT, so a statement that begins
         // with a reading or writing verb is none of them. Each parser
         // tokenized or uppercased the whole text before it looked at its
         // first word: an eighth of a native point query.
@@ -917,6 +917,9 @@ impl NativeSession {
                 || crate::core::rql::triggers::parse_trigger_statement(stmt).is_some()
                 || crate::core::rql::merge::parse_merge(stmt).is_some()
                 || crate::core::rql::privileges::parse_privilege_statement(stmt).is_some()
+                // `COMMENT ON TABLE | COLUMN …`: stored by pgwire's path
+                // (`rql::comments`); the engine has no statement of that name.
+                || crate::core::rql::comments::parse(stmt).is_some()
         };
         // A correlated scalar subquery and a derived table are both written
         // in parentheses: a statement with none has neither, and is not
@@ -929,6 +932,16 @@ impl NativeSession {
             // `current_database()`, `current_user`, `current_setting(…)`:
             // read from the session, which the native path has none of.
             || super::session_values::names_any(stmt)
+        {
+            return true;
+        }
+        // `rdb_index_check(…)`, `rdb_verify_table(…)`, `rdb_verify_database()`:
+        // pgwire's path answers them (rows, and notices for the remarks); the
+        // engine has no such function. The byte search keeps the parse off
+        // every other statement.
+        if parenthesised
+            && crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"rdb_")
+            && super::names_admin_function(stmt)
         {
             return true;
         }

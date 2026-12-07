@@ -31,7 +31,7 @@ use iced::widget::{Space, column, container, pick_list, row, rule, text, text_in
 use iced::{Center, Element, Fill, Length};
 
 use crate::app::{Message, Studio};
-use crate::model::{ConfigChoice, ConfigEntry, Flavor, choice_of};
+use crate::model::{ConfigChoice, ConfigEntry, Flavor, StartupProfile, choice_of};
 use crate::theme;
 
 use super::{framed, small_button};
@@ -141,12 +141,75 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     let body = column![
         toolbar,
         note(studio.flavor(), studio.config.iter().any(|e| e.restart_settable)),
+        profiles(&studio.startup_profiles),
         rule::horizontal(1).style(theme::hairline),
         sections,
     ]
     .spacing(8);
 
     framed("CONFIGURATION", None, body.into())
+}
+
+/// The start-up profiles: which one this server runs under, and what it set.
+/// A profile is chosen at start (`--profile NAME`), so this is read-only.
+fn profiles(list: &[StartupProfile]) -> Element<'_, Message> {
+    if list.is_empty() {
+        return Space::new().height(0).into();
+    }
+    let active: Vec<&StartupProfile> = list.iter().filter(|p| p.active).collect();
+    let others: Vec<&str> = list.iter().filter(|p| !p.active).map(|p| p.name.as_str()).collect();
+    let mut body = column![].spacing(4);
+    if active.is_empty() {
+        body = body.push(
+            text("Started without a profile: every setting is a flag, a saved value or the default.")
+                .size(11)
+                .color(theme::TEXT_DIM),
+        );
+    }
+    for profile in active {
+        body = body.push(
+            row![
+                text(format!("--profile {}", profile.name)).size(12).font(theme::MONO).color(theme::OK),
+                text(&profile.title).size(11).color(theme::TEXT_DIM),
+            ]
+            .spacing(10),
+        );
+        if !profile.summary.is_empty() {
+            body = body.push(text(&profile.summary).size(11));
+        }
+        for (flag, value, required, why) in &profile.settings {
+            body = body.push(
+                row![
+                    text(format!("{} {}", flag, value))
+                        .size(11)
+                        .font(theme::MONO)
+                        .width(Length::Fixed(300.0)),
+                    text(if *required { "required" } else { "default" })
+                        .size(10)
+                        .font(theme::MONO)
+                        .color(if *required { theme::WARN } else { theme::TEXT_FAINT })
+                        .width(Length::Fixed(70.0)),
+                    text(why).size(10).color(theme::TEXT_FAINT),
+                ]
+                .spacing(8),
+            );
+        }
+        if !profile.tradeoff.is_empty() {
+            body = body.push(text(format!("Cost: {}", profile.tradeoff)).size(10).color(theme::TEXT_FAINT));
+        }
+    }
+    if !others.is_empty() {
+        body = body.push(
+            text(format!("Other profiles, chosen with --profile at start: {}", others.join(", ")))
+                .size(10)
+                .color(theme::TEXT_FAINT),
+        );
+    }
+    container(column![text("START-UP PROFILE").size(10).font(theme::MONO).color(theme::TEXT_DIM), body].spacing(4))
+        .padding(8)
+        .width(Fill)
+        .style(theme::panel_flat)
+        .into()
 }
 
 fn note(flavor: Flavor, saves_for_restart: bool) -> Element<'static, Message> {

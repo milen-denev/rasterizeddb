@@ -157,6 +157,7 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
         super::GridColumn::new("flags", "", 170.0).unsortable(),
         super::GridColumn::new("default", "DEFAULT", 160.0),
         super::GridColumn::new("actions", "", 110.0).unsortable(),
+        super::GridColumn::new("comment", "COMMENT", 240.0),
     ];
     let widths = super::column_widths(&layout, &specs);
 
@@ -169,6 +170,7 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
     super::sort_rows(&layout, &mut infos, |info, column| match column {
         "type" => super::SortKey::text(&info.data_type),
         "default" => super::SortKey::text(&info.default),
+        "comment" => super::SortKey::text(studio.column_comments.get(&info.name).map(String::as_str).unwrap_or("")),
         _ => super::SortKey::text(&info.name),
     });
 
@@ -230,6 +232,11 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
                 )
                 .padding([2, 6])
                 .into(),
+                super::grid_cell(
+                    studio.column_comments.get(&info.name).cloned().unwrap_or_default(),
+                    false,
+                    theme::TEXT_FAINT,
+                ),
             ],
         );
         column_rows = column_rows.push(super::grid_stripe(
@@ -258,6 +265,7 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
     .spacing(6);
     if studio.flavor() == crate::model::Flavor::Rasterized {
         actions = actions.push(small_button("CHECK INDEXES", Some(Message::CheckIndexes)));
+        actions = actions.push(small_button("VERIFY", Some(Message::VerifyTable)));
         actions = actions.push(small_button(
             "COMPRESSION",
             Some(Message::OpenModal(ModalKind::RowCompression)),
@@ -305,6 +313,44 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
             .color(theme::TEXT_DIM),
         );
     }
+    if let Some(parent) = studio.declared_parent(&name) {
+        body = body.push(
+            text(format!(
+                "Partitioned by {} ({}) · {} partitions. The parent holds no rows of its own: \
+                 reads, writes and column or index changes reach its partitions.",
+                parent.strategy.to_ascii_uppercase(),
+                parent.key_columns,
+                studio.declared_partitions_of(&name).len(),
+            ))
+            .size(11)
+            .color(theme::TEXT_DIM),
+        );
+    }
+    if let Some(own) = studio.declared_partition(&name) {
+        body = body.push(
+            row![
+                text(format!("Partition of {} · {}", own.parent, own.bound))
+                    .size(11)
+                    .color(theme::TEXT_DIM),
+                small_button("OPEN PARENT", Some(Message::SelectTable(own.parent.clone()))),
+            ]
+            .spacing(8)
+            .align_y(iced::Center),
+        );
+    }
+    body = body.push(
+        row![
+            text(match &studio.table_comment {
+                Some(comment) => comment.clone(),
+                None => "No comment.".to_string(),
+            })
+            .size(11)
+            .color(if studio.table_comment.is_some() { theme::TEXT } else { theme::TEXT_FAINT }),
+            small_button("COMMENT", Some(Message::OpenModal(ModalKind::TableComment))),
+        ]
+        .spacing(8)
+        .align_y(iced::Center),
+    );
     if let Some(note) = amplification_note(&studio.table_stats) {
         body = body.push(text(note).size(11).color(theme::WARN));
     }
@@ -315,7 +361,7 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
         .push(section_label("COLUMNS"))
         .push(container(columns).height(Length::FillPortion(1)))
         .push(rule::horizontal(1).style(theme::hairline))
-        .push(sections(studio, partitioned))
+        .push(sections(studio, partitioned, &name))
         .push(container(lower(studio, &name)).height(Length::FillPortion(1)));
 
     container(framed(name.to_uppercase(), None, body.into()))
@@ -403,10 +449,16 @@ fn stat<'a>(studio: &'a Studio, metric: &str) -> &'a str {
 
 /// The switch between the lower half's lenses. PARTITIONS is there only for
 /// a partitioned table, which is the only kind that has any.
-fn sections(studio: &Studio, partitioned: bool) -> Element<'_, Message> {
+fn sections<'a>(studio: &'a Studio, partitioned: bool, name: &str) -> Element<'a, Message> {
     let mut choices = vec![(DetailSection::Indexes, format!("INDEXES · {}", studio.indexes.len()))];
     if partitioned {
         choices.push((DetailSection::Partitions, format!("PARTITIONS · {}", studio.partitions.len())));
+    }
+    if studio.declared_parent(name).is_some() {
+        choices.push((
+            DetailSection::Declared,
+            format!("PARTITIONS · {}", studio.declared_partitions_of(name).len()),
+        ));
     }
     choices.push((DetailSection::Statistics, "STATISTICS".to_string()));
 
@@ -437,6 +489,7 @@ fn lower<'a>(studio: &'a Studio, name: &str) -> Element<'a, Message> {
     match studio.detail_section {
         DetailSection::Indexes => indexes(studio, name),
         DetailSection::Partitions => partitions(studio, name),
+        DetailSection::Declared => declared(studio, name),
         DetailSection::Statistics => {
             super::metric_grid(studio, format!("stats:{}", name), &studio.table_stats)
         }
@@ -591,6 +644,74 @@ fn drop_button(label: &'static str, on_press: Message) -> Element<'static, Messa
 
 /// The partitions of a partitioned table: which slice of the hash space each
 /// holds, whether it has files yet, and how big it is.
+/// A RANGE or LIST parent's partitions: each one's bound, a way to open it,
+/// detach it (it stays, as a table of its own) or drop it, and to add one.
+fn declared<'a>(studio: &'a Studio, parent: &str) -> Element<'a, Message> {
+    let children = studio.declared_partitions_of(parent);
+    let mut list = column![
+        row![
+            small_button("NEW PARTITION", Some(Message::OpenModal(ModalKind::CreatePartition))),
+            text("A row goes to the partition whose bound holds its key; a key no bound holds goes to DEFAULT, or is refused (23514).")
+                .size(10)
+                .color(theme::TEXT_FAINT),
+        ]
+        .spacing(10)
+        .align_y(iced::Center),
+    ]
+    .spacing(4);
+    if children.is_empty() {
+        list = list.push(super::faint(
+            "No partitions yet: until one is made, every INSERT into the parent is refused.".to_string(),
+        ));
+    }
+    for child in children {
+        let p = crate::dialect::quote_ident(parent);
+        let c = crate::dialect::quote_ident(&child.partition);
+        let line = row![
+            iced::widget::button(text(child.partition.clone()).size(12).font(theme::MONO))
+                .padding([2, 6])
+                .style(iced::widget::button::text)
+                .on_press(Message::SelectTable(child.partition.clone()))
+                .width(Length::FillPortion(2)),
+            text(child.bound.clone())
+                .size(11)
+                .font(theme::MONO)
+                .color(theme::TEXT_DIM)
+                .width(Length::FillPortion(4)),
+            small_button(
+                "DETACH",
+                Some(confirm(
+                    "Detach partition",
+                    format!(
+                        "`{}` stops being a partition of `{}`: it keeps its rows as a table of its \
+                         own, and the parent no longer reads them or routes rows to it.",
+                        child.partition, parent
+                    ),
+                    format!("ALTER TABLE {} DETACH PARTITION {}", p, c),
+                    Refresh::Tables,
+                )),
+            ),
+            iced::widget::button(text("DROP").size(10).font(theme::MONO))
+                .padding([2, 6])
+                .style(theme::destructive)
+                .on_press(confirm(
+                    "Drop partition",
+                    format!(
+                        "This permanently removes `{}` and every row in it — the parent's rows \
+                         for {}.",
+                        child.partition, child.bound
+                    ),
+                    format!("DROP TABLE {}", c),
+                    Refresh::Tables,
+                )),
+        ]
+        .spacing(6)
+        .align_y(iced::Center);
+        list = list.push(container(line).padding([2, 6]).width(Fill).style(theme::tile));
+    }
+    iced::widget::scrollable(list).height(Fill).style(theme::scroller).into()
+}
+
 fn partitions<'a>(studio: &'a Studio, table: &str) -> Element<'a, Message> {
     let layout = super::GridLayout::new(studio, format!("partitions:{}", table));
     let specs = vec![
@@ -862,6 +983,41 @@ mod tests {
         let _ = studio.update(Message::PartitionForm(crate::app::PartitionEdit::Enabled(true)));
         let _ = studio.update(Message::PartitionForm(crate::app::PartitionEdit::Key(0)));
         let _ = crate::views::view(&studio);
+        for strategy in crate::app::PartitionStrategy::ALL {
+            let _ = studio.update(Message::PartitionForm(crate::app::PartitionEdit::Strategy(strategy)));
+            let _ = crate::views::view(&studio);
+        }
+
+        // A RANGE parent: its PARTITIONS lens, the new-partition dialog in
+        // both of its forms, and a partition's own pane.
+        let row = |partition: &str, bound: &str| DeclaredPartition {
+            parent: "users".into(),
+            partition: partition.into(),
+            strategy: "range".into(),
+            key_columns: "id, name".into(),
+            bound: bound.into(),
+        };
+        studio.declared = vec![
+            row("", ""),
+            row("users_a", "FOR VALUES FROM (1, MINVALUE) TO (100, MINVALUE)"),
+            row("users_rest", "DEFAULT"),
+        ];
+        studio.modal = None;
+        studio.detail_section = DetailSection::Declared;
+        let _ = view(&studio);
+        let _ = studio.update(Message::OpenModal(ModalKind::CreatePartition));
+        let _ = studio.update(Message::BoundForm(crate::app::BoundEdit::From(1, "MINVALUE".into())));
+        let _ = crate::views::view(&studio);
+        let _ = studio.update(Message::BoundForm(crate::app::BoundEdit::Default(true)));
+        let _ = crate::views::view(&studio);
+        let _ = studio.update(Message::OpenModal(ModalKind::TableComment));
+        let _ = crate::views::view(&studio);
+        studio.column_comments.insert("name".into(), "shown as is".into());
+        let _ = studio.update(Message::EditColumn("name".into()));
+        let _ = crate::views::view(&studio);
+        studio.modal = None;
+        studio.selected_table = Some("users_a".into());
+        let _ = view(&studio);
     }
 
     /// A drop the server answered with success but did not do is reported as
