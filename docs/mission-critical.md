@@ -43,7 +43,7 @@ lenient by default because the default suits development and single nodes.
 |---|---|---|
 | `--synchronous-commit on` (default) | an acknowledged commit survives power loss | one log fsync per commit |
 | `--replication-mode quorum:N` (N a majority of the other nodes) | a commit is applied on N peers before it returns | a round trip per commit |
-| `--replication-strict` | a commit its peers miss **fails** (`08007`) instead of succeeding with a warning; paused peers still count; a node that cannot see N peers refuses writes (`25006`), so a partition cannot fork history | write availability: the minority side of a partition stops writing |
+| `--replication-strict` | a commit its peers miss **fails** (`08007`) instead of succeeding with a warning; paused peers still count; a node that cannot see N peers refuses writes (`25006`), so the minority side of a clean partition cannot fork history (concurrent writes on connected nodes still can: docs/replication-guarantees.md) | write availability: the minority side of a partition stops writing |
 | `--replication-ack-timeout-ms 0` with strict | waits without bound, as PostgreSQL's synchronous replication does; the client never sees success before the peers have it | a lost peer blocks writes until it returns or the mode is changed |
 | `--statement-timeout-ms 30000` | a runaway query fails (`57014`) instead of holding locks and memory | long reports must `SET statement_timeout` |
 | `--idle-in-transaction-session-timeout 60000` | an abandoned transaction does not hold locks for ever | clients that idle in a transaction are disconnected |
@@ -119,13 +119,17 @@ Stated plainly so nobody discovers it in production:
    filesystem (ZFS, btrfs) still adds read-time detection.
 2. **Multi-primary replication is not consensus.** Strict mode stops a
    minority from writing, but a commit that returned `08007` on one side is
-   not undone. A single serialisable history across nodes is the sharded
-   deployment with `sharding_raft`, which is not in the default build yet.
-3. **Rolling upgrades are untested.** The replication protocol has been at
-   version 1 since it shipped, so nodes on different releases do connect,
-   but replication carries statements, and a newer node can send SQL an
-   older one does not parse (that stops the stream, visibly, rather than
-   diverging). Until mixed-version runs are tested, upgrade a cluster by
+   not undone, and two nodes that write the same rows while both are
+   connected still commit both (docs/replication-guarantees.md). A
+   history in which such a pair cannot both commit is certified mode
+   (`--raft-mode certified`, docs/certified-replication.md), in the default
+   build.
+3. **Rolling upgrades are tested one release apart.** The nightly
+   correctness run (`tools/compat/mixed_version.py`) replicates between the
+   latest release and the current build, both ways, and fails on any
+   difference. Replication carries statements, so a newer node can still
+   send SQL an older one does not parse; that stops the stream visibly
+   rather than diverging. Across more than one release, upgrade a cluster by
    stopping writes, upgrading every node, and starting them together.
 4. **Statements replicate, not row images.** A non-deterministic function in
    a write (`now()`, `random()`) is warned about, not refused; keep them out of

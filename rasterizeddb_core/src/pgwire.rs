@@ -133,6 +133,7 @@ mod wire_out;
 
 pub(crate) use native_session::{NativeSession, NativeTemplate, NativeTextStep, begins_with_data_verb as native_begins_with_data_verb};
 pub(crate) use native_session::is_transaction_control as native_session_is_transaction_control;
+pub use native_session::{set_native_role_fast_path, NATIVE_ROLE_FAST_PATH_TAKEN};
 #[cfg(test)]
 pub(crate) use native_session::{
     SIMPLE_QUERY_PREFIX as NATIVE_SIMPLE_QUERY_PREFIX, SimpleOptions as NativeSimpleOptions,
@@ -141,7 +142,8 @@ pub(crate) use native_session::{
 pub(crate) use native_session::{
     split_cancelable as native_split_cancelable,
     DATABASE_PREFIX as NATIVE_DATABASE_PREFIX, MARK as NATIVE_MARK, ROLE_PREFIX as NATIVE_ROLE_PREFIX,
-    NOTICES_PREFIX as NATIVE_NOTICES_PREFIX, answer_marked as native_answer_marked,
+    NOTICES_PREFIX as NATIVE_NOTICES_PREFIX, NOTICES_ANSWER as NATIVE_NOTICES_ANSWER,
+    answer_marked as native_answer_marked,
     simple_complete as native_simple_complete, simple_error as native_simple_error,
     engine_notices_answer as native_engine_notices_answer, with_notices as native_with_notices,
 };
@@ -1739,9 +1741,15 @@ tokio::task_local! {
 }
 
 /// Runs `fut` with `sql` as the statement [`send_row_description`] reads
-/// column origins from, when it is a SELECT.
+/// column origins from, when it is a SELECT or a write with `RETURNING`.
 async fn describing<F: std::future::Future>(database: &Arc<Database>, sql: &str, fut: F) -> F::Output {
-    if sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+    let word = sql.trim_start().get(..6);
+    let write = word.is_some_and(|w| {
+        w.eq_ignore_ascii_case("INSERT") || w.eq_ignore_ascii_case("UPDATE") || w.eq_ignore_ascii_case("DELETE")
+    });
+    if word.is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
+        || (write && crate::core::rql::join::find_keyword(sql, "RETURNING", 0).is_some())
+    {
         DESCRIBED.scope((database.clone(), StdArc::from(sql)), fut).await
     } else {
         fut.await
@@ -2576,6 +2584,22 @@ async fn with_role_settings<'a>(
         }
     }
     std::borrow::Cow::Owned(merged)
+}
+
+/// A role's `ALTER ROLE … SET` values as a session's startup settings
+/// (`statement_timeout`, `lock_timeout`, `rdb.shape_change`,
+/// `statement_memory`), read as a StartupMessage carrying them is read: for
+/// a native connection, which has no StartupMessage to merge them into.
+pub(crate) type StartupSettings = (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>);
+
+pub(crate) fn role_startup_settings(settings: &[(String, String)]) -> StartupSettings {
+    let parameters: HashMap<String, String> = settings.iter().cloned().collect();
+    (
+        startup_statement_timeout(&parameters),
+        startup_lock_timeout(&parameters),
+        startup_shape_change(&parameters),
+        startup_statement_memory(&parameters),
+    )
 }
 
 /// A time setting (`name`, milliseconds) from the StartupMessage: the
@@ -3475,7 +3499,7 @@ struct SessionState {
 /// pgjdbc and npgsql heal from 0A000 by preparing again and fail on a
 /// `RowDescription` they did not ask for. `auto` answers each by what it does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ShapeChangeMode {
+pub(crate) enum ShapeChangeMode {
     /// Behaviour-based (slice B8b): a statement's first stale use answers as
     /// `error` (0A000 with `R=RevalidateCachedQuery`); executed again without
     /// a new Parse (a driver that does not re-prepare, sqlx), it answers as
@@ -6454,6 +6478,8 @@ pub(crate) async fn describe_query(
     // derived table (`execute_single_statement`) is described in that form.
     let typed_literals = crate::core::sql_scan::typed_literals_as_casts(stmt);
     let stmt = typed_literals.as_deref().unwrap_or(stmt);
+    let date_add = crate::core::sql_scan::date_add_as_arithmetic(stmt);
+    let stmt = date_add.as_deref().unwrap_or(stmt);
     let quantified = crate::core::sql_scan::quantified_subqueries(stmt).ok().flatten();
     let stmt = quantified.as_deref().unwrap_or(stmt);
     let unwrapped = crate::core::rql::nested_join::unwrap_leading_group(stmt);
@@ -7678,7 +7704,19 @@ where
     // `SIMILAR TO` matcher refuses is PostgreSQL's `2201B` instead.
     // Likewise a LIKE pattern ending in its escape (`22025`) and an ESCAPE
     // clause that is not one character (`22019`).
-    let sqlstate = if sqlstate != "42601" {
+    let sqlstate = refine_syntax_sqlstate(sqlstate, message);
+    // An undefined column in PostgreSQL's words (`error_position::pg_wording`).
+    let worded = if sqlstate == "42703" { error_position::pg_wording(&state.error_text, message) } else { None };
+    let message = worded.as_deref().unwrap_or(message);
+    let position = state.error_base.and_then(|base| error_position::find(&state.error_text, message).map(|p| p + base));
+    send_error_response_at(stream, sqlstate, message, position).await
+}
+
+/// The code a failure the planning paths report as a syntax error (42601)
+/// has by its words: an input error, a regular expression, a refused shape,
+/// a name that is no column, function or type. Any other code is kept.
+pub(crate) fn refine_syntax_sqlstate<'a>(sqlstate: &'a str, message: &str) -> &'a str {
+    if sqlstate != "42601" {
         sqlstate
     } else if crate::core::rql::expr::is_input_error(message) {
         // A constant that is not a value of the type it meets (`n = 'q'`):
@@ -7747,12 +7785,34 @@ where
         "42703"
     } else {
         sqlstate
-    };
-    // An undefined column in PostgreSQL's words (`error_position::pg_wording`).
-    let worded = if sqlstate == "42703" { error_position::pg_wording(&state.error_text, message) } else { None };
-    let message = worded.as_deref().unwrap_or(message);
-    let position = state.error_base.and_then(|base| error_position::find(&state.error_text, message).map(|p| p + base));
-    send_error_response_at(stream, sqlstate, message, position).await
+    }
+}
+
+/// The code pgwire reports for an engine error with `message`, from its
+/// words alone: [`sqlstate_for`], an enum label (22P02) or a domain check
+/// (23514) as `fail_statement` words them, and [`refine_syntax_sqlstate`].
+/// For the native protocol, whose error has no field for a code.
+pub(crate) fn sqlstate_of_message(message: &str) -> &'static str {
+    if crate::core::rql::user_types::violation(message).is_some() {
+        return "22P02";
+    }
+    if crate::core::rql::domains::violation(message).is_some() {
+        return "23514";
+    }
+    if message.starts_with("Unrecognized query") {
+        // The native path's word for text no statement reader takes:
+        // PostgreSQL's syntax_error.
+        return "42601";
+    }
+    match sqlstate_for(message) {
+        // The planner's own words (an unknown column, a function, a type),
+        // which pgwire gets as 42601 from the planning path and refines.
+        "XX000" => match refine_syntax_sqlstate("42601", message) {
+            "42601" => "XX000",
+            refined => refined,
+        },
+        code => refine_syntax_sqlstate(code, message),
+    }
 }
 
 /// Whether a select item the reader could not resolve (`Column
@@ -10277,6 +10337,9 @@ pub(crate) fn rewrite_statement_text<'a>(
     // sees the prefix form (`sql_scan::typed_literals_as_casts`).
     let typed_literals = crate::core::sql_scan::typed_literals_as_casts(&stmt);
     take(&mut stmt, typed_literals);
+    // `date_add(t, i)` as `(t)::timestamptz + (i)` (`sql_scan::date_add_as_arithmetic`).
+    let date_add = crate::core::sql_scan::date_add_as_arithmetic(&stmt);
+    take(&mut stmt, date_add);
     // `x = ANY (SELECT …)` as `x IN (SELECT …)`, `x <> ALL (…)` as `NOT IN`,
     // before the scalar substitution reads the subquery as a value
     // (`sql_scan::quantified_subqueries`).
@@ -19487,7 +19550,18 @@ where
     let origins = DESCRIBED
         .try_with(|(database, sql)| {
             let flat = crate::core::sql_scan::flatten_whitespace(sql);
-            crate::core::rql::catalog_model::column_origins(database, &flat)
+            if flat.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+                return crate::core::rql::catalog_model::column_origins(database, &flat);
+            }
+            // A write's `RETURNING`: each echoed column's type and modifier.
+            let purpose = recognize_query_purpose(&flat)?;
+            let table = match &purpose {
+                QueryPurpose::UpdateRow(sql) => sql.split_whitespace().nth(1)?.trim_matches('"').to_string(),
+                QueryPurpose::DeleteRow(sql) => sql.split_whitespace().nth(2)?.trim_matches('"').to_string(),
+                QueryPurpose::InsertRow(ir) => ir.table_name.clone(),
+                _ => return None,
+            };
+            crate::core::rql::catalog_model::returning_origins(database, &table, &flat)
         })
         .ok()
         .flatten()

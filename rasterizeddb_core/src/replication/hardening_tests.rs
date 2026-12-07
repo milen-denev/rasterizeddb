@@ -1638,3 +1638,104 @@ async fn a_long_link_is_not_limited_to_one_batch_per_round_trip() {
         Some(48)
     );
 }
+
+// -- concurrent writes to one table on both nodes ------------------------------
+//
+// Statement shipping orders each origin's stream, not the two streams against
+// each other. These pin what two nodes writing the same table while apart end
+// up holding, under each conflict policy, so docs/replication-guarantees.md
+// states what the code does rather than what one would hope.
+
+/// Cuts both directions of the link, as a network partition would: each
+/// node keeps committing locally and sends nothing.
+async fn partition(one: &Arc<Database>, two: &Arc<Database>, apart: bool) {
+    one.replication.peer("two").unwrap().set_paused(apart);
+    two.replication.peer("one").unwrap().set_paused(apart);
+    if apart {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn values(database: &Arc<Database>, table: &str) -> Vec<Vec<String>> {
+    rows(database, &format!("SELECT id, v FROM {table} WHERE 1 = 1")).await.unwrap()
+}
+
+/// Under the default policy (`abort`), two nodes that update one row while
+/// apart each apply the other's UPDATE after their own: both statements
+/// succeed, so nothing stalls, and each node ends with the *other* node's
+/// value. `REPLICATION CHECK` is what finds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_row_updated_on_both_nodes_apart_diverges_and_the_check_finds_it() {
+    let (one, two) = pair().await;
+    run_ok(&one, "CREATE TABLE repl_same_row (id INTEGER PRIMARY KEY, v VARCHAR)").await;
+    run_ok(&one, "INSERT INTO repl_same_row (id, v) VALUES (1, 'start')").await;
+    settled(&one, &two).await;
+
+    partition(&one, &two, true).await;
+    run_ok(&one, "UPDATE repl_same_row SET v = 'one' WHERE id = 1").await;
+    run_ok(&two, "UPDATE repl_same_row SET v = 'two' WHERE id = 1").await;
+    partition(&one, &two, false).await;
+    settled(&one, &two).await;
+
+    assert_eq!(values(&one, "repl_same_row").await, vec![vec!["1".to_string(), "two".to_string()]]);
+    assert_eq!(values(&two, "repl_same_row").await, vec![vec!["1".to_string(), "one".to_string()]]);
+    let peer = one.replication.peer("two").unwrap();
+    let (verdict, lines) = super::check::check(&one, &peer, &[]).await.unwrap();
+    assert!(verdict.in_step, "{lines:?}");
+    assert!(
+        verdict.different.iter().any(|d| d.starts_with("repl_same_row:")),
+        "the check should report the row both nodes changed: {lines:?}"
+    );
+}
+
+/// Under `last-writer-wins` the same race converges: the earlier record is
+/// dropped where a later local write to its table already stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_row_updated_on_both_nodes_apart_converges_under_last_writer_wins() {
+    let (one, two) = pair_tuned(|c| c.conflict = super::config::ConflictPolicy::LastWriterWins).await;
+    run_ok(&one, "CREATE TABLE repl_lww_row (id INTEGER PRIMARY KEY, v VARCHAR)").await;
+    run_ok(&one, "INSERT INTO repl_lww_row (id, v) VALUES (1, 'start')").await;
+    settled(&one, &two).await;
+
+    partition(&one, &two, true).await;
+    run_ok(&one, "UPDATE repl_lww_row SET v = 'one' WHERE id = 1").await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    run_ok(&two, "UPDATE repl_lww_row SET v = 'two' WHERE id = 1").await;
+    partition(&one, &two, false).await;
+    settled(&one, &two).await;
+
+    let want = vec![vec!["1".to_string(), "two".to_string()]];
+    assert_eq!(values(&one, "repl_lww_row").await, want);
+    assert_eq!(values(&two, "repl_lww_row").await, want);
+}
+
+/// `last-writer-wins` compares when each *table* was last written, not each
+/// row (the storage keeps no per-row commit stamp). So a write to another row
+/// of the same table, made earlier on the other node while the two were
+/// apart, is dropped as superseded: node two never gets node one's change to
+/// row 1, and the nodes disagree until an operator acts on the check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn last_writer_wins_drops_an_earlier_write_to_another_row_of_the_table() {
+    let (one, two) = pair_tuned(|c| c.conflict = super::config::ConflictPolicy::LastWriterWins).await;
+    run_ok(&one, "CREATE TABLE repl_lww_table (id INTEGER PRIMARY KEY, v VARCHAR)").await;
+    run_ok(&one, "INSERT INTO repl_lww_table (id, v) VALUES (1, 'start'), (2, 'start')").await;
+    settled(&one, &two).await;
+
+    partition(&one, &two, true).await;
+    run_ok(&one, "UPDATE repl_lww_table SET v = 'one' WHERE id = 1").await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    run_ok(&two, "UPDATE repl_lww_table SET v = 'two' WHERE id = 2").await;
+    partition(&one, &two, false).await;
+    settled(&one, &two).await;
+
+    let row = |id: &str, v: &str| vec![id.to_string(), v.to_string()];
+    assert_eq!(values(&one, "repl_lww_table").await, vec![row("1", "one"), row("2", "two")]);
+    assert_eq!(
+        values(&two, "repl_lww_table").await,
+        vec![row("1", "start"), row("2", "two")],
+        "node two applied node one's earlier write after all: per-row resolution has arrived, update the docs"
+    );
+    let peer = one.replication.peer("two").unwrap();
+    let (verdict, lines) = super::check::check(&one, &peer, &[]).await.unwrap();
+    assert!(verdict.different.iter().any(|d| d.starts_with("repl_lww_table:")), "{lines:?}");
+}

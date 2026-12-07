@@ -642,6 +642,12 @@ pub struct BackupService {
     /// The catalogue, and the lock that makes read-modify-write of it atomic
     /// within this process.
     manifest: tokio::sync::Mutex<Manifest>,
+    /// One catalogue upload at a time, held from its encode to the end of
+    /// its PUT ([`Self::publish_manifest`]): two uploads that encoded in one
+    /// order could land in the other, the older catalogue last, and what the
+    /// newer one added (a bundle, a snapshot) was gone from the bucket. The
+    /// store answered the overlap with a 409 too.
+    publish_lock: tokio::sync::Mutex<()>,
     /// One snapshot at a time. A second concurrent one would double the I/O to
     /// describe the same database.
     snapshot_lock: tokio::sync::Mutex<()>,
@@ -791,6 +797,7 @@ impl BackupService {
             location: location.to_string(),
             instance_id,
             manifest: tokio::sync::Mutex::new(manifest),
+            publish_lock: tokio::sync::Mutex::new(()),
             snapshot_lock: tokio::sync::Mutex::new(()),
             archive_lock: tokio::sync::Mutex::new(()),
             sidecars: Default::default(),
@@ -3267,6 +3274,11 @@ impl BackupService {
         // The last line of defence: publishing the placeholder would replace
         // every snapshot and bundle the real catalogue lists.
         self.require_catalogue()?;
+        // Encoded and sent under one lock, so the catalogues reach the bucket
+        // in the order they were encoded and the last one there is the newest.
+        // The catalogue's own lock is not held over the PUT: a writer that
+        // changes it meanwhile publishes after this one.
+        let _publishing = self.publish_lock.lock().await;
         let (key, body) = {
             let mut manifest = self.manifest.lock().await;
             manifest.updated_at = timeutil::now_unix();
@@ -4996,6 +5008,7 @@ mod tests {
             location: location.clone(),
             instance_id: "rdb-test".to_string(),
             manifest: tokio::sync::Mutex::new(Manifest::new("rdb-test".to_string())),
+            publish_lock: tokio::sync::Mutex::new(()),
             snapshot_lock: tokio::sync::Mutex::new(()),
             archive_lock: tokio::sync::Mutex::new(()),
             sidecars: Default::default(),
@@ -5070,6 +5083,7 @@ mod tests {
             location: location.to_string(),
             instance_id: "rdb-test".to_string(),
             manifest: tokio::sync::Mutex::new(Manifest::new("rdb-test".to_string())),
+            publish_lock: tokio::sync::Mutex::new(()),
             snapshot_lock: tokio::sync::Mutex::new(()),
             archive_lock: tokio::sync::Mutex::new(()),
             sidecars: Default::default(),

@@ -2125,6 +2125,128 @@ fn bound_at(toks: &[Tok], at: usize) -> Option<(String, usize)> {
     }
 }
 
+/// One bound of a `BETWEEN`, which may be arithmetic: `0.06 - 0.01`,
+/// `(a + 1) * 2`. TPC-H's Q6 writes `l_discount BETWEEN 0.06 - 0.01 AND
+/// 0.06 + 0.01`, and only the first token of each bound was read, so the
+/// `-` was taken for where `AND` should be. A bound of one token is read as
+/// [`bound_at`] reads it.
+///
+/// A bound of numbers alone is folded to one exact number (`0.05`), so it
+/// compares as a written literal does: against a NUMERIC column the
+/// unfolded text was evaluated as a float and refused ("operand size does
+/// not match"). Other arithmetic is passed on as written.
+fn between_bound_at(toks: &[Tok], at: usize) -> Option<(String, usize)> {
+    // A number as an integer and a count of decimal places.
+    fn number(text: &str) -> Option<(i128, u32)> {
+        let (negative, digits) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text.strip_prefix('+').unwrap_or(text)),
+        };
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+        if whole.is_empty() && fraction.is_empty()
+            || !whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit())
+            || whole.len() + fraction.len() > 30
+        {
+            return None;
+        }
+        let value: i128 = format!("{whole}{fraction}").parse().ok()?;
+        Some((if negative { -value } else { value }, fraction.len() as u32))
+    }
+    fn scaled(v: (i128, u32), scale: u32) -> Option<i128> {
+        v.0.checked_mul(10i128.checked_pow(scale - v.1)?)
+    }
+    fn apply(op: &str, a: (i128, u32), b: (i128, u32)) -> Option<(i128, u32)> {
+        match op {
+            "*" if a.1 + b.1 <= 30 => Some((a.0.checked_mul(b.0)?, a.1 + b.1)),
+            "+" | "-" => {
+                let scale = a.1.max(b.1);
+                let (x, y) = (scaled(a, scale)?, scaled(b, scale)?);
+                Some((if op == "+" { x.checked_add(y)? } else { x.checked_sub(y)? }, scale))
+            }
+            _ => None,
+        }
+    }
+    fn render(v: (i128, u32)) -> String {
+        let digits = v.0.unsigned_abs().to_string();
+        let sign = if v.0 < 0 { "-" } else { "" };
+        if v.1 == 0 {
+            return format!("{sign}{digits}");
+        }
+        let width = v.1 as usize + 1;
+        let padded = format!("{digits:0>width$}");
+        let (whole, fraction) = padded.split_at(padded.len() - v.1 as usize);
+        format!("{sign}{whole}.{fraction}")
+    }
+    // Folds `n (op n)*`, products first; `None` when anything is not a number.
+    fn fold(operands: &[Option<(i128, u32)>], ops: &[String]) -> Option<(i128, u32)> {
+        let mut sums: Vec<(i128, u32)> = vec![operands[0]?];
+        let mut signs: Vec<&str> = Vec::new();
+        for (op, value) in ops.iter().zip(&operands[1..]) {
+            let value = (*value)?;
+            if op == "*" {
+                let last = sums.pop()?;
+                sums.push(apply("*", last, value)?);
+            } else if op == "+" || op == "-" {
+                signs.push(op);
+                sums.push(value);
+            } else {
+                return None;
+            }
+        }
+        let mut total = sums[0];
+        for (op, value) in signs.iter().zip(&sums[1..]) {
+            total = apply(op, total, *value)?;
+        }
+        Some(total)
+    }
+    fn chain(toks: &[Tok], at: usize, stop: usize) -> Option<(String, Option<(i128, u32)>, usize)> {
+        let operand = |at: usize| -> Option<(String, Option<(i128, u32)>, usize)> {
+            if matches!(toks.get(at), Some(Tok::LPar)) {
+                let mut depth = 0usize;
+                let mut k = at;
+                while let Some(t) = toks.get(k) {
+                    match t {
+                        Tok::LPar => depth += 1,
+                        Tok::RPar => depth -= 1,
+                        _ => {}
+                    }
+                    k += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                if depth != 0 {
+                    return None;
+                }
+                let text = toks[at..k].iter().map(render_value).collect::<Vec<_>>().join(" ");
+                // A group that is a whole chain of numbers folds too.
+                let folded = chain(toks, at + 1, k - 1).filter(|(_, _, end)| *end == k - 1).and_then(|(_, v, _)| v);
+                return Some((text, folded, k));
+            }
+            let (text, after) = bound_at(toks, at)?;
+            let value = number(&text);
+            Some((text, value, after))
+        };
+        let (first, value, mut next) = operand(at)?;
+        let (mut text, mut operands, mut ops) = (first, vec![value], Vec::new());
+        while next < stop {
+            let Some(Tok::Sym(op)) = toks.get(next) else { break };
+            if !matches!(op.as_str(), "+" | "-" | "*" | "/" | "%") {
+                break;
+            }
+            let Some((rhs, value, after)) = operand(next + 1) else { break };
+            text = format!("{text} {op} {rhs}");
+            operands.push(value);
+            ops.push(op.clone());
+            next = after;
+        }
+        let folded = fold(&operands, &ops);
+        Some((text, folded, next))
+    }
+    let (text, folded, next) = chain(toks, at, toks.len())?;
+    Some((folded.map(render).unwrap_or(text), next))
+}
+
 /// Whether a word that is not a column leaves a comparison NULL whenever one
 /// of its operands is: a number, a boolean, or a comparison keyword. Anything
 /// else — a function name, `IS`, `ESCAPE` — may turn a NULL into a value.
@@ -7786,7 +7908,7 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                     .unwrap_or(false)
                 {
                     let (lo, after_lo) =
-                        bound_at(&toks, kw_at + 1).ok_or("BETWEEN is missing its lower bound")?;
+                        between_bound_at(&toks, kw_at + 1).ok_or("BETWEEN is missing its lower bound")?;
                     if !toks
                         .get(after_lo)
                         .map(|t| t.is_keyword("and"))
@@ -7795,7 +7917,7 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                         return Err("BETWEEN bounds must be separated by AND".to_string());
                     }
                     let (hi, after_hi) =
-                        bound_at(&toks, after_lo + 1).ok_or("BETWEEN is missing its upper bound")?;
+                        between_bound_at(&toks, after_lo + 1).ok_or("BETWEEN is missing its upper bound")?;
 
                     // `NOT BETWEEN` is the complement: outside the range on
                     // either side, which is a disjunction rather than a
@@ -8372,11 +8494,11 @@ fn path_sugar(
     }
 
     if keyword.is_keyword("between") {
-        let (lo, after_lo) = bound_at(toks, kw_at + 1).ok_or("BETWEEN is missing its lower bound")?;
+        let (lo, after_lo) = between_bound_at(toks, kw_at + 1).ok_or("BETWEEN is missing its lower bound")?;
         if !toks.get(after_lo).is_some_and(|t| t.is_keyword("and")) {
             return Err("BETWEEN bounds must be separated by AND".to_string());
         }
-        let (hi, after) = bound_at(toks, after_lo + 1).ok_or("BETWEEN is missing its upper bound")?;
+        let (hi, after) = between_bound_at(toks, after_lo + 1).ok_or("BETWEEN is missing its upper bound")?;
         let fragment = if negated {
             format!("({0} < {1} OR {0} > {2})", operand, lo, hi)
         } else {

@@ -1950,3 +1950,123 @@ async fn an_aggregate_cast_over_a_join_keeps_the_column_scale() {
     let grouped: Vec<Vec<f64>> = grouped.iter().map(|r| r.iter().map(num).collect()).collect();
     assert_eq!(grouped, vec![vec![1.0, 5.0, 10.0], vec![2.0, 0.25, 1.5]]);
 }
+
+/// A derived table after a comma with no space, `FROM t,(SELECT …) d`, is a
+/// cross join as it is with one. go-tpc's TPC-C consistency check 3.3.2.4
+/// writes it that way, and was refused as a syntax error at
+/// `JOIN__cte_d_…`: the comma's rewrite to `CROSS JOIN` left no space
+/// before the derived table's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_derived_table_right_after_a_comma_joins() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE cd_o (o_id INT PRIMARY KEY, o_d INT NOT NULL, o_cnt INT NOT NULL)").await;
+    ok(&db, &mut s, "CREATE TABLE cd_ol (id INT PRIMARY KEY, ol_d INT NOT NULL)").await;
+    ok(&db, &mut s, "INSERT INTO cd_o VALUES (1, 1, 2), (2, 2, 1), (3, 2, 2)").await;
+    ok(&db, &mut s, "INSERT INTO cd_ol VALUES (1, 1), (2, 1), (3, 2), (4, 2), (5, 2)").await;
+    let spaced = one(
+        &db,
+        &mut s,
+        "SELECT o_d, SUM(o_cnt) sm, MAX(cn) cn FROM cd_o, (SELECT ol_d, COUNT(*) cn FROM cd_ol GROUP BY ol_d) ol \
+         WHERE ol_d = o_d GROUP BY o_d ORDER BY o_d",
+    )
+    .await;
+    assert_eq!(spaced, vec![r(&[Some("1"), Some("2"), Some("2")]), r(&[Some("2"), Some("3"), Some("3")])]);
+    let tight = one(
+        &db,
+        &mut s,
+        "SELECT o_d, SUM(o_cnt) sm, MAX(cn) cn FROM cd_o,(SELECT ol_d, COUNT(*) cn FROM cd_ol GROUP BY ol_d) ol \
+         WHERE ol_d=o_d GROUP BY o_d ORDER BY o_d",
+    )
+    .await;
+    assert_eq!(tight, spaced);
+    // And nested in another derived table, as the check sends it.
+    let nested = one(
+        &db,
+        &mut s,
+        "SELECT count(*) FROM (SELECT o_d, SUM(o_cnt) sm1, MAX(cn) as cn FROM cd_o,(SELECT ol_d, COUNT(*) cn FROM cd_ol \
+         GROUP BY ol_d) ol WHERE ol_d=o_d GROUP BY o_d) t1 WHERE sm1<>cn",
+    )
+    .await;
+    assert_eq!(nested, vec![r(&[Some("0")])]);
+    // Two derived tables either side of the comma (check 3.3.2.9).
+    let two = |sep: &str| {
+        format!(
+            "SELECT COUNT(*) FROM (SELECT o_d, SUM(o_cnt) s1 FROM cd_o GROUP BY o_d) d{sep}(SELECT ol_d, COUNT(*) s2 FROM cd_ol \
+             GROUP BY ol_d) h WHERE ol_d=o_d AND s1<>s2"
+        )
+    };
+    let spaced = one(&db, &mut s, &two(", ")).await;
+    assert_eq!(spaced, vec![r(&[Some("0")])]);
+    assert_eq!(one(&db, &mut s, &two(",")).await, spaced);
+}
+
+/// `INTERVAL '90' DAY`, the standard's spelling with a field, is ninety days,
+/// and `date_add`/`date_subtract` (PostgreSQL 16) are timestamp arithmetic.
+/// TPC-H as go-tpc sends it writes both. The field was left unread: a WHERE
+/// was refused, and in a select list `d - INTERVAL '90' DAY AS x` answered
+/// `d` itself, the field taken for an alias. Values checked against
+/// PostgreSQL 18.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interval_with_a_field_and_date_add_move_the_calendar() {
+    let db = db().await;
+    let mut s = session(&db);
+    let got = one(
+        &db,
+        &mut s,
+        "SELECT date '1998-12-01' - interval '90' day AS x, ('1995-01-01'::timestamptz + interval '3' month)::text, \
+         (date_add('1997-07-01', interval '3' month))::text, (date_subtract('1997-07-01'::timestamptz, interval '1 day'))::text",
+    )
+    .await;
+    assert_eq!(
+        got,
+        vec![r(&[
+            Some("1998-09-02 00:00:00"),
+            Some("1995-04-01 00:00:00+00"),
+            Some("1997-10-01 00:00:00+00"),
+            Some("1997-06-30 00:00:00+00"),
+        ])]
+    );
+    ok(&db, &mut s, "CREATE TABLE iv_l (id INT PRIMARY KEY, shipped DATE NOT NULL, price INT NOT NULL)").await;
+    ok(&db, &mut s, "INSERT INTO iv_l VALUES (1, '1998-08-01', 10), (2, '1998-09-15', 20), (3, '1997-08-01', 40)").await;
+    let got = one(&db, &mut s, "SELECT sum(price) FROM iv_l WHERE shipped <= date '1998-12-01' - interval '90' day").await;
+    assert_eq!(got, vec![r(&[Some("50")])]);
+    // A view defined with them, as go-tpc's Q15 is.
+    ok(
+        &db,
+        &mut s,
+        "CREATE OR REPLACE VIEW iv_rev (n, total) AS SELECT count(*), sum(price) FROM iv_l \
+         WHERE shipped >= '1997-07-01' AND shipped < date_add('1997-07-01', interval '3' month)",
+    )
+    .await;
+    assert_eq!(one(&db, &mut s, "SELECT n, total FROM iv_rev").await, vec![r(&[Some("1"), Some("40")])]);
+}
+
+/// `BETWEEN` bounds that are arithmetic, and `date(x)` as a cast, as
+/// TPC-H's Q6, Q7 and Q10 write them: `l_discount BETWEEN 0.06 - 0.01 AND
+/// 0.06 + 0.01` was refused ("BETWEEN bounds must be separated by AND"), and
+/// `date('1993-10-01')` as an unknown function.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn between_takes_arithmetic_bounds_and_date_is_a_cast() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE bw_l (id INT PRIMARY KEY, discount NUMERIC(4,2) NOT NULL, shipped DATE NOT NULL)").await;
+    ok(
+        &db,
+        &mut s,
+        "INSERT INTO bw_l VALUES (1, 0.04, '1995-03-01'), (2, 0.05, '1996-12-31'), (3, 0.07, '1994-01-01'), (4, 0.08, '1995-06-01')",
+    )
+    .await;
+    let ids = |sql: &'static str| sql;
+    for (sql, want) in [
+        (ids("SELECT id FROM bw_l WHERE discount BETWEEN 0.06 - 0.01 AND 0.06 + 0.01 ORDER BY id"), vec!["2", "3"]),
+        (ids("SELECT id FROM bw_l WHERE discount NOT BETWEEN 0.06 - 0.01 AND 0.06 + 0.01 ORDER BY id"), vec!["1", "4"]),
+        (ids("SELECT id FROM bw_l WHERE discount BETWEEN (0.06 - 0.01) AND (0.03 * 2) + 0.01 ORDER BY id"), vec!["2", "3"]),
+        (ids("SELECT id FROM bw_l WHERE id BETWEEN 1 + 1 AND 4 - 1 AND discount > 0.05 ORDER BY id"), vec!["3"]),
+        (ids("SELECT id FROM bw_l WHERE shipped BETWEEN date('1995-01-01') AND date('1996-12-31') ORDER BY id"), vec!["1", "2", "4"]),
+        (ids("SELECT id FROM bw_l WHERE shipped >= date('1995-01-01') AND shipped < date('1995-01-01') + interval '3 month'"), vec!["1"]),
+    ] {
+        let got: Vec<String> = one(&db, &mut s, sql).await.into_iter().map(|r| r[0].clone().unwrap()).collect();
+        assert_eq!(got, want, "{sql}");
+    }
+}
