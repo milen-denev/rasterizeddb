@@ -241,6 +241,46 @@ cold read pulls in 1 MB around the row. Setting the read-ahead to 128 KB
 raised `rebuild`'s uniform reads only from 232 to 620 a second: read-ahead
 was not the main cause.
 
+## Restarts under real drivers
+
+`restart.sh`: go-tpc's TPC-C (4 warehouses, 8 threads, Go's `lib/pq`
+driver) and, beside it, psql inserting into a table with a full-text GIN
+index (`gin (to_tsvector('english', body))`), for 60 s a round. Odd rounds
+stop the server cleanly; even rounds SIGKILL it halfway through. After each
+restart: go-tpc's TPC-C consistency checks, `rdb_index_check` on every
+table, `rdb_verify_database()`, and the full-text match counted against
+the same rows chosen without the index. On the NVMe machine, with
+`index_storage = snapshot`, twice:
+
+| Round | Stop | Restart | Indexes loaded | of those, extended after the crash | Built from rows | Checks |
+|---|---|---|---|---|---|---|
+| 1 | clean | 0.42 s | 13 | 0 | 0 | all pass |
+| 2 | SIGKILL | 1.17 s | 13 | 9 | 0 | all pass |
+| 3 | clean | 0.30 s | 13 | 0 | 0 | all pass |
+| 4 | SIGKILL | 1.51 s | 13 | 9 | 0 | all pass |
+| 5 | clean | 0.29 s | 13 | 0 | 0 | all pass |
+| 6 | SIGKILL | 1.42 s | 13 | 9 | 0 | all pass |
+
+"All pass": no TPC-C consistency condition failed, no index entry was
+missing, every table verified, and the full-text count equalled its twin
+(625,716 documents by the last round). In the first of the two runs, one
+table rebuilt from rows after round 3's clean stop and one after round 4's
+kill; the checks passed there too. A rebuild is the always-correct path. A
+kill rebuilds a table whose fixed-width column was overwritten in place
+since its snapshot. The clean-stop rebuild did not recur in the second run,
+whose warning-level log would have named it.
+
+Three pgbench crash rounds followed each run (`crash.sh`, 16 clients,
+SIGKILL after 20 s): no acknowledged commit lost and the TPC-B balances
+equal in all six. Restarts took 0.6–1.5 s, except one of 7.0 s and one of
+8.6 s, which logged no warning. `rdb_index_check` found the four pgbench
+tables complete.
+
+The warning-level log showed one known residue: after a restart, the
+filter's backfill of TPC-C's `district` table could not decode a few old
+row versions whose bytes had been reused. It leaves those slots unpruned,
+which costs pruning on that table until the next backfill but no answer.
+
 ## Where the time goes
 
 A profile of RasterizedDB under one client running `UPDATE pgbench_accounts
