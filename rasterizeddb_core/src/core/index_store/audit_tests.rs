@@ -431,6 +431,7 @@ async fn an_audit_after_a_load_finds_a_dropped_entry_and_rebuilds_in_place() {
     assert!(mismatch_total() > mismatches);
     assert_eq!(t.gate().state(), GateState::Dirty, "the mismatch took no ticket");
     assert!(log_refuses_snapshot(d, "au"), "DIRTY is not durable: the bad snapshot would load again");
+    assert!(!d.join("au.ixs").exists(), "the bad snapshot is still there for a crash delta to extend");
     settled(&t).await;
     let mut problems = answers(&db, "au", &battery, "after the audit").await;
     problems.extend(index_superset(&t, "after the audit").await);

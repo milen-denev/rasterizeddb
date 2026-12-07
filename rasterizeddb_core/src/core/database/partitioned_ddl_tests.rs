@@ -302,14 +302,14 @@ async fn a_partition_snapshot_from_before_a_schema_change_is_never_loaded_after_
     exec(&db, "CREATE INDEX pt_v ON pt (v)").await;
     for (pid, part) in partitions(&db, "pt").await {
         settled(&part).await;
-        assert_ne!(part.index_origin(), Origin::Loaded, "partition {pid} loaded a snapshot from before CREATE INDEX");
+        assert!(!matches!(part.index_origin(), Origin::Loaded | Origin::Extended), "partition {pid} loaded a snapshot from before CREATE INDEX");
     }
     // A crash: no shutdown seal. The snapshots on disk are the old ones.
     close(d, db);
     let db = open(d).await;
     for (pid, part) in partitions(&db, "pt").await {
         settled(&part).await;
-        assert_ne!(part.index_origin(), Origin::Loaded, "partition {pid} loaded a stale snapshot after a crash");
+        assert!(!matches!(part.index_origin(), Origin::Loaded | Origin::Extended), "partition {pid} loaded a stale snapshot after a crash");
         assert!(index_names(&part).await.iter().any(|n| n == "pt_v"), "partition {pid} has no pt_v");
     }
     for v in [0i64, 14, 58, 119, 7] {
@@ -366,7 +366,7 @@ async fn a_swapped_index_never_loads_the_old_index_sections() {
     let db = open(d).await;
     for (pid, part) in partitions(&db, "pt").await {
         settled(&part).await;
-        assert_ne!(part.index_origin(), Origin::Loaded, "partition {pid} loaded the sections of a dropped index");
+        assert!(!matches!(part.index_origin(), Origin::Loaded | Origin::Extended), "partition {pid} loaded the sections of a dropped index");
     }
     for s in ["w0", "w1", "w2", "nope"] {
         let indexed = count(&exec(&db, &format!("SELECT id FROM pt WHERE s = '{s}'")).await);

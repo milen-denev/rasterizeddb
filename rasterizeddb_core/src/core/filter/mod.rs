@@ -640,7 +640,18 @@ impl TableFilters {
     /// The caller has proven the section is the one the marker log's
     /// `CLEAN` vouches for, against files of the identity it records; this
     /// checks only what the section itself says.
-    pub fn load_sealed(&self, buf: &[u8], now_slots: u64) -> Result<(TableFilters, u64), persist::LoadReject> {
+    ///
+    /// `covered_upto`, for a crash delta (docs/persistent-indexes.md
+    /// "Crash delta"): the slot count the image was captured over. No
+    /// column then vouches for a slot at or past it, whatever frontier the
+    /// image recorded (rounded up past the captured slots), so the
+    /// backfill starts there.
+    pub fn load_sealed(
+        &self,
+        buf: &[u8],
+        now_slots: u64,
+        covered_upto: Option<u64>,
+    ) -> Result<(TableFilters, u64), persist::LoadReject> {
         let expected: Vec<(u32, DbType, FilterConfig)> = self
             .columns
             .iter()
@@ -656,7 +667,10 @@ impl TableFilters {
             return Err(persist::LoadReject::Truncated);
         }
         let mut columns = Vec::with_capacity(loaded.columns.len());
-        for col in loaded.columns {
+        for mut col in loaded.columns {
+            if let Some(slot) = covered_upto {
+                col.limit_valid_upto(slot);
+            }
             columns.push(RwLock::new(col));
         }
         let meta = Self::meta_of(&columns);

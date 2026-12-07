@@ -162,14 +162,27 @@ impl Identity {
     /// `expected`; `None` when they are equal. What an open logs when it
     /// rejects a snapshot.
     pub fn first_mismatch(&self, expected: &Identity) -> Option<IdentityField> {
+        self.mismatch(expected, false)
+    }
+
+    /// [`Self::first_mismatch`] for a crash delta's base (`marker`'s
+    /// `DIRTY_TRACKED`): the files may have grown since the capture (slots
+    /// and row bytes appended after it), never shrunk; every other field
+    /// must be equal, the slot epoch above all, which a renumbering moves.
+    pub fn first_mismatch_grown(&self, expected: &Identity) -> Option<IdentityField> {
+        self.mismatch(expected, true)
+    }
+
+    fn mismatch(&self, expected: &Identity, grown: bool) -> Option<IdentityField> {
         use IdentityField::*;
         let (a, b) = (&self.versions, &expected.versions);
+        let fits = |captured: u64, now: u64| if grown { captured <= now } else { captured == now };
         [
             (self.incarnation == expected.incarnation, Incarnation),
             (self.slot_epoch == expected.slot_epoch, SlotEpoch),
-            (self.n_slots == expected.n_slots, NSlots),
-            (self.pointers_len == expected.pointers_len, PointersLen),
-            (self.rows_len == expected.rows_len, RowsLen),
+            (fits(self.n_slots, expected.n_slots), NSlots),
+            (fits(self.pointers_len, expected.pointers_len), PointersLen),
+            (fits(self.rows_len, expected.rows_len), RowsLen),
             (a.snapshot_format_ver == b.snapshot_format_ver, SnapshotFormatVer),
             (a.encoding_version == b.encoding_version, EncodingVersion),
             (a.text_render_version == b.text_render_version, TextRenderVersion),

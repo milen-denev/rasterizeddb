@@ -530,6 +530,15 @@ impl ColumnFilter {
         planes.max(bounds)
     }
 
+    /// Pulls the indexed frontier back to `slot` when it is past it: slots
+    /// from there on have no codes this column can vouch for, so the
+    /// backfill starts there. A sealed image's frontier may stand past the
+    /// slots it was captured over, which a clean load never meets (no slot
+    /// lies past them) and a crash delta does (`TableFilters::limit_coverage`).
+    pub fn limit_valid_upto(&mut self, slot: u64) {
+        self.valid_upto = self.valid_upto.min(slot);
+    }
+
     /// Declare that slots `[0, slots)` predate the filter and must be treated as
     /// candidates until backfilled.
     pub fn set_unindexed_prefix(&mut self, slots: u64) {

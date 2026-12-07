@@ -479,6 +479,99 @@ async fn a_loaded_index_finds_every_row_a_rebuilt_one_finds() {
 }
 
 // ---------------------------------------------------------------------------
+// A crash delta
+// ---------------------------------------------------------------------------
+
+/// A crash after appends: a sealed table takes inserts, deletes and updates
+/// that write new versions (a string column, never overwritten in place),
+/// then its process goes without a clean point. The log ends `CLEAN`,
+/// `DIRTY_TRACKED` with `.ixs` in place, so the reopen loads the snapshot
+/// and indexes only the slots after it: it builds nothing, every visible
+/// row is in every index under its own key, and every predicate answers as
+/// the twin.
+///
+/// Mutation (skip the delta in `open_indexes`): the rows inserted after the
+/// seal are in no index, and the superset check lists them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_after_appends_loads_the_snapshot_and_indexes_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let _snap = storage_override::set(d, IndexStorage::Snapshot);
+    let (mut model, mut touched, _) = sealed_table(d, "cd", 1500, 0xcd).await;
+    let mut rng = fastrand::Rng::with_seed(0xcd_2);
+    let db = open(d).await;
+    settled(&table(&db, "cd")).await;
+    insert(&db, "cd", &mut model, 10_000..10_800).await;
+    exec(&db, "DELETE FROM cd WHERE id % 11 = 3").await;
+    model.rows.retain(|id, _| id % 11 != 3);
+    let ids: Vec<i64> = model.rows.keys().copied().collect();
+    for i in 0..40 {
+        let id = ids[rng.usize(..ids.len())];
+        let r = model.rows.get_mut(&id).unwrap();
+        r.s = format!("cd_{i}");
+        exec(&db, &format!("UPDATE cd SET s = '{}' WHERE id = {id}", r.s)).await;
+        touched.push((id, r.clone()));
+    }
+    assert!(d.join("cd.ixs").exists(), "a write that appends unlinked the snapshot");
+    // The crash: no clean point.
+    close(d, db);
+    let db = open(d).await;
+    let t = table(&db, "cd");
+    settled(&t).await;
+    assert_eq!(t.index_origin(), Origin::Extended, "a crash after appends rebuilt rather than extended the snapshot");
+    assert!(!t.gate().vouched(), "an extended snapshot is not this process's: the next clean point must seal");
+    let mut problems = index_superset(&t, "crash delta").await;
+    let preds = model.battery(&mut rng, &touched);
+    problems.extend(answers(&db, "cd", &model, &preds, "crash delta").await);
+    drop(t);
+    close(d, db);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// A crash after an overwrite in place: `UPDATE … SET a = …` on a sealed
+/// table writes the fixed-width column where it is, which nothing in the
+/// data shows afterwards, so `.ixs` is unlinked first; the reopen after
+/// the crash finds no snapshot and builds, answering as the twin.
+///
+/// Mutation (drop the `forfeit_snapshot` call in `write_columns_in_place`):
+/// the reopen extends the snapshot, whose `a` index still lists the row
+/// under its old value, and `a = <new>` misses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_after_an_overwrite_in_place_rebuilds() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let _snap = storage_override::set(d, IndexStorage::Snapshot);
+    let (mut model, mut touched, _) = sealed_table(d, "cp", 900, 0xc9).await;
+    let mut rng = fastrand::Rng::with_seed(0xc9_2);
+    let db = open(d).await;
+    let t = table(&db, "cp");
+    settled(&t).await;
+    let before = t.in_place_column_updates();
+    let ids: Vec<i64> = model.rows.keys().copied().collect();
+    for i in 0..12 {
+        let id = ids[rng.usize(..ids.len())];
+        let r = model.rows.get_mut(&id).unwrap();
+        r.a = 9_000_000 + i;
+        exec(&db, &format!("UPDATE cp SET a = {} WHERE id = {id}", r.a)).await;
+        touched.push((id, r.clone()));
+    }
+    assert!(t.in_place_column_updates() > before, "no update took the in-place path");
+    assert!(!d.join("cp.ixs").exists(), "an overwrite in place left the snapshot to be extended");
+    drop(t);
+    close(d, db);
+    let db = open(d).await;
+    let t = table(&db, "cp");
+    settled(&t).await;
+    assert_eq!(t.index_origin(), Origin::Built);
+    let mut problems = index_superset(&t, "after an overwrite").await;
+    let preds = model.battery(&mut rng, &touched);
+    problems.extend(answers(&db, "cp", &model, &preds, "after an overwrite").await);
+    drop(t);
+    close(d, db);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+// ---------------------------------------------------------------------------
 // Rule 2: rebuild once, then load
 // ---------------------------------------------------------------------------
 
@@ -1081,11 +1174,41 @@ async fn every_partition_loads_after_a_clean_shutdown() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-/// A table with a gin index writes the FILTER section only and rebuilds
-/// all its indexes at a clean reopen (gin waits for phase 3), vouched,
-/// answering as the twin.
+/// The stream a table's gin indexes give, per index: what a GIN section
+/// holds, and what a loaded index must give back.
+fn gins(t: &DbTable) -> Vec<std::sync::Arc<crate::core::index::gin::GinIndex>> {
+    t.data().unwrap().indexes.as_ref().map(|ix| ix.gin.clone()).unwrap_or_default()
+}
+
+fn gin_streams(t: &DbTable) -> Vec<Vec<(u64, Vec<u64>)>> {
+    gins(t)
+        .iter()
+        .map(|g| {
+            let mut out = Vec::new();
+            g.for_each_sorted(|part| {
+                match part {
+                    crate::core::index::sorted::Sorted::Entry(item, slots) => out.push((item, slots.to_vec())),
+                    crate::core::index::sorted::Sorted::Unkeyed(s) => out.push((u64::MAX, s.to_vec())),
+                    crate::core::index::sorted::Sorted::Present(w) => out.push((u64::MAX - 1, w.to_vec())),
+                }
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+            out
+        })
+        .collect()
+}
+
+/// Phase 3: a table with a gin index beside its B-tree ones writes a GIN
+/// section and loads it at a clean reopen, building nothing. The loaded gin
+/// index is the sealed one, stream for stream and in `sizes()` (a rebuild
+/// would re-add versions the index had forgotten, RV11), the word is
+/// vouched, and every query answers as the twin, through the gin index.
+///
+/// Mutation (skip the gin loads in `load_now`): the gin index is empty at
+/// ready and `doc @>` finds nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_table_with_a_gin_index_writes_filter_only_and_rebuilds() {
+async fn a_table_with_a_gin_index_loads_it_from_its_gin_section() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let _snap = storage_override::set(d, IndexStorage::Snapshot);
@@ -1097,14 +1220,23 @@ async fn a_table_with_a_gin_index_writes_filter_only_and_rebuilds() {
     let t = table(&db, "gn");
     settled(&t).await;
     assert!(matches!(checkpoint(&db, "gn").await, SealOutcome::Published));
-    assert_eq!(index_sections(d, "gn"), 0, "a table with a gin index wrote INDEX sections");
+    let sealed = gin_streams(&t);
+    let sealed_sizes: Vec<_> = gins(&t).iter().map(|g| g.sizes()).collect();
+    assert!(sealed.iter().all(|s| s.len() > 2), "the gin index held no items");
+    let bytes = std::fs::read(d.join("gn.ixs")).expect("the snapshot");
+    let gin_sections = snapshot::decode(&bytes).unwrap().sections.iter().filter(|(e, _)| e.kind == SectionKind::Gin).count();
+    assert_eq!(gin_sections, 1, "the seal wrote no GIN section");
+    assert_eq!(index_sections(d, "gn"), INDEXES, "the seal wrote no INDEX section per B-tree index");
     drop(t);
     close(d, db);
     let db = open(d).await;
     let t = table(&db, "gn");
     settled(&t).await;
-    assert_eq!(t.index_origin(), Origin::Built);
-    assert!(t.gate().vouched(), "the FILTER-only snapshot is all such a table writes");
+    assert_eq!(t.index_origin(), Origin::Loaded);
+    assert!(t.gate().vouched(), "a loaded table's word is vouched");
+    assert_eq!(gin_streams(&t), sealed, "the loaded gin index is not the sealed one");
+    let sizes: Vec<_> = gins(&t).iter().map(|g| g.sizes()).collect();
+    assert_eq!(sizes, sealed_sizes);
     let mut problems = Vec::new();
     for k in ["v5", "v77", "absent"] {
         let want: Vec<i64> = model.rows.iter().filter(|(_, r)| r.k.as_deref() == Some(k)).map(|(id, _)| *id).collect();

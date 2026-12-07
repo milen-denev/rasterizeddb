@@ -289,3 +289,49 @@ fn an_append_round_trips_through_a_real_file() {
     assert_eq!(s.records.last().unwrap().record, MarkerRecord::Dirty);
     assert_eq!((s.state(), s.trailing()), (LogState::Dirty, 0));
 }
+
+/// A crash delta's base (`DIRTY_TRACKED`): the log ends `CLEAN`, then
+/// `DIRTY_TRACKED`, with no byte after. A plain `DIRTY` (a binary that made
+/// no promise about overwrites in place), any record after, a rotted or
+/// torn tail, or no `CLEAN` before it is never one. The kind's frame is
+/// frozen: kind 4, no body.
+#[test]
+fn only_clean_then_dirty_tracked_is_a_delta_base() {
+    let tracked = encode_record(3, &MarkerRecord::DirtyTracked);
+    assert_eq!(to_hex(&tracked[8..]), "040300000000000000", "DIRTY_TRACKED's frame moved");
+    let mut base = golden();
+    base.extend_from_slice(&tracked);
+    let s = scan(&base).unwrap();
+    assert_eq!(s.delta_base(), Some(&clean()));
+    assert_eq!(s.state(), LogState::Dirty);
+    assert_eq!(s.proven_clean(), None);
+
+    let mut plain = golden();
+    plain.extend_from_slice(&encode_record(3, &MarkerRecord::Dirty));
+    assert_eq!(scan(&plain).unwrap().delta_base(), None, "a plain DIRTY is a delta base");
+
+    let mut more = base.clone();
+    more.extend_from_slice(&encode_record(4, &MarkerRecord::DirtyTracked));
+    assert_eq!(scan(&more).unwrap().delta_base(), None, "a record after DIRTY_TRACKED");
+
+    for cut in 1..tracked.len() {
+        let mut torn = golden();
+        torn.extend_from_slice(&tracked[..cut]);
+        assert_eq!(scan(&torn).unwrap().delta_base(), None, "a torn DIRTY_TRACKED, {cut} bytes");
+    }
+    let mut trailing = base.clone();
+    trailing.push(0);
+    assert_eq!(scan(&trailing).unwrap().delta_base(), None, "a byte after DIRTY_TRACKED");
+
+    let mut no_clean = new_log(sample().incarnation);
+    no_clean.extend_from_slice(&encode_record(1, &MarkerRecord::DirtyTracked));
+    assert_eq!(scan(&no_clean).unwrap().delta_base(), None, "DIRTY_TRACKED with no CLEAN before it");
+
+    // The append plan writes it like any record.
+    let s = scan(&golden()).unwrap();
+    let mut file = golden();
+    for op in s.plan_append(Append::DirtyTracked).ops {
+        op.apply(&mut file);
+    }
+    assert_eq!(file, base);
+}

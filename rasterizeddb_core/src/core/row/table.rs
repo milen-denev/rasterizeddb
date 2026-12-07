@@ -1662,9 +1662,12 @@ impl<S: StorageIO> Table<S> {
             };
             let outcome = open_proof::prove(&gate, &flt, &expected, template.is_some()).and_then(|mut proven| {
                 let filter = proven.filter.take();
+                // A crash delta: the slots after the capture have no codes,
+                // whatever frontier the image recorded; the backfill below
+                // starts at the capture's count.
                 let l = match (filter, template.as_ref()) {
                     (Some(bytes), Some(t)) => t
-                        .load_sealed(&bytes, existing_slots)
+                        .load_sealed(&bytes, existing_slots, proven.delta_from)
                         .map(Some)
                         .map_err(|e| Reject::FilterLoad(format!("{e:?}")))?,
                     _ => None,
@@ -1716,7 +1719,7 @@ impl<S: StorageIO> Table<S> {
                 let filter = proven.filter.take();
                 let l = match (filter, template.as_ref()) {
                     (Some(bytes), Some(t)) => t
-                        .load_sealed(&bytes, existing_slots)
+                        .load_sealed(&bytes, existing_slots, None)
                         .map(Some)
                         .map_err(|e| open_proof::Reject::FilterLoad(format!("{e:?}")))?,
                     _ => None,
@@ -1864,8 +1867,8 @@ impl<S: StorageIO> Table<S> {
                         origin: index_origin_task,
                     };
                     let build = gate::build_token();
-                    load::open_indexes(&build, opened, plan, || {
-                        build_indexes(&indexes, &io_pointers_task, &io_rows_task, &fields, Some(&readers_task))
+                    load::open_indexes(&build, opened, plan, |from| {
+                        build_indexes(&indexes, &io_pointers_task, &io_rows_task, &fields, Some(&readers_task), from)
                     })
                     .await;
                 });
@@ -3234,6 +3237,7 @@ impl<S: StorageIO> Table<S> {
                 &d.io_rows,
                 &self.schema.fields,
                 d.free_space.is_enabled().then_some(&d.readers),
+                0,
             )
             .await
             {
@@ -3513,6 +3517,15 @@ impl<S: StorageIO> Table<S> {
             writes.push((pointer.position + offset, bytes));
         }
 
+        // These bytes change a slot the index snapshot may hold, which
+        // nothing in the data shows afterwards: `.ixs` goes first, so a
+        // crash after them rebuilds rather than extends the snapshot
+        // (`FileGate::forfeit_snapshot`). Under the statement's ticket,
+        // held until `update_rows_locked` commits these writes. Declined if
+        // the unlink cannot be made durable: a new version is always safe.
+        if self.gate.forfeit_snapshot().await.is_err() {
+            return false;
+        }
         for (position, bytes) in writes {
             let _ = d.io_rows.write_data_txn(txn, position, bytes).await;
         }
@@ -8321,6 +8334,12 @@ impl<S: StorageIO> Table<S> {
                 continue;
             }
 
+            // Outside a transaction a row that does not grow is overwritten
+            // in place (`RowPointer::update_encoded`): `.ixs` goes first, as
+            // for `write_columns_in_place`.
+            if written_by == FROZEN_TX {
+                self.gate.forfeit_snapshot().await?;
+            }
             let update_result = pointer
                 .update_with_pointer_record_pos_compressed(
                     d.io_pointers.clone(),
@@ -8653,6 +8672,9 @@ async fn build_indexes<S: StorageIO>(
     io_rows: &Arc<S>,
     fields: &SmallVec<[SchemaField; 20]>,
     readers: Option<&StdArc<ReaderRegistry>>,
+    // The first slot to index: 0 for a build, a crash delta's base after a
+    // snapshot load (`index_store::load::open_indexes`).
+    from_slot: u64,
 ) -> Result<u64> {
     let _read = match readers {
         Some(readers) => readers.enter(),
@@ -8663,6 +8685,12 @@ async fn build_indexes<S: StorageIO>(
     let mut iterator = RowPointerIterator::new(io_pointers.clone())
         .await
         .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+    if from_slot > 0 {
+        iterator
+            .seek_to_byte_position(from_slot * ROW_POINTER_RECORD_LEN as u64)
+            .await
+            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+    }
     let mut row = Row::default();
     let mut built = 0u64;
     loop {
