@@ -35,7 +35,7 @@ async fn an_unreadable_old_version_does_not_keep_the_filter_from_pruning() {
     let filters = t.data().unwrap().filters.as_ref().expect("the filter is on");
     // As an open leaves it: every slot unindexed until the backfill vouches.
     let unindexed = || {
-        let build = crate::core::index_store::gate::build_token();
+        let build = crate::core::index_store::gate::test_mint();
         filters.set_unindexed_prefix(crate::core::index_store::gate::Proof::from(&build), 200);
     };
 
