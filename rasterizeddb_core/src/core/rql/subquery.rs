@@ -285,7 +285,10 @@ pub(crate) fn comma_derived_tables(sql: &str) -> Option<String> {
     let mut copied = 0;
     for c in commas {
         out.push_str(&sql[copied..c]);
-        out.push_str(" CROSS JOIN");
+        // A space each side: `t,(SELECT …) d` has none after the comma, and
+        // `CROSS JOIN(SELECT …) d` became `CROSS JOIN__cte_d_…` once the
+        // derived table was replaced by its name (go-tpc TPC-C check 3.3.2.4).
+        out.push_str(" CROSS JOIN ");
         copied = c + 1;
     }
     out.push_str(&sql[copied..]);

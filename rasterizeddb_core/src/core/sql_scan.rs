@@ -1898,8 +1898,9 @@ const TYPED_LITERAL_TYPES: &[(&[&str], &str)] = &[
 /// DATE column in a `WHERE`. Strings, quoted identifiers, dollar quotes and
 /// comments are skipped; a type word is one only at a word boundary and
 /// directly before a standard string, so `AT TIME ZONE 'UTC'` and a column
-/// named `date` are left alone, and so is `INTERVAL '1' DAY` (a field
-/// qualifier the cast form has no place for).
+/// named `date` are left alone. `INTERVAL '3' MONTH` becomes
+/// `'3 month'::interval`; a field qualifier on anything but a whole number
+/// is left as written.
 pub fn typed_literals_as_casts(sql: &str) -> Option<String> {
     if !sql.contains('\'') {
         return None;
@@ -1961,23 +1962,42 @@ pub fn typed_literals_as_casts(sql: &str) -> Option<String> {
                 return None;
             }
             if *cast == "interval" {
-                let after = sql[close..].trim_start();
+                let skipped = sql[close..].len() - sql[close..].trim_start().len();
+                let after = &sql[close + skipped..];
                 let next = &after[..after.bytes().position(|b| !is_identifier_byte(b)).unwrap_or(after.len())];
-                if ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"].iter().any(|f| next.eq_ignore_ascii_case(f)) {
-                    return None;
+                if let Some(field) = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"].iter().find(|f| next.eq_ignore_ascii_case(f)) {
+                    // `INTERVAL '3' MONTH`: a whole number with one field is
+                    // that many of the field, which the cast form can say
+                    // (`'3 month'::interval`). Unread, the field word was
+                    // left behind: in a WHERE the statement was refused, and
+                    // in a select list it became the column's alias and the
+                    // number was read as seconds, so `d - INTERVAL '90' DAY`
+                    // answered `d`. A body with its own units, or a range
+                    // (`'1-2' YEAR TO MONTH`), is still left alone.
+                    let body = &sql[quote + 1..close - 1];
+                    let digits = body.strip_prefix(['-', '+']).unwrap_or(body);
+                    let whole = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+                    let rest = after[next.len()..].trim_start();
+                    let range = rest.get(..2).is_some_and(|w| w.eq_ignore_ascii_case("TO"))
+                        && rest.as_bytes().get(2).is_none_or(|b| !is_identifier_byte(*b));
+                    if !whole || range {
+                        return None;
+                    }
+                    let end = close + skipped + next.len();
+                    return Some((quote, end, *cast, Some(format!("'{body} {}'", field.to_ascii_lowercase()))));
                 }
             }
-            Some((quote, close, *cast))
+            Some((quote, close, *cast, None))
         });
         // `AS OF TIMESTAMP '…'` names a point (`CREATE BRANCH … AS OF
         // TIMESTAMP`, a temporal `FOR SYSTEM_TIME AS OF`), not a value: its
         // reader takes the prefix form, and a cast there is a syntax error.
         let found = found.filter(|_| !after_as_of(&sql[..i]));
         match found {
-            Some((quote, close, cast)) => {
+            Some((quote, close, cast, written)) => {
                 let o = out.get_or_insert_with(|| String::with_capacity(sql.len() + 16));
                 o.push_str(&sql[copied..i]);
-                o.push_str(&sql[quote..close]);
+                o.push_str(written.as_deref().unwrap_or(&sql[quote..close]));
                 o.push_str("::");
                 o.push_str(cast);
                 copied = close;
@@ -1990,6 +2010,99 @@ pub fn typed_literals_as_casts(sql: &str) -> Option<String> {
         o.push_str(&sql[copied..]);
         o
     })
+}
+
+/// PostgreSQL 16's `date_add(t, i)` and `date_subtract(t, i)` as the
+/// arithmetic they are, `(t)::timestamptz + (i)` and `… - (i)`: the first
+/// argument is a `timestamptz` there, so an untyped `'1997-07-01'` is read as
+/// one. go-tpc's TPC-H defines its Q15 view with `date_add`, which was
+/// refused as an unknown function. The three-argument form, with a time
+/// zone, is left to fail as before. `date(x)`, PostgreSQL's function form
+/// of a cast (TPC-H's `o_orderdate >= date('1993-10-01')`), becomes
+/// `((x)::date)` here too. `None` when there is none.
+pub fn date_add_as_arithmetic(sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b"date") {
+        return None;
+    }
+    let mut current: Option<String> = None;
+    // An argument may itself be a call; each pass rewrites the outermost.
+    for _ in 0..8 {
+        let text = current.as_deref().unwrap_or(sql);
+        match date_add_once(text) {
+            Some(next) => current = Some(next),
+            None => break,
+        }
+    }
+    current
+}
+
+fn date_add_once(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let boundary = i == 0 || !(is_identifier_byte(bytes[i - 1]) || matches!(bytes[i - 1], b'.' | b'"'));
+        let word_end = bytes[i..].iter().position(|b| !is_identifier_byte(*b)).map_or(bytes.len(), |p| i + p);
+        if !boundary || word_end == i {
+            i += 1;
+            continue;
+        }
+        let word = &sql[i..word_end];
+        let op = if word.eq_ignore_ascii_case("date_add") {
+            '+'
+        } else if word.eq_ignore_ascii_case("date_subtract") {
+            '-'
+        } else if word.eq_ignore_ascii_case("date") && !sql[..i].trim_end().ends_with("::") {
+            'd'
+        } else {
+            i = word_end;
+            continue;
+        };
+        let open = word_end + bytes[word_end..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+        if bytes.get(open) != Some(&b'(') {
+            i = word_end;
+            continue;
+        }
+        let close = crate::core::rql::expr::matching_paren(sql, open)?;
+        let inner = &sql[open + 1..close];
+        // The top-level commas of the argument list.
+        let (ib, mut depth, mut commas, mut k) = (inner.as_bytes(), 0i32, Vec::new(), 0usize);
+        while k < ib.len() {
+            if let Some(end) = skip_quoted(ib, k) {
+                k = end.max(k + 1);
+                continue;
+            }
+            match ib[k] {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth -= 1,
+                b',' if depth == 0 => commas.push(k),
+                _ => {}
+            }
+            k += 1;
+        }
+        if op == 'd' {
+            let arg = inner.trim();
+            if !commas.is_empty() || arg.is_empty() {
+                i = word_end;
+                continue;
+            }
+            return Some(format!("{}(({arg})::date){}", &sql[..i], &sql[close + 1..]));
+        }
+        if commas.len() != 1 {
+            i = word_end;
+            continue;
+        }
+        let (when, by) = (inner[..commas[0]].trim(), inner[commas[0] + 1..].trim());
+        if when.is_empty() || by.is_empty() {
+            i = word_end;
+            continue;
+        }
+        return Some(format!("{}(({when})::timestamptz {op} ({by})){}", &sql[..i], &sql[close + 1..]));
+    }
+    None
 }
 
 /// Whether `before` ends with the words `AS OF` (any case, any spacing).
@@ -5547,6 +5660,34 @@ mod tests {
     }
 
     #[test]
+    fn date_add_is_arithmetic() {
+        use super::date_add_as_arithmetic as d;
+        assert_eq!(
+            d("SELECT 1 WHERE o >= date('1993-10-01') AND o < DATE ( x ) + interval '3 month'").as_deref(),
+            Some("SELECT 1 WHERE o >= (('1993-10-01')::date) AND o < ((x)::date) + interval '3 month'")
+        );
+        assert_eq!(
+            d("SELECT date_add('1997-07-01', interval '3 month')").as_deref(),
+            Some("SELECT (('1997-07-01')::timestamptz + (interval '3 month'))")
+        );
+        assert_eq!(
+            d("SELECT DATE_SUBTRACT(ts, f(a, b)) FROM t WHERE date_add(date_add(ts, i), j) < now()").as_deref(),
+            Some("SELECT ((ts)::timestamptz - (f(a, b))) FROM t WHERE ((((ts)::timestamptz + (i)))::timestamptz + (j)) < now()")
+        );
+        for sql in [
+            "SELECT date_add FROM t",
+            "SELECT 'date_add(a, b)'",
+            "SELECT my_date_add(a, b)",
+            "SELECT date_add(ts, i, 'Europe/Sofia')",
+            "SELECT t.date_add(a, b)",
+            "SELECT date, date FROM t",
+            "SELECT date() FROM t",
+        ] {
+            assert_eq!(d(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
     fn typed_literals_become_casts() {
         use super::typed_literals_as_casts as t;
         assert_eq!(
@@ -5557,8 +5698,16 @@ mod tests {
             t("SELECT 1 WHERE d = DATE  'it''s' AND f = DOUBLE PRECISION '1.5'").as_deref(),
             Some("SELECT 1 WHERE d = 'it''s'::date AND f = '1.5'::float8")
         );
+        // A whole number with one interval field is that many of the field
+        // (TPC-H's `date '1998-12-01' - interval '90' day`).
+        assert_eq!(
+            t("SELECT d - INTERVAL '90' DAY AS x FROM t WHERE d < date '1995-01-01' + interval '3'  month").as_deref(),
+            Some("SELECT d - '90 day'::interval AS x FROM t WHERE d < '1995-01-01'::date + '3 month'::interval")
+        );
+        assert_eq!(t("SELECT interval '-1' year").as_deref(), Some("SELECT '-1 year'::interval"));
         // Left alone: no typed literal, a type word in a string, a column
-        // named like a type, AT TIME ZONE, an interval field qualifier, an
+        // named like a type, AT TIME ZONE, an interval field qualifier on
+        // anything but a whole number, an
         // escape string, a cast already, a comment, a quoted identifier.
         for sql in [
             "SELECT a FROM t",
@@ -5566,7 +5715,9 @@ mod tests {
             "SELECT date, text FROM t WHERE date > '2024-01-01'",
             "SELECT ts AT TIME ZONE 'UTC' FROM t",
             "SET TIME ZONE 'UTC'",
-            "SELECT INTERVAL '1' DAY",
+            "SELECT INTERVAL '1 day' DAY",
+            "SELECT INTERVAL '1.5' DAY",
+            "SELECT INTERVAL '1-2' YEAR TO MONTH",
             "SELECT DATE E'2024-01-02'",
             "SELECT '1'::int, x::date",
             "SELECT 1 -- DATE '2024'\n",

@@ -6478,6 +6478,8 @@ pub(crate) async fn describe_query(
     // derived table (`execute_single_statement`) is described in that form.
     let typed_literals = crate::core::sql_scan::typed_literals_as_casts(stmt);
     let stmt = typed_literals.as_deref().unwrap_or(stmt);
+    let date_add = crate::core::sql_scan::date_add_as_arithmetic(stmt);
+    let stmt = date_add.as_deref().unwrap_or(stmt);
     let quantified = crate::core::sql_scan::quantified_subqueries(stmt).ok().flatten();
     let stmt = quantified.as_deref().unwrap_or(stmt);
     let unwrapped = crate::core::rql::nested_join::unwrap_leading_group(stmt);
@@ -10335,6 +10337,9 @@ pub(crate) fn rewrite_statement_text<'a>(
     // sees the prefix form (`sql_scan::typed_literals_as_casts`).
     let typed_literals = crate::core::sql_scan::typed_literals_as_casts(&stmt);
     take(&mut stmt, typed_literals);
+    // `date_add(t, i)` as `(t)::timestamptz + (i)` (`sql_scan::date_add_as_arithmetic`).
+    let date_add = crate::core::sql_scan::date_add_as_arithmetic(&stmt);
+    take(&mut stmt, date_add);
     // `x = ANY (SELECT …)` as `x IN (SELECT …)`, `x <> ALL (…)` as `NOT IN`,
     // before the scalar substitution reads the subquery as a value
     // (`sql_scan::quantified_subqueries`).
