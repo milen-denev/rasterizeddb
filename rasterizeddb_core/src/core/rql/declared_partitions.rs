@@ -1193,6 +1193,33 @@ pub(crate) async fn rows(database: &Arc<Database>, sql: &str, tx: Option<TxId>) 
         .collect())
 }
 
+/// Every parent and partition, for `SHOW DECLARED PARTITIONS`: `[parent,
+/// partition, strategy, key columns, bound]`, a parent's row with an empty
+/// partition and its own name as parent. Key columns are joined by `, `;
+/// the bound is its written form (`FOR VALUES …` or `DEFAULT`). Parents
+/// first, each followed by its partitions by name.
+pub async fn listing(database: &Arc<Database>) -> Result<Vec<[String; 5]>, String> {
+    if !database.has_table(PART_TABLE) {
+        return Ok(Vec::new());
+    }
+    let sql = format!("SELECT name, parent, strategy, key_column, bound FROM {PART_TABLE}");
+    let found = rows(database, &sql, None).await?;
+    let mut parents: Vec<&Vec<String>> = found.iter().filter(|r| r.len() == 5 && r[1].is_empty()).collect();
+    parents.sort_by(|a, b| a[0].cmp(&b[0]));
+    let mut out = Vec::with_capacity(found.len());
+    for parent in parents {
+        let keys = split_keys(&parent[3]).join(", ");
+        out.push([parent[0].clone(), String::new(), parent[2].clone(), keys.clone(), String::new()]);
+        let mut children: Vec<&Vec<String>> = found.iter().filter(|r| r.len() == 5 && r[1] == parent[0]).collect();
+        children.sort_by(|a, b| a[0].cmp(&b[0]));
+        for child in children {
+            let written = child[4].split('\n').next().unwrap_or_default().to_string();
+            out.push([parent[0].clone(), child[0].clone(), parent[2].clone(), keys.clone(), written]);
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) async fn parent_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<String>, String> {
     let sql = format!("SELECT name FROM {PART_TABLE} WHERE parent = ''");
     Ok(rows(database, &sql, tx).await?.into_iter().filter_map(|r| r.into_iter().next()).collect())

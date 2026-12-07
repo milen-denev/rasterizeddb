@@ -17173,6 +17173,13 @@ fn parse_index_check(stmt: &str) -> Option<Result<String, String>> {
     parse_regclass_call(stmt, "rdb_index_check")
 }
 
+/// Whether `stmt` is `SELECT rdb_index_check(…)`, `rdb_verify_table(…)` or
+/// `rdb_verify_database()`, which only this path answers: a native
+/// connection runs them here (`NativeSession::needs_session_path`).
+pub(crate) fn names_admin_function(stmt: &str) -> bool {
+    parse_index_check(stmt).is_some() || parse_verify(stmt).is_some()
+}
+
 /// `SELECT rdb_verify_table('t')` (`Some(Ok(Some(t)))`) or `SELECT
 /// rdb_verify_database()` (`Some(Ok(None))`); `None` for anything else.
 fn parse_verify(stmt: &str) -> Option<Result<Option<String>, String>> {
