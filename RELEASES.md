@@ -1,6 +1,62 @@
 # Releases
 
-## Unreleased
+## 1.2.2 (2026-12-08)
+
+### Silent wrong answers fixed
+
+- `INTERVAL '90' DAY`, with the field after the literal, took the field for a column name in a select list, so `d - INTERVAL '90' DAY` answered `d`.
+- `sum()` and `avg()` over a vector column answered NULL.
+- A nearest-neighbour search through an HNSW index with a selective `WHERE` could return no rows while other rows matched.
+- Over the native protocol, a write's `RETURNING` rows went out as stored: a `NUMERIC` without its scale, a `jsonb` in the engine's binary form.
+- Change data capture streamed a `numeric(10,2)` without its scale, so `1.50` arrived as `1.5`.
+- pgjdbc read an array type as its element type.
+- `CREATE TABLE "a b"` created a table named `a`.
+- A gateway role granted every table got nothing on tables whose names contain a dot.
+- psql's `\d <table>` listed none of the table's publications, and any join over `pg_publication_rel` answered no rows while publications existed. `pg_relation_is_publishable` answered false for every table.
+
+### Data at risk fixed
+
+- A data directory or storage location opened through another spelling of its path, such as a symbolic link, could take its own partitions for strays and delete them.
+- Two backup catalogue uploads could land out of order and drop the newer one's snapshot or log bundle from the catalogue.
+- On Windows, a key file rewritten by rename could be shipped as an append, and a restore would join the new bytes to the old.
+- A backup could take a configuration file renamed during the copy for one folded into its main file and fail the snapshot's check (`db_storage.cfg.tmp`).
+
+### New features
+
+- **Indexes load at a restart, by default.** B-tree, hash, path and full-text GIN indexes are saved with the table's snapshot at a clean shutdown or checkpoint and loaded at the next open (`--index-storage snapshot`, now the default). After a crash the last snapshot is loaded and only the rows written since are indexed. A table with an HNSW, IVFFlat or disk-resident GIN index still rebuilds its indexes. On 10 million rows with 2 GB of memory, uniform reads by key after a restart went from 858 a second to 7,919 (PostgreSQL 18: 20,609 on the same machine). `/metrics` reports how each open got its indexes: `rdb_index_snapshot_loaded_total`, `_delta_total`, `_built_total` and the failure counters.
+- **Durable change data capture.** Replication slots survive a restart and a crash unless created `TEMPORARY`, and a consumer that falls behind `--replication-slot-memory-mb` reads from a spool on disk. Debezium's PostgreSQL connector (Debezium Server 3.0.7) runs through its snapshot, streams, and resumes after a restart.
+- **Vectors:** `halfvec` and `sparsevec`; `+`, `-` and `*` of vectors; `sum` and `avg` over a vector column; `--vector-index-quantize on` keeps an HNSW index's vectors at one byte an element.
+- **Partitions:** `PARTITION BY RANGE` over several columns; an `UPDATE` of the key moves the row; `DROP INDEX` reaches every partition; `SHOW DECLARED PARTITIONS`.
+- **Memory:** a budget per statement (`--statement-memory`, `SET statement_memory`, `ALTER ROLE … SET statement_memory`) that ends the statement with 53200. Past `--memory-limit` the guard first drops the query cache (`--memory-guard-drop-caches`), then ends the statement holding the most memory. `--query-cache-bytes` bounds the query cache.
+- **Backup:** `AT TIME` restores to the last commit at or before the instant, even inside a log bundle archived later (`--wal-commit-time`, on by default). Incremental snapshots store large files as pieces reused by hash. The enterprise ledger's chain log and vault keys ship with the log and each snapshot.
+- **SQL:** `INTERVAL` with a field, `date_add`, `date_subtract` and `date()`; `BETWEEN` with arithmetic bounds.
+
+### Speed
+
+- **Native protocol:** a non-superuser's `SELECT`, `INSERT`, `UPDATE` and `DELETE` run on the native path when its privileges allow; each used to take a detour that cost about three times a superuser's statement.
+- A join `ON` in parentheses keeps its hash-join keys, and a `CROSS JOIN` waits for the inner joins that narrow it.
+
+### Fixed
+
+- A role's `statement_timeout`, `lock_timeout` and `statement_memory` apply to native connections; every native error carries its SQLSTATE.
+- The enterprise binary's `--version` prints its real version.
+- A join's `WHERE` takes a known function over constants (`pg_catalog.pg_relation_is_publishable('…')`) as a constant instead of refusing it.
+
+### Clients
+
+- **rdb_studio:** declared partitions, deferred keys, comments, vectors, change data capture slots and verification.
+- **Rust and .NET admin APIs:** a logical slot made by `create_logical_slot` / `CreateLogicalSlotAsync` is durable on a 1.2.2 server.
+
+### Behaviour changes
+
+- **A restart loads indexes from the snapshot** written at the last clean shutdown or checkpoint. `--index-storage rebuild` keeps 1.2.1's rebuild at every open; 1.2.1 opening a 1.2.2 directory rebuilds.
+- **While a database has a durable replication slot, each streamed commit is written to disk first** (on local NVMe a single-row commit went from about 2.5-3 ms to 5-6 ms). Create the slot `TEMPORARY` for 1.2.1's behaviour.
+- With incremental snapshots on, a catalogue holding pieced files cannot be read by older builds.
+- A native error's message ends with its SQLSTATE.
+- A quoted table name holding a space or a parenthesis is refused with 0A000.
+- The memory guard ends the statement holding the most memory (the oldest when none has charged any), no longer the longest-running one.
+
+## 1.2.1 (2026-12-04)
 
 ### Silent wrong answers fixed
 
