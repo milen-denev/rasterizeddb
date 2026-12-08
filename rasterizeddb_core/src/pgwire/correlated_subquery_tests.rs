@@ -1245,3 +1245,30 @@ async fn a_number_in_a_window_is_a_constant() {
         [(1, 3), (2, 2), (3, 1)].iter().map(|(id, r)| vec![Some(id.to_string()), Some(r.to_string())]).collect();
     assert_eq!(got, want);
 }
+
+/// A UNION in a derived table, one branch with a correlated subquery and
+/// another with a number on the left of its comparison: the folded `WHERE`
+/// ran on into the next branch, and turned round it put `> 9` at the end of
+/// the statement ("syntax error at or near \">\"", protocheck).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_where_ends_where_the_next_branch_begins() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ul1 (id INT NOT NULL PRIMARY KEY, a INT, b INT)").await;
+    ok(&db, &mut s, "CREATE TABLE ul2 (id INT NOT NULL PRIMARY KEY, t1id INT, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO ul1 VALUES (1, 10, 1), (2, 3, 2)").await;
+    ok(&db, &mut s, "INSERT INTO ul2 VALUES (1, 1, 5)").await;
+    let sub = "(SELECT SUM(y8.v) FROM ul2 AS y8 WHERE y8.t1id = x7.id)";
+    for (cmp, want) in [("9 < x6.a", vec![("1", "10"), ("1", "5"), ("2", "")]), ("9 = x6.a", vec![("1", "5"), ("2", "")])] {
+        let sql = format!(
+            "SELECT u.k, u.v FROM (SELECT x6.id AS k, x6.a AS v FROM ul1 AS x6 WHERE {cmp} \
+             UNION ALL SELECT x7.id AS k, {sub} AS v FROM ul1 AS x7 WHERE 2 * x7.b > 0) AS u ORDER BY u.k, u.v DESC"
+        );
+        let got = pg_rows(&db, &mut s, &sql).await;
+        let want: Vec<Vec<Option<String>>> = want
+            .iter()
+            .map(|(k, v)| vec![Some(k.to_string()), (!v.is_empty()).then(|| v.to_string())])
+            .collect();
+        assert_eq!(got, want, "{sql}");
+    }
+}

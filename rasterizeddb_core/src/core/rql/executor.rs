@@ -11712,31 +11712,39 @@ fn fold_where_constants_into(sql: &str, refused: &mut Option<String>) -> String 
 
     use crate::core::rql::join::find_keyword;
 
-    let Some(where_at) = find_keyword(sql, "WHERE", 0) else {
-        return sql.to_string();
-    };
-    let body_start = where_at + "WHERE".len();
-    let body = &sql[body_start..];
-
-    let end = [
-        "GROUP BY",
-        "ORDER BY",
-        "LIMIT",
-        "OFFSET",
-        "RETURNING",
-        "FETCH",
-    ]
-    .iter()
-    .filter_map(|k| find_keyword(body, k, 0))
-    .min()
-    .unwrap_or(body.len());
-
-    format!(
-        "{}{}{}",
-        &sql[..body_start],
-        fold_constants_in_predicate_into(&body[..end], refused, true),
-        &body[end..]
-    )
+    // Each branch of a set operation has a `WHERE` of its own, and one ends
+    // where the next branch begins: run on past the operator, `WHERE 9 < a
+    // UNION ALL SELECT * FROM (…) u` was one comparison whose right side
+    // held the whole second branch, and turned round (a number on the left
+    // of arithmetic, the `*` of `SELECT *`) it became `WHERE a UNION ALL
+    // SELECT * FROM (…) u > 9`: a syntax error at `>` from a UNION in a
+    // derived table with a correlated subquery in one branch (protocheck).
+    const SET_OPERATORS: [&str; 3] = ["UNION", "INTERSECT", "EXCEPT"];
+    let mut out = String::with_capacity(sql.len());
+    let mut cursor = 0usize;
+    while let Some(at) = find_keyword(&sql[cursor..], "WHERE", 0) {
+        let body_start = cursor + at + "WHERE".len();
+        let body = &sql[body_start..];
+        let clause_end = ["GROUP BY", "ORDER BY", "LIMIT", "OFFSET", "RETURNING", "FETCH"]
+            .iter()
+            .filter_map(|k| find_keyword(body, k, 0))
+            .min()
+            .unwrap_or(body.len());
+        let branch_end = SET_OPERATORS.iter().filter_map(|k| find_keyword(body, k, 0)).min().unwrap_or(body.len());
+        let end = clause_end.min(branch_end);
+        out.push_str(&sql[cursor..body_start]);
+        out.push_str(&fold_constants_in_predicate_into(&body[..end], refused, true));
+        cursor = body_start + end;
+        if branch_end == body.len() {
+            break;
+        }
+        // A `GROUP BY` or the like before the next branch: copied as it is,
+        // up to that branch.
+        out.push_str(&sql[cursor..body_start + branch_end]);
+        cursor = body_start + branch_end;
+    }
+    out.push_str(&sql[cursor..]);
+    out
 }
 
 /// Folds the constant parts of every `JOIN … ON` predicate.
@@ -11760,6 +11768,10 @@ fn fold_on_clauses(sql: &str, refused: &mut Option<String>) -> String {
             "LIMIT",
             "OFFSET",
             "RETURNING",
+            // The next branch of a set operation.
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
         ]
         .iter()
         .filter_map(|k| find_keyword(rest, k, 0))
