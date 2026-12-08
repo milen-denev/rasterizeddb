@@ -318,6 +318,30 @@ pub fn ident(name: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A `*` branch is its columns at their positions: refused before.
+    #[test]
+    fn a_star_branch_reads_each_columns_collation() {
+        use crate::core::db_type::DbType;
+        let ci = Strength::CaseInsensitive;
+        let fields = vec![
+            SchemaField::new("id".into(), DbType::I32, 4, 0, 0, false),
+            SchemaField::new("s".into(), DbType::STRING, 16, 4, 1, false),
+            SchemaField::new(companion_name("s", ci).unwrap(), DbType::STRING, 16, 20, 2, false),
+            SchemaField::new("g".into(), DbType::I32, 4, 36, 3, false),
+        ];
+        let lookup = |t: &str| (t == "t1").then(|| fields.clone());
+        let branches = vec!["SELECT * FROM t1 AS x".to_string(), "SELECT y.id, y.s, y.g FROM t1 y".to_string()];
+        assert_eq!(set_op_collations(&branches, &lookup).unwrap(), vec![None, Some(ci), None]);
+        let qualified = vec!["SELECT x.*, 1 AS k FROM t1 x".to_string(), "SELECT id, s, g, 2 FROM t1".to_string()];
+        assert_eq!(set_op_collations(&qualified, &lookup).unwrap(), vec![None, Some(ci), None, None]);
+        // Over a derived table its positions are unknown: refused only
+        // with a case-insensitive column beside it.
+        let derived = vec!["SELECT * FROM (SELECT 1 AS a) d, t1".to_string()];
+        assert!(set_op_collations(&derived, &lookup).is_err());
+        let only_derived = vec!["SELECT * FROM (SELECT 1 AS a) d".to_string()];
+        assert_eq!(set_op_collations(&only_derived, &lookup).unwrap(), Vec::<Option<Strength>>::new());
+    }
+
     #[test]
     fn keys() {
         let ci = Strength::CaseInsensitive;
@@ -752,8 +776,15 @@ pub fn plan_single(
     if let Some(f) = group_by.iter().find(|f| !of(&f.name, fields).is_binary()) {
         return refuse("GROUP BY", &f.name);
     }
-    // `SELECT DISTINCT *` selects every column, such ones among them.
-    if distinct && select_list.contains('*') {
+    // `SELECT DISTINCT *` selects every column, such ones among them. A
+    // `*` item, not any `*`: a product (`x.id * 2`) was read as one and the
+    // DISTINCT refused over a column it never selected (protocheck, TDS).
+    let star_item = crate::core::sql_scan::split_top_level(select_list, b',').iter().any(|item| {
+        let item = item.trim();
+        let item = crate::core::rql::lexer_query::leading_word(item, "DISTINCT").unwrap_or(item).trim();
+        item == "*" || item.ends_with(".*")
+    });
+    if distinct && star_item {
         if let Some(f) = fields.iter().find(|f| !f.is_deleted && !is_companion(&f.name) && !of(&f.name, fields).is_binary()) {
             return refuse("SELECT DISTINCT", &f.name);
         }
@@ -1474,8 +1505,8 @@ pub fn primary_key_companion_unique(table: &str, description: &str, fields: &[Sc
 /// (`UNION`, `INTERSECT`, `EXCEPT`), read from its branches: a column a
 /// branch selects (`t.c`, `c`, through the branch's relations and their
 /// aliases) with one. Rows are then told apart by its key, as SQL Server's
-/// `EXCEPT` compares under the column's collation. A `*` over such a column
-/// is refused (its positions are not read here); two collations at one
+/// `EXCEPT` compares under the column's collation. A `*` stands for its
+/// relations' visible columns, one position each; two collations at one
 /// position are 42P22's conflict.
 pub fn set_op_collations(
     branches: &[String],
@@ -1495,6 +1526,9 @@ pub fn set_op_collations(
             .unwrap_or(branch.len());
         // The relations: `table [AS] alias`, between commas and JOINs.
         let mut relations: Vec<(String, String, Vec<SchemaField>)> = Vec::new();
+        // A relation whose columns are not known here (a derived table, a
+        // name not found): a `*` over it says nothing of the positions.
+        let mut unresolved = false;
         let from_text = &branch[from + 4..end];
         let from_upper = from_text.to_ascii_uppercase();
         let mut cuts = vec![0usize];
@@ -1516,12 +1550,14 @@ pub fn set_op_collations(
                 let words: Vec<&str> = rel.split_whitespace().filter(|w| !w.eq_ignore_ascii_case("AS")).collect();
                 let Some(first) = words.first() else { continue };
                 if first.starts_with('(') {
+                    unresolved = true;
                     continue;
                 }
                 let table = crate::core::sql_scan::bare_name(first);
                 let alias = words.get(1).map(|a| crate::core::sql_scan::bare_name(a)).unwrap_or_else(|| table.clone());
-                if let Some(fields) = table_fields(&table) {
-                    relations.push((table, alias, fields));
+                match table_fields(&table) {
+                    Some(fields) => relations.push((table, alias, fields)),
+                    None => unresolved = true,
                 }
             }
         }
@@ -1531,25 +1567,50 @@ pub fn set_op_collations(
                 list = rest;
             }
         }
-        for (position, item) in crate::core::sql_scan::split_top_level(list, b',').iter().enumerate() {
+        let mut position = 0usize;
+        for item in crate::core::sql_scan::split_top_level(list, b',').iter() {
             let item = item.trim();
             let expr = match crate::core::rql::join::find_keyword(&item.to_ascii_uppercase(), "AS", 0) {
                 Some(a) => item[..a].trim(),
                 None => item,
             };
             let expr = expr.split_whitespace().next().unwrap_or(expr);
-            let strength = if expr == "*" || expr.ends_with(".*") {
-                let ci = relations.iter().any(|(_, alias, fields)| {
-                    (expr == "*" || crate::core::sql_scan::bare_name(&expr[..expr.len() - 2]).eq_ignore_ascii_case(alias))
-                        && fields.iter().any(|f| !f.is_deleted && !is_companion(&f.name) && !of(&f.name, fields).is_binary())
-                });
-                if ci {
-                    return Err(
-                        "UNION, INTERSECT or EXCEPT of * over a column with a case-insensitive collation is not supported yet; name the columns".to_string()
-                    );
+            // A `*` is its relations' columns, each at its own position, as
+            // the star expands: refused before ("UNION, INTERSECT or EXCEPT
+            // of * over a column with a case-insensitive collation is not
+            // supported yet"), which protocheck's TDS branches hit 14 times.
+            let strengths: Vec<Option<Strength>> = if expr == "*" || expr.ends_with(".*") {
+                // Over a relation whose columns are unknown the positions
+                // from here on are too: refused when a known one is
+                // case-insensitive, as before; otherwise nothing more is
+                // read of this branch.
+                if unresolved && (expr == "*" || !relations.iter().any(|(_, alias, _)| {
+                    crate::core::sql_scan::bare_name(&expr[..expr.len() - 2]).eq_ignore_ascii_case(alias)
+                })) {
+                    let ci = relations.iter().any(|(_, _, fields)| {
+                        fields.iter().any(|f| !f.is_deleted && !is_companion(&f.name) && !of(&f.name, fields).is_binary())
+                    });
+                    if ci {
+                        return Err(
+                            "UNION, INTERSECT or EXCEPT of * over a column with a case-insensitive collation is not supported yet; name the columns".to_string()
+                        );
+                    }
+                    break;
                 }
-                None
+                relations
+                    .iter()
+                    .filter(|(_, alias, _)| {
+                        expr == "*" || crate::core::sql_scan::bare_name(&expr[..expr.len() - 2]).eq_ignore_ascii_case(alias)
+                    })
+                    .flat_map(|(_, _, fields)| {
+                        fields
+                            .iter()
+                            .filter(|f| !f.is_deleted && !is_companion(&f.name) && !crate::core::rql::nullable::is_hidden(&f.name))
+                            .map(|f| Some(of(&f.name, fields)).filter(|s| !s.is_binary()))
+                    })
+                    .collect()
             } else {
+                vec![{
                 let (qualifier, column) = match crate::core::sql_scan::last_name_segment(expr).len() < expr.len() {
                     true => {
                         let col = crate::core::sql_scan::bare_name(expr);
@@ -1568,16 +1629,20 @@ pub fn set_op_collations(
                             .map(|f| of(&f.name, fields))
                     })
                     .filter(|s| !s.is_binary())
+                }]
             };
-            if out.len() <= position {
-                out.resize(position + 1, None);
-            }
-            match (out[position], strength) {
-                (Some(a), Some(b)) if a != b => {
-                    return Err("could not determine which collation to use for string comparison".to_string());
+            for strength in strengths {
+                if out.len() <= position {
+                    out.resize(position + 1, None);
                 }
-                (None, Some(b)) => out[position] = Some(b),
-                _ => {}
+                match (out[position], strength) {
+                    (Some(a), Some(b)) if a != b => {
+                        return Err("could not determine which collation to use for string comparison".to_string());
+                    }
+                    (None, Some(b)) => out[position] = Some(b),
+                    _ => {}
+                }
+                position += 1;
             }
         }
     }

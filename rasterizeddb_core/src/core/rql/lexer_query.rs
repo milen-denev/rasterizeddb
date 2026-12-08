@@ -1189,6 +1189,59 @@ fn double_precision_casts(text: &str) -> String {
     out
 }
 
+/// `sql`, a `SELECT DISTINCT` with no `GROUP BY`, as the grouping by its
+/// select items it means: `DISTINCT` dropped and `GROUP BY` each item that
+/// reads anything (a constant is one value for every row and groups
+/// nothing). `None` for a `*`, a window, a set operation, or no key.
+/// `clauses` are the positions in the text after `FROM` of `ORDER BY`,
+/// `LIMIT`, `OFFSET` and a set operator.
+fn distinct_as_grouping(sql: &str, select_end: usize, from_start: usize, clauses: [Option<usize>; 4]) -> Option<String> {
+    let [order_pos, limit_pos, offset_pos, union_pos] = clauses;
+    if union_pos.is_some() {
+        return None;
+    }
+    let list = leading_word(sql[select_end..from_start].trim(), "DISTINCT")?.trim();
+    let mut keys: Vec<&str> = Vec::new();
+    for item in crate::core::sql_scan::split_top_level(list, b',') {
+        let (expr, _) = split_alias(item.trim());
+        let expr = expr.trim();
+        if expr == "*" || expr.ends_with(".*") || crate::core::rql::join::find_keyword(expr, "OVER", 0).is_some() {
+            return None;
+        }
+        let mut bare = String::with_capacity(expr.len());
+        let mut quoted = false;
+        for c in expr.chars() {
+            match c {
+                '\'' => quoted = !quoted,
+                _ if !quoted => bare.push(c),
+                _ => {}
+            }
+        }
+        let constant = !bare.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '"')).any(|w| {
+            w.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '"')
+                && !matches!(w.to_ascii_uppercase().as_str(), "NULL" | "TRUE" | "FALSE")
+        });
+        if !constant {
+            keys.push(expr);
+        }
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    let after_from = &sql[from_start + "FROM".len()..];
+    let at = [order_pos, limit_pos, offset_pos].into_iter().flatten().min().unwrap_or(after_from.len());
+    Some(format!(
+        "{} {} FROM{} GROUP BY {} {}",
+        &sql[..select_end],
+        list,
+        after_from[..at].trim_end(),
+        keys.join(", "),
+        &after_from[at..]
+    )
+    .trim_end()
+    .to_string())
+}
+
 pub(crate) fn split_alias(item: &str) -> (&str, Option<String>) {
     // An explicit `AS` is unambiguous wherever it appears, so it is honoured
     // before any heuristic. Without this, an expression carrying a top-level
@@ -2652,10 +2705,28 @@ fn parse_select_query(
             _ => None,
         })
     {
-        return Err(format!(
+        let refusal = format!(
             "SELECT DISTINCT over column \"{}\" beside an expression, which has a case-insensitive collation, is not supported yet",
             f.name
-        ));
+        );
+        // As the grouping it is: `SELECT DISTINCT c, expr FROM …` is `SELECT
+        // c, expr FROM … GROUP BY c, expr`, which groups the column by its
+        // key (`collation::group_by_keys`). Refused before, which protocheck's
+        // TDS queries hit 8 times in one run.
+        return match distinct_as_grouping(sql, select_end, from_start, [order_pos, limit_pos, offset_pos, union_pos]) {
+            Some(grouped) => parse_select_query(
+                &QueryPurpose::QueryRows(crate::core::rql::lexer_s1::QueryRowsData {
+                    table_name: match query_purpose {
+                        QueryPurpose::QueryRows(q) => q.table_name.clone(),
+                        _ => String::new(),
+                    },
+                    query: grouped,
+                }),
+                schema,
+            )
+            .map_err(|_| refusal),
+            None => Err(refusal),
+        };
     }
     let is_grouped = has_aggregate || !group_by.is_empty();
     // A key naming an output column sorts by that column's value
@@ -3508,6 +3579,24 @@ pub(crate) fn placeholder_column<K: Ord>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_distinct_is_the_grouping_by_its_items() {
+        let sql = "SELECT DISTINCT x.s AS c0, length(x.s) AS c1, 'elder' AS c2 FROM t1 AS x WHERE x.id > 1 ORDER BY c0 LIMIT 3";
+        let select_end = "SELECT".len();
+        let from_start = sql.find(" FROM ").unwrap() + 1;
+        let after = &sql[from_start + 4..];
+        let order = after.find("ORDER");
+        let limit = after.find("LIMIT");
+        assert_eq!(
+            super::distinct_as_grouping(sql, select_end, from_start, [order, limit, None, None]).unwrap(),
+            "SELECT x.s AS c0, length(x.s) AS c1, 'elder' AS c2 FROM t1 AS x WHERE x.id > 1 GROUP BY x.s, length(x.s) ORDER BY c0 LIMIT 3"
+        );
+        let star = "SELECT DISTINCT * FROM t1";
+        assert!(super::distinct_as_grouping(star, 6, star.find("FROM").unwrap(), [None; 4]).is_none());
+        let constants = "SELECT DISTINCT 1, 'a' FROM t1";
+        assert!(super::distinct_as_grouping(constants, 6, constants.find("FROM").unwrap(), [None; 4]).is_none());
+    }
+
     use super::*;
     use crate::core::db_type::DbType;
 
