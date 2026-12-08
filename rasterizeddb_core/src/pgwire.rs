@@ -6674,6 +6674,15 @@ pub(crate) async fn describe_query(
             if let Some(described) = Box::pin(describe_resolved(database, &text, &relations)).await? {
                 return Ok(Some(described));
             }
+            // An item whose outer relation is a derived table (`FROM
+            // (SELECT …) r LEFT JOIN LATERAL (… r.k …)`, what a correlated
+            // scalar subquery over a derived table becomes): the plain
+            // resolver knows no derived table, so the statement described
+            // as NoData and its rows were sent anyway (psql: "server sent
+            // data without prior row description"; protocheck).
+            if let Some(described) = Box::pin(describe_over_derived(database, &text, &relations)).await? {
+                return Ok(Some(described));
+            }
         }
     }
 

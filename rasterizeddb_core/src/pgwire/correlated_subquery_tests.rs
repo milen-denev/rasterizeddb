@@ -1169,3 +1169,43 @@ fn a_copy_is_pruned_to_the_columns_named() {
     assert!(pruned(copy, "d", "SELECT d.id, x.*, 'a * b', d.id * 2 FROM ", after).is_some());
 }
 
+
+/// A correlated scalar subquery over a derived table is a `LATERAL` item
+/// whose outer relation is that derived table. Described, the statement was
+/// NoData (the plain resolver knows no derived table) and its rows were sent
+/// anyway: psql over the extended protocol failed with "server sent data
+/// without prior row description". Inside a LATERAL body, the same gap typed
+/// an empty item's column text ("operator does not exist: integer >= text",
+/// protocheck's nested generator).
+#[tokio::test]
+async fn a_correlated_subquery_over_a_derived_table_is_described() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE pdt1 (id INT NOT NULL PRIMARY KEY, a INT)").await;
+    ok(&db, &mut s, "CREATE TABLE pdt2 (id INT NOT NULL PRIMARY KEY, t1id INT, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO pdt1 VALUES (1, 1), (2, 2)").await;
+    ok(&db, &mut s, "INSERT INTO pdt2 VALUES (1, 1, 5), (2, 2, 6)").await;
+    let derived = "(SELECT r4.k AS k, (SELECT COUNT(*) FROM pdt2 AS z5 WHERE z5.t1id = r4.k) AS v \
+                   FROM (SELECT x6.id AS k FROM pdt1 AS x6 WHERE x6.id > 100) AS r4) AS p2";
+    for (sql, want) in [
+        (
+            "SELECT r.k, (SELECT COUNT(*) FROM pdt2 z WHERE z.t1id = r.k) AS c FROM (SELECT x.id AS k FROM pdt1 x) r".to_string(),
+            vec![("k", DbType::I32), ("c", DbType::I64)],
+        ),
+        (
+            "SELECT d.c FROM (SELECT r.k, (SELECT COUNT(*) FROM pdt2 z WHERE z.t1id = r.k) AS c \
+             FROM (SELECT x.id AS k FROM pdt1 x) r) d"
+                .to_string(),
+            vec![("c", DbType::I64)],
+        ),
+        (format!("SELECT MAX(p2.v) AS m FROM {derived} WHERE p2.k = CAST(NULL AS INTEGER)"), vec![("m", DbType::I64)]),
+    ] {
+        let described = describe_query(&db, &sql).await.unwrap();
+        let fields = described.unwrap_or_else(|| panic!("{sql}: described as NoData")).0;
+        let got: Vec<(&str, DbType)> = fields.iter().map(|(n, t)| (n.as_str(), t.clone())).collect();
+        assert_eq!(got, want, "{sql}");
+    }
+    // Run: the empty derived table's correlated MAX compares as a number.
+    let sql = format!("SELECT x.id FROM pdt1 AS x WHERE x.id >= (SELECT MAX(p2.v) FROM {derived} WHERE p2.k = x.id)");
+    assert_eq!(pg_rows(&db, &mut s, &sql).await, Vec::<Vec<Option<String>>>::new());
+}
