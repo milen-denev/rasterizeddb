@@ -1368,6 +1368,9 @@ impl Session {
             }
         }
         let mut columns: Option<Vec<MyColumn>> = None;
+        // For a header written before rows that came undescribed: taken now,
+        // as a row being read holds the connection.
+        let header_status = self.status(more);
         let mut count = 0u64;
         let mut first_id: Option<u64> = None;
         let mut error: Option<PgNotice> = None;
@@ -1409,6 +1412,27 @@ impl Session {
                                 .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok());
                         }
                         continue;
+                    }
+                    // Rows with no description before them (a portal
+                    // described as NoData that then ran): a header of text
+                    // columns first, one per cell. Without one the rows went
+                    // out bare, the client read the first as an OK packet,
+                    // and every later answer on the connection was the
+                    // previous statement's (protocheck's cache run).
+                    if columns.is_none() {
+                        log::warn!("mysql: rows arrived with no row description; sent as text columns");
+                        let cols: Vec<MyColumn> =
+                            (0..cells.len()).map(|_| MyColumn::text("?column?")).collect();
+                        let at = self.io.begin();
+                        put_lenenc_int(self.io.buf(), cols.len() as u64);
+                        self.io.end(at);
+                        for c in &cols {
+                            results::write_column(&mut self.io, &schema, c);
+                        }
+                        if !deprecate_eof {
+                            results::write_eof(&mut self.io, header_status, 0);
+                        }
+                        columns = Some(cols);
                     }
                     let cols = columns.as_deref().unwrap_or(&[]);
                     match rows_mode {

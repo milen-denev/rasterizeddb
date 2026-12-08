@@ -1272,3 +1272,27 @@ async fn a_where_ends_where_the_next_branch_begins() {
         assert_eq!(got, want, "{sql}");
     }
 }
+
+/// A CTE whose body holds a correlated scalar subquery is described with its
+/// columns: it was NoData, a prepared statement then sent rows a client
+/// could not read ("DataRow field count does not match"), and the MySQL
+/// front end, which takes its column header from this description, sent
+/// rows with no header and desynchronised the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cte_with_a_correlated_subquery_is_described() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE cd1 (id INT NOT NULL PRIMARY KEY, s TEXT)").await;
+    ok(&db, &mut s, "CREATE TABLE cd2 (id INT NOT NULL PRIMARY KEY, t1id INT, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO cd1 VALUES (1, 'apple'), (2, 'kiwi')").await;
+    ok(&db, &mut s, "INSERT INTO cd2 VALUES (1, 1, 5), (2, 1, -3)").await;
+    let sql = "WITH d AS (SELECT (SELECT MIN(y1.v) FROM cd2 AS y1 WHERE y1.t1id = x.id AND y1.v <> 2) AS c0, \
+               COALESCE(SUBSTRING(x.s, 3, 4), 'zz') AS c1, x.id AS c2 FROM cd1 AS x) \
+               SELECT d.c0, d.c1, COUNT(*) AS n FROM d WHERE d.c0 < 9 GROUP BY d.c0, d.c1";
+    let described = describe_query(&db, sql).await.unwrap();
+    let fields = described.unwrap_or_else(|| panic!("{sql}: described as NoData")).0;
+    let got: Vec<(&str, DbType)> = fields.iter().map(|(n, t)| (n.as_str(), t.clone())).collect();
+    assert_eq!(got, vec![("c0", DbType::I32), ("c1", DbType::STRING), ("n", DbType::I64)]);
+    let rows = pg_rows(&db, &mut s, sql).await;
+    assert_eq!(rows, vec![vec![Some("-3".to_string()), Some("ple".to_string()), Some("1".to_string())]]);
+}

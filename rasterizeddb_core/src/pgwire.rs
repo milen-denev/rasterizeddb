@@ -6588,36 +6588,9 @@ pub(crate) async fn describe_query(
         // n8n's statistics flush): typed against the CTEs as a NULL of its
         // type. Run to substitute its answer, it found no relation of that
         // name, and the statement was described as returning nothing.
-        let mut typed = outer.clone();
-        let mut changed = false;
-        for _ in 0..16 {
-            // A correlated one too (n8n's `(SELECT COUNT(*) FROM t s WHERE
-            // s.job = r.job …)` over a RETURNING CTE): a count is a bigint
-            // whatever it reads; anything else as its body describes.
-            let Some(found) = crate::core::rql::subquery::find_scalar_subquery(&typed)
-                .or_else(|| crate::core::rql::subquery::find_correlated_scalar_subquery(&typed))
-            else {
-                break;
-            };
-            let end = if typed[..found.end].ends_with(')') { found.end } else { found.end + 1 };
-            let counts = crate::core::rql::cte::select_list_of(&found.inner_sql).is_some_and(|list| {
-                let item = list.trim();
-                let item = crate::core::rql::join::split_expr_alias(item).0.trim();
-                item.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("COUNT("))
-                    && crate::core::rql::expr::matching_paren(item, 5) == Some(item.len() - 1)
-            });
-            let ty = if counts {
-                Some("BIGINT")
-            } else {
-                match Box::pin(describe_resolved(database, &found.inner_sql, &relations)).await? {
-                    Some((fields, true)) if fields.len() == 1 => crate::core::rql::cte::sql_type_name(&fields[0].1),
-                    _ => None,
-                }
-            };
-            let Some(name) = ty else { break };
-            typed = format!("{}CAST(NULL AS {name}){}", &typed[..found.start], &typed[end..]);
-            changed = true;
-        }
+        let typed = Box::pin(scalar_subqueries_as_typed_nulls(database, &outer, &relations)).await?;
+        let changed = typed.is_some();
+        let typed = typed.unwrap_or_else(|| outer.clone());
         if changed {
             if let Some((fields, true)) = Box::pin(describe_resolved(database, &typed, &relations)).await? {
                 return Ok(Some((widen_union_fields(database, &typed, &relations, fields).await?, true)));
@@ -6872,6 +6845,52 @@ async fn describe_over_derived(
     Box::pin(describe_resolved(database, &rewritten, &all)).await
 }
 
+/// `text` with each scalar subquery, correlated or not, replaced by a NULL
+/// of the type it answers (`CAST(NULL AS bigint)`), typed against
+/// `relations` (the statement's CTEs) as well as the tables; `None` when it
+/// has none that can be typed so. A correlated one in a CTE's body too: the
+/// body was described as nothing, a prepared statement over it answered
+/// NoData and then sent rows, and the MySQL front end, which writes a
+/// result's column header from that description, sent rows with no header,
+/// which desynchronised the connection (protocheck's cache run).
+async fn scalar_subqueries_as_typed_nulls(
+    database: &Arc<Database>,
+    text: &str,
+    relations: &[(String, ScratchFields)],
+) -> io::Result<Option<String>> {
+    let mut typed = text.to_string();
+    let mut changed = false;
+    for _ in 0..16 {
+        // A correlated one too (n8n's `(SELECT COUNT(*) FROM t s WHERE
+        // s.job = r.job …)` over a RETURNING CTE): a count is a bigint
+        // whatever it reads; anything else as its body describes.
+        let Some(found) = crate::core::rql::subquery::find_scalar_subquery(&typed)
+            .or_else(|| crate::core::rql::subquery::find_correlated_scalar_subquery(&typed))
+        else {
+            break;
+        };
+        let end = if typed[..found.end].ends_with(')') { found.end } else { found.end + 1 };
+        let counts = crate::core::rql::cte::select_list_of(&found.inner_sql).is_some_and(|list| {
+            let item = list.trim();
+            let item = crate::core::rql::join::split_expr_alias(item).0.trim();
+            item.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("COUNT("))
+                && crate::core::rql::expr::matching_paren(item, 5) == Some(item.len() - 1)
+        });
+        let ty = if counts {
+            Some("BIGINT")
+        } else {
+            match Box::pin(describe_resolved(database, &found.inner_sql, relations)).await? {
+                Some((fields, true)) if fields.len() == 1 => crate::core::rql::cte::sql_type_name(&fields[0].1),
+                _ => None,
+            }
+        };
+        let Some(name) = ty else { break };
+        typed = format!("{}CAST(NULL AS {name}){}", &typed[..found.start], &typed[end..]);
+        changed = true;
+    }
+    Ok(changed.then_some(typed))
+}
+
 /// Each CTE of `defs` as a relation the statement after them can be described
 /// against: its body's columns, under its name and its column list. Nothing
 /// is materialised. They are accumulated in order so a later CTE may read an
@@ -6894,10 +6913,18 @@ async fn cte_relations(
             Some(Err(e)) => return Err(std::io::Error::other(e)),
             None => def.body.as_str(),
         };
-        let described = match Box::pin(describe_resolved(database, body, &relations)).await? {
+        let mut described = match Box::pin(describe_resolved(database, body, &relations)).await? {
             Some(described) => Some(described),
             None => Box::pin(describe_over_derived(database, body, &relations)).await?,
         };
+        if described.is_none()
+            && let Some(typed) = Box::pin(scalar_subqueries_as_typed_nulls(database, body, &relations)).await?
+        {
+            described = match Box::pin(describe_resolved(database, &typed, &relations)).await? {
+                Some(described) => Some(described),
+                None => Box::pin(describe_over_derived(database, &typed, &relations)).await?,
+            };
+        }
         match described {
             // A body that is itself a `UNION` is materialised with its rows
             // widened, so its relation has the wider column too. A column
