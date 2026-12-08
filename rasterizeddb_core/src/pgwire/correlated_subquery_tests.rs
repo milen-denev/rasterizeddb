@@ -1199,6 +1199,22 @@ async fn a_correlated_subquery_over_a_derived_table_is_described() {
             vec![("c", DbType::I64)],
         ),
         (format!("SELECT MAX(p2.v) AS m FROM {derived} WHERE p2.k = CAST(NULL AS INTEGER)"), vec![("m", DbType::I64)]),
+        // A set operation whose first branch groups over a derived table
+        // and whose second holds a correlated subquery over one.
+        (
+            "SELECT r12.k AS k, COUNT(DISTINCT r12.a) AS v FROM (SELECT x13.id AS k, x13.a AS a FROM pdt1 AS x13) AS r12 \
+             GROUP BY r12.k INTERSECT SELECT r14.k AS k, (SELECT MAX(z15.v) FROM pdt2 AS z15 WHERE z15.t1id = r14.k) AS v \
+             FROM (SELECT x16.id AS k FROM pdt1 AS x16) AS r14"
+                .to_string(),
+            vec![("k", DbType::I32), ("v", DbType::I64)],
+        ),
+        (
+            "SELECT u.v FROM (SELECT r12.k AS k, COUNT(DISTINCT r12.a) AS v FROM (SELECT x13.id AS k, x13.a AS a FROM pdt1 AS x13) \
+             AS r12 GROUP BY r12.k UNION SELECT r14.k AS k, (SELECT MAX(z15.v) FROM pdt2 AS z15 WHERE z15.t1id = r14.k) AS v \
+             FROM (SELECT x16.id AS k FROM pdt1 AS x16) AS r14) AS u"
+                .to_string(),
+            vec![("v", DbType::I64)],
+        ),
     ] {
         let described = describe_query(&db, &sql).await.unwrap();
         let fields = described.unwrap_or_else(|| panic!("{sql}: described as NoData")).0;

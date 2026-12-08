@@ -6778,7 +6778,20 @@ pub(crate) async fn describe_query(
         Some(Ok(parts)) => parts.branches.into_iter().next(),
         _ => None,
     };
-    match describe_resolved(database, first_branch.as_deref().unwrap_or(stmt), &[]).await? {
+    let described = match describe_resolved(database, first_branch.as_deref().unwrap_or(stmt), &[]).await? {
+        Some(described) => Some(described),
+        // A first branch the plain resolver cannot take (a GROUP BY over a
+        // derived table, a correlated subquery): described as a statement of
+        // its own, through every pass above. Left NoData, a set operation
+        // holding one sent its rows anyway, and inside a LATERAL item its
+        // columns were typed text ("operator does not exist: integer =
+        // text"; protocheck's nested generator).
+        None => match first_branch.as_deref() {
+            Some(branch) if branch.trim() != stmt.trim() => Box::pin(describe_query(database, branch)).await?,
+            _ => None,
+        },
+    };
+    match described {
         Some((fields, is_select)) => Ok(Some((widen_union_fields(database, stmt, &[], fields).await?, is_select))),
         None => Ok(None),
     }
