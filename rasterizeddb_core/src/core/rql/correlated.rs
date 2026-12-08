@@ -56,7 +56,14 @@ fn ident(name: &str) -> String {
 }
 
 /// The clauses that end a `FROM` list.
-const AFTER_FROM: &[&str] = &["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
+// A set operator ends a branch's FROM list too: without it the first
+// branch's list ran to the next clause keyword, and a correlated subquery in
+// a later branch's select list was masked as part of it, left in place and
+// refused ("a correlated scalar subquery … is not supported", protocheck
+// crazy: `SELECT … FROM t x INTERSECT SELECT y.id, (SELECT count(*) … y.id)
+// FROM t y`).
+const AFTER_FROM: &[&str] =
+    &["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"];
 
 fn starts_with_word(text: &str, word: &str) -> bool {
     let t = text.trim_start();
@@ -125,6 +132,17 @@ fn outside_from(sql: &str) -> Option<crate::core::rql::subquery::InSubquery> {
         }
         None => sql.to_string(),
     };
+    first_unbound(masked)
+}
+
+/// The first correlated scalar subquery of `sql` that reads `sql`'s own row:
+/// one bound inside a query nested in it is that query's, rewritten when it
+/// runs ([`bound_inside`]).
+pub(crate) fn first_unbound_correlated(sql: &str) -> Option<crate::core::rql::subquery::InSubquery> {
+    first_unbound(sql.to_string())
+}
+
+fn first_unbound(masked: String) -> Option<crate::core::rql::subquery::InSubquery> {
     let mut masked = masked;
     // A subquery correlated with a query nested inside this one is that
     // query's to rewrite, when it runs: `WHERE EXISTS (SELECT 1 FROM (SELECT
@@ -943,6 +961,16 @@ fn rewrite_update_body(sql: &str, set_at: usize, key: &[String]) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_later_branch_without_a_where_before_it_is_rewritten() {
+        let out = rewrite_select(
+            "SELECT x.id AS k, (-7) AS v FROM t1 AS x INTERSECT SELECT y.id AS k, (SELECT count(z.v) FROM t2 AS z WHERE z.t1id = y.id) AS v FROM t1 AS y",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(out.starts_with("SELECT x.id AS k, (-7) AS v FROM t1 AS x INTERSECT SELECT * FROM (SELECT y.id"), "{out}");
+    }
 
     #[test]
     fn a_select_item_becomes_a_left_lateral_join() {

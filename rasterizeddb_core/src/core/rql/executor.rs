@@ -811,8 +811,12 @@ async fn run_subquery_scaled_body(
     // select-list parser as an expression over this query's own rows — a
     // wrong value for every row, not an error. The bodies that can hold one
     // are rewritten to `LATERAL` before they get here
-    // (`cte::materialize_derived`); any other is refused.
-    if let Some(found) = crate::core::rql::subquery::find_correlated_scalar_subquery(sql) {
+    // (`cte::materialize_derived`); any other is refused. Not one bound
+    // inside a query nested in this one, which reads that query's row and is
+    // rewritten when it runs: a set operation reaches here whole, and an
+    // EXISTS in a branch over a derived table holding one was refused
+    // (protocheck crazy: "the subquery for 'u2' failed").
+    if let Some(found) = crate::core::rql::correlated::first_unbound_correlated(sql) {
         return Err(format!(
             "a correlated scalar subquery is not supported here yet: ({}); write it as a join",
             found.inner_sql.trim()
@@ -1255,6 +1259,79 @@ fn outer_relation_names(sql: &str) -> Vec<String> {
     names
 }
 
+/// [`outer_relation_names`] of the set-operation branch of `sql` that holds
+/// byte `at`, or of the whole statement when it is not a set operation.
+///
+/// A subquery in the second branch of `A UNION B` correlates with `B`'s
+/// relations, not with the statement's first `FROM`. Read from that, `…
+/// UNION SELECT r.id FROM t r WHERE EXISTS (… WHERE u.k = r.id)` took the
+/// EXISTS for uncorrelated, ran it alone and failed with "missing
+/// FROM-clause entry for table r" (protocheck crazy).
+fn outer_relation_names_at(sql: &str, at: usize) -> Vec<String> {
+    outer_relation_names(set_op_branch_at(sql, at))
+}
+
+/// The branch of a set operation `sql` that holds byte `at`, without its own
+/// parentheses; `sql` itself when it has no top-level `UNION`, `INTERSECT`
+/// or `EXCEPT`.
+pub(crate) fn set_op_branch_at(sql: &str, at: usize) -> &str {
+    use crate::core::rql::join::find_keyword;
+    let mut ops: Vec<(usize, usize)> = Vec::new();
+    for kw in ["UNION", "INTERSECT", "EXCEPT"] {
+        let mut from = 0;
+        while let Some(p) = find_keyword(sql, kw, from) {
+            ops.push((p, p + kw.len()));
+            from = p + kw.len();
+        }
+    }
+    if ops.is_empty() {
+        return sql;
+    }
+    let start = ops.iter().filter(|(p, _)| *p <= at).map(|(_, e)| *e).max().unwrap_or(0);
+    let end = ops.iter().filter(|(p, _)| *p > at).map(|(p, _)| *p).min().unwrap_or(sql.len());
+    let mut branch = sql[start..end].trim();
+    for word in ["ALL", "DISTINCT"] {
+        if branch.len() > word.len()
+            && branch.as_bytes()[..word.len()].eq_ignore_ascii_case(word.as_bytes())
+            && !branch.as_bytes()[word.len()].is_ascii_alphanumeric()
+        {
+            branch = branch[word.len()..].trim_start();
+        }
+    }
+    // `(SELECT …) UNION (SELECT …)`: the branch's own parentheses.
+    if branch.starts_with('(') {
+        if let Some(close) = crate::core::sql_scan::matching_paren_at(branch.as_bytes(), 0) {
+            return branch[1..close].trim();
+        }
+    }
+    branch
+}
+
+#[cfg(test)]
+mod set_op_branch_tests {
+    use super::{outer_relation_names_at, set_op_branch_at};
+
+    #[test]
+    fn a_subquery_in_a_later_branch_reads_that_branchs_relations() {
+        let sql = "SELECT x.id FROM t1 x WHERE x.id > 4 UNION ALL SELECT r.id FROM t1 AS r WHERE EXISTS (SELECT 1 FROM t2 w WHERE w.k = r.id)";
+        let at = sql.find("EXISTS").unwrap();
+        let names = outer_relation_names_at(sql, at);
+        assert!(names.iter().any(|n| n == "r"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "x"), "{names:?}");
+        let first = outer_relation_names_at(sql, 10);
+        assert!(first.iter().any(|n| n == "x"), "{first:?}");
+    }
+
+    #[test]
+    fn a_parenthesised_branch_is_read_without_its_parentheses() {
+        let sql = "(SELECT a FROM t) INTERSECT (SELECT b FROM u WHERE b IN (SELECT 1)) ORDER BY 1";
+        assert_eq!(set_op_branch_at(sql, sql.find("b IN").unwrap()), "SELECT b FROM u WHERE b IN (SELECT 1)");
+        assert_eq!(set_op_branch_at(sql, 3), "SELECT a FROM t");
+        let plain = "SELECT a FROM t WHERE a IN (SELECT 1 UNION SELECT 2)";
+        assert_eq!(set_op_branch_at(plain, 20), plain);
+    }
+}
+
 fn outer_relation_names_as_written(sql: &str) -> Vec<String> {
     use crate::core::rql::join::find_keyword;
 
@@ -1439,7 +1516,7 @@ pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
             continue;
         }
         let inner = sub.inner_sql.trim();
-        let outer = outer_relation_names(&current);
+        let outer = outer_relation_names_at(&current, sub.start);
         let reads_outer = subquery::outer_refs(inner)
             .iter()
             .any(|(qualifier, _)| outer.iter().any(|o| o.eq_ignore_ascii_case(qualifier)))
@@ -1935,7 +2012,7 @@ pub(crate) fn exists_as_counts(sql: &str) -> Option<String> {
         if inside_a_subquery(&current, clause.start) {
             continue;
         }
-        let outer = outer_relation_names(&current);
+        let outer = outer_relation_names_at(&current, clause.start);
         let Ok((body, bounds)) = subquery::strip_exists_tail(&clause) else {
             continue;
         };
@@ -2108,7 +2185,7 @@ pub async fn substitute_in_subqueries(
         let Some(clause) = top_level_exists(&current) else {
             break;
         };
-        let outer = outer_relation_names(&current);
+        let outer = outer_relation_names_at(&current, clause.start);
 
         // `ORDER BY` / `LIMIT` / `OFFSET` say nothing about *which* rows match,
         // so they are lifted off before anything reads the predicate — see
