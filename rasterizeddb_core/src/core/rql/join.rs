@@ -4978,7 +4978,10 @@ pub fn plan(
         let tracked: Vec<String> = fetch
             .iter()
             .map(|f| f.name.clone())
-            .filter(|n| !crate::core::rql::nullable::is_hidden(n))
+            // Every value column, a hidden one too: a case-insensitive
+            // column's key companion is what GROUP BY groups it by, and its
+            // NULL read as the empty key without its flag.
+            .filter(|n| !crate::core::rql::nullable::is_flag(n))
             .collect();
         for name in tracked {
             if let Some(flag) = crate::core::rql::nullable::flag_field(&name, &schema_sv) {

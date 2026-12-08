@@ -3609,7 +3609,7 @@ impl Session {
                             None => (0, None),
                             Some(ParamValue::Bytes(b)) if oid == 17 => (1, Some(b)),
                             Some(ParamValue::Bytes(b)) => (0, Some(b)),
-                            Some(ParamValue::Text(t)) => (0, Some(t.into_bytes())),
+                            Some(ParamValue::Text(t) | ParamValue::Num(t)) => (0, Some(t.into_bytes())),
                         }
                     })
                     .collect();
@@ -3641,6 +3641,7 @@ impl Session {
                             Some(Some(ParamValue::Text(text))) => {
                                 Token::new(Tok::Str(text.clone().into_bytes()))
                             }
+                            Some(Some(ParamValue::Num(n))) => Token::new(num_token(n)),
                             Some(Some(ParamValue::Bytes(b))) => Token::new(Tok::Str(b.clone())),
                             _ => Token::word("NULL"),
                         },
@@ -3941,7 +3942,7 @@ impl Session {
                             None => (0, None),
                             Some(ParamValue::Bytes(b)) if oid == 17 => (1, Some(b)),
                             Some(ParamValue::Bytes(b)) => (0, Some(b)),
-                            Some(ParamValue::Text(t)) => (0, Some(t.into_bytes())),
+                            Some(ParamValue::Text(t) | ParamValue::Num(t)) => (0, Some(t.into_bytes())),
                         }
                     })
                     .collect();
@@ -3992,6 +3993,7 @@ impl Session {
                             Some(Some(ParamValue::Text(text))) => {
                                 Token::new(Tok::Str(text.clone().into_bytes()))
                             }
+                            Some(Some(ParamValue::Num(n))) => Token::new(num_token(n)),
                             Some(Some(ParamValue::Bytes(b))) => Token::new(Tok::Str(b.clone())),
                             _ => Token::word("NULL"),
                         },
@@ -5420,6 +5422,10 @@ impl Session {
 /// A parameter's value, for the engine.
 enum ParamValue {
     Text(String),
+    /// A value bound with a numeric type (TINY … LONGLONG, FLOAT, DOUBLE):
+    /// inlined as a number. As a string, `NULLIF(?, id)` compared text with
+    /// an integer and the statement failed; `col > ?` compared as text.
+    Num(String),
     Bytes(Vec<u8>),
 }
 
@@ -5467,7 +5473,7 @@ fn decode_params(
         let v = match t {
             T_TINY => {
                 let b = r.u8().map_err(bad)?;
-                ParamValue::Text(if unsigned {
+                ParamValue::Num(if unsigned {
                     b.to_string()
                 } else {
                     (b as i8).to_string()
@@ -5475,7 +5481,7 @@ fn decode_params(
             }
             T_SHORT | T_YEAR => {
                 let v = r.u16().map_err(bad)?;
-                ParamValue::Text(if unsigned {
+                ParamValue::Num(if unsigned {
                     v.to_string()
                 } else {
                     (v as i16).to_string()
@@ -5483,7 +5489,7 @@ fn decode_params(
             }
             T_LONG | T_INT24 => {
                 let v = r.u32().map_err(bad)?;
-                ParamValue::Text(if unsigned {
+                ParamValue::Num(if unsigned {
                     v.to_string()
                 } else {
                     (v as i32).to_string()
@@ -5491,16 +5497,16 @@ fn decode_params(
             }
             T_LONGLONG => {
                 let v = r.u64().map_err(bad)?;
-                ParamValue::Text(if unsigned {
+                ParamValue::Num(if unsigned {
                     v.to_string()
                 } else {
                     (v as i64).to_string()
                 })
             }
-            T_FLOAT => ParamValue::Text(
+            T_FLOAT => ParamValue::Num(
                 f32::from_le_bytes(r.bytes(4).map_err(bad)?.try_into().unwrap()).to_string(),
             ),
-            T_DOUBLE => ParamValue::Text(
+            T_DOUBLE => ParamValue::Num(
                 f64::from_le_bytes(r.bytes(8).map_err(bad)?.try_into().unwrap()).to_string(),
             ),
             T_DATE | T_DATETIME | T_TIMESTAMP => {
@@ -5585,6 +5591,12 @@ fn decode_params(
         out.push(Some(v));
     }
     Ok(out)
+}
+
+/// A numeric parameter as a token: a negative one in parentheses, so
+/// `a - ?` does not become `a - -2`, which reads as a comment.
+fn num_token(n: &str) -> Tok {
+    if n.starts_with('-') { Tok::Raw(format!("({n})")) } else { Tok::Num(n.to_string()) }
 }
 
 /// A column as SHOW COLUMNS describes it.

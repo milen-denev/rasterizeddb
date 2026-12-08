@@ -3125,10 +3125,14 @@ fn expand_null_between(clause: &str) -> String {
     let mut cursor = 0usize;
     let mut k = 0usize;
     while k < spans.len() {
-        if !terms.starts(k) || word(k, "not") || spans[k].kind == NullSpanKind::LPar {
+        if !terms.starts(k) || word(k, "not") {
             k += 1;
             continue;
         }
+        // A term opening with `(` is either a group of conditions, looked
+        // into below, or a parenthesised operand of a BETWEEN after it:
+        // `(a - g) BETWEEN 1 AND 5`, `(-3) BETWEEN …`.
+        let opens_group = spans[k].kind == NullSpanKind::LPar;
         // The condition from `k`, as `fold_null_operand_comparisons` reads
         // one, with its top-level BETWEEN and that BETWEEN's AND.
         let mut end = k;
@@ -3148,7 +3152,7 @@ fn expand_null_between(clause: &str) -> String {
             end += 1;
         }
         let (Some(between), Some(and_at)) = (between, and_at) else {
-            k = end.max(k + 1);
+            k = if opens_group { k + 1 } else { end.max(k + 1) };
             continue;
         };
         let negated = between > k && word(between - 1, "not");
@@ -3160,7 +3164,14 @@ fn expand_null_between(clause: &str) -> String {
             k = end;
             continue;
         }
-        if !(symmetric || null_bound(lo_at, and_at) || null_bound(and_at + 1, end)) {
+        // The tokenizer's own expansion reads a plain column on the left
+        // only. Any other operand — arithmetic, a parenthesised expression,
+        // a constant or a parameter (`$1 BETWEEN lo_col AND hi_col`, the
+        // common "is this instant inside the row's range") — was a syntax
+        // error ("at or near BETWEEN", or `NOT BETWEEN` read as a column
+        // named BETWEEN). Expanded here, each half is an ordinary comparison.
+        let plain_column = operand_end == k + 1 && spans[k].kind == NullSpanKind::Word;
+        if !(symmetric || null_bound(lo_at, and_at) || null_bound(and_at + 1, end) || !plain_column) {
             k = end;
             continue;
         }
