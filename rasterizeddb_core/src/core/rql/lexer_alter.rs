@@ -1040,13 +1040,23 @@ pub fn parse_drop_table(sql: &str) -> Result<(String, bool), String> {
         return Err("not a DROP TABLE statement".to_string());
     }
 
-    let mut tokens = sql.split_whitespace().skip(2).peekable();
+    let mut rest = sql["DROP TABLE".len()..].trim_start();
     let mut if_exists = false;
-    let mut token = tokens.next().ok_or("DROP TABLE names no relation")?;
-    if token.eq_ignore_ascii_case("IF") {
-        tokens.next(); // EXISTS
+    let word_is = |text: &str, w: &str| {
+        text.len() >= w.len()
+            && text.as_bytes()[..w.len()].eq_ignore_ascii_case(w.as_bytes())
+            && text.as_bytes().get(w.len()).is_none_or(|b| b.is_ascii_whitespace())
+    };
+    if word_is(rest, "IF") {
+        rest = rest[2..].trim_start();
+        if !word_is(rest, "EXISTS") {
+            return Err(syntax_error_near(rest));
+        }
+        rest = rest[6..].trim_start();
         if_exists = true;
-        token = tokens.next().ok_or("DROP TABLE names no relation")?;
+    }
+    if rest.is_empty() {
+        return Err("DROP TABLE names no relation".to_string());
     }
 
     // Several names are `expand_multi_drop`'s; a comma inside a quoted name
@@ -1055,7 +1065,43 @@ pub fn parse_drop_table(sql: &str) -> Result<(String, bool), String> {
         return Err("dropping several tables in one statement is not supported yet".to_string());
     }
 
-    Ok((bare_name(token), if_exists))
+    // The name runs to the first space outside quotes: `"my table"` and
+    // `"s"."t"` whole. After it only `CASCADE` or `RESTRICT` may stand.
+    // Anything else was ignored, and `DROP TABLE t junk` dropped `t` where
+    // PostgreSQL answers a syntax error (protocheck's wire fuzzer).
+    let bytes = rest.as_bytes();
+    let mut end = 0;
+    let mut quoted = false;
+    while end < bytes.len() {
+        match bytes[end] {
+            b'"' => quoted = !quoted,
+            b if b.is_ascii_whitespace() && !quoted => break,
+            _ => {}
+        }
+        end += 1;
+    }
+    if quoted {
+        return Err("unterminated quoted identifier".to_string());
+    }
+    let name = &rest[..end];
+    let tail = rest[end..].trim();
+    if !(tail.is_empty() || tail.eq_ignore_ascii_case("CASCADE") || tail.eq_ignore_ascii_case("RESTRICT")) {
+        return Err(syntax_error_near(tail));
+    }
+    // An unquoted name cannot start with a digit: `1_pg` is a number and a
+    // word, which PostgreSQL refuses.
+    let last = crate::core::sql_scan::last_name_segment(name);
+    if last.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return Err(syntax_error_near(last));
+    }
+
+    Ok((bare_name(name), if_exists))
+}
+
+/// PostgreSQL's wording for a statement that goes wrong at `text`.
+fn syntax_error_near(text: &str) -> String {
+    let word = text.split_whitespace().next().unwrap_or("");
+    format!("syntax error at or near \"{word}\"")
 }
 
 /// Rewrites `CREATE UNIQUE INDEX name ON t (cols)` as the equivalent
@@ -1932,6 +1978,14 @@ mod tests {
             ("users".into(), true)
         );
         assert!(parse_drop_table("DROP TABLE a, b").is_err());
+        // Trailing words were ignored and the table dropped.
+        assert!(parse_drop_table("DROP TABLE t junk").is_err());
+        assert!(parse_drop_table("DROP TABLE IF EXISTS t1  at").is_err());
+        assert!(parse_drop_table("DROP TABLE IF EXISTS 1_pg").is_err());
+        assert!(parse_drop_table("DROP TABLE IF t").is_err());
+        assert_eq!(parse_drop_table("DROP TABLE t CASCADE").unwrap(), ("t".to_string(), false));
+        assert_eq!(parse_drop_table("drop table if exists t restrict;").unwrap(), ("t".to_string(), true));
+        assert_eq!(parse_drop_table(r#"DROP TABLE "my table""#).unwrap(), ("my table".to_string(), false));
         assert_eq!(parse_drop_table(r#"DROP TABLE "a,b""#).unwrap(), ("a,b".to_string(), false));
         assert_eq!(
             expand_multi_drop(r#"DROP TABLE IF EXISTS a, "b,c", s.d CASCADE;"#).unwrap(),
