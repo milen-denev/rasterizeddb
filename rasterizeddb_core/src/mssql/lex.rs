@@ -246,7 +246,12 @@ pub(crate) fn lex(sql: &str) -> Result<Vec<Token>, LexError> {
                         b'}' => "}",
                         _ => "\u{FFFD}",
                     });
-                i += op.len().max(1);
+                // The bytes the operator took from the text: one for a byte
+                // no operator starts with. Its stand-in `\u{FFFD}` is three
+                // bytes long, and advancing by those landed inside the next
+                // character when one followed (`?ሀ` panicked the lexer:
+                // protocheck's wire fuzzer).
+                i += if op == "\u{FFFD}" { 1 } else { op.len() };
                 Tok::Op(op.to_string())
             }
         };
@@ -295,6 +300,20 @@ mod tests {
 
     fn toks(sql: &str) -> Vec<Tok> {
         lex(sql).unwrap().into_iter().map(|t| t.tok).collect()
+    }
+
+    /// A byte no token starts with, then a multibyte character: the lexer
+    /// stepped three bytes over the one and sliced inside the other
+    /// (protocheck's wire fuzzer).
+    #[test]
+    fn an_unknown_byte_before_a_multibyte_character_is_one_byte() {
+        for text in ["?ሀ", "SELECT ?ሀ", "`日本`", "SELECT 1 ? ? é", "\\ሀ\\", "?😀?"] {
+            for end in (0..=text.len()).filter(|e| text.is_char_boundary(*e)) {
+                let _ = lex(&text[..end]);
+            }
+        }
+        let t = toks("? ሀ");
+        assert_eq!(t.last(), Some(&Tok::Word("ሀ".to_string())));
     }
 
     #[test]

@@ -887,6 +887,10 @@ mod joined_write_tests;
 mod correlated_write_exists_tests;
 
 #[cfg(test)]
+#[path = "semi_join_fault_tests.rs"]
+mod semi_join_fault_tests;
+
+#[cfg(test)]
 #[path = "cast_path_truth_test_tests.rs"]
 mod cast_path_truth_test_tests;
 

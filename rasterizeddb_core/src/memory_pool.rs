@@ -204,6 +204,28 @@ fn reuse_push(ptr: *mut u8, alloc_size: usize) -> bool {
         .unwrap_or(false)
 }
 
+/// Hands every block parked on this thread's free lists back to the
+/// allocator: what an idle worker keeps (up to about 1.2 MiB) when the
+/// server goes quiet (`crate::idle_trim`). The lists fill again from the
+/// next statement's frees.
+pub fn flush_thread_free_lists() {
+    #[cfg(feature = "memory_pool_reuse")]
+    let _ = FREE_LISTS.try_with(|cell| {
+        // SAFETY: the lists are this thread's own and nothing else on this
+        // thread holds a reference into them across this call.
+        let lists = unsafe { &mut *cell.get() };
+        for class in 0..N_CLASSES {
+            for i in 0..lists.len[class] as usize {
+                let ptr = std::mem::replace(&mut lists.slots[class][i], std::ptr::null_mut());
+                if !ptr.is_null() {
+                    unsafe { mi_free(ptr as *mut _) };
+                }
+            }
+            lists.len[class] = 0;
+        }
+    });
+}
+
 // Define the maximum size for inline allocation
 // NOTE: Keep this small enough that common "large" test sizes (e.g. 100/128)
 // are forced onto the heap.

@@ -101,6 +101,65 @@ pub fn oid_to_db_type(oid: i32) -> Option<DbType> {
 /// bodies, and comments are left alone, so a statement that merely *mentions*
 /// `$1` in text is not corrupted.
 pub fn inline_params(sql: &str, params: &[BoundParam]) -> Result<String, String> {
+    inline_params_where(sql, params, false, true)
+}
+
+/// The text a `Describe` of the *statement* reads, with its parameters'
+/// types as Bind will read them (`oids`, declared or inferred), or `None`
+/// to describe it as written.
+///
+/// An `Execute` inlines the values and the engine types what it reads, so
+/// a statement described with its placeholders standing (`ABS(NULLIF($1,
+/// $2))`, `$1 AS c`) was told text while its rows carried an int4: a client
+/// reading binary results (tokio-postgres, pgjdbc, Npgsql) decoded the
+/// integer's four bytes as a string (protocheck cache seeds 22, 23). So the
+/// statement is described as a portal of it would be: each parameter
+/// inlined as a value of its type (`statement_stand_in`), the way Bind
+/// inlines one. `None` when a parameter's type has no stand-in: then
+/// [`statement_select_items_text`].
+pub fn statement_describe_text(sql: &str, oids: &[i32]) -> Option<String> {
+    if oids.is_empty() {
+        return None;
+    }
+    let values: Vec<BoundParam> = oids
+        .iter()
+        .map(|&oid| statement_stand_in(oid).map(|v| BoundParam { value: Some(v.as_bytes().to_vec()), format: 0, oid }))
+        .collect::<Option<_>>()?;
+    let out = inline_params_where(sql, &values, false, true).ok()?;
+    (out != sql).then_some(out)
+}
+
+/// The fallback of [`statement_describe_text`], for a statement whose
+/// stand-ins do not describe or a parameter with none: only the placeholders
+/// that are whole select items are typed (`NULL::bigint` for `$1 AS c`), the
+/// rest left standing.
+pub fn statement_select_items_text(sql: &str, oids: &[i32]) -> Option<String> {
+    if oids.is_empty() {
+        return None;
+    }
+    let nulls: Vec<BoundParam> = oids.iter().map(|&oid| BoundParam { value: None, format: 0, oid }).collect();
+    let out = inline_params_where(sql, &nulls, true, true).ok()?;
+    (out != sql).then_some(out)
+}
+
+/// A value of `oid`'s type, in text format, that inlines as any value of the
+/// type does: a small number (one, so a division by it describes), a short
+/// string, a date. `None` for a type whose values inline in more than one
+/// shape (JSON, arrays, byte strings).
+fn statement_stand_in(oid: i32) -> Option<&'static str> {
+    Some(match oid {
+        OID_INT2 | OID_INT4 | OID_INT8 | OID_OID | OID_NUMERIC | OID_FLOAT4 | OID_FLOAT8 => "1",
+        OID_BOOL => "t",
+        0 | OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME | OID_CHAR => "1",
+        OID_DATE => "2000-01-01",
+        OID_TIMESTAMP => "2000-01-01 00:00:00",
+        OID_TIMESTAMPTZ => "2000-01-01 00:00:00+00",
+        OID_UUID => "00000000-0000-0000-0000-000000000000",
+        _ => return None,
+    })
+}
+
+fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool, type_select_items: bool) -> Result<String, String> {
     let bytes = sql.as_bytes();
     if params.is_empty() || memchr::memchr(b'$', bytes).is_none() {
         return Ok(sql.to_string());
@@ -172,6 +231,7 @@ pub fn inline_params(sql: &str, params: &[BoundParam]) -> Result<String, String>
                 // `timestamp` column would drop the zone a `::timestamptz`
                 // value asked to be converted by.
                 let param = &params[n - 1];
+                let placeholder_at = i;
                 let cast_type = (param.oid == 0 && param.format == 0)
                     .then(|| placeholder_cast(bytes, j))
                     .flatten()
@@ -270,7 +330,12 @@ pub fn inline_params(sql: &str, params: &[BoundParam]) -> Result<String, String>
                 // `$1::int::posint` bound to -3 is `(-3)::posint`. Bare it was
                 // `-3::posint`, which is `-(3::posint)`: the same number, but
                 // a cast that checks its value (a domain's) checked 3.
-                if out[value_at..].starts_with('-') && sql[i..].trim_start().starts_with("::") {
+                // Right after a written minus, `-$2` bound to -1, it is
+                // parenthesised too: bare it was `--1`, a comment that took
+                // the rest of the line ("a parenthesis is not closed").
+                if out[value_at..].starts_with('-')
+                    && (sql[i..].trim_start().starts_with("::") || out[..value_at].ends_with('-'))
+                {
                     out.insert(value_at, '(');
                     out.push(')');
                 }
@@ -332,6 +397,55 @@ pub fn inline_params(sql: &str, params: &[BoundParam]) -> Result<String, String>
                     out.truncate(value_at);
                     out.push_str(truth);
                 }
+                // A placeholder that is a whole select item is the column's
+                // only source of a type, and it is its parameter's type, as
+                // in PostgreSQL. Inlined bare, the engine typed the literal
+                // instead: an int8 parameter came back an int4 (or an int8
+                // when the value was large), a NULL as text, and an untyped
+                // one that looked like a number as an integer where
+                // PostgreSQL answers text. A statement `Describe` reads the
+                // same typing (`statement_describe_text`), so what the
+                // client is told is what it receives.
+                if type_select_items && !sql[i..].trim_start().starts_with("::") && select_item(&out[..value_at], &sql[i..]) {
+                    let ty = match consumed_cast {
+                        Some(cast) => select_item_cast(cast),
+                        None => select_item_oid_type(params[n - 1].oid),
+                    };
+                    let literal = &out[value_at..];
+                    if ty == Some("boolean") && matches!(literal, "1" | "0") {
+                        let word = if literal == "1" { "true" } else { "false" };
+                        out.truncate(value_at);
+                        out.push_str(word);
+                        if consumed_cast.is_none() && !next_is_alias(&sql[i..]) {
+                            out.push_str(" AS \"?column?\"");
+                        }
+                    } else if let Some(ty) = ty {
+                        if !literal.contains("::") {
+                            if literal.starts_with('-') {
+                                out.insert(value_at, '(');
+                                out.push(')');
+                            }
+                            out.push_str("::");
+                            out.push_str(ty);
+                        }
+                        // Named as PostgreSQL names a bare placeholder, not
+                        // after the cast (`int8`).
+                        if consumed_cast.is_none() && !next_is_alias(&sql[i..]) {
+                            out.push_str(" AS \"?column?\"");
+                        }
+                    } else if select_items_only {
+                        // Untyped: described as the placeholder it is (text).
+                        out.truncate(value_at);
+                        out.push_str(&sql[placeholder_at..i]);
+                    } else if consumed_cast.is_none() && params[n - 1].oid == 0 && is_numeric_literal(literal) {
+                        let number = literal.to_string();
+                        out.truncate(value_at);
+                        push_quoted_literal(&mut out, &number);
+                    }
+                } else if select_items_only {
+                    out.truncate(value_at);
+                    out.push_str(&sql[placeholder_at..i]);
+                }
                 copied = i;
             }
             // A lone `-` or `/`.
@@ -341,6 +455,133 @@ pub fn inline_params(sql: &str, params: &[BoundParam]) -> Result<String, String>
 
     out.push_str(&sql[copied..]);
     Ok(out)
+}
+
+/// Whether a value between `before` and `after` is a whole select item:
+/// after `SELECT`, `DISTINCT` or a comma of a select list, and ending the
+/// item (a comma, `AS`, `FROM`, a closing parenthesis, a clause, the end).
+/// A call's argument, a `VALUES` row's value or an `IN` list's member is
+/// not one: the call, the column written or the comparison types it.
+fn select_item(before: &str, after: &str) -> bool {
+    let trimmed = before.trim_end().as_bytes();
+    let after = after.trim_start();
+    let next_word = |w: &str| {
+        after.len() >= w.len()
+            && after.as_bytes()[..w.len()].eq_ignore_ascii_case(w.as_bytes())
+            && after.as_bytes().get(w.len()).is_none_or(|b| !is_identifier_byte(*b))
+    };
+    let ends_item = after.is_empty()
+        || after.starts_with([',', ')', ';'])
+        || ["AS", "FROM", "UNION", "INTERSECT", "EXCEPT", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "INTO"]
+            .into_iter()
+            .any(next_word);
+    if !ends_item {
+        return false;
+    }
+    if ends_with_word(trimmed, "SELECT") || ends_with_word(trimmed, "DISTINCT") {
+        return true;
+    }
+    trimmed.last() == Some(&b',') && in_select_list(&trimmed[..trimmed.len() - 1])
+}
+
+/// Whether `after` (what follows a select item's value) starts with `AS`.
+fn next_is_alias(after: &str) -> bool {
+    let a = after.trim_start().as_bytes();
+    a.len() >= 2 && a[..2].eq_ignore_ascii_case(b"AS") && a.get(2).is_none_or(|b| !is_identifier_byte(*b))
+}
+
+/// Whether `bytes` ends in the word `w`, standing alone.
+fn ends_with_word(bytes: &[u8], w: &str) -> bool {
+    bytes.len() >= w.len()
+        && bytes[bytes.len() - w.len()..].eq_ignore_ascii_case(w.as_bytes())
+        && (bytes.len() == w.len() || !is_identifier_byte(bytes[bytes.len() - w.len() - 1]))
+}
+
+/// Whether the comma ending `before` separates a select list's items: read
+/// backwards, a `SELECT` (or `DISTINCT`) at the comma's own depth comes before
+/// an unmatched `(` (a call's arguments, a `VALUES` row, an `IN` list) or a
+/// word that opens another clause. Only the last 8 kB are read: a select list
+/// longer than that is left untyped rather than read again per placeholder.
+fn in_select_list(before: &[u8]) -> bool {
+    const WINDOW: usize = 8 * 1024;
+    let floor = before.len().saturating_sub(WINDOW);
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = before.len();
+    while i > floor {
+        i -= 1;
+        let b = before[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b')' => depth += 1,
+            b'(' if depth == 0 => return false,
+            b'(' => depth -= 1,
+            _ if depth == 0 && b.is_ascii_alphabetic() && before.get(i + 1).is_none_or(|n| !is_identifier_byte(*n)) => {
+                let end = i + 1;
+                while i > floor && is_identifier_byte(before[i - 1]) {
+                    i -= 1;
+                }
+                let word = &before[i..end];
+                let is = |w: &str| word.eq_ignore_ascii_case(w.as_bytes());
+                if is("SELECT") || is("DISTINCT") {
+                    return true;
+                }
+                if ["FROM", "WHERE", "BY", "SET", "VALUES", "ON", "HAVING", "LIMIT", "OFFSET", "RETURNING", "INTO", "USING", "THEN", "WHEN", "ELSE"]
+                    .into_iter()
+                    .any(is)
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The type a select item cast on its placeholder (`$1::bigint`) keeps once
+/// the value is inlined. `None` for a cast the inlined literal already
+/// carries the type of, or one not known to survive on a literal.
+fn select_item_cast(cast: &str) -> Option<&'static str> {
+    let c = cast.to_ascii_lowercase();
+    Some(match c.as_str() {
+        "bigint" | "int8" => "bigint",
+        "int" | "integer" | "int4" => "int",
+        "smallint" | "int2" => "smallint",
+        "numeric" | "decimal" => "numeric",
+        "real" | "float4" => "real",
+        "float8" | "double precision" => "float8",
+        "date" => "date",
+        "timestamp" | "timestamp without time zone" => "timestamp",
+        "timestamptz" | "timestamp with time zone" => "timestamptz",
+        "uuid" => "uuid",
+        "boolean" | "bool" => "boolean",
+        _ => return None,
+    })
+}
+
+/// [`select_item_cast`] for a parameter's declared (or inferred) type.
+fn select_item_oid_type(oid: i32) -> Option<&'static str> {
+    Some(match oid {
+        OID_INT8 => "bigint",
+        OID_INT4 => "int",
+        OID_INT2 => "smallint",
+        OID_NUMERIC => "numeric",
+        OID_FLOAT4 => "real",
+        OID_FLOAT8 => "float8",
+        OID_DATE => "date",
+        OID_TIMESTAMP => "timestamp",
+        OID_TIMESTAMPTZ => "timestamptz",
+        OID_UUID => "uuid",
+        OID_BOOL => "boolean",
+        _ => return None,
+    })
 }
 
 /// Whether a value written after `before` is an operand of a comparison in
@@ -1380,7 +1621,7 @@ mod tests {
         assert_eq!(
             inline_params("SELECT $1::timestamptz, $2::timestamp, $3::text", &[text(0, zoned), text(0, zoned), text(0, zoned)])
                 .unwrap(),
-            "SELECT '2024-01-01 08:00:00+00', '2024-01-01 10:00:00', '2024-01-01 10:00:00+02'"
+            "SELECT '2024-01-01 08:00:00+00'::timestamptz, '2024-01-01 10:00:00'::timestamp, '2024-01-01 10:00:00+02'"
         );
     }
 
@@ -1451,9 +1692,9 @@ mod tests {
         );
         assert_eq!(
             inline_params("SELECT $1::TIMESTAMP WITHOUT TIME ZONE", &[text(0, zoned)]).unwrap(),
-            "SELECT '2024-01-01 10:00:00'"
+            "SELECT '2024-01-01 10:00:00'::timestamp"
         );
-        assert_eq!(inline_params("SELECT $1::double  precision", &[text(0, "1.5")]).unwrap(), "SELECT 1.5");
+        assert_eq!(inline_params("SELECT $1::double  precision", &[text(0, "1.5")]).unwrap(), "SELECT 1.5::float8");
         assert_eq!(inline_params("SELECT $1::character varying, $2", &[text(0, "a"), text(0, "b")]).unwrap(), "SELECT 'a', 'b'");
         assert_eq!(inline_params("SELECT $1::time with time zone", &[text(0, "10:00:00+02")]).unwrap(), "SELECT '10:00:00+02'");
         // A modifier after it: the cast stays, whole, as a one-word one does.
@@ -1474,8 +1715,17 @@ mod tests {
         // whole value, as PostgreSQL casts a bound one.
         assert_eq!(inline_params("SELECT $1::int::posint", &[n("-3")]).unwrap(), "SELECT (-3)::posint");
         assert_eq!(inline_params("SELECT $1::posint", &[n("-3")]).unwrap(), "SELECT (-3)::posint");
-        assert_eq!(inline_params("SELECT $1::int, $2", &[n("-3"), n("-4")]).unwrap(), "SELECT -3, -4");
+        assert_eq!(inline_params("SELECT $1::int, $2", &[n("-3"), n("-4")]).unwrap(), "SELECT (-3)::int, (-4)::int AS \"?column?\"");
         assert_eq!(inline_params("SELECT $1::posint", &[n("3")]).unwrap(), "SELECT 3::posint");
+    }
+
+    #[test]
+    fn a_negative_number_after_a_minus_is_not_a_comment() {
+        let n = |v: &str| text(OID_INT4, v);
+        // `--1` would be a comment taking the rest of the statement.
+        assert_eq!(inline_params("SELECT x FROM t WHERE a > (-$1)", &[n("-1")]).unwrap(), "SELECT x FROM t WHERE a > (-(-1))");
+        assert_eq!(inline_params("SELECT x FROM t WHERE a > 2 - $1", &[n("-1")]).unwrap(), "SELECT x FROM t WHERE a > 2 - -1");
+        assert_eq!(inline_params("SELECT x FROM t WHERE a > -$1", &[n("1")]).unwrap(), "SELECT x FROM t WHERE a > -1");
     }
 
     fn text(oid: i32, s: &str) -> BoundParam {
@@ -1500,6 +1750,38 @@ mod tests {
         }
     }
 
+    /// A placeholder that is a whole select item takes its parameter's type,
+    /// as PostgreSQL types it, and a statement describe is told the same
+    /// (protocheck cache seed 22: `$1 AS c1` described text, sent int4).
+    #[test]
+    fn a_select_item_placeholder_is_its_parameters_type() {
+        let one = |sql: &str, p: BoundParam| inline_params(sql, &[p]).unwrap();
+        assert_eq!(one("SELECT $1 AS c1, x.id FROM t x", text(OID_INT8, "-6")), "SELECT (-6)::bigint AS c1, x.id FROM t x");
+        assert_eq!(one("SELECT DISTINCT a, $1 FROM t", text(OID_INT8, "5")), "SELECT DISTINCT a, 5::bigint AS \"?column?\" FROM t");
+        assert_eq!(one("SELECT a, $1, b FROM t", text(OID_INT2, "5")), "SELECT a, 5::smallint AS \"?column?\", b FROM t");
+        assert_eq!(one("SELECT $1", text(0, "5")), "SELECT '5'");
+        assert_eq!(one("SELECT $1 AS b", text(OID_BOOL, "t")), "SELECT true AS b");
+        assert_eq!(one("SELECT $1 AS c", null(OID_INT4)), "SELECT NULL::int AS c");
+        assert_eq!(one("SELECT $1 AS c", text(OID_INT4, "7")), "SELECT 7::int AS c");
+        assert_eq!(one("SELECT $1::bigint AS c", text(0, "7")), "SELECT 7::bigint AS c");
+        assert_eq!(one("SELECT * FROM t WHERE id IN (SELECT $1)", text(OID_INT8, "7")), "SELECT * FROM t WHERE id IN (SELECT 7::bigint AS \"?column?\")");
+        // Not select items: the call, the row or the comparison types them.
+        assert_eq!(one("SELECT f(a, $1) FROM t", text(OID_INT8, "5")), "SELECT f(a, 5) FROM t");
+        assert_eq!(one("SELECT a FROM t WHERE b IN (1, $1)", text(OID_INT8, "5")), "SELECT a FROM t WHERE b IN (1, 5)");
+        assert_eq!(one("INSERT INTO t VALUES (1, $1)", text(OID_INT8, "5")), "INSERT INTO t VALUES (1, 5)");
+        assert_eq!(one("SELECT a FROM t ORDER BY a, $1", text(OID_INT8, "1")), "SELECT a FROM t ORDER BY a, 1");
+        assert_eq!(one("UPDATE t SET a = 1, b = $1", text(OID_INT8, "5")), "UPDATE t SET a = 1, b = 5");
+        assert_eq!(one("SELECT a FROM t LIMIT $1", text(OID_INT8, "5")), "SELECT a FROM t LIMIT 5");
+
+        assert_eq!(
+            statement_select_items_text("SELECT $1 AS a, b FROM t WHERE c = $2", &[OID_INT8, OID_INT4]).as_deref(),
+            Some("SELECT NULL::bigint AS a, b FROM t WHERE c = $2")
+        );
+        assert_eq!(statement_select_items_text("SELECT a FROM t WHERE c = $1", &[OID_INT8]), None);
+        assert_eq!(statement_select_items_text("SELECT $1 AS a", &[0]), None);
+        assert_eq!(statement_select_items_text("SELECT $1::bigint AS a", &[0]).as_deref(), Some("SELECT NULL::bigint AS a"));
+    }
+
     #[test]
     fn inlines_positional_params_in_order() {
         let sql = "SELECT * FROM t WHERE a = $1 AND b = $2";
@@ -1510,26 +1792,26 @@ mod tests {
     #[test]
     fn reuses_a_param_referenced_twice() {
         let out = inline_params("SELECT $1, $1", &[text(OID_INT4, "3")]).unwrap();
-        assert_eq!(out, "SELECT 3, 3");
+        assert_eq!(out, "SELECT 3::int AS \"?column?\", 3::int AS \"?column?\"");
     }
 
     #[test]
     fn param_beyond_ten_is_read_as_one_number() {
         let params: Vec<BoundParam> = (1..=12).map(|i| text(OID_INT4, &i.to_string())).collect();
         let out = inline_params("SELECT $12, $1", &params).unwrap();
-        assert_eq!(out, "SELECT 12, 1");
+        assert_eq!(out, "SELECT 12::int AS \"?column?\", 1::int AS \"?column?\"");
     }
 
     #[test]
     fn leaves_placeholders_inside_literals_alone() {
         let out = inline_params("SELECT '$1', \"$1\", $1", &[text(OID_INT4, "9")]).unwrap();
-        assert_eq!(out, "SELECT '$1', \"$1\", 9");
+        assert_eq!(out, "SELECT '$1', \"$1\", 9::int AS \"?column?\"");
     }
 
     #[test]
     fn leaves_placeholders_inside_comments_alone() {
         let out = inline_params("SELECT $1 -- $2\n, $1", &[text(OID_INT4, "5")]).unwrap();
-        assert_eq!(out, "SELECT 5 -- $2\n, 5");
+        assert_eq!(out, "SELECT 5 -- $2\n, 5::int AS \"?column?\"");
         let out = inline_params("SELECT /* $2 */ $1", &[text(OID_INT4, "5")]).unwrap();
         assert_eq!(out, "SELECT /* $2 */ 5");
     }
@@ -1537,7 +1819,7 @@ mod tests {
     #[test]
     fn leaves_dollar_quoted_bodies_alone() {
         let out = inline_params("SELECT $tag$ $1 $tag$, $1", &[text(OID_INT4, "5")]).unwrap();
-        assert_eq!(out, "SELECT $tag$ $1 $tag$, 5");
+        assert_eq!(out, "SELECT $tag$ $1 $tag$, 5::int AS \"?column?\"");
     }
 
     #[test]
@@ -1549,13 +1831,13 @@ mod tests {
         let out = inline_params(r"SELECT E'it\'s $1', $1", &[text(OID_INT4, "5")]).unwrap();
         assert_eq!(out, r"SELECT E'it\'s $1', 5");
         let out = inline_params(r"SELECT e'\\', $1", &[text(OID_INT4, "5")]).unwrap();
-        assert_eq!(out, r"SELECT e'\\', 5");
+        assert_eq!(out, r#"SELECT e'\\', 5::int AS "?column?""#);
         let out = inline_params(r"SELECT E'a''b\' $1' || $1", &[text(OID_INT4, "5")]).unwrap();
         assert_eq!(out, r"SELECT E'a''b\' $1' || 5");
         // An identifier ending in E is not an escape-string prefix: a standard
         // string follows, where a backslash is just a backslash.
         let out = inline_params(r"SELECT name'\' , $1", &[text(OID_INT4, "5")]).unwrap();
-        assert_eq!(out, r"SELECT name'\' , 5");
+        assert_eq!(out, r#"SELECT name'\' , 5::int AS "?column?""#);
     }
 
     #[test]
@@ -1566,7 +1848,7 @@ mod tests {
         let out = inline_params("SELECT a$b$ FROM t WHERE x = $1", &[text(OID_INT4, "5")]).unwrap();
         assert_eq!(out, "SELECT a$b$ FROM t WHERE x = 5");
         let out = inline_params("SELECT $$ $1 $$, $1", &[text(OID_INT4, "5")]).unwrap();
-        assert_eq!(out, "SELECT $$ $1 $$, 5");
+        assert_eq!(out, "SELECT $$ $1 $$, 5::int AS \"?column?\"");
     }
 
     #[test]
@@ -2013,7 +2295,9 @@ mod inline_reference {
                             i = k;
                         }
                     }
-                    if out[value_at..].starts_with('-') && sql[i..].trim_start().starts_with("::") {
+                    if out[value_at..].starts_with('-')
+                        && (sql[i..].trim_start().starts_with("::") || out[..value_at].ends_with('-'))
+                    {
                         out.insert(value_at, '(');
                         out.push(')');
                     }
@@ -2174,8 +2458,10 @@ mod inline_reference {
                 _ => params.len() - 1,
             };
             let p = &params[..take];
+            // The reference predates select-item typing (`select_item`),
+            // which `a_select_item_placeholder_is_its_parameters_type` covers.
             assert_eq!(
-                inline_params(&sql, p),
+                super::inline_params_where(&sql, p, false, false),
                 inline_params_reference(&sql, p),
                 "statement: {:?}",
                 sql

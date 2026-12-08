@@ -1600,6 +1600,35 @@ impl Session {
         }
     }
 
+    /// The types `params` are parsed with: a value whose parameter was
+    /// declared a number (`@p int`, `@p decimal(9,2)`) as one, bigint or
+    /// numeric, as the MySQL front end types a bound number
+    /// (`retype_for_numbers`). Untyped, `@P2 < @P3` bound to -7 and -9
+    /// compared the two as text and answered true. A value that does not
+    /// read as a number, and every other parameter, stays as declared.
+    fn declared_oids(&self, params: &[(i16, Option<Vec<u8>>, u32)]) -> Vec<u32> {
+        params
+            .iter()
+            .enumerate()
+            .map(|(k, (format, value, oid))| {
+                let number = self.bound_numbers.get(k).copied().unwrap_or(false);
+                match value.as_deref().and_then(|v| std::str::from_utf8(v).ok()) {
+                    Some(t) if number && *oid == 0 && *format == 0 => {
+                        let t = t.trim();
+                        if t.parse::<i64>().is_ok() {
+                            20
+                        } else if !t.is_empty() && t.parse::<f64>().is_ok_and(f64::is_finite) {
+                            1700
+                        } else {
+                            *oid
+                        }
+                    }
+                    _ => *oid,
+                }
+            })
+            .collect()
+    }
+
     /// One statement on the engine, its rows streamed to the client.
     async fn exchange(
         &mut self,
@@ -1608,12 +1637,12 @@ impl Session {
         capture: bool,
         extra: Option<&(String, Vec<String>)>,
     ) -> io::Result<Outcome> {
+        let oids = self.declared_oids(params);
         {
             let b = self.bridge.as_mut().unwrap();
             if params.is_empty() {
                 b.query(sql);
             } else {
-                let oids: Vec<u32> = params.iter().map(|p| p.2).collect();
                 b.parse("", sql, &oids);
                 let refs: Vec<(i16, Option<&[u8]>)> =
                     params.iter().map(|(f, v, _)| (*f, v.as_deref())).collect();
@@ -1636,10 +1665,13 @@ impl Session {
         let mut error: Option<PgNotice> = None;
         let mut tag = String::new();
         let mut encode_error: Option<String> = None;
+        let retyped = params.iter().map(|p| p.2).ne(oids.iter().copied());
+        let mut parsed = false;
         loop {
             let b = self.bridge.as_mut().unwrap();
             let frame = b.next().await?;
             match frame.tag {
+                b'1' => parsed = true,
                 b'T' => {
                     let fields = parse_row_description(frame.body)?;
                     let mut unknown = false;
@@ -1776,6 +1808,14 @@ impl Session {
                 b'Z' => break,
                 _ => {}
             }
+        }
+        if retyped && !parsed && error.is_some() {
+            // The numbers' types refused at Parse: nothing ran, and the
+            // statement runs with its values untyped, as before.
+            let numbers = std::mem::take(&mut self.bound_numbers);
+            let r = Box::pin(self.exchange(sql, params, capture, extra)).await;
+            self.bound_numbers = numbers;
+            return r;
         }
         if undescribed && error.is_none() {
             // The engine described the bound statement as rowless and then

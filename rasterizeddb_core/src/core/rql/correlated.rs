@@ -56,7 +56,14 @@ fn ident(name: &str) -> String {
 }
 
 /// The clauses that end a `FROM` list.
-const AFTER_FROM: &[&str] = &["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
+// A set operator ends a branch's FROM list too: without it the first
+// branch's list ran to the next clause keyword, and a correlated subquery in
+// a later branch's select list was masked as part of it, left in place and
+// refused ("a correlated scalar subquery … is not supported", protocheck
+// crazy: `SELECT … FROM t x INTERSECT SELECT y.id, (SELECT count(*) … y.id)
+// FROM t y`).
+const AFTER_FROM: &[&str] =
+    &["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"];
 
 fn starts_with_word(text: &str, word: &str) -> bool {
     let t = text.trim_start();
@@ -125,7 +132,89 @@ fn outside_from(sql: &str) -> Option<crate::core::rql::subquery::InSubquery> {
         }
         None => sql.to_string(),
     };
-    crate::core::rql::subquery::find_correlated_scalar_subquery(&masked)
+    first_unbound(masked)
+}
+
+/// The first correlated scalar subquery of `sql` that reads `sql`'s own row:
+/// one bound inside a query nested in it is that query's, rewritten when it
+/// runs ([`bound_inside`]).
+pub(crate) fn first_unbound_correlated(sql: &str) -> Option<crate::core::rql::subquery::InSubquery> {
+    first_unbound(sql.to_string())
+}
+
+fn first_unbound(masked: String) -> Option<crate::core::rql::subquery::InSubquery> {
+    let mut masked = masked;
+    // A subquery correlated with a query nested inside this one is that
+    // query's to rewrite, when it runs: `WHERE EXISTS (SELECT 1 FROM (SELECT
+    // x.id, (SELECT min(v) FROM u WHERE u.k = x.id) FROM t1 x) e …)` reads
+    // `x`, which only the EXISTS's derived table names. Joined to this
+    // query instead it failed with "missing FROM-clause entry for table x"
+    // (protocheck's nested query generator). Skipped by blanking its
+    // `SELECT`, so the search goes on past it with offsets kept.
+    for _ in 0..64 {
+        let found = crate::core::rql::subquery::find_correlated_scalar_subquery(&masked)?;
+        if !bound_inside(&masked, &found) {
+            return Some(found);
+        }
+        let open = found.start;
+        let after = &masked[open + 1..];
+        let select_at = open + 1 + (after.len() - after.trim_start().len());
+        let mut bytes = masked.into_bytes();
+        for b in &mut bytes[select_at..select_at + "SELECT".len()] {
+            *b = b' ';
+        }
+        masked = String::from_utf8(bytes).ok()?;
+    }
+    None
+}
+
+/// Whether a relation `sub` reads from outside itself is named by a query
+/// enclosing it inside `sql` (a parenthesised `SELECT` around it) rather
+/// than by `sql`'s own `FROM`: that query resolves the name, so the
+/// reference is not to `sql`'s row.
+fn bound_inside(sql: &str, sub: &crate::core::rql::subquery::InSubquery) -> bool {
+    let wanted = crate::core::rql::subquery::outer_refs(&sub.inner_sql);
+    if wanted.is_empty() {
+        return false;
+    }
+    let bytes = sql.as_bytes();
+    // The `(` of every group open at `sub.start`.
+    let mut open: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < sub.start {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => open.push(i),
+            b')' => {
+                open.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    for at in open {
+        let body = sql[at + 1..].trim_start();
+        if !starts_with_word(body, "SELECT") {
+            continue;
+        }
+        let body_at = sql.len() - body.len();
+        let Some(close) = crate::core::sql_scan::matching_paren_at(bytes, at) else {
+            continue;
+        };
+        if close <= body_at {
+            continue;
+        }
+        let enclosing = crate::core::rql::subquery::outer_refs(&sql[body_at..close]);
+        // A qualifier the candidate reads from outside that the enclosing
+        // query does not: the enclosing query names it.
+        if wanted.iter().any(|(q, _)| !enclosing.iter().any(|(e, _)| e.eq_ignore_ascii_case(q))) {
+            return true;
+        }
+    }
+    false
 }
 
 fn rewrite_select_inner(sql: &str) -> Result<String, String> {
@@ -874,6 +963,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_later_branch_without_a_where_before_it_is_rewritten() {
+        let out = rewrite_select(
+            "SELECT x.id AS k, (-7) AS v FROM t1 AS x INTERSECT SELECT y.id AS k, (SELECT count(z.v) FROM t2 AS z WHERE z.t1id = y.id) AS v FROM t1 AS y",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(out.starts_with("SELECT x.id AS k, (-7) AS v FROM t1 AS x INTERSECT SELECT * FROM (SELECT y.id"), "{out}");
+    }
+
+    #[test]
     fn a_select_item_becomes_a_left_lateral_join() {
         let out = rewrite_select("SELECT id, (SELECT max(v) FROM cu WHERE cu.k = ct.k) FROM ct WHERE id > 1 ORDER BY id")
             .unwrap()
@@ -898,5 +997,33 @@ mod tests {
         );
         assert!(rewrite_select("SELECT k, (SELECT max(v) FROM cu WHERE cu.k = ct.k) FROM ct GROUP BY k + 1").unwrap().is_err());
         assert!(rewrite_select("SELECT (SELECT v, k FROM cu WHERE cu.k = ct.k) FROM ct").unwrap().is_err());
+    }
+}
+
+#[cfg(test)]
+mod nested_scope {
+    /// A scalar subquery reading a relation that only a query nested in
+    /// this one names is that query's: lifted to this one as a LATERAL
+    /// join, it failed with "missing FROM-clause entry for table x5"
+    /// (protocheck's nested generator, 17 queries over all four protocols).
+    #[test]
+    fn a_subquery_correlated_with_a_nested_query_stays_there() {
+        for sql in [
+            "SELECT r2.k FROM (SELECT t1id AS k FROM t2) AS r2 WHERE EXISTS (SELECT 1 FROM (SELECT x5.id AS k, (SELECT MIN(y6.v) FROM t2 AS y6 WHERE y6.t1id = x5.id) AS v FROM t1 AS x5) AS e3 WHERE e3.k = r2.k)",
+            "SELECT w.t1id FROM t2 AS w WHERE w.t1id IN (SELECT e3.k FROM (SELECT x5.id AS k, (SELECT MIN(y6.v) FROM t2 AS y6 WHERE y6.t1id = x5.id) AS v FROM t1 AS x5) AS e3)",
+            "SELECT w.id FROM t2 AS w WHERE w.v > (SELECT COUNT(*) FROM t1 AS x WHERE x.a = (SELECT MAX(y.v) FROM t2 AS y WHERE y.t1id = x.id))",
+        ] {
+            let out = super::rewrite_select(sql);
+            assert!(
+                out.as_ref().is_none_or(|r| r.as_ref().is_ok_and(|t| !t.contains("x5.id) __cs") && !t.contains("= x.id) __cs"))),
+                "{sql}\n -> {out:?}"
+            );
+        }
+        // One reading this query's own row from inside a nested query is
+        // still this query's.
+        let out = super::rewrite_select(
+            "SELECT ct.id FROM ct WHERE ct.v > (SELECT COUNT(*) FROM cu WHERE cu.v = (SELECT MAX(cw.v) FROM cw WHERE cw.k = ct.k))",
+        );
+        assert!(out.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|t| t.contains("LATERAL"))), "{out:?}");
     }
 }

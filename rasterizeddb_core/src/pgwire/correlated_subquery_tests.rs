@@ -1169,3 +1169,130 @@ fn a_copy_is_pruned_to_the_columns_named() {
     assert!(pruned(copy, "d", "SELECT d.id, x.*, 'a * b', d.id * 2 FROM ", after).is_some());
 }
 
+
+/// A correlated scalar subquery over a derived table is a `LATERAL` item
+/// whose outer relation is that derived table. Described, the statement was
+/// NoData (the plain resolver knows no derived table) and its rows were sent
+/// anyway: psql over the extended protocol failed with "server sent data
+/// without prior row description". Inside a LATERAL body, the same gap typed
+/// an empty item's column text ("operator does not exist: integer >= text",
+/// protocheck's nested generator).
+#[tokio::test]
+async fn a_correlated_subquery_over_a_derived_table_is_described() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE pdt1 (id INT NOT NULL PRIMARY KEY, a INT)").await;
+    ok(&db, &mut s, "CREATE TABLE pdt2 (id INT NOT NULL PRIMARY KEY, t1id INT, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO pdt1 VALUES (1, 1), (2, 2)").await;
+    ok(&db, &mut s, "INSERT INTO pdt2 VALUES (1, 1, 5), (2, 2, 6)").await;
+    let derived = "(SELECT r4.k AS k, (SELECT COUNT(*) FROM pdt2 AS z5 WHERE z5.t1id = r4.k) AS v \
+                   FROM (SELECT x6.id AS k FROM pdt1 AS x6 WHERE x6.id > 100) AS r4) AS p2";
+    for (sql, want) in [
+        (
+            "SELECT r.k, (SELECT COUNT(*) FROM pdt2 z WHERE z.t1id = r.k) AS c FROM (SELECT x.id AS k FROM pdt1 x) r".to_string(),
+            vec![("k", DbType::I32), ("c", DbType::I64)],
+        ),
+        (
+            "SELECT d.c FROM (SELECT r.k, (SELECT COUNT(*) FROM pdt2 z WHERE z.t1id = r.k) AS c \
+             FROM (SELECT x.id AS k FROM pdt1 x) r) d"
+                .to_string(),
+            vec![("c", DbType::I64)],
+        ),
+        (format!("SELECT MAX(p2.v) AS m FROM {derived} WHERE p2.k = CAST(NULL AS INTEGER)"), vec![("m", DbType::I64)]),
+        // A set operation whose first branch groups over a derived table
+        // and whose second holds a correlated subquery over one.
+        (
+            "SELECT r12.k AS k, COUNT(DISTINCT r12.a) AS v FROM (SELECT x13.id AS k, x13.a AS a FROM pdt1 AS x13) AS r12 \
+             GROUP BY r12.k INTERSECT SELECT r14.k AS k, (SELECT MAX(z15.v) FROM pdt2 AS z15 WHERE z15.t1id = r14.k) AS v \
+             FROM (SELECT x16.id AS k FROM pdt1 AS x16) AS r14"
+                .to_string(),
+            vec![("k", DbType::I32), ("v", DbType::I64)],
+        ),
+        (
+            "SELECT u.v FROM (SELECT r12.k AS k, COUNT(DISTINCT r12.a) AS v FROM (SELECT x13.id AS k, x13.a AS a FROM pdt1 AS x13) \
+             AS r12 GROUP BY r12.k UNION SELECT r14.k AS k, (SELECT MAX(z15.v) FROM pdt2 AS z15 WHERE z15.t1id = r14.k) AS v \
+             FROM (SELECT x16.id AS k FROM pdt1 AS x16) AS r14) AS u"
+                .to_string(),
+            vec![("v", DbType::I64)],
+        ),
+    ] {
+        let described = describe_query(&db, &sql).await.unwrap();
+        let fields = described.unwrap_or_else(|| panic!("{sql}: described as NoData")).0;
+        let got: Vec<(&str, DbType)> = fields.iter().map(|(n, t)| (n.as_str(), t.clone())).collect();
+        assert_eq!(got, want, "{sql}");
+    }
+    // Run: the empty derived table's correlated MAX compares as a number.
+    let sql = format!("SELECT x.id FROM pdt1 AS x WHERE x.id >= (SELECT MAX(p2.v) FROM {derived} WHERE p2.k = x.id)");
+    assert_eq!(pg_rows(&db, &mut s, &sql).await, Vec::<Vec<Option<String>>>::new());
+}
+
+/// A number in a window is a constant, not a column: `MAX(5) OVER (…)` was
+/// "Column '5' not found in schema" (SQLSTATE XX000) on every front end, and
+/// `PARTITION BY 1` the same, where PostgreSQL answers 5 for each row and one
+/// partition.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_number_in_a_window_is_a_constant() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE wc1 (id INT NOT NULL PRIMARY KEY, g INT)").await;
+    ok(&db, &mut s, "INSERT INTO wc1 VALUES (1, 10), (2, 10), (3, 20)").await;
+    let got = pg_rows(&db, &mut s, "SELECT x.id, MAX(5) OVER (PARTITION BY x.g) AS m FROM wc1 AS x ORDER BY x.id").await;
+    let want: Vec<Vec<Option<String>>> =
+        (1..=3).map(|id| vec![Some(id.to_string()), Some("5".to_string())]).collect();
+    assert_eq!(got, want);
+    let got = pg_rows(&db, &mut s, "SELECT id, rank() OVER (PARTITION BY 1 ORDER BY id DESC) AS r FROM wc1 ORDER BY id").await;
+    let want: Vec<Vec<Option<String>>> =
+        [(1, 3), (2, 2), (3, 1)].iter().map(|(id, r)| vec![Some(id.to_string()), Some(r.to_string())]).collect();
+    assert_eq!(got, want);
+}
+
+/// A UNION in a derived table, one branch with a correlated subquery and
+/// another with a number on the left of its comparison: the folded `WHERE`
+/// ran on into the next branch, and turned round it put `> 9` at the end of
+/// the statement ("syntax error at or near \">\"", protocheck).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_where_ends_where_the_next_branch_begins() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ul1 (id INT NOT NULL PRIMARY KEY, a INT, b INT)").await;
+    ok(&db, &mut s, "CREATE TABLE ul2 (id INT NOT NULL PRIMARY KEY, t1id INT, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO ul1 VALUES (1, 10, 1), (2, 3, 2)").await;
+    ok(&db, &mut s, "INSERT INTO ul2 VALUES (1, 1, 5)").await;
+    let sub = "(SELECT SUM(y8.v) FROM ul2 AS y8 WHERE y8.t1id = x7.id)";
+    for (cmp, want) in [("9 < x6.a", vec![("1", "10"), ("1", "5"), ("2", "")]), ("9 = x6.a", vec![("1", "5"), ("2", "")])] {
+        let sql = format!(
+            "SELECT u.k, u.v FROM (SELECT x6.id AS k, x6.a AS v FROM ul1 AS x6 WHERE {cmp} \
+             UNION ALL SELECT x7.id AS k, {sub} AS v FROM ul1 AS x7 WHERE 2 * x7.b > 0) AS u ORDER BY u.k, u.v DESC"
+        );
+        let got = pg_rows(&db, &mut s, &sql).await;
+        let want: Vec<Vec<Option<String>>> = want
+            .iter()
+            .map(|(k, v)| vec![Some(k.to_string()), (!v.is_empty()).then(|| v.to_string())])
+            .collect();
+        assert_eq!(got, want, "{sql}");
+    }
+}
+
+/// A CTE whose body holds a correlated scalar subquery is described with its
+/// columns: it was NoData, a prepared statement then sent rows a client
+/// could not read ("DataRow field count does not match"), and the MySQL
+/// front end, which takes its column header from this description, sent
+/// rows with no header and desynchronised the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cte_with_a_correlated_subquery_is_described() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE cd1 (id INT NOT NULL PRIMARY KEY, s TEXT)").await;
+    ok(&db, &mut s, "CREATE TABLE cd2 (id INT NOT NULL PRIMARY KEY, t1id INT, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO cd1 VALUES (1, 'apple'), (2, 'kiwi')").await;
+    ok(&db, &mut s, "INSERT INTO cd2 VALUES (1, 1, 5), (2, 1, -3)").await;
+    let sql = "WITH d AS (SELECT (SELECT MIN(y1.v) FROM cd2 AS y1 WHERE y1.t1id = x.id AND y1.v <> 2) AS c0, \
+               COALESCE(SUBSTRING(x.s, 3, 4), 'zz') AS c1, x.id AS c2 FROM cd1 AS x) \
+               SELECT d.c0, d.c1, COUNT(*) AS n FROM d WHERE d.c0 < 9 GROUP BY d.c0, d.c1";
+    let described = describe_query(&db, sql).await.unwrap();
+    let fields = described.unwrap_or_else(|| panic!("{sql}: described as NoData")).0;
+    let got: Vec<(&str, DbType)> = fields.iter().map(|(n, t)| (n.as_str(), t.clone())).collect();
+    assert_eq!(got, vec![("c0", DbType::I32), ("c1", DbType::STRING), ("n", DbType::I64)]);
+    let rows = pg_rows(&db, &mut s, sql).await;
+    assert_eq!(rows, vec![vec![Some("-3".to_string()), Some("ple".to_string()), Some("1".to_string())]]);
+}

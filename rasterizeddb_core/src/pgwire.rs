@@ -4695,7 +4695,6 @@ where
     // while the describe runs leaves `told` under an epoch that has already
     // moved, so the next `Execute` compares instead of skipping.
     let epoch = database.shape_epoch();
-    let description = description_now(database, state, &stmt_name, kind, &sql, &bound, generation).await?;
 
     // A *statement* describe answers with ParameterDescription first. A
     // *portal* describe must not: its parameters are already bound, and the
@@ -4726,6 +4725,9 @@ where
             info.inferred_oids = (reported != param_oids).then_some(reported);
         }
     }
+    // After the parameters' types are known: a select item that is a
+    // placeholder is described at its parameter's type.
+    let description = description_now(database, state, &stmt_name, kind, &sql, &bound, generation).await?;
 
     // Try to produce RowDescription for SELECT; otherwise NoData.
     if let Some((fields, true)) = description {
@@ -4761,6 +4763,37 @@ async fn description_now(
     bound: &[BoundParam],
     generation: u64,
 ) -> io::Result<Option<(statement_intern::Fields, bool)>> {
+    let described = description_with(database, state, stmt_name, kind, sql, bound, generation, true).await?;
+    // A statement its stand-in values do not describe (a text parameter in
+    // arithmetic) is described with its select items typed alone, as before
+    // the stand-ins. Boxed: rare, and every describe holds this future.
+    let stood_in = || {
+        state.statements.get(stmt_name).is_some_and(|s| {
+            let oids = s.inferred_oids.as_deref().unwrap_or(&s.param_oids);
+            crate::pg_params::statement_describe_text(sql, oids).is_some()
+        })
+    };
+    if described.is_none() && kind == b'S' && bound.is_empty() && stood_in() {
+        return Box::pin(description_with(database, state, stmt_name, kind, sql, bound, generation, false)).await;
+    }
+    Ok(described)
+}
+
+/// [`description_now`]; `stand_ins` picks how a statement (`S`) with
+/// parameters is read: with values of their types inlined
+/// (`pg_params::statement_describe_text`), or with its select items typed
+/// alone (`pg_params::statement_select_items_text`).
+#[allow(clippy::too_many_arguments)]
+async fn description_with(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt_name: &str,
+    kind: u8,
+    sql: &str,
+    bound: &[BoundParam],
+    generation: u64,
+    stand_ins: bool,
+) -> io::Result<Option<(statement_intern::Fields, bool)>> {
     let lookup = |state: &SessionState, text: Option<&str>| {
         state.statements.get(stmt_name).and_then(|info| {
             info.describe_cache
@@ -4775,8 +4808,21 @@ async fn description_now(
     // A shape the values cannot change is answered before they are inlined:
     // the inlined text is needed only to describe it afresh.
     let early = if same_shape { lookup(state, None) } else { None };
-    let inlined = if bound.is_empty() || early.is_some() {
+    // A statement is described with its parameters typed as `Execute` will
+    // type them (`pg_params::statement_describe_text`).
+    let inlined = if early.is_some() {
         None
+    } else if bound.is_empty() {
+        match kind {
+            b'S' => state.statements.get(stmt_name).and_then(|s| {
+                let oids = s.inferred_oids.as_deref().unwrap_or(&s.param_oids);
+                match stand_ins {
+                    true => crate::pg_params::statement_describe_text(sql, oids),
+                    false => crate::pg_params::statement_select_items_text(sql, oids),
+                }
+            }),
+            _ => None,
+        }
     } else {
         inline_params(sql, bound).ok()
     };
@@ -6542,36 +6588,9 @@ pub(crate) async fn describe_query(
         // n8n's statistics flush): typed against the CTEs as a NULL of its
         // type. Run to substitute its answer, it found no relation of that
         // name, and the statement was described as returning nothing.
-        let mut typed = outer.clone();
-        let mut changed = false;
-        for _ in 0..16 {
-            // A correlated one too (n8n's `(SELECT COUNT(*) FROM t s WHERE
-            // s.job = r.job …)` over a RETURNING CTE): a count is a bigint
-            // whatever it reads; anything else as its body describes.
-            let Some(found) = crate::core::rql::subquery::find_scalar_subquery(&typed)
-                .or_else(|| crate::core::rql::subquery::find_correlated_scalar_subquery(&typed))
-            else {
-                break;
-            };
-            let end = if typed[..found.end].ends_with(')') { found.end } else { found.end + 1 };
-            let counts = crate::core::rql::cte::select_list_of(&found.inner_sql).is_some_and(|list| {
-                let item = list.trim();
-                let item = crate::core::rql::join::split_expr_alias(item).0.trim();
-                item.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("COUNT("))
-                    && crate::core::rql::expr::matching_paren(item, 5) == Some(item.len() - 1)
-            });
-            let ty = if counts {
-                Some("BIGINT")
-            } else {
-                match Box::pin(describe_resolved(database, &found.inner_sql, &relations)).await? {
-                    Some((fields, true)) if fields.len() == 1 => crate::core::rql::cte::sql_type_name(&fields[0].1),
-                    _ => None,
-                }
-            };
-            let Some(name) = ty else { break };
-            typed = format!("{}CAST(NULL AS {name}){}", &typed[..found.start], &typed[end..]);
-            changed = true;
-        }
+        let typed = Box::pin(scalar_subqueries_as_typed_nulls(database, &outer, &relations)).await?;
+        let changed = typed.is_some();
+        let typed = typed.unwrap_or_else(|| outer.clone());
         if changed {
             if let Some((fields, true)) = Box::pin(describe_resolved(database, &typed, &relations)).await? {
                 return Ok(Some((widen_union_fields(database, &typed, &relations, fields).await?, true)));
@@ -6626,6 +6645,15 @@ pub(crate) async fn describe_query(
         }
         if described_all {
             if let Some(described) = Box::pin(describe_resolved(database, &text, &relations)).await? {
+                return Ok(Some(described));
+            }
+            // An item whose outer relation is a derived table (`FROM
+            // (SELECT …) r LEFT JOIN LATERAL (… r.k …)`, what a correlated
+            // scalar subquery over a derived table becomes): the plain
+            // resolver knows no derived table, so the statement described
+            // as NoData and its rows were sent anyway (psql: "server sent
+            // data without prior row description"; protocheck).
+            if let Some(described) = Box::pin(describe_over_derived(database, &text, &relations)).await? {
                 return Ok(Some(described));
             }
         }
@@ -6723,7 +6751,20 @@ pub(crate) async fn describe_query(
         Some(Ok(parts)) => parts.branches.into_iter().next(),
         _ => None,
     };
-    match describe_resolved(database, first_branch.as_deref().unwrap_or(stmt), &[]).await? {
+    let described = match describe_resolved(database, first_branch.as_deref().unwrap_or(stmt), &[]).await? {
+        Some(described) => Some(described),
+        // A first branch the plain resolver cannot take (a GROUP BY over a
+        // derived table, a correlated subquery): described as a statement of
+        // its own, through every pass above. Left NoData, a set operation
+        // holding one sent its rows anyway, and inside a LATERAL item its
+        // columns were typed text ("operator does not exist: integer =
+        // text"; protocheck's nested generator).
+        None => match first_branch.as_deref() {
+            Some(branch) if branch.trim() != stmt.trim() => Box::pin(describe_query(database, branch)).await?,
+            _ => None,
+        },
+    };
+    match described {
         Some((fields, is_select)) => Ok(Some((widen_union_fields(database, stmt, &[], fields).await?, is_select))),
         None => Ok(None),
     }
@@ -6804,6 +6845,52 @@ async fn describe_over_derived(
     Box::pin(describe_resolved(database, &rewritten, &all)).await
 }
 
+/// `text` with each scalar subquery, correlated or not, replaced by a NULL
+/// of the type it answers (`CAST(NULL AS bigint)`), typed against
+/// `relations` (the statement's CTEs) as well as the tables; `None` when it
+/// has none that can be typed so. A correlated one in a CTE's body too: the
+/// body was described as nothing, a prepared statement over it answered
+/// NoData and then sent rows, and the MySQL front end, which writes a
+/// result's column header from that description, sent rows with no header,
+/// which desynchronised the connection (protocheck's cache run).
+async fn scalar_subqueries_as_typed_nulls(
+    database: &Arc<Database>,
+    text: &str,
+    relations: &[(String, ScratchFields)],
+) -> io::Result<Option<String>> {
+    let mut typed = text.to_string();
+    let mut changed = false;
+    for _ in 0..16 {
+        // A correlated one too (n8n's `(SELECT COUNT(*) FROM t s WHERE
+        // s.job = r.job …)` over a RETURNING CTE): a count is a bigint
+        // whatever it reads; anything else as its body describes.
+        let Some(found) = crate::core::rql::subquery::find_scalar_subquery(&typed)
+            .or_else(|| crate::core::rql::subquery::find_correlated_scalar_subquery(&typed))
+        else {
+            break;
+        };
+        let end = if typed[..found.end].ends_with(')') { found.end } else { found.end + 1 };
+        let counts = crate::core::rql::cte::select_list_of(&found.inner_sql).is_some_and(|list| {
+            let item = list.trim();
+            let item = crate::core::rql::join::split_expr_alias(item).0.trim();
+            item.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("COUNT("))
+                && crate::core::rql::expr::matching_paren(item, 5) == Some(item.len() - 1)
+        });
+        let ty = if counts {
+            Some("BIGINT")
+        } else {
+            match Box::pin(describe_resolved(database, &found.inner_sql, relations)).await? {
+                Some((fields, true)) if fields.len() == 1 => crate::core::rql::cte::sql_type_name(&fields[0].1),
+                _ => None,
+            }
+        };
+        let Some(name) = ty else { break };
+        typed = format!("{}CAST(NULL AS {name}){}", &typed[..found.start], &typed[end..]);
+        changed = true;
+    }
+    Ok(changed.then_some(typed))
+}
+
 /// Each CTE of `defs` as a relation the statement after them can be described
 /// against: its body's columns, under its name and its column list. Nothing
 /// is materialised. They are accumulated in order so a later CTE may read an
@@ -6826,10 +6913,18 @@ async fn cte_relations(
             Some(Err(e)) => return Err(std::io::Error::other(e)),
             None => def.body.as_str(),
         };
-        let described = match Box::pin(describe_resolved(database, body, &relations)).await? {
+        let mut described = match Box::pin(describe_resolved(database, body, &relations)).await? {
             Some(described) => Some(described),
             None => Box::pin(describe_over_derived(database, body, &relations)).await?,
         };
+        if described.is_none()
+            && let Some(typed) = Box::pin(scalar_subqueries_as_typed_nulls(database, body, &relations)).await?
+        {
+            described = match Box::pin(describe_resolved(database, &typed, &relations)).await? {
+                Some(described) => Some(described),
+                None => Box::pin(describe_over_derived(database, &typed, &relations)).await?,
+            };
+        }
         match described {
             // A body that is itself a `UNION` is materialised with its rows
             // widened, so its relation has the wider column too. A column
