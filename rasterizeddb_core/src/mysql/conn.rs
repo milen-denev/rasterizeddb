@@ -125,6 +125,11 @@ struct Prepared {
     sql: Vec<u8>,
     params: usize,
     param_oids: Vec<u32>,
+    /// The engine statement's text, to prepare it again with the types the
+    /// client's values carry (`retype_for_numbers`).
+    engine_sql: Option<String>,
+    /// How many times it was prepared again, for a fresh engine name.
+    retyped: u32,
     /// The parameter types the client last bound.
     param_types: Vec<(u8, bool)>,
     long_data: HashMap<u16, Vec<u8>>,
@@ -3446,6 +3451,8 @@ impl Session {
             sql: sql.to_vec(),
             params,
             param_oids: Vec::new(),
+            engine_sql: None,
+            retyped: 0,
             param_types: Vec::new(),
             long_data: HashMap::new(),
         };
@@ -3516,6 +3523,7 @@ impl Session {
                 match error {
                     None => {
                         prepared.engine_name = Some(name);
+                        prepared.engine_sql = Some(forward.statements[0].clone());
                         prepared.param_oids = oids;
                         if forward.kind == Kind::Query {
                             columns = fields.iter().map(results::column_for).collect();
@@ -3588,6 +3596,10 @@ impl Session {
         };
         prepared.long_data.clear();
         self.warnings.clear();
+        if let Err(e) = self.retype_for_numbers(&mut prepared, &values).await {
+            self.statements.insert(id, prepared);
+            return Err(e);
+        }
         self.cursors.remove(&id);
         if cursor && prepared.kind == Kind::Query {
             let r = self.open_cursor(id, &prepared, values).await;
@@ -3919,6 +3931,72 @@ impl Session {
             Some(e) => Err(results::error_from_engine(&e)),
             None => Ok(tag_count(&tag).unwrap_or(0)),
         }
+    }
+}
+
+impl Session {
+    /// Prepares `prepared`'s engine statement again when a number the client
+    /// bound (`ParamValue::Num`) stands where the engine inferred text: a
+    /// placeholder whose position named no column (`ABS(?)`, `COALESCE(?,
+    /// x.a)`, `? + 1`). The engine declares such a parameter text, so the
+    /// number was inlined quoted and the statement refused ("abs is not
+    /// defined for STRING", "COALESCE types text and integer") where the
+    /// same statement sent as text ran. Declared `int8` (`numeric` for a
+    /// fraction) it is inlined as the bare number, as the text path writes
+    /// it (`num_token`). Once per change of types: the new types are the
+    /// statement's from then on.
+    async fn retype_for_numbers(&mut self, prepared: &mut Prepared, values: &[Option<ParamValue>]) -> io::Result<()> {
+        let (Some(name), Some(sql)) = (prepared.engine_name.clone(), prepared.engine_sql.clone()) else {
+            return Ok(());
+        };
+        let mut declared = prepared.param_oids.clone();
+        let mut changed = false;
+        for (k, v) in values.iter().enumerate() {
+            if let (Some(ParamValue::Num(n)), Some(oid)) = (v, declared.get_mut(k))
+                && matches!(*oid, 0 | 25 | 1042 | 1043)
+            {
+                *oid = if n.parse::<i64>().is_ok() { 20 } else { 1700 };
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        prepared.retyped += 1;
+        let renamed = format!("{name}_n{}", prepared.retyped);
+        let b = self.bridge();
+        b.parse(&renamed, &sql, &declared);
+        b.describe(b'S', &renamed);
+        b.sync();
+        let mut refused = false;
+        let mut oids = Vec::new();
+        loop {
+            let frame = self.bridge().next().await?;
+            match frame.tag {
+                b'E' => refused = true,
+                b't' => {
+                    let body = frame.body;
+                    let n = i16::from_be_bytes([body[0], body[1]]).max(0) as usize;
+                    oids = (0..n)
+                        .map(|k| u32::from_be_bytes(body[2 + k * 4..6 + k * 4].try_into().unwrap()))
+                        .collect();
+                }
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        // Refused with the new types: the statement stays as it was, and
+        // this execute runs it so.
+        if refused {
+            return Ok(());
+        }
+        let b = self.bridge();
+        b.close(b'S', &name);
+        b.sync();
+        self.drain_to_ready().await?;
+        prepared.engine_name = Some(renamed);
+        prepared.param_oids = oids;
+        Ok(())
     }
 }
 

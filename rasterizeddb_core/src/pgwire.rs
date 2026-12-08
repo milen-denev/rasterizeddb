@@ -4695,7 +4695,6 @@ where
     // while the describe runs leaves `told` under an epoch that has already
     // moved, so the next `Execute` compares instead of skipping.
     let epoch = database.shape_epoch();
-    let description = description_now(database, state, &stmt_name, kind, &sql, &bound, generation).await?;
 
     // A *statement* describe answers with ParameterDescription first. A
     // *portal* describe must not: its parameters are already bound, and the
@@ -4726,6 +4725,9 @@ where
             info.inferred_oids = (reported != param_oids).then_some(reported);
         }
     }
+    // After the parameters' types are known: a select item that is a
+    // placeholder is described at its parameter's type.
+    let description = description_now(database, state, &stmt_name, kind, &sql, &bound, generation).await?;
 
     // Try to produce RowDescription for SELECT; otherwise NoData.
     if let Some((fields, true)) = description {
@@ -4761,6 +4763,37 @@ async fn description_now(
     bound: &[BoundParam],
     generation: u64,
 ) -> io::Result<Option<(statement_intern::Fields, bool)>> {
+    let described = description_with(database, state, stmt_name, kind, sql, bound, generation, true).await?;
+    // A statement its stand-in values do not describe (a text parameter in
+    // arithmetic) is described with its select items typed alone, as before
+    // the stand-ins. Boxed: rare, and every describe holds this future.
+    let stood_in = || {
+        state.statements.get(stmt_name).is_some_and(|s| {
+            let oids = s.inferred_oids.as_deref().unwrap_or(&s.param_oids);
+            crate::pg_params::statement_describe_text(sql, oids).is_some()
+        })
+    };
+    if described.is_none() && kind == b'S' && bound.is_empty() && stood_in() {
+        return Box::pin(description_with(database, state, stmt_name, kind, sql, bound, generation, false)).await;
+    }
+    Ok(described)
+}
+
+/// [`description_now`]; `stand_ins` picks how a statement (`S`) with
+/// parameters is read: with values of their types inlined
+/// (`pg_params::statement_describe_text`), or with its select items typed
+/// alone (`pg_params::statement_select_items_text`).
+#[allow(clippy::too_many_arguments)]
+async fn description_with(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt_name: &str,
+    kind: u8,
+    sql: &str,
+    bound: &[BoundParam],
+    generation: u64,
+    stand_ins: bool,
+) -> io::Result<Option<(statement_intern::Fields, bool)>> {
     let lookup = |state: &SessionState, text: Option<&str>| {
         state.statements.get(stmt_name).and_then(|info| {
             info.describe_cache
@@ -4775,8 +4808,21 @@ async fn description_now(
     // A shape the values cannot change is answered before they are inlined:
     // the inlined text is needed only to describe it afresh.
     let early = if same_shape { lookup(state, None) } else { None };
-    let inlined = if bound.is_empty() || early.is_some() {
+    // A statement is described with its parameters typed as `Execute` will
+    // type them (`pg_params::statement_describe_text`).
+    let inlined = if early.is_some() {
         None
+    } else if bound.is_empty() {
+        match kind {
+            b'S' => state.statements.get(stmt_name).and_then(|s| {
+                let oids = s.inferred_oids.as_deref().unwrap_or(&s.param_oids);
+                match stand_ins {
+                    true => crate::pg_params::statement_describe_text(sql, oids),
+                    false => crate::pg_params::statement_select_items_text(sql, oids),
+                }
+            }),
+            _ => None,
+        }
     } else {
         inline_params(sql, bound).ok()
     };

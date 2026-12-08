@@ -1450,6 +1450,17 @@ pub(crate) fn is_predicate(text: &str) -> bool {
                     i += 1;
                 }
                 let word = &text[start..i];
+                // A `CASE` block's conditions are its own, and its arms sit at
+                // depth zero: `(x.id - CASE WHEN x.id < 5 THEN a ELSE g END)`
+                // is arithmetic, not a predicate. Read for its `<`, it was
+                // rewritten as a boolean CASE around itself and refused
+                // ("function '' is not supported yet").
+                if word.eq_ignore_ascii_case("CASE")
+                    && let Some(end) = case_block_end(&text[start..])
+                {
+                    i = start + end;
+                    continue;
+                }
                 let rest = text[i..].trim_start();
                 // A name followed by `(` or `.` is a call or a qualifier.
                 let called = rest.starts_with('(') && !word.eq_ignore_ascii_case("IN");
@@ -9934,6 +9945,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A CASE's own conditions do not make arithmetic around it a predicate
+    /// (protocheck cache seed 22): `(x.id - CASE WHEN x.id < 5 THEN a ELSE g
+    /// END)` was rewritten as a boolean CASE around itself and refused.
+    #[test]
+    fn arithmetic_around_a_case_is_not_a_predicate() {
+        assert!(!is_predicate("x.id - CASE WHEN x.id < 5 THEN a ELSE g END"));
+        assert!(!is_predicate("a + CASE WHEN b <> 1 THEN CASE WHEN c = 2 THEN 1 END ELSE 0 END"));
+        assert!(is_predicate("a + CASE WHEN b < 1 THEN 1 END > 3"));
+        assert!(is_predicate("a < 1 AND CASE WHEN b = 1 THEN true END"));
+        let schema = vec![field("a", DbType::I32, 0), field("g", DbType::I32, 1)];
+        assert!(parse("(a - CASE WHEN a < 5 THEN a ELSE g END)", &schema).is_ok());
+        assert!(parse("(a + CASE WHEN g IS NULL THEN 1 ELSE g END) * 2", &schema).is_ok());
     }
 
     fn field(name: &str, ty: DbType, write_order: u64) -> SchemaField {

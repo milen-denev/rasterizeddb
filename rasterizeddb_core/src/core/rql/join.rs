@@ -2999,6 +2999,12 @@ fn is_constant_term(term: &str) -> bool {
         "iequals",
         "any",
         "all",
+        // A CASE over literals is one value for every row.
+        "case",
+        "when",
+        "then",
+        "else",
+        "end",
     ];
 
     let mut quote: Option<char> = None;
@@ -3016,7 +3022,11 @@ fn is_constant_term(term: &str) -> bool {
             // A numeric literal is a value, not a reference —  is the
             // constant this function was originally written for.
             let is_number = word.parse::<f64>().is_ok();
-            let is_call = next == '(' && crate::core::rql::pg_functions::lookup(&word.to_ascii_uppercase(), 0).is_some();
+            // `ABS(3) IN (-7, 3)`: a call the expression evaluator answers
+            // is as constant as one `pg_functions` knows.
+            let is_call = next == '('
+                && (crate::core::rql::pg_functions::lookup(&word.to_ascii_uppercase(), 0).is_some()
+                    || crate::core::rql::expr::FUNCTIONS.iter().any(|f| f.eq_ignore_ascii_case(word)));
             let is_schema = next == '.' && word.eq_ignore_ascii_case("pg_catalog");
             if !is_number && !is_call && !is_schema && !OPERATOR_WORDS.iter().any(|k| k.eq_ignore_ascii_case(word)) {
                 *ok = false;
@@ -7906,9 +7916,20 @@ mod constant_term_tests {
             "pg_catalog.pg_relation_is_publishable(c.oid)",
             "strpos(name, 'b') = 2",
             "no_such_function('a')",
-            "lower('X') = 'x'",
+            "lower(name) = 'x'",
+            "CASE WHEN id = 1 THEN 1 END = 1",
         ] {
             assert!(!is_constant_term(term), "{} should not be constant", term);
+        }
+    }
+
+    /// A call the expression evaluator answers, over literals, is constant
+    /// (protocheck: `ABS(3) IN ((-7), 3)` beside a join was refused as naming
+    /// no column), and so is a CASE over literals.
+    #[test]
+    fn evaluated_calls_over_literals_are_constant() {
+        for term in ["ABS(3) IN ((-7), 3)", "lower('X') = 'x'", "COALESCE(NULL, 1) = 2", "CASE WHEN 1 = 1 THEN 2 ELSE 3 END = 2"] {
+            assert!(is_constant_term(term), "{} should be constant", term);
         }
     }
 }
