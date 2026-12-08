@@ -1,19 +1,33 @@
 # Persistent indexes
 
-Status: **phases 0, 1 and 2 built; phase 3 (GIN sections) not built.**
-`core/index_store` is the code (slices B9-B18, listed in its module
-comment):
+Status: **phases 0, 1, 2 and 3 built; `snapshot` is the default since
+2026-12-07; crashed opens extend the snapshot (below).** `core/index_store`
+is the code (slices B9-B18, listed in its module comment):
 - Phase 1: the write gate, `.ixm` markers and FILTER snapshots, sealed at
   every clean point (shutdown, `rdb_index_checkpoint`, the idle checkpoint,
   a partition's idle close) and loaded at open instead of rebuilt;
   `_flt.db` is retired.
 - Phase 2: B-tree, hash and path INDEX sections, written and loaded under
-  `--index-storage snapshot` (`SET CONFIG index_snapshot.index_storage`),
-  with the load audit and `rdb_index_check`. The default is still
-  `rebuild`. The open-time gate was met warm on 2026-11-08: 0.104 s against
-  a 1.31 s rebuild, 7.9%.
-- Not built: GIN sections (a table with a gin index rebuilds it at open) and
-  the rest of phase 4, including `snapshot` as the default.
+  `index_snapshot.index_storage = snapshot` (`--index-storage`, `SET
+  CONFIG`), with the load audit and `rdb_index_check`. The open-time gate
+  was met warm on 2026-11-08: 0.104 s against a 1.31 s rebuild, 7.9%.
+- **Default `snapshot` (2026-12-07, owner's Q3).** Under `rebuild` a table
+  larger than the memory it may use never finished its open: the rebuild
+  read the whole table (11.5 GB for 10M YCSB rows) and, under a 2 GB cap,
+  evicted what it read, so key lookups scanned for good (232 reads a
+  second against 22,159 loaded; docs/performance.md). `rebuild` stays
+  available.
+- **Phase 3: GIN sections (2026-12-07).** A gin index held in memory is
+  captured through its C3 stream into a GIN section, which is an INDEX
+  section whose keys are the items' eight big-endian bytes (they order as
+  the items do), and loaded through C9 (`GinIndex::load_sorted`). A vector
+  (ANN) gin index, which is its graph, and a paged gin index keep their
+  table on a rebuild at open, as before. The audit still does not compare
+  gin indexes.
+- **Crash delta (2026-12-07).** A crashed table whose writes since its
+  last seal only appended slots loads the snapshot and indexes the slots
+  after it, rather than rebuilding (§4 "Crash delta").
+- Not built: the rest of phase 4.
 
 The design below is as written, with "Deviations, as built" notes per
 section.
@@ -1242,11 +1256,62 @@ widths, planes or HLL state are soft divergence. Any other difference is counted
 
 `rdb_index_check(regclass)` does the same on demand.
 
+**Crash delta (2026-12-07).** Rule 0's "any write untrusts the
+checkpoint" is narrowed to the writes that can make a captured entry
+*missing*: those that change the indexed bytes of a slot the snapshot holds.
+Every other write appends a slot (an insert, a new version), stamps one
+(`xmax`, a tombstone, `neutralize_aborted`), reuses a dead extent for a new
+slot, or renumbers (`VACUUM FULL`, which moves the slot epoch). A captured
+entry under any of those is current or stale, never missing, and stale is
+what §0 tolerates. Two writers change a held slot's bytes in place:
+`write_columns_in_place` (a fixed-width `SET` with no other transaction
+running) and `RowPointer::update_encoded`'s overwrite of a row that does not
+grow, outside a transaction.
+- **The promise.** Every binary since this one writes `DIRTY_TRACKED`
+  (marker kind 4) where it wrote `DIRTY`. Until the next `CLEAN`, each of
+  the two writers first makes the unlink of `.ixs` durable
+  (`FileGate::forfeit_snapshot`, once per seal interval), under the ticket
+  it holds until its bytes land, so no seal publishes in between.
+- **The open.** A word that is `Dirty`, whose log ends `CLEAN`,
+  `DIRTY_TRACKED` with no byte after (`MarkerScan::delta_base`) and whose
+  `.ixs` is the `CLEAN`'s, passes the proof with every identity field
+  equal except the slot count and the two file lengths, which may have
+  grown (`Identity::first_mismatch_grown`). The filter loads its sealed
+  image with every column's coverage cut to the sealed slot count
+  (`load_sealed`'s `covered_upto`: an image records a frontier rounded up
+  past its last slot, and trusting it skipped the backfill of the slots
+  appended after the capture, which the power-loss suite caught as a
+  pruned row) and backfills from there; the indexes load their sections
+  and then index the slots from that count on (`build_indexes` from a
+  slot), before they read as ready, with origin `Extended`. Nothing is
+  vouched: the next clean point seals again. A `Dirty` word whose log is
+  not a delta base is refused as `not_clean`, as before.
+- **The audit.** A mismatch also forfeits the snapshot: `DIRTY_TRACKED`
+  alone would leave the snapshot the audit refused as a crash delta's
+  base.
+- **Compatibility.** A binary before it reads `DIRTY_TRACKED` as a bad
+  frame: the log proves nothing to it, it rebuilds, and its first write
+  appends its own `DIRTY` over it. A plain `DIRTY`, which made no promise,
+  is never a delta base.
+- **Cost.** One unlink and directory sync at the first overwrite in place
+  after each seal; none for appending workloads.
+- **Tested by** `load_tests::a_crash_after_appends_loads_the_snapshot_and_indexes_the_rest`,
+  `load_tests::a_crash_after_an_overwrite_in_place_rebuilds`,
+  `marker_tests::only_clean_then_dirty_tracked_is_a_delta_base`,
+  `audit_tests::an_audit_after_a_load_finds_a_dropped_entry_and_rebuilds_in_place`
+  (the `.ixs` is gone after a mismatch), and the phase-1 power-loss suites,
+  which require at least one image to extend (62 of 270 in the root suite
+  did) and check those images' answers and index superset like the rest.
+- **Observed** in `rdb_index_snapshot_delta_total` (`/metrics`, beside
+  `_loaded_total`, `_built_total`, `_forfeited_total` and the audit's).
+
 **As built (B17): INDEX sections, loaded at open.** A table or partition
 opens without rebuilding its B-tree, hash and path indexes when its snapshot
 proves clean and `index_snapshot.index_storage` is `snapshot`. The default
-stays `rebuild` (owner's decision on Q3: opt-in until phase 2's gate, a
-power-loss soak and a real-driver run).
+was `rebuild` (owner's decision on Q3: opt-in until phase 2's gate, a
+power-loss soak and a real-driver run) until 2026-12-07, when the owner made
+`snapshot` the default after a larger-than-memory run (docs/performance.md)
+showed `rebuild` never finishing under a memory cap.
 - **The setting.** `index_snapshot.index_storage` = `rebuild` | `snapshot`,
   a hot `SET CONFIG` key and the server flag `--index-storage` (the flag is
   what the opens at startup see). Beside it: `index_snapshot.

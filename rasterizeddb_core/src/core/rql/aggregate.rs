@@ -158,6 +158,11 @@ impl AggFunc {
                 AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every if f.db_type != DbType::BOOL => {
                     return Err(format!("function {}({}) does not exist", self.name(), shown()));
                 }
+                // pgvector has no `sum` or `avg` of a `sparsevec`; the
+                // exact accumulator answered NULL over one.
+                AggFunc::Sum | AggFunc::Avg if f.db_type == DbType::SPARSEVEC => {
+                    return Err(format!("function {}(sparsevec) does not exist", self.name()));
+                }
                 // Text is no number: `sum` and `avg` answered NULL over it.
                 AggFunc::Sum | AggFunc::Avg if f.db_type == DbType::STRING => {
                     return Err(format!("function {}({}) does not exist", self.name(), shown()));
@@ -270,6 +275,8 @@ impl AggFunc {
             AggFunc::Min | AggFunc::Max => arg.cloned().unwrap_or(DbType::I64),
             AggFunc::Sum => match arg {
                 Some(DbType::INTERVAL) => DbType::INTERVAL,
+                Some(DbType::VECTOR) => DbType::VECTOR,
+                Some(DbType::HALFVEC) => DbType::HALFVEC,
                 Some(DbType::F32) => DbType::F32,
                 Some(DbType::F64) => DbType::F64,
                 Some(
@@ -294,6 +301,8 @@ impl AggFunc {
             | AggFunc::VarPop => match arg {
                 Some(DbType::F32) | Some(DbType::F64) => DbType::F64,
                 Some(DbType::INTERVAL) if *self == AggFunc::Avg => DbType::INTERVAL,
+                Some(DbType::VECTOR) if *self == AggFunc::Avg => DbType::VECTOR,
+                Some(DbType::HALFVEC) if *self == AggFunc::Avg => DbType::HALFVEC,
                 _ => DbType::DECIMAL,
             },
             AggFunc::StringAgg => DbType::STRING,
@@ -1357,6 +1366,16 @@ pub(crate) enum Acc {
         micros: i128,
         n: i64,
     },
+    /// `SUM`/`AVG` over vectors: element by element, in double precision
+    /// as pgvector's `vector_accum` keeps them. `dims` is the first value's
+    /// width (0 before one), and `mismatch` a later value of another width,
+    /// reported when the result is asked for: pgvector's "expected N
+    /// dimensions, not M". Over a vector the exact accumulator answered NULL.
+    VectorSum {
+        total: Vec<f64>,
+        n: i64,
+        mismatch: Option<usize>,
+    },
     /// `stddev`/`variance` over exact values, as PostgreSQL's
     /// `NumericAggState`: the count, sum and sum of squares, exactly. `sum`
     /// stands at `scale` places (the most any value had) and `sum_sq` at
@@ -1547,6 +1566,7 @@ impl Acc {
             AggFunc::Sum | AggFunc::Avg => match arg.map(|f| &f.db_type) {
                 Some(DbType::F32) | Some(DbType::F64) => Acc::FloatSum { total: 0.0, n: 0 },
                 Some(DbType::INTERVAL) => Acc::IntervalSum { months: 0, days: 0, micros: 0, n: 0 },
+                Some(DbType::VECTOR | DbType::HALFVEC) => Acc::VectorSum { total: Vec::new(), n: 0, mismatch: None },
                 other => {
                     let scaled = matches!(other, Some(DbType::DECIMAL));
                     let declared = arg.and_then(|f| f.scale);
@@ -1799,6 +1819,22 @@ impl Acc {
                     *n += 1;
                 }
             }
+            Acc::VectorSum { total, n, mismatch } => {
+                let Some(v) = bytes.and_then(crate::core::vector::decode) else {
+                    return;
+                };
+                if *n == 0 {
+                    total.clear();
+                    total.resize(v.len(), 0.0);
+                } else if v.len() != total.len() {
+                    mismatch.get_or_insert(v.len());
+                    return;
+                }
+                for (t, x) in total.iter_mut().zip(&v) {
+                    *t += *x as f64;
+                }
+                *n += 1;
+            }
             Acc::IntervalSum { months, days, micros, n } => {
                 let Some(iv) = bytes.and_then(crate::core::pg_types::decode_interval) else {
                     return;
@@ -2036,6 +2072,23 @@ impl Acc {
                 *total += *t2;
                 *n += *n2;
             }
+            (Acc::VectorSum { total, n, mismatch }, Acc::VectorSum { total: t2, n: n2, mismatch: m2 }) => {
+                if mismatch.is_none() {
+                    *mismatch = *m2;
+                }
+                if *n2 == 0 {
+                } else if *n == 0 {
+                    total.clone_from(t2);
+                    *n = *n2;
+                } else if t2.len() != total.len() {
+                    mismatch.get_or_insert(t2.len());
+                } else {
+                    for (t, x) in total.iter_mut().zip(t2) {
+                        *t += *x;
+                    }
+                    *n += *n2;
+                }
+            }
             (
                 Acc::IntervalSum { months, days, micros, n },
                 Acc::IntervalSum { months: m2, days: d2, micros: u2, n: n2 },
@@ -2099,7 +2152,10 @@ impl Acc {
         match self {
             Acc::Extreme { best: None, .. } => Ok(None),
             // SUM and AVG over no rows at all are NULL in SQL; COUNT is not.
-            Acc::ExactSum { n: 0, .. } | Acc::FloatSum { n: 0, .. } | Acc::IntervalSum { n: 0, .. }
+            Acc::ExactSum { n: 0, .. }
+            | Acc::FloatSum { n: 0, .. }
+            | Acc::IntervalSum { n: 0, .. }
+            | Acc::VectorSum { n: 0, mismatch: None, .. }
                 if !matches!(func, AggFunc::Count) =>
             {
                 Ok(None)
@@ -2487,6 +2543,28 @@ impl Acc {
                         return encode_exact(value, result_type);
                     }
                     _ => return encode_exact(*total, result_type),
+                }
+            }
+            Acc::VectorSum { total, n, mismatch } => {
+                if let Some(other) = mismatch {
+                    return Err(format!("expected {} dimensions, not {other}", total.len()));
+                }
+                let mut out = Vec::with_capacity(total.len());
+                for t in total {
+                    let v = match func {
+                        AggFunc::Avg if *n > 0 => *t / *n as f64,
+                        _ => *t,
+                    };
+                    let v = v as f32;
+                    if v.is_infinite() {
+                        return Err("value out of range: overflow".to_string());
+                    }
+                    out.push(v);
+                }
+                if *result_type == DbType::HALFVEC {
+                    crate::core::vector::encode_half(&out)?
+                } else {
+                    crate::core::vector::encode(&out).ok_or("a vector aggregate has no value")?
                 }
             }
             Acc::IntervalSum { months, days, micros, n } => {
@@ -3197,7 +3275,17 @@ pub struct Folder<'p> {
     /// ahash rather than SipHash: randomly seeded, so a client choosing key
     /// values still cannot aim collisions at it.
     state: ahash::RandomState,
+    /// The statement the groups are charged to (`statement_memory`, the
+    /// memory guard), taken where the folder is made: it may fold in a task
+    /// the statement's task-local does not reach.
+    cancel: Option<std::sync::Arc<crate::core::cancel::StatementCancel>>,
+    /// Bytes of groups made since the last charge, charged every
+    /// [`CHARGE_EVERY_GROUPS`] groups.
+    uncharged: u64,
 }
+
+/// How many new groups are charged at once: one atomic add per this many.
+const CHARGE_EVERY_GROUPS: usize = 1024;
 
 impl<'p> Folder<'p> {
     pub fn new(plan: &'p AggregatePlan) -> Self {
@@ -3385,6 +3473,8 @@ impl<'p> Folder<'p> {
             memo_full: false,
             index: hashbrown::HashTable::new(),
             state: ahash::RandomState::new(),
+            cancel: crate::core::cancel::current(),
+            uncharged: 0,
         }
     }
 
@@ -3401,6 +3491,16 @@ impl<'p> Folder<'p> {
             shown.push(self.plain.as_slice().into());
         }
         self.accs.extend(self.template.iter().cloned());
+        if let Some(cancel) = self.cancel.as_ref() {
+            self.uncharged += (self.key.len()
+                + self.plain.len()
+                + std::mem::size_of::<Box<[u8]>>()
+                + self.stride * std::mem::size_of::<Acc>()
+                + 2 * std::mem::size_of::<u32>()) as u64;
+            if (at + 1) % CHARGE_EVERY_GROUPS == 0 {
+                cancel.charge(std::mem::take(&mut self.uncharged));
+            }
+        }
         match byte_cell {
             Some(cell) => self.byte_groups[cell] = at as u32,
             None => {

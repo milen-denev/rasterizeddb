@@ -63,6 +63,7 @@ pub enum Category {
     Binary,
     Document,
     Array,
+    Vector,
 }
 
 impl Category {
@@ -79,6 +80,7 @@ impl Category {
             Category::Binary => "bytes",
             Category::Document => "documents",
             Category::Array => "arrays",
+            Category::Vector => "vectors",
         }
     }
 }
@@ -347,6 +349,31 @@ pub const TYPES: &[SqlType] = &[
         availability: Availability::Both,
         help: "An array of 64-bit integers.",
     },
+    // --- vectors (pgvector's types, built in on RasterizedDB)
+    SqlType {
+        name: "VECTOR",
+        category: Category::Vector,
+        params: Params::Length(1536),
+        availability: Availability::RasterizedOnly,
+        help: "An embedding of 4-byte floats; the number is its dimensions. Answers \
+               <-> <=> <#> <+> ORDER BY … LIMIT k, by an HNSW index or exactly.",
+    },
+    SqlType {
+        name: "HALFVEC",
+        category: Category::Vector,
+        params: Params::Length(1536),
+        availability: Availability::RasterizedOnly,
+        help: "As VECTOR at two bytes an element (half precision, up to ±65504): \
+               half the space, and indexable the same way.",
+    },
+    SqlType {
+        name: "SPARSEVEC",
+        category: Category::Vector,
+        params: Params::Length(30522),
+        availability: Availability::RasterizedOnly,
+        help: "Only the elements that are not zero, written '{1:0.5,30522:2}/30522'. \
+               Distances are exact; no index is built over one.",
+    },
 ];
 
 /// A picker entry. Wraps a catalogue reference so `pick_list` can carry it.
@@ -467,6 +494,8 @@ pub fn infer(column_name: &str, flavor: Flavor) -> Option<Choice> {
         "BYTEA"
     } else if name.ends_with("_tags") || name == "tags" || name == "labels" {
         "TEXT[]"
+    } else if name.ends_with("_embedding") || name == "embedding" || name == "embeddings" {
+        "VECTOR"
     } else if name.ends_with("_ratio") || name.ends_with("_percent") || name.ends_with("_score") {
         "DOUBLE PRECISION"
     } else {
@@ -502,6 +531,11 @@ pub fn render(choice: Choice, length: &str, precision: &str, scale: &str) -> Str
 }
 
 /// The parameter values a freshly chosen type starts with.
+/// What a type's one number is called in the picker.
+pub fn length_label(choice: Choice) -> &'static str {
+    if choice.0.category == Category::Vector { "dimensions" } else { "length" }
+}
+
 pub fn defaults(choice: Choice) -> (String, String, String) {
     match choice.0.params {
         Params::None => (String::new(), String::new(), String::new()),

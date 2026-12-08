@@ -26,6 +26,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
 pub(crate) const SERVER_PORT: u16 = 61170;
 
+/// The server's version: this library's, whichever crate builds the binary.
+/// `rasterizeddb_server` compiles the same `main.rs` into the enterprise
+/// server, and there `CARGO_PKG_VERSION` is that wrapper crate's own (stuck at
+/// 1.0.0), so `--version` printed 1.0.0 for every enterprise build.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// The test-only Cargo features this library was built with. A server binary
 /// refuses to start when this is not empty (`main.rs`): `test_tokens` mints
 /// write tickets for any caller, and `index_store_failpoints` puts named

@@ -49,6 +49,18 @@ const THROTTLE_ATTEMPTS: u32 = 10;
 /// The longest one backoff sleeps, in milliseconds.
 const THROTTLE_BACKOFF_CEILING_MS: u64 = 3_200;
 
+/// Whether `response` is a 409 the store says to retry: an overlapping write
+/// of the same key, not a refusal (a bucket that exists, an object lock).
+fn transient_conflict(response: &Response) -> bool {
+    if response.status != 409 {
+        return false;
+    }
+    let body = String::from_utf8_lossy(&response.body);
+    ["<Code>ConditionalRequestConflict</Code>", "<Code>OperationAborted</Code>"]
+        .iter()
+        .any(|code| body.contains(code))
+}
+
 /// SHA-256 of the empty string, for requests that carry no body.
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -815,7 +827,15 @@ impl S3Client {
                     // write failed with them. They get THROTTLE_ATTEMPTS,
                     // their backoff capped at THROTTLE_BACKOFF_CEILING_MS;
                     // any other 5xx keeps `max_attempts`.
-                    let throttled = response.status == 429 || response.status == 503;
+                    //
+                    // A 409 that says to try again is the same: S3's
+                    // ConditionalRequestConflict ("a conflicting conditional
+                    // operation is currently in progress against this
+                    // resource") and OperationAborted, which a store answers
+                    // a PUT that overlaps another write of the same key with.
+                    // Two writes of MANIFEST.json (a rollover and the log
+                    // shipper) overlapped so, and the rollover failed on it.
+                    let throttled = response.status == 429 || response.status == 503 || transient_conflict(&response);
                     let retryable = throttled || (500..=599).contains(&response.status);
                     let attempts = if throttled {
                         self.config.max_attempts.max(THROTTLE_ATTEMPTS)
@@ -1835,5 +1855,58 @@ mod request_tests {
             .delete_objects(&["t/x".to_string()])
             .await
             .expect("a quiet DeleteResult with no errors is success");
+    }
+
+    /// Answers each request with the next of `answers` (status, body), the
+    /// last one again once they run out, and counts the requests.
+    async fn answering(answers: Vec<(u16, &'static str)>) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counter = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = answers[n.min(answers.len() - 1)];
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => head.extend_from_slice(&chunk[..k]),
+                    }
+                }
+                let out = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(out.as_bytes()).await;
+            }
+        });
+        (port, seen)
+    }
+
+    /// A 409 the store says to retry (an overlapping write of the same key)
+    /// is retried, and the write succeeds; a 409 of another kind is not.
+    #[tokio::test]
+    async fn an_overlapping_write_conflict_is_retried() {
+        use std::sync::atomic::Ordering;
+        let conflict = "<Error><Code>ConditionalRequestConflict</Code><Message>A conflicting conditional \
+                        operation is currently in progress against this resource. Please try again.</Message></Error>";
+        let (port, seen) = answering(vec![(409, conflict), (409, conflict), (200, "")]).await;
+        tokio::time::timeout(Duration::from_secs(20), client(port, 4).put_object("MANIFEST.json", b"{}"))
+            .await
+            .expect("hung")
+            .expect("the write succeeds once the overlapping one is done");
+        assert_eq!(seen.load(Ordering::SeqCst), 3);
+
+        let refused = "<Error><Code>BucketAlreadyOwnedByYou</Code></Error>";
+        let (port, seen) = answering(vec![(409, refused), (200, "")]).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(20), client(port, 4).put_object("MANIFEST.json", b"{}"))
+            .await
+            .expect("hung");
+        assert!(outcome.is_err(), "another 409 is the store's answer, not retried");
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 }

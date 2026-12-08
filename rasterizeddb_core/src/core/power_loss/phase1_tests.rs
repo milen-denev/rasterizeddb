@@ -506,6 +506,9 @@ pub(super) struct Seen {
     pub narrowed: usize,
     /// The open loaded the table's INDEX sections (B17).
     pub indexes_loaded: bool,
+    /// Those sections were a crash delta's base, extended from the rows
+    /// after the capture (`Origin::Extended`): loaded, not vouched.
+    pub extended: bool,
 }
 
 /// Compares an opened subject with whichever of `states` its rows match.
@@ -542,7 +545,11 @@ pub(super) async fn check_opened(
     }
     let loaded = t.gate().vouched();
     let indexed = t.indexes().ok().flatten().is_some_and(|ix| !ix.list().is_empty());
-    let indexes_loaded = indexed && t.index_origin() == crate::core::index_store::load::Origin::Loaded;
+    let indexes_loaded = indexed
+        && matches!(
+            t.index_origin(),
+            crate::core::index_store::load::Origin::Loaded | crate::core::index_store::load::Origin::Extended
+        );
     if indexed && fresh {
         let origin = t.index_origin();
         if loaded && origin != crate::core::index_store::load::Origin::Loaded {
@@ -559,13 +566,13 @@ pub(super) async fn check_opened(
     }
     if let Err(e) = ready(&t).await {
         problems.push(format!("{label}: {e}"));
-        return Seen { loaded, narrowed: 0, indexes_loaded: false };
+        return Seen { loaded, narrowed: 0, indexes_loaded: false, extended: false };
     }
     let got = match scan(db).await {
         Ok(r) => r,
         Err(e) => {
             problems.push(format!("{label}: scan: {e}"));
-            return Seen { loaded, narrowed: 0, indexes_loaded: false };
+            return Seen { loaded, narrowed: 0, indexes_loaded: false, extended: false };
         }
     };
     let Some(state) = states.iter().find(|s| s.rows == got) else {
@@ -582,7 +589,7 @@ pub(super) async fn check_opened(
             got.len(),
             diffs.join("; ")
         ));
-        return Seen { loaded, narrowed: 0, indexes_loaded: false };
+        return Seen { loaded, narrowed: 0, indexes_loaded: false, extended: false };
     };
     for p in preds {
         let want = state.answer(p);
@@ -604,7 +611,8 @@ pub(super) async fn check_opened(
     if indexed {
         index_superset(&t, label, problems).await;
     }
-    Seen { loaded, narrowed, indexes_loaded }
+    let extended = indexed && t.index_origin() == crate::core::index_store::load::Origin::Extended;
+    Seen { loaded, narrowed, indexes_loaded, extended }
 }
 
 /// The superset at the indexes (B17): every visible row is listed, in
@@ -670,6 +678,8 @@ pub(super) struct Tally {
     pub narrowed: usize,
     /// Images whose open loaded the table's INDEX sections.
     pub index_loads: usize,
+    /// Of those, the crash deltas: the snapshot extended after a crash.
+    pub deltas: usize,
     /// Point label prefixes (failpoint or scenario names) that were imaged.
     pub covered: std::collections::BTreeSet<String>,
 }
@@ -1301,6 +1311,7 @@ async fn run(place: Place, indexed: bool, run_seed: u64) -> Tally {
                         tally.rebuilds += 1;
                     }
                     tally.index_loads += seen.indexes_loaded as usize;
+                    tally.deltas += seen.extended as usize;
                     tally.narrowed += seen.narrowed;
                     close(&img, db);
                 }
@@ -1366,6 +1377,7 @@ async fn suite(place: Place, indexed: bool) {
         total.rebuilds += t.rebuilds;
         total.narrowed += t.narrowed;
         total.index_loads += t.index_loads;
+        total.deltas += t.deltas;
         total.covered.extend(t.covered);
     }
     eprintln!(
@@ -1377,7 +1389,12 @@ async fn suite(place: Place, indexed: bool) {
     assert!(missing.is_empty(), "{place:?}: never imaged: {missing:?} (covered {:?})", total.covered);
     assert!(total.loads > 0 && total.rebuilds > 0, "{place:?}: the images missed one side: {total:?}");
     if indexed {
-        assert_eq!(total.index_loads, total.loads, "{place:?}: every image that loaded must load its INDEX sections");
+        assert_eq!(
+            total.index_loads,
+            total.loads + total.deltas,
+            "{place:?}: every image that loaded, or extended a crash delta, must load its INDEX sections"
+        );
+        assert!(total.deltas > 0, "{place:?}: no image after a crash extended the snapshot: {total:?}");
     } else {
         assert_eq!(total.index_loads, 0, "{place:?}: a table with no index loaded INDEX sections");
     }

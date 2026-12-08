@@ -70,7 +70,7 @@
 //! roughly 600 requests a day regardless of how busy the database is.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -99,6 +99,7 @@ mod upload_window_tests;
 pub mod restore;
 pub mod s3;
 pub mod standby;
+mod sidecars;
 #[cfg(test)]
 mod standby_tests;
 /// An in-process S3 for tests; see its module docs.
@@ -192,6 +193,10 @@ const EXCLUDED: &[&str] = &[
     // holds them, and until a promotion makes one a database here it is not
     // this one's data. Every walk that skips this list skips them.
     standby::STANDBY_DIR,
+    // The change stream's durable slots and spool (`core::cdc_spool`): this
+    // server's consumers' places, not the data. A copy restored elsewhere
+    // would open slots its consumers never made there.
+    "rdb_cdc",
 ];
 
 /// Whether a file is left out of every snapshot: [`EXCLUDED`], and the
@@ -385,6 +390,16 @@ pub struct BackupConfig {
     /// snapshots wrote (retention keeps them while referenced), and files
     /// outside the archive lose long-distance matching against each other.
     pub incremental_min_bytes: u64,
+    /// With `incremental_min_bytes` set, a file larger than this is stored as
+    /// pieces of this size, each its own object, and a later snapshot
+    /// uploads only the pieces whose bytes changed. 0 stores every such file
+    /// as one object, re-uploaded whole when any byte of it changed.
+    ///
+    /// Tables grow at their end and are rewritten in place a row at a time,
+    /// so a large table with a modest write rate changes few of its pieces
+    /// between snapshots. The price is one object per piece: more requests,
+    /// and a catalogue entry for each (manifest version 7).
+    pub incremental_chunk_bytes: u64,
 }
 
 impl BackupConfig {
@@ -627,11 +642,20 @@ pub struct BackupService {
     /// The catalogue, and the lock that makes read-modify-write of it atomic
     /// within this process.
     manifest: tokio::sync::Mutex<Manifest>,
+    /// One catalogue upload at a time, held from its encode to the end of
+    /// its PUT ([`Self::publish_manifest`]): two uploads that encoded in one
+    /// order could land in the other, the older catalogue last, and what the
+    /// newer one added (a bundle, a snapshot) was gone from the bucket. The
+    /// store answered the overlap with a 409 too.
+    publish_lock: tokio::sync::Mutex<()>,
     /// One snapshot at a time. A second concurrent one would double the I/O to
     /// describe the same database.
     snapshot_lock: tokio::sync::Mutex<()>,
     /// One archive flush at a time, so two do not claim the same segments.
     archive_lock: tokio::sync::Mutex<()>,
+    /// What each database's ledger and vault sidecars were shipped through
+    /// (`sidecars`). Used under `archive_lock`.
+    sidecars: sidecars::Tracker,
     /// Both flags are padded. They are polled on the archive path and set
     /// almost never, and unpadded they sat next to three `tokio::sync::Mutex`
     /// fields — each of which carries its own atomic state that the locking
@@ -773,8 +797,10 @@ impl BackupService {
             location: location.to_string(),
             instance_id,
             manifest: tokio::sync::Mutex::new(manifest),
+            publish_lock: tokio::sync::Mutex::new(()),
             snapshot_lock: tokio::sync::Mutex::new(()),
             archive_lock: tokio::sync::Mutex::new(()),
+            sidecars: Default::default(),
             shutting_down: AtomicBool::new(false).into(),
             archiving_suspended: AtomicBool::new(false).into(),
             attached: std::sync::Mutex::new(Vec::new()),
@@ -1675,20 +1701,29 @@ impl BackupService {
             let live: std::collections::HashSet<&str> = manifest
                 .snapshots
                 .iter()
-                .flat_map(|s| s.objects.iter().map(|o| o.key.as_str()))
+                .flat_map(|s| s.objects.iter().flat_map(manifest::FileObject::keys))
                 .collect();
-            if let Some(gone) = entry
-                .objects
-                .iter()
-                .find(|o| !o.key.starts_with(&own_prefix) && !live.contains(o.key.as_str()))
-            {
+            if let Some((gone, name)) = entry.objects.iter().find_map(|o| {
+                o.keys()
+                    .find(|key| !key.starts_with(&own_prefix) && !live.contains(key))
+                    .map(|key| (key, &o.name))
+            }) {
                 return Err(io::Error::other(format!(
-                    "snapshot {id} reused {} for {}, but retention removed it while the \
-                     snapshot ran; the snapshot is abandoned and the next one will upload it",
-                    gone.key, gone.name
+                    "snapshot {id} reused {gone} for {name}, but retention removed it while the \
+                     snapshot ran; the snapshot is abandoned and the next one will upload it"
                 )));
             }
             manifest.snapshots.push(entry.clone());
+        }
+
+        // A whole copy of every database's ledger and vault files, at or
+        // above this snapshot's first sequence, so a restore from it has
+        // them wherever they live: a snapshot copies only those inside the
+        // database's directory (`sidecars`).
+        {
+            let _one_at_a_time = self.archive_lock.lock().await;
+            let databases: Vec<String> = streams.iter().map(|(key, _)| key.clone()).collect();
+            self.ship_sidecars_locked(&databases, true).await;
         }
 
         self.prune().await?;
@@ -2139,6 +2174,17 @@ impl BackupService {
                 archived.push((name.clone(), path.clone()));
                 continue;
             }
+            let piece = self.config.incremental_chunk_bytes;
+            if piece > 0 && len > piece {
+                if let Some((object, stored)) =
+                    self.store_pieces(id, index, name, path, len, piece, &reusable, dropped).await?
+                {
+                    uncompressed += len;
+                    compressed += stored;
+                    objects.push(object);
+                }
+                continue;
+            }
             let hashed_path = path.clone();
             let hashed = tokio::task::spawn_blocking(move || hash_prefix(&hashed_path, len))
                 .await
@@ -2158,12 +2204,13 @@ impl BackupService {
                     len,
                     sha256,
                     key: key.clone(),
+                    pieces: Vec::new(),
                 });
                 continue;
             }
 
             let key = self.config.key(&format!("snapshots/{id}/{index:06}.zst"));
-            let Some((sha256, stored)) = self.upload_file_object(&key, path, len, dropped).await?
+            let Some((sha256, stored)) = self.upload_file_object(&key, path, 0, len, dropped).await?
             else {
                 uncompressed -= len;
                 continue;
@@ -2174,9 +2221,74 @@ impl BackupService {
                 len,
                 sha256,
                 key,
+                pieces: Vec::new(),
             });
         }
         Ok((archived, objects, uncompressed, compressed))
+    }
+
+    /// Stores the first `len` bytes of `path` as pieces of `piece` bytes,
+    /// reusing every piece an earlier snapshot stored with the same bytes.
+    /// Returns the object and the compressed bytes newly uploaded, or `None`
+    /// for a file a `DROP` took away first (see [`DroppedDuringCopy`]).
+    ///
+    /// Two passes over a piece that is not reused, as in
+    /// [`Self::store_large_files`]: the recorded hash is the one taken while
+    /// compressing, so each piece's entry describes its object exactly. The
+    /// pieces of one file are read at different moments, which a fuzzy copy
+    /// allows: each was read after the checkpoint that opens the replay
+    /// window, the same as a single slow sequential read.
+    #[allow(clippy::too_many_arguments)]
+    async fn store_pieces(
+        self: &Arc<Self>,
+        id: &str,
+        index: usize,
+        name: &str,
+        path: &Path,
+        len: u64,
+        piece: u64,
+        reusable: &HashMap<(String, u64), String>,
+        dropped: &DroppedDuringCopy,
+    ) -> io::Result<Option<(manifest::FileObject, u64)>> {
+        let mut pieces = Vec::new();
+        let mut compressed = 0u64;
+        let mut offset = 0u64;
+        while offset < len {
+            let want = piece.min(len - offset);
+            let hashed_path = path.to_path_buf();
+            let hashed = tokio::task::spawn_blocking(move || hash_range(&hashed_path, offset, want))
+                .await
+                .map_err(|e| io::Error::other(format!("snapshot hasher panicked: {e}")))?;
+            let sha256 = match hashed {
+                Ok(sha256) => sha256,
+                Err(e) => {
+                    dropped.leave_out(path, e)?;
+                    return Ok(None);
+                }
+            };
+            let number = pieces.len();
+            if let Some(key) = reusable.get(&(sha256.clone(), want)) {
+                pieces.push(manifest::Piece { len: want, sha256, key: key.clone() });
+            } else {
+                let key = self.config.key(&format!("snapshots/{id}/{index:06}.{number:06}.zst"));
+                let Some((sha256, stored)) =
+                    self.upload_file_object(&key, path, offset, want, dropped).await?
+                else {
+                    return Ok(None);
+                };
+                compressed += stored;
+                pieces.push(manifest::Piece { len: want, sha256, key });
+            }
+            offset += want;
+        }
+        let object = manifest::FileObject {
+            name: name.to_string(),
+            len,
+            sha256: String::new(),
+            key: String::new(),
+            pieces,
+        };
+        Ok(Some((object, compressed)))
     }
 
     /// Compresses the first `len` bytes of `path` into `key`, hashing exactly
@@ -2187,6 +2299,7 @@ impl BackupService {
         self: &Arc<Self>,
         key: &str,
         path: &Path,
+        offset: u64,
         len: u64,
         dropped: &DroppedDuringCopy,
     ) -> io::Result<Option<(String, u64)>> {
@@ -2201,13 +2314,16 @@ impl BackupService {
         let producer = tokio::task::spawn_blocking(move || -> io::Result<Option<String>> {
             // Opened before anything reaches the sink: a file left out sends
             // no part, and the upload below then writes no object.
-            let file = match std::fs::File::open(&path) {
+            let mut file = match std::fs::File::open(&path) {
                 Ok(file) => file,
                 Err(e) => {
                     dropped.leave_out(&path, e)?;
                     return Ok(None);
                 }
             };
+            if offset > 0 {
+                file.seek(std::io::SeekFrom::Start(offset))?;
+            }
             let sink = PartSink::new(tx, part_size);
             let mut encoder = new_encoder(sink, level, threads, long_range)?;
             encoder.set_pledged_src_size(Some(len))?;
@@ -2664,6 +2780,93 @@ impl BackupService {
     /// its own put a transaction's outcome in the archive without the rows its
     /// location's log still held, and a restore came back with a later commit
     /// and without an earlier one.
+    /// The directory holding `database`'s ledger and vault sidecars.
+    fn sidecar_dir_of(&self, database: &str) -> PathBuf {
+        let store = if database.is_empty() {
+            self.location.clone()
+        } else {
+            Path::new(&self.location).join(database).to_string_lossy().into_owned()
+        };
+        crate::core::ledger_hooks::sidecar_dir(&store)
+    }
+
+    /// Ships what changed in the sidecar directories of `databases` (with
+    /// `full`, each whole) and records each shipment in the catalogue, for
+    /// the caller to publish. Under `archive_lock`. Returns how many were
+    /// recorded; a database that fails is reported, and its changes go with
+    /// its next shipment.
+    async fn ship_sidecars_locked(self: &Arc<Self>, databases: &[String], full: bool) -> u32 {
+        if full {
+            self.sidecars.reset();
+        }
+        let mut shipped = 0;
+        for database in databases {
+            if database.starts_with(LOCATION_KEY_PREFIX) {
+                continue;
+            }
+            let dir = self.sidecar_dir_of(database);
+            if !dir.is_dir() {
+                continue;
+            }
+            match self.ship_sidecars_of(database, &dir, full).await {
+                Ok(true) => shipped += 1,
+                Ok(false) => {}
+                Err(e) => warn!(
+                    "Backup of {}: the ledger and vault files of {} ({}) were not shipped this pass: {e}. \
+                     A restore past the last snapshot lacks their changes until a later shipment.",
+                    self.location,
+                    if database.is_empty() { "the default database" } else { database.as_str() },
+                    dir.display()
+                ),
+            }
+        }
+        shipped
+    }
+
+    async fn ship_sidecars_of(self: &Arc<Self>, database: &str, dir: &Path, full: bool) -> io::Result<bool> {
+        let this = self.clone();
+        let (name, at) = (database.to_string(), dir.to_path_buf());
+        let capture = tokio::task::spawn_blocking(move || this.sidecars.capture(&name, &at, full))
+            .await
+            .map_err(|e| io::Error::other(format!("sidecar capture panicked: {e}")))??;
+        let Some(mut capture) = capture else {
+            return Ok(false);
+        };
+        let seal = self.customer_key(database)?;
+        let sequence = self.next_segment_sequence().await;
+        let key = self.config.key(&sidecars::object_suffix(database, sequence));
+        let body = std::mem::take(&mut capture.body);
+        let (level, threads, long_range) = (self.config.segment_level, self.compression_threads(), self.config.long_range);
+        let compressed = tokio::task::spawn_blocking(move || compress_bundle(&body, level, threads, long_range))
+            .await
+            .map_err(|e| io::Error::other(format!("sidecar compressor panicked: {e}")))??;
+        #[cfg(feature = "tde")]
+        let compressed = match &seal {
+            Some(seal_key) => crate::core::tde::envelope::seal(
+                seal_key,
+                crate::core::tde::envelope::Kind::LogBundle,
+                &sidecars::seal_context(database, sequence),
+                &compressed,
+            )?,
+            None => compressed,
+        };
+        #[cfg(not(feature = "tde"))]
+        let _ = &seal;
+        let compressed_bytes = compressed.len() as u64;
+        self.client.put_object(&key, &compressed).await?;
+        self.manifest.lock().await.record_sidecars(manifest::SidecarShipment {
+            database: database.to_string(),
+            sequence,
+            key,
+            archived_at: timeutil::now_unix(),
+            files: capture.files.clone(),
+            compressed_bytes,
+            full,
+        });
+        self.sidecars.commit(capture);
+        Ok(true)
+    }
+
     async fn flush_staged_segments(self: &Arc<Self>) -> io::Result<ArchiveReport> {
         if let Err(e) = self.require_catalogue() {
             // Staging goes on growing while nothing may be uploaded.
@@ -2747,6 +2950,7 @@ impl BackupService {
                     }
 
                     let (first_lsn, last_lsn, commits) = crate::core::wal::scan_commit_range(&body);
+                    let last_commit_micros = crate::core::wal::scan_commit_times(&body);
                     let fences = crate::core::wal::scan_fences(&body);
                     let uncompressed = body.len() as u64;
                     let files = self.file_names_in(&database, &body);
@@ -2814,6 +3018,7 @@ impl BackupService {
                             uncompressed_bytes: uncompressed,
                             segment_count: group.len() as u32,
                             files,
+                            last_commit_micros,
                         });
                     }
 
@@ -2865,13 +3070,22 @@ impl BackupService {
             return Err(e);
         }
 
+        // The ledger and vault files of every database whose log went up:
+        // what they need for the commits just archived (`sidecars`).
+        let uploaded_databases: Vec<String> = staged_names
+            .iter()
+            .filter(|name| report.bundles > 0 && !name.starts_with(LOCATION_KEY_PREFIX))
+            .cloned()
+            .collect();
+        let shipped = self.ship_sidecars_locked(&uploaded_databases, false).await;
+
         // Only now: every bundle holding records through the cut is recorded.
         let recorded = match cut {
             Some(lsns) => self.record_cut(lsns, &staged_names).await,
             None => false,
         };
 
-        if report.bundles > 0 || recorded {
+        if report.bundles > 0 || recorded || shipped > 0 {
             self.publish_manifest().await?;
             info!(
                 "Archived {} log segments in {} bundle(s), {} -> {} bytes, through LSN {}",
@@ -3060,6 +3274,11 @@ impl BackupService {
         // The last line of defence: publishing the placeholder would replace
         // every snapshot and bundle the real catalogue lists.
         self.require_catalogue()?;
+        // Encoded and sent under one lock, so the catalogues reach the bucket
+        // in the order they were encoded and the last one there is the newest.
+        // The catalogue's own lock is not held over the PUT: a writer that
+        // changes it meanwhile publishes after this one.
+        let _publishing = self.publish_lock.lock().await;
         let (key, body) = {
             let mut manifest = self.manifest.lock().await;
             manifest.updated_at = timeutil::now_unix();
@@ -3106,7 +3325,21 @@ impl BackupService {
             // survivor replays is behind every snapshot kept.
             let kept: std::collections::HashSet<u64> = manifest.segments.iter().map(|s| s.sequence).collect();
             manifest.fences.retain(|f| kept.contains(&f.segment_sequence));
-            plan.doomed
+            // A sidecar shipment below every kept snapshot's first sequence
+            // is applied by no restore: each starts from its snapshot's
+            // full shipment, which is at or above it.
+            let mut doomed = plan.doomed;
+            let floors: Option<Vec<u64>> = manifest.snapshots.iter().map(|s| s.first_segment_sequence).collect();
+            if let Some(floor) = floors.and_then(|f| f.into_iter().min()) {
+                manifest.sidecars.retain(|s| {
+                    let keep = s.sequence >= floor;
+                    if !keep {
+                        doomed.push(s.key.clone());
+                    }
+                    keep
+                });
+            }
+            doomed
         };
 
         // Catalogue first. An object that outlives its entry is orphaned
@@ -3550,7 +3783,10 @@ fn staged_lengths_in(
                 walk(&entry.path(), &format!("{prefix}{name}/"), lengths)?;
                 continue;
             }
-            if !name.ends_with(".tmp") {
+            // A configuration rewrite (`db_storage.cfg.tmp`, …) is renamed
+            // over its file, not folded into it, and the copy skips it
+            // (`staging_copy`): its going is no torn append.
+            if !name.ends_with(".tmp") || staging_copy(name) {
                 continue;
             }
             lengths.insert(
@@ -3568,7 +3804,9 @@ fn staged_lengths_in(
         for entry in std::fs::read_dir(path)?.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name.ends_with(".tmp") && entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+            if name.ends_with(".tmp")
+                && !staging_copy(name)
+                && entry.file_type().map(|t| t.is_file()).unwrap_or(false)
             {
                 lengths.insert(
                     format!("{key}/{name}"),
@@ -3981,7 +4219,16 @@ pub async fn restore_from(
 /// A zstd encoder configured for this backup.
 /// Hex SHA-256 of the first `len` bytes of `path`.
 pub(crate) fn hash_prefix(path: &Path, len: u64) -> io::Result<String> {
-    let mut file = std::io::BufReader::with_capacity(256 * 1024, std::fs::File::open(path)?);
+    hash_range(path, 0, len)
+}
+
+/// SHA-256 of the `len` bytes of `path` starting at `offset`.
+pub(crate) fn hash_range(path: &Path, offset: u64, len: u64) -> io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    if offset > 0 {
+        file.seek(std::io::SeekFrom::Start(offset))?;
+    }
+    let mut file = std::io::BufReader::with_capacity(256 * 1024, file);
     let mut digest = crate::core::fips::Sha256::new();
     let mut chunk = vec![0u8; 1024 * 1024];
     let mut remaining = len;
@@ -4596,6 +4843,7 @@ mod tests {
             verify_interval_secs: 0,
             staging_max_bytes: 4 * 1024 * 1024 * 1024,
             incremental_min_bytes: 0,
+            incremental_chunk_bytes: 0,
         }
     }
 
@@ -4765,8 +5013,10 @@ mod tests {
             location: location.clone(),
             instance_id: "rdb-test".to_string(),
             manifest: tokio::sync::Mutex::new(Manifest::new("rdb-test".to_string())),
+            publish_lock: tokio::sync::Mutex::new(()),
             snapshot_lock: tokio::sync::Mutex::new(()),
             archive_lock: tokio::sync::Mutex::new(()),
+            sidecars: Default::default(),
             shutting_down: CacheGuard::new(AtomicBool::new(false)),
             archiving_suspended: CacheGuard::new(AtomicBool::new(false)),
             attached: std::sync::Mutex::new(Vec::new()),
@@ -4838,8 +5088,10 @@ mod tests {
             location: location.to_string(),
             instance_id: "rdb-test".to_string(),
             manifest: tokio::sync::Mutex::new(Manifest::new("rdb-test".to_string())),
+            publish_lock: tokio::sync::Mutex::new(()),
             snapshot_lock: tokio::sync::Mutex::new(()),
             archive_lock: tokio::sync::Mutex::new(()),
+            sidecars: Default::default(),
             shutting_down: CacheGuard::new(AtomicBool::new(false)),
             archiving_suspended: CacheGuard::new(AtomicBool::new(false)),
             attached: std::sync::Mutex::new(Vec::new()),
@@ -4906,6 +5158,31 @@ mod tests {
         std::fs::remove_file(disk2.path().join("t.db.tmp")).unwrap();
         let gone = staged_lengths_in(root.path(), &locations).unwrap();
         folded_while_copying(&before, &gone).unwrap_err();
+    }
+
+    /// A configuration file's rewrite renamed into place during the copy is
+    /// no fold: the CI smoke test's first snapshot, taken while a new key/value
+    /// store wrote `db_storage.cfg`, failed on its `.tmp` going away.
+    #[test]
+    fn a_config_rewrite_renamed_during_the_copy_is_no_fold() {
+        let root = tempfile::tempdir().unwrap();
+        let disk2 = tempfile::tempdir().unwrap();
+        let path = disk2.path().to_str().unwrap().to_string();
+        let locations = vec![(location_key(&path), path)];
+        for dir in [root.path(), disk2.path()] {
+            for name in ["db_storage.cfg.tmp", "db_kv.cfg.tmp", "status.settled.tmp"] {
+                std::fs::write(dir.join(name), vec![1u8; 217]).unwrap();
+            }
+        }
+        let before = staged_lengths_in(root.path(), &locations).unwrap();
+        assert!(before.is_empty(), "{before:?}");
+        for dir in [root.path(), disk2.path()] {
+            for name in ["db_storage.cfg", "db_kv.cfg", "status.settled"] {
+                std::fs::rename(dir.join(format!("{name}.tmp")), dir.join(name)).unwrap();
+            }
+        }
+        let after = staged_lengths_in(root.path(), &locations).unwrap();
+        folded_while_copying(&before, &after).unwrap();
     }
 
     /// One database's unparsable pool file costs that database's locations and

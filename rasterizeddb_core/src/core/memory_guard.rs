@@ -6,10 +6,12 @@
 //! ends every session, and on a primary it is a failover and a log replay.
 //! Ending the statement that is growing costs its one client.
 //!
-//! Which statement grows is not known (nothing counts memory per statement:
-//! that would be an atomic on every allocation), so the guard reads the
-//! process's resident size every 100 ms and, above the limit, ends the
-//! client statement that has run longest, the usual culprit. Still above the
+//! Which statement grows is estimated, not measured (an exact count would be
+//! an atomic on every allocation): statements charge what their scans,
+//! groups and results hold at coarse points (`cancel::StatementCancel::charge`).
+//! The guard reads the process's resident size every 100 ms and, above the
+//! limit, ends the client statement that charged the most, or the one that
+//! has run longest when none charged anything. Still above the
 //! limit a second later, it ends every running client statement. Internal
 //! work (replication and Raft apply, vacuum, checkpoints) is never chosen.
 //! Before judging again it asks the allocator to hand freed pages back, so
@@ -24,6 +26,13 @@
 //! ended, the rest are ended at the next look rather than after GRACE: on a
 //! 2 GB machine three wide statements went from the limit to the kernel's
 //! killer in under a second.
+//!
+//! Before ending any statement it drops what the server holds only to be
+//! faster (the query cache) and hands the pages back: that costs cache
+//! misses, not a client's statement. Over the limit with no statement
+//! running, it is the only thing the guard can do; on a 2 GB shard the
+//! server sat at its limit at rest and the kernel's killer ended it while
+//! the guard had nothing to end.
 //!
 //! Off unless set; one thread reading `/proc/self/statm` (the working set on
 //! Windows) ten times a second when on. On Linux and Windows only:
@@ -40,6 +49,15 @@ pub const CANCELLED: &str = "out of memory: the server passed its memory limit (
 static LIMIT: AtomicU64 = AtomicU64::new(0);
 static RSS: AtomicU64 = AtomicU64::new(0);
 static CANCELS: AtomicU64 = AtomicU64::new(0);
+/// Whether the guard drops the caches before ending a statement
+/// (`--memory-guard-drop-caches`, default on).
+static DROP_CACHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// `--memory-guard-drop-caches`: `false` leaves the caches alone, so past the
+/// limit a statement is ended at once, as before the caches were dropped.
+pub fn set_drop_caches(on: bool) {
+    DROP_CACHES.store(on, Ordering::Relaxed);
+}
 
 /// How often the resident size is read.
 const SAMPLE: Duration = Duration::from_millis(100);
@@ -88,6 +106,19 @@ pub fn start(limit: u64) {
                 trim_after = Instant::now() + if freed >= TRIM_WORTH { TRIM_EVERY } else { TRIM_IDLE };
                 rss = after;
             }
+            if rss > limit && DROP_CACHES.load(Ordering::Relaxed) {
+                let cached = crate::cache::query_cache::cached_bytes();
+                if let Some(after) = shed(rss, cached, crate::cache::query_cache::clear, resident_bytes) {
+                    log::warn!(
+                        "resident memory {} is over the limit {} (--memory-limit): dropped the query cache ({}); now {}",
+                        human(rss),
+                        human(limit),
+                        human(cached),
+                        human(after)
+                    );
+                    rss = after;
+                }
+            }
             RSS.store(rss, Ordering::Relaxed);
             if rss <= limit {
                 if acted.take().is_some() {
@@ -125,7 +156,7 @@ pub fn start(limit: u64) {
                     "resident memory {} is over the limit {} (--memory-limit): ended {}",
                     human(rss),
                     human(limit),
-                    if everyone { format!("all {ended} running statements") } else { "the longest-running statement".into() }
+                    if everyone { format!("all {ended} running statements") } else { "the statement holding the most memory".into() }
                 );
             }
             // Over the limit with no client statement to end (the caches, a
@@ -147,7 +178,20 @@ pub fn start(limit: u64) {
     });
 }
 
-/// Ends the longest-running client statement, or every one; how many.
+/// Drops the caches (`drop`) when they hold anything (`cached` bytes) and
+/// hands the freed pages back; the resident size after, or `None` when there
+/// was nothing to drop.
+fn shed(rss: u64, cached: u64, drop: impl FnOnce(), measure: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    if cached == 0 {
+        return None;
+    }
+    drop();
+    crate::release_freed_memory();
+    Some(measure().unwrap_or(rss))
+}
+
+/// Ends the client statement holding the most memory (the oldest when none
+/// charged any), or every one; how many.
 fn end_statements(everyone: bool) -> usize {
     end_among(crate::core::cancel::running_statements(), everyone)
 }
@@ -161,9 +205,16 @@ fn end_among(mut running: Vec<std::sync::Arc<crate::core::cancel::StatementCance
         }
         return running.len();
     }
-    match running.iter().min_by_key(|s| s.started()) {
-        Some(oldest) => {
-            oldest.flag(CancelReason::OutOfMemory);
+    // The statement holding the most, by what it charged
+    // (`StatementCancel::charge`); the oldest when none charged anything (a
+    // statement whose memory is in no charged structure).
+    let chosen = match running.iter().max_by_key(|s| s.charged()) {
+        Some(most) if most.charged() > 0 => Some(most),
+        _ => running.iter().min_by_key(|s| s.started()),
+    };
+    match chosen {
+        Some(s) => {
+            s.flag(CancelReason::OutOfMemory);
             1
         }
         None => 0,
@@ -192,7 +243,7 @@ pub fn parse_limit(text: &str) -> Option<u64> {
 
 /// The memory this process may use: the physical memory.
 #[cfg(windows)]
-fn available_memory() -> Option<u64> {
+pub(crate) fn available_memory() -> Option<u64> {
     #[repr(C)]
     struct MemoryStatusEx {
         length: u32,
@@ -217,7 +268,7 @@ fn available_memory() -> Option<u64> {
 
 /// The memory this process may use: the cgroup v2 limit, else `MemTotal`.
 #[cfg(not(windows))]
-fn available_memory() -> Option<u64> {
+pub(crate) fn available_memory() -> Option<u64> {
     let total = std::fs::read_to_string("/proc/meminfo")
         .ok()?
         .lines()
@@ -281,6 +332,18 @@ fn human(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn caches_are_dropped_before_a_statement_is_ended() {
+        let mut dropped = false;
+        assert_eq!(super::shed(900, 0, || dropped = true, || Some(1)), None, "nothing cached: nothing to drop");
+        assert!(!dropped);
+        assert_eq!(super::shed(900, 300, || dropped = true, || Some(600)), Some(600));
+        assert!(dropped);
+        let mut again = false;
+        assert_eq!(super::shed(900, 300, || again = true, || None), Some(900), "unmeasured: the size before");
+        assert!(again);
+    }
+
     use super::*;
     use crate::core::cancel::{CancelReason, StatementCancel};
     use std::sync::Arc;
@@ -306,8 +369,21 @@ mod tests {
         }
     }
 
-    /// The oldest running statement is the one ended, then everyone; the
-    /// error is 53200's words.
+    /// The statement that charged the most is ended first, whatever its age.
+    #[test]
+    fn the_statement_holding_the_most_is_ended_first() {
+        let old = Arc::new(StatementCancel::new(None));
+        std::thread::sleep(Duration::from_millis(5));
+        let big = Arc::new(StatementCancel::new(None));
+        big.charge(64 << 20);
+        old.charge(1 << 20);
+        assert_eq!(end_among(vec![old.clone(), big.clone()], false), 1);
+        assert_eq!(big.tripped(), Some(CancelReason::OutOfMemory));
+        assert_eq!(old.tripped(), None);
+    }
+
+    /// The oldest running statement is the one ended (none charged), then
+    /// everyone; the error is 53200's words.
     #[test]
     fn the_oldest_statement_is_ended_first() {
         // Chosen among these two only: the process-wide list holds other

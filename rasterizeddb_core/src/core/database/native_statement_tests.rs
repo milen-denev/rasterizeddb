@@ -1755,3 +1755,495 @@ async fn a_learned_exec_statement_skips_only_what_its_text_decides() {
     let shadowed = exec(point, &["5"]).await;
     assert!(text(&shadowed).contains("temporary"), "the temporary table is not what was read: {}", text(&shadowed));
 }
+
+/// A range or list partitioned table over a native connection: its
+/// statements reach pgwire's path (`NativeSession::needs_session_path`), so
+/// the parent routes, prunes and moves rows as it does over PostgreSQL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partitioned_parent_answers_over_a_native_connection() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, true);
+    let ask = |sql: &'static str| {
+        let context = context.clone();
+        let session = &session;
+        async move {
+            process_native_request(
+                context,
+                std::sync::Arc::new(rastcp::session::Principal::new("svc", true)),
+                Some(session),
+                sql.as_bytes().to_vec(),
+            )
+            .await
+        }
+    };
+    for sql in [
+        "CREATE TABLE ev (id BIGINT, y INT NOT NULL, m INT NOT NULL, PRIMARY KEY (id, y, m)) PARTITION BY RANGE (y, m)",
+        "CREATE TABLE ev_a PARTITION OF ev FOR VALUES FROM (2026, 1) TO (2026, 7)",
+        "CREATE TABLE ev_b PARTITION OF ev FOR VALUES FROM (2026, 7) TO (2027, MINVALUE)",
+        "INSERT INTO ev VALUES (1, 2026, 2), (2, 2026, 9), (3, 2026, 6)",
+        "UPDATE ev SET m = 10 WHERE id = 3",
+        "CREATE INDEX ev_id ON ev (id)",
+    ] {
+        let answer = ask(sql).await;
+        assert_ne!(answer.first(), Some(&3), "{sql}: {}", text(&answer));
+    }
+    let answer = ask("SELECT id FROM ev WHERE y = 2026 AND m >= 7 ORDER BY id").await;
+    assert_eq!(answer.first(), Some(&2), "{}", text(&answer));
+    let ids: Vec<i64> = crate::core::row::row::vec_into_rows(&answer[1..])
+        .expect("rows")
+        .iter()
+        .map(|r| {
+            let cell = &r.columns[0];
+            i64::from_le_bytes(cell.data.into_slice()[..8].try_into().expect("8 bytes"))
+        })
+        .collect();
+    assert_eq!(ids, [2, 3]);
+    // The moved row is in its new partition and out of its old one.
+    assert_eq!(count(&context, "ev_b").await, 2);
+    assert_eq!(count(&context, "ev_a").await, 1);
+    // A row no partition takes is refused with its code.
+    let answer = ask("INSERT INTO ev VALUES (4, 2030, 1)").await;
+    assert_eq!(answer.first(), Some(&3));
+    assert!(text(&answer).contains("23514"), "{}", text(&answer));
+    // SHOW DECLARED PARTITIONS lists the parent, then each partition with
+    // its bound as written: the catalogue itself is a protected table.
+    let answer = ask("SHOW DECLARED PARTITIONS").await;
+    assert_eq!(answer.first(), Some(&2), "{}", text(&answer));
+    let listed: Vec<Vec<String>> = crate::core::row::row::vec_into_rows(&answer[1..])
+        .expect("rows")
+        .iter()
+        .map(|r| r.columns.iter().map(|c| String::from_utf8_lossy(c.data.into_slice()).into_owned()).collect())
+        .collect();
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    assert_eq!(listed[0][..4], ["ev", "", "range", "y, m"]);
+    assert_eq!(listed[1][1], "ev_a");
+    assert!(listed[1][4].contains("FROM (2026, 1)"), "{listed:?}");
+    assert!(listed[2][4].contains("MINVALUE"), "{listed:?}");
+    // DETACH leaves a plain table the native path reads on its own.
+    let answer = ask("ALTER TABLE ev DETACH PARTITION ev_a").await;
+    assert_ne!(answer.first(), Some(&3), "{}", text(&answer));
+    assert_eq!(count(&context, "ev").await, 2);
+}
+
+/// SHOW SCHEMA MAP says when a foreign key is checked, so a console can mark
+/// a deferred one; the default says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_schema_map_says_how_a_key_is_deferred() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, true);
+    let ask = |sql: &'static str| {
+        let context = context.clone();
+        let session = &session;
+        async move {
+            process_native_request(
+                context,
+                std::sync::Arc::new(rastcp::session::Principal::new("svc", true)),
+                Some(session),
+                sql.as_bytes().to_vec(),
+            )
+            .await
+        }
+    };
+    for sql in [
+        "CREATE TABLE par (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE kid (id BIGINT PRIMARY KEY, p BIGINT, q BIGINT, \
+         CONSTRAINT kid_p FOREIGN KEY (p) REFERENCES par (id) DEFERRABLE INITIALLY DEFERRED, \
+         CONSTRAINT kid_q FOREIGN KEY (q) REFERENCES par (id))",
+    ] {
+        let answer = ask(sql).await;
+        assert_ne!(answer.first(), Some(&3), "{sql}: {}", text(&answer));
+    }
+    let answer = ask("SHOW SCHEMA MAP").await;
+    assert_eq!(answer.first(), Some(&2), "{}", text(&answer));
+    let rows: Vec<Vec<String>> = crate::core::row::row::vec_into_rows(&answer[1..])
+        .expect("rows")
+        .iter()
+        .map(|r| r.columns.iter().map(|c| String::from_utf8_lossy(c.data.into_slice()).into_owned()).collect())
+        .collect();
+    let deferral = |name: &str| rows.iter().find(|r| r[5] == name).map(|r| r[8].clone());
+    assert_eq!(deferral("kid_p").as_deref(), Some("DEFERRABLE INITIALLY DEFERRED"), "{rows:?}");
+    assert_eq!(deferral("kid_q").as_deref(), Some(""), "{rows:?}");
+}
+
+/// The comments query rdb_studio sends (dialect::comments_sql) reads a
+/// table's comment and its columns' by name, over a native connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_studio_comments_query_reads_back_comments() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, true);
+    let ask = |sql: &'static str| {
+        let context = context.clone();
+        let session = &session;
+        async move {
+            process_native_request(
+                context,
+                std::sync::Arc::new(rastcp::session::Principal::new("svc", true)),
+                Some(session),
+                sql.as_bytes().to_vec(),
+            )
+            .await
+        }
+    };
+    for sql in [
+        "CREATE TABLE cm (id BIGINT PRIMARY KEY, total BIGINT, note TEXT)",
+        "COMMENT ON TABLE cm IS 'orders by day'",
+        "COMMENT ON COLUMN cm.note IS 'free text'",
+    ] {
+        let answer = ask(sql).await;
+        assert_ne!(answer.first(), Some(&3), "{sql}: {}", text(&answer));
+    }
+    let answer = ask(
+        "SELECT d.objsubid AS sub, coalesce(a.attname::text, '') AS column_name, \
+         d.description AS comment \
+         FROM pg_description d \
+         JOIN pg_class c ON c.oid = d.objoid \
+         LEFT JOIN pg_attribute a ON a.attrelid = d.objoid AND a.attnum = d.objsubid \
+         WHERE c.relname = 'cm' AND d.classoid = 1259",
+    )
+    .await;
+    assert_eq!(answer.first(), Some(&2), "{}", text(&answer));
+    let mut rows: Vec<Vec<String>> = crate::core::row::row::vec_into_rows(&answer[1..])
+        .expect("rows")
+        .iter()
+        .map(|r| {
+            r.columns
+                .iter()
+                .map(|c| match c.column_type {
+                    crate::core::db_type::DbType::I32 => {
+                        i32::from_le_bytes(c.data.into_slice()[..4].try_into().unwrap()).to_string()
+                    }
+                    crate::core::db_type::DbType::I64 => {
+                        i64::from_le_bytes(c.data.into_slice()[..8].try_into().unwrap()).to_string()
+                    }
+                    _ => String::from_utf8_lossy(c.data.into_slice()).into_owned(),
+                })
+                .collect()
+        })
+        .collect();
+    rows.sort();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0][1..], ["", "orders by day"], "{rows:?}");
+    assert_eq!(rows[1][1..], ["note", "free text"], "{rows:?}");
+}
+
+/// rdb_studio's CHECK INDEXES and VERIFY send these over its native
+/// connection: each answers its rows there as it does over PostgreSQL's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn index_check_and_verify_answer_over_native() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, true);
+    let ask = |sql: &'static str| {
+        let context = context.clone();
+        let session = &session;
+        async move {
+            process_native_request(
+                context,
+                std::sync::Arc::new(rastcp::session::Principal::new("svc", true)),
+                Some(session),
+                sql.as_bytes().to_vec(),
+            )
+            .await
+        }
+    };
+    for sql in ["CREATE TABLE vt (id BIGINT PRIMARY KEY, n TEXT)", "INSERT INTO vt VALUES (1, 'a'), (2, 'b')"] {
+        let answer = ask(sql).await;
+        assert_ne!(answer.first(), Some(&3), "{sql}: {}", text(&answer));
+    }
+    for sql in ["SELECT rdb_index_check('vt')", "SELECT rdb_verify_table('vt')", "SELECT rdb_verify_database()"] {
+        let answer = ask(sql).await;
+        assert_eq!(answer.first(), Some(&2), "{sql}: {}", text(&answer));
+    }
+}
+
+/// Every native error ends with the SQLSTATE pgwire sends for it, so a
+/// client tells a unique violation or a missing table by its code, not its
+/// words; one that carried a code already keeps it, once.
+#[tokio::test]
+async fn native_errors_end_with_their_sqlstate() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, true);
+    let ask = |sql: &'static str| {
+        let context = context.clone();
+        let session = &session;
+        async move {
+            process_native_request(
+                context,
+                std::sync::Arc::new(rastcp::session::Principal::new("svc", true)),
+                Some(session),
+                sql.as_bytes().to_vec(),
+            )
+            .await
+        }
+    };
+    for sql in ["CREATE TABLE u (id BIGINT PRIMARY KEY, n TEXT)", "INSERT INTO u VALUES (1, 'a')"] {
+        let answer = ask(sql).await;
+        assert_ne!(answer.first(), Some(&3), "{sql}: {}", text(&answer));
+    }
+    for (sql, code) in [
+        ("INSERT INTO u VALUES (1, 'b')", "23505"),
+        ("SELECT * FROM no_such_table", "42P01"),
+        ("SELECT nosuch FROM u", "42703"),
+        ("SELEC 1", "42601"),
+        ("INSERT INTO u VALUES (2, 'x'); INSERT INTO u VALUES (3, 'y')", "XX000"),
+    ] {
+        let answer = ask(sql).await;
+        assert_eq!(answer.first(), Some(&3), "{sql}: {}", text(&answer));
+        let message = text(&answer);
+        assert!(message.ends_with(&format!("(SQLSTATE {code})")), "{sql}: {message}");
+        assert_eq!(message.matches("(SQLSTATE ").count(), 1, "{sql}: {message}");
+    }
+}
+
+/// `RETURNING` rows are typed as a `SELECT` of the same columns is, in
+/// autocommit and inside a block: a NUMERIC carries its column's scale and a
+/// `jsonb` is its JSON text, not the engine's stored bytes.
+#[tokio::test]
+async fn returning_rows_are_typed_as_a_select_is() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, false);
+    let ask = |sql: &'static str| {
+        let context = context.clone();
+        let session = &session;
+        async move {
+            process_native_request(
+                context,
+                std::sync::Arc::new(rastcp::session::Principal::new("svc", true)),
+                Some(session),
+                sql.as_bytes().to_vec(),
+            )
+            .await
+        }
+    };
+    let cells = |answer: &[u8]| -> Vec<(crate::core::db_type::DbType, Vec<u8>)> {
+        assert_eq!(answer.first(), Some(&2), "{}", text(answer));
+        crate::core::row::row::vec_into_rows(&answer[1..])
+            .expect("rows")
+            .iter()
+            .flat_map(|r| r.columns.iter().map(|c| (c.column_type.clone(), c.data.into_slice().to_vec())).collect::<Vec<_>>())
+            .collect()
+    };
+    let made = ask("CREATE TABLE r (id BIGINT PRIMARY KEY, n NUMERIC(10,2), j JSONB)").await;
+    assert_ne!(made.first(), Some(&3), "{}", text(&made));
+    let select = "SELECT n, j FROM r WHERE id = 1";
+
+    let inserted = cells(&ask("INSERT INTO r VALUES (1, 12.5, '{\"a\":1}') RETURNING n, j").await);
+    assert_eq!(inserted, cells(&ask(select).await));
+    assert_eq!(inserted[0].1.len(), 17, "a NUMERIC carries its scale: {inserted:?}");
+    assert_eq!(inserted[0].1[16], 2);
+    assert_eq!(inserted[1].0, crate::core::db_type::DbType::JSON);
+    assert_eq!(String::from_utf8_lossy(&inserted[1].1), "{\"a\": 1}");
+
+    let updated = cells(&ask("UPDATE r SET n = 3.25, j = '[1,2]' WHERE id = 1 RETURNING n, j").await);
+    assert_eq!(updated, cells(&ask(select).await));
+
+    // Inside a block the session's path answers; the same.
+    let begun = ask("BEGIN").await;
+    assert_ne!(begun.first(), Some(&3), "{}", text(&begun));
+    let in_block = cells(&ask("UPDATE r SET n = 7.5 WHERE id = 1 RETURNING n, j").await);
+    assert_eq!(in_block, cells(&ask(select).await));
+    assert_eq!(in_block[0].1.len(), 17, "{in_block:?}");
+    let deleted = cells(&ask("DELETE FROM r WHERE id = 1 RETURNING n, j").await);
+    assert_eq!(deleted, in_block);
+    assert_ne!(ask("ROLLBACK").await.first(), Some(&3));
+
+    let deleted = cells(&ask("DELETE FROM r WHERE id = 1 RETURNING n, j").await);
+    assert_eq!(deleted, updated);
+}
+
+/// DESCRIBE of a write with `RETURNING` gives each echoed column its typmod,
+/// as PostgreSQL does (no table or column number): `numeric(10,2)` is
+/// 655366, so a client can read the value at its scale; a computed item -1.
+#[tokio::test]
+async fn describe_of_returning_carries_the_column_typmod() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    ok(&context, "CREATE TABLE d (id BIGINT PRIMARY KEY, n NUMERIC(10,2), v VARCHAR(20))").await;
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, true);
+    // (name, table oid, attnum, type oid, typmod) of each described column.
+    let described = |answer: &[u8]| -> Vec<(String, i32, i16, i32, i32)> {
+        assert_eq!(answer.get(1), Some(&b'T'), "{answer:?}");
+        let body = &answer[6..];
+        let count = i16::from_be_bytes([body[0], body[1]]) as usize;
+        let mut at = 2;
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let nul = body[at..].iter().position(|b| *b == 0).unwrap();
+            let name = String::from_utf8_lossy(&body[at..at + nul]).to_string();
+            at += nul + 1;
+            let i32_at = |p: usize| i32::from_be_bytes(body[p..p + 4].try_into().unwrap());
+            let table = i32_at(at);
+            let attnum = i16::from_be_bytes([body[at + 4], body[at + 5]]);
+            let oid = i32_at(at + 6);
+            let typmod = i32_at(at + 12);
+            at += 18;
+            out.push((name, table, attnum, oid, typmod));
+        }
+        out
+    };
+    for sql in [
+        "INSERT INTO d VALUES (1, 2.5, 'x') RETURNING id, n, v, n * 2",
+        "UPDATE d SET n = 1 WHERE id = 1 RETURNING id, n, v, n * 2",
+        "DELETE FROM d WHERE id = 1 RETURNING id, n, v, n * 2",
+    ] {
+        let columns = described(&session.describe(sql).await);
+        let typmods: Vec<i32> = columns.iter().map(|c| c.4).collect();
+        assert_eq!(typmods, [-1, (10 << 16) + 2 + 4, 20 + 4, -1], "{sql}: {columns:?}");
+        assert!(columns.iter().all(|c| c.1 == 0 && c.2 == 0), "{sql}: {columns:?}");
+        assert_eq!(columns[2].3, 1043, "varchar keeps its type: {columns:?}");
+    }
+    assert_eq!(count(&context, "d").await, 0, "describing ran nothing");
+}
+
+/// A non-superuser's statements answer the same on the native path as on
+/// pgwire's (`NativeSession::checked_on_native_path`): what its grants
+/// allow runs natively and returns the same rows; what they refuse is
+/// refused; a column grant reaches only its columns; a table under
+/// row-level security goes to pgwire's path and shows the role its rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_superuser_answers_the_same_on_the_native_path() {
+    let (_dir, database) = database().await;
+    let context = context(&database, true);
+    let admin = crate::pgwire::NativeSession::new(database.clone(), "rasterized", true, true, false);
+    let reader = crate::pgwire::NativeSession::new(database.clone(), "reader", false, true, false);
+    for sql in [
+        "CREATE ROLE reader LOGIN PASSWORD 'pw'",
+        "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+        "CREATE TABLE u (id INT PRIMARY KEY)",
+        "INSERT INTO u VALUES (1)",
+        "CREATE TABLE c (id INT PRIMARY KEY, secret TEXT)",
+        "INSERT INTO c VALUES (1, 's')",
+        "CREATE TABLE docs (id INT PRIMARY KEY, owner_name TEXT)",
+        "INSERT INTO docs VALUES (1, 'reader'), (2, 'someone')",
+        "GRANT SELECT, UPDATE ON t TO reader",
+        "GRANT SELECT (id) ON c TO reader",
+        "GRANT SELECT ON docs TO reader",
+        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY own ON docs USING (owner_name = current_user)",
+    ] {
+        let said = read_simple(
+            &process_native_request(
+                context.clone(),
+                std::sync::Arc::new(rastcp::session::Principal::new("rasterized", true)),
+                Some(&admin),
+                simple_request(sql),
+            )
+            .await,
+        );
+        assert!(said.errors.is_empty(), "{sql}: {:?}", said.errors);
+    }
+    let ask = |sql: &'static str| {
+        let context = context.clone();
+        let reader = &reader;
+        async move {
+            process_native_request(
+                context,
+                std::sync::Arc::new(rastcp::session::Principal::new("reader", false)),
+                Some(reader),
+                sql.as_bytes().to_vec(),
+            )
+            .await
+        }
+    };
+    // (statement, whether it is the native path's, whether it is refused)
+    for (sql, native, refused) in [
+        ("SELECT id, name FROM t WHERE id = 1", true, false),
+        ("SELECT name FROM t ORDER BY id", true, false),
+        ("UPDATE t SET name = 'c' WHERE id = 2", true, false),
+        ("SELECT id FROM c WHERE id = 1", true, false),
+        ("SELECT secret FROM c", false, true),
+        ("SELECT id FROM u", false, true),
+        ("INSERT INTO t VALUES (3, 'x')", false, true),
+        ("DELETE FROM t WHERE id = 1", false, true),
+        ("SELECT id FROM docs ORDER BY id", false, false),
+    ] {
+        crate::pgwire::set_native_role_fast_path(false);
+        let before = ask(sql).await;
+        crate::pgwire::set_native_role_fast_path(true);
+        // This session's count: the process-wide one moves with every test
+        // running beside this one.
+        let taken = reader.fast_path_taken();
+        let after = ask(sql).await;
+        let took = reader.fast_path_taken() > taken;
+        assert_eq!(after, before, "{sql}: {} against {}", text(&after), text(&before));
+        assert_eq!(after.first() == Some(&3), refused, "{sql}: {}", text(&after));
+        if refused {
+            assert!(text(&after).contains("42501") || text(&after).contains("permission denied"), "{sql}: {}", text(&after));
+        }
+        if native {
+            assert!(took, "{sql} ran on the native path");
+        } else if !refused {
+            assert!(!took, "{sql} went to pgwire's path");
+        }
+    }
+    // Row-level security showed the role its own row alone.
+    let rows = crate::core::row::row::vec_into_rows(&ask("SELECT id FROM docs ORDER BY id").await[1..]).expect("rows");
+    assert_eq!(rows.len(), 1);
+}
+
+/// `ALTER ROLE … SET statement_timeout` reaches a native connection of that
+/// role, as it reaches one over pgwire: a statement waiting on a lock stops
+/// with 57014 once the role's timeout passes, while a role without the
+/// setting goes on waiting.
+///
+/// Mutations: the native path ignores the role's settings (the wait outlasts
+/// the bound); the setting is read for the wrong role (`patient` stops too).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_statement_timeout_reaches_the_native_path() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    let holder = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, false);
+    for sql in [
+        "CREATE TABLE role_t (id BIGINT); INSERT INTO role_t (id) VALUES (1)",
+        "CREATE ROLE slow LOGIN PASSWORD 'pw'",
+        "CREATE ROLE patient LOGIN PASSWORD 'pw'",
+        "ALTER ROLE slow SET statement_timeout = '300ms'",
+        "GRANT SELECT ON role_t TO slow",
+        "GRANT SELECT ON role_t TO patient",
+    ] {
+        let said = simple(&context, Some(&holder), sql).await;
+        assert!(said.errors.is_empty(), "{sql}: {said:?}");
+    }
+    async fn send(context: &NativeContext, session: &(&str, std::sync::Arc<crate::pgwire::NativeSession>), sql: &str) -> Vec<u8> {
+        let (user, session) = session;
+        process_native_request(
+            context.clone(),
+            std::sync::Arc::new(rastcp::session::Principal::new(*user, false)),
+            Some(&**session),
+            sql.as_bytes().to_vec(),
+        )
+        .await
+    }
+    let slow = ("slow", std::sync::Arc::new(crate::pgwire::NativeSession::new(database.clone(), "slow", false, true, false)));
+    let patient = ("patient", std::sync::Arc::new(crate::pgwire::NativeSession::new(database.clone(), "patient", false, true, false)));
+    // Unlocked, both read the row.
+    assert_eq!(send(&context, &slow, "SELECT id FROM role_t").await[0], 2);
+    assert_eq!(send(&context, &patient, "SELECT id FROM role_t").await[0], 2);
+
+    let said = simple(&context, Some(&holder), "BEGIN; LOCK TABLE role_t IN ACCESS EXCLUSIVE MODE").await;
+    assert!(said.errors.is_empty(), "{said:?}");
+    let waiting = {
+        let (context, patient) = (context.clone(), patient.clone());
+        tokio::spawn(async move { send(&context, &patient, "SELECT id FROM role_t").await })
+    };
+    let started = std::time::Instant::now();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), send(&context, &slow, "SELECT id FROM role_t"))
+        .await
+        .expect("the role's statement_timeout did not stop the wait");
+    assert_eq!(answer[0], 3, "{answer:?}");
+    assert!(answer.ends_with(b"(SQLSTATE 57014)"), "{}", String::from_utf8_lossy(&answer));
+    assert!(started.elapsed() >= std::time::Duration::from_millis(250), "{:?}", started.elapsed());
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!waiting.is_finished(), "a role without the setting stopped waiting");
+
+    let said = simple(&context, Some(&holder), "COMMIT").await;
+    assert!(said.errors.is_empty(), "{said:?}");
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), waiting).await.unwrap().unwrap();
+    assert_eq!(answer[0], 2, "{}", String::from_utf8_lossy(&answer));
+}

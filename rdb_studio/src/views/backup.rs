@@ -653,13 +653,14 @@ fn restore_panel<'a>(
         RestoreKind::Time => form.push(column![
             super::field("Instant", &studio.restore_time, Message::RestoreTime),
             text(format!(
-                "RFC 3339, as in 2026-08-20T10:00:00Z. Coarser than an LSN: the cut is the end of \
-                 the last bundle archived at or before that instant, so up to one flush interval \
-                 — currently {}s — of commits can be missing.",
+                "RFC 3339, as in 2026-08-20T10:00:00Z. A server whose log carries commit times \
+                 (the default since exact point-in-time recovery) stops at the last commit at or \
+                 before that instant. An older one cuts at the end of the last bundle archived \
+                 by then, so up to one flush interval — currently {}s — of commits can be missing.",
                 flush
             ))
             .size(10)
-            .color(theme::WARN),
+            .color(theme::TEXT_FAINT),
         ]
         .spacing(4)),
     };
@@ -715,10 +716,31 @@ fn restore_panel<'a>(
                 if studio.restore_running { "RESTORING…" } else { "RESTORE" },
                 (manageable && !studio.restore_running).then_some(Message::RunRestore),
             ),
+            small_button(
+                if studio.verify_running { "VERIFYING…" } else { "VERIFY BACKUP" },
+                (manageable
+                    && studio.flavor() == Flavor::Rasterized
+                    && !studio.verify_running
+                    && !studio.restore_running)
+                    .then_some(Message::RunVerifyBackup),
+            ),
             Space::new().width(Fill),
         ]
         .spacing(6),
     );
+    form = form.push(
+        text(
+            "VERIFY BACKUP restores the same target into a scratch directory beside the data \
+             directory, reads every value of every table back, checks the indexes and row \
+             checksums, and removes the copy. It needs the snapshot's size free on disk; the \
+             destination above is not used.",
+        )
+        .size(10)
+        .color(theme::TEXT_FAINT),
+    );
+    if let Some(report) = &studio.verify_report {
+        form = form.push(verify_panel(report));
+    }
 
     form = form.push(rule::horizontal(1).style(theme::hairline));
     form = form.push(in_place(&snapshot.status, &target));
@@ -733,6 +755,53 @@ fn restore_panel<'a>(
         None,
         scrollable(form).height(Fill).style(theme::scroller).into(),
     )
+}
+
+/// What the last `VERIFY BACKUP` found, one line per table.
+fn verify_panel(report: &VerifyBackupReport) -> Element<'_, Message> {
+    let mut lines = column![
+        text("LAST VERIFY").size(10).font(theme::MONO).color(theme::TEXT_DIM),
+        text(&report.statement).size(10).font(theme::MONO).color(theme::TEXT_FAINT),
+    ]
+    .spacing(2);
+    if let Some(failure) = &report.failure {
+        return lines
+            .push(
+                container(text(format!("The backup did not verify: {}", failure)).size(11))
+                    .padding(7)
+                    .width(Fill)
+                    .style(theme::error_box),
+            )
+            .into();
+    }
+    if !report.snapshot_id.is_empty() {
+        lines = lines.push(pair("snapshot", report.snapshot_id.clone()));
+    }
+    for table in &report.tables {
+        let verdict = format!(
+            "{} rows · indexes {} · checksums {} — {}",
+            table.rows_decoded, table.indexes, table.checksums, table.result
+        );
+        lines = lines.push(
+            row![
+                text(&table.table).size(11).font(theme::MONO).width(Length::FillPortion(2)),
+                text(verdict)
+                    .size(11)
+                    .color(if table.ok() { theme::TEXT_DIM } else { theme::BAD })
+                    .width(Length::FillPortion(5)),
+            ]
+            .spacing(8),
+        );
+    }
+    let bad = report.tables.iter().filter(|t| !t.ok()).count();
+    let (summary, style): (String, fn(&iced::Theme) -> container::Style) = if bad == 0 {
+        (format!("{} tables restored and read back clean.", report.tables.len()), theme::ok_box)
+    } else {
+        (format!("{} of {} tables failed.", bad, report.tables.len()), theme::error_box)
+    };
+    lines
+        .push(container(text(summary).size(11)).padding(7).width(Fill).style(style))
+        .into()
 }
 
 /// The command that replaces the live database, which no statement can do.

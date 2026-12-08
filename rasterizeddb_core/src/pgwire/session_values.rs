@@ -33,6 +33,9 @@ pub(crate) struct Session<'a> {
     pub acl: Option<&'a [crate::core::rql::privileges::AclRow]>,
     pub database: &'a str,
     pub backend_pid: i32,
+    /// `txid_current()`: the session's transaction, or (outside one) the id
+    /// the next transaction takes.
+    pub xact: u64,
     /// A run-time parameter's value as `SHOW` reports it (`key` lowercase),
     /// `None` for one this server does not have.
     pub setting: &'a dyn Fn(&str) -> Option<String>,
@@ -44,7 +47,7 @@ pub(crate) struct Session<'a> {
 /// needs_session_path`).
 pub(crate) fn names_any(sql: &str) -> bool {
     let nothing = |_: &str| None;
-    let session = Session { user: "", session_user: "", superuser: false, acl: None, database: "", backend_pid: 0, setting: &nothing };
+    let session = Session { user: "", session_user: "", superuser: false, acl: None, database: "", backend_pid: 0, xact: 0, setting: &nothing };
     names_privilege_function(sql) || !matches!(rewrite(sql, &session), Ok(None))
 }
 
@@ -72,6 +75,11 @@ pub(crate) fn names_privilege_function(sql: &str) -> bool {
 fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<String> {
     use crate::core::rql::privileges as p;
     let acl = session.acl?;
+    if function == "pg_has_role"
+        && let Some(answer) = has_role_over_column(args, session, acl)
+    {
+        return Some(answer);
+    }
     let parts: Vec<String> = crate::core::sql_scan::split_top_level(args, b',')
         .into_iter()
         .map(|a| {
@@ -128,6 +136,46 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
     Some(if wanted.iter().any(|w| holds(w)) { "TRUE" } else { "FALSE" }.to_string())
 }
 
+/// `pg_has_role([role,] <expression>, 'privilege')` with a non-literal
+/// role (an oid column of a catalogue query: Debezium's
+/// `SELECT … FROM pg_roles WHERE pg_has_role('u', oid, 'member')`):
+/// `TRUE` for a superuser asking of itself, as in PostgreSQL, else the
+/// expression among the oids of the roles it reaches. `None` when the form
+/// is another.
+fn has_role_over_column(args: &str, session: &Session, acl: &[crate::core::rql::privileges::AclRow]) -> Option<String> {
+    use crate::core::rql::privileges as p;
+    let parts: Vec<&str> = crate::core::sql_scan::split_top_level(args, b',').into_iter().map(str::trim).collect();
+    let text = |a: &str| -> Option<String> {
+        let a = a.split("::").next().unwrap_or(a).trim();
+        a.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).map(|x| x.replace("''", "'"))
+    };
+    let (role, expr, privilege) = match parts.as_slice() {
+        [expr, privilege] => (session.user.to_string(), *expr, text(privilege)?),
+        [role, expr, privilege] => (text(role)?, *expr, text(privilege)?),
+        _ => return None,
+    };
+    if text(expr).is_some() || expr.is_empty() {
+        return None;
+    }
+    if session.superuser && role == session.user {
+        return Some("TRUE".to_string());
+    }
+    let mut reached: Vec<String> = match privilege.trim().to_ascii_uppercase().as_str() {
+        "MEMBER" | "SET" => {
+            let mut r = p::settable_roles(acl, &role);
+            r.extend(p::roles_of(acl, &role));
+            r
+        }
+        "USAGE" => p::roles_of(acl, &role),
+        _ => Vec::new(),
+    };
+    reached.push(role);
+    reached.sort();
+    reached.dedup();
+    let names: Vec<String> = reached.iter().map(|r| literal(r)).collect();
+    Some(format!("(({expr}) IN (SELECT oid FROM pg_catalog.pg_roles WHERE rolname IN ({})))", names.join(", ")))
+}
+
 /// `sql` with each session value replaced; `None` when it names none, an
 /// error for `current_setting` of a parameter that does not exist.
 pub(crate) fn rewrite(sql: &str, session: &Session) -> Result<Option<String>, (&'static str, String)> {
@@ -162,6 +210,9 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
             "pg_backend_pid",
             // rewrite_values
             "pg_is_in_recovery",
+            "_wal_",
+            "txid_current",
+            "pg_current_xact_id",
             "_privilege",
             "pg_has_role",
         ])
@@ -169,7 +220,9 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
 });
 
 /// What [`rewrite_values`] looks for before it reads a statement.
-const VALUE_WORDS: &[&str] = &["current_", "session_user", "pg_backend_pid", "pg_is_in_recovery", "_privilege", "pg_has_role"];
+const VALUE_WORDS: &[&str] = &[
+    "current_", "session_user", "pg_backend_pid", "pg_is_in_recovery", "_privilege", "pg_has_role", "_wal_", "txid_current",
+];
 
 /// The run-time parameters `pg_settings` lists: the ones `SHOW` answers.
 const SETTINGS: &[&str] = &[
@@ -402,7 +455,12 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
             // 1.9.0: `WHERE n.nspname = current_schema`). This engine has the
             // one schema.
             ("current_schema", false) => Some((literal("public"), j)),
-            ("current_database" | "pg_backend_pid" | "pg_is_in_recovery" | "current_schemas" | "current_setting", true) => {
+            (
+                "current_database" | "pg_backend_pid" | "pg_is_in_recovery" | "current_schemas" | "current_setting" | "pg_current_wal_lsn"
+                | "pg_current_wal_flush_lsn" | "pg_current_wal_insert_lsn" | "pg_last_wal_receive_lsn" | "pg_last_wal_replay_lsn"
+                | "txid_current" | "pg_current_xact_id",
+                true,
+            ) => {
                 let open = j + gap;
                 let Some(close) = matching_close(sql, open) else {
                     i = j;
@@ -416,6 +474,15 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
                     // standby: a replica applies its peer's commits as
                     // ordinary transactions. `pg_dump` asks this first.
                     "pg_is_in_recovery" if args.is_empty() => Some("FALSE".to_string()),
+                    // The change stream's position (`core::cdc`): what a
+                    // logical replication consumer (Debezium) reads to know
+                    // where the stream stands. Text, as `pg_lsn` prints.
+                    "pg_current_wal_lsn" | "pg_current_wal_flush_lsn" | "pg_current_wal_insert_lsn" if args.is_empty() => {
+                        Some(literal(&wal_position()))
+                    }
+                    // Never a standby replaying a log (above).
+                    "pg_last_wal_receive_lsn" | "pg_last_wal_replay_lsn" if args.is_empty() => Some("NULL".to_string()),
+                    "txid_current" | "pg_current_xact_id" if args.is_empty() => Some(session.xact.to_string()),
                     "current_schemas" => match args.to_ascii_lowercase().as_str() {
                         "true" | "'t'" | "'true'" => Some("'{pg_catalog,public}'::text[]".to_string()),
                         "false" | "'f'" | "'false'" => Some("'{public}'::text[]".to_string()),
@@ -452,6 +519,18 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
     }
     out.push_str(&sql[copied..]);
     Ok(Some(out))
+}
+
+/// Where the change stream stands, as `X/Y`.
+fn wal_position() -> String {
+    #[cfg(feature = "logical_replication")]
+    {
+        crate::core::cdc::lsn_text(crate::core::cdc::position())
+    }
+    #[cfg(not(feature = "logical_replication"))]
+    {
+        "0/0".to_string()
+    }
 }
 
 /// `current_setting('name' [, missing_ok])`: the value as text, `NULL` for a
@@ -544,7 +623,7 @@ mod tests {
         };
         rewrite(
             sql,
-            &Session { user: "alice", session_user: "alice", superuser: false, acl: None, database: "shop", backend_pid: 42, setting: &setting },
+            &Session { user: "alice", session_user: "alice", superuser: false, acl: None, database: "shop", backend_pid: 42, xact: 7, setting: &setting },
         )
     }
 

@@ -206,8 +206,8 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("active_pid", I64),
             ("xmin", I64),
             ("catalog_xmin", I64),
-            ("restart_lsn", I64),
-            ("confirmed_flush_lsn", I64),
+            ("restart_lsn", STRING),
+            ("confirmed_flush_lsn", STRING),
         ],
         "pg_indexes" => &[
             ("schemaname", STRING),
@@ -416,7 +416,16 @@ pub async fn materialize(
     let sql = unquoted.as_deref().unwrap_or(sql);
     let positions = constraint_key_positions(sql);
     let sql = positions.as_deref().unwrap_or(sql);
-    let shortcut = empty_answer(sql);
+    // The publication relations are empty only while the database has no
+    // publication: since logical replication they list what CREATE
+    // PUBLICATION made, and an empty answer then hid them.
+    let publications = crate::core::sql_scan::contains_ignore_ascii_case(sql, b"pg_publication")
+        && Box::pin(crate::core::rql::publications::load(database, Some(tx)))
+            .await
+            .is_ok_and(|p| !p.is_empty());
+    let column_lists = without_publication_column_lists(sql);
+    let sql = column_lists.as_deref().unwrap_or(sql);
+    let shortcut = empty_answer(sql, publications);
     let sql = shortcut.as_deref().unwrap_or(sql);
     let mut wanted: Vec<String> = Vec::new();
     for view in VIEWS.iter().copied() {
@@ -668,6 +677,12 @@ fn rewrite_reg_casts(sql: &str) -> String {
         Ok(re) => re.replace_all(&sql, "$1$2(VALUES ($3)) AS pg_partition_ancestors(relid)").into_owned(),
         Err(_) => sql,
     };
+    // A function named as `regproc` (`typinput = 'array_in'::regproc`,
+    // pgjdbc's type cache): `pg_type.typinput` and its kin hold the name.
+    let sql = match regex::Regex::new(r"(?i)'(?:pg_catalog\.)?([a-z0-9_]+)'\s*::\s*(?:pg_catalog\s*\.\s*)?regproc\b") {
+        Ok(re) => re.replace_all(&sql, "'$1'").into_owned(),
+        Err(_) => sql,
+    };
     let sql = match regex::Regex::new(r"(?i)::\s*pg_catalog\s*\.\s*(reg(?:class|type|namespace|role))\b") {
         Ok(re) => re.replace_all(&sql, "::$1").into_owned(),
         Err(_) => sql,
@@ -808,9 +823,10 @@ fn rewrite_reg_casts(sql: &str) -> String {
     out
 }
 
-/// The catalogue relations that hold no rows here, ever: no row-security
-/// policy, extended statistics, publication, rewrite rule, dependency,
-/// extension, comment or enum exists in this engine.
+/// The catalogue relations that hold no rows here: no row-security policy,
+/// extended statistics, rewrite rule, dependency, extension, comment or enum
+/// exists in this engine, and no publication until one is created
+/// ([`empty_answer`]'s `publications`).
 const ALWAYS_EMPTY: &[&str] = &[
     "pg_inherits",
     "pg_trigger",
@@ -826,6 +842,34 @@ const ALWAYS_EMPTY: &[&str] = &[
     // Not `pg_enum`: it holds the enum types' labels (`user_types`).
 ];
 
+/// psql's `\d` lists a table's publications with each one's column list,
+/// `CASE WHEN pr.prattrs IS NOT NULL THEN (SELECT string_agg(attname, …)
+/// … WHERE attnum = prattrs[s]) ELSE NULL END`: a subquery correlated through
+/// an array subscript, which this engine does not read. A publication here
+/// never has a column list, so `prattrs` is always NULL and so is the CASE:
+/// it becomes `NULL`. `None` when the statement has no such CASE.
+fn without_publication_column_lists(sql: &str) -> Option<String> {
+    fn find_ignore_ascii_case(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        hay.windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle))
+    }
+    let mut out = String::new();
+    let mut rest = sql;
+    let mut changed = false;
+    while let Some(at) = find_ignore_ascii_case(rest.as_bytes(), b"CASE WHEN pr.prattrs IS NOT NULL THEN") {
+        let Some(end_rel) = find_ignore_ascii_case(rest[at..].as_bytes(), b"ELSE NULL END") else { break };
+        let end = at + end_rel + "ELSE NULL END".len();
+        out.push_str(&rest[..at]);
+        out.push_str("NULL");
+        rest = &rest[end..];
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
 /// A SELECT whose every branch is driven by an [`ALWAYS_EMPTY`] relation,
 /// reached only by inner, `LEFT` or comma joins and with no aggregate, as
 /// the empty answer it is: its columns, by name, as NULLs, over that relation
@@ -834,7 +878,8 @@ const ALWAYS_EMPTY: &[&str] = &[
 /// subquery under UNION, neither of which this engine reads; with no policy
 /// and no publication either answer has no rows whatever its select list
 /// computes.
-fn empty_answer(sql: &str) -> Option<String> {
+fn empty_answer(sql: &str, publications: bool) -> Option<String> {
+    let empty = |w: &str| ALWAYS_EMPTY.contains(&w) && !(publications && w.starts_with("pg_publication"));
     use crate::core::rql::join::find_keyword;
     let sql = sql.trim().trim_end_matches(';').trim_end();
     if !sql.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
@@ -899,11 +944,11 @@ fn empty_answer(sql: &str) -> Option<String> {
             .map(|w| w.trim_matches('"').to_ascii_lowercase())
             .collect();
         let inner_only = find_keyword(from_list, "LEFT", 0).is_none();
-        joined_empty |= words.iter().skip(1).any(|w| ALWAYS_EMPTY.contains(&w.as_str()));
+        joined_empty |= words.iter().skip(1).any(|w| empty(w));
         let relation = if inner_only {
-            words.iter().find(|w| ALWAYS_EMPTY.contains(&w.as_str())).cloned()
+            words.iter().find(|w| empty(w)).cloned()
         } else {
-            words.first().filter(|w| ALWAYS_EMPTY.contains(&w.as_str())).cloned()
+            words.first().filter(|w| empty(w)).cloned()
         };
         let Some(relation) = relation else {
             return None;
@@ -1512,6 +1557,8 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
         DbType::BOX => info("box", "box"),
         DbType::PATH => info("path", "path"),
         DbType::VECTOR => info("USER-DEFINED", "vector"),
+        DbType::HALFVEC => info("USER-DEFINED", "halfvec"),
+        DbType::SPARSEVEC => info("USER-DEFINED", "sparsevec"),
         DbType::POLYGON => info("polygon", "polygon"),
         DbType::CIRCLE => info("circle", "circle"),
         DbType::INT4RANGE => info("int4range", "int4range"),
@@ -2067,7 +2114,7 @@ async fn build(
                 "CREATE TABLE {} (slot_name TEXT, plugin TEXT, slot_type TEXT, \
                  datoid BIGINT, database TEXT, temporary BOOL, active BOOL, \
                  active_pid BIGINT, xmin BIGINT, catalog_xmin BIGINT, \
-                 restart_lsn BIGINT, confirmed_flush_lsn BIGINT)",
+                 restart_lsn TEXT, confirmed_flush_lsn TEXT)",
                 temp
             ),
             slot_rows(&temp, database),
@@ -2930,8 +2977,8 @@ mod qualified_only_tests {
     }
 }
 
-/// `pg_replication_slots`: this database's logical slots. The positions are
-/// numbers here, not `pg_lsn` text.
+/// `pg_replication_slots`: this database's logical slots, positions as
+/// `pg_lsn` prints them (`X/Y`: Debezium parses them so).
 fn slot_rows(temp: &str, database: &Arc<Database>) -> Vec<String> {
     #[cfg(feature = "logical_replication")]
     {
@@ -2941,14 +2988,21 @@ fn slot_rows(temp: &str, database: &Arc<Database>) -> Vec<String> {
             .map(|s| {
                 format!(
                     "INSERT INTO {temp} (slot_name, plugin, slot_type, datoid, database, temporary, active, \
-                     restart_lsn, confirmed_flush_lsn) VALUES ('{}', '{}', 'logical', {}, '{}', FALSE, {}, {}, {})",
+                     restart_lsn, confirmed_flush_lsn) VALUES ('{}', '{}', 'logical', {}, '{}', {}, {}, '{}', '{}')",
                     escape(&s.name),
                     escape(&s.plugin),
                     oid_of(&s.database),
                     escape(&s.database),
+                    if s.temporary { "TRUE" } else { "FALSE" },
                     if s.active { "TRUE" } else { "FALSE" },
-                    s.confirmed,
-                    s.confirmed
+                    // `confirmed` is the first position not yet confirmed;
+                    // the last transaction the consumer has is below it.
+                    // PostgreSQL's `restart_lsn` trails the confirmed one,
+                    // and Debezium takes an offset (its last commit's
+                    // position) above `restart_lsn` for one the server no
+                    // longer has: a fresh snapshot under `when_needed`.
+                    crate::core::cdc::lsn_text(s.confirmed.saturating_sub(1)),
+                    crate::core::cdc::lsn_text(s.confirmed)
                 )
             })
             .collect()

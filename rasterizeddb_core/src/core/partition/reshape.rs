@@ -385,7 +385,7 @@ pub(super) fn starts(lo: u64, hi: u128, cuts: &[u128]) -> Vec<u64> {
 
 /// Whether `dir` is `root`.
 pub(super) fn is_root(dir: &Path, root: &Path) -> bool {
-    super::files::dir_key(&dir.to_string_lossy()) == super::files::dir_key(&root.to_string_lossy())
+    super::files::same_dir(&dir.to_string_lossy(), &root.to_string_lossy())
 }
 
 // ------------------------------------------------------------------ parsing

@@ -234,8 +234,26 @@ pub(crate) fn decode_with_notices(response: Vec<u8>) -> (Result<SimpleAnswer>, O
     }
 }
 
+/// Whether a plain error answer is a server's own failure rather than an
+/// older server refusing the form: it starts with a SQLSTATE of a class
+/// other than a statement the server could not read (42) or does not
+/// support (0A). A gateway whose shard is down answers `08006: shard 0: …
+/// Connection refused` that way, and it read as "this server predates the
+/// simple-query form", hiding the outage.
+fn server_failure(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() > 6
+        && b[..5].iter().all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+        && b[5] == b':'
+        && !text.starts_with("42")
+        && !text.starts_with("0A")
+}
+
 fn refusal(response: &[u8]) -> Result<SimpleAnswer> {
     match response.first() {
+        Some(3) if server_failure(&String::from_utf8_lossy(&response[1..])) => {
+            Err(Error::Server(String::from_utf8_lossy(&response[1..]).into_owned()))
+        }
         // The refusal of a server that predates the form: the prefix made the
         // request two statements, so nothing ran.
         Some(3) => Err(Error::Unsupported(format!(
@@ -424,6 +442,25 @@ fn read_messages(bytes: &[u8]) -> Result<(SimpleAnswer, Option<Error>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shard the gateway cannot reach is the server's failure, named as
+    /// such; only an unreadable or unsupported request reads as an older
+    /// server.
+    #[test]
+    fn a_refused_shard_is_a_server_error_not_an_old_server() {
+        let plain = |text: &str| {
+            let mut r = vec![3u8];
+            r.extend_from_slice(text.as_bytes());
+            refusal(&r)
+        };
+        match plain("08006: shard 0: IO error: Connection refused (os error 111)") {
+            Err(Error::Server(m)) => assert!(m.starts_with("08006"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        for old in ["42601: syntax error at or near \"\u{1}SIMPLE\"", "0A000: multiple statements", "Unknown command"] {
+            assert!(matches!(plain(old), Err(Error::Unsupported(_))), "{old}");
+        }
+    }
 
     fn message(tag: u8, body: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];

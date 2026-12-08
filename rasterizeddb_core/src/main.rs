@@ -96,7 +96,7 @@ enum Protocol {
 #[derive(Parser, Debug)]
 #[command(
     name = "rasterizeddb_core",
-    version,
+    version = rasterizeddb_core::VERSION,
     about = "RasterizedDB Core Server"
 )]
 struct Args {
@@ -241,8 +241,9 @@ struct Args {
     serializable: String,
 
     /// Megabytes of committed changes one logical replication slot may hold
-    /// for a consumer that is behind, before the slot is invalidated
-    /// (default: 256). A slot's backlog lives in memory.
+    /// in memory for a consumer that is behind (default: 256). Past it a
+    /// durable slot reads from its on-disk spool until the consumer catches
+    /// up; a temporary slot is invalidated.
     #[cfg(feature = "logical_replication")]
     #[arg(long = "replication-slot-memory-mb", value_name = "MB", default_value_t = 256)]
     replication_slot_memory_mb: usize,
@@ -253,6 +254,14 @@ struct Args {
     /// against its row.
     #[arg(long = "vector-index-cache", value_name = "on|off", default_value = "on")]
     vector_index_cache: String,
+
+    /// `on` keeps a vector index's vectors in memory at one byte an element
+    /// instead of four (a scale per row): a quarter of the memory, at a
+    /// small cost in which rows a search proposes. The rows it proposes are
+    /// still ordered by their exact distances. `off` (the default) keeps
+    /// them whole. Read when an index is built or opened.
+    #[arg(long = "vector-index-quantize", value_name = "on|off", default_value = "off")]
+    vector_index_quantize: String,
 
     /// `off` hands every row of an un-indexed `ORDER BY distance LIMIT k`
     /// to the sort. `on` (the default) has the scan leave out rows it
@@ -400,8 +409,8 @@ struct Args {
     filter_checkpoint_secs: Option<u64>,
 
     /// What an open does with the B-tree, hash and path indexes:
-    /// `rebuild` them from rows (the default), or load the `snapshot` a
-    /// clean shutdown, `rdb_index_checkpoint` or the idle checkpoint wrote
+    /// load the `snapshot` a clean shutdown, `rdb_index_checkpoint` or the
+    /// idle checkpoint wrote (the default), or `rebuild` them from rows
     /// (docs/persistent-indexes.md §4). The startup value of `SET CONFIG
     /// index_snapshot.index_storage`; it must be set here for the opens at
     /// startup to load.
@@ -907,13 +916,39 @@ struct Args {
     #[arg(long = "write-min-free", value_name = "SIZE")]
     write_min_free: Option<String>,
 
-    /// End the longest-running statement (53200) when the server's resident
-    /// memory passes this, then every running one if it stays above, before
+    /// End the statement holding the most memory (the oldest when none has
+    /// charged any) with 53200 when the server's resident memory passes this, then every running one if it stays above, before
     /// the kernel's out-of-memory killer ends the server. `8GiB`, bytes, or
     /// `N%` of the memory this process may use; `0` is off (default off; the
     /// mission-critical profile sets 90%). Linux and Windows.
     #[arg(long = "memory-limit", value_name = "SIZE|N%")]
     memory_limit: Option<String>,
+
+    /// End a statement (53200) once what it holds (its scans' rows, its
+    /// groups) passes this, instead of letting it grow until the memory guard
+    /// or the kernel steps in. `256MB`, `1GiB` or bytes; `0` is off (default
+    /// off). A session can set its own with `SET statement_memory`.
+    #[arg(long = "statement-memory", value_name = "SIZE")]
+    statement_memory: Option<String>,
+
+    /// Past --memory-limit, drop the query cache and hand the freed pages
+    /// back before ending any statement (default on). `off` ends a statement
+    /// at once and keeps the cache.
+    #[arg(long = "memory-guard-drop-caches", value_name = "on|off")]
+    memory_guard_drop_caches: Option<String>,
+
+    /// The query cache's byte budget (with --enable-cache). `256MB`, `1GiB`
+    /// or bytes; `0` or unset is automatic: 256 MiB, or a sixteenth of the
+    /// memory this process may use when that is less.
+    #[arg(long = "query-cache-bytes", value_name = "SIZE")]
+    query_cache_bytes: Option<String>,
+
+    /// Stamp each commit in the write-ahead log with its time (default on;
+    /// one 36-byte record per millisecond that has commits), so `RESTORE …
+    /// AT TIME` stops at the last commit at or before the instant. Off, it
+    /// stops at the last log bundle archived by then.
+    #[arg(long = "wal-commit-time", value_name = "on|off")]
+    wal_commit_time: Option<String>,
 
     // --- replication ------------------------------------------------------
     /// Replicate committed transactions to and from the configured peers.
@@ -1702,6 +1737,10 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "data-checksums" => args.data_checksums.clone(),
             "write-min-free" => args.write_min_free.clone(),
             "memory-limit" => args.memory_limit.clone(),
+            "statement-memory" => args.statement_memory.clone(),
+            "memory-guard-drop-caches" => args.memory_guard_drop_caches.clone(),
+            "query-cache-bytes" => args.query_cache_bytes.clone(),
+            "wal-commit-time" => args.wal_commit_time.clone(),
             #[cfg(feature = "sharding_raft")]
             "raft-mode" => (args.shard.raft_mode != "leader").then(|| args.shard.raft_mode.clone()),
             #[cfg(feature = "sharding_raft")]
@@ -1756,6 +1795,10 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "data-checksums" => args.data_checksums = Some(value.to_string()),
             "write-min-free" => args.write_min_free = Some(value.to_string()),
             "memory-limit" => args.memory_limit = Some(value.to_string()),
+            "statement-memory" => args.statement_memory = Some(value.to_string()),
+            "memory-guard-drop-caches" => args.memory_guard_drop_caches = Some(value.to_string()),
+            "query-cache-bytes" => args.query_cache_bytes = Some(value.to_string()),
+            "wal-commit-time" => args.wal_commit_time = Some(value.to_string()),
             #[cfg(feature = "sharding_raft")]
             "raft-mode" => args.shard.raft_mode = value.to_string(),
             #[cfg(feature = "sharding_raft")]
@@ -2234,6 +2277,35 @@ fn main() -> std::io::Result<()> {
     let cache_size = args.cache_size.unwrap_or(query_cache::DEFAULT_ENTRIES);
     let enable_cache = args.enable_cache.unwrap_or(false);
     query_cache::set_entries(cache_size);
+    if let Some(budget) = args.query_cache_bytes.as_deref() {
+        match rasterizeddb_core::core::write_floor::parse_size(budget) {
+            Some(bytes) => query_cache::set_byte_budget(bytes),
+            None => {
+                eprintln!("--query-cache-bytes {budget:?} is not a size: write it as 256MB, 1GiB or a byte count");
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Some(on) = args.wal_commit_time.as_deref() {
+        match on.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "yes" => rasterizeddb_core::core::wal::set_commit_times(true),
+            "off" | "false" | "0" | "no" => rasterizeddb_core::core::wal::set_commit_times(false),
+            _ => {
+                eprintln!("--wal-commit-time {on:?}: write on or off");
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Some(on) = args.memory_guard_drop_caches.as_deref() {
+        match on.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "yes" => rasterizeddb_core::core::memory_guard::set_drop_caches(true),
+            "off" | "false" | "0" | "no" => rasterizeddb_core::core::memory_guard::set_drop_caches(false),
+            _ => {
+                eprintln!("--memory-guard-drop-caches {on:?}: write on or off");
+                std::process::exit(2);
+            }
+        }
+    }
 
     // `init` sizes the slot array itself; the cache is only reachable once the
     // flag is set, so building it first keeps a query from ever seeing a
@@ -2425,6 +2497,16 @@ fn main() -> std::io::Result<()> {
             }
         }
 
+        if let Some(budget) = args.statement_memory.as_deref() {
+            match rasterizeddb_core::core::write_floor::parse_size(budget) {
+                Some(bytes) => rasterizeddb_core::core::cancel::set_default_memory_budget(bytes),
+                None => {
+                    eprintln!("--statement-memory {budget:?} is not a size: write it as 256MB, 1GiB or a byte count");
+                    std::process::exit(2);
+                }
+            }
+        }
+
         // One catalogue, holding the default database and every other database
         // found under the location. The root directory *is* the default
         // database, so a data directory written by a single-database build
@@ -2466,6 +2548,14 @@ fn main() -> std::io::Result<()> {
             "off" => rasterizeddb_core::core::vector::set_graph_cache(false),
             other => {
                 eprintln!("--vector-index-cache takes on or off, not {other:?}");
+                std::process::exit(2);
+            }
+        }
+        match args.vector_index_quantize.trim().to_ascii_lowercase().as_str() {
+            "off" => {}
+            "on" => rasterizeddb_core::core::vector::set_graph_quantize(true),
+            other => {
+                eprintln!("--vector-index-quantize takes on or off, not {other:?}");
                 std::process::exit(2);
             }
         }

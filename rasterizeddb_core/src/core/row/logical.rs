@@ -132,6 +132,8 @@ pub fn perform_comparison_operation(
         | DbType::BOX
         | DbType::PATH
         | DbType::VECTOR
+        | DbType::HALFVEC
+        | DbType::SPARSEVEC
         | DbType::POLYGON
         | DbType::CIRCLE
         | DbType::INT4RANGE

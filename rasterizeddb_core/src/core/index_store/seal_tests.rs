@@ -353,7 +353,7 @@ async fn a_writer_cancels_an_optional_seal_and_no_clean_is_written() {
 }
 
 /// A writer during a mandatory seal queues behind it, and is admitted after
-/// the `CLEAN`, through `DIRTY`.
+/// the `CLEAN`, through `DIRTY_TRACKED`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_writer_queues_behind_a_mandatory_seal_and_dirties_it_after() {
     let dir = tempfile::tempdir().unwrap();
@@ -386,10 +386,11 @@ async fn a_writer_queues_behind_a_mandatory_seal_and_dirties_it_after() {
         .map(|r| match r.record {
             MarkerRecord::Header { .. } => "HEADER",
             MarkerRecord::Dirty => "DIRTY",
+            MarkerRecord::DirtyTracked => "DIRTY_TRACKED",
             MarkerRecord::Clean(_) => "CLEAN",
         })
         .collect();
-    assert_eq!(kinds, ["HEADER", "DIRTY", "CLEAN", "DIRTY"]);
+    assert_eq!(kinds, ["HEADER", "DIRTY", "CLEAN", "DIRTY_TRACKED"]);
     assert_eq!(count(&db, "m").await, 51);
     close(dir.path(), db);
 }

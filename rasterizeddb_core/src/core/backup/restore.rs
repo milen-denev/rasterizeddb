@@ -370,9 +370,21 @@ async fn build(
             );
         }
     }
-    let ceiling_for = |database: &str| match &cut {
-        Some(cut) => cut.ceiling_for(database),
-        None => target.resolve_lsn_for(&manifest, snapshot, database),
+    let ceiling_for = |database: &str| match (&cut, &target) {
+        (Some(cut), _) => cut.ceiling_for(database),
+        // Exact where the log carries commit times: replayed through the
+        // first bundle holding a commit after the instant, then cut at it.
+        (None, RecoveryTarget::Time(unix)) => manifest.time_ceiling(snapshot, database, *unix),
+        (None, _) => target.resolve_lsn_for(&manifest, snapshot, database),
+    };
+    // The cut that goes with it. A snapshot whose logs stop together at an
+    // archived restore point (`LogCut`) keeps that point's granularity.
+    let time_cut_for = |database: &str| match (&cut, &target) {
+        (None, RecoveryTarget::Time(unix)) => Some(crate::core::wal::TimeCut {
+            micros: unix.saturating_mul(1_000_000),
+            floor: snapshot.window_for(database).map_or(0, |w| w.end_lsn),
+        }),
+        _ => None,
     };
     let ceiling = ceiling_for("");
 
@@ -603,6 +615,7 @@ async fn build(
                 &named,
                 true,
                 holding.as_deref(),
+                time_cut_for(&database),
             )?;
             if let Some(fence) = span.stopped_at {
                 return Err(io::Error::new(
@@ -640,6 +653,12 @@ async fn build(
                 w.end_lsn
             );
         }
+
+        // The ledger and vault files the log does not carry, as shipped
+        // beside it up to the target (`sidecars`).
+        let final_store = if database.is_empty() { final_dir.to_path_buf() } else { final_dir.join(&database) };
+        restore_sidecars(client, &manifest, snapshot, &database, ceiling_for(&database), &into, &final_store, target_dir)
+            .await?;
 
         // The replay file has done its job, and leaving a log-shaped file in
         // the directory would have the next start-up replay it a second time.
@@ -1058,6 +1077,9 @@ pub(super) async fn download_object_as(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    if !object.pieces.is_empty() {
+        return download_pieces(client, object, &path).await;
+    }
     let (tx, rx) = kanal::bounded::<Vec<u8>>(4);
     let expected = object.clone();
     let writer = tokio::task::spawn_blocking(move || -> io::Result<u64> {
@@ -1100,6 +1122,69 @@ pub(super) async fn download_object_as(
         .map_err(|e| io::Error::other(format!("object writer panicked: {e}")))?;
     download?;
     written
+}
+
+/// Writes a file stored in pieces to `path`: each piece fetched in order,
+/// appended, and checked against the length and hash the catalogue gives it,
+/// and the whole against the file's length.
+async fn download_pieces(client: &S3Client, object: &manifest::FileObject, path: &Path) -> io::Result<u64> {
+    let out = std::sync::Arc::new(parking_lot::Mutex::new(io::BufWriter::with_capacity(
+        256 * 1024,
+        std::fs::File::create(path)?,
+    )));
+    let mut total = 0u64;
+    for piece in &object.pieces {
+        let (tx, rx) = kanal::bounded::<Vec<u8>>(4);
+        let expected = piece.clone();
+        let name = object.name.clone();
+        let sink = out.clone();
+        let writer = tokio::task::spawn_blocking(move || -> io::Result<u64> {
+            let mut decoder = zstd::stream::read::Decoder::new(ChannelReader::new(rx))?;
+            let mut digest = crate::core::fips::Sha256::new();
+            let mut chunk = vec![0u8; 1024 * 1024];
+            let mut written = 0u64;
+            let mut out = sink.lock();
+            loop {
+                let n = decoder.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                digest.update(&chunk[..n]);
+                out.write_all(&chunk[..n])?;
+                written += n as u64;
+            }
+            let sha256 = super::to_hex(&digest.finalize());
+            if written != expected.len || sha256 != expected.sha256 {
+                return Err(io::Error::other(format!(
+                    "object {} for {} does not match the catalogue: {} bytes with SHA-256 {}, \
+                     expected {} bytes with {}",
+                    expected.key, name, written, sha256, expected.len, expected.sha256
+                )));
+            }
+            Ok(written)
+        });
+        let download = client
+            .get_object_streaming(&piece.key, |chunk| {
+                tx.send(chunk.to_vec())
+                    .map_err(|_| io::Error::other("the object writer stopped accepting data"))
+            })
+            .await;
+        // Dropped, never closed: see `download_snapshot`.
+        drop(tx);
+        let written = writer
+            .await
+            .map_err(|e| io::Error::other(format!("object writer panicked: {e}")))?;
+        download?;
+        total += written?;
+    }
+    out.lock().flush()?;
+    if total != object.len {
+        return Err(io::Error::other(format!(
+            "the pieces of {} add up to {total} bytes, the catalogue says {}",
+            object.name, object.len
+        )));
+    }
+    Ok(total)
 }
 
 /// Fetches every segment bundle the snapshot may need and concatenates them.
@@ -1151,6 +1236,100 @@ async fn download_segments(
         .sync_data()?;
 
     Ok((needed.len() as u32, replay_path, named))
+}
+
+/// Where `final_store`'s ledger and vault sidecars go while it is built in
+/// `building`: inside it when the ledger keeps them in the database's
+/// directory (they move with it when it is published), else the directory
+/// the ledger names for the store (`RDB_LEDGER_DIR`), written directly.
+pub(super) fn sidecar_destination(building: &Path, final_store: &Path) -> PathBuf {
+    let named = crate::core::ledger_hooks::sidecar_dir(&final_store.to_string_lossy());
+    match named.strip_prefix(final_store) {
+        Ok(rel) => building.join(rel),
+        Err(_) => named,
+    }
+}
+
+/// Applies `database`'s sidecar shipments from `snapshot`'s first sequence
+/// through the bundle that reaches `ceiling`, onto `into` (the database as
+/// restored so far, `final_store` once published). A shipment that cannot
+/// be applied whole is reported, not fatal: the rows are restored either
+/// way, and the report says which ledger or vault file is behind.
+pub(super) async fn restore_sidecars(
+    client: &S3Client,
+    manifest: &Manifest,
+    snapshot: &SnapshotEntry,
+    database: &str,
+    ceiling: Option<u64>,
+    into: &Path,
+    final_store: &Path,
+    records_root: &Path,
+) -> io::Result<u32> {
+    let Some(floor) = snapshot.first_segment_sequence else {
+        return Ok(0);
+    };
+    let segments = manifest.segments_for(database);
+    let shipments = super::sidecars::shipments_for(&manifest.sidecars, database, floor, &segments, ceiling);
+    if shipments.is_empty() {
+        return Ok(0);
+    }
+    let dir = sidecar_destination(into, final_store);
+    // Written straight into a directory outside the database: what is there
+    // belongs to whatever ran there before, and is kept aside, not merged.
+    if !dir.starts_with(into)
+        && std::fs::read_dir(&dir).map(|mut d| d.next().is_some()).unwrap_or(false)
+    {
+        let aside = dir.with_file_name(format!(
+            "{}.before-restore-{}",
+            dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            timeutil::now_unix()
+        ));
+        std::fs::rename(&dir, &aside)?;
+        warn!("The ledger files that were in {} are kept in {}", dir.display(), aside.display());
+    }
+    let mut applied = 0;
+    for shipment in shipments {
+        let body = fetch_sidecars(client, shipment, records_root).await?;
+        let problems = super::sidecars::apply(&dir, shipment, &body)?;
+        for problem in problems {
+            warn!(
+                "Restoring the ledger and vault files of {}: {problem}",
+                if database.is_empty() { "the default database" } else { database }
+            );
+        }
+        applied += 1;
+    }
+    Ok(applied)
+}
+
+/// One sidecar shipment's bytes, opened under the database's key when it is
+/// customer-controlled, as [`fetch_bundle`] does a bundle.
+async fn fetch_sidecars(
+    client: &S3Client,
+    shipment: &manifest::SidecarShipment,
+    #[allow(unused_variables)] records_root: &Path,
+) -> io::Result<Vec<u8>> {
+    let stored = client.get_object(&shipment.key).await?;
+    #[cfg(feature = "tde")]
+    let stored = if !shipment.database.is_empty()
+        && crate::core::tde::is_customer_controlled(records_root, &shipment.database)
+    {
+        use crate::core::tde::envelope;
+        let key = crate::core::tde::backup_key_for(records_root, &shipment.database)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+        if !envelope::is_sealed(&stored) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("sidecar shipment {} of customer-controlled \"{}\" is not sealed", shipment.key, shipment.database),
+            ));
+        }
+        envelope::open(&key, envelope::Kind::LogBundle, &super::sidecars::seal_context(&shipment.database, shipment.sequence), &stored)?
+    } else {
+        stored
+    };
+    tokio::task::spawn_blocking(move || zstd::stream::decode_all(&stored[..]))
+        .await
+        .map_err(|e| io::Error::other(format!("sidecar decompressor panicked: {e}")))?
 }
 
 /// One bundle's log records: [`fetch_segment`], or for a customer-controlled
@@ -1227,7 +1406,7 @@ pub(super) fn replay(
     copied_at: u64,
     named: &[String],
 ) -> io::Result<crate::core::wal::RecoveryStats> {
-    replay_into(replay_path, target_dir, ceiling, copied_at, named, true, None).map(|(stats, _)| stats)
+    replay_into(replay_path, target_dir, ceiling, copied_at, named, true, None, None).map(|(stats, _)| stats)
 }
 
 /// [`replay`], cutting torn tails first only when `cut_torn` says to.
@@ -1245,6 +1424,7 @@ pub(super) fn replay_into(
     named: &[String],
     cut_torn: bool,
     holding: Option<&str>,
+    until: Option<crate::core::wal::TimeCut>,
 ) -> io::Result<(crate::core::wal::RecoveryStats, crate::core::wal::ReplaySpan)> {
     // Only the records of the generation the target is brought to: see
     // `crate::core::database::generation`.
@@ -1310,12 +1490,13 @@ pub(super) fn replay_into(
         crate::core::torn_tail::cut_torn_tails(target_dir, &Default::default())?;
     }
 
-    let stats = crate::core::wal::Wal::recover_span(
+    let stats = crate::core::wal::Wal::recover_span_until(
         replay_path,
         |id| resolver.get(&id).cloned(),
         ceiling,
         copied_at,
         &span,
+        until,
     )?;
     Ok((stats, span))
 }
@@ -1435,6 +1616,7 @@ mod tests {
             uncompressed_bytes: 2,
             segment_count: 1,
             files: Vec::new(),
+            last_commit_micros: None,
         });
         m
     }

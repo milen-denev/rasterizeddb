@@ -1357,8 +1357,9 @@ the native protocol, and the MySQL and SQL Server front ends.
   - `CREATE/ALTER/DROP ROLE|USER` with `LOGIN`, `SUPERUSER`, `CREATEDB`,
     `CREATEROLE`, `BYPASSRLS`, `CONNECTION LIMIT` and `VALID UNTIL`;
     `ALTER ROLE … RENAME TO`.
-  - `ALTER ROLE … SET|RESET` for `statement_timeout`, `lock_timeout` and
-    `rdb.shape_change`, the settings a session reads at its start. Other
+  - `ALTER ROLE … SET|RESET` for `statement_timeout`, `lock_timeout`,
+    `statement_memory` and `rdb.shape_change`, the settings a session reads
+    at its start. Other
     parameters are refused.
   - A role may change its own password. A `CREATEROLE` role manages roles that
     are not superusers. Only a superuser gives `SUPERUSER` or `BYPASSRLS`.

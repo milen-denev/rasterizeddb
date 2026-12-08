@@ -50,15 +50,17 @@
 //!
 //! Never swaps the scratch in: it lacks what writes add once the build has
 //! passed their slots, and those writes keep feeding the live structures.
-//! The audit instead takes a `WriteTicket`, so `DIRTY` is durable and the
-//! bad snapshot never loads again; demotes what failed (indexes unready,
+//! The audit instead takes a `WriteTicket`, so `DIRTY` is durable, and
+//! unlinks `.ixs` (`FileGate::forfeit_snapshot`), so the bad snapshot never
+//! loads again, not even as a crash delta's base; demotes what failed (indexes unready,
 //! the filter's prefix unindexed and `filters_ready` off) and clears it,
 //! all under that ticket; then rebuilds in place exactly as the open's
 //! build does, into the installed structures (row/`table_audit.rs`). It
 //! counts `rdb_index_snapshot_mismatch_total`, and the next clean point
 //! rewrites the snapshot (§3 rule 1).
 //!
-//! Gin indexes are not compared (persistent phase 3 loads none).
+//! Gin indexes are not compared, though phase 3 loads them from GIN
+//! sections: a GIN section that lost an entry goes unnoticed here.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};

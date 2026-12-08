@@ -487,9 +487,10 @@ public readonly partial struct RasterizedDbAdmin
 
     /// <summary>
     /// <c>pg_create_logical_replication_slot(name, 'test_decoding')</c>: a slot that queues every committed change of
-    /// this database from now on, for <see cref="SlotChangesAsync"/>. Returns the position it starts at. A slot lives in
-    /// the server's memory and is gone after a restart; one that falls more than <c>--replication-slot-memory-mb</c>
-    /// behind is invalidated. Drop a slot nobody reads.
+    /// this database from now on, for <see cref="SlotChangesAsync"/>. Returns the position it starts at. The slot is
+    /// durable (server 1.2.2 and later): it survives a restart at its confirmed position, and a consumer that falls more
+    /// than <c>--replication-slot-memory-mb</c> behind reads from its spool on disk. On a 1.2.1 server it lives in memory,
+    /// is gone after a restart, and is invalidated when it falls that far behind. Drop a slot nobody reads.
     /// </summary>
     public async Task<string> CreateLogicalSlotAsync(string name, CancellationToken cancellationToken = default)
     {

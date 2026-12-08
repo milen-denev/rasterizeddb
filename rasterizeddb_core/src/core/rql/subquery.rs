@@ -285,7 +285,10 @@ pub(crate) fn comma_derived_tables(sql: &str) -> Option<String> {
     let mut copied = 0;
     for c in commas {
         out.push_str(&sql[copied..c]);
-        out.push_str(" CROSS JOIN");
+        // A space each side: `t,(SELECT …) d` has none after the comma, and
+        // `CROSS JOIN(SELECT …) d` became `CROSS JOIN__cte_d_…` once the
+        // derived table was replaced by its name (go-tpc TPC-C check 3.3.2.4).
+        out.push_str(" CROSS JOIN ");
         copied = c + 1;
     }
     out.push_str(&sql[copied..]);
@@ -1966,7 +1969,7 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
         DbType::LSEG => value_codec::quote_sql(&crate::core::pg_types::format_lseg(bytes)?),
         DbType::BOX => value_codec::quote_sql(&crate::core::pg_types::format_box(bytes)?),
         DbType::PATH => value_codec::quote_sql(&crate::core::pg_types::format_path(bytes)?),
-        DbType::VECTOR => value_codec::quote_sql(&crate::core::vector::format_stored(bytes)?),
+        DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC => value_codec::quote_sql(&crate::core::vector::format_stored(bytes)?),
         DbType::POLYGON => value_codec::quote_sql(&crate::core::pg_types::format_polygon(bytes)?),
         DbType::CIRCLE => value_codec::quote_sql(&crate::core::pg_types::format_circle(bytes)?),
         DbType::INT4RANGE

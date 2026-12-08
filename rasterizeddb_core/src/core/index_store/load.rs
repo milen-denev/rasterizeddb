@@ -6,11 +6,13 @@
 //!
 //! [`plan`] decides at the open, from the proof and the setting
 //! `index_snapshot.index_storage`:
-//! - **load** when the setting is `snapshot`, the proof passed, the table
-//!   has B-tree, hash or path indexes and no gin index (gin waits for phase
-//!   3: such a table writes no INDEX section and rebuilds), and the snapshot
-//!   holds one INDEX section per index, ordinals `0..n` in `for_schema`
-//!   order;
+//! - **load** when the setting is `snapshot` (the default), the proof
+//!   passed, the table has indexes and every gin index among them is held
+//!   in memory and is not a vector index ([`captures`]), and the snapshot
+//!   holds one INDEX section per B-tree, hash or path index and one GIN
+//!   section per gin index, ordinals `0..n` in `for_schema` order (phase 3:
+//!   a GIN section is an INDEX section whose keys are the items' eight
+//!   big-endian bytes);
 //! - **build** otherwise, exactly as before B17.
 //!
 //! # The load
@@ -91,6 +93,7 @@ use super::index_section;
 use super::open_proof::Proven;
 use super::snapshot::{self, SectionEntry, SectionKind};
 use crate::core::index::TableIndexes;
+use crate::core::index::sorted::Sorted;
 
 /// The settings of the load (`index_snapshot.*`), process-wide, changed by
 /// `SET CONFIG index_snapshot.<key> = …` and the server's flags.
@@ -103,10 +106,12 @@ pub mod settings {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum IndexStorage {
         /// Indexes are rebuilt from rows at every open; seals write FILTER
-        /// only. The default until phase 2's gate (owner's Q3).
+        /// only. The default until 2026-12-07.
         Rebuild,
         /// Seals write an INDEX section per B-tree, hash and path index, and
-        /// an open whose proof passes loads them.
+        /// an open whose proof passes loads them. The default since
+        /// 2026-12-07 (owner's Q3, sharding plan D5): a table larger than
+        /// the memory it may use never finished its rebuild at open.
         Snapshot,
     }
 
@@ -127,17 +132,17 @@ pub mod settings {
         }
     }
 
-    static STORAGE: AtomicU8 = AtomicU8::new(0);
+    static STORAGE: AtomicU8 = AtomicU8::new(IndexStorage::Snapshot as u8);
     static MAX_CONCURRENT_LOADS: AtomicU64 = AtomicU64::new(0);
     static LOAD_WAIT_MS: AtomicU64 = AtomicU64::new(600);
     static PRIORITY_BUMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-    /// `index_snapshot.index_storage`: `rebuild` (the default) or
-    /// `snapshot`.
+    /// `index_snapshot.index_storage`: `snapshot` (the default) or
+    /// `rebuild`.
     pub fn index_storage() -> IndexStorage {
         match STORAGE.load(Ordering::Relaxed) {
-            1 => IndexStorage::Snapshot,
-            _ => IndexStorage::Rebuild,
+            0 => IndexStorage::Rebuild,
+            _ => IndexStorage::Snapshot,
         }
     }
 
@@ -265,6 +270,13 @@ pub(crate) mod storage_override {
 static LOADED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static BUILT_TOTAL: AtomicU64 = AtomicU64::new(0);
 static FAILED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static DELTA_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Loads that extended a crashed table's snapshot with the slots after it
+/// (`open_proof`'s "A crash delta"), each also counted in [`loaded_total`].
+pub fn delta_total() -> u64 {
+    DELTA_TOTAL.load(Ordering::Relaxed)
+}
 static BUMPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// `rdb_index_snapshot_index_loads_total`: opens whose indexes were loaded
@@ -301,6 +313,9 @@ pub enum Origin {
     Built,
     /// Built from rows after a load failed.
     FellBack,
+    /// Loaded from a crash delta's sections, then the slots after the
+    /// capture indexed from their rows: not vouched.
+    Extended,
 }
 
 impl Origin {
@@ -309,6 +324,7 @@ impl Origin {
             1 => Origin::Loaded,
             2 => Origin::Built,
             3 => Origin::FellBack,
+            4 => Origin::Extended,
             _ => Origin::Pending,
         }
     }
@@ -592,8 +608,15 @@ impl Drop for Pending<'_> {
 /// What the open decided.
 pub enum Plan {
     /// Load these INDEX sections from the snapshot at `path`, entry per
-    /// index ordinal.
-    Load { source: snapshot::SnapshotSource, sections: Vec<SectionEntry> },
+    /// index ordinal, and these GIN sections, entry per gin ordinal.
+    Load {
+        source: snapshot::SnapshotSource,
+        sections: Vec<SectionEntry>,
+        gin: Vec<SectionEntry>,
+        /// A crash delta's base (`open_proof`'s module documentation): the
+        /// slots from here on are indexed from their rows after the load.
+        delta_from: Option<u64>,
+    },
     /// Build from rows.
     Build,
     /// Build from rows; a snapshot was proven, but its INDEX sections are
@@ -601,12 +624,24 @@ pub enum Plan {
     BuildInstead(&'static str),
 }
 
-/// Whether a seal of `indexes` writes INDEX sections, and an open loads
-/// them, under `storage`: B-tree, hash and path indexes, and no gin index.
+/// Whether a seal of `indexes` writes INDEX and GIN sections, and an open
+/// loads them, under `storage`: B-tree, hash and path indexes, and gin
+/// indexes held in memory. A vector (ANN) gin index is its graph, which
+/// `load_sorted` refuses, and a paged gin index has no sealed run to name,
+/// so a table with either rebuilds all its indexes at open, as before
+/// phase 3.
 pub fn captures(indexes: &TableIndexes, storage: settings::IndexStorage) -> bool {
-    // A paged index (docs/disk-indexes.md) is captured too: its section names
-    // a sealed run rather than holding the entries (`LiveIndex::seal_run`).
-    storage == settings::IndexStorage::Snapshot && !indexes.list.is_empty() && indexes.gin.is_empty()
+    // A paged B-tree, hash or path index (docs/disk-indexes.md) is captured
+    // too: its section names a sealed run rather than holding the entries
+    // (`LiveIndex::seal_run`).
+    storage == settings::IndexStorage::Snapshot
+        && !(indexes.list.is_empty() && indexes.gin.is_empty())
+        && indexes.gin.iter().all(|g| gin_loads(g))
+}
+
+/// Whether a gin index is one a GIN section can hold (`captures`).
+fn gin_loads(g: &crate::core::index::gin::GinIndex) -> bool {
+    !g.is_paged() && !g.text.as_ref().is_some_and(|t| t.ann)
 }
 
 /// The open's decision (module documentation). `proven` is the proof's
@@ -618,11 +653,19 @@ pub fn plan(indexes: &TableIndexes, storage: settings::IndexStorage, proven: Opt
     if !captures(indexes, storage) {
         return Plan::Build;
     }
-    if p.index.is_empty() {
+    if p.index.is_empty() && p.gin.is_empty() {
         return Plan::BuildInstead("the snapshot has no INDEX sections");
     }
-    if p.has_gin {
-        return Plan::BuildInstead("the snapshot has a GIN section");
+    let n_gin = indexes.gin.len();
+    let mut gin = Vec::with_capacity(n_gin);
+    for ordinal in 0..n_gin {
+        match p.gin.iter().find(|e| e.ordinal as usize == ordinal) {
+            Some(e) => gin.push(*e),
+            None => return Plan::BuildInstead("a GIN section is missing"),
+        }
+    }
+    if p.gin.len() != n_gin {
+        return Plan::BuildInstead("the snapshot has more GIN sections than gin indexes");
     }
     let n = indexes.list.len();
     let mut sections = Vec::with_capacity(n);
@@ -638,6 +681,8 @@ pub fn plan(indexes: &TableIndexes, storage: settings::IndexStorage, proven: Opt
     Plan::Load {
         source: p.source.clone(),
         sections,
+        gin,
+        delta_from: p.delta_from,
     }
 }
 
@@ -673,6 +718,8 @@ enum LoadError {
     Section(u16, index_section::SectionError),
     Refused(u16, crate::core::index::sorted::SortedReject),
     Renumbered,
+    /// A crash delta's slots could not be indexed from their rows.
+    Delta(String),
 }
 
 impl std::fmt::Display for LoadError {
@@ -683,6 +730,7 @@ impl std::fmt::Display for LoadError {
             LoadError::Section(i, e) => write!(f, "INDEX section {i}: {e}"),
             LoadError::Refused(i, r) => write!(f, "INDEX section {i} was refused by its index: {r:?}"),
             LoadError::Renumbered => write!(f, "a renumbering began or ended during the load"),
+            LoadError::Delta(e) => write!(f, "the slots after the snapshot could not be indexed: {e}"),
         }
     }
 }
@@ -800,6 +848,7 @@ fn load_now(
     o: &OpenIndexes,
     source: &snapshot::SnapshotSource,
     sections: &[SectionEntry],
+    gin: &[SectionEntry],
     proof: Proof<'_>,
 ) -> Result<(Duration, Duration), LoadError> {
     let n_slots = o.n_slots;
@@ -835,23 +884,36 @@ fn load_now(
         log::debug!("{}: index {} installed in {:.3} s", o.name, ix.decl.name, installed.as_secs_f64());
         loaded.map(|()| (decoded, installed))
     };
+    // A gin index's section is an INDEX section of eight-byte keys, each an
+    // item's big-endian bytes (`capture_sections`).
+    let one_gin = |g: &crate::core::index::gin::GinIndex, e: &SectionEntry| -> Result<(Duration, Duration), LoadError> {
+        let at = std::time::Instant::now();
+        let bytes = source.read_section(e).map_err(|err| LoadError::Read(e.ordinal, err))?;
+        let stream = index_section::decode(&bytes, n_slots)
+            .map_err(|err| LoadError::Section(e.ordinal, err))?
+            .into_items()
+            .map_err(|r| LoadError::Refused(e.ordinal, r))?;
+        let decoded = at.elapsed();
+        let loaded = g.load_sorted(proof, stream).map_err(|r| LoadError::Refused(e.ordinal, r));
+        let installed = at.elapsed() - decoded;
+        log::debug!("{}: gin index {} installed in {:.3} s", o.name, g.decl.name, installed.as_secs_f64());
+        loaded.map(|()| (decoded, installed))
+    };
     let results: Vec<Result<(Duration, Duration), LoadError>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = o
+        let mut handles: Vec<_> = o
             .indexes
             .list
             .iter()
             .zip(sections)
             .map(|(ix, e)| scope.spawn(move || one(ix, e)))
             .collect();
+        handles.extend(o.indexes.gin.iter().zip(gin).map(|(g, e)| scope.spawn(move || one_gin(g, e))));
         handles.into_iter().map(|h| h.join().expect("an index load panicked")).collect()
     });
     let mut longest = (Duration::ZERO, Duration::ZERO);
     for r in results {
         let (decoded, installed) = r?;
         longest = (longest.0.max(decoded), longest.1.max(installed));
-    }
-    if !o.indexes.set_ready_at(proof, o.epoch) {
-        return Err(LoadError::Renumbered);
     }
     Ok(longest)
 }
@@ -886,10 +948,11 @@ fn release_load_memory(n_slots: u64) {
 
 /// The indexes of one instance at open: loaded, or built by `rebuild`
 /// (module documentation). Runs on the open's task; `build` is the open's
-/// token.
+/// token. `rebuild(from)` indexes every slot from `from` on from its row:
+/// 0 for a build, a crash delta's base after a load.
 pub async fn open_indexes<F, Fut>(build: &BuildToken, mut o: OpenIndexes, plan: Plan, rebuild: F)
 where
-    F: FnOnce() -> Fut,
+    F: Fn(u64) -> Fut,
     Fut: Future<Output = io::Result<u64>>,
 {
     let proof = Proof::from(build);
@@ -899,8 +962,13 @@ where
             log::info!("{}: the index snapshot's sections are not loaded ({why}); rebuilding", o.name);
             false
         }
-        Plan::Load { source, sections } => {
-            let cost = o.n_slots.saturating_mul(o.indexes.list.len() as u64);
+        Plan::Load {
+            source,
+            sections,
+            gin,
+            delta_from,
+        } => {
+            let cost = o.n_slots.saturating_mul(o.indexes.len() as u64);
             #[cfg(test)]
             let queue = o.gate.dir().and_then(hooks::queue_for).unwrap_or(&QUEUE);
             #[cfg(not(test))]
@@ -914,14 +982,39 @@ where
                 }
             }
             let started = std::time::Instant::now();
-            let loaded = blocking(|| load_now(&o, &source, &sections, proof));
+            let mut loaded = blocking(|| load_now(&o, &source, &sections, &gin, proof));
             drop(slot);
+            // A crash delta: the slots after the capture, from their rows,
+            // before the indexes read as ready. A write landing meanwhile
+            // inserts its own entries, as during a build; the union is a
+            // superset either way.
+            let mut extended = 0;
+            if loaded.is_ok()
+                && let Some(from) = delta_from
+            {
+                match rebuild(from).await {
+                    Ok(n) => extended = n,
+                    Err(e) => loaded = Err(LoadError::Delta(e.to_string())),
+                }
+            }
+            if loaded.is_ok() && !o.indexes.set_ready_at(proof, o.epoch) {
+                loaded = Err(LoadError::Renumbered);
+            }
             match loaded {
                 Ok((decoded, installed)) => {
                     LOADED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    if delta_from.is_some() {
+                        DELTA_TOTAL.fetch_add(1, Ordering::Relaxed);
+                        log::info!(
+                            "{}: the index snapshot was extended after a crash: {} row(s) after slot {} indexed",
+                            o.name,
+                            extended,
+                            delta_from.unwrap_or(0)
+                        );
+                    }
                     o.sections_in_snapshot.store(true, Ordering::Release);
-                    o.origin.store(1, Ordering::Release);
-                    if o.vouch && o.gate.state() == GateState::Clean {
+                    o.origin.store(if delta_from.is_some() { 4 } else { 1 }, Ordering::Release);
+                    if o.vouch && delta_from.is_none() && o.gate.state() == GateState::Clean {
                         o.gate.set_vouched(true);
                     }
                     log::info!(
@@ -956,7 +1049,7 @@ where
     // they always have.
     drop(o.barrier.take());
     BUILT_TOTAL.fetch_add(1, Ordering::Relaxed);
-    match rebuild().await {
+    match rebuild(0).await {
         Ok(n) => {
             // Recorded before the indexes read as ready, and taken back if
             // they never do: whoever waits for ready then reads how they came
@@ -1023,6 +1116,37 @@ pub fn capture_sections(indexes: &TableIndexes, gate: &FileGate) -> io::Result<O
                 bytes = hooks::as_version(bytes, v);
             }
             out.push((SectionKind::Index, i as u16, bytes));
+        }
+        // Phase 3: each gin index through its C3 stream, every item as its
+        // eight big-endian bytes, which order as the items do, into the
+        // INDEX section layout. `captures` admits only gin indexes held in
+        // memory, so each streams whole.
+        for (i, g) in indexes.gin.iter().enumerate() {
+            let mut w = index_section::SectionWriter::new();
+            let mut parts = 0usize;
+            let streamed = g.for_each_sorted(|part| {
+                parts += 1;
+                if parts % crate::core::index::sorted::SORTED_BLOCK == 0 && gate.word().load().cancelled() {
+                    return Err(None);
+                }
+                let key;
+                let part = match part {
+                    Sorted::Entry(item, slots) => {
+                        key = item.to_be_bytes();
+                        Sorted::Entry(&key[..], slots)
+                    }
+                    Sorted::Unkeyed(slots) => Sorted::Unkeyed(slots),
+                    Sorted::Present(words) => Sorted::Present(words),
+                };
+                w.push(part).map_err(Some)
+            });
+            match streamed {
+                Ok(()) => {}
+                Err(None) => return Ok(None),
+                Err(Some(r)) => return Err(io::Error::other(format!("gin index {i} streamed out of order: {r:?}"))),
+            }
+            let bytes = w.finish().map_err(|r| io::Error::other(format!("gin index {i}: {r:?}")))?;
+            out.push((SectionKind::Gin, i as u16, bytes));
         }
         Ok(Some(out))
     })

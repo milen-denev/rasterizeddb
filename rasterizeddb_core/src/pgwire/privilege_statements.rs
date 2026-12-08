@@ -686,8 +686,19 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     if state.principal.may_administer() {
         return None;
     }
-    let me = state.principal.name.as_str();
-    let tx = state.current_tx();
+    check_role(database, state.principal.name.as_str(), state.current_tx(), stmt).await
+}
+
+/// [`check`] for `me`, a role that does not administer, in `tx`: the
+/// refusal its privileges give `stmt`, or `None` when they allow it. What a
+/// native connection asks before it runs a non-superuser's statement on its
+/// own path (`NativeSession::checked_on_native_path`).
+pub(crate) async fn check_role(
+    database: &Arc<Database>,
+    me: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    stmt: &str,
+) -> Option<(&'static str, String)> {
     // `pg_authid`, as in PostgreSQL, is a superuser's to read.
     if crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"pg_authid")
         && crate::core::rql::lock_set::named_words(stmt)

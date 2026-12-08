@@ -16,12 +16,16 @@ CREATE INDEX ON items USING hnsw (embedding vector_cosine_ops);
 | | |
 |---|---|
 | `vector`, `vector(n)` | a column type of its own, stored as four bytes an element (pgvector's binary form); `vector(n)` adds a check that the value has `n` dimensions |
+| `halfvec`, `halfvec(n)` | pgvector's half-precision vector: two bytes an element, so half the space; every element is rounded to the nearest IEEE half and one past ±65504 is refused. Every operator, function, aggregate and index takes it (`halfvec_l2_ops` and the others), and it casts to and from `vector` |
+| `sparsevec`, `sparsevec(n)` | pgvector's sparse vector, written `'{1:0.5,30522:2}/30522'` (positions from one): only the elements that are not zero are stored, up to 16,000 of them in up to 1,000,000,000 dimensions. The four distances, `vector_dims`, `l2_norm`, and casts to and from `vector` |
 | `'[1,2,3]'` | a vector literal (the array form `'{1,2,3}'` reads too); a value prints as `[1,2,3]` |
 | `a <-> b`, `l2_distance(a, b)` | Euclidean distance |
 | `a <=> b`, `cosine_distance(a, b)` | cosine distance |
 | `a <#> b` | negative inner product; `inner_product(a, b)` is the product |
 | `a <+> b`, `l1_distance(a, b)` | taxicab distance |
 | `vector_dims(a)`, `vector_norm(a)` / `l2_norm(a)` | |
+| `a + b`, `a - b`, `a * b` | element by element, as pgvector; two widths are "different vector dimensions", a result past `real` is an overflow error |
+| `sum(a)`, `avg(a)` | element by element, a vector (`avg` is the centroid); NULLs skipped, vectors of two widths an error |
 | `CREATE INDEX … USING hnsw (col [opclass])`, `USING ivfflat (…)` | an approximate index |
 
 The operators are rewritten to the functions before a statement is planned,
@@ -78,10 +82,13 @@ in the statement before the index is looked for. So:
 - without a `WHERE`, the walk is `max(400, 4 × candidates)` wide and the
   nearest `max(64, 4·k)` candidates are read;
 - with a `WHERE`, which drops candidates after the index chose them,
-  `64·k` (at least 2,000, at most 20,000) are read. A very selective
-  filter can keep fewer than `k` of them, and the query then returns fewer
-  than `k` rows although more match: for such a filter leave the column
-  without this index, and the scan answers exactly;
+  `64·k` (at least 2,000, at most 20,000) are read;
+- when the candidates leave the page short — fewer rows than `LIMIT` plus
+  `OFFSET` — the statement is answered again by the scan, exactly, as it
+  is without the index. A very selective filter, or deleted rows the graph
+  still holds, can drop every candidate while other rows match; such a
+  query costs the walk and then the scan, and returns every row it should.
+  A query that has fewer matching rows than its `LIMIT` always pays both;
 - any other shape (`GROUP BY`, `DISTINCT`, a join, a second order key) is
   answered exactly, by the scan.
 
@@ -90,6 +97,15 @@ in the statement before the index is looked for. So:
 - **Memory.** The graph lives in memory and keeps its own copy of every
   indexed vector as 4-byte floats: about `4·dimensions + 300` bytes a row.
   A million 1,536-dimension embeddings is about 6.5 GB.
+  `--vector-index-quantize on` (embedded: `vector_index_quantize`) keeps
+  one signed byte an element instead, with a scale per row: about
+  `dimensions + 304` bytes a row, 1.8 GB for that million. The walk compares
+  the query, kept whole, with the bytes, so the rows it proposes move a
+  little (recall at 10 stays above 0.93 in the tests, against 0.95 whole);
+  the rows proposed are still ordered by their exact distances from the
+  table. Read when an index is built or opened: restart to change an
+  existing one. A `halfvec` column is indexed at four bytes an element
+  unless quantised: its graph holds the floats it reads.
 - **Its shape is saved, its vectors are not.** `CREATE INDEX` returns
   while the graph is being built (single-threaded: 100,000 vectors of 128
   dimensions take about 20 seconds), and until the build is done queries
@@ -105,7 +121,7 @@ in the statement before the index is looked for. So:
 - **Writes.** An insert or an update of the column adds a node (a graph
   search of its own, a fraction of a millisecond); inserts into one index
   take turns. Deleted rows stay in the graph as tombstones until the next
-  rebuild.
+  rebuild; a page they leave short is answered by the scan (above).
 
 Index options (`WITH (m = …, ef_construction = …, lists = …)`) are read and
 not used.
@@ -149,7 +165,12 @@ vectors, which have no structure and are the worst case for any such index.
 - Vectors compare for equality; `<`, `>` and `ORDER BY` a vector column
   order by the stored bytes, not element by element as pgvector does.
 - At most 16,000 dimensions.
-- `halfvec`, `sparsevec`, `bit` distances, vector arithmetic (`+`, `-`,
-  `*`), `avg(vector)` and `sum(vector)` are not built.
+- The `bit` distances (`<~>`, `<%>`) are not built.
+- An approximate index over a `sparsevec` column is refused: its
+  nearest-neighbour queries are exact scans.
+- `halfvec` and `sparsevec` keep their type OIDs (8492, 8494) fixed, as
+  `vector`'s.
+- A value computed from a `vector` and a `halfvec` together is a `vector`,
+  where pgvector asks for a cast.
 - The type's OID is fixed (8490) where pgvector's is assigned at `CREATE
   EXTENSION`; clients that look `vector` up in `pg_type` by name find it.

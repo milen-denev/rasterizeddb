@@ -3288,6 +3288,8 @@ pub fn pg_input_type_name(db_type: &crate::core::db_type::DbType) -> &'static st
         DbType::BOX => "box",
         DbType::PATH => "path",
         DbType::VECTOR => "vector",
+        DbType::HALFVEC => "halfvec",
+        DbType::SPARSEVEC => "sparsevec",
         DbType::POLYGON => "polygon",
         DbType::CIRCLE => "circle",
         DbType::INT4RANGE => "int4range",
@@ -3322,6 +3324,15 @@ pub fn refusal_message(db_type: &crate::core::db_type::DbType, literal: &str) ->
         !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
     };
     match db_type {
+        // pgvector's own words: an element past a half's range, the empty
+        // vector, too many dimensions; anything else is its syntax error.
+        DbType::SPARSEVEC => crate::core::vector::Sparse::parse(text).err().unwrap_or_else(syntax),
+        DbType::VECTOR | DbType::HALFVEC => match crate::core::vector::parse_text(text) {
+            Err(e) if e.starts_with("invalid input syntax") && *db_type == DbType::HALFVEC => syntax(),
+            Err(e) => e.replace("type vector", &format!("type {name}")).replace("vector ", &format!("{name} ")),
+            Ok(v) if *db_type == DbType::HALFVEC => crate::core::vector::encode_half(&v).err().unwrap_or_else(syntax),
+            Ok(_) => syntax(),
+        },
         DbType::I8
         | DbType::I16
         | DbType::I32
@@ -3452,6 +3463,8 @@ pub fn encode_literal(db_type: &crate::core::db_type::DbType, literal: &str) -> 
         DbType::BOX => crate::core::pg_types::parse_box(text),
         DbType::PATH => crate::core::pg_types::parse_path(text),
         DbType::VECTOR => crate::core::vector::encode_text(text),
+        DbType::HALFVEC => crate::core::vector::encode_half_text(text),
+        DbType::SPARSEVEC => crate::core::vector::encode_sparse_text(text),
         DbType::POLYGON => crate::core::pg_types::parse_polygon(text),
         DbType::CIRCLE => crate::core::pg_types::parse_circle(text),
         DbType::INT4RANGE
@@ -3488,6 +3501,8 @@ pub fn has_text_literal(db_type: &crate::core::db_type::DbType) -> bool {
             | DbType::BOX
             | DbType::PATH
             | DbType::VECTOR
+            | DbType::HALFVEC
+            | DbType::SPARSEVEC
             | DbType::POLYGON
             | DbType::CIRCLE
             | DbType::INT4RANGE

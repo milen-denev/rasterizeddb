@@ -62,7 +62,9 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         health(snapshot, flavor),
         summary(snapshot, flavor),
         controls(studio, snapshot, manageable),
+        check_report(studio),
         peers(studio, snapshot, flavor, manageable),
+        slots(snapshot, manageable),
         counters(studio, snapshot),
     ]
     .spacing(10);
@@ -312,6 +314,14 @@ fn controls<'a>(
                 Space::new().height(15),
                 small_button("ADD PEER", Some(Message::AddPeer)),
             ],
+            column![
+                Space::new().height(15),
+                small_button(
+                    if studio.replication_checking { "CHECKING…" } else { "CHECK DATA" },
+                    (!studio.replication_checking && !snapshot.peers.is_empty())
+                        .then_some(Message::RunReplicationCheck),
+                ),
+            ],
             Space::new().width(Fill),
             text(
                 "A change here is not written to disk: it is gone after a restart unless the \
@@ -497,6 +507,97 @@ fn peers<'a>(
 }
 
 // ---------------------------------------------------------------------------
+// Change-data-capture slots
+// ---------------------------------------------------------------------------
+
+/// What the last `REPLICATION CHECK` said: per peer and table, whether the
+/// row counts and checksums agree.
+fn check_report(studio: &Studio) -> Element<'_, Message> {
+    let Some(report) = &studio.replication_check else {
+        return Space::new().height(0).into();
+    };
+    let mut lines = column![
+        section_label("LAST DATA CHECK"),
+        text("Row counts and checksums of every table, compared with each peer. Run it while \
+              the nodes are quiet: a write in flight reads as a difference.")
+            .size(10)
+            .color(theme::TEXT_FAINT),
+    ]
+    .spacing(2);
+    match report {
+        Err(e) => {
+            lines = lines.push(
+                container(text(e.clone()).size(11)).padding(7).width(Fill).style(theme::error_box),
+            );
+        }
+        Ok(report) => {
+            for line in report {
+                let lower = line.to_ascii_lowercase();
+                let bad = ["not in step", "differ", "mismatch", "missing", ", not here", "not on ", "could not", "fail", "error"].iter().any(|w| lower.contains(w));
+                lines = lines.push(
+                    text(line.clone())
+                        .size(11)
+                        .font(theme::MONO)
+                        .color(if bad { theme::BAD } else { theme::TEXT_DIM }),
+                );
+            }
+        }
+    }
+    lines.into()
+}
+
+/// Every logical replication slot: who is reading the change stream, how far
+/// each has confirmed, and a way to drop one whose consumer is gone.
+fn slots(snapshot: &ReplicationSnapshot, manageable: bool) -> Element<'static, Message> {
+    if snapshot.slots.is_empty() {
+        return Space::new().height(0).into();
+    }
+    let mut list = column![section_label("CHANGE-DATA-CAPTURE SLOTS")].spacing(4);
+    for slot in &snapshot.slots {
+        let (state, colour) = if slot.active { ("reading", theme::OK) } else { ("idle", theme::WARN) };
+        let kind = if slot.temporary { "temporary" } else { "durable" };
+        let mut line = row![
+            text(slot.name.clone()).size(12).font(theme::MONO).width(Length::FillPortion(3)),
+            text(format!("{} · {}", slot.plugin, kind)).size(11).color(theme::TEXT_DIM).width(Length::FillPortion(3)),
+            text(slot.database.clone()).size(11).color(theme::TEXT_DIM).width(Length::FillPortion(2)),
+            text(format!("confirmed {}", or_dash(&slot.confirmed_flush_lsn)))
+                .size(11)
+                .font(theme::MONO)
+                .color(theme::TEXT_DIM)
+                .width(Length::FillPortion(3)),
+            text(state).size(11).font(theme::MONO).color(colour).width(Length::FillPortion(1)),
+        ]
+        .spacing(8)
+        .align_y(iced::Center);
+        // A slot with a consumer attached is refused by the server; the
+        // button is only offered for one that is idle.
+        line = line.push(small_button(
+            "DROP",
+            (manageable && !slot.active).then(|| Message::DropReplicationSlot(slot.name.clone())),
+        ));
+        list = list.push(container(line).padding([4, 8]).width(Fill).style(theme::tile));
+    }
+    let idle_durable = snapshot.slots.iter().filter(|s| !s.active && !s.temporary).count();
+    if idle_durable > 0 {
+        list = list.push(
+            text(format!(
+                "{} durable slot(s) idle. A durable slot keeps every commit since its confirmed \
+                 position — on RasterizedDB in a spool beside the database — until its consumer \
+                 comes back, so one whose consumer is gone grows without end.",
+                idle_durable
+            ))
+            .size(10)
+            .color(theme::WARN),
+        );
+    }
+    list.into()
+}
+
+fn or_dash(value: &str) -> String {
+    if value.trim().is_empty() { "—".to_string() } else { value.to_string() }
+}
+
+// ---------------------------------------------------------------------------
 // Counters
 // ---------------------------------------------------------------------------
 
@@ -577,7 +678,7 @@ mod tests {
     /// one that answered no.
     #[test]
     fn an_unanswered_state_is_not_off() {
-        let snapshot = ReplicationSnapshot { stats: Vec::new(), supported: true, peers: Vec::new(), restricted: false };
+        let snapshot = ReplicationSnapshot { supported: true, ..Default::default() };
         assert_eq!(snapshot.active(), None);
     }
 }

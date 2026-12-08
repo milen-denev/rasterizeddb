@@ -186,8 +186,12 @@ guarantee:
   synchronous replication does;
 - a write is refused before it commits, with SQLSTATE `25006`, while fewer peers
   are streaming than the mode needs. A node cut off from its peers stops taking
-  writes, so a partition cannot grow two histories that the conflict policy
-  later has to choose between. Reads continue.
+  writes, so the minority side of a partition cannot grow a second history.
+  Reads continue. This is about partitions only: two nodes that are both
+  connected and write the same row at the same moment still both commit, and
+  the conflict policy decides afterwards (docs/replication-guarantees.md §2).
+  The peer count is read when the write starts, so a partition that begins
+  during the commit is reported as `08007`, not refused.
 
 The price is write availability: under `sync` with one peer, losing either node
 stops writes on the other. Use `quorum:N` with `N` a majority of the other

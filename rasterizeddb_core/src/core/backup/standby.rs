@@ -546,6 +546,7 @@ pub(super) fn apply_replay(
         &named,
         !state.replayed,
         state.generation.as_deref(),
+        None,
     )
     .map_err(|e| {
             if e.kind() == io::ErrorKind::InvalidData {
@@ -1184,10 +1185,18 @@ impl StandbyService {
             ));
         }
 
+        // The ledger and vault files the log does not carry, through what
+        // the copy has replayed (`sidecars`). Before anything changes: a
+        // promoted vault without its newer keys could never open its newer
+        // secrets, so a failure here leaves the copy following.
+        let layout = self.layout(name);
+        self.promote_sidecars(&catalog, &follower.prefix, &layout, &state)
+            .await
+            .map_err(|e| format!("{name} was not promoted: its ledger and vault files could not be laid down: {e}"))?;
+
         follower.halt();
         follower.set_phase(Phase::Promoting, None);
         self.persist_set().map_err(|e| format!("could not record the promotion of {name}: {e}"))?;
-        let layout = self.layout(name);
         match finish_promotion(&catalog, &layout, &state).await {
             Ok(()) => {
                 *slot = None;
@@ -1211,6 +1220,47 @@ impl StandbyService {
                 Err(format!("{name} could not be promoted: {e}"))
             }
         }
+    }
+
+    /// Lays the source's sidecar shipments for this database, from the
+    /// seed snapshot's first sequence through the bundle the copy replayed
+    /// to, onto the copy (or the directory the ledger names for it once it
+    /// is a database here).
+    async fn promote_sidecars(
+        &self,
+        catalog: &DatabaseCatalog,
+        prefix: &str,
+        layout: &Layout,
+        state: &FollowState,
+    ) -> io::Result<u32> {
+        let config = self.source_config(prefix);
+        let manifest = read_manifest(&self.client, &config).await.map_err(|e| io::Error::other(e.message().to_string()))?;
+        let segments = manifest.segments_for(&state.name);
+        let shipments = super::sidecars::shipments_for(
+            &manifest.sidecars,
+            &state.name,
+            state.first_sequence,
+            &segments,
+            Some(state.applied_lsn),
+        );
+        if shipments.is_empty() {
+            return Ok(0);
+        }
+        let copy = layout.copy();
+        let final_store = catalog.root_path().map_or_else(|| copy.clone(), |root| root.join(&state.name));
+        let dir = restore::sidecar_destination(&copy, &final_store);
+        let mut applied = 0;
+        for shipment in shipments {
+            let body = self.client.get_object(&shipment.key).await?;
+            let body = tokio::task::spawn_blocking(move || zstd::stream::decode_all(&body[..]))
+                .await
+                .map_err(|e| io::Error::other(format!("sidecar decompressor panicked: {e}")))??;
+            for problem in super::sidecars::apply(&dir, shipment, &body)? {
+                warn!("Promoting {}: {problem}", state.name);
+            }
+            applied += 1;
+        }
+        Ok(applied)
     }
 
     /// One round now, whatever the schedule: for `STANDBY PROMOTE`'s own and

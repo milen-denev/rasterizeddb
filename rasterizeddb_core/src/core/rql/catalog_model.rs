@@ -163,6 +163,8 @@ const BUILTIN_TYPES: &[BuiltinType] = &[
     // pgvector's type, at the fixed OID `core::vector::VECTOR_OID`: clients
     // find it here by name.
     BuiltinType(8490, "vector", -1, 'b', 'U', 0, 0),
+    BuiltinType(8492, "halfvec", -1, 'b', 'U', 0, 0),
+    BuiltinType(8494, "sparsevec", -1, 'b', 'U', 0, 0),
     BuiltinType(603, "box", 32, 'b', 'G', 1020, 0),
     BuiltinType(604, "polygon", -1, 'b', 'G', 1027, 0),
     BuiltinType(628, "line", 24, 'b', 'G', 629, 0),
@@ -762,6 +764,13 @@ fn column_type(field: &SchemaField, schema: &TableSchema) -> (i64, i64, i64) {
     (oid, modifier, len)
 }
 
+/// A column's type oid and modifier, as `pg_attribute` gives them
+/// (`atttypid`, `atttypmod`).
+pub(crate) fn column_type_and_modifier(field: &SchemaField, schema: &TableSchema) -> (i64, i64) {
+    let (oid, modifier, _) = column_type(field, schema);
+    (oid, modifier)
+}
+
 /// A column's type oid, as `pg_attribute.atttypid` gives it.
 pub(crate) fn column_type_oid(field: &SchemaField, schema: &TableSchema) -> i64 {
     column_type(field, schema).0
@@ -874,6 +883,35 @@ pub(crate) struct ColumnOrigin {
     pub attnum: i16,
     pub type_oid: i32,
     pub typmod: i32,
+}
+
+/// Each `RETURNING` item of `table`'s write `sql` that echoes a column, as
+/// its type and modifier; `None` for an item that computes. As PostgreSQL
+/// describes it: no table or column number (a write's targets are not marked
+/// with their origin), but the column's own typmod, so `RETURNING price` over
+/// a `numeric(10,2)` is described with its precision and scale, not -1, and
+/// a client can read the value at that scale.
+pub(crate) fn returning_origins(database: &Database, table: &str, sql: &str) -> Option<Vec<Option<ColumnOrigin>>> {
+    let relation = database.relation(table)?;
+    let schema = relation.schema();
+    let items = crate::core::rql::lexer_ir::returning_items(sql, &schema.fields)?.ok()?;
+    let columns = origin_columns(&schema);
+    Some(
+        items
+            .iter()
+            .map(|item| match item {
+                crate::core::rql::lexer_ir::ReturningItem::Column(field) => {
+                    columns.iter().find(|c| c.name.eq_ignore_ascii_case(&field.name)).map(|c| ColumnOrigin {
+                        table_oid: 0,
+                        attnum: 0,
+                        type_oid: c.type_oid as i32,
+                        typmod: c.typmod as i32,
+                    })
+                }
+                crate::core::rql::lexer_ir::ReturningItem::Computed { .. } => None,
+            })
+            .collect(),
+    )
 }
 
 /// Each result column of `sql`, a SELECT whose items are columns of the
@@ -1869,6 +1907,12 @@ pub fn regclass_name(oid: i64) -> String {
         .unwrap_or_else(|| oid.to_string())
 }
 
+/// `pg_relation_is_publishable(oid)`: the oid names an ordinary or a
+/// partitioned table (not a view, sequence or index).
+pub fn relation_is_publishable(oid: i64) -> bool {
+    lookup().is_some_and(|m| m.rels.iter().any(|r| r.oid == oid && matches!(r.kind, "r" | "p")))
+}
+
 // ------------------------------------------------------------------ relations
 
 pub(crate) const NEW_VIEWS: &[&str] = &[
@@ -2383,8 +2427,11 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::I(0),
                     V::I(r.elem),
                     V::I(r.array),
-                    t(format!("{}in", r.name.trim_start_matches('_'))),
-                    t(format!("{}out", r.name.trim_start_matches('_'))),
+                    // An array type's are `array_in` / `array_out`, as in
+                    // PostgreSQL: pgjdbc's type cache tells arrays by
+                    // `typinput = 'array_in'::regproc`.
+                    t(if r.elem != 0 && r.name.starts_with('_') { "array_in".to_string() } else { format!("{}in", r.name) }),
+                    t(if r.elem != 0 && r.name.starts_with('_') { "array_out".to_string() } else { format!("{}out", r.name) }),
                     V::I(r.receive),
                     V::I(0),
                     t(if r.len == 8 {

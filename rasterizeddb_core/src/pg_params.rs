@@ -66,6 +66,10 @@ pub const OID_DATERANGE: i32 = 3912;
 pub const OID_INT8RANGE: i32 = 3926;
 /// `vector` (`core::vector::VECTOR_OID`).
 pub const OID_VECTOR: i32 = crate::core::vector::VECTOR_OID as i32;
+/// `halfvec` (`core::vector::HALFVEC_OID`).
+pub const OID_HALFVEC: i32 = crate::core::vector::HALFVEC_OID as i32;
+/// `sparsevec` (`core::vector::SPARSEVEC_OID`).
+pub const OID_SPARSEVEC: i32 = crate::core::vector::SPARSEVEC_OID as i32;
 
 /// Postgres timestamps count microseconds from 2000-01-01, Unix epoch counts
 /// seconds from 1970-01-01. This is the gap, in microseconds.
@@ -862,7 +866,7 @@ fn binary_param_literal(oid: i32, raw: &[u8]) -> Result<String, String> {
         OID_TIMETZ | OID_INTERVAL | OID_MACADDR | OID_MACADDR8 | OID_BIT | OID_VARBIT
         | OID_POINT | OID_LSEG | OID_PATH | OID_BOX | OID_POLYGON | OID_LINE | OID_CIRCLE
         | OID_INT4RANGE | OID_INT8RANGE | OID_NUMRANGE | OID_TSRANGE | OID_TSTZRANGE
-        | OID_DATERANGE | OID_VECTOR => {
+        | OID_DATERANGE | OID_VECTOR | OID_HALFVEC | OID_SPARSEVEC => {
             let text = wire_type_text(oid, raw)
                 .ok_or_else(|| format!("binary parameter of type OID {} is malformed", oid))?;
             Ok(quote_literal(&text))
@@ -934,6 +938,8 @@ fn wire_type_text(oid: i32, raw: &[u8]) -> Option<String> {
         }
         OID_PATH => pg::format_path(raw),
         OID_VECTOR => crate::core::vector::format_stored(raw),
+        OID_HALFVEC => crate::core::vector::half_from_wire(raw).and_then(|stored| crate::core::vector::format_stored(&stored)),
+        OID_SPARSEVEC => crate::core::vector::sparse_from_wire(raw).and_then(|stored| crate::core::vector::format_stored(&stored)),
         OID_POLYGON => pg::format_polygon(raw),
         OID_INT4RANGE => pg::format_range(&DbType::INT4RANGE, raw),
         OID_INT8RANGE => pg::format_range(&DbType::INT8RANGE, raw),

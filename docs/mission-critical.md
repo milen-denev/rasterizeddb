@@ -43,7 +43,7 @@ lenient by default because the default suits development and single nodes.
 |---|---|---|
 | `--synchronous-commit on` (default) | an acknowledged commit survives power loss | one log fsync per commit |
 | `--replication-mode quorum:N` (N a majority of the other nodes) | a commit is applied on N peers before it returns | a round trip per commit |
-| `--replication-strict` | a commit its peers miss **fails** (`08007`) instead of succeeding with a warning; paused peers still count; a node that cannot see N peers refuses writes (`25006`), so a partition cannot fork history | write availability: the minority side of a partition stops writing |
+| `--replication-strict` | a commit its peers miss **fails** (`08007`) instead of succeeding with a warning; paused peers still count; a node that cannot see N peers refuses writes (`25006`), so the minority side of a clean partition cannot fork history (concurrent writes on connected nodes still can: docs/replication-guarantees.md) | write availability: the minority side of a partition stops writing |
 | `--replication-ack-timeout-ms 0` with strict | waits without bound, as PostgreSQL's synchronous replication does; the client never sees success before the peers have it | a lost peer blocks writes until it returns or the mode is changed |
 | `--statement-timeout-ms 30000` | a runaway query fails (`57014`) instead of holding locks and memory | long reports must `SET statement_timeout` |
 | `--idle-in-transaction-session-timeout 60000` | an abandoned transaction does not hold locks for ever | clients that idle in a transaction are disconnected |
@@ -53,7 +53,10 @@ lenient by default because the default suits development and single nodes.
 | `--log-level warn` | warnings reach the log (the default is `error`) | log volume |
 | `--data-checksums on` | new tables keep a CRC per row; damage on disk is found by `rdb_verify_*` and `VERIFY BACKUP` | a 16-byte logged write per row written; no in-place column updates on those tables |
 | `--write-min-free 1GiB` | the disk never fills under the log: below the floor, INSERT, UPDATE, CREATE TABLE/INDEX and ADD COLUMN fail with `53100` before writing; reads continue, and DELETE, DROP TABLE, TRUNCATE and VACUUM still run to give space back; what peers or the Raft log committed is still applied | writes stop with that much disk left; the disk is read once a second, so a burst can pass the floor by a second of writes |
-| `--memory-limit 90%` | a runaway aggregate, sort or result fails (`53200`) instead of the kernel's out-of-memory killer ending the server and every session: past the limit the longest-running client statement is ended, and a second later every one if memory has not come down | the statement chosen is the oldest, not certainly the largest; one thread reads the resident size ten times a second |
+| `--memory-limit 90%` | a runaway aggregate, sort or result fails (`53200`) instead of the kernel's out-of-memory killer ending the server and every session: past the limit it first drops the query cache and hands freed pages back, which costs cache misses rather than a statement (and is all it can do when no statement runs); still past it, the client statement holding the most (by what its scans and groups charged) is ended, and a second later every one if memory has not come down | the charge is an estimate taken per scan batch, so a statement whose memory is elsewhere may be missed (the oldest is chosen when none charged); one thread reads the resident size ten times a second |
+| `--memory-guard-drop-caches on` (the default) | past `--memory-limit` the query cache is dropped and freed pages handed back before any statement is ended | queries the cache would have answered scan again until it refills; `off` ends a statement at once instead |
+| `--query-cache-bytes SIZE` (default automatic) | the query cache holds at most this; automatic is 256 MiB, or a sixteenth of the memory the process may use when that is less (about 120 MiB on a 2 GB machine) | a smaller cache answers fewer repeated predicates from memory |
+| `--statement-memory 1GiB` (not in the profile) | one statement cannot hold more than this: past it, it fails with `53200` before memory runs short for everyone. Per session `SET statement_memory = '256MB'`, per role `ALTER ROLE app SET statement_memory = '256MB'`, per connection `options=-c statement_memory=256MB`; `0` is off | a statement that needs more fails instead of running; the charge is an estimate per scan batch and per 1024 groups |
 | `--profile mission-critical` | all of the above at once, where not given explicitly (docs/profiles.md) | the sum of the above |
 
 Example:
@@ -116,13 +119,17 @@ Stated plainly so nobody discovers it in production:
    filesystem (ZFS, btrfs) still adds read-time detection.
 2. **Multi-primary replication is not consensus.** Strict mode stops a
    minority from writing, but a commit that returned `08007` on one side is
-   not undone. A single serialisable history across nodes is the sharded
-   deployment with `sharding_raft`, which is not in the default build yet.
-3. **Rolling upgrades are untested.** The replication protocol has been at
-   version 1 since it shipped, so nodes on different releases do connect,
-   but replication carries statements, and a newer node can send SQL an
-   older one does not parse (that stops the stream, visibly, rather than
-   diverging). Until mixed-version runs are tested, upgrade a cluster by
+   not undone, and two nodes that write the same rows while both are
+   connected still commit both (docs/replication-guarantees.md). A
+   history in which such a pair cannot both commit is certified mode
+   (`--raft-mode certified`, docs/certified-replication.md), in the default
+   build.
+3. **Rolling upgrades are tested one release apart.** The nightly
+   correctness run (`tools/compat/mixed_version.py`) replicates between the
+   latest release and the current build, both ways, and fails on any
+   difference. Replication carries statements, so a newer node can still
+   send SQL an older one does not parse; that stops the stream visibly
+   rather than diverging. Across more than one release, upgrade a cluster by
    stopping writes, upgrading every node, and starting them together.
 4. **Statements replicate, not row images.** A non-deterministic function in
    a write (`now()`, `random()`) is warned about, not refused; keep them out of

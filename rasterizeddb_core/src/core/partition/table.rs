@@ -2436,15 +2436,14 @@ impl PartitionedTable {
             }
             return Ok(PartLoc::Store(spec));
         }
-        let key = files::dir_key(dir);
-        if key == files::dir_key(&self.root.to_string_lossy()) {
+        if files::same_dir(dir, &self.root.to_string_lossy()) {
             return Ok(PartLoc::Dir(self.root.clone()));
         }
         live.parts
             .placement
             .others()
             .into_iter()
-            .find(|p| files::dir_key(&p.to_string_lossy()) == key)
+            .find(|p| files::same_dir(&p.to_string_lossy(), dir))
             .map(PartLoc::Dir)
             .ok_or_else(|| {
                 io::Error::new(
@@ -2804,14 +2803,14 @@ async fn intern_location(
         }
         PartLoc::Dir(dir) => {
             let key = files::dir_key(&dir.to_string_lossy());
-            if key == files::dir_key(&root.to_string_lossy()) {
+            if files::same_dir(&key, &root.to_string_lossy()) {
                 return Ok(ROOT_LOC);
             }
             if let Some(i) = state
                 .locations()
                 .iter()
                 .skip(1)
-                .position(|l| part_store::store_spec(l).is_none() && files::dir_key(l) == key)
+                .position(|l| part_store::store_spec(l).is_none() && files::same_dir(l, &key))
             {
                 return Ok(i as u32 + 1);
             }
@@ -3171,13 +3170,13 @@ impl Parts {
     /// floor, for the caller's pin.
     async fn materialize_at(&self, slot: &Slot, dealt: Option<&str>) -> io::Result<u64> {
         let pid = slot.pid;
-        let root_key = files::dir_key(&self.root.to_string_lossy());
+        let root_str = self.root.to_string_lossy();
         // A store (docs/kv-partitions.md §1): its spec is the location
         // interned, compared as spelled; a directory by its pool key.
         let store_spec = dealt.and_then(part_store::store_spec);
         let off_root = match &store_spec {
             Some(spec) => Some(spec.clone()),
-            None => dealt.map(files::dir_key).filter(|d| *d != root_key),
+            None => dealt.map(files::dir_key).filter(|d| !files::same_dir(d, &root_str)),
         };
         let place = match &store_spec {
             Some(spec) => {
@@ -3200,7 +3199,7 @@ impl Parts {
             // was created in that is now another location is not it.
             Some(path) => match state.locations().iter().skip(1).position(|l| match &store_spec {
                 Some(spec) => part_store::store_spec(l).as_deref() == Some(spec.as_str()),
-                None => part_store::store_spec(l).is_none() && files::dir_key(l) == *path,
+                None => part_store::store_spec(l).is_none() && files::same_dir(l, path),
             }) {
                 Some(i) => i as u32 + 1,
                 None => {

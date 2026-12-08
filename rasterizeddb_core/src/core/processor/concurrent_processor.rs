@@ -350,6 +350,17 @@ fn apply_row_order(rows: &mut [Row], order: &mut [u32]) {
 /// following its cycles moves each row at most once and needs 4 bytes of
 /// scratch per row. Stable on the indices is stable on the rows, so the order —
 /// ties included — is exactly what `rows.sort_by(compare)` produces.
+/// About what a scan worker's accumulators hold, for the statement's memory
+/// charge: rows by the size of the last one (or the first pair's), bytes and
+/// pointers by their capacity.
+fn held_by_worker(rows: &[Row], bytes: &Vec<u8>, pairs: &[(Row, RowPointer)], pointers: &Vec<RowPointer>) -> u64 {
+    let rows_held = rows.last().map_or(0, |r| r.approx_bytes() * rows.len());
+    let pairs_held = pairs
+        .first()
+        .map_or(0, |(r, _)| (r.approx_bytes() + std::mem::size_of::<RowPointer>()) * pairs.len());
+    (rows_held + pairs_held + bytes.capacity() + pointers.capacity() * std::mem::size_of::<RowPointer>()) as u64
+}
+
 fn sort_rows_indirect(
     rows: &mut [Row],
     mut compare: impl FnMut(&Row, &Row) -> std::cmp::Ordering,
@@ -1335,6 +1346,9 @@ impl ConcurrentProcessor {
                 // trimmed yet — see `keep_for_top_n`.
                 let mut top_sort: Option<PreparedSort> = None;
                 let mut top_bounded = false;
+                // What this worker has charged to the statement's memory
+                // account so far: the high-water mark of what it holds.
+                let mut charged_held: u64 = 0;
 
                 // How this scan's rows are written from the file's bytes,
                 // made for the fetch a row is first written with.
@@ -1924,6 +1938,17 @@ impl ConcurrentProcessor {
                             acc_rows
                                 .select_nth_unstable_by(top.cap - 1, |a, b| sort.compare(a, b));
                             acc_rows.truncate(top.cap);
+                        }
+                    }
+
+                    // What this worker now holds, charged to the statement
+                    // (`statement_memory`, and the memory guard's choice):
+                    // the rows by one sampled row's size, once per batch.
+                    if let Some(cancel) = cancel_ref.as_ref() {
+                        let held = held_by_worker(&acc_rows, &acc_bytes, &acc_pairs, &acc_ptrs);
+                        if held > charged_held {
+                            cancel.charge(held - charged_held);
+                            charged_held = held;
                         }
                     }
 
@@ -3880,6 +3905,8 @@ pub(crate) fn compare_bytes_as_type(
         | DbType::BOX
         | DbType::PATH
         | DbType::VECTOR
+        | DbType::HALFVEC
+        | DbType::SPARSEVEC
         | DbType::POLYGON
         | DbType::CIRCLE => a.cmp(b),
         // A range orders by its lower bound then its upper, which is what

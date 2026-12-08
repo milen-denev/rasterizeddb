@@ -59,6 +59,7 @@ fn config(test: &str, incremental_min_bytes: u64) -> BackupConfig {
         retain_snapshots: 0,
         staging_max_bytes: 0,
         incremental_min_bytes,
+        incremental_chunk_bytes: 0,
     }
 }
 

@@ -2249,6 +2249,9 @@ impl Database {
         // The plain tables went into the map before the database existed.
         database.rebuild_fk_reverse();
         database.finish_block_ddl_recovery(block_ddl_drops).await;
+        // Durable replication slots, open again at their confirmed positions.
+        #[cfg(feature = "logical_replication")]
+        crate::core::cdc::recover(&database);
         Ok(database)
     }
 
@@ -2507,7 +2510,7 @@ impl Database {
                 .into_iter()
                 .map(|id| (id, self.transactions.outcome(id) != crate::core::mvcc::TxOutcome::Aborted))
                 .collect();
-            crate::core::cdc::prepare_for(self, tx, &members)
+            crate::core::cdc::prepare_for(self, tx, &members)?
         } else {
             None
         };
@@ -7339,13 +7342,59 @@ async fn process_native_request_for(
             );
         };
         let inner = inner.to_vec();
-        return Box::pin(crate::pgwire::with_session_cancel(
-            registration.session(),
-            process_native_request_plain(context, principal, session, inner, notices),
-        ))
-        .await;
+        return with_sqlstate(
+            Box::pin(crate::pgwire::with_session_cancel(
+                registration.session(),
+                process_native_request_plain(context, principal, session, inner, notices),
+            ))
+            .await,
+        );
     }
-    process_native_request_plain(context, principal, session, request_vec, notices).await
+    with_sqlstate(process_native_request_plain(context, principal, session, request_vec, notices).await)
+}
+
+/// `answer` with its error, if it is one without a code, ended by
+/// `(SQLSTATE xxxxx)`: the code pgwire sends for the same message
+/// (`pgwire::sqlstate_of_message`). The native error has no field for a code, and
+/// only the transaction machinery and a few refusals wrote one, so a client
+/// could not tell a unique violation (23505) or a missing table (42P01) from
+/// anything else but by the words. An answer carrying notices
+/// ([`crate::pgwire::NOTICES_ANSWER`]'s form) has its error after them.
+fn with_sqlstate(mut answer: Vec<u8>) -> Vec<u8> {
+    let mut at = 0;
+    if answer.first() == Some(&crate::pgwire::NATIVE_NOTICES_ANSWER) {
+        let Some(count) = answer.get(1..5).map(|b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4]))) else {
+            return answer;
+        };
+        at = 5;
+        for _ in 0..count as usize * 3 {
+            match answer[at..].iter().position(|b| *b == 0) {
+                Some(nul) => at += nul + 1,
+                None => return answer,
+            }
+        }
+    }
+    if answer.get(at) != Some(&3u8) {
+        return answer;
+    }
+    let Ok(message) = std::str::from_utf8(&answer[at + 1..]) else {
+        return answer;
+    };
+    if has_sqlstate(message) {
+        return answer;
+    }
+    let code = crate::pgwire::sqlstate_of_message(message);
+    answer.extend_from_slice(format!(" (SQLSTATE {code})").as_bytes());
+    answer
+}
+
+/// Whether `message` ends with `(SQLSTATE xxxxx)`, as the clients read it.
+fn has_sqlstate(message: &str) -> bool {
+    message
+        .trim_end()
+        .strip_suffix(')')
+        .and_then(|rest| rest.rfind("(SQLSTATE ").map(|at| &rest[at + "(SQLSTATE ".len()..]))
+        .is_some_and(|code| code.len() == 5 && code.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// [`process_native_request_for`], past the cancelable form: the request as
@@ -7363,6 +7412,11 @@ async fn process_native_request_plain(
     // process whose clients are all native (an embedded engine, a
     // native-only server) was never trimmed and kept its high-water mark.
     let _running = crate::idle_trim::statement();
+    // The role's `ALTER ROLE … SET` values, read at the connection's first
+    // request (`NativeSession::role_settings`); a lookup only that once.
+    if let Some(session) = session {
+        session.role_settings().await;
+    }
     // Every branch but the plain statement's is boxed where it is awaited:
     // an async fn's future is as large as its largest await, so the rare
     // branches (the session's path, the role statements, the checkpoint),
@@ -7826,7 +7880,10 @@ async fn run_native_query_in(
             // The signal scopes the statement's boxed future, not a copy of
             // it: moved into a scope by value, the statement's future (tens
             // of kilobytes) was copied on every request.
-            let signal = statement_signal(statement_timeout, notices);
+            let signal = {
+                let base = session.statement_cancel(statement_timeout);
+                StdArc::new(if notices { base.collecting_notices() } else { base })
+            };
             // For a cancelable request: the statement a `CANCEL` carrying its
             // token stops, for as long as it runs and no longer (the guard
             // clears the slot on every way out).
@@ -8207,8 +8264,11 @@ async fn run_native_statement(query: &str, database: Arc<Database>) -> Vec<u8> {
     // finding L3): never `FROZEN_TX`, and one per statement.
     let response = execute_as(crate::core::mvcc::owner::OwnerKind::Native, query_purpose, database.clone()).await;
     // The rows typed by their columns (`pgwire::native_retag`), from the
-    // statement's description, read only when a cell may need it.
-    if read
+    // statement's description, read only when a cell may need it. A write's
+    // `RETURNING` rows too: they are read from storage as a SELECT's are, and
+    // went out as stored, a NUMERIC without its scale and a `jsonb` as the
+    // engine's binary document.
+    if (read || response.first() == Some(&2))
         && crate::pgwire::native_answer_needs_retag(&response, &database, query)
         && let Some(purpose) = recognize_query_purpose(query)
     {

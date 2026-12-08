@@ -43,6 +43,8 @@ pub mod vector;
 pub mod vector_graph;
 #[cfg(feature = "logical_replication")]
 pub mod cdc;
+#[cfg(feature = "logical_replication")]
+pub mod cdc_spool;
 pub mod json_text;
 pub mod log_writer;
 /// One-way import of a live PostgreSQL database, behind the `pg_import`

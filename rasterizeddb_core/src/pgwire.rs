@@ -81,10 +81,26 @@ mod block_error_tests;
 mod feature_round_tests;
 #[cfg(all(test, feature = "vector"))]
 mod vector_recall_tests;
+#[cfg(all(test, feature = "vector"))]
+mod vector_filter_tests;
+#[cfg(all(test, feature = "vector"))]
+mod vector_arith_tests;
 #[cfg(test)]
 mod engine_bug_tests;
 #[cfg(test)]
 mod correlated_subquery_tests;
+#[cfg(test)]
+mod cross_join_order_tests;
+#[cfg(test)]
+mod quoted_table_name_tests;
+#[cfg(test)]
+mod statement_memory_tests;
+#[cfg(all(test, feature = "logical_replication"))]
+mod durable_slot_tests;
+#[cfg(test)]
+mod backfill_reclaimed_tests;
+#[cfg(test)]
+mod debezium_queries_tests;
 #[cfg(test)]
 mod derived_pushdown_tests;
 #[cfg(test)]
@@ -117,6 +133,7 @@ mod wire_out;
 
 pub(crate) use native_session::{NativeSession, NativeTemplate, NativeTextStep, begins_with_data_verb as native_begins_with_data_verb};
 pub(crate) use native_session::is_transaction_control as native_session_is_transaction_control;
+pub use native_session::{set_native_role_fast_path, NATIVE_ROLE_FAST_PATH_TAKEN};
 #[cfg(test)]
 pub(crate) use native_session::{
     SIMPLE_QUERY_PREFIX as NATIVE_SIMPLE_QUERY_PREFIX, SimpleOptions as NativeSimpleOptions,
@@ -125,7 +142,8 @@ pub(crate) use native_session::{
 pub(crate) use native_session::{
     split_cancelable as native_split_cancelable,
     DATABASE_PREFIX as NATIVE_DATABASE_PREFIX, MARK as NATIVE_MARK, ROLE_PREFIX as NATIVE_ROLE_PREFIX,
-    NOTICES_PREFIX as NATIVE_NOTICES_PREFIX, answer_marked as native_answer_marked,
+    NOTICES_PREFIX as NATIVE_NOTICES_PREFIX, NOTICES_ANSWER as NATIVE_NOTICES_ANSWER,
+    answer_marked as native_answer_marked,
     simple_complete as native_simple_complete, simple_error as native_simple_error,
     engine_notices_answer as native_engine_notices_answer, with_notices as native_with_notices,
 };
@@ -1723,9 +1741,15 @@ tokio::task_local! {
 }
 
 /// Runs `fut` with `sql` as the statement [`send_row_description`] reads
-/// column origins from, when it is a SELECT.
+/// column origins from, when it is a SELECT or a write with `RETURNING`.
 async fn describing<F: std::future::Future>(database: &Arc<Database>, sql: &str, fut: F) -> F::Output {
-    if sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+    let word = sql.trim_start().get(..6);
+    let write = word.is_some_and(|w| {
+        w.eq_ignore_ascii_case("INSERT") || w.eq_ignore_ascii_case("UPDATE") || w.eq_ignore_ascii_case("DELETE")
+    });
+    if word.is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
+        || (write && crate::core::rql::join::find_keyword(sql, "RETURNING", 0).is_some())
+    {
         DESCRIBED.scope((database.clone(), StdArc::from(sql)), fut).await
     } else {
         fut.await
@@ -2406,6 +2430,7 @@ where
         },
         startup_lock_timeout(parameters),
         startup_shape_change(parameters),
+        startup_statement_memory(parameters),
     );
     SESSION_CANCEL
         .scope(
@@ -2517,15 +2542,22 @@ fn startup_lock_timeout(parameters: &HashMap<String, String>) -> Option<u64> {
     startup_time_setting(parameters, "lock_timeout")
 }
 
+/// `statement_memory` as the StartupMessage (or the role's `ALTER ROLE …
+/// SET`) asked for it, in bytes: `options=-c statement_memory=256MB`.
+fn startup_statement_memory(parameters: &HashMap<String, String>) -> Option<u64> {
+    startup_setting(parameters, "statement_memory", parse_memory_setting)
+}
+
 /// The settings `ALTER ROLE … SET` takes (R2): the ones a session reads at
 /// its start, where the role's value stands in for one the client did not
 /// send. Any other parameter is refused rather than kept and ignored.
-pub(crate) const ROLE_SETTINGS: &[&str] = &["statement_timeout", "lock_timeout", ShapeChangeMode::SETTING];
+pub(crate) const ROLE_SETTINGS: &[&str] = &["statement_timeout", "lock_timeout", "statement_memory", ShapeChangeMode::SETTING];
 
 /// Whether `value` is one `param` (of [`ROLE_SETTINGS`]) takes.
 pub(crate) fn role_setting_valid(param: &str, value: &str) -> bool {
     match param {
         "statement_timeout" | "lock_timeout" => parse_statement_timeout(value).is_some(),
+        "statement_memory" => parse_memory_setting(value).is_some(),
         p if p == ShapeChangeMode::SETTING => ShapeChangeMode::parse(value).is_some(),
         _ => false,
     }
@@ -2552,6 +2584,22 @@ async fn with_role_settings<'a>(
         }
     }
     std::borrow::Cow::Owned(merged)
+}
+
+/// A role's `ALTER ROLE … SET` values as a session's startup settings
+/// (`statement_timeout`, `lock_timeout`, `rdb.shape_change`,
+/// `statement_memory`), read as a StartupMessage carrying them is read: for
+/// a native connection, which has no StartupMessage to merge them into.
+pub(crate) type StartupSettings = (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>);
+
+pub(crate) fn role_startup_settings(settings: &[(String, String)]) -> StartupSettings {
+    let parameters: HashMap<String, String> = settings.iter().cloned().collect();
+    (
+        startup_statement_timeout(&parameters),
+        startup_lock_timeout(&parameters),
+        startup_shape_change(&parameters),
+        startup_statement_memory(&parameters),
+    )
 }
 
 /// A time setting (`name`, milliseconds) from the StartupMessage: the
@@ -2773,7 +2821,8 @@ async fn run_message_loop<S>(
     stream: &mut S,
     // `statement_timeout` and `lock_timeout` from the StartupMessage.
     // And `rdb.shape_change` (Q2), when the StartupMessage named one.
-    startup_timeouts: (Option<u64>, Option<u64>, Option<ShapeChangeMode>),
+    // And `statement_memory`, in bytes, when it named one.
+    startup_timeouts: (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>),
     // The process id `BackendKeyData` gave the session.
     backend_pid: i32,
 ) -> io::Result<()>
@@ -2790,6 +2839,7 @@ where
     if let Some(mode) = startup_timeouts.2 {
         state.shape_change = mode;
     }
+    state.statement_memory = startup_timeouts.3;
     state.startup_settings = startup_timeouts;
     // A connection that drops mid-transaction must not leave it running: it
     // would hold back reclamation forever and its versions would never resolve.
@@ -3263,6 +3313,10 @@ struct SessionState {
     /// and zero both mean no bound, PostgreSQL's default (§7: a bounded
     /// default would fail long migrations under load).
     lock_timeout_ms: Option<u64>,
+    /// `SET statement_memory` for this session, in bytes: past it a
+    /// statement ends with 53200 (`cancel::StatementCancel::charge`). `None`
+    /// takes the server's `--statement-memory`; zero is no budget.
+    statement_memory: Option<u64>,
     /// `SET partition_trace = on`: a NOTICE per statement naming the
     /// partitions it routed to and why (docs/partitioning.md §2).
     partition_trace: bool,
@@ -3323,6 +3377,10 @@ struct SessionState {
     /// own transaction state) leaves the journal with a statement and no
     /// reason.
     statement_error: Option<String>,
+    /// The SQLSTATE the failed statement was answered with, beside
+    /// `statement_error`: a statement run inside another (a partition's
+    /// part of a parent's) reports it as its own.
+    statement_sqlstate: Option<String>,
     /// A statement this session runs for a view statement of its own (a
     /// materialized view's table DDL, a rename's): the view guards on table
     /// DDL let it through (`rql::views`).
@@ -3419,7 +3477,7 @@ struct SessionState {
     /// What the StartupMessage set (`statement_timeout`, `lock_timeout`,
     /// `rdb.shape_change`): the values `RESET ALL` returns them to, as in
     /// PostgreSQL, where a connection option is the session's default.
-    startup_settings: (Option<u64>, Option<u64>, Option<ShapeChangeMode>),
+    startup_settings: (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>),
     /// The session serves a native-protocol connection's transaction block
     /// (`native_session`), not a PostgreSQL client: a statement's engine
     /// answer is kept whole in `native_result` instead of being encoded as
@@ -3441,7 +3499,7 @@ struct SessionState {
 /// pgjdbc and npgsql heal from 0A000 by preparing again and fail on a
 /// `RowDescription` they did not ask for. `auto` answers each by what it does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ShapeChangeMode {
+pub(crate) enum ShapeChangeMode {
     /// Behaviour-based (slice B8b): a statement's first stale use answers as
     /// `error` (0A000 with `R=RevalidateCachedQuery`); executed again without
     /// a new Parse (a driver that does not re-prepare, sqlx), it answers as
@@ -3624,6 +3682,13 @@ impl TransactionModes {
                 }
                 "deferrable" => i += 1,
                 "not" if words.get(i + 1) == Some(&"deferrable") => i += 2,
+                // `SET TRANSACTION SNAPSHOT 'id'`: a snapshot exported by
+                // another session (Debezium's table copy, from its slot's
+                // creation). None is exported here: the transaction takes
+                // its own, and a row committed between the slot and the copy
+                // reaches the consumer twice, which applying by key absorbs
+                // (docs/logical-replication.md).
+                "snapshot" if words.get(i + 1).is_some_and(|w| w.starts_with('\'') && w.ends_with('\'') && w.len() >= 2) => i += 2,
                 other => return Err(format!("unrecognised transaction mode {:?}", other)),
             }
         }
@@ -3798,6 +3863,7 @@ impl SessionState {
             default_read_only: false,
             statement_timeout_ms: None,
             lock_timeout_ms: None,
+            statement_memory: None,
             partition_trace: false,
             synchronous_commit: None,
             statement_tx: None,
@@ -3807,6 +3873,7 @@ impl SessionState {
             error_in_batch: false,
             message_us: crate::core::statement_clock::wall_us(),
             statement_error: None,
+            statement_sqlstate: None,
             view_internal: false,
             partition_internal: false,
             system_catalog: false,
@@ -3830,7 +3897,7 @@ impl SessionState {
             backend_pid: 0,
             shape_change: ShapeChangeMode::default(),
             stale_plan: false,
-            startup_settings: (None, None, None),
+            startup_settings: (None, None, None, None),
             native_capture: false,
             native_result: None,
         }
@@ -3846,7 +3913,8 @@ impl SessionState {
     /// made earlier in the block no longer puts its old value back at the
     /// block's end, as in PostgreSQL.
     fn reset_all(&mut self) {
-        let (statement_timeout, lock_timeout, shape_change) = self.startup_settings;
+        let (statement_timeout, lock_timeout, shape_change, statement_memory) = self.startup_settings;
+        self.statement_memory = statement_memory;
         self.default_isolation = IsolationLevel::default();
         self.default_read_only = false;
         self.statement_timeout_ms = statement_timeout;
@@ -4729,7 +4797,7 @@ async fn description_now(
                 true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
                 false => None,
             };
-            let with_session = session_rewrite(state, query, acl.as_deref().map(Vec::as_slice)).ok().flatten();
+            let with_session = session_rewrite(state, query, acl.as_deref().map(Vec::as_slice), database).ok().flatten();
             let query = with_session.as_deref().unwrap_or(query);
             // `EXECUTE p(…)` is described as the statement it runs.
             let bound = match sql_prepare::parse(query) {
@@ -6410,6 +6478,8 @@ pub(crate) async fn describe_query(
     // derived table (`execute_single_statement`) is described in that form.
     let typed_literals = crate::core::sql_scan::typed_literals_as_casts(stmt);
     let stmt = typed_literals.as_deref().unwrap_or(stmt);
+    let date_add = crate::core::sql_scan::date_add_as_arithmetic(stmt);
+    let stmt = date_add.as_deref().unwrap_or(stmt);
     let quantified = crate::core::sql_scan::quantified_subqueries(stmt).ok().flatten();
     let stmt = quantified.as_deref().unwrap_or(stmt);
     let unwrapped = crate::core::rql::nested_join::unwrap_leading_group(stmt);
@@ -7608,6 +7678,7 @@ where
     state.statement_failed = true;
     state.error_in_batch = true;
     state.statement_error = Some(message.to_string());
+    state.statement_sqlstate = Some(sqlstate.to_string());
     if let Some(t) = state.transaction.as_mut() {
         t.failed = true;
         if let Some(mark) = t.ddl_mark.take() {
@@ -7633,7 +7704,19 @@ where
     // `SIMILAR TO` matcher refuses is PostgreSQL's `2201B` instead.
     // Likewise a LIKE pattern ending in its escape (`22025`) and an ESCAPE
     // clause that is not one character (`22019`).
-    let sqlstate = if sqlstate != "42601" {
+    let sqlstate = refine_syntax_sqlstate(sqlstate, message);
+    // An undefined column in PostgreSQL's words (`error_position::pg_wording`).
+    let worded = if sqlstate == "42703" { error_position::pg_wording(&state.error_text, message) } else { None };
+    let message = worded.as_deref().unwrap_or(message);
+    let position = state.error_base.and_then(|base| error_position::find(&state.error_text, message).map(|p| p + base));
+    send_error_response_at(stream, sqlstate, message, position).await
+}
+
+/// The code a failure the planning paths report as a syntax error (42601)
+/// has by its words: an input error, a regular expression, a refused shape,
+/// a name that is no column, function or type. Any other code is kept.
+pub(crate) fn refine_syntax_sqlstate<'a>(sqlstate: &'a str, message: &str) -> &'a str {
+    if sqlstate != "42601" {
         sqlstate
     } else if crate::core::rql::expr::is_input_error(message) {
         // A constant that is not a value of the type it meets (`n = 'q'`):
@@ -7702,12 +7785,34 @@ where
         "42703"
     } else {
         sqlstate
-    };
-    // An undefined column in PostgreSQL's words (`error_position::pg_wording`).
-    let worded = if sqlstate == "42703" { error_position::pg_wording(&state.error_text, message) } else { None };
-    let message = worded.as_deref().unwrap_or(message);
-    let position = state.error_base.and_then(|base| error_position::find(&state.error_text, message).map(|p| p + base));
-    send_error_response_at(stream, sqlstate, message, position).await
+    }
+}
+
+/// The code pgwire reports for an engine error with `message`, from its
+/// words alone: [`sqlstate_for`], an enum label (22P02) or a domain check
+/// (23514) as `fail_statement` words them, and [`refine_syntax_sqlstate`].
+/// For the native protocol, whose error has no field for a code.
+pub(crate) fn sqlstate_of_message(message: &str) -> &'static str {
+    if crate::core::rql::user_types::violation(message).is_some() {
+        return "22P02";
+    }
+    if crate::core::rql::domains::violation(message).is_some() {
+        return "23514";
+    }
+    if message.starts_with("Unrecognized query") {
+        // The native path's word for text no statement reader takes:
+        // PostgreSQL's syntax_error.
+        return "42601";
+    }
+    match sqlstate_for(message) {
+        // The planner's own words (an unknown column, a function, a type),
+        // which pgwire gets as 42601 from the planning path and refines.
+        "XX000" => match refine_syntax_sqlstate("42601", message) {
+            "42601" => "XX000",
+            refined => refined,
+        },
+        code => refine_syntax_sqlstate(code, message),
+    }
 }
 
 /// Whether a select item the reader could not resolve (`Column
@@ -8458,6 +8563,7 @@ where
     // statements dropped without a reply.
     state.statement_failed = false;
     state.statement_error = None;
+    state.statement_sqlstate = None;
     // What an error's position counts in (`error_position`).
     state.error_text.clear();
     // A partitioned parent is dropped with its partitions
@@ -8502,6 +8608,9 @@ where
     let cancel = {
         let mut base = crate::core::cancel::StatementCancel::new(deadline)
             .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0));
+        if let Some(bytes) = state.statement_memory {
+            base = base.with_memory_budget(bytes);
+        }
         if holds_reply {
             base = base.holding_reply();
         }
@@ -9828,6 +9937,7 @@ where
                 state.deferred_conflict = false;
                 state.statement_failed = false;
                 state.statement_error = None;
+                state.statement_sqlstate = None;
                 let ran = crate::core::rql::statement_snapshot::write_scope(execute_single_statement(
                     database,
                     state,
@@ -9952,6 +10062,7 @@ where
     // so left the previous statement's flag standing for them.
     state.statement_failed = false;
     state.statement_error = None;
+    state.statement_sqlstate = None;
 
     #[cfg(not(feature = "query_stats"))]
     {
@@ -10226,6 +10337,9 @@ pub(crate) fn rewrite_statement_text<'a>(
     // sees the prefix form (`sql_scan::typed_literals_as_casts`).
     let typed_literals = crate::core::sql_scan::typed_literals_as_casts(&stmt);
     take(&mut stmt, typed_literals);
+    // `date_add(t, i)` as `(t)::timestamptz + (i)` (`sql_scan::date_add_as_arithmetic`).
+    let date_add = crate::core::sql_scan::date_add_as_arithmetic(&stmt);
+    take(&mut stmt, date_add);
     // `x = ANY (SELECT …)` as `x IN (SELECT …)`, `x <> ALL (…)` as `NOT IN`,
     // before the scalar substitution reads the subquery as a value
     // (`sql_scan::quantified_subqueries`).
@@ -10285,6 +10399,22 @@ pub(crate) fn rewrite_statement_text<'a>(
         return Err((
             "0A000",
             format!("a quoted identifier containing a double quote is not supported yet: {}", name),
+        ));
+    }
+
+    // `[name]` is SQL Server's quoting, read here as a name with brackets
+    // in it ("relation 'featurevalues]' does not exist"): refused, saying
+    // what to write.
+    if let Some(name) = crate::core::sql_scan::tsql_bracket_name(&stmt) {
+        let inner = name.trim_start_matches('[').trim_end_matches(']');
+        return Err((
+            "42601",
+            format!(
+                "{name} is SQL Server's quoting, and this connection reads PostgreSQL's: write \"{}\" \
+                 (a table created over the SQL Server protocol keeps a dot in its name as U+2024, \
+                 one dot leader, lowercased), or send the statement over the SQL Server protocol",
+                inner.replace('.', "\u{2024}").to_lowercase()
+            ),
         ));
     }
 
@@ -10723,7 +10853,7 @@ where
         true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
         false => None,
     };
-    let with_session = match session_rewrite(state, stmt, acl.as_deref().map(Vec::as_slice)) {
+    let with_session = match session_rewrite(state, stmt, acl.as_deref().map(Vec::as_slice), database) {
         Ok(text) => text,
         Err((code, message)) => {
             fail_statement(state, stream, code, &message).await?;
@@ -10813,6 +10943,15 @@ where
         && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && crate::core::rql::declared_partitions::may_name_a_parent(database, stmt).await
         && Box::pin(declared_partition_statements::intercept(database, state, stream, stmt)).await?
+    {
+        return Ok(());
+    }
+    // `DROP INDEX` names an index, not its table: one a parent made is
+    // carried to its partitions and leaves the parent's recipe.
+    if !state.partition_internal
+        && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+        && crate::core::rql::declared_partitions::dropped_indexes(stmt).is_some()
+        && Box::pin(declared_partition_statements::drop_parent_index(database, state, stream, stmt)).await?
     {
         return Ok(());
     }
@@ -11038,13 +11177,14 @@ where
                 partition_text = text;
                 partition_text.as_str()
             }
-            Ok(Rewrite::Many { statements, verb }) => {
+            Ok(Rewrite::Many { statements, verb, counted }) => {
                 return Box::pin(declared_partition_statements::run_many(
                     database,
                     state,
                     stream,
                     statements,
                     verb,
+                    counted,
                     result_formats,
                     omit_description,
                 ))
@@ -11088,7 +11228,7 @@ where
         let actor = crate::core::rql::policies::Actor { role: &role, superuser: false };
         let substitute = |pred: &str| -> String {
             let probe = format!("SELECT {pred}");
-            match session_rewrite(state, &probe, None) {
+            match session_rewrite(state, &probe, None, database) {
                 Ok(Some(text)) => text.strip_prefix("SELECT ").map(str::to_string).unwrap_or(text),
                 _ => pred.to_string(),
             }
@@ -12473,7 +12613,7 @@ pub(crate) fn native_retag(answer: Vec<u8>, fields: Option<&[(String, DbType)]>,
             (stored, declared),
             (DbType::DECIMAL, _)
                 | (DbType::STRING | DbType::JSONB, Some(DbType::JSONB))
-                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR))
+                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
                 | (DbType::DATETIME, Some(DbType::TIMESTAMP))
         )
     };
@@ -12554,7 +12694,7 @@ pub(crate) fn native_retag(answer: Vec<u8>, fields: Option<&[(String, DbType)]>,
                 // A `vector` is stored as pgvector's binary form; it goes out
                 // as the text pgvector prints (`[1,2.5,-3]`) under the text
                 // tag, which every client already reads.
-                (DbType::STRING, Some(DbType::VECTOR)) => match crate::core::vector::format_stored(c.data) {
+                (DbType::STRING, Some(DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC)) => match crate::core::vector::format_stored(c.data) {
                     Some(t) => {
                         cell(&mut out, c.schema_id, t.as_bytes(), &DbType::STRING);
                         changed = true;
@@ -12596,7 +12736,7 @@ fn native_retag_by_rows(answer: Vec<u8>, fields: Option<&[(String, DbType)]>, sc
             (stored, declared),
             (DbType::DECIMAL, _)
                 | (DbType::STRING | DbType::JSONB, Some(DbType::JSONB))
-                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR))
+                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
                 | (DbType::DATETIME, Some(DbType::TIMESTAMP))
         )
     };
@@ -12659,7 +12799,7 @@ fn native_retag_by_rows(answer: Vec<u8>, fields: Option<&[(String, DbType)]>, sc
                     cell.column_type = DbType::ARRAY;
                     changed = true;
                 }
-                (DbType::STRING, Some(DbType::VECTOR)) => {
+                (DbType::STRING, Some(DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC)) => {
                     if let Some(t) = crate::core::vector::format_stored(cell.data.into_slice()) {
                         cell.data = block(t.as_bytes());
                         changed = true;
@@ -12778,7 +12918,7 @@ fn declares_text_typed(database: &Database, table: &str) -> bool {
         t.schema()
             .fields
             .iter()
-            .any(|f| matches!(f.db_type, DbType::JSONB | DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR))
+            .any(|f| matches!(f.db_type, DbType::JSONB | DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
     })
 }
 
@@ -13399,8 +13539,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("out of memory: the join would hold more than") {
         return "53200";
     }
-    // A statement the memory guard ended (`core::memory_guard`).
-    if has("out of memory: the server passed its memory limit") {
+    // A statement the memory guard ended (`core::memory_guard`), or one
+    // past its own `statement_memory` (`core::cancel::OVER_BUDGET`).
+    if has("out of memory: the server passed its memory limit") || has("out of memory: this statement held more than") {
         return "53200";
     }
     // A reshape the map cannot do (docs/partitioning.md §6.2, P7: two
@@ -15530,6 +15671,30 @@ fn parse_statement_timeout(value: &str) -> Option<u64> {
     n.checked_mul(multiplier)
 }
 
+/// A memory setting as PostgreSQL writes one (`work_mem`): `256MB`, `1GB`,
+/// `512kB`, or a bare number of kilobytes; quoted or not. Bytes.
+fn parse_memory_setting(value: &str) -> Option<u64> {
+    let v = value.trim().trim_matches('\'').trim();
+    if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+        return v.parse::<u64>().ok()?.checked_mul(1024);
+    }
+    crate::core::write_floor::parse_size(v)
+}
+
+/// Bytes in the largest unit that divides them, as PostgreSQL shows a
+/// memory setting (`256MB`); `0` for none.
+fn format_memory_setting(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0".to_string();
+    }
+    for (shift, unit) in [(40, "TB"), (30, "GB"), (20, "MB"), (10, "kB")] {
+        if bytes % (1u64 << shift) == 0 {
+            return format!("{}{unit}", bytes >> shift);
+        }
+    }
+    format!("{bytes}B")
+}
+
 fn strip_setting(lower: &str, key: &str) -> Option<Option<String>> {
     let s = lower.trim().trim_end_matches(';').trim();
 
@@ -15750,6 +15915,7 @@ fn session_rewrite(
     state: &SessionState,
     sql: &str,
     acl: Option<&[crate::core::rql::privileges::AclRow]>,
+    database: &Database,
 ) -> Result<Option<String>, (&'static str, String)> {
     let setting = |key: &str| show_parameter(state, key);
     session_values::rewrite(
@@ -15761,6 +15927,7 @@ fn session_rewrite(
             acl,
             database: &state.database_name,
             backend_pid: state.backend_pid,
+            xact: state.current_tx().map_or_else(|| database.transactions.next_id(), |tx| database.transactions.top_level(tx)),
             setting: &setting,
         },
     )
@@ -15896,6 +16063,7 @@ fn plain_setting_kept(key: &str) -> bool {
             | "wal_writer_delay"
             | "statement_timeout"
             | "lock_timeout"
+            | "statement_memory"
             | "partition_trace"
             | "idle_in_transaction_session_timeout"
             | "idle_session_timeout"
@@ -16511,6 +16679,35 @@ where
         return Ok(true);
     }
 
+    // `statement_memory` bounds what one statement may hold (53200 past it;
+    // `0` is no bound): a real setting, as `lock_timeout` is.
+    if let Some(rest) = strip_setting(&s_lower, "statement_memory") {
+        match rest {
+            None => {
+                state.statement_memory = None;
+                send_command_complete(stream, "SET").await?;
+            }
+            Some(value) => match parse_memory_setting(&value) {
+                Some(bytes) => {
+                    state.statement_memory = Some(bytes);
+                    send_command_complete(stream, "SET").await?;
+                }
+                None => {
+                    send_error_response(
+                        stream,
+                        "22023",
+                        &format!(
+                            "invalid value for parameter \"statement_memory\": \"{}\" (write it as 256MB, 1GB, or kilobytes; 0 is no budget)",
+                            value
+                        ),
+                    )
+                    .await?;
+                }
+            },
+        }
+        return Ok(true);
+    }
+
     // `lock_timeout` bounds every table-lock wait (55P03 past it; `0` is no
     // bound), so it is a real setting, answered before the generic branch
     // that would acknowledge it and drop it.
@@ -16976,6 +17173,13 @@ fn parse_index_check(stmt: &str) -> Option<Result<String, String>> {
     parse_regclass_call(stmt, "rdb_index_check")
 }
 
+/// Whether `stmt` is `SELECT rdb_index_check(…)`, `rdb_verify_table(…)` or
+/// `rdb_verify_database()`, which only this path answers: a native
+/// connection runs them here (`NativeSession::needs_session_path`).
+pub(crate) fn names_admin_function(stmt: &str) -> bool {
+    parse_index_check(stmt).is_some() || parse_verify(stmt).is_some()
+}
+
 /// `SELECT rdb_verify_table('t')` (`Some(Ok(Some(t)))`) or `SELECT
 /// rdb_verify_database()` (`Some(Ok(None))`); `None` for anything else.
 fn parse_verify(stmt: &str) -> Option<Result<Option<String>, String>> {
@@ -17290,9 +17494,9 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
         // server's otherwise.
         "synchronous_commit" => on_off(state.synchronous_commit()).to_string(),
         "wal_writer_delay" => format!("{}ms", crate::wal_writer_delay_ms()),
-        // PostgreSQL's default, and what physical replication needs; there
-        // is no logical decoding here. Keycloak reads it at every start.
-        "wal_level" => "replica".to_string(),
+        // Keycloak reads it at every start; a logical replication consumer
+        // (Debezium) refuses to stream below `logical`.
+        "wal_level" => if cfg!(feature = "logical_replication") { "logical" } else { "replica" }.to_string(),
         // Reported as this session set it. It used to answer a hardcoded "0"
         // whatever had been set, which reads as "no timeout configured" — so a
         // client that set one, and an operator checking whether statements were
@@ -17310,6 +17514,11 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
             Some(ms) if ms > 0 => format_time_setting(Duration::from_millis(ms)),
             _ => "0".to_string(),
         },
+        // The budget this session's statements run under: its own, else the
+        // server's `--statement-memory`.
+        "statement_memory" => format_memory_setting(
+            state.statement_memory.unwrap_or_else(crate::core::cancel::default_memory_budget),
+        ),
         // Enforced per session (see `idle_limit`), and reported as this
         // session has them.
         "idle_in_transaction_session_timeout" => {
@@ -18204,6 +18413,8 @@ fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Op
         | DbType::BOX
         | DbType::PATH
         | DbType::VECTOR
+        | DbType::HALFVEC
+        | DbType::SPARSEVEC
         | DbType::POLYGON
         | DbType::CIRCLE
         | DbType::INT4RANGE
@@ -18794,7 +19005,7 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
             Some(s) => s,
             None => return None,
         },
-        DbType::VECTOR => match crate::core::vector::format_stored(bytes) {
+        DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC => match crate::core::vector::format_stored(bytes) {
             Some(s) => s,
             None => return None,
         },
@@ -19346,7 +19557,18 @@ where
     let origins = DESCRIBED
         .try_with(|(database, sql)| {
             let flat = crate::core::sql_scan::flatten_whitespace(sql);
-            crate::core::rql::catalog_model::column_origins(database, &flat)
+            if flat.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+                return crate::core::rql::catalog_model::column_origins(database, &flat);
+            }
+            // A write's `RETURNING`: each echoed column's type and modifier.
+            let purpose = recognize_query_purpose(&flat)?;
+            let table = match &purpose {
+                QueryPurpose::UpdateRow(sql) => sql.split_whitespace().nth(1)?.trim_matches('"').to_string(),
+                QueryPurpose::DeleteRow(sql) => sql.split_whitespace().nth(2)?.trim_matches('"').to_string(),
+                QueryPurpose::InsertRow(ir) => ir.table_name.clone(),
+                _ => return None,
+            };
+            crate::core::rql::catalog_model::returning_origins(database, &table, &flat)
         })
         .ok()
         .flatten()

@@ -23,9 +23,10 @@ Target: `rasterizeddb_core::core::backup`, edition 2024.
 | Compaction interlock | **Done.** §10.1 |
 | `backup::standby` — a physical log standby of one database, from another server's prefix | **Done.** §14 |
 | Changes the log did not describe: logged, or fenced by generation | **Done.** §15 |
+| Incremental snapshots: unchanged files, and unchanged pieces of large files, reused | **Done.** §10.15 |
 
-Not done: cross-region replication of the prefix, encryption at rest beyond
-whatever the bucket applies, and incremental (delta) snapshots. §12.
+Not done: cross-region replication of the prefix, and encryption at rest
+beyond whatever the bucket applies. §13.
 
 ## 1. The shape of a backup
 
@@ -192,11 +193,26 @@ filesystem to be atomic and cheap.
 wholly applied or wholly absent — a record whose transaction commits past the
 ceiling is left out even though the record itself was written before it.
 
-Cutting on a wall-clock instant is coarser by construction. Log records carry
-no timestamp, because stamping each one would put a clock read on the write
-path, so time is only known at the granularity a bundle was uploaded at, and
-`AT TIME` resolves to the end of the last flush at or before it. If you need
-exactness, use `AT LSN`.
+`AT TIME` is exact to the millisecond. A commit whose millisecond differs
+from the last stamped one is preceded in the log by a 36-byte time record
+(framed in the same write as its commit marker, so one clock read per commit
+and no extra system call), and every commit's time is that of the last stamp
+at or before it. A restore to an instant takes the bundles archived before
+it and, past those, every bundle up to the first holding a commit stamped
+after it (each archived bundle records its latest stamp), then replays them
+leaving out every commit stamped after the instant, never below the
+snapshot's window end, which the copy needs to be consistent at all.
+
+Before the stamps, `AT TIME` resolved to the end of the last bundle archived
+at or before the instant, which left out commits made before it but archived
+after it. That is still what a log without stamps gets: one written by an
+older build, or with `--wal-commit-time off`. A bundle without stamps ends
+the walk, since its commits cannot be placed in time. A snapshot that keeps
+tables on storage locations stops every log at one archived restore point
+(`LogCut`), so it keeps that point's granularity. And a generation fence
+(a `CREATE DATABASE` over a dropped name, a branch swapped in) committed
+after the instant but in the same bundle as a commit before it refuses the
+restore; restore to a time before that bundle, or to its LSN.
 
 ## 7. Command line
 
@@ -774,6 +790,46 @@ restore came back without it. Now each snapshot copies it
   version-3 reader would unpack the files but leave the placement naming the
   store, so an in-place restore would answer from the live store.
 
+### 10.15 Incremental snapshots
+
+Off by default: every snapshot is one self-contained archive. With
+`--s3-incremental-min-mb N`, every file of at least N MiB leaves the archive
+and is stored as an object of its own, and a later snapshot whose copy of the
+file hashes the same (SHA-256 and length) names the earlier object instead of
+uploading it again (`Manifest::reusable_objects`).
+
+A file larger than `--s3-incremental-chunk-mb` (default 32; 0 turns it off) is
+stored as pieces of that size, each its own object, reused one by one
+(`FileObject::pieces`). A table grows at its end and is rewritten in place a
+row at a time, so between two snapshots a large table with a modest write rate
+changes few of its pieces: a 20 GiB table that took 100 MiB of inserts uploads
+about four pieces, not 20 GiB.
+
+* **Cost.** Every byte of every such file is still read and hashed at every
+  snapshot: the saving is in the upload and the bucket, not in the read. A
+  piece that is not reused is read twice — once to hash it for the lookup and
+  once to compress it — and the hash recorded is the second, so the catalogue
+  describes each object exactly even if the file changed in between. Both
+  reads come after the checkpoint that opens the replay window, so either is a
+  valid fuzzy copy (§2); pieces read at different moments are no different
+  from one slow sequential read.
+* **Restore.** Each piece is checked against its recorded length and hash as
+  it is written, and the pieces together against the file's length. A
+  mismatch fails the restore rather than producing a database with the wrong
+  bytes.
+* **Retention.** An object, or a piece, is deleted only when no surviving
+  snapshot names it. A snapshot that reused an object retention removed while
+  it ran is abandoned, and the next one uploads it again (§10.7).
+* **What it trades.** A restore depends on objects earlier snapshots wrote,
+  and files outside the archive lose zstd's long-distance matching against
+  each other. Rollovers always take a full snapshot, so a generation never
+  depends on the one before it. A customer-keyed database's files stay in the
+  sealed archive: an object of their own would name them and record a hash of
+  their plaintext.
+* **Format.** A catalogue with any object is version 2; with any pieced file,
+  version 7. An older build refuses it rather than restoring without the
+  pieces.
+
 ## 11. Tests
 
 | Suite | Covers |
@@ -856,9 +912,9 @@ relying on it.
 
 ## 13. Not done
 
-- **Incremental snapshots.** Every snapshot is full. For a large database with
-  a low write rate the archived log already provides most of the benefit, but a
-  delta snapshot would cut the daily upload substantially.
+- **Content-defined pieces.** Pieces are cut at fixed offsets (§10.15). A
+  table that grows at its end or is rewritten in place keeps its other pieces;
+  one whose bytes shift (a compaction rewriting it) uploads all of them again.
 - **Encryption at rest beyond the bucket's own.** No SSE-C or client-side key.
 - **Restoring a single table.** The unit is the database directory.
 - **Parallel segment download on restore.** Bundles are fetched in order; a

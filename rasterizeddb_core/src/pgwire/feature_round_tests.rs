@@ -223,8 +223,12 @@ async fn range_partitions_route_prune_and_follow_ddl() {
     // Writes through the parent.
     ok(&db, &mut s, "UPDATE ev SET body = 'z' WHERE id = 1").await;
     assert_eq!(one(&db, &mut s, "SELECT body FROM ev_jan").await, "z");
-    let e = q(&db, &mut s, "UPDATE ev SET at = '2026-02-02' WHERE id = 1").await.expect_err("a key update");
-    assert_eq!(sqlstate_of(&e), "0A000", "{e}");
+    // A key update moves the row, and back.
+    ok(&db, &mut s, "UPDATE ev SET at = '2026-02-02' WHERE id = 1").await;
+    assert_eq!(one(&db, &mut s, "SELECT COUNT(*) FROM ev_jan").await, "0");
+    assert_eq!(one(&db, &mut s, "SELECT body FROM ev_feb WHERE id = 1").await, "z");
+    ok(&db, &mut s, "UPDATE ev SET at = '2026-01-15' WHERE id = 1").await;
+    assert_eq!(one(&db, &mut s, "SELECT COUNT(*) FROM ev_jan").await, "1");
     ok(&db, &mut s, "DELETE FROM ev WHERE at < '2026-02-01'").await;
     assert_eq!(one(&db, &mut s, "SELECT COUNT(*) FROM ev_jan").await, "0");
     assert_eq!(one(&db, &mut s, "SELECT COUNT(*) FROM ev").await, "3");
@@ -250,6 +254,75 @@ async fn range_partitions_route_prune_and_follow_ddl() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_update_moves_rows_between_partitions() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE o (id INT, region TEXT, qty INT, PRIMARY KEY (id, region)) PARTITION BY LIST (region)").await;
+    ok(&db, &mut s, "CREATE TABLE o_eu PARTITION OF o FOR VALUES IN ('de', 'fr')").await;
+    ok(&db, &mut s, "CREATE TABLE o_us PARTITION OF o FOR VALUES IN ('us')").await;
+    ok(&db, &mut s, "INSERT INTO o VALUES (1, 'de', 10), (2, 'fr', 20), (3, 'us', 30)").await;
+    let where_is = async |s: &mut _| {
+        column(&ok(&db, s, "SELECT 'eu:' || id FROM o_eu UNION ALL SELECT 'us:' || id FROM o_us ORDER BY 1").await)
+    };
+    // Two rows leave, one stays; the count is the rows updated, and
+    // RETURNING shows the new values.
+    let back = ok(&db, &mut s, "UPDATE o SET region = CASE WHEN id = 1 THEN 'us' ELSE 'fr' END, qty = qty + 1 RETURNING id, region").await;
+    assert_eq!(back.len(), 3, "{back:?}");
+    assert_eq!(where_is(&mut s).await, ["eu:2", "eu:3", "us:1"]);
+    assert_eq!(column(&ok(&db, &mut s, "SELECT qty FROM o WHERE id = 1").await), ["11"]);
+    // A row no partition takes: 23514, and nothing moved or changed.
+    let e = q(&db, &mut s, "UPDATE o SET region = 'jp' WHERE id = 3").await.expect_err("no partition for jp");
+    assert_eq!(sqlstate_of(&e), "23514", "{e}");
+    assert_eq!(where_is(&mut s).await, ["eu:2", "eu:3", "us:1"]);
+    assert_eq!(column(&ok(&db, &mut s, "SELECT region FROM o WHERE id = 3").await), ["fr"]);
+    // With a default it lands there; a NULL key too.
+    ok(&db, &mut s, "CREATE TABLE o_rest PARTITION OF o DEFAULT").await;
+    ok(&db, &mut s, "UPDATE o SET region = 'jp' WHERE id = 3").await;
+    assert_eq!(column(&ok(&db, &mut s, "SELECT id FROM o_rest").await), ["3"]);
+    // A move into a row the target already holds is its unique violation.
+    ok(&db, &mut s, "INSERT INTO o VALUES (1, 'de', 5)").await;
+    let e = q(&db, &mut s, "UPDATE o SET region = 'us' WHERE id = 1 AND region = 'de'").await.expect_err("duplicate key");
+    assert_eq!(sqlstate_of(&e), "23505", "{e}");
+    assert_eq!(column(&ok(&db, &mut s, "SELECT region FROM o WHERE id = 1 ORDER BY region").await), ["de", "us"]);
+    // Inside a block that rolls back, the move goes with it.
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "UPDATE o SET region = 'de' WHERE id = 2").await;
+    assert_eq!(column(&ok(&db, &mut s, "SELECT region FROM o WHERE id = 2").await), ["de"]);
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(column(&ok(&db, &mut s, "SELECT region FROM o_eu WHERE id = 2").await), ["fr"]);
+    assert_eq!(one(&db, &mut s, "SELECT COUNT(*) FROM o").await, "4");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drop_index_on_a_parent_reaches_its_partitions() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE m (id INT, at DATE NOT NULL, body TEXT) PARTITION BY RANGE (at)").await;
+    ok(&db, &mut s, "CREATE TABLE m_jan PARTITION OF m FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')").await;
+    ok(&db, &mut s, "CREATE INDEX m_body_idx ON m (body)").await;
+    ok(&db, &mut s, "CREATE INDEX m_id_idx ON m (id)").await;
+    ok(&db, &mut s, "CREATE TABLE m_feb PARTITION OF m FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')").await;
+    let indexes = async |s: &mut _| {
+        column(&ok(&db, s, "SELECT indexname FROM pg_indexes WHERE tablename LIKE 'm%' ORDER BY indexname").await)
+    };
+    let before = indexes(&mut s).await;
+    assert!(before.contains(&"m_jan_body_idx".to_string()) && before.contains(&"m_feb_body_idx".to_string()), "{before:?}");
+    ok(&db, &mut s, "DROP INDEX m_body_idx").await;
+    let after = indexes(&mut s).await;
+    assert!(after.iter().all(|i| !i.contains("body")), "{after:?}");
+    assert!(after.contains(&"m_jan_id_idx".to_string()), "the other index stays: {after:?}");
+    // A partition made now does not get it back; it gets the other.
+    ok(&db, &mut s, "CREATE TABLE m_mar PARTITION OF m FOR VALUES FROM ('2026-03-01') TO ('2026-04-01')").await;
+    let now = indexes(&mut s).await;
+    assert!(now.iter().all(|i| !i.contains("body")) && now.contains(&"m_mar_id_idx".to_string()), "{now:?}");
+    // An index of a plain table is the engine's as before.
+    ok(&db, &mut s, "CREATE TABLE plain (x INT)").await;
+    ok(&db, &mut s, "CREATE INDEX plain_x ON plain (x)").await;
+    ok(&db, &mut s, "DROP INDEX plain_x").await;
+    ok(&db, &mut s, "DROP INDEX IF EXISTS m_body_idx").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_partitions_route_by_value() {
     let db = db().await;
     let mut s = session(&db);
@@ -575,6 +648,34 @@ async fn publications_are_stored_and_listed() {
     assert!(ok(&db, &mut s, "SELECT pubname FROM pg_publication").await.is_empty());
 }
 
+/// The forms that read the publication relations through a join, a UNION or
+/// a subquery (psql's `\d`, pgjdbc) answer from them once a publication
+/// exists. They were taken for relations that are always empty and answered
+/// with no rows: `\d pa` listed no publication for a published table.
+#[cfg(feature = "logical_replication")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joined_publication_relations_list_what_exists() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE pj (id INT PRIMARY KEY)").await;
+    // None yet: the shortcut still answers, with no rows and no error.
+    let joined = "SELECT p.pubname FROM pg_catalog.pg_publication p JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid ORDER BY 1";
+    assert!(ok(&db, &mut s, joined).await.is_empty());
+    let unioned = "SELECT pubname FROM pg_catalog.pg_publication p WHERE p.puballtables UNION SELECT p.pubname FROM pg_catalog.pg_publication p JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid ORDER BY 1";
+    assert!(ok(&db, &mut s, unioned).await.is_empty());
+    ok(&db, &mut s, "CREATE PUBLICATION pub_j FOR TABLE pj").await;
+    ok(&db, &mut s, "CREATE PUBLICATION pub_every FOR ALL TABLES").await;
+    assert_eq!(column(&ok(&db, &mut s, joined).await), ["pub_j"]);
+    assert_eq!(column(&ok(&db, &mut s, unioned).await), ["pub_every", "pub_j"]);
+    // psql 17's `\d pj` publication footer, as it sends it.
+    let oid = one(&db, &mut s, "SELECT oid FROM pg_class WHERE relname = 'pj'").await;
+    let footer = format!(
+        "SELECT pubname\n     , NULL\n     , NULL\nFROM pg_catalog.pg_publication p\n     JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid\n     JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid\nWHERE pc.oid ='{oid}' and pg_catalog.pg_relation_is_publishable('{oid}')\nUNION\nSELECT pubname\n     , pg_get_expr(pr.prqual, c.oid)\n     , (CASE WHEN pr.prattrs IS NOT NULL THEN\n         (SELECT string_agg(attname, ', ')\n           FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s,\n                pg_catalog.pg_attribute\n          WHERE attrelid = pr.prrelid AND attnum = prattrs[s])\n        ELSE NULL END) FROM pg_catalog.pg_publication p\n     JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid\n     JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid\nWHERE pr.prrelid = '{oid}'\nUNION\nSELECT pubname\n     , NULL\n     , NULL\nFROM pg_catalog.pg_publication p\nWHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('{oid}')\nORDER BY 1;"
+    );
+    let rows = ok(&db, &mut s, &footer).await;
+    assert_eq!(column(&rows), ["pub_every", "pub_j"], "{rows:?}");
+}
+
 /// The walsender: `START_REPLICATION` streams a published table's changes
 /// as pgoutput, leaves an unpublished table out, takes the consumer's
 /// confirmation and ends at its `CopyDone`.
@@ -655,4 +756,74 @@ async fn pgoutput_streams_a_publication() {
     assert!(slot.pending(0, 10).unwrap().is_empty());
     assert!(!slot.streaming.load(Ordering::Relaxed));
     ok(&db, &mut s, "DROP_REPLICATION_SLOT frt_out_slot").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_range_key_of_several_columns_routes_and_prunes_as_a_row() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE sales (y INT NOT NULL, m INT NOT NULL, amount INT, PRIMARY KEY (y, m, amount)) PARTITION BY RANGE (y, m)").await;
+    ok(&db, &mut s, "CREATE TABLE s2025 PARTITION OF sales FOR VALUES FROM (2025, MINVALUE) TO (2026, MINVALUE)").await;
+    ok(&db, &mut s, "CREATE TABLE s26a PARTITION OF sales FOR VALUES FROM (2026, 1) TO (2026, 7)").await;
+    ok(&db, &mut s, "CREATE TABLE s26b PARTITION OF sales FOR VALUES FROM (2026, 7) TO (2027, MINVALUE)").await;
+    // Rows go by the pair, compared as a row: (2026, 6) before (2026, 7).
+    ok(&db, &mut s, "INSERT INTO sales VALUES (2025, 12, 1), (2026, 6, 2), (2026, 7, 3), (2026, 12, 4)").await;
+    // A key column left to its default (here none, so NULL) is no range's.
+    ok(&db, &mut s, "CREATE TABLE s_rest PARTITION OF sales DEFAULT").await;
+    ok(&db, &mut s, "INSERT INTO sales (y, m, amount) VALUES (2024, 3, 5)").await;
+    let where_is = async |s: &mut _| {
+        column(
+            &ok(
+                &db,
+                s,
+                "SELECT 'a:' || amount FROM s2025 UNION ALL SELECT 'b:' || amount FROM s26a UNION ALL \
+                 SELECT 'c:' || amount FROM s26b UNION ALL SELECT 'd:' || amount FROM s_rest ORDER BY 1",
+            )
+            .await,
+        )
+    };
+    assert_eq!(where_is(&mut s).await, ["a:1", "b:2", "c:3", "c:4", "d:5"]);
+    // Computed key values route as their stored values.
+    ok(&db, &mut s, "INSERT INTO sales VALUES (2025 + 1, 3 * 2, 6)").await;
+    assert_eq!(column(&ok(&db, &mut s, "SELECT amount FROM s26a ORDER BY 1").await), ["2", "6"]);
+    // Reads through the parent: whole, by the pair, by the first column.
+    assert_eq!(one(&db, &mut s, "SELECT COUNT(*) FROM sales").await, "6");
+    assert_eq!(column(&ok(&db, &mut s, "SELECT amount FROM sales WHERE y = 2026 AND m = 7").await), ["3"]);
+    assert_eq!(column(&ok(&db, &mut s, "SELECT amount FROM sales WHERE y = 2026 ORDER BY 1").await), ["2", "3", "4", "6"]);
+    assert_eq!(column(&ok(&db, &mut s, "SELECT amount FROM sales WHERE m = 12 ORDER BY 1").await), ["1", "4"]);
+    // An update of either key column moves the row.
+    ok(&db, &mut s, "UPDATE sales SET m = 8 WHERE amount = 2").await;
+    assert_eq!(where_is(&mut s).await, ["a:1", "b:6", "c:2", "c:3", "c:4", "d:5"]);
+    // Overlap is judged as rows: (2026, 6)..(2026, 8) meets s26a and s26b.
+    let e = q(&db, &mut s, "CREATE TABLE bad PARTITION OF sales FOR VALUES FROM (2026, 6) TO (2026, 8)").await.expect_err("overlap");
+    assert_eq!(sqlstate_of(&e), "42P17", "{e}");
+    // One value a column, and nothing after MINVALUE but MINVALUE.
+    let e = q(&db, &mut s, "CREATE TABLE bad PARTITION OF sales FOR VALUES FROM (2030) TO (2031)").await.expect_err("arity");
+    assert_eq!(sqlstate_of(&e), "42P16", "{e}");
+    let e = q(&db, &mut s, "CREATE TABLE bad PARTITION OF sales FOR VALUES FROM (MINVALUE, 1) TO (2020, 1)").await.expect_err("minvalue");
+    assert_eq!(sqlstate_of(&e), "42P16", "{e}");
+    let e = q(&db, &mut s, "CREATE TABLE bad PARTITION OF sales FOR VALUES FROM (2030, 5) TO (2030, 5)").await.expect_err("empty");
+    assert_eq!(sqlstate_of(&e), "42P17", "{e}");
+    // A unique key must hold every key column.
+    let e = q(&db, &mut s, "CREATE UNIQUE INDEX sales_y ON sales (y, amount)").await.expect_err("unique without m");
+    assert_eq!(sqlstate_of(&e), "0A000", "{e}");
+    let e = q(&db, &mut s, "ALTER TABLE sales DROP COLUMN m").await.expect_err("key column");
+    assert_eq!(sqlstate_of(&e), "0A000", "{e}");
+    // Attach checks every row against the pair.
+    ok(&db, &mut s, "CREATE TABLE s27 (y INT NOT NULL, m INT NOT NULL, amount INT, PRIMARY KEY (y, m, amount))").await;
+    ok(&db, &mut s, "INSERT INTO s27 VALUES (2027, 2, 7)").await;
+    ok(&db, &mut s, "DROP TABLE s_rest").await;
+    let e = q(&db, &mut s, "ALTER TABLE sales ATTACH PARTITION s27 FOR VALUES FROM (2027, 3) TO (2028, MINVALUE)")
+        .await
+        .expect_err("a row below the bound");
+    assert_eq!(sqlstate_of(&e), "23514", "{e}");
+    ok(&db, &mut s, "ALTER TABLE sales ATTACH PARTITION s27 FOR VALUES FROM (2027, MINVALUE) TO (2028, MINVALUE)").await;
+    assert_eq!(column(&ok(&db, &mut s, "SELECT amount FROM sales WHERE y = 2027").await), ["7"]);
+    // No partition: both values in the refusal.
+    let e = q(&db, &mut s, "INSERT INTO sales VALUES (2030, 1, 8)").await.expect_err("no partition");
+    assert_eq!(sqlstate_of(&e), "23514", "{e}");
+    assert!(e.to_string().contains("(\"y\", \"m\") is ('2030', '1')"), "{e}");
+    // LIST takes one column, as in PostgreSQL.
+    let e = q(&db, &mut s, "CREATE TABLE l (a INT, b INT) PARTITION BY LIST (a, b)").await.expect_err("list of two");
+    assert_eq!(sqlstate_of(&e), "42P16", "{e}");
 }

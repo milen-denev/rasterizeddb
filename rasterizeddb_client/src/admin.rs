@@ -1878,9 +1878,11 @@ impl<'c> Admin<'c> {
     /// that queues every committed change of this database from now on,
     /// for [`Admin::slot_changes`]. The position it starts at.
     ///
-    /// **A slot lives in memory**: it and its backlog are gone after the
-    /// server restarts, and one that falls more than
-    /// `--replication-slot-memory-mb` behind is invalidated (`55000`).
+    /// The slot is durable (server 1.2.2 and later): it survives a restart
+    /// and a crash at its confirmed position, and a consumer that falls more
+    /// than `--replication-slot-memory-mb` behind reads from its spool on
+    /// disk. On a 1.2.1 server a slot lives in memory: it is gone after a
+    /// restart, and one that falls that far behind is invalidated (`55000`).
     /// Updates in place are off in a database that has a slot. Drop a slot
     /// nobody reads.
     pub async fn create_logical_slot(&self, name: &str) -> Result<String> {

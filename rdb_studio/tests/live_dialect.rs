@@ -738,7 +738,7 @@ async fn a_partitioned_table_is_created_and_listed() {
     id.name = "id".into();
     let mut body = NewColumn::new(Flavor::Rasterized);
     body.rename("body".into(), Flavor::Rasterized);
-    let partitioning = Partitioning { enabled: true, key: vec![0], count: "16".into() };
+    let partitioning = Partitioning { enabled: true, key: vec![0], count: "16".into(), ..Partitioning::default() };
     let sql = create_table_with(table, &[tenant, id, body], &partitioning).unwrap();
     session.execute(&sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     session

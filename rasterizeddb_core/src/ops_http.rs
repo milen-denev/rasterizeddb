@@ -275,6 +275,27 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
         family(&mut out, "rdb_write_floor_refusals_total", "counter", "writes refused by the write floor");
         let _ = writeln!(out, "rdb_write_floor_refusals_total {refused}");
     }
+    {
+        // How tables' indexes came to be at open (docs/persistent-indexes.md):
+        // a restart after a clean point loads, one after a crash extends the
+        // last snapshot, anything else builds from rows.
+        use crate::core::index_store::{audit, file_gate, load, seal};
+        let counters: [(&str, &str, u64); 9] = [
+            ("rdb_index_snapshot_loaded_total", "opens that loaded their indexes from the snapshot", load::loaded_total()),
+            ("rdb_index_snapshot_delta_total", "of those, loads after a crash, extended from the rows since", load::delta_total()),
+            ("rdb_index_snapshot_built_total", "opens that built their indexes from rows", load::built_total()),
+            ("rdb_index_snapshot_load_failed_total", "loads that fell back to a build", load::failed_total()),
+            ("rdb_index_snapshot_forfeited_total", "snapshots unlinked before an overwrite in place", file_gate::forfeited_total()),
+            ("rdb_index_snapshot_published_total", "snapshots written at a clean point", seal::published_total()),
+            ("rdb_index_snapshot_seal_failed_total", "seals that failed", seal::failed_total()),
+            ("rdb_index_snapshot_audit_passed_total", "load audits that found the indexes complete", audit::passed_total()),
+            ("rdb_index_snapshot_mismatch_total", "audits that found a missing entry and rebuilt", audit::mismatch_total()),
+        ];
+        for (name, help, v) in counters {
+            family(&mut out, name, "counter", help);
+            let _ = writeln!(out, "{name} {v}");
+        }
+    }
     #[cfg(feature = "sharding_raft")]
     if crate::core::shard::certified::enabled() {
         use crate::core::shard::certified::{DOOMS, FAILED, PASSED};

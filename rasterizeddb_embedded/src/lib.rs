@@ -381,8 +381,9 @@ impl Builder {
     }
 
     /// What an open does with the B-tree, hash and path indexes
-    /// (`--index-storage`): rebuild them from rows (the default), or load
-    /// the snapshot a clean shutdown wrote. Hot:
+    /// (`--index-storage`): load the snapshot a clean shutdown or checkpoint
+    /// wrote, extended after a crash (the default), or rebuild them from
+    /// rows. Hot:
     /// `index_snapshot.index_storage`.
     pub fn index_storage(self, storage: IndexStorage) -> Self {
         self.config("index_snapshot.index_storage", storage.name())
@@ -581,10 +582,22 @@ impl Builder {
         self
     }
 
+    /// Whether a vector index keeps its vectors in memory at one byte an
+    /// element instead of four (`--vector-index-quantize`, default off): a
+    /// quarter of the memory, the rows a search proposes still ordered by
+    /// their exact distances. Read when an index is built or opened; set
+    /// at every start.
+    pub fn vector_index_quantize(mut self, on: bool) -> Self {
+        self.settings.vector_index_quantize = on;
+        self
+    }
+
     /// How many bytes of committed changes one logical replication slot may
-    /// hold for a consumer that is behind before it is invalidated
-    /// (`--replication-slot-memory-mb`, default 256 MiB; at least 1 MiB). A
-    /// slot's backlog lives in memory. Set at every start.
+    /// hold in memory for a consumer that is behind
+    /// (`--replication-slot-memory-mb`, default 256 MiB; at least 1 MiB).
+    /// Past it a durable slot reads from its spool on disk until the
+    /// consumer catches up; a temporary slot is invalidated. Set at every
+    /// start.
     pub fn logical_slot_memory(mut self, bytes: usize) -> Self {
         self.settings.logical_slot_memory = bytes;
         self
@@ -602,7 +615,8 @@ impl Builder {
         self
     }
 
-    /// Ends the longest-running statement (SQLSTATE 53200) when the
+    /// Ends the statement holding the most memory (SQLSTATE 53200; the
+    /// oldest when none has charged any) when the
     /// **process's** resident memory passes this, then every running one if
     /// it stays above, before the kernel's out-of-memory killer ends the
     /// process (`--memory-limit`, default off; Linux and Windows). `"8GiB"`,
@@ -612,6 +626,39 @@ impl Builder {
     /// for the same limit, or none.
     pub fn memory_limit(mut self, limit: impl Into<String>) -> Self {
         self.settings.memory_limit = Some(limit.into());
+        self
+    }
+
+    /// Ends a statement (SQLSTATE 53200) once what it holds (its scans'
+    /// rows, its groups) passes `bytes`, instead of letting it grow
+    /// (`--statement-memory`, default off; `0` is off). A process-wide
+    /// default: the last start to set it decides.
+    pub fn statement_memory(mut self, bytes: u64) -> Self {
+        self.settings.statement_memory = Some(bytes);
+        self
+    }
+
+    /// Whether the memory guard drops the query cache, and hands freed
+    /// pages back, before it ends a statement
+    /// (`--memory-guard-drop-caches`, default on). Process-wide.
+    pub fn memory_guard_drop_caches(mut self, on: bool) -> Self {
+        self.settings.memory_guard_drop_caches = Some(on);
+        self
+    }
+
+    /// The query cache's byte budget (`--query-cache-bytes`); `0` is
+    /// automatic: 256 MiB, or a sixteenth of the memory this process may
+    /// use when that is less. Process-wide.
+    pub fn query_cache_bytes(mut self, bytes: u64) -> Self {
+        self.settings.query_cache_bytes = Some(bytes);
+        self
+    }
+
+    /// Whether commits are stamped with their time in the write-ahead log
+    /// (`--wal-commit-time`, default on), which makes a restore `AT TIME`
+    /// exact. Process-wide.
+    pub fn wal_commit_time(mut self, on: bool) -> Self {
+        self.settings.wal_commit_time = Some(on);
         self
     }
 

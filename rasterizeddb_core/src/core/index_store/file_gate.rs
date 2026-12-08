@@ -218,6 +218,16 @@ fn delete_flt(files: &GateFiles) -> io::Result<bool> {
 static FLT_DELETED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static FLT_EVIDENCE_TOTAL: AtomicU64 = AtomicU64::new(0);
 
+/// Snapshots unlinked ahead of an overwrite in place (`forfeit_snapshot`).
+static FORFEITED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// `.ixs` files unlinked ahead of an overwrite in place: each is one table
+/// that rebuilds, rather than loads, if the process crashes before its next
+/// clean point.
+pub fn forfeited_total() -> u64 {
+    FORFEITED_TOTAL.load(Ordering::Relaxed)
+}
+
 /// `_flt.db` files deleted at open or by an `Unknown` slow path.
 pub fn flt_deleted_total() -> u64 {
     FLT_DELETED_TOTAL.load(Ordering::Relaxed)
@@ -255,6 +265,10 @@ pub struct FileGate {
     /// `load_wait`. Shared with the gates a RENAME or MOVE carries the word
     /// to, as the word is.
     loads: Arc<super::load::LoadBarrier>,
+    /// Whether `.ixs` was durably unlinked since the last `CLEAN` this
+    /// process published ([`Self::forfeit_snapshot`]): later overwrites in
+    /// place need nothing more until the next publish clears it.
+    forfeited: AtomicBool,
     /// Test-only: `GatedIo` judges this word's writes as a release build
     /// does (the slow path inline, `CANCEL` on a ticketless seal) instead of
     /// panicking, so tests can exercise production's verdicts (B12).
@@ -411,6 +425,7 @@ impl FileGate {
             maintenance: tokio::sync::Mutex::const_new(()),
             vouched: AtomicBool::new(false),
             loads: Arc::default(),
+            forfeited: AtomicBool::new(false),
             #[cfg(test)]
             release_verdicts: AtomicBool::new(false),
             #[cfg(test)]
@@ -453,6 +468,7 @@ impl FileGate {
             maintenance: tokio::sync::Mutex::const_new(()),
             vouched: AtomicBool::new(false),
             loads: Arc::default(),
+            forfeited: AtomicBool::new(false),
             #[cfg(test)]
             release_verdicts: AtomicBool::new(false),
             #[cfg(test)]
@@ -512,6 +528,34 @@ impl FileGate {
     /// Who the census attributes this gate's holds to.
     pub fn census_id(&self) -> usize {
         self.word.census_id()
+    }
+
+    /// Makes the unlink of `.ixs` durable, once per `CLEAN` this process
+    /// published: what a write that overwrites bytes of a slot in place
+    /// (`write_columns_in_place`, an outside-a-transaction row overwrite)
+    /// does first, under its ticket, so that a crash after it can never load
+    /// the snapshot and extend it (`marker` module documentation,
+    /// `DIRTY_TRACKED`). The caller holds a ticket that it keeps until the
+    /// overwrite has landed: no seal can publish a `CLEAN` in between.
+    /// `Err` when the unlink could not be made durable; the caller must then
+    /// not overwrite.
+    pub(crate) async fn forfeit_snapshot(&self) -> io::Result<()> {
+        if self.forfeited.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(files) = self.files.as_ref() else {
+            return Ok(());
+        };
+        blocking(|| unlink_snapshot(files))?;
+        FORFEITED_TOTAL.fetch_add(1, Ordering::Relaxed);
+        self.forfeited.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// A seal published a `CLEAN` and its `.ixs` (step 7, on a drained
+    /// word): the next overwrite in place unlinks that one.
+    pub(crate) fn snapshot_published(&self) {
+        self.forfeited.store(false, Ordering::Release);
     }
 
     /// The slow path's I/O for `state` (module documentation, T1). Called by
@@ -752,6 +796,9 @@ impl FileGate {
             maintenance: tokio::sync::Mutex::const_new(()),
             vouched: AtomicBool::new(false),
             loads: self.loads.clone(),
+            // The carried gate's files are renamed ones: unlink again at the
+            // first overwrite rather than trust the source's.
+            forfeited: AtomicBool::new(false),
             #[cfg(test)]
             release_verdicts: AtomicBool::new(self.release_verdicts.load(Ordering::Acquire)),
             #[cfg(test)]
@@ -938,7 +985,8 @@ fn try_append_dirty(files: &GateFiles) -> io::Result<()> {
     if scan.state() == marker::LogState::Dirty {
         return Ok(());
     }
-    for op in scan.plan_append(Append::Dirty).ops {
+    // `DIRTY_TRACKED`: this binary keeps the promise (`forfeit_snapshot`).
+    for op in scan.plan_append(Append::DirtyTracked).ops {
         match op {
             marker::MarkerOp::Write { offset, bytes } => {
                 file.write_all_at(&bytes, offset)?;

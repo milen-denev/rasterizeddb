@@ -895,6 +895,10 @@ mod cast_path_truth_test_tests;
 mod join_between_tests;
 
 #[cfg(test)]
+#[path = "join_cross_order_tests.rs"]
+mod join_cross_order_tests;
+
+#[cfg(test)]
 #[path = "date_timestamp_compare_tests.rs"]
 mod date_timestamp_compare_tests;
 #[cfg(test)]

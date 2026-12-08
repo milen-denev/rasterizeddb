@@ -12,7 +12,7 @@
 //!
 //! - The **parent** is a real table that holds no rows: its columns answer
 //!   the catalogues, `Describe` and privileges. Its row in [`PART_TABLE`]
-//!   keeps the strategy, the key column and its **recipe**: the `CREATE
+//!   keeps the strategy, the key columns and its **recipe**: the `CREATE
 //!   TABLE` it was made with and every `ALTER TABLE` and `CREATE INDEX` run
 //!   on it since.
 //! - A **partition** is a table made by replaying the recipe under its own
@@ -33,8 +33,9 @@
 //! computed by the engine for anything else, and the value routed is the
 //! value stored. So routing never depends on how a literal was spelled.
 //!
-//! A `RANGE` key is an integer, `date`, `timestamp` or `timestamptz`
-//! column; a `LIST` key may also be `text` or `uuid`.
+//! A `RANGE` key is one or more integer, `date`, `timestamp` or
+//! `timestamptz` columns, compared as a row; a `LIST` key is one column,
+//! which may also be `text` or `uuid`.
 //!
 //! [`Registry`] keeps the names of the parents this process has seen, a
 //! superset of those any snapshot sees, so a statement naming none costs a
@@ -63,6 +64,10 @@ const RELOAD_AFTER_MS: u64 = 2_000;
 /// The most partitions one parent may have: a statement that cannot be
 /// narrowed names every one of them.
 pub const MAX_PARTITIONS: usize = 4096;
+
+/// The most columns a partition key may have, PostgreSQL's
+/// `PARTITION_MAX_KEYS`.
+pub const MAX_KEY_COLUMNS: usize = 32;
 
 /// A refusal: its SQLSTATE and message.
 pub type Refusal = (&'static str, String);
@@ -363,54 +368,86 @@ pub enum Edge {
 /// The rows a partition takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Bound {
-    /// `FROM (from) TO (to)`: `from` included, `to` not.
-    Range { from: Edge, to: Edge },
-    /// `IN (…)`; `null` when `NULL` is listed.
+    /// `FROM (from) TO (to)`: `from` included, `to` not, each one edge a key
+    /// column, compared as PostgreSQL compares a row of several: column by
+    /// column, the first that differs deciding.
+    Range { from: Vec<Edge>, to: Vec<Edge> },
+    /// `IN (…)`; `null` when `NULL` is listed. One key column.
     List { values: Vec<Scalar>, null: bool },
     /// `DEFAULT`: what no other partition takes.
     Default,
 }
 
+/// A key row against a range's edge.
+fn row_vs_edge(row: &[Scalar], edge: &[Edge]) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    for (value, end) in row.iter().zip(edge) {
+        let order = match end {
+            Edge::Min => Greater,
+            Edge::Max => Less,
+            Edge::Value(v) => value.cmp(v),
+        };
+        if order != Equal {
+            return order;
+        }
+    }
+    Equal
+}
+
+/// One range edge against another. After a `MINVALUE` or `MAXVALUE` every
+/// edge is the same (a bound is refused otherwise), so equal ones stay equal.
+pub fn edge_vs_edge(a: &[Edge], b: &[Edge]) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    for (x, y) in a.iter().zip(b) {
+        let order = match (x, y) {
+            (Edge::Min, Edge::Min) | (Edge::Max, Edge::Max) => Equal,
+            (Edge::Min, _) | (_, Edge::Max) => Less,
+            (Edge::Max, _) | (_, Edge::Min) => Greater,
+            (Edge::Value(p), Edge::Value(q)) => p.cmp(q),
+        };
+        if order != Equal {
+            return order;
+        }
+    }
+    Equal
+}
+
+/// A constraint a statement's `WHERE` puts on a key column: the column's
+/// place in the key, the comparison, and the value.
+pub type KeyConstraint = (usize, &'static str, Scalar);
+
 impl Bound {
-    fn takes(&self, value: Option<&Scalar>) -> bool {
-        match (self, value) {
-            (Bound::Default, _) => false,
-            (Bound::List { null, .. }, None) => *null,
-            (Bound::Range { .. }, None) => false,
-            (Bound::List { values, .. }, Some(v)) => values.contains(v),
-            (Bound::Range { from, to }, Some(v)) => {
-                let above = match from {
-                    Edge::Min => true,
-                    Edge::Max => false,
-                    Edge::Value(lo) => v >= lo,
+    /// Whether a row with these key values (one a key column, `None` for a
+    /// `NULL`) is this partition's. A range takes no row with a `NULL` key.
+    fn takes(&self, values: &[Option<Scalar>]) -> bool {
+        match self {
+            Bound::Default => false,
+            Bound::List { values: listed, null } => match values.first() {
+                Some(Some(v)) => listed.contains(v),
+                _ => *null,
+            },
+            Bound::Range { from, to } => {
+                let Some(row) = values.iter().cloned().collect::<Option<Vec<Scalar>>>() else {
+                    return false;
                 };
-                let below = match to {
-                    Edge::Max => true,
-                    Edge::Min => false,
-                    Edge::Value(hi) => v < hi,
-                };
-                above && below
+                row_vs_edge(&row, from) != std::cmp::Ordering::Less && row_vs_edge(&row, to) == std::cmp::Ordering::Less
             }
         }
     }
 
     /// Whether a row could be in both.
     fn overlaps(&self, other: &Bound) -> bool {
+        use std::cmp::Ordering::Greater;
         match (self, other) {
             (Bound::Default, Bound::Default) => true,
             (Bound::Default, _) | (_, Bound::Default) => false,
             (Bound::List { values: a, null: an }, Bound::List { values: b, null: bn }) => {
                 (*an && *bn) || a.iter().any(|v| b.contains(v))
             }
+            // [a_from, a_to) and [b_from, b_to) meet unless one ends at or
+            // before the other begins.
             (Bound::Range { from: a_from, to: a_to }, Bound::Range { from: b_from, to: b_to }) => {
-                // [a_from, a_to) and [b_from, b_to) meet unless one ends
-                // at or before the other begins.
-                let ends_before = |to: &Edge, from: &Edge| match (to, from) {
-                    (Edge::Min, _) | (_, Edge::Max) => true,
-                    (Edge::Max, _) | (_, Edge::Min) => false,
-                    (Edge::Value(to), Edge::Value(from)) => to <= from,
-                };
-                !(ends_before(a_to, b_from) || ends_before(b_to, a_from))
+                edge_vs_edge(a_to, b_from) == Greater && edge_vs_edge(b_to, a_from) == Greater
             }
             _ => true,
         }
@@ -418,9 +455,15 @@ impl Bound {
 
     /// Whether a row satisfying every one of `constraints` could be in
     /// this partition. A comparison is never true of a `NULL` key.
-    fn admits(&self, constraints: &[(&'static str, Scalar)]) -> bool {
+    ///
+    /// With one key column a range is read exactly. With several, a row
+    /// every column of which is fixed by an `=` is routed; otherwise only
+    /// the first column narrows, and its values in `[from, to)` run from
+    /// the first column of `from` to the first of `to`, that one included
+    /// (`(5, 1)` is below `(5, 2)`) unless `to` goes on with `MINVALUE`.
+    fn admits(&self, constraints: &[KeyConstraint]) -> bool {
         let satisfies = |v: &Scalar| {
-            constraints.iter().all(|(op, c)| match *op {
+            constraints.iter().filter(|(at, _, _)| *at == 0).all(|(_, op, c)| match *op {
                 "=" => v == c,
                 "<" => v < c,
                 "<=" => v <= c,
@@ -433,36 +476,55 @@ impl Bound {
             Bound::Default => true,
             Bound::List { values, .. } => values.iter().any(satisfies),
             Bound::Range { from, to } => {
-                // Some v with from <= v < to and every constraint.
-                for (op, c) in constraints {
-                    match *op {
-                        "=" => {
-                            if !self.takes(Some(c)) {
-                                return false;
-                            }
-                        }
-                        // v < c (or <= c) needs from < c (or <= c).
-                        "<" | "<=" => match from {
-                            Edge::Max => return false,
-                            Edge::Value(lo) if (*op == "<" && lo >= c) || (*op == "<=" && lo > c) => return false,
-                            _ => {}
-                        },
-                        // v > c or v >= c needs c below `to`: the range is
-                        // open at `to`. For integers `v > c` could ask for
-                        // more (c + 1 < to); keeping the partition then is
-                        // only a wasted read.
-                        ">" | ">=" => match to {
-                            Edge::Min => return false,
-                            Edge::Value(hi) if hi <= c => return false,
-                            _ => {}
-                        },
-                        _ => {}
+                let width = from.len();
+                if let Some(row) = fixed_row(constraints, width) {
+                    return self.takes(&row.into_iter().map(Some).collect::<Vec<_>>());
+                }
+                let to_edges = to;
+                let (Some(from), Some(to)) = (from.first(), to.first()) else {
+                    return true;
+                };
+                // Rows whose first column is `to`'s are below `to` unless
+                // what follows it there is `MINVALUE` (`TO (2026, MINVALUE)`
+                // ends before 2026).
+                let closed = width > 1 && !matches!(to_edges.get(1), Some(Edge::Min));
+                for (_, op, c) in constraints.iter().filter(|(at, _, _)| *at == 0) {
+                    // Some first-column v from `from` up to `to` with `v op c`.
+                    let above_from = |strict: bool| match from {
+                        Edge::Max => false,
+                        Edge::Min => true,
+                        Edge::Value(lo) => if strict { lo < c } else { lo <= c },
+                    };
+                    let below_to = |strict: bool| match to {
+                        Edge::Min => false,
+                        Edge::Max => true,
+                        // v >= c (or > c) with v < hi, or v <= hi when closed.
+                        Edge::Value(hi) => if closed && !strict { hi >= c } else { hi > c },
+                    };
+                    let possible = match *op {
+                        "=" => above_from(false) && below_to(false),
+                        "<" => above_from(true),
+                        "<=" => above_from(false),
+                        ">" => below_to(true),
+                        ">=" => below_to(false),
+                        _ => true,
+                    };
+                    if !possible {
+                        return false;
                     }
                 }
                 true
             }
         }
     }
+}
+
+/// The key row `constraints` fix, when an `=` names every one of `width`
+/// key columns.
+fn fixed_row(constraints: &[KeyConstraint], width: usize) -> Option<Vec<Scalar>> {
+    (0..width)
+        .map(|at| constraints.iter().find(|(c, op, _)| *c == at && *op == "=").map(|(_, _, v)| v.clone()))
+        .collect()
 }
 
 /// `RANGE` or `LIST`.
@@ -492,8 +554,9 @@ impl Strategy {
 /// A bound as a statement wrote it, before its values are computed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WrittenBound {
-    /// `FROM (a) TO (b)`: each an expression's text, `MINVALUE` or `MAXVALUE`.
-    Range { from: String, to: String },
+    /// `FROM (a, …) TO (b, …)`: each an expression's text, `MINVALUE` or
+    /// `MAXVALUE`, one a key column.
+    Range { from: Vec<String>, to: Vec<String> },
     /// `IN (a, b, …)`: each an expression's text or `NULL`.
     List(Vec<String>),
     Default,
@@ -513,8 +576,9 @@ pub struct Partition {
 pub struct Parent {
     pub name: String,
     pub strategy: Strategy,
-    /// The key column, as the schema names it.
-    pub key: String,
+    /// The key columns, as the schema names them: one for `LIST`, one or
+    /// more for `RANGE`.
+    pub keys: Vec<String>,
     /// The statements that make a table shaped like the parent, in order,
     /// each written for the parent's own name.
     pub recipe: Vec<String>,
@@ -522,25 +586,27 @@ pub struct Parent {
 }
 
 impl Parent {
-    /// The partition a row with this key value goes to.
-    pub fn route(&self, value: Option<&Scalar>) -> Option<&Partition> {
+    /// The partition a row with these key values goes to (one a key
+    /// column, `None` for a `NULL`).
+    pub fn route(&self, values: &[Option<Scalar>]) -> Option<&Partition> {
         self.partitions
             .iter()
-            .find(|p| p.bound.takes(value))
+            .find(|p| p.bound.takes(values))
             .or_else(|| self.partitions.iter().find(|p| p.bound == Bound::Default))
     }
 
     /// The partitions a row satisfying every constraint on the key could be
-    /// in. With an equality that a partition other than the default takes,
-    /// the default is left out: it holds only what no other takes.
-    pub fn reachable(&self, constraints: &[(&'static str, Scalar)]) -> Vec<&Partition> {
+    /// in. When `=` fixes the whole key to a row a partition other than the
+    /// default takes, the default is left out: it holds only what no other
+    /// takes.
+    pub fn reachable(&self, constraints: &[KeyConstraint]) -> Vec<&Partition> {
         if constraints.is_empty() {
             return self.partitions.iter().collect();
         }
-        let pinned = constraints
-            .iter()
-            .find(|(op, _)| *op == "=")
-            .is_some_and(|(_, v)| self.partitions.iter().any(|p| p.bound.takes(Some(v))));
+        let pinned = fixed_row(constraints, self.keys.len()).is_some_and(|row| {
+            let row: Vec<Option<Scalar>> = row.into_iter().map(Some).collect();
+            self.partitions.iter().any(|p| p.bound.takes(&row))
+        });
         self.partitions
             .iter()
             .filter(|p| p.bound.admits(constraints) && !(pinned && p.bound == Bound::Default))
@@ -552,51 +618,92 @@ impl Parent {
         self.partitions.iter().find(|p| p.bound.overlaps(bound))
     }
 
-    /// The key's SQL condition for `partition`, over the expression `key`:
-    /// what an `INSERT … SELECT` filters its source by. `cast` is the key
-    /// column's type.
-    pub fn condition(&self, partition: &Partition, key: &str, cast: &str) -> String {
+    /// The key's SQL condition for `partition`, over the expressions `keys`
+    /// (one a key column): what an `INSERT … SELECT` filters its source by.
+    /// `casts` are the key columns' types.
+    pub fn condition(&self, partition: &Partition, keys: &[String], casts: &[&str]) -> String {
         match &partition.bound {
             Bound::Default => {
                 let others: Vec<String> = self
                     .partitions
                     .iter()
                     .filter(|p| p.bound != Bound::Default)
-                    .map(|p| self.condition(p, key, cast))
+                    .map(|p| self.condition(p, keys, casts))
                     .collect();
                 if others.is_empty() {
                     "TRUE".to_string()
                 } else {
-                    format!("({key} IS NULL OR NOT ({}))", others.join(" OR "))
+                    let nulls: Vec<String> = keys.iter().map(|k| format!("{k} IS NULL")).collect();
+                    format!("({} OR NOT ({}))", nulls.join(" OR "), others.join(" OR "))
                 }
             }
-            _ => condition_from_written(&partition.written, key, cast),
+            _ => condition_from_written(&partition.written, keys, casts),
         }
     }
 }
 
-/// A stored bound's printed form as a condition over `key`.
-fn condition_from_written(written: &str, key: &str, cast: &str) -> String {
-    let typed = |value: &str| {
-        let v = value.trim();
-        if v.eq_ignore_ascii_case("NULL") { "NULL".to_string() } else { format!("CAST({v} AS {cast})") }
+/// `row >= edge` (`greater`) or `row < edge` over the key expressions from
+/// `at` on, column by column as a row compares.
+fn lexical(keys: &[String], edge: &[String], at: usize, greater: bool, typed: &dyn Fn(usize, &str) -> String) -> String {
+    let (Some(key), Some(value)) = (keys.get(at), edge.get(at)) else {
+        // Equal to the edge: in `[from`, not in `to)`.
+        return if greater { "TRUE" } else { "FALSE" }.to_string();
     };
+    let v = value.trim();
+    if v.eq_ignore_ascii_case("MINVALUE") {
+        return if greater { "TRUE" } else { "FALSE" }.to_string();
+    }
+    if v.eq_ignore_ascii_case("MAXVALUE") {
+        return if greater { "FALSE" } else { "TRUE" }.to_string();
+    }
+    let v = typed(at, v);
+    let (strict, or_equal) = if greater { (">", ">=") } else { ("<", "<=") };
+    match lexical(keys, edge, at + 1, greater, typed).as_str() {
+        "TRUE" => format!("{key} {or_equal} {v}"),
+        "FALSE" => format!("{key} {strict} {v}"),
+        rest => format!("({key} {strict} {v} OR ({key} = {v} AND {rest}))"),
+    }
+}
+
+/// A stored bound's printed form as a condition over `keys`.
+fn condition_from_written(written: &str, keys: &[String], casts: &[&str]) -> String {
+    let typed = |at: usize, value: &str| {
+        let v = value.trim();
+        if v.eq_ignore_ascii_case("NULL") {
+            "NULL".to_string()
+        } else {
+            format!("CAST({v} AS {})", casts.get(at).copied().unwrap_or("text"))
+        }
+    };
+    let key = keys.first().map(String::as_str).unwrap_or("NULL");
     match parse_bound_clause(written) {
-        Some(Ok(WrittenBound::Range { from, to })) => {
+        Some(Ok(WrittenBound::Range { from, to })) if keys.len() == 1 => {
+            let (from, to) = (from.first().map(String::as_str).unwrap_or(""), to.first().map(String::as_str).unwrap_or(""));
             let mut parts = Vec::new();
             if !from.eq_ignore_ascii_case("MINVALUE") {
-                parts.push(format!("{key} >= {}", typed(&from)));
+                parts.push(format!("{key} >= {}", typed(0, from)));
             }
             if !to.eq_ignore_ascii_case("MAXVALUE") {
-                parts.push(format!("{key} < {}", typed(&to)));
+                parts.push(format!("{key} < {}", typed(0, to)));
             }
             if parts.is_empty() { format!("{key} IS NOT NULL") } else { format!("({})", parts.join(" AND ")) }
+        }
+        Some(Ok(WrittenBound::Range { from, to })) => {
+            // Each key column set: a range takes no row with a NULL in it.
+            let mut parts: Vec<String> = keys.iter().map(|k| format!("{k} IS NOT NULL")).collect();
+            for (edge, greater) in [(&from, true), (&to, false)] {
+                let side = lexical(keys, edge, 0, greater, &typed);
+                if side != "TRUE" {
+                    parts.push(side);
+                }
+            }
+            format!("({})", parts.join(" AND "))
         }
         Some(Ok(WrittenBound::List(values))) => {
             let (nulls, rest): (Vec<&String>, Vec<&String>) = values.iter().partition(|v| v.trim().eq_ignore_ascii_case("NULL"));
             let mut parts = Vec::new();
             if !rest.is_empty() {
-                parts.push(format!("{key} IN ({})", rest.iter().map(|v| typed(v)).collect::<Vec<_>>().join(", ")));
+                parts.push(format!("{key} IN ({})", rest.iter().map(|v| typed(0, v)).collect::<Vec<_>>().join(", ")));
             }
             if !nulls.is_empty() {
                 parts.push(format!("{key} IS NULL"));
@@ -614,12 +721,12 @@ fn condition_from_written(written: &str, key: &str, cast: &str) -> String {
 /// A partitioning statement, parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Statement {
-    /// `CREATE TABLE name (…) PARTITION BY RANGE|LIST (column)`.
+    /// `CREATE TABLE name (…) PARTITION BY RANGE|LIST (column, …)`.
     CreateParent {
         name: String,
         if_not_exists: bool,
         strategy: Strategy,
-        key: String,
+        keys: Vec<String>,
         /// The statement without its `PARTITION BY` clause.
         table_sql: String,
     },
@@ -665,15 +772,14 @@ fn bound_at(
     if !(kw(at, "FOR") && kw(at + 1, "VALUES")) {
         return Err(refusal("42601", "syntax error: expected FOR VALUES or DEFAULT in the partition bound"));
     }
-    let one = |text: &str| -> Result<String, Refusal> {
-        let parts = crate::core::sql_scan::split_top_level(text, b',');
-        match parts.as_slice() {
-            [one] if !one.trim().is_empty() => Ok(one.trim().to_string()),
-            _ => Err(refusal(
-                "0A000",
-                "a partition bound over several key columns is not supported: a table is partitioned by one column",
-            )),
+    // One value a key column; how many the key has is checked against the
+    // parent.
+    let each = |text: &str| -> Result<Vec<String>, Refusal> {
+        let parts: Vec<String> = crate::core::sql_scan::split_top_level(text, b',').into_iter().map(|p| p.trim().to_string()).collect();
+        if parts.iter().any(String::is_empty) {
+            return Err(refusal("42601", "syntax error: an empty value in the partition bound"));
         }
+        Ok(parts)
     };
     if kw(at + 2, "FROM") {
         let (from, next) = inside(sql, toks, spans, at + 3)
@@ -683,7 +789,7 @@ fn bound_at(
         }
         let (to, past) = inside(sql, toks, spans, next + 1)
             .ok_or_else(|| refusal("42601", "syntax error: expected (value) after TO in the partition bound"))?;
-        return Ok((WrittenBound::Range { from: one(from)?, to: one(to)? }, past));
+        return Ok((WrittenBound::Range { from: each(from)?, to: each(to)? }, past));
     }
     if kw(at + 2, "IN") {
         let (list, past) = inside(sql, toks, spans, at + 3)
@@ -797,19 +903,31 @@ pub fn parse_statement(sql: &str) -> Option<Result<Statement, Refusal>> {
         let Some((key, after)) = inside(sql, &toks, &spans, by + 3) else {
             return Some(Err(refusal("42601", "syntax error: expected (column) after PARTITION BY RANGE or LIST")));
         };
-        let key_toks = lock_set::tokens_spanned(key).0;
-        let key = match key_toks.as_slice() {
-            [Tok::Word { text, quoted }] => {
-                if *quoted { lock_set::word_text(text, true) } else { text.to_ascii_lowercase() }
+        let mut keys: Vec<String> = Vec::new();
+        for piece in crate::core::sql_scan::split_top_level(key, b',') {
+            let key = match lock_set::tokens_spanned(piece).0.as_slice() {
+                [Tok::Word { text, quoted }] => {
+                    if *quoted { lock_set::word_text(text, true) } else { text.to_ascii_lowercase() }
+                }
+                _ => {
+                    return Some(Err(refusal(
+                        "0A000",
+                        "PARTITION BY RANGE and LIST take columns here: an expression, a collation or an operator \
+                         class in the key is not supported",
+                    )));
+                }
+            };
+            if keys.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+                return Some(Err(refusal("42701", format!("column \"{key}\" appears more than once in partition key"))));
             }
-            _ => {
-                return Some(Err(refusal(
-                    "0A000",
-                    "PARTITION BY RANGE and LIST take one column here: several columns, an expression, a collation \
-                     or an operator class are not supported",
-                )));
-            }
-        };
+            keys.push(key);
+        }
+        if keys.len() > 1 && strategy == Strategy::List {
+            return Some(Err(refusal("42P16", "cannot use \"list\" partition strategy with more than one column")));
+        }
+        if keys.len() > MAX_KEY_COLUMNS {
+            return Some(Err(refusal("54011", format!("cannot use more than {MAX_KEY_COLUMNS} columns in partition key"))));
+        }
         let mut at = after;
         while !end_of(at) {
             if kw(at, "WITH") && toks.get(at + 1) == Some(&Tok::Punct('(')) {
@@ -821,7 +939,7 @@ pub fn parse_statement(sql: &str) -> Option<Result<Statement, Refusal>> {
             }
         }
         let table_sql = sql[..spans[by].start].trim_end().to_string();
-        return Some(Ok(Statement::CreateParent { name, if_not_exists, strategy, key, table_sql }));
+        return Some(Ok(Statement::CreateParent { name, if_not_exists, strategy, keys, table_sql }));
     }
     if kw(0, "ALTER") && kw(1, "TABLE") {
         let mut at = 2;
@@ -972,6 +1090,56 @@ pub fn parent_ddl(sql: &str) -> Option<ParentDdl> {
     None
 }
 
+/// The indexes `DROP INDEX [CONCURRENTLY] [IF EXISTS] a, b [CASCADE]`
+/// names, lowercased as the catalogue keeps them; `None` for any other
+/// statement.
+pub fn dropped_indexes(sql: &str) -> Option<Vec<String>> {
+    let (toks, _) = lock_set::tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    if !(kw(0, "DROP") && kw(1, "INDEX")) {
+        return None;
+    }
+    let mut at = 2;
+    if kw(at, "CONCURRENTLY") {
+        at += 1;
+    }
+    if kw(at, "IF") && kw(at + 1, "EXISTS") {
+        at += 2;
+    }
+    let mut names = Vec::new();
+    loop {
+        let (name, next) = name_at(&toks, at)?;
+        names.push(name.to_ascii_lowercase());
+        if toks.get(next) != Some(&Tok::Punct(',')) {
+            break;
+        }
+        at = next + 1;
+    }
+    Some(names)
+}
+
+/// The name `CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] name ON …`
+/// gives its index, lowercased; `None` when it gives none.
+pub fn created_index(sql: &str) -> Option<String> {
+    let (toks, _) = lock_set::tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let mut at = if kw(1, "UNIQUE") { 2 } else { 1 };
+    if !(kw(0, "CREATE") && kw(at, "INDEX")) {
+        return None;
+    }
+    at += 1;
+    if kw(at, "CONCURRENTLY") {
+        at += 1;
+    }
+    if kw(at, "IF") && kw(at + 1, "NOT") && kw(at + 2, "EXISTS") {
+        at += 3;
+    }
+    if kw(at, "ON") {
+        return None;
+    }
+    name_at(&toks, at).map(|(name, _)| name.to_ascii_lowercase())
+}
+
 // ---------------------------------------------------------------------------
 // Storage
 // ---------------------------------------------------------------------------
@@ -1025,7 +1193,34 @@ pub(crate) async fn rows(database: &Arc<Database>, sql: &str, tx: Option<TxId>) 
         .collect())
 }
 
-async fn parent_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<String>, String> {
+/// Every parent and partition, for `SHOW DECLARED PARTITIONS`: `[parent,
+/// partition, strategy, key columns, bound]`, a parent's row with an empty
+/// partition and its own name as parent. Key columns are joined by `, `;
+/// the bound is its written form (`FOR VALUES …` or `DEFAULT`). Parents
+/// first, each followed by its partitions by name.
+pub async fn listing(database: &Arc<Database>) -> Result<Vec<[String; 5]>, String> {
+    if !database.has_table(PART_TABLE) {
+        return Ok(Vec::new());
+    }
+    let sql = format!("SELECT name, parent, strategy, key_column, bound FROM {PART_TABLE}");
+    let found = rows(database, &sql, None).await?;
+    let mut parents: Vec<&Vec<String>> = found.iter().filter(|r| r.len() == 5 && r[1].is_empty()).collect();
+    parents.sort_by(|a, b| a[0].cmp(&b[0]));
+    let mut out = Vec::with_capacity(found.len());
+    for parent in parents {
+        let keys = split_keys(&parent[3]).join(", ");
+        out.push([parent[0].clone(), String::new(), parent[2].clone(), keys.clone(), String::new()]);
+        let mut children: Vec<&Vec<String>> = found.iter().filter(|r| r.len() == 5 && r[1] == parent[0]).collect();
+        children.sort_by(|a, b| a[0].cmp(&b[0]));
+        for child in children {
+            let written = child[4].split('\n').next().unwrap_or_default().to_string();
+            out.push([parent[0].clone(), child[0].clone(), parent[2].clone(), keys.clone(), written]);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn parent_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<String>, String> {
     let sql = format!("SELECT name FROM {PART_TABLE} WHERE parent = ''");
     Ok(rows(database, &sql, tx).await?.into_iter().filter_map(|r| r.into_iter().next()).collect())
 }
@@ -1047,24 +1242,30 @@ pub fn encode_bound(written: &str, values: &[Option<String>], edges: &[u8]) -> S
     out
 }
 
-fn decode_bound(strategy: Strategy, kind: Kind, stored: &str) -> Option<(Bound, String)> {
+fn decode_bound(strategy: Strategy, kinds: &[Kind], stored: &str) -> Option<(Bound, String)> {
     let mut lines = stored.split('\n');
     let written = lines.next()?.to_string();
     if written.trim().eq_ignore_ascii_case("DEFAULT") {
         return Some((Bound::Default, written));
     }
     let values: Vec<&str> = lines.collect();
-    let edge = |text: &str| match text {
+    let edge = |kind: Kind, text: &str| match text {
         "\u{1}" => Some(Edge::Min),
         "\u{2}" => Some(Edge::Max),
         other => Scalar::parse(kind, other).map(Edge::Value),
     };
     let bound = match strategy {
-        Strategy::Range => match values.as_slice() {
-            [from, to] => Bound::Range { from: edge(from)?, to: edge(to)? },
-            _ => return None,
-        },
+        Strategy::Range => {
+            // `from`'s edges, then `to`'s.
+            let width = kinds.len();
+            if width == 0 || values.len() != 2 * width {
+                return None;
+            }
+            let edges = |part: &[&str]| -> Option<Vec<Edge>> { part.iter().zip(kinds).map(|(v, k)| edge(*k, v)).collect() };
+            Bound::Range { from: edges(&values[..width])?, to: edges(&values[width..])? }
+        }
         Strategy::List => {
+            let kind = *kinds.first()?;
             let null = values.contains(&"\u{3}");
             let values: Option<Vec<Scalar>> =
                 values.iter().filter(|v| **v != "\u{3}").map(|v| Scalar::parse(kind, v)).collect();
@@ -1075,7 +1276,7 @@ fn decode_bound(strategy: Strategy, kind: Kind, stored: &str) -> Option<(Bound, 
 }
 
 /// The parent `name` and its partitions, as `tx` sees them; `Ok(None)` when
-/// `name` is no parent. `kind` is the key column's.
+/// `name` is no parent. `kind` is a key column's.
 pub async fn load(
     database: &Arc<Database>,
     name: &str,
@@ -1094,18 +1295,31 @@ pub async fn load(
         return Ok(None);
     };
     let strategy = Strategy::from_word(&head[2]).ok_or_else(|| format!("unknown partition strategy {:?}", head[2]))?;
-    let key = head[3].clone();
-    let key_kind = kind(&key).ok_or_else(|| format!("the partition key column \"{key}\" of \"{name}\" is gone or retyped"))?;
+    let keys = split_keys(&head[3]);
+    let mut kinds = Vec::with_capacity(keys.len());
+    for key in &keys {
+        kinds.push(kind(key).ok_or_else(|| format!("the partition key column \"{key}\" of \"{name}\" is gone or retyped"))?);
+    }
     let recipe: Vec<String> = serde_json::from_str(&head[5]).map_err(|e| format!("unreadable partition recipe: {e}"))?;
     let mut partitions = Vec::new();
     for row in found.iter().filter(|r| r.len() == 6 && !r[1].is_empty()) {
-        let (bound, written) = decode_bound(strategy, key_kind, &row[4])
+        let (bound, written) = decode_bound(strategy, &kinds, &row[4])
             .ok_or_else(|| format!("unreadable bound of partition \"{}\"", row[0]))?;
         partitions.push(Partition { name: row[0].clone(), bound, written });
     }
     // By name, so a read lists them the same way every time.
     partitions.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(Some(Parent { name: head[0].clone(), strategy, key, recipe, partitions }))
+    Ok(Some(Parent { name: head[0].clone(), strategy, keys, recipe, partitions }))
+}
+
+/// The key columns as the catalogue row keeps them: one a line (a single
+/// column is its name alone, as every row written before several were).
+fn join_keys(keys: &[String]) -> String {
+    keys.join("\n")
+}
+
+fn split_keys(stored: &str) -> Vec<String> {
+    stored.split('\n').map(str::to_string).collect()
 }
 
 /// The parent of the partition `name`, if it is one.
@@ -1134,7 +1348,7 @@ pub async fn store_parent(
     database: &Arc<Database>,
     name: &str,
     strategy: Strategy,
-    key: &str,
+    keys: &[String],
     recipe: &[String],
     tx: Option<TxId>,
 ) -> Result<(), String> {
@@ -1145,7 +1359,7 @@ pub async fn store_parent(
         "INSERT INTO {PART_TABLE} (name, parent, strategy, key_column, bound, recipe) VALUES ({}, '', {}, {}, '', {})",
         quote(&name.to_ascii_lowercase()),
         quote(strategy.word()),
-        quote(key),
+        quote(&join_keys(keys)),
         quote(&recipe)
     );
     run(database, &sql, tx).await?;
@@ -1179,7 +1393,7 @@ pub async fn store_partition(
         quote(&name.to_ascii_lowercase()),
         quote(&parent.name.to_ascii_lowercase()),
         quote(parent.strategy.word()),
-        quote(&parent.key),
+        quote(&join_keys(&parent.keys)),
         quote(bound)
     );
     run(database, &sql, tx).await.map(|_| ())
@@ -1293,7 +1507,7 @@ mod tests {
                 name: "events".into(),
                 if_not_exists: false,
                 strategy: Strategy::Range,
-                key: "at".into(),
+                keys: vec!["at".into()],
                 table_sql: "CREATE TABLE events (id bigint, at timestamptz NOT NULL, body text)".into(),
             }
         );
@@ -1303,7 +1517,12 @@ mod tests {
         ));
         assert!(parse_statement("CREATE TABLE t (a int) PARTITION BY HASH (a)").is_none());
         assert!(parse_statement("CREATE TABLE t (a int)").is_none());
-        assert!(matches!(parse_statement("CREATE TABLE t (a int, b int) PARTITION BY RANGE (a, b)"), Some(Err(_))));
+        assert!(matches!(
+            ok("CREATE TABLE t (a int, \"B\" int) PARTITION BY RANGE (a, \"B\")"),
+            Statement::CreateParent { ref keys, .. } if keys == &["a".to_string(), "B".to_string()]
+        ));
+        assert!(matches!(parse_statement("CREATE TABLE t (a int, b int) PARTITION BY LIST (a, b)"), Some(Err(("42P16", _)))));
+        assert!(matches!(parse_statement("CREATE TABLE t (a int) PARTITION BY RANGE (a, A)"), Some(Err(("42701", _)))));
         assert!(matches!(parse_statement("CREATE TABLE t (a int) PARTITION BY RANGE ((a + 1))"), Some(Err(_))));
     }
 
@@ -1315,7 +1534,7 @@ mod tests {
                 name: "e1".into(),
                 if_not_exists: false,
                 parent: "events".into(),
-                bound: WrittenBound::Range { from: "'2026-01-01'".into(), to: "'2026-02-01'".into() },
+                bound: WrittenBound::Range { from: vec!["'2026-01-01'".into()], to: vec!["'2026-02-01'".into()] },
             }
         );
         assert_eq!(
@@ -1364,11 +1583,11 @@ mod tests {
     }
 
     fn range(name: &str, from: Edge, to: Edge) -> Partition {
-        Partition { name: name.into(), bound: Bound::Range { from, to }, written: String::new() }
+        Partition { name: name.into(), bound: Bound::Range { from: vec![from], to: vec![to] }, written: String::new() }
     }
 
     fn parent(partitions: Vec<Partition>) -> Parent {
-        Parent { name: "t".into(), strategy: Strategy::Range, key: "k".into(), recipe: Vec::new(), partitions }
+        Parent { name: "t".into(), strategy: Strategy::Range, keys: vec!["k".into()], recipe: Vec::new(), partitions }
     }
 
     #[test]
@@ -1380,23 +1599,23 @@ mod tests {
             range("high", v(20), Edge::Max),
             Partition { name: "rest".into(), bound: Bound::Default, written: "DEFAULT".into() },
         ]);
-        let at = |n: i128| p.route(Some(&Scalar::Int(n))).map(|p| p.name.as_str());
+        let at = |n: i128| p.route(&[Some(Scalar::Int(n))]).map(|p| p.name.as_str());
         assert_eq!(at(-5), Some("low"));
         assert_eq!(at(10), Some("mid"));
         assert_eq!(at(19), Some("mid"));
         assert_eq!(at(20), Some("high"));
-        assert_eq!(p.route(None).map(|p| p.name.as_str()), Some("rest"));
-        let names = |c: &[(&'static str, Scalar)]| p.reachable(c).iter().map(|p| p.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&[("=", Scalar::Int(15))]), vec!["mid"]);
-        assert_eq!(names(&[(">=", Scalar::Int(20))]), vec!["high", "rest"]);
-        assert_eq!(names(&[("<", Scalar::Int(10))]), vec!["low", "rest"]);
-        assert_eq!(names(&[(">=", Scalar::Int(5)), ("<", Scalar::Int(12))]), vec!["low", "mid", "rest"]);
+        assert_eq!(p.route(&[None]).map(|p| p.name.as_str()), Some("rest"));
+        let names = |c: &[KeyConstraint]| p.reachable(c).iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&[(0, "=", Scalar::Int(15))]), vec!["mid"]);
+        assert_eq!(names(&[(0, ">=", Scalar::Int(20))]), vec!["high", "rest"]);
+        assert_eq!(names(&[(0, "<", Scalar::Int(10))]), vec!["low", "rest"]);
+        assert_eq!(names(&[(0, ">=", Scalar::Int(5)), (0, "<", Scalar::Int(12))]), vec!["low", "mid", "rest"]);
         assert_eq!(names(&[]).len(), 4);
 
         let gap = parent(vec![range("a", v(0), v(10))]);
-        assert_eq!(gap.route(Some(&Scalar::Int(10))), None);
-        assert!(gap.overlapping(&Bound::Range { from: v(5), to: v(15) }).is_some());
-        assert!(gap.overlapping(&Bound::Range { from: v(10), to: v(15) }).is_none());
+        assert_eq!(gap.route(&[Some(Scalar::Int(10))]), None);
+        assert!(gap.overlapping(&Bound::Range { from: vec![v(5)], to: vec![v(15)] }).is_some());
+        assert!(gap.overlapping(&Bound::Range { from: vec![v(10)], to: vec![v(15)] }).is_none());
         assert!(gap.overlapping(&Bound::Default).is_none());
     }
 
@@ -1421,13 +1640,68 @@ mod tests {
     }
 
     #[test]
+    fn a_key_of_several_columns_compares_as_a_row() {
+        let v = |n: i128| Edge::Value(Scalar::Int(n));
+        let two = |name: &str, from: Vec<Edge>, to: Vec<Edge>| Partition { name: name.into(), bound: Bound::Range { from, to }, written: String::new() };
+        // (year, month): 2025 whole, 2026 by halves, then the rest.
+        let p = Parent {
+            name: "t".into(),
+            strategy: Strategy::Range,
+            keys: vec!["y".into(), "m".into()],
+            recipe: Vec::new(),
+            partitions: vec![
+                two("y2025", vec![v(2025), Edge::Min], vec![v(2026), Edge::Min]),
+                two("h1", vec![v(2026), v(1)], vec![v(2026), v(7)]),
+                two("h2", vec![v(2026), v(7)], vec![v(2027), Edge::Min]),
+                two("later", vec![v(2027), Edge::Min], vec![Edge::Max, Edge::Max]),
+            ],
+        };
+        let at = |y: i128, m: Option<i128>| p.route(&[Some(Scalar::Int(y)), m.map(Scalar::Int)]).map(|p| p.name.as_str());
+        assert_eq!(at(2025, Some(12)), Some("y2025"));
+        assert_eq!(at(2026, Some(1)), Some("h1"));
+        assert_eq!(at(2026, Some(6)), Some("h1"));
+        assert_eq!(at(2026, Some(7)), Some("h2"));
+        assert_eq!(at(2026, Some(12)), Some("h2"));
+        assert_eq!(at(2030, Some(1)), Some("later"));
+        // (2026, 0) is below every bound of 2026 and above 2025's.
+        assert_eq!(at(2026, Some(0)), None);
+        assert_eq!(at(2024, Some(5)), None);
+        // A NULL in any key column: a range takes none.
+        assert_eq!(at(2026, None), None);
+
+        let names = |c: &[KeyConstraint]| p.reachable(c).iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&[(0, "=", Scalar::Int(2026)), (1, "=", Scalar::Int(3))]), vec!["h1"]);
+        // The first column alone: both halves, its upper edge included.
+        assert_eq!(names(&[(0, "=", Scalar::Int(2026))]), vec!["h1", "h2"]);
+        assert_eq!(names(&[(0, ">=", Scalar::Int(2027))]), vec!["later"]);
+        assert_eq!(names(&[(0, "<=", Scalar::Int(2026)), (0, ">=", Scalar::Int(2026))]), vec!["h1", "h2"]);
+        assert_eq!(names(&[(0, "<", Scalar::Int(2026))]), vec!["y2025"]);
+        // The second column alone narrows nothing.
+        assert_eq!(names(&[(1, "=", Scalar::Int(3))]).len(), 4);
+
+        assert!(p.overlapping(&Bound::Range { from: vec![v(2026), v(6)], to: vec![v(2026), v(8)] }).is_some());
+        assert!(p.overlapping(&Bound::Range { from: vec![v(2024), v(1)], to: vec![v(2025), Edge::Min] }).is_none());
+        assert_eq!(edge_vs_edge(&[v(2026), Edge::Min], &[v(2026), v(-5)]), std::cmp::Ordering::Less);
+
+        assert_eq!(
+            condition_from_written("FOR VALUES FROM (2026, 1) TO (2026, 7)", &["y".into(), "m".into()], &["int", "int"]),
+            "(y IS NOT NULL AND m IS NOT NULL AND (y > CAST(2026 AS int) OR (y = CAST(2026 AS int) AND m >= CAST(1 AS int))) \
+             AND (y < CAST(2026 AS int) OR (y = CAST(2026 AS int) AND m < CAST(7 AS int))))"
+        );
+        assert_eq!(
+            condition_from_written("FOR VALUES FROM (2027, MINVALUE) TO (MAXVALUE, MAXVALUE)", &["y".into(), "m".into()], &["int", "int"]),
+            "(y IS NOT NULL AND m IS NOT NULL AND y >= CAST(2027 AS int))"
+        );
+    }
+
+    #[test]
     fn a_bound_becomes_a_condition() {
         assert_eq!(
-            condition_from_written("FOR VALUES FROM ('2026-01-01') TO (MAXVALUE)", "s.at", "date"),
+            condition_from_written("FOR VALUES FROM ('2026-01-01') TO (MAXVALUE)", &["s.at".into()], &["date"]),
             "(s.at >= CAST('2026-01-01' AS date))"
         );
         assert_eq!(
-            condition_from_written("FOR VALUES IN ('eu', NULL)", "r", "text"),
+            condition_from_written("FOR VALUES IN ('eu', NULL)", &["r".into()], &["text"]),
             "(r IN (CAST('eu' AS text)) OR r IS NULL)"
         );
     }

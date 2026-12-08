@@ -1,0 +1,189 @@
+// Tests that need no server.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { sql, join, raw, RasterizedDbError, IntervalValue } from '../dist/index.js';
+import { scanSql } from '../dist/core/sqlscan.js';
+import { literalString } from '../dist/core/literals.js';
+import { renderStatement, writeStatement, readRows, rowBuilder } from '../dist/core/protocol.js';
+import { parseArrayText, decimalText, DEFAULT_DECODE, Tag } from '../dist/core/values.js';
+import { parseUrl, resolveConfig } from '../dist/core/config.js';
+import { Writer } from '../dist/core/bytes.js';
+import { nodeTransport } from '../dist/index.js';
+
+test('placeholders are found outside strings, identifiers, comments and dollar quotes', () => {
+  const s = scanSql(`SELECT $1, '$2', "$3", E'\\'$4', $$ $5 $$, $tag$ $6 $tag$ -- $7\n /* $8 /* $9 */ */ $10, x$11`);
+  assert.deepEqual(s.spans.map((x) => x.param + 1), [1, 10]);
+  assert.equal(s.paramCount, 10);
+  assert.equal(s.secondStatementAt, -1);
+});
+
+test('placeholder spans count UTF-8 bytes', () => {
+  const s = scanSql(`SELECT 'é', $1`);
+  // S E L E C T space ' é(2 bytes) ' , space = 13 bytes before $1
+  assert.equal(s.spans[0].start, 13);
+  assert.equal(s.spans[0].end, 15);
+});
+
+test('a second statement is seen; a trailing comment or semicolon is not one', () => {
+  assert.ok(scanSql('SELECT 1; SELECT 2').secondStatementAt > 0);
+  assert.equal(scanSql('SELECT 1; -- done').secondStatementAt, -1);
+  assert.equal(scanSql('SELECT 1;  ').secondStatementAt, -1);
+  assert.equal(scanSql("SELECT ';' ").secondStatementAt, -1);
+});
+
+test('literals', () => {
+  assert.equal(literalString("O'Brien"), "'O''Brien'");
+  assert.equal(literalString(-5), '(-5)');
+  assert.equal(literalString(-5n), '(-5)');
+  assert.equal(literalString(1.5), '1.5');
+  assert.equal(literalString(NaN), "'NaN'");
+  assert.equal(literalString(null), 'NULL');
+  assert.equal(literalString(undefined), 'NULL');
+  assert.equal(literalString(true), 'true');
+  assert.equal(literalString(new Date('2024-01-02T03:04:05.006Z')), "'2024-01-02 03:04:05.006+00'");
+  assert.equal(literalString(new Uint8Array([0, 255])), "'\\x00ff'");
+  assert.equal(literalString(['a', 'b"c', null, 1]), `'{"a","b\\"c",NULL,1}'`);
+  assert.equal(literalString({ a: "it's" }), `'{"a":"it''s"}'`);
+  assert.equal(literalString(new IntervalValue(1, 2, 3)), "'1 mons 2 days 3 microseconds'");
+  assert.throws(() => literalString('a\0b'), RasterizedDbError);
+});
+
+test('tagged templates flatten nested fragments', () => {
+  const where = sql`id = ${5}`;
+  const q = sql`SELECT * FROM t WHERE ${where} AND name IN (${join(['a', 'b'])}) ${raw('ORDER BY id')}`;
+  assert.deepEqual(q.toStatement(), { sql: 'SELECT * FROM t WHERE id = $1 AND name IN ($2, $3) ORDER BY id', params: [5, 'a', 'b'] });
+  assert.equal(renderStatement(q.toStatement()), "SELECT * FROM t WHERE id = 5 AND name IN ('a', 'b') ORDER BY id");
+});
+
+test('the EXEC form: text, literals, spans', () => {
+  const w = new Writer(16);
+  writeStatement(w, { sql: 'SELECT $1, $1, $2', params: [7, 'x'] }, true);
+  const b = w.take();
+  const dv = new DataView(b.buffer);
+  assert.equal(new TextDecoder().decode(b.subarray(0, 6)), '\x01EXEC;');
+  const sqlLength = dv.getUint32(6, true);
+  assert.equal(new TextDecoder().decode(b.subarray(10, 10 + sqlLength)), 'SELECT $1, $1, $2');
+  let at = 10 + sqlLength;
+  assert.equal(dv.getUint16(at, true), 2);
+  at += 2;
+  const lits = [];
+  for (let i = 0; i < 2; i++) {
+    const n = dv.getUint32(at, true);
+    lits.push(new TextDecoder().decode(b.subarray(at + 4, at + 4 + n)));
+    at += 4 + n;
+  }
+  assert.deepEqual(lits, ['7', "'x'"]);
+  assert.equal(dv.getUint16(at, true), 3);
+  // Without EXEC: the values written in.
+  const t = new Writer(16);
+  writeStatement(t, { sql: 'SELECT $1, $2', params: [7, "it's"] }, false);
+  assert.equal(new TextDecoder().decode(t.take()), "SELECT 7, 'it''s'");
+});
+
+test('more placeholders than values is refused', () => {
+  assert.throws(() => writeStatement(new Writer(), { sql: 'SELECT $2', params: [1] }, true), /uses \$2/);
+});
+
+test('array literals', () => {
+  assert.deepEqual(parseArrayText('{1,2,NULL,"a,b","q\\"x"}', undefined), ['1', '2', null, 'a,b', 'q"x']);
+  assert.deepEqual(parseArrayText('{{1,2},{3,4}}', Number), [[1, 2], [3, 4]]);
+  assert.deepEqual(parseArrayText('[0:1]={7,8}', Number), [7, 8]);
+  assert.deepEqual(parseArrayText('{}', Number), []);
+});
+
+test('decimal text', () => {
+  assert.equal(decimalText(12345n, 2), '123.45');
+  assert.equal(decimalText(-5n, 3), '-0.005');
+  assert.equal(decimalText(7, 0), '7');
+});
+
+function cell(tag, data) {
+  const out = new Uint8Array(16 + data.length + 1);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, data.length, true);
+  out.set(data, 16);
+  out[16 + data.length] = tag;
+  return out;
+}
+
+function row(...cells) {
+  const size = cells.reduce((n, c) => n + c.length, 0);
+  const out = new Uint8Array(4 + size);
+  new DataView(out.buffer).setUint32(0, size, true);
+  let at = 4;
+  for (const c of cells) {
+    out.set(c, at);
+    at += c.length;
+  }
+  return out;
+}
+
+test('native cells', () => {
+  const i32 = new Uint8Array(4);
+  new DataView(i32.buffer).setInt32(0, -7, true);
+  const i64 = new Uint8Array(8);
+  new DataView(i64.buffer).setBigInt64(0, 9007199254740993n, true);
+  const num = new Uint8Array(17);
+  new DataView(num.buffer).setBigInt64(0, -12345n, true);
+  new DataView(num.buffer).setBigInt64(8, -1n, true);
+  num[16] = 2;
+  const ts = new Uint8Array(8);
+  new DataView(ts.buffer).setBigInt64(0, 1704164645006000n, true);
+  const date = new Uint8Array(4);
+  new DataView(date.buffer).setInt32(0, 8767, false); // 2024-01-02
+  const uuid = Uint8Array.from({ length: 16 }, (_, i) => i);
+  const text = new TextEncoder().encode('héllo');
+  const buf = row(cell(Tag.I32, i32), cell(Tag.I64, i64), cell(Tag.Numeric, num), cell(Tag.TimestampTz, ts), cell(Tag.Date, date), cell(Tag.Uuid, uuid), cell(Tag.String, text), cell(Tag.Null, new Uint8Array(0)));
+  const build = rowBuilder(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']);
+  const [r] = readRows(buf, 0, build, DEFAULT_DECODE);
+  assert.deepEqual(r, {
+    a: -7, b: 9007199254740993n, c: '-123.45', d: new Date('2024-01-02T03:04:05.006Z'), e: new Date('2024-01-02T00:00:00Z'),
+    f: '00010203-0405-0607-0809-0a0b0c0d0e0f', g: 'héllo', h: null,
+  });
+  const [t] = readRows(buf, 0, rowBuilder(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']), { ...DEFAULT_DECODE, temporal: 'text', bigint: 'string' });
+  assert.equal(t.b, '9007199254740993');
+  assert.equal(t.d, '2024-01-02 03:04:05.006+00');
+  assert.equal(t.e, '2024-01-02');
+});
+
+test('a row with more cells than names is refused', () => {
+  const one = new Uint8Array(4);
+  const buf = row(cell(Tag.I32, one), cell(Tag.I32, one));
+  assert.throws(() => readRows(buf, 0, rowBuilder(['a']), DEFAULT_DECODE), /more cells/);
+  assert.throws(() => readRows(row(cell(Tag.I32, one)), 0, rowBuilder(['a', 'b']), DEFAULT_DECODE), /fewer cells/);
+});
+
+test('a column named __proto__ does not change the prototype', () => {
+  const one = new Uint8Array(4);
+  const [r] = readRows(row(cell(Tag.I32, one)), 0, rowBuilder(['__proto__']), DEFAULT_DECODE);
+  assert.equal(Object.getPrototypeOf(r), Object.prototype);
+  assert.equal(Object.getOwnPropertyDescriptor(r, '__proto__').value, 0);
+});
+
+test('connection URLs', () => {
+  assert.deepEqual(parseUrl('rasterizeddb://al%40ce:p%3Ass@db.example:7000/app?trust=pinned&fingerprint=ab'), {
+    user: 'al@ce', password: 'p:ss', host: 'db.example', port: 7000, database: 'app', tls: { trust: 'pinned', fingerprints: ['ab'] },
+  });
+  assert.deepEqual(parseUrl('unix:/run/rdb.sock'), { socket: '/run/rdb.sock' });
+  assert.deepEqual(parseUrl('rasterizeddb+unix:///run/rdb.sock?database=x'), { socket: '/run/rdb.sock', database: 'x' });
+  const c = resolveConfig({ url: 'rasterizeddb://u:p@h/d', pool: { max: 3 } }, nodeTransport);
+  assert.equal(c.connection.login, 'password');
+  assert.equal(c.pool.max, 3);
+  assert.equal(resolveConfig({ socket: '/s', user: 'app' }, nodeTransport).connection.role, 'app');
+  assert.throws(() => resolveConfig({ host: 'h', login: 'password', user: 'u' }, nodeTransport), /needs user and password/);
+});
+
+test('server errors keep their SQLSTATE; integrity errors without one are known by their words', () => {
+  const e = RasterizedDbError.fromServer('relation "x" does not exist (SQLSTATE 42P01)');
+  assert.equal(e.sqlState, '42P01');
+  assert.equal(e.message, 'relation "x" does not exist');
+  const u = RasterizedDbError.fromServer('duplicate key value violates unique constraint "k"');
+  assert.equal(u.sqlState, '23505');
+  assert.equal(u.code, 'P2002');
+  // A client value that happens to hold the words does not count.
+  assert.equal(RasterizedDbError.fromServer(`Column 'duplicate key value' not found`).sqlState, undefined);
+});
+
+test('unix socket URLs with credentials', () => {
+  assert.deepEqual(parseUrl('rasterizeddb+unix://u:p%40w@/tmp/x/s.sock?database=d'), { socket: '/tmp/x/s.sock', database: 'd', user: 'u', password: 'p@w' });
+});

@@ -65,6 +65,11 @@ pub enum Introspect {
     TableStats(String),
     /// One row per partition of a partitioned table.
     Partitions(String),
+    /// `SHOW DECLARED PARTITIONS`: every `PARTITION BY RANGE | LIST` parent
+    /// (a row with an empty `partition`) and each of its partitions, with
+    /// the bound as written. The catalogue behind it is a protected
+    /// `__rdb_*` table, so this is how a client reads it.
+    DeclaredPartitions,
     /// One row per shard of the cluster map this node serves (sharding-plan.md
     /// B1a.12); no rows on a node that is not a shard.
     Shards,
@@ -368,6 +373,12 @@ pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
             }
             Some(Ok(Introspect::Shards))
         }
+        Some("DECLARED") if words.get(2).copied() == Some("PARTITIONS") => {
+            if words.len() > 3 {
+                return Some(Err("SHOW DECLARED PARTITIONS takes no arguments".to_string()));
+            }
+            Some(Ok(Introspect::DeclaredPartitions))
+        }
         Some("PARTITIONS") => match original.get(2) {
             Some(name) if original.len() == 3 => {
                 Some(Ok(Introspect::Partitions(normalize_name(name))))
@@ -548,6 +559,13 @@ pub fn result_fields(statement: &Introspect) -> Option<Vec<(String, DbType)>> {
             text("cluster_id"),
             text("map_digest"),
         ],
+        Introspect::DeclaredPartitions => vec![
+            text("parent"),
+            text("partition"),
+            text("strategy"),
+            text("key_columns"),
+            text("bound"),
+        ],
         Introspect::Partitions(_) => vec![
             number("pid"),
             text("lo"),
@@ -622,6 +640,7 @@ pub fn result_fields(statement: &Introspect) -> Option<Vec<(String, DbType)>> {
             text("constraint_name"),
             text("on_delete"),
             text("on_update"),
+            text("deferral"),
         ],
         Introspect::Config | Introspect::ConfigKeys => vec![
             text("section"),
@@ -661,6 +680,16 @@ pub async fn execute(statement: &Introspect, database: &Arc<Database>) -> Vec<u8
             Ok(r) => rows(r),
             Err(e) => failure(&e),
         },
+        Introspect::DeclaredPartitions => {
+            match crate::core::rql::declared_partitions::listing(database).await {
+                Ok(list) => rows(
+                    list.into_iter()
+                        .map(|r| row(&r.map(Cell::Text)))
+                        .collect(),
+                ),
+                Err(e) => failure(&e),
+            }
+        }
         Introspect::Partitions(name) => match partitions(database, name).await {
             Ok(r) => rows(r),
             Err(e) => failure(&e),
@@ -2372,6 +2401,9 @@ fn schema_map(database: &Arc<Database>) -> Result<Vec<Row>, String> {
                 Cell::Text(fk.name.clone()),
                 Cell::Text(action_name(&fk.on_delete).to_string()),
                 Cell::Text(action_name(&fk.on_update).to_string()),
+                // `DEFERRABLE INITIALLY DEFERRED` and the like, as
+                // `pg_get_constraintdef` writes it; empty for the default.
+                Cell::Text(fk.deferral.sql().trim().to_string()),
             ]));
         }
 
@@ -2381,6 +2413,7 @@ fn schema_map(database: &Arc<Database>) -> Result<Vec<Row>, String> {
                 Cell::Text(schema.name.clone()),
                 Cell::Text(json.column.clone()),
                 Cell::Text(json.shadow_table.clone()),
+                Cell::Text(String::new()),
                 Cell::Text(String::new()),
                 Cell::Text(String::new()),
                 Cell::Text(String::new()),

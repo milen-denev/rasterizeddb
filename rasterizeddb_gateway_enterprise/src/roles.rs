@@ -105,11 +105,14 @@ fn quoted(name: &str) -> String {
 }
 
 /// Whether a table's name can be written into a `GRANT` here: letters,
-/// digits, `_` and `$`. Any other (a dot, a comma, a quote, a space) would
-/// lean on how the engine's privilege parser splits lists and qualified
-/// names, so such a table is left out of what this API grants.
+/// digits, `_`, `$` and `.`. A dot is part of the name when quoted
+/// (`"denevcloud.cms.articles"`, as an app's own naming makes them): the
+/// engine grants, enforces and revokes it on that table alone, never on
+/// `articles` or `cms.articles`. Any other (a comma, a quote, a space) the
+/// engine's privilege parser does not take even quoted (`relation "x, y"
+/// does not exist`), so such a table is left out of what this API grants.
 fn grantable_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 128 && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+    !name.is_empty() && name.len() <= 128 && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$' || c == '.')
 }
 
 /// Role names no managed role may have: the pseudo-roles and the words a
@@ -587,7 +590,7 @@ pub fn grant_statements(role: &str, owner: &str, cat: &Catalogue, req: &RoleRequ
         return Err((
             400,
             format!(
-                "the database has no table or view {} (GET …/roles lists them; a name with other than letters, digits, _ and $ cannot be granted here)",
+                "the database has no table or view {} (GET …/roles lists them; a name with other than letters, digits, _, $ and . cannot be granted here)",
                 shown.join(", ")
             ),
         ));
@@ -885,7 +888,8 @@ mod tests {
     }
 
     /// A database owned by `acme_owner` (oid 2), with tables `notes`,
-    /// `orders`, `Items`, a view `notes_v`, and a role `app` (oid 3) holding
+    /// `orders`, `Items`, `app.cms.articles` (one name, dots and all), a view
+    /// `notes_v`, and a role `app` (oid 3) holding
     /// SELECT, INSERT on notes and SELECT on orders.
     fn catalogue() -> Catalogue {
         Catalogue::read(&[
@@ -900,7 +904,7 @@ mod tests {
             ),
             rows(
                 &["relname", "relkind", "relowner"],
-                &[&["notes", "r", "2"], &["orders", "p", "2"], &["Items", "r", "2"], &["notes_v", "v", "2"], &["scratch", "r", "3"], &["__rdb_acl", "r", "10"], &["rdb_roles", "r", "10"], &["odd name", "r", "2"]],
+                &[&["notes", "r", "2"], &["orders", "p", "2"], &["Items", "r", "2"], &["notes_v", "v", "2"], &["scratch", "r", "3"], &["__rdb_acl", "r", "10"], &["rdb_roles", "r", "10"], &["odd name", "r", "2"], &["app.cms.articles", "r", "2"]],
             ),
             rows(
                 &["grantee", "grantor", "table_name", "privilege_type"],
@@ -1051,6 +1055,9 @@ mod tests {
             ["GRANT SELECT, UPDATE ON \"Items\" TO \"fresh\"", "GRANT SELECT ON \"notes_v\" TO \"fresh\"", "GRANT SELECT ON \"orders\" TO \"fresh\""]
         );
         assert_eq!(grant_statements("fresh", "acme_owner", &cat, &request(json!({ "grants": [] }))).unwrap(), Vec::<String>::new());
+        // A dotted name is one table, granted quoted, as the page ticks it.
+        let dotted = request(json!({ "grants": [{ "table": "app.cms.articles", "privileges": ["SELECT", "INSERT"] }] }));
+        assert_eq!(grant_statements("fresh", "acme_owner", &cat, &dotted).unwrap(), ["GRANT SELECT, INSERT ON \"app.cms.articles\" TO \"fresh\""]);
     }
 
     #[test]
@@ -1098,6 +1105,7 @@ mod tests {
             grant_statements("app", "acme_owner", &cat, &req).unwrap(),
             [
                 "GRANT SELECT ON \"Items\" TO \"app\"",
+                "GRANT SELECT ON \"app.cms.articles\" TO \"app\"",
                 "GRANT UPDATE ON \"notes\" TO \"app\"",
                 "GRANT SELECT ON \"notes_v\" TO \"app\"",
                 "GRANT SELECT ON \"scratch\" TO \"app\"",

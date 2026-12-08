@@ -1,0 +1,114 @@
+name: Release - JavaScript client
+
+# Tag `js-v<version>` (the version in js/package.json) tests the package
+# against this tree's server and publishes `rasterizeddb` to npm, with
+# provenance. Needs the repository secret NPM_TOKEN (an npm automation or
+# granular token that may publish `rasterizeddb`). Run it by hand with
+# dry_run to see what would be published without publishing.
+
+on:
+  push:
+    tags: ["js-v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Pack and verify only; publish nothing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: test node ${{ matrix.node }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      matrix:
+        node: ["20", "22", "24"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          target: x86_64-unknown-linux-gnu
+      - name: Build the server the live tests run against
+        run: cargo build --locked -p rasterizeddb_core --bin rasterizeddb_core
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: js/package-lock.json
+      - name: Install
+        working-directory: js
+        run: npm ci
+      - name: Type-check the package and its type tests
+        working-directory: js
+        run: npm run check && npm run check:types
+      - name: Test
+        working-directory: js
+        env:
+          RDB_SERVER_BIN: ${{ github.workspace }}/target/debug/rasterizeddb_core
+        run: npm test
+
+  publish:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write # npm provenance
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Install and build
+        working-directory: js
+        run: npm ci && npm run build
+
+      - name: The tag matches package.json
+        if: github.event_name == 'push'
+        working-directory: js
+        run: |
+          tag="${GITHUB_REF_NAME#js-v}"
+          version="$(node -p "require('./package.json').version")"
+          if [ "$tag" != "$version" ]; then
+            echo "tag $GITHUB_REF_NAME names $tag, js/package.json says $version" >&2
+            exit 1
+          fi
+
+      - name: Pack (dry run)
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        working-directory: js
+        run: npm publish --dry-run --access public
+
+      - name: Publish to npm
+        if: github.event_name == 'push' || !inputs.dry_run
+        working-directory: js
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          # A version with a hyphen (1.2.0-beta.1) goes out under the `next` tag.
+          version="$(node -p "require('./package.json').version")"
+          case "$version" in *-*) dist_tag=next ;; *) dist_tag=latest ;; esac
+          npm publish --provenance --access public --tag "$dist_tag"
+
+      - name: GitHub release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "JavaScript client ${{ github.ref_name }}"
+          generate_release_notes: true
+          body: |
+            The JavaScript/TypeScript client and ORM, published to npm as
+            [`rasterizeddb`](https://www.npmjs.com/package/rasterizeddb):
+
+            ```sh
+            npm install rasterizeddb
+            ```
+
+            Node.js 20+, Bun and Deno over the native protocol; Kysely and
+            Drizzle adapters at `rasterizeddb/kysely` and `rasterizeddb/drizzle`.

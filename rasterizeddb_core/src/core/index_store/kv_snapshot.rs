@@ -113,12 +113,14 @@ pub fn prove(stored: Option<Vec<u8>>, now: &KvIdentity, expected: &Identity, has
     let filter = streamed.kept.into_iter().next().map(|(_, b)| b);
     let index: Vec<SectionEntry> =
         streamed.header.sections.iter().filter(|e| e.kind == SectionKind::Index).copied().collect();
-    let has_gin = streamed.header.sections.iter().any(|e| e.kind == SectionKind::Gin);
+    let gin: Vec<SectionEntry> =
+        streamed.header.sections.iter().filter(|e| e.kind == SectionKind::Gin).copied().collect();
     let proven = |filter| Proven {
         filter,
         index,
-        has_gin,
+        gin,
         source: SnapshotSource::Bytes(std::sync::Arc::new(snap)),
+        delta_from: None,
     };
     match (filter, has_filter) {
         (Some(b), true) => Ok(proven(Some(b))),

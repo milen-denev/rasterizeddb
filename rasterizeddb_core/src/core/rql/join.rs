@@ -1408,6 +1408,86 @@ pub fn next_to_scan(plan: &JoinPlan, scanned: &[Option<RowSet>]) -> Option<(usiz
         .map(|i| (i, None))
 }
 
+/// The order [`combine`] joins the relations in: their own order, except
+/// that a relation joined by a cross join (`a CROSS JOIN b`, `FROM a, b`
+/// with no equality between them) waits until the inner joins that do not
+/// need it are done, and joins then, as late as a join keyed on it allows.
+///
+/// `FROM brands b CROSS JOIN featurevalues m JOIN features mt ON mt.id =
+/// m.featureid JOIN eligible e ON e.id = m.productid` built brands × every
+/// feature value first and only then dropped the values the two joins
+/// reject: a statement that ran for ever at 100% CPU. Every product is the
+/// same set of tuples in whatever order it is built, so only its size
+/// changes: the cross join now multiplies what the inner joins kept. When
+/// the first relation is the one cross-joined, the plan starts from the
+/// second.
+///
+/// Only where every join is inner or cross and no relation's `ON` reads
+/// the tuples built so far (`left_condition`, `pair_condition`, a `RIGHT`
+/// or `FULL` join's `match_condition`, an anti-join): those depend on what
+/// is joined before them. The tuple layout never changes, only the order
+/// the slots are filled in.
+fn execution_order(plan: &JoinPlan) -> Vec<usize> {
+    let n = plan.relations.len();
+    let natural = || (0..n).collect::<Vec<usize>>();
+    if n < 3 {
+        return natural();
+    }
+    let reorderable = plan.relations.iter().enumerate().all(|(i, r)| {
+        let plain = r.left_condition.is_none()
+            && r.pair_condition.is_none()
+            && r.match_condition.is_none()
+            && !r.require_unmatched;
+        let kind_ok = match &r.join {
+            None => i == 0,
+            Some(j) => matches!(j.kind, JoinKind::Inner | JoinKind::Cross) && (j.kind == JoinKind::Cross || j.left_rel < i),
+        };
+        plain && kind_ok
+    });
+    if !reorderable {
+        return natural();
+    }
+    let is_cross = |i: usize| plan.relations[i].join.as_ref().is_some_and(|j| j.kind == JoinKind::Cross);
+    let needed_by_later = |i: usize| {
+        plan.relations[i + 1..]
+            .iter()
+            .any(|r| r.join.as_ref().is_some_and(|j| j.kind == JoinKind::Inner && j.left_rel == i))
+    };
+    // Start from the second relation when the first is only cross-joined to
+    // it and the joins after are keyed on the second.
+    let seed = if is_cross(1) && needed_by_later(1) && !needed_by_later(0) { 1 } else { 0 };
+    let deferred = |i: usize| i != seed && (is_cross(i) || i == 0);
+    let mut order = Vec::with_capacity(n);
+    let mut done = vec![false; n];
+    order.push(seed);
+    done[seed] = true;
+    for i in 0..n {
+        if done[i] || deferred(i) {
+            continue;
+        }
+        if let Some(j) = &plan.relations[i].join
+            && j.kind == JoinKind::Inner
+            && !done[j.left_rel]
+        {
+            // Keyed on a deferred relation: it joins now, just before.
+            order.push(j.left_rel);
+            done[j.left_rel] = true;
+        }
+        order.push(i);
+        done[i] = true;
+    }
+    for (i, d) in done.iter_mut().enumerate() {
+        if !*d {
+            order.push(i);
+            *d = true;
+        }
+    }
+    if order != natural() {
+        log::debug!("join order {order:?}: cross joins after the inner joins that do not need them");
+    }
+    order
+}
+
 /// Executes the join over already-scanned per-relation rows.
 ///
 /// `scanned[i]` holds the rows of `plan.relations[i]`. Relations must be joined
@@ -1435,15 +1515,28 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
     }
 
     let width = plan.relations.len();
-    let mut combined: Vec<u32> = Vec::with_capacity(scanned[0].len() * width);
-    for r in 0..scanned[0].len() {
-        combined.push(r as u32);
-        combined.extend(std::iter::repeat_n(NO_ROW, width - 1));
+    let order = execution_order(plan);
+    let seed = order[0];
+    let mut combined: Vec<u32> = Vec::with_capacity(scanned[seed].len() * width);
+    for r in 0..scanned[seed].len() {
+        let at = combined.len();
+        combined.extend(std::iter::repeat_n(NO_ROW, width));
+        combined[at + seed] = r as u32;
     }
+    // The relation the reordered plan no longer starts from is joined as
+    // the cross join its successor made it (`execution_order`).
+    let crossed = JoinedRelation {
+        kind: JoinKind::Cross,
+        left_rel: seed,
+        keys: Vec::new(),
+    };
 
-    for (idx, relation) in plan.relations.iter().enumerate().skip(1) {
-        let Some(join) = relation.join.as_ref() else {
-            continue;
+    for &idx in &order[1..] {
+        let relation = &plan.relations[idx];
+        let join = match relation.join.as_ref() {
+            Some(join) if idx != 0 => join,
+            _ if idx == 0 => &crossed,
+            _ => continue,
         };
 
         // A cross join pairs every combined row with every row of this
@@ -2713,7 +2806,35 @@ fn split_on_condition(on: &str) -> Result<(String, String, Vec<String>), String>
     let mut equality: Option<(String, String)> = None;
     let mut extra: Vec<String> = Vec::new();
 
-    for term in split_conjuncts(on) {
+    // `ON (o.w = n.w AND o.id = n.id)` and `ON (a.x = b.y)`: parentheses
+    // around the whole condition, or around one conjunct, hide nothing. Read
+    // as one term, the parenthesised equality was never taken for the key,
+    // and the join was planned as a cross join under a filter and refused
+    // for its size (go-tpc's TPC-C consistency check 3.3.2.5). A group whose
+    // parentheses enclose a single term that is not a conjunction (an `OR`)
+    // keeps them, as before.
+    let mut terms: Vec<String> = Vec::new();
+    let mut pending: Vec<String> = split_conjuncts(on);
+    pending.reverse();
+    while let Some(term) = pending.pop() {
+        let trimmed = term.trim();
+        let wrapped = trimmed.starts_with('(')
+            && crate::core::rql::expr::matching_paren(trimmed, 0) == Some(trimmed.len() - 1);
+        if wrapped {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            let parts = split_conjuncts(inner);
+            let single_group = parts.len() == 1 && parts[0].trim().starts_with('(');
+            if parts.len() > 1 || single_group || is_column_equality(inner) {
+                for part in parts.into_iter().rev() {
+                    pending.push(part);
+                }
+                continue;
+            }
+        }
+        terms.push(trimmed.to_string());
+    }
+
+    for term in terms {
         let term = term.trim().to_string();
         if term.is_empty() {
             continue;
@@ -2770,6 +2891,17 @@ fn split_on_condition(on: &str) -> Result<(String, String, Vec<String>), String>
         return Ok((String::new(), String::new(), extra));
     };
     Ok((left, right, extra))
+}
+
+/// Whether `term` is `x = y` with a column reference on each side: the shape
+/// a join key takes, inside parentheses or not.
+fn is_column_equality(term: &str) -> bool {
+    let Some(eq) = term.find('=') else { return false };
+    let (lhs, rhs) = (term[..eq].trim(), term[eq + 1..].trim());
+    !matches!(term.as_bytes().get(eq.wrapping_sub(1)), Some(b'<' | b'>' | b'!'))
+        && !rhs.starts_with('=')
+        && is_column_reference(lhs)
+        && is_column_reference(rhs)
 }
 
 /// What a `WHERE` conjunct on the null-supplying side of an outer join means.
@@ -2873,12 +3005,20 @@ fn is_constant_term(term: &str) -> bool {
     let mut word = String::new();
     let mut ok = true;
 
-    let finish_word = |word: &mut String, ok: &mut bool| {
+    // `next` is the character that ended the word. A word just before `(`
+    // that names a function this engine knows is a call, constant when its
+    // arguments are (they are scanned as words too): psql's `\d` footer asks
+    // `pg_relation_is_publishable('<oid>')` beside a join. `pg_catalog.`
+    // qualifies such a call; a relation qualifier is followed by a column
+    // name, which still fails.
+    let finish_word = |word: &mut String, ok: &mut bool, next: char| {
         if !word.is_empty() {
             // A numeric literal is a value, not a reference —  is the
             // constant this function was originally written for.
             let is_number = word.parse::<f64>().is_ok();
-            if !is_number && !OPERATOR_WORDS.iter().any(|k| k.eq_ignore_ascii_case(word)) {
+            let is_call = next == '(' && crate::core::rql::pg_functions::lookup(&word.to_ascii_uppercase(), 0).is_some();
+            let is_schema = next == '.' && word.eq_ignore_ascii_case("pg_catalog");
+            if !is_number && !is_call && !is_schema && !OPERATOR_WORDS.iter().any(|k| k.eq_ignore_ascii_case(word)) {
                 *ok = false;
             }
             word.clear();
@@ -2894,12 +3034,12 @@ fn is_constant_term(term: &str) -> bool {
             }
             None => {
                 if c == '\'' || c == '"' {
-                    finish_word(&mut word, &mut ok);
+                    finish_word(&mut word, &mut ok, c);
                     quote = Some(c);
                 } else if c.is_alphanumeric() || c == '_' {
                     word.push(c);
                 } else {
-                    finish_word(&mut word, &mut ok);
+                    finish_word(&mut word, &mut ok, c);
                 }
             }
         }
@@ -2907,7 +3047,7 @@ fn is_constant_term(term: &str) -> bool {
             return false;
         }
     }
-    finish_word(&mut word, &mut ok);
+    finish_word(&mut word, &mut ok, ' ');
     ok
 }
 
@@ -4415,7 +4555,10 @@ pub fn plan(
                     predicates[rel].push(conjunct);
                 }
             }
-            0 if is_constant_term(&conjunct) => {
+            0 if is_constant_term(&conjunct)
+                && !crate::core::rql::replicated_values::calls_volatile(&conjunct)
+                && !crate::core::rql::generated::moves_a_sequence(&conjunct) =>
+            {
                 // A term of pure literals — `1 = 1` / `1 = 0` — references no
                 // relation but is still meaningful. These arise from resolving a
                 // correlated `EXISTS` whose subquery returned nothing, where the
@@ -7124,6 +7267,13 @@ mod tests {
 
     #[test]
     fn on_still_works_with_a_single_term() {
+        // Parentheses around the condition or a conjunct hide no key.
+        for on in ["(a.x = b.y)", "((a.x = b.y))", "(a.x = b.y AND b.z = 5)", "(b.z = 5) AND (a.x = b.y)"] {
+            let (l, r, _) = split_on_condition(on).unwrap();
+            assert_eq!((l.as_str(), r.as_str()), ("a.x", "b.y"), "{on}");
+        }
+        let (_, _, extra) = split_on_condition("(a.x = b.y AND b.z = 5)").unwrap();
+        assert_eq!(extra, vec!["b.z = 5".to_string()]);
         let (l, r, extra) = split_on_condition("a.x = b.y").unwrap();
         assert_eq!((l.as_str(), r.as_str()), ("a.x", "b.y"));
         assert!(extra.is_empty());
@@ -7734,6 +7884,8 @@ mod constant_term_tests {
             "'a' = 'b' AND 'c' != 'd'",
             "TRUE",
             "'x' CONTAINS 'y'",
+            "pg_catalog.pg_relation_is_publishable('16384')",
+            "strpos('abc', 'b') = 2",
         ] {
             assert!(is_constant_term(term), "{} should be constant", term);
         }
@@ -7748,6 +7900,9 @@ mod constant_term_tests {
             "nam ILIKE '%x%'",
             "id = 1",
             "'a' = other_column",
+            "pg_catalog.pg_relation_is_publishable(c.oid)",
+            "strpos(name, 'b') = 2",
+            "no_such_function('a')",
             "lower('X') = 'x'",
         ] {
             assert!(!is_constant_term(term), "{} should not be constant", term);
