@@ -15573,11 +15573,16 @@ fn retype_nulls_from_flags(
 }
 
 /// `(value write_order, flag write_order)` for every nullable column.
+///
+/// Hidden value columns count: a case-insensitive column's key companion
+/// (`__ci_<col>`) is what GROUP BY and DISTINCT group it by, and it has a
+/// NULL flag of its own. Skipped as hidden, its NULL read as the empty
+/// key, and a TDS table's `GROUP BY s` put NULL and '' in one group.
 fn null_flag_pairs(schema: &crate::core::row::schema::TableSchema) -> Vec<(u64, u64)> {
     schema
         .fields
         .iter()
-        .filter(|f| !crate::core::rql::nullable::is_hidden(&f.name))
+        .filter(|f| !crate::core::rql::nullable::is_flag(&f.name))
         .filter_map(|f| {
             crate::core::rql::nullable::flag_field(&f.name, &schema.fields)
                 .map(|flag| (f.write_order, flag.write_order))

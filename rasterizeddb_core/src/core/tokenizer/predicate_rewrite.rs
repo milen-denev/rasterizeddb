@@ -8200,7 +8200,19 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                     let mut operands: Vec<String> = Vec::new();
                     let mut plain = true;
                     let mut fragment = vec![col.clone()];
-                    for tok in &toks[i + 1..end] {
+                    for (k, tok) in toks[i + 1..end].iter().enumerate() {
+                        // A parenthesis that only groups, as in `a = (a + g)`,
+                        // keeps the run plain: a NULL `g` still makes the
+                        // comparison NULL. Only a call's parenthesis (after a
+                        // name that is not a column) or its commas end it.
+                        // Taking every `(` for a call left `g` unguarded, its
+                        // NULL read as zeroes, and `a = (a + g)` kept the row.
+                        let grouping = matches!(tok, Tok::LPar)
+                            && match toks.get(i + k) {
+                                Some(Tok::Word(w)) => resolve_column(w, schema).is_some(),
+                                Some(Tok::Sym(_)) | Some(Tok::LPar) => true,
+                                _ => false,
+                            };
                         fragment.push(match tok {
                             Tok::Word(w) => match resolve_column(w, schema) {
                                 Some(c) => {
@@ -8214,7 +8226,9 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                                     render_value(tok)
                                 }
                             },
-                            Tok::LPar | Tok::RPar | Tok::Comma => {
+                            Tok::LPar if grouping => tok.render(),
+                            Tok::RPar => tok.render(),
+                            Tok::LPar | Tok::Comma => {
                                 plain = false;
                                 tok.render()
                             }
