@@ -265,7 +265,7 @@ pub fn catalog_syntax(sql: &str) -> Cow<'_, str> {
 }
 
 /// The index of the parenthesis closing the one at `open`, past quotes.
-fn matching_paren_at(bytes: &[u8], open: usize) -> Option<usize> {
+pub(crate) fn matching_paren_at(bytes: &[u8], open: usize) -> Option<usize> {
     let mut depth = 0i32;
     let mut i = open;
     while i < bytes.len() {
