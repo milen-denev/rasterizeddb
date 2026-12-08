@@ -1259,6 +1259,102 @@ fn outer_relation_names(sql: &str) -> Vec<String> {
     names
 }
 
+/// Whether `error` is a value fault one row's arithmetic raises (an
+/// overflow, a division by zero), not one of the statement as a whole.
+fn arithmetic_fault(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.contains("out of range") || e.contains("division by zero") || e.contains("overflow")
+}
+
+/// The rows of `found`, an `operand IN (SELECT e FROM … WHERE p)` whose
+/// inner query failed with an arithmetic fault, as a semi-join reads them:
+/// `p` is tested only on inner rows whose `e` is one of the operand's values
+/// (`e IN (keys) AND p`, the key first), so a row no outer row can match
+/// never evaluates it.
+///
+/// The `IN` (and the `EXISTS` written as one, `exists_to_in`) runs its inner
+/// query alone over every row. PostgreSQL plans both as a semi-join that
+/// compares the key before the rest of the filter, and answered where this
+/// raised "integer out of range" on a row it never reached (protocheck
+/// crazy, every protocol). A fault on a row whose key an outer row holds is
+/// still raised, as it is there.
+///
+/// The operand's values are read from the branch's own `FROM` list, without
+/// its `WHERE`: more keys than the outer rows reaching the `IN`, never
+/// fewer. `None` (the fault stands) for a shape this cannot restrict: an
+/// operand that is not a column, an inner query with grouping, a set
+/// operation, a limit or no `WHERE`.
+async fn semi_join_rows(
+    current: &str,
+    found: &crate::core::rql::subquery::InSubquery,
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Option<Result<Vec<crate::core::row::row::Row>, String>> {
+    use crate::core::rql::join::{find_keyword, find_phrase};
+    // `operand [NOT] IN (`.
+    let head = current[..found.start].trim_end();
+    let head = head.len().checked_sub(2).filter(|&n| head[n..].eq_ignore_ascii_case("IN"))?;
+    let head = current[..head].trim_end();
+    let head = match head.len().checked_sub(3) {
+        Some(n) if head[n..].eq_ignore_ascii_case("NOT") && head[..n].ends_with(|c: char| c.is_whitespace()) => head[..n].trim_end(),
+        _ => head,
+    };
+    let operand_at = head
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '"'))
+        .last()
+        .map(|(i, _)| i)?;
+    let operand = &head[operand_at..];
+    if !operand.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '"') {
+        return None;
+    }
+    // The inner `SELECT e FROM … WHERE p`.
+    let inner = found.inner_sql.trim();
+    if !crate::core::sql_scan::starts_with_keyword(inner, "SELECT") {
+        return None;
+    }
+    let from = find_keyword(inner, "FROM", 0)?;
+    let filter = find_keyword(inner, "WHERE", from)?;
+    if find_phrase(inner, &["GROUP", "BY"], 0).is_some()
+        || ["HAVING", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "WINDOW"]
+            .iter()
+            .any(|k| find_keyword(inner, k, 0).is_some())
+    {
+        return None;
+    }
+    let list = inner["SELECT".len()..from].trim();
+    let list = crate::core::rql::lexer_query::leading_word(list, "DISTINCT").unwrap_or(list).trim();
+    let items = crate::core::sql_scan::split_top_level(list, b',');
+    let [item] = items.as_slice() else { return None };
+    let (expr, _) = crate::core::rql::lexer_query::split_alias(item.trim());
+    if !crate::core::rql::lexer_query::find_aggregate_calls(expr).is_empty() {
+        return None;
+    }
+    let predicate_end = find_phrase(inner, &["ORDER", "BY"], filter).unwrap_or(inner.len());
+    let predicate = inner[filter + "WHERE".len()..predicate_end].trim();
+    // The operand's values, from the FROM list of the branch it is in.
+    let branch = set_op_branch_at(current, found.start);
+    let outer_from = find_keyword(branch, "FROM", 0)?;
+    let outer_end = ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH"]
+        .iter()
+        .filter_map(|k| find_keyword(branch, k, outer_from + 4))
+        .min()
+        .unwrap_or(branch.len());
+    let keys_sql = format!("SELECT DISTINCT {operand} FROM {}", branch[outer_from + 4..outer_end].trim());
+    let keys = run_subquery_for(&keys_sql, database, tx, SubqueryNeed::Membership).await.ok()?;
+    if keys.is_empty() {
+        return Some(Ok(Vec::new()));
+    }
+    let (keys, _) = crate::core::rql::subquery::rows_to_value_list_as(&keys, false, true, false).ok()?;
+    // A NULL key matches no outer value, but under `NOT IN` a NULL among
+    // the values makes the answer unknown, so it is kept there.
+    let nulls = if found.negated_start.is_some() { format!(" OR ({expr}) IS NULL") } else { String::new() };
+    let restricted =
+        format!("SELECT {expr} FROM {} WHERE (({expr}) IN {keys}{nulls}) AND ({predicate})", inner[from + 4..filter].trim());
+    Some(run_subquery_for(&restricted, database, tx, SubqueryNeed::Membership).await)
+}
+
 /// [`outer_relation_names`] of the set-operation branch of `sql` that holds
 /// byte `at`, or of the whole statement when it is not a set operation.
 ///
@@ -1320,6 +1416,14 @@ mod set_op_branch_tests {
         assert!(!names.iter().any(|n| n == "x"), "{names:?}");
         let first = outer_relation_names_at(sql, 10);
         assert!(first.iter().any(|n| n == "x"), "{first:?}");
+    }
+
+    #[test]
+    fn each_branch_is_spanned_without_its_operator_words_or_the_tail() {
+        let sql = "SELECT a FROM t UNION ALL (SELECT b FROM u) EXCEPT SELECT c FROM v ORDER BY 1 LIMIT 2";
+        let spans: Vec<&str> = super::set_op_branch_spans(sql).into_iter().map(|(a, b)| &sql[a..b]).collect();
+        assert_eq!(spans, vec!["SELECT a FROM t", "SELECT b FROM u", "SELECT c FROM v"]);
+        assert!(super::set_op_branch_spans("SELECT a FROM t WHERE a IN (SELECT 1 UNION SELECT 2)").is_empty());
     }
 
     #[test]
@@ -2477,6 +2581,13 @@ pub async fn substitute_in_subqueries(
                         .to_string(),
                 );
             }
+            // An arithmetic fault in the inner query's filter, over a row no
+            // outer row asks about: answered as PostgreSQL's semi-join does,
+            // which tests the key first (`semi_join_rows`).
+            Err(e) if arithmetic_fault(&e) => match Box::pin(semi_join_rows(&current, &found, database, tx)).await {
+                Some(rows) => rows?,
+                None => return Err(e),
+            },
             Err(e) => return Err(e),
         };
         // `(a, b) IN (SELECT x, y …)`: the rows as a row list, which the row
@@ -7753,6 +7864,130 @@ fn constant_condition_holds(condition: &str) -> Result<bool, String> {
 /// Kept out of `execute_with_context`'s own frame: that function is one large
 /// match and its future is the sum of every arm's locals.
 async fn execute_union(sql: &str, database: &Arc<Database>, tx: TxId) -> Vec<u8> {
+    // A NUMERIC column beside a branch whose type or scale is not known here
+    // (an expression over a derived table, a join a correlated subquery
+    // became, a window) was refused before anything ran ("UNION column 2 is
+    // NUMERIC in one branch and of a type this cannot tell in another", "…
+    // at a scale this cannot tell"). Such a branch is run into a relation
+    // first, `SELECT * FROM (branch) alias` materialised, whose columns carry
+    // the type and scale its rows were made at; the statement runs over it.
+    let untyped = branches_without_numeric_types(sql, database);
+    if !untyped.is_empty() {
+        let mut wrapped = sql.to_string();
+        for (n, (start, end)) in untyped.into_iter().rev() {
+            wrapped = format!("{}SELECT * FROM ({}) __ub{n}{}", &wrapped[..start], &wrapped[start..end], &wrapped[end..]);
+        }
+        match Box::pin(crate::core::rql::cte::materialize_derived(&wrapped, database, tx)).await {
+            Ok(Some(materialized)) => {
+                let result = Box::pin(execute_union_inner(&materialized.rewritten, database, tx)).await;
+                crate::core::rql::cte::drop_temps(database, &materialized.temps, tx).await;
+                return result;
+            }
+            Ok(None) => {}
+            Err(e) => return ddl_error(&e),
+        }
+    }
+    Box::pin(execute_union_inner(sql, database, tx)).await
+}
+
+/// The branches of a set operation `sql`, by index with their byte range in
+/// `sql`, whose type or scale at a NUMERIC output column the branch text
+/// cannot give (`set_ops::union_decimal_scales` refuses those).
+fn branches_without_numeric_types(sql: &str, database: &Arc<Database>) -> Vec<(usize, (usize, usize))> {
+    let Some(Ok(parts)) = crate::core::rql::join::split_union(sql) else { return Vec::new() };
+    let declared: Vec<Vec<Option<crate::core::db_type::DbType>>> = parts
+        .branches
+        .iter()
+        .enumerate()
+        .map(|(at, b)| crate::core::rql::set_ops::branch_types(b, database, &[], at > 0))
+        .collect();
+    let decimal = |t: Option<&Option<crate::core::db_type::DbType>>| t == Some(&Some(crate::core::db_type::DbType::DECIMAL));
+    let width = declared.iter().map(Vec::len).max().unwrap_or(0);
+    let numeric: Vec<usize> = (0..width).filter(|&at| declared.iter().any(|d| decimal(d.get(at)))).collect();
+    if numeric.is_empty() {
+        return Vec::new();
+    }
+    let spans = set_op_branch_spans(sql);
+    if spans.len() != parts.branches.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (n, branch) in parts.branches.iter().enumerate() {
+        if crate::core::rql::set_ops::constant_branch(branch).is_some() {
+            continue;
+        }
+        let scales = || recognize_query_purpose(branch).and_then(|p| query_output_scales(&p, database));
+        let unknown = numeric.iter().any(|&at| match declared[n].get(at) {
+            None | Some(None) => true,
+            Some(Some(crate::core::db_type::DbType::DECIMAL)) => scales().and_then(|s| s.get(at).copied()).is_none(),
+            Some(Some(_)) => false,
+        });
+        if unknown {
+            out.push((n, spans[n]));
+        }
+    }
+    out
+}
+
+/// Each branch of a set operation `sql` as its byte range in `sql`: without
+/// an `ALL`/`DISTINCT` after the operator, its own parentheses, or the
+/// whole's trailing `ORDER BY`/`LIMIT`/`OFFSET`/`FETCH` on the last one.
+/// Empty when `sql` has no top-level set operator.
+pub(crate) fn set_op_branch_spans(sql: &str) -> Vec<(usize, usize)> {
+    use crate::core::rql::join::find_keyword;
+    let mut ops: Vec<(usize, usize)> = Vec::new();
+    for kw in ["UNION", "INTERSECT", "EXCEPT"] {
+        let mut from = 0;
+        while let Some(p) = find_keyword(sql, kw, from) {
+            ops.push((p, p + kw.len()));
+            from = p + kw.len();
+        }
+    }
+    if ops.is_empty() {
+        return Vec::new();
+    }
+    ops.sort();
+    let mut bounds: Vec<(usize, usize)> = Vec::with_capacity(ops.len() + 1);
+    let mut start = 0;
+    for (p, e) in &ops {
+        bounds.push((start, *p));
+        start = *e;
+    }
+    bounds.push((start, sql.trim_end().trim_end_matches(';').trim_end().len()));
+    let last = bounds.len() - 1;
+    bounds
+        .into_iter()
+        .enumerate()
+        .map(|(i, (mut a, mut b))| {
+            let lead = |text: &str| text.len() - text.trim_start().len();
+            a += lead(&sql[a..b]);
+            b = a + sql[a..b].trim_end().len();
+            for word in ["ALL", "DISTINCT"] {
+                let t = &sql[a..b];
+                if t.len() > word.len()
+                    && t.as_bytes()[..word.len()].eq_ignore_ascii_case(word.as_bytes())
+                    && !t.as_bytes()[word.len()].is_ascii_alphanumeric()
+                {
+                    a += word.len();
+                    a += lead(&sql[a..b]);
+                }
+            }
+            if sql[a..b].starts_with('(') {
+                if let Some(close) = crate::core::sql_scan::matching_paren_at(&sql.as_bytes()[..b], a) {
+                    return (a + 1, close);
+                }
+            }
+            if i == last {
+                if let Some(cut) = ["ORDER", "LIMIT", "OFFSET", "FETCH"].iter().filter_map(|k| find_keyword(&sql[a..b], k, 0)).min() {
+                    b = a + sql[a..a + cut].trim_end().len();
+                }
+            }
+            (a, b)
+        })
+        .collect()
+}
+
+async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> Vec<u8> {
     let mut parts = match crate::core::rql::join::split_union(sql) {
         Some(Ok(parts)) => parts,
         Some(Err(e)) => return ddl_error(&e),
