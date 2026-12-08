@@ -1,5 +1,66 @@
 # Releases
 
+## 1.2.3 (2026-12-08)
+
+A reliability release: no new features. Every fix below was found by `tools/protocheck`, a new harness that sends the same generated statements over the PostgreSQL, native, MySQL and SQL Server protocols at once and compares the answers with PostgreSQL 18 and MySQL 8.4. It also covers bound parameters against literal text, nested queries, concurrent races, bank transfers under `SIGKILL`, and a wire fuzzer.
+
+### Silent wrong answers fixed
+
+- **A reader could see half of a committed transaction.** `RELEASE SAVEPOINT` took the savepoint out of the set of running transactions. A statement reading under a snapshot taken before the parent committed then saw the savepoint's writes but not the parent's. Every MySQL and SQL Server statement inside a transaction block runs under a released savepoint, and so do ORMs' nested transactions, so a reader could see a transfer's debit without its credit. Under load, a `SUM` over 40 accounts was wrong in 311 of 405 reads.
+- **SQL Server: `WITH (UPDLOCK)` locked nothing.** Every table hint was dropped, so a read-then-write under `UPDLOCK` let concurrent transactions overwrite each other: about 40% of increments were lost with four clients. `UPDLOCK` and `XLOCK` now lock the rows read as `FOR UPDATE` does; `HOLDLOCK`, `REPEATABLEREAD` and `SERIALIZABLE` lock them as `FOR SHARE` does.
+- **SQL Server: a parameter declared a number was compared as text.** `@P2 < @P3` declared `int` and bound to -7 and -9 answered true.
+- **PostgreSQL protocol: `-$1` bound to a negative number commented out the rest of the statement.** It was written into the statement as `--1`, so the conditions after it were ignored.
+- **PostgreSQL protocol: an expression over a parameter was described as text and sent as an integer.** For `$1 AS c` or `ABS(NULLIF($1, $2))`, clients that read results in binary (tokio-postgres, pgjdbc, Npgsql) decoded garbage. A parameter that is a whole select item is now typed by its parameter and named `?column?`, as PostgreSQL does.
+- **MySQL: a connection could fall one answer behind.** A prepared `WITH` whose body held a correlated subquery sent its rows with no column header. The client took the first row for an OK packet, and every later answer on the connection belonged to the statement before it.
+- `WHERE a = (a + g)` read a NULL `g` as zero and matched the row.
+- `GROUP BY` and `SELECT DISTINCT` over a case-insensitive column merged NULL with `''`, on one table and over joins. Every text column created over the SQL Server protocol is case-insensitive.
+
+### Data at risk fixed
+
+- `DROP TABLE t junk` dropped `t`: the words after the name were ignored. Only `CASCADE` or `RESTRICT` may follow the name now.
+- `DROP TABLE` of an unquoted name holding a control byte dropped the table without its exclusive lock, while other statements could still be reading it.
+
+### Statements that failed, now answered
+
+- A correlated `EXISTS`, `IN` or scalar subquery in the second or a later branch of `UNION`, `INTERSECT` or `EXCEPT` failed with "missing FROM-clause entry" or was refused.
+- A scalar subquery correlated with a query nested inside the statement, such as a derived table inside an `EXISTS`, failed with "missing FROM-clause entry".
+- Over the PostgreSQL protocol, these were described with no columns while their rows were still sent: a correlated subquery over a derived table, a set operation whose first branch reads a derived table, and a `WITH` holding a correlated subquery. psql failed with "server sent data without prior row description", other drivers with "DataRow field count does not match", and a comparison with such a subquery with "operator does not exist: integer >= text".
+- **Native protocol:** a read with `WITH` or a derived table (`FROM (SELECT …)`) was refused; it now runs under one snapshot, as over the PostgreSQL protocol. A window over an expression works too. A write with `WITH` is still refused.
+- A `UNION`, `INTERSECT` or `EXCEPT` with a `NUMERIC` column beside a branch whose type or scale could not be read off its text was refused. Such branches include an expression over a derived table, a correlated subquery, and a window.
+- A correlated `EXISTS` or an `IN` whose inner filter overflowed on a row no outer row matched failed with "integer out of range". The filter is now evaluated only on rows whose key an outer row holds, the key tested first. A fault on such a row is still raised.
+- **Case-insensitive columns:** `UNION`, `INTERSECT` and `EXCEPT` of `SELECT *`, and `SELECT DISTINCT` of such a column beside an expression. A product in the select list (`x.id * 2`) was mistaken for `*` and refused over a column the query never selected.
+- `BETWEEN` with anything but a plain column on its left (`a - g BETWEEN …`, `$1 BETWEEN lo AND hi`).
+- `MAX(5) OVER (…)` and `PARTITION BY 1` ("Column '5' not found").
+- `(a - CASE WHEN a < 5 THEN … END)` ("function '' is not supported yet"), and a `WHERE` term of constants calling a function beside a join.
+- A `WHERE` in the first branch of a `UNION` whose next branch had a correlated subquery ("syntax error at or near \">\"").
+- `- -1`, as the MySQL and SQL Server front ends write a bound -1 after a minus.
+- **MySQL:** a number bound where the statement expects text (`ABS(?)`, `COALESCE(?, col)`) was refused. A numeric parameter sent over the binary protocol was compared as a string on some paths (`NULLIF(?, id)`).
+
+### Memory
+
+- **Idle memory no longer grows with each burst of work.** Four passes of the same 300 statements used to leave the server at 85, 174, 208 and 226 MB of anonymous memory when idle. Ten passes of the same 150 statements now leave 15 to 24 MB, level from the fifth pass; with `RDB_IDLE_TRIM=0` the same passes reach 58 MB. Measured per memory mapping and in glibc's own accounting: the live heap stays under 2 MB, so there is no leak. Three allocator effects held the memory:
+  - glibc raised its thresholds after each large free;
+  - `malloc_trim` never trims a thread arena's free top;
+  - transparent huge pages collapsed memory the pool had released back into resident 2 MiB pages.
+- Each worker returns its own memory-pool pages when it goes idle. The allocator frees a thread's pages only on that thread, so the idle trim, which ran on another thread, released none of them.
+
+### Speed
+
+- A transaction that took many savepoints paid for each one again at every conflict check: 2,000 `SAVEPOINT` / `UPDATE` / `RELEASE` took 2.3 times as long as the same updates without savepoints. It is linear now, which MySQL and SQL Server blocks rely on, since each of their statements runs under a savepoint.
+
+### Fixed
+
+- Two inputs from the wire fuzzer ended a worker: a byte that starts no T-SQL token followed by a multi-byte character, and an unclosed quote ending in a multi-byte character in a statement that failed.
+
+### Behaviour changes
+
+- **The server turns transparent huge pages off for its own process.** `RDB_HUGE_PAGES=1` (or mimalloc's `MIMALLOC_ALLOW_THP`) keeps them.
+- **glibc's thresholds are fixed** at 32 MiB for `mmap` and 4 MiB for trimming. `RDB_BOUND_ALLOCATOR=0`, or setting `MALLOC_MMAP_THRESHOLD_` or `MALLOC_TRIM_THRESHOLD_`, leaves glibc's own behaviour. Busy throughput measured the same.
+- **The first statement after a quiet spell of about five seconds takes longer**, because the memory returned to the system faults back in: a 40,000-row range read went from 69 ms to 86 ms, a `GROUP BY` from 26 ms to 40 ms. Later statements run at full speed. `RDB_IDLE_TRIM=0` keeps the memory instead.
+- **SQL Server table hints lock.** A read under `UPDLOCK` or `XLOCK` now waits for, and blocks, other writers of the rows it reads. Under `HOLDLOCK`, `REPEATABLEREAD` or `SERIALIZABLE` it blocks their writes. A hint on a query with aggregates, grouping, `DISTINCT` or a set operation is still ignored. `NOLOCK` and `ROWLOCK` are still ignored.
+- **`DROP TABLE` reads its name as PostgreSQL does.** Words other than `CASCADE` or `RESTRICT` after the name, and an unquoted name that starts with a digit or holds a control byte or a symbol, are refused with `42601`. Quote such a name.
+- The embedded server sets the same glibc thresholds and trims when idle, but leaves huge pages, and its host's runtime threads, alone.
+
 ## 1.2.2 (2026-12-08)
 
 ### Silent wrong answers fixed
