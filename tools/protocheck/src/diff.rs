@@ -134,9 +134,16 @@ fn disagreement(res: &[(Target, String, Outcome)], ordered: bool) -> Option<BTre
     if groups.len() > 1 { Some(groups) } else { None }
 }
 
+/// Whether the targets that answered disagree: a WRONG answer even when
+/// another target also failed. Counted as an error split whenever any
+/// target failed, a front end whose connection had gone out of step (rows
+/// for the previous statement) hid among the refusals.
+pub(crate) fn answers_disagree<V>(groups: &BTreeMap<String, V>) -> bool {
+    groups.keys().filter(|k| k.as_str() != "ERROR").count() > 1
+}
+
 fn report(log: &mut String, n: u64, st: &Stmt, res: &[(Target, String, Outcome)], groups: &BTreeMap<String, Vec<Target>>) {
-    let errs = groups.contains_key("ERROR");
-    let kind = if errs { "ERROR-SPLIT" } else { "WRONG" };
+    let kind = if answers_disagree(groups) { "WRONG" } else { "ERROR-SPLIT" };
     let _ = writeln!(log, "== #{n} {kind} [{}]", st.kind);
     let mut seen_sql: Vec<&str> = Vec::new();
     for (t, sql, o) in res {
@@ -195,7 +202,7 @@ pub async fn run(opts: Opts, ep: Endpoints) -> Result<()> {
                 let e = stats.entry(w.kind).or_default();
                 e.0 += 1;
                 if let Some(gr) = disagreement(&res, false) {
-                    if gr.contains_key("ERROR") { e.2 += 1 } else { e.1 += 1 }
+                    if answers_disagree(&gr) { e.1 += 1 } else { e.2 += 1 }
                     report(&mut s.log, n, &w, &res, &gr);
                 }
                 dump.clone()
@@ -210,7 +217,7 @@ pub async fn run(opts: Opts, ep: Endpoints) -> Result<()> {
             all_err += 1;
         }
         if let Some(gr) = disagreement(&res, st.ordered) {
-            if gr.contains_key("ERROR") { e.2 += 1 } else { e.1 += 1 }
+            if answers_disagree(&gr) { e.1 += 1 } else { e.2 += 1 }
             report(&mut s.log, n, &st, &res, &gr);
             if st.kind == "dump" {
                 // Re-sync the copies so one divergence is not reported forever.

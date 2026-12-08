@@ -30,6 +30,7 @@ that some targets failed and others answered.
     O="--oracle-pg 127.0.0.1:55901 --oracle-my 127.0.0.1:33901"
     target/debug/protocheck diff  --seed 1 --queries 2000 $O --out out-1      # out-1/report.txt
     target/debug/protocheck cache --seed 1 --templates 300 $O --out out-1     # out-1/cache-report.txt
+    PCK_TRACE=1 target/debug/protocheck cache … --targets rdb-mysql,oracle-mysql   # also out-1/cache-trace.txt: every execution, to find where a connection first went wrong
     target/debug/protocheck chaos --secs 120
     ./crashloop.sh BIN /tmp/pck-crash 20
 

@@ -220,6 +220,7 @@ pub async fn run(seed: u64, templates: u64, execs: u64, targets: Vec<Target>, ep
         }
     }
     let mut log = String::new();
+    let mut trace = String::new();
     let (mut wrong, mut splits, mut runs) = (0u64, 0u64, 0u64);
     for n in 0..templates {
         g.params = Some(Vec::new());
@@ -251,12 +252,21 @@ pub async fn run(seed: u64, templates: u64, execs: u64, targets: Vec<Target>, ep
             });
             let res: Vec<(String, String, Outcome)> = join_all(futs).await.into_iter().flatten().collect();
             runs += 1;
+            // `PCK_TRACE=1`: every execution, not just the splits, to find
+            // where a connection first went wrong.
+            if std::env::var_os("PCK_TRACE").is_some() {
+                let _ = writeln!(trace, "== template {n} exec {e} values {vals:?}");
+                for (name, sql, o) in &res {
+                    let c = canon(o, st.ordered);
+                    let _ = writeln!(trace, "  {name:<20} {sql}\n      -> {}", c.lines().take(3).collect::<Vec<_>>().join(" ; "));
+                }
+            }
             let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for (name, _, o) in &res {
                 groups.entry(canon(o, st.ordered)).or_default().push(name.clone());
             }
             if groups.len() > 1 {
-                let kind = if groups.contains_key("ERROR") { splits += 1; "ERROR-SPLIT" } else { wrong += 1; "WRONG" };
+                let kind = if crate::diff::answers_disagree(&groups) { wrong += 1; "WRONG" } else { splits += 1; "ERROR-SPLIT" };
                 let _ = writeln!(log, "== template {n} exec {e} {kind} [{}] values {vals:?} (history {:?})", st.kind, &history[..history.len() - 1]);
                 for (name, sql, o) in &res {
                     let shown = match o {
@@ -278,6 +288,9 @@ pub async fn run(seed: u64, templates: u64, execs: u64, targets: Vec<Target>, ep
     let summary = format!("cache seed {seed}: {runs} executions, wrong {wrong}, error-split {splits}\n");
     log.insert_str(0, &summary);
     std::fs::write(format!("{out}/cache-report.txt"), &log)?;
+    if !trace.is_empty() {
+        std::fs::write(format!("{out}/cache-trace.txt"), &trace)?;
+    }
     print!("{summary}");
     Ok(())
 }
