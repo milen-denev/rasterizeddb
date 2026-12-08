@@ -350,8 +350,12 @@ impl Builder {
 
     /// Hands freed memory back to the operating system once no statement
     /// has run for a few seconds (default on; glibc only, where a process
-    /// otherwise holds its high-water mark until it exits). `false` leaves
-    /// the allocator alone, for an application that manages it itself.
+    /// otherwise holds its high-water mark until it exits). On, it also
+    /// fixes glibc's mmap and trim thresholds at 32 and 4 MiB unless
+    /// `tune_allocator` or glibc's own `MALLOC_*_THRESHOLD_` variables say
+    /// otherwise (`rasterizeddb_core::bound_allocator`): left to ratchet,
+    /// glibc's per-thread arenas never gave memory back. `false` leaves the
+    /// allocator alone, for an application that manages it itself.
     pub fn idle_trim(mut self, on: bool) -> Self {
         self.settings.idle_trim = on;
         self

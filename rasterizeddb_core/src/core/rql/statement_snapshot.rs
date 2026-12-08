@@ -263,9 +263,9 @@ pub fn settle_target(target: &Arc<AtomicU64>, tx: crate::core::mvcc::TxId, fresh
     }
 }
 
-/// Whether the caller runs inside [`scope`]. For the tests that pin which
-/// paths read a statement under one snapshot.
-#[cfg(test)]
+/// Whether the caller runs inside [`scope`]: a nested scope would reset the
+/// snapshot the statement already reads under (the native protocol's
+/// statement path, run inside pgwire's for a native block, asks).
 pub(crate) fn in_scope() -> bool {
     READ.try_with(|_| ()).is_ok()
 }

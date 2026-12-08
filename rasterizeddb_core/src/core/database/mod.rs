@@ -8014,11 +8014,25 @@ async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
     // each call read the wall clock, so `INSERT … VALUES (now(), now())`
     // stored two different times over native. A caller that already set one
     // (a native block runs through pgwire's path) keeps it.
+    //
+    // A read-only statement reads under one snapshot, as pgwire scopes one
+    // (`statement_snapshot`): its subqueries are read into literals, its
+    // catalogue relations and CTE bodies materialised, and its outer query
+    // run, each a read of its own, and with a snapshot each a commit landing
+    // between two showed in one and not the other. Not inside a scope
+    // already (a native block runs through pgwire's path), which a nested
+    // one would reset.
+    let scoped = crate::core::rql::statement_snapshot::is_read_only(query)
+        && !crate::core::rql::statement_snapshot::in_scope();
+    let body = Box::pin(run_native_query_body(query, database));
+    let body = async move {
+        if scoped { crate::core::rql::statement_snapshot::scope(body).await } else { body.await }
+    };
     if crate::core::statement_clock::current().is_some() {
-        return Box::pin(run_native_query_body(query, database)).await;
+        return body.await;
     }
     let clock = crate::core::statement_clock::StatementClock::starting(None);
-    crate::core::statement_clock::scope(clock, Box::pin(run_native_query_body(query, database))).await
+    crate::core::statement_clock::scope(clock, body).await
 }
 
 async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> {
@@ -8141,14 +8155,20 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
         None => stmt,
     };
 
-    // A CTE or a derived table runs its bodies and the outer statement in one
-    // statement transaction that pgwire opens, commits or replays around
-    // them; a native statement has no such transaction to hand them.
+    // A CTE or a derived table: its bodies are materialised into temporary
+    // relations the outer statement reads, as pgwire does. A read only: a
+    // write runs its bodies and itself in one statement transaction that
+    // pgwire opens, commits or replays around them, and a native statement
+    // has no such transaction to hand them. The reads share the statement's
+    // one snapshot (`run_native_query`), the bodies' included.
     if crate::core::rql::cte::has_with_clause(stmt) || crate::core::rql::cte::next_derived_table(stmt).is_some() {
-        return error_response(
-            "WITH (a CTE) and FROM (SELECT …) (a derived table) are not supported over the native protocol yet; \
-             use the PostgreSQL protocol for this statement",
-        );
+        if !crate::core::rql::statement_snapshot::is_read_only(stmt) {
+            return error_response(
+                "a write with WITH (a CTE) or FROM (SELECT …) (a derived table) is not supported over the native \
+                 protocol yet; use the PostgreSQL protocol for this statement",
+            );
+        }
+        return Box::pin(run_native_materialized(stmt, database)).await;
     }
 
     // A `LATERAL` item — what a correlated scalar subquery was just
@@ -8177,6 +8197,47 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
 
 /// [`run_native_query_body`]'s last step: the catalogue relations the
 /// statement reads, built for it, and the statement run.
+/// A read-only `SELECT` with CTEs or derived tables: each body materialised
+/// into a temporary relation (`rql::cte`), under `FROZEN_TX` as pgwire's
+/// autocommit read materialises a derived table, the outer statement run
+/// over them, and the relations dropped on every path out. Before this a
+/// native client was refused every such statement that pgwire, MySQL and
+/// SQL Server clients ran (protocheck cache: 32 of 1,488 executions).
+async fn run_native_materialized(stmt: &str, database: Arc<Database>) -> Vec<u8> {
+    let tx = crate::core::mvcc::transaction::FROZEN_TX;
+    // Every relation it names, at once and in name order, before any part
+    // runs (§7 Acquisition), as pgwire takes them; nothing without an owner.
+    if let Err(e) = crate::core::rql::executor::lock_statement_set(&database, stmt).await {
+        return error_response(&e);
+    }
+    let materialized = match crate::core::rql::cte::materialize(stmt, &database, tx).await {
+        Ok(m) => m,
+        Err(e) => return error_response(&e),
+    };
+    let after_cte = materialized.as_ref().map(|m| m.rewritten.as_str()).unwrap_or(stmt);
+    let derived = match crate::core::rql::cte::materialize_derived(after_cte, &database, tx).await {
+        Ok(d) => d,
+        Err(e) => {
+            if let Some(m) = &materialized {
+                crate::core::rql::cte::drop_temps(&database, &m.temps, tx).await;
+            }
+            return error_response(&e);
+        }
+    };
+    let effective = derived.as_ref().map(|d| d.rewritten.as_str()).unwrap_or(after_cte);
+    // The relations are this execution's: a parse of the rewritten text
+    // names relations the next execution will not have.
+    crate::core::rql::prepared::note_rewritten();
+    let response = Box::pin(run_native_with_catalog(effective, database.clone())).await;
+    if let Some(d) = &derived {
+        crate::core::rql::cte::drop_temps(&database, &d.temps, tx).await;
+    }
+    if let Some(m) = &materialized {
+        crate::core::rql::cte::drop_temps(&database, &m.temps, tx).await;
+    }
+    response
+}
+
 async fn run_native_with_catalog(stmt: &str, database: Arc<Database>) -> Vec<u8> {
     // The catalogue relations (`pg_tables`, `pg_class`,
     // `information_schema.tables` and the rest) exist only per statement:

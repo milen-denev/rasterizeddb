@@ -1268,8 +1268,17 @@ impl TransactionManager {
     /// Nothing has to move, because a sub-transaction already resolves through
     /// its parent. Releasing only means it can no longer be rolled back on its
     /// own, which the caller enforces by dropping it from the savepoint stack.
+    ///
+    /// It stays running until its family retires with the parent
+    /// (`retire_family`). Taken out here, a snapshot taken while the parent
+    /// ran counted the savepoint as not running then, so the moment the
+    /// parent committed, a statement still reading under that snapshot saw
+    /// the savepoint's writes and not the parent's own: a transfer's debit
+    /// without its credit. Every MySQL and SQL Server statement in a block
+    /// runs under a released savepoint (protocheck bank: SUM over accounts
+    /// off by one transfer in 311 of 405 reads).
     pub fn release_savepoint(&self, tx: TxId) {
-        self.inner.write().running.remove(&tx);
+        let _ = tx;
     }
 
     /// The top-level transaction `tx` belongs to: `tx` itself unless it is a
@@ -1794,31 +1803,29 @@ impl TransactionManager {
 
     /// Every id `own` counts as its own: itself, the savepoints under it, and
     /// the transactions it is a savepoint of.
+    ///
+    /// That is the whole tree under `own`'s top-level transaction: a
+    /// savepoint's *ancestors* are its own (a write made before it was opened
+    /// carries the outer id and must stay visible inside it), and so is every
+    /// descendant of any of them, released ones included. Walked down from the
+    /// root through `children`, once.
+    ///
+    /// It was a fixed point over the whole `parent` map, every open
+    /// transaction's savepoints, repeated until nothing changed, under the
+    /// read lock every statement takes. A released savepoint stays in that map
+    /// until its transaction ends, and every MySQL and SQL Server statement in
+    /// a block opens one, so a transaction of N statements paid O(N) set
+    /// inserts per statement: 2 000 savepointed UPDATEs ran 2.3x the time of
+    /// the same UPDATEs bare, a third of it in this function.
     fn family_locked(inner: &Inner, own: TxId) -> BTreeSet<TxId> {
-        let mut family = BTreeSet::new();
-        if own != NO_TX {
-            family.insert(own);
-            loop {
-                let before = family.len();
-                for (child, parent) in inner.parent.iter() {
-                    if family.contains(parent) {
-                        family.insert(*child);
-                    }
-                }
-                // A savepoint's *ancestors* are its own too: a write made before
-                // the savepoint was opened carries the outer id and must stay
-                // visible inside it.
-                let mut ancestor = own;
-                while let Some(parent) = inner.parent.get(&ancestor).copied() {
-                    family.insert(parent);
-                    ancestor = parent;
-                }
-                if family.len() == before {
-                    break;
-                }
-            }
+        if own == NO_TX {
+            return BTreeSet::new();
         }
-        family
+        let mut root = own;
+        while let Some(parent) = inner.parent.get(&root).copied() {
+            root = parent;
+        }
+        Self::collect_family(inner, root)
     }
 
     /// Fixes `tx`'s snapshot for its whole life, rather than one per statement.
@@ -2409,6 +2416,32 @@ mod savepoint_tests {
             m.snapshot(NO_TX).sees(sp, NO_TX, &resolver(&m)),
             "released work commits with it"
         );
+    }
+
+    /// A snapshot taken while the parent ran keeps seeing none of the
+    /// transaction once it commits: released savepoints' writes included,
+    /// or one statement reads half a transaction.
+    #[test]
+    fn a_released_savepoint_is_not_seen_by_a_snapshot_older_than_the_commit() {
+        let m = TransactionManager::in_memory();
+        let outer = m.begin();
+        let first = m.begin_savepoint(outer);
+        m.release_savepoint(first);
+        let second = m.begin_savepoint(outer);
+        m.release_savepoint(second);
+
+        let reader = m.begin();
+        let before = m.snapshot(reader);
+        m.commit(outer);
+
+        for id in [outer, first, second] {
+            assert!(!before.sees(id, NO_TX, &resolver(&m)), "{id} seen by a snapshot taken before the commit");
+        }
+        let after = m.snapshot(NO_TX);
+        for id in [outer, first, second] {
+            assert!(after.sees(id, NO_TX, &resolver(&m)), "{id} not seen after the commit");
+        }
+        m.commit(reader);
     }
 
     /// And it aborts with its parent, released or not.

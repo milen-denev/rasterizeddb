@@ -715,6 +715,12 @@ fn is_string_type(tokens: &[Token]) -> bool {
 pub(crate) struct Cx<'a> {
     pub(crate) env: &'a dyn Env,
     aliases: Vec<String>,
+    /// The row lock a table hint asked for (`WITH (UPDLOCK)`: `FOR UPDATE`;
+    /// `HOLDLOCK`, `REPEATABLEREAD`, `SERIALIZABLE`: `FOR SHARE`), put on the
+    /// statement's SELECT. Hints were all dropped, so a read-then-write under
+    /// UPDLOCK — SQL Server's way to serialise one — locked nothing, and two
+    /// such transactions overwrote each other's increments.
+    row_lock: Option<&'static str>,
     /// The call being rewritten is followed by OVER.
     window_next: bool,
     /// Past a select list (WHERE, GROUP BY, HAVING, ORDER BY): COUNT is
@@ -754,6 +760,7 @@ impl<'a> Cx<'a> {
         Cx {
             env,
             aliases: Vec::new(),
+            row_lock: None,
             window_next: false,
             past_select_list: false,
             xml_value: false,
@@ -1807,6 +1814,9 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
             if tokens.get(i + 1).is_some_and(|p| p.is_op("(")) {
                 let close = matching_paren(&tokens, i + 1)
                     .ok_or_else(|| TsqlError::syntax("unbalanced hint"))?;
+                if t.is_word("WITH") {
+                    note_lock_hints(&tokens[i + 2..close], cx);
+                }
                 i = close + 1;
                 continue;
             }
@@ -1935,6 +1945,7 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                         // A table hint: WITH (NOLOCK).
                         let close = matching_paren(&tokens, i + 1)
                             .ok_or_else(|| TsqlError::syntax("unbalanced hint"))?;
+                        note_lock_hints(&tokens[i + 2..close], cx);
                         i = close + 1;
                         continue;
                     }
@@ -1950,6 +1961,7 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                             && tokens.get(i + 1).is_some_and(|p| p.is_op(")")) =>
                     {
                         // An old-style hint: t (NOLOCK).
+                        note_lock_hints(std::slice::from_ref(t), cx);
                         out.pop();
                         i += 2;
                         continue;
@@ -5163,6 +5175,32 @@ fn rewrite_select_inner(
     }
     cx.aliases.clear();
     Ok(out)
+}
+
+/// Notes the row lock a table hint list asks for in `cx.row_lock`.
+fn note_lock_hints(hints: &[Token], cx: &mut Cx) {
+    for h in hints {
+        match h.upper().as_deref() {
+            Some("UPDLOCK" | "XLOCK") => cx.row_lock = Some("FOR UPDATE"),
+            Some("HOLDLOCK" | "REPEATABLEREAD" | "SERIALIZABLE") if cx.row_lock.is_none() => {
+                cx.row_lock = Some("FOR SHARE")
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether a row lock can go on this SELECT: the engine, like PostgreSQL,
+/// refuses `FOR UPDATE` with an aggregate, a grouping, DISTINCT or a set
+/// operation. Such a statement keeps running without the lock, as before.
+fn lockable(tokens: &[Token]) -> bool {
+    !tokens.iter().enumerate().any(|(k, t)| {
+        matches!(
+            t.upper().as_deref(),
+            Some("GROUP" | "DISTINCT" | "UNION" | "INTERSECT" | "EXCEPT" | "HAVING")
+        ) || (matches!(t.upper().as_deref(), Some("COUNT" | "SUM" | "MIN" | "MAX" | "AVG" | "COUNT_BIG" | "STRING_AGG"))
+            && tokens.get(k + 1).is_some_and(|p| p.is_op("(")))
+    })
 }
 
 fn split_alias(item: &[Token]) -> (Vec<Token>, Option<String>) {
@@ -8972,8 +9010,14 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                     system: Vec::new(),
                 });
             }
+            cx.row_lock = None;
+            let mut text = render_text(&rewrite_select(sql, tokens.clone(), cx, true)?);
+            if let Some(lock) = cx.row_lock.take().filter(|_| lockable(&tokens)) {
+                text.push(' ');
+                text.push_str(lock);
+            }
             Ok(Forward {
-                statements: vec![render_text(&rewrite_select(sql, tokens, cx, true)?)],
+                statements: vec![text],
                 kind: Kind::Query,
                 extra_column: None,
                 aliases: Vec::new(),

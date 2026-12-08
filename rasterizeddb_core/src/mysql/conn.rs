@@ -125,6 +125,11 @@ struct Prepared {
     sql: Vec<u8>,
     params: usize,
     param_oids: Vec<u32>,
+    /// The engine statement's text, to prepare it again with the types the
+    /// client's values carry (`retype_for_numbers`).
+    engine_sql: Option<String>,
+    /// How many times it was prepared again, for a fresh engine name.
+    retyped: u32,
     /// The parameter types the client last bound.
     param_types: Vec<(u8, bool)>,
     long_data: HashMap<u16, Vec<u8>>,
@@ -1363,6 +1368,9 @@ impl Session {
             }
         }
         let mut columns: Option<Vec<MyColumn>> = None;
+        // For a header written before rows that came undescribed: taken now,
+        // as a row being read holds the connection.
+        let header_status = self.status(more);
         let mut count = 0u64;
         let mut first_id: Option<u64> = None;
         let mut error: Option<PgNotice> = None;
@@ -1404,6 +1412,27 @@ impl Session {
                                 .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok());
                         }
                         continue;
+                    }
+                    // Rows with no description before them (a portal
+                    // described as NoData that then ran): a header of text
+                    // columns first, one per cell. Without one the rows went
+                    // out bare, the client read the first as an OK packet,
+                    // and every later answer on the connection was the
+                    // previous statement's (protocheck's cache run).
+                    if columns.is_none() {
+                        log::warn!("mysql: rows arrived with no row description; sent as text columns");
+                        let cols: Vec<MyColumn> =
+                            (0..cells.len()).map(|_| MyColumn::text("?column?")).collect();
+                        let at = self.io.begin();
+                        put_lenenc_int(self.io.buf(), cols.len() as u64);
+                        self.io.end(at);
+                        for c in &cols {
+                            results::write_column(&mut self.io, &schema, c);
+                        }
+                        if !deprecate_eof {
+                            results::write_eof(&mut self.io, header_status, 0);
+                        }
+                        columns = Some(cols);
                     }
                     let cols = columns.as_deref().unwrap_or(&[]);
                     match rows_mode {
@@ -3446,6 +3475,8 @@ impl Session {
             sql: sql.to_vec(),
             params,
             param_oids: Vec::new(),
+            engine_sql: None,
+            retyped: 0,
             param_types: Vec::new(),
             long_data: HashMap::new(),
         };
@@ -3516,6 +3547,7 @@ impl Session {
                 match error {
                     None => {
                         prepared.engine_name = Some(name);
+                        prepared.engine_sql = Some(forward.statements[0].clone());
                         prepared.param_oids = oids;
                         if forward.kind == Kind::Query {
                             columns = fields.iter().map(results::column_for).collect();
@@ -3588,6 +3620,10 @@ impl Session {
         };
         prepared.long_data.clear();
         self.warnings.clear();
+        if let Err(e) = self.retype_for_numbers(&mut prepared, &values).await {
+            self.statements.insert(id, prepared);
+            return Err(e);
+        }
         self.cursors.remove(&id);
         if cursor && prepared.kind == Kind::Query {
             let r = self.open_cursor(id, &prepared, values).await;
@@ -3609,7 +3645,7 @@ impl Session {
                             None => (0, None),
                             Some(ParamValue::Bytes(b)) if oid == 17 => (1, Some(b)),
                             Some(ParamValue::Bytes(b)) => (0, Some(b)),
-                            Some(ParamValue::Text(t)) => (0, Some(t.into_bytes())),
+                            Some(ParamValue::Text(t) | ParamValue::Num(t)) => (0, Some(t.into_bytes())),
                         }
                     })
                     .collect();
@@ -3641,6 +3677,7 @@ impl Session {
                             Some(Some(ParamValue::Text(text))) => {
                                 Token::new(Tok::Str(text.clone().into_bytes()))
                             }
+                            Some(Some(ParamValue::Num(n))) => Token::new(num_token(n)),
                             Some(Some(ParamValue::Bytes(b))) => Token::new(Tok::Str(b.clone())),
                             _ => Token::word("NULL"),
                         },
@@ -3921,6 +3958,72 @@ impl Session {
     }
 }
 
+impl Session {
+    /// Prepares `prepared`'s engine statement again when a number the client
+    /// bound (`ParamValue::Num`) stands where the engine inferred text: a
+    /// placeholder whose position named no column (`ABS(?)`, `COALESCE(?,
+    /// x.a)`, `? + 1`). The engine declares such a parameter text, so the
+    /// number was inlined quoted and the statement refused ("abs is not
+    /// defined for STRING", "COALESCE types text and integer") where the
+    /// same statement sent as text ran. Declared `int8` (`numeric` for a
+    /// fraction) it is inlined as the bare number, as the text path writes
+    /// it (`num_token`). Once per change of types: the new types are the
+    /// statement's from then on.
+    async fn retype_for_numbers(&mut self, prepared: &mut Prepared, values: &[Option<ParamValue>]) -> io::Result<()> {
+        let (Some(name), Some(sql)) = (prepared.engine_name.clone(), prepared.engine_sql.clone()) else {
+            return Ok(());
+        };
+        let mut declared = prepared.param_oids.clone();
+        let mut changed = false;
+        for (k, v) in values.iter().enumerate() {
+            if let (Some(ParamValue::Num(n)), Some(oid)) = (v, declared.get_mut(k))
+                && matches!(*oid, 0 | 25 | 1042 | 1043)
+            {
+                *oid = if n.parse::<i64>().is_ok() { 20 } else { 1700 };
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        prepared.retyped += 1;
+        let renamed = format!("{name}_n{}", prepared.retyped);
+        let b = self.bridge();
+        b.parse(&renamed, &sql, &declared);
+        b.describe(b'S', &renamed);
+        b.sync();
+        let mut refused = false;
+        let mut oids = Vec::new();
+        loop {
+            let frame = self.bridge().next().await?;
+            match frame.tag {
+                b'E' => refused = true,
+                b't' => {
+                    let body = frame.body;
+                    let n = i16::from_be_bytes([body[0], body[1]]).max(0) as usize;
+                    oids = (0..n)
+                        .map(|k| u32::from_be_bytes(body[2 + k * 4..6 + k * 4].try_into().unwrap()))
+                        .collect();
+                }
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        // Refused with the new types: the statement stays as it was, and
+        // this execute runs it so.
+        if refused {
+            return Ok(());
+        }
+        let b = self.bridge();
+        b.close(b'S', &name);
+        b.sync();
+        self.drain_to_ready().await?;
+        prepared.engine_name = Some(renamed);
+        prepared.param_oids = oids;
+        Ok(())
+    }
+}
+
 /// Cursors: COM_STMT_EXECUTE with CURSOR_TYPE_READ_ONLY answers the columns
 /// and holds the rows, which COM_STMT_FETCH sends a number at a time.
 impl Session {
@@ -3941,7 +4044,7 @@ impl Session {
                             None => (0, None),
                             Some(ParamValue::Bytes(b)) if oid == 17 => (1, Some(b)),
                             Some(ParamValue::Bytes(b)) => (0, Some(b)),
-                            Some(ParamValue::Text(t)) => (0, Some(t.into_bytes())),
+                            Some(ParamValue::Text(t) | ParamValue::Num(t)) => (0, Some(t.into_bytes())),
                         }
                     })
                     .collect();
@@ -3992,6 +4095,7 @@ impl Session {
                             Some(Some(ParamValue::Text(text))) => {
                                 Token::new(Tok::Str(text.clone().into_bytes()))
                             }
+                            Some(Some(ParamValue::Num(n))) => Token::new(num_token(n)),
                             Some(Some(ParamValue::Bytes(b))) => Token::new(Tok::Str(b.clone())),
                             _ => Token::word("NULL"),
                         },
@@ -5420,6 +5524,10 @@ impl Session {
 /// A parameter's value, for the engine.
 enum ParamValue {
     Text(String),
+    /// A value bound with a numeric type (TINY … LONGLONG, FLOAT, DOUBLE):
+    /// inlined as a number. As a string, `NULLIF(?, id)` compared text with
+    /// an integer and the statement failed; `col > ?` compared as text.
+    Num(String),
     Bytes(Vec<u8>),
 }
 
@@ -5467,7 +5575,7 @@ fn decode_params(
         let v = match t {
             T_TINY => {
                 let b = r.u8().map_err(bad)?;
-                ParamValue::Text(if unsigned {
+                ParamValue::Num(if unsigned {
                     b.to_string()
                 } else {
                     (b as i8).to_string()
@@ -5475,7 +5583,7 @@ fn decode_params(
             }
             T_SHORT | T_YEAR => {
                 let v = r.u16().map_err(bad)?;
-                ParamValue::Text(if unsigned {
+                ParamValue::Num(if unsigned {
                     v.to_string()
                 } else {
                     (v as i16).to_string()
@@ -5483,7 +5591,7 @@ fn decode_params(
             }
             T_LONG | T_INT24 => {
                 let v = r.u32().map_err(bad)?;
-                ParamValue::Text(if unsigned {
+                ParamValue::Num(if unsigned {
                     v.to_string()
                 } else {
                     (v as i32).to_string()
@@ -5491,16 +5599,16 @@ fn decode_params(
             }
             T_LONGLONG => {
                 let v = r.u64().map_err(bad)?;
-                ParamValue::Text(if unsigned {
+                ParamValue::Num(if unsigned {
                     v.to_string()
                 } else {
                     (v as i64).to_string()
                 })
             }
-            T_FLOAT => ParamValue::Text(
+            T_FLOAT => ParamValue::Num(
                 f32::from_le_bytes(r.bytes(4).map_err(bad)?.try_into().unwrap()).to_string(),
             ),
-            T_DOUBLE => ParamValue::Text(
+            T_DOUBLE => ParamValue::Num(
                 f64::from_le_bytes(r.bytes(8).map_err(bad)?.try_into().unwrap()).to_string(),
             ),
             T_DATE | T_DATETIME | T_TIMESTAMP => {
@@ -5585,6 +5693,12 @@ fn decode_params(
         out.push(Some(v));
     }
     Ok(out)
+}
+
+/// A numeric parameter as a token: a negative one in parentheses, so
+/// `a - ?` does not become `a - -2`, which reads as a comment.
+fn num_token(n: &str) -> Tok {
+    if n.starts_with('-') { Tok::Raw(format!("({n})")) } else { Tok::Num(n.to_string()) }
 }
 
 /// A column as SHOW COLUMNS describes it.

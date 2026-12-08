@@ -266,6 +266,11 @@ impl Settings {
         }
         if self.tune_allocator {
             rasterizeddb_core::tune_allocator();
+        } else if self.idle_trim {
+            // Memory given back, as the idle trim gives it: glibc's
+            // thresholds fixed, or its arenas keep their high-water marks
+            // (`rasterizeddb_core::bound_allocator`).
+            rasterizeddb_core::bound_allocator();
         }
         if let Some(mb) = self.join_memory_mb
             && !rasterizeddb_core::core::rql::join::set_join_memory_mb(mb)

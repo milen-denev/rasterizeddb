@@ -223,12 +223,131 @@ pub fn set_malloc_arenas(n: usize) -> bool {
 /// so work spread over threads that then exit holds its high-water mark; the
 /// index load calls this after a parallel load (`index_store::load`, which
 /// may hold no `unsafe` itself). Elsewhere it does nothing.
+///
+/// It also forces mimalloc's purge (`mi_collect(true)`). The memory pool
+/// takes its buffers from mimalloc, which hands a freed span back to the
+/// kernel only a second after it was freed and only when some thread
+/// allocates or frees again later, so a server gone quiet kept every span
+/// its last burst freed. `mi_collect(true)` purges every arena at once,
+/// whichever thread calls it.
 pub fn release_freed_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: `malloc_trim` takes no pointers and is thread-safe; it only
-    // hands free pages back.
+    // hands free pages back. `mi_collect` is thread-safe and only frees what
+    // the calling thread owns and what no thread uses.
     unsafe {
+        // `libmimalloc-sys` declares it only under its `extended` feature,
+        // which this crate does not enable; the C library always has it.
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
         libc::malloc_trim(0);
+        mi_collect(true);
+    }
+}
+
+/// `mi_collect(true)` on the calling thread: its own mimalloc heap, which
+/// only it can collect, and the abandoned segments.
+pub fn release_freed_memory_of_this_thread() {
+    // SAFETY: as in `release_freed_memory`.
+    unsafe {
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        mi_collect(true);
+    }
+}
+
+/// Fixes glibc's mmap and trim thresholds (32 MiB and 4 MiB), the default
+/// when [`tune_allocator`] is not chosen. `RDB_BOUND_ALLOCATOR=0`, or either
+/// of glibc's own `MALLOC_MMAP_THRESHOLD_` / `MALLOC_TRIM_THRESHOLD_`, leaves
+/// glibc as it is. Off glibc it does nothing.
+///
+/// Left to itself glibc raises both thresholds each time a large buffer it
+/// mmapped is freed (the mmap threshold to that size, up to 32 MiB; the trim
+/// threshold to twice it, up to 64 MiB). A worker thread's arena is capped at
+/// 64 MiB, so once a few large statements had run, no arena ever handed its
+/// free top back, `malloc_trim` (which trims only the main arena's top) could
+/// not either, and every arena kept its high-water mark: the server's RSS
+/// grew with each burst of work, 98 → 162 → 230 MB over three passes of the
+/// same 300 statements (protocheck's wire fuzzer), and 83 MB against 429 MB
+/// after a few large scans. Fixed, an arena keeps at most 4 MiB of free top
+/// while the server works, and `idle_trim` takes that down to 128 KiB in
+/// every arena once it is quiet.
+///
+/// `malloc_trim` never trims a thread arena's top, so the trim threshold is
+/// what bounds each arena, and the price of a smaller one is a statement
+/// faulting its buffers in again. Measured on three passes of the same 150
+/// fuzzer statements and then, interleaved, 30 rounds each of a 200 000-row
+/// result, a 40 000-row range, a GROUP BY and a point lookup (huge pages off,
+/// see [`no_transparent_huge_pages`]): idle anonymous memory 79 / 42 / 23 MB
+/// with a 16 / 4 / 1 MiB trim threshold, and the 40 000-row range about 4%
+/// slower for each step down; the other three the same within noise.
+/// `MALLOC_TRIM_THRESHOLD_` picks another point on that line.
+/// The trim threshold [`bound_allocator`] sets while the server works.
+/// `idle_trim` lowers it while the server is quiet and puts it back.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) const BOUND_TRIM_THRESHOLD: libc::c_int = 4 * 1024 * 1024;
+
+/// Whether [`bound_allocator`] fixed glibc's thresholds, so that they are
+/// this process's to change.
+pub(crate) static ALLOCATOR_BOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn bound_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            if std::env::var_os("RDB_BOUND_ALLOCATOR").is_some_and(|v| v == "0") {
+                return;
+            }
+            let tuned = ["MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_"].iter().any(|k| std::env::var_os(k).is_some());
+            if tuned {
+                return;
+            }
+            const MMAP_THRESHOLD: libc::c_int = 32 * 1024 * 1024;
+            // SAFETY: mallopt only reads its two integer arguments.
+            unsafe {
+                libc::mallopt(libc::M_MMAP_THRESHOLD, MMAP_THRESHOLD);
+                libc::mallopt(libc::M_TRIM_THRESHOLD, BOUND_TRIM_THRESHOLD);
+            }
+            ALLOCATOR_BOUND.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+}
+
+/// Turns transparent huge pages off for this process, unless
+/// `RDB_HUGE_PAGES=1` (or mimalloc's own `MIMALLOC_ALLOW_THP`) is set. Linux
+/// only; elsewhere it does nothing. The server calls it at start; the embedded
+/// crate does not, as it would change its host process.
+///
+/// mimalloc, which the memory pool allocates from, asks for huge pages on its
+/// arena (`MADV_HUGEPAGE`), and with the kernel's default
+/// `khugepaged/max_ptes_none` of 511 a 2 MiB page that mimalloc had purged
+/// down to a few live 4 KiB pages is collapsed back into a whole resident one.
+/// The pool's resident memory then only grew: 22 → 45 → 63 MiB over three
+/// passes of the same 150 statements (protocheck's wire fuzzer), against
+/// 2.6 → 2.7 MiB with huge pages off, and forcing mimalloc's purge
+/// (`mi_collect`) changed nothing. On a kernel set to `always` the same goes
+/// for every glibc arena.
+pub fn no_transparent_huge_pages() {
+    #[cfg(target_os = "linux")]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            if std::env::var_os("RDB_HUGE_PAGES").is_some_and(|v| v == "1") {
+                return;
+            }
+            if std::env::var_os("MIMALLOC_ALLOW_THP").is_some() {
+                return;
+            }
+            // SAFETY: PR_SET_THP_DISABLE takes integer arguments only and
+            // changes a flag on this process's memory map.
+            let done = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+            if done != 0 {
+                log::warn!("could not turn transparent huge pages off: {}", std::io::Error::last_os_error());
+            }
+        });
     }
 }
 

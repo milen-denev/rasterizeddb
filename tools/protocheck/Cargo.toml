@@ -1,0 +1,23 @@
+[package]
+name = "protocheck"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Differential, chaos and crash checks over RasterizedDB's four front ends"
+
+# Standalone: not a member of the main workspace, so it never joins its builds.
+[workspace]
+
+[dependencies]
+rasterizeddb_client = { path = "../../rasterizeddb_client", default-features = false }
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = "0.7.18"
+sqlx = { version = "0.9", default-features = false, features = ["mysql", "runtime-tokio"] }
+tiberius = { version = "0.12", default-features = false, features = ["tds73"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+futures-util = "0.3"
+anyhow = "1"
+
+[profile.dev]
+opt-level = 1
+debug = 0

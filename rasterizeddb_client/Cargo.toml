@@ -1,6 +1,6 @@
 [package]
 name = "rasterizeddb_client"
-version = "1.2.2"
+version = "1.2.3"
 edition = "2024"
 description = "A client SDK and ORM for RasterizedDB's native protocol that does not compile the engine"
 repository = "https://github.com/milen-denev/rasterizeddb"
@@ -38,7 +38,7 @@ aws-lc-rs = "1.19"
 base64 = "0.23"
 # RowStream is a futures_core::Stream (the trait only, no executor).
 futures-core = { version = "0.3", default-features = false }
-rasterizeddb_client_derive = { path = "../rasterizeddb_client_derive", version = "1.2.2", optional = true }
+rasterizeddb_client_derive = { path = "../rasterizeddb_client_derive", version = "1.2.3", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 uuid = { version = "1", default-features = false, optional = true }
 serde = { version = "1", optional = true }

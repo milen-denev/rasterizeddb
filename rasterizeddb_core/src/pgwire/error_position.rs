@@ -167,12 +167,20 @@ fn scan(text: &str, mut accept: impl FnMut(usize) -> bool) -> Option<usize> {
     None
 }
 
+/// Where the body of the quoted run from `start` to `end` stops: before its
+/// closing quote, or at `end` when it has none. An unclosed quote runs to the
+/// end of the text, and `end - 1` was then inside a multi-byte character
+/// that ended it, a panic (protocheck's wire fuzzer, seed 13).
+fn body_end(bytes: &[u8], start: usize, end: usize, quote: u8) -> usize {
+    if end >= start + 2 && bytes[end - 1] == quote { end - 1 } else { end.max(start + 1) }
+}
+
 /// The name at `i`, as written (`x`, `"X"`), with where it ends.
 fn name_at(text: &str, i: usize) -> Option<(String, usize)> {
     let bytes = text.as_bytes();
     if bytes.get(i) == Some(&b'"') {
         let end = quoted_end(bytes, i, b'"');
-        return Some((text[i + 1..end.saturating_sub(1).max(i + 1)].replace("\"\"", "\""), end));
+        return Some((text[i + 1..body_end(bytes, i, end, b'"')].replace("\"\"", "\""), end));
     }
     if i > 0 && (is_identifier_byte(bytes[i - 1]) || bytes[i - 1] == b'$') {
         return None;
@@ -240,13 +248,25 @@ fn literal(text: &str, value: &str) -> Option<usize> {
             return false;
         }
         let end = quoted_end(bytes, i, b'\'');
-        end >= i + 2 && text[i + 1..end - 1].replace("''", "'") == value
+        text[i + 1..body_end(bytes, i, end, b'\'')].replace("''", "'") == value
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unclosed_quote_ending_in_a_wide_character_is_no_panic() {
+        for text in ["SELECT \"ab\u{20ac}", "SELECT 'ab\u{20ac}", "SELECT \"", "SELECT '", "SELECT \"\u{e9}"] {
+            let _ = name_at(text, 7);
+            let _ = literal(text, "ab\u{20ac}");
+            let _ = word(text, "ab\u{20ac}", None);
+        }
+        assert_eq!(name_at("SELECT \"ab\u{20ac}", 7).map(|(n, _)| n), Some("ab\u{20ac}".to_string()));
+        assert_eq!(name_at("SELECT \"ab\" x", 7).map(|(n, _)| n), Some("ab".to_string()));
+        assert_eq!(literal("SELECT 'ab'", "ab"), Some(7));
+    }
 
     #[test]
     fn positions_are_postgresql_s() {
