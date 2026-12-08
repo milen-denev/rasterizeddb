@@ -369,7 +369,10 @@ struct Args {
     /// Worth 1.4x on a single large scan and nothing at all on point lookups;
     /// costs about 15% when several clients run large scans at once. See
     /// `rasterizeddb_core::tune_allocator` for why it is a trade rather than a
-    /// win, and what would remove the need for it.
+    /// win, and what would remove the need for it. Off, glibc's thresholds
+    /// are fixed at 32 and 4 MiB instead (`bound_allocator`: left to
+    /// ratchet, its arenas kept their high-water marks);
+    /// `RDB_BOUND_ALLOCATOR=0` leaves glibc's own behaviour.
     #[arg(long = "tune-allocator", alias = "tune_allocator", value_name = "BOOL")]
     tune_allocator: Option<bool>,
 
@@ -1936,9 +1939,16 @@ fn main() -> std::io::Result<()> {
     // Before the database opens, so every buffer a statement allocates is
     // governed by it. Off by default: see `tune_allocator` for the measurements
     // and for which workload it costs.
+    // Otherwise glibc's thresholds are fixed (`bound_allocator`): left to
+    // ratchet, they kept every arena at its high-water mark.
     if args.tune_allocator.unwrap_or(false) {
         rasterizeddb_core::tune_allocator();
+    } else {
+        rasterizeddb_core::bound_allocator();
     }
+    // Huge pages kept the memory pool at its high-water mark: see
+    // `no_transparent_huge_pages`. `RDB_HUGE_PAGES=1` keeps them.
+    rasterizeddb_core::no_transparent_huge_pages();
 
     // Before anything opens a database: this writes two files and exits, so a
     // node can be given an identity without also being started.

@@ -77,7 +77,7 @@ Everything the server's SQL has works here, through `rasterizeddb_client`'s call
 - **Verification**: `admin().verify_database()` reads every row back and checks every index (and row checksums with `data_checksums`).
 - **Change data capture**: `admin().create_publication`, `create_logical_slot` and `slot_changes` follow committed row changes from inside the application.
 
-Memory the engine frees goes back to the operating system once it has been idle for a few seconds (`idle_trim`, on by default; glibc only).
+Memory the engine frees goes back to the operating system once it has been idle for a few seconds (`idle_trim`, on by default; glibc only). With it, glibc's mmap and trim thresholds are fixed at 32 and 4 MiB, so per-thread arenas do not keep their high-water marks (`RDB_BOUND_ALLOCATOR=0`, or glibc's own `MALLOC_MMAP_THRESHOLD_` / `MALLOC_TRIM_THRESHOLD_`, leave glibc as it is). The server also turns transparent huge pages off for its process, because the memory pool's allocator otherwise keeps every 2 MiB page it has touched; the embedded crate leaves that to the application, which can set `MIMALLOC_ALLOW_THP=0` in its environment to do the same.
 
 ## Platforms
 
