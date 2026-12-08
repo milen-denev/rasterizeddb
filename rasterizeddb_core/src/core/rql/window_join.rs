@@ -269,7 +269,7 @@ fn window_terms(text: &str, refs: &mut Vec<String>) -> Option<String> {
                 let argument = text[o + 1..c].trim();
                 let plain = argument.is_empty()
                     || argument == "*"
-                    || is_bare_reference(argument)
+                    || is_column_reference(argument)
                     || argument.get(..9).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT "))
                     || crate::core::sql_scan::split_top_level(argument, b',').len() > 1;
                 (!plain).then(|| (o, c, argument.to_string()))
@@ -348,7 +348,7 @@ fn window_list(list: &str, sort: bool, refs: &mut Vec<String>) -> Option<String>
             }
         }
         let expr = term[..expr_end].trim();
-        if is_bare_reference(expr) {
+        if is_column_reference(expr) {
             terms.push(term.to_string());
         } else {
             let at = slot(refs, expr.to_string());
@@ -356,6 +356,15 @@ fn window_list(list: &str, sort: bool, refs: &mut Vec<String>) -> Option<String>
         }
     }
     Some(terms.join(", "))
+}
+
+/// A column, qualified or not: what a window reads as is. A number is not
+/// one here: in a window a number is a constant (`MAX(5) OVER (…)`,
+/// `PARTITION BY 1` is one partition), not an output position, and the scan's
+/// windows looked it up as a column ("Column '5' not found in schema"), so
+/// the inner query computes it like any other expression.
+fn is_column_reference(expr: &str) -> bool {
+    is_bare_reference(expr) && !expr.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A column, qualified or not, or a number: what a window reads as is.
@@ -647,6 +656,13 @@ mod tests {
         );
         // Columns only, one table: nothing to do.
         assert!(rewrite_statement("SELECT rank() OVER (PARTITION BY g ORDER BY id DESC) FROM a", &columns).is_none());
+        // A number is a constant in a window, not a column: computed too.
+        let got = rewrite_statement("SELECT x.id, MAX(5) OVER (PARTITION BY x.g) AS m FROM a AS x", &columns).unwrap();
+        assert!(got.contains("MAX(__w0) OVER (PARTITION BY __w2)"), "{got}");
+        assert!(got.contains("5 AS __w0"), "{got}");
+        let got = rewrite_statement("SELECT id, rank() OVER (PARTITION BY 1 ORDER BY id) FROM a", &columns).unwrap();
+        assert!(got.contains("PARTITION BY __w0 ORDER BY"), "{got}");
+        assert!(got.contains("1 AS __w0"), "{got}");
     }
 
     #[test]

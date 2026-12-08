@@ -1225,3 +1225,23 @@ async fn a_correlated_subquery_over_a_derived_table_is_described() {
     let sql = format!("SELECT x.id FROM pdt1 AS x WHERE x.id >= (SELECT MAX(p2.v) FROM {derived} WHERE p2.k = x.id)");
     assert_eq!(pg_rows(&db, &mut s, &sql).await, Vec::<Vec<Option<String>>>::new());
 }
+
+/// A number in a window is a constant, not a column: `MAX(5) OVER (…)` was
+/// "Column '5' not found in schema" (SQLSTATE XX000) on every front end, and
+/// `PARTITION BY 1` the same, where PostgreSQL answers 5 for each row and one
+/// partition.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_number_in_a_window_is_a_constant() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE wc1 (id INT NOT NULL PRIMARY KEY, g INT)").await;
+    ok(&db, &mut s, "INSERT INTO wc1 VALUES (1, 10), (2, 10), (3, 20)").await;
+    let got = pg_rows(&db, &mut s, "SELECT x.id, MAX(5) OVER (PARTITION BY x.g) AS m FROM wc1 AS x ORDER BY x.id").await;
+    let want: Vec<Vec<Option<String>>> =
+        (1..=3).map(|id| vec![Some(id.to_string()), Some("5".to_string())]).collect();
+    assert_eq!(got, want);
+    let got = pg_rows(&db, &mut s, "SELECT id, rank() OVER (PARTITION BY 1 ORDER BY id DESC) AS r FROM wc1 ORDER BY id").await;
+    let want: Vec<Vec<Option<String>>> =
+        [(1, 3), (2, 2), (3, 1)].iter().map(|(id, r)| vec![Some(id.to_string()), Some(r.to_string())]).collect();
+    assert_eq!(got, want);
+}
