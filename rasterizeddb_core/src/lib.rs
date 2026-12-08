@@ -246,6 +246,18 @@ pub fn release_freed_memory() {
     }
 }
 
+/// `mi_collect(true)` on the calling thread: its own mimalloc heap, which
+/// only it can collect, and the abandoned segments.
+pub fn release_freed_memory_of_this_thread() {
+    // SAFETY: as in `release_freed_memory`.
+    unsafe {
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        mi_collect(true);
+    }
+}
+
 /// Fixes glibc's mmap and trim thresholds (32 MiB and 4 MiB), the default
 /// when [`tune_allocator`] is not chosen. `RDB_BOUND_ALLOCATOR=0`, or either
 /// of glibc's own `MALLOC_MMAP_THRESHOLD_` / `MALLOC_TRIM_THRESHOLD_`, leaves
@@ -259,7 +271,9 @@ pub fn release_freed_memory() {
 /// not either, and every arena kept its high-water mark: the server's RSS
 /// grew with each burst of work, 98 → 162 → 230 MB over three passes of the
 /// same 300 statements (protocheck's wire fuzzer), and 83 MB against 429 MB
-/// after a few large scans. Fixed, an arena keeps at most 4 MiB of free top.
+/// after a few large scans. Fixed, an arena keeps at most 4 MiB of free top
+/// while the server works, and `idle_trim` takes that down to 128 KiB in
+/// every arena once it is quiet.
 ///
 /// `malloc_trim` never trims a thread arena's top, so the trim threshold is
 /// what bounds each arena, and the price of a smaller one is a statement
@@ -270,6 +284,15 @@ pub fn release_freed_memory() {
 /// with a 16 / 4 / 1 MiB trim threshold, and the 40 000-row range about 4%
 /// slower for each step down; the other three the same within noise.
 /// `MALLOC_TRIM_THRESHOLD_` picks another point on that line.
+/// The trim threshold [`bound_allocator`] sets while the server works.
+/// `idle_trim` lowers it while the server is quiet and puts it back.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) const BOUND_TRIM_THRESHOLD: libc::c_int = 4 * 1024 * 1024;
+
+/// Whether [`bound_allocator`] fixed glibc's thresholds, so that they are
+/// this process's to change.
+pub(crate) static ALLOCATOR_BOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn bound_allocator() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -283,12 +306,12 @@ pub fn bound_allocator() {
                 return;
             }
             const MMAP_THRESHOLD: libc::c_int = 32 * 1024 * 1024;
-            const TRIM_THRESHOLD: libc::c_int = 4 * 1024 * 1024;
             // SAFETY: mallopt only reads its two integer arguments.
             unsafe {
                 libc::mallopt(libc::M_MMAP_THRESHOLD, MMAP_THRESHOLD);
-                libc::mallopt(libc::M_TRIM_THRESHOLD, TRIM_THRESHOLD);
+                libc::mallopt(libc::M_TRIM_THRESHOLD, BOUND_TRIM_THRESHOLD);
             }
+            ALLOCATOR_BOUND.store(true, std::sync::atomic::Ordering::Relaxed);
         });
     }
 }

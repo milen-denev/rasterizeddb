@@ -2333,6 +2333,9 @@ fn main() -> std::io::Result<()> {
                 .unwrap_or(rasterizeddb_core::max_permits_threads()),
         )
         .thread_stack_size(STACK_SIZE)
+        // A worker collects its own allocator heap after an idle trim.
+        .on_thread_park(rasterizeddb_core::idle_trim::on_worker_park)
+        .on_thread_stop(rasterizeddb_core::idle_trim::on_thread_stop)
         .enable_all()
         .build()?;
 
@@ -2380,6 +2383,7 @@ fn main() -> std::io::Result<()> {
 
         // Freed heap goes back to the kernel once the server has been quiet
         // for a few seconds (`idle_trim`); `RDB_IDLE_TRIM=0` turns it off.
+        rasterizeddb_core::idle_trim::server_runtime();
         rasterizeddb_core::idle_trim::spawn();
 
         {
