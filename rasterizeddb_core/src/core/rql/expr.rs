@@ -1795,8 +1795,10 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
         if let Some(rest) = text.strip_prefix('+') {
             return parse(rest, schema);
         }
+        // `- -1` is a minus on a negative operand (a bound -1 after a written
+        // minus inlines so): only `--`, a comment, is not one.
         if let Some(rest) = text.strip_prefix('-') {
-            if !rest.trim_start().starts_with('-') {
+            if !rest.starts_with('-') {
                 return negate(parse(rest, schema)?);
             }
         }
@@ -10534,6 +10536,17 @@ mod tests {
         // A float in exponent form keeps its `-` too, rather than becoming
         // `1e` minus `5`.
         assert!(parse("1e-5", &s).is_ok());
+    }
+
+    #[test]
+    fn a_minus_on_a_negative_operand_negates_it() {
+        let s = schema();
+        let r = row_with(Some(2), "");
+        // A bound -1 after a written minus inlines as `- -1`; PostgreSQL
+        // answers 1, the parser refused it as a column name.
+        for (text, want) in [("- -1", 1), ("- - 1", 1), ("(- -1)", 1), ("- -v", 2), ("1 - - 1", 2)] {
+            assert_eq!(as_i64(&eval(&parse(text, &s).unwrap(), &r, &s).unwrap()), Some(want), "{text}");
+        }
     }
 
     #[test]

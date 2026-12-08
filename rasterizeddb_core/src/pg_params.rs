@@ -330,7 +330,12 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                 // `$1::int::posint` bound to -3 is `(-3)::posint`. Bare it was
                 // `-3::posint`, which is `-(3::posint)`: the same number, but
                 // a cast that checks its value (a domain's) checked 3.
-                if out[value_at..].starts_with('-') && sql[i..].trim_start().starts_with("::") {
+                // Right after a written minus, `-$2` bound to -1, it is
+                // parenthesised too: bare it was `--1`, a comment that took
+                // the rest of the line ("a parenthesis is not closed").
+                if out[value_at..].starts_with('-')
+                    && (sql[i..].trim_start().starts_with("::") || out[..value_at].ends_with('-'))
+                {
                     out.insert(value_at, '(');
                     out.push(')');
                 }
@@ -1714,6 +1719,15 @@ mod tests {
         assert_eq!(inline_params("SELECT $1::posint", &[n("3")]).unwrap(), "SELECT 3::posint");
     }
 
+    #[test]
+    fn a_negative_number_after_a_minus_is_not_a_comment() {
+        let n = |v: &str| text(OID_INT4, v);
+        // `--1` would be a comment taking the rest of the statement.
+        assert_eq!(inline_params("SELECT x FROM t WHERE a > (-$1)", &[n("-1")]).unwrap(), "SELECT x FROM t WHERE a > (-(-1))");
+        assert_eq!(inline_params("SELECT x FROM t WHERE a > 2 - $1", &[n("-1")]).unwrap(), "SELECT x FROM t WHERE a > 2 - -1");
+        assert_eq!(inline_params("SELECT x FROM t WHERE a > -$1", &[n("1")]).unwrap(), "SELECT x FROM t WHERE a > -1");
+    }
+
     fn text(oid: i32, s: &str) -> BoundParam {
         BoundParam {
             value: Some(s.as_bytes().to_vec()),
@@ -2281,7 +2295,9 @@ mod inline_reference {
                             i = k;
                         }
                     }
-                    if out[value_at..].starts_with('-') && sql[i..].trim_start().starts_with("::") {
+                    if out[value_at..].starts_with('-')
+                        && (sql[i..].trim_start().starts_with("::") || out[..value_at].ends_with('-'))
+                    {
                         out.insert(value_at, '(');
                         out.push(')');
                     }
