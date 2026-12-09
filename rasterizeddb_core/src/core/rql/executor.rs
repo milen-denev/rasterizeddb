@@ -22424,7 +22424,7 @@ fn sort_rows_by_expressions(
             };
             for (index, span) in crate::core::row::row::serialized_rows(rows_bytes).enumerate() {
                 let span = span.map_err(|e| e.to_string())?;
-                match lone.and_then(|expr| crate::core::rql::expr::distance_of_serialized(expr, span, schema)) {
+                match lone.and_then(|expr| crate::core::rql::expr::key_of_serialized(expr, span, schema)) {
                     Some(key) => keyed.push((vec![key?], index)),
                     None => {
                         let row = Row::decode(span).map_err(|e| e.to_string())?;
@@ -28154,9 +28154,15 @@ async fn execute_query_rows_body(
     // out rows that are not among that many nearest (`vector::NearestKeep`).
     // Under the conditions `expr_sort_cap` (below) cuts the sort by; the
     // sort still runs, over what the workers kept.
+    // `ORDER BY search_score() DESC[, …] LIMIT k` the same way, by the score:
+    // a search for a common word matches a large part of the table, and
+    // every matching row was written out, decoded and scored again to keep
+    // twenty.
     let nearest_keep: Option<std::sync::Arc<crate::core::vector::NearestKeep>> = match order_exprs.as_slice() {
-        [(key, false, None)]
+        [(key, descending, None), rest @ ..]
             if has_order_exprs
+                && if *descending { crate::core::rql::expr::is_search_score(key) } else { rest.is_empty() && crate::core::rql::expr::is_column_distance(key) }
+
                 && crate::core::vector::nearest_scan()
                 && source.is_single()
                 && !distinct
@@ -28165,7 +28171,6 @@ async fn execute_query_rows_body(
                 && row_lock.is_none()
                 && lock_fetch.is_none()
                 && !skip_locked
-                && crate::core::rql::expr::is_column_distance(key)
                 && !crate::core::rql::expr::output_is_wide(key) =>
         {
             written_limit

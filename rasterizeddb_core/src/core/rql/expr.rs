@@ -8781,6 +8781,18 @@ fn distance_in_place(func: &TextFunc, args: &[Expr], row: &Row, schema: &[Schema
 /// A `search_text` match or score by words, read from the row's cells where
 /// they are (`search::eval::over_cells`). `None` for any other call.
 fn search_in_place(func: &TextFunc, args: &[Expr], row: &Row, schema: &[SchemaField]) -> Option<Result<Value, String>> {
+    search_over(func, args, schema, |id| {
+        row.columns.iter().find(|c| u64::from(c.schema_id) == id).map(|c| (c.data.into_slice(), &c.column_type))
+    })
+}
+
+/// The search call `func(args)` over cells found by column id.
+fn search_over<'a>(
+    func: &TextFunc,
+    args: &[Expr],
+    schema: &[SchemaField],
+    cell: impl Fn(u64) -> Option<(&'a [u8], &'a DbType)>,
+) -> Option<Result<Value, String>> {
     use crate::core::rql::pg_functions::PgFunc;
     let score = match func {
         TextFunc::Pg(PgFunc::SearchMatch) => false,
@@ -8798,20 +8810,43 @@ fn search_in_place(func: &TextFunc, args: &[Expr], row: &Row, schema: &[SchemaFi
         let Expr::Column(field) = &columns[at] else { return None };
         // NULL as `column_value` reads it: by the companion flag, or the cell's own type.
         if let Some(flag) = crate::core::rql::nullable::flag_field(&field.name, schema)
-            && row
-                .columns
-                .iter()
-                .find(|c| u64::from(c.schema_id) == flag.write_order)
-                .is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice()))
+            && cell(flag.write_order).is_some_and(|(bytes, _)| crate::core::rql::nullable::flag_is_set(bytes))
         {
             return None;
         }
-        row.columns
-            .iter()
-            .find(|c| u64::from(c.schema_id) == field.write_order)
-            .filter(|c| c.column_type != DbType::NULL)
-            .map(|c| c.data.into_slice())
+        cell(field.write_order).filter(|(_, stored)| **stored != DbType::NULL).map(|(bytes, _)| bytes)
     })
+}
+
+/// Whether `expr` is a `search_text` score: with a distance
+/// ([`is_column_distance`]), the sort keys a scan can keep the best rows by.
+pub(crate) fn is_search_score(expr: &Expr) -> bool {
+    matches!(expr, Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::SearchScore), _))
+}
+
+/// A sort key that is a distance or a search score, read from a serialized
+/// row that was never decoded. `None` when `expr` is neither, or is one this
+/// cannot read in place.
+pub(crate) fn key_of_serialized(expr: &Expr, span: &[u8], schema: &[SchemaField]) -> Option<Result<Value, String>> {
+    if !is_search_score(expr) {
+        return distance_of_serialized(expr, span, schema);
+    }
+    let Expr::Call(func, args) = expr else { return None };
+    let cells: smallvec::SmallVec<[crate::core::row::row::SerializedCell<'_>; 8]> =
+        crate::core::row::row::serialized_cells(span).ok()?.collect::<std::io::Result<_>>().ok()?;
+    search_over(func, args, schema, |id| cells.iter().find(|c| u64::from(c.schema_id) == id).map(|c| (c.data, &c.column_type)))
+}
+
+/// [`key_of_serialized`] as a number that is smaller for a row that sorts
+/// earlier (`None` inside for NULL): a distance, or a score's negative.
+pub(crate) fn rank_of_serialized_number(expr: &Expr, span: &[u8], schema: &[SchemaField]) -> Option<Result<Option<f64>, String>> {
+    if !is_search_score(expr) {
+        return distance_of_serialized_number(expr, span, schema);
+    }
+    Some(key_of_serialized(expr, span, schema)?.map(|value| match value {
+        Value::Data { bytes, db_type: DbType::F64 } if bytes.len() == 8 => Some(-f64::from_le_bytes(bytes[..8].try_into().expect("eight"))),
+        _ => None,
+    }))
 }
 
 /// A distance as the value a call answers: a float, or NULL.

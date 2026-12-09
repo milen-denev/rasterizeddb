@@ -97,8 +97,11 @@ pub fn search_width() -> usize {
     SEARCH_WIDTH.with(|w| w.get())
 }
 
-/// What a scan is told about the sort its rows go to: one ascending
-/// distance key and the number of rows the statement can use.
+/// What a scan is told about the sort its rows go to: its leading key, an
+/// ascending distance or a descending `search_text` score
+/// (`expr::rank_of_serialized_number`), and the number of rows the statement
+/// can use. Rows equal on that key are all kept, so further keys still
+/// decide among them.
 pub struct NearestKeep {
     pub where_clause: Box<str>,
     pub key: crate::core::rql::expr::Expr,
@@ -180,7 +183,7 @@ impl NearestWorker {
 
     /// Whether the serialized row `span`, just written, can be taken back.
     pub(crate) fn turns_away(&mut self, span: &[u8]) -> bool {
-        let Some(Ok(Some(d))) = crate::core::rql::expr::distance_of_serialized_number(&self.keep.key, span, &self.keep.schema) else {
+        let Some(Ok(Some(d))) = crate::core::rql::expr::rank_of_serialized_number(&self.keep.key, span, &self.keep.schema) else {
             return false;
         };
         if d.is_nan() {

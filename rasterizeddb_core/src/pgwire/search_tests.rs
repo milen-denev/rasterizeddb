@@ -474,3 +474,75 @@ async fn a_semantic_column_is_found_by_meaning() {
     assert_eq!(ids(&db, &mut s, "SELECT id FROM now WHERE search(body, 'classical music performance', mode => 'semantic')").await, ["1"]);
     drop(catalogue);
 }
+
+/// `ORDER BY search_score() DESC LIMIT k` over a word most rows have: the
+/// scan leaves out rows that cannot be in the page (`vector::NearestKeep`),
+/// and the page is the one the whole sorted answer starts with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_broad_search_keeps_only_its_best_rows() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE notes (id int PRIMARY KEY, grp int, body search_text('simple'))").await;
+    let filler = ["lorem", "ipsum", "dolor", "amet", "tempor", "magna", "aliqua", "veniam", "nostrud", "ullamco", "laboris"];
+    let mut state = 7u64;
+    let mut next = |n: u64| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) % n
+    };
+    for chunk in 0..6 {
+        let mut values = Vec::new();
+        for i in 0..500 {
+            let id = chunk * 500 + i;
+            let mut words: Vec<&str> = (0..3 + next(40)).map(|_| filler[next(filler.len() as u64) as usize]).collect();
+            // Nine rows in ten have the word, some of them several times.
+            if next(10) != 0 {
+                for _ in 0..1 + next(4) {
+                    words.insert(next(words.len() as u64) as usize, "harbour");
+                }
+            }
+            values.push(format!("({id}, {}, '{}')", id % 7, words.join(" ")));
+        }
+        ok(&db, &mut s, &format!("INSERT INTO notes VALUES {}", values.join(","))).await;
+    }
+    let all = ok(&db, &mut s, "SELECT id, search_score() FROM notes WHERE search(body, 'harbour')").await;
+    assert!(all.len() > 2500, "{} rows match", all.len());
+    let ranked = |keep: &dyn Fn(i64) -> bool| -> Vec<String> {
+        let mut rows: Vec<(f64, i64)> = all
+            .iter()
+            .map(|r| (r[1].as_deref().unwrap().parse().unwrap(), r[0].as_deref().unwrap().parse().unwrap()))
+            .filter(|(_, id)| keep(*id))
+            .collect();
+        rows.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        rows.into_iter().map(|(_, id)| id.to_string()).collect()
+    };
+    let was_on = crate::core::vector::nearest_scan();
+    let before = crate::core::vector::NEAREST_TURNED_AWAY.load(std::sync::atomic::Ordering::Relaxed);
+    let everything = ranked(&|_| true);
+    for (limit, offset) in [(1usize, 0usize), (20, 0), (20, 35), (400, 0)] {
+        let page = ids(&db, &mut s, &format!("SELECT id FROM notes WHERE search(body, 'harbour') ORDER BY search_score() DESC, id LIMIT {limit} OFFSET {offset}")).await;
+        assert_eq!(page, everything[offset..offset + limit], "LIMIT {limit} OFFSET {offset}");
+    }
+    let filtered = ranked(&|id| id % 7 == 3);
+    let page = ids(&db, &mut s, "SELECT id FROM notes WHERE search(body, 'harbour') AND grp = 3 ORDER BY search_score() DESC, id LIMIT 15").await;
+    assert_eq!(page, filtered[..15]);
+    // The score beside the row is the one it was ordered by.
+    let top = ok(&db, &mut s, "SELECT id, search_score() FROM notes WHERE search(body, 'harbour') ORDER BY search_score() DESC, id LIMIT 3").await;
+    for (row, id) in top.iter().zip(&everything) {
+        assert_eq!(row[0].as_deref(), Some(id.as_str()));
+        let score = all.iter().find(|r| r[0].as_deref() == Some(id.as_str())).unwrap()[1].clone();
+        assert_eq!(row[1], score);
+    }
+    // The scan's keep is on for the process, and another test turns it off
+    // and on for a moment: asked again until a statement ran with it.
+    let _ = was_on;
+    let mut turned_away = crate::core::vector::NEAREST_TURNED_AWAY.load(std::sync::atomic::Ordering::Relaxed) - before;
+    for _ in 0..50 {
+        if turned_away > 1000 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        ids(&db, &mut s, "SELECT id FROM notes WHERE search(body, 'harbour') ORDER BY search_score() DESC, id LIMIT 20").await;
+        turned_away = crate::core::vector::NEAREST_TURNED_AWAY.load(std::sync::atomic::Ordering::Relaxed) - before;
+    }
+    assert!(turned_away > 1000, "the scan left out {turned_away} rows");
+}
