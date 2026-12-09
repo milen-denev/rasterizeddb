@@ -20,7 +20,7 @@ path = "src/main.rs"
 # `segregation_policies` and `tenant_isolation`.)
 rasterizeddb_enterprise = { path = "../rasterizeddb_enterprise", version = "1.0.0", default-features = false, features = ["encryption", "pqc", "pkcs11", "segregation_policies", "tenant_isolation"] }
 # The key store: an enterprise server on a unix socket, over the native protocol.
-rasterizeddb_client = { path = "../rasterizeddb_client", version = "1.2.2", default-features = false }
+rasterizeddb_client = { path = "../rasterizeddb_client", version = "1.2.3", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "signal"] }
 rustls = { version = "0.23", features = ["prefer-post-quantum"] }
 # The TLS key exchange policy shared by every endpoint (hybrid ML-KEM first).
@@ -56,6 +56,6 @@ tpm = ["rasterizeddb_enterprise/tpm"]
 [dev-dependencies]
 # The real client: core's HttpKek (`kms+https://`), as TDE and the vault use it.
 # `tde` alone does not compile in core (it needs storage_pools and db_branching).
-rasterizeddb_core = { path = "../rasterizeddb_core", version = "1.2.2", default-features = false, features = ["tde", "storage_pools", "db_branching"] }
-rasterizeddb_client = { path = "../rasterizeddb_client", version = "1.2.2", default-features = false }
+rasterizeddb_core = { path = "../rasterizeddb_core", version = "1.2.3", default-features = false, features = ["tde", "storage_pools", "db_branching"] }
+rasterizeddb_client = { path = "../rasterizeddb_client", version = "1.2.3", default-features = false }
 tempfile = "3"
