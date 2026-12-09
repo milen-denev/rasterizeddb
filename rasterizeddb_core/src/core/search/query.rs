@@ -552,8 +552,20 @@ impl ColumnPlan {
     /// variant keeping `keeps` of it, in a text of [`norm`](Self::norm).
     #[inline]
     pub(crate) fn value(&self, word: u16, keeps: f32, count: u8, norm: f32) -> f32 {
+        self.scaled(self.scale(word, keeps), count, norm)
+    }
+
+    /// The part of [`value`](Self::value) that is the same for every text.
+    #[inline]
+    pub(crate) fn scale(&self, word: u16, keeps: f32) -> f32 {
+        self.words[word as usize].weight * self.weight * keeps
+    }
+
+    /// [`value`](Self::value) from its [`scale`](Self::scale).
+    #[inline]
+    pub(crate) fn scaled(&self, scale: f32, count: u8, norm: f32) -> f32 {
         let tf = f32::from(count);
-        self.words[word as usize].weight * self.weight * keeps * (tf / (tf + norm))
+        scale * (tf / (tf + norm))
     }
 
     /// Every variant of every word, sorted by item: (item, the word's

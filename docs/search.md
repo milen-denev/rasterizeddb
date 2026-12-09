@@ -109,6 +109,30 @@ scores are mixed by `ratio`. A row is found when its words match or when its
 meaning is near enough, so `something to keep coffee warm` finds the vacuum
 flask whose text has none of those words.
 
+### The best rows first
+
+`ORDER BY search_score() DESC LIMIT k` is the statement a search box sends,
+and it does not read every row the words find. Beside its words, a
+`search_text` column's index keeps how often each word occurs in each row
+and how long each text is, in memory and in a `.rnk` file beside the table.
+The best rows are found there, by the arithmetic the score itself uses, and
+only those rows are read; they are then matched, scored and sorted as any
+row is, so the page is the same page. A search for a word most rows have
+takes about as long as one for a rare word.
+
+It holds for a search by words that is a condition of its own in the
+`WHERE` (`search(...) AND price < 100`, not under `OR` or `NOT`), with any
+further sort keys after the score. A search with a quoted phrase, or by
+meaning, reads the rows its index proposes, as does a statement that counts
+or has no `LIMIT`.
+
+| setting | |
+|---|---|
+| `--search-rank-index on\|off` | `off`: nothing is kept to rank by, and the best rows are found by reading every row that matches. Turning it on again builds the columns' indexes at the next start. |
+
+The file is a cache: it is left out of backups and written again from the
+rows when it is missing.
+
 ## Meaning
 
 A semantic column's text is written as a vector of 384 numbers by a model

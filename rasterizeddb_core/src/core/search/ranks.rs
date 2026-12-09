@@ -43,8 +43,9 @@ const TIES_MOST: usize = 20_000;
 const UNSEEN_MOST: usize = 20_000;
 /// The most memory one search's accumulators take.
 const CELLS_MOST: usize = 256 << 20;
-/// Accumulators this small are laid out by slot whatever there is to read.
-const DENSE_FREE: usize = 4 << 20;
+/// Text lengths whose share of a score is worked out once a search, not
+/// once a posting.
+const NORMS: usize = 2048;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -413,16 +414,42 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
     }
     let words = compiled.parsed.words.len();
     let slots: usize = columns.iter().map(|r| r.lens.read().len()).max().unwrap_or(0);
-    // How much there is to read decides how it is gathered.
-    let mut postings = 0usize;
-    for (plan, ranks) in compiled.columns.iter().zip(columns) {
-        for &(item, _, _) in plan.by_item() {
-            postings += ranks.shards[Ranks::shard(item)].read().get(&item).map_or(0, List::len);
+    let asked: smallvec::SmallVec<[usize; 8]> = compiled.asked().collect();
+    let single = asked.len() == 1;
+    let all = compiled.all;
+    // What there is to read: each asked word's variants in each column, in
+    // the order the rows are read (column, then item). How much decides how
+    // it is gathered.
+    struct Task {
+        place: usize,
+        item: u64,
+        word: u16,
+        scale: f32,
+    }
+    let mut tasks: Vec<Task> = Vec::new();
+    let mut of_word = vec![0usize; words];
+    for (place, (plan, ranks)) in compiled.columns.iter().zip(columns).enumerate() {
+        for &(item, word, keeps) in plan.by_item() {
+            if !asked.contains(&usize::from(word)) {
+                continue;
+            }
+            let held = ranks.shards[Ranks::shard(item)].read().get(&item).map_or(0, List::len);
+            if held != 0 {
+                tasks.push(Task { place, item, word, scale: plan.scale(word, keeps) });
+                of_word[usize::from(word)] += held;
+            }
         }
     }
+    // Every word is needed: the rarest is read first, and the others are
+    // then looked up for the rows it left.
+    let mut order = asked.clone();
+    if all {
+        order.sort_by_key(|w| of_word[*w]);
+    }
+    let postings: usize = if all { of_word[order[0]] } else { of_word.iter().sum() };
     let dense_bytes = slots.saturating_mul(words).saturating_mul(8);
-    let dense = dense_bytes <= CELLS_MOST && (postings.saturating_mul(4) >= slots || dense_bytes <= DENSE_FREE);
-    if !dense && postings.saturating_mul(words).saturating_mul(8) > CELLS_MOST {
+    let dense = dense_bytes <= CELLS_MOST && postings.saturating_mul(4) >= slots;
+    if !dense && of_word.iter().sum::<usize>().saturating_mul(words).saturating_mul(8) > CELLS_MOST {
         return None;
     }
     // A slot's cells are `words` in a row; sparse, a slot is given the next
@@ -430,34 +457,87 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
     let mut cells: Vec<Cell> = if dense { vec![Cell::default(); slots * words] } else { Vec::with_capacity(postings * words) };
     let mut rows: HashMap<u64, u32, RandomState> =
         HashMap::with_capacity_and_hasher(if dense { 0 } else { postings }, RandomState::new());
-    for (place, (plan, ranks)) in compiled.columns.iter().zip(columns).enumerate() {
-        let lens = ranks.lens.read();
-        for &(item, word, keeps) in plan.by_item() {
-            let shard = ranks.shards[Ranks::shard(item)].read();
-            let Some(list) = shard.get(&item) else { continue };
-            for &posting in list.as_slice() {
-                let slot = posting >> SLOT_SHIFT;
-                let Some(&length) = lens.get(slot as usize) else { continue };
-                let value = plan.value(word, keeps, posting as u8, plan.norm(length));
-                let row = if dense {
-                    slot as usize
-                } else {
-                    let next = rows.len() as u32;
-                    let row = *rows.entry(slot).or_insert(next) as usize;
-                    if row == next as usize {
-                        cells.resize(cells.len() + words, Cell::default());
-                    }
-                    row
+    // Each slot found, once, with its row of cells.
+    let mut touched: Vec<(u64, u32)> = Vec::with_capacity(postings.min(slots.max(1024)));
+    let lens: smallvec::SmallVec<[_; 4]> = columns.iter().map(|ranks| ranks.lens.read()).collect();
+    let norms: smallvec::SmallVec<[Vec<f32>; 4]> =
+        compiled.columns.iter().map(|plan| (0..NORMS as u32).map(|length| plan.norm(length)).collect()).collect();
+    // The slots that have every word read so far, when every word is needed.
+    let mut left: Option<Vec<(u64, u32)>> = None;
+    for (n, &w) in order.iter().enumerate() {
+        for task in tasks.iter().filter(|task| usize::from(task.word) == w) {
+            let plan = &compiled.columns[task.place];
+            let (lens, norms) = (&lens[task.place], &norms[task.place]);
+            let shard = columns[task.place].shards[Ranks::shard(task.item)].read();
+            let Some(list) = shard.get(&task.item) else { continue };
+            let list = list.as_slice();
+            let value_of = |posting: u64| -> Option<f32> {
+                let length = *lens.get((posting >> SLOT_SHIFT) as usize)?;
+                let norm = match norms.get(length as usize) {
+                    Some(norm) => *norm,
+                    None => plan.norm(length),
                 };
-                let cell = &mut cells[row * words + word as usize];
-                // An earlier column wins a tie, and in one column the
-                // lexeme read first, as the rows are read.
+                Some(plan.scaled(task.scale, posting as u8, norm))
+            };
+            // An earlier column wins a tie, and in one column the lexeme
+            // read first, as the rows are read.
+            let put = |cell: &mut Cell, value: f32, posting: u64| {
                 if !cell.set || value > cell.value {
-                    *cell = Cell { value, first: (posting >> 8) as u16, place: place as u8, set: true };
+                    *cell = Cell { value, first: (posting >> 8) as u16, place: task.place as u8, set: true };
+                }
+            };
+            let later = left.is_some();
+            match &left {
+                Some(left) if left.len().saturating_mul(8) < list.len() => {
+                    for &(slot, row) in left {
+                        if let Ok(at) = list.binary_search_by_key(&slot, |p| p >> SLOT_SHIFT)
+                            && let Some(value) = value_of(list[at])
+                        {
+                            put(&mut cells[row as usize * words + w], value, list[at]);
+                        }
+                    }
+                }
+                _ => {
+                    for &posting in list {
+                        let slot = posting >> SLOT_SHIFT;
+                        let Some(value) = value_of(posting) else { continue };
+                        let row = if dense {
+                            slot as usize
+                        } else if later {
+                            match rows.get(&slot) {
+                                Some(row) => *row as usize,
+                                None => continue,
+                            }
+                        } else {
+                            let next = rows.len() as u32;
+                            let row = *rows.entry(slot).or_insert(next) as usize;
+                            if row == next as usize {
+                                cells.resize(cells.len() + words, Cell::default());
+                            }
+                            row
+                        };
+                        let own = &mut cells[row * words..][..words];
+                        if !own.iter().any(|c| c.set) {
+                            // A row without the words read before this one
+                            // is not one every word finds.
+                            if later {
+                                continue;
+                            }
+                            touched.push((slot, row as u32));
+                        }
+                        put(&mut own[w], value, posting);
+                    }
                 }
             }
         }
+        if all && n + 1 < order.len() {
+            let have = &order[..=n];
+            let cells = &cells;
+            let from: &[(u64, u32)] = left.as_deref().unwrap_or(&touched);
+            left = Some(from.iter().filter(|(_, row)| have.iter().all(|w| cells[*row as usize * words + w].set)).copied().collect());
+        }
     }
+    drop(lens);
     // Rows with an excluded word are out.
     let mut excluded: hashbrown::HashSet<u64, RandomState> = hashbrown::HashSet::with_hasher(RandomState::new());
     for (plan, ranks) in compiled.columns.iter().zip(columns) {
@@ -467,9 +547,6 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
             }
         }
     }
-    let asked: smallvec::SmallVec<[usize; 8]> = compiled.asked().collect();
-    let single = asked.len() == 1;
-    let all = compiled.all;
     let ideal = compiled.ideal();
     // A row's score before the closeness of its words, which takes up to
     // 15% off: the most it can score.
@@ -484,18 +561,8 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
     let mut matched = 0usize;
     let mut bar = f32::NEG_INFINITY;
     let mut settle_at = cap.saturating_mul(4).max(1024);
-    let mut offer = |slot: u64, row: &[Cell]| {
-        let mut sum = 0.0f32;
-        let mut have = 0usize;
-        for &w in &asked {
-            if row[w].set {
-                have += 1;
-                sum += row[w].value;
-            }
-        }
-        if have == 0
-            || (all && have != asked.len())
-            || !present.get((slot / 64) as usize).is_some_and(|w| w & (1 << (slot % 64)) != 0)
+    let mut offer = |slot: u64, sum: f32| {
+        if !present.get((slot / 64) as usize).is_some_and(|w| w & (1 << (slot % 64)) != 0)
             || (!excluded.is_empty() && excluded.contains(&slot))
             || within.is_some_and(|within| within.binary_search(&slot).is_err())
         {
@@ -525,13 +592,28 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
             settle_at = found.len().saturating_mul(2).saturating_add(1024);
         }
     };
-    if dense {
-        for (slot, row) in cells.chunks_exact(words).enumerate() {
-            offer(slot as u64, row);
+    if single {
+        let w = asked[0];
+        for &(slot, row) in &touched {
+            let cell = &cells[row as usize * words + w];
+            if cell.set {
+                offer(slot, cell.value);
+            }
         }
     } else {
-        for (&slot, &row) in &rows {
-            offer(slot, &cells[row as usize * words..][..words]);
+        for &(slot, row) in &touched {
+            let row = &cells[row as usize * words..][..words];
+            let mut sum = 0.0f32;
+            let mut have = 0usize;
+            for &w in &asked {
+                if row[w].set {
+                    have += 1;
+                    sum += row[w].value;
+                }
+            }
+            if have != 0 && (!all || have == asked.len()) {
+                offer(slot, sum);
+            }
         }
     }
     if found.len() > cap {
