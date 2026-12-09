@@ -124,9 +124,13 @@ takes about as long as one for a rare word.
 
 It holds for a search by words that is a condition of its own in the
 `WHERE` (`search(...) AND price < 100`, not under `OR` or `NOT`), with any
-further sort keys after the score. A search with a quoted phrase, or by
-meaning, reads the rows its index proposes, as does a statement that counts
-or has no `LIMIT`.
+further sort keys after the score. A search by words and meaning together
+(the default on a semantic column) takes its page from both: the best rows
+by the words, several pages deep, and the nearest by meaning, each then
+scored by both. A row that is neither among the best by its words nor among
+the nearest by its meaning is not looked at, as in any search that joins
+the two. A search with a quoted phrase reads the rows its index proposes, as
+does a statement that counts or has no `LIMIT`.
 
 | setting | |
 |---|---|

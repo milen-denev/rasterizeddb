@@ -1561,7 +1561,41 @@ pub fn search_top<'a>(
     let ranks: Vec<&crate::core::search::ranks::Ranks> = held.iter().filter_map(|g| g.lexicon.as_ref()?.ranks()).collect();
     // Every index of a table holds the same slots.
     let present = held.first()?.present.read();
-    crate::core::search::ranks::top(&compiled, &ranks, &present, within, cap.saturating_mul(factor.max(1)).max(64), ties)
+    let wanted = cap.saturating_mul(factor.max(1)).max(64);
+    let Some(vector) = compiled.vector.as_ref().filter(|_| compiled.mode == crate::core::search::query::Mode::Hybrid) else {
+        return crate::core::search::ranks::top(&compiled, &ranks, &present, within, wanted, ties);
+    };
+    // Words and meaning together: a row's score is a share of each, so the
+    // page is among the best rows by the words and the nearest by meaning.
+    // Each side proposes its own, several pages deep, and the rows are then
+    // read and scored by both; reading every row the words find, to learn
+    // which few score best, was most of such a search's time.
+    let mut by_words = decoded.clone();
+    by_words.mode = crate::core::search::query::Mode::Keyword;
+    // A row with some of the words has their share of the score.
+    by_words.all = false;
+    let by_words = crate::core::search::eval::compiled_for(&by_words.encode(), &text).ok()?;
+    let mut top = crate::core::search::ranks::top(&by_words, &ranks, &present, within, wanted.saturating_mul(4).max(256), ties)?;
+    let bits: Vec<u32> = vector.iter().map(|x| x.to_bits()).collect();
+    let mut at = 2;
+    for column in &decoded.columns {
+        if column.semantic {
+            let Expr::Column(field) = args.get(at + 2)? else { return None };
+            let own = [field.write_order as u32];
+            let graph = indexes.clone().find(|g| g.text.as_ref().is_some_and(|t| t.ann && t.columns.as_slice() == own.as_slice()))?;
+            let near = graph.lookup(&GinQuery::Nearest { query: bits.clone(), ef: compiled.neighbours.max(wanted), width: 0 }, usize::MAX)?;
+            match within {
+                Some(within) => top.slots.extend(near.into_iter().filter(|s| within.binary_search(s).is_ok())),
+                None => top.slots.extend(near),
+            }
+        }
+        at += if column.semantic { 3 } else { 2 };
+    }
+    top.slots.sort_unstable();
+    top.slots.dedup();
+    // More rows match than were proposed: a page left short asks again.
+    top.cut = true;
+    Some(top)
 }
 
 /// `__rdb_knn(column, '[…]', k)`: the conjunct `rql::vector_sql` adds to a
