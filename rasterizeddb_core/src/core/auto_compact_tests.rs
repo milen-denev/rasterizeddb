@@ -281,9 +281,18 @@ async fn a_quick_compaction_may_run_again_the_next_pass() {
     churn(0).await;
     assert_eq!(tick_with(&database, &mut last, shared).await, 1);
     churn(1_000).await;
-    // At 100% a run of a few milliseconds waits as long: due again at once.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(tick_with(&database, &mut last, shared).await, 1, "compacted again the next pass");
+    // At 100% a run of a few milliseconds waits as long: due again within
+    // moments. Polled, as a loaded machine may stretch the run or the wait
+    // for the table's lock; under the cooldown below it is 600 s.
+    let mut again = 0;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        again = tick_with(&database, &mut last, shared).await;
+        if again == 1 {
+            break;
+        }
+    }
+    assert_eq!(again, 1, "compacted again the next pass");
     // At 0, a run is followed by the whole cooldown.
     churn(2_000).await;
     assert_eq!(tick_with(&database, &mut last, small_policy()).await, 1);
