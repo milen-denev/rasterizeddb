@@ -214,6 +214,10 @@ fn excluded_file(name: &str) -> bool {
         // row, and builds without.
         || name.ends_with(crate::core::index::paged::GRAPH_SUFFIX)
         || name.ends_with(crate::core::index::paged::GRAPH_TMP_SUFFIX)
+        // What a `search_text` index ranks rows by: without the file the
+        // index is built from the rows.
+        || name.ends_with(crate::core::search::lexicon::RANK_SUFFIX)
+        || name.ends_with(crate::core::search::lexicon::RANK_TMP_SUFFIX)
 }
 
 /// A directory under a paged index's `<stem>.idxr/` that a snapshot leaves

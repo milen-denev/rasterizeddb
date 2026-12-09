@@ -107,6 +107,16 @@ pub struct NearestKeep {
     pub key: crate::core::rql::expr::Expr,
     pub schema: Vec<crate::core::row::schema::SchemaField>,
     pub cap: usize,
+    /// A score's key only: whether further sort keys choose among rows of
+    /// one score, and whether the columns' indexes are asked for the best
+    /// rows' slots (`index::gin::search_top`).
+    pub ties: bool,
+    pub index_top: bool,
+    /// How many times `cap` rows the indexes are asked for.
+    pub top_factor: usize,
+    /// Set by the read when those slots left out rows that match: an
+    /// answer short of `cap` is then asked of the rows.
+    pub top_cut: std::sync::atomic::AtomicBool,
 }
 
 tokio::task_local! {
@@ -119,6 +129,12 @@ pub fn nearest_scope<F: std::future::Future>(
     fut: F,
 ) -> impl std::future::Future<Output = F::Output> {
     NEAREST.scope(keep, fut)
+}
+
+/// The hint in scope, whatever its clause: for the one table the scope is
+/// around.
+pub(crate) fn nearest_in_scope() -> Option<std::sync::Arc<NearestKeep>> {
+    NEAREST.try_with(|k| k.clone()).ok().flatten()
 }
 
 /// The hint in scope if it is for this read: this clause. The scope is one

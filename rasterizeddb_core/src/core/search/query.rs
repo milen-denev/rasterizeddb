@@ -493,11 +493,9 @@ fn keyword(compiled: &Compiled, row: &[RowColumn<'_>]) -> KeywordScore {
         if plan.by_item.is_empty() || doc.terms() == 0 {
             continue;
         }
-        let length = doc.length.max(1) as f32 / plan.mean_length;
-        let norm = K1 * (1.0 - B + B * length);
+        let norm = plan.norm(doc.length);
         let mut take = |word: u16, keeps: f32, count: u8, first: u16| {
-            let tf = f32::from(count);
-            let value = plan.words[word as usize].weight * plan.weight * keeps * (tf / (tf + norm));
+            let value = plan.value(word, keeps, count, norm);
             let slot = &mut best[word as usize];
             if slot.is_none_or(|(v, _, _)| value > v) {
                 *slot = Some((value, c, first));
@@ -527,32 +525,9 @@ fn keyword(compiled: &Compiled, row: &[RowColumn<'_>]) -> KeywordScore {
             }
         }
     }
-    let (mut asked, mut found, mut sum, mut ideal) = (0usize, 0usize, 0.0f32, 0.0f32);
-    // The first position of each found word in the column that found it
-    // best, for the closeness of the words.
-    let mut firsts: smallvec::SmallVec<[(usize, u16); 8]> = smallvec::SmallVec::new();
-    for w in 0..words {
-        if compiled.best[w] <= 0.0 {
-            continue;
-        }
-        asked += 1;
-        ideal += compiled.best[w];
-        if let Some((value, c, first)) = best[w] {
-            found += 1;
-            sum += value;
-            firsts.push((c, first));
-        }
-    }
-    let matched = if asked == 0 {
-        false
-    } else if compiled.all {
-        found == asked
-    } else {
-        found > 0
-    };
-    if !matched || ideal <= 0.0 {
+    let Some(score) = compiled.finish(&best) else {
         return KeywordScore { matched: false, score: 0.0 };
-    }
+    };
     // Phrases are read in the text itself: positions past the first are
     // not kept.
     for phrase in &compiled.parsed.phrases {
@@ -561,22 +536,94 @@ fn keyword(compiled: &Compiled, row: &[RowColumn<'_>]) -> KeywordScore {
             return KeywordScore { matched: false, score: 0.0 };
         }
     }
-    // `saturation` tops out below 1 (at K1 = 1.2 a single occurrence in a
-    // text of mean length is 0.45): scaled so that such a row scores
-    // about 0.7 and repeats in a short text approach 1.
-    let mut score = (sum / ideal * 1.55).min(1.0);
-    if firsts.len() > 1 {
-        let column = firsts[0].0;
-        if firsts.iter().all(|(c, _)| *c == column) {
-            let low = firsts.iter().map(|f| f.1).min().unwrap_or(0);
-            let high = firsts.iter().map(|f| f.1).max().unwrap_or(0);
-            let closeness = firsts.len() as f32 / (f32::from(high - low) + 1.0);
-            score *= 0.85 + 0.15 * closeness.min(1.0);
-        } else {
-            score *= 0.85;
-        }
-    }
     KeywordScore { matched: true, score }
+}
+
+impl ColumnPlan {
+    /// What a text of `length` lexemes adds under each count: longer than
+    /// the column's mean, more.
+    #[inline]
+    pub(crate) fn norm(&self, length: u32) -> f32 {
+        let length = length.max(1) as f32 / self.mean_length;
+        K1 * (1.0 - B + B * length)
+    }
+
+    /// What the query's word `word` is worth found `count` times here, by a
+    /// variant keeping `keeps` of it, in a text of [`norm`](Self::norm).
+    #[inline]
+    pub(crate) fn value(&self, word: u16, keeps: f32, count: u8, norm: f32) -> f32 {
+        let tf = f32::from(count);
+        self.words[word as usize].weight * self.weight * keeps * (tf / (tf + norm))
+    }
+
+    /// Every variant of every word, sorted by item: (item, the word's
+    /// place, what the variant keeps).
+    pub(crate) fn by_item(&self) -> &[(u64, u16, f32)] {
+        &self.by_item
+    }
+}
+
+impl Compiled {
+    /// The places of the words a row is asked for.
+    pub(crate) fn asked(&self) -> impl Iterator<Item = usize> + '_ {
+        self.best.iter().enumerate().filter(|(_, best)| **best > 0.0).map(|(w, _)| w)
+    }
+
+    /// What a perfect row's words sum to.
+    pub(crate) fn ideal(&self) -> f32 {
+        let mut ideal = 0.0f32;
+        for best in &self.best {
+            if *best > 0.0 {
+                ideal += *best;
+            }
+        }
+        ideal
+    }
+
+    /// The score of a row by its words: per word of the query, the best a
+    /// column found of it (value, column, first position). `None` for a row
+    /// the words do not find. Phrases and excluded words are the caller's.
+    pub(crate) fn finish(&self, best: &[Option<(f32, usize, u16)>]) -> Option<f32> {
+        let (mut asked, mut found, mut sum, mut ideal) = (0usize, 0usize, 0.0f32, 0.0f32);
+        // The first position of each found word in the column that found it
+        // best, for the closeness of the words.
+        let mut firsts: smallvec::SmallVec<[(usize, u16); 8]> = smallvec::SmallVec::new();
+        for w in 0..best.len().min(self.best.len()) {
+            if self.best[w] <= 0.0 {
+                continue;
+            }
+            asked += 1;
+            ideal += self.best[w];
+            if let Some((value, c, first)) = best[w] {
+                found += 1;
+                sum += value;
+                firsts.push((c, first));
+            }
+        }
+        let matched = if asked == 0 {
+            false
+        } else if self.all {
+            found == asked
+        } else {
+            found > 0
+        };
+        if !matched || ideal <= 0.0 {
+            return None;
+        }
+        let mut score = (sum / ideal * 1.55).min(1.0);
+        if firsts.len() > 1 {
+            let column = firsts[0].0;
+            if firsts.iter().all(|(c, _)| *c == column) {
+                let low = firsts.iter().map(|f| f.1).min().unwrap_or(0);
+                let high = firsts.iter().map(|f| f.1).max().unwrap_or(0);
+                let closeness = firsts.len() as f32 / (f32::from(high - low) + 1.0);
+                score *= 0.85 + 0.15 * closeness.min(1.0);
+            } else {
+                score *= 0.85;
+            }
+        }
+        Some(score)
+    }
 }
 
 /// Whether `text` has the words of `phrase` side by side, compared as the

@@ -290,6 +290,16 @@ struct Args {
     #[arg(long = "vector-nearest-scan", value_name = "on|off", default_value = "on")]
     vector_nearest_scan: String,
 
+    /// `on` (the default): a `search_text` column's index also keeps what
+    /// ranks its rows (per word, the rows having it and how often), in
+    /// memory and in a `.rnk` file beside the table, so `ORDER BY
+    /// search_score() DESC LIMIT k` reads only the best rows. `off` keeps
+    /// none of it, and such a search reads every row that matches. Read
+    /// when an index is built or opened; turning it on builds the indexes
+    /// of `search_text` columns again at the next start.
+    #[arg(long = "search-rank-index", value_name = "on|off", default_value = "on")]
+    search_rank_index: String,
+
     /// Seconds between two looks at every table and open partition (default: 60)
     #[arg(long = "auto-compact-interval-secs", value_name = "SECS")]
     auto_compact_interval_secs: Option<u64>,
@@ -2605,6 +2615,14 @@ fn main() -> std::io::Result<()> {
             "on" => rasterizeddb_core::core::vector::set_graph_quantize(true),
             other => {
                 eprintln!("--vector-index-quantize takes on or off, not {other:?}");
+                std::process::exit(2);
+            }
+        }
+        match args.search_rank_index.trim().to_ascii_lowercase().as_str() {
+            "on" => {}
+            "off" => rasterizeddb_core::core::search::ranks::set_enabled(false),
+            other => {
+                eprintln!("--search-rank-index takes on or off, not {other:?}");
                 std::process::exit(2);
             }
         }

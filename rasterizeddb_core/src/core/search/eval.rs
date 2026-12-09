@@ -187,7 +187,7 @@ fn compiled_of(args: &[Value]) -> Result<Option<(Arc<Compiled>, std::borrow::Cow
     Ok(Some((compiled_for(&options, &text)?, options)))
 }
 
-fn compiled_for(options: &str, text: &str) -> Result<Arc<Compiled>, String> {
+pub(crate) fn compiled_for(options: &str, text: &str) -> Result<Arc<Compiled>, String> {
     query::compiled(options, text, &embed).or_else(|reason| {
         // No model to read the query with: the words still answer.
         let Some(mut decoded) = Options::decode(options) else { return Err(reason) };

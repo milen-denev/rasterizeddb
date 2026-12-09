@@ -10206,6 +10206,11 @@ pub static ROW_RETRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// Nearest-neighbour pages the approximate index left short and the scan
 /// answered exactly instead (`vector_sql::without_candidates`).
 pub static KNN_EXACT_RESCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Searches whose best rows, proposed by their columns' indexes, came out
+/// short and were read from the rows instead.
+pub static SEARCH_TOP_RESCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Those asked of the indexes a second time, for more rows, before that.
+pub static SEARCH_TOP_WIDENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Statements answered from the one row. For tests and diagnostics.
 pub static EXTREMUM_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -28182,6 +28187,15 @@ async fn execute_query_rows_body(
                         key: key.clone(),
                         schema: slot_schema.to_vec(),
                         cap,
+                        ties: !rest.is_empty(),
+                        // The indexes propose rows the search finds: every
+                        // row of the answer is one only while the search is
+                        // a conjunct of the clause, which a clause with no
+                        // `OR` and no `NOT` is known to be.
+                        index_top: *descending
+                            && !crate::core::search::sql::has_or_or_not(&query_row.where_clause),
+                        top_factor: 4,
+                        top_cut: std::sync::atomic::AtomicBool::new(false),
                     })
                 })
         }
@@ -28207,7 +28221,12 @@ async fn execute_query_rows_body(
     } else {
         None
     };
-    let knn_retry = knn_exact.as_ref().map(|_| {
+    // A search's best rows proposed by its columns' indexes
+    // (`index::gin::search_top`) and read short of what the statement can
+    // use: a row deleted since, or another condition, dropped some while
+    // other rows match. Scanned again without the proposal.
+    let top_retry = nearest_keep.clone().filter(|keep| keep.index_top && knn_exact.is_none());
+    let knn_retry = (knn_exact.is_some() || top_retry.is_some()).then(|| {
         (
             query_row.query_row_fetch.clone(),
             query_row.requested_row_fetch.clone(),
@@ -28236,29 +28255,73 @@ async fn execute_query_rows_body(
                 tx,
             )))
             .await;
-        if let (Some((exact_where, cap)), Some((query_fetch, requested_fetch, order_by, keep))) = (&knn_exact, knn_retry)
-            && let Ok((rows, _)) = &scanned
-            && crate::core::row::row::serialized_rows(rows).take(*cap).count() < *cap
-        {
-            KNN_EXACT_RESCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let keep = keep.map(|k| {
-                std::sync::Arc::new(crate::core::vector::NearestKeep {
-                    where_clause: exact_where.as_str().into(),
-                    key: k.key.clone(),
-                    schema: k.schema.clone(),
-                    cap: k.cap,
-                })
-            });
-            scanned = crate::core::vector::nearest_scope(keep, source.query_bytes_reporting(
-                exact_where,
-                slot_schema,
-                query_fetch,
-                requested_fetch,
-                query_row.limit,
-                order_by,
-                tx,
-            ))
-            .await;
+        if let Some((query_fetch, requested_fetch, order_by, keep)) = knn_retry {
+            let short = |cap: usize| matches!(&scanned, Ok((rows, _)) if crate::core::row::row::serialized_rows(rows).take(cap).count() < cap);
+            if let Some((exact_where, cap)) = &knn_exact {
+                if short(*cap) {
+                    KNN_EXACT_RESCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let keep = keep.map(|k| {
+                        std::sync::Arc::new(crate::core::vector::NearestKeep {
+                            where_clause: exact_where.as_str().into(),
+                            key: k.key.clone(),
+                            schema: k.schema.clone(),
+                            cap: k.cap,
+                            ties: k.ties,
+                            index_top: false,
+                            top_factor: 0,
+                            top_cut: std::sync::atomic::AtomicBool::new(false),
+                        })
+                    });
+                    scanned = crate::core::vector::nearest_scope(keep, source.query_bytes_reporting(
+                        exact_where,
+                        slot_schema,
+                        query_fetch,
+                        requested_fetch,
+                        query_row.limit,
+                        order_by,
+                        tx,
+                    ))
+                    .await;
+                }
+            } else if let Some(top) = &top_retry
+                && top.top_cut.load(std::sync::atomic::Ordering::Relaxed)
+                && short(top.cap)
+            {
+                // Twelve times as many first: another condition that keeps
+                // one row in twenty still fills the page from them. Then
+                // the rows.
+                for factor in [48usize, 0] {
+                    if factor == 0 {
+                        SEARCH_TOP_RESCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        SEARCH_TOP_WIDENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let keep = std::sync::Arc::new(crate::core::vector::NearestKeep {
+                        where_clause: top.where_clause.clone(),
+                        key: top.key.clone(),
+                        schema: top.schema.clone(),
+                        cap: top.cap,
+                        ties: top.ties,
+                        index_top: factor != 0,
+                        top_factor: factor,
+                        top_cut: std::sync::atomic::AtomicBool::new(false),
+                    });
+                    scanned = crate::core::vector::nearest_scope(Some(keep.clone()), crate::core::row::shaped::scope(shaped_by_scan.clone(), source.query_bytes_reporting(
+                        &query_row.where_clause,
+                        slot_schema,
+                        query_fetch.clone(),
+                        requested_fetch.clone(),
+                        query_row.limit,
+                        order_by.clone(),
+                        tx,
+                    )))
+                    .await;
+                    let short = matches!(&scanned, Ok((rows, _)) if crate::core::row::row::serialized_rows(rows).take(top.cap).count() < top.cap);
+                    if !(keep.top_cut.load(std::sync::atomic::Ordering::Relaxed) && short) {
+                        break;
+                    }
+                }
+            }
         }
         match scanned
         {

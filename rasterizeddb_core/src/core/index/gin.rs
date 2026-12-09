@@ -511,11 +511,23 @@ impl GinIndex {
             Some(source) => match &self.lexicon {
                 // The text's lexemes once, for the lists and the lexicon.
                 Some(lexicon) => {
-                    let items = source.columns.first().and_then(|c| get(*c)).and_then(|raw| std::str::from_utf8(raw).ok()).map(|text| {
+                    let raw = source.columns.first().and_then(|c| get(*c));
+                    // A NULL text has no lexeme: nothing to rank, and
+                    // nothing left to read of it.
+                    if raw.is_none()
+                        && let Some(ranks) = lexicon.ranks()
+                    {
+                        ranks.insert(slot, 0, &[]);
+                    }
+                    let items = raw.and_then(|raw| std::str::from_utf8(raw).ok()).map(|text| {
                         let lexemes = crate::core::text_search::lexemes(source.configuration(), text);
                         let seen: Vec<(&str, u64)> = lexemes.iter().map(|l| (l.text.as_str(), jsonb::gin_lexeme_item(&l.text))).collect();
                         if !seen.is_empty() {
                             lexicon.observe(&seen, lexemes.iter().map(|l| l.positions.len()).sum());
+                        }
+                        if let Some(ranks) = lexicon.ranks() {
+                            let (length, entries) = crate::core::search::doc::entries_of(&lexemes);
+                            ranks.insert(slot, length, &entries);
                         }
                         seen.into_iter().map(|(_, item)| item).collect::<Vec<u64>>()
                     });
@@ -640,6 +652,9 @@ impl GinIndex {
         let mut bits = vec![0u64; (max / 64) as usize + 1];
         for &s in &gone {
             bits[(s / 64) as usize] |= 1 << (s % 64);
+        }
+        if let Some(ranks) = self.lexicon.as_ref().and_then(|l| l.ranks()) {
+            ranks.compact(&bits);
         }
         let mut removed = 0u64;
         for shard in self.shards.iter() {
@@ -1502,6 +1517,51 @@ fn search_leaf(expr: &crate::core::rql::expr::Expr) -> Option<JsonExpr> {
         Some(if any.len() == 1 { any.pop().expect("one") } else { JsonExpr::Or(any) })
     })();
     Some(leaf.unwrap_or(JsonExpr::Opaque))
+}
+
+/// The slots of the best rows of `ORDER BY <key> DESC LIMIT cap`, where
+/// `key` is a `search_text` score (`__rdb_search_score('<options>',
+/// '<text>', column, lexemes[, vector], …)`) and `indexes` are the table's
+/// inverted indexes: what the columns' indexes rank rows by answers it
+/// (`search::ranks::top`), `factor` times the page so that rows deleted
+/// since, or dropped by another condition, do not leave it short; `within`
+/// is what a key index leaves of the table. `None` when they cannot.
+pub fn search_top<'a>(
+    indexes: impl Iterator<Item = &'a GinIndex> + Clone,
+    key: &crate::core::rql::expr::Expr,
+    within: Option<&[u64]>,
+    cap: usize,
+    factor: usize,
+    ties: bool,
+) -> Option<crate::core::search::ranks::Top> {
+    use crate::core::rql::expr::{Expr, TextFunc};
+    use crate::core::rql::pg_functions::PgFunc;
+    use crate::core::search::query::Options;
+    if !crate::core::search::ranks::enabled() {
+        return None;
+    }
+    let Expr::Call(TextFunc::Pg(PgFunc::SearchScore), args) = key else {
+        return None;
+    };
+    let options = literal_text(args.first()?)?;
+    let text = literal_text(args.get(1)?)?;
+    let decoded = Options::decode(&options)?;
+    let compiled = crate::core::search::eval::compiled_for(&options, &text).ok()?;
+    let mut held: Vec<&GinIndex> = Vec::with_capacity(decoded.columns.len());
+    let mut at = 2;
+    for column in &decoded.columns {
+        let Expr::Column(field) = args.get(at)? else { return None };
+        let own = [field.write_order as u32];
+        held.push(indexes.clone().find(|g| {
+            g.text.as_ref().is_some_and(|t| !t.ann && !t.trigram && t.columns.as_slice() == own.as_slice())
+                && g.lexicon.as_ref().is_some_and(|l| l.ranks().is_some())
+        })?);
+        at += if column.semantic { 3 } else { 2 };
+    }
+    let ranks: Vec<&crate::core::search::ranks::Ranks> = held.iter().filter_map(|g| g.lexicon.as_ref()?.ranks()).collect();
+    // Every index of a table holds the same slots.
+    let present = held.first()?.present.read();
+    crate::core::search::ranks::top(&compiled, &ranks, &present, within, cap.saturating_mul(factor.max(1)).max(64), ties)
 }
 
 /// `__rdb_knn(column, '[…]', k)`: the conjunct `rql::vector_sql` adds to a

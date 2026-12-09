@@ -33,6 +33,23 @@ pub fn configuration(simple: bool) -> &'static str {
 
 /// [`encode`] of lexemes already made.
 pub fn encode_lexemes(lexemes: &[text_search::Lexeme]) -> Vec<u8> {
+    let (length, entries) = entries_of(lexemes);
+    let mut out = Vec::with_capacity(HEADER + entries.len() * ENTRY);
+    out.push(VERSION);
+    out.extend_from_slice(&length.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (item, count, first) in entries {
+        out.extend_from_slice(&item.to_le_bytes());
+        out.push(count);
+        out.extend_from_slice(&first.to_le_bytes());
+    }
+    out
+}
+
+/// What a companion value holds of `lexemes`: the text's length, and each
+/// distinct lexeme (item, how often, where first), sorted by item. Also
+/// what the column's index ranks rows by (`ranks`).
+pub fn entries_of(lexemes: &[text_search::Lexeme]) -> (u32, Vec<(u64, u8, u16)>) {
     let mut entries: Vec<(u64, u8, u16)> = lexemes
         .iter()
         .map(|l| {
@@ -54,16 +71,7 @@ pub fn encode_lexemes(lexemes: &[text_search::Lexeme]) -> Vec<u8> {
         }
     });
     let length: usize = lexemes.iter().map(|l| l.positions.len()).sum();
-    let mut out = Vec::with_capacity(HEADER + entries.len() * ENTRY);
-    out.push(VERSION);
-    out.extend_from_slice(&(length.min(u32::MAX as usize) as u32).to_le_bytes());
-    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for (item, count, first) in entries {
-        out.extend_from_slice(&item.to_le_bytes());
-        out.push(count);
-        out.extend_from_slice(&first.to_le_bytes());
-    }
-    out
+    (length.min(u32::MAX as usize) as u32, entries)
 }
 
 /// A companion value, read in place.

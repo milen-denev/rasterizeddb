@@ -39,6 +39,7 @@ pub mod doc;
 pub mod eval;
 pub mod lexicon;
 pub mod query;
+pub mod ranks;
 pub mod sql;
 
 /// The lexemes companion's prefix: the `english` configuration's, the

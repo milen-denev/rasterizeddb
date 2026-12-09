@@ -50,6 +50,17 @@ use parking_lot::{Mutex, RwLock};
 /// it is renamed.
 pub const FILE_SUFFIX: &str = ".lex";
 pub const FILE_TMP_SUFFIX: &str = ".lex.tmp";
+/// The suffix of the file beside it that holds what the index ranks rows by
+/// (`super::ranks`), and of the file that one is written to first.
+pub const RANK_SUFFIX: &str = ".rnk";
+pub const RANK_TMP_SUFFIX: &str = ".rnk.tmp";
+
+/// Where the ranks of the lexicon saved at `path` are saved.
+fn rank_path(path: &Path) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = name.strip_suffix(FILE_SUFFIX).unwrap_or(&name);
+    path.with_file_name(format!("{name}{RANK_SUFFIX}"))
+}
 
 const HEADER_PREFIX: &str = "rdb-lexicon 1";
 
@@ -100,6 +111,9 @@ pub struct Lexicon {
     documents_at_save: AtomicU64,
     saving: Arc<AtomicBool>,
     syncing: Arc<AtomicBool>,
+    /// What the index ranks rows by without reading them; `None` with
+    /// `--search-rank-index off`.
+    ranks: Option<super::ranks::Ranks>,
 }
 
 struct Appender {
@@ -350,6 +364,20 @@ impl Lexicon {
                 Err(e) => log::warn!("reading {}: {e}; the lexicon is built from the rows", path.display()),
             }
         }
+        // The ranks are saved beside the lexicon and read with it. A
+        // lexicon whose ranks cannot be read holds nothing of the rows
+        // either: the index is built from the rows, which fills both.
+        let ranks = super::ranks::enabled().then(|| match path {
+            Some(path) if restored => match super::ranks::Ranks::load(&rank_path(path)) {
+                Some(ranks) => ranks,
+                None => {
+                    inner = Inner::new();
+                    (documents, length, restored) = (0, 0, false);
+                    super::ranks::Ranks::new()
+                }
+            },
+            _ => super::ranks::Ranks::new(),
+        });
         let lexicon = Arc::new(Lexicon {
             // A saved lexicon is named by its file: a statement rewritten
             // before the index was rebuilt, or before a restart, still names it.
@@ -373,6 +401,7 @@ impl Lexicon {
             documents_at_save: AtomicU64::new(documents),
             saving: Arc::new(AtomicBool::new(false)),
             syncing: Arc::new(AtomicBool::new(false)),
+            ranks,
         });
         let mut all = registry().write();
         all.retain(|_, held| held.strong_count() > 0);
@@ -426,6 +455,11 @@ impl Lexicon {
     /// read): an index with one that does not is built from the rows.
     pub fn restored(&self) -> bool {
         self.restored
+    }
+
+    /// What the index ranks rows by, when it keeps that.
+    pub fn ranks(&self) -> Option<&super::ranks::Ranks> {
+        self.ranks.as_ref()
     }
 
     pub fn generation(&self) -> u64 {
@@ -492,8 +526,12 @@ impl Lexicon {
         self.documents_at_save.store(0, Ordering::Relaxed);
         self.generation.fetch_add(1, Ordering::AcqRel);
         *file = None;
+        if let Some(ranks) = &self.ranks {
+            ranks.clear();
+        }
         if let Some(path) = &self.path {
             let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(rank_path(path));
         }
     }
 
@@ -571,6 +609,9 @@ impl Lexicon {
     /// their contents is given back.
     pub fn save_in_background(&self) {
         self.inner.write().fit();
+        if let Some(ranks) = &self.ranks {
+            ranks.fit();
+        }
         if self.path.is_none() || self.saving.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -618,6 +659,14 @@ impl Lexicon {
             log::warn!("lexicon {}: saving it: {e}", path.display());
             let _ = std::fs::remove_file(&tmp);
             return;
+        }
+        // The ranks after the lexicon: a crash between the two leaves a
+        // lexicon with older ranks, whose missing slots are read from the
+        // rows (`ranks::top`).
+        if let Some(ranks) = &self.ranks
+            && let Err(e) = ranks.save(&rank_path(path))
+        {
+            log::warn!("lexicon {}: saving its ranks: {e}", path.display());
         }
         // The appender wrote to the file just replaced.
         *guard = std::fs::OpenOptions::new().append(true).open(path).ok().map(|file| Appender { file, dirty: false });
@@ -712,7 +761,9 @@ pub fn remove_files(dir: &Path, stem: &str) {
     for e in entries.flatten() {
         let name = e.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(&prefix) && (name.ends_with(FILE_SUFFIX) || name.ends_with(FILE_TMP_SUFFIX)) {
+        if name.starts_with(&prefix)
+            && [FILE_SUFFIX, FILE_TMP_SUFFIX, RANK_SUFFIX, RANK_TMP_SUFFIX].iter().any(|suffix| name.ends_with(suffix))
+        {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -827,6 +878,12 @@ mod tests {
         let path = dir.path().join("t.i.lex");
         let header = format!("{HEADER_PREFIX} english {}\n", crate::core::text_search::INDEX_DERIVE_VERSION);
         std::fs::write(&path, [header.as_bytes(), b"dark\t3\nknight\nri"].concat()).unwrap();
+        // A lexicon without the ranks saved beside it is built again with
+        // them, from the rows.
+        if crate::core::search::ranks::enabled() {
+            assert!(!Lexicon::open(&path, false).restored());
+            crate::core::search::ranks::Ranks::new().save(&rank_path(&path)).unwrap();
+        }
         let lexicon = Lexicon::open(&path, false);
         assert!(lexicon.restored());
         assert_eq!((lexicon.count("dark"), lexicon.count("knight"), lexicon.count("ri")), (3, 1, 0));

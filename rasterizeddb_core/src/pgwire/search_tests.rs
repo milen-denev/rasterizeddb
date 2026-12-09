@@ -516,6 +516,7 @@ async fn a_broad_search_keeps_only_its_best_rows() {
         rows.into_iter().map(|(_, id)| id.to_string()).collect()
     };
     let was_on = crate::core::vector::nearest_scan();
+    let tops = crate::core::search::ranks::TOPS.load(std::sync::atomic::Ordering::Relaxed);
     let before = crate::core::vector::NEAREST_TURNED_AWAY.load(std::sync::atomic::Ordering::Relaxed);
     let everything = ranked(&|_| true);
     for (limit, offset) in [(1usize, 0usize), (20, 0), (20, 35), (400, 0)] {
@@ -532,17 +533,105 @@ async fn a_broad_search_keeps_only_its_best_rows() {
         let score = all.iter().find(|r| r[0].as_deref() == Some(id.as_str())).unwrap()[1].clone();
         assert_eq!(row[1], score);
     }
-    // The scan's keep is on for the process, and another test turns it off
-    // and on for a moment: asked again until a statement ran with it.
+    // Rows were left out: by what the column's index ranks by, or, where
+    // that keeps nothing, by the scan itself.
     let _ = was_on;
-    let mut turned_away = crate::core::vector::NEAREST_TURNED_AWAY.load(std::sync::atomic::Ordering::Relaxed) - before;
-    for _ in 0..50 {
-        if turned_away > 1000 {
-            break;
+    let turned_away = crate::core::vector::NEAREST_TURNED_AWAY.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert!(
+        turned_away > 1000 || crate::core::search::ranks::TOPS.load(std::sync::atomic::Ordering::Relaxed) > tops,
+        "neither the index nor the scan ({turned_away} rows) left rows out"
+    );
+}
+
+/// A page of `ORDER BY search_score() DESC, id` is the start of the whole
+/// answer in that order, whatever proposed its rows.
+async fn page_is_exact(db: &Arc<Database>, s: &mut Session, table: &str, condition: &str, limit: usize, offset: usize) {
+    let all = ok(db, s, &format!("SELECT id, search_score() FROM {table} WHERE {condition}")).await;
+    let mut rows: Vec<(f64, i64)> =
+        all.iter().map(|r| (r[1].as_deref().unwrap().parse().unwrap(), r[0].as_deref().unwrap().parse().unwrap())).collect();
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let wanted: Vec<String> = rows.iter().skip(offset).take(limit).map(|(_, id)| id.to_string()).collect();
+    let page = ids(db, s, &format!("SELECT id FROM {table} WHERE {condition} ORDER BY search_score() DESC, id LIMIT {limit} OFFSET {offset}")).await;
+    assert_eq!(page, wanted, "{condition} LIMIT {limit} OFFSET {offset} ({} rows match)", rows.len());
+    // Without a second key any of the rows equal to the last may end the
+    // page: the scores are the same ones.
+    let scores = |ids: &[String]| -> Vec<f64> { ids.iter().map(|id| rows.iter().find(|(_, i)| i.to_string() == *id).unwrap().0).collect() };
+    let loose = ids(db, s, &format!("SELECT id FROM {table} WHERE {condition} ORDER BY search_score() DESC LIMIT {limit} OFFSET {offset}")).await;
+    assert_eq!(scores(&loose), scores(&wanted), "{condition} LIMIT {limit} OFFSET {offset}, no second key");
+}
+
+/// The best rows of a search are proposed by what the columns' indexes
+/// rank by (`search::ranks`), and the page is the one the rows give:
+/// several words, two columns, typos and prefixes, excluded words, another
+/// condition, rows deleted and rewritten since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_best_rows_come_from_the_index_and_are_the_same_rows() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE shop (id int PRIMARY KEY, grp int, title search_text('simple'), body search_text)").await;
+    let nouns = ["harbour", "lantern", "compass", "anchor", "rudder", "galley", "mast", "keel", "sail", "rope", "tide", "gull"];
+    let fill = ["quiet", "broken", "painted", "heavy", "narrow", "salted", "old", "bright", "worn", "spare"];
+    let mut state = 11u64;
+    let mut next = |n: u64| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) % n
+    };
+    let rows = 4000;
+    for chunk in 0..8 {
+        let mut values = Vec::new();
+        for i in 0..rows / 8 {
+            let id = chunk * (rows / 8) + i;
+            let title: Vec<&str> = (0..1 + next(4)).map(|_| if next(3) == 0 { nouns[next(4) as usize] } else { fill[next(fill.len() as u64) as usize] }).collect();
+            let body: Vec<&str> = (0..4 + next(30))
+                .map(|_| if next(4) == 0 { nouns[next(nouns.len() as u64) as usize] } else { fill[next(fill.len() as u64) as usize] })
+                .collect();
+            let body = if next(50) == 0 { "NULL".to_string() } else { format!("'{}'", body.join(" ")) };
+            values.push(format!("({id}, {}, '{}', {body})", id % 9, title.join(" ")));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        ids(&db, &mut s, "SELECT id FROM notes WHERE search(body, 'harbour') ORDER BY search_score() DESC, id LIMIT 20").await;
-        turned_away = crate::core::vector::NEAREST_TURNED_AWAY.load(std::sync::atomic::Ordering::Relaxed) - before;
+        ok(&db, &mut s, &format!("INSERT INTO shop VALUES {}", values.join(","))).await;
     }
-    assert!(turned_away > 1000, "the scan left out {turned_away} rows");
+    let conditions = [
+        "search(title, body, 'harbour')",
+        "search(body, 'harbour lantern')",
+        "search(title, body, 'harbour lantern compass')",
+        "search(title, body, 'harbour lantern', match => 'any')",
+        "search(title, body, 'harbor')",
+        "search(title, body, 'lant')",
+        "search(title, body, 'harbour -lantern')",
+        "search(title, body, 'anchor rudder -gull -tide')",
+        "search(title, body, 'harbour') AND grp = 4",
+        "search(title, body, 'harbour') AND id < 600",
+        "search(body, 'nosuchword')",
+        // Not a conjunct of the clause: the rows answer.
+        "(search(title, body, 'harbour') OR grp = 2)",
+        "search(title, body, 'harbour') AND NOT (grp = 2)",
+        "search(title, body, 'harbour') AND body IS NOT NULL",
+        "search(title, body, 'the')",
+    ];
+    let check = async |db: &Arc<Database>, s: &mut Session| {
+        for condition in conditions {
+            for (limit, offset) in [(1usize, 0usize), (10, 0), (25, 40), (300, 0)] {
+                page_is_exact(db, s, "shop", condition, limit, offset).await;
+            }
+        }
+    };
+    let tops = crate::core::search::ranks::TOPS.load(std::sync::atomic::Ordering::Relaxed);
+    let widened = || {
+        crate::core::rql::executor::SEARCH_TOP_RESCANS.load(std::sync::atomic::Ordering::Relaxed)
+            + crate::core::rql::executor::SEARCH_TOP_WIDENED.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let rescans = widened();
+    check(&db, &mut s).await;
+    assert!(crate::core::search::ranks::TOPS.load(std::sync::atomic::Ordering::Relaxed) > tops + 20, "the indexes proposed no rows");
+    // `grp = 4` leaves a ninth of the proposed rows: more are asked for.
+    assert!(widened() > rescans);
+    // Rows deleted, rewritten without the word and with more of it.
+    ok(&db, &mut s, "DELETE FROM shop WHERE id % 5 = 0").await;
+    ok(&db, &mut s, "UPDATE shop SET body = 'quiet narrow rope' WHERE id % 7 = 1").await;
+    ok(&db, &mut s, "UPDATE shop SET body = 'harbour harbour lantern harbour' WHERE id % 11 = 2").await;
+    ok(&db, &mut s, "UPDATE shop SET title = 'harbour' WHERE id % 13 = 3").await;
+    ok(&db, &mut s, "INSERT INTO shop VALUES (900001, 4, 'harbour lantern', 'harbour lantern compass'), (900002, 4, 'gull', NULL)").await;
+    check(&db, &mut s).await;
+    // Phrases are read in the rows.
+    page_is_exact(&db, &mut s, "shop", "search(body, '\"harbour lantern\"')", 5, 0).await;
 }

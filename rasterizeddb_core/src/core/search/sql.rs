@@ -913,6 +913,41 @@ pub fn rewrite_query(database: &Database, sql: &str) -> Option<String> {
     Some(out)
 }
 
+/// Whether a `WHERE` clause has the word `OR` or `NOT` anywhere outside a
+/// quoted literal, at any depth: without either, every condition written
+/// in it is one every row of the answer meets.
+pub fn has_or_or_not(where_clause: &str) -> bool {
+    let bytes = where_clause.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut quote: Option<u8> = None;
+    let mut at = 0;
+    while at < bytes.len() {
+        let b = bytes[at];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+                at += 1;
+            }
+            None if b == b'\'' || b == b'"' => {
+                quote = Some(b);
+                at += 1;
+            }
+            None if word(b) => {
+                let end = at + bytes[at..].iter().take_while(|b| word(**b)).count();
+                let text = &bytes[at..end];
+                if text.eq_ignore_ascii_case(b"OR") || text.eq_ignore_ascii_case(b"NOT") {
+                    return true;
+                }
+                at = end;
+            }
+            None => at += 1,
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -981,5 +1016,14 @@ mod tests {
         let out = alter_statements("ALTER TABLE p ALTER COLUMN t DROP SEARCH", &had).unwrap().unwrap();
         assert_eq!(out, vec!["DROP INDEX IF EXISTS rdb_search_p_t".to_string(), "ALTER TABLE p DROP COLUMN IF EXISTS __sts_t".to_string()]);
         assert!(alter_statements("ALTER TABLE p ADD COLUMN n int", &none).is_none());
+    }
+
+    #[test]
+    fn or_and_not_are_seen_at_any_depth_outside_literals() {
+        assert!(!has_or_or_not("a = 1 AND f('x OR y', 'NOT') = 1 AND border = 2 AND \"or\" = 3"));
+        assert!(has_or_or_not("a = 1 AND (b = 2 or c = 3)"));
+        assert!(has_or_or_not("a IS NOT NULL"));
+        assert!(has_or_or_not("NOT(a = 1)"));
+        assert!(!has_or_or_not("note = 'it''s OR not' AND x = 1"));
     }
 }
