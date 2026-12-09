@@ -61,7 +61,23 @@ fn pending() -> &'static Mutex<std::collections::HashMap<(u64, String, String), 
 /// How many texts of `column` wait for their vector, when the task has
 /// counted them.
 pub fn pending_of(database: u64, table: &str, column: &str) -> Option<u64> {
-    pending().lock().iter().find(|((d, t, c), _)| *d == database && t == table && c == column).map(|(_, n)| *n)
+    pending().lock().iter().find(|((d, t, c), _)| *d == database && t == table && c.eq_ignore_ascii_case(column)).map(|(_, n)| *n)
+}
+
+/// One more text of `column` waits: a row was written without its vector.
+/// The count is the task's to make exact when it takes the table up; until
+/// then a load shows as what it wrote, not as nothing.
+pub fn mark_text(database: u64, table: &str, column: &str) {
+    {
+        let mut all = pending().lock();
+        match all.iter_mut().find(|((d, t, c), _)| *d == database && t == table && c.eq_ignore_ascii_case(column)) {
+            Some((_, n)) => *n += 1,
+            None => {
+                all.insert((database, table.to_string(), column.to_string()), 1);
+            }
+        }
+    }
+    mark(database, table);
 }
 
 fn set_pending(database: u64, table: &str, column: &str, count: u64) {
@@ -131,6 +147,24 @@ pub fn waiting() -> usize {
 
 /// Starts the task over `databases` (the catalogue's map, held weakly), as
 /// `auto_compact::spawn` starts its own.
+/// Loads the model and runs one pass through it, once, off the runtime's
+/// threads: a catalogue with a semantic column is about to be searched by
+/// meaning, and the first such search should not be the one that waits for
+/// the model's files.
+fn warm() {
+    static WARMED: std::sync::Once = std::sync::Once::new();
+    if !super::enabled() {
+        return;
+    }
+    WARMED.call_once(|| {
+        tokio::task::spawn_blocking(|| {
+            if let Err(reason) = super::embed_query("warm") {
+                log::warn!("the embedding model did not load at the start: {reason}");
+            }
+        });
+    });
+}
+
 pub fn spawn<M>(databases: std::sync::Weak<M>, all: fn(&M) -> Vec<rclite::Arc<Database>>)
 where
     M: Send + Sync + 'static,
@@ -159,6 +193,7 @@ where
                         });
                         if semantic {
                             dirty().lock().insert((database.id, table));
+                            warm();
                         }
                     }
                 }

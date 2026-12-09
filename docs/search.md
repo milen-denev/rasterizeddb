@@ -139,7 +139,7 @@ rows when it is missing.
 come from the index:
 
 ```
-Filter: search(title, body, 'harbour wall')
+Filter: ((search(title, body, 'harbour wall')) AND year > 1990)
 Search: the best rows are proposed by the search indexes' ranking, then read, matched and scored
 ```
 

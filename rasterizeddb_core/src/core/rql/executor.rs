@@ -14202,10 +14202,10 @@ fn supply_generated_values(
         match crate::core::search::eval::companion_literal(&g.column, &g.expression, &values) {
             Some(Ok(literal)) => {
                 if literal == "NULL"
-                    && matches!(crate::core::search::companion_of(&g.column), Some((_, crate::core::search::Kind::Vector(_))))
+                    && let Some((text, crate::core::search::Kind::Vector(_))) = crate::core::search::companion_of(&g.column)
                     && let Some(schema) = schema
                 {
-                    crate::core::semantic::pending::mark(database.id, &schema.name);
+                    crate::core::semantic::pending::mark_text(database.id, &schema.name, text);
                 }
                 computed.push((g.column.clone(), literal));
                 continue;

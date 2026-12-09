@@ -6362,6 +6362,12 @@ pub(crate) async fn describe_query(
         std::borrow::Cow::Borrowed(stmt)
     };
     let flat = crate::core::sql_scan::flatten_whitespace(&uncommented).into_owned();
+    // `search(...)`, its score, highlight and snippet, as the statement
+    // runs (`search::sql::rewrite_query`). Left out, a prepared search with
+    // one of them in its list was described as nothing and sent its rows
+    // anyway.
+    #[cfg(feature = "search")]
+    let flat = crate::core::search::sql::rewrite_query(database, &flat).unwrap_or(flat);
     let mut catalog = crate::core::sql_scan::catalog_syntax(&flat).into_owned();
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::plain_branch_parentheses(&catalog) {
         catalog = text;

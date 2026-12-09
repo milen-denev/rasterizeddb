@@ -59,6 +59,29 @@ async fn a_search_box_finds_rows_through_a_typo() {
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM films WHERE search(title, body, 'zeppelin')").await, "0");
 }
 
+/// A prepared search is described as it runs: a driver that asks for the
+/// portal's description gets the score's, the highlight's and the snippet's
+/// columns, with or without a placeholder for the text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prepared_search_is_described() {
+    let db = db().await;
+    let mut s = session(&db);
+    films(&db, &mut s).await;
+    for sql in [
+        "SELECT id, search_score() FROM films WHERE search(title, body, 'dark') ORDER BY search_score() DESC LIMIT 3",
+        "SELECT id, search_score() AS s FROM films WHERE search(title, body, $1) ORDER BY search_score() DESC LIMIT 3",
+        "SELECT id, search_highlight(title) AS h FROM films WHERE search(title, 'dark')",
+        "SELECT id, search_snippet(body) FROM films WHERE search(body, $1)",
+    ] {
+        let described = describe_for_wire(&db, sql).await.unwrap();
+        let (columns, _) = described.unwrap_or_else(|| panic!("{sql}: not described"));
+        assert_eq!(columns.len(), 2, "{sql}: {columns:?}");
+        assert_eq!(columns[0].1, DbType::I64, "{sql}");
+        let wanted = if sql.contains("search_score") { DbType::F64 } else { DbType::STRING };
+        assert_eq!(columns[1].1, wanted, "{sql}: {columns:?}");
+    }
+}
+
 /// A word is completed, stemmed, required, excluded and read as a phrase.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn words_are_completed_stemmed_excluded_and_phrased() {
