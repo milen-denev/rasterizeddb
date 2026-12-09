@@ -98,6 +98,33 @@ fn choose<'a>(local: &[u8], candidates: &'a [Vec<u8>]) -> Option<&'a [u8]> {
     }
 }
 
+/// The peer's copies of a damaged row that this node cannot account for.
+///
+/// Replication puts every row on every node, so a copy that is some *other*
+/// row with the same length and CRC (a 32-bit collision) is also here,
+/// intact. Counted: the damaged row's bytes are on the peer once more than
+/// they are intact here, a colliding row's are not. So a copy is kept only
+/// where the peer has more of those bytes than `local` (this node's intact
+/// rows with the same length and CRC) does. `local_capped`: the local count
+/// stopped at its cap and is no proof of anything; nothing is kept.
+pub fn unaccounted(peer: &[Vec<u8>], local: &[Vec<u8>], local_capped: bool) -> Vec<Vec<u8>> {
+    if local_capped {
+        return Vec::new();
+    }
+    let mut kept: Vec<Vec<u8>> = Vec::new();
+    for copy in peer {
+        if kept.iter().any(|k| k == copy) {
+            continue;
+        }
+        let there = peer.iter().filter(|p| *p == copy).count();
+        let here = local.iter().filter(|l| *l == copy).count();
+        if there > here {
+            kept.push(copy.clone());
+        }
+    }
+    kept
+}
+
 impl<S: StorageIO> Table<S> {
     /// Reads every row visible now and compares it with its checksum entry.
     /// A mismatch is confirmed by reading the pointer again: a row that an
@@ -223,6 +250,10 @@ impl<S: StorageIO> Table<S> {
             return found;
         };
         let lengths: std::collections::HashSet<u32> = wanted.iter().map(|w| w.0).collect();
+        let mut by_key: std::collections::HashMap<(u32, u32), Vec<usize>> = std::collections::HashMap::new();
+        for (i, w) in wanted.iter().enumerate() {
+            by_key.entry(*w).or_default().push(i);
+        }
         let visibility = self
             .versions
             .load_full()
@@ -252,9 +283,11 @@ impl<S: StorageIO> Table<S> {
                 continue;
             }
             let crc = crate::core::row_checksums::crc(&buffer);
-            for (i, w) in wanted.iter().enumerate() {
-                if w.0 == pointer.length && w.1 == crc && found[i].len() < per {
-                    found[i].push(buffer.clone());
+            if let Some(indexes) = by_key.get(&(pointer.length, crc)) {
+                for &i in indexes {
+                    if found[i].len() < per {
+                        found[i].push(buffer.clone());
+                    }
                 }
             }
         }
@@ -341,7 +374,25 @@ impl<S: StorageIO> Table<S> {
 
 #[cfg(test)]
 mod choose_tests {
-    use super::choose;
+    use super::{choose, unaccounted};
+
+    #[test]
+    fn a_colliding_row_intact_here_is_not_a_copy() {
+        let row = b"the damaged row!".to_vec();
+        let other = b"another row, crc".to_vec();
+        // The peer holds the row and a row sharing its CRC; this node holds
+        // the other row intact: only the row is left.
+        assert_eq!(unaccounted(&[other.clone(), row.clone()], &[other.clone()], false), vec![row.clone()]);
+        // A row present twice on the peer and once intact here is the
+        // damaged one's duplicate: kept.
+        assert_eq!(unaccounted(&[row.clone(), row.clone()], &[row.clone()], false), vec![row.clone()]);
+        // As many intact here as on the peer: none of them is missing here.
+        assert!(unaccounted(&[row.clone()], &[row.clone()], false).is_empty());
+        // A peer lagging behind (no copy of the row) offers nothing.
+        assert!(unaccounted(&[other.clone()], &[other.clone()], false).is_empty());
+        // A local count that hit its cap proves nothing.
+        assert!(unaccounted(&[row.clone()], &[], true).is_empty());
+    }
 
     #[test]
     fn the_copy_closest_to_the_damaged_bytes_is_taken() {
