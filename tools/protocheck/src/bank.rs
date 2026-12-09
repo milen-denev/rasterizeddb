@@ -207,8 +207,11 @@ async fn work(ep: &Endpoints, o: Opts) -> Result<()> {
                     ];
                     // PCK_SAVEPOINTS=1: each write under its own savepoint,
                     // released, as the MySQL and TDS front ends run a
-                    // statement in a block (statement-level rollback).
-                    if savepoints && t.dialect() == crate::conn::Dialect::Pg {
+                    // statement in a block (statement-level rollback). Not
+                    // over native, which refuses transaction control sent as
+                    // text (its client's tx.savepoint() is the way): every
+                    // native transfer aborted.
+                    if savepoints && t.dialect() == crate::conn::Dialect::Pg && t != Target::RdbNative {
                         steps = std::iter::once(steps[0].clone())
                             .chain(steps[1..].iter().flat_map(|s| ["SAVEPOINT s1".to_string(), s.clone(), "RELEASE SAVEPOINT s1".to_string()]))
                             .collect();
