@@ -324,6 +324,12 @@ struct Args {
     #[arg(long = "auto-compact-cooldown-secs", value_name = "SECS")]
     auto_compact_cooldown_secs: Option<u64>,
 
+    /// Percent of its time a table may spend stopped by automatic
+    /// compaction: a quick run is followed by a shorter wait than the
+    /// cooldown (default: 2; 0 always waits the cooldown)
+    #[arg(long = "auto-compact-time-share-pct", value_name = "PCT")]
+    auto_compact_time_share_pct: Option<u64>,
+
     /// How long an automatic compaction retries the log checkpoint, its table
     /// stopped, before keeping the file tails (default: 250; 0 never
     /// checkpoints)
@@ -1513,6 +1519,7 @@ fn apply_saved_hot_keys(args: &Args, stored: &std::collections::BTreeMap<String,
             "auto_compact.dead_fraction" => args.auto_compact_dead_fraction.is_some(),
             "auto_compact.dead_fraction_max_slots" => args.auto_compact_dead_fraction_max_slots.is_some(),
             "auto_compact.cooldown_secs" => args.auto_compact_cooldown_secs.is_some(),
+            "auto_compact.time_share_pct" => args.auto_compact_time_share_pct.is_some(),
             "auto_compact.checkpoint_wait_ms" => args.auto_compact_checkpoint_wait_ms.is_some(),
             "index_snapshot.index_storage" => args.index_storage.is_some(),
             // No flag: partition.*, the other index_snapshot.* keys,
@@ -2272,6 +2279,9 @@ fn main() -> std::io::Result<()> {
     }
     if let Some(secs) = args.auto_compact_cooldown_secs {
         rasterizeddb_core::set_auto_compact_cooldown_secs(secs);
+    }
+    if let Some(pct) = args.auto_compact_time_share_pct {
+        rasterizeddb_core::set_auto_compact_time_share_pct(pct);
     }
     if let Some(ms) = args.auto_compact_checkpoint_wait_ms {
         rasterizeddb_core::set_auto_compact_checkpoint_wait_ms(ms);

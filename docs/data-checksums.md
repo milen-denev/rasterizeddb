@@ -97,8 +97,11 @@ them, unless the damaged bytes are wiped, when only a lone copy is taken). It is
 written back through the table's log and read back. A row moved by an update
 meanwhile is left alone.
 
-A row with a value computed on each node (`random()`, a clock default) has no
-copy with its CRC, and stays reported: restore it from a backup.
+A replicating node writes the values of `random()`, the clock functions and
+column defaults into the statement it ships, so every peer stores the same
+bytes. A row whose value a peer computed again (a volatile function of your own,
+which replication runs as written) has no copy with its CRC, and stays reported:
+restore it from a backup.
 `rdb_scrub_repaired_rows_total` and `rdb_scrub_repair_failed_rows_total` count
 both. The cost is a read of the table on the peer, and one here, for each table
 with damage.

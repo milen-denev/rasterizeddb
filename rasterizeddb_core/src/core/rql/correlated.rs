@@ -265,8 +265,18 @@ fn rewrite_select_inner(sql: &str) -> Result<String, String> {
         let reused_value = reused.as_ref().and_then(|_| values.iter().find(|(t, _)| *t == text).map(|(_, v)| v.clone()));
         let row_wise = per_row(&current, sub.start);
         let key = if reused.is_none() && row_wise { merge_key(&text) } else { None };
-        // Another aggregate of a join already made: a value of that join.
-        let into = key.as_ref().and_then(|(k, _)| merged.iter().position(|(m, ..)| m == k));
+        // Another aggregate of a join already made: a value of that join,
+        // or one over the same relation with more conditions, read through a
+        // `CASE` (`narrower`).
+        let mut narrowed: Option<String> = None;
+        let into = key.as_ref().and_then(|(k, aggregate)| {
+            merged.iter().position(|(m, ..)| m == k).or_else(|| {
+                merged.iter().position(|(m, ..)| {
+                    narrowed = narrower(m, k, aggregate);
+                    narrowed.is_some()
+                })
+            })
+        });
         let alias = match into {
             Some(at) => merged[at].1.clone(),
             None => reused.clone().unwrap_or_else(|| format!("{ALIAS_PREFIX}{n}")),
@@ -300,9 +310,8 @@ fn rewrite_select_inner(sql: &str) -> Result<String, String> {
         current = format!("{}{}{}", &current[..sub.start], replacement, &current[sub.end..]);
         match (into, key) {
             (Some(at), Some((_, aggregate))) => {
-                let (_, _, join, aggregates) = &mut merged[at];
-                aggregates.push(format!("{aggregate} AS {value}"));
-                let rest = merge_key(&text).map(|(k, _)| k).unwrap_or_default();
+                let (rest, _, join, aggregates) = &mut merged[at];
+                aggregates.push(format!("{} AS {value}", narrowed.take().unwrap_or(aggregate)));
                 joins[*join] = format!("LEFT JOIN LATERAL (SELECT {} {rest}) {alias} ON true", aggregates.join(", "));
                 joined.push((text, alias));
             }
@@ -358,6 +367,137 @@ fn merge_key(text: &str) -> Option<(String, String)> {
         return None;
     }
     Some((rest.to_string(), list.to_string()))
+}
+
+/// `aggregate`, of a per-row subquery whose `FROM … WHERE` (`rest`) reads
+/// the one relation another's (`joined`) reads and keeps every condition of
+/// it and more, as an aggregate over `joined`'s rows: its argument under a
+/// `CASE` of the further conditions, its alias renamed to `joined`'s. Only
+/// for an aggregate that leaves NULLs out, so a row the `CASE` turns away
+/// counts for nothing, as the `WHERE` turned it away; a condition that is
+/// NULL turns it away in both. TPC-H Q21's two `EXISTS` over lineitem, the
+/// second only for late lines, are one grouped read this way.
+fn narrower(joined: &str, rest: &str, aggregate: &str) -> Option<String> {
+    const LEAVE_OUT_NULLS: &[&str] = &["min", "max", "count", "sum", "avg", "bool_and", "bool_or", "every"];
+    let (table, alias, had) = single_relation(joined)?;
+    let (new_table, new_alias, _) = single_relation(rest)?;
+    // The other's alias named here is an outer row's, which renaming would
+    // turn into the relation's own.
+    if !table.eq_ignore_ascii_case(&new_table) || (!alias.eq_ignore_ascii_case(&new_alias) && (names_qualifier(rest, &alias)? || names_qualifier(aggregate, &alias)?)) {
+        return None;
+    }
+    let (_, _, conditions) = single_relation(&rename_qualifier(rest, &new_alias, &alias)?)?;
+    let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let had: Vec<String> = had.iter().map(|c| words(c)).collect();
+    let conditions: Vec<String> = conditions.iter().map(|c| words(c)).collect();
+    if !had.iter().all(|h| conditions.contains(h)) {
+        return None;
+    }
+    let further: Vec<String> = conditions.into_iter().filter(|c| !had.contains(c)).map(|c| format!("({c})")).collect();
+    let aggregate = rename_qualifier(aggregate.trim(), &new_alias, &alias)?;
+    let open = aggregate.find('(')?;
+    let name = aggregate[..open].trim();
+    if !LEAVE_OUT_NULLS.iter().any(|n| n.eq_ignore_ascii_case(name)) || closing_paren(&aggregate, open)? + 1 != aggregate.len() {
+        return None;
+    }
+    let argument = aggregate[open + 1..aggregate.len() - 1].trim();
+    if argument.is_empty() || starts_with_word(argument, "DISTINCT") || starts_with_word(argument, "ALL") {
+        return None;
+    }
+    if further.is_empty() {
+        return Some(aggregate);
+    }
+    let argument = if argument == "*" { "1" } else { argument };
+    Some(format!("{name}(CASE WHEN {} THEN {argument} END)", further.join(" AND ")))
+}
+
+/// `FROM table [AS] alias WHERE …`, nothing else and no subquery: the table,
+/// the name its columns are qualified by, and the `WHERE`'s conjuncts.
+fn single_relation(rest: &str) -> Option<(String, String, Vec<String>)> {
+    let rest = rest.trim();
+    if !starts_with_word(rest, "FROM") || crate::core::sql_scan::contains_ignore_ascii_case(rest, b"select") {
+        return None;
+    }
+    let at = find_keyword(rest, "WHERE", 0)?;
+    let names: Vec<&str> = rest["FROM".len()..at].split_whitespace().collect();
+    let plain = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') && !t.as_bytes()[0].is_ascii_digit();
+    let (table, alias) = match names.as_slice() {
+        [t] => (*t, *t),
+        [t, a] => (*t, *a),
+        [t, k, a] if k.eq_ignore_ascii_case("AS") => (*t, *a),
+        _ => return None,
+    };
+    if !plain(table) || !plain(alias) || alias.contains('.') {
+        return None;
+    }
+    Some((table.to_string(), alias.to_string(), crate::core::rql::lateral::conjuncts(&rest[at + "WHERE".len()..])))
+}
+
+/// Where in `text` the parenthesis opened at `open` closes, outside quotes.
+fn closing_paren(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let (mut depth, mut i, mut quoted) = (0usize, open, false);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => quoted = !quoted,
+            b'(' if !quoted => depth += 1,
+            b')' if !quoted => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Each place `text` qualifies a column by `name` (`name.column`), outside
+/// string literals, with what `each` makes of it; `None` for text this
+/// cannot read safely (a quoted identifier or a dollar-quoted string).
+fn qualifiers(text: &str, name: &str, mut each: impl FnMut(&mut String)) -> Option<String> {
+    if text.contains('"') || text.contains('$') {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut quoted) = (0usize, false);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            quoted = !quoted;
+        }
+        if !quoted && word(b) && (i == 0 || (!word(bytes[i - 1]) && bytes[i - 1] != b'.')) {
+            let end = (i..bytes.len()).find(|&j| !word(bytes[j])).unwrap_or(bytes.len());
+            let mut piece = text[i..end].to_string();
+            if bytes.get(end) == Some(&b'.') && piece.eq_ignore_ascii_case(name) {
+                each(&mut piece);
+            }
+            out.push_str(&piece);
+            i = end;
+            continue;
+        }
+        // Whole characters: a byte at a time would split a multibyte one.
+        let ch = text[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out)
+}
+
+/// `text` with every column qualified by `from` qualified by `to`.
+fn rename_qualifier(text: &str, from: &str, to: &str) -> Option<String> {
+    qualifiers(text, from, |piece| *piece = to.to_string())
+}
+
+/// Whether `text` qualifies a column by `name`.
+fn names_qualifier(text: &str, name: &str) -> Option<bool> {
+    let mut found = false;
+    qualifiers(text, name, |_| found = true)?;
+    Some(found)
 }
 
 /// Whether two correlated subqueries with this text answer the same for a
@@ -1131,10 +1271,33 @@ mod tests {
             "SELECT l1.k FROM l l1 LEFT JOIN LATERAL (SELECT min(l2.s) AS __v, max(l2.s) AS __v2 FROM l l2 WHERE l2.k = l1.k) __cs0 ON true \
              WHERE (__cs0.__v <> l1.s OR __cs0.__v2 <> l1.s) AND __cs0.__v IS NOT NULL"
         );
-        // Another WHERE is another join.
-        let other = "(SELECT max(l3.s) FROM l l3 WHERE l3.k = l1.k AND l3.r > l3.c)";
-        let out = rewrite_select(&format!("SELECT l1.k FROM l l1 WHERE {max} <> l1.s AND {other} <> l1.s")).unwrap().unwrap();
+        // The same relation under the same conditions and more: one read,
+        // the further condition a CASE, under the first alias.
+        let late = "(SELECT max(l3.s) FROM l l3 WHERE l3.k = l1.k AND l3.r > l3.c)";
+        let out = rewrite_select(&format!("SELECT l1.k FROM l l1 WHERE {max} <> l1.s AND {late} <> l1.s")).unwrap().unwrap();
+        assert_eq!(
+            out,
+            "SELECT l1.k FROM l l1 LEFT JOIN LATERAL (SELECT max(l2.s) AS __v, max(CASE WHEN (l2.r > l2.c) THEN l2.s END) AS __v2 \
+             FROM l l2 WHERE l2.k = l1.k) __cs0 ON true WHERE __cs0.__v <> l1.s AND __cs0.__v2 <> l1.s"
+        );
+        let counted = "(SELECT count(*) FROM l AS l3 WHERE l3.k = l1.k AND l3.r > 'a.l3.(')";
+        let out = rewrite_select(&format!("SELECT l1.k FROM l l1 WHERE {max} <> l1.s AND {counted} > 0")).unwrap().unwrap();
+        assert!(out.contains("count(CASE WHEN (l2.r > 'a.l3.(') THEN 1 END) AS __v2"), "{out}");
+        // Fewer conditions than the join made, another relation, one that
+        // reads an outer row by the join's alias, or an aggregate that keeps
+        // NULLs: another join.
+        let out = rewrite_select(&format!("SELECT l1.k FROM l l1 WHERE {late} <> l1.s AND {max} <> l1.s")).unwrap().unwrap();
         assert_eq!(out.matches("LATERAL").count(), 2, "{out}");
+        for other in [
+            "(SELECT max(l3.s) FROM m l3 WHERE l3.k = l1.k AND l3.r > l3.c)",
+            "(SELECT max(l3.s) FROM l l3 WHERE l3.k = l1.k AND l3.r > l2.c)",
+            "(SELECT array_agg(l3.s) FROM l l3 WHERE l3.k = l1.k AND l3.r > l3.c)",
+            "(SELECT max(l3.s) + 1 FROM l l3 WHERE l3.k = l1.k AND l3.r > l3.c)",
+            "(SELECT count(DISTINCT l3.s) FROM l l3 WHERE l3.k = l1.k AND l3.r > l3.c)",
+        ] {
+            let out = rewrite_select(&format!("SELECT l1.k FROM l l1 WHERE {max} <> l1.s AND {other} IS NOT NULL")).unwrap().unwrap();
+            assert_eq!(out.matches("LATERAL").count(), 2, "{other}\n -> {out}");
+        }
         // A LIMIT may make it no row: not shared.
         let limited = "(SELECT max(l2.s) FROM l l2 WHERE l2.k = l1.k LIMIT 0)";
         let out = rewrite_select(&format!("SELECT l1.k FROM l l1 WHERE {min} <> l1.s AND {limited} <> l1.s")).unwrap().unwrap();
