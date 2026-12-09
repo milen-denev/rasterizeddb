@@ -96,10 +96,18 @@ fn marked(database: u64, table: &str, column: &str) -> u64 {
 
 /// `count` texts were found waiting by a statement that began when `before`
 /// rows had been marked: those marked since are waiting too.
-fn set_pending(database: u64, table: &str, column: &str, count: u64, before: u64) {
+///
+/// `floor`: the table was just written to, and the statement that wrote it
+/// may not have committed, so its rows were not there to count. What was
+/// found then only raises the figure; the look after it ([`REVISIT`]) sets
+/// it.
+fn set_pending(database: u64, table: &str, column: &str, count: u64, before: u64, floor: bool) {
     let mut all = pending().lock();
     match all.iter_mut().find(|((d, t, c), _)| *d == database && t == table && c.eq_ignore_ascii_case(column)) {
-        Some((_, n)) => n.0 = count + n.1.saturating_sub(before),
+        Some((_, n)) => {
+            let found = count + n.1.saturating_sub(before);
+            n.0 = if floor { found.max(n.0) } else { found };
+        }
         None => {
             all.insert((database, table.to_string(), column.to_string()), (count, 0));
         }
@@ -107,7 +115,7 @@ fn set_pending(database: u64, table: &str, column: &str, count: u64, before: u64
 }
 
 /// Counts the texts of each semantic column of `table` that have no vector.
-async fn count(database: &rclite::Arc<Database>, table: &str) {
+async fn count(database: &rclite::Arc<Database>, table: &str, floor: bool) {
     let columns: Vec<search::Decl> = {
         let Some(view) = database.schema_view(table) else { return };
         let schema = view.schema();
@@ -130,7 +138,7 @@ async fn count(database: &rclite::Arc<Database>, table: &str) {
             _ => None,
         };
         if let Some(counted) = counted {
-            set_pending(database.id, table, &column.column, counted, before);
+            set_pending(database.id, table, &column.column, counted, before, floor);
         }
     }
 }
@@ -246,8 +254,11 @@ where
                     }
                 }
             }
+            // Written to just now: counted as a floor.
+            let mut fresh: Vec<(u64, String)> = Vec::new();
             for key in marked_now {
                 if !unasked.contains(&key) {
+                    fresh.push(key.clone());
                     revisits.push((key, now + REVISIT[0], 0));
                 }
             }
@@ -258,7 +269,7 @@ where
                 // shows what it waits with.
                 for (id, table) in &work {
                     if let Some(database) = all_databases.iter().find(|d| d.id == *id) {
-                        count(database, table).await;
+                        count(database, table, fresh.iter().any(|(d, t)| d == id && t == table)).await;
                     }
                 }
                 for (id, table) in work {
@@ -266,7 +277,7 @@ where
                     // Taken out first: a statement that marks the table
                     // while it is read marks it again.
                     dirty().lock().remove(&(id, table.clone()));
-                    match sweep(database, &table).await {
+                    match sweep(database, &table, fresh.iter().any(|(d, t)| *d == id && *t == table)).await {
                         Ok(()) => {
                             // Only its own error is cleared by a table.
                             let mut last = LAST_ERROR.lock();
@@ -327,7 +338,7 @@ async fn run_waiting(database: &rclite::Arc<Database>, sql: &str, wait: bool) ->
 }
 
 /// Embeds the texts of `table` that have no vector.
-async fn sweep(database: &rclite::Arc<Database>, table: &str) -> Result<(), String> {
+async fn sweep(database: &rclite::Arc<Database>, table: &str, floor: bool) -> Result<(), String> {
     let (columns, key) = {
         let Some(view) = database.schema_view(table) else { return Ok(()) };
         let schema = view.schema();
@@ -362,7 +373,7 @@ async fn sweep(database: &rclite::Arc<Database>, table: &str) -> Result<(), Stri
             }
             let rows = crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| e.to_string())?;
             if rows.is_empty() {
-                set_pending(database.id, table, &column.column, 0, before);
+                set_pending(database.id, table, &column.column, 0, before, floor);
                 break;
             }
             // Found work: only now is the model needed.
