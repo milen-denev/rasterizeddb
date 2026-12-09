@@ -1,5 +1,25 @@
 # Releases
 
+## Unreleased: text search
+
+### New
+
+- **A search box in SQL: the `search_text` column type.** Declare a column `search_text`, write to it as text, and ask it with `WHERE search(title, body, 'dark knigth') ORDER BY search_score() DESC LIMIT 20`. Typos are forgiven, the word being typed is completed, results come ranked, `"a phrase"` and `-excluded` words work, and `search_highlight(col)` and `search_snippet(col, words)` mark what was found. There is no index to create and no service to run. An existing `text` column becomes searchable with `ALTER TABLE t ALTER COLUMN c SET SEARCH`. See [docs/search.md](docs/search.md).
+- **Search by meaning.** A column declared `search_text('english', semantic)` is also found by what its text means; the model is multilingual. One embedding model runs inside the server; there is nothing to choose and no outside service. Rows are embedded in the background by default, or by the writing statement with `embed => 'immediate'`.
+- **The model ships only where asked for.** The server archives and Docker images whose name ends in `-semantic` carry the model (about 220 MB more). The others carry none: their search columns are searched by words, and a semantic column answers by its words until a model is given with `--semantic-model-dir`.
+- **Rust client:** `#[rdb(search)]` or `#[rdb(search = "semantic")]` on a model field, and `Product::query().search(Search::text("dark knigth").on(Product::title))` with `.all()` for the rows best first or `.hits()` for each row with its score. **.NET:** `IsSearchText(...)` on a property and `EF.Functions.Search`, `SearchScore`, `SearchHighlight`, `SearchSnippet`.
+
+### Speed
+
+- A ranked page of a search (`ORDER BY search_score() DESC LIMIT k`) is answered from what the column's index keeps for ranking, and only the page's rows are read. On 200,000 rows with two search columns, the top 20 of any search takes 0.6 to 1.4 ms over the PostgreSQL protocol, including a word that 194,000 rows hold and a three-letter prefix. A statement that does nothing takes 0.25 ms there.
+- The ranking data costs memory: about 100 MB and 65 MB on disk for those 200,000 rows. `--search-rank-index off` keeps none of it, and ranked searches then read every matching row.
+
+### Limits
+
+- A search is not an index condition for `OR` and `NOT`: `WHERE search(...) OR other` reads the rows.
+- Renaming a `search_text` column is refused: `DROP SEARCH`, rename, `SET SEARCH`.
+- While a search index is being built again after a restart, searches are answered from the rows: correctly, and more slowly.
+
 ## 1.2.3 (2026-12-08)
 
 A reliability release: no new features. Every fix below was found by `tools/protocheck`, a new harness that sends the same generated statements over the PostgreSQL, native, MySQL and SQL Server protocols at once and compares the answers with PostgreSQL 18 and MySQL 8.4. It also covers bound parameters against literal text, nested queries, concurrent races, bank transfers under `SIGKILL`, and a wire fuzzer.
