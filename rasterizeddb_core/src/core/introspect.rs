@@ -3118,6 +3118,46 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         help: "background reclamation, for every table in this database",
     },
     ConfigKey {
+        section: "vacuum",
+        key: "precise_horizon",
+        hot: true,
+        set_with: "SET CONFIG vacuum.precise_horizon = on",
+        options: "on|off",
+        help: "reclaim a version no live snapshot can see, so one long transaction does not hold back the space of every version deleted after it began",
+    },
+    ConfigKey {
+        section: "data_checksums",
+        key: "verify",
+        hot: true,
+        set_with: "SET CONFIG data_checksums.verify = on",
+        options: "on|off",
+        help: "a scan compares every row it reads with its checksum and fails with XX001 rather than serve a damaged one",
+    },
+    ConfigKey {
+        section: "scrub",
+        key: "repair_from_peers",
+        hot: true,
+        set_with: "SET CONFIG scrub.repair_from_peers = on",
+        options: "on|off",
+        help: "a damaged row the scrub finds is rewritten from a replication peer's copy with the same checksum",
+    },
+    ConfigKey {
+        section: "scrub",
+        key: "interval_hours",
+        hot: true,
+        set_with: "SET CONFIG scrub.interval_hours = 24",
+        options: "",
+        help: "hours between background scrubs, which read every row back and check it against its checksum (0 is off)",
+    },
+    ConfigKey {
+        section: "scrub",
+        key: "rate_mb",
+        hot: true,
+        set_with: "SET CONFIG scrub.rate_mb = 32",
+        options: "",
+        help: "the most a scrub reads, in MiB a second (0 is no limit)",
+    },
+    ConfigKey {
         section: "auto_compact",
         key: "enabled",
         hot: true,
@@ -3403,7 +3443,12 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             #[cfg(not(feature = "query_stats"))]
             ("query_stats", _) => "not built".to_string(),
             ("vacuum", "enabled") => "per table".to_string(),
+            ("vacuum", "precise_horizon") => if crate::core::vacuum::precise_horizon() { "on" } else { "off" }.to_string(),
             ("auto_compact", "enabled") => if crate::auto_compact_enabled() { "on" } else { "off" }.to_string(),
+            ("data_checksums", "verify") => if crate::core::row_checksums::verify_on() { "on" } else { "off" }.to_string(),
+            ("scrub", "interval_hours") => crate::core::scrub::interval_hours().to_string(),
+            ("scrub", "rate_mb") => crate::core::scrub::rate_mb().to_string(),
+            ("scrub", "repair_from_peers") => if crate::core::scrub::repair_from_peers() { "on" } else { "off" }.to_string(),
             ("auto_compact", "interval_secs") => crate::auto_compact_interval_secs().to_string(),
             ("auto_compact", "min_slots") => crate::auto_compact_min_slots().to_string(),
             ("auto_compact", "ratio") => crate::auto_compact_ratio().to_string(),
@@ -3696,6 +3741,15 @@ async fn set_config_in(database: Option<&Arc<Database>>, key: &str, value: &str)
             .await?;
             Ok(lines.join("; "))
         }
+        "vacuum" if name == "precise_horizon" => {
+            let on = parse_bool(value.trim().trim_matches('\''))?;
+            crate::core::vacuum::set_precise_horizon(on);
+            Ok(format!(
+                "the precise version horizon is now {}{}",
+                if on { "on" } else { "off" },
+                if on { " (for snapshots taken from now; older ones keep the bound until they end)" } else { "" }
+            ))
+        }
         "vacuum" => {
             let database = needs_database(database, key)?;
             let enabled = parse_bool(value)?;
@@ -3881,6 +3935,42 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                             "s"
                         }
                     ))
+                }
+                _ => Err(format!("`{}` has no live setter", key)),
+            }
+        }
+        "data_checksums" => {
+            let v = value.trim().trim_matches('\'');
+            match name {
+                "verify" => {
+                    let on = parse_bool(v)?;
+                    crate::core::row_checksums::set_verify(on);
+                    Ok(format!("checking rows against their checksums on read is now {}", if on { "on" } else { "off" }))
+                }
+                _ => Err(format!("`{}` has no live setter", key)),
+            }
+        }
+        "scrub" => {
+            let v = value.trim().trim_matches('\'');
+            match name {
+                "interval_hours" => {
+                    let h: f64 = v
+                        .parse()
+                        .ok()
+                        .filter(|h: &f64| h.is_finite() && *h >= 0.0)
+                        .ok_or_else(|| format!("`{}` is not a number of hours for {}", value, key))?;
+                    crate::core::scrub::set_interval_hours(h);
+                    Ok(format!("{key} is now {}", crate::core::scrub::interval_hours()))
+                }
+                "rate_mb" => {
+                    let n: u64 = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
+                    crate::core::scrub::set_rate_mb(n);
+                    Ok(format!("{key} is now {}", crate::core::scrub::rate_mb()))
+                }
+                "repair_from_peers" => {
+                    let on = parse_bool(v)?;
+                    crate::core::scrub::set_repair_from_peers(on);
+                    Ok(format!("repairing damaged rows from a peer is now {}", if on { "on" } else { "off" }))
                 }
                 _ => Err(format!("`{}` has no live setter", key)),
             }

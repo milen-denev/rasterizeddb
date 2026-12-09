@@ -53,6 +53,12 @@ lenient by default because the default suits development and single nodes.
 | `--log-level warn` | warnings reach the log (the default is `error`) | log volume |
 | `--data-checksums on` | new tables keep a CRC per row; damage on disk is found by `rdb_verify_*` and `VERIFY BACKUP` | a 16-byte logged write per row written; no in-place column updates on those tables |
 | `--write-min-free 1GiB` | the disk never fills under the log: below the floor, INSERT, UPDATE, CREATE TABLE/INDEX and ADD COLUMN fail with `53100` before writing; reads continue, and DELETE, DROP TABLE, TRUNCATE and VACUUM still run to give space back; what peers or the Raft log committed is still applied | writes stop with that much disk left; the disk is read once a second, so a burst can pass the floor by a second of writes |
+| `--data-checksums-verify on` | a query never serves a row whose bytes changed on disk: a scan that reads one fails with `XX001` naming the table and row (docs/data-checksums.md) | each row a scan reads is read once more and its CRC computed |
+| `--scrub-interval-hours 24` | every row is read back daily and checked; damage and unreadable sectors are found while backups still hold the rows | disk bandwidth up to `--scrub-rate-mb` (32 MiB/s) for the length of a pass, and a CRC per row |
+| `--repair-from-peers on` | with replication, a row the scrub finds damaged is rewritten from a peer's copy with the same checksum (docs/data-checksums.md) | for each table with damage, a read of it on the peer and the copies over the link |
+| `--vacuum-precise-horizon on` | a long transaction holds back only the versions it can still see, so a report left open does not let updated tables grow for its whole length (docs/mvcc.md) | a copy of each live snapshot while it lives, and a pass over them per version the oldest-snapshot bound would hold |
+| `--storage-check refuse` | the start refuses a data directory on a memory file system (tmpfs, ramfs) or mounted with write barriers off (`nobarrier`, `barrier=0`), where an fsync's promise does not hold; cautions (NFS/CIFS/FUSE, ext4 `data=writeback` or `errors=continue`, btrfs `nodatasum`) are logged. The default is `warn`, which logs both | a start on such a mount needs `--storage-check warn` (an explicit acceptance) |
+| `--slow-sync-warn-ms 1000` (the default, in no profile) | a log fsync slower than this is counted (`rdb_wal_syncs_slow_total`) and warned about, at most once in ten seconds per log: a disk failing slowly shows before it fails | two clock reads per fsync; `0` turns it off |
 | `--memory-limit 90%` | a runaway aggregate, sort or result fails (`53200`) instead of the kernel's out-of-memory killer ending the server and every session: past the limit it first drops the query cache and hands freed pages back, which costs cache misses rather than a statement (and is all it can do when no statement runs); still past it, the client statement holding the most (by what its scans and groups charged) is ended, and a second later every one if memory has not come down | the charge is an estimate taken per scan batch, so a statement whose memory is elsewhere may be missed (the oldest is chosen when none charged); one thread reads the resident size ten times a second |
 | `--memory-guard-drop-caches on` (the default) | past `--memory-limit` the query cache is dropped and freed pages handed back before any statement is ended | queries the cache would have answered scan again until it refills; `off` ends a statement at once instead |
 | `--query-cache-bytes SIZE` (default automatic) | the query cache holds at most this; automatic is 256 MiB, or a sixteenth of the memory the process may use when that is less (about 120 MiB on a 2 GB machine) | a smaller cache answers fewer repeated predicates from memory |
@@ -89,6 +95,9 @@ writes.
 | statements ended for memory | `rdb_memory_guard_cancels_total`, `rdb_memory_resident_bytes` near `rdb_memory_limit_bytes`, client `53200` | any: find the statement in the log and narrow it |
 | checkpoints failing | `rdb_wal_checkpoints_failed_total` | sustained growth (the log is not shrinking) |
 | a panic | server log `panic at …` | any: report it with the backtrace |
+| a disk failing slowly | `rdb_wal_syncs_slow_total` growing, `rdb_wal_sync_max_seconds` in seconds, `rdb_wal_sync_seconds_total / rdb_wal_syncs_total` (mean fsync) rising | check the device (smartctl, kernel log) and plan its replacement |
+| damaged rows | client `XX001`, `rdb_rows_checksum_failed_total`, `rdb_scrub_damaged_rows_total`, `rdb_scrub_unreadable_rows_total`, `rdb_scrub_last_ok` = 0 | at once: `rdb_verify_table` names the rows; with peers, `rdb_scrub_repaired_rows_total` counts those rewritten from a peer and `rdb_scrub_repair_failed_rows_total` those left to restore from a backup; check the disk |
+| storage set up unsafely | `rdb_storage_unsafe_findings` > 0, `storage check:` lines at start | fix the mount before trusting a commit to it |
 
 Liveness probe: `/livez`. Readiness for write traffic: `/readyz`.
 
@@ -111,12 +120,15 @@ Liveness probe: `/livez`. Readiness for write traffic: `/readyz`.
 
 Stated plainly so nobody discovers it in production:
 
-1. **Row checksums cover new tables only, and are checked by verification,
-   not by every read.** `--data-checksums on` (in the profile) gives each new
-   table a CRC per row (docs/data-checksums.md), checked by `rdb_verify_*`,
-   `VERIFY BACKUP` and `VACUUM FULL`. Tables created before it keep none
-   until rewritten, and memory or key/value tables keep none. A checksumming
-   filesystem (ZFS, btrfs) still adds read-time detection.
+1. **Row checksums cover new tables only.** `--data-checksums on` (in the
+   profile) gives each new table a CRC per row (docs/data-checksums.md),
+   checked by every scan (`--data-checksums-verify`), the daily scrub,
+   `rdb_verify_*`, `VERIFY BACKUP` and `VACUUM FULL`. A single-row index
+   lookup is not checked on read. Tables created before it keep none until
+   rewritten, and memory or key/value tables keep none. A damaged row is
+   found and refused; it is repaired only with replication peers holding a
+   byte-identical copy (`--repair-from-peers`), otherwise restore it from a
+   backup.
 2. **Multi-primary replication is not consensus.** Strict mode stops a
    minority from writing, but a commit that returned `08007` on one side is
    not undone, and two nodes that write the same rows while both are

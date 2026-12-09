@@ -7,6 +7,8 @@
 //!   protocheck values                              (hard values written by each protocol, read by all)
 //!   protocheck race  --mode counter|unique        (lost updates, duplicate keys across protocols)
 //!   protocheck bank  [--secs N] [--accounts N]     (transfers over all protocols, invariant + ack log)
+//!   protocheck elle  [--secs N] [--keys N] [--isolation serializable|repeatable-read]
+//!                                                  (list-append histories checked for G0/G1/G-single/G2)
 //!
 //! Common: --sock-dir DIR --pg-port N --user U --password P
 //!         --oracle-pg HOST:PORT --oracle-my HOST:PORT
@@ -17,6 +19,7 @@ mod chaos;
 mod conn;
 mod crazy;
 mod diff;
+mod elle;
 mod race;
 mod sqlgen;
 mod values;
@@ -119,8 +122,21 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        "elle" => {
+            elle::run(
+                &ep,
+                elle::Opts {
+                    secs: get("secs", "30").parse()?,
+                    keys: get("keys", "8").parse()?,
+                    workers: get("workers", "3").parse()?,
+                    targets: targets(&f, "rdb-pg,rdb-native,rdb-mysql,rdb-tds")?,
+                    serializable: get("isolation", "serializable").eq_ignore_ascii_case("serializable"),
+                },
+            )
+            .await
+        }
         "values" => values::run(&ep, targets(&f, "rdb-pg,rdb-native,rdb-mysql,rdb-tds")?).await,
         "race" => race::run(&ep, &get("mode", "counter"), get("secs", "30").parse()?, get("workers", "3").parse()?, targets(&f, "rdb-pg,rdb-native,rdb-mysql,rdb-tds")?).await,
-        _ => bail!("usage: protocheck diff|sql|chaos|bank …"),
+        _ => bail!("usage: protocheck diff|sql|chaos|bank|elle …"),
     }
 }

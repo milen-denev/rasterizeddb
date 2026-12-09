@@ -320,6 +320,11 @@ pub(crate) struct TableData<S: StorageIO> {
     /// one. Owned here so it goes with the instance; the write paths find it
     /// through the registry by the rows file.
     pub(crate) checksums: Option<StdArc<crate::core::row_checksums::Sidecar<S>>>,
+    /// Checks rows on read (`--data-checksums-verify`) when this table keeps
+    /// checksums; scans find it through the pointers file. Held here so it
+    /// lives exactly as long as the instance.
+    #[allow(dead_code)] // held: keeps the verifier registered for this table
+    pub(crate) row_verifier: Option<StdArc<crate::core::row_checksums::Verifier<S>>>,
 }
 
 /// A row-id sequence: the counter ids are drawn from and its reservation on
@@ -1581,6 +1586,9 @@ impl<S: StorageIO> Table<S> {
         } = a;
 
         let checksums = crate::core::row_checksums::attach(&*io_rows).await;
+        let row_verifier = checksums.as_ref().and_then(|sidecar| {
+            crate::core::row_checksums::register_verifier(&*io_pointers, io_rows.clone(), sidecar.clone(), &table_name)
+        });
         let existing_slots = io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
         // Before anything is built from rows: a revocation after this point
         // may have removed a version the structures below never saw come
@@ -2109,6 +2117,7 @@ impl<S: StorageIO> Table<S> {
                 free_space,
                 readers,
                 vacuum_stats,
+                row_verifier,
                 checksums,
             }),
             versions,

@@ -97,15 +97,42 @@ pub struct Snapshot {
 #[derive(Debug, Default)]
 pub struct SnapshotRegistry {
     live: parking_lot::Mutex<std::collections::BTreeMap<TxId, usize>>,
+    /// A copy of every live snapshot, kept while the precise version horizon
+    /// is on (`vacuum::set_precise_horizon`), so reclamation can ask each one
+    /// whether it sees a version instead of bounding by the oldest `xmin`.
+    views: parking_lot::Mutex<std::collections::BTreeMap<u64, Snapshot>>,
+    next_view: std::sync::atomic::AtomicU64,
+    /// Live snapshots registered without a view (the setting was off when
+    /// they were taken). While any is alive the precise rule is not used.
+    blind: std::sync::atomic::AtomicUsize,
 }
 
 impl SnapshotRegistry {
-    fn register(self: &Arc<Self>, xmin: TxId) -> Arc<SnapshotRegistration> {
+    fn register(self: &Arc<Self>, snapshot: &Snapshot) -> Arc<SnapshotRegistration> {
+        let xmin = snapshot.xmin;
         *self.live.lock().entry(xmin).or_insert(0) += 1;
+        let view = if crate::core::vacuum::precise_horizon() {
+            let id = self.next_view.fetch_add(1, Ordering::Relaxed);
+            self.views.lock().insert(id, snapshot.clone());
+            Some(id)
+        } else {
+            self.blind.fetch_add(1, Ordering::AcqRel);
+            None
+        };
         Arc::new(SnapshotRegistration {
             registry: Arc::clone(self),
             xmin,
+            view,
         })
+    }
+
+    /// Every live snapshot, or `None` when some were taken without a copy.
+    pub fn views(&self) -> Option<Vec<Snapshot>> {
+        let views = self.views.lock();
+        if self.blind.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        Some(views.values().cloned().collect())
     }
 
     /// The lowest `xmin` of any live snapshot.
@@ -124,10 +151,19 @@ impl SnapshotRegistry {
 pub struct SnapshotRegistration {
     registry: Arc<SnapshotRegistry>,
     xmin: TxId,
+    view: Option<u64>,
 }
 
 impl Drop for SnapshotRegistration {
     fn drop(&mut self) {
+        match self.view {
+            Some(id) => {
+                self.registry.views.lock().remove(&id);
+            }
+            None => {
+                self.registry.blind.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         let mut live = self.registry.live.lock();
         if let Some(count) = live.get_mut(&self.xmin) {
             *count -= 1;
@@ -1801,7 +1837,7 @@ impl TransactionManager {
     /// neither.
     fn snapshot_now_locked(&self, inner: &Inner, own: TxId) -> Snapshot {
         let mut snapshot = Self::unregistered_snapshot_locked(inner, own);
-        snapshot.registration = Some(self.snapshots.register(snapshot.xmin));
+        snapshot.registration = Some(self.snapshots.register(&snapshot));
         snapshot
     }
 
@@ -1875,6 +1911,24 @@ impl TransactionManager {
     /// transaction at or above it may still be visible to that snapshot.
     pub fn oldest_snapshot_xmin(&self) -> Option<TxId> {
         self.snapshots.oldest()
+    }
+
+    /// What the precise version horizon decides from, read under one lock:
+    /// the next id, the running set and every live snapshot. `None` while a
+    /// live snapshot was taken without a copy (the setting was off then).
+    ///
+    /// A snapshot registered while this runs was taken under a read lock
+    /// overlapping this one, so from the same running set: missing it is
+    /// harmless, because the precise rule only frees what a snapshot of this
+    /// state cannot see.
+    pub fn precise_sample(&self) -> Option<crate::core::vacuum::PreciseSample> {
+        let inner = self.inner.read();
+        let views = self.snapshots.views()?;
+        Some(crate::core::vacuum::PreciseSample {
+            next: inner.next_id,
+            running: inner.running.clone(),
+            views,
+        })
     }
 
     /// Live snapshots. Diagnostic.

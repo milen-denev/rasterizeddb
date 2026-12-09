@@ -2,7 +2,7 @@
 
 ## 1.2.4 (unreleased)
 
-A performance and limits release: no new features. The numbers below are TPC-H at scale factor 1 (8.7 million rows) on one machine, against 1.2.3, timings interleaved, every answer compared with PostgreSQL 18.
+A performance, limits and hardening release. The new settings are all off by default except the storage check, which only warns, and the mission-critical profile turns them on. The numbers below are TPC-H at scale factor 1 (8.7 million rows) on one machine, against 1.2.3, timings interleaved, every answer compared with PostgreSQL 18.
 
 ### Statements that failed, now answered
 
@@ -20,17 +20,31 @@ All 22 TPC-H queries now answer, and every answer equals PostgreSQL's. 1.2.3 ans
 - **Arithmetic expressions** were typed in time exponential in their nesting, on every row. `price * (1 - discount) * (1 + tax)` spent 68% of TPC-H Q1 working out its type: Q1 went from 28.2 s to 7.2 s.
 - **A long `IN` list on an integer column** (16 values or more, or the semi-join an `EXISTS` turns into) is looked up once per row instead of compared value by value. Q4 went from 20.8 s to 6.5 s.
 - **MySQL and SQL Server statements inside a transaction** each run under a savepoint, and while any savepoint was open anywhere, every row checked for visibility took a lock shared with every `BEGIN` and `COMMIT`. Bank transfers over MySQL with four clients doubled, from 7,400 to 14,500 in 10 seconds; the same over PostgreSQL with a savepoint per statement went from 8,400 to 14,600. Without savepoints, throughput is unchanged.
+- **A statement's own relations** (a `WITH`, a derived table, a correlated subquery's results) are filled a row at a time instead of being rendered into `INSERT` statements and parsed back. The rows stored are the same: each goes through the same row parser. Materialising 1.5 million rows went from 3.5 s to 2.5 s; TPC-H Q2 from 2.7 s to 2.1 s, Q20 from 15.0 s to 12.1 s, Q17 from 6.7 s to 5.6 s. While replication is recording statements, the fill stays as statements, which the replica replays. `RDB_TEMP_DIRECT_FILL=0` turns it off.
 - Scans of a statement's own relations (a `WITH`, a derived table, a correlated subquery's results) read each row under one lock instead of one per column. The lock's share of Q20's time fell from 46% to 20%.
+- **A constant date range written without parentheses** (`l_shipdate < date '1996-01-01' + interval '3' month`) is computed once, before the scan, as the parenthesised form already was. It was evaluated per row: on 6 million rows the filter took 4.5 s instead of 0.38 s, almost all of TPC-H Q15's time.
 - No regression measured elsewhere: the other TPC-H queries, pgbench TPC-B and select-only all ran at 1.2.3's speed, within run-to-run noise.
+
+### Hardening settings
+
+Each costs something, so each is off by default (the storage check warns) and set by the mission-critical profile. All are in `--list-profiles`, `SHOW CONFIG` and `/metrics`.
+
+- **`--data-checksums-verify on`** (`SET CONFIG data_checksums.verify`): a scan compares every row it reads with its checksum and fails with `XX001 data_corrupted`, naming the table and row, instead of serving bytes that changed on disk. A mismatch is read twice more before it is reported. Costs one more read of each row and a CRC.
+- **`--scrub-interval-hours N`** and **`--scrub-rate-mb`** (`SET CONFIG scrub.*`): a background scrub reads every row of every table back every N hours, at most 32 MiB/s by default, and reports damaged and unreadable rows while the backups that hold them still exist.
+- **`--repair-from-peers on`** (`SET CONFIG scrub.repair_from_peers`): with replication, a row the scrub finds damaged is rewritten from a peer's row with the same length and checksum, through the log, and read back. A row whose value was computed per node (`random()`, a clock default) has no such copy and stays reported.
+- **`--vacuum-precise-horizon on`** (`SET CONFIG vacuum.precise_horizon`): reclamation also frees a deleted version that no live snapshot can see. Before, one long transaction held back every version deleted while it ran, as in PostgreSQL. Costs a copy of each live snapshot while it lives.
+- **`--storage-check warn|refuse|off`** (default `warn`): at start, a data directory on a memory file system or a mount with write barriers off is reported (`refuse` will not start on it), and network or FUSE file systems, ext4 `data=writeback` or `errors=continue` and btrfs `nodatasum` are cautioned.
+- **`--slow-sync-warn-ms`** (default 1000): a log fsync slower than this is logged and counted (`rdb_wal_syncs_slow_total`, `rdb_wal_sync_max_seconds`): a disk failing slowly shows up before it fails.
 
 ### Fixed
 
+- **A checkpoint could drop an in-place write.** An in-place update committed while a checkpoint was syncing the data files could be cut from the log before its bytes reached the file, and lost by a crash right after. A checkpoint now declines while such a write is pending.
 - The full test suites failed on every platform after 1.2.3, on two expectations the release had changed: a read with `WITH` over the native protocol is answered, and `BETWEEN` guards each bound on its own.
 
 ### Known limits
 
 - A small table whose rows are updated constantly inside transactions grows its pointer file until automatic compaction runs. Compaction skips a table whose lock is not free within 100 ms and waits 600 s between runs, so under constant load it rarely runs. Scans of such a table slow down as dead versions pile up: a 2,000-row table held 180,000 after a few minutes of transfers. `VACUUM FULL` reclaims them.
-- TPC-H Q21 is correct but takes about nine minutes at scale factor 1.
+- TPC-H Q21 is correct but takes five to eight minutes at scale factor 1, about as long as PostgreSQL 18.
 
 ## 1.2.3 (2026-12-08)
 

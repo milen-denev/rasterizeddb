@@ -99,6 +99,10 @@ pub mod tde;
 pub mod torn_tail;
 pub mod tokenizer;
 pub mod vacuum;
+/// `--scrub-interval-hours`: every row read back on a schedule.
+pub mod scrub;
+/// `--storage-check`: what the data directories are mounted on, at start.
+pub mod storage_check;
 /// `--write-min-free`: refuse writes before the data disk fills.
 pub mod write_floor;
 /// `rdb_verify_table` / `rdb_verify_database`: read back and cross-check.
