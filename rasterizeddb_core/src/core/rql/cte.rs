@@ -1064,6 +1064,9 @@ async fn build_relation(
             .await
             .map_err(|e| format!("could not fill {}: {}", subject, e))
     };
+    // Each row written as its own one-row INSERT would write it, without
+    // the statements, when nothing needs them (`direct_fill_target`).
+    let direct = crate::core::rql::executor::direct_fill_target(database, temp).await;
     for (n, row) in rows.iter().enumerate() {
         if n % 256 == 0 {
             if let Some(reason) = crate::core::cancel::tripped() {
@@ -1082,6 +1085,13 @@ async fn build_relation(
                     labels.get(index).map(String::as_str).unwrap_or("?"),
                 )
             })?);
+        }
+        if let Some(target) = &direct {
+            let one = format!("{head}({})", parts.join(", "));
+            crate::core::rql::executor::fill_row_directly(target, &one, database, tx)
+                .await
+                .map_err(|e| format!("could not fill {}: {}", subject, e))?;
+            continue;
         }
         if text.is_empty() {
             text.push_str(&head);
@@ -1580,7 +1590,12 @@ async fn fill_keyed_relation(
         .await
         .map_err(|e| format!("could not materialise {subject}: {e}"))?;
     temps.push(temp.to_string());
+    let direct = crate::core::rql::executor::direct_fill_target(database, temp).await;
+    let head = format!("INSERT INTO {} ({}) VALUES ", temp, quoted.join(", "));
     for chunk in rows.chunks(TABLE_AS_FILL_ROWS) {
+        if let Some(reason) = crate::core::cancel::tripped() {
+            return Err(reason.eval_error().as_str().to_string());
+        }
         let mut tuples: Vec<String> = Vec::with_capacity(chunk.len());
         for row in chunk {
             let mut parts: Vec<String> = Vec::with_capacity(names.len());
@@ -1596,13 +1611,17 @@ async fn fill_keyed_relation(
             }
             tuples.push(format!("({})", parts.join(", ")));
         }
-        crate::core::rql::executor::run_statement(
-            &format!("INSERT INTO {} ({}) VALUES {}", temp, quoted.join(", "), tuples.join(", ")),
-            database,
-            tx,
-        )
-        .await
-        .map_err(|e| format!("could not fill {subject}: {e}"))?;
+        if let Some(target) = &direct {
+            for tuple in &tuples {
+                crate::core::rql::executor::fill_row_directly(target, &format!("{head}{tuple}"), database, tx)
+                    .await
+                    .map_err(|e| format!("could not fill {subject}: {e}"))?;
+            }
+            continue;
+        }
+        crate::core::rql::executor::run_statement(&format!("{head}{}", tuples.join(", ")), database, tx)
+            .await
+            .map_err(|e| format!("could not fill {subject}: {e}"))?;
     }
     Ok(batched)
 }

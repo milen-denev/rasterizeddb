@@ -1565,9 +1565,28 @@ pub fn insert_row_with_defaults(
     modifiers: &[crate::core::rql::type_modifier::TypeModifier],
     database: u64,
 ) -> Option<RowWrite> {
+    match qp {
+        QueryPurpose::InsertRow(sql) => insert_row_text(sql.query.as_str(), schema, defaults, modifiers, database),
+        _ => {
+            REFUSAL.with(|r| *r.borrow_mut() = None);
+            None
+        }
+    }
+}
+
+/// [`insert_row_with_defaults`] over a one-row `INSERT INTO t (…) VALUES (…)`
+/// as text: the row as the statement would write it, for a caller that
+/// already holds the statement's text and has no other use for its parse
+/// (`executor::fill_row_directly`).
+pub(crate) fn insert_row_text(
+    sql: &str,
+    schema: &[SchemaField],
+    defaults: &[crate::core::rql::column_default::ColumnDefault],
+    modifiers: &[crate::core::rql::type_modifier::TypeModifier],
+    database: u64,
+) -> Option<RowWrite> {
     REFUSAL.with(|r| *r.borrow_mut() = None);
-    if let QueryPurpose::InsertRow(sql) = qp {
-        let sql = sql.query.as_str();
+    {
         // Trim leading whitespace and newlines
         let sql_trimmed =
             sql.trim_start_matches(|c: char| c.is_whitespace() || c == '\n' || c == '\r');
@@ -1899,8 +1918,6 @@ pub fn insert_row_with_defaults(
         Some(RowWrite {
             columns_writing_data,
         })
-    } else {
-        None
     }
 }
 

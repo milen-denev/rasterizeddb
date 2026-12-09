@@ -24391,6 +24391,98 @@ pub(crate) async fn insert_loaded_row(
 }
 
 #[inline]
+/// Whether [`direct_fill_target`] may answer: `RDB_TEMP_DIRECT_FILL=0` at
+/// start, or [`set_direct_fill`], turns it off.
+pub(crate) fn direct_fill_enabled() -> bool {
+    use std::sync::atomic::Ordering;
+    match DIRECT_FILL.load(Ordering::Relaxed) {
+        0 => {
+            let on = std::env::var("RDB_TEMP_DIRECT_FILL").map_or(true, |v| v != "0");
+            DIRECT_FILL.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+        state => state == 1,
+    }
+}
+
+/// 0 not yet read from the environment, 1 on, 2 off.
+static DIRECT_FILL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Turns direct fills on or off for the process (the differential test).
+#[cfg(test)]
+pub(crate) fn set_direct_fill(on: bool) {
+    DIRECT_FILL.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The target of [`fill_row_directly`]: `temp`, a statement's own relation
+/// (`cte::build_relation`), when nothing about its fill depends on the fill
+/// being statements. `None` sends the fill through `INSERT` text as before:
+/// when replication or a shard's capture is recording statements (a peer
+/// replays the fill), or when the relation has anything the statement path
+/// adds to a row (a JSON column's document table, generated values, keys,
+/// checks), which a materialised relation never has, so this is a guard.
+/// `RDB_TEMP_DIRECT_FILL=0` keeps every fill on the statement path.
+pub(crate) async fn direct_fill_target(database: &Arc<Database>, temp: &str) -> Option<crate::core::database::Relation> {
+    if !direct_fill_enabled() {
+        return None;
+    }
+    if !temp.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) || database.replication.is_active() {
+        return None;
+    }
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::capture::active() {
+        return None;
+    }
+    let relation = Box::pin(database.relation_for(temp, owner(), TableMode::RowExclusive)).await.ok()??;
+    let crate::core::database::Relation::Plain(table) = &relation else { return None };
+    let schema = &table.schema;
+    let plain = schema.foreign_keys.is_empty()
+        && schema.json_columns.is_empty()
+        && schema.path_indexes.is_empty()
+        && schema.secondary_indexes.is_empty()
+        && schema.unique_keys.is_empty()
+        && schema.checks.is_empty()
+        && schema.generated.is_empty()
+        && schema.defaults.is_empty()
+        && schema.primary_key.is_none()
+        && !schema.special.is_special();
+    plain.then_some(relation)
+}
+
+/// Writes one row of a statement's own relation: `sql` is the one-row
+/// `INSERT INTO temp (…) VALUES (…)` the fill would have run, encoded by the
+/// same row parser and written as that statement writes it, without the
+/// statement around it. A row the parser refuses runs as the statement, so
+/// its error is the statement's. Filling Q21's relations as 4 MB statements
+/// (rendered, recognised, split back into rows) was a third of its time.
+pub(crate) async fn fill_row_directly(
+    target: &crate::core::database::Relation,
+    sql: &str,
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Result<(), String> {
+    let crate::core::database::Relation::Plain(table) = target else {
+        return run_statement(sql, database, tx).await;
+    };
+    let schema = &table.schema;
+    let Some(row) = crate::core::rql::lexer_ir::insert_row_text(
+        sql,
+        &schema.fields,
+        &schema.defaults,
+        &schema.type_modifiers,
+        database.id,
+    ) else {
+        return run_statement(sql, database, tx).await;
+    };
+    check_constraints_hold(&schema.name, schema, &row.columns_writing_data)?;
+    table.insert_row_in_txn(row, tx).await.map_err(|e| e.to_string())?;
+    DIRECT_FILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// Rows [`fill_row_directly`] wrote, over the process.
+pub(crate) static DIRECT_FILLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn note_write(database: &Arc<Database>, tx: TxId, depth: usize, sql: &str, table: Option<&str>) {
     // A write that is this node's alone (its first-start catalogues, a
     // sequence's reservation): certified replication's capture, which runs
