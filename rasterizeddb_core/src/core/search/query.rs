@@ -283,9 +283,31 @@ pub struct ColumnPlan {
     /// too, so the two are read side by side once, instead of the row being
     /// searched for each of a word's ninety variants.
     by_item: Vec<(u64, u16, f32)>,
+    /// A bit per variant's item, by [`sieve_bit`]: a row's lexeme whose bit
+    /// is clear is no variant, which is most of every row.
+    sieve: Box<[u64; SIEVE_WORDS]>,
+}
+
+const SIEVE_WORDS: usize = 64;
+
+#[inline(always)]
+fn sieve_bit(item: u64) -> (usize, u64) {
+    let mixed = (item ^ item >> 29).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52;
+    ((mixed >> 6) as usize, 1 << (mixed & 63))
 }
 
 impl ColumnPlan {
+    /// Where the variants of `item` start in `by_item`, when it has any.
+    #[inline]
+    fn variants_of(&self, item: u64) -> Option<usize> {
+        let (word, bit) = sieve_bit(item);
+        if self.sieve[word] & bit == 0 {
+            return None;
+        }
+        let at = self.by_item.partition_point(|v| v.0 < item);
+        (self.by_item.get(at)?.0 == item).then_some(at)
+    }
+
     fn index(&mut self) {
         self.by_item = self
             .words
@@ -295,6 +317,11 @@ impl ColumnPlan {
             .flat_map(|(w, word)| word.variants.iter().map(move |v| (v.item, w as u16, v.keeps)))
             .collect();
         self.by_item.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        self.sieve = Box::new([0; SIEVE_WORDS]);
+        for (item, _, _) in &self.by_item {
+            let (word, bit) = sieve_bit(*item);
+            self.sieve[word] |= bit;
+        }
     }
 }
 
@@ -439,7 +466,7 @@ pub fn compile(options: &Options, text: &str, embed: &dyn Fn(&str) -> Result<Vec
         let mut excluded: Vec<u64> = parsed.excluded.iter().filter_map(|w| lexeme_of(w, column.simple)).map(|l| gin_lexeme_item(&l)).collect();
         excluded.sort_unstable();
         excluded.dedup();
-        let mut plan = ColumnPlan { simple: column.simple, semantic: column.semantic, weight, mean_length, words, excluded, by_item: Vec::new() };
+        let mut plan = ColumnPlan { simple: column.simple, semantic: column.semantic, weight, mean_length, words, excluded, by_item: Vec::new(), sieve: Box::new([0; SIEVE_WORDS]) };
         plan.index();
         columns.push(plan);
         weight *= COLUMN_STEP;
@@ -473,6 +500,56 @@ pub struct RowColumn<'a> {
 struct KeywordScore {
     matched: bool,
     score: f32,
+}
+
+/// Whether the words find the row: what [`keyword`] says of it, without
+/// the score, and no further into the row than the answer takes.
+fn keyword_matches(compiled: &Compiled, row: &[RowColumn<'_>]) -> bool {
+    let words = compiled.parsed.words.len();
+    if !compiled.parsed.phrases.is_empty() || words > 64 {
+        return keyword(compiled, row).matched;
+    }
+    for (plan, column) in compiled.columns.iter().zip(row) {
+        if let Some(doc) = &column.terms
+            && plan.excluded.iter().any(|item| doc.find(*item).is_some())
+        {
+            return false;
+        }
+    }
+    let asked = compiled.asked().fold(0u64, |bits, w| bits | 1 << w);
+    if asked == 0 {
+        return false;
+    }
+    let enough = |found: u64| if compiled.all { found == asked } else { found != 0 };
+    let mut found = 0u64;
+    for (plan, column) in compiled.columns.iter().zip(row) {
+        let Some(doc) = &column.terms else { continue };
+        if plan.by_item.is_empty() || doc.terms() == 0 {
+            continue;
+        }
+        if plan.by_item.len() * 8 < doc.terms() {
+            for &(item, word, _) in &plan.by_item {
+                if found & 1 << word == 0 && doc.find(item).is_some() {
+                    found |= 1 << word;
+                    if enough(found) {
+                        return true;
+                    }
+                }
+            }
+        } else {
+            for (item, _, _) in doc.entries() {
+                let Some(mut at) = plan.variants_of(item) else { continue };
+                while at < plan.by_item.len() && plan.by_item[at].0 == item {
+                    found |= 1 << plan.by_item[at].1;
+                    at += 1;
+                }
+                if enough(found) {
+                    return true;
+                }
+            }
+        }
+    }
+    enough(found)
 }
 
 fn keyword(compiled: &Compiled, row: &[RowColumn<'_>]) -> KeywordScore {
@@ -509,18 +586,11 @@ fn keyword(compiled: &Compiled, row: &[RowColumn<'_>]) -> KeywordScore {
                 }
             }
         } else {
-            let mut at = 0;
             for (item, count, first) in doc.entries() {
-                while at < plan.by_item.len() && plan.by_item[at].0 < item {
+                let Some(mut at) = plan.variants_of(item) else { continue };
+                while at < plan.by_item.len() && plan.by_item[at].0 == item {
+                    take(plan.by_item[at].1, plan.by_item[at].2, count, first);
                     at += 1;
-                }
-                let mut same = at;
-                while same < plan.by_item.len() && plan.by_item[same].0 == item {
-                    take(plan.by_item[same].1, plan.by_item[same].2, count, first);
-                    same += 1;
-                }
-                if at == plan.by_item.len() {
-                    break;
                 }
             }
         }
@@ -677,7 +747,7 @@ fn semantic(compiled: &Compiled, row: &[RowColumn<'_>]) -> Option<f32> {
 /// index does.
 pub fn matches(compiled: &Compiled, row: &[RowColumn<'_>]) -> bool {
     match compiled.mode {
-        Mode::Keyword => keyword(compiled, row).matched,
+        Mode::Keyword => keyword_matches(compiled, row),
         Mode::Semantic => semantic(compiled, row).is_some_and(|s| s > 0.0),
         Mode::Hybrid => semantic(compiled, row).is_some_and(|s| s > 0.0) || keyword(compiled, row).matched,
     }
