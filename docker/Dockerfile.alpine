@@ -5,7 +5,7 @@
 # in this directory, put there by the release workflow. Otherwise the same as
 # docker/Dockerfile.ubuntu: user, volume, ports and entrypoint.
 ARG BASE=alpine:3
-FROM ${BASE}
+FROM ${BASE} AS server
 
 ARG TARGETARCH
 
@@ -26,3 +26,15 @@ VOLUME /var/lib/rasterizeddb
 EXPOSE 5432 61170
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["rasterizeddb", "--location", "/var/lib/rasterizeddb", "--protocol", "both", "--pg-addr", "0.0.0.0", "--rdb-addr", "0.0.0.0"]
+
+# The same image with the model of semantic `search_text` columns
+# (docs/search.md) at /usr/share/rasterizeddb/model, one of the places the
+# server looks: `--target semantic`, the tags ending `-semantic`. The model's
+# files (about 220 MB) come from `model/` in this directory, put there by
+# .github/scripts/fetch-semantic-model.sh. A stage that is not the target is
+# not built, so the plain image needs no `model/`.
+FROM server AS semantic
+COPY --chown=root:root model/ /usr/share/rasterizeddb/model/
+
+# The default target: the server without the model.
+FROM server

@@ -124,6 +124,9 @@ looked for in `--semantic-model-dir`, then `RDB_SEMANTIC_MODEL_DIR`, then
 hashes before use. Nothing is read until a statement needs a vector. A server
 without the files runs, and its semantic columns answer by their words.
 
+The Docker images whose tag ends in `-semantic` carry the model
+([docker.md](docker.md)); the other images do not.
+
 **Background embedding** (the default). An `INSERT` or `UPDATE` stores the
 text and returns; a task embeds the rows whose vector is missing, a page at a
 time, and stores each vector if the text is still the one it read. Until

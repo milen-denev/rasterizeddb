@@ -12,8 +12,13 @@
 #   mkdir -p docker/bin/amd64 && cp <server binary> docker/bin/amd64/rasterizeddb
 #   cp README.md LICENSE-GPL docker/
 #   docker build --platform linux/amd64 -f docker/Dockerfile.ubuntu -t rasterizeddb docker
+#
+# With the model of semantic search (the `-semantic` tags):
+#
+#   .github/scripts/fetch-semantic-model.sh docker/model
+#   docker build --target semantic ... -t rasterizeddb:semantic docker
 ARG BASE=ubuntu:24.04
-FROM ${BASE}
+FROM ${BASE} AS server
 
 ARG TARGETARCH
 
@@ -52,3 +57,15 @@ STOPSIGNAL SIGTERM
 # Arguments after the image name are appended: any other server flag
 # (`--help` lists them).
 ENTRYPOINT ["rasterizeddb", "--location", "/var/lib/rasterizeddb", "--protocol", "both", "--pg-addr", "0.0.0.0", "--rdb-addr", "0.0.0.0"]
+
+# The same image with the model of semantic `search_text` columns
+# (docs/search.md) at /usr/share/rasterizeddb/model, one of the places the
+# server looks: `--target semantic`, the tags ending `-semantic`. The model's
+# files (about 220 MB) come from `model/` in this directory, put there by
+# .github/scripts/fetch-semantic-model.sh. A stage that is not the target is
+# not built, so the plain image needs no `model/`.
+FROM server AS semantic
+COPY --chown=root:root model/ /usr/share/rasterizeddb/model/
+
+# The default target: the server without the model.
+FROM server

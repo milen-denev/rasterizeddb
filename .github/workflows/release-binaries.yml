@@ -305,6 +305,10 @@ jobs:
   #   <version>-ubuntu26.04
   #   <version>-alpine      (the static musl server)
   #   <version>-rustfs      (the musl server with RustFS: backups and S3 tables)
+  #   <version>-semantic  <version>-ubuntu24.04-semantic
+  #   <version>-alpine-semantic
+  #                         (with the model of semantic search_text columns,
+  #                          about 220 MB more; the others carry no model)
   #
   # plus <minor>-<variant> and <variant>. A pre-release gets only its exact
   # version tags. Each variant's amd64 image is smoke-tested before the push
@@ -327,6 +331,11 @@ jobs:
           # The server with RustFS (S3 storage) in one container, on the
           # official RustFS image: backups and S3-backed tables on board.
           - { variant: rustfs, file: Dockerfile.rustfs, args: "RUSTFS_VERSION=1.0.6", smoke: docker-smoke-rustfs.sh, default: false }
+          # The server with the model of semantic search_text columns
+          # (docs/search.md): the `semantic` stage of the same Dockerfiles.
+          # `alias` is a second, shorter name for the variant's tags.
+          - { variant: ubuntu24.04-semantic, alias: semantic, file: Dockerfile.ubuntu, args: "BASE=ubuntu:24.04", target: semantic, smoke: docker-smoke.sh, default: false }
+          - { variant: alpine-semantic, file: Dockerfile.alpine, args: "BASE=alpine:3", target: semantic, smoke: docker-smoke.sh, default: false }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -352,6 +361,10 @@ jobs:
           cp README.md LICENSE-GPL docker/
           file docker/bin*/*/rasterizeddb
 
+      - name: The semantic model into the build context
+        if: matrix.target == 'semantic'
+        run: bash .github/scripts/fetch-semantic-model.sh docker/model
+
       # The version comes from the tag (v1.0.1-rc.1 -> 1.0.1-rc.1): Cargo.toml
       # never carries a pre-release suffix, so reading it there would give a
       # release candidate the full release's tags, `latest` included. Docker
@@ -374,13 +387,16 @@ jobs:
           variant="${{ matrix.variant }}"
           tags=""
           add() { local image; for image in $images; do tags="${tags:+$tags,}$image:$1"; done; }
+          alias="${{ matrix.alias }}"
           add "$version-$variant"
+          if [ -n "$alias" ]; then add "$version-$alias"; fi
           case "$version" in
             *-*)
               if [ "${{ matrix.default }}" = true ]; then add "$version"; fi ;;
             *)
               minor="${version%.*}"; major="${version%%.*}"
               add "$minor-$variant"; add "$variant"
+              if [ -n "$alias" ]; then add "$minor-$alias"; add "$alias"; fi
               if [ "${{ matrix.default }}" = true ]; then
                 add "$version"; add "$minor"; add "$major"; add latest
               fi ;;
@@ -398,11 +414,14 @@ jobs:
           context: docker
           file: docker/${{ matrix.file }}
           build-args: ${{ matrix.args }}
+          target: ${{ matrix.target }}
           platforms: linux/amd64
           load: true
           tags: rasterizeddb-smoke:${{ matrix.variant }}
 
       - name: Smoke test the image
+        env:
+          SMOKE_SEMANTIC: ${{ matrix.target == 'semantic' && '1' || '0' }}
         run: bash .github/scripts/${{ matrix.smoke }} rasterizeddb-smoke:${{ matrix.variant }}
 
       - name: Log in to the GitHub container registry
@@ -426,6 +445,7 @@ jobs:
           context: docker
           file: docker/${{ matrix.file }}
           build-args: ${{ matrix.args }}
+          target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name == 'push' }}
           tags: ${{ steps.tags.outputs.tags }}
