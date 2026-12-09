@@ -1089,7 +1089,7 @@ async fn build_relation(
             })?);
         }
         if let Some(target) = &direct {
-            crate::core::rql::executor::fill_row_directly(target, &head, &fill_names, &parts.join(", "), database, tx)
+            crate::core::rql::executor::fill_row_directly(target, &head, &fill_names, &parts, database, tx)
                 .await
                 .map_err(|e| format!("could not fill {}: {}", subject, e))?;
             continue;
@@ -1597,7 +1597,11 @@ async fn fill_keyed_relation(
         if let Some(reason) = crate::core::cancel::tripped() {
             return Err(reason.eval_error().as_str().to_string());
         }
-        let mut tuples: Vec<String> = Vec::with_capacity(chunk.len());
+        let mut tuples: Vec<String> = Vec::with_capacity(if direct.is_some() { 0 } else { chunk.len() });
+        let fill_names = match &direct {
+            Some(_) => crate::core::rql::executor::fill_columns(quoted.iter().map(String::as_str)),
+            None => Vec::new(),
+        };
         for row in chunk {
             let mut parts: Vec<String> = Vec::with_capacity(names.len());
             for (index, (cell, column)) in row.columns.iter().zip(columns.iter()).enumerate() {
@@ -1610,17 +1614,15 @@ async fn fill_keyed_relation(
                     )
                 })?);
             }
-            tuples.push(format!("({})", parts.join(", ")));
-        }
-        if let Some(target) = &direct {
-            let column_list = quoted.join(", ");
-            let fill_names = crate::core::rql::executor::fill_columns(column_list.split(','));
-            for tuple in &tuples {
-                let inner = &tuple[1..tuple.len() - 1];
-                crate::core::rql::executor::fill_row_directly(target, &head, &fill_names, inner, database, tx)
+            if let Some(target) = &direct {
+                crate::core::rql::executor::fill_row_directly(target, &head, &fill_names, &parts, database, tx)
                     .await
                     .map_err(|e| format!("could not fill {subject}: {e}"))?;
+                continue;
             }
+            tuples.push(format!("({})", parts.join(", ")));
+        }
+        if direct.is_some() {
             continue;
         }
         crate::core::rql::executor::run_statement(&format!("{head}{}", tuples.join(", ")), database, tx)
