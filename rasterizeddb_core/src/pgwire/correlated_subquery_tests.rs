@@ -1309,6 +1309,11 @@ fn an_aggregate_item_is_one_grouped_query() {
         grouped("SELECT 0.2 * avg(l.q) AS __v FROM li l WHERE l.pk = p.pk AND l.d >= '1994-01-01'", "p", &cols(&["pk"])).as_deref(),
         Some("SELECT 0.2 * avg(l.q) AS __v, l.pk::text AS __lat_g1 FROM li l WHERE l.d >= '1994-01-01' GROUP BY l.pk")
     );
+    // Bare names over one table, as TPC-H writes them.
+    assert_eq!(
+        grouped("SELECT 0.2 * avg(l_quantity) AS __v FROM lineitem WHERE l_partkey = part.p_partkey", "part", &cols(&["p_partkey"])).as_deref(),
+        Some("SELECT 0.2 * avg(l_quantity) AS __v, lineitem.l_partkey::text AS __lat_g1 FROM lineitem GROUP BY lineitem.l_partkey")
+    );
     // Two outer columns, either way round.
     assert_eq!(
         grouped("SELECT sum(l.q) AS __v FROM li l WHERE ps.pk = l.pk AND l.sk = ps.sk", "ps", &cols(&["pk", "sk"])).as_deref(),
