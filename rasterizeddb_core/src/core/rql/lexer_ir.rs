@@ -1321,7 +1321,7 @@ fn parse_items(list: &str, schema: &[SchemaField]) -> Result<Vec<ReturningItem>,
 /// (standard, escape, dollar-quoted), quoted identifier, `(…)` and `[…]`. It
 /// used to track quotes alone, so `ARRAY[1,2]` was two values: three columns
 /// given `(ARRAY[1,2], 3)` stored `ARRAY[1` and `2]` and reported success.
-fn parse_csv_values(s: &str) -> Vec<&str> {
+pub(crate) fn parse_csv_values(s: &str) -> Vec<&str> {
     crate::core::sql_scan::split_top_level(s, b',')
 }
 
@@ -1745,180 +1745,197 @@ pub(crate) fn insert_row_text(
             return None;
         }
 
-        let mut columns_writing_data = SmallVec::<[ColumnWritePayload; 32]>::new();
+        insert_row_parts(&columns, &values, schema, defaults, modifiers, database)
+    }
+}
 
-        for (col_name, value) in columns.iter().zip(values.iter()) {
-            // Find schema field
-            // A dropped column keeps its slot in the row layout, so without the
-            // tombstone check an `INSERT` naming it was accepted and the value
-            // written into the dead slot — reported as success, readable by
-            // nothing. PostgreSQL rejects the statement, and so does this.
-            let Some(schema_field) = schema.iter().find(|f| f.name == *col_name && !f.is_deleted)
-            else {
-                error!(
-                    "INSERT parse failed: column {:?} not found in schema (schema_fields={:?})",
-                    col_name,
-                    schema.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()
-                );
-                return None;
-            };
-            // Convert value to MemoryBlock based on the database type.
-            //
-            // The row writer copies each column into a fixed-width slot, so a
-            // block of the wrong width panics rather than failing the
-            // statement. Any short block is therefore padded to the declared
-            // width here — which is what a NULL or an unparsable literal
-            // produces until real nullability lands.
-            // `VALUES (…, DEFAULT, …)` means the same as leaving the column
-            // out, so it is resolved through the same expression.
-            if let Some(refusal) = bare_name_refusal(value) {
-                REFUSAL.with(|r| *r.borrow_mut() = Some(refusal));
-                return None;
-            }
-            let default_owned;
-            let value: &str = if value.trim().eq_ignore_ascii_case("DEFAULT") {
-                default_owned =
-                    crate::core::rql::column_default::expression_for(col_name, defaults)
-                        .and_then(|e| {
-                            crate::core::rql::column_default::evaluate(
-                                e,
-                                &schema_field.db_type,
-                                database,
-                            )
-                            .ok()
-                        })
-                        .unwrap_or_else(|| "NULL".to_string());
-                &default_owned
-            } else {
-                value
-            };
+/// The row a one-row `INSERT` writes, from its column names (unquoted, as
+/// [`insert_row_text`] reads them off the column list) and its values (as
+/// [`parse_csv_values`] splits the tuple). Every column of the schema is
+/// written: the named ones encoded, the rest NULL, defaulted or zero, and
+/// the nullability companions set.
+pub(crate) fn insert_row_parts(
+    columns: &[&str],
+    values: &[&str],
+    schema: &[SchemaField],
+    defaults: &[crate::core::rql::column_default::ColumnDefault],
+    modifiers: &[crate::core::rql::type_modifier::TypeModifier],
+    database: u64,
+) -> Option<RowWrite> {
+    REFUSAL.with(|r| *r.borrow_mut() = None);
+    let mut columns_writing_data = SmallVec::<[ColumnWritePayload; 32]>::new();
 
-            let data = encode_column_value(value, schema_field, modifiers)?;
+    for (col_name, value) in columns.iter().zip(values.iter()) {
+        // Find schema field
+        // A dropped column keeps its slot in the row layout, so without the
+        // tombstone check an `INSERT` naming it was accepted and the value
+        // written into the dead slot — reported as success, readable by
+        // nothing. PostgreSQL rejects the statement, and so does this.
+        let Some(schema_field) = schema.iter().find(|f| f.name == *col_name && !f.is_deleted)
+        else {
+            error!(
+                "INSERT parse failed: column {:?} not found in schema (schema_fields={:?})",
+                col_name,
+                schema.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()
+            );
+            return None;
+        };
+        // Convert value to MemoryBlock based on the database type.
+        //
+        // The row writer copies each column into a fixed-width slot, so a
+        // block of the wrong width panics rather than failing the
+        // statement. Any short block is therefore padded to the declared
+        // width here — which is what a NULL or an unparsable literal
+        // produces until real nullability lands.
+        // `VALUES (…, DEFAULT, …)` means the same as leaving the column
+        // out, so it is resolved through the same expression.
+        if let Some(refusal) = bare_name_refusal(value) {
+            REFUSAL.with(|r| *r.borrow_mut() = Some(refusal));
+            return None;
+        }
+        let default_owned;
+        let value: &str = if value.trim().eq_ignore_ascii_case("DEFAULT") {
+            default_owned =
+                crate::core::rql::column_default::expression_for(col_name, defaults)
+                    .and_then(|e| {
+                        crate::core::rql::column_default::evaluate(
+                            e,
+                            &schema_field.db_type,
+                            database,
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_else(|| "NULL".to_string());
+            &default_owned
+        } else {
+            value
+        };
 
-            let payload = ColumnWritePayload {
-                data,
-                write_order: schema_field.write_order as u32,
-                column_type: schema_field.db_type.physical(),
-                size: schema_field.size as u32,
-            };
-            columns_writing_data.push(payload);
+        let data = encode_column_value(value, schema_field, modifiers)?;
+
+        let payload = ColumnWritePayload {
+            data,
+            write_order: schema_field.write_order as u32,
+            column_type: schema_field.db_type.physical(),
+            size: schema_field.size as u32,
+        };
+        columns_writing_data.push(payload);
+    }
+
+    // Every column of the row has to be written, not just the ones the
+    // statement named: the row is a fixed-width record, so a missing column
+    // would shift every column after it. A column left out of an `INSERT`
+    // is `NULL` if it can be, and its type's zero value otherwise.
+    //
+    // The nullability companions are filled in here too — they are never
+    // named by the statement.
+    use crate::core::rql::nullable;
+
+    // A *dropped* column is filled too, and that is not an oversight: it
+    // keeps its slot in the row layout — reclaiming the bytes would move
+    // every column after it — so a row written without it is short and
+    // every later column reads at the wrong offset. Skipping tombstones
+    // here meant every `INSERT` after an `ALTER TABLE … DROP COLUMN`
+    // produced a malformed row while reporting success: `count(*)` saw
+    // them, the projection returned the wrong values or dropped the row.
+    for field in schema.iter() {
+        if columns_writing_data
+            .iter()
+            .any(|c| c.write_order as u64 == field.write_order)
+        {
+            continue;
         }
 
-        // Every column of the row has to be written, not just the ones the
-        // statement named: the row is a fixed-width record, so a missing column
-        // would shift every column after it. A column left out of an `INSERT`
-        // is `NULL` if it can be, and its type's zero value otherwise.
-        //
-        // The nullability companions are filled in here too — they are never
-        // named by the statement.
-        use crate::core::rql::nullable;
-
-        // A *dropped* column is filled too, and that is not an oversight: it
-        // keeps its slot in the row layout — reclaiming the bytes would move
-        // every column after it — so a row written without it is short and
-        // every later column reads at the wrong offset. Skipping tombstones
-        // here meant every `INSERT` after an `ALTER TABLE … DROP COLUMN`
-        // produced a malformed row while reporting success: `count(*)` saw
-        // them, the projection returned the wrong values or dropped the row.
-        for field in schema.iter() {
-            if columns_writing_data
-                .iter()
-                .any(|c| c.write_order as u64 == field.write_order)
-            {
-                continue;
-            }
-
-            let data = if field.is_deleted {
-                // Nothing reads it, so the slot only has to be the right width.
-                if field.db_type.is_variable_width() {
-                    MemoryBlock::default()
-                } else {
-                    let mut mb = MEMORY_POOL.acquire(field.size as usize);
-                    mb.into_slice_mut().fill(0);
-                    mb
-                }
-            } else if nullable::is_flag(&field.name) {
-                // Set when the column it tracks was not supplied and has no
-                // default, or was supplied as NULL.
-                let tracked = &field.name[nullable::NULL_FLAG_PREFIX.len()..];
-                let defaulted_to_null = || {
-                    crate::core::rql::column_default::expression_for(tracked, defaults)
-                        .map(|e| e.trim().eq_ignore_ascii_case("NULL"))
-                        .unwrap_or(true)
-                };
-                let is_null = match columns.iter().position(|c| c.eq_ignore_ascii_case(tracked)) {
-                    None => defaulted_to_null(),
-                    // `DEFAULT` is what leaving the column out is: NULL when
-                    // the column has no default. Read as a value, the flag
-                    // said not-NULL and the slot held its empty or zero
-                    // filler: `''`, `0`, the epoch, reported as stored.
-                    Some(i) if values[i].trim().eq_ignore_ascii_case("DEFAULT") => defaulted_to_null(),
-                    Some(i) => written_null(&values[i]),
-                };
-                let bytes = nullable::flag_bytes(is_null);
-                let mut mb = MEMORY_POOL.acquire(bytes.len());
-                mb.into_slice_mut().copy_from_slice(&bytes);
-                mb
-            } else if let Some(data) =
-                match crate::core::rql::column_default::expression_for(&field.name, defaults)
-                    .and_then(|e| {
-                        crate::core::rql::column_default::evaluate(e, &field.db_type, database).ok()
-                    })
-                    .filter(|literal| literal != "NULL")
-                {
-                    None => None,
-                    // A default the column cannot hold refuses the row, as the
-                    // same value written in VALUES does. It fell through to the
-                    // filler below: `INT DEFAULT 1.5` stored 0, reported as an
-                    // insert.
-                    Some(literal) => match value_to_mb_scaled(
-                        &literal,
-                        &literal_type_for(&literal, field),
-                        declared_scale(&field.name, modifiers),
-                        crate::core::rql::type_modifier::precision_of(&field.name, modifiers),
-                        crate::core::value_codec::keeps_own_scale(field),
-                    ) {
-                        Some(data) => Some(data),
-                        None => {
-                            if REFUSAL.with(|r| r.borrow().is_none()) {
-                                note_refusal(field, &literal);
-                            }
-                            return None;
-                        }
-                    },
-                }
-            {
-                // The column was omitted but has a default, evaluated now — so
-                // `DEFAULT CURRENT_TIMESTAMP` is the time of this insert rather
-                // than of the declaration. Held to the column's length as a
-                // written value is.
-                fit_to_width(held_to_text_length(data, field)?, &field.db_type, field.size as usize, &field.name)
-            } else if field.db_type.is_variable_width() {
-                // Variable-width: an unsupplied string is simply empty.
+        let data = if field.is_deleted {
+            // Nothing reads it, so the slot only has to be the right width.
+            if field.db_type.is_variable_width() {
                 MemoryBlock::default()
             } else {
-                // Fixed-width: the slot has to be filled, so it holds the
-                // type's zero. This is expected rather than a fault, so it does
-                // not go through `fit_to_width`'s warning path.
                 let mut mb = MEMORY_POOL.acquire(field.size as usize);
                 mb.into_slice_mut().fill(0);
                 mb
+            }
+        } else if nullable::is_flag(&field.name) {
+            // Set when the column it tracks was not supplied and has no
+            // default, or was supplied as NULL.
+            let tracked = &field.name[nullable::NULL_FLAG_PREFIX.len()..];
+            let defaulted_to_null = || {
+                crate::core::rql::column_default::expression_for(tracked, defaults)
+                    .map(|e| e.trim().eq_ignore_ascii_case("NULL"))
+                    .unwrap_or(true)
             };
+            let is_null = match columns.iter().position(|c| c.eq_ignore_ascii_case(tracked)) {
+                None => defaulted_to_null(),
+                // `DEFAULT` is what leaving the column out is: NULL when
+                // the column has no default. Read as a value, the flag
+                // said not-NULL and the slot held its empty or zero
+                // filler: `''`, `0`, the epoch, reported as stored.
+                Some(i) if values[i].trim().eq_ignore_ascii_case("DEFAULT") => defaulted_to_null(),
+                Some(i) => written_null(&values[i]),
+            };
+            let bytes = nullable::flag_bytes(is_null);
+            let mut mb = MEMORY_POOL.acquire(bytes.len());
+            mb.into_slice_mut().copy_from_slice(&bytes);
+            mb
+        } else if let Some(data) =
+            match crate::core::rql::column_default::expression_for(&field.name, defaults)
+                .and_then(|e| {
+                    crate::core::rql::column_default::evaluate(e, &field.db_type, database).ok()
+                })
+                .filter(|literal| literal != "NULL")
+            {
+                None => None,
+                // A default the column cannot hold refuses the row, as the
+                // same value written in VALUES does. It fell through to the
+                // filler below: `INT DEFAULT 1.5` stored 0, reported as an
+                // insert.
+                Some(literal) => match value_to_mb_scaled(
+                    &literal,
+                    &literal_type_for(&literal, field),
+                    declared_scale(&field.name, modifiers),
+                    crate::core::rql::type_modifier::precision_of(&field.name, modifiers),
+                    crate::core::value_codec::keeps_own_scale(field),
+                ) {
+                    Some(data) => Some(data),
+                    None => {
+                        if REFUSAL.with(|r| r.borrow().is_none()) {
+                            note_refusal(field, &literal);
+                        }
+                        return None;
+                    }
+                },
+            }
+        {
+            // The column was omitted but has a default, evaluated now — so
+            // `DEFAULT CURRENT_TIMESTAMP` is the time of this insert rather
+            // than of the declaration. Held to the column's length as a
+            // written value is.
+            fit_to_width(held_to_text_length(data, field)?, &field.db_type, field.size as usize, &field.name)
+        } else if field.db_type.is_variable_width() {
+            // Variable-width: an unsupplied string is simply empty.
+            MemoryBlock::default()
+        } else {
+            // Fixed-width: the slot has to be filled, so it holds the
+            // type's zero. This is expected rather than a fault, so it does
+            // not go through `fit_to_width`'s warning path.
+            let mut mb = MEMORY_POOL.acquire(field.size as usize);
+            mb.into_slice_mut().fill(0);
+            mb
+        };
 
-            columns_writing_data.push(ColumnWritePayload {
-                data,
-                write_order: field.write_order as u32,
-                column_type: field.db_type.physical(),
-                size: field.size,
-            });
-        }
-
-        // Sort by write_order before creating the RowWrite
-        columns_writing_data.sort_by_key(|col| col.write_order);
-        Some(RowWrite {
-            columns_writing_data,
-        })
+        columns_writing_data.push(ColumnWritePayload {
+            data,
+            write_order: field.write_order as u32,
+            column_type: field.db_type.physical(),
+            size: field.size,
+        });
     }
+
+    // Sort by write_order before creating the RowWrite
+    columns_writing_data.sort_by_key(|col| col.write_order);
+    Some(RowWrite {
+        columns_writing_data,
+    })
 }
 
 #[cfg(test)]

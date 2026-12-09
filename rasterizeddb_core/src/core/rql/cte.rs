@@ -1067,6 +1067,8 @@ async fn build_relation(
     // Each row written as its own one-row INSERT would write it, without
     // the statements, when nothing needs them (`direct_fill_target`).
     let direct = crate::core::rql::executor::direct_fill_target(database, temp).await;
+    let column_list = labels.join(", ");
+    let fill_names = crate::core::rql::executor::fill_columns(column_list.split(','));
     for (n, row) in rows.iter().enumerate() {
         if n % 256 == 0 {
             if let Some(reason) = crate::core::cancel::tripped() {
@@ -1087,8 +1089,7 @@ async fn build_relation(
             })?);
         }
         if let Some(target) = &direct {
-            let one = format!("{head}({})", parts.join(", "));
-            crate::core::rql::executor::fill_row_directly(target, &one, database, tx)
+            crate::core::rql::executor::fill_row_directly(target, &head, &fill_names, &parts.join(", "), database, tx)
                 .await
                 .map_err(|e| format!("could not fill {}: {}", subject, e))?;
             continue;
@@ -1612,8 +1613,11 @@ async fn fill_keyed_relation(
             tuples.push(format!("({})", parts.join(", ")));
         }
         if let Some(target) = &direct {
+            let column_list = quoted.join(", ");
+            let fill_names = crate::core::rql::executor::fill_columns(column_list.split(','));
             for tuple in &tuples {
-                crate::core::rql::executor::fill_row_directly(target, &format!("{head}{tuple}"), database, tx)
+                let inner = &tuple[1..tuple.len() - 1];
+                crate::core::rql::executor::fill_row_directly(target, &head, &fill_names, inner, database, tx)
                     .await
                     .map_err(|e| format!("could not fill {subject}: {e}"))?;
             }

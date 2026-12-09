@@ -12387,11 +12387,21 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
             || !(crate::core::rql::expr::needs_evaluation(trimmed)
                 || literal_arithmetic(trimmed)
                 || concatenation
-                || leads_with_clock)
+                || leads_with_clock
+                || typed_literal_arithmetic(trimmed))
         {
             return operand.to_string();
         }
-        let expr = match crate::core::rql::expr::parse(trimmed, &[]) {
+        // `date '…'`, `interval '3' month`: the SQL standard's typed
+        // literals, which the expression parser takes only as casts.
+        let normalized;
+        let parsed_text = if typed_literal_arithmetic(trimmed) {
+            normalized = typed_literals_as_casts(trimmed);
+            normalized.as_str()
+        } else {
+            trimmed
+        };
+        let expr = match crate::core::rql::expr::parse(parsed_text, &[]) {
             Ok(expr) => expr,
             Err(e) => {
                 // Arithmetic over a constant the engine can only carry as a
@@ -12676,6 +12686,130 @@ fn constant_refusal(text: &str) -> Option<String> {
 /// (`2147483647 + 1`) and integer division to the evaluator, which raises
 /// PostgreSQL's 22003 for the first. Folded here, the overflow became a
 /// value and the comparison answered rows.
+/// Whether `text` is arithmetic over typed literals alone: `date '1997-07-01'
+/// + interval '3' month`, `DATE '1995-01-01' + 92`, `timestamp '…' -
+/// interval '1 day'`. Every word is a type or an interval unit, every other
+/// token a quoted or numeric literal, and an operator joins them.
+///
+/// TPC-H writes its date ranges so (Q1, Q4–Q6, Q10, Q12, Q14, Q15, Q20).
+/// Unfolded, the bound was computed for every row and the scan could not
+/// use it: `l_shipdate < date '1997-07-01' + interval '3' month` over six
+/// million rows took 4.5 s, the same bound in parentheses 0.38 s. Only the
+/// shape is asked here; the fold still evaluates it against no columns, so
+/// anything that is not constant after all is left as written.
+/// `date 'x'` → `'x'::date`, `timestamp 'x'` → `'x'::timestamp`,
+/// `interval 'n' unit` → `'n unit'::interval`, `interval 'x'` →
+/// `'x'::interval`; anything else as written. Only for a text
+/// [`typed_literal_arithmetic`] accepted, so every word is a type or a unit.
+fn typed_literals_as_casts(text: &str) -> String {
+    const UNITS: &[&str] = &[
+        "YEAR", "YEARS", "MONTH", "MONTHS", "DAY", "DAYS", "HOUR", "HOURS", "MINUTE", "MINUTES", "SECOND",
+        "SECONDS", "WEEK", "WEEKS",
+    ];
+    let b = text.as_bytes();
+    let word_at = |i: usize| -> (usize, &str) {
+        let mut j = i;
+        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+            j += 1;
+        }
+        (j, &text[i..j])
+    };
+    let skip_ws = |mut i: usize| {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\'' {
+            let end = crate::core::sql_scan::quoted_end(b, i, b'\'').min(b.len());
+            out.push_str(&text[i..end]);
+            i = end.max(i + 1);
+            continue;
+        }
+        let after_cast = out.ends_with("::");
+        if c.is_ascii_alphabetic() && !after_cast {
+            let (end, word) = word_at(i);
+            let ty = word.to_ascii_lowercase();
+            let lit = skip_ws(end);
+            if matches!(ty.as_str(), "date" | "timestamp" | "timestamptz" | "time" | "interval") && b.get(lit) == Some(&b'\'') {
+                let close = crate::core::sql_scan::quoted_end(b, lit, b'\'').min(b.len());
+                let inner = &text[lit + 1..close.saturating_sub(1).max(lit + 1)];
+                if ty == "interval" {
+                    let u = skip_ws(close);
+                    let (u_end, unit) = word_at(u);
+                    let next = skip_ws(u_end);
+                    let to_follows = word_at(next).1.eq_ignore_ascii_case("TO");
+                    if !unit.is_empty() && UNITS.iter().any(|w| w.eq_ignore_ascii_case(unit)) && !to_follows {
+                        out.push_str(&format!("'{} {}'::interval", inner.trim(), unit.to_ascii_lowercase()));
+                        i = u_end;
+                        continue;
+                    }
+                }
+                out.push_str(&format!("'{inner}'::{ty}"));
+                i = close;
+                continue;
+            }
+            out.push_str(word);
+            i = end;
+            continue;
+        }
+        out.push(c as char);
+        i += 1;
+    }
+    out
+}
+
+fn typed_literal_arithmetic(text: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "DATE", "TIMESTAMP", "TIMESTAMPTZ", "TIME", "TIMETZ", "INTERVAL", "WITH", "WITHOUT", "ZONE",
+        "YEAR", "YEARS", "MONTH", "MONTHS", "DAY", "DAYS", "HOUR", "HOURS", "MINUTE", "MINUTES",
+        "SECOND", "SECONDS", "WEEK", "WEEKS", "TO",
+    ];
+    let b = text.as_bytes();
+    let (mut i, mut typed, mut operator, mut operands) = (0, false, false, 0usize);
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() || c == b'(' || c == b')' {
+            i += 1;
+        } else if c == b':' && b.get(i + 1) == Some(&b':') {
+            // `'1997-07-01'::date`: the word after it is checked as any other.
+            i += 2;
+        } else if c == b'\'' {
+            let end = crate::core::sql_scan::quoted_end(b, i, b'\'');
+            if end <= i || end > b.len() {
+                return false;
+            }
+            operands += 1;
+            i = end;
+        } else if c.is_ascii_digit() {
+            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+                i += 1;
+            }
+            operands += 1;
+        } else if c == b'+' || c == b'-' || c == b'*' || c == b'/' {
+            operator = true;
+            i += 1;
+        } else if c.is_ascii_alphabetic() {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &text[start..i];
+            if !WORDS.iter().any(|w| w.eq_ignore_ascii_case(word)) {
+                return false;
+            }
+            typed = true;
+        } else {
+            return false;
+        }
+    }
+    typed && operator && operands >= 2
+}
+
 fn literal_arithmetic(text: &str) -> bool {
     text.contains('.')
         && text.bytes().all(|b| b.is_ascii_digit() || b".+-*/() \t".contains(&b))
@@ -12698,6 +12832,60 @@ fn literal_arithmetic(text: &str) -> bool {
 /// zero divisor. Nothing else is folded: a literal beyond `int8`
 /// (`numeric`), any other character. `None` also for a lone literal, which
 /// needs no folding.
+#[cfg(test)]
+mod typed_literal_arithmetic_tests {
+    use super::{fold_constants_in_predicate, typed_literal_arithmetic};
+
+    #[test]
+    fn recognises_constant_date_ranges_only() {
+        for yes in [
+            "date '1997-07-01' + interval '3' month",
+            "DATE '1995-01-01' + 92",
+            "date('1995-01-01') + interval '1' year",
+            "timestamp '2020-01-01 00:00:00' - interval '1 day'",
+            "'1997-07-01'::date + interval '3 months'",
+        ] {
+            assert!(typed_literal_arithmetic(yes), "{yes}");
+        }
+        for no in [
+            "date '1997-07-01'",
+            "l_shipdate + interval '3' month",
+            "date '1997-07-01' + interval '3' month and x > 1",
+            "o_orderdate - 3",
+            "'a' || 'b'",
+            "'1' :: int + 1",
+            "'x'::text + interval '1 day'",
+        ] {
+            assert!(!typed_literal_arithmetic(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn typed_literals_become_casts() {
+        use super::typed_literals_as_casts as c;
+        assert_eq!(c("date '1997-07-01' + interval '3' month"), "'1997-07-01'::date + '3 month'::interval");
+        assert_eq!(c("DATE '1995-01-01' + 92"), "'1995-01-01'::date + 92");
+        assert_eq!(c("timestamp '2020-01-01 00:00:00' - interval '1 day'"), "'2020-01-01 00:00:00'::timestamp - '1 day'::interval");
+        assert_eq!(c("'1997-07-01'::date + interval '3' month"), "'1997-07-01'::date + '3 month'::interval");
+        // `YEAR TO MONTH` is left for the parser to refuse.
+        assert_eq!(c("interval '1-2' year to month"), "'1-2'::interval year to month");
+    }
+
+    #[test]
+    fn a_bare_date_plus_interval_bound_is_folded_to_a_literal() {
+        let folded = fold_constants_in_predicate("l_shipdate < date '1997-07-01' + interval '3' month");
+        assert!(!folded.to_ascii_lowercase().contains("interval"), "{folded}");
+        assert!(folded.contains("1997-10-01"), "{folded}");
+        let folded = fold_constants_in_predicate("l_shipdate < '1997-07-01'::date + interval '3 months'");
+        assert!(folded.contains("1997-10-01") && !folded.contains("interval"), "{folded}");
+        let folded = fold_constants_in_predicate("l_shipdate >= date '1995-01-01' + 92");
+        assert!(folded.contains("1995-04-03"), "{folded}");
+        // A column in the operand is never folded.
+        let kept = fold_constants_in_predicate("l_shipdate < l_commitdate + interval '3' month");
+        assert!(kept.contains("l_commitdate"), "{kept}");
+    }
+}
+
 #[cfg(test)]
 fn fold_integer_arithmetic(text: &str) -> Option<String> {
     match integer_arithmetic(text) {
@@ -24449,35 +24637,58 @@ pub(crate) async fn direct_fill_target(database: &Arc<Database>, temp: &str) -> 
     plain.then_some(relation)
 }
 
-/// Writes one row of a statement's own relation: `sql` is the one-row
-/// `INSERT INTO temp (…) VALUES (…)` the fill would have run, encoded by the
-/// same row parser and written as that statement writes it, without the
-/// statement around it. A row the parser refuses runs as the statement, so
-/// its error is the statement's. Filling Q21's relations as 4 MB statements
-/// (rendered, recognised, split back into rows) was a third of its time.
+/// Writes one row of a statement's own relation: the row the one-row
+/// `{head}({tuple})` would write (`head` is `INSERT INTO temp (…) VALUES `,
+/// `columns` its column names as the row parser reads them), encoded by the
+/// same parser (`lexer_ir::insert_row_parts`) and written as that statement
+/// writes it, without the statement around it. A row the parser refuses
+/// runs as the statement, so its error is the statement's. Filling Q21's
+/// relations as 4 MB statements (rendered, recognised, split back into rows)
+/// was a third of its time, and parsing each row's column list again most
+/// of what was left.
 pub(crate) async fn fill_row_directly(
     target: &crate::core::database::Relation,
-    sql: &str,
+    head: &str,
+    columns: &[&str],
+    tuple: &str,
     database: &Arc<Database>,
     tx: TxId,
 ) -> Result<(), String> {
     let crate::core::database::Relation::Plain(table) = target else {
-        return run_statement(sql, database, tx).await;
+        return run_statement(&format!("{head}({tuple})"), database, tx).await;
     };
     let schema = &table.schema;
-    let Some(row) = crate::core::rql::lexer_ir::insert_row_text(
-        sql,
-        &schema.fields,
-        &schema.defaults,
-        &schema.type_modifiers,
-        database.id,
-    ) else {
-        return run_statement(sql, database, tx).await;
+    let values = crate::core::rql::lexer_ir::parse_csv_values(tuple);
+    let row = (values.len() == columns.len())
+        .then(|| {
+            crate::core::rql::lexer_ir::insert_row_parts(
+                columns,
+                &values,
+                &schema.fields,
+                &schema.defaults,
+                &schema.type_modifiers,
+                database.id,
+            )
+        })
+        .flatten();
+    let Some(row) = row else {
+        return run_statement(&format!("{head}({tuple})"), database, tx).await;
     };
     check_constraints_hold(&schema.name, schema, &row.columns_writing_data)?;
     table.insert_row_in_txn(row, tx).await.map_err(|e| e.to_string())?;
     DIRECT_FILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(())
+}
+
+/// The column names of `INSERT INTO t (…)` as the row parser reads them
+/// (`lexer_ir::insert_row_text`): each trimmed, then unquoted.
+pub(crate) fn fill_columns<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    names
+        .into_iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_matches('"').trim_matches('\''))
+        .collect()
 }
 
 /// Rows [`fill_row_directly`] wrote, over the process.
