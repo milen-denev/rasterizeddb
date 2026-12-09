@@ -4,9 +4,10 @@
 //! `core::scrub`) is asked of each peer by what its bytes should be: its
 //! length and the CRC its checksum entry holds. A peer answers with every row
 //! of its own copy of the table with that length and CRC; replication applies
-//! the same statements on every node, so the same row has the same bytes
-//! there unless something in it was computed per node (`random()`, a clock
-//! default), in which case no copy matches and the row stays reported. A
+//! the same statements on every node, with `random()`, the clock functions and
+//! defaults written in as their values (`rql::replicated_values`), so the same
+//! row has the same bytes there. One a peer computed again (a volatile
+//! function of the user's own) has no matching copy and stays reported. A
 //! copy that is some other row sharing the CRC is also intact on this node,
 //! so a copy counts only where the peer holds more of those bytes than this
 //! node does (`unaccounted`). The local side checks each copy against the
