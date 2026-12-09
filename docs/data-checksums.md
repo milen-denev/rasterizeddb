@@ -41,6 +41,59 @@ behind, or not carried by some operation costs coverage, not false alarms.
 - Only tables created while it is on. An existing table keeps none until it is
   rewritten.
 - File-backed tables only: memory and key/value tables report "not kept".
-- Queries do not check rows as they read them; the checks are `rdb_verify_*`,
-  `VERIFY BACKUP` (run it on a schedule with `--s3-verify-hours`) and
-  `VACUUM FULL`.
+- Queries check rows as they read them only with `--data-checksums-verify on`
+  (below); otherwise the checks are `rdb_verify_*`, `VERIFY BACKUP` (run it on
+  a schedule with `--s3-verify-hours`), `VACUUM FULL` and the background scrub
+  (`--scrub-interval-hours`).
+
+## Checking on read
+
+`--data-checksums-verify on` (in the mission-critical profile; `SET CONFIG
+data_checksums.verify = on` on a running server) has every scan compare each
+row it hands out with its entry before the row is used, and fail the
+statement with `XX001 data_corrupted` naming the table, the slot and the
+position, instead of serving a row whose bytes changed on disk. A row no entry
+describes (written before the table kept checksums, or in flight in an open
+transaction) is served unchecked, as `rdb_verify_*` counts it.
+
+- Covered: every scan (`SELECT`, `COUNT`, aggregates, `ORDER BY … LIMIT`,
+  joins, `UPDATE`/`DELETE` reading their targets), cached or not.
+- Not covered: a lookup that reaches one row through an index without a scan,
+  and the prefilter's decisions about which rows to read at all. The scrub and
+  `rdb_verify_*` still read those rows.
+- A mismatch is read again, entry and row, twice before it is reported, so an
+  in-place update caught between writing a row and its entry is not called
+  damage.
+- Costs: each row a scan hands out is read whole once more and its CRC
+  computed, and the batch's entries are read in one read. Counted in
+  `rdb_rows_checksum_verified_total` and `rdb_rows_checksum_failed_total`.
+
+## The background scrub
+
+`--scrub-interval-hours N` (the mission-critical profile sets 24) reads every
+row of every table back every N hours, at most `--scrub-rate-mb` MiB a second
+(default 32), comparing it with its checksum where the table keeps one and
+counting rows the disk can no longer read where it does not. Disks lose data in
+clusters and silently, and a row nobody reads is found damaged only when the
+backups that held it have expired; the scrub finds it while they have not.
+Findings are an ERROR in the log per table and `rdb_scrub_*` in `/metrics`
+(`rdb_scrub_last_ok` = 0 after a pass that found anything).
+
+## Repair from a peer
+
+With replication peers and `--repair-from-peers on` (the mission-critical
+profile sets it; `SET CONFIG scrub.repair_from_peers`), a row the scrub finds
+damaged is asked of each peer by what its bytes should be: its length and the
+CRC its entry holds. Replication applies the same statements on every node, so
+the peer's copy of the row has the same bytes. The peer answers with its rows of
+that length and CRC; this node checks each against the entry again, takes the
+one that agrees with most of the damaged bytes (a CRC is 32 bits, so two rows of
+a large table can share one; a lone copy must agree with at least half of them,
+unless the damaged bytes are wiped, when only a lone copy is taken), writes it
+back through the table's log, and reads it back. A row moved by an update
+meanwhile is left alone.
+
+A row with a value computed on each node (`random()`, a clock default) has no
+copy with its CRC, and stays reported: restore it from a backup.
+`rdb_scrub_repaired_rows_total` and `rdb_scrub_repair_failed_rows_total` count
+both. The cost is a read of the table on the peer for each table with damage.

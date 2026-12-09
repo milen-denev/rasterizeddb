@@ -486,6 +486,60 @@ impl StorageIO for MemoryStorageProvider {
         }
     }
 
+    /// Every read under one shared guard. Without these three the scan of a
+    /// statement's relation (`cte::TEMP_TABLE_PREFIX`, memory-backed) took
+    /// the async `read_vectored`, one guard per column read, and the scan's
+    /// workers fought over the lock word: TPC-H Q20 spent 46% of its time
+    /// there. The guard excludes writers, so nothing is torn. `false` when a
+    /// read is out of range: the async path reports it, as before.
+    #[inline]
+    fn try_read_vectored_sync(&self, reads: &mut [(u64, &mut [u8])]) -> bool {
+        let bytes = self.read_guard();
+        let len = bytes.len() as u64;
+        for (pos, buf) in reads.iter() {
+            if !buf.is_empty() && pos.checked_add(buf.len() as u64).is_none_or(|end| end > len) {
+                return false;
+            }
+        }
+        for (pos, buf) in reads.iter_mut() {
+            if !buf.is_empty() {
+                let start = *pos as usize;
+                buf.copy_from_slice(&bytes[start..start + buf.len()]);
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn try_with_resident(&self, read: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        let bytes = self.read_guard();
+        read(&bytes[..])
+    }
+
+    fn try_read_cells_sync(&self, rows: &[(u64, u64)], cells: &[(u32, u32)], out: &mut [&mut Vec<u8>]) -> bool {
+        if cells.len() != out.len() {
+            return false;
+        }
+        let bytes = self.read_guard();
+        let limit = bytes.len() as u64;
+        for &(row, _) in rows {
+            for &(offset, width) in cells {
+                if row.checked_add(offset as u64).and_then(|at| at.checked_add(width as u64)).is_none_or(|end| end > limit) {
+                    return false;
+                }
+            }
+        }
+        for (buf, &(offset, width)) in out.iter_mut().zip(cells) {
+            let (offset, width) = (offset as usize, width as usize);
+            buf.reserve(rows.len() * width);
+            for &(row, _) in rows {
+                let at = row as usize + offset;
+                buf.extend_from_slice(&bytes[at..at + width]);
+            }
+        }
+        true
+    }
+
     async fn read_vectored(&self, reads: &mut [(u64, &mut [u8])]) -> Result<(), std::io::Error> {
         // Match `file_sync`: the u64 offsets in `reads` are treated as absolute positions
         // and MUST NOT be mutated as a side-effect of this call.

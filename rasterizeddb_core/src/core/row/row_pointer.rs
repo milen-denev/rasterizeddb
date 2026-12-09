@@ -111,6 +111,10 @@ pub struct RowPointerIterator<S: StorageIO> {
     /// of a few thousand candidates is cut finer so several workers share it;
     /// see `ConcurrentProcessor::spawn_batch_tasks`.
     batch_limit: Option<usize>,
+    /// `--data-checksums-verify`: every row a batch hands out is first read
+    /// whole and compared with its checksum (`row_checksums::Verifier`).
+    /// `None` when the knob is off or the table keeps no checksums.
+    verifier: Option<std::sync::Arc<crate::core::row_checksums::Verifier<S>>>,
 }
 
 /// The pointer-record length before MVCC stamps were added.
@@ -157,7 +161,9 @@ impl<S: StorageIO> RowPointerIterator<S> {
             borrowed_chunk: None,
             candidates: None,
             batch_limit: None,
+            verifier: None,
         };
+        iterator.verifier = crate::core::row_checksums::verifier_for(&*iterator.io);
 
         // Load the first chunk of data
         iterator.load_next_chunk().await?;
@@ -178,6 +184,7 @@ impl<S: StorageIO> RowPointerIterator<S> {
             let len = io.get_len().await as usize;
             len - (len % TOTAL_LENGTH)
         };
+        let verifier = crate::core::row_checksums::verifier_for(&*io);
         Ok(RowPointerIterator {
             io,
             position: 0,
@@ -190,7 +197,47 @@ impl<S: StorageIO> RowPointerIterator<S> {
             borrowed_chunk: None,
             candidates: None,
             batch_limit: None,
+            verifier,
         })
+    }
+
+    /// Hands out rows without checking them against their checksums, for the
+    /// paths whose job is to look at damage rather than refuse it: the
+    /// checksum check itself, the audit, compaction.
+    pub fn unverified(mut self) -> Self {
+        self.verifier = None;
+        self
+    }
+
+    /// Whether this iterator checks rows against their checksums.
+    pub fn verifies(&self) -> bool {
+        self.verifier.is_some()
+    }
+
+    /// [`Self::next_row_pointers_into`] for a verifying iterator: the batch
+    /// is gathered record by record (the slot of each is needed), then every
+    /// row in it is checked in one pass before any is handed out.
+    async fn next_verified_into(&mut self, out: &mut Vec<RowPointer>) -> Result<()> {
+        let batch_size = self.batch_limit.unwrap_or_else(crate::batch_size);
+        let mut at = Vec::with_capacity(batch_size.min(4096));
+        while out.len() < batch_size {
+            let Some((offset, pointer)) = self.next_row_pointer_with_offset().await? else {
+                break;
+            };
+            if pointer.deleted {
+                continue;
+            }
+            at.push(crate::core::row_checksums::RowAt {
+                slot: offset / TOTAL_LENGTH as u64,
+                position: pointer.position,
+                length: pointer.length as u64,
+            });
+            out.push(pointer);
+        }
+        if let Some(v) = self.verifier.clone() {
+            v.check_batch(&at).await?;
+        }
+        Ok(())
     }
 
     /// Attach (or clear) a candidate mask for the scan about to run.
@@ -624,6 +671,9 @@ impl<S: StorageIO> RowPointerIterator<S> {
     /// Fills `out` with up to BATCH_SIZE pointers, reusing its allocation.
     pub async fn next_row_pointers_into(&mut self, out: &mut Vec<RowPointer>) -> Result<()> {
         out.clear();
+        if unlikely(self.verifier.is_some()) {
+            return self.next_verified_into(out).await;
+        }
 
         let batch_size = self.batch_limit.unwrap_or_else(crate::batch_size);
         // A caller that sized `out` knows how many pointers to expect: the

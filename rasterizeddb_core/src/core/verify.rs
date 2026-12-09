@@ -344,6 +344,156 @@ mod tests {
         assert!(!v.ok());
     }
 
+    async fn answer(database: &Arc<Database>, sql: &str) -> (bool, String) {
+        let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(sql).unwrap();
+        let r = crate::core::rql::executor::execute(purpose, database.clone()).await;
+        (r.first() != Some(&3), String::from_utf8_lossy(&r[1..]).into_owned())
+    }
+
+    /// `--data-checksums-verify`: a scan over a row whose bytes changed on
+    /// disk fails with XX001 naming the table, instead of serving the
+    /// changed value; off, the value is served.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scan_refuses_a_row_that_no_longer_matches_its_checksum() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = checksummed(dir.path()).await;
+            run(&db, "CREATE TABLE ck (id INT PRIMARY KEY, s TEXT)").await;
+            run(&db, "INSERT INTO ck (id, s) VALUES (1, 'needle-in-the-row'), (2, 'other'), (3, 'third')").await;
+            let wal = crate::core::wal::wal_for(&dir.path().to_string_lossy()).expect("a log");
+            assert!(matches!(wal.checkpoint(), Ok(true)));
+            db.stop_replication();
+        }
+        let _ = crate::core::wal::remove_for(&dir.path().to_string_lossy());
+        let rows = dir.path().join("ck.db");
+        let mut bytes = std::fs::read(&rows).unwrap();
+        let at = bytes.windows(6).position(|w| w == b"needle").expect("the value is in the rows file");
+        bytes[at] ^= 0x20; // 'n' -> 'N': still valid text
+        std::fs::write(&rows, &bytes).unwrap();
+
+        let db = checksummed(dir.path()).await;
+        // Off: the changed value is served, as before.
+        let (ok, text) = answer(&db, "SELECT s FROM ck").await;
+        assert!(ok && text.contains("Needle"), "{text}");
+
+        crate::core::row_checksums::TEST_VERIFY_DIRS.lock().push(dir.path().to_path_buf());
+        let before = crate::core::row_checksums::verify_counts();
+        for sql in ["SELECT s FROM ck", "SELECT COUNT(*) FROM ck WHERE s <> 'x'", "SELECT id FROM ck ORDER BY id LIMIT 2"] {
+            let (ok, text) = answer(&db, sql).await;
+            assert!(!ok, "`{sql}` served a damaged row: {text}");
+            assert!(text.contains("XX001") && text.contains("data_corrupted") && text.contains("\"ck\""), "`{sql}`: {text}");
+            assert!(!text.contains("Needle"), "`{sql}`: {text}");
+        }
+        let after = crate::core::row_checksums::verify_counts();
+        assert!(after.1 > before.1 && after.0 > before.0, "{before:?} -> {after:?}");
+
+        // An undamaged table under the same knob is served.
+        run(&db, "CREATE TABLE ok2 (id INT PRIMARY KEY, s TEXT)").await;
+        run(&db, "INSERT INTO ok2 (id, s) VALUES (1, 'a'), (2, 'b')").await;
+        let (ok, text) = answer(&db, "SELECT s FROM ok2 ORDER BY id").await;
+        assert!(ok && text.contains('a') && text.contains('b'), "{text}");
+        crate::core::row_checksums::TEST_VERIFY_DIRS.lock().retain(|d| d != dir.path());
+    }
+
+    /// `--repair-from-peers`, without the network: two databases given the
+    /// same statements hold the same row bytes, so a row damaged in one is
+    /// found by its length and checksum in the other, written back, and
+    /// reads as it was; a second repair finds nothing to do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_damaged_row_is_repaired_from_a_copy_of_the_table() {
+        use crate::core::row::table::table_checksums::RepairOutcome;
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let statements = [
+            "CREATE TABLE ck (id INT PRIMARY KEY, s TEXT, n BIGINT)",
+            "INSERT INTO ck (id, s, n) VALUES (1, 'needle-in-the-row', 10), (2, 'other', 20), (3, 'third', 30)",
+            "UPDATE ck SET n = n + 1 WHERE id = 2",
+        ];
+        let peer = checksummed(there.path()).await;
+        for sql in statements {
+            run(&peer, sql).await;
+        }
+        {
+            let db = checksummed(here.path()).await;
+            for sql in statements {
+                run(&db, sql).await;
+            }
+            let wal = crate::core::wal::wal_for(&here.path().to_string_lossy()).expect("a log");
+            assert!(matches!(wal.checkpoint(), Ok(true)));
+            db.stop_replication();
+        }
+        let _ = crate::core::wal::remove_for(&here.path().to_string_lossy());
+        let rows = here.path().join("ck.db");
+        let mut bytes = std::fs::read(&rows).unwrap();
+        let at = bytes.windows(6).position(|w| w == b"needle").expect("the value is in the rows file");
+        bytes[at] ^= 0x20;
+        std::fs::write(&rows, &bytes).unwrap();
+        let db = checksummed(here.path()).await;
+
+        let reports = db.scrub_table("ck", &mut crate::core::scrub::Pacer::new(0)).await.expect("scrubbed");
+        let (label, report) = &reports[0];
+        assert_eq!(report.mismatched, 1, "{report:?}");
+        let damaged = report.damaged.clone();
+        assert_eq!(damaged.len(), 1);
+
+        let wanted: Vec<(u32, u32)> = damaged.iter().map(|r| (r.length, r.crc)).collect();
+        let copies = peer.rows_with_checksums("ck", &wanted, 4).await.expect("the peer answers");
+        assert_eq!(copies[0].len(), 1, "the peer has the row's bytes: {copies:?}");
+
+        let table = db.scrub_target("ck", label).await.expect("the table");
+        // A copy that does not hash to the entry is refused.
+        let wrong = vec![vec![0u8; damaged[0].length as usize]];
+        assert_eq!(table.repair_row(damaged[0], &wrong).await, Ok(RepairOutcome::NoCopy));
+        assert_eq!(table.repair_row(damaged[0], &copies[0]).await, Ok(RepairOutcome::Repaired));
+        assert_eq!(table.repair_row(damaged[0], &copies[0]).await, Ok(RepairOutcome::NothingToDo));
+
+        let reports = db.scrub_table("ck", &mut crate::core::scrub::Pacer::new(0)).await.expect("scrubbed");
+        assert_eq!(reports[0].1.mismatched, 0, "{:?}", reports[0].1);
+        let (ok, text) = answer(&db, "SELECT s FROM ck WHERE id = 1").await;
+        assert!(ok && text.contains("needle") && !text.contains("Needle"), "{text}");
+        db.stop_replication();
+        peer.stop_replication();
+    }
+
+    /// The background scrub reads every row of every table: a damaged row of
+    /// a checksummed table is counted, and a table without checksums is still
+    /// read whole (its rows counted unchecked), at the paced rate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_scrub_reads_every_table_and_finds_a_damaged_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = checksummed(dir.path()).await;
+        run(&db, "CREATE TABLE ck (id INT PRIMARY KEY, s TEXT)").await;
+        run(&db, "INSERT INTO ck (id, s) VALUES (1, 'one'), (2, 'two'), (3, 'three')").await;
+        crate::core::row_checksums::TEST_DIRS.lock().retain(|d| d != dir.path());
+
+        let mut pacer = crate::core::scrub::Pacer::new(0);
+        let (rows, bad, unreadable) = crate::core::scrub::scrub_database(&db, &mut pacer).await;
+        assert_eq!((rows, bad, unreadable), (3, 0, 0), "a healthy table");
+        assert!(pacer.bytes() > 0);
+
+        // Damage slot 1's entry, as damage to the row's bytes would look.
+        let path = dir.path().join("ck_crc.db");
+        let mut bytes = std::fs::read(&path).unwrap();
+        let entry = crate::core::row_checksums::Entry::decode(&bytes[16..32]).expect("slot 1 has an entry");
+        bytes[16..32].copy_from_slice(&crate::core::row_checksums::Entry { crc: entry.crc ^ 1, ..entry }.encode());
+        std::fs::write(&path, &bytes).unwrap();
+        let (_, bad, _) = crate::core::scrub::scrub_database(&db, &mut crate::core::scrub::Pacer::new(0)).await;
+        assert_eq!(bad, 1, "the damaged row was not found");
+
+        // A table created without checksums is read too.
+        run(&db, "CREATE TABLE plain (id INT PRIMARY KEY, s TEXT)").await;
+        assert!(!dir.path().join("plain_crc.db").exists());
+        run(&db, "INSERT INTO plain (id, s) VALUES (1, 'a'), (2, 'b')").await;
+        let reports = db.scrub_table("plain", &mut crate::core::scrub::Pacer::new(0)).await.expect("scrubbed");
+        let unchecked: u64 = reports.iter().map(|(_, r)| r.unchecked).sum();
+        assert_eq!(unchecked, 2, "{reports:?}");
+
+        // Paced: 64 bytes a second over the table's rows takes a while.
+        let mut slow = crate::core::scrub::Pacer::new(64);
+        let start = std::time::Instant::now();
+        let _ = db.scrub_table("ck", &mut slow).await.expect("scrubbed");
+        assert!(start.elapsed() >= std::time::Duration::from_millis(50) || slow.bytes() < 8, "{:?} {}", start.elapsed(), slow.bytes());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_without_checksums_says_so() {
         let dir = tempfile::tempdir().unwrap();

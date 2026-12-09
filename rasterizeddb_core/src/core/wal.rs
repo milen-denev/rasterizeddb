@@ -593,6 +593,15 @@ pub struct Wal {
     /// caught the one log line that announced it. Set once, by the first
     /// failure; later ones are consequences of it.
     poison_reason: OnceLock<String>,
+    /// Timed log fsyncs, their total and longest time, and how many passed
+    /// `--slow-sync-warn-ms` (none counted while that is 0).
+    syncs: AtomicU64,
+    sync_nanos: AtomicU64,
+    sync_max_nanos: AtomicU64,
+    syncs_slow: AtomicU64,
+    /// Seconds since `UNIX_EPOCH` of the last slow-sync warning, so a disk that
+    /// stalls on every commit logs once in ten seconds, not per commit.
+    slow_warned_at: AtomicU64,
     /// Checkpoints that returned without discarding the log because a
     /// transaction was open or another checkpoint was running. Expected in
     /// small numbers; one that only ever grows means the log never shrinks.
@@ -855,6 +864,27 @@ impl LogDamage {
 /// rest (`--wal-truncate-damaged`). Off: such a log refuses to open. One
 /// start's decision, never saved.
 static TRUNCATE_DAMAGED: AtomicBool = AtomicBool::new(false);
+
+/// `--slow-sync-warn-ms`: a log fsync longer than this is counted and warned
+/// about (0: neither, and the sync is not timed). A failing disk stalls for
+/// seconds long before it fails (Gunawi et al., "Fail-Slow at Scale",
+/// FAST '18), and nothing else in the engine would say so: the commit just
+/// returns late.
+static SLOW_SYNC_WARN_MS: AtomicU64 = AtomicU64::new(1000);
+
+/// Sets `--slow-sync-warn-ms`.
+pub fn set_slow_sync_warn_ms(ms: u64) {
+    SLOW_SYNC_WARN_MS.store(ms, Ordering::Relaxed);
+}
+
+/// What one log's fsyncs have cost since start, for `/metrics`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncStats {
+    pub syncs: u64,
+    pub nanos: u64,
+    pub max_nanos: u64,
+    pub slow: u64,
+}
 
 /// Sets [`TRUNCATE_DAMAGED`]: before any database opens.
 pub fn set_truncate_damaged(on: bool) {
@@ -1161,6 +1191,11 @@ impl Wal {
             checkpoint_holds: AtomicU64::new(0),
             poisoned: AtomicBool::new(false),
             poison_reason: OnceLock::new(),
+            syncs: AtomicU64::new(0),
+            sync_nanos: AtomicU64::new(0),
+            sync_max_nanos: AtomicU64::new(0),
+            syncs_slow: AtomicU64::new(0),
+            slow_warned_at: AtomicU64::new(0),
             checkpoints_declined: AtomicU64::new(0),
             checkpoint_failures: AtomicU64::new(0),
             last_checkpoint_error: Mutex::new(None),
@@ -1204,6 +1239,50 @@ impl Wal {
     /// The failure that poisoned the log, if one has.
     pub fn poison_reason(&self) -> Option<String> {
         self.poison_reason.get().cloned()
+    }
+
+    /// What this log's fsyncs have cost since start.
+    pub fn sync_stats(&self) -> SyncStats {
+        SyncStats {
+            syncs: self.syncs.load(Ordering::Relaxed),
+            nanos: self.sync_nanos.load(Ordering::Relaxed),
+            max_nanos: self.sync_max_nanos.load(Ordering::Relaxed),
+            slow: self.syncs_slow.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Counts one timed fsync, and warns (at most once in ten seconds) when it
+    /// passed `--slow-sync-warn-ms`.
+    fn note_sync(&self, took: std::time::Duration, warn_ms: u64) {
+        let nanos = took.as_nanos().min(u64::MAX as u128) as u64;
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        self.sync_nanos.fetch_add(nanos, Ordering::Relaxed);
+        self.sync_max_nanos.fetch_max(nanos, Ordering::Relaxed);
+        if took.as_millis() < warn_ms as u128 {
+            return;
+        }
+        self.syncs_slow.fetch_add(1, Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let last = self.slow_warned_at.load(Ordering::Relaxed);
+        if now >= last + 10
+            && self
+                .slow_warned_at
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            log::warn!(
+                "WAL {}: an fsync took {} ms (over --slow-sync-warn-ms {}); {} such since start. \
+                 A disk that stalls like this is often failing slowly: check its health \
+                 (smartctl, the kernel log) before it fails outright",
+                self.path.display(),
+                took.as_millis(),
+                warn_ms,
+                self.syncs_slow.load(Ordering::Relaxed),
+            );
+        }
     }
 
     /// How many checkpoints declined to discard the log, and how many failed.
@@ -1910,6 +1989,8 @@ impl Wal {
         // after it. Read before the sync is issued, so it never claims more
         // than the sync covers.
         let _synced = crate::core::sync_audit::note_extent("wal.log", &self.path, self.write_pos.load(Ordering::Relaxed));
+        let warn_ms = SLOW_SYNC_WARN_MS.load(Ordering::Relaxed);
+        let started = (warn_ms != 0).then(std::time::Instant::now);
         #[cfg(test)]
         let synced = match test_hooks::FAIL_LOG_SYNC.with(|f| f.take()) {
             Some(errno) => Err(io::Error::from_raw_os_error(errno)),
@@ -1917,6 +1998,9 @@ impl Wal {
         };
         #[cfg(not(test))]
         let synced = handle.sync_data();
+        if let Some(started) = started {
+            self.note_sync(started.elapsed(), warn_ms);
+        }
         if let Err(e) = synced {
             self.poison(format!("fdatasync of the log failed: {}", e));
             return Err(e);
@@ -2848,6 +2932,13 @@ impl Wal {
             return Ok(false);
         }
 
+        #[cfg(test)]
+        test_hooks::BEFORE_CHECKPOINT_CAPTURE.with(|hook| {
+            if let Some(f) = hook.borrow_mut().as_mut() {
+                f();
+            }
+        });
+
         // What the sync pass below will cover: every record issued by now had
         // its data written before it was logged. Read together, under the lock
         // that moves both.
@@ -2859,6 +2950,20 @@ impl Wal {
         // written. A file no record names has nothing this checkpoint drops.
         let (synced_end, synced_issued, synced_lsn, taken) = {
             let _writer = self.writer.lock();
+            // No in-place write may be held open across the capture. One
+            // registered after the check at the top but before this lock has
+            // its record before `synced_end`, so this checkpoint would drop
+            // it; its commit can apply the bytes to the data file *after*
+            // that file's sync below, and release its claim before the
+            // re-check at the end. The checkpoint then dropped the only redo
+            // copy of bytes no sync covered, and a power cut lost (or tore) an
+            // acknowledged write. Claims are registered under this lock, so
+            // the answer here is exact: zero means every in-place record
+            // before `synced_end` was applied before this point, and the sync
+            // pass covers it; any later one is past `synced_end` and kept.
+            if self.pending_count.load(Ordering::Acquire) != 0 {
+                return Ok(false);
+            }
             let taken = std::mem::take(&mut *self.dirty.lock());
             self.last_dirty.store(u64::MAX, Ordering::Relaxed);
             (
@@ -3758,6 +3863,11 @@ pub(crate) mod test_hooks {
 
         /// Data files a checkpoint on this thread has synced.
         pub static CHECKPOINT_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
+        /// Runs inside `Wal::checkpoint` after its first pending check and
+        /// before it captures what its sync pass covers.
+        pub static BEFORE_CHECKPOINT_CAPTURE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
 
         /// Runs inside `Wal::checkpoint` after its data-file sync pass and
         /// before it takes the writer lock: the window a concurrent writer's
@@ -5614,6 +5724,57 @@ mod tests {
         assert_eq!(wal.last_checkpoint_error(), None);
     }
 
+    /// An in-place write logged after a checkpoint's first check but before
+    /// it fixes `synced_end`, and committed (applied to the data file) during
+    /// its sync pass: its bytes reached the file after the file's sync, so
+    /// the checkpoint must not drop its record. It dropped it: the claim was
+    /// released by the time of the final re-check, and the record lay before
+    /// `synced_end`.
+    #[test]
+    fn a_checkpoint_never_drops_an_in_place_write_applied_during_its_sync() {
+        let dir = temp_dir();
+        let (wal, wal_path, data, id) = log_with_data(&dir);
+        let txn = Arc::new(AtomicU64::new(0));
+        {
+            let (wal, txn) = (wal.clone(), txn.clone());
+            test_hooks::BEFORE_CHECKPOINT_CAPTURE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let t = wal.begin();
+                    wal.log_in_place(t, id, 16, b"INPLACE").unwrap();
+                    txn.store(t, Ordering::SeqCst);
+                }));
+            });
+        }
+        {
+            let (wal, txn) = (wal.clone(), txn.clone());
+            test_hooks::AFTER_CHECKPOINT_SYNC.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let t = txn.load(Ordering::SeqCst);
+                    if t != 0 {
+                        wal.commit_txn(t).unwrap();
+                    }
+                }));
+            });
+        }
+        let _ = wal.checkpoint().unwrap();
+        test_hooks::BEFORE_CHECKPOINT_CAPTURE.with(|hook| *hook.borrow_mut() = None);
+        test_hooks::AFTER_CHECKPOINT_SYNC.with(|hook| *hook.borrow_mut() = None);
+        let t = txn.load(Ordering::SeqCst);
+        if t != 0 {
+            // Declined with the write still open: commit it now.
+            let _ = wal.commit_txn(t);
+        }
+        assert_eq!(&read_file(&data)[16..23], b"INPLACE", "the write was not applied");
+        // The redo copy survives until a checkpoint that synced after the apply.
+        let log = read_file(&wal_path);
+        assert!(
+            log.windows(7).any(|w| w == b"INPLACE"),
+            "the checkpoint dropped the record of an in-place write applied after its file's sync"
+        );
+        // And a later checkpoint, run with nothing open, may then drop it.
+        assert!(wal.checkpoint().unwrap(), "a quiet checkpoint declined");
+    }
+
     /// A record logged while a checkpoint is syncing the data files may
     /// describe bytes that reached a file after that file's sync. The
     /// checkpoint must keep it in the log and must not report it durable.
@@ -6769,6 +6930,31 @@ mod tests {
         assert!(wal.commit_txn(t).is_err(), "{what}: a later commit succeeded");
         assert!(wal.checkpoint().is_err(), "{what}: a checkpoint ran on a poisoned log");
         assert_eq!(read_file(wal_path), before, "{what}: a refused commit reached the log");
+    }
+
+    /// Fail-slow: every log fsync is counted with its time, and one past the
+    /// threshold is counted as slow; under it, or with the threshold off, it
+    /// is not.
+    #[test]
+    fn log_syncs_are_timed_and_slow_ones_counted() {
+        let dir = temp_dir();
+        let (wal, _wal_path, _data, id) = log_with_data(&dir);
+        let before = wal.sync_stats();
+        wal.log_and_commit(id, 8, b"TIMED").expect("commit");
+        let after = wal.sync_stats();
+        assert!(after.syncs > before.syncs, "a commit's fsync was not counted: {before:?} -> {after:?}");
+        assert!(after.nanos > before.nanos && after.max_nanos > 0, "{after:?}");
+
+        let ms = std::time::Duration::from_millis;
+        let base = wal.sync_stats();
+        wal.note_sync(ms(5), 1000);
+        assert_eq!(wal.sync_stats().slow, base.slow, "a fast sync was counted slow");
+        wal.note_sync(ms(1500), 1000);
+        wal.note_sync(ms(2500), 1000);
+        let now = wal.sync_stats();
+        assert_eq!(now.slow, base.slow + 2);
+        assert_eq!(now.syncs, base.syncs + 3);
+        assert!(now.max_nanos >= 2_500_000_000);
     }
 
     /// V4: a failed log `fdatasync` poisons, whatever the error. Linux may

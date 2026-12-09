@@ -92,6 +92,8 @@ mod engine_bug_tests;
 #[cfg(test)]
 mod correlated_subquery_tests;
 #[cfg(test)]
+mod direct_fill_tests;
+#[cfg(test)]
 mod cross_join_order_tests;
 #[cfg(test)]
 mod quoted_table_name_tests;

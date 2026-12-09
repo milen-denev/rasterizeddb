@@ -280,6 +280,9 @@ impl DatabaseCatalog {
         crate::core::semantic::pending::spawn(StdArc::downgrade(&databases), |map| {
             map.iter().map(|e| e.database.clone()).collect()
         });
+        crate::core::scrub::spawn(StdArc::downgrade(&databases), |map| {
+            map.iter().map(|e| e.database.clone()).collect()
+        });
         let catalogue = Arc::new(Self {
             databases,
             root: root.map(str::to_string),
@@ -324,6 +327,9 @@ impl DatabaseCatalog {
             map.iter().map(|e| e.database.clone()).collect()
         });
         crate::core::semantic::pending::spawn(StdArc::downgrade(&databases), |map| {
+            map.iter().map(|e| e.database.clone()).collect()
+        });
+        crate::core::scrub::spawn(StdArc::downgrade(&databases), |map| {
             map.iter().map(|e| e.database.clone()).collect()
         });
         Arc::new(Self {

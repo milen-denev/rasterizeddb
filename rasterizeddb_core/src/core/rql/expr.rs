@@ -4104,16 +4104,25 @@ pub fn static_type(expr: &Expr) -> DbType {
         Expr::Cast(_, db_type) => db_type.clone(),
         Expr::NumericCast { .. } => DbType::DECIMAL,
         Expr::TypmodCast { value, .. } => static_type(value),
-        Expr::Concat(lhs, rhs) if concat_is_jsonb(lhs, rhs) => DbType::JSONB,
-        Expr::Concat(lhs, rhs) if static_type(lhs) == DbType::ARRAY || static_type(rhs) == DbType::ARRAY => DbType::ARRAY,
-        Expr::Concat(lhs, rhs)
-            if (static_type(lhs) == DbType::BYTEA || matches!(**lhs, Expr::Literal { db_type: DbType::STRING, .. }))
-                && (static_type(rhs) == DbType::BYTEA || matches!(**rhs, Expr::Literal { db_type: DbType::STRING, .. }))
-                && (static_type(lhs) == DbType::BYTEA || static_type(rhs) == DbType::BYTEA) =>
-        {
-            DbType::BYTEA
+        // Each side typed once: the guards asked up to three times a side,
+        // recursively, and a chain of `||` grew as three to its length.
+        Expr::Concat(lhs, rhs) => {
+            let (lt, rt) = (static_type(lhs), static_type(rhs));
+            // `concat_is_jsonb` over the two types already taken.
+            let unknown = |e: &Expr| matches!(e, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. });
+            if (lt == DbType::JSONB && (rt == DbType::JSONB || unknown(rhs))) || (rt == DbType::JSONB && unknown(lhs)) {
+                DbType::JSONB
+            } else if lt == DbType::ARRAY || rt == DbType::ARRAY {
+                DbType::ARRAY
+            } else if (lt == DbType::BYTEA || matches!(**lhs, Expr::Literal { db_type: DbType::STRING, .. }))
+                && (rt == DbType::BYTEA || matches!(**rhs, Expr::Literal { db_type: DbType::STRING, .. }))
+                && (lt == DbType::BYTEA || rt == DbType::BYTEA)
+            {
+                DbType::BYTEA
+            } else {
+                DbType::STRING
+            }
         }
-        Expr::Concat(_, _) => DbType::STRING,
         Expr::Call(TextFunc::ColumnSize | TextFunc::RelationSize, _) => DbType::I64,
         Expr::Call(TextFunc::DateTrunc, _) => DbType::DATETIME,
         // `double precision`, which is what PostgreSQL's own `EXTRACT` returned
@@ -4178,7 +4187,20 @@ pub fn static_type(expr: &Expr) -> DbType {
         // then a NUMERIC on either side a NUMERIC, and everything else is
         // done in i64.
         Expr::Arith(lhs, op, rhs) => {
-            let ty = |e: &Expr| static_type(e);
+            // Each operand typed once. The tests below ask an operand's type
+            // up to fifteen times, and asking recursed: a product nested three
+            // deep (TPC-H Q1's `price * (1 - discount) * (1 + tax)`) was typed
+            // thousands of times a value, 68% of the query.
+            let (lt, rt) = (static_type(lhs), static_type(rhs));
+            let ty = |e: &Expr| {
+                if std::ptr::eq(e, &**lhs) {
+                    lt.clone()
+                } else if std::ptr::eq(e, &**rhs) {
+                    rt.clone()
+                } else {
+                    static_type(e)
+                }
+            };
             if crate::core::rql::pg_functions::is_range(&ty(lhs)) {
                 return ty(lhs);
             }
@@ -10007,6 +10029,21 @@ mod tests {
     use super::*;
     use crate::core::row::row::Column;
     use crate::memory_pool::MEMORY_POOL;
+
+    /// Typing an expression is linear in its size: each operand of `+` or
+    /// `||` is typed once. It was asked again in each of the arm's tests, so
+    /// the cost grew exponentially with nesting (TPC-H Q1 spent 68% of its
+    /// time here at depth three). Forty deep would not finish that way.
+    #[test]
+    fn typing_a_deep_expression_is_linear() {
+        let schema = vec![field("n", DbType::I32, 0), field("s", DbType::STRING, 1)];
+        let sum = (0..40).fold("n".to_string(), |acc, i| format!("({acc} * (1 - n) + {i})"));
+        let started = std::time::Instant::now();
+        assert_eq!(static_type(&parse(&sum, &schema).unwrap()), DbType::I32);
+        let text = (0..40).fold("s".to_string(), |acc, _| format!("({acc} || s)"));
+        assert_eq!(static_type(&parse(&text, &schema).unwrap()), DbType::STRING);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    }
 
     /// Each name in [`FUNCTIONS`] reaches the call dispatch: a wrong argument
     /// count or type may be refused, but never as a function this does not
