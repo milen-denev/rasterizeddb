@@ -256,13 +256,28 @@ pub struct Chain {
     memory: Vec<u8>,
     /// Ledger id → newest row stamp seen (drop-idle checks).
     pub last_insert: HashMap<u128, i64>,
+    /// The highest transaction id an entry names. A restored database's log
+    /// may end below it (a point-in-time restore, a promoted standby: the
+    /// chain shipped with the log can hold entries of transactions past the
+    /// restore point), and one of those ids handed out again would make its
+    /// stale entry read as committed (`LedgerHooks::highest_chained_tx`).
+    pub max_txid: u64,
 }
 
 impl Chain {
     /// Opens (creating) the chain for `store`.
     fn open(store: &str) -> Result<Chain, String> {
         if store.starts_with("memory:") {
-            return Ok(Chain { file: None, path: None, head: [0; 32], seq: 0, len: 0, memory: Vec::new(), last_insert: HashMap::new() });
+            return Ok(Chain {
+                file: None,
+                path: None,
+                head: [0; 32],
+                seq: 0,
+                len: 0,
+                memory: Vec::new(),
+                last_insert: HashMap::new(),
+                max_txid: 0,
+            });
         }
         let dir = chain_dir(store);
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -296,6 +311,7 @@ impl Chain {
             len: r.good_len,
             memory: Vec::new(),
             last_insert: HashMap::new(),
+            max_txid: r.entries.iter().map(|e| e.txid).max().unwrap_or(0),
         };
         for e in &r.entries {
             super::clock::raise_high_water(e.time);
@@ -335,6 +351,7 @@ impl Chain {
         self.len += frame.len() as u64;
         self.seq = seq;
         self.head = hash;
+        self.max_txid = self.max_txid.max(txid);
         for i in items {
             if i.op == OP_INSERT {
                 let t = self.last_insert.entry(i.ledger).or_insert(i.row_ts);

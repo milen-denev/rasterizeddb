@@ -237,9 +237,15 @@ pub struct SidecarShipment {
     pub files: Vec<SidecarFile>,
     pub compressed_bytes: u64,
     /// Whether it is a whole copy of the directory (taken after a snapshot)
-    /// rather than the changes since the last shipment.
+    /// rather than the changes since the last shipment: after a snapshot,
+    /// or the first of a generation. Applied, it replaces the directory.
     #[serde(default)]
     pub full: bool,
+    /// The database's generation when it was captured
+    /// (`crate::core::database::generation`): a restore applies only its
+    /// copy's own. None from a build before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
 }
 
 /// One file of a [`SidecarShipment`].

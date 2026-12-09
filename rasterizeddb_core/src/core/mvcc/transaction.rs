@@ -957,6 +957,43 @@ impl TransactionManager {
         }
     }
 
+    /// Never hands out `highest` or an id below it, the ids skipped recorded
+    /// as aborted: ids a sidecar the log does not carry names (a ledger
+    /// chain rebuilt by a restore, `LedgerHooks::highest_chained_tx`), which
+    /// this log may end below. The reservation is raised past them first;
+    /// if that fails the ids are still skipped, and a commit past the mark is
+    /// refused (`check_ids_reserved`) until a `begin` raises it, so an id is
+    /// never reused either way.
+    pub fn skip_through(&self, highest: TxId) -> std::io::Result<()> {
+        if highest == TxId::MAX {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "no transaction id past the highest"));
+        }
+        let to = highest + 1;
+        // In `begin`'s order: the in-place latch, the reservation, `inner`.
+        let in_place = lock(&self.in_place);
+        let mut reservation = self.reservation.lock();
+        if self.next_id.load(Ordering::Acquire) >= to {
+            return Ok(());
+        }
+        let covered = reservation.cover_via(to, |r, mark| self.write_reservation(r, mark));
+        let failed = covered.as_ref().err().map(|e| std::io::Error::new(e.kind(), e.to_string()));
+        self.note_reservation(&reservation, covered);
+        let mut inner = self.inner.write();
+        let from = inner.next_id;
+        if from < to {
+            self.status.record_unfinished_as_aborted(from, to);
+            inner.next_id = to;
+            self.next_id.store(to, Ordering::Release);
+        }
+        drop(inner);
+        drop(reservation);
+        drop(in_place);
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        self.status.flush()
+    }
+
     /// The durable reservation mark. Diagnostic; `TxId::MAX` when nothing is
     /// persisted.
     pub fn reserved_ids_below(&self) -> TxId {
