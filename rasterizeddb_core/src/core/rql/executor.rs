@@ -28194,7 +28194,9 @@ async fn execute_query_rows_body(
                         // `OR` and no `NOT` is known to be.
                         index_top: *descending
                             && !crate::core::search::sql::has_or_or_not(&query_row.where_clause),
-                        top_factor: 4,
+                        // Another condition turns some of them away:
+                        // more are asked for at once.
+                        top_factor: if crate::core::search::sql::has_and(&query_row.where_clause) { 16 } else { 4 },
                         top_cut: std::sync::atomic::AtomicBool::new(false),
                     })
                 })

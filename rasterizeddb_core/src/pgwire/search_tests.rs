@@ -601,6 +601,7 @@ async fn the_best_rows_come_from_the_index_and_are_the_same_rows() {
         "search(title, body, 'anchor rudder -gull -tide')",
         "search(title, body, 'harbour') AND grp = 4",
         "search(title, body, 'harbour') AND id < 600",
+        "search(title, body, 'harbour') AND id % 61 = 5",
         "search(body, 'nosuchword')",
         // Not a conjunct of the clause: the rows answer.
         "(search(title, body, 'harbour') OR grp = 2)",
@@ -623,7 +624,8 @@ async fn the_best_rows_come_from_the_index_and_are_the_same_rows() {
     let rescans = widened();
     check(&db, &mut s).await;
     assert!(crate::core::search::ranks::TOPS.load(std::sync::atomic::Ordering::Relaxed) > tops + 20, "the indexes proposed no rows");
-    // `grp = 4` leaves a ninth of the proposed rows: more are asked for.
+    // `id % 61 = 5` leaves one in sixty of the proposed rows: more are asked
+    // for.
     assert!(widened() > rescans);
     // Rows deleted, rewritten without the word and with more of it.
     ok(&db, &mut s, "DELETE FROM shop WHERE id % 5 = 0").await;

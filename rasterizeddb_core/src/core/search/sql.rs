@@ -917,6 +917,15 @@ pub fn rewrite_query(database: &Database, sql: &str) -> Option<String> {
 /// quoted literal, at any depth: without either, every condition written
 /// in it is one every row of the answer meets.
 pub fn has_or_or_not(where_clause: &str) -> bool {
+    has_word(where_clause, &[b"OR", b"NOT"])
+}
+
+/// Whether a `WHERE` clause joins conditions with `AND`.
+pub fn has_and(where_clause: &str) -> bool {
+    has_word(where_clause, &[b"AND"])
+}
+
+fn has_word(where_clause: &str, words: &[&[u8]]) -> bool {
     let bytes = where_clause.as_bytes();
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut quote: Option<u8> = None;
@@ -937,7 +946,7 @@ pub fn has_or_or_not(where_clause: &str) -> bool {
             None if word(b) => {
                 let end = at + bytes[at..].iter().take_while(|b| word(**b)).count();
                 let text = &bytes[at..end];
-                if text.eq_ignore_ascii_case(b"OR") || text.eq_ignore_ascii_case(b"NOT") {
+                if words.iter().any(|w| text.eq_ignore_ascii_case(w)) {
                     return true;
                 }
                 at = end;

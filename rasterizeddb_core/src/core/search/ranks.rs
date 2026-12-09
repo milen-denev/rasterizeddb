@@ -46,6 +46,8 @@ const CELLS_MOST: usize = 256 << 20;
 /// Text lengths whose share of a score is worked out once a search, not
 /// once a posting.
 const NORMS: usize = 2048;
+/// The most accumulator memory a thread keeps between searches.
+const KEPT_MOST: usize = 16 << 20;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -381,12 +383,79 @@ pub struct Top {
     pub cut: bool,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Cell {
-    value: f32,
-    first: u16,
-    place: u8,
-    set: bool,
+/// One word's best in one row: the value, where first, which column.
+#[derive(Clone, Copy)]
+struct Cell(u64);
+
+impl Cell {
+    const SET: u64 = 1 << 56;
+
+    #[inline(always)]
+    fn new(value: f32, first: u16, place: u8) -> Cell {
+        Cell(u64::from(value.to_bits()) | u64::from(first) << 32 | u64::from(place) << 48 | Cell::SET)
+    }
+
+    #[inline(always)]
+    fn set(self) -> bool {
+        self.0 & Cell::SET != 0
+    }
+
+    #[inline(always)]
+    fn value(self) -> f32 {
+        f32::from_bits(self.0 as u32)
+    }
+
+    fn first(self) -> u16 {
+        (self.0 >> 32) as u16
+    }
+
+    fn place(self) -> u8 {
+        (self.0 >> 48) as u8
+    }
+}
+
+/// A search's accumulators, kept by the thread between searches when they
+/// are no larger than [`KEPT_MOST`]: a fresh allocation a search is paid in
+/// page faults. What is kept is all zeroes.
+#[derive(Default)]
+struct Scratch {
+    cells: Vec<u64>,
+    touched: Vec<u32>,
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+}
+
+struct Held {
+    cells: Vec<u64>,
+    touched: Vec<u32>,
+    words: usize,
+    dense: bool,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if self.cells.capacity().saturating_mul(8) > KEPT_MOST || self.touched.capacity().saturating_mul(4) > KEPT_MOST {
+            return;
+        }
+        if self.dense {
+            for row in &self.touched {
+                if let Some(own) = self.cells.get_mut(*row as usize * self.words..(*row as usize + 1) * self.words) {
+                    own.fill(0);
+                }
+            }
+        } else {
+            self.cells.fill(0);
+        }
+        self.touched.clear();
+        let kept = Scratch { cells: std::mem::take(&mut self.cells), touched: std::mem::take(&mut self.touched) };
+        let _ = SCRATCH.try_with(|scratch| {
+            if let Ok(mut scratch) = scratch.try_borrow_mut() {
+                *scratch = kept;
+            }
+        });
+    }
 }
 
 /// The slots of the `cap` best rows of a search by words, and the rows
@@ -447,25 +516,138 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
         order.sort_by_key(|w| of_word[*w]);
     }
     let postings: usize = if all { of_word[order[0]] } else { of_word.iter().sum() };
+    // Rows with an excluded word are out.
+    let mut excluded: hashbrown::HashSet<u64, RandomState> = hashbrown::HashSet::with_hasher(RandomState::new());
+    for (plan, ranks) in compiled.columns.iter().zip(columns) {
+        for item in &plan.excluded {
+            if let Some(list) = ranks.shards[Ranks::shard(*item)].read().get(item) {
+                excluded.extend(list.as_slice().iter().map(|p| p >> SLOT_SHIFT));
+            }
+        }
+    }
+    // One word asked: a row's score is ordered as the best value any
+    // column gives the word, so nothing is kept per row. Each posting is
+    // weighed as it is read and dropped at once when it cannot reach the
+    // page; a row found in two columns is in the list twice until it is
+    // next put in order.
+    fn one_word(
+        compiled: &Compiled,
+        columns: &[&Ranks],
+        tasks: &[Task],
+        present: &[u64],
+        within: Option<&[u64]>,
+        excluded: &hashbrown::HashSet<u64, RandomState>,
+        cap: usize,
+        ties: bool,
+    ) -> (Vec<(f32, u64)>, bool) {
+        let ideal = compiled.ideal();
+        let most = |sum: f32| (sum / ideal * 1.55).min(1.0);
+        let by_score = |a: &(f32, u64), b: &(f32, u64)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+        let once = |found: &mut Vec<(f32, u64)>| {
+            found.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(b.0.total_cmp(&a.0)));
+            found.dedup_by_key(|f| f.1);
+        };
+        // A text's norm over the posting's count has to stay under this for
+        // its value to reach `bar`: `scale * tf / (tf + norm) >= bar`, a
+        // little wide so that the division decides the close ones.
+        let reach_of = |scale: f32, bar: f32| if bar > 0.0 { (scale / bar - 1.0) * 1.001 + 1e-6 } else { f32::INFINITY };
+        let norms: smallvec::SmallVec<[Vec<f32>; 4]> =
+            compiled.columns.iter().map(|plan| (0..NORMS as u32).map(|length| plan.norm(length)).collect()).collect();
+        let mut found: Vec<(f32, u64)> = Vec::new();
+        let mut cut = false;
+        let mut bar = f32::NEG_INFINITY;
+        let mut settle_at = cap.saturating_mul(4).max(1024);
+        for task in tasks {
+            let plan = &compiled.columns[task.place];
+            let norms = &norms[task.place];
+            let lens = columns[task.place].lens.read();
+            let shard = columns[task.place].shards[Ranks::shard(task.item)].read();
+            let Some(list) = shard.get(&task.item) else { continue };
+            let mut reach = reach_of(task.scale, bar);
+            for &posting in list.as_slice() {
+                let slot = posting >> SLOT_SHIFT;
+                let Some(&length) = lens.get(slot as usize) else { continue };
+                let norm = match norms.get(length as usize) {
+                    Some(norm) => *norm,
+                    None => plan.norm(length),
+                };
+                if norm > f32::from(posting as u8) * reach {
+                    cut = true;
+                    continue;
+                }
+                let value = plan.scaled(task.scale, posting as u8, norm);
+                if if ties { value < bar } else { value <= bar } {
+                    cut = true;
+                    continue;
+                }
+                if !present.get((slot / 64) as usize).is_some_and(|w| w & (1 << (slot % 64)) != 0)
+                    || (!excluded.is_empty() && excluded.contains(&slot))
+                    || within.is_some_and(|within| within.binary_search(&slot).is_err())
+                {
+                    continue;
+                }
+                found.push((value, slot));
+                if found.len() >= settle_at {
+                    once(&mut found);
+                    if found.len() > cap {
+                        let before = found.len();
+                        found.select_nth_unstable_by(cap - 1, by_score);
+                        let last = found[cap - 1].0;
+                        if ties {
+                            // Scores top out at 1: rows are compared with
+                            // the last by the score, not the value.
+                            let floor = most(last);
+                            found.retain(|(value, _)| most(*value) >= floor);
+                            bar = floor.min(1.0) * ideal / 1.55 * 0.9999;
+                        } else {
+                            bar = last;
+                            found.truncate(cap);
+                        }
+                        cut |= found.len() < before;
+                        reach = reach_of(task.scale, bar);
+                    }
+                    settle_at = found.len().saturating_mul(2).saturating_add(1024);
+                }
+            }
+        }
+        once(&mut found);
+        (found, cut)
+    }
+    let streamed = single.then(|| one_word(compiled, columns, &tasks, present, within, &excluded, cap, ties));
     let dense_bytes = slots.saturating_mul(words).saturating_mul(8);
-    let dense = dense_bytes <= CELLS_MOST && postings.saturating_mul(4) >= slots;
-    if !dense && of_word.iter().sum::<usize>().saturating_mul(words).saturating_mul(8) > CELLS_MOST {
+    let dense = !single && (dense_bytes <= KEPT_MOST || (dense_bytes <= CELLS_MOST && postings.saturating_mul(32) >= slots));
+    if !single && !dense && of_word.iter().sum::<usize>().saturating_mul(words).saturating_mul(8) > CELLS_MOST {
         return None;
     }
-    // A slot's cells are `words` in a row; sparse, a slot is given the next
-    // free row when it is first seen.
-    let mut cells: Vec<Cell> = if dense { vec![Cell::default(); slots * words] } else { Vec::with_capacity(postings * words) };
+    // A slot's cells are `words` in a row: dense, the row is the slot;
+    // sparse, a slot is given the next free row when it is first seen.
+    let kept = SCRATCH.try_with(|scratch| scratch.try_borrow_mut().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default()).unwrap_or_default();
+    let mut held = Held { cells: kept.cells, touched: kept.touched, words, dense };
+    if dense {
+        let need = slots * words;
+        if held.cells.len() < need {
+            if need.saturating_mul(8) > KEPT_MOST {
+                // Zeroed pages the system hands out as they are written.
+                held.cells = vec![0u64; need];
+            } else {
+                held.cells.resize(need, 0);
+            }
+        }
+    } else {
+        held.cells.clear();
+    }
+    let Held { cells, touched, .. } = &mut held;
     let mut rows: HashMap<u64, u32, RandomState> =
-        HashMap::with_capacity_and_hasher(if dense { 0 } else { postings }, RandomState::new());
-    // Each slot found, once, with its row of cells.
-    let mut touched: Vec<(u64, u32)> = Vec::with_capacity(postings.min(slots.max(1024)));
+        HashMap::with_capacity_and_hasher(if dense || single { 0 } else { postings }, RandomState::new());
+    // Sparse, the slot of each row.
+    let mut slot_of: Vec<u64> = Vec::new();
     let lens: smallvec::SmallVec<[_; 4]> = columns.iter().map(|ranks| ranks.lens.read()).collect();
     let norms: smallvec::SmallVec<[Vec<f32>; 4]> =
         compiled.columns.iter().map(|plan| (0..NORMS as u32).map(|length| plan.norm(length)).collect()).collect();
-    // The slots that have every word read so far, when every word is needed.
-    let mut left: Option<Vec<(u64, u32)>> = None;
+    // The rows that have every word read so far, when every word is needed.
+    let mut left: Option<Vec<u32>> = None;
     for (n, &w) in order.iter().enumerate() {
-        for task in tasks.iter().filter(|task| usize::from(task.word) == w) {
+        for task in tasks.iter().filter(|task| !single && usize::from(task.word) == w) {
             let plan = &compiled.columns[task.place];
             let (lens, norms) = (&lens[task.place], &norms[task.place]);
             let shard = columns[task.place].shards[Ranks::shard(task.item)].read();
@@ -481,15 +663,17 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
             };
             // An earlier column wins a tie, and in one column the lexeme
             // read first, as the rows are read.
-            let put = |cell: &mut Cell, value: f32, posting: u64| {
-                if !cell.set || value > cell.value {
-                    *cell = Cell { value, first: (posting >> 8) as u16, place: task.place as u8, set: true };
+            let put = |cell: &mut u64, value: f32, posting: u64| {
+                let now = Cell(*cell);
+                if !now.set() || value > now.value() {
+                    *cell = Cell::new(value, (posting >> 8) as u16, task.place as u8).0;
                 }
             };
             let later = left.is_some();
             match &left {
                 Some(left) if left.len().saturating_mul(8) < list.len() => {
-                    for &(slot, row) in left {
+                    for &row in left {
+                        let slot = if dense { u64::from(row) } else { slot_of[row as usize] };
                         if let Ok(at) = list.binary_search_by_key(&slot, |p| p >> SLOT_SHIFT)
                             && let Some(value) = value_of(list[at])
                         {
@@ -512,18 +696,23 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
                             let next = rows.len() as u32;
                             let row = *rows.entry(slot).or_insert(next) as usize;
                             if row == next as usize {
-                                cells.resize(cells.len() + words, Cell::default());
+                                cells.resize(cells.len() + words, 0);
+                                slot_of.push(slot);
                             }
                             row
                         };
-                        let own = &mut cells[row * words..][..words];
-                        if !own.iter().any(|c| c.set) {
+                        let Some(own) = cells.get_mut(row * words..(row + 1) * words) else { continue };
+                        if words == 1 {
+                            if own[0] == 0 {
+                                touched.push(row as u32);
+                            }
+                        } else if !own.iter().any(|c| *c != 0) {
                             // A row without the words read before this one
                             // is not one every word finds.
                             if later {
                                 continue;
                             }
-                            touched.push((slot, row as u32));
+                            touched.push(row as u32);
                         }
                         put(&mut own[w], value, posting);
                     }
@@ -532,21 +721,13 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
         }
         if all && n + 1 < order.len() {
             let have = &order[..=n];
-            let cells = &cells;
-            let from: &[(u64, u32)] = left.as_deref().unwrap_or(&touched);
-            left = Some(from.iter().filter(|(_, row)| have.iter().all(|w| cells[*row as usize * words + w].set)).copied().collect());
+            let cells = &*cells;
+            let from: &[u32] = left.as_deref().unwrap_or(&touched[..]);
+            left = Some(from.iter().filter(|row| have.iter().all(|w| Cell(cells[**row as usize * words + w]).set())).copied().collect());
         }
     }
     drop(lens);
-    // Rows with an excluded word are out.
-    let mut excluded: hashbrown::HashSet<u64, RandomState> = hashbrown::HashSet::with_hasher(RandomState::new());
-    for (plan, ranks) in compiled.columns.iter().zip(columns) {
-        for item in &plan.excluded {
-            if let Some(list) = ranks.shards[Ranks::shard(*item)].read().get(item) {
-                excluded.extend(list.as_slice().iter().map(|p| p >> SLOT_SHIFT));
-            }
-        }
-    }
+    let (cells, touched) = (&*cells, &*touched);
     let ideal = compiled.ideal();
     // A row's score before the closeness of its words, which takes up to
     // 15% off: the most it can score.
@@ -558,8 +739,11 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
     // whose most is under 85% of the `cap`-th most cannot be among the
     // `cap` best.
     let mut found: Vec<(f32, u64)> = Vec::new();
-    let mut matched = 0usize;
+    // Whether a row that matches was left out of `found`.
+    let mut cut = false;
+    // What a sum has to reach (`plain`: to pass) to be kept.
     let mut bar = f32::NEG_INFINITY;
+    let plain = single && !ties;
     let mut settle_at = cap.saturating_mul(4).max(1024);
     let mut offer = |slot: u64, sum: f32| {
         if !present.get((slot / 64) as usize).is_some_and(|w| w & (1 << (slot % 64)) != 0)
@@ -568,59 +752,58 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
         {
             return;
         }
-        matched += 1;
         // Scores top out at 1, so rows of different sums can be equal:
         // rows are compared with the last by the score, not the sum.
-        let out = if !single || ties { most(sum) < bar } else { sum <= bar };
-        if out {
+        if if plain { sum <= bar } else { sum < bar } {
+            cut = true;
             return;
         }
         found.push((sum, slot));
         if found.len() >= settle_at {
+            let before = found.len();
             found.select_nth_unstable_by(cap - 1, by_score);
             let last = found[cap - 1].0;
-            if !single {
-                bar = most(last) * 0.8499;
-                found.retain(|(sum, _)| most(*sum) >= bar);
-            } else if ties {
-                bar = most(last);
-                found.retain(|(sum, _)| most(*sum) >= bar);
-            } else {
+            if plain {
                 bar = last;
                 found.truncate(cap);
+            } else {
+                let floor = if single { most(last) } else { most(last) * 0.8499 };
+                found.retain(|(sum, _)| most(*sum) >= floor);
+                // A sum under this has a most under the floor: `most` grows
+                // with the sum until it tops out at 1.
+                bar = floor.min(1.0) * ideal / 1.55 * 0.9999;
             }
+            cut |= found.len() < before;
             settle_at = found.len().saturating_mul(2).saturating_add(1024);
         }
     };
-    if single {
-        let w = asked[0];
-        for &(slot, row) in &touched {
-            let cell = &cells[row as usize * words + w];
-            if cell.set {
-                offer(slot, cell.value);
-            }
-        }
-    } else {
-        for &(slot, row) in &touched {
-            let row = &cells[row as usize * words..][..words];
+    {
+        for &row in touched {
+            let own = &cells[row as usize * words..][..words];
             let mut sum = 0.0f32;
             let mut have = 0usize;
             for &w in &asked {
-                if row[w].set {
+                let cell = Cell(own[w]);
+                if cell.set() {
                     have += 1;
-                    sum += row[w].value;
+                    sum += cell.value();
                 }
             }
             if have != 0 && (!all || have == asked.len()) {
-                offer(slot, sum);
+                offer(if dense { u64::from(row) } else { slot_of[row as usize] }, sum);
             }
         }
     }
+    if let Some((one, one_cut)) = streamed {
+        found = one;
+        cut = one_cut;
+    }
     if found.len() > cap {
+        let before = found.len();
         found.select_nth_unstable_by(cap - 1, by_score);
         let last = found[cap - 1].0;
         found = if !single {
-            let row_of = |slot: u64| -> &[Cell] {
+            let row_of = |slot: u64| -> &[u64] {
                 let row = if dense { slot as usize } else { rows[&slot] as usize };
                 &cells[row * words..][..words]
             };
@@ -631,7 +814,7 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
                 .filter(|(sum, _)| most(*sum) >= floor)
                 .map(|&(_, slot)| {
                     let best: smallvec::SmallVec<[Option<(f32, usize, u16)>; 8]> =
-                        row_of(slot).iter().map(|c| c.set.then_some((c.value, usize::from(c.place), c.first))).collect();
+                        row_of(slot).iter().map(|c| Cell(*c)).map(|c| c.set().then_some((c.value(), usize::from(c.place()), c.first()))).collect();
                     (compiled.finish(&best).unwrap_or(0.0), slot)
                 })
                 .collect();
@@ -657,8 +840,8 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
         if found.len() > cap + TIES_MOST {
             return None;
         }
+        cut |= found.len() < before;
     }
-    let cut = found.len() < matched;
     let mut out: Vec<u64> = found.into_iter().map(|(_, slot)| slot).collect();
     // What the index holds and this has not seen.
     let mut unseen = 0usize;
