@@ -63,7 +63,7 @@ const COLUMNS: &[(&str, &str, &[&str])] = &[
     ("f", "DOUBLE PRECISION", &["0.1", "-0", "'-Infinity'", "1e-300", "NULL", "2.5"]),
     ("n", "NUMERIC(10,2)", &["1.5", "-99999999.99", "0", "NULL", "12.345"]),
     ("nu", "NUMERIC", &["1.50", "0.000001", "-123456789012345.678", "NULL", "10"]),
-    ("s", "TEXT", &["'plain'", "''", "'it''s'", "'a,b (c)'", "'-- not a comment'", "'back\\slash'", "'ünïcødé ✓'", "NULL", "'NULL'"]),
+    ("s", "TEXT", &["'plain'", "''", "'it''s'", "'a,b (c)'", "'-- not a comment'", "'back\\slash'", "'ünïcødé ✓'", "E'line\\nnext\\ttab'", "NULL", "'NULL'"]),
     ("v", "VARCHAR(5)", &["'abc'", "''", "NULL", "'xy'"]),
     ("ch", "CHAR(3)", &["'ab'", "'xyz'", "NULL"]),
     ("fl", "BOOLEAN", &["true", "false", "NULL"]),

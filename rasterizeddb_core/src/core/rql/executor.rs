@@ -24667,6 +24667,7 @@ pub(crate) async fn fill_row_directly(
             crate::core::rql::lexer_ir::insert_row_parts(
                 columns,
                 &values,
+                &[],
                 &schema.fields,
                 &schema.defaults,
                 &schema.type_modifiers,
@@ -24675,6 +24676,85 @@ pub(crate) async fn fill_row_directly(
         })
         .flatten();
     let Some(row) = row else {
+        return run_statement(&format!("{head}({})", parts.join(", ")), database, tx).await;
+    };
+    check_constraints_hold(&schema.name, schema, &row.columns_writing_data)?;
+    table.insert_row_in_txn(row, tx).await.map_err(|e| e.to_string())?;
+    DIRECT_FILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// Whether `cell` is stored exactly as `field` stores its value, so its
+/// bytes may be written as they are ([`fill_cells_directly`]): an integer
+/// of up to 64 bits or a double of the field's own type and width, or text
+/// (valid UTF-8) for a plain text field. Anything else (a NULL, a decimal and
+/// its scale, a timestamp and its zone, a key's bytes that are not text) is
+/// rendered and read back as the statement would.
+fn stored_as_is(cell: &crate::core::row::row::Column, field: &crate::core::row::schema::SchemaField) -> bool {
+    use crate::core::db_type::DbType;
+    if cell.column_type != field.db_type {
+        return false;
+    }
+    let bytes = cell.data.into_slice();
+    match field.db_type {
+        DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::F64 => bytes.len() == field.size as usize,
+        DbType::STRING => !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
+        _ => false,
+    }
+}
+
+/// [`fill_row_directly`] from a row's cells: each cell stored as the
+/// relation's field stores it ([`stored_as_is`]) is written as its bytes,
+/// the rest as the literal `literal` renders, which the row parser reads as
+/// before. Rendering an integer or a string to SQL and parsing it back was
+/// most of a fill's time (TPC-H Q21's keyed relations, 1.5 million rows).
+pub(crate) async fn fill_cells_directly(
+    target: &crate::core::database::Relation,
+    head: &str,
+    columns: &[&str],
+    cells: &[crate::core::row::row::Column],
+    literal: impl Fn(usize) -> Result<String, String>,
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Result<(), String> {
+    let all_parts = |literal: &dyn Fn(usize) -> Result<String, String>| -> Result<Vec<String>, String> {
+        (0..cells.len().min(columns.len())).map(literal).collect()
+    };
+    let crate::core::database::Relation::Plain(table) = target else {
+        let parts = all_parts(&literal)?;
+        return fill_row_directly(target, head, columns, &parts, database, tx).await;
+    };
+    let schema = &table.schema;
+    if cells.len() < columns.len() {
+        let parts = all_parts(&literal)?;
+        return fill_row_directly(target, head, columns, &parts, database, tx).await;
+    }
+    let mut raw: smallvec::SmallVec<[Option<&[u8]>; 16]> = smallvec::SmallVec::with_capacity(columns.len());
+    let mut rendered: smallvec::SmallVec<[String; 16]> = smallvec::SmallVec::with_capacity(columns.len());
+    for (index, name) in columns.iter().enumerate() {
+        let cell = &cells[index];
+        let field = schema.fields.iter().find(|f| f.name == *name && !f.is_deleted);
+        if field.is_some_and(|f| stored_as_is(cell, f)) {
+            raw.push(Some(cell.data.into_slice()));
+            // Read only for its NULL flag, which a value leaves clear.
+            rendered.push(String::from("0"));
+        } else {
+            raw.push(None);
+            rendered.push(literal(index)?);
+        }
+    }
+    let values: smallvec::SmallVec<[&str; 16]> = rendered.iter().map(|p| p.trim()).collect();
+    let row = crate::core::rql::lexer_ir::insert_row_parts(
+        columns,
+        &values,
+        &raw,
+        &schema.fields,
+        &schema.defaults,
+        &schema.type_modifiers,
+        database.id,
+    );
+    let Some(row) = row else {
+        let parts = all_parts(&literal)?;
         return run_statement(&format!("{head}({})", parts.join(", ")), database, tx).await;
     };
     check_constraints_hold(&schema.name, schema, &row.columns_writing_data)?;

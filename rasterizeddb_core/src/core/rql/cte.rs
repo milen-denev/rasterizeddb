@@ -1075,25 +1075,36 @@ async fn build_relation(
                 return Err(reason.eval_error().as_str().to_string());
             }
         }
-        let mut parts: Vec<String> = Vec::with_capacity(labels.len());
-        for (index, (cell, column)) in row.columns.iter().zip(columns.iter()).enumerate() {
-            parts.push(cell_literal(column, cell).ok_or_else(|| {
-                // Naming the type and the column is the difference between a
-                // five-minute fix and a hunt.
+        // Naming the type and the column is the difference between a
+        // five-minute fix and a hunt.
+        let literal = |index: usize| -> Result<String, String> {
+            let (cell, column) = (&row.columns[index], &columns[index]);
+            cell_literal(column, cell).ok_or_else(|| {
                 format!(
                     "{} returned a {:?} value in column '{}' that cannot be stored",
                     subject,
                     column.declared.as_ref().unwrap_or(&cell.column_type),
                     labels.get(index).map(String::as_str).unwrap_or("?"),
                 )
-            })?);
-        }
-        if let Some(target) = &direct {
-            crate::core::rql::executor::fill_row_directly(target, &head, &fill_names, &parts, database, tx)
-                .await
-                .map_err(|e| format!("could not fill {}: {}", subject, e))?;
+            })
+        };
+        if let Some(target) = &direct
+            && row.columns.len() >= columns.len()
+        {
+            crate::core::rql::executor::fill_cells_directly(
+                target,
+                &head,
+                &fill_names,
+                &row.columns[..columns.len()],
+                literal,
+                database,
+                tx,
+            )
+            .await
+            .map_err(|e| format!("could not fill {}: {}", subject, e))?;
             continue;
         }
+        let parts = (0..row.columns.len().min(columns.len())).map(literal).collect::<Result<Vec<String>, String>>()?;
         if text.is_empty() {
             text.push_str(&head);
         } else {
@@ -1603,23 +1614,34 @@ async fn fill_keyed_relation(
             None => Vec::new(),
         };
         for row in chunk {
-            let mut parts: Vec<String> = Vec::with_capacity(names.len());
-            for (index, (cell, column)) in row.columns.iter().zip(columns.iter()).enumerate() {
-                parts.push(cell_literal(column, cell).ok_or_else(|| {
+            let literal = |index: usize| -> Result<String, String> {
+                let (cell, column) = (&row.columns[index], &columns[index]);
+                cell_literal(column, cell).ok_or_else(|| {
                     format!(
                         "{} returned a {:?} value in column '{}' that cannot be stored",
                         subject,
                         column.declared.as_ref().unwrap_or(&cell.column_type),
                         names.get(index).map(String::as_str).unwrap_or("?"),
                     )
-                })?);
-            }
-            if let Some(target) = &direct {
-                crate::core::rql::executor::fill_row_directly(target, &head, &fill_names, &parts, database, tx)
-                    .await
-                    .map_err(|e| format!("could not fill {subject}: {e}"))?;
+                })
+            };
+            if let Some(target) = &direct
+                && row.columns.len() >= columns.len()
+            {
+                crate::core::rql::executor::fill_cells_directly(
+                    target,
+                    &head,
+                    &fill_names,
+                    &row.columns[..columns.len()],
+                    literal,
+                    database,
+                    tx,
+                )
+                .await
+                .map_err(|e| format!("could not fill {subject}: {e}"))?;
                 continue;
             }
+            let parts = (0..row.columns.len().min(columns.len())).map(literal).collect::<Result<Vec<String>, String>>()?;
             tuples.push(format!("({})", parts.join(", ")));
         }
         if direct.is_some() {
