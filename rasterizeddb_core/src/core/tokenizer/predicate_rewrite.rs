@@ -9246,7 +9246,9 @@ mod tests {
         assert_eq!(rd("doc #>> '{b,c}' NOTNULL"), format!("({flag} = 0 AND doc #>> '{{b,c}}' NOTNULL)"));
         assert_eq!(
             rd("doc->>'a' BETWEEN 'a' AND 'x'"),
-            format!("({flag} = 0 AND (doc ->> 'a' >= 'a' AND doc ->> 'a' <= 'x'))")
+            // Each bound guarded on its own since BETWEEN reads any left
+            // side (`expand_null_between`): the same condition.
+            format!("( ({flag} = 0 AND doc ->> 'a' >= 'a') AND ({flag} = 0 AND doc ->> 'a' <= 'x') )")
         );
         assert_eq!(rd("doc->>'a' NOT LIKE 'x%'"), format!("({flag} = 0 AND NOT doc ->> 'a' LIKE 'x%')"));
         assert_eq!(rd("NOT (doc ? 'k')"), format!("( {flag} = 0 AND NOT doc ? 'k' )"));

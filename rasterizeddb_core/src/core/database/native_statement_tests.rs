@@ -142,9 +142,14 @@ async fn what_needs_a_session_is_refused_by_name_over_native() {
         let m = refused(&c, sql).await;
         assert!(m.contains("transaction control"), "{sql}: {m}");
     }
-    let m = refused(&c, "WITH x AS (SELECT id FROM t) SELECT id FROM x").await;
+    // A read with a CTE or a derived table runs since 1.2.3, as over pgwire;
+    // a write with one still needs a session.
+    assert_eq!(affected(&c, "INSERT INTO t (id) VALUES (1)").await, 1);
+    assert_eq!(rows(&c, "WITH x AS (SELECT id FROM t) SELECT id FROM x").await.len(), 1);
+    assert_eq!(rows(&c, "SELECT id FROM (SELECT id FROM t) d").await.len(), 1);
+    let m = refused(&c, "WITH x AS (SELECT id FROM t) DELETE FROM t WHERE id IN (SELECT id FROM x)").await;
     assert!(m.contains("native protocol"), "{m}");
-    let m = refused(&c, "SELECT id FROM (SELECT id FROM t) d").await;
+    let m = refused(&c, "INSERT INTO t (id) SELECT id + 1 FROM (SELECT id FROM t) d").await;
     assert!(m.contains("native protocol"), "{m}");
     let m = refused(&c, "LOCK TABLE t IN ACCESS EXCLUSIVE MODE").await;
     assert!(m.contains("transaction blocks"), "{m}");
