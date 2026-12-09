@@ -305,7 +305,7 @@ impl GinIndex {
             // What an earlier run saved of this graph: its nodes wait for
             // the build that reads every row to confirm them.
             match std::fs::read(&path) {
-                Ok(bytes) => match crate::core::vector_graph::Graph::restore(graph.metric(), &bytes) {
+                Ok(bytes) => match crate::core::vector_graph::Graph::restore_quantized(graph.metric(), &bytes, graph.quantized()) {
                     Some(restored) => *graph = restored,
                     None => log::warn!("index {}: {} is not a saved graph of it; building it", index.decl.name, path.display()),
                 },
@@ -1562,7 +1562,8 @@ pub fn search_top<'a>(
     // Every index of a table holds the same slots.
     let present = held.first()?.present.read();
     let wanted = cap.saturating_mul(factor.max(1)).max(64);
-    let Some(vector) = compiled.vector.as_ref().filter(|_| compiled.mode == crate::core::search::query::Mode::Hybrid) else {
+    use crate::core::search::query::Mode;
+    let Some(vector) = compiled.vector.as_ref().filter(|_| compiled.mode != Mode::Keyword) else {
         return crate::core::search::ranks::top(&compiled, &ranks, &present, within, wanted, ties);
     };
     // Words and meaning together: a row's score is a share of each, so the
@@ -1570,12 +1571,23 @@ pub fn search_top<'a>(
     // Each side proposes its own, several pages deep, and the rows are then
     // read and scored by both; reading every row the words find, to learn
     // which few score best, was most of such a search's time.
-    let mut by_words = decoded.clone();
-    by_words.mode = crate::core::search::query::Mode::Keyword;
-    // A row with some of the words has their share of the score.
-    by_words.all = false;
-    let by_words = crate::core::search::eval::compiled_for(&by_words.encode(), &text).ok()?;
-    let mut top = crate::core::search::ranks::top(&by_words, &ranks, &present, within, wanted.saturating_mul(4).max(256), ties)?;
+    //
+    // By meaning alone, the nearest are the best: a graph's distances are
+    // the score's own, so only the page, with its margin, is read.
+    let (mut top, near) = if compiled.mode == Mode::Hybrid {
+        let mut by_words = decoded.clone();
+        by_words.mode = Mode::Keyword;
+        // A row with some of the words has their share of the score.
+        by_words.all = false;
+        let by_words = crate::core::search::eval::compiled_for(&by_words.encode(), &text).ok()?;
+        let top = crate::core::search::ranks::top(&by_words, &ranks, &present, within, wanted.saturating_mul(4).max(256), ties)?;
+        (top, wanted)
+    } else {
+        (crate::core::search::ranks::Top { slots: Vec::new(), cut: true }, cap.saturating_mul(factor.max(1)).max(16))
+    };
+    // The graph is walked four times as wide as what is read from it, and
+    // no narrower than 160: most of a search by meaning is that walk, and a
+    // page of ten was walked as wide as a page of a hundred.
     let bits: Vec<u32> = vector.iter().map(|x| x.to_bits()).collect();
     let mut at = 2;
     for column in &decoded.columns {
@@ -1583,7 +1595,7 @@ pub fn search_top<'a>(
             let Expr::Column(field) = args.get(at + 2)? else { return None };
             let own = [field.write_order as u32];
             let graph = indexes.clone().find(|g| g.text.as_ref().is_some_and(|t| t.ann && t.columns.as_slice() == own.as_slice()))?;
-            let near = graph.lookup(&GinQuery::Nearest { query: bits.clone(), ef: compiled.neighbours.max(wanted), width: 0 }, usize::MAX)?;
+            let near = graph.lookup(&GinQuery::Nearest { query: bits.clone(), ef: near, width: near.saturating_mul(4).max(160) }, usize::MAX)?;
             match within {
                 Some(within) => top.slots.extend(near.into_iter().filter(|s| within.binary_search(s).is_ok())),
                 None => top.slots.extend(near),
