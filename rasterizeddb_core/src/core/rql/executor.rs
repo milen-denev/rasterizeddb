@@ -14201,12 +14201,6 @@ fn supply_generated_values(
         // its text, and its vector (now, or NULL for the embedding task).
         match crate::core::search::eval::companion_literal(&g.column, &g.expression, &values) {
             Some(Ok(literal)) => {
-                if literal == "NULL"
-                    && let Some((text, crate::core::search::Kind::Vector(_))) = crate::core::search::companion_of(&g.column)
-                    && let Some(schema) = schema
-                {
-                    crate::core::semantic::pending::mark_text(database.id, &schema.name, text);
-                }
                 computed.push((g.column.clone(), literal));
                 continue;
             }
@@ -14265,6 +14259,19 @@ fn supply_generated_values(
             }
         };
         computed.push((g.column.clone(), literal));
+    }
+    // A text stored without its vector is the embedding task's, however the
+    // vector's NULL was reached: the text as one plain literal, or one the
+    // expression had to be evaluated for.
+    if let Some(schema) = schema {
+        for (column, literal) in &computed {
+            if literal == "NULL"
+                && let Some((text, crate::core::search::Kind::Vector(_))) = crate::core::search::companion_of(column)
+                && values.iter().any(|(name, value)| name.eq_ignore_ascii_case(text) && !value.trim().eq_ignore_ascii_case("NULL"))
+            {
+                crate::core::semantic::pending::mark_text(database.id, &schema.name, text);
+            }
+        }
     }
 
     supplied_defaults.extend(computed);
