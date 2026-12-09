@@ -1433,48 +1433,83 @@ fn execution_order(plan: &JoinPlan) -> Vec<usize> {
     if n < 3 {
         return natural();
     }
-    let reorderable = plan.relations.iter().enumerate().all(|(i, r)| {
+    // The leading run of plain inner and cross joins is what may be
+    // reordered; a relation after it (an outer join, a `LATERAL` item, an
+    // `ON` reading the tuples so far) joins after the whole run, in its own
+    // place. `FROM a, b, c LEFT JOIN LATERAL (…) x ON true` (a correlated
+    // scalar subquery in the WHERE, `correlated`) reorders `a, b, c`.
+    let reorderable_at = |i: usize| {
+        let r = &plan.relations[i];
         let plain = r.left_condition.is_none()
             && r.pair_condition.is_none()
             && r.match_condition.is_none()
             && !r.require_unmatched;
         let kind_ok = match &r.join {
             None => i == 0,
-            Some(j) => matches!(j.kind, JoinKind::Inner | JoinKind::Cross) && (j.kind == JoinKind::Cross || j.left_rel < i),
+            Some(j) => matches!(j.kind, JoinKind::Inner | JoinKind::Cross) && (j.kind == JoinKind::Cross || j.left_rel != i),
         };
         plain && kind_ok
+    };
+    let m = (0..n).find(|i| !reorderable_at(*i)).unwrap_or(n);
+    // Every keyed join inside the run must stay inside it.
+    let closed = (0..m).all(|i| match &plan.relations[i].join {
+        Some(j) if j.kind == JoinKind::Inner => j.left_rel < m,
+        _ => true,
     });
-    if !reorderable {
+    if m < 3 || !closed {
         return natural();
     }
     let is_cross = |i: usize| plan.relations[i].join.as_ref().is_some_and(|j| j.kind == JoinKind::Cross);
     let needed_by_later = |i: usize| {
-        plan.relations[i + 1..]
+        plan.relations[i + 1..m]
             .iter()
             .any(|r| r.join.as_ref().is_some_and(|j| j.kind == JoinKind::Inner && j.left_rel == i))
     };
     // Start from the second relation when the first is only cross-joined to
     // it and the joins after are keyed on the second.
-    let seed = if is_cross(1) && needed_by_later(1) && !needed_by_later(0) { 1 } else { 0 };
+    // The first relation keyed to a later one starts nothing: the plan
+    // starts from the relation its keys lead back to.
+    let root = |mut i: usize| {
+        for _ in 0..n {
+            match &plan.relations[i].join {
+                Some(j) if j.kind == JoinKind::Inner => i = j.left_rel,
+                _ => break,
+            }
+        }
+        i
+    };
+    let seed = if plan.relations[0].join.as_ref().is_some_and(|j| j.kind == JoinKind::Inner) {
+        root(0)
+    } else if is_cross(1) && needed_by_later(1) && !needed_by_later(0) {
+        1
+    } else {
+        0
+    };
     let deferred = |i: usize| i != seed && (is_cross(i) || i == 0);
     let mut order = Vec::with_capacity(n);
     let mut done = vec![false; n];
     order.push(seed);
     done[seed] = true;
-    for i in 0..n {
+    // A relation joins after the one it is keyed on: a deferred one joins
+    // just before it, and one keyed on a later relation
+    // (`lift_where_equalities`) after that relation and what it is keyed on.
+    fn place(plan: &JoinPlan, i: usize, done: &mut [bool], order: &mut Vec<usize>, depth: usize) {
+        if done[i] || depth > plan.relations.len() {
+            return;
+        }
+        done[i] = true;
+        if let Some(j) = &plan.relations[i].join
+            && j.kind == JoinKind::Inner
+        {
+            place(plan, j.left_rel, done, order, depth + 1);
+        }
+        order.push(i);
+    }
+    for i in 0..m {
         if done[i] || deferred(i) {
             continue;
         }
-        if let Some(j) = &plan.relations[i].join
-            && j.kind == JoinKind::Inner
-            && !done[j.left_rel]
-        {
-            // Keyed on a deferred relation: it joins now, just before.
-            order.push(j.left_rel);
-            done[j.left_rel] = true;
-        }
-        order.push(i);
-        done[i] = true;
+        place(plan, i, &mut done, &mut order, 0);
     }
     for (i, d) in done.iter_mut().enumerate() {
         if !*d {
@@ -1534,7 +1569,9 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
     for &idx in &order[1..] {
         let relation = &plan.relations[idx];
         let join = match relation.join.as_ref() {
-            Some(join) if idx != 0 => join,
+            // The first relation keyed to a later one
+            // (`lift_where_equalities`) joins on its key like any other.
+            Some(join) if idx != 0 || join.kind == JoinKind::Inner => join,
             _ if idx == 0 => &crossed,
             _ => continue,
         };
@@ -3459,6 +3496,7 @@ fn lift_where_equalities(
     relations: &[RelationRef],
     schemas: &[SmallVec<[SchemaField; 20]>],
     cross_relation: &mut Vec<String>,
+    plain: &dyn Fn(usize) -> bool,
 ) {
     for i in 1..joins.len() {
         if !joins[i].as_ref().is_some_and(|j| j.kind == JoinKind::Cross) {
@@ -3485,6 +3523,80 @@ fn lift_where_equalities(
                 return true;
             };
             if *left_rel.get_or_insert(other) != other {
+                return true;
+            }
+            keys.push((other_column, this_column));
+            false
+        });
+        if let Some(left_rel) = left_rel {
+            joins[i] = Some(JoinedRelation { kind: JoinKind::Inner, left_rel, keys });
+        }
+    }
+    // A relation still crossed that an equality ties only to a relation
+    // after it: keyed to that one, which then joins first
+    // (`execution_order`). `FROM part, supplier, partsupp WHERE p_partkey =
+    // ps_partkey AND s_suppkey = ps_suppkey` crossed every supplier with
+    // every part's suppliers (TPC-H Q2, Q8, Q9 stopped at the join's memory
+    // budget). Only where every join is inner or cross and no `ON` term
+    // reads the tuples built so far, the joins `execution_order` may
+    // reorder; and never into a cycle, which no order could satisfy.
+    // Within the leading run of inner and cross joins whose `ON` terms read
+    // only their own relation (`plain`), the run `execution_order` reorders;
+    // nothing after it may pad tuples the WHERE equality must still see.
+    let m = (0..joins.len())
+        .find(|i| {
+            !plain(*i)
+                || match &joins[*i] {
+                    None => *i != 0,
+                    Some(j) => !matches!(j.kind, JoinKind::Inner | JoinKind::Cross),
+                }
+        })
+        .unwrap_or(joins.len());
+    let padded_after = joins[m.min(joins.len())..]
+        .iter()
+        .flatten()
+        .any(|j| matches!(j.kind, JoinKind::Right | JoinKind::Full));
+    if padded_after || m < 3 {
+        return;
+    }
+    for i in 0..m {
+        let unkeyed = match &joins[i] {
+            None => i == 0,
+            Some(j) => j.kind == JoinKind::Cross,
+        };
+        if !unkeyed {
+            continue;
+        }
+        let mut left_rel: Option<usize> = None;
+        let mut keys: Vec<(String, String)> = Vec::new();
+        let leads_back = |from: usize, joins: &[Option<JoinedRelation>]| {
+            // Whether following `from`'s keyed joins reaches `i`.
+            let mut at = from;
+            for _ in 0..joins.len() {
+                match &joins[at] {
+                    Some(j) if j.kind == JoinKind::Inner => {
+                        if j.left_rel == i {
+                            return true;
+                        }
+                        at = j.left_rel;
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        };
+        cross_relation.retain(|term| {
+            let Some(((ra, ca), (rb, cb))) = column_equality(term, relations, schemas) else {
+                return true;
+            };
+            let (other, other_column, this_column) = if ra == i && rb > i && rb < m {
+                (rb, cb, ca)
+            } else if rb == i && ra > i && ra < m {
+                (ra, ca, cb)
+            } else {
+                return true;
+            };
+            if leads_back(other, joins) || *left_rel.get_or_insert(other) != other {
                 return true;
             }
             keys.push((other_column, this_column));
@@ -3793,6 +3905,123 @@ fn is_plain_literal(text: &str) -> bool {
     }
     let digits = t.strip_prefix('-').map(str::trim_start).unwrap_or(t);
     !digits.is_empty() && digits.len() <= 39 && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Splits `text` on its top-level `OR`s, respecting quotes and parentheses.
+fn split_top_level_or(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let (mut start, mut depth, mut i) = (0usize, 0usize, 0usize);
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\'' | b'"' => quote = Some(c),
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if depth == 0
+                && c.is_ascii_whitespace()
+                && bytes.get(i + 1..i + 3).is_some_and(|w| w.eq_ignore_ascii_case(b"OR"))
+                && bytes.get(i + 3).is_some_and(|b| b.is_ascii_whitespace()) =>
+            {
+                out.push(text[start..i].trim().to_string());
+                i += 4;
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(text[start..].trim().to_string());
+    out
+}
+
+/// `text` without the parentheses around the whole of it, if they are.
+fn strip_enclosing_parens(text: &str) -> &str {
+    let mut t = text.trim();
+    while t.starts_with('(') && t.ends_with(')') {
+        let bytes = t.as_bytes();
+        let (mut depth, mut quote, mut closes_at_end) = (0usize, None::<u8>, true);
+        for (i, &c) in bytes.iter().enumerate() {
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match c {
+                b'\'' | b'"' => quote = Some(c),
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i + 1 < bytes.len() {
+                        closes_at_end = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !closes_at_end {
+            break;
+        }
+        t = t[1..t.len() - 1].trim();
+    }
+    t
+}
+
+/// A `WHERE` conjunct that is an `OR` of `AND`s sharing terms, as those
+/// terms and the `OR` of what is left: `(a = b AND x) OR (a = b AND y)` is
+/// `a = b AND (x OR y)`, as it is in SQL's three-valued logic too. TPC-H
+/// Q19 repeats its join key in each of three branches; read as one term over
+/// two relations it was a cross join filtered after (past the join's
+/// memory budget at SF1). A branch with nothing left makes the `OR` true
+/// once the shared terms hold, so only those remain. Terms are compared as
+/// written, whitespace aside.
+fn factor_common_disjunct_terms(conjunct: &str) -> Vec<String> {
+    let whole = vec![conjunct.to_string()];
+    let disjuncts = split_top_level_or(strip_enclosing_parens(conjunct));
+    if disjuncts.len() < 2 {
+        return whole;
+    }
+    let squash = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let branches: Vec<Vec<String>> = disjuncts
+        .iter()
+        .map(|d| split_conjuncts(strip_enclosing_parens(d)).iter().map(|t| squash(t)).collect())
+        .collect();
+    let common: Vec<String> = branches[0]
+        .iter()
+        .filter(|t| branches[1..].iter().all(|b| b.contains(t)))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut common_unique: Vec<String> = Vec::new();
+    for t in common {
+        if !common_unique.contains(&t) {
+            common_unique.push(t);
+        }
+    }
+    if common_unique.is_empty() {
+        return whole;
+    }
+    let rests: Vec<Vec<&String>> =
+        branches.iter().map(|b| b.iter().filter(|t| !common_unique.contains(t)).collect()).collect();
+    let mut out = common_unique;
+    if rests.iter().all(|r| !r.is_empty()) {
+        let ors: Vec<String> = rests
+            .iter()
+            .map(|r| format!("({})", r.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(" AND ")))
+            .collect();
+        out.push(format!("({})", ors.join(" OR ")));
+    }
+    out
 }
 
 /// Splits a `WHERE` clause into top-level `AND` conjuncts, respecting quotes and
@@ -4524,7 +4753,7 @@ pub fn plan(
     let mut predicates: Vec<Vec<String>> = on_extra;
     let mut anti_join: Vec<bool> = vec![false; relations.len()];
     let mut cross_relation: Vec<String> = expression_joins;
-    for conjunct in split_conjuncts(where_clause) {
+    for conjunct in split_conjuncts(where_clause).into_iter().flat_map(|c| factor_common_disjunct_terms(&c)) {
         if conjunct.trim().is_empty() {
             continue;
         }
@@ -4609,7 +4838,10 @@ pub fn plan(
     //
     // `FROM a, b WHERE a.x = b.y` is `a JOIN b ON a.x = b.y`: the join
     // hashes on the key instead of testing every pair (`lift_where_equalities`).
-    lift_where_equalities(&mut joins, &relations, &schemas, &mut cross_relation);
+    let plain = |i: usize| {
+        left_terms[i].is_empty() && pair_terms[i].is_empty() && match_terms[i].is_empty() && !anti_join[i]
+    };
+    lift_where_equalities(&mut joins, &relations, &schemas, &mut cross_relation, &plain);
 
     // --- NULL join keys, dropped at the scan ----------------------------
     //
@@ -5302,6 +5534,44 @@ fn project_computed_argument(
     });
     expr_arguments.push(arg_text.to_string());
     SchemaField::new(arg_text.to_string(), DbType::F64, DbType::F64.get_size(), 0, position as u64, false)
+}
+
+/// The type of an expression over a join's columns, as the placeholder
+/// [`project_computed_argument`] makes for it is typed once the fetch lists
+/// are settled: parsed against the columns it names, a qualified name under
+/// a name of its own, as the aggregate `FILTER` reads them.
+fn computed_argument_type(
+    text: &str,
+    resolve: &dyn Fn(&str) -> Result<(usize, SchemaField), String>,
+) -> Result<DbType, String> {
+    let mut schema: Vec<SchemaField> = Vec::new();
+    let mut renames: Vec<(String, String)> = Vec::new();
+    for name in column_references(text) {
+        let Ok((_, field)) = resolve(&name) else {
+            continue;
+        };
+        let unique = match name.split_once('.') {
+            Some((qualifier, column)) => {
+                let unique = format!("{}__{}", qualifier, column);
+                renames.push((name.clone(), unique.clone()));
+                unique
+            }
+            None => field.name.clone(),
+        };
+        let mut synthetic = field.clone();
+        synthetic.name = unique;
+        if !schema.iter().any(|f| f.name == synthetic.name) {
+            schema.push(synthetic);
+        }
+    }
+    renames.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+    let mut rewritten = text.to_string();
+    for (from, to) in &renames {
+        rewritten = replace_qualified(&rewritten, from, to);
+    }
+    let parsed = crate::core::rql::expr::parse(&rewritten, &schema)
+        .map_err(|e| format!("the HAVING aggregate argument '{}' could not be read over this join: {}", text.trim(), e))?;
+    Ok(crate::core::rql::expr::static_type(&parsed))
 }
 
 /// The synthetic `__agg_N` columns a computed item's expression reads, typed
@@ -6416,18 +6686,22 @@ fn build_aggregate_stage(
                         return Err(format!("{}(*) is not valid", name.to_uppercase()));
                     }
                     None
-                } else {
-                    // A computed argument is projected as a pending expression
-                    // whose type is filled in later from the select list only,
-                    // so one that appears only in HAVING cannot be carried yet.
-                    let (rel, field) = resolve(arg_text).map_err(|_| {
-                        format!(
-                            "HAVING over a join supports an aggregate of a column, not of \
-                             '{}', yet",
-                            arg_text
-                        )
-                    })?;
+                } else if let Ok((rel, field)) = resolve(arg_text) {
+                    func.check_argument(Some(&field))?;
                     Some(positional(rel, field, items))
+                } else {
+                    // Computed (`sum(ps_supplycost * ps_availqty) > …`, TPC-H
+                    // Q11): projected as a select-list aggregate's argument
+                    // is. Its placeholder is typed only once the fetch lists
+                    // are settled, after this tree's literals are coerced
+                    // against it, so it is typed here, from the columns it
+                    // reads (`computed_argument_type`).
+                    let ty = computed_argument_type(arg_text, resolve)?;
+                    let mut field = project_computed_argument(arg_text, items, expr_arguments);
+                    field.size = ty.get_size();
+                    field.db_type = ty;
+                    func.check_argument(Some(&field))?;
+                    Some(field)
                 };
                 let filter = match &filter_text {
                     Some(text) => Some(filter_over_join(text, items)?),
@@ -8807,6 +9081,35 @@ mod outer_join_reference {
         assert!(!pins(&p, 1, "s", "5"), "carried an integer onto text");
     }
 
+    /// TPC-H Q19: an `OR` of branches sharing terms keeps them as
+    /// conjuncts, so its join key is a key.
+    #[test]
+    fn shared_terms_of_an_or_are_conjuncts() {
+        assert_eq!(
+            factor_common_disjunct_terms("(a.k = b.k AND b.s = 'x' AND a.id > 1) OR (a.k = b.k AND b.s = 'y')"),
+            vec!["a.k = b.k".to_string(), "((b.s = 'x' AND a.id > 1) OR (b.s = 'y'))".to_string()]
+        );
+        // A branch of nothing else: the shared terms alone.
+        assert_eq!(factor_common_disjunct_terms("(a.k = b.k) OR (a.k = b.k AND b.s = 'y')"), vec!["a.k = b.k".to_string()]);
+        // Nothing shared, an `OR` inside a string or parentheses: as written.
+        for text in ["a.k = 1 OR b.k = 2", "a.s = 'x OR y'", "(a.k = 1 OR a.k = 2) AND b.k = 3", "a.k = b.k"] {
+            assert_eq!(factor_common_disjunct_terms(text), vec![text.to_string()], "{text}");
+        }
+        let planned = plan(
+            parse_from_clause("ta a, tb b").unwrap(),
+            "a.id",
+            "(a.k = b.k AND b.s = 'x') OR (a.k = b.k AND b.s = 'y')",
+            None,
+            None,
+            Vec::new(),
+            None,
+            None,
+            &schema_of,
+        )
+        .expect("planned");
+        assert_eq!(planned.relations[1].join.as_ref().map(|j| j.kind), Some(JoinKind::Inner));
+    }
+
     /// `lift_where_equalities`: a comma join's `WHERE` equalities become
     /// its keys, as `JOIN … ON` would have them.
     #[test]
@@ -8837,6 +9140,30 @@ mod outer_join_reference {
         assert_eq!(j.keys, vec![("k".to_string(), "k".to_string()), ("id".to_string(), "id".to_string())]);
         let j = join(&p, 2);
         assert_eq!((j.kind, j.left_rel, j.keys.clone()), (JoinKind::Inner, 0, vec![("k".to_string(), "bk".to_string())]));
+        // A relation tied only to a later one is keyed to it, and joins
+        // after it, never crossed with everything before (TPC-H Q2's
+        // `part, supplier, partsupp`).
+        let p = planned("ta a, tb b, tc c", "c.bk = a.k AND b.k = c.bk");
+        let j = join(&p, 1);
+        assert_eq!((j.kind, j.left_rel, j.keys.clone()), (JoinKind::Inner, 2, vec![("bk".to_string(), "k".to_string())]));
+        assert!(p.post_join.is_none());
+        assert_eq!(execution_order(&p), vec![0, 2, 1]);
+        // The leading inner run is reordered before an outer join after it
+        // (a correlated scalar subquery's `LEFT JOIN LATERAL`, TPC-H Q2).
+        // The first relation too, tied only to a relation keyed elsewhere
+        // (TPC-H Q9's `part, supplier, lineitem`): the plan starts from
+        // what its keys lead back to.
+        let p = planned("ta a, tb b, tc c", "c.bk = b.k AND a.k = c.bk");
+        assert_eq!(join(&p, 0).left_rel, 2);
+        assert_eq!(execution_order(&p), vec![1, 2, 0]);
+        let p = planned("ta a, tb b, tc c LEFT JOIN ta d ON d.k = a.k", "c.bk = a.k AND b.k = c.bk");
+        assert_eq!(join(&p, 1).left_rel, 2);
+        assert_eq!(execution_order(&p), vec![0, 2, 1, 3]);
+        // Never into a cycle: c is keyed to b, so b stays crossed rather
+        // than keyed back to c.
+        let p = planned("ta a, tb b, tc c", "c.bk = b.k");
+        assert_eq!(join(&p, 2).left_rel, 1);
+        assert_eq!(join(&p, 1).kind, JoinKind::Cross);
         // A CROSS JOIN is a comma join.
         assert_eq!(join(&planned("ta a CROSS JOIN tb b", "a.k = b.k"), 1).kind, JoinKind::Inner);
         // Not before a RIGHT or FULL join, whose padded tuples the WHERE
