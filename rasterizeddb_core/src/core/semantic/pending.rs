@@ -36,6 +36,10 @@ const RECHECK: Duration = Duration::from_secs(600);
 /// table is read whole to find its texts without a vector, so a steady
 /// trickle of writes costs one read a second, not one a write.
 const GATHER: Duration = Duration::from_secs(1);
+/// When a table that was marked is looked at again after its sweep: a row
+/// written in a transaction still open then was not there to read, and
+/// nothing marks the table when it commits.
+const REVISIT: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(60)];
 /// How long the task waits before trying again what failed.
 const RETRY: Duration = Duration::from_secs(30);
 
@@ -53,15 +57,19 @@ static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 /// Texts without a vector yet, per (database, table, column): counted when
 /// the task takes the table up and taken down as it stores each vector.
 /// `pg_rdb_search_columns` shows it as `pending`.
-fn pending() -> &'static Mutex<std::collections::HashMap<(u64, String, String), u64>> {
-    static PENDING: std::sync::OnceLock<Mutex<std::collections::HashMap<(u64, String, String), u64>>> = std::sync::OnceLock::new();
+///
+/// Beside each count, how many rows were ever marked: a count is made by a
+/// statement that takes time, and the rows written while it ran are added
+/// to what it found instead of being lost under it.
+fn pending() -> &'static Mutex<std::collections::HashMap<(u64, String, String), (u64, u64)>> {
+    static PENDING: std::sync::OnceLock<Mutex<std::collections::HashMap<(u64, String, String), (u64, u64)>>> = std::sync::OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
 /// How many texts of `column` wait for their vector, when the task has
 /// counted them.
 pub fn pending_of(database: u64, table: &str, column: &str) -> Option<u64> {
-    pending().lock().iter().find(|((d, t, c), _)| *d == database && t == table && c.eq_ignore_ascii_case(column)).map(|(_, n)| *n)
+    pending().lock().iter().find(|((d, t, c), _)| *d == database && t == table && c.eq_ignore_ascii_case(column)).map(|(_, n)| n.0)
 }
 
 /// One more text of `column` waits: a row was written without its vector.
@@ -71,17 +79,31 @@ pub fn mark_text(database: u64, table: &str, column: &str) {
     {
         let mut all = pending().lock();
         match all.iter_mut().find(|((d, t, c), _)| *d == database && t == table && c.eq_ignore_ascii_case(column)) {
-            Some((_, n)) => *n += 1,
+            Some((_, n)) => *n = (n.0 + 1, n.1 + 1),
             None => {
-                all.insert((database, table.to_string(), column.to_string()), 1);
+                all.insert((database, table.to_string(), column.to_string()), (1, 1));
             }
         }
     }
     mark(database, table);
 }
 
-fn set_pending(database: u64, table: &str, column: &str, count: u64) {
-    pending().lock().insert((database, table.to_string(), column.to_string()), count);
+/// Rows of `column` marked so far: read before a count, given to
+/// [`set_pending`] after it.
+fn marked(database: u64, table: &str, column: &str) -> u64 {
+    pending().lock().iter().find(|((d, t, c), _)| *d == database && t == table && c.eq_ignore_ascii_case(column)).map_or(0, |(_, n)| n.1)
+}
+
+/// `count` texts were found waiting by a statement that began when `before`
+/// rows had been marked: those marked since are waiting too.
+fn set_pending(database: u64, table: &str, column: &str, count: u64, before: u64) {
+    let mut all = pending().lock();
+    match all.iter_mut().find(|((d, t, c), _)| *d == database && t == table && c.eq_ignore_ascii_case(column)) {
+        Some((_, n)) => n.0 = count + n.1.saturating_sub(before),
+        None => {
+            all.insert((database, table.to_string(), column.to_string()), (count, 0));
+        }
+    }
 }
 
 /// Counts the texts of each semantic column of `table` that have no vector.
@@ -99,6 +121,7 @@ async fn count(database: &rclite::Arc<Database>, table: &str) {
             ident(&column.column),
             ident(&column.column),
         );
+        let before = marked(database.id, table, &column.column);
         let counted = match run(database, &sql).await {
             Ok(response) if response.first() == Some(&2) => crate::core::row::row::vec_into_rows(&response[1..])
                 .ok()
@@ -107,7 +130,7 @@ async fn count(database: &rclite::Arc<Database>, table: &str) {
             _ => None,
         };
         if let Some(counted) = counted {
-            set_pending(database.id, table, &column.column, counted);
+            set_pending(database.id, table, &column.column, counted, before);
         }
     }
 }
@@ -177,12 +200,17 @@ where
     };
     handle.spawn(async move {
         let mut looked: Option<std::time::Instant> = None;
+        // Tables to look at again, when, and which of [`REVISIT`] comes next.
+        let mut revisits: Vec<((u64, String), std::time::Instant, usize)> = Vec::new();
         loop {
             let Some(map) = databases.upgrade() else { return };
             let all_databases = all(&map);
             drop(map);
             // Every table with a semantic column, at the start and now and
             // then.
+            // Tables this look put in itself: no statement wrote to them, so
+            // they are not looked at again after it.
+            let mut unasked: Vec<(u64, String)> = Vec::new();
             if looked.is_none_or(|at| at.elapsed() >= RECHECK) {
                 looked = Some(std::time::Instant::now());
                 for database in &all_databases {
@@ -192,7 +220,9 @@ where
                             search::declared(&schema.fields, &schema.generated).iter().any(|d| d.semantic.is_some())
                         });
                         if semantic {
-                            dirty().lock().insert((database.id, table));
+                            if dirty().lock().insert((database.id, table.clone())) {
+                                unasked.push((database.id, table));
+                            }
                             warm();
                         }
                     }
@@ -202,6 +232,25 @@ where
             // catalogues (an embedded engine's, a test's), each with its own
             // task over the one set of marks.
             let ours = |id: u64| all_databases.iter().any(|d| d.id == id);
+            // What a statement marked starts its revisits over; what is due
+            // for one is work now.
+            let marked_now: Vec<(u64, String)> = dirty().lock().iter().filter(|(id, _)| ours(*id)).cloned().collect();
+            let now = std::time::Instant::now();
+            let due: Vec<((u64, String), usize)> = revisits.iter().filter(|(_, at, _)| *at <= now).map(|(k, _, step)| (k.clone(), *step)).collect();
+            revisits.retain(|(k, at, _)| *at > now && !marked_now.contains(k));
+            for (key, step) in due {
+                if !marked_now.contains(&key) {
+                    dirty().lock().insert(key.clone());
+                    if let Some(wait) = REVISIT.get(step + 1) {
+                        revisits.push((key, now + *wait, step + 1));
+                    }
+                }
+            }
+            for key in marked_now {
+                if !unasked.contains(&key) {
+                    revisits.push((key, now + REVISIT[0], 0));
+                }
+            }
             let work: Vec<(u64, String)> = dirty().lock().iter().filter(|(id, _)| ours(*id)).cloned().collect();
             let mut again = false;
             if super::enabled() {
@@ -239,7 +288,10 @@ where
                 tokio::time::sleep(GATHER).await;
                 continue;
             }
-            let wait = if again { RETRY } else { Duration::from_secs(60) };
+            let mut wait = if again { RETRY } else { Duration::from_secs(60) };
+            if let Some(next) = revisits.iter().map(|(_, at, _)| *at).min() {
+                wait = wait.min(next.saturating_duration_since(std::time::Instant::now()).max(Duration::from_millis(100)));
+            }
             if tokio::time::timeout(wait, notify().notified()).await.is_ok() {
                 tokio::time::sleep(GATHER).await;
             }
@@ -303,13 +355,14 @@ async fn sweep(database: &rclite::Arc<Database>, table: &str) -> Result<(), Stri
                 ident(&column.column),
                 ident(&column.column),
             );
+            let before = marked(database.id, table, &column.column);
             let response = run(database, &select).await?;
             if response.first() != Some(&2) {
                 return Err("the texts to embed were not answered as rows".to_string());
             }
             let rows = crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| e.to_string())?;
             if rows.is_empty() {
-                set_pending(database.id, table, &column.column, 0);
+                set_pending(database.id, table, &column.column, 0, before);
                 break;
             }
             // Found work: only now is the model needed.
@@ -379,7 +432,7 @@ async fn sweep(database: &rclite::Arc<Database>, table: &str) -> Result<(), Stri
                     stored += 1;
                     STORED.fetch_add(1, Ordering::Relaxed);
                     if let Some(left) = pending().lock().iter_mut().find(|((d, t, c), _)| *d == database.id && t == table && *c == column.column) {
-                        *left.1 = left.1.saturating_sub(1);
+                        left.1.0 = left.1.0.saturating_sub(1);
                     }
                 }
             }
