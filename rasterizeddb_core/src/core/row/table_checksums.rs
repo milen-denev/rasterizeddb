@@ -26,6 +26,76 @@ pub struct ChecksumReport {
     pub unreadable: u64,
     /// The first few mismatches, for the report.
     pub examples: Vec<String>,
+    /// Where each mismatch is and what its bytes should hash to, up to
+    /// [`DAMAGED_KEPT`]: what a repair from a peer asks for.
+    pub damaged: Vec<DamagedRow>,
+}
+
+/// How many damaged rows one check keeps for repair.
+pub const DAMAGED_KEPT: usize = 4096;
+
+/// A row whose bytes no longer match its checksum entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DamagedRow {
+    pub slot: u64,
+    pub position: u64,
+    pub length: u32,
+    /// The CRC its entry holds: what the bytes were when written.
+    pub crc: u32,
+}
+
+/// What [`Table::repair_row`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepairOutcome {
+    /// The row's bytes were written back and now match their checksum.
+    Repaired,
+    /// The row matches its checksum already, or moved since it was found.
+    NothingToDo,
+    /// No candidate has the row's length and checksum.
+    NoCopy,
+    /// Several do, and none is clearly the row (see `choose`).
+    Ambiguous,
+}
+
+/// Picks which of the peer's rows with the damaged row's length and CRC is
+/// that row, or `None`.
+///
+/// A CRC is 32 bits, so across a large table two different rows can share
+/// one; the local damaged bytes break the tie. Bit rot and torn writes leave
+/// most of a row as it was, so the copy that agrees with most of the local
+/// bytes is the row, and a lone match must agree with at least half of them.
+/// Except where the local bytes are wiped (90% one value: a zeroed or erased
+/// sector), which say nothing: then only a lone match is taken.
+fn choose<'a>(local: &[u8], candidates: &'a [Vec<u8>]) -> Option<&'a [u8]> {
+    let mut distinct: Vec<&[u8]> = Vec::new();
+    for c in candidates {
+        if c.len() == local.len() && !distinct.iter().any(|d| *d == c.as_slice()) {
+            distinct.push(c);
+        }
+    }
+    let len = local.len().max(1);
+    let wiped = {
+        let mut counts = [0usize; 256];
+        for &b in local {
+            counts[b as usize] += 1;
+        }
+        counts.iter().copied().max().unwrap_or(0) * 10 >= len * 9
+    };
+    let agree = |c: &[u8]| c.iter().zip(local).filter(|(a, b)| a == b).count();
+    match distinct.as_slice() {
+        [] => None,
+        [only] if wiped || agree(only) * 2 >= len => Some(only),
+        [_] => None,
+        many if wiped => {
+            let _ = many;
+            None
+        }
+        many => {
+            let mut scored: Vec<(usize, &[u8])> = many.iter().map(|c| (agree(c), *c)).collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0));
+            (scored[0].0 > scored[1].0 && scored[0].0 * 2 >= len).then_some(scored[0].1)
+        }
+    }
 }
 
 impl<S: StorageIO> Table<S> {
@@ -33,14 +103,28 @@ impl<S: StorageIO> Table<S> {
     /// A mismatch is confirmed by reading the pointer again: a row that an
     /// update moved meanwhile is not reported.
     pub async fn checksum_check(&self) -> ChecksumReport {
+        self.scan_checksums(None, false).await
+    }
+
+    /// [`Table::checksum_check`] paced to `pacer`'s byte rate, and with
+    /// `read_unkept`, reading every visible row of a table that keeps no
+    /// checksums too: a sector the disk can no longer read is found then
+    /// (counted `unreadable`), not by the query that next needs it. What the
+    /// background scrub runs (`core::scrub`).
+    pub async fn scan_checksums(
+        &self,
+        mut pacer: Option<&mut crate::core::scrub::Pacer>,
+        read_unkept: bool,
+    ) -> ChecksumReport {
         let mut report = ChecksumReport::default();
         let Ok(d) = self.data() else {
             return report;
         };
-        let Some(sums) = d.checksums.clone() else {
+        let sums = d.checksums.clone();
+        if sums.is_none() && !read_unkept {
             return report;
-        };
-        report.enabled = true;
+        }
+        report.enabled = sums.is_some();
         let visibility = self
             .versions
             .load_full()
@@ -80,11 +164,21 @@ impl<S: StorageIO> Table<S> {
             buffer.clear();
             buffer.resize(length, 0);
             let mut at = pointer.position;
-            if d.io_rows.read_data_into_buffer(&mut at, &mut buffer).await.is_err() {
+            if let Some(p) = pacer.as_deref_mut() {
+                p.pace(length).await;
+            }
+            if let Err(e) = d.io_rows.read_data_into_buffer(&mut at, &mut buffer).await {
                 report.unreadable += 1;
+                if report.examples.len() < 8 {
+                    report.examples.push(format!("slot {slot} (row at {}, {length} bytes) could not be read: {e:?}", pointer.position));
+                }
                 continue;
             }
-            match check(&sums, slot, pointer.position, &buffer) {
+            let Some(sums) = sums.as_ref() else {
+                report.unchecked += 1;
+                continue;
+            };
+            match check(sums, slot, pointer.position, &buffer) {
                 Verdict::Match => report.matched += 1,
                 Verdict::Unchecked => report.unchecked += 1,
                 Verdict::Mismatch { stored, found } => {
@@ -102,6 +196,9 @@ impl<S: StorageIO> Table<S> {
                         continue;
                     }
                     report.mismatched += 1;
+                    if report.damaged.len() < DAMAGED_KEPT {
+                        report.damaged.push(DamagedRow { slot, position: pointer.position, length: pointer.length, crc: stored });
+                    }
                     let line = format!(
                         "slot {slot} (row at {}, {length} bytes): checksum {stored:08x} written, {found:08x} read",
                         pointer.position
@@ -114,5 +211,159 @@ impl<S: StorageIO> Table<S> {
             }
         }
         report
+    }
+
+    /// Rows visible now whose bytes have one of `wanted`'s (length, CRC), at
+    /// most `per` for each: what this node sends a peer repairing those rows
+    /// (`replication::repair`). Reads the whole table; only rows of a wanted
+    /// length are hashed.
+    pub async fn rows_with_checksums(&self, wanted: &[(u32, u32)], per: usize) -> Vec<Vec<Vec<u8>>> {
+        let mut found: Vec<Vec<Vec<u8>>> = vec![Vec::new(); wanted.len()];
+        let Ok(d) = self.data() else {
+            return found;
+        };
+        let lengths: std::collections::HashSet<u32> = wanted.iter().map(|w| w.0).collect();
+        let visibility = self
+            .versions
+            .load_full()
+            .map(|manager| Visibility::for_snapshot(manager.snapshot(FROZEN_TX), manager));
+        let _read = d.readers.enter();
+        let Ok(mut iterator) = RowPointerIterator::new(d.io_pointers.clone()).await else {
+            return found;
+        };
+        let mut buffer = Vec::new();
+        let mut seen = 0u64;
+        while let Ok(Some((_, pointer))) = iterator.next_row_pointer_with_offset().await {
+            let visible = match &visibility {
+                Some(v) => v.visible(pointer.deleted, pointer.xmin, pointer.xmax),
+                None => !pointer.deleted,
+            };
+            if !visible || !lengths.contains(&pointer.length) {
+                continue;
+            }
+            seen += 1;
+            if seen % 1024 == 0 {
+                tokio::task::yield_now().await;
+            }
+            buffer.clear();
+            buffer.resize(pointer.length as usize, 0);
+            let mut at = pointer.position;
+            if d.io_rows.read_data_into_buffer(&mut at, &mut buffer).await.is_err() {
+                continue;
+            }
+            let crc = crate::core::row_checksums::crc(&buffer);
+            for (i, w) in wanted.iter().enumerate() {
+                if w.0 == pointer.length && w.1 == crc && found[i].len() < per {
+                    found[i].push(buffer.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// Writes a peer's copy of a damaged row back over it.
+    ///
+    /// Only a copy whose bytes hash to the row's checksum entry, as it is now,
+    /// and that `choose` takes for the row. Inside the reader barrier and on a
+    /// pointer read again here: a row still visible cannot have its extent
+    /// handed to another row until this leaves, and a row an update moved is
+    /// left alone. The bytes go through the table's log like any in-place
+    /// write and are durable when this returns `Repaired`; read back after.
+    pub async fn repair_row(&self, row: DamagedRow, candidates: &[Vec<u8>]) -> Result<RepairOutcome, String> {
+        let d = self.data().map_err(|e| format!("{e:?}"))?;
+        let Some(sums) = d.checksums.clone() else {
+            return Ok(RepairOutcome::NothingToDo);
+        };
+        let _read = d.readers.enter();
+        let mut rec = vec![0u8; ROW_POINTER_RECORD_LEN];
+        let mut at = row.slot * ROW_POINTER_RECORD_LEN as u64;
+        d.io_pointers
+            .read_data_into_buffer(&mut at, &mut rec)
+            .await
+            .map_err(|e| format!("the pointer could not be read: {e:?}"))?;
+        let pointer = crate::core::row::row_pointer::RowPointer::from_slice_unknown(&rec);
+        let visible = match self.versions.load_full() {
+            Some(manager) => Visibility::for_snapshot(manager.snapshot(FROZEN_TX), manager).visible(
+                pointer.deleted,
+                pointer.xmin,
+                pointer.xmax,
+            ),
+            None => !pointer.deleted,
+        };
+        if !visible || pointer.position != row.position || pointer.length != row.length {
+            return Ok(RepairOutcome::NothingToDo);
+        }
+        let mut local = vec![0u8; row.length as usize];
+        let mut at = row.position;
+        // An unreadable row is repaired from the wiped rule alone.
+        if d.io_rows.read_data_into_buffer(&mut at, &mut local).await.is_err() {
+            local.iter_mut().for_each(|b| *b = 0);
+        }
+        if matches!(check(&sums, row.slot, row.position, &local), Verdict::Match) {
+            return Ok(RepairOutcome::NothingToDo);
+        }
+        let fitting: Vec<Vec<u8>> = candidates
+            .iter()
+            .filter(|c| c.len() == local.len() && matches!(check(&sums, row.slot, row.position, c), Verdict::Match))
+            .cloned()
+            .collect();
+        if fitting.is_empty() {
+            return Ok(RepairOutcome::NoCopy);
+        }
+        let Some(bytes) = choose(&local, &fitting) else {
+            return Ok(RepairOutcome::Ambiguous);
+        };
+        let txn = d.io_rows.begin_txn();
+        let token = d.io_rows.write_data_txn(txn, row.position, bytes).await;
+        d.io_rows
+            .commit_durable(token)
+            .await
+            .map_err(|e| format!("the repaired row could not be made durable: {e}"))?;
+        let mut back = vec![0u8; row.length as usize];
+        let mut at = row.position;
+        d.io_rows
+            .read_data_into_buffer(&mut at, &mut back)
+            .await
+            .map_err(|e| format!("the repaired row could not be read back: {e:?}"))?;
+        if !matches!(check(&sums, row.slot, row.position, &back), Verdict::Match) {
+            return Err("the repaired row does not read back as written".to_string());
+        }
+        log::warn!(
+            "{}: repaired the row in slot {} (at {}, {} bytes) from a peer's copy",
+            self.schema.name,
+            row.slot,
+            row.position,
+            row.length
+        );
+        Ok(RepairOutcome::Repaired)
+    }
+}
+
+#[cfg(test)]
+mod choose_tests {
+    use super::choose;
+
+    #[test]
+    fn the_copy_closest_to_the_damaged_bytes_is_taken() {
+        let row = b"0123456789abcdef".to_vec();
+        let mut rotted = row.clone();
+        rotted[3] ^= 0x10;
+        let other = b"zzzzzzzzzzzzzzzz".to_vec();
+        assert_eq!(choose(&rotted, &[row.clone()]), Some(&row[..]));
+        assert_eq!(choose(&rotted, &[other.clone(), row.clone()]), Some(&row[..]));
+        // A lone copy that agrees with too little of the row is refused.
+        assert_eq!(choose(&rotted, &[other.clone()]), None);
+        // The same copy twice is one copy.
+        assert_eq!(choose(&rotted, &[row.clone(), row.clone()]), Some(&row[..]));
+    }
+
+    #[test]
+    fn wiped_bytes_take_only_a_lone_copy() {
+        let row = b"0123456789abcdef".to_vec();
+        let other = b"zzzzzzzzzzzzzzzz".to_vec();
+        let wiped = vec![0u8; 16];
+        assert_eq!(choose(&wiped, &[row.clone()]), Some(&row[..]));
+        assert_eq!(choose(&wiped, &[row, other]), None);
+        assert_eq!(choose(&wiped, &[]), None);
     }
 }

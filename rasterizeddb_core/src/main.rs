@@ -197,6 +197,31 @@ struct Args {
     /// tables. Tables created before keep none.
     #[arg(long = "data-checksums", value_name = "on|off")]
     data_checksums: Option<String>,
+    /// Whether a scan compares every row it reads with its checksum, on a
+    /// table that keeps them (`--data-checksums`), and fails the statement
+    /// with XX001 instead of serving a row whose bytes changed on disk
+    /// (default: off; docs/data-checksums.md). Costs one more read of each row
+    /// whole and its CRC, and a read of the checksum entries per batch. The
+    /// mission-critical profile sets it. `SET CONFIG data_checksums.verify`.
+    #[arg(long = "data-checksums-verify", value_name = "on|off")]
+    data_checksums_verify: Option<String>,
+    /// Whether reclamation frees a deleted version that no live snapshot can
+    /// see, rather than only those deleted before the oldest live snapshot
+    /// began (default: off; docs/mvcc.md). Off, one long transaction holds
+    /// back the space of every version deleted while it runs. Costs a copy of
+    /// each snapshot while it lives and a pass over the live snapshots per
+    /// version the older rule would hold. The mission-critical profile sets
+    /// it. `SET CONFIG vacuum.precise_horizon`.
+    #[arg(long = "vacuum-precise-horizon", value_name = "on|off")]
+    vacuum_precise_horizon: Option<String>,
+    /// Whether a row the scrub finds damaged is rewritten from a replication
+    /// peer's copy: the peer's row with the same length and checksum, written
+    /// back through the log and read again (default: off; docs/data-checksums.md).
+    /// Needs `--data-checksums` and peers. Costs a read of the table on the
+    /// peer for each table with damage. The mission-critical profile sets it.
+    /// `SET CONFIG scrub.repair_from_peers`.
+    #[arg(long = "repair-from-peers", value_name = "on|off")]
+    repair_from_peers: Option<String>,
 
     /// Named sets of defaults, comma-separated (default: none):
     /// mission-critical, high-availability, throughput, analytics, hosted,
@@ -918,6 +943,41 @@ struct Args {
     /// (default off; the mission-critical profile sets 1GiB).
     #[arg(long = "write-min-free", value_name = "SIZE")]
     write_min_free: Option<String>,
+
+    /// What to do about the file systems the data lives on, checked once at
+    /// start (docs/mission-critical.md): `off`, `warn` (the default) logs
+    /// what it finds, `refuse` also stops the start on an unsafe finding — a
+    /// memory file system, or write barriers off (`nobarrier`), where an
+    /// acknowledged commit can be lost with the server doing everything
+    /// right. Cautions (a network file system, ext4 `data=writeback` or
+    /// `errors=continue`, btrfs `nodatasum`) are logged, never refused. The
+    /// mission-critical profile sets `refuse`.
+    #[arg(long = "storage-check", value_name = "off|warn|refuse")]
+    storage_check: Option<String>,
+
+    /// Log a warning when one fsync of the write-ahead log takes longer than
+    /// this, in milliseconds (default: 1000; 0 is off). A disk that is failing
+    /// slowly stalls for seconds long before it fails outright; this, and
+    /// `rdb_wal_syncs_slow_total` in `/metrics`, are how it shows. At most one
+    /// warning per log every ten seconds.
+    #[arg(long = "slow-sync-warn-ms", value_name = "MS")]
+    slow_sync_warn_ms: Option<u64>,
+
+    /// Hours between two background scrubs (default: 0, off; fractions
+    /// allowed). A scrub reads every row of every table back, comparing it
+    /// with its checksum where the table keeps one (`--data-checksums`) and
+    /// finding sectors the disk can no longer read where it does not, long
+    /// before a query or a restore needs them. Costs disk bandwidth (bounded
+    /// by `--scrub-rate-mb`) and a CRC per row while it runs. Findings are
+    /// errors in the log and `rdb_scrub_*` in `/metrics`. The
+    /// mission-critical profile sets 24. `SET CONFIG scrub.interval_hours`.
+    #[arg(long = "scrub-interval-hours", value_name = "HOURS")]
+    scrub_interval_hours: Option<f64>,
+
+    /// The most a scrub reads, in MiB a second (default: 32; 0 is no limit).
+    /// `SET CONFIG scrub.rate_mb`.
+    #[arg(long = "scrub-rate-mb", value_name = "MIB")]
+    scrub_rate_mb: Option<u64>,
 
     /// End the statement holding the most memory (the oldest when none has
     /// charged any) with 53200 when the server's resident memory passes this, then every running one if it stays above, before
@@ -1738,7 +1798,12 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "query-stats" => continue,
             "wal-writer-delay-ms" => args.wal_writer_delay_ms.map(|v| v.to_string()),
             "data-checksums" => args.data_checksums.clone(),
+            "data-checksums-verify" => args.data_checksums_verify.clone(),
+            "vacuum-precise-horizon" => args.vacuum_precise_horizon.clone(),
+            "repair-from-peers" => args.repair_from_peers.clone(),
             "write-min-free" => args.write_min_free.clone(),
+            "storage-check" => args.storage_check.clone(),
+            "scrub-interval-hours" => args.scrub_interval_hours.map(|v| v.to_string()),
             "memory-limit" => args.memory_limit.clone(),
             "statement-memory" => args.statement_memory.clone(),
             "memory-guard-drop-caches" => args.memory_guard_drop_caches.clone(),
@@ -1796,7 +1861,12 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "query-stats" => args.query_stats = Some(value.to_string()),
             "wal-writer-delay-ms" => args.wal_writer_delay_ms = value.parse().ok(),
             "data-checksums" => args.data_checksums = Some(value.to_string()),
+            "data-checksums-verify" => args.data_checksums_verify = Some(value.to_string()),
+            "vacuum-precise-horizon" => args.vacuum_precise_horizon = Some(value.to_string()),
+            "repair-from-peers" => args.repair_from_peers = Some(value.to_string()),
             "write-min-free" => args.write_min_free = Some(value.to_string()),
+            "storage-check" => args.storage_check = Some(value.to_string()),
+            "scrub-interval-hours" => args.scrub_interval_hours = value.parse().ok(),
             "memory-limit" => args.memory_limit = Some(value.to_string()),
             "statement-memory" => args.statement_memory = Some(value.to_string()),
             "memory-guard-drop-caches" => args.memory_guard_drop_caches = Some(value.to_string()),
@@ -2160,6 +2230,24 @@ fn main() -> std::io::Result<()> {
             Err(e) => return Err(std::io::Error::other(format!("--data-checksums: {}", e))),
         }
     }
+    if let Some(spec) = args.data_checksums_verify.as_deref() {
+        match rasterizeddb_core::core::introspect::parse_bool(spec) {
+            Ok(on) => rasterizeddb_core::core::row_checksums::set_verify(on),
+            Err(e) => return Err(std::io::Error::other(format!("--data-checksums-verify: {}", e))),
+        }
+    }
+    if let Some(spec) = args.vacuum_precise_horizon.as_deref() {
+        match rasterizeddb_core::core::introspect::parse_bool(spec) {
+            Ok(on) => rasterizeddb_core::core::vacuum::set_precise_horizon(on),
+            Err(e) => return Err(std::io::Error::other(format!("--vacuum-precise-horizon: {}", e))),
+        }
+    }
+    if let Some(spec) = args.repair_from_peers.as_deref() {
+        match rasterizeddb_core::core::introspect::parse_bool(spec) {
+            Ok(on) => rasterizeddb_core::core::scrub::set_repair_from_peers(on),
+            Err(e) => return Err(std::io::Error::other(format!("--repair-from-peers: {}", e))),
+        }
+    }
     if let Some(spec) = args.auto_compact.as_deref() {
         match rasterizeddb_core::core::introspect::parse_bool(spec) {
             Ok(on) => rasterizeddb_core::set_auto_compact_enabled(on),
@@ -2480,6 +2568,38 @@ fn main() -> std::io::Result<()> {
                 eprintln!("{e}");
                 std::process::exit(2);
             }
+        }
+
+        // The storage check: what the data root and every other storage
+        // location are mounted on.
+        if !args.in_memory {
+            let mode = match rasterizeddb_core::core::storage_check::Mode::parse(args.storage_check.as_deref().unwrap_or("warn")) {
+                Ok(mode) => mode,
+                Err(e) => {
+                    eprintln!("--storage-check: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let mut paths = vec![db_location.to_string()];
+            #[cfg(feature = "storage_pools")]
+            paths.extend(args.storage_location.iter().filter_map(|spec| parse_location_spec(spec).ok().map(|(p, _, _)| p)));
+            if let Err(e) = rasterizeddb_core::core::storage_check::run(mode, &paths) {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+        if let Some(ms) = args.slow_sync_warn_ms {
+            rasterizeddb_core::core::wal::set_slow_sync_warn_ms(ms);
+        }
+        if let Some(hours) = args.scrub_interval_hours {
+            if !hours.is_finite() || hours < 0.0 {
+                eprintln!("--scrub-interval-hours {hours} is not a number of hours (0 is off)");
+                std::process::exit(2);
+            }
+            rasterizeddb_core::core::scrub::set_interval_hours(hours);
+        }
+        if let Some(mb) = args.scrub_rate_mb {
+            rasterizeddb_core::core::scrub::set_rate_mb(mb);
         }
 
         // The write floor: the data root and every other storage location.

@@ -278,6 +278,37 @@ The reader-epoch barrier stays alongside the transaction bound. Under full MVCC
 the bound arguably subsumes it, but that holds only once every reader registers a
 snapshot, and it does not cover `deleted`-marked rows with no `xmax` at all.
 
+### The precise horizon (`--vacuum-precise-horizon`)
+
+The bound has a cost PostgreSQL shares: one long transaction holds back the
+space of every version deleted after it began, whether it could see them or
+not. A report left open for an hour under a steady update load lets every
+updated table grow for that hour.
+
+With `--vacuum-precise-horizon on` (or `SET CONFIG vacuum.precise_horizon =
+on`; the mission-critical profile sets it) each live snapshot is also copied
+when it is taken, and a version the bound holds is still reclaimed when
+
+```
+outcome(xmax) == Committed, xmax had retired when sampled (below next id, not running),
+outcome(xmin) == Committed or xmin is FROZEN,
+and no live snapshot sees (xmin, xmax)
+```
+
+A snapshot taken later sees the delete, because the deleter had retired; a
+live one is asked with the visibility rule itself, whose answer cannot change
+once both stamps are final. The one case the copy cannot answer, a pinned
+snapshot of a transaction that has opened savepoints since, is treated as
+seeing anything created at or above its transaction's id.
+
+Every reclaim path uses the one horizon (`VersionHorizon::sample`): the
+sweep, compaction, and a scan's skip gate, so a scan never reads bytes the
+sweep handed to another row. Snapshots taken while the setting was off carry
+no copy; until they end, the bound alone decides. The cost is the copy of each
+snapshot's running set while it lives, and a pass over the live snapshots for
+each version the bound would hold. `rdb_vacuum_precise_reclaimed_total` counts
+the versions it freed that the bound would not have.
+
 ## 7. Sessions
 
 `BEGIN` opens a transaction on the connection; `COMMIT` and `ROLLBACK` close it.
