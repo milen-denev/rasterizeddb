@@ -1745,7 +1745,7 @@ pub(crate) fn insert_row_text(
             return None;
         }
 
-        insert_row_parts(&columns, &values, schema, defaults, modifiers, database)
+        insert_row_parts(&columns, &values, &[], schema, defaults, modifiers, database)
     }
 }
 
@@ -1754,9 +1754,16 @@ pub(crate) fn insert_row_text(
 /// [`parse_csv_values`] splits the tuple). Every column of the schema is
 /// written: the named ones encoded, the rest NULL, defaulted or zero, and
 /// the nullability companions set.
+///
+/// `raw`, where it holds bytes for a column (index as `columns`), is that
+/// column's value already stored as its field stores it: taken as it is,
+/// held to the field's text length and width as an encoded value is, and
+/// never NULL (its `values` entry is not read but for the NULL flag, which it
+/// must leave clear). Empty, or `None` at a column, reads `values`.
 pub(crate) fn insert_row_parts(
     columns: &[&str],
     values: &[&str],
+    raw: &[Option<&[u8]>],
     schema: &[SchemaField],
     defaults: &[crate::core::rql::column_default::ColumnDefault],
     modifiers: &[crate::core::rql::type_modifier::TypeModifier],
@@ -1765,7 +1772,7 @@ pub(crate) fn insert_row_parts(
     REFUSAL.with(|r| *r.borrow_mut() = None);
     let mut columns_writing_data = SmallVec::<[ColumnWritePayload; 32]>::new();
 
-    for (col_name, value) in columns.iter().zip(values.iter()) {
+    for (index, (col_name, value)) in columns.iter().zip(values.iter()).enumerate() {
         // Find schema field
         // A dropped column keeps its slot in the row layout, so without the
         // tombstone check an `INSERT` naming it was accepted and the value
@@ -1789,6 +1796,23 @@ pub(crate) fn insert_row_parts(
         // produces until real nullability lands.
         // `VALUES (…, DEFAULT, …)` means the same as leaving the column
         // out, so it is resolved through the same expression.
+        if let Some(Some(bytes)) = raw.get(index) {
+            let mut block = MEMORY_POOL.acquire(bytes.len());
+            block.into_slice_mut().copy_from_slice(bytes);
+            let data = fit_to_width(
+                held_to_text_length(block, schema_field)?,
+                &schema_field.db_type,
+                schema_field.size as usize,
+                &schema_field.name,
+            );
+            columns_writing_data.push(ColumnWritePayload {
+                data,
+                write_order: schema_field.write_order as u32,
+                column_type: schema_field.db_type.physical(),
+                size: schema_field.size as u32,
+            });
+            continue;
+        }
         if let Some(refusal) = bare_name_refusal(value) {
             REFUSAL.with(|r| *r.borrow_mut() = Some(refusal));
             return None;
