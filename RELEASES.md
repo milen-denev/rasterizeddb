@@ -1,5 +1,37 @@
 # Releases
 
+## 1.2.4 (unreleased)
+
+A performance and limits release: no new features. The numbers below are TPC-H at scale factor 1 (8.7 million rows) on one machine, against 1.2.3, timings interleaved, every answer compared with PostgreSQL 18.
+
+### Statements that failed, now answered
+
+All 22 TPC-H queries now answer, and every answer equals PostgreSQL's. 1.2.3 answered 14. Q17 and Q20 were checked against hand-decorrelated forms, since PostgreSQL itself does not finish either within an hour.
+
+- **Joins written with commas** (`FROM a, b, c WHERE a.x = b.x AND …`) are keyed even when a table is tied only to one listed after it, or the first table only to a later one. Such a join used to cross tens of millions of pairs and stop at the join size limit ("out of memory: the join would hold more than … rows"): Q2, Q8, Q9. The reordering covers the inner joins before an outer join, so a correlated subquery's join no longer blocks it.
+- **Terms shared by every branch of an `OR`** are used as conditions of their own: `(a.k = b.k AND x) OR (a.k = b.k AND y)` joins on `a.k = b.k`. Q19 stopped at the join size limit.
+- **A correlated aggregate subquery over many outer rows** (`x > (SELECT 0.2 * avg(q) FROM t WHERE t.k = o.k)`) is answered by one `GROUP BY` over the inner table instead of one run per outer value. It was refused past 100,000 distinct outer values. Integer and `uuid` keys compared with `=`; an outer value with no inner rows gets the aggregate over no rows (`count` 0, the rest NULL). Q17, Q20.
+- **`EXISTS` with one "different from this row" condition** (`EXISTS (SELECT * FROM l2 WHERE l2.k = l1.k AND l2.s <> l1.s)`) is answered from the least and greatest `s` for each key. Q21 ran it once per outer pair.
+- **`HAVING` over a join on an aggregate of an expression** (`sum(a.x * b.y) > …`) was refused. Q11.
+- A correlated subquery over a comma join with a computed key no longer hits the join size limit.
+
+### Speed
+
+- **Arithmetic expressions** were typed in time exponential in their nesting, on every row. `price * (1 - discount) * (1 + tax)` spent 68% of TPC-H Q1 working out its type: Q1 went from 28.2 s to 7.2 s.
+- **A long `IN` list on an integer column** (16 values or more, or the semi-join an `EXISTS` turns into) is looked up once per row instead of compared value by value. Q4 went from 20.8 s to 6.5 s.
+- **MySQL and SQL Server statements inside a transaction** each run under a savepoint, and while any savepoint was open anywhere, every row checked for visibility took a lock shared with every `BEGIN` and `COMMIT`. Bank transfers over MySQL with four clients doubled, from 7,400 to 14,500 in 10 seconds; the same over PostgreSQL with a savepoint per statement went from 8,400 to 14,600. Without savepoints, throughput is unchanged.
+- Scans of a statement's own relations (a `WITH`, a derived table, a correlated subquery's results) read each row under one lock instead of one per column. The lock's share of Q20's time fell from 46% to 20%.
+- No regression measured elsewhere: the other TPC-H queries, pgbench TPC-B and select-only all ran at 1.2.3's speed, within run-to-run noise.
+
+### Fixed
+
+- The full test suites failed on every platform after 1.2.3, on two expectations the release had changed: a read with `WITH` over the native protocol is answered, and `BETWEEN` guards each bound on its own.
+
+### Known limits
+
+- A small table whose rows are updated constantly inside transactions grows its pointer file until automatic compaction runs. Compaction skips a table whose lock is not free within 100 ms and waits 600 s between runs, so under constant load it rarely runs. Scans of such a table slow down as dead versions pile up: a 2,000-row table held 180,000 after a few minutes of transfers. `VACUUM FULL` reclaims them.
+- TPC-H Q21 is correct but takes about nine minutes at scale factor 1.
+
 ## 1.2.3 (2026-12-08)
 
 A reliability release: no new features. Every fix below was found by `tools/protocheck`, a new harness that sends the same generated statements over the PostgreSQL, native, MySQL and SQL Server protocols at once and compares the answers with PostgreSQL 18 and MySQL 8.4. It also covers bound parameters against literal text, nested queries, concurrent races, bank transfers under `SIGKILL`, and a wire fuzzer.
