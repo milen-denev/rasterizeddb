@@ -24605,8 +24605,8 @@ pub(crate) fn set_direct_fill(on: bool) {
 /// The target of [`fill_row_directly`]: `temp`, a statement's own relation
 /// (`cte::build_relation`), when nothing about its fill depends on the fill
 /// being statements. `None` sends the fill through `INSERT` text as before:
-/// when replication or a shard's capture is recording statements (a peer
-/// replays the fill), or when the relation has anything the statement path
+/// when a shard's capture is recording (it records the statements' rows),
+/// or when the relation has anything the statement path
 /// adds to a row (a JSON column's document table, generated values, keys,
 /// checks), which a materialised relation never has, so this is a guard.
 /// `RDB_TEMP_DIRECT_FILL=0` keeps every fill on the statement path.
@@ -24614,7 +24614,7 @@ pub(crate) async fn direct_fill_target(database: &Arc<Database>, temp: &str) -> 
     if !direct_fill_enabled() {
         return None;
     }
-    if !temp.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) || database.replication.is_active() {
+    if !temp.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) {
         return None;
     }
     #[cfg(feature = "sharding_raft")]
@@ -24772,6 +24772,15 @@ pub(crate) fn fill_columns<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<
         .filter(|s| !s.is_empty())
         .map(|s| s.trim_matches('"').trim_matches('\''))
         .collect()
+}
+
+/// Records `sql`, an `INSERT` of rows a fill wrote directly into its
+/// statement's relation `temp`, as replication would have captured it had it
+/// run: a peer replays the relation's `CREATE`, these and the statement that
+/// reads it. The rows are written here without the statement; only its text
+/// is kept for the peers (`cte::FillRecord`).
+pub(crate) fn note_fill(database: &Arc<Database>, tx: TxId, sql: &str, temp: &str) {
+    note_write(database, tx, 0, sql, Some(temp));
 }
 
 /// Rows [`fill_row_directly`] wrote, over the process.
