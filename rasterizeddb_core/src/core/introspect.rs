@@ -3211,7 +3211,15 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         hot: true,
         set_with: "SET CONFIG auto_compact.cooldown_secs = 600",
         options: "",
-        help: "least seconds between two automatic compactions of one table or partition",
+        help: "seconds between two automatic compactions of one table or partition; with time_share_pct on, the most it waits",
+    },
+    ConfigKey {
+        section: "auto_compact",
+        key: "time_share_pct",
+        hot: true,
+        set_with: "SET CONFIG auto_compact.time_share_pct = 2",
+        options: "",
+        help: "percent of its time a table may spend stopped by automatic compaction: a run of d waits d * 100 / pct before the next, at most cooldown_secs; 0 always waits cooldown_secs",
     },
     ConfigKey {
         section: "auto_compact",
@@ -3455,6 +3463,7 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("auto_compact", "dead_fraction") => crate::auto_compact_dead_fraction().to_string(),
             ("auto_compact", "dead_fraction_max_slots") => crate::auto_compact_dead_fraction_max_slots().to_string(),
             ("auto_compact", "cooldown_secs") => crate::auto_compact_cooldown_secs().to_string(),
+            ("auto_compact", "time_share_pct") => crate::auto_compact_time_share_pct().to_string(),
             ("auto_compact", "checkpoint_wait_ms") => crate::auto_compact_checkpoint_wait_ms().to_string(),
             ("roles", "create_database_roles") => crate::auth::create_database_roles().to_string(),
             ("partition", "open_budget") => crate::core::partition::budget::process_figures().0.to_string(),
@@ -4015,6 +4024,10 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 "cooldown_secs" => {
                     crate::set_auto_compact_cooldown_secs(n);
                     crate::auto_compact_cooldown_secs()
+                }
+                "time_share_pct" => {
+                    crate::set_auto_compact_time_share_pct(n);
+                    crate::auto_compact_time_share_pct()
                 }
                 "checkpoint_wait_ms" => {
                     crate::set_auto_compact_checkpoint_wait_ms(n);

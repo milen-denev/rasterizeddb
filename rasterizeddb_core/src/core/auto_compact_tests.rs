@@ -240,7 +240,55 @@ fn small_policy() -> Policy {
     Policy {
         thresholds: Thresholds { min_slots: 1_000, ..DEFAULTS },
         cooldown: Duration::from_secs(600),
+        time_share_pct: 0,
     }
+}
+
+#[test]
+fn a_quick_compaction_waits_its_share_not_the_cooldown() {
+    let policy = |pct| Policy { thresholds: DEFAULTS, cooldown: Duration::from_secs(600), time_share_pct: pct };
+    // 40 ms at 2%: 2 s.
+    assert_eq!(policy(2).wait_after(Duration::from_millis(40)), Duration::from_secs(2));
+    // A long run waits the cooldown, never more.
+    assert_eq!(policy(2).wait_after(Duration::from_secs(30)), Duration::from_secs(600));
+    // 0 is the cooldown after every run.
+    assert_eq!(policy(0).wait_after(Duration::from_millis(40)), Duration::from_secs(600));
+}
+
+/// A table compacted quickly is compacted again the next pass it is due,
+/// under the time share; under a share of 0, not within the cooldown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quick_compaction_may_run_again_the_next_pass() {
+    let dir = tempfile::tempdir().expect("dir");
+    let database = rclite::Arc::new(Database::new(dir.path().to_str().expect("utf-8")).await);
+    run(&database, "CREATE TABLE hb2 (id INT PRIMARY KEY, n INT, s TEXT)").await;
+    run(&database, "INSERT INTO hb2 (id, n) VALUES (1, 0), (2, 0), (3, 0)").await;
+    let churn = |from: usize| {
+        let database = database.clone();
+        async move {
+            for i in from..from + 600 {
+                run(&database, &format!("UPDATE hb2 SET n = {i}, s = 'beat {i}'")).await;
+            }
+            let table = match database.relation("hb2").expect("hb2") {
+                crate::core::database::Relation::Plain(t) => t,
+                _ => panic!("plain"),
+            };
+            table.vacuum_now().await.expect("sweep");
+        }
+    };
+    let shared = Policy { time_share_pct: 100, ..small_policy() };
+    let mut last = HashMap::new();
+    churn(0).await;
+    assert_eq!(tick_with(&database, &mut last, shared).await, 1);
+    churn(1_000).await;
+    // At 100% a run of a few milliseconds waits as long: due again at once.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(tick_with(&database, &mut last, shared).await, 1, "compacted again the next pass");
+    // At 0, a run is followed by the whole cooldown.
+    churn(2_000).await;
+    assert_eq!(tick_with(&database, &mut last, small_policy()).await, 1);
+    churn(3_000).await;
+    assert_eq!(tick_with(&database, &mut last, small_policy()).await, 0, "the fixed cooldown still holds at 0");
 }
 
 /// A table whose lock is held is skipped, not waited for.
