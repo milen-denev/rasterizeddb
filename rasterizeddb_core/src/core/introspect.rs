@@ -3118,6 +3118,22 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         help: "background reclamation, for every table in this database",
     },
     ConfigKey {
+        section: "semantic",
+        key: "enabled",
+        hot: true,
+        set_with: "SET CONFIG semantic.enabled = on",
+        options: "on|off",
+        help: "embed texts for search_text columns declared semantic; off, they are searched by their words and embedded once it is on again",
+    },
+    ConfigKey {
+        section: "semantic",
+        key: "threads",
+        hot: true,
+        set_with: "SET CONFIG semantic.threads = 4",
+        options: "",
+        help: "texts embedded at once; 0 is half the cores",
+    },
+    ConfigKey {
         section: "auto_compact",
         key: "enabled",
         hot: true,
@@ -3404,6 +3420,8 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("query_stats", _) => "not built".to_string(),
             ("vacuum", "enabled") => "per table".to_string(),
             ("auto_compact", "enabled") => if crate::auto_compact_enabled() { "on" } else { "off" }.to_string(),
+            ("semantic", "enabled") => if crate::core::semantic::enabled() { "on" } else { "off" }.to_string(),
+            ("semantic", "threads") => crate::core::semantic::threads().to_string(),
             ("auto_compact", "interval_secs") => crate::auto_compact_interval_secs().to_string(),
             ("auto_compact", "min_slots") => crate::auto_compact_min_slots().to_string(),
             ("auto_compact", "ratio") => crate::auto_compact_ratio().to_string(),
@@ -3881,6 +3899,22 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                             "s"
                         }
                     ))
+                }
+                _ => Err(format!("`{}` has no live setter", key)),
+            }
+        }
+        "semantic" => {
+            let v = value.trim().trim_matches('\'');
+            match name {
+                "enabled" => {
+                    let on = parse_bool(v)?;
+                    crate::core::semantic::set_enabled(on);
+                    Ok(format!("semantic embedding is now {}", if on { "on" } else { "off" }))
+                }
+                "threads" => {
+                    let n: usize = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
+                    crate::core::semantic::set_threads(n);
+                    Ok(format!("{key} is now {}", crate::core::semantic::threads()))
                 }
                 _ => Err(format!("`{}` has no live setter", key)),
             }

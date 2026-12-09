@@ -231,6 +231,12 @@ options.UseRasterizedDb(connectionString, o => o.EnableRetryOnFailure());
   functions, so `db.Items.OrderBy(i => i.Embedding.CosineDistance(query)).Take(5)` is served by an HNSW
   index built with `vector_cosine_ops`. A server before 1.2.1 cannot send a `vector` column over the native
   protocol.
+- **Search columns.** `builder.Property(p => p.Body).IsSearchText(semantic: true)` declares a `search_text`
+  column (a `string` property; `semantic` also finds a row by what its text means).
+  `Where(p => EF.Functions.Search(p.Title, p.Body, text))` is the server's `search(...)`: typos forgiven,
+  the last word completed, a `"quoted phrase"`, a `-excluded` word. `EF.Functions.SearchScore()` orders
+  the rows best first, and `SearchHighlight` / `SearchSnippet` mark what was found. `SearchKeyword` and
+  `SearchSemantic` ask by words only or by meaning only. Needs a server built with `search_text`.
 - Not there yet: LINQ composed over a JSON collection or over an array's elements (`SelectMany`, a
   `Where` inside the array), spatial types.
 

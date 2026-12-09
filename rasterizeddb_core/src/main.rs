@@ -175,6 +175,27 @@ struct Args {
     #[arg(long = "auto-compact", alias = "auto_compact", value_name = "on|off")]
     auto_compact: Option<String>,
 
+    /// Whether texts are embedded for `search_text` columns declared
+    /// `semantic` (default: on). Off, nothing is embedded: such a column is
+    /// searched by its words, and its texts are embedded once this is on
+    /// again. The starting value of the hot `SET CONFIG semantic.enabled`.
+    #[arg(long = "semantic", value_name = "on|off")]
+    semantic: Option<String>,
+
+    /// Where the semantic model's files are (`model.safetensors`,
+    /// `tokenizer.json`, `config.json`). Default: `share/rasterizeddb/model`
+    /// beside the binary's directory, then `model` in it, then
+    /// `/usr/share/rasterizeddb/model`; the environment's
+    /// `RDB_SEMANTIC_MODEL_DIR` is read before those. Without the files the
+    /// server runs and semantic columns are searched by their words.
+    #[arg(long = "semantic-model-dir", value_name = "DIR")]
+    semantic_model_dir: Option<String>,
+
+    /// Texts embedded at once (default: half the cores). The starting value
+    /// of the hot `SET CONFIG semantic.threads`.
+    #[arg(long = "semantic-threads", value_name = "N")]
+    semantic_threads: Option<usize>,
+
     /// Whether the server log keeps the values written into a statement's
     /// text when it logs one (a failed statement, a describe gap). `off`
     /// blanks every string literal, as a hosted server needs: the operator's
@@ -1447,6 +1468,8 @@ fn apply_saved_hot_keys(args: &Args, stored: &std::collections::BTreeMap<String,
             #[cfg(feature = "query_stats")]
             "query_stats.enabled" => args.query_stats.is_some(),
             "auto_compact.enabled" => args.auto_compact.is_some(),
+            "semantic.enabled" => args.semantic.is_some(),
+            "semantic.threads" => args.semantic_threads.is_some(),
             "auto_compact.interval_secs" => args.auto_compact_interval_secs.is_some(),
             "auto_compact.min_slots" => args.auto_compact_min_slots.is_some(),
             "auto_compact.ratio" => args.auto_compact_ratio.is_some(),
@@ -2159,6 +2182,18 @@ fn main() -> std::io::Result<()> {
             Ok(on) => rasterizeddb_core::core::row_checksums::set_enabled(on),
             Err(e) => return Err(std::io::Error::other(format!("--data-checksums: {}", e))),
         }
+    }
+    if let Some(spec) = args.semantic.as_deref() {
+        match rasterizeddb_core::core::introspect::parse_bool(spec) {
+            Ok(on) => rasterizeddb_core::core::semantic::set_enabled(on),
+            Err(e) => return Err(std::io::Error::other(format!("--semantic: {}", e))),
+        }
+    }
+    if let Some(dir) = args.semantic_model_dir.as_deref() {
+        rasterizeddb_core::core::semantic::set_model_dir(std::path::Path::new(dir));
+    }
+    if let Some(n) = args.semantic_threads {
+        rasterizeddb_core::core::semantic::set_threads(n);
     }
     if let Some(spec) = args.auto_compact.as_deref() {
         match rasterizeddb_core::core::introspect::parse_bool(spec) {

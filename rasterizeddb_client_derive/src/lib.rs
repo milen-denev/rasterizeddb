@@ -42,6 +42,7 @@ use syn::{Data, DeriveInput, Fields, LitStr, Type, parse_macro_input};
 /// | `index`, `index = "hash"` | a secondary index: `btree` (default), `hash`, `gin`, `jsonb_path_ops` |
 /// | `column = "name"` | the column's name, when it is not the field's |
 /// | `sql_type = "VARCHAR(64)"` | the DDL type, when the field type's default is not wanted |
+/// | `search`, `search = "semantic"` | a `search_text` column: text found through typos, prefixes and ranking (`orm::Search`). Options, separated by commas: `english` (default) or `simple`; `semantic` to also find it by meaning; `immediate` to embed it in the statement that writes it |
 /// | `default = "…"` | a `DEFAULT` expression for the DDL |
 /// | `compression`, `compression = "zstd(19)"` | store a text, `jsonb`, `bytea` or array column's values compressed: zstd at level 3, or the level given (1 fastest to 22 smallest); `lz4` and `pglz` are taken as zstd. Applies to values written after it is set |
 /// | `renamed_from = "old"` | an earlier column name, for the migrator to rename (may repeat) |
@@ -355,6 +356,33 @@ fn field_attrs(attrs: &[syn::Attribute]) -> syn::Result<FieldAttrs> {
                 }
                 "column" | "rename" => out.column = Some(string(&meta)?),
                 "sql_type" => out.sql_type = Some(string(&meta)?),
+                "search" => {
+                    // `search`, or `search = "simple, semantic, immediate"`.
+                    let options = if meta.input.peek(syn::Token![=]) { string(&meta)? } else { String::new() };
+                    let (mut language, mut semantic, mut immediate) = ("english", false, false);
+                    for word in options.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+                        match word {
+                            "english" => language = "english",
+                            "simple" => language = "simple",
+                            "semantic" => semantic = true,
+                            "immediate" => immediate = true,
+                            _ => {
+                                return Err(meta.error(
+                                    "search takes \"english\" or \"simple\", \"semantic\" and \"immediate\", separated by commas",
+                                ));
+                            }
+                        }
+                    }
+                    if immediate && !semantic {
+                        return Err(meta.error("\"immediate\" is an option of a semantic search column"));
+                    }
+                    out.sql_type = Some(match (semantic, immediate) {
+                        (false, _) if language == "english" => "search_text".to_string(),
+                        (false, _) => format!("search_text('{language}')"),
+                        (true, false) => format!("search_text('{language}', semantic)"),
+                        (true, true) => format!("search_text('{language}', semantic, embed => 'immediate')"),
+                    });
+                }
                 "default" => out.default = Some(string(&meta)?),
                 "compression" => {
                     let method = if meta.input.peek(syn::Token![=]) {
@@ -394,7 +422,7 @@ fn field_attrs(attrs: &[syn::Attribute]) -> syn::Result<FieldAttrs> {
                 _ => {
                     return Err(meta.error(
                         "unknown rdb attribute; expected primary_key, serial, unique, index, \
-                         column, sql_type, default, compression, renamed_from, references, on_delete, \
+                         column, sql_type, search, default, compression, renamed_from, references, on_delete, \
                          on_update, json, text, skip, version, created_at, updated_at, \
                          soft_delete, has_many, has_one, belongs_to, many_to_many or count_of",
                     ));

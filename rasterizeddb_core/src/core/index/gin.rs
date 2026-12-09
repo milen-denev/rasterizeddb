@@ -137,6 +137,13 @@ pub struct GinIndex {
     graph_built: std::sync::atomic::AtomicBool,
     /// A save is being written.
     graph_saving: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The lexemes this index has seen, with how many texts each was in:
+    /// what a `search_text` column's typed words are corrected and
+    /// completed against (`core::search::lexicon`). Kept by the index a
+    /// `search_text` column is given (`search::is_search_index`), fed with
+    /// every text indexed and never taken from: a deleted text's lexemes
+    /// stay counted until the index is built again.
+    lexicon: Option<std::sync::Arc<crate::core::search::lexicon::Lexicon>>,
 }
 
 /// What a lookup is asked.
@@ -217,12 +224,28 @@ impl GinIndex {
     /// saved.
     pub fn build_finished(&self, proof: Proof<'_>) {
         crate::core::index_store::census::mutation(proof, self as *const Self as usize, "GinIndex::build_finished");
+        if let Some(lexicon) = &self.lexicon {
+            lexicon.save_in_background();
+        }
         let Some(graph) = &self.graph else { return };
         let differs = graph.build_finished();
         self.graph_built.store(true, Ordering::Release);
         if differs {
             self.save_graph();
         }
+    }
+
+    /// The lexicon of a `search_text` column's index.
+    pub fn lexicon(&self) -> Option<&std::sync::Arc<crate::core::search::lexicon::Lexicon>> {
+        self.lexicon.as_ref()
+    }
+
+    /// Whether what this index keeps beside its lists is what an earlier
+    /// run saved: a lexicon that was not read from its file holds nothing
+    /// of the rows a snapshot's lists would bring back, so such an index is
+    /// built from the rows.
+    pub fn lexicon_restored(&self) -> bool {
+        self.lexicon.as_ref().is_none_or(|l| l.restored())
     }
 
     /// Writes the graph's shape beside the table, on a thread of its own:
@@ -270,7 +293,14 @@ impl GinIndex {
             .map(|p| (p, super::paged::Budgets::current()));
         let column = source.columns.first().copied().unwrap_or(0);
         let graph_file = placement.filter(|_| source.ann && crate::core::vector::graph_cache()).map(|p| p.graph_file(&decl.name));
+        let lexicon = (!source.ann && !source.trigram && source.columns.len() == 1 && crate::core::search::is_search_index(&decl.name)).then(|| {
+            match placement {
+                Some(p) => crate::core::search::lexicon::Lexicon::open(&p.lexicon_file(&decl.name), source.simple),
+                None => crate::core::search::lexicon::Lexicon::in_memory(source.simple),
+            }
+        });
         let mut index = Self::build(decl, column, GinOpclass::Ops, Some(source), budgets);
+        index.lexicon = lexicon;
         if let (Some(path), Some(graph)) = (graph_file, index.graph.as_mut()) {
             // What an earlier run saved of this graph: its nodes wait for
             // the build that reads every row to confirm them.
@@ -339,6 +369,7 @@ impl GinIndex {
             graph_file: None,
             graph_built: std::sync::atomic::AtomicBool::new(false),
             graph_saving: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            lexicon: None,
             decl,
             column,
             opclass,
@@ -367,6 +398,7 @@ impl GinIndex {
             graph_file: _,
             graph_built: _,
             graph_saving: _,
+            lexicon: _,
             shards: _,
             paged: _,
             present: _,
@@ -468,7 +500,21 @@ impl GinIndex {
                 };
                 self.insert_items(proof, slot, placed.then(Vec::new))
             }
-            Some(source) => self.insert_items(proof, slot, source.items(get)),
+            Some(source) => match &self.lexicon {
+                // The text's lexemes once, for the lists and the lexicon.
+                Some(lexicon) => {
+                    let items = source.columns.first().and_then(|c| get(*c)).and_then(|raw| std::str::from_utf8(raw).ok()).map(|text| {
+                        let lexemes = crate::core::text_search::lexemes(source.configuration(), text);
+                        let seen: Vec<(&str, u64)> = lexemes.iter().map(|l| (l.text.as_str(), jsonb::gin_lexeme_item(&l.text))).collect();
+                        if !seen.is_empty() {
+                            lexicon.observe(&seen, lexemes.iter().map(|l| l.positions.len()).sum());
+                        }
+                        seen.into_iter().map(|(_, item)| item).collect::<Vec<u64>>()
+                    });
+                    self.insert_items(proof, slot, items)
+                }
+                None => self.insert_items(proof, slot, source.items(get)),
+            },
         }
     }
 
@@ -618,6 +664,9 @@ impl GinIndex {
         }
         if let Some(store) = &self.paged {
             store.clear();
+        }
+        if let Some(lexicon) = &self.lexicon {
+            lexicon.clear();
         }
         let mut present = self.present.write();
         present.clear();
@@ -1316,6 +1365,9 @@ fn leaf(toks: &[Token]) -> JsonExpr {
         && eq == "="
         && is_true(truth)
     {
+        if let Some(leaf) = search_leaf(&operand.expr) {
+            return leaf;
+        }
         return match nearest_leaf(&operand.expr) {
             Some(leaf) => leaf,
             None => text_leaf(&operand.expr),
@@ -1355,6 +1407,93 @@ fn leaf(toks: &[Token]) -> JsonExpr {
         _ => return JsonExpr::Opaque,
     };
     JsonExpr::Leaf { column, op }
+}
+
+/// `__rdb_search_match('<options>', '<text>', column, lexemes[, vector], …)`:
+/// what `search::sql` writes `search(...)` as. Its words become the lexemes
+/// each needs of a column (the word itself, its corrections and its
+/// completions, from the column's lexicon), under AND or OR as the call
+/// matches all words or any; a mode that compares meanings adds the query
+/// vector's neighbours in each semantic column's graph. What the index
+/// cannot tell (an excluded word, a phrase's order) the row's own check
+/// decides.
+fn search_leaf(expr: &crate::core::rql::expr::Expr) -> Option<JsonExpr> {
+    use crate::core::rql::expr::{Expr, TextFunc};
+    use crate::core::rql::pg_functions::PgFunc;
+    use crate::core::search::query::{self, Mode, Options};
+    let Expr::Call(TextFunc::Pg(PgFunc::SearchMatch), args) = expr else {
+        return None;
+    };
+    let leaf = (|| {
+        let options = literal_text(args.first()?)?;
+        let text = literal_text(args.get(1)?)?;
+        let decoded = Options::decode(&options)?;
+        let compiled = query::compiled(&options, &text, &|t| crate::core::semantic::embed_query(t)).ok()?;
+        // Each column's text and vector, by `write_order`.
+        let mut columns: Vec<(u32, Option<u32>)> = Vec::with_capacity(decoded.columns.len());
+        let mut at = 2;
+        for column in &decoded.columns {
+            let Expr::Column(field) = args.get(at)? else { return None };
+            let vector = if column.semantic {
+                let Expr::Column(vector) = args.get(at + 2)? else { return None };
+                Some(vector.write_order as u32)
+            } else {
+                None
+            };
+            columns.push((field.write_order as u32, vector));
+            at += if column.semantic { 3 } else { 2 };
+        }
+        let words: Option<JsonExpr> = compiled.index_words().map(|words| {
+            let mut each: Vec<JsonExpr> = words
+                .into_iter()
+                .map(|variants| {
+                    JsonExpr::Or(
+                        variants
+                            .into_iter()
+                            .map(|(place, item)| JsonExpr::Leaf {
+                                column: columns[place].0,
+                                op: JsonOp::Lexeme { simple: decoded.columns[place].simple, columns: vec![columns[place].0], item },
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            if each.len() == 1 {
+                each.pop().expect("one")
+            } else if compiled.all {
+                JsonExpr::And(each)
+            } else {
+                JsonExpr::Or(each)
+            }
+        });
+        let near: Vec<JsonExpr> = match (&compiled.vector, compiled.mode) {
+            (Some(vector), Mode::Semantic | Mode::Hybrid) => columns
+                .iter()
+                .filter_map(|(_, v)| *v)
+                .map(|column| JsonExpr::Leaf {
+                    column,
+                    op: JsonOp::Nearest {
+                        query: vector.iter().map(|x| x.to_bits()).collect(),
+                        limit: compiled.neighbours,
+                        width: 0,
+                        metric: crate::core::vector_graph::AnnMetric::Cosine,
+                    },
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut any: Vec<JsonExpr> = match compiled.mode {
+            Mode::Keyword => return words,
+            Mode::Semantic => Vec::new(),
+            Mode::Hybrid => words.into_iter().collect(),
+        };
+        if near.is_empty() {
+            return None;
+        }
+        any.extend(near);
+        Some(if any.len() == 1 { any.pop().expect("one") } else { JsonExpr::Or(any) })
+    })();
+    Some(leaf.unwrap_or(JsonExpr::Opaque))
 }
 
 /// `__rdb_knn(column, '[…]', k)`: the conjunct `rql::vector_sql` adds to a

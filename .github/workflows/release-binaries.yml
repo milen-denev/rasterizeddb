@@ -243,6 +243,9 @@ jobs:
             [ "${{ runner.os }}" = Windows ] || cp "$rel/rasterizeddb_kms" "dist/$server/rasterizeddb-kms"
             cp README.md LICENSE-POLYFORM-SB "dist/$server/"
             cp branding/rasterizeddb.svg "dist/$server/rasterizeddb.svg"
+            # The model of semantic search_text columns (docs/search.md),
+            # found by the server as `model/` beside it.
+            bash .github/scripts/fetch-semantic-model.sh "dist/$server/model"
             cd dist
             echo "server=$(pack "$server")" >> "$GITHUB_OUTPUT"
             if [ "${{ matrix.p.studio }}" = true ]; then
@@ -262,6 +265,7 @@ jobs:
           cp "$rel/rasterizeddb_core$ext" "dist/$server/rasterizeddb$ext"
           cp README.md LICENSE-GPL "dist/$server/"
           cp branding/rasterizeddb.svg "dist/$server/rasterizeddb.svg"
+          bash .github/scripts/fetch-semantic-model.sh "dist/$server/model"
           gateway="rasterizeddb-gateway-$version-${{ matrix.p.name }}"
           mkdir -p "dist/$gateway"
           cp "$rel/rasterizeddb_gateway$ext" "dist/$gateway/rasterizeddb-gateway$ext"

@@ -475,6 +475,37 @@ pub(crate) struct Rel {
     pub acl: Vec<String>,
     /// Row-level security on, and forced on its owner (R3).
     pub rls: (bool, bool),
+    /// Its `search_text` columns, as `pg_rdb_search_columns` lists them:
+    /// (column, configuration, embedding, declaration). The embedding is
+    /// `none`, `background` or `immediate`.
+    pub search: Vec<(String, &'static str, &'static str, String)>,
+}
+
+/// A table's `search_text` columns (`core::search`), for [`Rel::search`].
+#[cfg(feature = "search")]
+fn search_columns(schema: &TableSchema) -> Vec<(String, &'static str, &'static str, String)> {
+    use crate::core::search::Embed;
+    crate::core::search::declared(&schema.fields, &schema.generated)
+        .into_iter()
+        .map(|decl| {
+            let declaration = decl.display();
+            (
+                decl.column,
+                if decl.simple { "simple" } else { "english" },
+                match decl.semantic {
+                    None => "none",
+                    Some(Embed::Later) => "background",
+                    Some(Embed::Now) => "immediate",
+                },
+                declaration,
+            )
+        })
+        .collect()
+}
+
+#[cfg(not(feature = "search"))]
+fn search_columns(_schema: &TableSchema) -> Vec<(String, &'static str, &'static str, String)> {
+    Vec::new()
 }
 
 /// A role, as `pg_roles` lists it.
@@ -1332,6 +1363,7 @@ pub(crate) async fn build_model(
         rels.push(Rel {
             acl: Vec::new(),
             rls: (false, false),
+            search: search_columns(&schema),
             oid: oid_of(name),
             name: name.to_string(),
             kind: if materialized.contains(&name) {
@@ -1453,6 +1485,7 @@ pub(crate) async fn build_model(
         rels.push(Rel {
             acl: Vec::new(),
             rls: (false, false),
+            search: Vec::new(),
             oid: oid_of(&view.name),
             name: view.name.clone(),
             kind: "v",
@@ -1468,6 +1501,7 @@ pub(crate) async fn build_model(
     }
     for name in &gathered.sequences {
         rels.push(Rel {
+            search: Vec::new(),
             oid: oid_of(name),
             name: name.clone(),
             kind: "S",
@@ -1925,6 +1959,7 @@ pub(crate) const NEW_VIEWS: &[&str] = &[
     "pg_attrdef",
     "pg_constraint",
     "pg_rdb_constraint_keys",
+    "pg_rdb_search_columns",
     "pg_am",
     "pg_roles",
     "pg_authid",
@@ -2124,6 +2159,17 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
         // as plain columns a join can key on (`catalog_views::
         // constraint_key_positions`).
         "pg_rdb_constraint_keys" => &[("conoid", I64), ("n", I32), ("conkey", I16), ("confkey", I16)],
+        // The `search_text` columns of the database (`core::search`): the
+        // table and column, the language configuration, how the column is
+        // embedded (`none`, `background`, `immediate`), and the type as it
+        // was declared.
+        "pg_rdb_search_columns" => &[
+            ("table_name", STRING),
+            ("column_name", STRING),
+            ("configuration", STRING),
+            ("embedding", STRING),
+            ("declaration", STRING),
+        ],
         "pg_constraint" => &[
             ("oid", I64),
             ("conname", STRING),
@@ -2707,6 +2753,15 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             }
             rows
         }
+        "pg_rdb_search_columns" => model
+            .rels
+            .iter()
+            .flat_map(|rel| {
+                rel.search.iter().map(move |(column, configuration, embedding, declaration)| {
+                    vec![t(&rel.name), t(column), t(*configuration), t(*embedding), t(declaration)]
+                })
+            })
+            .collect(),
         "pg_rdb_constraint_keys" => model
             .rels
             .iter()

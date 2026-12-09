@@ -79,6 +79,8 @@ mod temp_relation_tests;
 mod block_error_tests;
 #[cfg(test)]
 mod feature_round_tests;
+#[cfg(all(test, feature = "search"))]
+mod search_tests;
 #[cfg(all(test, feature = "vector"))]
 mod vector_recall_tests;
 #[cfg(all(test, feature = "vector"))]
@@ -10263,6 +10265,19 @@ pub(crate) fn rewrite_statement_text<'a>(
     // ran.
     if let Cow::Owned(flat) = crate::core::sql_scan::flatten_whitespace(&stmt) {
         stmt = Cow::Owned(flat);
+    }
+    // `search_text` (`core::search`): the type in a table's DDL, and
+    // `search(...)` with its score, highlight and snippet in a query, before
+    // anything below reads the statement.
+    #[cfg(feature = "search")]
+    {
+        match crate::core::search::sql::rewrite_ddl(&stmt) {
+            Some(Ok(text)) => stmt = Cow::Owned(text),
+            Some(Err(reason)) => return Err(("0A000", reason)),
+            None => {}
+        }
+        let searches = crate::core::search::sql::rewrite_query(database, &stmt);
+        take(&mut stmt, searches);
     }
     // pgvector's type and operators (`rql::vector_sql`), first: nothing
     // below reads `<->` or `vector(3)`. Then a nearest-neighbour query over
