@@ -43,6 +43,13 @@ const RETRY: Duration = Duration::from_secs(30);
 pub static STORED: AtomicU64 = AtomicU64::new(0);
 pub static FAILED: AtomicU64 = AtomicU64::new(0);
 
+/// Why the last table that could not be embedded could not, until one is.
+pub fn last_error() -> Option<String> {
+    LAST_ERROR.lock().clone()
+}
+
+static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
 fn dirty() -> &'static Mutex<HashSet<(u64, String)>> {
     static DIRTY: std::sync::OnceLock<Mutex<HashSet<(u64, String)>>> = std::sync::OnceLock::new();
     DIRTY.get_or_init(|| Mutex::new(HashSet::new()))
@@ -110,20 +117,28 @@ where
                     }
                 }
             }
-            let work: Vec<(u64, String)> = dirty().lock().iter().cloned().collect();
+            // This catalogue's tables only: a process may hold several
+            // catalogues (an embedded engine's, a test's), each with its own
+            // task over the one set of marks.
+            let ours = |id: u64| all_databases.iter().any(|d| d.id == id);
+            let work: Vec<(u64, String)> = dirty().lock().iter().filter(|(id, _)| ours(*id)).cloned().collect();
             let mut again = false;
             if super::enabled() {
                 for (id, table) in work {
-                    let Some(database) = all_databases.iter().find(|d| d.id == id) else {
-                        dirty().lock().remove(&(id, table));
-                        continue;
-                    };
+                    let Some(database) = all_databases.iter().find(|d| d.id == id) else { continue };
                     // Taken out first: a statement that marks the table
                     // while it is read marks it again.
                     dirty().lock().remove(&(id, table.clone()));
                     match sweep(database, &table).await {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            // Only its own error is cleared by a table.
+                            let mut last = LAST_ERROR.lock();
+                            if last.as_ref().is_some_and(|e| e.starts_with(&format!("\"{table}\": "))) {
+                                *last = None;
+                            }
+                        }
                         Err(reason) => {
+                            *LAST_ERROR.lock() = Some(format!("\"{table}\": {reason}"));
                             log::warn!("embedding the texts of \"{table}\": {reason}; it is tried again");
                             dirty().lock().insert((id, table));
                             again = true;
@@ -131,7 +146,7 @@ where
                     }
                 }
             }
-            let waiting = !dirty().lock().is_empty();
+            let waiting = dirty().lock().iter().any(|(id, _)| ours(*id));
             if waiting && !again && super::enabled() {
                 tokio::time::sleep(GATHER).await;
                 continue;
@@ -152,8 +167,10 @@ fn ident(name: &str) -> String {
 }
 
 async fn run(database: &rclite::Arc<Database>, sql: &str) -> Result<Vec<u8>, String> {
+    // Read as a client's statement is (casts, quoted names).
+    let sql = crate::pgwire::rewrite_statement_text(database, sql).map_err(|(_, reason)| reason)?;
     let purpose =
-        crate::core::rql::lexer_s1::recognize_query_purpose(sql).ok_or_else(|| format!("could not read {sql}"))?;
+        crate::core::rql::lexer_s1::recognize_query_purpose(&sql).ok_or_else(|| format!("could not read {sql}"))?;
     let response = crate::core::rql::executor::execute(purpose, database.clone()).await;
     match response.first() {
         Some(3) => Err(String::from_utf8_lossy(&response[1..]).to_string()),
@@ -192,7 +209,7 @@ async fn sweep(database: &rclite::Arc<Database>, table: &str) -> Result<(), Stri
             );
             let response = run(database, &select).await?;
             if response.first() != Some(&2) {
-                break;
+                return Err("the texts to embed were not answered as rows".to_string());
             }
             let rows = crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| e.to_string())?;
             if rows.is_empty() {

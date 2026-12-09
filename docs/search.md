@@ -39,8 +39,8 @@ no service to run. The surface is SQL, the Rust client and the .NET client.
 A `search_text` column is a `text` column everywhere else: it takes and gives
 strings, compares, sorts, and has `text`'s type in every driver. What makes it
 searchable is kept beside it in hidden columns and in two indexes the engine
-names and maintains (`__rdb_search_<table>_<column>`, and for a semantic
-column `__rdb_searchv_<table>_<column>`).
+names and maintains (`rdb_search_<table>_<column>`, and for a semantic
+column `rdb_searchv_<table>_<column>`).
 
 ```sql
 ALTER TABLE t ADD COLUMN notes search_text;

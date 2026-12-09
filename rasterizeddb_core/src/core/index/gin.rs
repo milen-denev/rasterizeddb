@@ -359,10 +359,18 @@ impl GinIndex {
                 .ok()
         });
         let graph = text.as_ref().filter(|s| s.ann).map(|_| {
-            crate::core::vector_graph::Graph::new(match decl.method {
+            let metric = match decl.method {
                 super::decl::Method::Ann { metric } => metric,
                 _ => crate::core::vector_graph::AnnMetric::L2,
-            })
+            };
+            // A semantic `search_text` column's index: one byte an element
+            // in memory (384 bytes a row, not 1536). It only proposes rows;
+            // a search scores each from the vector the row stores.
+            if crate::core::search::is_vector_index(&decl.name) {
+                crate::core::vector_graph::Graph::with_quantized(metric, true)
+            } else {
+                crate::core::vector_graph::Graph::new(metric)
+            }
         });
         GinIndex {
             graph,

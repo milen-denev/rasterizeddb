@@ -38,7 +38,7 @@
 //! by the lexeme as written and not by a misspelling or a prefix of it,
 //! until a row with the lexeme is written again or the index is rebuilt.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -60,14 +60,24 @@ const MAX_TERM_BYTES: usize = 64;
 pub const MAX_FUZZY: usize = 24;
 pub const MAX_PREFIX: usize = 64;
 
+/// Laid out for its size: a table with a million distinct lexemes (codes,
+/// names, numbers in the text) keeps a million entries here for as long as
+/// it is open, so a lexeme is its bytes in one string and a few integers,
+/// about 70 bytes with its share of `grams`, and nothing is allocated for
+/// it alone.
 struct Inner {
-    /// Lexemes by id.
-    terms: Vec<Arc<str>>,
+    /// Every lexeme's bytes, end to end, in the order they were first seen.
+    text: String,
+    /// Where each lexeme begins in `text`, by id, and where the last ends.
+    starts: Vec<u32>,
     /// Texts each lexeme was in, by id: moved under the read lock.
     counts: Vec<AtomicU32>,
-    sorted: BTreeMap<Arc<str>, u32>,
-    /// Ids by item (`jsonb::gin_lexeme_item`) of the lexemes held.
-    seen: HashMap<u64, u32, ahash::RandomState>,
+    /// The ids, found by a lexeme's item (`jsonb::gin_lexeme_item`).
+    seen: hashbrown::HashTable<u32>,
+    /// The ids in the order of their lexemes, for the lexemes a prefix
+    /// begins; `recent` holds the ones not yet merged in, in no order.
+    ordered: Vec<u32>,
+    recent: Vec<u32>,
     /// Ids by (two neighbouring characters, the lexeme's length): the
     /// lexemes that share enough of these with a word are the ones worth
     /// measuring against it.
@@ -100,7 +110,7 @@ struct Appender {
 /// One variant of a query word.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Variant {
-    pub term: Arc<str>,
+    pub term: String,
     /// Texts the lexeme was in.
     pub count: u32,
     /// Edits between the word and the lexeme (0 for the word itself and
@@ -176,6 +186,11 @@ pub fn forgiven(length: usize) -> usize {
     }
 }
 
+/// Lexemes kept apart from the ordered ids before they are merged in: a
+/// prefix reads all of them, so few; a merge moves every id, so not one at
+/// a time.
+const RECENT_MOST: usize = 4096;
+
 impl Inner {
     fn count_more(&self, id: u32, by: u32) {
         let count = &self.counts[id as usize];
@@ -189,27 +204,52 @@ impl Inner {
 
     fn new() -> Inner {
         Inner {
-            terms: Vec::new(),
+            text: String::new(),
+            starts: vec![0],
             counts: Vec::new(),
-            sorted: BTreeMap::new(),
-            seen: HashMap::with_hasher(ahash::RandomState::new()),
+            seen: hashbrown::HashTable::new(),
+            ordered: Vec::new(),
+            recent: Vec::new(),
             grams: HashMap::with_hasher(ahash::RandomState::new()),
         }
     }
 
+    fn len(&self) -> usize {
+        self.counts.len()
+    }
+
+    fn term(&self, id: u32) -> &str {
+        &self.text[self.starts[id as usize] as usize..self.starts[id as usize + 1] as usize]
+    }
+
+    /// The id of `term`, whose item is `item`.
+    fn find(&self, term: &str, item: u64) -> Option<u32> {
+        self.seen.find(item, |&id| self.term(id) == term).copied()
+    }
+
     /// Adds `term` with `count`, or adds `count` to it; whether it is new.
     fn add(&mut self, term: &str, item: u64, count: u32) -> bool {
-        if let Some(&id) = self.sorted.get(term) {
+        if let Some(id) = self.find(term, item) {
             self.count_more(id, count);
-            self.seen.insert(item, id);
             return false;
         }
-        let id = self.terms.len() as u32;
-        let shared: Arc<str> = Arc::from(term);
-        self.terms.push(shared.clone());
+        // Offsets are 32 bits: four gigabytes of distinct lexemes is past
+        // what one index's lexicon is for, and the rest are found as written.
+        let Ok(end) = u32::try_from(self.text.len() + term.len()) else { return false };
+        let id = self.len() as u32;
+        self.text.push_str(term);
+        self.starts.push(end);
         self.counts.push(AtomicU32::new(count));
-        self.sorted.insert(shared, id);
-        self.seen.insert(item, id);
+        {
+            let (text, starts) = (&self.text, &self.starts);
+            self.seen.insert_unique(item, id, |&held| {
+                crate::core::jsonb::gin_lexeme_item(&text[starts[held as usize] as usize..starts[held as usize + 1] as usize])
+            });
+        }
+        self.recent.push(id);
+        if self.recent.len() > RECENT_MOST.max(self.ordered.len() / 16) {
+            self.merge_recent();
+        }
         let chars: Vec<char> = term.chars().collect();
         let length = chars.len();
         pairs(&chars, |a, b| {
@@ -219,6 +259,55 @@ impl Inner {
             }
         });
         true
+    }
+
+    /// `recent` into `ordered`.
+    fn merge_recent(&mut self) {
+        if self.recent.is_empty() {
+            return;
+        }
+        let mut recent = std::mem::take(&mut self.recent);
+        recent.sort_unstable_by(|a, b| self.term(*a).cmp(self.term(*b)));
+        let old = std::mem::take(&mut self.ordered);
+        let mut merged = Vec::with_capacity(old.len() + recent.len());
+        let (mut i, mut j) = (0, 0);
+        while i < old.len() && j < recent.len() {
+            if self.term(old[i]) <= self.term(recent[j]) {
+                merged.push(old[i]);
+                i += 1;
+            } else {
+                merged.push(recent[j]);
+                j += 1;
+            }
+        }
+        merged.extend_from_slice(&old[i..]);
+        merged.extend_from_slice(&recent[j..]);
+        self.ordered = merged;
+    }
+
+    /// The ids of the lexemes that begin with `prefix` and are longer, at
+    /// most `most` of the ordered ones and every recent one.
+    fn beginning(&self, prefix: &str, most: usize) -> Vec<u32> {
+        let from = self.ordered.partition_point(|&id| self.term(id) <= prefix);
+        let mut out: Vec<u32> = self.ordered[from..].iter().copied().take_while(|&id| self.term(id).starts_with(prefix)).take(most).collect();
+        out.extend(self.recent.iter().copied().filter(|&id| {
+            let term = self.term(id);
+            term.len() > prefix.len() && term.starts_with(prefix)
+        }));
+        out
+    }
+
+    /// Memory given back after a load or a build: the lists grew by
+    /// doubling.
+    fn fit(&mut self) {
+        self.merge_recent();
+        self.text.shrink_to_fit();
+        self.starts.shrink_to_fit();
+        self.counts.shrink_to_fit();
+        self.ordered.shrink_to_fit();
+        for list in self.grams.values_mut() {
+            list.shrink_to_fit();
+        }
     }
 }
 
@@ -325,6 +414,7 @@ impl Lexicon {
             }
             inner.add(term, crate::core::jsonb::gin_lexeme_item(term), count);
         }
+        inner.fit();
         Some((documents, length))
     }
 
@@ -350,7 +440,7 @@ impl Lexicon {
     }
 
     pub fn terms(&self) -> usize {
-        self.inner.read().terms.len()
+        self.inner.read().len()
     }
 
     /// One text's lexemes, each with its item: counted, and the new ones
@@ -365,8 +455,8 @@ impl Lexicon {
         {
             let inner = self.inner.read();
             for &(term, item) in lexemes {
-                match inner.seen.get(&item) {
-                    Some(&id) => inner.count_more(id, 1),
+                match inner.find(term, item) {
+                    Some(id) => inner.count_more(id, 1),
                     None => unknown.push((term, item)),
                 }
             }
@@ -477,8 +567,10 @@ impl Lexicon {
     }
 
     /// The build that read every row is done, or the server is stopping:
-    /// the counts are worth writing down.
+    /// the counts are worth writing down, and what the lists grew past
+    /// their contents is given back.
     pub fn save_in_background(&self) {
+        self.inner.write().fit();
         if self.path.is_none() || self.saving.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -505,14 +597,14 @@ impl Lexicon {
         let mut bytes = Vec::new();
         {
             let inner = self.inner.read();
-            bytes.reserve(inner.terms.len() * 12 + 64);
+            bytes.reserve(inner.text.len() + inner.len() * 4 + 64);
             bytes.extend_from_slice(self.header.as_bytes());
             bytes.push(b'\n');
             bytes.extend_from_slice(
                 format!("\t{}\t{}\n", self.documents.load(Ordering::Relaxed), self.length.load(Ordering::Relaxed)).as_bytes(),
             );
-            for (term, count) in inner.terms.iter().zip(&inner.counts) {
-                bytes.extend_from_slice(term.as_bytes());
+            for (id, count) in inner.counts.iter().enumerate() {
+                bytes.extend_from_slice(inner.term(id as u32).as_bytes());
                 bytes.push(b'\t');
                 bytes.extend_from_slice(count.load(Ordering::Relaxed).to_string().as_bytes());
                 bytes.push(b'\n');
@@ -534,7 +626,7 @@ impl Lexicon {
     /// Texts `term` was in (0 for a lexeme never seen).
     pub fn count(&self, term: &str) -> u32 {
         let inner = self.inner.read();
-        inner.sorted.get(term).map_or(0, |id| inner.count_of(*id))
+        inner.find(term, crate::core::jsonb::gin_lexeme_item(term)).map_or(0, |id| inner.count_of(id))
     }
 
     /// The lexemes within `limit` edits of `word`, `word` itself left out,
@@ -569,14 +661,14 @@ impl Lexicon {
             if usize::from(count) < needed {
                 continue;
             }
-            let term = &inner.terms[id as usize];
-            if &**term == word {
+            let term = inner.term(id);
+            if term == word {
                 continue;
             }
             other.clear();
             other.extend(term.chars());
             if let Some(d) = distance(&chars, &other, limit) {
-                out.push(Variant { term: term.clone(), count: inner.count_of(id), distance: d as u8, prefix: false });
+                out.push(Variant { term: term.to_string(), count: inner.count_of(id), distance: d as u8, prefix: false });
             }
         }
         out.sort_by(|a, b| a.distance.cmp(&b.distance).then(b.count.cmp(&a.count)).then(a.term.cmp(&b.term)));
@@ -591,18 +683,13 @@ impl Lexicon {
             return Vec::new();
         }
         let inner = self.inner.read();
-        let mut out: Vec<Variant> = inner
-            .sorted
-            .range::<str, _>((std::ops::Bound::Excluded(prefix), std::ops::Bound::Unbounded))
-            .take_while(|(term, _)| term.starts_with(prefix))
-            // A prefix as common as `a` names more lexemes than are worth
-            // ranking: the most frequent of the first few thousand.
-            .take(4096)
-            .map(|(term, id)| Variant { term: term.clone(), count: inner.count_of(*id), distance: 0, prefix: true })
-            .collect();
-        out.sort_by(|a, b| b.count.cmp(&a.count).then(a.term.cmp(&b.term)));
-        out.truncate(MAX_PREFIX);
-        out
+        // A prefix as common as `a` names more lexemes than are worth
+        // ranking: the most frequent of the first few thousand. Only the
+        // ones kept are copied out.
+        let mut ids = inner.beginning(prefix, 4096);
+        ids.sort_unstable_by(|a, b| inner.count_of(*b).cmp(&inner.count_of(*a)).then_with(|| inner.term(*a).cmp(inner.term(*b))));
+        ids.truncate(MAX_PREFIX);
+        ids.into_iter().map(|id| Variant { term: inner.term(id).to_string(), count: inner.count_of(id), distance: 0, prefix: true }).collect()
     }
 }
 

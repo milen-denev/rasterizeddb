@@ -515,9 +515,10 @@ impl Graph {
         Graph { metric, inner: RwLock::new(Inner::new()), unsaved: std::sync::atomic::AtomicU64::new(0) }
     }
 
-    /// [`Self::new`], quantised or not whatever the knob says.
-    #[cfg(test)]
-    fn with_quantized(metric: AnnMetric, quantized: bool) -> Graph {
+    /// [`Self::new`], quantised or not whatever the knob says: a
+    /// `search_text` column's own index is always quantised
+    /// (`search::is_vector_index`).
+    pub fn with_quantized(metric: AnnMetric, quantized: bool) -> Graph {
         Graph { metric, inner: RwLock::new(Inner::with(quantized)), unsaved: std::sync::atomic::AtomicU64::new(0) }
     }
 

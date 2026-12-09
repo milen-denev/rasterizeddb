@@ -14227,6 +14227,10 @@ fn generated_update_statement(
         // (`semantic::pending`): the one value such a column takes that its
         // expression did not make.
         if crate::core::search::eval::is_store_assignment(name, value) {
+            // Checked here, where it can be refused; written as its literal
+            // below.
+            crate::core::search::eval::store_literal(value)?;
+            defaulted = true;
             continue;
         }
         if !value.trim().eq_ignore_ascii_case("DEFAULT") {
@@ -14262,6 +14266,11 @@ fn generated_update_statement(
                 && crate::core::rql::generated::expression_for(&column, &schema.generated).is_some()
             {
                 format!("{} = {}", column, column)
+            } else if crate::core::search::eval::is_store_assignment(&column, value) {
+                match crate::core::search::eval::store_literal(value) {
+                    Ok(literal) => format!("{} = {}", column, literal),
+                    Err(_) => assignment.trim().to_string(),
+                }
             } else {
                 assignment.trim().to_string()
             }
@@ -14326,7 +14335,7 @@ fn recompute_generated_in_update(
     // A vector companion the embedding task stores is kept as assigned.
     let stored: Vec<String> = assignments
         .iter()
-        .filter(|(name, value)| crate::core::search::eval::is_store_assignment(name, value))
+        .filter(|(name, value)| crate::core::search::eval::is_stored_literal(name, value))
         .map(|(name, _)| name.clone())
         .collect();
     // A generated column's own `g = g` placeholder is not an input of anything.
@@ -19503,8 +19512,12 @@ fn sequences_named_elsewhere(
 async fn compute_generated_column(database: &Arc<Database>, table_name: &str, column: &str, tx: TxId) -> Vec<u8> {
     // A case-insensitive column's key companion is hidden, so no statement
     // names it: writing its column recomputes it.
-    let sql = match crate::core::rql::collation::companion_of(column) {
-        Some((base, _)) => {
+    // The same for a `search_text` column's companions.
+    let base = crate::core::rql::collation::companion_of(column)
+        .map(|(base, _)| base)
+        .or_else(|| crate::core::search::companion_of(column).map(|(base, _)| base));
+    let sql = match base {
+        Some(base) => {
             let base = crate::core::rql::collation::ident(base);
             format!("UPDATE {} SET {base} = {base}", table_name)
         }

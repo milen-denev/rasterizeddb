@@ -8778,6 +8778,42 @@ fn distance_in_place(func: &TextFunc, args: &[Expr], row: &Row, schema: &[Schema
     .map(distance_value)
 }
 
+/// A `search_text` match or score by words, read from the row's cells where
+/// they are (`search::eval::over_cells`). `None` for any other call.
+fn search_in_place(func: &TextFunc, args: &[Expr], row: &Row, schema: &[SchemaField]) -> Option<Result<Value, String>> {
+    use crate::core::rql::pg_functions::PgFunc;
+    let score = match func {
+        TextFunc::Pg(PgFunc::SearchMatch) => false,
+        TextFunc::Pg(PgFunc::SearchScore) => true,
+        _ => return None,
+    };
+    let [Expr::Literal { bytes: options, db_type: DbType::STRING }, Expr::Literal { bytes: text, db_type: DbType::STRING }, columns @ ..] = args else {
+        return None;
+    };
+    let plain = |c: &Expr| matches!(c, Expr::Column(f) if matches!(f.db_type, DbType::STRING | DbType::BYTEA | DbType::VECTOR));
+    if !columns.iter().all(plain) {
+        return None;
+    }
+    crate::core::search::eval::over_cells(score, options, text, columns.len(), &|at| {
+        let Expr::Column(field) = &columns[at] else { return None };
+        // NULL as `column_value` reads it: by the companion flag, or the cell's own type.
+        if let Some(flag) = crate::core::rql::nullable::flag_field(&field.name, schema)
+            && row
+                .columns
+                .iter()
+                .find(|c| u64::from(c.schema_id) == flag.write_order)
+                .is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice()))
+        {
+            return None;
+        }
+        row.columns
+            .iter()
+            .find(|c| u64::from(c.schema_id) == field.write_order)
+            .filter(|c| c.column_type != DbType::NULL)
+            .map(|c| c.data.into_slice())
+    })
+}
+
 /// A distance as the value a call answers: a float, or NULL.
 fn distance_value(d: Result<Option<f64>, String>) -> Result<Value, String> {
     d.map(|d| match d {
@@ -8986,6 +9022,9 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
         }
         Expr::Call(func, args) => {
             if let Some(answer) = distance_in_place(func, args, row, schema) {
+                return answer;
+            }
+            if let Some(answer) = search_in_place(func, args, row, schema) {
                 return answer;
             }
             let mut values = Vec::with_capacity(args.len());

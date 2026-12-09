@@ -95,7 +95,7 @@ async fn highlights_and_snippets_mark_what_was_found() {
     );
     assert_eq!(
         one(&db, &mut s, "SELECT search_highlight(title, '[', ']') FROM films WHERE search(title, 'knights') AND id = 3").await,
-        "A [Knight]'s Tale"
+        "A [Knight's] Tale"
     );
     let snippet = one(&db, &mut s, "SELECT search_snippet(body, 6) FROM films WHERE search(title, body, 'gotham') AND id = 4").await;
     assert!(snippet.contains("<mark>Gotham</mark>"), "{snippet}");
@@ -178,27 +178,134 @@ async fn alter_table_declares_and_undeclares_search() {
 }
 
 /// The catalogue lists the search columns, and a dump's statements (the
-/// columns as `text`, then their indexes by name) declare them again.
+/// columns as `text`, then the table's indexes as the catalogue defines
+/// them) declare them again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_catalogue_lists_search_columns_and_a_dump_restores_them() {
     let db = db().await;
     let mut s = session(&db);
-    films(&db, &mut s).await;
-    let listed = ok(&db, &mut s, "SELECT column_name, configuration, embedding, declaration FROM pg_rdb_search_columns WHERE table_name = 'films' ORDER BY column_name").await;
+    ok(&db, &mut s, "CREATE TABLE src (id bigint PRIMARY KEY, title search_text, code search_text('simple'), body search_text('english', semantic))").await;
+    ok(&db, &mut s, "INSERT INTO src VALUES (1, 'The Dark Knight', 'AB-1', 'A vigilante'), (2, 'Dark City', 'CD-2', 'No sun')").await;
     let row = |r: &Vec<Option<String>>| r.iter().map(|c| c.clone().unwrap_or_default()).collect::<Vec<_>>().join("|");
-    assert_eq!(listed.iter().map(row).collect::<Vec<_>>(), ["body|english|none|search_text", "title|english|none|search_text"]);
-    // What a dump writes for a table like it.
-    ok(&db, &mut s, "CREATE TABLE copy (id bigint PRIMARY KEY, title text, code text)").await;
-    ok(&db, &mut s, "INSERT INTO copy VALUES (1, 'The Dark Knight', 'AB-1'), (2, 'Dark City', 'CD-2')").await;
-    ok(&db, &mut s, "CREATE INDEX __rdb_search_copy_title ON copy USING gin (to_tsvector('english', title))").await;
-    ok(&db, &mut s, "CREATE INDEX __rdb_search_copy_code ON copy USING gin (to_tsvector('simple', code))").await;
-    let listed = ok(&db, &mut s, "SELECT column_name, configuration, embedding, declaration FROM pg_rdb_search_columns WHERE table_name = 'copy' ORDER BY column_name").await;
-    assert_eq!(listed.iter().map(row).collect::<Vec<_>>(), ["code|simple|none|search_text('simple')", "title|english|none|search_text"]);
-    assert_eq!(ids(&db, &mut s, "SELECT id FROM copy WHERE search(title, 'knigth')").await, ["1"]);
-    assert_eq!(ids(&db, &mut s, "SELECT id FROM copy WHERE search(code, 'cd')").await, ["2"]);
+    let listed = |table: &'static str| format!("SELECT column_name, configuration, embedding, declaration FROM pg_rdb_search_columns WHERE table_name = '{table}' ORDER BY column_name");
+    let expected = ["body|english|background|search_text('english', semantic)", "code|simple|none|search_text('simple')", "title|english|none|search_text"];
+    assert_eq!(ok(&db, &mut s, &listed("src")).await.iter().map(row).collect::<Vec<_>>(), expected);
+    // The indexes as a dump reads them, in name order, written for a copy
+    // of the table whose columns are text.
+    let definitions = column(&ok(&db, &mut s, "SELECT indexdef FROM pg_indexes WHERE tablename = 'src' AND indexname LIKE 'rdb_search%' ORDER BY indexname").await);
+    assert_eq!(definitions.len(), 4, "{definitions:?}");
+    ok(&db, &mut s, "CREATE TABLE dst (id bigint PRIMARY KEY, title text, code text, body text)").await;
+    ok(&db, &mut s, "INSERT INTO dst VALUES (1, 'The Dark Knight', 'AB-1', 'A vigilante'), (2, 'Dark City', 'CD-2', 'No sun')").await;
+    for definition in &definitions {
+        ok(&db, &mut s, &definition.replace("src", "dst")).await;
+    }
+    assert_eq!(ok(&db, &mut s, &listed("dst")).await.iter().map(row).collect::<Vec<_>>(), expected);
+    assert_eq!(ids(&db, &mut s, "SELECT id FROM dst WHERE search(title, 'knigth', mode => 'keyword')").await, ["1"]);
+    assert_eq!(ids(&db, &mut s, "SELECT id FROM dst WHERE search(code, 'cd')").await, ["2"]);
+    assert_eq!(ids(&db, &mut s, "SELECT id FROM dst WHERE search(body, 'vigilante', mode => 'keyword')").await, ["1"]);
     // Written twice, it is there already.
-    ok(&db, &mut s, "CREATE INDEX __rdb_search_copy_title ON copy USING gin (to_tsvector('english', title))").await;
-    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_rdb_search_columns WHERE table_name = 'copy'").await, "2");
+    ok(&db, &mut s, &definitions[0].replace("src", "dst")).await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_rdb_search_columns WHERE table_name = 'dst'").await, "3");
+}
+
+/// A shop's catalogue as it is really written: Bulgarian words beside Latin
+/// brand names and model codes (`A55`, `U25 5G`, `10C`), quotes and dashes
+/// in the titles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cyrillic_catalogue_with_model_codes_is_searched() {
+    let db = db().await;
+    let mut s = session(&db);
+    for (table, declared) in [("shop", "search_text('simple')"), ("shop_en", "search_text")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id int PRIMARY KEY, title {declared})")).await;
+        for (id, title) in [
+            (1, "Тефтер \"Wallet\" за UG Phone U25 5G"),
+            (2, "Samsung Galaxy A04s - Тефтер Стойка"),
+            (3, "Xiaomi Redmi 10C - Противоударен Гръб - Карбон Ауто"),
+            (4, "Гръб със Защита за Камерата за Samsung Galaxy A55"),
+            (5, "Стъклен Privacy Протектор за Samsung Galaxy A55"),
+            (6, "Противоударен Гръб \"Трак\" за Xiaomi Redmi Note 12 Pro 4G"),
+            (7, "Хидрогел Протектор Privacy"),
+            (8, "Силиконов Гръб с Картинка за Samsung Galaxy A55"),
+        ] {
+            ok(&db, &mut s, &format!("INSERT INTO {table} VALUES ({id}, '{title}')")).await;
+        }
+    }
+    for table in ["shop", "shop_en"] {
+        for (typed, found) in [
+            // A word, in any case.
+            ("тефтер", vec!["1", "2"]),
+            ("ТЕФТЕР", vec!["1", "2"]),
+            // Two alphabets in one search; a model code.
+            ("протектор a55", vec!["5"]),
+            ("samsung a55 гръб", vec!["4", "8"]),
+            ("a55", vec!["4", "5", "8"]),
+            ("A04s", vec!["2"]),
+            ("10c", vec!["3"]),
+            ("5g", vec!["1"]),
+            ("u25", vec!["1"]),
+            // A letter left out, in each alphabet; the plural.
+            ("samsng galaxy", vec!["2", "4", "5", "8"]),
+            ("протектр", vec!["5", "7"]),
+            ("протектори", vec!["5", "7"]),
+            // A word being typed, an exclusion, a phrase.
+            ("противоуд", vec!["3", "6"]),
+            ("гръб -xiaomi", vec!["4", "8"]),
+            ("\"redmi note\"", vec!["6"]),
+            ("\"note redmi\"", vec![]),
+            // The quoted name in a title is a word like any other.
+            ("wallet", vec!["1"]),
+            ("трак", vec!["6"]),
+        ] {
+            let got = ids(&db, &mut s, &format!("SELECT id FROM {table} WHERE search(title, '{typed}') ORDER BY id")).await;
+            assert_eq!(got, found, "{table}: {typed}");
+        }
+        assert_eq!(
+            one(&db, &mut s, &format!("SELECT search_highlight(title) FROM {table} WHERE search(title, 'протектр a55')")).await,
+            "Стъклен Privacy <mark>Протектор</mark> за Samsung Galaxy <mark>A55</mark>",
+            "{table}"
+        );
+    }
+}
+
+/// Text a search box is really given: quotes left open, only punctuation,
+/// only an exclusion, a quote character, very long input, and text that
+/// would be SQL if it were not a value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn odd_search_text_is_answered_not_failed() {
+    let db = db().await;
+    let mut s = session(&db);
+    films(&db, &mut s).await;
+    for typed in ["\"dark", "\"\"", "-", "--", "- -", "-\"", "!!! ???", "   ", "\t\n", "'' OR 1=1 --", "dark''; DROP TABLE films; --", "\\", "%", "_", "a", "the", "the a of", "-dark", "\"\" dark", "dark \"", "💥", "dark\u{0}knight"] {
+        let sql = format!("SELECT count(*) FROM films WHERE search(title, body, '{}')", typed.replace('\'', "''").replace('\u{0}', " "));
+        let count = one(&db, &mut s, &sql).await;
+        assert!(count.parse::<u32>().is_ok(), "{typed:?}: {count}");
+    }
+    // An open quote reads as the words; only an exclusion finds nothing.
+    assert_eq!(ids(&db, &mut s, "SELECT id FROM films WHERE search(title, '\"dark knight') ORDER BY id").await, ["1"]);
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM films WHERE search(title, '-dark')").await, "0");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM films").await, "6", "the table is still there");
+    // Very long input, and many words.
+    let long = "dark ".repeat(2000);
+    assert_eq!(ids(&db, &mut s, &format!("SELECT id FROM films WHERE search(title, '{long}') ORDER BY id")).await, ["1", "2"]);
+    let word = "x".repeat(5000);
+    assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM films WHERE search(title, '{word}')")).await, "0");
+    // A NULL text, a bound-looking expression, an empty table.
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM films WHERE search(title, NULL)").await, "0");
+    ok(&db, &mut s, "CREATE TABLE none (id int PRIMARY KEY, t search_text)").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM none WHERE search(t, 'dark')").await, "0");
+    // Text the column is given: empty, blank, very long, quotes.
+    ok(&db, &mut s, "INSERT INTO none VALUES (1, ''), (2, '   '), (3, NULL), (4, 'it''s \"quoted\" <b>bold</b> & more')").await;
+    ok(&db, &mut s, &format!("INSERT INTO none VALUES (5, '{}')", "lorem ipsum dolor ".repeat(20000))).await;
+    assert_eq!(ids(&db, &mut s, "SELECT id FROM none WHERE search(t, 'quoted bold')").await, ["4"]);
+    assert_eq!(ids(&db, &mut s, "SELECT id FROM none WHERE search(t, 'ipsum')").await, ["5"]);
+    // What is marked is the text's own, with nothing of the marks' escaped
+    // or lost.
+    assert_eq!(
+        one(&db, &mut s, "SELECT search_highlight(t) FROM none WHERE search(t, 'bold')").await,
+        "it's \"quoted\" <b><mark>bold</mark></b> & more"
+    );
+    let cut = one(&db, &mut s, "SELECT search_snippet(t, 5) FROM none WHERE search(t, 'dolor')").await;
+    assert!(cut.len() < 200 && cut.contains("<mark>dolor</mark>"), "{cut}");
 }
 
 /// What the statement cannot mean is said, not guessed.
@@ -214,7 +321,7 @@ async fn what_cannot_be_read_is_refused() {
         ("SELECT id FROM films WHERE search(title, 'x', mode => 'fuzzy')", "mode is"),
         ("SELECT id FROM films WHERE search(title, 'x', colour => 'red')", "unknown option"),
         ("SELECT search_score() FROM films", "no search"),
-        ("SELECT search_highlight(year) FROM films WHERE search(title, 'x')", "not a column of"),
+        ("SELECT search_highlight(year) FROM films WHERE search(title, 'dark')", "not a column of"),
         ("CREATE TABLE bad (id int PRIMARY KEY, t search_text('klingon'))", "english"),
         ("CREATE TABLE bad (id int PRIMARY KEY, n int, t search_text(embed => 'immediate'))", "semantic"),
     ] {
@@ -257,6 +364,40 @@ async fn an_indexed_search_answers_as_the_rows_do() {
 
 // ------------------------------------------------------------- semantic
 
+/// What the embedding task does to a row, without the model: reads the
+/// texts that have no vector, stores one, and a text changed since is not
+/// given the vector of the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vector_is_stored_beside_the_text_it_was_made_from() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE memo (id int PRIMARY KEY, body search_text('english', semantic))").await;
+    ok(&db, &mut s, "INSERT INTO memo VALUES (1, 'first text'), (2, 'second text'), (3, ''), (4, NULL)").await;
+    let pending = "SELECT id::text, body FROM memo WHERE __sv_body IS NULL AND body IS NOT NULL AND body <> '' ORDER BY id LIMIT 64";
+    assert_eq!(ids(&db, &mut s, pending).await, ["1", "2"]);
+    let vector = format!("[{}]", vec!["0.05"; 384].join(","));
+    let store = |id: u32, text: &str| format!("UPDATE memo SET __sv_body = __rdb_search_store('{vector}') WHERE id = '{id}' AND __sv_body IS NULL AND body = '{text}'");
+    ok(&db, &mut s, &store(1, "first text")).await;
+    assert_eq!(ids(&db, &mut s, pending).await, ["2"]);
+    // The text moved on while it was being embedded: nothing is stored.
+    ok(&db, &mut s, "UPDATE memo SET body = 'second text, edited' WHERE id = 2").await;
+    ok(&db, &mut s, &store(2, "second text")).await;
+    assert_eq!(ids(&db, &mut s, pending).await, ["2"]);
+    // A text written again loses the vector of the old one; another column's
+    // update keeps it.
+    ok(&db, &mut s, "UPDATE memo SET body = 'first text, edited' WHERE id = 1").await;
+    assert_eq!(ids(&db, &mut s, pending).await, ["1", "2"]);
+    ok(&db, &mut s, &store(1, "first text, edited")).await;
+    ok(&db, &mut s, "UPDATE memo SET id = 10 WHERE id = 1").await;
+    assert_eq!(ids(&db, &mut s, pending).await, ["2"]);
+    // A vector of another width, or any other value, is refused.
+    q(&db, &mut s, "UPDATE memo SET __sv_body = __rdb_search_store('[1,2,3]') WHERE id = 2").await.expect_err("three numbers");
+    q(&db, &mut s, "UPDATE memo SET __sv_body = '[1,2,3]' WHERE id = 2").await.expect_err("a generated column");
+    // Without a model the column answers by its words, in every mode but
+    // the one that is only meaning.
+    assert_eq!(ids(&db, &mut s, "SELECT id FROM memo WHERE search(body, 'edited', mode => 'keyword') ORDER BY id").await, ["2", "10"]);
+}
+
 /// The model's directory, when this run has one.
 #[cfg(feature = "semantic")]
 fn model() -> bool {
@@ -277,7 +418,12 @@ async fn until_embedded(db: &Arc<Database>, s: &mut Session, table: &str, column
         if done == rows.to_string() {
             return;
         }
-        assert!(std::time::Instant::now() < deadline, "{done} of {rows} texts embedded");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{done} of {rows} texts embedded; the task says {:?}, {} waiting",
+            crate::core::semantic::pending::last_error(),
+            crate::core::semantic::pending::waiting()
+        );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
 }

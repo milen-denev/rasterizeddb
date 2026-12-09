@@ -21,10 +21,10 @@
 //! - `__sv_<column>` (`__svi_<column>` when it is embedded by the statement
 //!   that writes it): a `vector`, the text's meaning (`core::semantic`), for
 //!   a column declared `semantic`;
-//! - the index `__rdb_search_<table>_<column>`, a GIN over the column's
+//! - the index `rdb_search_<table>_<column>`, a GIN over the column's
 //!   lexemes that also keeps the words it has seen ([`lexicon`]): what a
 //!   typed word is corrected and completed against;
-//! - the index `__rdb_searchv_<table>_<column>`, an HNSW graph over the
+//! - the index `rdb_searchv_<table>_<column>`, an HNSW graph over the
 //!   vectors.
 //!
 //! `search(...)`, `search_score()`, `search_highlight(...)` and
@@ -49,8 +49,8 @@ pub const TERMS_SIMPLE_PREFIX: &str = "__sts_";
 pub const VECTOR_PREFIX: &str = "__sv_";
 pub const VECTOR_NOW_PREFIX: &str = "__svi_";
 /// What the lexeme index and the vector index of a column are named with.
-pub const INDEX_PREFIX: &str = "__rdb_search_";
-pub const VECTOR_INDEX_PREFIX: &str = "__rdb_searchv_";
+pub const INDEX_PREFIX: &str = "rdb_search_";
+pub const VECTOR_INDEX_PREFIX: &str = "rdb_searchv_";
 
 pub const TERMS_FUNCTION: &str = "__rdb_search_terms";
 pub const TERMS_SIMPLE_FUNCTION: &str = "__rdb_search_terms_simple";
@@ -208,6 +208,11 @@ pub fn index_name(table: &str, column: &str) -> String {
 
 pub fn vector_index_name(table: &str, column: &str) -> String {
     format!("{VECTOR_INDEX_PREFIX}{table}_{column}")
+}
+
+/// Whether an index of this name is a semantic column's vector index.
+pub fn is_vector_index(name: &str) -> bool {
+    name.len() > VECTOR_INDEX_PREFIX.len() && name.as_bytes()[..VECTOR_INDEX_PREFIX.len()].eq_ignore_ascii_case(VECTOR_INDEX_PREFIX.as_bytes())
 }
 
 /// Whether an index of this name keeps a lexicon.

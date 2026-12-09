@@ -278,6 +278,24 @@ pub struct ColumnPlan {
     pub words: Vec<WordPlan>,
     /// The lexemes no matching row has, sorted.
     pub excluded: Vec<u64>,
+    /// Every variant of every word, sorted by item: (item, the word's
+    /// place, what the variant keeps). A row's lexemes are sorted by item
+    /// too, so the two are read side by side once, instead of the row being
+    /// searched for each of a word's ninety variants.
+    by_item: Vec<(u64, u16, f32)>,
+}
+
+impl ColumnPlan {
+    fn index(&mut self) {
+        self.by_item = self
+            .words
+            .iter()
+            .enumerate()
+            .filter(|(_, word)| word.weight > 0.0)
+            .flat_map(|(w, word)| word.variants.iter().map(move |v| (v.item, w as u16, v.keeps)))
+            .collect();
+        self.by_item.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    }
 }
 
 pub struct Compiled {
@@ -421,7 +439,9 @@ pub fn compile(options: &Options, text: &str, embed: &dyn Fn(&str) -> Result<Vec
         let mut excluded: Vec<u64> = parsed.excluded.iter().filter_map(|w| lexeme_of(w, column.simple)).map(|l| gin_lexeme_item(&l)).collect();
         excluded.sort_unstable();
         excluded.dedup();
-        columns.push(ColumnPlan { simple: column.simple, semantic: column.semantic, weight, mean_length, words, excluded });
+        let mut plan = ColumnPlan { simple: column.simple, semantic: column.semantic, weight, mean_length, words, excluded, by_item: Vec::new() };
+        plan.index();
+        columns.push(plan);
         weight *= COLUMN_STEP;
         lexicons.extend(own);
     }
@@ -465,35 +485,59 @@ fn keyword(compiled: &Compiled, row: &[RowColumn<'_>]) -> KeywordScore {
         }
     }
     let words = compiled.parsed.words.len();
+    // Per word, the best a column found of it: (value, column, first
+    // position). An earlier column wins a tie, as it is read first.
+    let mut best: smallvec::SmallVec<[Option<(f32, usize, u16)>; 8]> = smallvec::smallvec![None; words];
+    for (c, (plan, column)) in compiled.columns.iter().zip(row).enumerate() {
+        let Some(doc) = &column.terms else { continue };
+        if plan.by_item.is_empty() || doc.terms() == 0 {
+            continue;
+        }
+        let length = doc.length.max(1) as f32 / plan.mean_length;
+        let norm = K1 * (1.0 - B + B * length);
+        let mut take = |word: u16, keeps: f32, count: u8, first: u16| {
+            let tf = f32::from(count);
+            let value = plan.words[word as usize].weight * plan.weight * keeps * (tf / (tf + norm));
+            let slot = &mut best[word as usize];
+            if slot.is_none_or(|(v, _, _)| value > v) {
+                *slot = Some((value, c, first));
+            }
+        };
+        if plan.by_item.len() * 8 < doc.terms() {
+            // A long text and few variants: each is looked up.
+            for &(item, word, keeps) in &plan.by_item {
+                if let Some((count, first)) = doc.find(item) {
+                    take(word, keeps, count, first);
+                }
+            }
+        } else {
+            let mut at = 0;
+            for (item, count, first) in doc.entries() {
+                while at < plan.by_item.len() && plan.by_item[at].0 < item {
+                    at += 1;
+                }
+                let mut same = at;
+                while same < plan.by_item.len() && plan.by_item[same].0 == item {
+                    take(plan.by_item[same].1, plan.by_item[same].2, count, first);
+                    same += 1;
+                }
+                if at == plan.by_item.len() {
+                    break;
+                }
+            }
+        }
+    }
     let (mut asked, mut found, mut sum, mut ideal) = (0usize, 0usize, 0.0f32, 0.0f32);
     // The first position of each found word in the column that found it
     // best, for the closeness of the words.
-    let mut firsts: Vec<(usize, u16)> = Vec::with_capacity(words);
+    let mut firsts: smallvec::SmallVec<[(usize, u16); 8]> = smallvec::SmallVec::new();
     for w in 0..words {
         if compiled.best[w] <= 0.0 {
             continue;
         }
         asked += 1;
         ideal += compiled.best[w];
-        let mut best: Option<(f32, usize, u16)> = None;
-        for (c, (plan, column)) in compiled.columns.iter().zip(row).enumerate() {
-            let Some(doc) = &column.terms else { continue };
-            let word = &plan.words[w];
-            if word.weight <= 0.0 {
-                continue;
-            }
-            for variant in &word.variants {
-                let Some((count, first)) = doc.find(variant.item) else { continue };
-                let tf = f32::from(count);
-                let length = doc.length.max(1) as f32 / plan.mean_length;
-                let saturation = tf / (tf + K1 * (1.0 - B + B * length));
-                let value = word.weight * plan.weight * variant.keeps * saturation;
-                if best.is_none_or(|(v, _, _)| value > v) {
-                    best = Some((value, c, first));
-                }
-            }
-        }
-        if let Some((value, c, first)) = best {
+        if let Some((value, c, first)) = best[w] {
             found += 1;
             sum += value;
             firsts.push((c, first));
@@ -861,7 +905,7 @@ mod tests {
     fn found_words_are_wrapped() {
         let (lexicon, _) = indexed(MOVIES, false);
         let compiled = compile(&options(&[&lexicon]), "dark knigth", &no_model).unwrap();
-        assert_eq!(highlight(&compiled, 0, "The Dark Knight rises, darkly.", "<em>", "</em>"), "The <em>Dark</em> <em>Knight</em> rises, darkly.");
+        assert_eq!(highlight(&compiled, 0, "The Dark Knight rises, darkly.", "<em>", "</em>"), "The <em>Dark</em> <em>Knight</em> rises, <em>darkly</em>.", "a word of the same stem is the word");
         let long = "one two three four five six the dark knight seven eight nine ten eleven twelve";
         assert_eq!(snippet(&compiled, 0, long, 4, "[", "]"), "…six the [dark] [knight]…");
         assert_eq!(snippet(&compiled, 0, "dark", 4, "[", "]"), "[dark]");

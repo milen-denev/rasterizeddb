@@ -10,9 +10,14 @@
 //! - a last normalisation; the first token's row, scaled to length one, is
 //!   the text's vector.
 //!
-//! The weights are stored as `bf16`. The 180,000-row embedding table (two
-//! thirds of the file) stays in the mapped file and a row is widened when a
-//! token reads it; the layers' weights are widened once at load.
+//! The weights are stored as `bf16` and are read where they are: the file
+//! is mapped, a token's row of the 180,000-row embedding table (two thirds
+//! of the file) is widened when the token reads it, and a layer's weights
+//! are widened eight at a time inside the product loop. So the model takes
+//! no memory of the process's own beyond a few vectors: its pages are the
+//! file's, shared with every process that maps it and given back to the
+//! system when memory is short. Half the bytes also pass through the cache
+//! for the same arithmetic.
 //!
 //! One text is one pass: nothing is padded, so a short query costs what its
 //! own tokens cost. Callers run several texts on several threads.
@@ -58,11 +63,12 @@ pub struct Config {
 struct Layer {
     /// `None` in the first layer, whose input the embedding already normalised.
     attn_norm: Option<Vec<f32>>,
-    wqkv: Vec<f32>,
-    attn_out: Vec<f32>,
+    /// Where each weight's `bf16` values are in the file.
+    wqkv: std::ops::Range<usize>,
+    attn_out: std::ops::Range<usize>,
     mlp_norm: Vec<f32>,
-    mlp_in: Vec<f32>,
-    mlp_out: Vec<f32>,
+    mlp_in: std::ops::Range<usize>,
+    mlp_out: std::ops::Range<usize>,
     global: bool,
 }
 
@@ -133,6 +139,37 @@ mod kernel {
             return;
         }
         portable_linear(a, rows, inputs, w, outputs, out);
+    }
+
+    /// [`linear`] against a weight as the file holds it: `bf16`, two bytes a
+    /// value, little-endian, at any address.
+    pub fn linear_bf16(a: &[f32], rows: usize, inputs: usize, w: &[u8], outputs: usize, out: &mut [f32]) {
+        assert!(a.len() >= rows * inputs && w.len() >= outputs * inputs * 2 && out.len() >= rows * outputs);
+        #[cfg(target_arch = "x86_64")]
+        if fast() {
+            // SAFETY: AVX2 and FMA were just found; the sizes are asserted,
+            // and every read of the weight is unaligned.
+            unsafe { x86::linear_bf16(a.as_ptr(), rows, inputs, w.as_ptr() as *const u16, outputs, out.as_mut_ptr()) };
+            return;
+        }
+        // One weight row at a time, widened, against every row of the text.
+        let mut weight = vec![0.0f32; inputs];
+        for j in 0..outputs {
+            for (value, bytes) in weight.iter_mut().zip(w[j * inputs * 2..(j + 1) * inputs * 2].chunks_exact(2)) {
+                *value = f32::from_bits((u16::from_le_bytes([bytes[0], bytes[1]]) as u32) << 16);
+            }
+            for (row, out) in a.chunks_exact(inputs).take(rows).zip(out.chunks_exact_mut(outputs)) {
+                let mut sums = [0.0f32; 8];
+                let (row8, weight8) = (row.chunks_exact(8), weight.chunks_exact(8));
+                let tail: f32 = row8.remainder().iter().zip(weight8.remainder()).map(|(x, y)| x * y).sum();
+                for (x, y) in row8.zip(weight8) {
+                    for lane in 0..8 {
+                        sums[lane] += x[lane] * y[lane];
+                    }
+                }
+                out[j] = sums.iter().sum::<f32>() + tail;
+            }
+        }
     }
 
     fn portable_linear(a: &[f32], rows: usize, inputs: usize, w: &[f32], outputs: usize, out: &mut [f32]) {
@@ -208,27 +245,55 @@ mod kernel {
             _mm_cvtss_f32(_mm_add_ss(pair, _mm_shuffle_ps(pair, pair, 1)))
         }
 
+        /// Eight weights as `f32`, as they are stored and from `bf16` (the
+        /// high half of the `f32` with the same value).
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn wide_f32(w: *const f32) -> __m256 {
+            unsafe { _mm256_loadu_ps(w) }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn wide_bf16(w: *const u16) -> __m256 {
+            unsafe { _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(w as *const __m128i)), 16)) }
+        }
+
+        #[inline]
+        unsafe fn one_f32(w: *const f32) -> f32 {
+            unsafe { w.read_unaligned() }
+        }
+
+        #[inline]
+        unsafe fn one_bf16(w: *const u16) -> f32 {
+            f32::from_bits((unsafe { w.read_unaligned() } as u32) << 16)
+        }
+
+        /// The product loops over a weight of `$W`s read with `$wide` and
+        /// `$one`.
+        macro_rules! products {
+            ($dot:ident, $linear:ident, $W:ty, $wide:ident, $one:ident) => {
         /// One row against one weight row.
         #[inline]
         #[target_feature(enable = "avx2,fma")]
-        unsafe fn dot(x: *const f32, w: *const f32, n: usize) -> f32 {
+        unsafe fn $dot(x: *const f32, w: *const $W, n: usize) -> f32 {
             unsafe {
                 let (mut s0, mut s1, mut s2, mut s3) = (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
                 let mut k = 0;
                 while k + 32 <= n {
-                    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(k)), _mm256_loadu_ps(w.add(k)), s0);
-                    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(k + 8)), _mm256_loadu_ps(w.add(k + 8)), s1);
-                    s2 = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(k + 16)), _mm256_loadu_ps(w.add(k + 16)), s2);
-                    s3 = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(k + 24)), _mm256_loadu_ps(w.add(k + 24)), s3);
+                    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(k)), $wide(w.add(k)), s0);
+                    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(k + 8)), $wide(w.add(k + 8)), s1);
+                    s2 = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(k + 16)), $wide(w.add(k + 16)), s2);
+                    s3 = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(k + 24)), $wide(w.add(k + 24)), s3);
                     k += 32;
                 }
                 while k + 8 <= n {
-                    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(k)), _mm256_loadu_ps(w.add(k)), s0);
+                    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(k)), $wide(w.add(k)), s0);
                     k += 8;
                 }
                 let mut sum = sum8(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)));
                 while k < n {
-                    sum += *x.add(k) * *w.add(k);
+                    sum += *x.add(k) * $one(w.add(k));
                     k += 1;
                 }
                 sum
@@ -236,10 +301,10 @@ mod kernel {
         }
 
         #[target_feature(enable = "avx2,fma")]
-        pub unsafe fn linear(a: *const f32, rows: usize, inputs: usize, w: *const f32, outputs: usize, out: *mut f32) {
+        pub unsafe fn $linear(a: *const f32, rows: usize, inputs: usize, w: *const $W, outputs: usize, out: *mut f32) {
             unsafe {
                 // Weight rows a panel holds: four at a time below.
-                let panel = (PANEL_BYTES / 4 / inputs.max(1)).max(4) & !3;
+                let panel = (PANEL_BYTES / std::mem::size_of::<$W>() / inputs.max(1)).max(4) & !3;
                 let whole = inputs & !7;
                 let mut first = 0;
                 while first < outputs {
@@ -263,19 +328,19 @@ mod kernel {
                                 let v0 = _mm256_loadu_ps(x0.add(k));
                                 let v1 = _mm256_loadu_ps(x1.add(k));
                                 let v2 = _mm256_loadu_ps(x2.add(k));
-                                let u0 = _mm256_loadu_ps(w0.add(k));
+                                let u0 = $wide(w0.add(k));
                                 s00 = _mm256_fmadd_ps(v0, u0, s00);
                                 s10 = _mm256_fmadd_ps(v1, u0, s10);
                                 s20 = _mm256_fmadd_ps(v2, u0, s20);
-                                let u1 = _mm256_loadu_ps(w1.add(k));
+                                let u1 = $wide(w1.add(k));
                                 s01 = _mm256_fmadd_ps(v0, u1, s01);
                                 s11 = _mm256_fmadd_ps(v1, u1, s11);
                                 s21 = _mm256_fmadd_ps(v2, u1, s21);
-                                let u2 = _mm256_loadu_ps(w2.add(k));
+                                let u2 = $wide(w2.add(k));
                                 s02 = _mm256_fmadd_ps(v0, u2, s02);
                                 s12 = _mm256_fmadd_ps(v1, u2, s12);
                                 s22 = _mm256_fmadd_ps(v2, u2, s22);
-                                let u3 = _mm256_loadu_ps(w3.add(k));
+                                let u3 = $wide(w3.add(k));
                                 s03 = _mm256_fmadd_ps(v0, u3, s03);
                                 s13 = _mm256_fmadd_ps(v1, u3, s13);
                                 s23 = _mm256_fmadd_ps(v2, u3, s23);
@@ -288,7 +353,7 @@ mod kernel {
                             ];
                             while k < inputs {
                                 let x = [*x0.add(k), *x1.add(k), *x2.add(k)];
-                                let weight = [*w0.add(k), *w1.add(k), *w2.add(k), *w3.add(k)];
+                                let weight = [$one(w0.add(k)), $one(w1.add(k)), $one(w2.add(k)), $one(w3.add(k))];
                                 for (row, x) in sums.iter_mut().zip(x) {
                                     for (sum, weight) in row.iter_mut().zip(weight) {
                                         *sum += x * weight;
@@ -306,9 +371,9 @@ mod kernel {
                         }
                         while j < end {
                             let wj = w.add(j * inputs);
-                            *out.add(i * outputs + j) = dot(x0, wj, inputs);
-                            *out.add((i + 1) * outputs + j) = dot(x1, wj, inputs);
-                            *out.add((i + 2) * outputs + j) = dot(x2, wj, inputs);
+                            *out.add(i * outputs + j) = $dot(x0, wj, inputs);
+                            *out.add((i + 1) * outputs + j) = $dot(x1, wj, inputs);
+                            *out.add((i + 2) * outputs + j) = $dot(x2, wj, inputs);
                             j += 1;
                         }
                         i += 3;
@@ -316,7 +381,7 @@ mod kernel {
                     while i < rows {
                         let x = a.add(i * inputs);
                         for j in first..end {
-                            *out.add(i * outputs + j) = dot(x, w.add(j * inputs), inputs);
+                            *out.add(i * outputs + j) = $dot(x, w.add(j * inputs), inputs);
                         }
                         i += 1;
                     }
@@ -324,6 +389,12 @@ mod kernel {
                 }
             }
         }
+
+            };
+        }
+
+        products!(dot, linear, f32, wide_f32, one_f32);
+        products!(dot_bf16, linear_bf16, u16, wide_bf16, one_bf16);
 
         /// `e^x` to about seven digits (a degree-five polynomial over the
         /// remainder of `x / ln 2`, as Cephes' `expf`), for `x` in the range
@@ -397,7 +468,7 @@ mod kernel {
     }
 }
 
-use kernel::linear;
+use kernel::{linear, linear_bf16};
 
 /// Each row of `x` to mean zero and deviation one, times `weight`.
 fn layer_norm(x: &[f32], width: usize, weight: &[f32], eps: f32, out: &mut [f32]) {
@@ -449,16 +520,20 @@ impl Encoder {
             let (at, count) = locate(name, shape)?;
             Ok(file[at..at + count * 2].chunks_exact(2).map(|b| bf16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect())
         };
+        let place = |name: &str, shape: &[usize]| -> Result<std::ops::Range<usize>, String> {
+            let (at, count) = locate(name, shape)?;
+            Ok(at..at + count * 2)
+        };
         let (h, wide) = (config.hidden_size, config.intermediate_size);
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {
             layers.push(Layer {
                 attn_norm: if i == 0 { None } else { Some(load(&format!("layers.{i}.attn_norm.weight"), &[h])?) },
-                wqkv: load(&format!("layers.{i}.attn.Wqkv.weight"), &[3 * h, h])?,
-                attn_out: load(&format!("layers.{i}.attn.Wo.weight"), &[h, h])?,
+                wqkv: place(&format!("layers.{i}.attn.Wqkv.weight"), &[3 * h, h])?,
+                attn_out: place(&format!("layers.{i}.attn.Wo.weight"), &[h, h])?,
                 mlp_norm: load(&format!("layers.{i}.mlp_norm.weight"), &[h])?,
-                mlp_in: load(&format!("layers.{i}.mlp.Wi.weight"), &[2 * wide, h])?,
-                mlp_out: load(&format!("layers.{i}.mlp.Wo.weight"), &[h, wide])?,
+                mlp_in: place(&format!("layers.{i}.mlp.Wi.weight"), &[2 * wide, h])?,
+                mlp_out: place(&format!("layers.{i}.mlp.Wo.weight"), &[h, wide])?,
                 global: i % config.global_attn_every_n_layers == 0,
             });
         }
@@ -539,7 +614,7 @@ impl Encoder {
                 }
                 None => &s.x,
             };
-            linear(input, t, h, &layer.wqkv, 3 * h, &mut s.qkv);
+            linear_bf16(input, t, h, &self.file[layer.wqkv.clone()], 3 * h, &mut s.qkv);
             // cos and sin of every position's angle, one head's worth.
             let frequencies = if layer.global { &self.global_frequencies } else { &self.local_frequencies };
             for (position, row) in s.rotary.chunks_exact_mut(head).enumerate() {
@@ -588,19 +663,19 @@ impl Encoder {
                     mixed[hd * head..(hd + 1) * head].copy_from_slice(out);
                 }
             }
-            linear(&s.mixed, rows, h, &layer.attn_out, h, &mut s.out);
+            linear_bf16(&s.mixed, rows, h, &self.file[layer.attn_out.clone()], h, &mut s.out);
             for (x, o) in s.x[..rows * h].iter_mut().zip(&s.out[..rows * h]) {
                 *x += o;
             }
 
             // Feed-forward: one half of the wide layer gates the other.
             layer_norm(&s.x[..rows * h], h, &layer.mlp_norm, eps, &mut s.normed[..rows * h]);
-            linear(&s.normed, rows, h, &layer.mlp_in, 2 * wide, &mut s.wide);
+            linear_bf16(&s.normed, rows, h, &self.file[layer.mlp_in.clone()], 2 * wide, &mut s.wide);
             for (row, gated) in s.wide.chunks_exact(2 * wide).take(rows).zip(s.gated.chunks_exact_mut(wide)) {
                 let (input, gate) = row.split_at(wide);
                 kernel::gated_silu(input, gate, gated);
             }
-            linear(&s.gated, rows, wide, &layer.mlp_out, h, &mut s.out);
+            linear_bf16(&s.gated, rows, wide, &self.file[layer.mlp_out.clone()], h, &mut s.out);
             for (x, o) in s.x[..rows * h].iter_mut().zip(&s.out[..rows * h]) {
                 *x += o;
             }

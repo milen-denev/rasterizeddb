@@ -25,7 +25,12 @@ use crate::core::rql::expr::Value;
 fn text_of(value: &Value) -> Option<std::borrow::Cow<'_, str>> {
     match value {
         Value::Null => None,
-        Value::Data { bytes, .. } => Some(String::from_utf8_lossy(bytes)),
+        // Nearly always text as it is: checked without the walk that
+        // repairs what is not.
+        Value::Data { bytes, .. } => Some(match std::str::from_utf8(bytes) {
+            Ok(text) => std::borrow::Cow::Borrowed(text),
+            Err(_) => String::from_utf8_lossy(bytes),
+        }),
     }
 }
 
@@ -146,6 +151,31 @@ pub fn is_store_assignment(column: &str, value: &str) -> bool {
         && value[super::STORE_FUNCTION.len()..].trim_start().starts_with('(')
 }
 
+/// The vector literal a store assignment ([`is_store_assignment`]) stores:
+/// what the statement is rewritten to assign, since an `UPDATE` assigns a
+/// vector column a literal and not a call. An error for anything but one
+/// quoted vector of the model's width.
+pub fn store_literal(value: &str) -> Result<String, String> {
+    let malformed = || "search: a stored vector is one quoted vector".to_string();
+    let inner = value.trim()[super::STORE_FUNCTION.len()..].trim();
+    let inner = inner.strip_prefix('(').and_then(|rest| rest.strip_suffix(')')).ok_or_else(malformed)?.trim();
+    if inner.len() < 2 || !inner.starts_with('\'') || !inner.ends_with('\'') || inner[1..inner.len() - 1].contains('\'') {
+        return Err(malformed());
+    }
+    let vector = crate::core::vector::parse_text(&inner[1..inner.len() - 1])?;
+    if vector.len() != crate::core::semantic::DIMS {
+        return Err(format!("search: a stored vector has {} numbers, not {}", vector.len(), crate::core::semantic::DIMS));
+    }
+    Ok(inner.to_string())
+}
+
+/// Whether `value`, assigned to the vector companion `column` in an
+/// `UPDATE` already rewritten ([`store_literal`]), is a stored vector and
+/// not the placeholder of a recomputation.
+pub fn is_stored_literal(column: &str, value: &str) -> bool {
+    matches!(super::companion_of(column), Some((_, Kind::Vector(_)))) && value.trim_start().starts_with('\'')
+}
+
 /// The call's compiled query and its options: `args[0]` and `args[1]`.
 fn compiled_of(args: &[Value]) -> Result<Option<(Arc<Compiled>, std::borrow::Cow<'_, str>)>, String> {
     let options = text_of(&args[0]).ok_or("search: malformed call")?;
@@ -154,33 +184,91 @@ fn compiled_of(args: &[Value]) -> Result<Option<(Arc<Compiled>, std::borrow::Cow
         return Err(message.to_string());
     }
     let Some(text) = text_of(&args[1]) else { return Ok(None) };
-    let compiled = query::compiled(&options, &text, &embed).or_else(|reason| {
+    Ok(Some((compiled_for(&options, &text)?, options)))
+}
+
+fn compiled_for(options: &str, text: &str) -> Result<Arc<Compiled>, String> {
+    query::compiled(options, text, &embed).or_else(|reason| {
         // No model to read the query with: the words still answer.
-        let Some(mut decoded) = Options::decode(&options) else { return Err(reason) };
+        let Some(mut decoded) = Options::decode(options) else { return Err(reason) };
         if decoded.mode != Mode::Hybrid || crate::core::semantic::available() {
             return Err(reason);
         }
         decoded.mode = Mode::Keyword;
-        query::compiled(&decoded.encode(), &text, &embed)
-    })?;
-    Ok(Some((compiled, options)))
+        query::compiled(&decoded.encode(), text, &embed)
+    })
 }
 
-/// Per column of the call: whether a vector follows its lexemes.
-fn shape(options: &str) -> Vec<bool> {
-    options.split('|').skip(6).map(|c| c.split(':').nth(1) == Some("s")).collect()
+/// `__rdb_search_match(…)` (`score` false) or `__rdb_search_score(…)` over a
+/// row's cells where they are: `cell(i)` is the bytes of the call's column
+/// argument `i` (after the options and the query), `None` for NULL. `None`
+/// when the call is not one this answers, which is then evaluated as every
+/// call is ([`matches`], [`score`]): a search that compares meanings, a
+/// call that raises.
+///
+/// Evaluated as a call, each row's texts and lexemes were copied into values
+/// first; a search by words reads the lexemes alone, and a text only for a
+/// phrase or a row that has no lexemes yet.
+pub fn over_cells<'a>(score: bool, options: &[u8], text: &[u8], cells: usize, cell: &dyn Fn(usize) -> Option<&'a [u8]>) -> Option<Result<Value, String>> {
+    let options = std::str::from_utf8(options).ok()?;
+    if options.starts_with('!') {
+        return None;
+    }
+    let compiled = compiled_for(options, std::str::from_utf8(text).ok()?).ok()?;
+    if compiled.mode != Mode::Keyword {
+        return None;
+    }
+    let width = |plan: &query::ColumnPlan| if plan.semantic { 3 } else { 2 };
+    if compiled.columns.iter().map(width).sum::<usize>() != cells {
+        return None;
+    }
+    type Few<T> = smallvec::SmallVec<[T; 4]>;
+    let phrases = !compiled.parsed.phrases.is_empty();
+    let mut made: Few<Option<Vec<u8>>> = Few::with_capacity(compiled.columns.len());
+    let mut row: Few<RowColumn<'_>> = Few::with_capacity(compiled.columns.len());
+    let mut at = 0;
+    for plan in &compiled.columns {
+        let terms = cell(at + 1).and_then(Doc::read);
+        let text = if phrases || terms.is_none() {
+            match cell(at) {
+                Some(bytes) => Some(std::str::from_utf8(bytes).ok()?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        made.push(match (text, &terms) {
+            (Some(text), None) => Some(doc::encode(plan.simple, text)),
+            _ => None,
+        });
+        row.push(RowColumn { text, terms, vector: None });
+        at += width(plan);
+    }
+    for (column, made) in row.iter_mut().zip(&made) {
+        if let Some(made) = made {
+            column.terms = Doc::read(made);
+        }
+    }
+    Some(Ok(if score {
+        Value::Data { bytes: f64::from(query::score(&compiled, &row)).to_le_bytes().to_vec(), db_type: DbType::F64 }
+    } else {
+        boolean(query::matches(&compiled, &row))
+    }))
 }
 
-/// Runs `with` over the row's columns: `args[2..]`, laid out by `shape`.
-fn with_row<T>(args: &[Value], options: &str, with: impl FnOnce(&[RowColumn<'_>]) -> T) -> Result<T, String> {
-    let shape = shape(options);
-    let mut texts: Vec<Option<std::borrow::Cow<'_, str>>> = Vec::with_capacity(shape.len());
-    let mut made: Vec<Option<Vec<u8>>> = Vec::with_capacity(shape.len());
-    let mut vectors: Vec<Option<Vec<f32>>> = Vec::with_capacity(shape.len());
-    let mut stored: Vec<Option<&[u8]>> = Vec::with_capacity(shape.len());
+/// Runs `with` over the row's columns: `args[2..]`, laid out as the
+/// compiled call's columns are (text, lexemes, and a vector where the column
+/// has one).
+fn with_row<T>(args: &[Value], compiled: &Compiled, with: impl FnOnce(&[RowColumn<'_>]) -> T) -> Result<T, String> {
+    type Few<T> = smallvec::SmallVec<[T; 4]>;
+    let columns = compiled.columns.len();
+    let mut texts: Few<Option<std::borrow::Cow<'_, str>>> = Few::with_capacity(columns);
+    let mut made: Few<Option<Vec<u8>>> = Few::with_capacity(columns);
+    let mut vectors: Few<Option<Vec<f32>>> = Few::with_capacity(columns);
+    let mut stored: Few<Option<&[u8]>> = Few::with_capacity(columns);
     let mut at = 2;
-    for (place, semantic) in shape.iter().enumerate() {
-        let needed = if *semantic { 3 } else { 2 };
+    for plan in &compiled.columns {
+        let needed = if plan.semantic { 3 } else { 2 };
         if args.len() < at + needed {
             return Err("search: malformed call".to_string());
         }
@@ -192,11 +280,12 @@ fn with_row<T>(args: &[Value], options: &str, with: impl FnOnce(&[RowColumn<'_>]
         // A row written before the column was made searchable has no
         // lexemes yet: they are read from its text.
         made.push(match (&text, terms) {
-            (Some(text), None) => Some(doc::encode(Options::decode(options).is_some_and(|o| o.columns[place].simple), text)),
+            (Some(text), None) => Some(doc::encode(plan.simple, text)),
             _ => None,
         });
         stored.push(terms);
-        vectors.push(if *semantic {
+        // The vector is read only by a mode that compares meanings.
+        vectors.push(if plan.semantic && compiled.mode != Mode::Keyword {
             match &args[at + 2] {
                 Value::Null => None,
                 value => Some(crate::core::rql::pg_functions::vector_of(value)?),
@@ -207,7 +296,7 @@ fn with_row<T>(args: &[Value], options: &str, with: impl FnOnce(&[RowColumn<'_>]
         texts.push(text);
         at += needed;
     }
-    let row: Vec<RowColumn<'_>> = (0..shape.len())
+    let row: Few<RowColumn<'_>> = (0..columns)
         .map(|i| RowColumn {
             text: texts[i].as_deref(),
             terms: stored[i].or(made[i].as_deref()).and_then(Doc::read),
@@ -226,8 +315,8 @@ pub fn matches(args: &[Value]) -> Result<Value, String> {
     if args.len() < 4 {
         return Err("search: malformed call".to_string());
     }
-    let Some((compiled, options)) = compiled_of(args)? else { return Ok(Value::Null) };
-    with_row(args, &options, |row| boolean(query::matches(&compiled, row)))
+    let Some((compiled, _)) = compiled_of(args)? else { return Ok(Value::Null) };
+    with_row(args, &compiled, |row| boolean(query::matches(&compiled, row)))
 }
 
 /// `__rdb_search_score(…)`.
@@ -235,8 +324,8 @@ pub fn score(args: &[Value]) -> Result<Value, String> {
     if args.len() < 4 {
         return Err("search: malformed call".to_string());
     }
-    let Some((compiled, options)) = compiled_of(args)? else { return Ok(Value::Null) };
-    with_row(args, &options, |row| Value::Data {
+    let Some((compiled, _)) = compiled_of(args)? else { return Ok(Value::Null) };
+    with_row(args, &compiled, |row| Value::Data {
         bytes: f64::from(query::score(&compiled, row)).to_le_bytes().to_vec(),
         db_type: DbType::F64,
     })

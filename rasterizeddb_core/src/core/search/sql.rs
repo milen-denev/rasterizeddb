@@ -641,7 +641,14 @@ impl Call {
 /// A call that raises `message` when it is evaluated: what the rewrite
 /// answers a call it cannot read with.
 fn raising(function: &str, message: &str) -> String {
-    format!("{function}({}, '', '', '')", crate::core::value_codec::quote_sql(&format!("!{message}")))
+    // As many arguments as the function is called with, so the call is
+    // found and it is the message that is raised.
+    let blanks = match function {
+        super::HIGHLIGHT_FUNCTION => 5,
+        super::SNIPPET_FUNCTION => 6,
+        _ => 3,
+    };
+    format!("{function}({}{})", crate::core::value_codec::quote_sql(&format!("!{message}")), ", ''".repeat(blanks))
 }
 
 /// The declaration of the search column `column` among the relations the
@@ -948,8 +955,8 @@ mod tests {
         assert_eq!(
             index_statements("p", &[decl]),
             vec![
-                "CREATE INDEX IF NOT EXISTS __rdb_search_p_body ON p USING gin (to_tsvector('simple', body))".to_string(),
-                "CREATE INDEX IF NOT EXISTS __rdb_searchv_p_body ON p USING hnsw (__sv_body vector_cosine_ops)".to_string(),
+                "CREATE INDEX IF NOT EXISTS rdb_search_p_body ON p USING gin (to_tsvector('simple', body))".to_string(),
+                "CREATE INDEX IF NOT EXISTS rdb_searchv_p_body ON p USING hnsw (__sv_body vector_cosine_ops)".to_string(),
             ]
         );
     }
@@ -960,7 +967,7 @@ mod tests {
         let out = alter_statements("ALTER TABLE p ADD COLUMN notes rdb_search_e NOT NULL DEFAULT ''", &none).unwrap().unwrap();
         assert_eq!(out[0], "ALTER TABLE p ADD COLUMN notes text NOT NULL DEFAULT ''");
         assert_eq!(out[1], "ALTER TABLE p ADD COLUMN __st_notes bytea GENERATED ALWAYS AS (__rdb_search_terms(notes)) STORED");
-        assert!(out[2].starts_with("CREATE INDEX IF NOT EXISTS __rdb_search_p_notes"));
+        assert!(out[2].starts_with("CREATE INDEX IF NOT EXISTS rdb_search_p_notes"));
         let text = |_: &str| Some(TableFacts { columns: vec![("t".to_string(), true)], decls: Vec::new(), primary_key: true });
         let out = alter_statements("ALTER TABLE p ALTER COLUMN t TYPE rdb_search_s", &text).unwrap().unwrap();
         assert_eq!(out[0], "ALTER TABLE p ADD COLUMN __sts_t bytea GENERATED ALWAYS AS (__rdb_search_terms_simple(t)) STORED");
@@ -972,7 +979,7 @@ mod tests {
             })
         };
         let out = alter_statements("ALTER TABLE p ALTER COLUMN t DROP SEARCH", &had).unwrap().unwrap();
-        assert_eq!(out, vec!["DROP INDEX IF EXISTS __rdb_search_p_t".to_string(), "ALTER TABLE p DROP COLUMN IF EXISTS __sts_t".to_string()]);
+        assert_eq!(out, vec!["DROP INDEX IF EXISTS rdb_search_p_t".to_string(), "ALTER TABLE p DROP COLUMN IF EXISTS __sts_t".to_string()]);
         assert!(alter_statements("ALTER TABLE p ADD COLUMN n int", &none).is_none());
     }
 }

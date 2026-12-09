@@ -23,14 +23,16 @@
 //!
 //! # Cost
 //!
-//! Loaded, the model holds about 110 MB of its own and maps 195 MB of file,
-//! of which the rows of the tokens seen are resident. A text costs its
-//! tokens, about 28 million multiply-adds each: measured on an AVX2 desktop
-//! core, two to three milliseconds a token, so a query of eight tokens some
-//! 25 ms (once: query vectors are kept) and a paragraph of 256 tokens most
-//! of a second. At most [`threads`] texts are embedded
-//! at once; a text longer than [`CHUNK_TOKENS`] is read in pieces whose
-//! vectors are averaged, up to [`MAX_CHUNKS`] of them.
+//! Loaded, the model's weights are the mapped file's own pages (195 MB of
+//! file, of which the layers' 57 MB and the rows of the tokens seen are
+//! resident, and which the system takes back when memory is short); the
+//! tokenizer's tables are about 15 MB of the process's own. A text costs its
+//! tokens, about 28 million multiply-adds each: measured on one AVX2 desktop
+//! core, one to two milliseconds a token, so a query of eight tokens some
+//! 10 ms (once: query vectors are kept) and a paragraph of 256 tokens about
+//! half a second. At most [`threads`] texts are embedded at once; a text
+//! longer than [`CHUNK_TOKENS`] is read in pieces whose vectors are
+//! averaged, up to [`MAX_CHUNKS`] of them.
 
 pub mod bpe;
 pub mod encoder;

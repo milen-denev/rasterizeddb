@@ -94,6 +94,12 @@ impl<'a> Doc<'a> {
         u64::from_le_bytes(self.entries[i * ENTRY..i * ENTRY + 8].try_into().unwrap())
     }
 
+    /// Every lexeme of the text, in item order: (item, how often, where
+    /// first).
+    pub fn entries(&self) -> impl Iterator<Item = (u64, u8, u16)> + '_ {
+        self.entries.chunks_exact(ENTRY).map(|e| (u64::from_le_bytes(e[..8].try_into().unwrap()), e[8], u16::from_le_bytes([e[9], e[10]])))
+    }
+
     /// How often the lexeme `item` occurs and where it first does.
     pub fn find(&self, item: u64) -> Option<(u8, u16)> {
         let (mut low, mut high) = (0usize, self.terms());
