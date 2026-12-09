@@ -135,6 +135,23 @@ or has no `LIMIT`.
 The file is a cache: it is left out of backups and written again from the
 rows when it is missing.
 
+`EXPLAIN` shows the search as it was written, and says when the best rows
+come from the index:
+
+```
+Filter: search(title, body, 'harbour wall')
+Search: the best rows are proposed by the search indexes' ranking, then read, matched and scored
+```
+
+### On a cluster
+
+Through a gateway, each shard finds its own best `k` rows and the gateway
+merges them by score, so `ORDER BY search_score() DESC LIMIT k` over a
+sharded table is one round to every shard. `search_score()` need not be in
+the select list. A shard scores a row against its own rows: how rare a word
+is, and how long a text usually is, are that shard's figures, so two shards
+can score the same text a little differently when their rows differ a lot.
+
 ## Meaning
 
 A semantic column's text is written as a vector of 384 numbers by a model

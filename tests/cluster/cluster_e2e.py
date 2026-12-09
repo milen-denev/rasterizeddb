@@ -1306,6 +1306,45 @@ def hand_off():
     check("  ...on shard 3", got == (0, str(int(keys[1]) + 1)), got)
 
 
+def search():
+    """A search over a sharded table: every shard ranks its own rows, and the
+    gateway merges them by search_score(), which the select list need not
+    show."""
+    on_every_shard("CREATE TABLE notes (id INT PRIMARY KEY, kind INT NOT NULL, body search_text NOT NULL) PARTITION BY HASH (id)")
+    filler = ["the ferry left late", "a quiet morning in town", "rain over the hills all day", "the market opened early"]
+    for k in range(1, 81):
+        if k % 8 == 0:
+            body = "harbour " * (1 + k % 3) + filler[k % 4]
+        elif k % 8 == 3:
+            body = filler[k % 4] + " and the old harbour wall and nothing else of note happened that long day"
+        else:
+            body = filler[k % 4] + f" number {k}"
+        code, out = psql(GW, f"INSERT INTO notes (id, kind, body) VALUES ({k}, {k % 2}, '{body}')")
+        if code != 0:
+            check(f"search: insert {k}", False, out)
+            return
+    where = "WHERE search(body, 'harbour')"
+    check("search: the matches are counted across shards", psql(GW, f"SELECT count(*) FROM notes {where}") == (0, "20"),
+          psql(GW, f"SELECT count(*) FROM notes {where}"))
+    code, out = psql(GW, f"SELECT id, search_score() FROM notes {where}")
+    scored = [(-float(l.split("|")[1]), int(l.split("|")[0])) for l in out.splitlines()] if code == 0 else []
+    check("search: every match comes back with its score", len(scored) == 20 and all(-s > 0 for s, _ in scored), out)
+    best = [str(i) for _, i in sorted(scored)[:5]]
+    code, out = psql(GW, f"SELECT id FROM notes {where} ORDER BY search_score() DESC, id LIMIT 5")
+    check("search: the best rows across shards, the score not in the list", (code, out.split()) == (0, best), (out, best))
+    code, out = psql(GW, f"SELECT id, search_score() FROM notes {where} ORDER BY search_score() DESC, id LIMIT 5")
+    check("  ...and with the score in the list", code == 0 and [l.split("|")[0] for l in out.splitlines()] == best, (out, best))
+    code, out = psql_script(GW, "SELECT id FROM notes WHERE search(body, $1) ORDER BY search_score() DESC, id LIMIT $2 \\bind harbour 5 \\g\n")
+    check("  ...and prepared", (code, out.split()) == (0, best), (out, best))
+    odd = [str(i) for _, i in sorted(x for x in scored if x[1] % 2 == 1)[:3]]
+    code, out = psql(GW, f"SELECT id FROM notes {where} AND kind = 1 ORDER BY search_score() DESC, id LIMIT 3")
+    check("  ...and with a filter beside the search", (code, out.split()) == (0, odd), (out, odd))
+    code, out = psql(GW, f"SELECT search_highlight(body) FROM notes {where} ORDER BY search_score() DESC, id LIMIT 1")
+    check("search: the highlight of the best row", code == 0 and "<mark>harbour</mark>" in out, out)
+    code, out = psql(GW, "SELECT id FROM notes WHERE search(body, 'harbur wall') ORDER BY search_score() DESC, id LIMIT 3")
+    check("search: a typo still finds its rows on every shard", code == 0 and len(out.split()) == 3 and all(int(i) % 8 == 3 for i in out.split()), out)
+
+
 def broadcast_limits():
     """A gateway that copies nothing (broadcast_max_bytes = 1) gathers the
     same join instead, with the same answer; an outer join with a reference

@@ -780,6 +780,7 @@ fn read_call(
                 simple: decl.simple,
                 // A vector is read only by a mode that compares meanings.
                 semantic: decl.semantic.is_some() && mode != Mode::Keyword,
+                unread: decl.semantic.is_some() && mode == Mode::Keyword,
                 lexicons,
             })
             .collect(),
@@ -1028,9 +1029,9 @@ fn written_search(args: &[&str]) -> String {
     let mut parts: Vec<String> = args.iter().skip(2).filter(|a| !hidden(a)).map(|a| a.to_string()).collect();
     parts.push(args.get(1).copied().unwrap_or("''").to_string());
     if let Some(options) = args.first().and_then(|o| unquoted_literal(o)).and_then(|o| Options::decode(&o)) {
-        let semantic = options.columns.iter().any(|c| c.semantic);
+        let unread = options.columns.iter().any(|c| c.unread);
         match options.mode {
-            Mode::Keyword if semantic => parts.push("mode => 'keyword'".to_string()),
+            Mode::Keyword if unread => parts.push("mode => 'keyword'".to_string()),
             Mode::Semantic => parts.push("mode => 'semantic'".to_string()),
             _ => {}
         }
@@ -1062,7 +1063,7 @@ mod tests {
         );
         assert_eq!(display("__rdb_search_score('k|1|1|1|0.5|100|e:-:11', 'x', body, __st_body) DESC, id"), "search_score() DESC, id");
         assert_eq!(
-            display("__rdb_search_match('k|0|0|1|0.5|100|e:s:11', 'x', body, __st_body, __sv_body) = TRUE"),
+            display("__rdb_search_match('k|0|0|1|0.5|100|e:v:11', 'x', body, __st_body) = TRUE"),
             "search(body, 'x', mode => 'keyword', match => 'any', typos => false)"
         );
         assert_eq!(display("id = 5"), "id = 5");

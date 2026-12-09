@@ -85,8 +85,11 @@ pub struct Options {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnOptions {
     pub simple: bool,
-    /// The column has a vector companion.
+    /// The column has a vector companion, and this search reads it.
     pub semantic: bool,
+    /// The column has a vector companion this search was told to leave
+    /// alone (`mode => 'keyword'`): a plan says so.
+    pub unread: bool,
     pub lexicons: Vec<u64>,
 }
 
@@ -108,7 +111,7 @@ impl Options {
         );
         for c in &self.columns {
             let ids: Vec<String> = c.lexicons.iter().map(u64::to_string).collect();
-            out.push_str(&format!("|{}:{}:{}", if c.simple { 's' } else { 'e' }, if c.semantic { 's' } else { '-' }, ids.join(",")));
+            out.push_str(&format!("|{}:{}:{}", if c.simple { 's' } else { 'e' }, if c.semantic { 's' } else if c.unread { 'v' } else { '-' }, ids.join(",")));
         }
         out
     }
@@ -139,14 +142,15 @@ impl Options {
                 "e" => false,
                 _ => return None,
             };
-            let semantic = match fields.next()? {
-                "s" => true,
-                "-" => false,
+            let (semantic, unread) = match fields.next()? {
+                "s" => (true, false),
+                "v" => (false, true),
+                "-" => (false, false),
                 _ => return None,
             };
             let ids = fields.next()?;
             let lexicons: Option<Vec<u64>> = if ids.is_empty() { Some(Vec::new()) } else { ids.split(',').map(|i| i.parse().ok()).collect() };
-            columns.push(ColumnOptions { simple, semantic, lexicons: lexicons? });
+            columns.push(ColumnOptions { simple, semantic, unread, lexicons: lexicons? });
         }
         if columns.is_empty() {
             return None;
@@ -553,6 +557,13 @@ fn keyword_matches(compiled: &Compiled, row: &[RowColumn<'_>]) -> bool {
 }
 
 fn keyword(compiled: &Compiled, row: &[RowColumn<'_>]) -> KeywordScore {
+    keyword_needing(compiled, row, compiled.all)
+}
+
+/// [`keyword`], with the caller saying whether every word is needed. A
+/// search that also compares meanings scores a row's words with one being
+/// enough: a row the meaning found is ranked higher for each word it has.
+fn keyword_needing(compiled: &Compiled, row: &[RowColumn<'_>], all: bool) -> KeywordScore {
     // A row with an excluded word is out whatever else it has.
     for (plan, column) in compiled.columns.iter().zip(row) {
         if let Some(doc) = &column.terms
@@ -595,7 +606,7 @@ fn keyword(compiled: &Compiled, row: &[RowColumn<'_>]) -> KeywordScore {
             }
         }
     }
-    let Some(score) = compiled.finish(&best) else {
+    let Some(score) = compiled.finish_needing(&best, all) else {
         return KeywordScore { matched: false, score: 0.0 };
     };
     // Phrases are read in the text itself: positions past the first are
@@ -666,6 +677,12 @@ impl Compiled {
     /// column found of it (value, column, first position). `None` for a row
     /// the words do not find. Phrases and excluded words are the caller's.
     pub(crate) fn finish(&self, best: &[Option<(f32, usize, u16)>]) -> Option<f32> {
+        self.finish_needing(best, self.all)
+    }
+
+    /// [`finish`](Self::finish), with every word needed or one enough as
+    /// `all` says.
+    pub(crate) fn finish_needing(&self, best: &[Option<(f32, usize, u16)>], all: bool) -> Option<f32> {
         let (mut asked, mut found, mut sum, mut ideal) = (0usize, 0usize, 0.0f32, 0.0f32);
         // The first position of each found word in the column that found it
         // best, for the closeness of the words.
@@ -684,7 +701,7 @@ impl Compiled {
         }
         let matched = if asked == 0 {
             false
-        } else if self.all {
+        } else if all {
             found == asked
         } else {
             found > 0
@@ -771,7 +788,7 @@ pub fn score(compiled: &Compiled, row: &[RowColumn<'_>]) -> f32 {
         Mode::Keyword => keyword(compiled, row).score,
         Mode::Semantic => semantic(compiled, row).unwrap_or(0.0),
         Mode::Hybrid => {
-            let words = keyword(compiled, row).score;
+            let words = keyword_needing(compiled, row, false).score;
             let meaning = semantic(compiled, row).unwrap_or(0.0);
             // A text of stop words asks no word: the meaning is the score.
             if !compiled.asks_words() { meaning } else { (1.0 - compiled.ratio) * words + compiled.ratio * meaning }
@@ -948,7 +965,7 @@ mod tests {
             prefix: true,
             ratio: 0.5,
             neighbours: 100,
-            columns: lexicons.iter().map(|l| ColumnOptions { simple: false, semantic: false, lexicons: vec![l.id()] }).collect(),
+            columns: lexicons.iter().map(|l| ColumnOptions { simple: false, semantic: false, unread: false, lexicons: vec![l.id()] }).collect(),
         }
     }
 
@@ -1062,11 +1079,11 @@ mod tests {
             ratio: 0.25,
             neighbours: 300,
             columns: vec![
-                ColumnOptions { simple: false, semantic: true, lexicons: vec![12, 13] },
-                ColumnOptions { simple: true, semantic: false, lexicons: vec![] },
+                ColumnOptions { simple: false, semantic: true, unread: false, lexicons: vec![12, 13] },
+                ColumnOptions { simple: true, semantic: false, unread: true, lexicons: vec![] },
             ],
         };
-        assert_eq!(o.encode(), "h|0|1|0|0.25|300|e:s:12,13|s:-:");
+        assert_eq!(o.encode(), "h|0|1|0|0.25|300|e:s:12,13|s:v:");
         assert_eq!(Options::decode(&o.encode()), Some(o));
         assert_eq!(Options::decode("x|1"), None);
     }

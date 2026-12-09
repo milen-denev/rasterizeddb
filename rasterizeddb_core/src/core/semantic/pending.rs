@@ -220,11 +220,19 @@ fn ident(name: &str) -> String {
 }
 
 async fn run(database: &rclite::Arc<Database>, sql: &str) -> Result<Vec<u8>, String> {
+    run_waiting(database, sql, crate::synchronous_commit()).await
+}
+
+/// [`run`], with the caller saying whether the statement waits for the
+/// log's sync. A vector is stored without the wait: its record is in the
+/// log and synced with the next ones, and a crash before that leaves a text
+/// without its vector, which is this task's work again.
+async fn run_waiting(database: &rclite::Arc<Database>, sql: &str, wait: bool) -> Result<Vec<u8>, String> {
     // Read as a client's statement is (casts, quoted names).
     let sql = crate::pgwire::rewrite_statement_text(database, sql).map_err(|(_, reason)| reason)?;
     let purpose =
         crate::core::rql::lexer_s1::recognize_query_purpose(&sql).ok_or_else(|| format!("could not read {sql}"))?;
-    let response = crate::core::rql::executor::execute(purpose, database.clone()).await;
+    let response = crate::core::rql::executor::execute_with_sync(purpose, database.clone(), wait).await;
     match response.first() {
         Some(3) => Err(String::from_utf8_lossy(&response[1..]).to_string()),
         _ => Ok(response),
@@ -331,7 +339,7 @@ async fn sweep(database: &rclite::Arc<Database>, table: &str) -> Result<(), Stri
                     ident(&column.column),
                     crate::core::value_codec::quote_sql(&text),
                 );
-                let response = run(database, &update).await?;
+                let response = run_waiting(database, &update, false).await?;
                 if affected(&response) != Some(0) {
                     stored += 1;
                     STORED.fetch_add(1, Ordering::Relaxed);
