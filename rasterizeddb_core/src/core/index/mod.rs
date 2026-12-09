@@ -1888,7 +1888,7 @@ impl TableIndexes {
             }
             JsonExpr::And(children) => {
                 let mut acc: Option<Vec<u64>> = None;
-                for child in children.iter().filter(|c| matches!(c, JsonExpr::Leaf { .. } | JsonExpr::And(_))) {
+                for child in children.iter().filter(|c| matches!(c, JsonExpr::Leaf { .. } | JsonExpr::And(_) | JsonExpr::Or(_))) {
                     let Some(words) = self.plan_json_dense(child, n_slots, limit) else {
                         continue;
                     };
@@ -1904,7 +1904,29 @@ impl TableIndexes {
                 }
                 acc
             }
-            JsonExpr::Opaque | JsonExpr::Or(_) => None,
+            JsonExpr::Or(children) => {
+                // Every branch has to answer, as for a slot list. A search's
+                // word is such an `OR`, of the word, its corrections and
+                // its completions: most are short lists, set a slot at a
+                // time, and the few long ones come as bits.
+                let n_words = crate::core::filter::bitmap_words(n_slots);
+                let mut acc = vec![0u64; n_words];
+                for child in children {
+                    if let Some(slots) = self.plan_json(child, n_words.max(1024)) {
+                        for s in slots.into_iter().filter(|s| *s < n_slots) {
+                            acc[(s / 64) as usize] |= 1 << (s % 64);
+                        }
+                    } else {
+                        let words = self.plan_json_dense(child, n_slots, limit)?;
+                        for (a, w) in acc.iter_mut().zip(&words) {
+                            *a |= *w;
+                        }
+                    }
+                }
+                let listed: usize = acc.iter().map(|w| w.count_ones() as usize).sum();
+                (listed <= limit).then_some(acc)
+            }
+            JsonExpr::Opaque => None,
         }
     }
 

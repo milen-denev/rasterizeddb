@@ -476,19 +476,32 @@ pub(crate) struct Rel {
     /// Row-level security on, and forced on its owner (R3).
     pub rls: (bool, bool),
     /// Its `search_text` columns, as `pg_rdb_search_columns` lists them:
-    /// (column, configuration, embedding, declaration). The embedding is
-    /// `none`, `background` or `immediate`.
-    pub search: Vec<(String, &'static str, &'static str, String)>,
+    /// (column, configuration, embedding, declaration, pending). The
+    /// embedding is `none`, `background` or `immediate`; pending is how many
+    /// of a semantic column's texts have no vector yet, when that is known.
+    pub search: Vec<(String, &'static str, &'static str, String, Option<i64>)>,
 }
 
 /// A table's `search_text` columns (`core::search`), for [`Rel::search`].
 #[cfg(feature = "search")]
-fn search_columns(schema: &TableSchema) -> Vec<(String, &'static str, &'static str, String)> {
+fn search_columns(database: u64, table: &str, schema: &TableSchema) -> Vec<(String, &'static str, &'static str, String, Option<i64>)> {
     use crate::core::search::Embed;
     crate::core::search::declared(&schema.fields, &schema.generated)
         .into_iter()
         .map(|decl| {
             let declaration = decl.display();
+            #[cfg(feature = "semantic")]
+            let pending = decl
+                .semantic
+                .is_some()
+                .then(|| crate::core::semantic::pending::pending_of(database, table, &decl.column))
+                .flatten()
+                .map(|n| n as i64);
+            #[cfg(not(feature = "semantic"))]
+            let pending = {
+                let _ = (database, table);
+                None
+            };
             (
                 decl.column,
                 if decl.simple { "simple" } else { "english" },
@@ -498,13 +511,14 @@ fn search_columns(schema: &TableSchema) -> Vec<(String, &'static str, &'static s
                     Some(Embed::Now) => "immediate",
                 },
                 declaration,
+                pending,
             )
         })
         .collect()
 }
 
 #[cfg(not(feature = "search"))]
-fn search_columns(_schema: &TableSchema) -> Vec<(String, &'static str, &'static str, String)> {
+fn search_columns(_database: u64, _table: &str, _schema: &TableSchema) -> Vec<(String, &'static str, &'static str, String, Option<i64>)> {
     Vec::new()
 }
 
@@ -1363,7 +1377,7 @@ pub(crate) async fn build_model(
         rels.push(Rel {
             acl: Vec::new(),
             rls: (false, false),
-            search: search_columns(&schema),
+            search: search_columns(database.id, name, &schema),
             oid: oid_of(name),
             name: name.to_string(),
             kind: if materialized.contains(&name) {
@@ -2161,14 +2175,16 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
         "pg_rdb_constraint_keys" => &[("conoid", I64), ("n", I32), ("conkey", I16), ("confkey", I16)],
         // The `search_text` columns of the database (`core::search`): the
         // table and column, the language configuration, how the column is
-        // embedded (`none`, `background`, `immediate`), and the type as it
-        // was declared.
+        // embedded (`none`, `background`, `immediate`), the type as it was
+        // declared, and how many of a semantic column's texts still wait for
+        // their vector (NULL: not a semantic column, or not counted yet).
         "pg_rdb_search_columns" => &[
             ("table_name", STRING),
             ("column_name", STRING),
             ("configuration", STRING),
             ("embedding", STRING),
             ("declaration", STRING),
+            ("pending", I64),
         ],
         "pg_constraint" => &[
             ("oid", I64),
@@ -2757,8 +2773,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             .rels
             .iter()
             .flat_map(|rel| {
-                rel.search.iter().map(move |(column, configuration, embedding, declaration)| {
-                    vec![t(&rel.name), t(column), t(*configuration), t(*embedding), t(declaration)]
+                rel.search.iter().map(move |(column, configuration, embedding, declaration, pending)| {
+                    vec![t(&rel.name), t(column), t(*configuration), t(*embedding), t(declaration), pending.map_or(V::N, V::I)]
                 })
             })
             .collect(),

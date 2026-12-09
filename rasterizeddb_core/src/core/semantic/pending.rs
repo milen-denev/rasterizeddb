@@ -50,6 +50,52 @@ pub fn last_error() -> Option<String> {
 
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
+/// Texts without a vector yet, per (database, table, column): counted when
+/// the task takes the table up and taken down as it stores each vector.
+/// `pg_rdb_search_columns` shows it as `pending`.
+fn pending() -> &'static Mutex<std::collections::HashMap<(u64, String, String), u64>> {
+    static PENDING: std::sync::OnceLock<Mutex<std::collections::HashMap<(u64, String, String), u64>>> = std::sync::OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// How many texts of `column` wait for their vector, when the task has
+/// counted them.
+pub fn pending_of(database: u64, table: &str, column: &str) -> Option<u64> {
+    pending().lock().iter().find(|((d, t, c), _)| *d == database && t == table && c == column).map(|(_, n)| *n)
+}
+
+fn set_pending(database: u64, table: &str, column: &str, count: u64) {
+    pending().lock().insert((database, table.to_string(), column.to_string()), count);
+}
+
+/// Counts the texts of each semantic column of `table` that have no vector.
+async fn count(database: &rclite::Arc<Database>, table: &str) {
+    let columns: Vec<search::Decl> = {
+        let Some(view) = database.schema_view(table) else { return };
+        let schema = view.schema();
+        search::declared(&schema.fields, &schema.generated).into_iter().filter(|d| d.semantic.is_some()).collect()
+    };
+    for column in columns {
+        let sql = format!(
+            "SELECT count(*)::text FROM {} WHERE {} IS NULL AND {} IS NOT NULL AND {} <> ''",
+            ident(table),
+            ident(&vector_column_name(&column)),
+            ident(&column.column),
+            ident(&column.column),
+        );
+        let counted = match run(database, &sql).await {
+            Ok(response) if response.first() == Some(&2) => crate::core::row::row::vec_into_rows(&response[1..])
+                .ok()
+                .and_then(|rows| rows.first().and_then(|row| row.columns.first().map(|c| String::from_utf8_lossy(c.data.into_slice()).to_string())))
+                .and_then(|text| text.trim().parse::<u64>().ok()),
+            _ => None,
+        };
+        if let Some(counted) = counted {
+            set_pending(database.id, table, &column.column, counted);
+        }
+    }
+}
+
 fn dirty() -> &'static Mutex<HashSet<(u64, String)>> {
     static DIRTY: std::sync::OnceLock<Mutex<HashSet<(u64, String)>>> = std::sync::OnceLock::new();
     DIRTY.get_or_init(|| Mutex::new(HashSet::new()))
@@ -124,6 +170,13 @@ where
             let work: Vec<(u64, String)> = dirty().lock().iter().filter(|(id, _)| ours(*id)).cloned().collect();
             let mut again = false;
             if super::enabled() {
+                // Every table's count first: one that waits behind another
+                // shows what it waits with.
+                for (id, table) in &work {
+                    if let Some(database) = all_databases.iter().find(|d| d.id == *id) {
+                        count(database, table).await;
+                    }
+                }
                 for (id, table) in work {
                     let Some(database) = all_databases.iter().find(|d| d.id == id) else { continue };
                     // Taken out first: a statement that marks the table
@@ -213,6 +266,7 @@ async fn sweep(database: &rclite::Arc<Database>, table: &str) -> Result<(), Stri
             }
             let rows = crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| e.to_string())?;
             if rows.is_empty() {
+                set_pending(database.id, table, &column.column, 0);
                 break;
             }
             // Found work: only now is the model needed.
@@ -281,6 +335,9 @@ async fn sweep(database: &rclite::Arc<Database>, table: &str) -> Result<(), Stri
                 if affected(&response) != Some(0) {
                     stored += 1;
                     STORED.fetch_add(1, Ordering::Relaxed);
+                    if let Some(left) = pending().lock().iter_mut().find(|((d, t, c), _)| *d == database.id && t == table && *c == column.column) {
+                        *left.1 = left.1.saturating_sub(1);
+                    }
                 }
             }
             // A page none of whose rows took its vector would be read again

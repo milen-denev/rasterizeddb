@@ -957,9 +957,117 @@ fn has_word(where_clause: &str, words: &[&[u8]]) -> bool {
     false
 }
 
+/// A line of a plan with each search call as it is written: the engine's
+/// `__rdb_search_match('<options>', '<text>', title, __st_title, …) = TRUE`
+/// as `search(title, …, '<text>')` with the options that are not the
+/// defaults, and `__rdb_search_score(…)` as `search_score()`.
+pub fn display(text: &str) -> String {
+    const MATCH: &str = "__rdb_search_match(";
+    const SCORE: &str = "__rdb_search_score(";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let (at, name) = match (rest.find(MATCH), rest.find(SCORE)) {
+            (Some(m), Some(s)) if m < s => (m, MATCH),
+            (Some(m), None) => (m, MATCH),
+            (_, Some(s)) => (s, SCORE),
+            (None, None) => break,
+        };
+        let Some(args) = call_arguments(&rest[at + name.len()..]) else { break };
+        out.push_str(&rest[..at]);
+        let mut after = &rest[at + name.len() + args.1..];
+        if name == SCORE {
+            out.push_str("search_score()");
+        } else {
+            out.push_str(&written_search(&args.0));
+            after = after.strip_prefix(" = TRUE").unwrap_or(after);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The arguments of a call whose text starts after its `(`, split at the
+/// commas outside quotes and brackets, and how far its `)` is.
+fn call_arguments(text: &str) -> Option<(Vec<&str>, usize)> {
+    let bytes = text.as_bytes();
+    let (mut depth, mut quote, mut start) = (0usize, None::<u8>, 0usize);
+    let mut args = Vec::new();
+    for (at, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'(' | b'[' => depth += 1,
+                b')' if depth == 0 => {
+                    args.push(text[start..at].trim());
+                    return Some((args, at + 1));
+                }
+                b')' | b']' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    args.push(text[start..at].trim());
+                    start = at + 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+fn written_search(args: &[&str]) -> String {
+    let hidden = |name: &str| {
+        let last = name.rsplit('.').next().unwrap_or(name).trim_matches('"');
+        ["__st_", "__sts_", "__sv_", "__svi_"].iter().any(|p| last.starts_with(p))
+    };
+    let mut parts: Vec<String> = args.iter().skip(2).filter(|a| !hidden(a)).map(|a| a.to_string()).collect();
+    parts.push(args.get(1).copied().unwrap_or("''").to_string());
+    if let Some(options) = args.first().and_then(|o| unquoted_literal(o)).and_then(|o| Options::decode(&o)) {
+        let semantic = options.columns.iter().any(|c| c.semantic);
+        match options.mode {
+            Mode::Keyword if semantic => parts.push("mode => 'keyword'".to_string()),
+            Mode::Semantic => parts.push("mode => 'semantic'".to_string()),
+            _ => {}
+        }
+        if !options.all {
+            parts.push("match => 'any'".to_string());
+        }
+        if !options.typos {
+            parts.push("typos => false".to_string());
+        }
+        if !options.prefix {
+            parts.push("prefix => false".to_string());
+        }
+        if options.mode == Mode::Hybrid && (options.ratio - 0.5).abs() > f32::EPSILON {
+            parts.push(format!("ratio => {}", options.ratio));
+        }
+    }
+    format!("search({})", parts.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_shows_the_search_as_written() {
+        assert_eq!(
+            display("((__rdb_search_match('k|1|1|1|0.5|100|e:-:11', 'dark, kni(gth', title, __st_title, p.body, p.__st_body) = TRUE) AND kind = 2)"),
+            "((search(title, p.body, 'dark, kni(gth')) AND kind = 2)"
+        );
+        assert_eq!(display("__rdb_search_score('k|1|1|1|0.5|100|e:-:11', 'x', body, __st_body) DESC, id"), "search_score() DESC, id");
+        assert_eq!(
+            display("__rdb_search_match('k|0|0|1|0.5|100|e:s:11', 'x', body, __st_body, __sv_body) = TRUE"),
+            "search(body, 'x', mode => 'keyword', match => 'any', typos => false)"
+        );
+        assert_eq!(display("id = 5"), "id = 5");
+        assert_eq!(display("__rdb_search_match('k|1"), "__rdb_search_match('k|1");
+    }
 
     #[test]
     fn the_type_is_written_as_its_word() {

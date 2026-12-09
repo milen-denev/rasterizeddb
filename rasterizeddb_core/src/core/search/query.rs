@@ -716,8 +716,20 @@ fn has_phrase(text: &str, phrase: &[String], simple: bool) -> bool {
         if simple { lower } else { text_search::stem(&lower) }
     };
     let wanted: Vec<String> = phrase.iter().map(|w| key(w)).collect();
-    let words: Vec<String> = word_spans(text).into_iter().map(|(a, b)| key(&text[a..b])).collect();
-    !wanted.is_empty() && words.windows(wanted.len()).any(|w| w == wanted.as_slice())
+    let Some(lead) = wanted.first().and_then(|w| w.bytes().next()) else { return false };
+    let spans = word_spans(text);
+    if spans.len() < wanted.len() {
+        return false;
+    }
+    // A word is brought to its key only where a phrase could start: a key
+    // keeps its word's first letter, so most of a long text is passed over
+    // by one byte. A word that does not start in ASCII is always looked at.
+    let bytes = text.as_bytes();
+    (0..=spans.len() - wanted.len()).any(|at| {
+        let first = bytes[spans[at].0];
+        (!first.is_ascii() || !lead.is_ascii() || first.to_ascii_lowercase() == lead)
+            && wanted.iter().enumerate().all(|(k, want)| key(&text[spans[at + k].0..spans[at + k].1]) == *want)
+    })
 }
 
 /// The row's best similarity to the query over its semantic columns, as a

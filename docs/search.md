@@ -54,8 +54,10 @@ Renaming a `search_text` column is refused: `DROP SEARCH`, rename, `SET
 SEARCH`.
 
 `pg_rdb_search_columns` lists them: `table_name`, `column_name`,
-`configuration`, `embedding` (`none`, `background`, `immediate`) and the
-`declaration` as it would be written.
+`configuration`, `embedding` (`none`, `background`, `immediate`), the
+`declaration` as it would be written, and `pending`: how many of a semantic
+column's texts still wait for their vector (0 when all are embedded, NULL
+for a column that is not semantic or not counted yet).
 
 A dump lists the columns as `text` and their indexes by name; restoring those
 indexes declares the columns again.
@@ -158,6 +160,10 @@ text and returns; a task embeds the rows whose vector is missing, a page at a
 time, and stores each vector if the text is still the one it read. Until
 then the row is found by its words. There is no queue to lose: a text without
 a vector is the work, and the task finds it again after a restart.
+
+```sql
+SELECT table_name, column_name, pending FROM pg_rdb_search_columns WHERE embedding <> 'none';
+```
 
 **Immediate embedding** (`embed => 'immediate'`). The writing statement
 computes the vector, so the row is found by meaning as soon as it commits,
