@@ -2153,12 +2153,123 @@ pub(crate) fn exists_as_counts(sql: &str) -> Option<String> {
         {
             continue;
         }
-        let counted = format!("((SELECT count(*) {}) {} 0)", &inner[from_at..], if clause.negated { "=" } else { ">" });
+        let counted = match exists_other_than(inner, from_at, &outer, clause.negated) {
+            Some(bounds) => bounds,
+            None => format!("((SELECT count(*) {}) {} 0)", &inner[from_at..], if clause.negated { "=" } else { ">" }),
+        };
         from = clause.start + counted.len();
         current = format!("{}{}{}", &current[..clause.start], counted, &current[clause.end..]);
         changed = true;
     }
     changed.then_some(current)
+}
+
+/// An `EXISTS` keyed on outer columns by `=` that asks for a row whose
+/// column differs from the outer row's (`x.s <> o.s`), as the least and
+/// greatest of that column per key: some row differs exactly when one of
+/// them does.
+///
+/// ```text
+/// EXISTS (SELECT * FROM l l2 WHERE l2.k = l1.k AND l2.s <> l1.s)
+/// ((min <> l1.s OR max <> l1.s) AND min IS NOT NULL AND l1.s IS NOT NULL)
+/// -- min: (SELECT min(l2.s) FROM l l2 WHERE l2.k = l1.k), max alike
+/// NOT EXISTS (…)
+/// ((min = l1.s AND max = l1.s) OR min IS NULL OR l1.s IS NULL)
+/// ```
+///
+/// Each is a scalar aggregate keyed by `=` alone, which one grouped query
+/// answers for every outer value (`lateral::grouped_body`); the count this
+/// stood for was keyed on both columns and run for each pair, past the
+/// `LATERAL` bound for TPC-H Q21 (six million lineitems). NULLs agree: a
+/// NULL `x.s` differs from nothing and is neither least nor greatest, and a
+/// NULL `o.s` or no row at all (a NULL least) is no such row.
+///
+/// `None` unless the body's `WHERE` is conjuncts, exactly one of them that
+/// `<>` (or `!=`) between an inner and an outer column and every other one
+/// naming the outer row a plain `inner.column = outer.column`.
+fn exists_other_than(inner: &str, from_at: usize, outer: &[String], negated: bool) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let from_end = crate::core::rql::lateral::clause_end_of_from(inner);
+    let where_at = find_keyword(inner, "WHERE", from_at).filter(|at| *at == from_end)?;
+    if ["ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "WINDOW"]
+        .iter()
+        .any(|w| find_keyword(inner, w, where_at).is_some())
+    {
+        return None;
+    }
+    let clause = &inner[where_at + "WHERE".len()..];
+    if crate::core::sql_scan::contains_ignore_ascii_case(clause, b"select") {
+        return None;
+    }
+    let inner_names: Vec<String> = crate::core::rql::lateral::items_before(inner, from_end)
+        .into_iter()
+        .map(|(name, _)| name.trim_matches('"').to_ascii_lowercase())
+        .collect();
+    let is_outer_name = |q: &str| {
+        let q = q.trim_matches('"').to_ascii_lowercase();
+        !inner_names.contains(&q) && outer.iter().any(|o| o.trim_matches('"').eq_ignore_ascii_case(&q))
+    };
+    let column = |text: &str| -> Option<(String, String)> {
+        let (q, c) = text.trim().split_once('.')?;
+        let word = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !t.as_bytes()[0].is_ascii_digit();
+        (word(q) && word(c)).then(|| (q.to_string(), c.to_string()))
+    };
+    let names_outer = |term: &str| {
+        outer.iter().any(|o| {
+            let o = o.trim_matches('"');
+            crate::core::sql_scan::contains_ignore_ascii_case(term, format!("{o}.").as_bytes()) && is_outer_name(o)
+        })
+    };
+    let mut differs: Option<(String, String)> = None;
+    let mut keep: Vec<String> = Vec::new();
+    for term in crate::core::rql::lateral::conjuncts(clause) {
+        if !names_outer(&term) {
+            keep.push(term);
+            continue;
+        }
+        let neq = term.split_once("<>").or_else(|| term.split_once("!="));
+        if let Some((left, right)) = neq {
+            let (left, right) = (column(left)?, column(right)?);
+            let pair = match (is_outer_name(&left.0), is_outer_name(&right.0)) {
+                (false, true) => (format!("{}.{}", left.0, left.1), format!("{}.{}", right.0, right.1)),
+                (true, false) => (format!("{}.{}", right.0, right.1), format!("{}.{}", left.0, left.1)),
+                _ => return None,
+            };
+            if differs.replace(pair).is_some() {
+                return None;
+            }
+            continue;
+        }
+        let (left, right) = term.split_once('=')?;
+        if right.contains('=') || left.ends_with(['<', '>', '!']) {
+            return None;
+        }
+        let (left, right) = (column(left)?, column(right)?);
+        if is_outer_name(&left.0) == is_outer_name(&right.0) {
+            return None;
+        }
+        keep.push(term);
+    }
+    let (inner_column, outer_column) = differs?;
+    // Keyed by `=` on something: with no key the count is one run anyway.
+    if !keep.iter().any(|t| names_outer(t)) {
+        return None;
+    }
+    let body = format!("{} WHERE {}", inner[from_at..where_at].trim(), keep.join(" AND "));
+    let (min, max) = (format!("(SELECT min({inner_column}) {body})"), format!("(SELECT max({inner_column}) {body})"));
+    // Two-valued either way, as `EXISTS` is: never NULL, under a `NOT` too.
+    Some(if negated {
+        format!("(({min} = {outer_column} AND {max} = {outer_column}) OR {min} IS NULL OR {outer_column} IS NULL)")
+    } else {
+        format!("(({min} <> {outer_column} OR {max} <> {outer_column}) AND {min} IS NOT NULL AND {outer_column} IS NOT NULL)")
+    })
+}
+
+/// [`exists_other_than`] for tests.
+#[cfg(test)]
+pub(crate) fn exists_other_than_for_tests(inner: &str, outer: &[String], negated: bool) -> Option<String> {
+    let from_at = crate::core::rql::join::find_keyword(inner, "FROM", 0)?;
+    exists_other_than(inner, from_at, outer, negated)
 }
 
 /// `sql`, an `UPDATE` or `DELETE`, rewritten by

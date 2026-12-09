@@ -331,14 +331,14 @@ async fn differential(in_memory: bool) {
     }
     // A table's file is read through its mapping, and a batch's cells are
     // then copied from it in one call instead of one by one; a database in
-    // memory has no mapping, and reads them one by one. Both were compared
-    // above, and this is what says so.
+    // memory copies them from its buffer, under one guard, the same way.
+    // Both were compared above, and this is what says so.
     let mut together = 0;
     for sql in FROM_CELLS {
         together += usize::from(run_counting_batches(&db, sql).await.1 > 0);
     }
-    if in_memory || !crate::core::storage_providers::file_sync::MAPS_FILES {
-        // Nothing mapped: from memory, or from a file where Windows maps none.
+    if !in_memory && !crate::core::storage_providers::file_sync::MAPS_FILES {
+        // Nothing mapped: a file where Windows maps none.
         assert_eq!(together, 0, "cells were copied from a mapping where there is none");
     } else {
         // All but the statements whose WHERE matches nothing (`k > 1000`).
@@ -802,12 +802,13 @@ async fn a_string_is_read_through_its_header_and_a_bad_header_drops_its_row() {
     // And two megabytes after the rows, so the bytes a bad header names are
     // there to be read: only the check refuses them, not the end of the file.
     data.resize(data.len() + (2 << 20), 0x5A);
-    // From memory, whose cells are read one by one; and from a file opened
-    // anew, which copies each batch's cells and headers from its mapping,
+    // From memory, which copies each batch's cells and headers from its
+    // buffer under one guard; and from a file opened anew, which copies
+    // them from its mapping,
     // into header buffers the reads before it have used.
     let memory = MemoryStorageProvider::new("column_scan_gather_text");
     memory.append_data(&data, true).await;
-    assert_eq!(strings_through_headers(&memory, &rows).await, 0, "memory copied a batch from a mapping");
+    assert!(strings_through_headers(&memory, &rows).await >= 2, "memory's batches were not copied in one call");
 
     let (dir, _cleanup) = scratch("gather_text");
     std::fs::create_dir_all(&dir).expect("the scratch directory");
