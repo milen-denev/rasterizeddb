@@ -23,6 +23,8 @@ All 22 TPC-H queries now answer, and every answer equals PostgreSQL's. 1.2.3 ans
 - **A statement's own relations** (a `WITH`, a derived table, a correlated subquery's results) are filled a row at a time instead of being rendered into `INSERT` statements and parsed back. The rows stored are the same: each goes through the same row parser. Materialising 1.5 million rows went from 3.5 s to 2.5 s; TPC-H Q2 from 2.7 s to 2.1 s, Q20 from 15.0 s to 12.1 s, Q17 from 6.7 s to 5.6 s. While replication is recording statements, the fill stays as statements, which the replica replays. `RDB_TEMP_DIRECT_FILL=0` turns it off.
 - Scans of a statement's own relations (a `WITH`, a derived table, a correlated subquery's results) read each row under one lock instead of one per column. The lock's share of Q20's time fell from 46% to 20%.
 - **A constant date range written without parentheses** (`l_shipdate < date '1996-01-01' + interval '3' month`) is computed once, before the scan, as the parenthesised form already was. It was evaluated per row. TPC-H Q15 went from 4.2 s to 0.53 s, Q6 from 0.75 s to 0.29 s, Q1 from 7.9 s to 4.2 s, Q5 from 2.3 s to 1.4 s, Q4 from 7.5 s to 6.4 s; the answers are unchanged.
+- **The same correlated subquery written twice is run once**, and aggregates over one `FROM … WHERE` (`(SELECT min(s) …)` and `(SELECT max(s) …)` with the same condition) are read in one pass. Only where every call in the subquery always gives the same answer: one that calls `random()`, `nextval()` or a function of your own still runs each time. The `EXISTS … <>` form above made eight passes over lineitem in Q21, now two.
+- **Scans of a statement's own relations by many threads** no longer contend on one lock: each thread takes its own share of it. A third of Q21's join time was threads waiting on each other there. With both changes, Q21 went from 524 s in 1.2.3 to 90–110 s; the answers are unchanged.
 - No regression measured elsewhere: the other TPC-H queries, pgbench TPC-B and select-only all ran at 1.2.3's speed, within run-to-run noise.
 
 ### Hardening settings
@@ -31,7 +33,7 @@ Each costs something, so each is off by default (the storage check warns) and se
 
 - **`--data-checksums-verify on`** (`SET CONFIG data_checksums.verify`): a scan compares every row it reads with its checksum and fails with `XX001 data_corrupted`, naming the table and row, instead of serving bytes that changed on disk. A mismatch is read twice more before it is reported. Costs one more read of each row and a CRC.
 - **`--scrub-interval-hours N`** and **`--scrub-rate-mb`** (`SET CONFIG scrub.*`): a background scrub reads every row of every table back every N hours, at most 32 MiB/s by default, and reports damaged and unreadable rows while the backups that hold them still exist.
-- **`--repair-from-peers on`** (`SET CONFIG scrub.repair_from_peers`): with replication, a row the scrub finds damaged is rewritten from a peer's row with the same length and checksum, through the log, and read back. A row whose value was computed per node (`random()`, a clock default) has no such copy and stays reported.
+- **`--repair-from-peers on`** (`SET CONFIG scrub.repair_from_peers`): with replication, a row the scrub finds damaged is rewritten from a peer's row with the same length and checksum, through the log, and read back. A copy counts only where the peer holds more rows with those exact bytes than this node does intact, so a different row that happens to share the 32-bit checksum is never written over the damaged one. A row whose value was computed per node (`random()`, a clock default) has no such copy and stays reported.
 - **`--vacuum-precise-horizon on`** (`SET CONFIG vacuum.precise_horizon`): reclamation also frees a deleted version that no live snapshot can see. Before, one long transaction held back every version deleted while it ran, as in PostgreSQL. Costs a copy of each live snapshot while it lives.
 - **`--storage-check warn|refuse|off`** (default `warn`): at start, a data directory on a memory file system or a mount with write barriers off is reported (`refuse` will not start on it), and network or FUSE file systems, ext4 `data=writeback` or `errors=continue` and btrfs `nodatasum` are cautioned.
 - **`--slow-sync-warn-ms`** (default 1000): a log fsync slower than this is logged and counted (`rdb_wal_syncs_slow_total`, `rdb_wal_sync_max_seconds`): a disk failing slowly shows up before it fails.
@@ -44,7 +46,7 @@ Each costs something, so each is off by default (the storage check warns) and se
 ### Known limits
 
 - A small table whose rows are updated constantly inside transactions grows its pointer file until automatic compaction runs. Compaction skips a table whose lock is not free within 100 ms and waits 600 s between runs, so under constant load it rarely runs. Scans of such a table slow down as dead versions pile up: a 2,000-row table held 180,000 after a few minutes of transfers. `VACUUM FULL` reclaims them.
-- TPC-H Q21 is correct but takes five to eight minutes at scale factor 1, about as long as PostgreSQL 18.
+- TPC-H Q21 takes 90–110 s at scale factor 1, the slowest of the 22.
 
 ## 1.2.3 (2026-12-08)
 

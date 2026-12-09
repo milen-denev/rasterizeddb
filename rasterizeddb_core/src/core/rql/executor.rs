@@ -24646,19 +24646,22 @@ pub(crate) async fn direct_fill_target(database: &Arc<Database>, temp: &str) -> 
 /// relations as 4 MB statements (rendered, recognised, split back into rows)
 /// was a third of its time, and parsing each row's column list again most
 /// of what was left.
+///
+/// `parts` are the row's values as SQL literals, one per column (what the
+/// statement's tuple would have joined and the parser split again).
 pub(crate) async fn fill_row_directly(
     target: &crate::core::database::Relation,
     head: &str,
     columns: &[&str],
-    tuple: &str,
+    parts: &[String],
     database: &Arc<Database>,
     tx: TxId,
 ) -> Result<(), String> {
     let crate::core::database::Relation::Plain(table) = target else {
-        return run_statement(&format!("{head}({tuple})"), database, tx).await;
+        return run_statement(&format!("{head}({})", parts.join(", ")), database, tx).await;
     };
     let schema = &table.schema;
-    let values = crate::core::rql::lexer_ir::parse_csv_values(tuple);
+    let values: smallvec::SmallVec<[&str; 16]> = parts.iter().map(|p| p.trim()).collect();
     let row = (values.len() == columns.len())
         .then(|| {
             crate::core::rql::lexer_ir::insert_row_parts(
@@ -24672,7 +24675,7 @@ pub(crate) async fn fill_row_directly(
         })
         .flatten();
     let Some(row) = row else {
-        return run_statement(&format!("{head}({tuple})"), database, tx).await;
+        return run_statement(&format!("{head}({})", parts.join(", ")), database, tx).await;
     };
     check_constraints_hold(&schema.name, schema, &row.columns_writing_data)?;
     table.insert_row_in_txn(row, tx).await.map_err(|e| e.to_string())?;

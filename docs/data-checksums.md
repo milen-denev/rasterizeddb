@@ -86,14 +86,19 @@ profile sets it; `SET CONFIG scrub.repair_from_peers`), a row the scrub finds
 damaged is asked of each peer by what its bytes should be: its length and the
 CRC its entry holds. Replication applies the same statements on every node, so
 the peer's copy of the row has the same bytes. The peer answers with its rows of
-that length and CRC; this node checks each against the entry again, takes the
-one that agrees with most of the damaged bytes (a CRC is 32 bits, so two rows of
-a large table can share one; a lone copy must agree with at least half of them,
-unless the damaged bytes are wiped, when only a lone copy is taken), writes it
-back through the table's log, and reads it back. A row moved by an update
+that length and CRC; this node checks each against the entry again.
+
+A CRC is 32 bits, so in a large table some other row can share one. That row is
+on this node too, intact, so a copy is used only where the peer holds more
+copies of those bytes than this node does: the damaged row's bytes are there
+once more, a colliding row's are not. Of what is left, the copy that agrees with
+most of the damaged bytes is taken (a lone copy must agree with at least half of
+them, unless the damaged bytes are wiped, when only a lone copy is taken). It is
+written back through the table's log and read back. A row moved by an update
 meanwhile is left alone.
 
 A row with a value computed on each node (`random()`, a clock default) has no
 copy with its CRC, and stays reported: restore it from a backup.
 `rdb_scrub_repaired_rows_total` and `rdb_scrub_repair_failed_rows_total` count
-both. The cost is a read of the table on the peer for each table with damage.
+both. The cost is a read of the table on the peer, and one here, for each table
+with damage.
