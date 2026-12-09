@@ -1461,3 +1461,71 @@ async fn an_exists_and_a_narrower_not_exists_answer_as_written() {
                (SELECT count(*) FROM xo_m l3 WHERE l3.k = l1.k AND l3.late = 1) FROM xo_m l1 WHERE l1.k = 6 ORDER BY l1.id";
     assert_eq!(pg_rows(&db, &mut s, sql).await, vec![vec![c("11"), c("2"), c("1")], vec![c("12"), c("2"), c("1")]]);
 }
+
+/// Past 4,096 outer values a correlated aggregate that is NULL over no rows
+/// (`lateral::nulls_over_no_rows`) asks only that many and is joined as its
+/// grouped query (`lateral::grouped_join`): a value with no group still
+/// reads NULL, through the LEFT join. `count`, 0 over no rows, still asks
+/// every value and gives each its 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_outer_values_with_no_group_read_null_or_zero() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE xg_a (id BIGINT PRIMARY KEY)").await;
+    ok(&db, &mut s, "CREATE TABLE xg_b (id BIGINT PRIMARY KEY, k BIGINT, v BIGINT)").await;
+    ok(&db, &mut s, "INSERT INTO xg_a SELECT g FROM generate_series(1, 5000) g").await;
+    ok(&db, &mut s, "INSERT INTO xg_b SELECT g, g, g * 10 FROM generate_series(2, 5000, 2) g").await;
+    let c = |v: &str| Some(v.to_string());
+    use crate::core::rql::lateral::test_hooks::take_grouped_joins;
+    take_runs("xg_a", "a");
+    take_grouped_joins("a");
+    let rows = pg_rows(&db, &mut s, "SELECT a.id, (SELECT max(b.v) FROM xg_b b WHERE b.k = a.id) FROM xg_a a ORDER BY a.id").await;
+    assert_eq!(rows.len(), 5000);
+    assert_eq!(rows[0], vec![c("1"), None]);
+    assert_eq!(rows[1], vec![c("2"), c("20")]);
+    assert_eq!(rows[4999], vec![c("5000"), c("50000")]);
+    assert_eq!(take_runs("xg_a", "a"), 4097, "asked only past the list");
+    assert_eq!(take_grouped_joins("a"), 1);
+    let rows = pg_rows(&db, &mut s, "SELECT a.id, (SELECT count(*) FROM xg_b b WHERE b.k = a.id) FROM xg_a a ORDER BY a.id").await;
+    assert_eq!(rows.len(), 5000);
+    assert_eq!(rows[0], vec![c("1"), c("0")]);
+    assert_eq!(rows[1], vec![c("2"), c("1")]);
+    assert_eq!(take_runs("xg_a", "a"), 5000, "count asks every value");
+    assert_eq!(take_grouped_joins("a"), 0);
+    let sql = "SELECT count(*) FROM xg_a a WHERE (SELECT max(b.v) FROM xg_b b WHERE b.k = a.id) IS NULL \
+               AND (SELECT min(b.v) FROM xg_b b WHERE b.k = a.id AND b.v > 100) IS NULL";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, vec![vec![c("2500")]]);
+    // A NULL outer value matches no group: NULL, as over no rows.
+    ok(&db, &mut s, "CREATE TABLE xg_c (id BIGINT PRIMARY KEY, k BIGINT)").await;
+    ok(&db, &mut s, "INSERT INTO xg_c SELECT g, CASE WHEN g = 8 THEN NULL ELSE g END FROM generate_series(1, 5000) g").await;
+    let sql = "SELECT c.id, (SELECT max(b.v) FROM xg_b b WHERE b.k = c.k) FROM xg_c c WHERE c.id IN (6, 7, 8) ORDER BY c.id";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, vec![vec![c("6"), c("60")], vec![c("7"), None], vec![c("8"), None]]);
+    let sql = "SELECT count(*), count(m) FROM (SELECT c.id, (SELECT max(b.v) FROM xg_b b WHERE b.k = c.k) AS m FROM xg_c c) x";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, vec![vec![c("5000"), c("2499")]]);
+}
+
+#[test]
+fn which_items_are_null_over_no_rows() {
+    use crate::core::rql::lateral::nulls_over_no_rows_for_tests as nulls;
+    assert!(nulls("SELECT max(b.v) FROM b WHERE b.k = a.id"));
+    assert!(nulls("SELECT min(l2.s) AS __v, max(CASE WHEN l2.r > l2.c THEN l2.s END) AS __v2 FROM l l2 WHERE l2.k = l1.k"));
+    assert!(nulls("SELECT sum(b.v) AS s, avg(b.v) FROM b WHERE b.k = a.id"));
+    assert!(nulls("SELECT 0.5 * sum(l_quantity) FROM lineitem WHERE l_partkey = ps.ps_partkey"));
+    assert!(nulls("SELECT max(b.v) + 1 FROM b WHERE b.k = a.id"));
+    assert!(nulls("SELECT (max(b.v) - min(b.v)) / 2 AS spread FROM b WHERE b.k = a.id"));
+    for body in [
+        "SELECT count(*) FROM b WHERE b.k = a.id",
+        "SELECT max(b.v), count(b.v) FROM b WHERE b.k = a.id",
+        "SELECT coalesce(max(b.v), 0) FROM b WHERE b.k = a.id",
+        "SELECT max(b.v) FILTER (WHERE b.v > 1) FROM b WHERE b.k = a.id",
+        "SELECT 1 FROM b WHERE b.k = a.id",
+        "SELECT 2 FROM b WHERE b.k = a.id",
+        "SELECT max(b.v) + b.w FROM b WHERE b.k = a.id",
+        "SELECT max(b.v)::numeric FROM b WHERE b.k = a.id",
+        "SELECT max(b.v) OVER () FROM b WHERE b.k = a.id",
+        "SELECT max(b.v) || 'x' FROM b WHERE b.k = a.id",
+        "SELECT max FROM b WHERE b.k = a.id",
+    ] {
+        assert!(!nulls(body), "{body}");
+    }
+}
