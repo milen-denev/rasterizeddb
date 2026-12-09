@@ -89,6 +89,13 @@ pub async fn run(ep: &Endpoints, o: Opts) -> Result<()> {
         report.reads,
         report.appends,
     );
+    {
+        let mut errors: Vec<(String, u64)> = ERRORS.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect();
+        errors.sort_by(|a, b| b.1.cmp(&a.1));
+        for (what, n) in errors.iter().take(8) {
+            println!("elle:   {n:>9}  {what}");
+        }
+    }
     for a in &report.anomalies {
         println!("ANOMALY {a}");
     }
@@ -118,6 +125,13 @@ async fn work(ep: &Endpoints, o: &Opts) -> Result<Vec<Txn>> {
     let next_value = Arc::new(AtomicU64::new(1));
     let mut handles = Vec::new();
     for (ti, &t) in o.targets.iter().enumerate() {
+        // Native transactions open at the server's default level (read
+        // committed) and cannot ask for another, so their read skew is
+        // allowed and would be reported as anomalies here.
+        if t == Target::RdbNative {
+            println!("elle: rdb-native left out: its transactions cannot ask for an isolation level");
+            continue;
+        }
         for w in 0..o.workers {
             let ep = ep.clone();
             let next_value = next_value.clone();
@@ -156,14 +170,25 @@ async fn work(ep: &Endpoints, o: &Opts) -> Result<Vec<Txn>> {
                     let level = if serializable { "SERIALIZABLE" } else { "REPEATABLE READ" };
                     let mut failed = false;
                     match t.dialect() {
+                        // The native protocol opens a transaction through
+                        // its client, at the server's level; it takes no
+                        // level of its own (and is left out above).
+                        Dialect::Pg if t == Target::RdbNative => {
+                            if let Outcome::Error(e) = q(c, t, "«begin»").await {
+                                tally(t.name(), "BEGIN", &e);
+                                failed = true;
+                            }
+                        }
                         Dialect::Pg => {
-                            if let Outcome::Error(_) = q(c, t, &format!("BEGIN ISOLATION LEVEL {level}")).await {
+                            if let Outcome::Error(e) = q(c, t, &format!("BEGIN ISOLATION LEVEL {level}")).await {
+                                tally(t.name(), "BEGIN", &e);
                                 failed = true;
                             }
                         }
                         _ => {
                             let _ = q(c, t, &format!("SET TRANSACTION ISOLATION LEVEL {level}")).await;
-                            if let Outcome::Error(_) = q(c, t, "«begin»").await {
+                            if let Outcome::Error(e) = q(c, t, "«begin»").await {
+                                tally(t.name(), "BEGIN", &e);
                                 failed = true;
                             }
                         }
@@ -176,6 +201,7 @@ async fn work(ep: &Endpoints, o: &Opts) -> Result<Vec<Txn>> {
                             };
                             match (op, out) {
                                 (_, Outcome::Error(e)) => {
+                                    tally(t.name(), "op", &e);
                                     if e.contains("TIMEOUT") || e.contains("closed") || e.contains("connection") {
                                         conn = None;
                                     }
@@ -199,6 +225,7 @@ async fn work(ep: &Endpoints, o: &Opts) -> Result<Vec<Txn>> {
                         match q(c, t, "«commit»").await {
                             Outcome::Rows(_) => Status::Ok,
                             Outcome::Error(e) => {
+                                tally(t.name(), "COMMIT", &e);
                                 // A refused COMMIT (40001) aborted; a broken
                                 // connection leaves the outcome unknown.
                                 if e.contains("TIMEOUT") || e.contains("closed") || e.contains("connection") {
@@ -572,4 +599,14 @@ mod tests {
         let a = check(&h, false).anomalies;
         assert!(a.iter().any(|a| a.starts_with("internal")), "{a:?}");
     }
+}
+
+static ERRORS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Counts failures by target, step and the first words of the message, for
+/// the report: a run whose failures are not conflicts checks nothing.
+fn tally(target: &str, step: &str, error: &str) {
+    let head: String = error.chars().take(90).collect();
+    *ERRORS.lock().unwrap().entry(format!("{target} {step}: {head}")).or_insert(0) += 1;
 }
