@@ -1436,3 +1436,28 @@ async fn an_exists_for_a_differing_row_answers_as_written() {
         vec![vec![c("3")], vec![c("4")], vec![c("5")], vec![c("6")], vec![c("7")], vec![c("8")]]
     );
 }
+
+/// TPC-H Q21's shape: an `EXISTS` for another supplier and a `NOT EXISTS`
+/// for another late one, read in one pass (`correlated::narrower`), answer
+/// as the two did; a line whose lateness is NULL is not late for either.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exists_and_a_narrower_not_exists_answer_as_written() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE xo_m (id BIGINT PRIMARY KEY, k BIGINT, s BIGINT, late BIGINT)").await;
+    ok(
+        &db,
+        &mut s,
+        "INSERT INTO xo_m VALUES (1, 1, 10, 1), (2, 1, 20, 0), (3, 2, 30, 1), (4, 2, 30, 1), (5, 3, NULL, 1), (6, 3, 40, 1), \
+         (7, 4, 50, 1), (8, NULL, 60, 1), (9, 5, 70, 1), (10, 5, 71, 0), (11, 6, 80, 1), (12, 6, 81, NULL)",
+    )
+    .await;
+    let c = |v: &str| Some(v.to_string());
+    let sql = "SELECT l1.id FROM xo_m l1 WHERE EXISTS (SELECT * FROM xo_m l2 WHERE l2.k = l1.k AND l2.s <> l1.s) \
+               AND NOT EXISTS (SELECT * FROM xo_m l3 WHERE l3.k = l1.k AND l3.s <> l1.s AND l3.late = 1) ORDER BY l1.id";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, vec![vec![c("1")], vec![c("9")], vec![c("11")]]);
+    // Counted per key with the further condition.
+    let sql = "SELECT l1.id, (SELECT count(*) FROM xo_m l2 WHERE l2.k = l1.k), \
+               (SELECT count(*) FROM xo_m l3 WHERE l3.k = l1.k AND l3.late = 1) FROM xo_m l1 WHERE l1.k = 6 ORDER BY l1.id";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, vec![vec![c("11"), c("2"), c("1")], vec![c("12"), c("2"), c("1")]]);
+}
