@@ -226,14 +226,14 @@ pub fn sum_product_i128(a: &[u8], b: &[u8]) -> Option<i128> {
 
 #[cfg(not(target_arch = "x86_64"))]
 mod x86 {
-    pub use super::no_vector as add_i32;
-    pub use super::no_vector as add_i64;
-    pub use super::no_vector as add_i128;
-    pub use super::no_vector as div_i32;
-    pub use super::no_vector as mul_i32;
-    pub use super::no_vector as sub_i32;
-    pub use super::no_vector as sub_i64;
-    pub use super::no_vector as sub_i128;
+    pub(super) use super::no_vector as add_i32;
+    pub(super) use super::no_vector as add_i64;
+    pub(super) use super::no_vector as add_i128;
+    pub(super) use super::no_vector as div_i32;
+    pub(super) use super::no_vector as mul_i32;
+    pub(super) use super::no_vector as sub_i32;
+    pub(super) use super::no_vector as sub_i64;
+    pub(super) use super::no_vector as sub_i128;
 }
 
 #[cfg(target_arch = "x86_64")]
