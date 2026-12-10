@@ -28,6 +28,9 @@ pub struct Key {
 pub enum KeyRef {
     Name(String),
     Ordinal(usize),
+    /// `search_score()`: the one expression a merge orders by. Each shard
+    /// computes it for its own rows, and it is fetched as a key column.
+    Score,
 }
 
 /// A top-N statement, understood.
@@ -158,6 +161,8 @@ fn parse_keys(keys_text: &str) -> Result<Vec<Key>, String> {
             KeyRef::Name(col.rsplit('.').next().unwrap_or(col).to_ascii_lowercase())
         } else if col.starts_with('"') && col.ends_with('"') && col.len() > 1 {
             KeyRef::Name(col[1..col.len() - 1].to_string())
+        } else if col.eq_ignore_ascii_case("search_score()") {
+            KeyRef::Score
         } else {
             return Err(format!("0A000: ORDER BY {col} is an expression, which a merge across shards does not order by"));
         };
@@ -252,6 +257,10 @@ pub fn resolve(keys: &[Key], fields: &[(String, u32)]) -> Result<Vec<usize>, Str
                     (None, _) => Err(format!("0A000: ORDER BY {name} is not an output column, which a merge across shards needs")),
                 }
             }
+            KeyRef::Score => fields
+                .iter()
+                .position(|(f, _)| f.eq_ignore_ascii_case("search_score"))
+                .ok_or_else(|| "0A000: ORDER BY search_score() needs search_score() in the select list here".to_string()),
         })
         .collect()
 }

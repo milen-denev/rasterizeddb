@@ -10529,6 +10529,11 @@ pub static ROW_RETRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// Nearest-neighbour pages the approximate index left short and the scan
 /// answered exactly instead (`vector_sql::without_candidates`).
 pub static KNN_EXACT_RESCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Searches whose best rows, proposed by their columns' indexes, came out
+/// short and were read from the rows instead.
+pub static SEARCH_TOP_RESCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Those asked of the indexes a second time, for more rows, before that.
+pub static SEARCH_TOP_WIDENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Statements answered from the one row. For tests and diagnostics.
 pub static EXTREMUM_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -14476,6 +14481,18 @@ fn supply_generated_values(
             computed.push((g.column.clone(), literal));
             continue;
         }
+        // A `search_text` column's companions, the same way: the lexemes of
+        // its text, and its vector (now, or NULL for the embedding task).
+        match crate::core::search::eval::companion_literal(&g.column, &g.expression, &values) {
+            Some(Ok(literal)) => {
+                computed.push((g.column.clone(), literal));
+                continue;
+            }
+            Some(Err(reason)) => {
+                return Some(Err(format!("the search_text column \"{}\" could not be embedded: {}", g.column, reason)));
+            }
+            None => {}
+        }
         let substituted = match substitute_columns(&g.expression, &values) {
             Ok(text) => text,
             Err(reason) => return Some(Err(reason)),
@@ -14526,6 +14543,19 @@ fn supply_generated_values(
             }
         };
         computed.push((g.column.clone(), literal));
+    }
+    // A text stored without its vector is the embedding task's, however the
+    // vector's NULL was reached: the text as one plain literal, or one the
+    // expression had to be evaluated for.
+    if let Some(schema) = schema {
+        for (column, literal) in &computed {
+            if literal == "NULL"
+                && let Some((text, crate::core::search::Kind::Vector(_))) = crate::core::search::companion_of(column)
+                && values.iter().any(|(name, value)| name.eq_ignore_ascii_case(text) && !value.trim().eq_ignore_ascii_case("NULL"))
+            {
+                crate::core::semantic::pending::mark_text(database.id, &schema.name, text);
+            }
+        }
     }
 
     supplied_defaults.extend(computed);
@@ -14788,6 +14818,16 @@ fn generated_update_statement(
         if crate::core::rql::generated::expression_for(name, &schema.generated).is_none() {
             continue;
         }
+        // The embedding task's store of a vector companion
+        // (`semantic::pending`): the one value such a column takes that its
+        // expression did not make.
+        if crate::core::search::eval::is_store_assignment(name, value) {
+            // Checked here, where it can be refused; written as its literal
+            // below.
+            crate::core::search::eval::store_literal(value)?;
+            defaulted = true;
+            continue;
+        }
         if !value.trim().eq_ignore_ascii_case("DEFAULT") {
             return Err(format!(
                 "column \"{}\" can only be updated to DEFAULT: it is a generated column",
@@ -14821,6 +14861,11 @@ fn generated_update_statement(
                 && crate::core::rql::generated::expression_for(&column, &schema.generated).is_some()
             {
                 format!("{} = {}", column, column)
+            } else if crate::core::search::eval::is_store_assignment(&column, value) {
+                match crate::core::search::eval::store_literal(value) {
+                    Ok(literal) => format!("{} = {}", column, literal),
+                    Err(_) => assignment.trim().to_string(),
+                }
             } else {
                 assignment.trim().to_string()
             }
@@ -14882,6 +14927,12 @@ fn recompute_generated_in_update(
     let Some(assignments) = crate::core::rql::lexer_ur::assignments_of_update(sql) else {
         return Ok(());
     };
+    // A vector companion the embedding task stores is kept as assigned.
+    let stored: Vec<String> = assignments
+        .iter()
+        .filter(|(name, value)| crate::core::search::eval::is_stored_literal(name, value))
+        .map(|(name, _)| name.clone())
+        .collect();
     // A generated column's own `g = g` placeholder is not an input of anything.
     // A timestamp assigned as a literal goes in typed as its column, as the
     // INSERT path substitutes it (`generated::as_stored`).
@@ -14916,6 +14967,9 @@ fn recompute_generated_in_update(
     let fields: Vec<crate::core::row::schema::SchemaField> = schema.fields.to_vec();
 
     for g in schema.generated.iter().filter(|g| !g.is_deleted) {
+        if stored.iter().any(|s| s.eq_ignore_ascii_case(&g.column)) {
+            continue;
+        }
         let Some(field) = schema
             .fields
             .iter()
@@ -18720,6 +18774,29 @@ fn retypes_to_text(detail: &str) -> bool {
         .any(|t| ty.starts_with(t) && !ty[t.len()..].trim_start().starts_with("[]"))
 }
 
+/// Runs the statements a `search_text` declaration is made or unmade with
+/// (`search::sql`): `ALTER TABLE`s, and the `CREATE INDEX`/`DROP INDEX` of
+/// the column's own indexes. Each node runs them for itself from the
+/// statement that declared the column, so none is replicated on its own.
+async fn run_search_statements(statements: Vec<String>, database: &Arc<Database>, tx: TxId) -> Vec<u8> {
+    let mut last = ddl_ok(0);
+    for statement in statements {
+        let head = statement.trim_start().get(..12).unwrap_or("").to_ascii_uppercase();
+        last = if head.starts_with("CREATE INDEX") {
+            Box::pin(execute_create_index(&statement, database)).await
+        } else if head.starts_with("DROP INDEX") {
+            Box::pin(execute_drop_index(&statement, database)).await.unwrap_or_else(|| ddl_ok(0))
+        } else {
+            DROPPING_COMPANION.scope((), Box::pin(execute_alter_table(&statement, database, tx))).await
+        };
+        // A status-0 frame is success; anything else ends it.
+        if last.first() != Some(&0) {
+            return last;
+        }
+    }
+    last
+}
+
 /// Applies every action in an `ALTER TABLE`.
 ///
 /// A statement may carry a comma-separated action list, and each action is
@@ -18727,6 +18804,20 @@ fn retypes_to_text(detail: &str) -> bool {
 /// followed by later ones landing on a half-changed table.
 async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> Vec<u8> {
     use crate::core::rql::lexer_alter;
+
+    // A `search_text` column added, declared, undeclared or dropped: the
+    // statements that do it (`search::sql::alter_statements`), each run in
+    // turn; none of them is one again.
+    if crate::core::search::enabled()
+        && let Some(expanded) = crate::core::search::sql::alter_statements(sql, &|table| {
+            database.schema_view(table).map(|view| crate::core::search::sql::TableFacts::of(view.schema()))
+        })
+    {
+        return match expanded {
+            Ok(statements) => Box::pin(run_search_statements(statements, database, tx)).await,
+            Err(e) => ddl_error(&e),
+        };
+    }
 
     // A column given a nondeterministic collation here would compare by its
     // bytes: refused until ALTER can make its key companion.
@@ -20016,8 +20107,12 @@ fn sequences_named_elsewhere(
 async fn compute_generated_column(database: &Arc<Database>, table_name: &str, column: &str, tx: TxId) -> Vec<u8> {
     // A case-insensitive column's key companion is hidden, so no statement
     // names it: writing its column recomputes it.
-    let sql = match crate::core::rql::collation::companion_of(column) {
-        Some((base, _)) => {
+    // The same for a `search_text` column's companions.
+    let base = crate::core::rql::collation::companion_of(column)
+        .map(|(base, _)| base)
+        .or_else(|| crate::core::search::companion_of(column).map(|(base, _)| base));
+    let sql = match base {
+        Some(base) => {
             let base = crate::core::rql::collation::ident(base);
             format!("UPDATE {} SET {base} = {base}", table_name)
         }
@@ -20574,6 +20669,9 @@ async fn execute_alter_table_action(
                         .is_some_and(|e| e.eq_ignore_ascii_case(g.trim()))
                 })
             });
+            // A `search_text` column's companion, as `search::sql` adds it.
+            let companion = companion
+                || generated.as_deref().is_some_and(|g| crate::core::search::is_own_companion(&name, g));
             if nullable::is_hidden(&name)
                 && !companion
                 && !nullable::is_tick_digit(&name)
@@ -20958,7 +21056,8 @@ async fn execute_alter_table_action(
                 Some(field)
                     if !nullable::is_hidden(&name)
                         || (DROPPING_COMPANION.try_with(|_| ()).is_ok()
-                            && crate::core::rql::collation::is_companion(&name)) =>
+                            && (crate::core::rql::collation::is_companion(&name)
+                                || crate::core::search::is_companion(&name))) =>
                 {
                     field.clone()
                 }
@@ -22920,7 +23019,7 @@ fn sort_rows_by_expressions(
             };
             for (index, span) in crate::core::row::row::serialized_rows(rows_bytes).enumerate() {
                 let span = span.map_err(|e| e.to_string())?;
-                match lone.and_then(|expr| crate::core::rql::expr::distance_of_serialized(expr, span, schema)) {
+                match lone.and_then(|expr| crate::core::rql::expr::key_of_serialized(expr, span, schema)) {
                     Some(key) => keyed.push((vec![key?], index)),
                     None => {
                         let row = Row::decode(span).map_err(|e| e.to_string())?;
@@ -26164,7 +26263,24 @@ async fn execute_with_need_inner(
                 }
                 return response;
             }
-            let response = if crate::core::rql::path_index::parse_create(sql).is_some() {
+            // A `search_text` column's own index, written out: what a dump
+            // of the table restores it with (`search::sql::restore_statement`).
+            #[cfg(feature = "search")]
+            let restored = if crate::core::search::enabled() {
+                crate::core::search::sql::restore_statement(sql, &|table| {
+                    database.schema_view(table).map(|view| crate::core::search::sql::TableFacts::of(view.schema()))
+                })
+            } else {
+                None
+            };
+            #[cfg(not(feature = "search"))]
+            let restored: Option<Option<String>> = None;
+            let response = if let Some(declare) = restored {
+                match declare {
+                    Some(alter) => Box::pin(execute_alter_table(&alter, &database, tx)).await,
+                    None => ddl_ok(0),
+                }
+            } else if crate::core::rql::path_index::parse_create(sql).is_some() {
                 Box::pin(execute_create_path_index(sql, &database)).await
             } else {
                 Box::pin(execute_create_index(sql, &database)).await
@@ -26382,8 +26498,15 @@ async fn execute_with_need_inner(
                 {
                     return ddl_error(&e);
                 }
+                // `search_text` columns get their companions
+                // (`search::sql::apply_to_create`) and, once the table is
+                // made, their indexes.
+                let search_indexes = match crate::core::search::sql::apply_to_create(&query_sql(&query), &mut create_table) {
+                    Ok(decls) => crate::core::search::sql::index_statements(&create_table.table_name, &decls),
+                    Err(e) => return ddl_error(&e),
+                };
                 if let Some(clause) = partition {
-                    return Box::pin(execute_create_partitioned(
+                    let created = Box::pin(execute_create_partitioned(
                         &database,
                         create_table,
                         clause,
@@ -26392,6 +26515,11 @@ async fn execute_with_need_inner(
                         &query,
                     ))
                     .await;
+                    if created.first() != Some(&0) || search_indexes.is_empty() {
+                        return created;
+                    }
+                    let indexed = Box::pin(run_search_statements(search_indexes, &database, tx)).await;
+                    return if indexed.first() == Some(&0) { created } else { indexed };
                 }
                 // A JSON column's DEFAULT is a document, and the column holds a
                 // reference. Resolved before the table is registered, so the
@@ -26434,6 +26562,12 @@ async fn execute_with_need_inner(
                     // `CREATE TABLE` dropped as "superseded" would leave every
                     // statement after it with nowhere to go.
                     note_write(&database, tx, depth, &replicated.take().unwrap_or_else(|| query_sql(&query)), None);
+                    if !search_indexes.is_empty() {
+                        let indexed = Box::pin(run_search_statements(search_indexes, &database, tx)).await;
+                        if indexed.first() != Some(&0) {
+                            return indexed;
+                        }
+                    }
                     let mut result: [u8; 1] = [0u8; 1];
                     result[0] = 0;
                     return result.to_vec();
@@ -26967,6 +27101,11 @@ async fn execute_with_need_inner(
             {
                 error!("{}", e);
                 return ddl_error(&e);
+            }
+            // A semantic `search_text` column's text is assigned: its vector
+            // is the embedding task's to make again.
+            if crate::core::search::eval::update_leaves_text_unembedded(&query_sql(&query), &table.schema.generated) {
+                crate::core::semantic::pending::mark(database.id, &table.schema.name);
             }
 
             // Every `CHECK` is judged by the write, against each row as it
@@ -28817,9 +28956,15 @@ async fn execute_query_rows_body(
     // out rows that are not among that many nearest (`vector::NearestKeep`).
     // Under the conditions `expr_sort_cap` (below) cuts the sort by; the
     // sort still runs, over what the workers kept.
+    // `ORDER BY search_score() DESC[, …] LIMIT k` the same way, by the score:
+    // a search for a common word matches a large part of the table, and
+    // every matching row was written out, decoded and scored again to keep
+    // twenty.
     let nearest_keep: Option<std::sync::Arc<crate::core::vector::NearestKeep>> = match order_exprs.as_slice() {
-        [(key, false, None)]
+        [(key, descending, None), rest @ ..]
             if has_order_exprs
+                && if *descending { crate::core::rql::expr::is_search_score(key) } else { rest.is_empty() && crate::core::rql::expr::is_column_distance(key) }
+
                 && crate::core::vector::nearest_scan()
                 && source.is_single()
                 && !distinct
@@ -28828,7 +28973,6 @@ async fn execute_query_rows_body(
                 && row_lock.is_none()
                 && lock_fetch.is_none()
                 && !skip_locked
-                && crate::core::rql::expr::is_column_distance(key)
                 && !crate::core::rql::expr::output_is_wide(key) =>
         {
             written_limit
@@ -28840,6 +28984,17 @@ async fn execute_query_rows_body(
                         key: key.clone(),
                         schema: slot_schema.to_vec(),
                         cap,
+                        ties: !rest.is_empty(),
+                        // The indexes propose rows the search finds: every
+                        // row of the answer is one only while the search is
+                        // a conjunct of the clause, which a clause with no
+                        // `OR` and no `NOT` is known to be.
+                        index_top: *descending
+                            && !crate::core::search::sql::has_or_or_not(&query_row.where_clause),
+                        // Another condition turns some of them away:
+                        // more are asked for at once.
+                        top_factor: if crate::core::search::sql::has_and(&query_row.where_clause) { 16 } else { 4 },
+                        top_cut: std::sync::atomic::AtomicBool::new(false),
                     })
                 })
         }
@@ -28865,7 +29020,12 @@ async fn execute_query_rows_body(
     } else {
         None
     };
-    let knn_retry = knn_exact.as_ref().map(|_| {
+    // A search's best rows proposed by its columns' indexes
+    // (`index::gin::search_top`) and read short of what the statement can
+    // use: a row deleted since, or another condition, dropped some while
+    // other rows match. Scanned again without the proposal.
+    let top_retry = nearest_keep.clone().filter(|keep| keep.index_top && knn_exact.is_none());
+    let knn_retry = (knn_exact.is_some() || top_retry.is_some()).then(|| {
         (
             query_row.query_row_fetch.clone(),
             query_row.requested_row_fetch.clone(),
@@ -28894,29 +29054,73 @@ async fn execute_query_rows_body(
                 tx,
             )))
             .await;
-        if let (Some((exact_where, cap)), Some((query_fetch, requested_fetch, order_by, keep))) = (&knn_exact, knn_retry)
-            && let Ok((rows, _)) = &scanned
-            && crate::core::row::row::serialized_rows(rows).take(*cap).count() < *cap
-        {
-            KNN_EXACT_RESCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let keep = keep.map(|k| {
-                std::sync::Arc::new(crate::core::vector::NearestKeep {
-                    where_clause: exact_where.as_str().into(),
-                    key: k.key.clone(),
-                    schema: k.schema.clone(),
-                    cap: k.cap,
-                })
-            });
-            scanned = crate::core::vector::nearest_scope(keep, source.query_bytes_reporting(
-                exact_where,
-                slot_schema,
-                query_fetch,
-                requested_fetch,
-                query_row.limit,
-                order_by,
-                tx,
-            ))
-            .await;
+        if let Some((query_fetch, requested_fetch, order_by, keep)) = knn_retry {
+            let short = |cap: usize| matches!(&scanned, Ok((rows, _)) if crate::core::row::row::serialized_rows(rows).take(cap).count() < cap);
+            if let Some((exact_where, cap)) = &knn_exact {
+                if short(*cap) {
+                    KNN_EXACT_RESCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let keep = keep.map(|k| {
+                        std::sync::Arc::new(crate::core::vector::NearestKeep {
+                            where_clause: exact_where.as_str().into(),
+                            key: k.key.clone(),
+                            schema: k.schema.clone(),
+                            cap: k.cap,
+                            ties: k.ties,
+                            index_top: false,
+                            top_factor: 0,
+                            top_cut: std::sync::atomic::AtomicBool::new(false),
+                        })
+                    });
+                    scanned = crate::core::vector::nearest_scope(keep, source.query_bytes_reporting(
+                        exact_where,
+                        slot_schema,
+                        query_fetch,
+                        requested_fetch,
+                        query_row.limit,
+                        order_by,
+                        tx,
+                    ))
+                    .await;
+                }
+            } else if let Some(top) = &top_retry
+                && top.top_cut.load(std::sync::atomic::Ordering::Relaxed)
+                && short(top.cap)
+            {
+                // Twelve times as many first: another condition that keeps
+                // one row in twenty still fills the page from them. Then
+                // the rows.
+                for factor in [48usize, 0] {
+                    if factor == 0 {
+                        SEARCH_TOP_RESCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        SEARCH_TOP_WIDENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let keep = std::sync::Arc::new(crate::core::vector::NearestKeep {
+                        where_clause: top.where_clause.clone(),
+                        key: top.key.clone(),
+                        schema: top.schema.clone(),
+                        cap: top.cap,
+                        ties: top.ties,
+                        index_top: factor != 0,
+                        top_factor: factor,
+                        top_cut: std::sync::atomic::AtomicBool::new(false),
+                    });
+                    scanned = crate::core::vector::nearest_scope(Some(keep.clone()), crate::core::row::shaped::scope(shaped_by_scan.clone(), source.query_bytes_reporting(
+                        &query_row.where_clause,
+                        slot_schema,
+                        query_fetch.clone(),
+                        requested_fetch.clone(),
+                        query_row.limit,
+                        order_by.clone(),
+                        tx,
+                    )))
+                    .await;
+                    let short = matches!(&scanned, Ok((rows, _)) if crate::core::row::row::serialized_rows(rows).take(top.cap).count() < top.cap);
+                    if !(keep.top_cut.load(std::sync::atomic::Ordering::Relaxed) && short) {
+                        break;
+                    }
+                }
+            }
         }
         match scanned
         {

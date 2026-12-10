@@ -1967,3 +1967,67 @@ async fn the_orm_runs_inside_a_transaction() {
     })
     .await
 }
+
+// -------------------------------------------------------------------- search
+
+#[derive(Model, Debug, Clone, PartialEq)]
+struct Film {
+    #[rdb(primary_key)]
+    id: i64,
+    #[rdb(search)]
+    title: String,
+    #[rdb(search)]
+    body: String,
+    year: i64,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_column_is_searched_best_first() {
+    use rasterizeddb_client::orm::{Search, SearchMode};
+    bounded(async {
+        let Some(server) = server("search").await else {
+            return;
+        };
+        let c = connect(&server).await;
+        c.create_table::<Film>().await.unwrap();
+        for (id, title, body, year) in [
+            (1, "The Dark Knight", "Batman faces the Joker, a criminal mastermind who plunges Gotham into chaos.", 2008),
+            (2, "Dark City", "A man wakes with no memory in a city where the sun never rises.", 1998),
+            (3, "Knight and Day", "A woman gets tangled up with a secret agent on the run.", 2010),
+            (4, "Alien", "The crew of a commercial spacecraft meet a deadly lifeform.", 1979),
+            (5, "It's a \"quoted\" title", "A text with an apostrophe's edge and a dark, dark ending.", 2001),
+        ] {
+            c.insert(&Film { id, title: title.into(), body: body.into(), year }).await.unwrap();
+        }
+        // A typo, two columns, best first.
+        let found = Film::query().search(Search::text("dark knigth").on(Film::title).on(Film::body)).limit(10).all(&c).await.unwrap();
+        assert_eq!(found.first().map(|f| f.id), Some(1), "{found:?}");
+        // With a filter, and the score beside each row.
+        let hits = Film::query()
+            .search(Search::text("dark").on(Film::title).on(Film::body).mode(SearchMode::Keyword))
+            .filter(Film::year.lt(2005))
+            .hits(&c)
+            .await
+            .unwrap();
+        let ids: Vec<i64> = hits.iter().map(|h| h.model.id).collect();
+        assert_eq!(ids.len(), 2, "{hits:?}");
+        assert!(ids.contains(&2) && ids.contains(&5), "{hits:?}");
+        assert!(hits.windows(2).all(|w| w[0].score >= w[1].score), "{hits:?}");
+        assert!(hits.iter().all(|h| h.score > 0.0 && h.score <= 1.0), "{hits:?}");
+        // Any of the words; a text with a quote in it is a text.
+        let any = Film::query().search(Search::text("alien it's").on(Film::title).any_word()).all(&c).await.unwrap();
+        let mut ids: Vec<i64> = any.iter().map(|f| f.id).collect();
+        ids.sort();
+        assert_eq!(ids, [4, 5]);
+        // Nothing found is no rows; a search of no column is refused here.
+        assert!(Film::query().search(Search::text("zeppelin").on(Film::title).typos(false)).all(&c).await.unwrap().is_empty());
+        assert!(Film::query().search(Search::text("dark")).all(&c).await.is_err());
+        // An updated text is found by its new words at once.
+        let mut film = c.find::<Film>(4).await.unwrap().unwrap();
+        film.title = "Aliens return".into();
+        c.update(&film).await.unwrap();
+        let found = Film::query().search(Search::text("return").on(Film::title)).all(&c).await.unwrap();
+        assert_eq!(found.iter().map(|f| f.id).collect::<Vec<_>>(), [4]);
+    })
+    .await
+}

@@ -3118,6 +3118,30 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         help: "background reclamation, for every table in this database",
     },
     ConfigKey {
+        section: "semantic",
+        key: "enabled",
+        hot: true,
+        set_with: "SET CONFIG semantic.enabled = on",
+        options: "on|off",
+        help: "embed texts for search_text columns declared semantic; off, they are searched by their words and embedded once it is on again",
+    },
+    ConfigKey {
+        section: "semantic",
+        key: "threads",
+        hot: true,
+        set_with: "SET CONFIG semantic.threads = 4",
+        options: "",
+        help: "texts embedded at once; 0 is half the cores",
+    },
+    ConfigKey {
+        section: "semantic",
+        key: "exact",
+        hot: true,
+        set_with: "SET CONFIG semantic.exact = on",
+        options: "on|off",
+        help: "the model's products in f32 as it was published; off, the large ones are made from eight-bit numbers, nearly twice as fast, a vector moving by about a thousandth of its length",
+    },
+    ConfigKey {
         section: "vacuum",
         key: "precise_horizon",
         hot: true,
@@ -3453,6 +3477,9 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("vacuum", "enabled") => "per table".to_string(),
             ("vacuum", "precise_horizon") => if crate::core::vacuum::precise_horizon() { "on" } else { "off" }.to_string(),
             ("auto_compact", "enabled") => if crate::auto_compact_enabled() { "on" } else { "off" }.to_string(),
+            ("semantic", "enabled") => if crate::core::semantic::enabled() { "on" } else { "off" }.to_string(),
+            ("semantic", "threads") => crate::core::semantic::threads().to_string(),
+            ("semantic", "exact") => if crate::core::semantic::exact() { "on" } else { "off" }.to_string(),
             ("data_checksums", "verify") => if crate::core::row_checksums::verify_on() { "on" } else { "off" }.to_string(),
             ("scrub", "interval_hours") => crate::core::scrub::interval_hours().to_string(),
             ("scrub", "rate_mb") => crate::core::scrub::rate_mb().to_string(),
@@ -3530,7 +3557,7 @@ fn pending_of(k: &ConfigKey) -> String {
 /// unless a flag set it at start-up: that flag wins at the next start, so it
 /// stays `command line`.
 fn source_of(k: &ConfigKey) -> String {
-    if k.hot && !PROCESS_WIDE_SECTIONS.contains(&k.section) {
+    if k.hot && !process_wide(k.section, k.key) {
         return String::new();
     }
     crate::configuration::saved::source(&format!("{}.{}", k.section, k.key)).name().to_string()
@@ -3600,7 +3627,7 @@ fn spec_of(key: &str) -> Option<&'static ConfigKey> {
 /// save that fails does not fail the statement; the reply says so.
 fn save_hot(spec: &ConfigKey, value: &str) -> String {
     let full = format!("{}.{}", spec.section, spec.key);
-    if !PROCESS_WIDE_SECTIONS.contains(&spec.section) {
+    if !process_wide(spec.section, spec.key) {
         return "; not saved: it acts on this database, so a restart returns it to the start-up value".to_string();
     }
     let value = value.trim().trim_matches(|c| c == '\'' || c == '"');
@@ -3636,7 +3663,7 @@ pub fn apply_saved_hot_keys(
 ) -> Vec<String> {
     use crate::configuration::saved::{self, Source};
     let mut warnings = Vec::new();
-    for k in CONFIG_KEYS.iter().filter(|k| k.hot && PROCESS_WIDE_SECTIONS.contains(&k.section)) {
+    for k in CONFIG_KEYS.iter().filter(|k| k.hot && process_wide(k.section, k.key)) {
         let full = format!("{}.{}", k.section, k.key);
         let (text, source) = if given(&full) {
             (String::new(), Source::CommandLine)
@@ -3728,7 +3755,7 @@ async fn set_config_in(database: Option<&Arc<Database>>, key: &str, value: &str)
         return Ok(reply);
     }
 
-    if PROCESS_WIDE_SECTIONS.contains(&section) {
+    if process_wide(section, name) {
         return set_process_wide(key, section, name, value);
     }
     match section {
@@ -3749,15 +3776,6 @@ async fn set_config_in(database: Option<&Arc<Database>>, key: &str, value: &str)
             )
             .await?;
             Ok(lines.join("; "))
-        }
-        "vacuum" if name == "precise_horizon" => {
-            let on = parse_bool(value.trim().trim_matches('\''))?;
-            crate::core::vacuum::set_precise_horizon(on);
-            Ok(format!(
-                "the precise version horizon is now {}{}",
-                if on { "on" } else { "off" },
-                if on { " (for snapshots taken from now; older ones keep the bound until they end)" } else { "" }
-            ))
         }
         "vacuum" => {
             let database = needs_database(database, key)?;
@@ -3813,7 +3831,20 @@ async fn set_config_in(database: Option<&Arc<Database>>, key: &str, value: &str)
 /// database's: what a session's `SET CONFIG` saves, and what a start applies
 /// from the settings file ([`apply_saved_hot_keys`]). `replication.*` and
 /// `vacuum.enabled` act on an open database and are neither.
-const PROCESS_WIDE_SECTIONS: &[&str] = &["wal", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles", "foreign_keys", "mssql"];
+const PROCESS_WIDE_SECTIONS: &[&str] = &[
+    "wal", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles", "foreign_keys", "mssql",
+    "data_checksums", "scrub", "semantic",
+];
+
+/// Whether `section.name` is process-wide: its section's, or one key of a
+/// section that otherwise acts on a database (`vacuum.precise_horizon`
+/// beside the per-database `vacuum.enabled`). `data_checksums` and `scrub`
+/// were left out of the list when their keys were added, so `SET CONFIG`
+/// refused every one of them ("has no live setter"), and
+/// `vacuum.precise_horizon` was applied but never saved.
+fn process_wide(section: &str, name: &str) -> bool {
+    PROCESS_WIDE_SECTIONS.contains(&section) || (section, name) == ("vacuum", "precise_horizon")
+}
 
 /// Sets one process-wide hot key. Synchronous, so that a start can apply the
 /// saved ones before its runtime exists.
@@ -3948,6 +3979,39 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 _ => Err(format!("`{}` has no live setter", key)),
             }
         }
+        "semantic" => {
+            let v = value.trim().trim_matches('\'');
+            match name {
+                "enabled" => {
+                    let on = parse_bool(v)?;
+                    crate::core::semantic::set_enabled(on);
+                    Ok(format!("semantic embedding is now {}", if on { "on" } else { "off" }))
+                }
+                "threads" => {
+                    let n: usize = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
+                    crate::core::semantic::set_threads(n);
+                    Ok(format!("{key} is now {}", crate::core::semantic::threads()))
+                }
+                "exact" => {
+                    let on = parse_bool(v)?;
+                    crate::core::semantic::set_exact(on);
+                    Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
+                }
+                _ => Err(format!("`{}` has no live setter", key)),
+            }
+        }
+        "vacuum" => match name {
+            "precise_horizon" => {
+                let on = parse_bool(value.trim().trim_matches('\''))?;
+                crate::core::vacuum::set_precise_horizon(on);
+                Ok(format!(
+                    "the precise version horizon is now {}{}",
+                    if on { "on" } else { "off" },
+                    if on { " (for snapshots taken from now; older ones keep the bound until they end)" } else { "" }
+                ))
+            }
+            _ => Err(format!("`{}` has no live setter", key)),
+        },
         "data_checksums" => {
             let v = value.trim().trim_matches('\'');
             match name {
@@ -4500,6 +4564,32 @@ mod tests {
         assert!(e.contains("unknown config key"), "{e}");
         let e = set_config_at_start(None, "nodot", "1").await.unwrap_err();
         assert!(e.contains("not a config key"), "{e}");
+
+        // A hot key of a process-wide section reaches its setter: these
+        // sections were once missing from the list, and every key of theirs
+        // was refused as having no live setter.
+        for (key, value) in [
+            ("data_checksums.verify", "perhaps"),
+            ("scrub.repair_from_peers", "perhaps"),
+            ("scrub.interval_hours", "often"),
+            ("scrub.rate_mb", "fast"),
+            ("semantic.enabled", "perhaps"),
+            ("semantic.threads", "many"),
+            ("semantic.exact", "perhaps"),
+        ] {
+            let e = set_config_at_start(None, key, value).await.unwrap_err();
+            assert!(!e.contains("no live setter") && !e.contains("acts on a database"), "{key}: {e}");
+        }
+        // Every hot key's section is process-wide or one that acts on a
+        // database; one that is neither has no way to be set.
+        for k in CONFIG_KEYS.iter().filter(|k| k.hot) {
+            assert!(
+                PROCESS_WIDE_SECTIONS.contains(&k.section) || ["replication", "vacuum"].contains(&k.section),
+                "{}.{} is hot and its section is not one SET CONFIG reaches",
+                k.section,
+                k.key
+            );
+        }
 
         assert_eq!(config_key_is_hot("wal.synchronous_commit"), Some(true));
         assert_eq!(config_key_is_hot("server.batch_size"), Some(false));

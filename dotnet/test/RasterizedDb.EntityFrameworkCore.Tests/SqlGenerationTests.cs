@@ -50,6 +50,23 @@ public class SqlGenerationTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void Search_translates_to_the_servers_search_functions()
+    {
+        using var context = Context();
+        var text = "dark knigth";
+        var sql = Sql(context.Blogs.Where(b => EF.Functions.Search(b.Title, b.Subtitle, text)).OrderByDescending(b => EF.Functions.SearchScore()));
+        Assert.Contains("search(b.\"Title\", b.\"Subtitle\", @", sql);
+        Assert.Contains("ORDER BY search_score() DESC", sql);
+        Assert.Contains("mode => 'keyword')", Sql(context.Blogs.Where(b => EF.Functions.SearchKeyword(b.Title, text))));
+        Assert.Contains("mode => 'semantic')", Sql(context.Blogs.Where(b => EF.Functions.SearchSemantic(b.Title, text))));
+        var shown = Sql(context.Blogs.Where(b => EF.Functions.Search(b.Title, text)).Select(b => new { Marked = EF.Functions.SearchHighlight(b.Title), Cut = EF.Functions.SearchSnippet(b.Title, 12) }));
+        Assert.Contains("search_highlight(b.\"Title\")", shown);
+        Assert.Contains("search_snippet(b.\"Title\", 12)", shown);
+        Assert.Equal("search_text('simple', semantic, embed => 'immediate')", RasterizedDb.EntityFrameworkCore.RasterizedDbSearchExtensions.SearchTextType(RasterizedDb.EntityFrameworkCore.RasterizedDbSearchLanguage.Simple, semantic: true, RasterizedDb.EntityFrameworkCore.RasterizedDbSearchEmbed.Immediate));
+        Assert.Equal("search_text", RasterizedDb.EntityFrameworkCore.RasterizedDbSearchExtensions.SearchTextType());
+    }
+
+    [Fact]
     public void Constants_are_postgresql_literals()
     {
         using var context = Context();

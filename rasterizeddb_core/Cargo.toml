@@ -210,7 +210,7 @@ name = "kv_table_bench"
 required-features = ["kv_storage"]
 
 [features]
-default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified", "vector", "logical_replication"]
+default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified", "vector", "logical_replication", "search", "semantic"]
 enable_long_row = []
 
 # Vector search (src/core/vector.rs): pgvector's `vector` type, distance
@@ -219,6 +219,19 @@ enable_long_row = []
 # a statement with no `<->`-family operator and no word `vector` is untouched.
 # Without the feature the syntax is refused as before. No crate of its own.
 vector = []
+# `search_text` (src/core/search): a text column searched as a search box
+# does: typo tolerance, prefixes and ranking over a hidden lexemes companion
+# and a GIN index, written `WHERE search(title, body, 'dark knigth')`. In the
+# default list and dormant: a statement without the word `search` is
+# untouched, and a table without such a column has nothing of it. No crate
+# of its own.
+search = ["vector"]
+# Meaning search for a `search_text` column declared `semantic`
+# (src/core/semantic): the engine's own run of the one embedding model a
+# release ships, on the CPU. Dormant until such a column exists and the
+# model's files are installed; `semantic.enabled` turns it off at run time.
+# No crate of its own.
+semantic = ["search"]
 # Logical change stream: replication slots, publications and the pgoutput
 # walsender (docs/logical-replication.md). Dormant without a slot.
 logical_replication = []

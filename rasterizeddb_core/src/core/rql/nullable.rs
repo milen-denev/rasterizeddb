@@ -55,6 +55,7 @@ pub fn flag_column_name(column: &str) -> String {
 pub fn is_hidden(name: &str) -> bool {
     is_flag(name)
         || crate::core::rql::collation::is_companion(name)
+        || crate::core::search::is_companion(name)
         || is_tick_digit(name)
         || name == crate::core::rql::row_version::COLUMN
 }

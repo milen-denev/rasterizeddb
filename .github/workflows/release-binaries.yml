@@ -12,6 +12,9 @@ name: Release - server and Studio executables
 #   rasterizeddb-server-<version>-windows-arm64.zip       (armv8-a)
 #   rasterizeddb-server-<version>-linux-x86_64-musl.tar.gz  (static, for Alpine)
 #   rasterizeddb-server-<version>-linux-arm64-musl.tar.gz   (static, for Alpine)
+#   rasterizeddb-server-<version>-<each of the six>-semantic.tar.gz / .zip
+#                         (the same server with the model of semantic
+#                          search_text columns, about 220 MB more)
 #   rdb-studio-<version>-<the four glibc/MSVC platforms>.tar.gz / .zip
 #   rasterizeddb-bin-<version>-1-x86_64.pkg.tar.zst         (Arch / CachyOS)
 #   rasterizeddb-bin-aur-<version>.tar.gz                   (its AUR sources)
@@ -231,6 +234,14 @@ jobs:
               echo "dist/$1.tar.gz"
             fi
           }
+          # with_model <name>: dist/<name>-semantic, the same files and the
+          # model of semantic search_text columns (docs/search.md) as
+          # `model/` beside the binary, where the server looks for it. About
+          # 220 MB more; the archive without the suffix carries no model.
+          with_model() {
+            cp -r "$1" "$1-semantic"
+            bash ../.github/scripts/fetch-semantic-model.sh "$1-semantic/model"
+          }
           rel="target/${{ matrix.p.target }}/release"
           if [ "${{ matrix.edition }}" = enterprise ]; then
             # One archive: the enterprise server and gateway, under the
@@ -245,6 +256,8 @@ jobs:
             cp branding/rasterizeddb.svg "dist/$server/rasterizeddb.svg"
             cd dist
             echo "server=$(pack "$server")" >> "$GITHUB_OUTPUT"
+            with_model "$server"
+            echo "semantic=$(pack "$server-semantic")" >> "$GITHUB_OUTPUT"
             if [ "${{ matrix.p.studio }}" = true ]; then
               studio="rdb-studio-enterprise-$version-${{ matrix.p.name }}"
               mkdir -p "$studio"
@@ -269,6 +282,8 @@ jobs:
           cd dist
           echo "server=$(pack "$server")" >> "$GITHUB_OUTPUT"
           echo "gateway=$(pack "$gateway")" >> "$GITHUB_OUTPUT"
+          with_model "$server"
+          echo "semantic=$(pack "$server-semantic")" >> "$GITHUB_OUTPUT"
           if [ "${{ matrix.p.studio }}" = true ]; then
             studio="rdb-studio-$version-${{ matrix.p.name }}"
             mkdir -p "$studio"
@@ -293,6 +308,15 @@ jobs:
             ${{ steps.package.outputs.studio }}
           if-no-files-found: error
 
+      # The server archive with the model, on its own: only the release job
+      # takes it (the docker job fetches the model itself, and `linux-*`
+      # does not match this name).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ format('semantic-{0}-{1}', matrix.edition, matrix.p.name) }}
+          path: ${{ steps.package.outputs.semantic }}
+          if-no-files-found: error
+
   # Container images, ghcr.io/<owner>/rasterizeddb and (when the variable
   # DOCKERHUB_USERNAME is set) docker.io/<that user>/rasterizeddb, for linux/amd64 and
   # linux/arm64, from the binaries the build job made (no compiling here):
@@ -301,6 +325,10 @@ jobs:
   #   <version>-ubuntu26.04
   #   <version>-alpine      (the static musl server)
   #   <version>-rustfs      (the musl server with RustFS: backups and S3 tables)
+  #   <version>-semantic  <version>-ubuntu24.04-semantic
+  #   <version>-alpine-semantic
+  #                         (with the model of semantic search_text columns,
+  #                          about 220 MB more; the others carry no model)
   #
   # plus <minor>-<variant> and <variant>. A pre-release gets only its exact
   # version tags. Each variant's amd64 image is smoke-tested before the push
@@ -323,6 +351,11 @@ jobs:
           # The server with RustFS (S3 storage) in one container, on the
           # official RustFS image: backups and S3-backed tables on board.
           - { variant: rustfs, file: Dockerfile.rustfs, args: "RUSTFS_VERSION=1.0.6", smoke: docker-smoke-rustfs.sh, default: false }
+          # The server with the model of semantic search_text columns
+          # (docs/search.md): the `semantic` stage of the same Dockerfiles.
+          # `alias` is a second, shorter name for the variant's tags.
+          - { variant: ubuntu24.04-semantic, alias: semantic, file: Dockerfile.ubuntu, args: "BASE=ubuntu:24.04", target: semantic, smoke: docker-smoke.sh, default: false }
+          - { variant: alpine-semantic, file: Dockerfile.alpine, args: "BASE=alpine:3", target: semantic, smoke: docker-smoke.sh, default: false }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -348,6 +381,10 @@ jobs:
           cp README.md LICENSE-GPL docker/
           file docker/bin*/*/rasterizeddb
 
+      - name: The semantic model into the build context
+        if: matrix.target == 'semantic'
+        run: bash .github/scripts/fetch-semantic-model.sh docker/model
+
       # The version comes from the tag (v1.0.1-rc.1 -> 1.0.1-rc.1): Cargo.toml
       # never carries a pre-release suffix, so reading it there would give a
       # release candidate the full release's tags, `latest` included. Docker
@@ -370,13 +407,16 @@ jobs:
           variant="${{ matrix.variant }}"
           tags=""
           add() { local image; for image in $images; do tags="${tags:+$tags,}$image:$1"; done; }
+          alias="${{ matrix.alias }}"
           add "$version-$variant"
+          if [ -n "$alias" ]; then add "$version-$alias"; fi
           case "$version" in
             *-*)
               if [ "${{ matrix.default }}" = true ]; then add "$version"; fi ;;
             *)
               minor="${version%.*}"; major="${version%%.*}"
               add "$minor-$variant"; add "$variant"
+              if [ -n "$alias" ]; then add "$minor-$alias"; add "$alias"; fi
               if [ "${{ matrix.default }}" = true ]; then
                 add "$version"; add "$minor"; add "$major"; add latest
               fi ;;
@@ -394,11 +434,14 @@ jobs:
           context: docker
           file: docker/${{ matrix.file }}
           build-args: ${{ matrix.args }}
+          target: ${{ matrix.target }}
           platforms: linux/amd64
           load: true
           tags: rasterizeddb-smoke:${{ matrix.variant }}
 
       - name: Smoke test the image
+        env:
+          SMOKE_SEMANTIC: ${{ matrix.target == 'semantic' && '1' || '0' }}
         run: bash .github/scripts/${{ matrix.smoke }} rasterizeddb-smoke:${{ matrix.variant }}
 
       - name: Log in to the GitHub container registry
@@ -422,6 +465,7 @@ jobs:
           context: docker
           file: docker/${{ matrix.file }}
           build-args: ${{ matrix.args }}
+          target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name == 'push' }}
           tags: ${{ steps.tags.outputs.tags }}
@@ -546,6 +590,8 @@ jobs:
             | Linux ARM64, static (musl) | `linux-arm64-musl.tar.gz` | any ARMv8-A |
 
             Built with fat LTO and profile-guided optimisation; the glibc Linux binaries are also optimised with BOLT and need glibc 2.39+. The static musl binaries run on any Linux (Alpine included) and use mimalloc. Start with `rasterizeddb --location <dir>` (or `--in-memory`); `rasterizeddb --help` lists every option. Verify a download with `sha256sum -c SHA256SUMS`.
+
+            **Semantic search**: each server archive also comes as `…-semantic` (about 220 MB more) with the embedding model of `search_text` columns declared `semantic` in `model/` beside the binary. The archives without the suffix carry no model: their search columns are searched by words until one is given with `--semantic-model-dir`. The enterprise archives come the same two ways.
 
             **Container images** (linux/amd64 and linux/arm64), on Docker Hub as `${{ vars.DOCKERHUB_USERNAME }}/rasterizeddb` and on `ghcr.io/${{ github.repository_owner }}/rasterizeddb`: `<version>` on Ubuntu 24.04 (also `<version>-ubuntu24.04`), `<version>-ubuntu26.04`, `<version>-alpine`, and `<version>-rustfs`, which runs RustFS beside the server for its backups and S3-backed tables. Run with `docker run -e RASTERIZEDDB_PG_PASSWORD=<password> -p 5432:5432 -p 61170:61170 -v rasterizeddb:/var/lib/rasterizeddb ${{ vars.DOCKERHUB_USERNAME }}/rasterizeddb:<version>`; see docs/docker.md.
 

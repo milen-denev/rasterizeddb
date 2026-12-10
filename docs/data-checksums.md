@@ -76,8 +76,10 @@ row of every table back every N hours, at most `--scrub-rate-mb` MiB a second
 counting rows the disk can no longer read where it does not. Disks lose data in
 clusters and silently, and a row nobody reads is found damaged only when the
 backups that held it have expired; the scrub finds it while they have not.
-Findings are an ERROR in the log per table and `rdb_scrub_*` in `/metrics`
-(`rdb_scrub_last_ok` = 0 after a pass that found anything).
+Findings are an ERROR in the log per table (a WARN for a table whose damaged
+rows were all repaired from a peer) and `rdb_scrub_*` in `/metrics`
+(`rdb_scrub_last_ok` = 0 after a pass that found anything, repaired or not:
+the disk changed data either way).
 
 ## Repair from a peer
 

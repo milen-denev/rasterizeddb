@@ -120,12 +120,17 @@ impl Ord for Dist {
 
 // Eight running sums, so the loops vectorise without reordering one
 // accumulator's additions.
+//
+// The dot product keeps thirty-two: four registers of eight, each its own
+// chain of additions. With one register, every addition waited for the one
+// before it, and a walk over a graph of 384-wide vectors spent a third of a
+// search there.
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = [0f32; 8];
-    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let mut acc = [0f32; 32];
+    let (ca, cb) = (a.chunks_exact(32), b.chunks_exact(32));
     let (ra, rb) = (ca.remainder(), cb.remainder());
     for (x, y) in ca.zip(cb) {
-        for i in 0..8 {
+        for i in 0..32 {
             acc[i] += x[i] * y[i];
         }
     }
@@ -276,14 +281,14 @@ impl Store {
     }
 }
 
-/// `f` summed over a query and a node's codes, eight sums at a time.
+/// `f` summed over a query and a node's codes, thirty-two sums at a time.
 #[inline]
 fn fold_q(q: &[f32], codes: &[i8], f: impl Fn(f32, f32) -> f32) -> f32 {
-    let mut acc = [0f32; 8];
-    let (cq, cc) = (q.chunks_exact(8), codes.chunks_exact(8));
+    let mut acc = [0f32; 32];
+    let (cq, cc) = (q.chunks_exact(32), codes.chunks_exact(32));
     let (rq, rc) = (cq.remainder(), cc.remainder());
     for (x, c) in cq.zip(cc) {
-        for i in 0..8 {
+        for i in 0..32 {
             acc[i] += f(x[i], c[i] as f32);
         }
     }
@@ -515,9 +520,10 @@ impl Graph {
         Graph { metric, inner: RwLock::new(Inner::new()), unsaved: std::sync::atomic::AtomicU64::new(0) }
     }
 
-    /// [`Self::new`], quantised or not whatever the knob says.
-    #[cfg(test)]
-    fn with_quantized(metric: AnnMetric, quantized: bool) -> Graph {
+    /// [`Self::new`], quantised or not whatever the knob says: a
+    /// `search_text` column's own index is always quantised
+    /// (`search::is_vector_index`).
+    pub fn with_quantized(metric: AnnMetric, quantized: bool) -> Graph {
         Graph { metric, inner: RwLock::new(Inner::with(quantized)), unsaved: std::sync::atomic::AtomicU64::new(0) }
     }
 
@@ -597,6 +603,19 @@ impl Graph {
     /// agrees. `None` for bytes that are not a whole saved graph of this
     /// metric.
     pub fn restore(metric: AnnMetric, bytes: &[u8]) -> Option<Graph> {
+        Self::restore_quantized(metric, bytes, crate::core::vector::graph_quantize())
+    }
+
+    /// Whether the graph keeps its vectors as one byte an element.
+    pub fn quantized(&self) -> bool {
+        self.inner.read().vectors.quantized
+    }
+
+    /// [`Self::restore`], quantised or not whatever the knob says, as
+    /// [`Self::with_quantized`] is. A `search_text` column's graph came
+    /// back from its file as the knob said, four bytes an element, and was
+    /// walked that way until it was next built.
+    pub fn restore_quantized(metric: AnnMetric, bytes: &[u8], quantized: bool) -> Option<Graph> {
         let (body, crc) = bytes.split_at_checked(bytes.len().checked_sub(4)?)?;
         if crc32fast::hash(body) != u32::from_le_bytes(crc.try_into().ok()?) {
             return None;
@@ -618,7 +637,7 @@ impl Graph {
         if n == 0 || dims == 0 || dims > 16_000 || n > body.len() / 18 || entry as usize >= n {
             return None;
         }
-        let mut inner = Inner::new();
+        let mut inner = Inner::with(quantized);
         inner.dims = dims;
         inner.rng = rng;
         inner.vectors.zeros(n, dims)?;
@@ -903,11 +922,48 @@ impl Graph {
         let found = search_layer(&inner, self.metric, &q, &nearest, ef, 0, &mut seen);
         Some(found.into_iter().filter(|(_, n)| !inner.dead[*n as usize]).map(|(_, n)| inner.slots[n as usize]).collect())
     }
+
+    /// How alike `query` and the row at each of `slots` are (the cosine of
+    /// their vectors, as the graph holds them); `None` for a slot the graph
+    /// does not hold. `None` altogether for a graph that does not measure
+    /// by cosine or a query it cannot place.
+    pub fn similarities(&self, query: &[f32], slots: &[u64]) -> Option<Vec<Option<f32>>> {
+        if self.metric != AnnMetric::Cosine {
+            return None;
+        }
+        let q = self.prepared(query)?;
+        let inner = self.inner.read();
+        if q.len() != inner.dims {
+            return None;
+        }
+        Some(
+            slots
+                .iter()
+                .map(|slot| {
+                    let node = *inner.by_slot.get(slot)?;
+                    (!inner.dead[node as usize]).then(|| 1.0 - inner.distance_to(self.metric, &q, node))
+                })
+                .collect(),
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quantised_graph_is_restored_quantised() {
+        let graph = Graph::with_quantized(AnnMetric::Cosine, true);
+        for i in 0..50u64 {
+            let v: Vec<f32> = (0..48).map(|d| ((i * 31 + d * 7) % 13) as f32 - 6.0).collect();
+            assert!(graph.insert(i, &v));
+        }
+        let bytes = graph.saved();
+        let back = Graph::restore_quantized(AnnMetric::Cosine, &bytes, graph.quantized()).unwrap();
+        assert!(back.quantized());
+        assert!(!Graph::restore_quantized(AnnMetric::Cosine, &bytes, false).unwrap().quantized());
+    }
 
     struct Rng(u64);
 

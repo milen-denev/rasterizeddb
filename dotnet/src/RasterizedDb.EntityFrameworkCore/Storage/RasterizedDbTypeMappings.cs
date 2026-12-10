@@ -417,6 +417,8 @@ public class RasterizedDbTypeMappingSource : RelationalTypeMappingSource
         ["time"] = [Time],
         ["interval"] = [Interval],
         ["vector"] = [Vector],
+        // Text the server searches as a search box does: `search_text`, `search_text('english', semantic)`.
+        ["search_text"] = [Text],
     };
 
     public RasterizedDbTypeMappingSource(TypeMappingSourceDependencies dependencies, RelationalTypeMappingSourceDependencies relationalDependencies)

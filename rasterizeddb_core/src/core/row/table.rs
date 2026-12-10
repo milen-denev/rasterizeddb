@@ -5148,6 +5148,27 @@ impl<S: StorageIO> Table<S> {
         let resolve = |document: u32, steps: &[crate::core::jsonb::Step]| indexes.path_column(document, steps);
         let from_keys = sarg::extract_gated_with_paths(tokens, &|wo| indexes.covers(wo), &scales, &resolve)
             .and_then(|program| indexes.plan(&program.root, &self.schema.fields, cap));
+        // `ORDER BY search_score() DESC LIMIT k`: the best rows' slots, from
+        // what the columns' indexes rank by, among the rows a key index
+        // leaves. They are the candidates: the lists of the search's own
+        // words would only be read to say the same of them.
+        if let Some(keep) = crate::core::vector::nearest_in_scope().filter(|keep| keep.index_top)
+            && let Some(top) = crate::core::index::gin::search_top(
+                indexes.gin.iter().map(|g| &**g),
+                &keep.key,
+                from_keys.as_deref(),
+                keep.cap,
+                keep.top_factor,
+                keep.ties,
+            )
+        {
+            if top.cut {
+                keep.top_cut.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            let mut slots = top.slots;
+            slots.retain(|s| *s < n_slots);
+            return Some(Arc::new(CandidateBitmap::sparse(slots, n_slots)));
+        }
         // Inverted indexes, for `@>`, `?`, `?|`, `?&` on a document column.
         let json = if indexes.gin.is_empty() {
             None

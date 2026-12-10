@@ -175,6 +175,35 @@ struct Args {
     #[arg(long = "auto-compact", alias = "auto_compact", value_name = "on|off")]
     auto_compact: Option<String>,
 
+    /// Whether texts are embedded for `search_text` columns declared
+    /// `semantic` (default: on). Off, nothing is embedded: such a column is
+    /// searched by its words, and its texts are embedded once this is on
+    /// again. The starting value of the hot `SET CONFIG semantic.enabled`.
+    #[arg(long = "semantic", value_name = "on|off")]
+    semantic: Option<String>,
+
+    /// Where the semantic model's files are (`model.safetensors`,
+    /// `tokenizer.json`, `config.json`). Default: `share/rasterizeddb/model`
+    /// beside the binary's directory, then `model` in it, then
+    /// `/usr/share/rasterizeddb/model`; the environment's
+    /// `RDB_SEMANTIC_MODEL_DIR` is read before those. Without the files the
+    /// server runs and semantic columns are searched by their words.
+    #[arg(long = "semantic-model-dir", value_name = "DIR")]
+    semantic_model_dir: Option<String>,
+
+    /// Texts embedded at once (default: half the cores). The starting value
+    /// of the hot `SET CONFIG semantic.threads`.
+    #[arg(long = "semantic-threads", value_name = "N")]
+    semantic_threads: Option<usize>,
+
+    /// Whether the semantic model computes every product in `f32`, as it was
+    /// published (default: off). Off, its large products are made from
+    /// eight-bit numbers: nearly twice as fast, and a vector moves by about
+    /// a thousandth of its length. The starting value of the hot
+    /// `SET CONFIG semantic.exact`.
+    #[arg(long = "semantic-exact", value_name = "on|off")]
+    semantic_exact: Option<String>,
+
     /// Whether the server log keeps the values written into a statement's
     /// text when it logs one (a failed statement, a describe gap). `off`
     /// blanks every string literal, as a hosted server needs: the operator's
@@ -293,6 +322,16 @@ struct Args {
     /// already knows are not among the `k` nearest.
     #[arg(long = "vector-nearest-scan", value_name = "on|off", default_value = "on")]
     vector_nearest_scan: String,
+
+    /// `on` (the default): a `search_text` column's index also keeps what
+    /// ranks its rows (per word, the rows having it and how often), in
+    /// memory and in a `.rnk` file beside the table, so `ORDER BY
+    /// search_score() DESC LIMIT k` reads only the best rows. `off` keeps
+    /// none of it, and such a search reads every row that matches. Read
+    /// when an index is built or opened; turning it on builds the indexes
+    /// of `search_text` columns again at the next start.
+    #[arg(long = "search-rank-index", value_name = "on|off", default_value = "on")]
+    search_rank_index: String,
 
     /// Seconds between two looks at every table and open partition (default: 60)
     #[arg(long = "auto-compact-interval-secs", value_name = "SECS")]
@@ -1489,12 +1528,45 @@ fn apply_saved_settings(args: &mut Args) -> std::collections::BTreeMap<String, S
         }
     }
     one("partition.max_open", &mut args.partition_max_open, &stored, "4096");
+    // Hot keys a profile also sets: a value saved with `SET CONFIG` is the
+    // operator's, so it goes in before the profile fills what nothing gave
+    // (docs/profiles.md, "your settings win"). Applied after this, the
+    // profile's `on` won over a saved `off`. A flag still wins over both.
+    let mut before_profile = SAVED_BEFORE_PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, slot) in [
+        ("data_checksums.verify", &mut args.data_checksums_verify),
+        ("vacuum.precise_horizon", &mut args.vacuum_precise_horizon),
+        ("scrub.repair_from_peers", &mut args.repair_from_peers),
+    ] {
+        if let (None, Some(v)) = (slot.as_ref(), stored.get(key))
+            && rasterizeddb_core::core::introspect::parse_bool(v.trim().trim_matches('\'')).is_ok()
+        {
+            *slot = Some(v.trim().trim_matches('\'').to_string());
+            before_profile.push(key);
+        }
+    }
+    if let (None, Some(hours)) = (
+        args.scrub_interval_hours,
+        stored.get("scrub.interval_hours").and_then(|v| v.trim().trim_matches('\'').parse::<f64>().ok()),
+    ) && hours.is_finite()
+        && hours >= 0.0
+    {
+        args.scrub_interval_hours = Some(hours);
+        before_profile.push("scrub.interval_hours");
+    }
+    drop(before_profile);
     stored
 }
+
+/// The hot keys [`apply_saved_settings`] filled from the saved settings
+/// rather than a flag: [`apply_saved_hot_keys`] records them as saved.
+static SAVED_BEFORE_PROFILE: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
 /// Applies the hot keys a session's `SET CONFIG` saved, after the flags have
 /// seeded theirs: a key with a flag keeps the flag's value.
 fn apply_saved_hot_keys(args: &Args, stored: &std::collections::BTreeMap<String, String>) {
+    let saved_first =
+        |key: &str| SAVED_BEFORE_PROFILE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|k| *k == key);
     let given = |key: &str| -> bool {
         match key {
             "wal.synchronous_commit" => args.synchronous_commit.is_some(),
@@ -1513,6 +1585,9 @@ fn apply_saved_hot_keys(args: &Args, stored: &std::collections::BTreeMap<String,
             #[cfg(feature = "query_stats")]
             "query_stats.enabled" => args.query_stats.is_some(),
             "auto_compact.enabled" => args.auto_compact.is_some(),
+            "semantic.enabled" => args.semantic.is_some(),
+            "semantic.threads" => args.semantic_threads.is_some(),
+            "semantic.exact" => args.semantic_exact.is_some(),
             "auto_compact.interval_secs" => args.auto_compact_interval_secs.is_some(),
             "auto_compact.min_slots" => args.auto_compact_min_slots.is_some(),
             "auto_compact.ratio" => args.auto_compact_ratio.is_some(),
@@ -1522,6 +1597,12 @@ fn apply_saved_hot_keys(args: &Args, stored: &std::collections::BTreeMap<String,
             "auto_compact.time_share_pct" => args.auto_compact_time_share_pct.is_some(),
             "auto_compact.checkpoint_wait_ms" => args.auto_compact_checkpoint_wait_ms.is_some(),
             "index_snapshot.index_storage" => args.index_storage.is_some(),
+            // A flag or the profile gave it, not the saved settings.
+            "data_checksums.verify" => args.data_checksums_verify.is_some() && !saved_first(key),
+            "vacuum.precise_horizon" => args.vacuum_precise_horizon.is_some() && !saved_first(key),
+            "scrub.repair_from_peers" => args.repair_from_peers.is_some() && !saved_first(key),
+            "scrub.interval_hours" => args.scrub_interval_hours.is_some() && !saved_first(key),
+            "scrub.rate_mb" => args.scrub_rate_mb.is_some(),
             // No flag: partition.*, the other index_snapshot.* keys,
             // query_stats.recent.
             _ => false,
@@ -2237,6 +2318,24 @@ fn main() -> std::io::Result<()> {
             Err(e) => return Err(std::io::Error::other(format!("--data-checksums: {}", e))),
         }
     }
+    if let Some(spec) = args.semantic.as_deref() {
+        match rasterizeddb_core::core::introspect::parse_bool(spec) {
+            Ok(on) => rasterizeddb_core::core::semantic::set_enabled(on),
+            Err(e) => return Err(std::io::Error::other(format!("--semantic: {}", e))),
+        }
+    }
+    if let Some(dir) = args.semantic_model_dir.as_deref() {
+        rasterizeddb_core::core::semantic::set_model_dir(std::path::Path::new(dir));
+    }
+    if let Some(n) = args.semantic_threads {
+        rasterizeddb_core::core::semantic::set_threads(n);
+    }
+    if let Some(spec) = args.semantic_exact.as_deref() {
+        match rasterizeddb_core::core::introspect::parse_bool(spec) {
+            Ok(on) => rasterizeddb_core::core::semantic::set_exact(on),
+            Err(e) => return Err(std::io::Error::other(format!("--semantic-exact: {}", e))),
+        }
+    }
     if let Some(spec) = args.data_checksums_verify.as_deref() {
         match rasterizeddb_core::core::introspect::parse_bool(spec) {
             Ok(on) => rasterizeddb_core::core::row_checksums::set_verify(on),
@@ -2700,6 +2799,14 @@ fn main() -> std::io::Result<()> {
             "on" => rasterizeddb_core::core::vector::set_graph_quantize(true),
             other => {
                 eprintln!("--vector-index-quantize takes on or off, not {other:?}");
+                std::process::exit(2);
+            }
+        }
+        match args.search_rank_index.trim().to_ascii_lowercase().as_str() {
+            "on" => {}
+            "off" => rasterizeddb_core::core::search::ranks::set_enabled(false),
+            other => {
+                eprintln!("--search-rank-index takes on or off, not {other:?}");
                 std::process::exit(2);
             }
         }

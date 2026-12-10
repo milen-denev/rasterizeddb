@@ -742,9 +742,18 @@ fn broad_gin_answers_come_back_as_bitmaps() {
     let most = contains_leaf(r#"{"tags":[]}"#);
     assert!(indexes.plan_json(&most, usize::MAX).is_none_or(|a| a.len() as u64 > n / 2));
     assert_eq!(indexes.plan_json_dense(&most, n, dense_cap(n)), None);
-    // A union is not taken as a bitmap.
+    // A union is a bitmap when every branch answers and it still leaves
+    // most of the table out: what the slot list holds, or declined.
     let either = gin::JsonExpr::Or(vec![paid.clone(), tagged.clone()]);
-    assert_eq!(indexes.plan_json_dense(&either, n, dense_cap(n)), None);
+    let listed = indexes.plan_json(&either, usize::MAX).unwrap();
+    let as_bits = indexes.plan_json_dense(&either, n, dense_cap(n));
+    if listed.len() <= dense_cap(n) {
+        assert_eq!(bits(&as_bits.expect("a union under the cap")), listed);
+    } else {
+        assert_eq!(as_bits, None);
+    }
+    let blind = gin::JsonExpr::Or(vec![paid.clone(), gin::JsonExpr::Opaque]);
+    assert_eq!(indexes.plan_json_dense(&blind, n, dense_cap(n)), None);
 }
 
 /// An index over a `#>` path that can name either a key or a position is

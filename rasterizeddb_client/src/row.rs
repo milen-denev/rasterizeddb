@@ -249,6 +249,11 @@ impl<'a> Row<'a> {
         self.cells.is_empty()
     }
 
+    /// The row's first `width` columns.
+    pub(crate) fn prefix(&self, width: usize) -> Row<'a> {
+        Row { data: self.data, cells: &self.cells[..width.min(self.cells.len())] }
+    }
+
     fn cell(&self, i: usize) -> Result<Cell> {
         self.cells.get(i).copied().ok_or_else(|| {
             Error::column(
