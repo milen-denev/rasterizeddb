@@ -614,6 +614,9 @@ impl Ranks {
 pub struct Top {
     /// Slots to read, ascending.
     pub slots: Vec<u64>,
+    /// Each slot's score by its words, as the rows will be scored; infinite
+    /// for a slot proposed unranked. Empty when the proposer has none.
+    pub scores: Vec<f32>,
     /// Whether rows that match were left out: read short of what the
     /// statement can use (a row deleted since, another condition), the
     /// rows are asked instead.
@@ -1078,7 +1081,24 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
         }
         cut |= found.len() < before;
     }
-    let mut out: Vec<u64> = found.into_iter().map(|(_, slot)| slot).collect();
+    let mut out: Vec<(u64, f32)> = found
+        .into_iter()
+        .map(|(value, slot)| {
+            let score = if single {
+                most(value)
+            } else {
+                let row = if dense { Some(slot as usize) } else { rows.get(&slot).map(|row| *row as usize) };
+                row.and_then(|row| cells.get(row * words..(row + 1) * words))
+                    .and_then(|own| {
+                        let best: smallvec::SmallVec<[Option<(f32, usize, u16)>; 8]> =
+                            own.iter().map(|c| Cell(*c)).map(|c| c.set().then_some((c.value(), usize::from(c.place()), c.first()))).collect();
+                        compiled.finish(&best)
+                    })
+                    .unwrap_or(f32::INFINITY)
+            };
+            (slot, score)
+        })
+        .collect();
     // What the index holds and this has not seen.
     let mut unseen = 0usize;
     for ranks in columns {
@@ -1086,7 +1106,7 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
         for (at, word) in present.iter().enumerate() {
             let mut missing = word & !covered.get(at).copied().unwrap_or(0);
             while missing != 0 {
-                out.push(at as u64 * 64 + u64::from(missing.trailing_zeros()));
+                out.push((at as u64 * 64 + u64::from(missing.trailing_zeros()), f32::INFINITY));
                 missing &= missing - 1;
                 unseen += 1;
                 if unseen > UNSEEN_MOST {
@@ -1095,9 +1115,9 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
             }
         }
     }
-    out.sort_unstable();
-    out.dedup();
-    Some(Top { slots: out, cut })
+    out.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    out.dedup_by_key(|(slot, _)| *slot);
+    Some(Top { slots: out.iter().map(|(slot, _)| *slot).collect(), scores: out.iter().map(|(_, score)| *score).collect(), cut })
 }
 
 #[cfg(test)]

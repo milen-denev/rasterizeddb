@@ -1583,30 +1583,142 @@ pub fn search_top<'a>(
         let top = crate::core::search::ranks::top(&by_words, &ranks, &present, within, wanted.saturating_mul(4).max(256), ties)?;
         (top, wanted)
     } else {
-        (crate::core::search::ranks::Top { slots: Vec::new(), cut: true }, cap.saturating_mul(factor.max(1)).max(16))
+        (crate::core::search::ranks::Top { slots: Vec::new(), scores: Vec::new(), cut: true }, cap.saturating_mul(factor.max(1)).max(16))
     };
     // The graph is walked four times as wide as what is read from it, and
     // no narrower than 160: most of a search by meaning is that walk, and a
     // page of ten was walked as wide as a page of a hundred.
     let bits: Vec<u32> = vector.iter().map(|x| x.to_bits()).collect();
+    let mut graphs: smallvec::SmallVec<[&GinIndex; 2]> = smallvec::SmallVec::new();
     let mut at = 2;
     for column in &decoded.columns {
         if column.semantic {
             let Expr::Column(field) = args.get(at + 2)? else { return None };
             let own = [field.write_order as u32];
-            let graph = indexes.clone().find(|g| g.text.as_ref().is_some_and(|t| t.ann && t.columns.as_slice() == own.as_slice()))?;
-            let near = graph.lookup(&GinQuery::Nearest { query: bits.clone(), ef: near, width: near.saturating_mul(4).max(160) }, usize::MAX)?;
-            match within {
-                Some(within) => top.slots.extend(near.into_iter().filter(|s| within.binary_search(s).is_ok())),
-                None => top.slots.extend(near),
-            }
+            graphs.push(indexes.clone().find(|g| g.text.as_ref().is_some_and(|t| t.ann && t.columns.as_slice() == own.as_slice()))?);
         }
         at += if column.semantic { 3 } else { 2 };
     }
-    top.slots.sort_unstable();
-    top.slots.dedup();
-    // More rows match than were proposed: a page left short asks again.
+    // The `near` nearest of each graph, in slot order.
+    let nearest = |near: usize| -> Option<Vec<u64>> {
+        let mut out: Vec<u64> = Vec::new();
+        for graph in &graphs {
+            let found = graph.lookup(&GinQuery::Nearest { query: bits.clone(), ef: near, width: near.saturating_mul(4).max(160) }, usize::MAX)?;
+            match within {
+                Some(within) => out.extend(found.into_iter().filter(|s| within.binary_search(s).is_ok())),
+                None => out.extend(found),
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    };
+    // What the words proposed, with each row's score by them.
+    let by_words: Option<Vec<(u64, f32)>> = (compiled.mode == Mode::Hybrid && top.scores.len() == top.slots.len() && !graphs.is_empty())
+        .then(|| top.slots.iter().copied().zip(top.scores.iter().copied()).collect());
+    let words_cut = top.cut;
+    top.scores = Vec::new();
     top.cut = true;
+    let Some(by_words) = by_words else {
+        top.slots.extend(nearest(near)?);
+        top.slots.sort_unstable();
+        top.slots.dedup();
+        return Some(top);
+    };
+    // Words and meaning together: both sides' rows are weighed here by
+    // what the indexes hold of them (the words' score from the ranking, the
+    // meaning's from the graph's vectors), and only those that can still be
+    // in the page are read. A row one side did not propose has, by that
+    // side, at most what its last proposal has. A row the indexes cannot
+    // weigh is read.
+    //
+    // The graph is first asked for a page only. That is enough when no row
+    // outside both sides' proposals could reach the page; when one could,
+    // the graph is asked again as deep as the words were.
+    use crate::core::search::query::{SIMILARITY_CEILING, SIMILARITY_FLOOR};
+    // What the indexes' numbers may be off the rows' by.
+    const SLACK: f32 = 0.03;
+    let page = cap.saturating_mul(factor.max(1)).max(16);
+    let ratio = compiled.ratio;
+    let beyond = if words_cut { by_words.iter().map(|(_, s)| *s).filter(|s| s.is_finite()).fold(f32::INFINITY, f32::min) } else { 0.0 };
+    let beyond = if beyond.is_finite() { beyond } else { 1.0 };
+    let words: Vec<u64> = std::mem::take(&mut top.slots);
+    // Under another condition's slots the graph's page is not the page.
+    let narrow = if within.is_some() { near } else { page.min(near) };
+    for (attempt, deep) in [narrow, near].into_iter().enumerate() {
+        let last = attempt == 1 || narrow == near;
+        let close = nearest(deep)?;
+        let mut slots: Vec<u64> = words.iter().chain(&close).copied().collect();
+        slots.sort_unstable();
+        slots.dedup();
+        let mut meaning: Vec<Option<f32>> = vec![Some(0.0); slots.len()];
+        // The most a row no graph proposed can be alike.
+        let mut past = 0f32;
+        let mut weighed = true;
+        for graph in &graphs {
+            let Some(alike) = graph.graph.as_ref().and_then(|g| g.similarities(vector, &slots)) else {
+                weighed = false;
+                break;
+            };
+            let scaled = |alike: f32| ((alike - SIMILARITY_FLOOR) / (SIMILARITY_CEILING - SIMILARITY_FLOOR)).clamp(0.0, 1.0);
+            let (mut proposed, mut least) = (0usize, 1f32);
+            for ((slot, best), alike) in slots.iter().zip(meaning.iter_mut()).zip(alike) {
+                if let Some(alike) = alike
+                    && close.binary_search(slot).is_ok()
+                {
+                    proposed += 1;
+                    least = least.min(scaled(alike));
+                }
+                *best = match (*best, alike) {
+                    (Some(best), Some(alike)) => Some(best.max(scaled(alike))),
+                    _ => None,
+                };
+            }
+            // A graph that proposed none says nothing of the others.
+            past = past.max(if proposed == 0 { 1.0 } else { least });
+        }
+        if !weighed {
+            top.slots = slots;
+            if last {
+                return Some(top);
+            }
+            continue;
+        }
+        // Per slot: the least and the most its score can be; `None`, read.
+        let bounds: Vec<Option<(f32, f32)>> = slots
+            .iter()
+            .zip(&meaning)
+            .map(|(slot, meaning)| {
+                let meaning = (*meaning)?;
+                let (least, most) = match by_words.binary_search_by_key(slot, |(s, _)| *s) {
+                    Ok(at) if by_words[at].1.is_finite() => (by_words[at].1, by_words[at].1),
+                    Ok(_) => return None,
+                    Err(_) => (0.0, beyond),
+                };
+                Some(((1.0 - ratio) * least + ratio * meaning, (1.0 - ratio) * most + ratio * meaning))
+            })
+            .collect();
+        let mut least: Vec<f32> = bounds.iter().flatten().map(|(least, _)| *least).collect();
+        if least.len() <= page {
+            // Too few weighed to say what the page's last row scores.
+            top.slots = slots;
+            if last {
+                return Some(top);
+            }
+            continue;
+        }
+        least.select_nth_unstable_by(page - 1, |a, b| b.total_cmp(a));
+        let bar = least[page - 1] - SLACK;
+        if !last && (1.0 - ratio) * beyond + ratio * past >= bar {
+            // A row neither side proposed could be in the page.
+            continue;
+        }
+        let mut keep = bounds.iter().map(|b| b.is_none_or(|(_, most)| most >= bar));
+        top.slots = slots;
+        top.slots.retain(|_| keep.next().unwrap_or(true));
+        return Some(top);
+    }
+    top.slots = words;
     Some(top)
 }
 

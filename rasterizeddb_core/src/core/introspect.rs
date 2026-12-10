@@ -4536,6 +4536,32 @@ mod tests {
         let e = set_config_at_start(None, "nodot", "1").await.unwrap_err();
         assert!(e.contains("not a config key"), "{e}");
 
+        // A hot key of a process-wide section reaches its setter: these
+        // sections were once missing from the list, and every key of theirs
+        // was refused as having no live setter.
+        for (key, value) in [
+            ("data_checksums.verify", "perhaps"),
+            ("scrub.repair_from_peers", "perhaps"),
+            ("scrub.interval_hours", "often"),
+            ("scrub.rate_mb", "fast"),
+            ("semantic.enabled", "perhaps"),
+            ("semantic.threads", "many"),
+            ("semantic.exact", "perhaps"),
+        ] {
+            let e = set_config_at_start(None, key, value).await.unwrap_err();
+            assert!(!e.contains("no live setter") && !e.contains("acts on a database"), "{key}: {e}");
+        }
+        // Every hot key's section is process-wide or one that acts on a
+        // database; one that is neither has no way to be set.
+        for k in CONFIG_KEYS.iter().filter(|k| k.hot) {
+            assert!(
+                PROCESS_WIDE_SECTIONS.contains(&k.section) || ["replication", "vacuum"].contains(&k.section),
+                "{}.{} is hot and its section is not one SET CONFIG reaches",
+                k.section,
+                k.key
+            );
+        }
+
         assert_eq!(config_key_is_hot("wal.synchronous_commit"), Some(true));
         assert_eq!(config_key_is_hot("server.batch_size"), Some(false));
         assert_eq!(config_key_is_hot("server.no_such"), None);

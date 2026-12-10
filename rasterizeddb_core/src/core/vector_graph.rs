@@ -922,6 +922,30 @@ impl Graph {
         let found = search_layer(&inner, self.metric, &q, &nearest, ef, 0, &mut seen);
         Some(found.into_iter().filter(|(_, n)| !inner.dead[*n as usize]).map(|(_, n)| inner.slots[n as usize]).collect())
     }
+
+    /// How alike `query` and the row at each of `slots` are (the cosine of
+    /// their vectors, as the graph holds them); `None` for a slot the graph
+    /// does not hold. `None` altogether for a graph that does not measure
+    /// by cosine or a query it cannot place.
+    pub fn similarities(&self, query: &[f32], slots: &[u64]) -> Option<Vec<Option<f32>>> {
+        if self.metric != AnnMetric::Cosine {
+            return None;
+        }
+        let q = self.prepared(query)?;
+        let inner = self.inner.read();
+        if q.len() != inner.dims {
+            return None;
+        }
+        Some(
+            slots
+                .iter()
+                .map(|slot| {
+                    let node = *inner.by_slot.get(slot)?;
+                    (!inner.dead[node as usize]).then(|| 1.0 - inner.distance_to(self.metric, &q, node))
+                })
+                .collect(),
+        )
+    }
 }
 
 #[cfg(test)]
