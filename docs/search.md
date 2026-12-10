@@ -194,6 +194,7 @@ and the statement takes as long as the model does.
 |---|---|
 | `--semantic on\|off`, `SET CONFIG semantic.enabled` | off: nothing is embedded and semantic columns answer by their words |
 | `--semantic-threads N`, `SET CONFIG semantic.threads` | texts embedded at once (default: half the cores) |
+| `--semantic-exact on\|off`, `SET CONFIG semantic.exact` | on: every product of the model in `f32`, as the model was published. Off (the default) the large products are made from eight-bit numbers: nearly twice as fast, and a vector moves by about a thousandth of its length (cosine 0.997 or more to the exact one) |
 | `--semantic-model-dir DIR` | where the model's files are |
 
 ## Clients

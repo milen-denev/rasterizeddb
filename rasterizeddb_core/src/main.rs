@@ -196,6 +196,14 @@ struct Args {
     #[arg(long = "semantic-threads", value_name = "N")]
     semantic_threads: Option<usize>,
 
+    /// Whether the semantic model computes every product in `f32`, as it was
+    /// published (default: off). Off, its large products are made from
+    /// eight-bit numbers: nearly twice as fast, and a vector moves by about
+    /// a thousandth of its length. The starting value of the hot
+    /// `SET CONFIG semantic.exact`.
+    #[arg(long = "semantic-exact", value_name = "on|off")]
+    semantic_exact: Option<String>,
+
     /// Whether the server log keeps the values written into a statement's
     /// text when it logs one (a failed statement, a describe gap). `off`
     /// blanks every string literal, as a hosted server needs: the operator's
@@ -1540,6 +1548,7 @@ fn apply_saved_hot_keys(args: &Args, stored: &std::collections::BTreeMap<String,
             "auto_compact.enabled" => args.auto_compact.is_some(),
             "semantic.enabled" => args.semantic.is_some(),
             "semantic.threads" => args.semantic_threads.is_some(),
+            "semantic.exact" => args.semantic_exact.is_some(),
             "auto_compact.interval_secs" => args.auto_compact_interval_secs.is_some(),
             "auto_compact.min_slots" => args.auto_compact_min_slots.is_some(),
             "auto_compact.ratio" => args.auto_compact_ratio.is_some(),
@@ -2274,6 +2283,12 @@ fn main() -> std::io::Result<()> {
     }
     if let Some(n) = args.semantic_threads {
         rasterizeddb_core::core::semantic::set_threads(n);
+    }
+    if let Some(spec) = args.semantic_exact.as_deref() {
+        match rasterizeddb_core::core::introspect::parse_bool(spec) {
+            Ok(on) => rasterizeddb_core::core::semantic::set_exact(on),
+            Err(e) => return Err(std::io::Error::other(format!("--semantic-exact: {}", e))),
+        }
     }
     if let Some(spec) = args.data_checksums_verify.as_deref() {
         match rasterizeddb_core::core::introspect::parse_bool(spec) {

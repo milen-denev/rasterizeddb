@@ -62,6 +62,7 @@ const CACHED_QUERIES: usize = 512;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static THREADS: AtomicUsize = AtomicUsize::new(0);
+static EXACT: AtomicBool = AtomicBool::new(false);
 /// Texts embedded and the microseconds they took, for `SHOW`.
 pub static EMBEDDED: AtomicU64 = AtomicU64::new(0);
 pub static EMBED_MICROS: AtomicU64 = AtomicU64::new(0);
@@ -89,6 +90,23 @@ pub fn threads() -> usize {
 
 pub fn set_threads(n: usize) {
     THREADS.store(n, Ordering::Relaxed);
+}
+
+/// `semantic.exact`: every product of the model in `f32`, as the model was
+/// published. Off (the default) the large products are made from eight-bit
+/// numbers, which is nearly twice as fast and moves a vector by about a
+/// thousandth of its length.
+pub fn exact() -> bool {
+    EXACT.load(Ordering::Relaxed)
+}
+
+/// Changing it drops the loaded model and the kept query vectors: the next
+/// text loads the model the other way.
+pub fn set_exact(on: bool) {
+    if EXACT.swap(on, Ordering::Relaxed) != on {
+        *loaded().lock() = None;
+        queries().lock().clear();
+    }
 }
 
 fn model_dir() -> &'static RwLock<Option<PathBuf>> {
@@ -178,11 +196,17 @@ fn load() -> Result<Arc<Model>, String> {
         }
     }
     let bpe = bpe::Bpe::from_json(&tokenizer)?;
-    let encoder = encoder::Encoder::open(dir)?;
+    let exact = exact();
+    let encoder = encoder::Encoder::open_with(dir, exact)?;
     if encoder.dimensions() != DIMS {
         return Err(format!("the model in {} writes {} numbers, not {DIMS}", dir.display(), encoder.dimensions()));
     }
-    log::info!("semantic model {MODEL_ID} loaded from {} in {:?}", dir.display(), started.elapsed());
+    log::info!(
+        "semantic model {MODEL_ID} loaded from {} in {:?} ({})",
+        dir.display(),
+        started.elapsed(),
+        if exact { "exact products" } else { "eight-bit products" }
+    );
     Ok(Arc::new(Model { bpe, encoder }))
 }
 

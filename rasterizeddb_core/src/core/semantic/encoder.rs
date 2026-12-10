@@ -70,6 +70,10 @@ struct Layer {
     mlp_in: std::ops::Range<usize>,
     mlp_out: std::ops::Range<usize>,
     global: bool,
+    /// The four weights rounded to whole numbers (`Wqkv`, the attention's
+    /// output, the feed-forward's two), unless the arithmetic is to be
+    /// exact.
+    rounded: Option<[kernel::Quantized; 4]>,
 }
 
 pub struct Encoder {
@@ -197,6 +201,143 @@ mod kernel {
         }
     }
 
+    /// A weight rounded to whole numbers, for [`linear_q`].
+    ///
+    /// Each weight row is scaled so its largest value is 63 and rounded;
+    /// each row of the text is scaled so its largest is 127, rounded and
+    /// moved up by 128 into a byte. A product is then whole-number
+    /// arithmetic, exact, over a quarter of the bytes, and two instructions
+    /// do thirty-two of its multiply-adds where one did eight in `f32`.
+    /// What is lost is the rounding: a text's vector stays within 0.997 of
+    /// the `f32` one by cosine, and a similarity moves by under 0.01.
+    ///
+    /// The numbers are the same on every CPU: the sums are integers, and
+    /// the scaling before and after is the same `f32` operations in the
+    /// same order with or without AVX2.
+    pub struct Quantized {
+        /// Four weight rows at a time, thirty-two values of each in turn:
+        /// the order the product reads them in, one stream.
+        packed: Vec<i8>,
+        /// What one step of a weight row is worth.
+        scales: Vec<f32>,
+        /// 128 times the sum of a weight row: what the move up by 128 adds.
+        offsets: Vec<i32>,
+        pub inputs: usize,
+        pub outputs: usize,
+    }
+
+    /// The largest whole number a weight is rounded to: a byte of the text
+    /// (up to 255) times two of them must stay inside sixteen bits.
+    const WEIGHT_STEPS: f32 = 63.0;
+    /// And a value of the text, either side of nothing.
+    const TEXT_STEPS: f32 = 127.0;
+
+    impl Quantized {
+        /// Whether a weight of this shape can be: the loop reads thirty-two
+        /// inputs and four outputs at a time.
+        pub fn fits(inputs: usize, outputs: usize) -> bool {
+            inputs != 0 && inputs % 32 == 0 && outputs % 4 == 0 && inputs <= 16 * 1024
+        }
+
+        /// From a weight as the file holds it: `bf16`, `[outputs, inputs]`.
+        pub fn from_bf16(w: &[u8], inputs: usize, outputs: usize) -> Quantized {
+            assert!(Self::fits(inputs, outputs) && w.len() >= outputs * inputs * 2);
+            let mut packed = vec![0i8; outputs * inputs];
+            let mut scales = Vec::with_capacity(outputs);
+            let mut offsets = Vec::with_capacity(outputs);
+            let mut row = vec![0f32; inputs];
+            for j in 0..outputs {
+                for (value, bytes) in row.iter_mut().zip(w[j * inputs * 2..(j + 1) * inputs * 2].chunks_exact(2)) {
+                    *value = f32::from_bits((u16::from_le_bytes([bytes[0], bytes[1]]) as u32) << 16);
+                }
+                let largest = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let scale = if largest > 0.0 && largest.is_finite() { largest / WEIGHT_STEPS } else { 1.0 };
+                let (group, place) = (j / 4, j % 4);
+                let mut sum = 0i32;
+                for (k, value) in row.iter().enumerate() {
+                    let q = (value / scale).round_ties_even().clamp(-WEIGHT_STEPS, WEIGHT_STEPS) as i8;
+                    sum += i32::from(q);
+                    packed[group * 4 * inputs + (k / 32) * 128 + place * 32 + k % 32] = q;
+                }
+                scales.push(scale);
+                offsets.push(sum * 128);
+            }
+            Quantized { packed, scales, offsets, inputs, outputs }
+        }
+
+        /// Bytes this holds.
+        pub fn bytes(&self) -> usize {
+            self.packed.len() + self.scales.len() * 4 + self.offsets.len() * 4
+        }
+    }
+
+    thread_local! {
+        /// The text's rows as bytes, and what one step of each is worth.
+        static BYTES: std::cell::RefCell<(Vec<u8>, Vec<f32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+
+    /// `out = a · wᵀ` against a rounded weight.
+    pub fn linear_q(a: &[f32], rows: usize, w: &Quantized, out: &mut [f32]) {
+        linear_q_with(a, rows, w, out, true);
+    }
+
+    /// [`linear_q`]; `fast` false keeps to plain Rust whatever the CPU has
+    /// (a test compares the two).
+    pub fn linear_q_with(a: &[f32], rows: usize, w: &Quantized, out: &mut [f32], fast_path: bool) {
+        let (inputs, outputs) = (w.inputs, w.outputs);
+        assert!(a.len() >= rows * inputs && out.len() >= rows * outputs);
+        BYTES.with(|held| {
+            let mut held = held.borrow_mut();
+            let (bytes, steps) = &mut *held;
+            bytes.resize(rows * inputs, 0);
+            steps.resize(rows, 0.0);
+            for ((row, bytes), step) in a.chunks_exact(inputs).take(rows).zip(bytes.chunks_exact_mut(inputs)).zip(steps.iter_mut()) {
+                let largest = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+                if !(largest > 0.0 && largest.is_finite()) {
+                    // Nothing in the row (or nothing to scale by): its
+                    // products are nothing.
+                    *step = 0.0;
+                    bytes.fill(128);
+                    continue;
+                }
+                *step = largest / TEXT_STEPS;
+                let per = TEXT_STEPS / largest;
+                #[cfg(target_arch = "x86_64")]
+                if fast_path && fast() {
+                    // SAFETY: AVX2 was just found; both hold `inputs`.
+                    unsafe { x86::to_bytes(row, per, bytes) };
+                    continue;
+                }
+                for (b, v) in bytes.iter_mut().zip(row) {
+                    *b = ((v * per).round_ties_even().clamp(-TEXT_STEPS, TEXT_STEPS) as i32 + 128) as u8;
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if fast_path && fast() {
+                // SAFETY: AVX2 was just found; the sizes are asserted above
+                // and by `Quantized`'s making.
+                unsafe { x86::products_q(bytes.as_ptr(), steps, rows, w, out.as_mut_ptr()) };
+                return;
+            }
+            for ((bytes, out), step) in bytes.chunks_exact(inputs).zip(out.chunks_exact_mut(outputs)).zip(steps.iter()) {
+                for (group, packed) in w.packed.chunks_exact(4 * inputs).enumerate() {
+                    let mut sums = [0i32; 4];
+                    for (chunk, weights) in bytes.chunks_exact(32).zip(packed.chunks_exact(128)) {
+                        for (sum, weights) in sums.iter_mut().zip(weights.chunks_exact(32)) {
+                            for (b, q) in chunk.iter().zip(weights) {
+                                *sum += i32::from(*b) * i32::from(*q);
+                            }
+                        }
+                    }
+                    for (place, sum) in sums.into_iter().enumerate() {
+                        let j = group * 4 + place;
+                        out[j] = (sum - w.offsets[j]) as f32 * (step * w.scales[j]);
+                    }
+                }
+            }
+        });
+    }
+
     /// `values` to `exp(value - max)` and their sum scaled to one.
     pub fn softmax(values: &mut [f32]) {
         let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -272,7 +413,7 @@ mod kernel {
         /// The product loops over a weight of `$W`s read with `$wide` and
         /// `$one`.
         macro_rules! products {
-            ($dot:ident, $linear:ident, $W:ty, $wide:ident, $one:ident) => {
+            ($dot:ident, $linear:ident, $panel:ident, $W:ty, $wide:ident, $one:ident) => {
         /// One row against one weight row.
         #[inline]
         #[target_feature(enable = "avx2,fma")]
@@ -305,10 +446,24 @@ mod kernel {
             unsafe {
                 // Weight rows a panel holds: four at a time below.
                 let panel = (PANEL_BYTES / std::mem::size_of::<$W>() / inputs.max(1)).max(4) & !3;
-                let whole = inputs & !7;
                 let mut first = 0;
                 while first < outputs {
                     let end = (first + panel).min(outputs);
+                    $panel(a, rows, inputs, w, first, end, outputs, out);
+                    first = end;
+                }
+            }
+        }
+
+        /// Every row against the weight rows `first..end`. `w` is where
+        /// weight row 0 would be: a panel widened into a buffer of its own
+        /// is passed as that buffer's start less `first` rows.
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn $panel(a: *const f32, rows: usize, inputs: usize, w: *const $W, first: usize, end: usize, outputs: usize, out: *mut f32) {
+            unsafe {
+                let whole = inputs & !7;
+                {
                     let mut i = 0;
                     // Three rows against four weight rows: twelve sums, each
                     // load of a row or a weight shared by three or four
@@ -385,7 +540,6 @@ mod kernel {
                         }
                         i += 1;
                     }
-                    first = end;
                 }
             }
         }
@@ -393,8 +547,272 @@ mod kernel {
             };
         }
 
-        products!(dot, linear, f32, wide_f32, one_f32);
-        products!(dot_bf16, linear_bf16, u16, wide_bf16, one_bf16);
+        products!(dot, linear, panel, f32, wide_f32, one_f32);
+        products!(dot_bf16, linear_bf16_direct, panel_bf16, u16, wide_bf16, one_bf16);
+
+        thread_local! {
+            /// One panel of a `bf16` weight, widened and laid out as the
+            /// product loop reads it.
+            static PACKED: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+
+        /// Bytes of a packed panel: with the three rows passing over it, it
+        /// stays in the first-level cache.
+        const PACKED_BYTES: usize = 24 * 1024;
+
+        /// Rows from which a panel is packed instead of read where it is:
+        /// below it, the packing is more work than it saves.
+        const PACK_FROM_ROWS: usize = 9;
+
+        /// [`linear`] against a `bf16` weight, for a text of some length.
+        ///
+        /// The loop below reads four weight rows at once. Read where they
+        /// are, that is four streams a few hundred bytes apart, which the
+        /// cache's prefetcher does not follow: the loop waited for weights
+        /// more than it multiplied. So each panel is first written out
+        /// once, widened to `f32`, in the order the loop reads it (eight
+        /// values of each of four rows, then the next eight), and every row
+        /// of the text then passes over that one stream. The widening also
+        /// leaves the loop: it was a shift on the two ports the
+        /// multiply-adds need.
+        #[target_feature(enable = "avx2,fma")]
+        pub unsafe fn linear_bf16(a: *const f32, rows: usize, inputs: usize, w: *const u16, outputs: usize, out: *mut f32) {
+            unsafe {
+                if rows < PACK_FROM_ROWS || inputs % 8 != 0 || inputs == 0 {
+                    return linear_bf16_direct(a, rows, inputs, w, outputs, out);
+                }
+                // Groups of four weight rows a panel holds.
+                let groups_a_panel = (PACKED_BYTES / 16 / inputs).max(1);
+                let whole = outputs / 4;
+                PACKED.with(|buffer| {
+                    let mut buffer = buffer.borrow_mut();
+                    if buffer.len() < groups_a_panel * 4 * inputs {
+                        buffer.resize(groups_a_panel * 4 * inputs, 0.0);
+                    }
+                    let packed = buffer.as_mut_ptr();
+                    let mut first = 0;
+                    while first < whole {
+                        let groups = groups_a_panel.min(whole - first);
+                        let mut to = packed;
+                        for g in 0..groups {
+                            let w0 = w.add((first + g) * 4 * inputs);
+                            let (w1, w2, w3) = (w0.add(inputs), w0.add(2 * inputs), w0.add(3 * inputs));
+                            let mut k = 0;
+                            while k < inputs {
+                                _mm256_storeu_ps(to, wide_bf16(w0.add(k)));
+                                _mm256_storeu_ps(to.add(8), wide_bf16(w1.add(k)));
+                                _mm256_storeu_ps(to.add(16), wide_bf16(w2.add(k)));
+                                _mm256_storeu_ps(to.add(24), wide_bf16(w3.add(k)));
+                                to = to.add(32);
+                                k += 8;
+                            }
+                        }
+                        packed_panel(a, rows, inputs, packed, first * 4, groups, outputs, out);
+                        first += groups;
+                    }
+                });
+                // Weight rows past the last whole group of four.
+                if whole * 4 < outputs {
+                    panel_bf16(a, rows, inputs, w, whole * 4, outputs, outputs, out);
+                }
+            }
+        }
+
+        /// Every row against `groups` packed groups of four weight rows,
+        /// the first of them weight row `first`.
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn packed_panel(a: *const f32, rows: usize, inputs: usize, packed: *const f32, first: usize, groups: usize, outputs: usize, out: *mut f32) {
+            unsafe {
+                let z = _mm256_setzero_ps();
+                let mut i = 0;
+                while i + 3 <= rows {
+                    let (x0, x1, x2) = (a.add(i * inputs), a.add((i + 1) * inputs), a.add((i + 2) * inputs));
+                    let mut p = packed;
+                    for g in 0..groups {
+                        let (mut s00, mut s01, mut s02, mut s03) = (z, z, z, z);
+                        let (mut s10, mut s11, mut s12, mut s13) = (z, z, z, z);
+                        let (mut s20, mut s21, mut s22, mut s23) = (z, z, z, z);
+                        let mut k = 0;
+                        while k < inputs {
+                            let v0 = _mm256_loadu_ps(x0.add(k));
+                            let v1 = _mm256_loadu_ps(x1.add(k));
+                            let v2 = _mm256_loadu_ps(x2.add(k));
+                            let u0 = _mm256_loadu_ps(p);
+                            s00 = _mm256_fmadd_ps(v0, u0, s00);
+                            s10 = _mm256_fmadd_ps(v1, u0, s10);
+                            s20 = _mm256_fmadd_ps(v2, u0, s20);
+                            let u1 = _mm256_loadu_ps(p.add(8));
+                            s01 = _mm256_fmadd_ps(v0, u1, s01);
+                            s11 = _mm256_fmadd_ps(v1, u1, s11);
+                            s21 = _mm256_fmadd_ps(v2, u1, s21);
+                            let u2 = _mm256_loadu_ps(p.add(16));
+                            s02 = _mm256_fmadd_ps(v0, u2, s02);
+                            s12 = _mm256_fmadd_ps(v1, u2, s12);
+                            s22 = _mm256_fmadd_ps(v2, u2, s22);
+                            let u3 = _mm256_loadu_ps(p.add(24));
+                            s03 = _mm256_fmadd_ps(v0, u3, s03);
+                            s13 = _mm256_fmadd_ps(v1, u3, s13);
+                            s23 = _mm256_fmadd_ps(v2, u3, s23);
+                            p = p.add(32);
+                            k += 8;
+                        }
+                        let j = first + g * 4;
+                        for (r, row) in [[s00, s01, s02, s03], [s10, s11, s12, s13], [s20, s21, s22, s23]].into_iter().enumerate() {
+                            let to = out.add((i + r) * outputs + j);
+                            for (c, sum) in row.into_iter().enumerate() {
+                                *to.add(c) = sum8(sum);
+                            }
+                        }
+                    }
+                    i += 3;
+                }
+                while i < rows {
+                    let x = a.add(i * inputs);
+                    let mut p = packed;
+                    for g in 0..groups {
+                        let (mut s0, mut s1, mut s2, mut s3) = (z, z, z, z);
+                        let mut k = 0;
+                        while k < inputs {
+                            let v = _mm256_loadu_ps(x.add(k));
+                            s0 = _mm256_fmadd_ps(v, _mm256_loadu_ps(p), s0);
+                            s1 = _mm256_fmadd_ps(v, _mm256_loadu_ps(p.add(8)), s1);
+                            s2 = _mm256_fmadd_ps(v, _mm256_loadu_ps(p.add(16)), s2);
+                            s3 = _mm256_fmadd_ps(v, _mm256_loadu_ps(p.add(24)), s3);
+                            p = p.add(32);
+                            k += 8;
+                        }
+                        let to = out.add(i * outputs + first + g * 4);
+                        for (c, sum) in [s0, s1, s2, s3].into_iter().enumerate() {
+                            *to.add(c) = sum8(sum);
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+
+        /// A row of the text as bytes: each value times `per`, rounded to
+        /// the nearest whole number (halves to the even one), plus 128.
+        #[target_feature(enable = "avx2,fma")]
+        pub unsafe fn to_bytes(row: &[f32], per: f32, bytes: &mut [u8]) {
+            unsafe {
+                let n = row.len();
+                let scale = _mm256_set1_ps(per);
+                let (low, high) = (_mm256_set1_ps(-127.0), _mm256_set1_ps(127.0));
+                // The packs work within each half of a register; this puts
+                // the eight fours back in order.
+                let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+                let up = _mm256_set1_epi8(-128);
+                let round = |at: usize| {
+                    let v = _mm256_mul_ps(_mm256_loadu_ps(row.as_ptr().add(at)), scale);
+                    _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(v, low), high))
+                };
+                let mut k = 0;
+                while k + 32 <= n {
+                    let first = _mm256_packs_epi32(round(k), round(k + 8));
+                    let second = _mm256_packs_epi32(round(k + 16), round(k + 24));
+                    let all = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(first, second), order);
+                    _mm256_storeu_si256(bytes.as_mut_ptr().add(k) as *mut __m256i, _mm256_xor_si256(all, up));
+                    k += 32;
+                }
+                while k < n {
+                    *bytes.get_unchecked_mut(k) = ((row[k] * per).round_ties_even().clamp(-127.0, 127.0) as i32 + 128) as u8;
+                    k += 1;
+                }
+            }
+        }
+
+        /// Four sums of eight, less their rows' offsets, times what a step
+        /// of the text's row and of each weight row is worth, written to
+        /// four outputs: the end of a group, four at once. A group is only
+        /// twelve turns of the loop for the narrow weights, so what follows
+        /// it is a real part of the work.
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn finish4(sums: [__m256i; 4], offsets: *const i32, scales: *const f32, step: f32, to: *mut f32) {
+            unsafe {
+                let pairs = _mm256_hadd_epi32(_mm256_hadd_epi32(sums[0], sums[1]), _mm256_hadd_epi32(sums[2], sums[3]));
+                let whole = _mm_add_epi32(_mm256_castsi256_si128(pairs), _mm256_extracti128_si256(pairs, 1));
+                let less = _mm_sub_epi32(whole, _mm_loadu_si128(offsets as *const __m128i));
+                _mm_storeu_ps(to, _mm_mul_ps(_mm_cvtepi32_ps(less), _mm_mul_ps(_mm_set1_ps(step), _mm_loadu_ps(scales))));
+            }
+        }
+
+        /// Every row of bytes against every group of four rounded weight
+        /// rows: two rows of the text at a time, eight sums. A byte times a
+        /// weight is at most 255 × 63, and two of them fit in the sixteen
+        /// bits the first instruction adds them into; the second widens
+        /// those to thirty-two, where a whole row's sum fits many times.
+        #[target_feature(enable = "avx2,fma")]
+        pub unsafe fn products_q(bytes: *const u8, steps: &[f32], rows: usize, w: &super::Quantized, out: *mut f32) {
+            unsafe {
+                let (inputs, outputs) = (w.inputs, w.outputs);
+                let groups = outputs / 4;
+                // Groups a panel holds: it stays in the first-level cache
+                // while every row passes over it.
+                let groups_a_panel = (16 * 1024 / (4 * inputs)).max(1);
+                let ones = _mm256_set1_epi16(1);
+                let z = _mm256_setzero_si256();
+                let mut first = 0;
+                while first < groups {
+                    let end = (first + groups_a_panel).min(groups);
+                    let mut i = 0;
+                    while i + 2 <= rows {
+                        let (x0, x1) = (bytes.add(i * inputs), bytes.add((i + 1) * inputs));
+                        for g in first..end {
+                            let mut p = w.packed.as_ptr().add(g * 4 * inputs) as *const __m256i;
+                            let (mut s00, mut s01, mut s02, mut s03) = (z, z, z, z);
+                            let (mut s10, mut s11, mut s12, mut s13) = (z, z, z, z);
+                            let mut k = 0;
+                            while k < inputs {
+                                let v0 = _mm256_loadu_si256(x0.add(k) as *const __m256i);
+                                let v1 = _mm256_loadu_si256(x1.add(k) as *const __m256i);
+                                let u0 = _mm256_loadu_si256(p);
+                                s00 = _mm256_add_epi32(s00, _mm256_madd_epi16(_mm256_maddubs_epi16(v0, u0), ones));
+                                s10 = _mm256_add_epi32(s10, _mm256_madd_epi16(_mm256_maddubs_epi16(v1, u0), ones));
+                                let u1 = _mm256_loadu_si256(p.add(1));
+                                s01 = _mm256_add_epi32(s01, _mm256_madd_epi16(_mm256_maddubs_epi16(v0, u1), ones));
+                                s11 = _mm256_add_epi32(s11, _mm256_madd_epi16(_mm256_maddubs_epi16(v1, u1), ones));
+                                let u2 = _mm256_loadu_si256(p.add(2));
+                                s02 = _mm256_add_epi32(s02, _mm256_madd_epi16(_mm256_maddubs_epi16(v0, u2), ones));
+                                s12 = _mm256_add_epi32(s12, _mm256_madd_epi16(_mm256_maddubs_epi16(v1, u2), ones));
+                                let u3 = _mm256_loadu_si256(p.add(3));
+                                s03 = _mm256_add_epi32(s03, _mm256_madd_epi16(_mm256_maddubs_epi16(v0, u3), ones));
+                                s13 = _mm256_add_epi32(s13, _mm256_madd_epi16(_mm256_maddubs_epi16(v1, u3), ones));
+                                p = p.add(4);
+                                k += 32;
+                            }
+                            let j = g * 4;
+                            let (offsets, scales) = (w.offsets.as_ptr().add(j), w.scales.as_ptr().add(j));
+                            finish4([s00, s01, s02, s03], offsets, scales, *steps.get_unchecked(i), out.add(i * outputs + j));
+                            finish4([s10, s11, s12, s13], offsets, scales, *steps.get_unchecked(i + 1), out.add((i + 1) * outputs + j));
+                        }
+                        i += 2;
+                    }
+                    if i < rows {
+                        let x = bytes.add(i * inputs);
+                        for g in first..end {
+                            let mut p = w.packed.as_ptr().add(g * 4 * inputs) as *const __m256i;
+                            let (mut s0, mut s1, mut s2, mut s3) = (z, z, z, z);
+                            let mut k = 0;
+                            while k < inputs {
+                                let v = _mm256_loadu_si256(x.add(k) as *const __m256i);
+                                s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(_mm256_maddubs_epi16(v, _mm256_loadu_si256(p)), ones));
+                                s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(_mm256_maddubs_epi16(v, _mm256_loadu_si256(p.add(1))), ones));
+                                s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(_mm256_maddubs_epi16(v, _mm256_loadu_si256(p.add(2))), ones));
+                                s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(_mm256_maddubs_epi16(v, _mm256_loadu_si256(p.add(3))), ones));
+                                p = p.add(4);
+                                k += 32;
+                            }
+                            let j = g * 4;
+                            finish4([s0, s1, s2, s3], w.offsets.as_ptr().add(j), w.scales.as_ptr().add(j), *steps.get_unchecked(i), out.add(i * outputs + j));
+                        }
+                    }
+                    first = end;
+                }
+            }
+        }
 
         /// `e^x` to about seven digits (a degree-five polynomial over the
         /// remainder of `x / ln 2`, as Cephes' `expf`), for `x` in the range
@@ -483,8 +901,16 @@ fn layer_norm(x: &[f32], width: usize, weight: &[f32], eps: f32, out: &mut [f32]
 }
 
 impl Encoder {
-    /// The model in `dir` (`config.json`, `model.safetensors`).
+    /// The model in `dir` (`config.json`, `model.safetensors`), with its
+    /// products in whole numbers ([`kernel::Quantized`]).
     pub fn open(dir: &std::path::Path) -> Result<Encoder, String> {
+        Self::open_with(dir, false)
+    }
+
+    /// [`Self::open`]; `exact` keeps every product in `f32`, as the
+    /// weights are stored: about half as fast, and the vectors the model's
+    /// card describes to the last digit.
+    pub fn open_with(dir: &std::path::Path, exact: bool) -> Result<Encoder, String> {
         let config: Config = serde_json::from_slice(&std::fs::read(dir.join("config.json")).map_err(|e| format!("config.json: {e}"))?).map_err(|e| format!("config.json: {e}"))?;
         if config.model_type != "modernbert" || config.hidden_activation != "silu" || config.classifier_pooling != "cls" || config.norm_bias || config.attention_bias || config.mlp_bias {
             return Err("config.json: not the encoder this build runs".to_string());
@@ -525,16 +951,29 @@ impl Encoder {
             Ok(at..at + count * 2)
         };
         let (h, wide) = (config.hidden_size, config.intermediate_size);
+        // Every weight has a shape the rounded product reads, or none is
+        // rounded.
+        let shapes = [(h, 3 * h), (h, h), (h, 2 * wide), (wide, h)];
+        let round = !exact && shapes.iter().all(|&(inputs, outputs)| kernel::Quantized::fits(inputs, outputs));
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {
+            let wqkv = place(&format!("layers.{i}.attn.Wqkv.weight"), &[3 * h, h])?;
+            let attn_out = place(&format!("layers.{i}.attn.Wo.weight"), &[h, h])?;
+            let mlp_in = place(&format!("layers.{i}.mlp.Wi.weight"), &[2 * wide, h])?;
+            let mlp_out = place(&format!("layers.{i}.mlp.Wo.weight"), &[h, wide])?;
+            let rounded = round.then(|| {
+                let places = [&wqkv, &attn_out, &mlp_in, &mlp_out];
+                std::array::from_fn(|n| kernel::Quantized::from_bf16(&file[places[n].clone()], shapes[n].0, shapes[n].1))
+            });
             layers.push(Layer {
                 attn_norm: if i == 0 { None } else { Some(load(&format!("layers.{i}.attn_norm.weight"), &[h])?) },
-                wqkv: place(&format!("layers.{i}.attn.Wqkv.weight"), &[3 * h, h])?,
-                attn_out: place(&format!("layers.{i}.attn.Wo.weight"), &[h, h])?,
+                wqkv,
+                attn_out,
                 mlp_norm: load(&format!("layers.{i}.mlp_norm.weight"), &[h])?,
-                mlp_in: place(&format!("layers.{i}.mlp.Wi.weight"), &[2 * wide, h])?,
-                mlp_out: place(&format!("layers.{i}.mlp.Wo.weight"), &[h, wide])?,
+                mlp_in,
+                mlp_out,
                 global: i % config.global_attn_every_n_layers == 0,
+                rounded,
             });
         }
         let head = h / config.num_attention_heads;
@@ -554,6 +993,22 @@ impl Encoder {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Whether the products are in whole numbers, and the bytes their
+    /// weights take.
+    pub fn rounded(&self) -> Option<usize> {
+        let bytes: usize = self.layers.iter().filter_map(|l| l.rounded.as_ref()).flat_map(|r| r.iter().map(kernel::Quantized::bytes)).sum();
+        (bytes != 0).then_some(bytes)
+    }
+
+    /// `out = a · wᵀ` for weight `which` of `layer` (in the order of
+    /// [`Layer::rounded`]), `place` where its `bf16` values are.
+    fn product(&self, layer: &Layer, which: usize, place: &std::ops::Range<usize>, a: &[f32], rows: usize, inputs: usize, outputs: usize, out: &mut [f32]) {
+        match &layer.rounded {
+            Some(rounded) => kernel::linear_q(a, rows, &rounded[which], out),
+            None => linear_bf16(a, rows, inputs, &self.file[place.clone()], outputs, out),
+        }
     }
 
     /// The width of a vector this model makes.
@@ -599,32 +1054,41 @@ impl Encoder {
         s.v.resize(t * head, 0.0);
         s.head_out.resize(t * head, 0.0);
         let reach = self.config.local_attention / 2;
-        let last = self.layers.len() - 1;
+        // Rows each layer has to write. Only the first token's row leaves
+        // the last layer; a windowed layer reads no further than `reach`
+        // past the rows it writes, so the layer before it writes only
+        // those, and so on back to a layer that sees the whole text.
+        let mut wanted = vec![t; self.layers.len()];
+        let mut rows_after = 1;
+        for (index, layer) in self.layers.iter().enumerate().rev() {
+            wanted[index] = rows_after;
+            rows_after = if layer.global { t } else { (rows_after + reach).min(t) };
+        }
 
         for (index, layer) in self.layers.iter().enumerate() {
-            // Only the first token's row leaves the last layer, so its
-            // attention and feed-forward are computed for that row alone.
-            let rows = if index == last { 1 } else { t };
+            let rows = wanted[index];
+            // The positions this layer's rows can attend to.
+            let keys = if layer.global { t } else { (rows + reach).min(t) };
 
             // Attention.
             let input: &[f32] = match &layer.attn_norm {
                 Some(weight) => {
-                    layer_norm(&s.x, h, weight, eps, &mut s.normed);
+                    layer_norm(&s.x[..keys * h], h, weight, eps, &mut s.normed[..keys * h]);
                     &s.normed
                 }
                 None => &s.x,
             };
-            linear_bf16(input, t, h, &self.file[layer.wqkv.clone()], 3 * h, &mut s.qkv);
+            self.product(layer, 0, &layer.wqkv, input, keys, h, 3 * h, &mut s.qkv);
             // cos and sin of every position's angle, one head's worth.
             let frequencies = if layer.global { &self.global_frequencies } else { &self.local_frequencies };
-            for (position, row) in s.rotary.chunks_exact_mut(head).enumerate() {
+            for (position, row) in s.rotary.chunks_exact_mut(head).take(keys).enumerate() {
                 for (i, f) in frequencies.iter().enumerate() {
                     let (sin, cos) = (position as f32 * f).sin_cos();
                     row[i] = cos;
                     row[head / 2 + i] = sin;
                 }
             }
-            for (position, row) in s.qkv.chunks_exact_mut(3 * h).enumerate() {
+            for (position, row) in s.qkv.chunks_exact_mut(3 * h).take(keys).enumerate() {
                 let angles = &s.rotary[position * head..(position + 1) * head];
                 // Queries and keys; values are not rotated.
                 for part in row[..2 * h].chunks_exact_mut(head) {
@@ -642,40 +1106,42 @@ impl Encoder {
                 // This head's columns, side by side: queries scaled, keys as
                 // they are, values turned so a row is one of the head's
                 // `head` outputs across the text.
-                for (position, row) in s.qkv.chunks_exact(3 * h).enumerate() {
-                    for (to, from) in s.q[position * head..(position + 1) * head].iter_mut().zip(&row[hd * head..]) {
-                        *to = from * scale;
+                for (position, row) in s.qkv.chunks_exact(3 * h).take(keys).enumerate() {
+                    if position < rows {
+                        for (to, from) in s.q[position * head..(position + 1) * head].iter_mut().zip(&row[hd * head..]) {
+                            *to = from * scale;
+                        }
                     }
                     s.k[position * head..(position + 1) * head].copy_from_slice(&row[h + hd * head..h + (hd + 1) * head]);
                     for (i, value) in row[2 * h + hd * head..2 * h + (hd + 1) * head].iter().enumerate() {
-                        s.v[i * t + position] = *value;
+                        s.v[i * keys + position] = *value;
                     }
                 }
-                linear(&s.q, rows, head, &s.k, t, &mut s.scores);
-                for (i, row) in s.scores.chunks_exact_mut(t).take(rows).enumerate() {
-                    let (from, to) = if layer.global { (0, t) } else { (i.saturating_sub(reach), (i + reach + 1).min(t)) };
+                linear(&s.q, rows, head, &s.k, keys, &mut s.scores);
+                for (i, row) in s.scores.chunks_exact_mut(keys).take(rows).enumerate() {
+                    let (from, to) = if layer.global { (0, keys) } else { (i.saturating_sub(reach), (i + reach + 1).min(keys)) };
                     row[..from].fill(0.0);
                     row[to..].fill(0.0);
                     kernel::softmax(&mut row[from..to]);
                 }
-                linear(&s.scores, rows, t, &s.v, head, &mut s.head_out);
+                linear(&s.scores, rows, keys, &s.v, head, &mut s.head_out);
                 for (mixed, out) in s.mixed.chunks_exact_mut(h).zip(s.head_out.chunks_exact(head)).take(rows) {
                     mixed[hd * head..(hd + 1) * head].copy_from_slice(out);
                 }
             }
-            linear_bf16(&s.mixed, rows, h, &self.file[layer.attn_out.clone()], h, &mut s.out);
+            self.product(layer, 1, &layer.attn_out, &s.mixed, rows, h, h, &mut s.out);
             for (x, o) in s.x[..rows * h].iter_mut().zip(&s.out[..rows * h]) {
                 *x += o;
             }
 
             // Feed-forward: one half of the wide layer gates the other.
             layer_norm(&s.x[..rows * h], h, &layer.mlp_norm, eps, &mut s.normed[..rows * h]);
-            linear_bf16(&s.normed, rows, h, &self.file[layer.mlp_in.clone()], 2 * wide, &mut s.wide);
+            self.product(layer, 2, &layer.mlp_in, &s.normed, rows, h, 2 * wide, &mut s.wide);
             for (row, gated) in s.wide.chunks_exact(2 * wide).take(rows).zip(s.gated.chunks_exact_mut(wide)) {
                 let (input, gate) = row.split_at(wide);
                 kernel::gated_silu(input, gate, gated);
             }
-            linear_bf16(&s.gated, rows, wide, &self.file[layer.mlp_out.clone()], h, &mut s.out);
+            self.product(layer, 3, &layer.mlp_out, &s.gated, rows, wide, h, &mut s.out);
             for (x, o) in s.x[..rows * h].iter_mut().zip(&s.out[..rows * h]) {
                 *x += o;
             }
@@ -690,5 +1156,60 @@ impl Encoder {
             }
         }
         Ok(vector)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::kernel::{self, Quantized};
+
+    /// Numbers in -1..1 that are the same on every run.
+    fn numbers(count: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed;
+        (0..count)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((state >> 40) as f32 / (1u64 << 23) as f32) - 1.0
+            })
+            .collect()
+    }
+
+    fn bf16(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn eight_bit_products_are_the_same_with_and_without_the_cpu_path() {
+        for (rows, inputs, outputs) in [(1, 32, 4), (2, 64, 12), (5, 384, 20), (7, 96, 8)] {
+            let w = Quantized::from_bf16(&bf16(&numbers(inputs * outputs, 7)), inputs, outputs);
+            let a = numbers(rows * inputs, 11);
+            let mut fast = vec![0f32; rows * outputs];
+            let mut plain = vec![1f32; rows * outputs];
+            kernel::linear_q_with(&a, rows, &w, &mut fast, true);
+            kernel::linear_q_with(&a, rows, &w, &mut plain, false);
+            assert_eq!(
+                fast.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                plain.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{rows} rows of {inputs} into {outputs}"
+            );
+        }
+    }
+
+    #[test]
+    fn eight_bit_products_are_close_to_the_exact_ones() {
+        let (rows, inputs, outputs) = (5, 384, 20);
+        let weights = bf16(&numbers(inputs * outputs, 3));
+        let w = Quantized::from_bf16(&weights, inputs, outputs);
+        let mut a = numbers(rows * inputs, 5);
+        // A row of nothing gives nothing.
+        a[2 * inputs..3 * inputs].fill(0.0);
+        let mut rounded = vec![0f32; rows * outputs];
+        let mut exact = vec![0f32; rows * outputs];
+        kernel::linear_q(&a, rows, &w, &mut rounded);
+        kernel::linear_bf16(&a, rows, inputs, &weights, outputs, &mut exact);
+        assert!(rounded[2 * outputs..3 * outputs].iter().all(|v| *v == 0.0));
+        let length = exact.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let apart = rounded.iter().zip(&exact).map(|(r, e)| (r - e) * (r - e)).sum::<f32>().sqrt();
+        assert!(length > 1.0 && apart < length * 0.02, "{apart} apart on a length of {length}");
     }
 }

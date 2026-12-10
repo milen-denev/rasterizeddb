@@ -15,14 +15,14 @@
 
 - A ranked page of a search (`ORDER BY search_score() DESC LIMIT k`) is answered from what the column's index keeps for ranking, and only the page's rows are read. On 200,000 rows with two search columns, the top 20 of any search takes 0.6 to 1.4 ms over the PostgreSQL protocol, including a word that 194,000 rows hold and a three-letter prefix. A statement that does nothing takes 0.25 ms there.
 - A search by words and meaning together takes its page the same way, from the word ranking and the nearest vectors: on 36,000 film texts, two common words went from 163 ms to 3.4 ms, and a search by meaning alone takes 1.1 ms for a page of ten, and the pages compared were the same or better (a row with two of three words, missed before, is now found).
-- The ranking data costs memory: about 100 MB and 65 MB on disk for those 200,000 rows. `--search-rank-index off` keeps none of it, and ranked searches then read every matching row.
+- The ranking data costs memory: about 55 MB and 65 MB on disk for those 200,000 rows (its lists are held packed, about three bytes a posting; the memory figure is worked out from three real indexes, which came to 45–54% less than unpacked, and was not measured on that table). `--search-rank-index off` keeps none of it, and ranked searches then read every matching row.
 
 ### Limits
 
 - A search is not an index condition for `OR` and `NOT`: `WHERE search(...) OR other` reads the rows.
 - Renaming a `search_text` column is refused: `DROP SEARCH`, rename, `SET SEARCH`.
 - While a search index is being built again after a restart, searches are answered from the rows: correctly, and more slowly.
-- Background embedding is bound by the model: about 7 texts of 4,000 characters a second on six cores. Its writes are not synced one by one, so a crash leaves the last few rows to be embedded again.
+- Background embedding is bound by the model: about 12 texts of 4,800 characters a second on six cores (it was 7). The model's large products are made from eight-bit numbers: a vector is within 0.997 cosine of the exact one, a search's scores move by up to about 0.03 and neighbouring rows can swap places. `--semantic-exact on` (`SET CONFIG semantic.exact`) computes everything in `f32` at the old speed; the eight-bit tables take 29 MB of memory once the model is loaded. Its writes are not synced one by one, so a crash leaves the last few rows to be embedded again.
 - A shard scores against its own rows, so on a cluster two shards with very different texts can score the same text a little differently.
 
 ## 1.2.4 (unreleased)

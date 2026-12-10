@@ -16,7 +16,8 @@
 //! which clears this with it (`Lexicon::clear`).
 //!
 //! A posting is one `u64`: the slot in the high 40 bits, the first position
-//! in 16, the count in 8, so a list sorted by value is sorted by slot.
+//! in 16, the count in 8, so a list sorted by value is sorted by slot. A
+//! list is kept packed ([`Packed`]): about three bytes a posting, not eight.
 //!
 //! Kept by default; `--search-rank-index off` keeps none, and such searches
 //! are answered from the rows.
@@ -67,23 +68,263 @@ fn pack(slot: u64, count: u8, first: u16) -> u64 {
     slot << SLOT_SHIFT | u64::from(first) << 8 | u64::from(count)
 }
 
+/// Bytes before a packed list's blocks: how many postings (`u32`) and the
+/// last one's slot (five bytes).
+const HEAD: usize = 9;
+/// Bytes in a block of a packed list.
+const BLOCK: usize = 128;
+
+fn varint_put(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 128 {
+        out.push(value as u8 | 128);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn varint_len(value: u64) -> usize {
+    (64 - (value | 1).leading_zeros() as usize).div_ceil(7)
+}
+
+/// The slot a block opens with.
+fn slot_at(body: &[u8], at: usize) -> u64 {
+    let mut bytes = [0u8; 8];
+    bytes[..5].copy_from_slice(&body[at..at + 5]);
+    u64::from_le_bytes(bytes)
+}
+
+/// Postings in slot order, packed. After the head come blocks of [`BLOCK`]
+/// bytes. A block opens with its first posting's slot in five bytes; every
+/// later posting gives how far its slot is past the one before, as a
+/// varint. After the slot, a varint holds the first position and, in its
+/// low two bits, the count less one (three: the count is the next byte). A
+/// posting is never split over two blocks: a zero where a distance would be
+/// ends a block early. So a slot is found by the blocks' first slots and
+/// one block read, and a posting is added at the end without a second look
+/// at the list.
+struct Packed(Vec<u8>);
+
+impl Packed {
+    fn of(postings: &[u64]) -> Packed {
+        let mut packed = Packed(Vec::with_capacity(HEAD + postings.len() * 4));
+        packed.0.resize(HEAD, 0);
+        for &posting in postings {
+            packed.push(posting);
+        }
+        packed
+    }
+
+    fn count(&self) -> usize {
+        u32::from_le_bytes(self.0[..4].try_into().expect("four")) as usize
+    }
+
+    fn last(&self) -> u64 {
+        slot_at(&self.0, 4)
+    }
+
+    fn set_head(&mut self, count: usize, last: u64) {
+        self.0[..4].copy_from_slice(&(count as u32).to_le_bytes());
+        self.0[4..HEAD].copy_from_slice(&last.to_le_bytes()[..5]);
+    }
+
+    /// Adds a posting whose slot is past every one held.
+    fn push(&mut self, posting: u64) {
+        let (slot, first, count) = (posting >> SLOT_SHIFT, (posting >> 8) as u16, posting as u8);
+        let code = if (1..=3).contains(&count) { count - 1 } else { 3 };
+        let rest = u64::from(first) << 2 | u64::from(code);
+        let held = self.count();
+        // Grown by a quarter, not doubled: the lists are most of what this
+        // holds.
+        if self.0.len() + 16 > self.0.capacity() {
+            self.0.reserve_exact((self.0.len() / 4).max(16));
+        }
+        let body = self.0.len() - HEAD;
+        let within = body % BLOCK;
+        let past = slot.wrapping_sub(self.last());
+        if within != 0 && within + varint_len(past) + varint_len(rest) + usize::from(code == 3) <= BLOCK {
+            varint_put(&mut self.0, past);
+        } else {
+            self.0.resize(HEAD + body.next_multiple_of(BLOCK), 0);
+            self.0.extend_from_slice(&slot.to_le_bytes()[..5]);
+        }
+        varint_put(&mut self.0, rest);
+        if code == 3 {
+            self.0.push(count);
+        }
+        self.set_head(held + 1, slot);
+    }
+
+    fn body(&self) -> &[u8] {
+        &self.0[HEAD..]
+    }
+
+    /// The block `slot` is in if it is held: the last that opens at or
+    /// before it.
+    fn block_of(&self, slot: u64) -> Option<usize> {
+        let body = self.body();
+        let (mut low, mut high) = (0, body.len().div_ceil(BLOCK));
+        while low < high {
+            let middle = (low + high) / 2;
+            if slot_at(body, middle * BLOCK) <= slot {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        low.checked_sub(1)
+    }
+
+    fn from_block(&self, block: usize) -> Postings<'_> {
+        Postings { one: None, body: self.body(), at: block * BLOCK, slot: 0 }
+    }
+
+    fn find(&self, slot: u64) -> Option<u64> {
+        self.from_block(self.block_of(slot)?).take_while(|p| p >> SLOT_SHIFT <= slot).find(|p| p >> SLOT_SHIFT == slot)
+    }
+
+    /// Adds `posting`, or replaces the one of its slot; whether it added.
+    fn put(&mut self, slot: u64, posting: u64) -> bool {
+        let held = self.count();
+        if held == 0 || slot > self.last() {
+            self.push(posting);
+            return true;
+        }
+        // Not at the end: the slot's block is written again, as two when
+        // it no longer fits in one (half the postings each, so that blocks
+        // filled out of order stay at least half full).
+        let last = self.last();
+        let body = self.body();
+        let start = self.block_of(slot).unwrap_or(0) * BLOCK;
+        let end = (start + BLOCK).min(body.len());
+        let is_last = end == body.len();
+        let mut block: smallvec::SmallVec<[u64; 64]> = Postings { one: None, body: &body[..end], at: start, slot: 0 }.collect();
+        let added = match block.binary_search_by_key(&slot, |p| p >> SLOT_SHIFT) {
+            Ok(at) => {
+                block[at] = posting;
+                false
+            }
+            Err(at) => {
+                block.insert(at, posting);
+                true
+            }
+        };
+        let mut bytes = Packed::of(&block).0.split_off(HEAD);
+        if bytes.len() > BLOCK {
+            let (low, high) = block.split_at(block.len() / 2);
+            bytes = Packed::of(low).0.split_off(HEAD);
+            bytes.resize(bytes.len().next_multiple_of(BLOCK), 0);
+            bytes.extend_from_slice(Packed::of(high).body());
+        }
+        if !is_last {
+            bytes.resize(bytes.len().next_multiple_of(BLOCK), 0);
+        }
+        self.0.splice(HEAD + start..HEAD + end, bytes);
+        self.set_head(held + usize::from(added), last);
+        added
+    }
+}
+
+/// The postings of a list, in slot order.
+struct Postings<'a> {
+    one: Option<u64>,
+    body: &'a [u8],
+    at: usize,
+    slot: u64,
+}
+
+impl Postings<'_> {
+    #[inline(always)]
+    fn varint(&mut self) -> u64 {
+        let mut value = 0u64;
+        let mut shift = 0;
+        while let Some(&byte) = self.body.get(self.at) {
+            self.at += 1;
+            value |= u64::from(byte & 127) << shift;
+            if byte < 128 || shift >= 56 {
+                break;
+            }
+            shift += 7;
+        }
+        value
+    }
+}
+
+impl Iterator for Postings<'_> {
+    type Item = u64;
+
+    #[inline]
+    fn next(&mut self) -> Option<u64> {
+        if let Some(only) = self.one.take() {
+            return Some(only);
+        }
+        loop {
+            if self.at >= self.body.len() {
+                return None;
+            }
+            if self.at % BLOCK == 0 {
+                if self.at + 5 > self.body.len() {
+                    return None;
+                }
+                self.slot = slot_at(self.body, self.at);
+                self.at += 5;
+            } else {
+                let opened = self.at / BLOCK;
+                let past = self.varint();
+                if past == 0 {
+                    self.at = (opened + 1) * BLOCK;
+                    continue;
+                }
+                self.slot += past;
+            }
+            let rest = self.varint();
+            let count = match rest & 3 {
+                3 => {
+                    let count = self.body.get(self.at).copied().unwrap_or(0);
+                    self.at += 1;
+                    count
+                }
+                code => code as u8 + 1,
+            };
+            return Some(pack(self.slot, count, (rest >> 2) as u16));
+        }
+    }
+}
+
 /// A lexeme's postings. Most lexemes are in one text (a code, a name, a
 /// misspelling), and that one posting is kept without a list of its own.
 enum List {
     One(u64),
-    Many(Vec<u64>),
+    Many(Packed),
 }
 
 impl List {
-    fn as_slice(&self) -> &[u64] {
+    fn of(postings: &[u64]) -> List {
+        match postings {
+            [only] => List::One(*only),
+            _ => List::Many(Packed::of(postings)),
+        }
+    }
+
+    fn iter(&self) -> Postings<'_> {
         match self {
-            List::One(posting) => std::slice::from_ref(posting),
-            List::Many(list) => list,
+            List::One(posting) => Postings { one: Some(*posting), body: &[], at: 0, slot: 0 },
+            List::Many(packed) => packed.from_block(0),
         }
     }
 
     fn len(&self) -> usize {
-        self.as_slice().len()
+        match self {
+            List::One(_) => 1,
+            List::Many(packed) => packed.count(),
+        }
+    }
+
+    /// The posting of `slot`.
+    fn find(&self, slot: u64) -> Option<u64> {
+        match self {
+            List::One(posting) => (*posting >> SLOT_SHIFT == slot).then_some(*posting),
+            List::Many(packed) => packed.find(slot),
+        }
     }
 
     /// Adds `posting`, or replaces the one of its slot; whether it added.
@@ -94,35 +335,10 @@ impl List {
                 false
             }
             List::One(only) => {
-                let mut list = Vec::with_capacity(2);
-                list.push((*only).min(posting));
-                list.push((*only).max(posting));
-                *self = List::Many(list);
+                *self = List::Many(Packed::of(&[(*only).min(posting), (*only).max(posting)]));
                 true
             }
-            List::Many(list) => {
-                // Grown by a quarter, not doubled: the lists are most of
-                // what this holds.
-                if list.len() == list.capacity() {
-                    list.reserve_exact((list.len() / 4).max(2));
-                }
-                match list.last() {
-                    Some(&last) if last >> SLOT_SHIFT >= slot => match list.binary_search_by_key(&slot, |p| p >> SLOT_SHIFT) {
-                        Ok(at) => {
-                            list[at] = posting;
-                            false
-                        }
-                        Err(at) => {
-                            list.insert(at, posting);
-                            true
-                        }
-                    },
-                    _ => {
-                        list.push(posting);
-                        true
-                    }
-                }
-            }
+            List::Many(packed) => packed.put(slot, posting),
         }
     }
 }
@@ -208,9 +424,12 @@ impl Ranks {
                 let before = list.len();
                 let left = match list {
                     List::One(posting) => usize::from(!is_gone(*posting >> SLOT_SHIFT)),
-                    List::Many(list) => {
-                        list.retain(|p| !is_gone(*p >> SLOT_SHIFT));
-                        list.len()
+                    List::Many(packed) => {
+                        let kept: Vec<u64> = packed.from_block(0).filter(|p| !is_gone(*p >> SLOT_SHIFT)).collect();
+                        if kept.len() != before {
+                            *packed = Packed::of(&kept);
+                        }
+                        kept.len()
                     }
                 };
                 removed += (before - left) as u64;
@@ -235,8 +454,24 @@ impl Ranks {
             let mut shard = shard.write();
             for list in shard.values_mut() {
                 match list {
-                    List::Many(many) if many.len() == 1 => *list = List::One(many[0]),
-                    List::Many(many) if many.capacity() > many.len() + many.len() / 8 => many.shrink_to_fit(),
+                    List::Many(packed) if packed.count() == 1 => {
+                        if let Some(only) = packed.from_block(0).next() {
+                            *list = List::One(only);
+                        }
+                    }
+                    List::Many(packed) => {
+                        // Blocks filled out of order are part empty.
+                        if packed.0.len() > HEAD + BLOCK {
+                            let postings: Vec<u64> = packed.from_block(0).collect();
+                            let again = Packed::of(&postings);
+                            if again.0.len() + again.0.len() / 8 < packed.0.len() {
+                                *packed = again;
+                            }
+                        }
+                        if packed.0.capacity() > packed.0.len() + packed.0.len() / 8 {
+                            packed.0.shrink_to_fit();
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -256,7 +491,7 @@ impl Ranks {
             .map(|s| {
                 let shard = s.read();
                 shard.capacity() * 33
-                    + shard.values().map(|l| if let List::Many(l) = l { l.capacity() * 8 + 16 } else { 0 }).sum::<usize>()
+                    + shard.values().map(|l| if let List::Many(l) = l { l.0.capacity() + 16 } else { 0 }).sum::<usize>()
             })
             .sum();
         lists + self.lens.read().capacity() * 4 + self.covered.read().capacity() * 8
@@ -303,11 +538,10 @@ impl Ranks {
                     {
                         let shard = shard.read();
                         let Some(list) = shard.get(&item) else { continue };
-                        let list = list.as_slice();
                         bytes.reserve(12 + list.len() * 8);
                         bytes.extend_from_slice(&item.to_le_bytes());
                         bytes.extend_from_slice(&(list.len() as u32).to_le_bytes());
-                        for posting in list {
+                        for posting in list.iter() {
                             bytes.extend_from_slice(&posting.to_le_bytes());
                         }
                     }
@@ -363,8 +597,11 @@ impl Ranks {
                 return None;
             }
             postings += list.len() as u64;
-            let list = if list.len() == 1 { List::One(list[0]) } else { List::Many(list) };
-            ranks.shards[Self::shard(item)].write().insert(item, list);
+            // Slots a list has once, and none past what a posting holds.
+            if list.windows(2).any(|pair| pair[0] >> SLOT_SHIFT == pair[1] >> SLOT_SHIFT) {
+                return None;
+            }
+            ranks.shards[Self::shard(item)].write().insert(item, List::of(&list));
         }
         *ranks.lens.write() = lens;
         *ranks.covered.write() = covered;
@@ -521,7 +758,7 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
     for (plan, ranks) in compiled.columns.iter().zip(columns) {
         for item in &plan.excluded {
             if let Some(list) = ranks.shards[Ranks::shard(*item)].read().get(item) {
-                excluded.extend(list.as_slice().iter().map(|p| p >> SLOT_SHIFT));
+                excluded.extend(list.iter().map(|p| p >> SLOT_SHIFT));
             }
         }
     }
@@ -564,7 +801,7 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
             let shard = columns[task.place].shards[Ranks::shard(task.item)].read();
             let Some(list) = shard.get(&task.item) else { continue };
             let mut reach = reach_of(task.scale, bar);
-            for &posting in list.as_slice() {
+            for posting in list.iter() {
                 let slot = posting >> SLOT_SHIFT;
                 let Some(&length) = lens.get(slot as usize) else { continue };
                 let norm = match norms.get(length as usize) {
@@ -652,7 +889,6 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
             let (lens, norms) = (&lens[task.place], &norms[task.place]);
             let shard = columns[task.place].shards[Ranks::shard(task.item)].read();
             let Some(list) = shard.get(&task.item) else { continue };
-            let list = list.as_slice();
             let value_of = |posting: u64| -> Option<f32> {
                 let length = *lens.get((posting >> SLOT_SHIFT) as usize)?;
                 let norm = match norms.get(length as usize) {
@@ -674,15 +910,15 @@ fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: O
                 Some(left) if left.len().saturating_mul(8) < list.len() => {
                     for &row in left {
                         let slot = if dense { u64::from(row) } else { slot_of[row as usize] };
-                        if let Ok(at) = list.binary_search_by_key(&slot, |p| p >> SLOT_SHIFT)
-                            && let Some(value) = value_of(list[at])
+                        if let Some(posting) = list.find(slot)
+                            && let Some(value) = value_of(posting)
                         {
-                            put(&mut cells[row as usize * words + w], value, list[at]);
+                            put(&mut cells[row as usize * words + w], value, posting);
                         }
                     }
                 }
                 _ => {
-                    for &posting in list {
+                    for posting in list.iter() {
                         let slot = posting >> SLOT_SHIFT;
                         let Some(value) = value_of(posting) else { continue };
                         let row = if dense {
@@ -874,16 +1110,91 @@ mod tests {
         ranks.insert(5, 10, &[(1, 2, 3), (2, 1, 1)]);
         ranks.insert(2, 4, &[(1, 1, 7)]);
         ranks.insert(5, 11, &[(1, 9, 4)]);
-        let list = ranks.shards[Ranks::shard(1)].read().get(&1).map(|l| l.as_slice().to_vec()).unwrap();
+        let list = ranks.shards[Ranks::shard(1)].read().get(&1).map(|l| l.iter().collect::<Vec<u64>>()).unwrap();
         assert_eq!(list, vec![pack(2, 1, 7), pack(5, 9, 4)]);
         assert_eq!(ranks.lens.read()[5], 11);
         assert_eq!(ranks.postings(), 3);
         assert!(Ranks::is_covered(&ranks.covered.read(), 5));
         assert!(!Ranks::is_covered(&ranks.covered.read(), 3));
         ranks.compact(&[1 << 5]);
-        assert_eq!(ranks.shards[Ranks::shard(1)].read().get(&1).map(|l| l.as_slice().to_vec()).unwrap(), vec![pack(2, 1, 7)]);
+        assert_eq!(ranks.shards[Ranks::shard(1)].read().get(&1).map(|l| l.iter().collect::<Vec<u64>>()).unwrap(), vec![pack(2, 1, 7)]);
         assert!(ranks.shards[Ranks::shard(2)].read().get(&2).is_none());
         assert!(!Ranks::is_covered(&ranks.covered.read(), 5));
+    }
+
+    #[test]
+    fn a_packed_list_holds_what_a_plain_one_would() {
+        let mut state = 9u64;
+        let mut next = |under: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % under
+        };
+        let mut model: Vec<u64> = Vec::new();
+        let mut list = List::One(pack(40, 1, 0));
+        model.push(pack(40, 1, 0));
+        let mut end = 40u64;
+        for round in 0..6000 {
+            // Mostly a new slot past the end, near or far; now and then one
+            // before it, or one held again with other numbers.
+            let slot = match next(10) {
+                0 => next(end + 1),
+                1 if !model.is_empty() => model[next(model.len() as u64) as usize] >> SLOT_SHIFT,
+                2 => end + 1 + next(1 << 30),
+                _ => end + 1 + next(300),
+            };
+            end = end.max(slot);
+            let count = if next(4) == 0 { next(256) as u8 } else { 1 + next(3) as u8 };
+            let first = if next(3) == 0 { next(65536) as u16 } else { next(60) as u16 };
+            let posting = pack(slot, count, first);
+            let added = list.put(slot, posting);
+            match model.binary_search_by_key(&slot, |p| p >> SLOT_SHIFT) {
+                Ok(at) => {
+                    assert!(!added, "round {round}");
+                    model[at] = posting;
+                }
+                Err(at) => {
+                    assert!(added, "round {round}");
+                    model.insert(at, posting);
+                }
+            }
+            assert_eq!(list.len(), model.len());
+            if round % 500 == 0 {
+                assert_eq!(list.iter().collect::<Vec<u64>>(), model, "round {round}");
+            }
+        }
+        assert_eq!(list.iter().collect::<Vec<u64>>(), model);
+        for (at, posting) in model.iter().enumerate() {
+            let slot = posting >> SLOT_SHIFT;
+            assert_eq!(list.find(slot), Some(*posting));
+            let free = slot + 1;
+            if model.get(at + 1).is_none_or(|p| p >> SLOT_SHIFT != free) {
+                assert_eq!(list.find(free), None);
+            }
+        }
+        assert_eq!(list.find(0).is_some(), model[0] >> SLOT_SHIFT == 0);
+        assert_eq!(List::of(&model).iter().collect::<Vec<u64>>(), model);
+        let List::Many(packed) = &list else { panic!("one posting") };
+        assert!(packed.0.len() < model.len() * 6, "{} bytes for {} postings", packed.0.len(), model.len());
+    }
+
+    #[test]
+    fn slots_put_last_to_first_are_held_in_order() {
+        let ranks = Ranks::new();
+        let slots = 20_000u64;
+        let started = std::time::Instant::now();
+        for slot in (0..slots).rev() {
+            ranks.insert(slot * 3, 5, &[(1, 1 + (slot % 5) as u8, slot as u16), (2 + slot % 50, 1, 2)]);
+        }
+        // Each put writes a block, not the list.
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        let expected: Vec<u64> = (0..slots).map(|slot| pack(slot * 3, 1 + (slot % 5) as u8, slot as u16)).collect();
+        let held = |ranks: &Ranks| ranks.shards[Ranks::shard(1)].read().get(&1).map(|l| l.iter().collect::<Vec<u64>>()).unwrap();
+        assert_eq!(held(&ranks), expected);
+        let before = ranks.bytes();
+        ranks.fit();
+        assert_eq!(held(&ranks), expected);
+        assert!(ranks.bytes() < before, "{} then {}", before, ranks.bytes());
+        assert_eq!(ranks.postings(), slots * 2);
     }
 
     #[test]
@@ -901,8 +1212,8 @@ mod tests {
         assert_eq!(*back.covered.read(), *ranks.covered.read());
         for item in [0u64, 3, 6, 1250] {
             assert_eq!(
-                back.shards[Ranks::shard(item)].read().get(&item).map(|l| l.as_slice().to_vec()),
-                ranks.shards[Ranks::shard(item)].read().get(&item).map(|l| l.as_slice().to_vec())
+                back.shards[Ranks::shard(item)].read().get(&item).map(|l| l.iter().collect::<Vec<u64>>()),
+                ranks.shards[Ranks::shard(item)].read().get(&item).map(|l| l.iter().collect::<Vec<u64>>())
             );
         }
         let mut bytes = std::fs::read(&path).unwrap();

@@ -29,7 +29,9 @@ fn main() {
     let bpe = bpe::Bpe::from_json(&std::fs::read(dir.join("tokenizer.json")).unwrap()).unwrap();
     println!("tokenizer loaded in {:?}", started.elapsed());
     let started = Instant::now();
-    let model = encoder::Encoder::open(&dir).unwrap();
+    // SPIKE_EXACT=1: every product in f32, as the weights are stored.
+    let model = encoder::Encoder::open_with(&dir, std::env::var("SPIKE_EXACT").is_ok()).unwrap();
+    println!("rounded weights: {:?} bytes", model.rounded());
     println!("model loaded in {:?}", started.elapsed());
     let mut scratch = encoder::Scratch::default();
     let embed = |text: &str, scratch: &mut encoder::Scratch| model.embed(&bpe.encode(text, 8192), scratch).unwrap();
@@ -72,8 +74,28 @@ fn main() {
         println!("{query:35} -> {:.3} {}   (next {:.3})", ranked[0].0, &documents[ranked[0].1].chars().take(40).collect::<String>(), ranked[1].0);
     }
 
-    // Cost by length.
     let word = "The quick brown fox jumps over the lazy dog near the river bank while seven wizards quietly judge. ";
+    // Rounding experiment: the vectors of real-length texts, printed for a
+    // second run to compare with.
+    if let Ok(path) = std::env::var("VECTORS_OUT") {
+        let mut texts: Vec<String> = documents.iter().map(|d| d.to_string()).collect();
+        texts.extend(queries.iter().map(|q| q.to_string()));
+        for n in [3usize, 9, 20] {
+            texts.push(word.repeat(n));
+            texts.push(format!("{} {}", passages[1].repeat(n), documents[n % 5]));
+        }
+        let mut out = String::new();
+        for t in &texts {
+            let ids = bpe.encode(t, 256);
+            let v = model.embed(&ids, &mut scratch).unwrap();
+            out.push_str(&v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" "));
+            out.push('\n');
+        }
+        std::fs::write(path, out).unwrap();
+        return;
+    }
+
+    // Cost by length.
     for tokens in [8usize, 16, 32, 64, 128, 256, 512] {
         let text: String = word.repeat(tokens / 8 + 2);
         let ids: Vec<u32> = bpe.encode(&text, tokens);
