@@ -5059,7 +5059,7 @@ dependencies = [
 
 [[package]]
 name = "rasterizeddb_client"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -5079,7 +5079,7 @@ dependencies = [
 
 [[package]]
 name = "rasterizeddb_client_derive"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5088,7 +5088,7 @@ dependencies = [
 
 [[package]]
 name = "rasterizeddb_client_enterprise"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "aws-lc-rs",
  "rasterizeddb_client",
@@ -5123,7 +5123,7 @@ dependencies = [
 
 [[package]]
 name = "rasterizeddb_core"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "ahash",
  "aho-corasick",
@@ -5198,7 +5198,7 @@ dependencies = [
 
 [[package]]
 name = "rasterizeddb_embedded"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "log",
  "rasterizeddb_client",
