@@ -106,6 +106,7 @@ pub fn set_exact(on: bool) {
     if EXACT.swap(on, Ordering::Relaxed) != on {
         *loaded().lock() = None;
         queries().lock().clear();
+        crate::core::search::query::vectors_changed();
     }
 }
 

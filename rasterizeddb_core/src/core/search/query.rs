@@ -351,9 +351,20 @@ fn lexeme_of(word: &str, simple: bool) -> Option<String> {
     text_search::lexemes("english", word).into_iter().next().map(|l| l.text)
 }
 
+/// How many times the way a query's vector is made has changed
+/// (`semantic.exact`).
+static VECTORS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Query vectors are made another way from now on: a compiled query that
+/// holds one is compiled again when it is next asked for.
+pub fn vectors_changed() {
+    VECTORS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Compiled {
     fn stale(&self) -> bool {
-        self.lexicons.iter().map(|l| l.generation()).sum::<u64>() != self.generations
+        let made = if self.vector.is_some() { VECTORS_MADE.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
+        self.lexicons.iter().map(|l| l.generation()).sum::<u64>().wrapping_add(made) != self.generations
     }
 
     /// Whether any word is asked of any column: a text of stop words and
@@ -487,8 +498,10 @@ pub fn compile(options: &Options, text: &str, embed: &dyn Fn(&str) -> Result<Vec
         }
         mode => mode,
     };
+    // Read before the vector is made: one made the old way is stale.
+    let made = VECTORS_MADE.load(std::sync::atomic::Ordering::Relaxed);
     let vector = if mode == Mode::Keyword || text.trim().is_empty() { None } else { Some(embed(text)?) };
-    let generations = lexicons.iter().map(|l| l.generation()).sum();
+    let generations = lexicons.iter().map(|l| l.generation()).sum::<u64>().wrapping_add(if vector.is_some() { made } else { 0 });
     Ok(Compiled { mode, all: options.all, ratio: options.ratio, neighbours: options.neighbours, parsed, columns, best, vector, lexicons, generations })
 }
 
