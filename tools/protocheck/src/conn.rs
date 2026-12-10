@@ -248,7 +248,27 @@ impl Conn {
             }
             Conn::Native(c, tx) => {
                 use rasterizeddb_client::Executor;
-                match sql.trim().to_ascii_uppercase().as_str() {
+                let upper = sql.trim().to_ascii_uppercase();
+                // `BEGIN ISOLATION LEVEL …` opens the client's transaction
+                // at that level (`Client::begin_with`).
+                if let Some(level) = upper.strip_prefix("BEGIN ISOLATION LEVEL ") {
+                    if tx.is_some() {
+                        anyhow::bail!("already in a transaction");
+                    }
+                    let isolation = match level.trim() {
+                        "SERIALIZABLE" => rasterizeddb_client::Isolation::Serializable,
+                        "REPEATABLE READ" => rasterizeddb_client::Isolation::RepeatableRead,
+                        "READ COMMITTED" => rasterizeddb_client::Isolation::ReadCommitted,
+                        other => anyhow::bail!("unknown isolation level {other}"),
+                    };
+                    let options = rasterizeddb_client::TransactionOptions {
+                        isolation: Some(isolation),
+                        ..Default::default()
+                    };
+                    *tx = Some(c.begin_with(options).await?);
+                    return Ok(out);
+                }
+                match upper.as_str() {
                     "BEGIN" => {
                         if tx.is_some() {
                             anyhow::bail!("already in a transaction");

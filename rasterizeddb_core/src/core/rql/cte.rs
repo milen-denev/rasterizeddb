@@ -1067,6 +1067,7 @@ async fn build_relation(
     // Each row written as its own one-row INSERT would write it, without
     // the statements, when nothing needs them (`direct_fill_target`).
     let direct = crate::core::rql::executor::direct_fill_target(database, temp).await;
+    let mut record = direct.as_ref().and_then(|_| FillRecord::new(&head, database));
     let column_list = labels.join(", ");
     let fill_names = crate::core::rql::executor::fill_columns(column_list.split(','));
     for (n, row) in rows.iter().enumerate() {
@@ -1075,25 +1076,40 @@ async fn build_relation(
                 return Err(reason.eval_error().as_str().to_string());
             }
         }
-        let mut parts: Vec<String> = Vec::with_capacity(labels.len());
-        for (index, (cell, column)) in row.columns.iter().zip(columns.iter()).enumerate() {
-            parts.push(cell_literal(column, cell).ok_or_else(|| {
-                // Naming the type and the column is the difference between a
-                // five-minute fix and a hunt.
+        // Naming the type and the column is the difference between a
+        // five-minute fix and a hunt.
+        let literal = |index: usize| -> Result<String, String> {
+            let (cell, column) = (&row.columns[index], &columns[index]);
+            cell_literal(column, cell).ok_or_else(|| {
                 format!(
                     "{} returned a {:?} value in column '{}' that cannot be stored",
                     subject,
                     column.declared.as_ref().unwrap_or(&cell.column_type),
                     labels.get(index).map(String::as_str).unwrap_or("?"),
                 )
-            })?);
-        }
-        if let Some(target) = &direct {
-            crate::core::rql::executor::fill_row_directly(target, &head, &fill_names, &parts.join(", "), database, tx)
-                .await
-                .map_err(|e| format!("could not fill {}: {}", subject, e))?;
+            })
+        };
+        if let Some(target) = &direct
+            && row.columns.len() >= columns.len()
+        {
+            if let Some(record) = record.as_mut() {
+                let parts = (0..columns.len()).map(&literal).collect::<Result<Vec<String>, String>>()?;
+                record.push(&parts, database, tx, temp);
+            }
+            crate::core::rql::executor::fill_cells_directly(
+                target,
+                &head,
+                &fill_names,
+                &row.columns[..columns.len()],
+                &literal,
+                database,
+                tx,
+            )
+            .await
+            .map_err(|e| format!("could not fill {}: {}", subject, e))?;
             continue;
         }
+        let parts = (0..row.columns.len().min(columns.len())).map(literal).collect::<Result<Vec<String>, String>>()?;
         if text.is_empty() {
             text.push_str(&head);
         } else {
@@ -1112,7 +1128,45 @@ async fn build_relation(
         }
         fill(text).await?;
     }
+    if let Some(record) = record.as_mut() {
+        record.flush(database, tx, temp);
+    }
     Ok(())
+}
+
+/// The `INSERT` text of rows a direct fill wrote, kept for replication when it
+/// is recording (`executor::note_fill`): the same statements a fill through
+/// `INSERT` text would have run, chunked as it chunks them, so a peer
+/// replays the relation whole. `None` when nothing records.
+struct FillRecord {
+    head: String,
+    text: String,
+}
+
+impl FillRecord {
+    fn new(head: &str, database: &Arc<Database>) -> Option<Self> {
+        database.replication.is_active().then(|| FillRecord { head: head.to_string(), text: String::new() })
+    }
+
+    fn push(&mut self, parts: &[String], database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxId, temp: &str) {
+        if self.text.is_empty() {
+            self.text.push_str(&self.head);
+        } else {
+            self.text.push_str(", ");
+        }
+        self.text.push('(');
+        self.text.push_str(&parts.join(", "));
+        self.text.push(')');
+        if self.text.len() >= FILL_CHUNK_BYTES {
+            self.flush(database, tx, temp);
+        }
+    }
+
+    fn flush(&mut self, database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxId, temp: &str) {
+        if !self.text.is_empty() {
+            crate::core::rql::executor::note_fill(database, tx, &std::mem::take(&mut self.text), temp);
+        }
+    }
 }
 
 /// The literal text one INSERT of [`build_relation`] carries before the next
@@ -1593,39 +1647,60 @@ async fn fill_keyed_relation(
     temps.push(temp.to_string());
     let direct = crate::core::rql::executor::direct_fill_target(database, temp).await;
     let head = format!("INSERT INTO {} ({}) VALUES ", temp, quoted.join(", "));
+    let mut record = direct.as_ref().and_then(|_| FillRecord::new(&head, database));
     for chunk in rows.chunks(TABLE_AS_FILL_ROWS) {
         if let Some(reason) = crate::core::cancel::tripped() {
             return Err(reason.eval_error().as_str().to_string());
         }
-        let mut tuples: Vec<String> = Vec::with_capacity(chunk.len());
+        let mut tuples: Vec<String> = Vec::with_capacity(if direct.is_some() { 0 } else { chunk.len() });
+        let fill_names = match &direct {
+            Some(_) => crate::core::rql::executor::fill_columns(quoted.iter().map(String::as_str)),
+            None => Vec::new(),
+        };
         for row in chunk {
-            let mut parts: Vec<String> = Vec::with_capacity(names.len());
-            for (index, (cell, column)) in row.columns.iter().zip(columns.iter()).enumerate() {
-                parts.push(cell_literal(column, cell).ok_or_else(|| {
+            let literal = |index: usize| -> Result<String, String> {
+                let (cell, column) = (&row.columns[index], &columns[index]);
+                cell_literal(column, cell).ok_or_else(|| {
                     format!(
                         "{} returned a {:?} value in column '{}' that cannot be stored",
                         subject,
                         column.declared.as_ref().unwrap_or(&cell.column_type),
                         names.get(index).map(String::as_str).unwrap_or("?"),
                     )
-                })?);
+                })
+            };
+            if let Some(target) = &direct
+                && row.columns.len() >= columns.len()
+            {
+                if let Some(record) = record.as_mut() {
+                    let parts = (0..columns.len()).map(&literal).collect::<Result<Vec<String>, String>>()?;
+                    record.push(&parts, database, tx, temp);
+                }
+                crate::core::rql::executor::fill_cells_directly(
+                    target,
+                    &head,
+                    &fill_names,
+                    &row.columns[..columns.len()],
+                    &literal,
+                    database,
+                    tx,
+                )
+                .await
+                .map_err(|e| format!("could not fill {subject}: {e}"))?;
+                continue;
             }
+            let parts = (0..row.columns.len().min(columns.len())).map(literal).collect::<Result<Vec<String>, String>>()?;
             tuples.push(format!("({})", parts.join(", ")));
         }
-        if let Some(target) = &direct {
-            let column_list = quoted.join(", ");
-            let fill_names = crate::core::rql::executor::fill_columns(column_list.split(','));
-            for tuple in &tuples {
-                let inner = &tuple[1..tuple.len() - 1];
-                crate::core::rql::executor::fill_row_directly(target, &head, &fill_names, inner, database, tx)
-                    .await
-                    .map_err(|e| format!("could not fill {subject}: {e}"))?;
-            }
+        if direct.is_some() {
             continue;
         }
         crate::core::rql::executor::run_statement(&format!("{head}{}", tuples.join(", ")), database, tx)
             .await
             .map_err(|e| format!("could not fill {subject}: {e}"))?;
+    }
+    if let Some(record) = record.as_mut() {
+        record.flush(database, tx, temp);
     }
     Ok(batched)
 }

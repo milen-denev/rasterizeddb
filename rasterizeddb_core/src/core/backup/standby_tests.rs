@@ -1282,3 +1282,91 @@ async fn the_ledger_sidecars_reach_a_restore_and_a_promotion() {
     drop(standby);
     pair.close();
 }
+
+/// A restore to a point before a keyring was rewritten (a purge, by rename)
+/// gets the newest keyring, not the one of its point: the purged key stays
+/// destroyed, which the purge promised ("can never be decrypted again"), and
+/// the chain keeps the entries after the target, which VERIFY passes over.
+/// Stopping at the target brought the destroyed key back, and lost a key
+/// whose shipment went out with a later bundle. Mutation: the stop at the
+/// target restores "k1 k2".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_before_a_purge_keeps_the_key_destroyed() {
+    let mut pair = Pair::new("sidecars-purge").await;
+    let live_shop = pair.base.path().join("live").join("shop");
+    let sidecars = crate::core::ledger_hooks::default_sidecar_dir(&path_str(&live_shop));
+    std::fs::create_dir_all(&sidecars).unwrap();
+    std::fs::write(sidecars.join("chain.log"), b"entry-1;").unwrap();
+    std::fs::write(sidecars.join("vault-1.keys"), b"k1 k2").unwrap();
+    pair.write(3).await;
+    pair.ship().await;
+    tick().await;
+    let at = now();
+    tick().await;
+
+    // The purge: the keyring rewritten without k2, and one more chain entry.
+    std::fs::write(sidecars.join("vault-1.keys.tmp"), b"k1").unwrap();
+    std::fs::rename(sidecars.join("vault-1.keys.tmp"), sidecars.join("vault-1.keys")).unwrap();
+    {
+        use std::io::Write;
+        let mut chain = std::fs::OpenOptions::new().append(true).open(sidecars.join("chain.log")).unwrap();
+        chain.write_all(b"entry-2;").unwrap();
+    }
+    pair.write(3).await;
+    pair.ship().await;
+    let newest = sidecar_files(&sidecars);
+
+    let target = pair.base.path().join("restore-before-purge");
+    super::restore_from(&config(&pair.primary_prefix), &target, super::manifest::RecoveryTarget::Time(at))
+        .await
+        .expect("restore");
+    let restored = crate::core::ledger_hooks::default_sidecar_dir(&path_str(&target.join("shop")));
+    assert_eq!(sidecar_files(&restored), newest, "the restore's sidecars");
+    crate::core::wal::remove_for(&path_str(&target.join("shop")));
+    crate::core::wal::remove_for(&path_str(&target));
+    pair.close();
+}
+
+/// A clean stop ships the last commits: the process waits for the final
+/// flush ([`BackupService::finish_on_shutdown`]). Only a task the signal
+/// spawned flushed before, and a process that drained first ended the
+/// runtime under it (seen on the control-plane store, 2026-12-08: "segment
+/// compressor panicked: task … was cancelled"). Mutation: a no-op
+/// `finish_on_shutdown` restores the rows before the last write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_final_flush_ships_the_last_commits() {
+    let mut pair = Pair::new("final-flush").await;
+    pair.write(3).await;
+    pair.ship().await;
+    pair.write(4).await;
+    let want = answers(&pair.shop, &["t"]).await;
+    pair.backup.finish_on_shutdown(std::time::Duration::from_secs(30)).await;
+
+    let target = pair.base.path().join("restore-final");
+    super::restore_from(&config(&pair.primary_prefix), &target, super::manifest::RecoveryTarget::Latest)
+        .await
+        .expect("restore");
+    let dir = target.join("shop");
+    let db = Arc::new(Database::new(&path_str(&dir)).await);
+    assert_eq!(answers(&db, &["t"]).await, want, "the restore lacks the last commits");
+    drop(db);
+    crate::core::wal::remove_for(&path_str(&dir));
+    crate::core::wal::remove_for(&path_str(&target));
+    pair.close();
+}
+
+/// A bucket that does not answer cannot hold a stop past its limit: the
+/// final flush gives up and the staged segments wait on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_final_flush_gives_up_at_its_limit() {
+    let mut pair = Pair::new("final-flush-limit").await;
+    pair.write(2).await;
+    // A flush that never ends: the lock every flush takes, held.
+    let held = pair.backup.archive_lock.lock().await;
+    let started = std::time::Instant::now();
+    pair.backup.finish_on_shutdown(std::time::Duration::from_millis(500)).await;
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(5), "held the stop for {took:?}");
+    drop(held);
+    pair.close();
+}

@@ -125,13 +125,6 @@ async fn work(ep: &Endpoints, o: &Opts) -> Result<Vec<Txn>> {
     let next_value = Arc::new(AtomicU64::new(1));
     let mut handles = Vec::new();
     for (ti, &t) in o.targets.iter().enumerate() {
-        // Native transactions open at the server's default level (read
-        // committed) and cannot ask for another, so their read skew is
-        // allowed and would be reported as anomalies here.
-        if t == Target::RdbNative {
-            println!("elle: rdb-native left out: its transactions cannot ask for an isolation level");
-            continue;
-        }
         for w in 0..o.workers {
             let ep = ep.clone();
             let next_value = next_value.clone();
@@ -165,20 +158,12 @@ async fn work(ep: &Endpoints, o: &Opts) -> Result<Vec<Txn>> {
                         }
                     }
                     // The level is the transaction's own: PostgreSQL's
-                    // `BEGIN ISOLATION LEVEL`, MySQL's and SQL Server's `SET
+                    // `BEGIN ISOLATION LEVEL` (the native client's
+                    // `begin_with`), MySQL's and SQL Server's `SET
                     // TRANSACTION` before the block opens.
                     let level = if serializable { "SERIALIZABLE" } else { "REPEATABLE READ" };
                     let mut failed = false;
                     match t.dialect() {
-                        // The native protocol opens a transaction through
-                        // its client, at the server's level; it takes no
-                        // level of its own (and is left out above).
-                        Dialect::Pg if t == Target::RdbNative => {
-                            if let Outcome::Error(e) = q(c, t, "«begin»").await {
-                                tally(t.name(), "BEGIN", &e);
-                                failed = true;
-                            }
-                        }
                         Dialect::Pg => {
                             if let Outcome::Error(e) = q(c, t, &format!("BEGIN ISOLATION LEVEL {level}")).await {
                                 tally(t.name(), "BEGIN", &e);

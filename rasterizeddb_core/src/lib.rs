@@ -560,6 +560,7 @@ static AUTO_COMPACT_RATIO: AtomicU64 = AtomicU64::new(8);
 static AUTO_COMPACT_DEAD_FRACTION: AtomicU64 = AtomicU64::new(0.25f64.to_bits());
 static AUTO_COMPACT_DEAD_FRACTION_MAX_SLOTS: AtomicU64 = AtomicU64::new(131_072);
 static AUTO_COMPACT_COOLDOWN_SECS: AtomicU64 = AtomicU64::new(600);
+static AUTO_COMPACT_TIME_SHARE_PCT: AtomicU64 = AtomicU64::new(2);
 // 250 ms: a compaction holds its table exclusively while it waits for the
 // log to checkpoint before giving the tails back, and under write load on
 // the database's other tables the checkpoint keeps declining. The old
@@ -602,11 +603,26 @@ pub fn auto_compact_dead_fraction() -> f64 {
 pub fn auto_compact_dead_fraction_max_slots() -> u64 {
     AUTO_COMPACT_DEAD_FRACTION_MAX_SLOTS.load(AtomicOrdering::Relaxed)
 }
-/// The least time between two automatic compactions of one table or
-/// partition, in seconds. Default: 600.
+/// The time between two automatic compactions of one table or partition, in
+/// seconds; with [`auto_compact_time_share_pct`] on, the most it waits.
+/// Default: 600.
 #[inline]
 pub fn auto_compact_cooldown_secs() -> u64 {
     AUTO_COMPACT_COOLDOWN_SECS.load(AtomicOrdering::Relaxed)
+}
+/// The share of its time, in percent, a table may spend stopped by automatic
+/// compaction: after a run of `d`, the next waits `d * 100 / pct` (never
+/// more than [`auto_compact_cooldown_secs`]). A table updated all the time
+/// whose compaction takes 40 ms is compacted every pass, not every ten
+/// minutes, so its pointer file stops growing between runs. Default: 2. 0
+/// waits the cooldown after every run, as before 1.2.4.
+#[inline]
+pub fn auto_compact_time_share_pct() -> u64 {
+    AUTO_COMPACT_TIME_SHARE_PCT.load(AtomicOrdering::Relaxed)
+}
+/// At most 100.
+pub fn set_auto_compact_time_share_pct(pct: u64) {
+    AUTO_COMPACT_TIME_SHARE_PCT.store(pct.min(100), AtomicOrdering::Relaxed);
 }
 
 /// How long an automatic compaction keeps retrying the log checkpoint (with

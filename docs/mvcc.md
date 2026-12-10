@@ -307,7 +307,9 @@ sweep handed to another row. Snapshots taken while the setting was off carry
 no copy; until they end, the bound alone decides. The cost is the copy of each
 snapshot's running set while it lives, and a pass over the live snapshots for
 each version the bound would hold. `rdb_vacuum_precise_reclaimed_total` counts
-the versions it freed that the bound would not have.
+the versions it freed that the bound would not have, each once: a dead pointer
+stays until compaction and every sweep meets it, so a sweep skips the versions
+the previous complete sweep's snapshots had already freed.
 
 ## 7. Sessions
 

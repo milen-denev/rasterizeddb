@@ -363,6 +363,12 @@ struct Args {
     #[arg(long = "auto-compact-cooldown-secs", value_name = "SECS")]
     auto_compact_cooldown_secs: Option<u64>,
 
+    /// Percent of its time a table may spend stopped by automatic
+    /// compaction: a quick run is followed by a shorter wait than the
+    /// cooldown (default: 2; 0 always waits the cooldown)
+    #[arg(long = "auto-compact-time-share-pct", value_name = "PCT")]
+    auto_compact_time_share_pct: Option<u64>,
+
     /// How long an automatic compaction retries the log checkpoint, its table
     /// stopped, before keeping the file tails (default: 250; 0 never
     /// checkpoints)
@@ -1522,12 +1528,45 @@ fn apply_saved_settings(args: &mut Args) -> std::collections::BTreeMap<String, S
         }
     }
     one("partition.max_open", &mut args.partition_max_open, &stored, "4096");
+    // Hot keys a profile also sets: a value saved with `SET CONFIG` is the
+    // operator's, so it goes in before the profile fills what nothing gave
+    // (docs/profiles.md, "your settings win"). Applied after this, the
+    // profile's `on` won over a saved `off`. A flag still wins over both.
+    let mut before_profile = SAVED_BEFORE_PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, slot) in [
+        ("data_checksums.verify", &mut args.data_checksums_verify),
+        ("vacuum.precise_horizon", &mut args.vacuum_precise_horizon),
+        ("scrub.repair_from_peers", &mut args.repair_from_peers),
+    ] {
+        if let (None, Some(v)) = (slot.as_ref(), stored.get(key))
+            && rasterizeddb_core::core::introspect::parse_bool(v.trim().trim_matches('\'')).is_ok()
+        {
+            *slot = Some(v.trim().trim_matches('\'').to_string());
+            before_profile.push(key);
+        }
+    }
+    if let (None, Some(hours)) = (
+        args.scrub_interval_hours,
+        stored.get("scrub.interval_hours").and_then(|v| v.trim().trim_matches('\'').parse::<f64>().ok()),
+    ) && hours.is_finite()
+        && hours >= 0.0
+    {
+        args.scrub_interval_hours = Some(hours);
+        before_profile.push("scrub.interval_hours");
+    }
+    drop(before_profile);
     stored
 }
+
+/// The hot keys [`apply_saved_settings`] filled from the saved settings
+/// rather than a flag: [`apply_saved_hot_keys`] records them as saved.
+static SAVED_BEFORE_PROFILE: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
 /// Applies the hot keys a session's `SET CONFIG` saved, after the flags have
 /// seeded theirs: a key with a flag keeps the flag's value.
 fn apply_saved_hot_keys(args: &Args, stored: &std::collections::BTreeMap<String, String>) {
+    let saved_first =
+        |key: &str| SAVED_BEFORE_PROFILE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|k| *k == key);
     let given = |key: &str| -> bool {
         match key {
             "wal.synchronous_commit" => args.synchronous_commit.is_some(),
@@ -1555,8 +1594,15 @@ fn apply_saved_hot_keys(args: &Args, stored: &std::collections::BTreeMap<String,
             "auto_compact.dead_fraction" => args.auto_compact_dead_fraction.is_some(),
             "auto_compact.dead_fraction_max_slots" => args.auto_compact_dead_fraction_max_slots.is_some(),
             "auto_compact.cooldown_secs" => args.auto_compact_cooldown_secs.is_some(),
+            "auto_compact.time_share_pct" => args.auto_compact_time_share_pct.is_some(),
             "auto_compact.checkpoint_wait_ms" => args.auto_compact_checkpoint_wait_ms.is_some(),
             "index_snapshot.index_storage" => args.index_storage.is_some(),
+            // A flag or the profile gave it, not the saved settings.
+            "data_checksums.verify" => args.data_checksums_verify.is_some() && !saved_first(key),
+            "vacuum.precise_horizon" => args.vacuum_precise_horizon.is_some() && !saved_first(key),
+            "scrub.repair_from_peers" => args.repair_from_peers.is_some() && !saved_first(key),
+            "scrub.interval_hours" => args.scrub_interval_hours.is_some() && !saved_first(key),
+            "scrub.rate_mb" => args.scrub_rate_mb.is_some(),
             // No flag: partition.*, the other index_snapshot.* keys,
             // query_stats.recent.
             _ => false,
@@ -2332,6 +2378,9 @@ fn main() -> std::io::Result<()> {
     }
     if let Some(secs) = args.auto_compact_cooldown_secs {
         rasterizeddb_core::set_auto_compact_cooldown_secs(secs);
+    }
+    if let Some(pct) = args.auto_compact_time_share_pct {
+        rasterizeddb_core::set_auto_compact_time_share_pct(pct);
     }
     if let Some(ms) = args.auto_compact_checkpoint_wait_ms {
         rasterizeddb_core::set_auto_compact_checkpoint_wait_ms(ms);
@@ -3618,6 +3667,14 @@ fn main() -> std::io::Result<()> {
         // Every listener has drained and ended its sessions: the shutdown
         // clean point (docs/persistent-indexes.md §3).
         rasterizeddb_core::shutdown::seal_all(&sealing).await;
+
+        // The last commits to the bucket, waited for: the flush the signal
+        // started is a task the runtime's end would cancel. 30 s, inside
+        // a 60 s stop timeout (the cloud units') with the drain and the seal.
+        #[cfg(feature = "s3_backup")]
+        if let Some(service) = rasterizeddb_core::core::backup::service() {
+            service.finish_on_shutdown(std::time::Duration::from_secs(30)).await;
+        }
 
         // Both servers return once they have drained, so this is the last thing
         // the process does: flush what the WAL still holds so the next start-up

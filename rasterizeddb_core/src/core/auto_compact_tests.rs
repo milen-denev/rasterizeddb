@@ -240,7 +240,64 @@ fn small_policy() -> Policy {
     Policy {
         thresholds: Thresholds { min_slots: 1_000, ..DEFAULTS },
         cooldown: Duration::from_secs(600),
+        time_share_pct: 0,
     }
+}
+
+#[test]
+fn a_quick_compaction_waits_its_share_not_the_cooldown() {
+    let policy = |pct| Policy { thresholds: DEFAULTS, cooldown: Duration::from_secs(600), time_share_pct: pct };
+    // 40 ms at 2%: 2 s.
+    assert_eq!(policy(2).wait_after(Duration::from_millis(40)), Duration::from_secs(2));
+    // A long run waits the cooldown, never more.
+    assert_eq!(policy(2).wait_after(Duration::from_secs(30)), Duration::from_secs(600));
+    // 0 is the cooldown after every run.
+    assert_eq!(policy(0).wait_after(Duration::from_millis(40)), Duration::from_secs(600));
+}
+
+/// A table compacted quickly is compacted again the next pass it is due,
+/// under the time share; under a share of 0, not within the cooldown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quick_compaction_may_run_again_the_next_pass() {
+    let dir = tempfile::tempdir().expect("dir");
+    let database = rclite::Arc::new(Database::new(dir.path().to_str().expect("utf-8")).await);
+    run(&database, "CREATE TABLE hb2 (id INT PRIMARY KEY, n INT, s TEXT)").await;
+    run(&database, "INSERT INTO hb2 (id, n) VALUES (1, 0), (2, 0), (3, 0)").await;
+    let churn = |from: usize| {
+        let database = database.clone();
+        async move {
+            for i in from..from + 600 {
+                run(&database, &format!("UPDATE hb2 SET n = {i}, s = 'beat {i}'")).await;
+            }
+            let table = match database.relation("hb2").expect("hb2") {
+                crate::core::database::Relation::Plain(t) => t,
+                _ => panic!("plain"),
+            };
+            table.vacuum_now().await.expect("sweep");
+        }
+    };
+    let shared = Policy { time_share_pct: 100, ..small_policy() };
+    let mut last = HashMap::new();
+    churn(0).await;
+    assert_eq!(tick_with(&database, &mut last, shared).await, 1);
+    churn(1_000).await;
+    // At 100% a run of a few milliseconds waits as long: due again within
+    // moments. Polled, as a loaded machine may stretch the run or the wait
+    // for the table's lock; under the cooldown below it is 600 s.
+    let mut again = 0;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        again = tick_with(&database, &mut last, shared).await;
+        if again == 1 {
+            break;
+        }
+    }
+    assert_eq!(again, 1, "compacted again the next pass");
+    // At 0, a run is followed by the whole cooldown.
+    churn(2_000).await;
+    assert_eq!(tick_with(&database, &mut last, small_policy()).await, 1);
+    churn(3_000).await;
+    assert_eq!(tick_with(&database, &mut last, small_policy()).await, 0, "the fixed cooldown still holds at 0");
 }
 
 /// A table whose lock is held is skipped, not waited for.
@@ -487,4 +544,50 @@ async fn a_declining_checkpoint_does_not_hold_the_table() {
     assert_eq!(r.first(), Some(&2));
     let rows = crate::core::row::row::vec_into_rows(&r[1..]).expect("rows");
     assert_eq!(rows.len(), 2);
+}
+
+/// The 1.2.4 hardening keys are live, as SHOW CONFIG KEYS says: their
+/// sections were missing from the process-wide list, so `SET CONFIG
+/// data_checksums.verify`, `scrub.*` failed with "has no live setter", and
+/// `vacuum.precise_horizon` was applied but never saved. Set here to values
+/// that change nothing for tests running beside this one (verification and
+/// the scrub stay off). Mutation: dropping `data_checksums` and `scrub` from
+/// the list refuses the first four again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hardening_keys_are_live() {
+    let dir = tempfile::tempdir().expect("dir");
+    let database = rclite::Arc::new(Database::new(dir.path().to_str().expect("utf-8")).await);
+    let set = |sql: &'static str| {
+        let database = database.clone();
+        async move {
+            let statement = crate::core::introspect::parse(sql).expect("introspection").expect(sql);
+            let out = crate::core::introspect::execute(&statement, &database).await;
+            (out.first() != Some(&3), String::from_utf8_lossy(&out).into_owned())
+        }
+    };
+    let rate = crate::core::scrub::rate_mb();
+    for sql in [
+        "SET CONFIG data_checksums.verify = off",
+        "SET CONFIG scrub.interval_hours = 0",
+        "SET CONFIG scrub.repair_from_peers = off",
+        "SET CONFIG scrub.rate_mb = 48",
+        "SET CONFIG vacuum.precise_horizon = off",
+    ] {
+        let (ok, out) = set(sql).await;
+        assert!(ok, "{sql}: {out}");
+        assert!(!out.contains("not saved: it acts on this database"), "{sql} is process-wide: {out}");
+    }
+    assert_eq!(crate::core::scrub::rate_mb(), 48);
+    let (ok, out) = set("SET CONFIG scrub.rate_mb = 32").await;
+    assert!(ok, "{out}");
+    assert!(!crate::core::row_checksums::verify_on());
+    assert!(!crate::core::scrub::repair_from_peers());
+    assert_eq!(crate::core::scrub::interval_hours(), 0.0);
+    // Refused, and nothing changed.
+    for bad in ["SET CONFIG data_checksums.verify = maybe", "SET CONFIG scrub.interval_hours = -1"] {
+        let (ok, out) = set(bad).await;
+        assert!(!ok, "{bad} was accepted: {out}");
+    }
+    assert_eq!(crate::core::scrub::interval_hours(), 0.0);
+    crate::core::scrub::set_rate_mb(rate.max(32));
 }

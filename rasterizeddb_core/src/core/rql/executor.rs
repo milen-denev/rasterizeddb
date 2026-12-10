@@ -24704,8 +24704,8 @@ pub(crate) fn set_direct_fill(on: bool) {
 /// The target of [`fill_row_directly`]: `temp`, a statement's own relation
 /// (`cte::build_relation`), when nothing about its fill depends on the fill
 /// being statements. `None` sends the fill through `INSERT` text as before:
-/// when replication or a shard's capture is recording statements (a peer
-/// replays the fill), or when the relation has anything the statement path
+/// when a shard's capture is recording (it records the statements' rows),
+/// or when the relation has anything the statement path
 /// adds to a row (a JSON column's document table, generated values, keys,
 /// checks), which a materialised relation never has, so this is a guard.
 /// `RDB_TEMP_DIRECT_FILL=0` keeps every fill on the statement path.
@@ -24713,7 +24713,7 @@ pub(crate) async fn direct_fill_target(database: &Arc<Database>, temp: &str) -> 
     if !direct_fill_enabled() {
         return None;
     }
-    if !temp.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) || database.replication.is_active() {
+    if !temp.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) {
         return None;
     }
     #[cfg(feature = "sharding_raft")]
@@ -24745,24 +24745,28 @@ pub(crate) async fn direct_fill_target(database: &Arc<Database>, temp: &str) -> 
 /// relations as 4 MB statements (rendered, recognised, split back into rows)
 /// was a third of its time, and parsing each row's column list again most
 /// of what was left.
+///
+/// `parts` are the row's values as SQL literals, one per column (what the
+/// statement's tuple would have joined and the parser split again).
 pub(crate) async fn fill_row_directly(
     target: &crate::core::database::Relation,
     head: &str,
     columns: &[&str],
-    tuple: &str,
+    parts: &[String],
     database: &Arc<Database>,
     tx: TxId,
 ) -> Result<(), String> {
     let crate::core::database::Relation::Plain(table) = target else {
-        return run_statement(&format!("{head}({tuple})"), database, tx).await;
+        return run_statement(&format!("{head}({})", parts.join(", ")), database, tx).await;
     };
     let schema = &table.schema;
-    let values = crate::core::rql::lexer_ir::parse_csv_values(tuple);
+    let values: smallvec::SmallVec<[&str; 16]> = parts.iter().map(|p| p.trim()).collect();
     let row = (values.len() == columns.len())
         .then(|| {
             crate::core::rql::lexer_ir::insert_row_parts(
                 columns,
                 &values,
+                &[],
                 &schema.fields,
                 &schema.defaults,
                 &schema.type_modifiers,
@@ -24771,7 +24775,86 @@ pub(crate) async fn fill_row_directly(
         })
         .flatten();
     let Some(row) = row else {
-        return run_statement(&format!("{head}({tuple})"), database, tx).await;
+        return run_statement(&format!("{head}({})", parts.join(", ")), database, tx).await;
+    };
+    check_constraints_hold(&schema.name, schema, &row.columns_writing_data)?;
+    table.insert_row_in_txn(row, tx).await.map_err(|e| e.to_string())?;
+    DIRECT_FILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// Whether `cell` is stored exactly as `field` stores its value, so its
+/// bytes may be written as they are ([`fill_cells_directly`]): an integer
+/// of up to 64 bits or a double of the field's own type and width, or text
+/// (valid UTF-8) for a plain text field. Anything else (a NULL, a decimal and
+/// its scale, a timestamp and its zone, a key's bytes that are not text) is
+/// rendered and read back as the statement would.
+fn stored_as_is(cell: &crate::core::row::row::Column, field: &crate::core::row::schema::SchemaField) -> bool {
+    use crate::core::db_type::DbType;
+    if cell.column_type != field.db_type {
+        return false;
+    }
+    let bytes = cell.data.into_slice();
+    match field.db_type {
+        DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::F64 => bytes.len() == field.size as usize,
+        DbType::STRING => !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
+        _ => false,
+    }
+}
+
+/// [`fill_row_directly`] from a row's cells: each cell stored as the
+/// relation's field stores it ([`stored_as_is`]) is written as its bytes,
+/// the rest as the literal `literal` renders, which the row parser reads as
+/// before. Rendering an integer or a string to SQL and parsing it back was
+/// most of a fill's time (TPC-H Q21's keyed relations, 1.5 million rows).
+pub(crate) async fn fill_cells_directly(
+    target: &crate::core::database::Relation,
+    head: &str,
+    columns: &[&str],
+    cells: &[crate::core::row::row::Column],
+    literal: impl Fn(usize) -> Result<String, String>,
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Result<(), String> {
+    let all_parts = |literal: &dyn Fn(usize) -> Result<String, String>| -> Result<Vec<String>, String> {
+        (0..cells.len().min(columns.len())).map(literal).collect()
+    };
+    let crate::core::database::Relation::Plain(table) = target else {
+        let parts = all_parts(&literal)?;
+        return fill_row_directly(target, head, columns, &parts, database, tx).await;
+    };
+    let schema = &table.schema;
+    if cells.len() < columns.len() {
+        let parts = all_parts(&literal)?;
+        return fill_row_directly(target, head, columns, &parts, database, tx).await;
+    }
+    let mut raw: smallvec::SmallVec<[Option<&[u8]>; 16]> = smallvec::SmallVec::with_capacity(columns.len());
+    let mut rendered: smallvec::SmallVec<[String; 16]> = smallvec::SmallVec::with_capacity(columns.len());
+    for (index, name) in columns.iter().enumerate() {
+        let cell = &cells[index];
+        let field = schema.fields.iter().find(|f| f.name == *name && !f.is_deleted);
+        if field.is_some_and(|f| stored_as_is(cell, f)) {
+            raw.push(Some(cell.data.into_slice()));
+            // Read only for its NULL flag, which a value leaves clear.
+            rendered.push(String::from("0"));
+        } else {
+            raw.push(None);
+            rendered.push(literal(index)?);
+        }
+    }
+    let values: smallvec::SmallVec<[&str; 16]> = rendered.iter().map(|p| p.trim()).collect();
+    let row = crate::core::rql::lexer_ir::insert_row_parts(
+        columns,
+        &values,
+        &raw,
+        &schema.fields,
+        &schema.defaults,
+        &schema.type_modifiers,
+        database.id,
+    );
+    let Some(row) = row else {
+        let parts = all_parts(&literal)?;
+        return run_statement(&format!("{head}({})", parts.join(", ")), database, tx).await;
     };
     check_constraints_hold(&schema.name, schema, &row.columns_writing_data)?;
     table.insert_row_in_txn(row, tx).await.map_err(|e| e.to_string())?;
@@ -24788,6 +24871,15 @@ pub(crate) fn fill_columns<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<
         .filter(|s| !s.is_empty())
         .map(|s| s.trim_matches('"').trim_matches('\''))
         .collect()
+}
+
+/// Records `sql`, an `INSERT` of rows a fill wrote directly into its
+/// statement's relation `temp`, as replication would have captured it had it
+/// run: a peer replays the relation's `CREATE`, these and the statement that
+/// reads it. The rows are written here without the statement; only its text
+/// is kept for the peers (`cte::FillRecord`).
+pub(crate) fn note_fill(database: &Arc<Database>, tx: TxId, sql: &str, temp: &str) {
+    note_write(database, tx, 0, sql, Some(temp));
 }
 
 /// Rows [`fill_row_directly`] wrote, over the process.

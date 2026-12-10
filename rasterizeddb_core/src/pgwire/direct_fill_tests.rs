@@ -63,7 +63,7 @@ const COLUMNS: &[(&str, &str, &[&str])] = &[
     ("f", "DOUBLE PRECISION", &["0.1", "-0", "'-Infinity'", "1e-300", "NULL", "2.5"]),
     ("n", "NUMERIC(10,2)", &["1.5", "-99999999.99", "0", "NULL", "12.345"]),
     ("nu", "NUMERIC", &["1.50", "0.000001", "-123456789012345.678", "NULL", "10"]),
-    ("s", "TEXT", &["'plain'", "''", "'it''s'", "'a,b (c)'", "'-- not a comment'", "'back\\slash'", "'ünïcødé ✓'", "NULL", "'NULL'"]),
+    ("s", "TEXT", &["'plain'", "''", "'it''s'", "'a,b (c)'", "'-- not a comment'", "'back\\slash'", "'ünïcødé ✓'", "E'line\\nnext\\ttab'", "NULL", "'NULL'"]),
     ("v", "VARCHAR(5)", &["'abc'", "''", "NULL", "'xy'"]),
     ("ch", "CHAR(3)", &["'ab'", "'xyz'", "NULL"]),
     ("fl", "BOOLEAN", &["true", "false", "NULL"]),
@@ -153,4 +153,79 @@ async fn a_relation_filled_directly_answers_as_its_statements_did_in_memory() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_relation_filled_directly_answers_as_its_statements_did_on_disk() {
     differential(false).await;
+}
+
+/// A write fed by a `WITH` on a replicating node: its relation is filled a
+/// row at a time (`executor::fill_cells_directly`), and the transaction it
+/// ships still fills it (`executor::note_fill`), so a peer replaying the
+/// record ends with the same rows. Before, the fill ran as `INSERT` text
+/// whenever replication was on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_fill_still_ships_its_rows() {
+    use crate::replication::config::{PeerConfig, ReplicationConfig, SyncMode};
+    let _g = SWITCH.lock().await;
+    executor::set_direct_fill(true);
+    let (socket, port) = crate::replication::test_support::listener();
+    let one = crate::replication::test_support::in_memory_database().await;
+    let config = ReplicationConfig {
+        node_id: 1,
+        listen_port: port,
+        listen_addr: "127.0.0.1".to_string(),
+        sync_mode: SyncMode::Async,
+        ack_timeout: std::time::Duration::from_millis(200),
+        connect_timeout: std::time::Duration::from_millis(200),
+        reconnect_base: std::time::Duration::from_millis(25),
+        reconnect_max: std::time::Duration::from_millis(100),
+        peers: vec![PeerConfig::new("ghost", "127.0.0.1:1".to_string())],
+        ..Default::default()
+    };
+    one.replication.set_config(config).unwrap();
+    one.replication.serve_on(socket);
+    Database::start_replication(one.clone()).unwrap();
+    assert!(one.replication.is_active());
+
+    let mut s = session(&one);
+    for sql in [
+        "CREATE TABLE fill_src (id INT PRIMARY KEY, n BIGINT, s TEXT)",
+        "CREATE TABLE fill_dst (id INT PRIMARY KEY, n BIGINT, s TEXT)",
+        "INSERT INTO fill_src (id, n, s) VALUES (1, 10, 'a'), (2, -7, 'it''s'), (3, NULL, NULL), (4, 9000000000, 'ünï ✓')",
+        "BEGIN",
+        "WITH w AS MATERIALIZED (SELECT id, n * 2 AS n2, s || '!' AS s2 FROM fill_src) \
+         INSERT INTO fill_dst (id, n, s) SELECT id, n2, s2 FROM w",
+    ] {
+        pg(&one, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let tx = s.state.transaction.as_ref().expect("the block is open").id;
+    let record = one.replication.commit_record(tx).expect("the write is captured");
+    pg(&one, &mut s, "COMMIT").await.unwrap();
+    let prefix = format!("INSERT INTO {}", crate::core::rql::cte::TEMP_TABLE_PREFIX);
+    assert!(
+        record.statements.iter().any(|st| st.starts_with(&prefix)),
+        "the relation's fill is in the record: {:?}",
+        record.statements
+    );
+
+    // A peer: the destination table, then the record replayed.
+    let two = crate::replication::test_support::in_memory_database().await;
+    let run = |db: &Arc<Database>, sql: String| {
+        let db = db.clone();
+        async move {
+            let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(&sql).unwrap_or_else(|| panic!("{sql}"));
+            executor::execute(purpose, db).await
+        }
+    };
+    let r = run(&two, "CREATE TABLE fill_dst (id INT PRIMARY KEY, n BIGINT, s TEXT)".to_string()).await;
+    assert_ne!(r.first(), Some(&3));
+    let tx = two.transactions.begin();
+    for statement in &record.statements {
+        let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(statement).unwrap_or_else(|| panic!("{statement}"));
+        let r = crate::core::rql::cte::allowing_temporaries(executor::execute_in_txn(purpose, two.clone(), tx)).await;
+        assert_ne!(r.first(), Some(&3), "{statement}: {}", String::from_utf8_lossy(&r[1..]));
+    }
+    let _ = two.commit_transaction(tx);
+    let read = "SELECT id, n, s FROM fill_dst ORDER BY id".to_string();
+    let (here, there) = (run(&one, read.clone()).await, run(&two, read).await);
+    assert_eq!(here.first(), Some(&2), "{}", String::from_utf8_lossy(&here[1..]));
+    assert_eq!(here, there, "the peer holds what this node does");
+    assert_eq!(crate::core::row::row::vec_into_rows(&here[1..]).unwrap().len(), 4);
 }

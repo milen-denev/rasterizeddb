@@ -5131,6 +5131,7 @@ dependencies = [
  "crc",
  "crc32fast",
  "criterion",
+ "crossbeam-utils",
  "dashmap",
  "encoding_rs",
  "env_logger",

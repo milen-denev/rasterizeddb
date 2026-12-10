@@ -4,17 +4,20 @@
 //! `core::scrub`) is asked of each peer by what its bytes should be: its
 //! length and the CRC its checksum entry holds. A peer answers with every row
 //! of its own copy of the table with that length and CRC; replication applies
-//! the same statements on every node, so the same row has the same bytes
-//! there unless something in it was computed per node (`random()`, a clock
-//! default), in which case no copy matches and the row stays reported. The
-//! local side checks each copy against the checksum entry again, picks the
-//! one that is the row (`Table::repair_row`), and writes it back through the
-//! table's log.
+//! the same statements on every node, with `random()`, the clock functions and
+//! defaults written in as their values (`rql::replicated_values`), so the same
+//! row has the same bytes there. One a peer computed again (a volatile
+//! function of the user's own) has no matching copy and stays reported. A
+//! copy that is some other row sharing the CRC is also intact on this node,
+//! so a copy counts only where the peer holds more of those bytes than this
+//! node does (`unaccounted`). The local side checks each copy against the
+//! checksum entry again, picks the one that is the row (`Table::repair_row`),
+//! and writes it back through the table's log.
 
 use rclite::Arc;
 
 use crate::core::database::Database;
-use crate::core::row::table::table_checksums::{DamagedRow, RepairOutcome};
+use crate::core::row::table::table_checksums::{DamagedRow, RepairOutcome, unaccounted};
 
 use super::protocol::{self, FrameKind, Reader};
 
@@ -62,6 +65,23 @@ pub async fn repair(database: &Database, name: &str, label: &str, damaged: &[Dam
         return done;
     };
     let replication = database.replication.clone();
+    // This node's own intact rows with each damaged row's length and CRC,
+    // counted against the peer's (`unaccounted`): one more than the peer's
+    // cap tells a capped count from an exact one.
+    let wanted_all: Vec<(u32, u32)> = damaged.iter().map(|r| (r.length, r.crc)).collect();
+    let here = match database.rows_with_checksums(name, &wanted_all, COPIES_PER_ROW + 1).await {
+        Ok(here) => here,
+        Err(e) => {
+            log::warn!("repair: reading {label}'s own rows failed: {e}");
+            done.left = damaged.len() as u64;
+            return done;
+        }
+    };
+    let here: std::collections::HashMap<(u64, u64), Vec<Vec<u8>>> = damaged
+        .iter()
+        .zip(here)
+        .map(|(r, copies)| ((r.slot, r.position), copies))
+        .collect();
     let mut pending: Vec<DamagedRow> = damaged.to_vec();
     for peer in replication.peers() {
         if pending.is_empty() {
@@ -93,6 +113,8 @@ pub async fn repair(database: &Database, name: &str, label: &str, damaged: &[Dam
                 }
             };
             for (row, copies) in batch.iter().zip(copies) {
+                let local = here.get(&(row.slot, row.position)).map(Vec::as_slice).unwrap_or(&[]);
+                let copies = unaccounted(&copies, local, local.len() > COPIES_PER_ROW);
                 match table.repair_row(*row, &copies).await {
                     Ok(RepairOutcome::Repaired) => done.repaired += 1,
                     Ok(RepairOutcome::NothingToDo) => {}

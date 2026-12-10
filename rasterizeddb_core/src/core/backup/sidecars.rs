@@ -18,11 +18,13 @@
 //!
 //! A shipment is captured after the bundles it follows are cut, and every
 //! sidecar change a commit depends on is synced before that commit, so it
-//! covers every commit in those bundles. It may also hold a little more: a
-//! chain entry or a key for a transaction that committed after the cut, or
-//! never did. A restored database never committed those transactions, so
-//! VERIFY passes over their chain entries (it skips aborted ones, and an id
-//! past the restored state reads as aborted), and a key with no row is
+//! covers every commit in those bundles. A restore applies every shipment of
+//! the database's generation, not only those up to its target
+//! ([`shipments_for`]): these files never go back, so the newest copy holds
+//! every key the restored rows need and none a purge destroyed. Its chain
+//! entries past the target are of transactions the restored database never
+//! committed; VERIFY passes over them, and the database starts its ids
+//! above them (`ledger_hooks::highest_chained_tx`). A key with no row is
 //! never asked for.
 
 use std::collections::{BTreeMap, HashMap};
@@ -74,7 +76,15 @@ struct Mark {
 /// needs nothing on disk to be right.
 #[derive(Default)]
 pub(super) struct Tracker {
-    marks: parking_lot::Mutex<HashMap<String, BTreeMap<String, Mark>>>,
+    marks: parking_lot::Mutex<HashMap<String, Shipped>>,
+}
+
+/// What the last committed shipment of a database covered, and of which of
+/// its generations (`crate::core::database::generation`).
+#[derive(Clone, Default)]
+struct Shipped {
+    generation: Option<String>,
+    files: BTreeMap<String, Mark>,
 }
 
 /// A capture not yet in the catalogue: its marks are taken by
@@ -84,7 +94,10 @@ pub(super) struct Capture {
     pub database: String,
     pub files: Vec<SidecarFile>,
     pub body: Vec<u8>,
+    /// A whole copy of the directory: after a snapshot, or the first of a
+    /// generation. Applying one removes the files it does not list.
     pub full: bool,
+    pub generation: Option<String>,
     marks: BTreeMap<String, Mark>,
 }
 
@@ -131,14 +144,27 @@ impl Tracker {
 
     /// What changed under `dir`, the sidecar directory of `database`, since
     /// its last committed shipment, or `None` when nothing did. With `full`,
-    /// every file whole.
+    /// every file whole. `generation` is the database's: a capture of
+    /// another generation than the last shipment's is whole too, since its
+    /// files are not the ones the marks describe (a file of the new database
+    /// can even take a removed one's inode, and read as appended to).
     ///
     /// Each file is read through one handle, its length taken from that
     /// handle: a keyring renamed over during the read is read as the file
     /// that was opened, and the next capture sees the new one.
-    pub(super) fn capture(&self, database: &str, dir: &Path, full: bool) -> io::Result<Option<Capture>> {
-        let before: BTreeMap<String, Mark> =
-            if full { BTreeMap::new() } else { self.marks.lock().get(database).cloned().unwrap_or_default() };
+    pub(super) fn capture(
+        &self,
+        database: &str,
+        dir: &Path,
+        full: bool,
+        generation: Option<&str>,
+    ) -> io::Result<Option<Capture>> {
+        let last = self.marks.lock().get(database).cloned();
+        let full = full || last.as_ref().is_some_and(|l| l.generation.as_deref() != generation);
+        let before: BTreeMap<String, Mark> = match last {
+            Some(last) if !full => last.files,
+            _ => BTreeMap::new(),
+        };
         let mut files = Vec::new();
         let mut body = Vec::new();
         let mut marks = BTreeMap::new();
@@ -191,7 +217,9 @@ impl Tracker {
                 });
             }
         }
-        if files.is_empty() {
+        // A whole copy is shipped even when empty: applied, it clears the
+        // files of the generation before.
+        if files.is_empty() && !(full && last_generation_differs(&self.marks, database, generation)) {
             return Ok(None);
         }
         Ok(Some(Capture {
@@ -199,6 +227,7 @@ impl Tracker {
             files,
             body,
             full,
+            generation: generation.map(str::to_string),
             marks,
         }))
     }
@@ -206,8 +235,14 @@ impl Tracker {
     /// The capture is in the catalogue: what it shipped is the base of the
     /// next one.
     pub(super) fn commit(&self, capture: Capture) {
-        self.marks.lock().insert(capture.database, capture.marks);
+        self.marks.lock().insert(capture.database, Shipped { generation: capture.generation, files: capture.marks });
     }
+}
+
+/// Whether `database` was last shipped under another generation than
+/// `generation` (never shipped counts as not).
+fn last_generation_differs(marks: &parking_lot::Mutex<HashMap<String, Shipped>>, database: &str, generation: Option<&str>) -> bool {
+    marks.lock().get(database).is_some_and(|l| l.generation.as_deref() != generation)
 }
 
 /// The object key of a shipment.
@@ -236,18 +271,43 @@ fn safe_name(name: &str) -> bool {
 }
 
 /// The shipments of `database` a copy taken at `floor` (a snapshot's
-/// [`super::manifest::SnapshotEntry::first_segment_sequence`]) needs to
-/// reach the bundles in `segments` (in sequence order), stopping at the
-/// first bundle that reaches `ceiling` (the restore's commit sequence; all
-/// of them for none): its shipments are taken and none after the next
-/// bundle of the database.
+/// [`super::manifest::SnapshotEntry::first_segment_sequence`]) is rebuilt
+/// from, in sequence order, for a restore whose copy ends as `generation`.
+///
+/// Every shipment of that generation from the floor on, not only those up
+/// to the target: these files never go back. A keyring only gains keys,
+/// except by a purge, which destroys them for good, and by a rotation,
+/// whose new wrapping is the one the provider still opens; the chain and
+/// the audit log are only appended to. So the newest copy holds every key
+/// the restored rows need, lacks the purged ones (a restore to before a
+/// purge does not bring a destroyed key back), and keeps the audit trail
+/// of what happened after the target. Its chain entries past the target are
+/// of transactions the restored database never committed: VERIFY passes
+/// over them, and the database's ids start above them at its open, so none
+/// is reused (`ledger_hooks::highest_chained_tx`). Stopping at the target,
+/// as this did, also lost a key whose shipment failed and went out with a
+/// later one, or was captured just after its bundle.
+///
+/// A shipment from a build before generations has none to match: with any
+/// of those, the shipments stop at the first bundle that reaches `ceiling`
+/// (the restore's commit sequence; all of them for none), as they did.
 pub(super) fn shipments_for<'a>(
     shipments: &'a [SidecarShipment],
     database: &str,
     floor: u64,
+    generation: Option<&str>,
     segments: &[&super::manifest::SegmentEntry],
     ceiling: Option<u64>,
 ) -> Vec<&'a SidecarShipment> {
+    let mut mine: Vec<&SidecarShipment> =
+        shipments.iter().filter(|s| s.database == database && s.sequence >= floor).collect();
+    mine.sort_by_key(|s| s.sequence);
+    if let Some(generation) = generation {
+        if mine.iter().all(|s| s.generation.is_some()) {
+            mine.retain(|s| s.generation.as_deref() == Some(generation));
+            return mine;
+        }
+    }
     // The first bundle past the target: shipments from it on describe
     // commits the restore does not reach.
     let mut stop: Option<u64> = None;
@@ -267,12 +327,8 @@ pub(super) fn shipments_for<'a>(
             }
         }
     }
-    let mut out: Vec<&SidecarShipment> = shipments
-        .iter()
-        .filter(|s| s.database == database && s.sequence >= floor && stop.is_none_or(|stop| s.sequence < stop))
-        .collect();
-    out.sort_by_key(|s| s.sequence);
-    out
+    mine.retain(|s| stop.is_none_or(|stop| s.sequence < stop));
+    mine
 }
 
 /// Writes one shipment's files under `dir`. Returns what could not be
@@ -283,6 +339,20 @@ pub(super) fn apply(dir: &Path, shipment: &SidecarShipment, body: &[u8]) -> io::
     let mut problems = Vec::new();
     let mut at = 0usize;
     std::fs::create_dir_all(dir)?;
+    if shipment.full {
+        // The whole directory as it was: what it does not list was not
+        // there (a dropped database's keyrings, under a new one's name).
+        let listed: std::collections::HashSet<&str> = shipment.files.iter().map(|f| f.name.as_str()).collect();
+        for (name, path) in files_under(dir)? {
+            if !listed.contains(name.as_str()) {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
     for f in &shipment.files {
         let end = at
             .checked_add(f.len as usize)
@@ -366,6 +436,7 @@ mod tests {
             files: capture.files.clone(),
             compressed_bytes: 0,
             full: capture.full,
+            generation: capture.generation.clone(),
         }
     }
 
@@ -387,19 +458,19 @@ mod tests {
         std::fs::write(s.join("gone.keys"), b"x").unwrap();
         std::fs::write(s.join("vault-1.keys.tmp"), b"half").unwrap();
 
-        let full = tracker.capture("", s, true).unwrap().unwrap();
+        let full = tracker.capture("", s, true, None).unwrap().unwrap();
         assert!(full.files.iter().all(|f| f.whole), "{:?}", full.files);
         assert!(!full.files.iter().any(|f| f.name.ends_with(".tmp")));
         let first = (ship(&full, 10), full.body.clone());
         tracker.commit(full);
-        assert!(tracker.capture("", s, false).unwrap().is_none(), "nothing changed");
+        assert!(tracker.capture("", s, false, None).unwrap().is_none(), "nothing changed");
 
         // Appended; rewritten by rename (a purge); removed (a vault dropped).
         std::fs::OpenOptions::new().append(true).open(s.join("chain.log")).unwrap().write_all(b"bb").unwrap();
         std::fs::write(s.join("vault-1.keys.new"), b"k2\n").unwrap();
         std::fs::rename(s.join("vault-1.keys.new"), s.join("vault-1.keys")).unwrap();
         std::fs::remove_file(s.join("gone.keys")).unwrap();
-        let delta = tracker.capture("", s, false).unwrap().unwrap();
+        let delta = tracker.capture("", s, false, None).unwrap().unwrap();
         let chain = delta.files.iter().find(|f| f.name == "chain.log").unwrap();
         assert_eq!((chain.offset, chain.len, chain.whole), (4, 2, false));
         let keys = delta.files.iter().find(|f| f.name == "vault-1.keys").unwrap();
@@ -409,7 +480,7 @@ mod tests {
         tracker.commit(delta);
 
         std::fs::OpenOptions::new().append(true).open(s.join("chain.log")).unwrap().write_all(b"c").unwrap();
-        let third_capture = tracker.capture("", s, false).unwrap().unwrap();
+        let third_capture = tracker.capture("", s, false, None).unwrap().unwrap();
         let third = (ship(&third_capture, 14), third_capture.body.clone());
 
         let d = dst.path();
@@ -433,7 +504,7 @@ mod tests {
         assert_eq!(read(lone.path(), "chain.log"), b"aa");
     }
 
-    /// The shipments a restore takes stop at the first bundle past its
+    /// Shipments from before generations stop at the first bundle past the
     /// target, and start at the snapshot's floor.
     #[test]
     fn sidecar_shipments_stop_at_the_bundle_past_the_target() {
@@ -458,17 +529,102 @@ mod tests {
             files: Vec::new(),
             compressed_bytes: 0,
             full: false,
+            generation: None,
         };
         let segments = [seg(10, 1, 5), seg(12, 6, 9), seg(14, 10, 12)];
         let refs: Vec<_> = segments.iter().collect();
         let all = [shipment(9), shipment(11), shipment(13), shipment(15)];
         let seqs = |c: Option<u64>, floor| -> Vec<u64> {
-            shipments_for(&all, "", floor, &refs, c).iter().map(|s| s.sequence).collect()
+            shipments_for(&all, "", floor, None, &refs, c).iter().map(|s| s.sequence).collect()
         };
         assert_eq!(seqs(None, 10), vec![11, 13, 15]);
         assert_eq!(seqs(Some(7), 10), vec![11, 13], "the bundle reaching LSN 7 is 12; its shipment is 13");
         assert_eq!(seqs(Some(5), 10), vec![11]);
         assert_eq!(seqs(Some(5), 0), vec![9, 11]);
+        // A copy with a generation, over shipments without: as before.
+        assert_eq!(
+            shipments_for(&all, "", 10, Some("g1"), &refs, Some(5)).iter().map(|s| s.sequence).collect::<Vec<_>>(),
+            vec![11]
+        );
+    }
+
+    /// Shipments of the restored copy's generation are taken from the floor
+    /// to the newest, whatever the target: the newest keyring holds every
+    /// key the restored rows need and none a purge destroyed. Another
+    /// generation's (the database dropped and created again) are not.
+    /// Mutation: stopping at the target again takes [11] for Some(5).
+    #[test]
+    fn sidecar_shipments_of_one_generation_run_to_the_newest() {
+        let segments = [super::super::manifest::SegmentEntry {
+            sequence: 10,
+            database: String::new(),
+            key: String::new(),
+            archived_at: 0,
+            first_lsn: 1,
+            last_lsn: 5,
+            compressed_bytes: 0,
+            uncompressed_bytes: 0,
+            segment_count: 1,
+            files: Vec::new(),
+            last_commit_micros: None,
+        }];
+        let refs: Vec<_> = segments.iter().collect();
+        let shipment = |sequence, generation: &str| SidecarShipment {
+            database: String::new(),
+            sequence,
+            key: String::new(),
+            archived_at: 0,
+            files: Vec::new(),
+            compressed_bytes: 0,
+            full: false,
+            generation: Some(generation.to_string()),
+        };
+        let all = [shipment(9, "a"), shipment(11, "a"), shipment(13, "a"), shipment(15, "b"), shipment(17, "b")];
+        let seqs = |g: &str, c: Option<u64>| -> Vec<u64> {
+            shipments_for(&all, "", 10, Some(g), &refs, c).iter().map(|s| s.sequence).collect()
+        };
+        assert_eq!(seqs("a", Some(5)), vec![11, 13]);
+        assert_eq!(seqs("a", None), vec![11, 13]);
+        assert_eq!(seqs("b", Some(5)), vec![15, 17]);
+    }
+
+    /// A capture under another generation than the last shipment's is whole,
+    /// even for a file at the same inode and longer (a new database's file
+    /// can take a removed one's inode); applied, it removes the files the
+    /// old generation left. Mutation: ignoring the generation ships the
+    /// chain as an append, and the old keyring stays.
+    #[test]
+    fn a_new_generation_ships_and_applies_whole() {
+        let base = tempfile::tempdir().unwrap();
+        let s = &base.path().join("src");
+        std::fs::create_dir_all(s).unwrap();
+        std::fs::write(s.join("chain.log"), b"old;").unwrap();
+        std::fs::write(s.join("vault-1.keys"), b"old key").unwrap();
+        let tracker = Tracker::default();
+        let first = tracker.capture("", s, true, Some("a")).unwrap().unwrap();
+        let d = &base.path().join("dst");
+        apply(d, &ship(&first, 1), &first.body).unwrap();
+        tracker.commit(first);
+        // Same files, appended to, but now of generation b.
+        std::fs::remove_file(s.join("vault-1.keys")).unwrap();
+        {
+            use std::io::Write;
+            std::fs::OpenOptions::new().append(true).open(s.join("chain.log")).unwrap().write_all(b"new;").unwrap();
+        }
+        let next = tracker.capture("", s, false, Some("b")).unwrap().unwrap();
+        assert!(next.full, "a new generation's first capture is whole");
+        assert!(next.files.iter().all(|f| f.whole && !f.removed), "{:?}", next.files);
+        apply(d, &ship(&next, 2), &next.body).unwrap();
+        tracker.commit(next);
+        assert_eq!(read(d, "chain.log"), b"old;new;");
+        assert!(!d.join("vault-1.keys").exists(), "the old generation's keyring stayed");
+        // Then the same generation again: an append.
+        {
+            use std::io::Write;
+            std::fs::OpenOptions::new().append(true).open(s.join("chain.log")).unwrap().write_all(b"more;").unwrap();
+        }
+        let tail = tracker.capture("", s, false, Some("b")).unwrap().unwrap();
+        assert!(!tail.full && !tail.files[0].whole, "{:?}", tail.files);
     }
 
     #[test]
