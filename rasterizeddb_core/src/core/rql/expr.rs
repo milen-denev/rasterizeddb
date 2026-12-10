@@ -6595,7 +6595,7 @@ pub(crate) const PAST_38_DIGITS: &str = "the value of a NUMERIC expression needs
 /// Whether `expr` is integer-typed, as [`static_type`] would say, in one walk:
 /// [`pg_numeric`] asks it of every arithmetic node on every row, and
 /// `static_type` re-derives each operand's type several times over.
-fn integer_typed(expr: &Expr) -> bool {
+pub(crate) fn integer_typed(expr: &Expr) -> bool {
     let integer = |t: &DbType| {
         matches!(
             t,
@@ -8489,18 +8489,24 @@ pub(crate) fn as_i64(value: &Value) -> Option<i64> {
     let Value::Data { bytes, db_type } = value else {
         return None;
     };
+    as_i64_bytes(db_type, bytes)
+}
+
+/// [`as_i64`] of a value's type and bytes.
+#[inline]
+pub(crate) fn as_i64_bytes(db_type: &DbType, bytes: &[u8]) -> Option<i64> {
     Some(match db_type {
-        DbType::I8 => i8::from_le_bytes(bytes.as_slice().try_into().ok()?) as i64,
-        DbType::I16 => i16::from_le_bytes(bytes.as_slice().try_into().ok()?) as i64,
-        DbType::I32 => i32::from_le_bytes(bytes.as_slice().try_into().ok()?) as i64,
-        DbType::I64 => i64::from_le_bytes(bytes.as_slice().try_into().ok()?),
-        DbType::U8 => u8::from_le_bytes(bytes.as_slice().try_into().ok()?) as i64,
-        DbType::U16 => u16::from_le_bytes(bytes.as_slice().try_into().ok()?) as i64,
-        DbType::U32 => u32::from_le_bytes(bytes.as_slice().try_into().ok()?) as i64,
-        DbType::U64 => u64::from_le_bytes(bytes.as_slice().try_into().ok()?) as i64,
+        DbType::I8 => i8::from_le_bytes(bytes.try_into().ok()?) as i64,
+        DbType::I16 => i16::from_le_bytes(bytes.try_into().ok()?) as i64,
+        DbType::I32 => i32::from_le_bytes(bytes.try_into().ok()?) as i64,
+        DbType::I64 => i64::from_le_bytes(bytes.try_into().ok()?),
+        DbType::U8 => u8::from_le_bytes(bytes.try_into().ok()?) as i64,
+        DbType::U16 => u16::from_le_bytes(bytes.try_into().ok()?) as i64,
+        DbType::U32 => u32::from_le_bytes(bytes.try_into().ok()?) as i64,
+        DbType::U64 => u64::from_le_bytes(bytes.try_into().ok()?) as i64,
         // Microseconds since the epoch, which is what makes timestamp and
         // interval arithmetic the same arithmetic.
-        DbType::DATETIME => i64::from_le_bytes(bytes.as_slice().try_into().ok()?),
+        DbType::DATETIME => i64::from_le_bytes(bytes.try_into().ok()?),
         _ => return None,
     })
 }

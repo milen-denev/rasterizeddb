@@ -1266,6 +1266,209 @@ fn arithmetic_fault(error: &str) -> bool {
     e.contains("out of range") || e.contains("division by zero") || e.contains("overflow")
 }
 
+/// The fewest rows an `IN (SELECT …)` gives before [`semi_join_probe`] is
+/// tried: below it the list is cheap as it is.
+const SEMI_JOIN_AT: usize = 20_000;
+
+static SEMI_JOIN_PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SEMI_JOIN_ROWS_CUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many `IN (SELECT …)` lists [`semi_join_probe`] cut, and how many
+/// rows it took out of them.
+pub fn semi_join_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (SEMI_JOIN_PROBES.load(Relaxed), SEMI_JOIN_ROWS_CUT.load(Relaxed))
+}
+
+/// An integer cell as the eight bytes every integer type widens to; `None`
+/// for a NULL or any other type.
+fn integer_key(column: &crate::core::row::row::Column) -> Option<u64> {
+    use crate::core::db_type::DbType;
+    let b = column.data.into_slice();
+    Some(match (&column.column_type, b.len()) {
+        (DbType::I8, 1) => b[0] as i8 as i64,
+        (DbType::U8, 1) => b[0] as i64,
+        (DbType::I16, 2) => i16::from_le_bytes(b.try_into().ok()?) as i64,
+        (DbType::U16, 2) => u16::from_le_bytes(b.try_into().ok()?) as i64,
+        (DbType::I32, 4) => i32::from_le_bytes(b.try_into().ok()?) as i64,
+        (DbType::U32, 4) => u32::from_le_bytes(b.try_into().ok()?) as i64,
+        (DbType::I64, 8) => i64::from_le_bytes(b.try_into().ok()?),
+        _ => return None,
+    } as u64)
+}
+
+/// The rest of a `WHERE` once the term at `term` (byte range in `filter`)
+/// is taken out of it, when that term is one of the conjuncts the whole
+/// filter is the `AND` of: no `OR` outside parentheses, the term outside
+/// them, and `AND` (or nothing) on each side of it. `None` otherwise, and
+/// when nothing is left.
+pub(crate) fn rest_of_conjunction(filter: &str, term: std::ops::Range<usize>) -> Option<String> {
+    let bytes = filter.as_bytes();
+    let word = |at: usize, w: &[u8]| {
+        bytes.len() >= at + w.len()
+            && bytes[at..at + w.len()].eq_ignore_ascii_case(w)
+            && (at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_'))
+            && bytes.get(at + w.len()).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+    };
+    let (mut depth, mut quote, mut i) = (0i32, 0u8, 0usize);
+    while i < bytes.len() {
+        if i == term.start {
+            if depth != 0 || quote != 0 {
+                return None;
+            }
+            i = term.end;
+            continue;
+        }
+        let c = bytes[i];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else {
+            match c {
+                b'\'' | b'"' => quote = c,
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b'o' | b'O' if depth == 0 && word(i, b"OR") => return None,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if depth != 0 || quote != 0 {
+        return None;
+    }
+    let before = filter[..term.start].trim();
+    let after = filter[term.end..].trim();
+    let before = match before.len().checked_sub(3) {
+        _ if before.is_empty() => "",
+        Some(n) if word(filter[..term.start].trim_end().len() - 3, b"AND") => before[..n].trim_end(),
+        _ => return None,
+    };
+    let after = match after {
+        "" => "",
+        a if a.len() >= 3 && a[..3].eq_ignore_ascii_case("AND") && a[3..].starts_with(|c: char| c.is_whitespace() || c == '(') => {
+            a[3..].trim_start()
+        }
+        _ => return None,
+    };
+    match (before.is_empty(), after.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(before.to_string()),
+        (true, false) => Some(after.to_string()),
+        (false, false) => Some(format!("{before} AND {after}")),
+    }
+}
+
+/// `rows`, the answer of `found`'s inner query, without the rows no outer
+/// row can match: a hash semi-join's probe, the outer side's keys in a
+/// `rasterizeddb_asm::table::KeyTable`.
+///
+/// The list an `IN (SELECT …)` becomes is written into the statement and
+/// read back a value at a time. TPC-H Q4's `EXISTS` listed 1.4 million
+/// order keys to test 57 000 orders against, most of the query. Here the
+/// operand's values are read first, from the statement's own `FROM` under
+/// the rest of its `WHERE`, and a row of the list is kept only when its
+/// key is one of them. Every outer row the `IN` is asked about holds one of
+/// those values (the `IN` is one conjunct of the filter, the others only
+/// take rows away), so `IN` and `NOT IN` answer for it as they did. A NULL
+/// in the list is kept: it is what makes `NOT IN` unknown.
+///
+/// `Err(rows)`, the rows as they came, for a shape this does not read: an
+/// operand that is not a bare column, an `IN` that is not a conjunct of a
+/// `SELECT`'s `WHERE`, another subquery beside it, keys that are not
+/// integers, or outer keys that do not cut the list.
+async fn semi_join_probe(
+    current: &str,
+    found: &crate::core::rql::subquery::InSubquery,
+    rows: Vec<crate::core::row::row::Row>,
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Result<Vec<crate::core::row::row::Row>, Vec<crate::core::row::row::Row>> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::join::find_keyword;
+    // One integer column, or a NULL.
+    if rows.iter().any(|r| r.columns.len() != 1 || (r.columns[0].column_type != DbType::NULL && integer_key(&r.columns[0]).is_none())) {
+        return Err(rows);
+    }
+    let keys_sql = (|| {
+        // `operand [NOT] IN (`.
+        let term_end = found.end;
+        let head = current[..found.negated_start.unwrap_or(found.start)].trim_end();
+        let head = match found.negated_start {
+            Some(_) => head,
+            None => {
+                let n = head.len().checked_sub(2).filter(|&n| head[n..].eq_ignore_ascii_case("IN"))?;
+                current[..n].trim_end()
+            }
+        };
+        let operand_at = head
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '"'))
+            .last()
+            .map(|(i, _)| i)?;
+        let operand = &head[operand_at..];
+        if !operand.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '"') {
+            return None;
+        }
+        // The statement: one `SELECT … FROM … WHERE …`, the `IN` in its
+        // `WHERE`.
+        let branch = set_op_branch_at(current, found.start);
+        if branch.len() != current.len() || !crate::core::sql_scan::starts_with_keyword(current.trim_start(), "SELECT") {
+            return None;
+        }
+        let from = find_keyword(current, "FROM", 0)?;
+        let filter = find_keyword(current, "WHERE", from)?;
+        if filter + 5 > operand_at {
+            return None;
+        }
+        let filter_end = ["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]
+            .iter()
+            .filter_map(|k| find_keyword(current, k, term_end))
+            .min()
+            .unwrap_or(current.len());
+        let body = &current[filter + 5..filter_end];
+        let rest = rest_of_conjunction(body, operand_at - (filter + 5)..term_end - (filter + 5))?;
+        let relations = current[from + 4..filter].trim();
+        let has_select = |text: &str| find_keyword(text, "SELECT", 0).is_some() || text.to_ascii_uppercase().contains("SELECT");
+        if has_select(&rest) || has_select(relations) {
+            return None;
+        }
+        Some(format!("SELECT DISTINCT {operand} FROM {relations} WHERE {rest}"))
+    })();
+    let Some(keys_sql) = keys_sql else { return Err(rows) };
+    let Ok(outer) = run_subquery_for(&keys_sql, database, tx, SubqueryNeed::Membership).await else {
+        return Err(rows);
+    };
+    // Worth it only when the outer side is the smaller one.
+    if outer.len() >= rows.len() / 2 {
+        return Err(rows);
+    }
+    let mut table = rasterizeddb_asm::table::KeyTable::<u64>::with_capacity(outer.len());
+    for row in &outer {
+        match row.columns.as_slice() {
+            [column] if column.column_type == DbType::NULL => {}
+            [column] => match integer_key(column) {
+                Some(key) => {
+                    table.entry(key, 0);
+                }
+                None => return Err(rows),
+            },
+            _ => return Err(rows),
+        }
+    }
+    let before = rows.len();
+    let mut rows = rows;
+    rows.retain(|r| match integer_key(&r.columns[0]) {
+        Some(key) => table.get(key).is_some(),
+        None => true,
+    });
+    SEMI_JOIN_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SEMI_JOIN_ROWS_CUT.fetch_add((before - rows.len()) as u64, std::sync::atomic::Ordering::Relaxed);
+    Ok(rows)
+}
+
 /// The rows of `found`, an `operand IN (SELECT e FROM … WHERE p)` whose
 /// inner query failed with an arithmetic fault, as a semi-join reads them:
 /// `p` is tested only on inner rows whose `e` is one of the operand's values
@@ -2700,6 +2903,15 @@ pub async fn substitute_in_subqueries(
                 None => return Err(e),
             },
             Err(e) => return Err(e),
+        };
+        // A long list of integer keys is cut to the ones an outer row can
+        // hold before it is written out (`semi_join_probe`).
+        let rows = if rows.len() >= SEMI_JOIN_AT && crate::simds::cpu::kernels_enabled() {
+            match Box::pin(semi_join_probe(&current, &found, rows, database, tx)).await {
+                Ok(rows) | Err(rows) => rows,
+            }
+        } else {
+            rows
         };
         // `(a, b) IN (SELECT x, y …)`: the rows as a row list, which the row
         // comparison reads three-valued (a NULL in either is UNKNOWN, `NOT
@@ -12528,10 +12740,17 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
     }
 
     let mut out = String::with_capacity(text.len());
+    // Set by a term that ends in a `BETWEEN`'s lower bound: the term after
+    // the `AND` that follows is its upper bound, not a condition.
+    let mut upper_bound = false;
     for conjunct in split_boolean_terms(text) {
         match conjunct {
             BooleanPiece::Separator(sep) => out.push_str(sep),
             BooleanPiece::Term(term) => {
+                if std::mem::take(&mut upper_bound) && find_comparison(term).is_none() {
+                    out.push_str(&fold_operand(term, refused, per_row));
+                    continue;
+                }
                 // A bare boolean literal is a predicate in its own right, and
                 // the tokenizer reads only comparisons — `WHERE false` reached
                 // the parser as an empty token stream ("Unexpected end of token
@@ -12609,6 +12828,33 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
                         // PostgreSQL's to refuse.
                         if let Some(e) = constant_refusal(term.trim().trim_end_matches(';').trim_end()) {
                             refused.get_or_insert(e);
+                        }
+                        // `x BETWEEN lo AND hi`: each bound is an operand as
+                        // a comparison's is, and the splitter ends this term
+                        // at the `AND` between them. Left as written, a bound
+                        // that is a call or arithmetic over constants
+                        // (`date('1995-01-01')`, `now() - interval '1 day'`)
+                        // was computed again for every row the scan judged,
+                        // where the same bound after `>=` is computed once:
+                        // five times the scan's cost over six million rows.
+                        // And a NUMERIC column refused one (`BETWEEN
+                        // abs(-1000.5) AND 2000 * 2`: "operand size does not
+                        // match") that it takes after `>=`.
+                        if let Some(at) = crate::core::rql::join::find_keyword(term, "BETWEEN", 0) {
+                            let mut lower = at + "BETWEEN".len();
+                            let rest = term[lower..].trim_start();
+                            for word in ["SYMMETRIC", "ASYMMETRIC"] {
+                                if rest.get(..word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word))
+                                    && rest[word.len()..].starts_with(|c: char| c.is_whitespace())
+                                {
+                                    lower = term.len() - rest.len() + word.len();
+                                    break;
+                                }
+                            }
+                            out.push_str(&term[..lower]);
+                            out.push_str(&fold_operand(&term[lower..], refused, per_row));
+                            upper_bound = true;
+                            continue;
                         }
                         // A pattern computed from constants (`c LIKE '%' ||
                         // 'x' || '%'`) is folded as a comparison's operand
@@ -12883,6 +13129,44 @@ mod typed_literal_arithmetic_tests {
         // A column in the operand is never folded.
         let kept = fold_constants_in_predicate("l_shipdate < l_commitdate + interval '3' month");
         assert!(kept.contains("l_commitdate"), "{kept}");
+    }
+
+    /// Each bound of a `BETWEEN` is folded as the operand after `>=` is: to
+    /// the same text.
+    #[test]
+    fn between_bounds_are_folded_as_a_comparisons_operand_is() {
+        let bound = |operand: &str| {
+            let folded = fold_constants_in_predicate(&format!("x >= {operand}"));
+            folded.strip_prefix("x >= ").unwrap_or_else(|| panic!("{folded}")).to_string()
+        };
+        for (lo, hi) in [
+            ("date('1995-01-01')", "date('1996-12-31')"),
+            ("date '1995-01-01' + interval '1' month", "date '1995-06-01'"),
+            ("abs(-1000.5)", "2000 * 2"),
+            ("lower('A')", "upper('c')"),
+            ("1 + 1", "10"),
+            ("'a' || ' '", "'zz'"),
+            ("timestamp '2020-01-01 10:00:00' - interval '1 hour'", "timestamp '2020-01-02 00:00:00'"),
+            ("1.5::float8", "2.5::real"),
+        ] {
+            let (lo_folded, hi_folded) = (bound(lo), bound(hi));
+            for (not, symmetric) in [("", ""), ("NOT ", ""), ("", " SYMMETRIC"), ("NOT ", " ASYMMETRIC")] {
+                let folded = fold_constants_in_predicate(&format!("a = 1 AND x {not}BETWEEN{symmetric} {lo} AND {hi} OR b < 2"));
+                assert_eq!(folded, format!("a = 1 AND x {not}BETWEEN{symmetric} {lo_folded} AND {hi_folded} OR b < 2"), "{lo} .. {hi}");
+            }
+        }
+        // A bound that is arithmetic is the number it comes to.
+        assert_eq!(fold_constants_in_predicate("d BETWEEN 1 + 1 AND 2 * 3"), "d BETWEEN 2 AND 6");
+        // A bound with a column in it stays as written, and so does the
+        // condition after a BETWEEN that had none to fold.
+        let kept = "d BETWEEN lo AND hi + 1 AND e < f";
+        assert_eq!(fold_constants_in_predicate(kept), kept);
+        // Inside parentheses, and twice in one predicate.
+        let folded = fold_constants_in_predicate("(d BETWEEN 1 + 1 AND 2 * 3) AND e BETWEEN 2 * 2 AND 5");
+        assert_eq!(folded, "(d BETWEEN 2 AND 6) AND e BETWEEN 4 AND 5");
+        // A sequence drawn per row is left to the evaluator in a condition.
+        let per_row = "d BETWEEN nextval('s') AND 5";
+        assert_eq!(super::fold_constants_in_predicate_into(per_row, &mut None, true), per_row);
     }
 }
 

@@ -263,7 +263,29 @@ const FROM_CELLS: &[&str] = &[
     "SELECT u8c, COUNT(*)::integer AS c FROM t GROUP BY u8c HAVING COUNT(*) > 1 ORDER BY u8c",
     "SELECT k, SUM(i32c) + 1 AS s FROM t GROUP BY k ORDER BY s, k LIMIT 5",
     "SELECT s, COUNT(*)::integer, MIN(i8c) + 0, COUNT(DISTINCT i8c) FROM t GROUP BY s ORDER BY s",
+    // Columns with no NULL among the rows kept are summed, and their least
+    // and greatest found, by the `rasterizeddb_asm` kernels: every width,
+    // signed and not, the types' extremes among the values.
+    "SELECT SUM(i8c), SUM(u8c), SUM(i16c), SUM(u16c), SUM(i32c), SUM(u32c), MIN(i64c), MAX(i64c), MIN(u64c), MAX(u64c), \
+     MIN(i8c), MAX(u8c), MIN(i16c), MAX(u16c), MIN(u32c), MAX(i32c), COUNT(i8c) FROM t WHERE i8c IS NOT NULL AND u8c IS NOT NULL \
+     AND i16c IS NOT NULL AND u16c IS NOT NULL AND i32c IS NOT NULL AND u32c IS NOT NULL AND i64c IS NOT NULL AND u64c IS NOT NULL",
+    "SELECT SUM(i64c), SUM(u64c), MIN(k), MAX(k), SUM(k), MIN(id), MAX(id) FROM t WHERE i64c BETWEEN -1000 AND 1000 AND u64c < 1000",
+    // A NUMERIC argument computed from NUMERIC and integer columns and
+    // constants runs as a program over the cells (`rql::agg_program`):
+    // ungrouped, grouped by a fixed key and by a string, in a HAVING, and
+    // as the input of an expression over aggregates.
+    "SELECT SUM(n * 2), SUM(n * (1 - n)), COUNT(n + 1), AVG(n - 0.5) FROM t",
+    "SELECT SUM(n * (1 - n) * (1 + n)), AVG(n * k), MIN(n - i32c), MAX(n + i8c) FROM t",
+    "SELECT SUM(n % 7), SUM(u64c * n), SUM(n / 3), SUM(i64c + n) FROM t WHERE u64c < 1000",
+    "SELECT k, SUM(n * (1 - 0.05)), SUM(n * i16c), AVG(n / 3), COUNT(*) FROM t GROUP BY k ORDER BY k",
+    "SELECT i8c, SUM(n * u8c), COUNT(*) FROM t GROUP BY i8c HAVING SUM(n * 2) > 0 ORDER BY i8c",
+    "SELECT s, SUM(n * (1 - n)), MAX(n * 3) FROM t GROUP BY s ORDER BY s",
+    "SELECT SUM(n * k) / (COUNT(*) + 1), SUM(n + 1) * 2 FROM t",
+    "SELECT u8c, SUM(n * i32c) + 1, COUNT(n * 1) FROM t WHERE i32c BETWEEN -50 AND 50 GROUP BY u8c ORDER BY u8c",
 ];
+
+/// The statements above whose arguments run as programs.
+const PROGRAMS: std::ops::Range<usize> = FROM_CELLS.len() - 8..FROM_CELLS.len();
 
 /// Aggregates that read more of a row than cells, and so fold from rows
 /// whatever the switch says.
@@ -276,6 +298,10 @@ const FROM_ROWS: &[&str] = &[
     // its values in order.
     "SELECT COUNT(*) FILTER (WHERE i32c > 0) + 1, SUM(i8c) FROM t",
     "SELECT SUM(i8c + 1) * 2, COUNT(*) FROM t",
+    // A NUMERIC argument with a part no program computes: integer
+    // arithmetic of its own, a function, a float.
+    "SELECT SUM(n * (k + 1)), COUNT(*) FROM t",
+    "SELECT SUM(abs(n) * 2), SUM(n * f) FROM t WHERE f IS NOT NULL",
     "SELECT COALESCE(string_agg(s, ',' ORDER BY id), '') FROM t WHERE id < 40",
     "SELECT k + 1 AS g, COUNT(*) FROM t GROUP BY k + 1 ORDER BY g",
     // A computed key the statement does not return, and aggregates only its
@@ -310,6 +336,34 @@ async fn differential(in_memory: bool) {
         }
         // An error is the same error: a sum past its type.
         same_both_ways(&db, None, "SELECT SUM(u64c), SUM(i64c) FROM t WHERE u64c > 10 OR i64c > 10", true, &note).await;
+        // And a program's: a zero divisor, in some rows of many.
+        let reply = same_both_ways(&db, None, "SELECT SUM(n / k), COUNT(*) FROM t", true, &note).await;
+        assert!(String::from_utf8_lossy(&reply).contains("division by zero"), "{note}{}", String::from_utf8_lossy(&reply));
+        // A program is the expression worked out ahead: with the programs
+        // off, the expression evaluated on each row gives the same bytes.
+        for sql in FROM_CELLS[PROGRAMS].iter().chain(&["SELECT SUM(n / k), COUNT(*) FROM t"]) {
+            let programmed = run(&db, sql).await;
+            crate::core::rql::agg_program::set_enabled(false);
+            let (evaluated, folds) = run_in(&db, None, sql).await;
+            crate::core::rql::agg_program::set_enabled(true);
+            // And a column at a time or a row at a time, the same bytes.
+            crate::simds::cpu::set_kernels_enabled(false);
+            let by_rows = run(&db, sql).await;
+            crate::simds::cpu::set_kernels_enabled(true);
+            assert!(
+                programmed == by_rows,
+                "{note}{sql}: in columns {:?}, in rows {:?}",
+                String::from_utf8_lossy(&programmed),
+                String::from_utf8_lossy(&by_rows)
+            );
+            assert_eq!(folds, 0, "{note}{sql}: folded from cells with no program to read them");
+            assert!(
+                programmed == evaluated,
+                "{note}{sql}: a program {:?}, the expression {:?}",
+                String::from_utf8_lossy(&programmed),
+                String::from_utf8_lossy(&evaluated)
+            );
+        }
         if round != 0 {
             break;
         }
@@ -1315,4 +1369,135 @@ async fn a_batch_taken_holds_only_its_own_rows() {
     assert_eq!(values(&third), [201]);
     // Nothing noted: an empty batch.
     assert_eq!(gather.take_batch(&io).await.expect("nothing to read").rows, 0);
+}
+
+/// A `BETWEEN` whose bounds are computed from constants (a call, arithmetic,
+/// a cast) answers what the same bounds after `>=` and `<=` answer, and
+/// `NOT BETWEEN` what `<` and `>` do: the bounds are computed once, before
+/// the scan, in both spellings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_between_with_computed_bounds_answers_as_two_comparisons_do() {
+    let (dir, _cleanup) = scratch("between");
+    let db = Arc::new(Database::new_with_backend(&dir, true).await);
+    must(&db, &format!("CREATE TABLE t ({COLUMNS})")).await;
+    must(&db, "ALTER TABLE t ADD COLUMN d DATE").await;
+    fill(&db, "t", 3_000).await;
+    // Dates on both sides of every bound below, the bounds themselves
+    // among them.
+    for (from, date) in ["2024-01-15", "2024-03-01", "2024-04-20", "2024-06-30", "2024-08-31", "2024-10-10"].iter().enumerate() {
+        must(&db, &format!("UPDATE t SET d = '{date}' WHERE id >= {} AND id < {}", from * 500, (from + 1) * 500)).await;
+    }
+    let bounds = [
+        ("i32c", "abs(-10)", "5 * 8"),
+        ("n", "abs(-1.5)", "2 * 2"),
+        ("n", "0.5 - 0.25", "round(3.14159, 2)"),
+        ("d", "date('2024-03-01')", "date('2024-06-30')"),
+        ("d", "date '2024-03-01' + interval '1' month", "date('2024-09-01') - 1"),
+        ("ts", "timestamptz '2024-03-01 00:00:00+00' + interval '36 hours'", "date_trunc('month', timestamptz '2024-09-20 00:00:00+00')"),
+        ("f", "sqrt(4.0)", "power(2, 4)"),
+        ("s", "lower('X2')", "'x' || '7'"),
+        ("i64c", "-(2 + 3)", "length('twelve chars')"),
+        ("u8c", "10 + 10", "char_length('abc') * 30"),
+    ];
+    let mut answered = 0;
+    for (column, lo, hi) in bounds {
+        for (between, comparisons) in [
+            (format!("{column} BETWEEN {lo} AND {hi}"), format!("{column} >= {lo} AND {column} <= {hi}")),
+            (format!("{column} NOT BETWEEN {lo} AND {hi}"), format!("({column} < {lo} OR {column} > {hi})")),
+            (format!("k < 5 AND {column} BETWEEN {lo} AND {hi} AND id > 3"), format!("k < 5 AND {column} >= {lo} AND {column} <= {hi} AND id > 3")),
+        ] {
+            for select in ["COUNT(*), MIN(id), MAX(id), SUM(k)", "id"] {
+                let tail = if select == "id" { " ORDER BY id LIMIT 40" } else { "" };
+                let a = run(&db, &format!("SELECT {select} FROM t WHERE {between}{tail}")).await;
+                let b = run(&db, &format!("SELECT {select} FROM t WHERE {comparisons}{tail}")).await;
+                // A bound this path does not take written as a comparison
+                // (it has no front end's rewrites: `date('…')`, a NUMERIC
+                // bound of another scale) is not this test's to judge.
+                if b.first() == Some(&3) {
+                    continue;
+                }
+                assert!(
+                    a == b,
+                    "{between}: {:?}, as comparisons {:?}",
+                    String::from_utf8_lossy(&a),
+                    String::from_utf8_lossy(&b)
+                );
+                answered += usize::from(a.len() > 16);
+            }
+        }
+    }
+    assert!(answered > 12, "only {answered} statements answered with rows");
+}
+
+/// `IN (SELECT …)` and `EXISTS` over a long list of keys, cut to the outer
+/// side's keys by the hash probe (`executor::semi_join_probe`), answer as
+/// they do with the whole list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_in_subquery_cut_by_the_outer_keys_answers_the_same() {
+    use crate::core::rql::executor::{rest_of_conjunction, semi_join_stats};
+    let rest = |filter: &str, term: &str| {
+        let at = filter.find(term).expect("the term");
+        rest_of_conjunction(filter, at..at + term.len())
+    };
+    assert_eq!(rest("a = 1 AND x IN (S)", "x IN (S)").as_deref(), Some("a = 1"));
+    assert_eq!(rest("x IN (S) and b < 2", "x IN (S)").as_deref(), Some("b < 2"));
+    assert_eq!(rest("a = 1 AND x IN (S) AND (b < 2 OR c = 'or')", "x IN (S)").as_deref(), Some("a = 1 AND (b < 2 OR c = 'or')"));
+    assert_eq!(rest("a = 1 OR x IN (S)", "x IN (S)"), None);
+    assert_eq!(rest("a = 1 AND NOT x IN (S)", "x IN (S)"), None);
+    assert_eq!(rest("a = 1 AND (b = 2 AND x IN (S))", "x IN (S)"), None);
+    assert_eq!(rest("a = 1 AND x IN (S) OR b = 2", "x IN (S)"), None);
+    assert_eq!(rest("x IN (S)", "x IN (S)"), None);
+    assert_eq!(rest("band = 1 AND x IN (S)", "x IN (S)").as_deref(), Some("band = 1"));
+
+    let (dir, _cleanup) = scratch("semi");
+    let db = Arc::new(Database::new_with_backend(&dir, true).await);
+    must(&db, "CREATE TABLE o (id BIGINT PRIMARY KEY, tag INTEGER NOT NULL)").await;
+    must(&db, "CREATE TABLE l (lid BIGINT PRIMARY KEY, k INTEGER, v INTEGER NOT NULL)").await;
+    must(&db, "CREATE TABLE ln (lid BIGINT PRIMARY KEY, k INTEGER, v INTEGER NOT NULL)").await;
+    let mut rng = Rng(0x5E81_0001);
+    for from in (0..3_000u64).step_by(500) {
+        let rows: Vec<String> = (from..from + 500).map(|i| format!("({}, {})", i * 3, rng.next() % 100)).collect();
+        must(&db, &format!("INSERT INTO o (id, tag) VALUES {}", rows.join(", "))).await;
+    }
+    // Keys over the outer side's range and beyond it, many times each.
+    for from in (0..45_000u64).step_by(1_000) {
+        let rows: Vec<String> = (from..from + 1_000).map(|i| format!("({i}, {}, {})", rng.next() % 30_000, rng.next() % 10)).collect();
+        must(&db, &format!("INSERT INTO l (lid, k, v) VALUES {}", rows.join(", "))).await;
+        // The same, with a NULL key here and there.
+        let rows: Vec<String> = (from..from + 1_000)
+            .map(|i| {
+                let k = rng.next() % 30_000;
+                format!("({i}, {}, {})", if k % 997 == 0 { "NULL".to_string() } else { k.to_string() }, rng.next() % 10)
+            })
+            .collect();
+        must(&db, &format!("INSERT INTO ln (lid, k, v) VALUES {}", rows.join(", "))).await;
+    }
+    let statements = [
+        "SELECT id FROM o WHERE tag < 50 AND id IN (SELECT k FROM l WHERE v > 3) ORDER BY id",
+        "SELECT id FROM o WHERE id IN (SELECT k FROM l WHERE v > 3) AND tag >= 90 ORDER BY id",
+        "SELECT id FROM o WHERE tag < 50 AND id NOT IN (SELECT k FROM l WHERE v > 3) ORDER BY id",
+        "SELECT id FROM o WHERE tag < 50 AND id IN (SELECT k FROM ln WHERE v > 3) ORDER BY id",
+        "SELECT id FROM o WHERE tag < 50 AND id NOT IN (SELECT k FROM ln WHERE v > 3) ORDER BY id",
+        "SELECT id FROM o WHERE tag < 50 AND id NOT IN (SELECT k FROM ln WHERE v > 3 AND k IS NOT NULL) ORDER BY id",
+        "SELECT tag, COUNT(*) FROM o WHERE tag < 20 AND EXISTS (SELECT * FROM l WHERE l.k = o.id AND l.v > 3) GROUP BY tag ORDER BY tag",
+        "SELECT tag, COUNT(*) FROM o WHERE tag < 20 AND NOT EXISTS (SELECT * FROM ln WHERE ln.k = o.id AND ln.v > 3) GROUP BY tag ORDER BY tag",
+        "SELECT COUNT(*) FROM o WHERE tag = 7 AND id IN (SELECT k FROM l)",
+        // Not a conjunct, and no other term: the list as it is.
+        "SELECT COUNT(*) FROM o WHERE tag < 5 OR id IN (SELECT k FROM l WHERE v > 3)",
+        "SELECT COUNT(*) FROM o WHERE id IN (SELECT k FROM l WHERE v > 3)",
+    ];
+    let (probes0, cut0) = semi_join_stats();
+    let mut with_rows = 0;
+    for sql in statements {
+        crate::simds::cpu::set_kernels_enabled(false);
+        let off = run(&db, sql).await;
+        crate::simds::cpu::set_kernels_enabled(true);
+        let on = run(&db, sql).await;
+        assert!(on == off, "{sql}: the probe changed the answer ({} bytes on, {} off)", on.len(), off.len());
+        assert!(on.first() != Some(&3), "{sql}: {}", String::from_utf8_lossy(&on));
+        with_rows += usize::from(on.len() > 16);
+    }
+    let (probes1, cut1) = semi_join_stats();
+    assert!(probes1 - probes0 >= 6 && cut1 > cut0, "{} lists cut, {} rows taken out", probes1 - probes0, cut1 - cut0);
+    assert!(with_rows >= 8, "only {with_rows} statements answered with rows");
 }

@@ -476,11 +476,14 @@ impl<'l> Gather<'l> {
                 }
             }
         }
-        if string_columns > 1 {
-            // Column by column above; by where they lie for the read.
-            reads.sort_unstable_by_key(|read| read.0);
-        }
         if !reads.is_empty() && !io.try_read_vectored_sync(&mut reads) {
+            if string_columns > 1 {
+                // Column by column above; by where they lie for a read
+                // that goes to the file. Copies out of a resident mapping
+                // (the try above) gain nothing from the order, and sorting
+                // two text columns' reads was an eighth of TPC-H Q1.
+                reads.sort_unstable_by_key(|read| read.0);
+            }
             io.read_vectored(&mut reads).await?;
         }
         drop(reads);

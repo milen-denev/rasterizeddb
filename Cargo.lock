@@ -5051,6 +5051,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rasterizeddb_asm"
+version = "0.1.0"
+dependencies = [
+ "fastrand",
+]
+
+[[package]]
 name = "rasterizeddb_client"
 version = "1.2.3"
 dependencies = [
@@ -5159,6 +5166,7 @@ dependencies = [
  "quote",
  "rand 0.10.3",
  "rastcp",
+ "rasterizeddb_asm",
  "rasterizeddb_client",
  "rasterizeddb_mq",
  "rasterizeddb_raft",

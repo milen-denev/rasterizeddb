@@ -34,6 +34,7 @@ pub mod lexer_query;
 /// `ORDER BY` clause parsing, shared by the single-table and join planners.
 pub mod order_by;
 
+pub mod agg_program;
 pub mod aggregate;
 /// `HAVING` parsing and evaluation, shared by the single-table and join planners.
 pub mod having;
