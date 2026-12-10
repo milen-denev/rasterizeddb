@@ -24,8 +24,10 @@ use std::time::{Duration, Instant};
 const BATCH_ROWS: i64 = 100_000;
 const MAX_ROWS: i64 = 600_000;
 /// Matches nothing, and `%…%` cannot be answered from the zone maps, so every
-/// row is read and no output is produced until the end.
-const SCAN: &str = "SELECT id FROM p WHERE tag LIKE '%zzzqqq%'";
+/// row is read and no output is produced until the end. Over `lower(tag)`
+/// so each row is evaluated: a bare `tag LIKE '%zzzqqq%'` is decided a batch
+/// at a time by a substring kernel since 1.2.5, and 600 000 rows took 74 ms.
+const SCAN: &str = "SELECT id FROM p WHERE lower(tag) LIKE '%zzzqqq%'";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_disconnected_client_stops_its_statement() {

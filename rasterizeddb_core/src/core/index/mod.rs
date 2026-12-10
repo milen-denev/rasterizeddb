@@ -1859,10 +1859,11 @@ impl TableIndexes {
     /// slot list, as one bit per slot below `n_slots` (the table length
     /// sampled before asking), or `None` past `limit` slots.
     ///
-    /// Only for a single operator, or for operators `AND`ed together: a
-    /// `doc @> '{"status":"paid"}'` that names a fifth of the table is the
-    /// case this exists for. Everything else stays as `plan_json` left it, so
-    /// bitmaps are never mixed with slot lists or unioned. Any child of an
+    /// For a single operator, operators `AND`ed together, or an `OR` whose
+    /// every child answers: a `doc @> '{"status":"paid"}'` that names a
+    /// fifth of the table is the case this exists for. Everything else
+    /// stays as `plan_json` left it, so bitmaps are never mixed with slot
+    /// lists. Any child of an
     /// `AND` may be left out, since the intersection of the rest is still a
     /// superset. The caller asks only after `plan_json` declined every one.
     ///

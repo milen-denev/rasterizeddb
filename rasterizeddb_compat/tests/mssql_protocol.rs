@@ -1450,7 +1450,19 @@ async fn tiberius_database_name_case() {
     drop(c);
     // Dropped, it is gone from the list.
     let mut c = connect(&s).await;
-    batch(&mut c, "DROP DATABASE [DenevCloudERP]").await.unwrap();
+    // The session dropped above is counted until the server reads its
+    // close: on the Windows ARM runner the DROP got there first ("is being
+    // accessed by 1 other session(s)").
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match batch(&mut c, "DROP DATABASE [DenevCloudERP]").await {
+            Ok(_) => break,
+            Err(e) if e.to_string().contains("is being accessed") && std::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("DROP DATABASE: {e}"),
+        }
+    }
     let r = batch(&mut c, "SELECT name FROM sys.databases WHERE name = N'denevclouderp'").await.unwrap();
     assert!(r[0].is_empty());
 }
