@@ -1489,12 +1489,45 @@ fn apply_saved_settings(args: &mut Args) -> std::collections::BTreeMap<String, S
         }
     }
     one("partition.max_open", &mut args.partition_max_open, &stored, "4096");
+    // Hot keys a profile also sets: a value saved with `SET CONFIG` is the
+    // operator's, so it goes in before the profile fills what nothing gave
+    // (docs/profiles.md, "your settings win"). Applied after this, the
+    // profile's `on` won over a saved `off`. A flag still wins over both.
+    let mut before_profile = SAVED_BEFORE_PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, slot) in [
+        ("data_checksums.verify", &mut args.data_checksums_verify),
+        ("vacuum.precise_horizon", &mut args.vacuum_precise_horizon),
+        ("scrub.repair_from_peers", &mut args.repair_from_peers),
+    ] {
+        if let (None, Some(v)) = (slot.as_ref(), stored.get(key))
+            && rasterizeddb_core::core::introspect::parse_bool(v.trim().trim_matches('\'')).is_ok()
+        {
+            *slot = Some(v.trim().trim_matches('\'').to_string());
+            before_profile.push(key);
+        }
+    }
+    if let (None, Some(hours)) = (
+        args.scrub_interval_hours,
+        stored.get("scrub.interval_hours").and_then(|v| v.trim().trim_matches('\'').parse::<f64>().ok()),
+    ) && hours.is_finite()
+        && hours >= 0.0
+    {
+        args.scrub_interval_hours = Some(hours);
+        before_profile.push("scrub.interval_hours");
+    }
+    drop(before_profile);
     stored
 }
+
+/// The hot keys [`apply_saved_settings`] filled from the saved settings
+/// rather than a flag: [`apply_saved_hot_keys`] records them as saved.
+static SAVED_BEFORE_PROFILE: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
 /// Applies the hot keys a session's `SET CONFIG` saved, after the flags have
 /// seeded theirs: a key with a flag keeps the flag's value.
 fn apply_saved_hot_keys(args: &Args, stored: &std::collections::BTreeMap<String, String>) {
+    let saved_first =
+        |key: &str| SAVED_BEFORE_PROFILE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|k| *k == key);
     let given = |key: &str| -> bool {
         match key {
             "wal.synchronous_commit" => args.synchronous_commit.is_some(),
@@ -1522,6 +1555,12 @@ fn apply_saved_hot_keys(args: &Args, stored: &std::collections::BTreeMap<String,
             "auto_compact.time_share_pct" => args.auto_compact_time_share_pct.is_some(),
             "auto_compact.checkpoint_wait_ms" => args.auto_compact_checkpoint_wait_ms.is_some(),
             "index_snapshot.index_storage" => args.index_storage.is_some(),
+            // A flag or the profile gave it, not the saved settings.
+            "data_checksums.verify" => args.data_checksums_verify.is_some() && !saved_first(key),
+            "vacuum.precise_horizon" => args.vacuum_precise_horizon.is_some() && !saved_first(key),
+            "scrub.repair_from_peers" => args.repair_from_peers.is_some() && !saved_first(key),
+            "scrub.interval_hours" => args.scrub_interval_hours.is_some() && !saved_first(key),
+            "scrub.rate_mb" => args.scrub_rate_mb.is_some(),
             // No flag: partition.*, the other index_snapshot.* keys,
             // query_stats.recent.
             _ => false,

@@ -175,26 +175,31 @@ pub async fn scrub_database(database: &Database, pacer: &mut Pacer) -> (u64, u64
             rows += r.matched + r.unchecked + r.mismatched + r.unreadable;
             bad += r.mismatched;
             unreadable += r.unreadable;
+            let mut repaired_here = 0;
             if !r.damaged.is_empty() && repair_from_peers() && database.replication.peer_count() > 0 {
                 let done = crate::replication::repair::repair(database, &name, &label, &r.damaged).await;
                 REPAIRED.fetch_add(done.repaired, Ordering::Relaxed);
                 REPAIR_LEFT.fetch_add(done.left, Ordering::Relaxed);
-                if done.repaired > 0 {
-                    log::warn!(
-                        "scrub: {label} in database {:?}: {} damaged row(s) repaired from a peer, {} left",
-                        database.name,
-                        done.repaired,
-                        done.left
-                    );
-                }
+                repaired_here = done.repaired;
             }
-            if r.mismatched > 0 || r.unreadable > 0 {
+            let left = r.mismatched.saturating_sub(repaired_here);
+            if left > 0 || r.unreadable > 0 {
                 log::error!(
-                    "scrub: {label} in database {:?}: {} row(s) damaged (checksum mismatch), {} unreadable; \
-                     restore the table from a backup or a replica. {}",
+                    "scrub: {label} in database {:?}: {} row(s) damaged (checksum mismatch), {repaired_here} repaired from a peer, \
+                     {left} left, {} unreadable; restore what is left from a backup or a replica. {}",
                     database.name,
                     r.mismatched,
                     r.unreadable,
+                    r.examples.join("; ")
+                );
+            } else if r.mismatched > 0 {
+                // All repaired: still worth a warning, since the disk under
+                // this table changed bytes it was given.
+                log::warn!(
+                    "scrub: {label} in database {:?}: {} row(s) damaged (checksum mismatch), all repaired from a peer; \
+                     the disk under it changed data, so check its health. {}",
+                    database.name,
+                    r.mismatched,
                     r.examples.join("; ")
                 );
             }
@@ -208,6 +213,7 @@ pub async fn pass(databases: Vec<rclite::Arc<Database>>) -> (u64, u64, u64) {
     RUNNING.store(true, Ordering::Relaxed);
     let mut pacer = Pacer::from_settings();
     let started = Instant::now();
+    let repaired_before = REPAIRED.load(Ordering::Relaxed);
     let (mut rows, mut bad, mut unreadable) = (0, 0, 0);
     for database in databases {
         let (r, b, u) = scrub_database(&database, &mut pacer).await;
@@ -226,10 +232,19 @@ pub async fn pass(databases: Vec<rclite::Arc<Database>>) -> (u64, u64, u64) {
         Ordering::Relaxed,
     );
     RUNNING.store(false, Ordering::Relaxed);
-    let level = if bad == 0 && unreadable == 0 { log::Level::Info } else { log::Level::Error };
+    // Another pass cannot run at once (one scrub task), so the counter's rise
+    // is this pass's.
+    let repaired = REPAIRED.load(Ordering::Relaxed).saturating_sub(repaired_before);
+    let level = if bad == 0 && unreadable == 0 {
+        log::Level::Info
+    } else if repaired >= bad && unreadable == 0 {
+        log::Level::Warn
+    } else {
+        log::Level::Error
+    };
     log::log!(
         level,
-        "scrub: pass read {rows} row(s), {} MiB in {:.0} s: {bad} damaged, {unreadable} unreadable",
+        "scrub: pass read {rows} row(s), {} MiB in {:.0} s: {bad} damaged ({repaired} repaired from a peer), {unreadable} unreadable",
         pacer.bytes() / (1024 * 1024),
         started.elapsed().as_secs_f64()
     );

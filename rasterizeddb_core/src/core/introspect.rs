@@ -3530,7 +3530,7 @@ fn pending_of(k: &ConfigKey) -> String {
 /// unless a flag set it at start-up: that flag wins at the next start, so it
 /// stays `command line`.
 fn source_of(k: &ConfigKey) -> String {
-    if k.hot && !PROCESS_WIDE_SECTIONS.contains(&k.section) {
+    if k.hot && !process_wide(k.section, k.key) {
         return String::new();
     }
     crate::configuration::saved::source(&format!("{}.{}", k.section, k.key)).name().to_string()
@@ -3600,7 +3600,7 @@ fn spec_of(key: &str) -> Option<&'static ConfigKey> {
 /// save that fails does not fail the statement; the reply says so.
 fn save_hot(spec: &ConfigKey, value: &str) -> String {
     let full = format!("{}.{}", spec.section, spec.key);
-    if !PROCESS_WIDE_SECTIONS.contains(&spec.section) {
+    if !process_wide(spec.section, spec.key) {
         return "; not saved: it acts on this database, so a restart returns it to the start-up value".to_string();
     }
     let value = value.trim().trim_matches(|c| c == '\'' || c == '"');
@@ -3636,7 +3636,7 @@ pub fn apply_saved_hot_keys(
 ) -> Vec<String> {
     use crate::configuration::saved::{self, Source};
     let mut warnings = Vec::new();
-    for k in CONFIG_KEYS.iter().filter(|k| k.hot && PROCESS_WIDE_SECTIONS.contains(&k.section)) {
+    for k in CONFIG_KEYS.iter().filter(|k| k.hot && process_wide(k.section, k.key)) {
         let full = format!("{}.{}", k.section, k.key);
         let (text, source) = if given(&full) {
             (String::new(), Source::CommandLine)
@@ -3728,7 +3728,7 @@ async fn set_config_in(database: Option<&Arc<Database>>, key: &str, value: &str)
         return Ok(reply);
     }
 
-    if PROCESS_WIDE_SECTIONS.contains(&section) {
+    if process_wide(section, name) {
         return set_process_wide(key, section, name, value);
     }
     match section {
@@ -3749,15 +3749,6 @@ async fn set_config_in(database: Option<&Arc<Database>>, key: &str, value: &str)
             )
             .await?;
             Ok(lines.join("; "))
-        }
-        "vacuum" if name == "precise_horizon" => {
-            let on = parse_bool(value.trim().trim_matches('\''))?;
-            crate::core::vacuum::set_precise_horizon(on);
-            Ok(format!(
-                "the precise version horizon is now {}{}",
-                if on { "on" } else { "off" },
-                if on { " (for snapshots taken from now; older ones keep the bound until they end)" } else { "" }
-            ))
         }
         "vacuum" => {
             let database = needs_database(database, key)?;
@@ -3813,7 +3804,20 @@ async fn set_config_in(database: Option<&Arc<Database>>, key: &str, value: &str)
 /// database's: what a session's `SET CONFIG` saves, and what a start applies
 /// from the settings file ([`apply_saved_hot_keys`]). `replication.*` and
 /// `vacuum.enabled` act on an open database and are neither.
-const PROCESS_WIDE_SECTIONS: &[&str] = &["wal", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles", "foreign_keys", "mssql"];
+const PROCESS_WIDE_SECTIONS: &[&str] = &[
+    "wal", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles", "foreign_keys", "mssql",
+    "data_checksums", "scrub",
+];
+
+/// Whether `section.name` is process-wide: its section's, or one key of a
+/// section that otherwise acts on a database (`vacuum.precise_horizon`
+/// beside the per-database `vacuum.enabled`). `data_checksums` and `scrub`
+/// were left out of the list when their keys were added, so `SET CONFIG`
+/// refused every one of them ("has no live setter"), and
+/// `vacuum.precise_horizon` was applied but never saved.
+fn process_wide(section: &str, name: &str) -> bool {
+    PROCESS_WIDE_SECTIONS.contains(&section) || (section, name) == ("vacuum", "precise_horizon")
+}
 
 /// Sets one process-wide hot key. Synchronous, so that a start can apply the
 /// saved ones before its runtime exists.
@@ -3948,6 +3952,18 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 _ => Err(format!("`{}` has no live setter", key)),
             }
         }
+        "vacuum" => match name {
+            "precise_horizon" => {
+                let on = parse_bool(value.trim().trim_matches('\''))?;
+                crate::core::vacuum::set_precise_horizon(on);
+                Ok(format!(
+                    "the precise version horizon is now {}{}",
+                    if on { "on" } else { "off" },
+                    if on { " (for snapshots taken from now; older ones keep the bound until they end)" } else { "" }
+                ))
+            }
+            _ => Err(format!("`{}` has no live setter", key)),
+        },
         "data_checksums" => {
             let v = value.trim().trim_matches('\'');
             match name {
