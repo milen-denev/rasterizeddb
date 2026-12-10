@@ -266,6 +266,9 @@ The dialect is PostgreSQL's. What is implemented:
   `runs` finds a document that said `running`. `CREATE INDEX … USING gin
   (to_tsvector('english', title || ' ' || body))` indexes it: a match over
   any of those columns in that configuration is answered from the index.
+- **SIMD kernels**: scans, aggregates, joins and `IN` subqueries run their
+  inner loops a column at a time (AVX2, AVX-512 where the processor has it):
+  [docs/simd-kernels.md](docs/simd-kernels.md).
 - **Search columns** — a column declared `search_text` is a search box over
   its text: `WHERE search(title, body, 'dark knigth') ORDER BY search_score()
   DESC` forgives typos, completes the last word and ranks the rows, with
