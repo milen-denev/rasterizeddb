@@ -1636,8 +1636,6 @@ pub fn search_top<'a>(
     // outside both sides' proposals could reach the page; when one could,
     // the graph is asked again as deep as the words were.
     use crate::core::search::query::{SIMILARITY_CEILING, SIMILARITY_FLOOR};
-    // What the indexes' numbers may be off the rows' by.
-    const SLACK: f32 = 0.03;
     let page = cap.saturating_mul(factor.max(1)).max(16);
     let ratio = compiled.ratio;
     let beyond = if words_cut { by_words.iter().map(|(_, s)| *s).filter(|s| s.is_finite()).fold(f32::INFINITY, f32::min) } else { 0.0 };
@@ -1684,42 +1682,60 @@ pub fn search_top<'a>(
             }
             continue;
         }
-        // Per slot: the least and the most its score can be; `None`, read.
-        let bounds: Vec<Option<(f32, f32)>> = slots
-            .iter()
-            .zip(&meaning)
-            .map(|(slot, meaning)| {
-                let meaning = (*meaning)?;
-                let (least, most) = match by_words.binary_search_by_key(slot, |(s, _)| *s) {
-                    Ok(at) if by_words[at].1.is_finite() => (by_words[at].1, by_words[at].1),
-                    Ok(_) => return None,
-                    Err(_) => (0.0, beyond),
-                };
-                Some(((1.0 - ratio) * least + ratio * meaning, (1.0 - ratio) * most + ratio * meaning))
-            })
-            .collect();
-        let mut least: Vec<f32> = bounds.iter().flatten().map(|(least, _)| *least).collect();
-        if least.len() <= page {
+        let Some((bar, keep)) = hybrid_page(&slots, &meaning, &by_words, beyond, ratio, page) else {
             // Too few weighed to say what the page's last row scores.
             top.slots = slots;
             if last {
                 return Some(top);
             }
             continue;
-        }
-        least.select_nth_unstable_by(page - 1, |a, b| b.total_cmp(a));
-        let bar = least[page - 1] - SLACK;
+        };
         if !last && (1.0 - ratio) * beyond + ratio * past >= bar {
             // A row neither side proposed could be in the page.
             continue;
         }
-        let mut keep = bounds.iter().map(|b| b.is_none_or(|(_, most)| most >= bar));
+        let mut keep = keep.into_iter();
         top.slots = slots;
         top.slots.retain(|_| keep.next().unwrap_or(true));
         return Some(top);
     }
     top.slots = words;
     Some(top)
+}
+
+/// What the indexes' numbers of a row's score may be off the row's by.
+const HYBRID_SLACK: f32 = 0.03;
+
+/// Which of `slots` (ascending) can be among the `page` best by words and
+/// meaning together, and the score under which none can.
+///
+/// `meaning[i]` is slot `i`'s score by meaning (`None`: unknown, the row is
+/// read). `by_words` holds, in slot order, the slots the words proposed and
+/// each one's score by them (infinite: unknown, read); a slot not in it has
+/// at most `beyond` by the words. `ratio` is the meaning's share of a
+/// score. `None` when no more than a page of slots could be weighed.
+fn hybrid_page(slots: &[u64], meaning: &[Option<f32>], by_words: &[(u64, f32)], beyond: f32, ratio: f32, page: usize) -> Option<(f32, Vec<bool>)> {
+    // Per slot: the least and the most its score can be; `None`, read.
+    let bounds: Vec<Option<(f32, f32)>> = slots
+        .iter()
+        .zip(meaning)
+        .map(|(slot, meaning)| {
+            let meaning = (*meaning)?;
+            let (least, most) = match by_words.binary_search_by_key(slot, |(s, _)| *s) {
+                Ok(at) if by_words[at].1.is_finite() => (by_words[at].1, by_words[at].1),
+                Ok(_) => return None,
+                Err(_) => (0.0, beyond),
+            };
+            Some(((1.0 - ratio) * least + ratio * meaning, (1.0 - ratio) * most + ratio * meaning))
+        })
+        .collect();
+    let mut least: Vec<f32> = bounds.iter().flatten().map(|(least, _)| *least).collect();
+    if page == 0 || least.len() <= page {
+        return None;
+    }
+    least.select_nth_unstable_by(page - 1, |a, b| b.total_cmp(a));
+    let bar = least[page - 1] - HYBRID_SLACK;
+    Some((bar, bounds.iter().map(|b| b.is_none_or(|(_, most)| most >= bar)).collect()))
 }
 
 /// `__rdb_knn(column, '[…]', k)`: the conjunct `rql::vector_sql` adds to a
@@ -1982,6 +1998,57 @@ impl GinIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The page of a search by words and meaning is among the rows kept,
+    /// whichever side proposed them, and most of the others are not read.
+    #[test]
+    fn a_hybrid_page_keeps_its_rows_and_few_others() {
+        let mut state = 5u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        for (round, ratio) in [0.5f32, 0.25, 0.9, 0.5, 0.0, 1.0].into_iter().enumerate() {
+            let rows = 3000usize;
+            // Most rows have no word of the query; meanings are low but for a few.
+            let words: Vec<f32> = (0..rows).map(|_| if next() < 0.4 { next() * next() } else { 0.0 }).collect();
+            let meanings: Vec<f32> = (0..rows).map(|_| (next() * 1.6 - 0.6).max(0.0)).collect();
+            let score = |row: usize| (1.0 - ratio) * words[row] + ratio * meanings[row];
+            let best = |by: &dyn Fn(usize) -> f32, n: usize| -> Vec<usize> {
+                let mut all: Vec<usize> = (0..rows).collect();
+                all.sort_by(|a, b| by(*b).total_cmp(&by(*a)).then(a.cmp(b)));
+                all.truncate(n);
+                all
+            };
+            // What each side proposes: its 256 and its 64 best.
+            let mut by_words: Vec<(u64, f32)> = best(&|row| words[row], 256).into_iter().map(|row| (row as u64, words[row])).collect();
+            by_words.sort_by_key(|(slot, _)| *slot);
+            let beyond = by_words.iter().map(|(_, s)| *s).fold(f32::INFINITY, f32::min);
+            let close = best(&|row| meanings[row], 64);
+            let mut slots: Vec<u64> = by_words.iter().map(|(slot, _)| *slot).chain(close.iter().map(|row| *row as u64)).collect();
+            slots.sort_unstable();
+            slots.dedup();
+            // The indexes' numbers are a little off the rows'; one row of
+            // each kind cannot be weighed.
+            let mut meaning: Vec<Option<f32>> = slots.iter().map(|slot| Some(meanings[*slot as usize] + (next() - 0.5) * 0.02)).collect();
+            meaning[3] = None;
+            let unknown = by_words[7].0;
+            by_words[7].1 = f32::INFINITY;
+            let page = 16;
+            let (bar, keep) = hybrid_page(&slots, &meaning, &by_words, beyond, ratio, page).expect("more than a page is weighed");
+            let kept: Vec<u64> = slots.iter().zip(&keep).filter(|(_, keep)| **keep).map(|(slot, _)| *slot).collect();
+            assert!(kept.contains(&slots[3]) && kept.contains(&unknown), "round {round}: a row that cannot be weighed is read");
+            // The true page among the proposed rows is kept whole.
+            let mut proposed: Vec<usize> = slots.iter().map(|slot| *slot as usize).collect();
+            proposed.sort_by(|a, b| score(*b).total_cmp(&score(*a)).then(a.cmp(b)));
+            for row in &proposed[..page] {
+                assert!(kept.contains(&(*row as u64)), "round {round}: row {row} of the page (score {}) was dropped under {bar}", score(*row));
+            }
+            assert!(kept.len() < slots.len() / 2, "round {round}: {} of {} proposed rows are read", kept.len(), slots.len());
+        }
+        // No more than a page to weigh: nothing is said.
+        assert!(hybrid_page(&[1, 2, 3], &[Some(0.5); 3], &[(1, 0.2)], 0.0, 0.5, 16).is_none());
+    }
     use crate::core::index_store::gate::test_mint;
 
     fn decl(name: &str) -> IndexDecl {

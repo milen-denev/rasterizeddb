@@ -284,6 +284,8 @@ mod kernel {
     /// [`linear_q`]; `fast` false keeps to plain Rust whatever the CPU has
     /// (a test compares the two).
     pub fn linear_q_with(a: &[f32], rows: usize, w: &Quantized, out: &mut [f32], fast_path: bool) {
+        // Read only where there is a CPU path to choose.
+        let _ = fast_path;
         let (inputs, outputs) = (w.inputs, w.outputs);
         assert!(a.len() >= rows * inputs && out.len() >= rows * outputs);
         BYTES.with(|held| {

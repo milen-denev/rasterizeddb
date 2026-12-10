@@ -14,7 +14,7 @@
 ### Speed
 
 - A ranked page of a search (`ORDER BY search_score() DESC LIMIT k`) is answered from what the column's index keeps for ranking, and only the page's rows are read. On 200,000 rows with two search columns, the top 20 of any search takes 0.6 to 1.4 ms over the PostgreSQL protocol, including a word that 194,000 rows hold and a three-letter prefix. A statement that does nothing takes 0.25 ms there.
-- A search by words and meaning together takes its page the same way, from the word ranking and the nearest vectors: on 36,000 film texts, two common words went from 163 ms to 3.4 ms, and a search by meaning alone takes 1.1 ms for a page of ten, and the pages compared were the same or better (a row with two of three words, missed before, is now found).
+- A search by words and meaning together takes its page the same way, from the word ranking and the nearest vectors: on 36,000 film texts, two common words went from 163 ms to 2.5 ms (both sides' rows are weighed in the indexes, and only those that can reach the page are read), and a search by meaning alone takes 1.0 ms for a page of ten, and the pages compared were the same or better (a row with two of three words, missed before, is now found).
 - The ranking data costs memory: about 55 MB and 65 MB on disk for those 200,000 rows (its lists are held packed, about three bytes a posting; the memory figure is worked out from three real indexes, which came to 45–54% less than unpacked, and was not measured on that table). `--search-rank-index off` keeps none of it, and ranked searches then read every matching row.
 
 ### Limits
