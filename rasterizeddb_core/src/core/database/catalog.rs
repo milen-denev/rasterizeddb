@@ -277,6 +277,9 @@ impl DatabaseCatalog {
         crate::core::auto_compact::spawn(StdArc::downgrade(&databases), |map| {
             map.iter().map(|e| e.database.clone()).collect()
         });
+        crate::core::semantic::pending::spawn(StdArc::downgrade(&databases), |map| {
+            map.iter().map(|e| e.database.clone()).collect()
+        });
         crate::core::scrub::spawn(StdArc::downgrade(&databases), |map| {
             map.iter().map(|e| e.database.clone()).collect()
         });
@@ -321,6 +324,9 @@ impl DatabaseCatalog {
         databases.insert(name.clone(), Entry::new(database));
         let databases = StdArc::new(databases);
         crate::core::auto_compact::spawn(StdArc::downgrade(&databases), |map| {
+            map.iter().map(|e| e.database.clone()).collect()
+        });
+        crate::core::semantic::pending::spawn(StdArc::downgrade(&databases), |map| {
             map.iter().map(|e| e.database.clone()).collect()
         });
         crate::core::scrub::spawn(StdArc::downgrade(&databases), |map| {

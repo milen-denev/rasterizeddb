@@ -1,5 +1,30 @@
 # Releases
 
+## Unreleased: text search
+
+### New
+
+- **A search box in SQL: the `search_text` column type.** Declare a column `search_text`, write to it as text, and ask it with `WHERE search(title, body, 'dark knigth') ORDER BY search_score() DESC LIMIT 20`. Typos are forgiven, the word being typed is completed, results come ranked, `"a phrase"` and `-excluded` words work, and `search_highlight(col)` and `search_snippet(col, words)` mark what was found. There is no index to create and no service to run. An existing `text` column becomes searchable with `ALTER TABLE t ALTER COLUMN c SET SEARCH`. See [docs/search.md](docs/search.md).
+- **Search by meaning.** A column declared `search_text('english', semantic)` is also found by what its text means; the model is multilingual. One embedding model runs inside the server; there is nothing to choose and no outside service. Rows are embedded in the background by default, or by the writing statement with `embed => 'immediate'`.
+- **The model ships only where asked for.** The server archives and Docker images whose name ends in `-semantic` carry the model (about 220 MB more). The others carry none: their search columns are searched by words, and a semantic column answers by its words until a model is given with `--semantic-model-dir`.
+- **On a cluster**, each shard finds its own best rows and the gateway merges them by score: `ORDER BY search_score() DESC LIMIT k` over a sharded table is one round to every shard, and the score need not be in the select list.
+- **`EXPLAIN`** shows a search as it was written, and says when its best rows come from the index's ranking. `pg_rdb_search_columns.pending` counts the rows a semantic column has yet to embed.
+- **Rust client:** `#[rdb(search)]` or `#[rdb(search = "semantic")]` on a model field, and `Product::query().search(Search::text("dark knigth").on(Product::title))` with `.all()` for the rows best first or `.hits()` for each row with its score. **.NET:** `IsSearchText(...)` on a property and `EF.Functions.Search`, `SearchScore`, `SearchHighlight`, `SearchSnippet`.
+
+### Speed
+
+- A ranked page of a search (`ORDER BY search_score() DESC LIMIT k`) is answered from what the column's index keeps for ranking, and only the page's rows are read. On 200,000 rows with two search columns, the top 20 of any search takes 0.6 to 1.4 ms over the PostgreSQL protocol, including a word that 194,000 rows hold and a three-letter prefix. A statement that does nothing takes 0.25 ms there.
+- A search by words and meaning together takes its page the same way, from the word ranking and the nearest vectors: on 36,000 film texts, two common words went from 163 ms to 2.5 ms (both sides' rows are weighed in the indexes, and only those that can reach the page are read), and a search by meaning alone takes 1.0 ms for a page of ten, and the pages compared were the same or better (a row with two of three words, missed before, is now found).
+- The ranking data costs memory: about 55 MB and 65 MB on disk for those 200,000 rows (its lists are held packed, about three bytes a posting; the memory figure is worked out from three real indexes, which came to 45–54% less than unpacked, and was not measured on that table). `--search-rank-index off` keeps none of it, and ranked searches then read every matching row.
+
+### Limits
+
+- A search is not an index condition for `OR` and `NOT`: `WHERE search(...) OR other` reads the rows.
+- Renaming a `search_text` column is refused: `DROP SEARCH`, rename, `SET SEARCH`.
+- While a search index is being built again after a restart, searches are answered from the rows: correctly, and more slowly.
+- Background embedding is bound by the model: about 12 texts of 4,800 characters a second on six cores (it was 7). The model's large products are made from eight-bit numbers: a vector is within 0.997 cosine of the exact one, a search's scores move by up to about 0.03 and neighbouring rows can swap places. `--semantic-exact on` (`SET CONFIG semantic.exact`) computes everything in `f32` at the old speed; the eight-bit tables take 29 MB of memory once the model is loaded. Its writes are not synced one by one, so a crash leaves the last few rows to be embedded again.
+- A shard scores against its own rows, so on a cluster two shards with very different texts can score the same text a little differently.
+
 ## 1.2.4 (2026-12-10)
 
 A performance, limits and hardening release. The new settings are all off by default except the storage check, which only warns, and the mission-critical profile turns them on. The numbers below are TPC-H at scale factor 1 (8.7 million rows) on one machine, against 1.2.3, timings interleaved, every answer compared with PostgreSQL 18.

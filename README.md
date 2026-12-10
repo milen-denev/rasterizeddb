@@ -266,6 +266,12 @@ The dialect is PostgreSQL's. What is implemented:
   `runs` finds a document that said `running`. `CREATE INDEX … USING gin
   (to_tsvector('english', title || ' ' || body))` indexes it: a match over
   any of those columns in that configuration is answered from the index.
+- **Search columns** — a column declared `search_text` is a search box over
+  its text: `WHERE search(title, body, 'dark knigth') ORDER BY search_score()
+  DESC` forgives typos, completes the last word and ranks the rows, with
+  nothing to index or configure. `search_text('english', semantic)` also
+  finds a row by what its text means, with a model that ships with the
+  engine: [docs/search.md](docs/search.md).
 - **CTEs** — `WITH name AS (SELECT …)`, materialised, which gives PostgreSQL's
   pre-12 semantics: an optimisation fence, evaluated once however many times it
   is referenced.

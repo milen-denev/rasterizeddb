@@ -44,6 +44,7 @@ public static class RasterizedDbServiceCollectionExtensions
             .TryAdd<IRelationalSqlTranslatingExpressionVisitorFactory, RasterizedDbSqlTranslatingExpressionVisitorFactory>()
             .TryAdd<IRelationalParameterBasedSqlProcessorFactory, RasterizedDbParameterBasedSqlProcessorFactory>()
             .TryAdd<IMethodCallTranslatorProvider, RasterizedDbMethodCallTranslatorProvider>()
+            .TryAdd<IEvaluatableExpressionFilter, RasterizedDbEvaluatableExpressionFilter>()
             .TryAdd<IMemberTranslatorProvider, RasterizedDbMemberTranslatorProvider>()
             .TryAdd<IValueGeneratorSelector, RasterizedDbValueGeneratorSelector>()
             .TryAddProviderSpecificServices(services => services.TryAddSingleton<RasterizedDbHiLoStates, RasterizedDbHiLoStates>())

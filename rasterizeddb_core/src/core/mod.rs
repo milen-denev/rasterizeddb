@@ -41,6 +41,10 @@ pub mod introspect;
 pub mod jsonb;
 pub mod vector;
 pub mod vector_graph;
+/// `search_text` columns: lexemes, typos, ranking, the statement rewrite.
+pub mod search;
+/// The embedding model a semantic `search_text` column is searched with.
+pub mod semantic;
 #[cfg(feature = "logical_replication")]
 pub mod cdc;
 #[cfg(feature = "logical_replication")]

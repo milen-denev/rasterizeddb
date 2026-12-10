@@ -300,6 +300,24 @@ impl SchemaView {
     pub fn stats(&self) -> SchemaStats<'_> {
         SchemaStats { of: &self.of }
     }
+
+    /// The ids of the lexicons the `search_text` index named `index` keeps
+    /// (`core::search::lexicon`): a plain table's one, a partitioned
+    /// table's open partitions'. What `search::sql` names them by in the
+    /// statement it writes; nothing of the index itself is handed out.
+    pub fn search_lexicons(&self, index: &str) -> Vec<u64> {
+        fn of<S>(table: &crate::core::row::table::Table<S>, index: &str) -> Option<u64>
+        where
+            S: crate::core::storage_providers::traits::StorageIO,
+        {
+            let indexes = table.indexes().ok()??;
+            indexes.gin().iter().find(|g| g.decl.name.eq_ignore_ascii_case(index))?.lexicon().map(|l| l.id())
+        }
+        match &self.of {
+            ViewOf::Plain(table) => of(table, index).into_iter().collect(),
+            ViewOf::Partitioned(table) => table.open_partitions_now().iter().filter_map(|(_, p)| of(p, index)).collect(),
+        }
+    }
 }
 
 /// What [`SchemaStats::totals`] reads: one length load per file and one

@@ -897,6 +897,34 @@ impl<M: Model> Select<M> {
         Ok(())
     }
 
+    /// Narrows to the rows `search` finds and sorts them best first
+    /// ([`Search`](super::Search)). Filters added beside it must hold too;
+    /// an order added after it breaks ties.
+    pub fn search(self, search: super::Search<M>) -> Self {
+        self.filter(search.expr()).order_by(Order::search_score())
+    }
+
+    /// The rows of a query with a [`search`](Self::search), each with its
+    /// score. Relations named with [`with`](Self::with) are not loaded.
+    pub async fn hits<E: Executor>(&self, db: &E) -> Result<Vec<super::SearchHit<M>>> {
+        if self.keyset.is_some() {
+            return Err(Error::Unsupported("a keyset page has no search score: page a search with limit and offset".to_string()));
+        }
+        let mut sql = format!("SELECT {}, search_score() FROM {}", select_list::<M>()?, ident(M::TABLE)?);
+        self.push_where(&mut sql)?;
+        self.push_tail(&mut sql)?;
+        let rows = db.run(&sql).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            let width = row.len().saturating_sub(1);
+            let score = row.get_opt_f64(width)?.unwrap_or(0.0);
+            let mut model: M = row.prefix(width).decode()?;
+            model.__rdb_after_load();
+            out.push(super::SearchHit { model, score });
+        }
+        Ok(out)
+    }
+
     /// Every matching row, with the relations [`with`](Self::with) names
     /// loaded into them.
     pub async fn all<E: Executor>(&self, db: &E) -> Result<Vec<M>> {

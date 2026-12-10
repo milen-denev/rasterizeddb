@@ -358,6 +358,7 @@ fn append_keys(sql: &str, keys: &[Key]) -> Result<(String, Vec<Key>), String> {
     let mut out_keys = Vec::with_capacity(keys.len());
     for (i, k) in keys.iter().enumerate() {
         let expr: String = match &k.column {
+            KeyRef::Score => "search_score()".to_string(),
             KeyRef::Ordinal(n) => {
                 let (e, _) = parsed.get(n.wrapping_sub(1)).ok_or_else(|| format!("ORDER BY position {n} is not in select list"))?;
                 if *e == "*" || e.ends_with(".*") {
@@ -472,6 +473,19 @@ mod tests {
         assert_eq!(p.params, vec![(0, Some(b"4".to_vec()))]);
         assert_eq!(p.types, vec![23]);
         assert!(p.keys[0].desc && !p.keys[1].desc);
+    }
+
+    #[test]
+    fn a_search_orders_by_its_score_on_every_shard() {
+        let p = plan(&Statement::simple("SELECT id, title FROM docs WHERE search(body, 'harbour') ORDER BY search_score() DESC, id LIMIT 5"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            p.sql,
+            "SELECT id, title, search_score() AS __topn_k1, id AS __topn_k2 FROM docs WHERE search(body, 'harbour') ORDER BY search_score() DESC, id LIMIT 5"
+        );
+        assert!(p.keys[0].desc && p.extras == 2);
+        assert!(topn::is_top_n_shape("SELECT id FROM docs WHERE search(body, $1) ORDER BY search_score() DESC LIMIT $2"));
     }
 
     #[test]

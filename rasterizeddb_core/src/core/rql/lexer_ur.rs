@@ -631,6 +631,10 @@ fn parse_update_row(
         if crate::core::rql::nullable::is_hidden(key)
             && !crate::core::rql::nullable::is_tick_digit(key)
             && key != crate::core::rql::row_version::COLUMN
+            // A search column's vector, stored by the embedding task: the
+            // executor has checked it and rewritten it to its literal
+            // (`generated_update_statement`).
+            && !crate::core::search::eval::is_stored_literal(key, value)
         {
             return None;
         }

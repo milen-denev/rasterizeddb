@@ -137,6 +137,13 @@ pub struct GinIndex {
     graph_built: std::sync::atomic::AtomicBool,
     /// A save is being written.
     graph_saving: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The lexemes this index has seen, with how many texts each was in:
+    /// what a `search_text` column's typed words are corrected and
+    /// completed against (`core::search::lexicon`). Kept by the index a
+    /// `search_text` column is given (`search::is_search_index`), fed with
+    /// every text indexed and never taken from: a deleted text's lexemes
+    /// stay counted until the index is built again.
+    lexicon: Option<std::sync::Arc<crate::core::search::lexicon::Lexicon>>,
 }
 
 /// What a lookup is asked.
@@ -217,12 +224,28 @@ impl GinIndex {
     /// saved.
     pub fn build_finished(&self, proof: Proof<'_>) {
         crate::core::index_store::census::mutation(proof, self as *const Self as usize, "GinIndex::build_finished");
+        if let Some(lexicon) = &self.lexicon {
+            lexicon.save_in_background();
+        }
         let Some(graph) = &self.graph else { return };
         let differs = graph.build_finished();
         self.graph_built.store(true, Ordering::Release);
         if differs {
             self.save_graph();
         }
+    }
+
+    /// The lexicon of a `search_text` column's index.
+    pub fn lexicon(&self) -> Option<&std::sync::Arc<crate::core::search::lexicon::Lexicon>> {
+        self.lexicon.as_ref()
+    }
+
+    /// Whether what this index keeps beside its lists is what an earlier
+    /// run saved: a lexicon that was not read from its file holds nothing
+    /// of the rows a snapshot's lists would bring back, so such an index is
+    /// built from the rows.
+    pub fn lexicon_restored(&self) -> bool {
+        self.lexicon.as_ref().is_none_or(|l| l.restored())
     }
 
     /// Writes the graph's shape beside the table, on a thread of its own:
@@ -270,12 +293,19 @@ impl GinIndex {
             .map(|p| (p, super::paged::Budgets::current()));
         let column = source.columns.first().copied().unwrap_or(0);
         let graph_file = placement.filter(|_| source.ann && crate::core::vector::graph_cache()).map(|p| p.graph_file(&decl.name));
+        let lexicon = (!source.ann && !source.trigram && source.columns.len() == 1 && crate::core::search::is_search_index(&decl.name)).then(|| {
+            match placement {
+                Some(p) => crate::core::search::lexicon::Lexicon::open(&p.lexicon_file(&decl.name), source.simple),
+                None => crate::core::search::lexicon::Lexicon::in_memory(source.simple),
+            }
+        });
         let mut index = Self::build(decl, column, GinOpclass::Ops, Some(source), budgets);
+        index.lexicon = lexicon;
         if let (Some(path), Some(graph)) = (graph_file, index.graph.as_mut()) {
             // What an earlier run saved of this graph: its nodes wait for
             // the build that reads every row to confirm them.
             match std::fs::read(&path) {
-                Ok(bytes) => match crate::core::vector_graph::Graph::restore(graph.metric(), &bytes) {
+                Ok(bytes) => match crate::core::vector_graph::Graph::restore_quantized(graph.metric(), &bytes, graph.quantized()) {
                     Some(restored) => *graph = restored,
                     None => log::warn!("index {}: {} is not a saved graph of it; building it", index.decl.name, path.display()),
                 },
@@ -329,16 +359,25 @@ impl GinIndex {
                 .ok()
         });
         let graph = text.as_ref().filter(|s| s.ann).map(|_| {
-            crate::core::vector_graph::Graph::new(match decl.method {
+            let metric = match decl.method {
                 super::decl::Method::Ann { metric } => metric,
                 _ => crate::core::vector_graph::AnnMetric::L2,
-            })
+            };
+            // A semantic `search_text` column's index: one byte an element
+            // in memory (384 bytes a row, not 1536). It only proposes rows;
+            // a search scores each from the vector the row stores.
+            if crate::core::search::is_vector_index(&decl.name) {
+                crate::core::vector_graph::Graph::with_quantized(metric, true)
+            } else {
+                crate::core::vector_graph::Graph::new(metric)
+            }
         });
         GinIndex {
             graph,
             graph_file: None,
             graph_built: std::sync::atomic::AtomicBool::new(false),
             graph_saving: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            lexicon: None,
             decl,
             column,
             opclass,
@@ -367,6 +406,7 @@ impl GinIndex {
             graph_file: _,
             graph_built: _,
             graph_saving: _,
+            lexicon: _,
             shards: _,
             paged: _,
             present: _,
@@ -468,7 +508,33 @@ impl GinIndex {
                 };
                 self.insert_items(proof, slot, placed.then(Vec::new))
             }
-            Some(source) => self.insert_items(proof, slot, source.items(get)),
+            Some(source) => match &self.lexicon {
+                // The text's lexemes once, for the lists and the lexicon.
+                Some(lexicon) => {
+                    let raw = source.columns.first().and_then(|c| get(*c));
+                    // A NULL text has no lexeme: nothing to rank, and
+                    // nothing left to read of it.
+                    if raw.is_none()
+                        && let Some(ranks) = lexicon.ranks()
+                    {
+                        ranks.insert(slot, 0, &[]);
+                    }
+                    let items = raw.and_then(|raw| std::str::from_utf8(raw).ok()).map(|text| {
+                        let lexemes = crate::core::text_search::lexemes(source.configuration(), text);
+                        let seen: Vec<(&str, u64)> = lexemes.iter().map(|l| (l.text.as_str(), jsonb::gin_lexeme_item(&l.text))).collect();
+                        if !seen.is_empty() {
+                            lexicon.observe(&seen, lexemes.iter().map(|l| l.positions.len()).sum());
+                        }
+                        if let Some(ranks) = lexicon.ranks() {
+                            let (length, entries) = crate::core::search::doc::entries_of(&lexemes);
+                            ranks.insert(slot, length, &entries);
+                        }
+                        seen.into_iter().map(|(_, item)| item).collect::<Vec<u64>>()
+                    });
+                    self.insert_items(proof, slot, items)
+                }
+                None => self.insert_items(proof, slot, source.items(get)),
+            },
         }
     }
 
@@ -587,6 +653,9 @@ impl GinIndex {
         for &s in &gone {
             bits[(s / 64) as usize] |= 1 << (s % 64);
         }
+        if let Some(ranks) = self.lexicon.as_ref().and_then(|l| l.ranks()) {
+            ranks.compact(&bits);
+        }
         let mut removed = 0u64;
         for shard in self.shards.iter() {
             let mut shard = shard.write();
@@ -618,6 +687,9 @@ impl GinIndex {
         }
         if let Some(store) = &self.paged {
             store.clear();
+        }
+        if let Some(lexicon) = &self.lexicon {
+            lexicon.clear();
         }
         let mut present = self.present.write();
         present.clear();
@@ -1316,6 +1388,9 @@ fn leaf(toks: &[Token]) -> JsonExpr {
         && eq == "="
         && is_true(truth)
     {
+        if let Some(leaf) = search_leaf(&operand.expr) {
+            return leaf;
+        }
         return match nearest_leaf(&operand.expr) {
             Some(leaf) => leaf,
             None => text_leaf(&operand.expr),
@@ -1355,6 +1430,312 @@ fn leaf(toks: &[Token]) -> JsonExpr {
         _ => return JsonExpr::Opaque,
     };
     JsonExpr::Leaf { column, op }
+}
+
+/// `__rdb_search_match('<options>', '<text>', column, lexemes[, vector], …)`:
+/// what `search::sql` writes `search(...)` as. Its words become the lexemes
+/// each needs of a column (the word itself, its corrections and its
+/// completions, from the column's lexicon), under AND or OR as the call
+/// matches all words or any; a mode that compares meanings adds the query
+/// vector's neighbours in each semantic column's graph. What the index
+/// cannot tell (an excluded word, a phrase's order) the row's own check
+/// decides.
+fn search_leaf(expr: &crate::core::rql::expr::Expr) -> Option<JsonExpr> {
+    use crate::core::rql::expr::{Expr, TextFunc};
+    use crate::core::rql::pg_functions::PgFunc;
+    use crate::core::search::query::{self, Mode, Options};
+    let Expr::Call(TextFunc::Pg(PgFunc::SearchMatch), args) = expr else {
+        return None;
+    };
+    let leaf = (|| {
+        let options = literal_text(args.first()?)?;
+        let text = literal_text(args.get(1)?)?;
+        let decoded = Options::decode(&options)?;
+        let compiled = query::compiled(&options, &text, &|t| crate::core::semantic::embed_query(t)).ok()?;
+        // Each column's text and vector, by `write_order`.
+        let mut columns: Vec<(u32, Option<u32>)> = Vec::with_capacity(decoded.columns.len());
+        let mut at = 2;
+        for column in &decoded.columns {
+            let Expr::Column(field) = args.get(at)? else { return None };
+            let vector = if column.semantic {
+                let Expr::Column(vector) = args.get(at + 2)? else { return None };
+                Some(vector.write_order as u32)
+            } else {
+                None
+            };
+            columns.push((field.write_order as u32, vector));
+            at += if column.semantic { 3 } else { 2 };
+        }
+        let words: Option<JsonExpr> = compiled.index_words().map(|words| {
+            let mut each: Vec<JsonExpr> = words
+                .into_iter()
+                .map(|variants| {
+                    JsonExpr::Or(
+                        variants
+                            .into_iter()
+                            .map(|(place, item)| JsonExpr::Leaf {
+                                column: columns[place].0,
+                                op: JsonOp::Lexeme { simple: decoded.columns[place].simple, columns: vec![columns[place].0], item },
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            if each.len() == 1 {
+                each.pop().expect("one")
+            } else if compiled.all {
+                JsonExpr::And(each)
+            } else {
+                JsonExpr::Or(each)
+            }
+        });
+        let near: Vec<JsonExpr> = match (&compiled.vector, compiled.mode) {
+            (Some(vector), Mode::Semantic | Mode::Hybrid) => columns
+                .iter()
+                .filter_map(|(_, v)| *v)
+                .map(|column| JsonExpr::Leaf {
+                    column,
+                    op: JsonOp::Nearest {
+                        query: vector.iter().map(|x| x.to_bits()).collect(),
+                        limit: compiled.neighbours,
+                        width: 0,
+                        metric: crate::core::vector_graph::AnnMetric::Cosine,
+                    },
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut any: Vec<JsonExpr> = match compiled.mode {
+            Mode::Keyword => return words,
+            Mode::Semantic => Vec::new(),
+            Mode::Hybrid => words.into_iter().collect(),
+        };
+        if near.is_empty() {
+            return None;
+        }
+        any.extend(near);
+        Some(if any.len() == 1 { any.pop().expect("one") } else { JsonExpr::Or(any) })
+    })();
+    Some(leaf.unwrap_or(JsonExpr::Opaque))
+}
+
+/// The slots of the best rows of `ORDER BY <key> DESC LIMIT cap`, where
+/// `key` is a `search_text` score (`__rdb_search_score('<options>',
+/// '<text>', column, lexemes[, vector], …)`) and `indexes` are the table's
+/// inverted indexes: what the columns' indexes rank rows by answers it
+/// (`search::ranks::top`), `factor` times the page so that rows deleted
+/// since, or dropped by another condition, do not leave it short; `within`
+/// is what a key index leaves of the table. `None` when they cannot.
+pub fn search_top<'a>(
+    indexes: impl Iterator<Item = &'a GinIndex> + Clone,
+    key: &crate::core::rql::expr::Expr,
+    within: Option<&[u64]>,
+    cap: usize,
+    factor: usize,
+    ties: bool,
+) -> Option<crate::core::search::ranks::Top> {
+    use crate::core::rql::expr::{Expr, TextFunc};
+    use crate::core::rql::pg_functions::PgFunc;
+    use crate::core::search::query::Options;
+    if !crate::core::search::ranks::enabled() {
+        return None;
+    }
+    let Expr::Call(TextFunc::Pg(PgFunc::SearchScore), args) = key else {
+        return None;
+    };
+    let options = literal_text(args.first()?)?;
+    let text = literal_text(args.get(1)?)?;
+    let decoded = Options::decode(&options)?;
+    let compiled = crate::core::search::eval::compiled_for(&options, &text).ok()?;
+    let mut held: Vec<&GinIndex> = Vec::with_capacity(decoded.columns.len());
+    let mut at = 2;
+    for column in &decoded.columns {
+        let Expr::Column(field) = args.get(at)? else { return None };
+        let own = [field.write_order as u32];
+        held.push(indexes.clone().find(|g| {
+            g.text.as_ref().is_some_and(|t| !t.ann && !t.trigram && t.columns.as_slice() == own.as_slice())
+                && g.lexicon.as_ref().is_some_and(|l| l.ranks().is_some())
+        })?);
+        at += if column.semantic { 3 } else { 2 };
+    }
+    let ranks: Vec<&crate::core::search::ranks::Ranks> = held.iter().filter_map(|g| g.lexicon.as_ref()?.ranks()).collect();
+    // Every index of a table holds the same slots.
+    let present = held.first()?.present.read();
+    let wanted = cap.saturating_mul(factor.max(1)).max(64);
+    use crate::core::search::query::Mode;
+    let Some(vector) = compiled.vector.as_ref().filter(|_| compiled.mode != Mode::Keyword) else {
+        return crate::core::search::ranks::top(&compiled, &ranks, &present, within, wanted, ties);
+    };
+    // Words and meaning together: a row's score is a share of each, so the
+    // page is among the best rows by the words and the nearest by meaning.
+    // Each side proposes its own, several pages deep, and the rows are then
+    // read and scored by both; reading every row the words find, to learn
+    // which few score best, was most of such a search's time.
+    //
+    // By meaning alone, the nearest are the best: a graph's distances are
+    // the score's own, so only the page, with its margin, is read.
+    let (mut top, near) = if compiled.mode == Mode::Hybrid {
+        let mut by_words = decoded.clone();
+        by_words.mode = Mode::Keyword;
+        // A row with some of the words has their share of the score.
+        by_words.all = false;
+        let by_words = crate::core::search::eval::compiled_for(&by_words.encode(), &text).ok()?;
+        let top = crate::core::search::ranks::top(&by_words, &ranks, &present, within, wanted.saturating_mul(4).max(256), ties)?;
+        (top, wanted)
+    } else {
+        (crate::core::search::ranks::Top { slots: Vec::new(), scores: Vec::new(), cut: true }, cap.saturating_mul(factor.max(1)).max(16))
+    };
+    // The graph is walked four times as wide as what is read from it, and
+    // no narrower than 160: most of a search by meaning is that walk, and a
+    // page of ten was walked as wide as a page of a hundred.
+    let bits: Vec<u32> = vector.iter().map(|x| x.to_bits()).collect();
+    let mut graphs: smallvec::SmallVec<[&GinIndex; 2]> = smallvec::SmallVec::new();
+    let mut at = 2;
+    for column in &decoded.columns {
+        if column.semantic {
+            let Expr::Column(field) = args.get(at + 2)? else { return None };
+            let own = [field.write_order as u32];
+            graphs.push(indexes.clone().find(|g| g.text.as_ref().is_some_and(|t| t.ann && t.columns.as_slice() == own.as_slice()))?);
+        }
+        at += if column.semantic { 3 } else { 2 };
+    }
+    // The `near` nearest of each graph, in slot order.
+    let nearest = |near: usize| -> Option<Vec<u64>> {
+        let mut out: Vec<u64> = Vec::new();
+        for graph in &graphs {
+            let found = graph.lookup(&GinQuery::Nearest { query: bits.clone(), ef: near, width: near.saturating_mul(4).max(160) }, usize::MAX)?;
+            match within {
+                Some(within) => out.extend(found.into_iter().filter(|s| within.binary_search(s).is_ok())),
+                None => out.extend(found),
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    };
+    // What the words proposed, with each row's score by them.
+    let by_words: Option<Vec<(u64, f32)>> = (compiled.mode == Mode::Hybrid && top.scores.len() == top.slots.len() && !graphs.is_empty())
+        .then(|| top.slots.iter().copied().zip(top.scores.iter().copied()).collect());
+    let words_cut = top.cut;
+    top.scores = Vec::new();
+    top.cut = true;
+    let Some(by_words) = by_words else {
+        top.slots.extend(nearest(near)?);
+        top.slots.sort_unstable();
+        top.slots.dedup();
+        return Some(top);
+    };
+    // Words and meaning together: both sides' rows are weighed here by
+    // what the indexes hold of them (the words' score from the ranking, the
+    // meaning's from the graph's vectors), and only those that can still be
+    // in the page are read. A row one side did not propose has, by that
+    // side, at most what its last proposal has. A row the indexes cannot
+    // weigh is read.
+    //
+    // The graph is first asked for a page only. That is enough when no row
+    // outside both sides' proposals could reach the page; when one could,
+    // the graph is asked again as deep as the words were.
+    use crate::core::search::query::{SIMILARITY_CEILING, SIMILARITY_FLOOR};
+    let page = cap.saturating_mul(factor.max(1)).max(16);
+    let ratio = compiled.ratio;
+    let beyond = if words_cut { by_words.iter().map(|(_, s)| *s).filter(|s| s.is_finite()).fold(f32::INFINITY, f32::min) } else { 0.0 };
+    let beyond = if beyond.is_finite() { beyond } else { 1.0 };
+    let words: Vec<u64> = std::mem::take(&mut top.slots);
+    // Under another condition's slots the graph's page is not the page.
+    let narrow = if within.is_some() { near } else { page.min(near) };
+    for (attempt, deep) in [narrow, near].into_iter().enumerate() {
+        let last = attempt == 1 || narrow == near;
+        let close = nearest(deep)?;
+        let mut slots: Vec<u64> = words.iter().chain(&close).copied().collect();
+        slots.sort_unstable();
+        slots.dedup();
+        let mut meaning: Vec<Option<f32>> = vec![Some(0.0); slots.len()];
+        // The most a row no graph proposed can be alike.
+        let mut past = 0f32;
+        let mut weighed = true;
+        for graph in &graphs {
+            let Some(alike) = graph.graph.as_ref().and_then(|g| g.similarities(vector, &slots)) else {
+                weighed = false;
+                break;
+            };
+            let scaled = |alike: f32| ((alike - SIMILARITY_FLOOR) / (SIMILARITY_CEILING - SIMILARITY_FLOOR)).clamp(0.0, 1.0);
+            let (mut proposed, mut least) = (0usize, 1f32);
+            for ((slot, best), alike) in slots.iter().zip(meaning.iter_mut()).zip(alike) {
+                if let Some(alike) = alike
+                    && close.binary_search(slot).is_ok()
+                {
+                    proposed += 1;
+                    least = least.min(scaled(alike));
+                }
+                *best = match (*best, alike) {
+                    (Some(best), Some(alike)) => Some(best.max(scaled(alike))),
+                    _ => None,
+                };
+            }
+            // A graph that proposed none says nothing of the others.
+            past = past.max(if proposed == 0 { 1.0 } else { least });
+        }
+        if !weighed {
+            top.slots = slots;
+            if last {
+                return Some(top);
+            }
+            continue;
+        }
+        let Some((bar, keep)) = hybrid_page(&slots, &meaning, &by_words, beyond, ratio, page) else {
+            // Too few weighed to say what the page's last row scores.
+            top.slots = slots;
+            if last {
+                return Some(top);
+            }
+            continue;
+        };
+        if !last && (1.0 - ratio) * beyond + ratio * past >= bar {
+            // A row neither side proposed could be in the page.
+            continue;
+        }
+        let mut keep = keep.into_iter();
+        top.slots = slots;
+        top.slots.retain(|_| keep.next().unwrap_or(true));
+        return Some(top);
+    }
+    top.slots = words;
+    Some(top)
+}
+
+/// What the indexes' numbers of a row's score may be off the row's by.
+const HYBRID_SLACK: f32 = 0.03;
+
+/// Which of `slots` (ascending) can be among the `page` best by words and
+/// meaning together, and the score under which none can.
+///
+/// `meaning[i]` is slot `i`'s score by meaning (`None`: unknown, the row is
+/// read). `by_words` holds, in slot order, the slots the words proposed and
+/// each one's score by them (infinite: unknown, read); a slot not in it has
+/// at most `beyond` by the words. `ratio` is the meaning's share of a
+/// score. `None` when no more than a page of slots could be weighed.
+fn hybrid_page(slots: &[u64], meaning: &[Option<f32>], by_words: &[(u64, f32)], beyond: f32, ratio: f32, page: usize) -> Option<(f32, Vec<bool>)> {
+    // Per slot: the least and the most its score can be; `None`, read.
+    let bounds: Vec<Option<(f32, f32)>> = slots
+        .iter()
+        .zip(meaning)
+        .map(|(slot, meaning)| {
+            let meaning = (*meaning)?;
+            let (least, most) = match by_words.binary_search_by_key(slot, |(s, _)| *s) {
+                Ok(at) if by_words[at].1.is_finite() => (by_words[at].1, by_words[at].1),
+                Ok(_) => return None,
+                Err(_) => (0.0, beyond),
+            };
+            Some(((1.0 - ratio) * least + ratio * meaning, (1.0 - ratio) * most + ratio * meaning))
+        })
+        .collect();
+    let mut least: Vec<f32> = bounds.iter().flatten().map(|(least, _)| *least).collect();
+    if page == 0 || least.len() <= page {
+        return None;
+    }
+    least.select_nth_unstable_by(page - 1, |a, b| b.total_cmp(a));
+    let bar = least[page - 1] - HYBRID_SLACK;
+    Some((bar, bounds.iter().map(|b| b.is_none_or(|(_, most)| most >= bar)).collect()))
 }
 
 /// `__rdb_knn(column, '[…]', k)`: the conjunct `rql::vector_sql` adds to a
@@ -1617,6 +1998,57 @@ impl GinIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The page of a search by words and meaning is among the rows kept,
+    /// whichever side proposed them, and most of the others are not read.
+    #[test]
+    fn a_hybrid_page_keeps_its_rows_and_few_others() {
+        let mut state = 5u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        for (round, ratio) in [0.5f32, 0.25, 0.9, 0.5, 0.0, 1.0].into_iter().enumerate() {
+            let rows = 3000usize;
+            // Most rows have no word of the query; meanings are low but for a few.
+            let words: Vec<f32> = (0..rows).map(|_| if next() < 0.4 { next() * next() } else { 0.0 }).collect();
+            let meanings: Vec<f32> = (0..rows).map(|_| (next() * 1.6 - 0.6).max(0.0)).collect();
+            let score = |row: usize| (1.0 - ratio) * words[row] + ratio * meanings[row];
+            let best = |by: &dyn Fn(usize) -> f32, n: usize| -> Vec<usize> {
+                let mut all: Vec<usize> = (0..rows).collect();
+                all.sort_by(|a, b| by(*b).total_cmp(&by(*a)).then(a.cmp(b)));
+                all.truncate(n);
+                all
+            };
+            // What each side proposes: its 256 and its 64 best.
+            let mut by_words: Vec<(u64, f32)> = best(&|row| words[row], 256).into_iter().map(|row| (row as u64, words[row])).collect();
+            by_words.sort_by_key(|(slot, _)| *slot);
+            let beyond = by_words.iter().map(|(_, s)| *s).fold(f32::INFINITY, f32::min);
+            let close = best(&|row| meanings[row], 64);
+            let mut slots: Vec<u64> = by_words.iter().map(|(slot, _)| *slot).chain(close.iter().map(|row| *row as u64)).collect();
+            slots.sort_unstable();
+            slots.dedup();
+            // The indexes' numbers are a little off the rows'; one row of
+            // each kind cannot be weighed.
+            let mut meaning: Vec<Option<f32>> = slots.iter().map(|slot| Some(meanings[*slot as usize] + (next() - 0.5) * 0.02)).collect();
+            meaning[3] = None;
+            let unknown = by_words[7].0;
+            by_words[7].1 = f32::INFINITY;
+            let page = 16;
+            let (bar, keep) = hybrid_page(&slots, &meaning, &by_words, beyond, ratio, page).expect("more than a page is weighed");
+            let kept: Vec<u64> = slots.iter().zip(&keep).filter(|(_, keep)| **keep).map(|(slot, _)| *slot).collect();
+            assert!(kept.contains(&slots[3]) && kept.contains(&unknown), "round {round}: a row that cannot be weighed is read");
+            // The true page among the proposed rows is kept whole.
+            let mut proposed: Vec<usize> = slots.iter().map(|slot| *slot as usize).collect();
+            proposed.sort_by(|a, b| score(*b).total_cmp(&score(*a)).then(a.cmp(b)));
+            for row in &proposed[..page] {
+                assert!(kept.contains(&(*row as u64)), "round {round}: row {row} of the page (score {}) was dropped under {bar}", score(*row));
+            }
+            assert!(kept.len() < slots.len() / 2, "round {round}: {} of {} proposed rows are read", kept.len(), slots.len());
+        }
+        // No more than a page to weigh: nothing is said.
+        assert!(hybrid_page(&[1, 2, 3], &[Some(0.5); 3], &[(1, 0.2)], 0.0, 0.5, 16).is_none());
+    }
     use crate::core::index_store::gate::test_mint;
 
     fn decl(name: &str) -> IndexDecl {

@@ -823,6 +823,7 @@ pub const GRAPH_TMP_SUFFIX: &str = ".hnsw.tmp";
 /// when each node's row confirms it, so a leftover costs disk and nothing
 /// else.
 pub fn remove_graph_files(dir: &Path, stem: &str) {
+    crate::core::search::lexicon::remove_files(dir, stem);
     let prefix = format!("{stem}.");
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
@@ -844,6 +845,16 @@ pub struct Placement {
 impl Placement {
     pub fn for_table(location: &Path, stem: &str) -> Placement {
         Placement { dir: location.join(format!("{stem}.idxr")) }
+    }
+
+    /// Where the index `index` of a `search_text` column saves its lexicon
+    /// (`core::search::lexicon`): `<location>/<stem>.<index>.lex`, named as
+    /// [`Self::graph_file`] names a graph.
+    pub fn lexicon_file(&self, index: &str) -> PathBuf {
+        let graph = self.graph_file(index);
+        let name = graph.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = name.strip_suffix(GRAPH_SUFFIX).unwrap_or(&name);
+        graph.with_file_name(format!("{name}{}", crate::core::search::lexicon::FILE_SUFFIX))
     }
 
     /// Where the vector index `index` saves its graph's shape:
