@@ -3561,6 +3561,14 @@ fn main() -> std::io::Result<()> {
         // clean point (docs/persistent-indexes.md §3).
         rasterizeddb_core::shutdown::seal_all(&sealing).await;
 
+        // The last commits to the bucket, waited for: the flush the signal
+        // started is a task the runtime's end would cancel. 30 s, inside
+        // a 60 s stop timeout (the cloud units') with the drain and the seal.
+        #[cfg(feature = "s3_backup")]
+        if let Some(service) = rasterizeddb_core::core::backup::service() {
+            service.finish_on_shutdown(std::time::Duration::from_secs(30)).await;
+        }
+
         // Both servers return once they have drained, so this is the last thing
         // the process does: flush what the WAL still holds so the next start-up
         // has nothing to replay.
