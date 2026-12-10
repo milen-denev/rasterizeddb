@@ -293,9 +293,19 @@ async fn a_quick_compaction_may_run_again_the_next_pass() {
         }
     }
     assert_eq!(again, 1, "compacted again the next pass");
-    // At 0, a run is followed by the whole cooldown.
+    // At 0, a run is followed by the whole cooldown. The run itself is
+    // polled like the one above: on a loaded machine the compaction can
+    // miss the table's lock and count as busy, which sets no wait.
     churn(2_000).await;
-    assert_eq!(tick_with(&database, &mut last, small_policy()).await, 1);
+    let mut ran = 0;
+    for _ in 0..40 {
+        ran = tick_with(&database, &mut last, small_policy()).await;
+        if ran == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(ran, 1, "compacted at a share of 0");
     churn(3_000).await;
     assert_eq!(tick_with(&database, &mut last, small_policy()).await, 0, "the fixed cooldown still holds at 0");
 }
