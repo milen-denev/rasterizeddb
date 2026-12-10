@@ -830,6 +830,56 @@ about four pieces, not 20 GiB.
   version 7. An older build refuses it rather than restoring without the
   pieces.
 
+### 10.16 Ledger and vault files
+
+A ledger keeps files beside a database that the log does not carry: the hash
+chain (`chain.log`), each vault's keyring of wrapped data keys
+(`vault-<id>.keys`), the vault audit log, the signing key and the anchor marks
+(`rdb_ledger/`, or `RDB_LEDGER_DIR`). Every log flush ships what changed in
+that directory since the last shipment, beside the bundles it follows, and
+every snapshot is followed by a whole copy (`backup/sidecars.rs`,
+`Manifest::sidecars`). Appends ship as tails, rewrites (a purge or a rotation
+renames a new keyring over the old) ship whole, and removals are recorded.
+
+A restore and a standby's promotion apply **every** shipment of the database's
+generation from the snapshot's first sequence on, not only those up to the
+target. These files never go back: a keyring only gains keys, except by a
+purge, which destroys them for good, and by a rotation, whose new wrapping is
+the one the provider still opens; the chain and the audit log are only
+appended to. So the newest copy holds every key the restored rows need, lacks
+the purged ones, and keeps the audit trail of what happened after the target.
+Stopping at the target, as 1.2.3 did, brought a purged key back on a restore
+to before the purge, and lost a key whose shipment failed and went out with a
+later one.
+
+The chain may then name transactions past the target, which the restored
+database never committed. `VERIFY LEDGER` passes over them (their ids read as
+aborted), and the database opens with its transaction ids above the highest
+one its chain names (`LedgerHooks::highest_chained_tx`,
+`TransactionManager::skip_through`, the skipped ids recorded as aborted), so
+none is taken again. Before, a restored database reused them, and `VERIFY`
+reported its new rows as missing.
+
+Each shipment records the database's generation (§15.2). A restore applies only
+its copy's own generation's shipments, a capture under a new generation is
+whole, and applying a whole shipment removes the files it does not list, so a
+dropped database's keyrings never reach the next database created under its
+name. A capture is skipped, and taken at the next flush, when the generation
+changes under it or the database's directory is gone. Shipments from a build
+before generations carry none; with any of those, a restore stops at the target
+as before, until the next snapshot.
+
+### 10.17 The archive at shutdown
+
+At the termination signal the server starts an archive flush while its
+listeners drain. After they have drained and the indexes are sealed, it flushes
+once more and waits for it, for at most 30 s, before the final checkpoint
+(`BackupService::finish_on_shutdown`). Before 1.2.4 only the first flush ran, in
+a task nothing waited for: a server that drained first ended the runtime under
+it ("segment compressor panicked: task … was cancelled") and the last commits
+stayed staged until the next start. A bucket that does not answer within the
+limit is logged and the staged segments ship at the next start.
+
 ## 11. Tests
 
 | Suite | Covers |
