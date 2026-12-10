@@ -55,12 +55,15 @@ pub const PROFILES: &[Profile] = &[
         title: "Mission-critical",
         summary: "No silent loss and no silent wrong answer: every best effort becomes a guarantee or a \
                   loud failure. For data whose loss or corruption would be unacceptable. Everything this \
-                  server offers for that is on, except checking row checksums on every read.",
+                  server offers for that is on.",
         tradeoff: "One log fsync per commit; with replication, a commit waits for a majority and writes \
                    stop on a node that cannot reach enough peers; runaway statements, abandoned \
                    transactions and idle sessions are cut off; every new table keeps row checksums; a \
                    daily backup restore costs a snapshot's download; writes stop while the data disk has \
-                   under 1 GiB free; past 90% of memory the statement holding the most is ended.",
+                   under 1 GiB free; past 90% of memory the statement holding the most is ended; every row a \
+                   query reads is read once more and checked against its checksum; a daily scrub reads \
+                   every row back at up to 32 MiB/s; each live snapshot is copied so reclamation can ask it what it sees; a damaged row is fetched from a peer; the start refuses a memory file system or a mount \
+                   without write barriers.",
         settings: &[
             hard("synchronous-commit", "on", "an acknowledged commit survives a power loss"),
             hard("wal-truncate-damaged", "off", "a damaged log refuses to open instead of dropping committed history"),
@@ -73,6 +76,11 @@ pub const PROFILES: &[Profile] = &[
             s("idle-session-timeout", "1800000", "a connection idle for 30 minutes is closed"),
             s("data-checksums", "on", "new tables keep a CRC of every row, so damage on disk is found by rdb_verify, VACUUM FULL and VERIFY BACKUP"),
             s("s3-verify-hours", "24", "the backup is restored and read back every day (with S3 backups)"),
+            s("data-checksums-verify", "on", "a query that reads a row whose bytes no longer match its checksum fails with XX001 instead of serving it"),
+            s("vacuum-precise-horizon", "on", "a long transaction holds back only the versions it can still see, so a report left open does not let the tables grow without bound"),
+            s("scrub-interval-hours", "24", "every row is read back daily at up to 32 MiB/s and checked against its checksum, so a damaged or unreadable row is found while a backup still holds it"),
+            s("repair-from-peers", "on", "with replication, a row the scrub finds damaged is rewritten from a peer's copy that matches its checksum"),
+            s("storage-check", "refuse", "the start refuses data on a memory file system or with write barriers off, where an acknowledged commit can be lost"),
             s("write-min-free", "1GiB", "writes stop with 53100 while the data disk has under 1 GiB free, so the log and the statements that free space never meet a full disk"),
             s("memory-limit", "90%", "past 90% of memory the statement holding the most fails with 53200, then the rest, before the kernel's out-of-memory killer ends the server"),
             s("log-level", "warn", "warnings reach the log"),

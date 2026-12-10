@@ -3118,6 +3118,46 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         help: "background reclamation, for every table in this database",
     },
     ConfigKey {
+        section: "vacuum",
+        key: "precise_horizon",
+        hot: true,
+        set_with: "SET CONFIG vacuum.precise_horizon = on",
+        options: "on|off",
+        help: "reclaim a version no live snapshot can see, so one long transaction does not hold back the space of every version deleted after it began",
+    },
+    ConfigKey {
+        section: "data_checksums",
+        key: "verify",
+        hot: true,
+        set_with: "SET CONFIG data_checksums.verify = on",
+        options: "on|off",
+        help: "a scan compares every row it reads with its checksum and fails with XX001 rather than serve a damaged one",
+    },
+    ConfigKey {
+        section: "scrub",
+        key: "repair_from_peers",
+        hot: true,
+        set_with: "SET CONFIG scrub.repair_from_peers = on",
+        options: "on|off",
+        help: "a damaged row the scrub finds is rewritten from a replication peer's copy with the same checksum",
+    },
+    ConfigKey {
+        section: "scrub",
+        key: "interval_hours",
+        hot: true,
+        set_with: "SET CONFIG scrub.interval_hours = 24",
+        options: "",
+        help: "hours between background scrubs, which read every row back and check it against its checksum (0 is off)",
+    },
+    ConfigKey {
+        section: "scrub",
+        key: "rate_mb",
+        hot: true,
+        set_with: "SET CONFIG scrub.rate_mb = 32",
+        options: "",
+        help: "the most a scrub reads, in MiB a second (0 is no limit)",
+    },
+    ConfigKey {
         section: "auto_compact",
         key: "enabled",
         hot: true,
@@ -3171,7 +3211,15 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         hot: true,
         set_with: "SET CONFIG auto_compact.cooldown_secs = 600",
         options: "",
-        help: "least seconds between two automatic compactions of one table or partition",
+        help: "seconds between two automatic compactions of one table or partition; with time_share_pct on, the most it waits",
+    },
+    ConfigKey {
+        section: "auto_compact",
+        key: "time_share_pct",
+        hot: true,
+        set_with: "SET CONFIG auto_compact.time_share_pct = 2",
+        options: "",
+        help: "percent of its time a table may spend stopped by automatic compaction: a run of d waits d * 100 / pct before the next, at most cooldown_secs; 0 always waits cooldown_secs",
     },
     ConfigKey {
         section: "auto_compact",
@@ -3403,13 +3451,19 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             #[cfg(not(feature = "query_stats"))]
             ("query_stats", _) => "not built".to_string(),
             ("vacuum", "enabled") => "per table".to_string(),
+            ("vacuum", "precise_horizon") => if crate::core::vacuum::precise_horizon() { "on" } else { "off" }.to_string(),
             ("auto_compact", "enabled") => if crate::auto_compact_enabled() { "on" } else { "off" }.to_string(),
+            ("data_checksums", "verify") => if crate::core::row_checksums::verify_on() { "on" } else { "off" }.to_string(),
+            ("scrub", "interval_hours") => crate::core::scrub::interval_hours().to_string(),
+            ("scrub", "rate_mb") => crate::core::scrub::rate_mb().to_string(),
+            ("scrub", "repair_from_peers") => if crate::core::scrub::repair_from_peers() { "on" } else { "off" }.to_string(),
             ("auto_compact", "interval_secs") => crate::auto_compact_interval_secs().to_string(),
             ("auto_compact", "min_slots") => crate::auto_compact_min_slots().to_string(),
             ("auto_compact", "ratio") => crate::auto_compact_ratio().to_string(),
             ("auto_compact", "dead_fraction") => crate::auto_compact_dead_fraction().to_string(),
             ("auto_compact", "dead_fraction_max_slots") => crate::auto_compact_dead_fraction_max_slots().to_string(),
             ("auto_compact", "cooldown_secs") => crate::auto_compact_cooldown_secs().to_string(),
+            ("auto_compact", "time_share_pct") => crate::auto_compact_time_share_pct().to_string(),
             ("auto_compact", "checkpoint_wait_ms") => crate::auto_compact_checkpoint_wait_ms().to_string(),
             ("roles", "create_database_roles") => crate::auth::create_database_roles().to_string(),
             ("partition", "open_budget") => crate::core::partition::budget::process_figures().0.to_string(),
@@ -3476,7 +3530,7 @@ fn pending_of(k: &ConfigKey) -> String {
 /// unless a flag set it at start-up: that flag wins at the next start, so it
 /// stays `command line`.
 fn source_of(k: &ConfigKey) -> String {
-    if k.hot && !PROCESS_WIDE_SECTIONS.contains(&k.section) {
+    if k.hot && !process_wide(k.section, k.key) {
         return String::new();
     }
     crate::configuration::saved::source(&format!("{}.{}", k.section, k.key)).name().to_string()
@@ -3546,7 +3600,7 @@ fn spec_of(key: &str) -> Option<&'static ConfigKey> {
 /// save that fails does not fail the statement; the reply says so.
 fn save_hot(spec: &ConfigKey, value: &str) -> String {
     let full = format!("{}.{}", spec.section, spec.key);
-    if !PROCESS_WIDE_SECTIONS.contains(&spec.section) {
+    if !process_wide(spec.section, spec.key) {
         return "; not saved: it acts on this database, so a restart returns it to the start-up value".to_string();
     }
     let value = value.trim().trim_matches(|c| c == '\'' || c == '"');
@@ -3582,7 +3636,7 @@ pub fn apply_saved_hot_keys(
 ) -> Vec<String> {
     use crate::configuration::saved::{self, Source};
     let mut warnings = Vec::new();
-    for k in CONFIG_KEYS.iter().filter(|k| k.hot && PROCESS_WIDE_SECTIONS.contains(&k.section)) {
+    for k in CONFIG_KEYS.iter().filter(|k| k.hot && process_wide(k.section, k.key)) {
         let full = format!("{}.{}", k.section, k.key);
         let (text, source) = if given(&full) {
             (String::new(), Source::CommandLine)
@@ -3674,7 +3728,7 @@ async fn set_config_in(database: Option<&Arc<Database>>, key: &str, value: &str)
         return Ok(reply);
     }
 
-    if PROCESS_WIDE_SECTIONS.contains(&section) {
+    if process_wide(section, name) {
         return set_process_wide(key, section, name, value);
     }
     match section {
@@ -3750,7 +3804,20 @@ async fn set_config_in(database: Option<&Arc<Database>>, key: &str, value: &str)
 /// database's: what a session's `SET CONFIG` saves, and what a start applies
 /// from the settings file ([`apply_saved_hot_keys`]). `replication.*` and
 /// `vacuum.enabled` act on an open database and are neither.
-const PROCESS_WIDE_SECTIONS: &[&str] = &["wal", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles", "foreign_keys", "mssql"];
+const PROCESS_WIDE_SECTIONS: &[&str] = &[
+    "wal", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles", "foreign_keys", "mssql",
+    "data_checksums", "scrub",
+];
+
+/// Whether `section.name` is process-wide: its section's, or one key of a
+/// section that otherwise acts on a database (`vacuum.precise_horizon`
+/// beside the per-database `vacuum.enabled`). `data_checksums` and `scrub`
+/// were left out of the list when their keys were added, so `SET CONFIG`
+/// refused every one of them ("has no live setter"), and
+/// `vacuum.precise_horizon` was applied but never saved.
+fn process_wide(section: &str, name: &str) -> bool {
+    PROCESS_WIDE_SECTIONS.contains(&section) || (section, name) == ("vacuum", "precise_horizon")
+}
 
 /// Sets one process-wide hot key. Synchronous, so that a start can apply the
 /// saved ones before its runtime exists.
@@ -3885,6 +3952,54 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 _ => Err(format!("`{}` has no live setter", key)),
             }
         }
+        "vacuum" => match name {
+            "precise_horizon" => {
+                let on = parse_bool(value.trim().trim_matches('\''))?;
+                crate::core::vacuum::set_precise_horizon(on);
+                Ok(format!(
+                    "the precise version horizon is now {}{}",
+                    if on { "on" } else { "off" },
+                    if on { " (for snapshots taken from now; older ones keep the bound until they end)" } else { "" }
+                ))
+            }
+            _ => Err(format!("`{}` has no live setter", key)),
+        },
+        "data_checksums" => {
+            let v = value.trim().trim_matches('\'');
+            match name {
+                "verify" => {
+                    let on = parse_bool(v)?;
+                    crate::core::row_checksums::set_verify(on);
+                    Ok(format!("checking rows against their checksums on read is now {}", if on { "on" } else { "off" }))
+                }
+                _ => Err(format!("`{}` has no live setter", key)),
+            }
+        }
+        "scrub" => {
+            let v = value.trim().trim_matches('\'');
+            match name {
+                "interval_hours" => {
+                    let h: f64 = v
+                        .parse()
+                        .ok()
+                        .filter(|h: &f64| h.is_finite() && *h >= 0.0)
+                        .ok_or_else(|| format!("`{}` is not a number of hours for {}", value, key))?;
+                    crate::core::scrub::set_interval_hours(h);
+                    Ok(format!("{key} is now {}", crate::core::scrub::interval_hours()))
+                }
+                "rate_mb" => {
+                    let n: u64 = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
+                    crate::core::scrub::set_rate_mb(n);
+                    Ok(format!("{key} is now {}", crate::core::scrub::rate_mb()))
+                }
+                "repair_from_peers" => {
+                    let on = parse_bool(v)?;
+                    crate::core::scrub::set_repair_from_peers(on);
+                    Ok(format!("repairing damaged rows from a peer is now {}", if on { "on" } else { "off" }))
+                }
+                _ => Err(format!("`{}` has no live setter", key)),
+            }
+        }
         "auto_compact" => {
             let v = value.trim().trim_matches('\'');
             match name {
@@ -3925,6 +4040,10 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 "cooldown_secs" => {
                     crate::set_auto_compact_cooldown_secs(n);
                     crate::auto_compact_cooldown_secs()
+                }
+                "time_share_pct" => {
+                    crate::set_auto_compact_time_share_pct(n);
+                    crate::auto_compact_time_share_pct()
                 }
                 "checkpoint_wait_ms" => {
                     crate::set_auto_compact_checkpoint_wait_ms(n);

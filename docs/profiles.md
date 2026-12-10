@@ -39,7 +39,9 @@ mission-critical   --synchronous-commit on (required), --wal-truncate-damaged of
                    --replication-strict on, --statement-timeout-ms 30000,
                    --idle-in-transaction-session-timeout 60000, --log-level warn,
                    --data-checksums on, --s3-verify-hours 24,
-                   --write-min-free 1GiB, --memory-limit 90%
+                   --data-checksums-verify on, --vacuum-precise-horizon on,
+                   --scrub-interval-hours 24, --repair-from-peers on,
+                   --storage-check refuse, --write-min-free 1GiB, --memory-limit 90%
 high-availability  --replication-mode majority (quorum of half the peers, rounded up),
                    --replication-strict on, --replication-ack-timeout-ms 2000,
                    --synchronous-commit on (required)

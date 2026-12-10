@@ -1223,8 +1223,8 @@ impl StandbyService {
     }
 
     /// Lays the source's sidecar shipments for this database, from the
-    /// seed snapshot's first sequence through the bundle the copy replayed
-    /// to, onto the copy (or the directory the ledger names for it once it
+    /// seed snapshot's first sequence on, those of the copy's generation
+    /// ([`super::sidecars::shipments_for`]), onto the copy (or the directory the ledger names for it once it
     /// is a database here).
     async fn promote_sidecars(
         &self,
@@ -1240,6 +1240,7 @@ impl StandbyService {
             &manifest.sidecars,
             &state.name,
             state.first_sequence,
+            crate::core::database::generation::read(&layout.copy()).as_deref(),
             &segments,
             Some(state.applied_lsn),
         );

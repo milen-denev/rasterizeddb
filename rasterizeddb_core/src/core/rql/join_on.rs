@@ -86,8 +86,24 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
             &sql[source_at + close..]
         ));
     }
-    if crate::core::rql::lexer_ct::split_definitions(source).len() > 1 {
-        return None;
+    // `FROM a, b, c LEFT JOIN x ON x.k = <expression over a>` (a correlated
+    // subquery's `LATERAL` item over a comma join, TPC-H Q17 and Q21): the
+    // commas as the cross joins they are, which the planner keys from the
+    // WHERE as it keys a comma join. Left as it was, the operand was never
+    // computed and the join tested every pair (past its memory budget).
+    // Only when something is computed: otherwise the text stays as written.
+    let pieces = crate::core::rql::lexer_ct::split_definitions(source);
+    if pieces.len() > 1 {
+        // `a, b RIGHT JOIN c` pads `c`'s unmatched rows once for every row
+        // of `a`; `(a CROSS JOIN b) RIGHT JOIN c` once.
+        if pieces.iter().any(|p| p.trim().is_empty())
+            || ["RIGHT", "FULL"].iter().any(|w| find_keyword(source, w, 0).is_some())
+        {
+            return None;
+        }
+        let crossed = pieces.iter().map(|p| p.trim()).collect::<Vec<_>>().join(" CROSS JOIN ");
+        let respelled = format!("{} {} {}", &sql[..source_at], crossed, &sql[source_end..]);
+        return rewrite_select(&respelled, columns_of);
     }
 
     // The relations, in order, and where each one's text and `ON` are.
@@ -387,6 +403,27 @@ mod tests {
             rewrite_statement("SELECT a.id FROM t a JOIN u b ON a.g = b.id::text JOIN w ON w.k = a.id", &columns).unwrap(),
             "SELECT a.id FROM t a JOIN (SELECT \"id\", \"v\", b.id::text AS __j0 FROM u b) b ON a.g = b.__j0 JOIN w ON w.k = a.id"
         );
+    }
+
+    /// A comma join before the computed operand: the commas as the cross
+    /// joins they are (a correlated subquery's key over TPC-H Q21's
+    /// `supplier, lineitem l1, …`). Not before a RIGHT or FULL join, and not
+    /// with nothing to compute.
+    #[test]
+    fn a_comma_join_is_read_as_cross_joins() {
+        assert_eq!(
+            rewrite_statement("SELECT a.id FROM w, t a, u b LEFT JOIN t c ON c.g = coalesce(a.id::text, 'n') WHERE w.k = a.id", &columns)
+                .unwrap(),
+            "SELECT a.id FROM (SELECT \"id\", \"g\", \"n\", coalesce(a.id::text, 'n') AS __j0 FROM t a) a CROSS JOIN u b \
+             LEFT JOIN t c ON c.g = a.__j0 WHERE w.k = a.id"
+                .replace("FROM (SELECT", "FROM w CROSS JOIN (SELECT")
+        );
+        for sql in [
+            "SELECT a.id FROM w, t a, u b WHERE w.k = a.id",
+            "SELECT a.id FROM w, t a RIGHT JOIN u b ON b.v = a.id::text",
+        ] {
+            assert_eq!(rewrite_statement(sql, &columns), None, "{sql}");
+        }
     }
 
     #[test]

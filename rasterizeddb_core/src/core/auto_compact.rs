@@ -126,6 +126,8 @@ impl Thresholds {
 struct Policy {
     thresholds: Thresholds,
     cooldown: Duration,
+    /// [`crate::auto_compact_time_share_pct`].
+    time_share_pct: u64,
 }
 
 impl Policy {
@@ -133,7 +135,21 @@ impl Policy {
         Policy {
             thresholds: Thresholds::current(),
             cooldown: Duration::from_secs(crate::auto_compact_cooldown_secs()),
+            time_share_pct: crate::auto_compact_time_share_pct(),
         }
+    }
+
+    /// How long a table whose compaction took `took` waits before the next:
+    /// the run's time over the share it may take of the table's, never more
+    /// than the cooldown. The cooldown is there to bound how long the table
+    /// is stopped; a table that compacts in milliseconds need not wait ten
+    /// minutes, meanwhile growing its pointer file by megabytes (2,000
+    /// accounts under constant transfers: 13 MB in three minutes).
+    fn wait_after(&self, took: Duration) -> Duration {
+        if self.time_share_pct == 0 {
+            return self.cooldown;
+        }
+        took.saturating_mul(100).checked_div(self.time_share_pct as u32).unwrap_or(self.cooldown).min(self.cooldown)
     }
 }
 
@@ -216,7 +232,8 @@ where
     });
 }
 
-/// When each table (pid `None`) or partition was last compacted or failed.
+/// When each table (pid `None`) or partition may next be compacted, set by
+/// its last run or failure (`settle`).
 type Last = HashMap<(u64, String, Option<u32>), Instant>;
 
 /// One pass over one database. Returns how many compactions it ran.
@@ -244,11 +261,13 @@ async fn tick_with(database: &rclite::Arc<Database>, last: &mut Last, policy: Po
         if database.is_partitioned(&name) {
             for (pid, m) in measure_partitions(database, &name).await {
                 let key = (database.id, name.clone(), Some(pid));
-                if last.get(&key).is_some_and(|at| at.elapsed() < policy.cooldown) || !m.due(&policy.thresholds) {
+                if last.get(&key).is_some_and(|until| Instant::now() < *until) || !m.due(&policy.thresholds) {
                     continue;
                 }
                 let what = format!("partition {pid} of \"{name}\"");
+                let started = Instant::now();
                 let outcome = compact_part(database, &name, pid).await;
+                let wait = policy.wait_after(started.elapsed());
                 ran += usize::from(matches!(outcome, Outcome::Done));
                 let after = match outcome {
                     Outcome::Done => {
@@ -256,12 +275,12 @@ async fn tick_with(database: &rclite::Arc<Database>, last: &mut Last, policy: Po
                     }
                     _ => None,
                 };
-                settle(outcome, &what, m, after, key, last);
+                settle(outcome, &what, m, after, key, last, wait, policy.cooldown);
             }
             continue;
         }
         let key = (database.id, name.clone(), None);
-        if last.get(&key).is_some_and(|at| at.elapsed() < policy.cooldown) {
+        if last.get(&key).is_some_and(|until| Instant::now() < *until) {
             continue;
         }
         let Some(m) = measure(database, &name).await else { continue };
@@ -269,20 +288,33 @@ async fn tick_with(database: &rclite::Arc<Database>, last: &mut Last, policy: Po
             continue;
         }
         let what = format!("\"{name}\"");
+        let started = Instant::now();
         let outcome = compact(database, &name).await;
+        let wait = policy.wait_after(started.elapsed());
         ran += usize::from(matches!(outcome, Outcome::Done));
         let after = match outcome {
             Outcome::Done => measure(database, &name).await.map(|m| m.slots),
             _ => None,
         };
-        settle(outcome, &what, m, after, key, last);
+        settle(outcome, &what, m, after, key, last, wait, policy.cooldown);
     }
     ran
 }
 
 /// Counts and logs one compaction's outcome (`after`: the slots it left),
-/// and starts its cooldown.
-fn settle(outcome: Outcome, what: &str, m: Measure, after: Option<u64>, key: (u64, String, Option<u32>), last: &mut Last) {
+/// and sets when the table may be compacted again: `wait` after a run,
+/// `cooldown` after a failure.
+#[allow(clippy::too_many_arguments)]
+fn settle(
+    outcome: Outcome,
+    what: &str,
+    m: Measure,
+    after: Option<u64>,
+    key: (u64, String, Option<u32>),
+    last: &mut Last,
+    wait: Duration,
+    cooldown: Duration,
+) {
     match outcome {
         Outcome::Done => {
             RUNS.fetch_add(1, Ordering::Relaxed);
@@ -292,7 +324,7 @@ fn settle(outcome: Outcome, what: &str, m: Measure, after: Option<u64>, key: (u6
                 m.live,
                 after.map_or_else(|| "?".to_string(), |s| s.to_string())
             );
-            last.insert(key, Instant::now());
+            last.insert(key, Instant::now() + wait);
         }
         Outcome::Busy => {
             SKIPPED_BUSY.fetch_add(1, Ordering::Relaxed);
@@ -301,7 +333,7 @@ fn settle(outcome: Outcome, what: &str, m: Measure, after: Option<u64>, key: (u6
             warn!("auto-compaction of {what} failed: {e}");
             // Not retried every interval: a failure that recurs would
             // otherwise log once a minute for ever.
-            last.insert(key, Instant::now());
+            last.insert(key, Instant::now() + cooldown);
         }
     }
 }

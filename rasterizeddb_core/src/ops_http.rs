@@ -159,6 +159,7 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
 
     let mut wal_rows = String::new();
     let mut checkpoint_rows = String::new();
+    let mut sync_rows = String::new();
     let mut repl_rows = String::new();
     for entry in &listing {
         let Some(database) = catalog.get(&entry.name) else {
@@ -174,6 +175,18 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
                 wal_rows,
                 "rdb_wal_poisoned{{database=\"{db}\",location=\"{loc}\"}} {}",
                 wal.is_poisoned() as u8
+            );
+            let sync = wal.sync_stats();
+            let _ = writeln!(
+                sync_rows,
+                "rdb_wal_syncs_total{{database=\"{db}\",location=\"{loc}\"}} {}\n\
+                 rdb_wal_sync_seconds_total{{database=\"{db}\",location=\"{loc}\"}} {:.6}\n\
+                 rdb_wal_sync_max_seconds{{database=\"{db}\",location=\"{loc}\"}} {:.6}\n\
+                 rdb_wal_syncs_slow_total{{database=\"{db}\",location=\"{loc}\"}} {}",
+                sync.syncs,
+                sync.nanos as f64 / 1e9,
+                sync.max_nanos as f64 / 1e9,
+                sync.slow,
             );
             let (declined, failed) = wal.checkpoint_counts();
             let _ = writeln!(
@@ -215,6 +228,55 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
     family(&mut out, "rdb_wal_checkpoints_declined_total", "counter", "checkpoints that declined to cut the log");
     family(&mut out, "rdb_wal_checkpoints_failed_total", "counter", "checkpoints that failed");
     out.push_str(&checkpoint_rows);
+    family(&mut out, "rdb_wal_syncs_total", "counter", "log fsyncs timed since start");
+    family(&mut out, "rdb_wal_sync_seconds_total", "counter", "time spent in log fsyncs since start");
+    family(&mut out, "rdb_wal_sync_max_seconds", "gauge", "the longest log fsync since start");
+    family(&mut out, "rdb_wal_syncs_slow_total", "counter", "log fsyncs longer than --slow-sync-warn-ms: a disk failing slowly");
+    out.push_str(&sync_rows);
+    {
+        let (verified, failed) = crate::core::row_checksums::verify_counts();
+        family(&mut out, "rdb_rows_checksum_verified_total", "counter", "rows a scan checked against their checksum (--data-checksums-verify)");
+        let _ = writeln!(out, "rdb_rows_checksum_verified_total {verified}");
+        family(&mut out, "rdb_rows_checksum_failed_total", "counter", "rows a scan refused (XX001) because their bytes no longer match their checksum");
+        let _ = writeln!(out, "rdb_rows_checksum_failed_total {failed}");
+    }
+    family(&mut out, "rdb_vacuum_precise_horizon", "gauge", "1 when reclamation frees versions no live snapshot sees (--vacuum-precise-horizon)");
+    let _ = writeln!(out, "rdb_vacuum_precise_horizon {}", crate::core::vacuum::precise_horizon() as u8);
+    family(&mut out, "rdb_vacuum_precise_reclaimed_total", "counter", "versions freed that the oldest-snapshot bound alone would have held, each counted once");
+    let _ = writeln!(out, "rdb_vacuum_precise_reclaimed_total {}", crate::core::vacuum::precise_freed());
+    {
+        let (repaired, left) = crate::core::scrub::repair_totals();
+        family(&mut out, "rdb_scrub_repaired_rows_total", "counter", "damaged rows rewritten from a peer's copy (--repair-from-peers)");
+        let _ = writeln!(out, "rdb_scrub_repaired_rows_total {repaired}");
+        family(&mut out, "rdb_scrub_repair_failed_rows_total", "counter", "damaged rows no peer had a matching copy of, or that could not be written");
+        let _ = writeln!(out, "rdb_scrub_repair_failed_rows_total {left}");
+    }
+    {
+        let t = crate::core::scrub::totals();
+        family(&mut out, "rdb_scrub_passes_total", "counter", "background scrub passes finished");
+        let _ = writeln!(out, "rdb_scrub_passes_total {}", t.passes);
+        family(&mut out, "rdb_scrub_rows_total", "counter", "rows the scrub has read");
+        let _ = writeln!(out, "rdb_scrub_rows_total {}", t.rows);
+        family(&mut out, "rdb_scrub_bytes_total", "counter", "bytes the scrub has read");
+        let _ = writeln!(out, "rdb_scrub_bytes_total {}", t.bytes);
+        family(&mut out, "rdb_scrub_damaged_rows_total", "counter", "rows the scrub found differing from their checksum");
+        let _ = writeln!(out, "rdb_scrub_damaged_rows_total {}", t.mismatched);
+        family(&mut out, "rdb_scrub_unreadable_rows_total", "counter", "rows the scrub could not read");
+        let _ = writeln!(out, "rdb_scrub_unreadable_rows_total {}", t.unreadable);
+        family(&mut out, "rdb_scrub_last_ok", "gauge", "1 when the last scrub pass found nothing (1 before any)");
+        let _ = writeln!(out, "rdb_scrub_last_ok {}", t.last_ok as u8);
+        family(&mut out, "rdb_scrub_last_timestamp_seconds", "gauge", "when the last scrub pass ended, 0 for never");
+        let _ = writeln!(out, "rdb_scrub_last_timestamp_seconds {}", t.last_finished);
+        family(&mut out, "rdb_scrub_interval_hours", "gauge", "hours between scrub passes, 0 when off");
+        let _ = writeln!(out, "rdb_scrub_interval_hours {}", crate::core::scrub::interval_hours());
+    }
+    {
+        let (unsafe_found, caution) = crate::core::storage_check::counts();
+        family(&mut out, "rdb_storage_unsafe_findings", "gauge", "storage-check findings at start where an acknowledged commit can be lost");
+        let _ = writeln!(out, "rdb_storage_unsafe_findings {unsafe_found}");
+        family(&mut out, "rdb_storage_caution_findings", "gauge", "storage-check findings at start worth an operator's look");
+        let _ = writeln!(out, "rdb_storage_caution_findings {caution}");
+    }
     #[cfg(feature = "s3_backup")]
     {
         use std::sync::atomic::Ordering::Relaxed;

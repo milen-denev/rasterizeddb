@@ -97,15 +97,42 @@ pub struct Snapshot {
 #[derive(Debug, Default)]
 pub struct SnapshotRegistry {
     live: parking_lot::Mutex<std::collections::BTreeMap<TxId, usize>>,
+    /// A copy of every live snapshot, kept while the precise version horizon
+    /// is on (`vacuum::set_precise_horizon`), so reclamation can ask each one
+    /// whether it sees a version instead of bounding by the oldest `xmin`.
+    views: parking_lot::Mutex<std::collections::BTreeMap<u64, Snapshot>>,
+    next_view: std::sync::atomic::AtomicU64,
+    /// Live snapshots registered without a view (the setting was off when
+    /// they were taken). While any is alive the precise rule is not used.
+    blind: std::sync::atomic::AtomicUsize,
 }
 
 impl SnapshotRegistry {
-    fn register(self: &Arc<Self>, xmin: TxId) -> Arc<SnapshotRegistration> {
+    fn register(self: &Arc<Self>, snapshot: &Snapshot) -> Arc<SnapshotRegistration> {
+        let xmin = snapshot.xmin;
         *self.live.lock().entry(xmin).or_insert(0) += 1;
+        let view = if crate::core::vacuum::precise_horizon() {
+            let id = self.next_view.fetch_add(1, Ordering::Relaxed);
+            self.views.lock().insert(id, snapshot.clone());
+            Some(id)
+        } else {
+            self.blind.fetch_add(1, Ordering::AcqRel);
+            None
+        };
         Arc::new(SnapshotRegistration {
             registry: Arc::clone(self),
             xmin,
+            view,
         })
+    }
+
+    /// Every live snapshot, or `None` when some were taken without a copy.
+    pub fn views(&self) -> Option<Vec<Snapshot>> {
+        let views = self.views.lock();
+        if self.blind.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        Some(views.values().cloned().collect())
     }
 
     /// The lowest `xmin` of any live snapshot.
@@ -124,10 +151,19 @@ impl SnapshotRegistry {
 pub struct SnapshotRegistration {
     registry: Arc<SnapshotRegistry>,
     xmin: TxId,
+    view: Option<u64>,
 }
 
 impl Drop for SnapshotRegistration {
     fn drop(&mut self) {
+        match self.view {
+            Some(id) => {
+                self.registry.views.lock().remove(&id);
+            }
+            None => {
+                self.registry.blind.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         let mut live = self.registry.live.lock();
         if let Some(count) = live.get_mut(&self.xmin) {
             *count -= 1;
@@ -361,6 +397,18 @@ pub struct TransactionManager {
     /// shared `RwLock` read is a write to the lock word, so eight workers were
     /// ping-ponging one line between them per row.
     savepoints: AtomicUsize,
+    /// The least id in `parent` or `rolled_back`, `TxId::MAX` when both are
+    /// empty; republished with `savepoints`.
+    ///
+    /// Ids only grow, so an id below it cannot be in either map, and
+    /// `outcome` answers it from the status log without `inner`. The count
+    /// alone did not do: under MySQL or SQL Server statements in a block
+    /// some savepoint is open nearly always, and every row a scan looked at
+    /// took `inner` shared against every BEGIN and COMMIT taking it
+    /// exclusively (bank over MySQL: 76% of server time in the lock).
+    /// A sub-transaction's outcome reaches the log (`retire_family`) before
+    /// its entry goes and the bound moves past it.
+    oldest_savepoint: CacheGuard<AtomicU64>,
     /// Last id passed to [`TransactionManager::mark_wrote`].
     ///
     /// Marking happens per row written, not per statement, so the hot path has
@@ -777,6 +825,7 @@ impl TransactionManager {
             in_place: std::sync::Mutex::new(0),
             in_place_done: std::sync::Condvar::new(),
             savepoints: AtomicUsize::new(0),
+            oldest_savepoint: AtomicU64::new(TxId::MAX).into(),
             last_writer: AtomicU64::new(NO_TX).into(),
             snapshots: Arc::new(SnapshotRegistry::default()),
             next_settle_at: AtomicU64::new(0),
@@ -906,6 +955,43 @@ impl TransactionManager {
                     .store(reservation.reserved(), Ordering::Release);
             }
         }
+    }
+
+    /// Never hands out `highest` or an id below it, the ids skipped recorded
+    /// as aborted: ids a sidecar the log does not carry names (a ledger
+    /// chain rebuilt by a restore, `LedgerHooks::highest_chained_tx`), which
+    /// this log may end below. The reservation is raised past them first;
+    /// if that fails the ids are still skipped, and a commit past the mark is
+    /// refused (`check_ids_reserved`) until a `begin` raises it, so an id is
+    /// never reused either way.
+    pub fn skip_through(&self, highest: TxId) -> std::io::Result<()> {
+        if highest == TxId::MAX {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "no transaction id past the highest"));
+        }
+        let to = highest + 1;
+        // In `begin`'s order: the in-place latch, the reservation, `inner`.
+        let in_place = lock(&self.in_place);
+        let mut reservation = self.reservation.lock();
+        if self.next_id.load(Ordering::Acquire) >= to {
+            return Ok(());
+        }
+        let covered = reservation.cover_via(to, |r, mark| self.write_reservation(r, mark));
+        let failed = covered.as_ref().err().map(|e| std::io::Error::new(e.kind(), e.to_string()));
+        self.note_reservation(&reservation, covered);
+        let mut inner = self.inner.write();
+        let from = inner.next_id;
+        if from < to {
+            self.status.record_unfinished_as_aborted(from, to);
+            inner.next_id = to;
+            self.next_id.store(to, Ordering::Release);
+        }
+        drop(inner);
+        drop(reservation);
+        drop(in_place);
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        self.status.flush()
     }
 
     /// The durable reservation mark. Diagnostic; `TxId::MAX` when nothing is
@@ -1142,6 +1228,15 @@ impl TransactionManager {
             inner.parent.len() + inner.rolled_back.len(),
             Ordering::Release,
         );
+        let oldest = inner
+            .parent
+            .first_key_value()
+            .map(|(id, _)| *id)
+            .into_iter()
+            .chain(inner.rolled_back.first().copied())
+            .min()
+            .unwrap_or(TxId::MAX);
+        self.oldest_savepoint.store(oldest, Ordering::Release);
     }
 
     /// Takes `tx` and every savepoint under it out of the running set.
@@ -1288,7 +1383,7 @@ impl TransactionManager {
     /// only hold a savepoint id it was handed after the savepoint was
     /// published, so the zero count cannot hide one from it.
     pub fn top_level(&self, tx: TxId) -> TxId {
-        if self.savepoints.load(Ordering::Acquire) == 0 {
+        if self.savepoints.load(Ordering::Acquire) == 0 || tx < self.oldest_savepoint.load(Ordering::Acquire) {
             return tx;
         }
         let inner = self.inner.read();
@@ -1704,6 +1799,11 @@ impl TransactionManager {
         if self.savepoints.load(Ordering::Acquire) == 0 {
             return self.status.outcome(tx);
         }
+        // Older than every savepoint still on the books: neither map can
+        // hold it (see `oldest_savepoint`).
+        if tx < self.oldest_savepoint.load(Ordering::Acquire) {
+            return self.status.outcome(tx);
+        }
 
         // A sub-transaction has no outcome of its own: rolled back explicitly,
         // or whatever its parent turns out to be. Resolving here rather than at
@@ -1774,7 +1874,7 @@ impl TransactionManager {
     /// neither.
     fn snapshot_now_locked(&self, inner: &Inner, own: TxId) -> Snapshot {
         let mut snapshot = Self::unregistered_snapshot_locked(inner, own);
-        snapshot.registration = Some(self.snapshots.register(snapshot.xmin));
+        snapshot.registration = Some(self.snapshots.register(&snapshot));
         snapshot
     }
 
@@ -1850,6 +1950,24 @@ impl TransactionManager {
         self.snapshots.oldest()
     }
 
+    /// What the precise version horizon decides from, read under one lock:
+    /// the next id, the running set and every live snapshot. `None` while a
+    /// live snapshot was taken without a copy (the setting was off then).
+    ///
+    /// A snapshot registered while this runs was taken under a read lock
+    /// overlapping this one, so from the same running set: missing it is
+    /// harmless, because the precise rule only frees what a snapshot of this
+    /// state cannot see.
+    pub fn precise_sample(&self) -> Option<crate::core::vacuum::PreciseSample> {
+        let inner = self.inner.read();
+        let views = self.snapshots.views()?;
+        Some(crate::core::vacuum::PreciseSample {
+            next: inner.next_id,
+            running: inner.running.clone(),
+            views,
+        })
+    }
+
     /// Live snapshots. Diagnostic.
     pub fn live_snapshots(&self) -> usize {
         self.snapshots.len()
@@ -1921,6 +2039,17 @@ impl TransactionManager {
             self.savepoints.load(Ordering::Acquire),
             inner.parent.len() + inner.rolled_back.len(),
             "savepoint count drifted from the maps it mirrors"
+        );
+        debug_assert_eq!(
+            self.oldest_savepoint.load(Ordering::Acquire),
+            inner
+                .parent
+                .keys()
+                .chain(inner.rolled_back.iter())
+                .min()
+                .copied()
+                .unwrap_or(TxId::MAX),
+            "oldest savepoint drifted from the maps it mirrors"
         );
         inner.parent.len() + inner.children.len() + inner.rolled_back.len()
     }
@@ -2301,6 +2430,33 @@ mod savepoint_tests {
     /// come back to zero, or the fast path is lost for the life of the process.
     ///
     /// `bookkeeping_entries` asserts the two agree, so calling it is the check.
+    /// `outcome` answers an id below every live savepoint from the log, and
+    /// one at or above it through the maps: a rolled-back savepoint reads
+    /// aborted, a released one follows its parent, and after the parent
+    /// retires the bound lets go.
+    #[test]
+    fn ids_older_than_every_savepoint_resolve_from_the_log() {
+        let m = TransactionManager::in_memory();
+        let done = m.begin();
+        m.commit(done);
+        let outer = m.begin();
+        let kept = m.begin_savepoint(outer);
+        let dropped = m.begin_savepoint(outer);
+        m.rollback_savepoint(dropped);
+        m.bookkeeping_entries();
+        assert_eq!(m.oldest_savepoint.load(Ordering::Acquire), kept);
+        assert_eq!(m.outcome(done), TxOutcome::Committed);
+        assert_eq!(m.outcome(outer), TxOutcome::InProgress);
+        assert_eq!(m.outcome(kept), TxOutcome::InProgress);
+        assert_eq!(m.outcome(dropped), TxOutcome::Aborted);
+        assert_eq!(m.top_level(kept), outer);
+        m.commit(outer);
+        m.bookkeeping_entries();
+        assert_eq!(m.oldest_savepoint.load(Ordering::Acquire), TxId::MAX);
+        assert_eq!(m.outcome(kept), TxOutcome::Committed);
+        assert_eq!(m.outcome(dropped), TxOutcome::Aborted);
+    }
+
     #[test]
     fn the_published_savepoint_count_follows_the_maps() {
         let m = TransactionManager::in_memory();

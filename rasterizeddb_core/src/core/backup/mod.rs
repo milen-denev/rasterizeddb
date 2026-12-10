@@ -2782,12 +2782,16 @@ impl BackupService {
     /// and without an earlier one.
     /// The directory holding `database`'s ledger and vault sidecars.
     fn sidecar_dir_of(&self, database: &str) -> PathBuf {
-        let store = if database.is_empty() {
-            self.location.clone()
+        crate::core::ledger_hooks::sidecar_dir(&self.database_dir_of(database).to_string_lossy())
+    }
+
+    /// `database`'s own directory.
+    fn database_dir_of(&self, database: &str) -> PathBuf {
+        if database.is_empty() {
+            PathBuf::from(&self.location)
         } else {
-            Path::new(&self.location).join(database).to_string_lossy().into_owned()
-        };
-        crate::core::ledger_hooks::sidecar_dir(&store)
+            Path::new(&self.location).join(database)
+        }
     }
 
     /// Ships what changed in the sidecar directories of `databases` (with
@@ -2826,9 +2830,20 @@ impl BackupService {
     async fn ship_sidecars_of(self: &Arc<Self>, database: &str, dir: &Path, full: bool) -> io::Result<bool> {
         let this = self.clone();
         let (name, at) = (database.to_string(), dir.to_path_buf());
-        let capture = tokio::task::spawn_blocking(move || this.sidecars.capture(&name, &at, full))
-            .await
-            .map_err(|e| io::Error::other(format!("sidecar capture panicked: {e}")))??;
+        let home = self.database_dir_of(database);
+        let capture = tokio::task::spawn_blocking(move || {
+            // Of one generation, or not at all this pass: a database dropped
+            // or replaced under the capture would ship the old one's files
+            // as removed, or the new one's as the old one's.
+            if !home.is_dir() {
+                return Ok(None);
+            }
+            let generation = crate::core::database::generation::read(&home);
+            let capture = this.sidecars.capture(&name, &at, full, generation.as_deref())?;
+            Ok::<_, io::Error>(capture.filter(|_| crate::core::database::generation::read(&home) == generation))
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("sidecar capture panicked: {e}")))??;
         let Some(mut capture) = capture else {
             return Ok(false);
         };
@@ -2861,7 +2876,8 @@ impl BackupService {
             archived_at: timeutil::now_unix(),
             files: capture.files.clone(),
             compressed_bytes,
-            full,
+            full: capture.full,
+            generation: capture.generation.clone(),
         });
         self.sidecars.commit(capture);
         Ok(true)
@@ -3689,11 +3705,34 @@ impl BackupService {
         }
     }
 
-    /// Final archive flush, so a clean shutdown loses no recoverable window.
+    /// The flush at the termination signal, started while the listeners
+    /// drain. The process does not wait for it: [`Self::finish_on_shutdown`]
+    /// is what it waits for.
     pub async fn shutdown(self: &Arc<Self>) {
         self.shutting_down.store(true, Ordering::Release);
         if let Err(e) = self.archive_wal_now().await {
-            error!("Final log archive on shutdown failed: {e}");
+            warn!("Log archive at the termination signal failed: {e}; the final one follows");
+        }
+    }
+
+    /// The final archive flush, awaited by the process once its listeners
+    /// have drained and before it leaves, so a clean stop leaves nothing
+    /// staged. It waits behind a flush already running (the one at the
+    /// signal). Before, only that one ran, in a task nothing waited for: a
+    /// process that finished draining first ended the runtime under it, and
+    /// its compressor was cancelled ("segment compressor panicked: task …
+    /// was cancelled"), leaving the last commits off the bucket until the
+    /// next start. At most `limit`: a bucket that does not answer must not
+    /// hold a stop; what is staged stays on disk and ships at the next start.
+    pub async fn finish_on_shutdown(self: &Arc<Self>, limit: Duration) {
+        self.shutting_down.store(true, Ordering::Release);
+        match tokio::time::timeout(limit, self.archive_wal_now()).await {
+            Ok(Ok(_)) => info!("Final log archive on shutdown done"),
+            Ok(Err(e)) => error!("Final log archive on shutdown failed: {e}; what is staged ships at the next start"),
+            Err(_) => error!(
+                "Final log archive on shutdown did not finish in {} s; what is staged ships at the next start",
+                limit.as_secs()
+            ),
         }
     }
 }

@@ -997,21 +997,23 @@ async fn a_first_row_subquery_is_asked_once_for_every_outer_row() {
     assert_eq!(got, want, "{sql}");
     assert_eq!(take_batched(A), 1, "{sql}");
 
-    // Not for it, and answered the same a row at a time: an aggregate, no
-    // LIMIT 1, the outer row read twice, a comparison that is not equality.
+    // Not for it, and answered the same: an aggregate (one grouped query
+    // instead, `lateral::grouped_body`); no LIMIT 1, the outer row read
+    // twice, a comparison that is not equality (a row at a time).
     let all = expected();
-    for (item, value) in [
-        (format!("(SELECT COUNT(*) FROM {orders} o WHERE o.customer_id = {A}.id)"), Box::new(|c: i64| Some(all[&c].0.to_string())) as Box<dyn Fn(i64) -> Option<String>>),
+    for (item, value, batched) in [
+        (format!("(SELECT COUNT(*) FROM {orders} o WHERE o.customer_id = {A}.id)"), Box::new(|c: i64| Some(all[&c].0.to_string())) as Box<dyn Fn(i64) -> Option<String>>, 1),
         (
             format!("(SELECT o.amount FROM {orders} o WHERE o.customer_id = {A}.id AND o.id > {A}.id ORDER BY o.amount DESC, o.id LIMIT 1)"),
             Box::new(|c: i64| of(c).into_iter().filter(|o| *o > c).min_by_key(|o| (std::cmp::Reverse(amount(*o)), *o)).map(|o| amount(o).to_string())),
+            0,
         ),
     ] {
         let sql = format!("SELECT {A}.id, {item} AS v {rest}");
         let got = pg_rows(&db, &mut s, &sql).await;
         let want: Vec<Vec<Option<String>>> = ids.iter().map(|c| vec![cell(*c), value(*c)]).collect();
         assert_eq!(got, want, "{sql}");
-        assert_eq!(take_batched(A), 0, "{sql}");
+        assert_eq!(take_batched(A), batched, "{sql}");
     }
     // More rows than the batch may return: two customers of a table with
     // 1,300 rows each. Run a row at a time, the same answer.
@@ -1295,4 +1297,235 @@ async fn a_cte_with_a_correlated_subquery_is_described() {
     assert_eq!(got, vec![("c0", DbType::I32), ("c1", DbType::STRING), ("n", DbType::I64)]);
     let rows = pg_rows(&db, &mut s, sql).await;
     assert_eq!(rows, vec![vec![Some("-3".to_string()), Some("ple".to_string()), Some("1".to_string())]]);
+}
+
+/// A correlated scalar aggregate keyed on outer columns is one grouped query
+/// (`lateral::grouped_body`), and the items it leaves as they are.
+#[test]
+fn an_aggregate_item_is_one_grouped_query() {
+    use crate::core::rql::lateral::grouped_body_for_tests as grouped;
+    let cols = |c: &[&str]| c.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        grouped("SELECT 0.2 * avg(l.q) AS __v FROM li l WHERE l.pk = p.pk AND l.d >= '1994-01-01'", "p", &cols(&["pk"])).as_deref(),
+        Some("SELECT 0.2 * avg(l.q) AS __v, l.pk::text AS __lat_g1 FROM li l WHERE l.d >= '1994-01-01' GROUP BY l.pk")
+    );
+    // Bare names over one table, as TPC-H writes them.
+    assert_eq!(
+        grouped("SELECT 0.2 * avg(l_quantity) AS __v FROM lineitem WHERE l_partkey = part.p_partkey", "part", &cols(&["p_partkey"])).as_deref(),
+        Some("SELECT 0.2 * avg(l_quantity) AS __v, lineitem.l_partkey::text AS __lat_g1 FROM lineitem GROUP BY lineitem.l_partkey")
+    );
+    // Two outer columns, either way round.
+    assert_eq!(
+        grouped("SELECT sum(l.q) AS __v FROM li l WHERE ps.pk = l.pk AND l.sk = ps.sk", "ps", &cols(&["pk", "sk"])).as_deref(),
+        Some("SELECT sum(l.q) AS __v, l.pk::text AS __lat_g1, l.sk::text AS __lat_g2 FROM li l GROUP BY l.pk, l.sk")
+    );
+    for left in [
+        // Not an aggregate, or not only one.
+        "SELECT l.q AS __v FROM li l WHERE l.pk = p.pk",
+        "SELECT max(l.q) AS __v FROM li l WHERE l.pk = p.pk GROUP BY l.d",
+        "SELECT max(l.q) AS __v FROM li l WHERE l.pk = p.pk ORDER BY 1 LIMIT 1",
+        "SELECT count(DISTINCT l.q) OVER () AS __v FROM li l WHERE l.pk = p.pk",
+        // The outer item read elsewhere, by another comparison, in an OR,
+        // in a nested query, or a column not asked for.
+        "SELECT max(l.q) + p.pk AS __v FROM li l WHERE l.pk = p.pk",
+        "SELECT max(l.q) AS __v FROM li l WHERE l.pk = p.pk AND l.q > p.pk",
+        "SELECT max(l.q) AS __v FROM li l WHERE l.pk < p.pk",
+        "SELECT max(l.q) AS __v FROM li l WHERE (l.pk = p.pk OR l.q = 1)",
+        "SELECT max(l.q) AS __v FROM li l WHERE l.pk = p.other",
+        "SELECT max(l.q) AS __v FROM li l WHERE l.pk = p.pk AND l.q IN (SELECT 1)",
+        // A derived table's column.
+        "SELECT max(l.q) AS __v FROM (SELECT * FROM li) l WHERE l.pk = p.pk",
+    ] {
+        assert_eq!(grouped(left, "p", &cols(&["pk"])), None, "{left}");
+    }
+}
+
+/// The grouped query answers as a run a value gives: an outer value with no
+/// rows (and a NULL one) gets the item over none, `count`'s 0 and `sum`'s
+/// NULL, in a WHERE and in a select list (TPC-H Q17's shape).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aggregate_subquery_answers_every_outer_value_from_one_query() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE gq_o (id BIGINT PRIMARY KEY, k BIGINT)").await;
+    ok(&db, &mut s, "CREATE TABLE gq_i (id BIGINT PRIMARY KEY, k BIGINT, q BIGINT)").await;
+    ok(&db, &mut s, "INSERT INTO gq_o VALUES (1, 10), (2, 20), (3, 30), (4, NULL), (5, 10)").await;
+    ok(&db, &mut s, "INSERT INTO gq_i VALUES (1, 10, 5), (2, 10, 7), (3, 20, 1), (4, NULL, 9)").await;
+    let sql = "SELECT o.id, (SELECT count(*) FROM gq_i i WHERE i.k = o.k) AS c, (SELECT sum(i.q) FROM gq_i i WHERE i.k = o.k) AS s \
+               FROM gq_o o ORDER BY o.id";
+    let c = |v: &str| Some(v.to_string());
+    assert_eq!(
+        pg_rows(&db, &mut s, sql).await,
+        vec![
+            vec![c("1"), c("2"), c("12")],
+            vec![c("2"), c("1"), c("1")],
+            vec![c("3"), c("0"), None],
+            vec![c("4"), c("0"), None],
+            vec![c("5"), c("2"), c("12")],
+        ]
+    );
+    let sql = "SELECT o.id FROM gq_o o WHERE 2 > (SELECT count(*) FROM gq_i i WHERE i.k = o.k) ORDER BY o.id";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, vec![vec![c("2")], vec![c("3")], vec![c("4")]]);
+    let sql = "SELECT o.id FROM gq_o o WHERE 6 < (SELECT 0.5 * sum(i.q) FROM gq_i i WHERE i.k = o.k) ORDER BY o.id";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, Vec::<Vec<Option<String>>>::new());
+    let sql = "SELECT o.id FROM gq_o o WHERE 5 < (SELECT 0.5 * sum(i.q) FROM gq_i i WHERE i.k = o.k) ORDER BY o.id";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, vec![vec![c("1")], vec![c("5")]]);
+}
+
+/// TPC-H Q21's `EXISTS` keyed by `=` with one `<>`, as the least and
+/// greatest of the column per key (`executor::exists_other_than`).
+#[test]
+fn an_exists_for_a_differing_row_is_its_least_and_greatest() {
+    use crate::core::rql::executor::exists_other_than_for_tests as other;
+    let outer = vec!["l1".to_string()];
+    assert_eq!(
+        other("SELECT * FROM li l2 WHERE l2.k = l1.k AND l2.s <> l1.s", &outer, false).as_deref(),
+        Some(
+            "(((SELECT min(l2.s) FROM li l2 WHERE l2.k = l1.k) <> l1.s OR (SELECT max(l2.s) FROM li l2 WHERE l2.k = l1.k) <> l1.s) \
+             AND (SELECT min(l2.s) FROM li l2 WHERE l2.k = l1.k) IS NOT NULL AND l1.s IS NOT NULL)"
+        )
+    );
+    let min = "(SELECT min(l3.s) FROM li l3 WHERE l3.k = l1.k AND l3.a > l3.b)";
+    let max = "(SELECT max(l3.s) FROM li l3 WHERE l3.k = l1.k AND l3.a > l3.b)";
+    assert_eq!(
+        other("SELECT * FROM li l3 WHERE l3.k = l1.k AND l1.s != l3.s AND l3.a > l3.b", &outer, true),
+        Some(format!("(({min} = l1.s AND {max} = l1.s) OR {min} IS NULL OR l1.s IS NULL)"))
+    );
+    for left in [
+        // No key, two differences, another comparison with the outer row, an
+        // OR, a nested query, a difference between two inner columns.
+        "SELECT * FROM li l2 WHERE l2.s <> l1.s",
+        "SELECT * FROM li l2 WHERE l2.k = l1.k AND l2.s <> l1.s AND l2.t <> l1.t",
+        "SELECT * FROM li l2 WHERE l2.k = l1.k AND l2.s <> l1.s AND l2.t > l1.t",
+        "SELECT * FROM li l2 WHERE l2.k = l1.k AND (l2.s <> l1.s OR l2.t = 1)",
+        "SELECT * FROM li l2 WHERE l2.k = l1.k AND l2.s <> l1.s AND l2.t IN (SELECT 1)",
+        "SELECT * FROM li l2 WHERE l2.k = l1.k AND l2.s <> l2.t",
+        "SELECT * FROM li l2 WHERE l2.k = l1.k AND l2.s <> l1.s ORDER BY l2.s",
+    ] {
+        assert_eq!(other(left, &outer, false), None, "{left}");
+    }
+}
+
+/// The least-and-greatest form answers as the `EXISTS` did, NULLs too.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exists_for_a_differing_row_answers_as_written() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE xo_l (id BIGINT PRIMARY KEY, k BIGINT, s BIGINT, late BIGINT)").await;
+    ok(
+        &db,
+        &mut s,
+        "INSERT INTO xo_l VALUES (1, 1, 10, 1), (2, 1, 20, 0), (3, 2, 30, 1), (4, 2, 30, 1), (5, 3, NULL, 1), (6, 3, 40, 1), \
+         (7, 4, 50, 1), (8, NULL, 60, 1), (9, 5, 70, 1), (10, 5, 71, 0)",
+    )
+    .await;
+    let c = |v: &str| Some(v.to_string());
+    // A row of the same order from another supplier, any.
+    let sql = "SELECT a.id FROM xo_l a WHERE EXISTS (SELECT * FROM xo_l b WHERE b.k = a.k AND b.s <> a.s) ORDER BY a.id";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, vec![vec![c("1")], vec![c("2")], vec![c("9")], vec![c("10")]]);
+    // None from another supplier that is late.
+    let sql = "SELECT a.id FROM xo_l a WHERE NOT EXISTS (SELECT * FROM xo_l b WHERE b.k = a.k AND b.s <> a.s AND b.late = 1) ORDER BY a.id";
+    assert_eq!(
+        pg_rows(&db, &mut s, sql).await,
+        vec![vec![c("1")], vec![c("3")], vec![c("4")], vec![c("5")], vec![c("6")], vec![c("7")], vec![c("8")], vec![c("9")]]
+    );
+    // Under a NOT of its own: two-valued, so the complement.
+    let sql = "SELECT a.id FROM xo_l a WHERE NOT (EXISTS (SELECT * FROM xo_l b WHERE b.k = a.k AND b.s <> a.s)) ORDER BY a.id";
+    assert_eq!(
+        pg_rows(&db, &mut s, sql).await,
+        vec![vec![c("3")], vec![c("4")], vec![c("5")], vec![c("6")], vec![c("7")], vec![c("8")]]
+    );
+}
+
+/// TPC-H Q21's shape: an `EXISTS` for another supplier and a `NOT EXISTS`
+/// for another late one, read in one pass (`correlated::narrower`), answer
+/// as the two did; a line whose lateness is NULL is not late for either.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exists_and_a_narrower_not_exists_answer_as_written() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE xo_m (id BIGINT PRIMARY KEY, k BIGINT, s BIGINT, late BIGINT)").await;
+    ok(
+        &db,
+        &mut s,
+        "INSERT INTO xo_m VALUES (1, 1, 10, 1), (2, 1, 20, 0), (3, 2, 30, 1), (4, 2, 30, 1), (5, 3, NULL, 1), (6, 3, 40, 1), \
+         (7, 4, 50, 1), (8, NULL, 60, 1), (9, 5, 70, 1), (10, 5, 71, 0), (11, 6, 80, 1), (12, 6, 81, NULL)",
+    )
+    .await;
+    let c = |v: &str| Some(v.to_string());
+    let sql = "SELECT l1.id FROM xo_m l1 WHERE EXISTS (SELECT * FROM xo_m l2 WHERE l2.k = l1.k AND l2.s <> l1.s) \
+               AND NOT EXISTS (SELECT * FROM xo_m l3 WHERE l3.k = l1.k AND l3.s <> l1.s AND l3.late = 1) ORDER BY l1.id";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, vec![vec![c("1")], vec![c("9")], vec![c("11")]]);
+    // Counted per key with the further condition.
+    let sql = "SELECT l1.id, (SELECT count(*) FROM xo_m l2 WHERE l2.k = l1.k), \
+               (SELECT count(*) FROM xo_m l3 WHERE l3.k = l1.k AND l3.late = 1) FROM xo_m l1 WHERE l1.k = 6 ORDER BY l1.id";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, vec![vec![c("11"), c("2"), c("1")], vec![c("12"), c("2"), c("1")]]);
+}
+
+/// Past 4,096 outer values a correlated aggregate that is NULL over no rows
+/// (`lateral::nulls_over_no_rows`) asks only that many and is joined as its
+/// grouped query (`lateral::grouped_join`): a value with no group still
+/// reads NULL, through the LEFT join. `count`, 0 over no rows, still asks
+/// every value and gives each its 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_outer_values_with_no_group_read_null_or_zero() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE xg_a (id BIGINT PRIMARY KEY)").await;
+    ok(&db, &mut s, "CREATE TABLE xg_b (id BIGINT PRIMARY KEY, k BIGINT, v BIGINT)").await;
+    ok(&db, &mut s, "INSERT INTO xg_a SELECT g FROM generate_series(1, 5000) g").await;
+    ok(&db, &mut s, "INSERT INTO xg_b SELECT g, g, g * 10 FROM generate_series(2, 5000, 2) g").await;
+    let c = |v: &str| Some(v.to_string());
+    use crate::core::rql::lateral::test_hooks::take_grouped_joins;
+    take_runs("xg_a", "a");
+    take_grouped_joins("a");
+    let rows = pg_rows(&db, &mut s, "SELECT a.id, (SELECT max(b.v) FROM xg_b b WHERE b.k = a.id) FROM xg_a a ORDER BY a.id").await;
+    assert_eq!(rows.len(), 5000);
+    assert_eq!(rows[0], vec![c("1"), None]);
+    assert_eq!(rows[1], vec![c("2"), c("20")]);
+    assert_eq!(rows[4999], vec![c("5000"), c("50000")]);
+    assert_eq!(take_runs("xg_a", "a"), 4097, "asked only past the list");
+    assert_eq!(take_grouped_joins("a"), 1);
+    let rows = pg_rows(&db, &mut s, "SELECT a.id, (SELECT count(*) FROM xg_b b WHERE b.k = a.id) FROM xg_a a ORDER BY a.id").await;
+    assert_eq!(rows.len(), 5000);
+    assert_eq!(rows[0], vec![c("1"), c("0")]);
+    assert_eq!(rows[1], vec![c("2"), c("1")]);
+    assert_eq!(take_runs("xg_a", "a"), 5000, "count asks every value");
+    assert_eq!(take_grouped_joins("a"), 0);
+    let sql = "SELECT count(*) FROM xg_a a WHERE (SELECT max(b.v) FROM xg_b b WHERE b.k = a.id) IS NULL \
+               AND (SELECT min(b.v) FROM xg_b b WHERE b.k = a.id AND b.v > 100) IS NULL";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, vec![vec![c("2500")]]);
+    // A NULL outer value matches no group: NULL, as over no rows.
+    ok(&db, &mut s, "CREATE TABLE xg_c (id BIGINT PRIMARY KEY, k BIGINT)").await;
+    ok(&db, &mut s, "INSERT INTO xg_c SELECT g, CASE WHEN g = 8 THEN NULL ELSE g END FROM generate_series(1, 5000) g").await;
+    let sql = "SELECT c.id, (SELECT max(b.v) FROM xg_b b WHERE b.k = c.k) FROM xg_c c WHERE c.id IN (6, 7, 8) ORDER BY c.id";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, vec![vec![c("6"), c("60")], vec![c("7"), None], vec![c("8"), None]]);
+    let sql = "SELECT count(*), count(m) FROM (SELECT c.id, (SELECT max(b.v) FROM xg_b b WHERE b.k = c.k) AS m FROM xg_c c) x";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, vec![vec![c("5000"), c("2499")]]);
+}
+
+#[test]
+fn which_items_are_null_over_no_rows() {
+    use crate::core::rql::lateral::nulls_over_no_rows_for_tests as nulls;
+    assert!(nulls("SELECT max(b.v) FROM b WHERE b.k = a.id"));
+    assert!(nulls("SELECT min(l2.s) AS __v, max(CASE WHEN l2.r > l2.c THEN l2.s END) AS __v2 FROM l l2 WHERE l2.k = l1.k"));
+    assert!(nulls("SELECT sum(b.v) AS s, avg(b.v) FROM b WHERE b.k = a.id"));
+    assert!(nulls("SELECT 0.5 * sum(l_quantity) FROM lineitem WHERE l_partkey = ps.ps_partkey"));
+    assert!(nulls("SELECT max(b.v) + 1 FROM b WHERE b.k = a.id"));
+    assert!(nulls("SELECT (max(b.v) - min(b.v)) / 2 AS spread FROM b WHERE b.k = a.id"));
+    for body in [
+        "SELECT count(*) FROM b WHERE b.k = a.id",
+        "SELECT max(b.v), count(b.v) FROM b WHERE b.k = a.id",
+        "SELECT coalesce(max(b.v), 0) FROM b WHERE b.k = a.id",
+        "SELECT max(b.v) FILTER (WHERE b.v > 1) FROM b WHERE b.k = a.id",
+        "SELECT 1 FROM b WHERE b.k = a.id",
+        "SELECT 2 FROM b WHERE b.k = a.id",
+        "SELECT max(b.v) + b.w FROM b WHERE b.k = a.id",
+        "SELECT max(b.v)::numeric FROM b WHERE b.k = a.id",
+        "SELECT max(b.v) OVER () FROM b WHERE b.k = a.id",
+        "SELECT max(b.v) || 'x' FROM b WHERE b.k = a.id",
+        "SELECT max FROM b WHERE b.k = a.id",
+    ] {
+        assert!(!nulls(body), "{body}");
+    }
 }

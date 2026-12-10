@@ -219,6 +219,81 @@ impl Database {
         }
     }
 
+    /// Every partition of `name` read through `Table::scan_checksums` at
+    /// `pacer`'s rate, rows of tables without checksums included: the
+    /// background scrub (`core::scrub`). A statement of its own, as a
+    /// `rdb_verify_table` is.
+    pub async fn scrub_table(
+        &self,
+        name: &str,
+        pacer: &mut crate::core::scrub::Pacer,
+    ) -> Result<Vec<(String, crate::core::row::table::table_checksums::ChecksumReport)>, CheckRefusal> {
+        if crate::core::rql::catalog_views::is_catalog_view(name) {
+            return Err(CheckRefusal::NotATable(format!("\"{name}\" is a catalog view, not a table")));
+        }
+        let run = async {
+            let relation = match self.relation_for(name, owner::ensure(), TableMode::AccessShare).await {
+                Ok(Some(relation)) => relation,
+                Ok(None) => return Err(self.not_a_table(name)),
+                Err(e) => return Err(CheckRefusal::Other(e)),
+            };
+            let mut out = Vec::new();
+            for (label, table) in seal_targets(name, &relation, Partitions::Every).await.map_err(CheckRefusal::Other)? {
+                out.push((label, table.scan_checksums(Some(&mut *pacer), true).await));
+            }
+            Ok(out)
+        };
+        owner::statement(&self.transactions, &self.row_locks, OwnerKind::Statement, run).await
+    }
+
+    /// The table a scrub report labelled `label` came from: `name` itself, or
+    /// one of its partitions.
+    pub async fn scrub_target(&self, name: &str, label: &str) -> Option<Arc<Table<DbStorageProvider>>> {
+        let run = async {
+            let relation = match self.relation_for(name, owner::ensure(), TableMode::AccessShare).await {
+                Ok(Some(relation)) => relation,
+                _ => return Ok::<_, CheckRefusal>(None),
+            };
+            let targets = seal_targets(name, &relation, Partitions::Every).await.map_err(CheckRefusal::Other)?;
+            Ok(targets.into_iter().find(|(l, _)| l == label).map(|(_, t)| t))
+        };
+        owner::statement(&self.transactions, &self.row_locks, OwnerKind::Statement, run)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// `Table::rows_with_checksums` over `name` and every partition of it:
+    /// what this node answers a peer's `REPAIR`.
+    pub async fn rows_with_checksums(
+        &self,
+        name: &str,
+        wanted: &[(u32, u32)],
+        per: usize,
+    ) -> Result<Vec<Vec<Vec<u8>>>, String> {
+        let run = async {
+            let relation = match self.relation_for(name, owner::ensure(), TableMode::AccessShare).await {
+                Ok(Some(relation)) => relation,
+                Ok(None) => return Err(CheckRefusal::NotFound(format!("relation \"{name}\" does not exist"))),
+                Err(e) => return Err(CheckRefusal::Other(e)),
+            };
+            let mut found: Vec<Vec<Vec<u8>>> = vec![Vec::new(); wanted.len()];
+            for (_, table) in seal_targets(name, &relation, Partitions::Every).await.map_err(CheckRefusal::Other)? {
+                for (i, copies) in table.rows_with_checksums(wanted, per).await.into_iter().enumerate() {
+                    for copy in copies {
+                        if found[i].len() < per {
+                            found[i].push(copy);
+                        }
+                    }
+                }
+            }
+            Ok(found)
+        };
+        owner::statement(&self.transactions, &self.row_locks, OwnerKind::Statement, run)
+            .await
+            .map_err(|e| format!("{e:?}"))
+    }
+
     /// The refusal for a name no relation is registered under: an index's
     /// name is not a table's, anything else does not exist.
     fn not_a_table(&self, name: &str) -> CheckRefusal {

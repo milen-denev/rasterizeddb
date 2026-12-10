@@ -281,7 +281,19 @@ enum Node {
     },
     And(Vec<Node>),
     Or(Vec<Node>),
+    /// An `OR` of at least [`SET_AT`] equalities on one integer column (an
+    /// `IN` list): the literals zero-extended, sorted, and each row looked
+    /// up once. As an `Or` of `Pred`s every value swept the whole batch:
+    /// TPC-H Q4's semi-join probed six million lineitems against 57 000
+    /// order keys, 78% of the query in the compare kernel.
+    In {
+        col: usize,
+        set: Vec<u128>,
+    },
 }
+
+/// The fewest equalities an `OR` folds into [`Node::In`].
+const SET_AT: usize = 16;
 
 impl Node {
     fn is_all(&self) -> bool {
@@ -561,6 +573,21 @@ impl BatchPrefilter {
                 let buf = &cols[*col];
                 compare_column(self.columns[*col].kind, buf, m, *op, lit, out);
             }
+            Node::In { col, set } => {
+                let width = self.columns[*col].kind.width();
+                let buf = &cols[*col];
+                debug_assert!(buf.len() * 8 >= m * width);
+                // SAFETY: `buf` holds at least `m * width` initialised bytes.
+                let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, m * width) };
+                out[..words_for(m)].iter_mut().for_each(|w| *w = 0);
+                for (i, cell) in bytes.chunks_exact(width).enumerate() {
+                    let mut wide = [0u8; 16];
+                    wide[..width].copy_from_slice(cell);
+                    if set.binary_search(&u128::from_le_bytes(wide)).is_ok() {
+                        out[i >> 6] |= 1u64 << (i & 63);
+                    }
+                }
+            }
             Node::And(children) | Node::Or(children) => {
                 let is_and = matches!(node, Node::And(_));
                 let (first, rest) = children.split_first().expect("compiled groups are non-empty");
@@ -646,6 +673,9 @@ fn compile(
             }
         }
         MaskExpr::Or(children) => {
+            if let Some(set) = equality_set(children, usable, columns, slot_of) {
+                return set;
+            }
             let kids: Vec<Node> = children
                 .iter()
                 .map(|c| compile(c, usable, columns, slot_of, exact))
@@ -659,6 +689,49 @@ fn compile(
             }
         }
     }
+}
+
+/// `children`, an `OR`, as one [`Node::In`] when it is at least [`SET_AT`]
+/// equalities on one integer column whose literals all have the column's
+/// width: there, equal bytes are equal values. Not a float column, whose
+/// `-0` equals `0` and whose NaN equals nothing.
+fn equality_set(
+    children: &[MaskExpr],
+    usable: &[(u32, Column)],
+    columns: &mut SmallVec<[Column; 4]>,
+    slot_of: &mut SmallVec<[(u32, usize); 4]>,
+) -> Option<Node> {
+    if children.len() < SET_AT {
+        return None;
+    }
+    let MaskExpr::Pred(first) = &children[0] else { return None };
+    let write_order = first.write_order;
+    let (_, column) = usable.iter().find(|(wo, _)| *wo == write_order)?;
+    if matches!(column.kind, Kind::F32 | Kind::F64) {
+        return None;
+    }
+    let width = column.kind.width();
+    let mut set = Vec::with_capacity(children.len());
+    for child in children {
+        let MaskExpr::Pred(p) = child else { return None };
+        if p.write_order != write_order || !matches!(p.op, SargOp::Eq) || p.value.len() != width {
+            return None;
+        }
+        let mut wide = [0u8; 16];
+        wide[..width].copy_from_slice(&p.value);
+        set.push(u128::from_le_bytes(wide));
+    }
+    set.sort_unstable();
+    set.dedup();
+    let col = match slot_of.iter().find(|(wo, _)| *wo == write_order) {
+        Some((_, slot)) => *slot,
+        None => {
+            columns.push(column.clone());
+            slot_of.push((write_order, columns.len() - 1));
+            columns.len() - 1
+        }
+    };
+    Some(Node::In { col, set })
 }
 
 fn compare_column(kind: Kind, buf: &[u64], m: usize, op: CmpOp, lit: &[u8; 16], out: &mut [u64]) {
@@ -881,6 +954,23 @@ mod tests {
         "(i32c + 1 > 10 AND i32c < 1000) OR id < 0",
         "(i32c + 1 > 10 OR i32c > 1000) AND id >= 0",
         "10 / i8c > 1 AND i8c > 5",
+        // Long IN lists: one sorted set per column (`Node::In`).
+        "i32c IN (-40, -37, -34, -31, -28, -25, -22, -19, -16, -13, -10, -7, -4, -1, 2, 5, 8, 11, 14, 17)",
+        "i8c IN (-128, 127, -30, -26, -22, -18, -14, -10, -6, -2, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38)",
+        "u8c IN (0, 255, 3, 8, 13, 18, 23, 28, 33, 38, 43, 48, 53, 58, 63, 68, 73, 78, 83, 88, 93, 98)",
+        "i16c IN (-32768, 32767, -50, -44, -38, -32, -26, -20, -14, -8, -2, 4, 10, 16, 22, 28, 34, 40, 46)",
+        "u16c IN (65535, 0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95)",
+        "u32c IN (4294967295, 0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95)",
+        "i64c IN (-9223372036854775808, 9223372036854775807, -48, -43, -38, -33, -28, -23, -18, -13, -8, -3, 2, 7, 12, 17, 22, 27, 32, 37, 42, 47)",
+        "u64c IN (18446744073709551615, 0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95)",
+        "i32c IN (-40, -37, -34, -31, -28, -25, -22, -19, -16, -13, -10, -7, -4, -1, 2, 5, 8, 11, 14, 17) AND i64c > 0",
+        "i32c IN (-40, -37, -34, -31, -28, -25, -22, -19, -16, -13, -10, -7, -4, -1, 2, 5, 8, 11, 14, 17) OR i32c IS NULL",
+        "i32c IN (-40, -37, -34, -31, -28, -25, -22, -19, -16, -13, -10, -7, -4, -1, 2, 5, 8, 11, 14, 17) OR u8c IN (3, 8, 13, 18, 23, 28, 33, 38, 43, 48, 53, 58, 63, 68, 73, 78, 83, 88, 93, 98)",
+        "i32c IN (-40, -37, -34, -31, -28, -25, -22, -19, -16, -13, -10, -7, -4, -1, 2, 5, 8, 11, 14, 17, 2.5)",
+        "ts IN ('2024-01-15 12:00:00+00', '2024-02-15 12:00:00+00', '2024-03-15 12:00:00+00', '2024-04-15 12:00:00+00', '2024-05-15 12:00:00+00', '2024-06-15 12:00:00+00', '2024-07-15 12:00:00+00', '2024-08-15 12:00:00+00', '2024-09-15 12:00:00+00', '2024-10-15 12:00:00+00', '2024-11-15 12:00:00+00', '2024-12-15 12:00:00+00', '2023-01-15 12:00:00+00', '2023-02-15 12:00:00+00', '2023-03-15 12:00:00+00', '2023-04-15 12:00:00+00', '2023-05-15 12:00:00+00', '2023-06-15 12:00:00+00', '2023-07-15 12:00:00+00', '2023-08-15 12:00:00+00')",
+        "n IN (-5.00, -4.50, -4.00, -3.50, -3.00, -2.50, -2.00, -1.50, -1.00, -0.50, 0.00, 0.50, 1.00, 1.50, 2.00, 2.50, 3.00, 3.50, 4.00, 4.50)",
+        "f IN (0, -20.0, -18.0, -16.0, -14.0, -12.0, -10.0, -8.0, -6.0, -4.0, -2.0, 0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0)",
+        "r IN (0, -10.0, -9.0, -8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0)",
     ];
 
     async fn differential(in_memory: bool) {

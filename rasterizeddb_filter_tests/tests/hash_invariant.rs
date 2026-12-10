@@ -301,22 +301,23 @@ fn uuid_and_inet_hash_by_exact_bytes() {
 #[test]
 fn variable_width_types_without_a_comparator_are_excluded() {
     // `BYTEA` and `ARRAY` share `STRING`'s storage mechanism, so it would be
-    // easy to index them by accident. The evaluator cannot compare them, so a
-    // filter over one would hold values no query can ever match.
+    // easy to index them by accident. `ARRAY` has no comparator, so a filter
+    // over one would hold values no query can ever match.
+    let r = perform_comparison_operation(b"a", b"a", &DbType::ARRAY, &ComparerOperation::Equals);
+    assert!(
+        r.is_err(),
+        "ARRAY gained a comparator — reconsider whether it should be indexed, \
+         and update NOT_INDEXABLE if so"
+    );
+    // `BYTEA` compares by its bytes since 1.2.3 (PostgreSQL's order, shorter
+    // first on a common prefix), but the column filter has not been taught
+    // it: a column it skips costs pruning, never an answer. Indexing it here
+    // needs `canonical_hash` proven against that comparator first.
+    let eq = |a: &[u8], b: &[u8]| {
+        perform_comparison_operation(a, b, &DbType::BYTEA, &ComparerOperation::Equals).unwrap()
+    };
+    assert!(eq(b"a", b"a") && !eq(b"a", b"ab") && !eq(b"a", b"b"));
     for ty in [DbType::BYTEA, DbType::ARRAY] {
         assert!(!is_indexable(&ty), "{:?} must not be indexable", ty);
-
-        let r = perform_comparison_operation(
-            b"a",
-            b"a",
-            &ty,
-            &ComparerOperation::Equals,
-        );
-        assert!(
-            r.is_err(),
-            "{:?} gained a comparator — reconsider whether it should be indexed, \
-             and update NOT_INDEXABLE if so",
-            ty
-        );
     }
 }

@@ -792,6 +792,99 @@ fn subtract_ranges(ranges: Vec<Extent>, holes: &[Extent]) -> Vec<Extent> {
 pub struct VersionHorizon {
     manager: Option<Arc<TransactionManager>>,
     oldest_active: TxId,
+    /// Present while the precise horizon is on and every live snapshot has a
+    /// copy: lets a version deleted at or above `oldest_active` be freed when
+    /// no live snapshot sees it.
+    precise: Option<Arc<PreciseSample>>,
+}
+
+static PRECISE_HORIZON: AtomicBool = AtomicBool::new(false);
+static PRECISE_FREED: AtomicU64 = AtomicU64::new(0);
+
+/// Turns the precise version horizon on or off (`--vacuum-precise-horizon`,
+/// `SET CONFIG vacuum.precise_horizon`).
+///
+/// Off, a version is reclaimed once its deleter is older than the oldest
+/// live snapshot, so one long transaction holds back the reclamation of
+/// every version deleted after it started, whether it could see them or not
+/// (the long-transaction bloat PostgreSQL has too). On, each live snapshot is
+/// copied when taken, and a version is also reclaimed when every one of them
+/// is past it: deleted before it was taken, or created after. Costs a copy of
+/// each snapshot's running set while it lives, and per sweep and per scan a
+/// pass over the live snapshots for the versions only the bound held.
+///
+/// Snapshots taken while it was off have no copy; until they end the bound
+/// alone decides, so turning it on takes effect once they have.
+pub fn set_precise_horizon(on: bool) {
+    PRECISE_HORIZON.store(on, Ordering::Release);
+}
+
+pub fn precise_horizon() -> bool {
+    #[cfg(test)]
+    if TEST_PRECISE.with(|on| on.get()) {
+        return true;
+    }
+    PRECISE_HORIZON.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The precise horizon for this test thread only, so a test of it does not
+    /// change the rule under tests running beside it.
+    pub(crate) static TEST_PRECISE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Versions a sweep found reclaimable only through the precise rule.
+pub fn precise_freed() -> u64 {
+    PRECISE_FREED.load(Ordering::Relaxed)
+}
+
+/// What [`TransactionManager::precise_sample`] read under one lock.
+#[derive(Debug)]
+pub struct PreciseSample {
+    pub next: TxId,
+    pub running: BTreeSet<TxId>,
+    pub views: Vec<crate::core::mvcc::Snapshot>,
+}
+
+impl PreciseSample {
+    /// Whether a version whose deleter and creator both committed is invisible
+    /// to every live snapshot and to every snapshot still to be taken.
+    ///
+    /// Future snapshots: the deleter had retired when this was sampled (below
+    /// `next`, not running), so any snapshot taken since sees the delete.
+    /// Live ones: each is asked with `Snapshot::sees`, which with both
+    /// outcomes final gives an answer that cannot change. Except where the
+    /// copy may not know the snapshot's whole family: a snapshot pinned by a
+    /// transaction with savepoints answers with its family as it is now, and a
+    /// savepoint's id is above its transaction's. A savepoint has no outcome
+    /// of its own (it reads as its transaction's), so while the transaction
+    /// runs, a committed creator is never one of its savepoints. Once it has
+    /// ended, a creator at or above its id that the copy does not count as
+    /// its own is treated as possibly visible.
+    fn dead(&self, manager: &TransactionManager, xmin: TxId, xmax: TxId) -> bool {
+        if xmax >= self.next || self.running.contains(&xmax) {
+            return false;
+        }
+        if xmin != FROZEN_TX && (xmin == NO_TX || manager.outcome(xmin) != TxOutcome::Committed) {
+            return false;
+        }
+        let outcome = |tx: TxId| manager.outcome(tx);
+        for view in &self.views {
+            if view.own != NO_TX
+                && xmin != FROZEN_TX
+                && xmin >= view.own
+                && !view.is_mine(xmin)
+                && manager.outcome(view.own) != TxOutcome::InProgress
+            {
+                return false;
+            }
+            if view.sees(xmin, xmax, &outcome) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl VersionHorizon {
@@ -801,6 +894,7 @@ impl VersionHorizon {
         Self {
             manager: None,
             oldest_active: NO_TX,
+            precise: None,
         }
     }
 
@@ -819,10 +913,31 @@ impl VersionHorizon {
         // already bounds it; one registered before is in the second.
         let running = manager.oldest_active();
         let snapshots = manager.oldest_snapshot_xmin().unwrap_or(TxId::MAX);
+        let oldest_active = running.min(snapshots);
+        // Sampled after the bound: anything it frees beyond the bound it
+        // judges against snapshots at least as new as the bound's.
+        let precise = if precise_horizon() {
+            manager.precise_sample().map(Arc::new)
+        } else {
+            None
+        };
         Self {
             manager: Some(manager.clone()),
-            oldest_active: running.min(snapshots),
+            oldest_active,
+            precise,
         }
+    }
+
+    /// Whether this horizon can free versions above its bound.
+    pub fn is_precise(&self) -> bool {
+        self.precise.is_some()
+    }
+
+    /// Whether `sample`, an earlier sweep's live snapshots, already let the
+    /// precise rule free this version. Asked with this horizon's manager:
+    /// outcomes only settle, so the answer is what that sweep would give now.
+    fn precise_earlier(&self, sample: &PreciseSample, xmin: TxId, xmax: TxId) -> bool {
+        self.manager.as_ref().is_some_and(|m| sample.dead(m, xmin, xmax))
     }
 
     #[inline]
@@ -892,7 +1007,13 @@ impl VersionHorizon {
         }
 
         if xmax != NO_TX {
-            return manager.outcome(xmax) == TxOutcome::Committed && xmax < self.oldest_active;
+            if manager.outcome(xmax) != TxOutcome::Committed {
+                return false;
+            }
+            if xmax < self.oldest_active {
+                return true;
+            }
+            return self.precise.as_ref().is_some_and(|p| p.dead(manager, xmin, xmax));
         }
 
         // No `xmax`, but marked deleted: the row predates versioning, so no
@@ -1199,6 +1320,12 @@ pub struct VacuumStats {
     /// they stood when it did. `None` until a sweep of this instance has seen
     /// every pointer.
     swept: Mutex<Option<SweptLive>>,
+    /// The live snapshots the last sweep that saw every pointer judged by,
+    /// while the precise horizon was on: a version it already found free by
+    /// the precise rule is not counted in `rdb_vacuum_precise_reclaimed_total`
+    /// again. A dead pointer stays in the file until compaction, so every
+    /// sweep meets it, and the counter rose by all of them each time.
+    precise_seen: Mutex<Option<Arc<PreciseSample>>>,
 }
 
 /// A complete sweep's live count and the write counters at its end.
@@ -1562,6 +1689,7 @@ async fn scan_pointers<S: StorageIO>(
 ) -> std::io::Result<ScanResult> {
     let horizon = ctx.horizon;
     let previous_bound = ctx.cleared_below.load(Ordering::Acquire);
+    let precise_seen = ctx.stats.and_then(|s| s.precise_seen.lock().clone());
     let mut result = ScanResult {
         slots: 0,
         live_rows: 0,
@@ -1608,6 +1736,13 @@ async fn scan_pointers<S: StorageIO>(
 
         if horizon.is_reclaimable(pointer.deleted, pointer.xmin, pointer.xmax) {
             result.dead_rows += 1;
+            if horizon.is_precise()
+                && pointer.xmax != NO_TX
+                && pointer.xmax >= horizon.oldest_active()
+                && !precise_seen.as_ref().is_some_and(|seen| horizon.precise_earlier(seen, pointer.xmin, pointer.xmax))
+            {
+                PRECISE_FREED.fetch_add(1, Ordering::Relaxed);
+            }
             // Whatever retired it (a delete, an update's old version, an
             // aborted insert), an index that still holds it has to let go,
             // or it keeps the entry for good. Checked by the index's own
@@ -1661,6 +1796,13 @@ async fn scan_pointers<S: StorageIO>(
     })
     .await?;
 
+    // Kept only from a sweep that met every pointer: one stopped part-way
+    // never judged the rest, and they would go uncounted.
+    if !result.retired
+        && let Some(stats) = ctx.stats
+    {
+        *stats.precise_seen.lock() = horizon.precise.clone();
+    }
     Ok(result)
 }
 
@@ -4023,6 +4165,175 @@ mod tests {
         // Even a stamped `xmax` means nothing without a manager to judge it.
         assert!(!horizon.is_reclaimable(false, FROZEN_TX, 7));
         assert!(horizon.is_reclaimable(true, FROZEN_TX, 7));
+    }
+
+    /// A version created and deleted after a long transaction's snapshot was
+    /// taken is invisible to it, so with the precise horizon it is freed;
+    /// the bound alone holds it for as long as that snapshot lives.
+    #[test]
+    fn a_long_snapshot_does_not_pin_versions_it_cannot_see() {
+        TEST_PRECISE.with(|on| on.set(true));
+        let manager = Arc::new(TransactionManager::in_memory());
+        let long = manager.begin();
+        let held = manager.snapshot_now(long);
+        let writer = manager.begin();
+        manager.commit(writer);
+        let deleter = manager.begin();
+        manager.commit(deleter);
+
+        let horizon = VersionHorizon::sample(&manager);
+        assert!(horizon.is_precise());
+        assert!(horizon.oldest_active() <= long);
+        assert!(horizon.is_reclaimable(false, writer, deleter), "created and deleted after the snapshot");
+        // A version the long snapshot does see stays.
+        assert!(!horizon.is_reclaimable(false, FROZEN_TX, deleter), "the snapshot still sees it");
+
+        TEST_PRECISE.with(|on| on.set(false));
+        let plain = VersionHorizon::sample(&manager);
+        assert!(!plain.is_precise());
+        assert!(!plain.is_reclaimable(false, writer, deleter), "the bound alone holds it");
+        drop(held);
+        manager.commit(long);
+    }
+
+    /// What an earlier sweep's sample already freed is told apart from what
+    /// only this sweep frees, so `rdb_vacuum_precise_reclaimed_total` counts
+    /// a version once, not at every sweep that meets its dead pointer.
+    #[test]
+    fn an_earlier_sweep_tells_which_versions_it_already_freed() {
+        TEST_PRECISE.with(|on| on.set(true));
+        let manager = Arc::new(TransactionManager::in_memory());
+        let long = manager.begin();
+        let held = manager.snapshot_now(long);
+        let (w1, d1) = (manager.begin(), manager.begin());
+        manager.commit(w1);
+        manager.commit(d1);
+        let first = VersionHorizon::sample(&manager);
+        assert!(first.is_reclaimable(false, w1, d1));
+
+        let (w2, d2) = (manager.begin(), manager.begin());
+        manager.commit(w2);
+        manager.commit(d2);
+        let second = VersionHorizon::sample(&manager);
+        let seen = first.precise.clone().expect("the first sweep was precise");
+        assert!(second.is_reclaimable(false, w1, d1) && second.is_reclaimable(false, w2, d2));
+        assert!(second.precise_earlier(&seen, w1, d1), "freed by the first sweep already");
+        assert!(!second.precise_earlier(&seen, w2, d2), "deleted after the first sweep: new to this one");
+        // Nor what the long snapshot sees, at any sweep.
+        assert!(!second.precise_earlier(&seen, FROZEN_TX, d2));
+        drop(held);
+        manager.commit(long);
+        TEST_PRECISE.with(|on| on.set(false));
+    }
+
+    /// The deleter must have retired, and both stamps be final.
+    #[test]
+    fn the_precise_horizon_needs_a_retired_deleter_and_a_committed_creator() {
+        TEST_PRECISE.with(|on| on.set(true));
+        let manager = Arc::new(TransactionManager::in_memory());
+        let long = manager.begin();
+        let held = manager.snapshot_now(long);
+        let writer = manager.begin();
+        let deleter = manager.begin();
+        let horizon = VersionHorizon::sample(&manager);
+        assert!(!horizon.is_reclaimable(false, writer, deleter), "deleter still running");
+        manager.commit(deleter);
+        let horizon = VersionHorizon::sample(&manager);
+        assert!(!horizon.is_reclaimable(false, writer, deleter), "creator still running");
+        manager.abort(writer);
+        let horizon = VersionHorizon::sample(&manager);
+        // An aborted creator: never visible, freed by the older rule too.
+        assert!(horizon.is_reclaimable(false, writer, deleter));
+        drop(held);
+        manager.commit(long);
+        TEST_PRECISE.with(|on| on.set(false));
+    }
+
+    /// A snapshot taken while the setting was off has no copy, so the bound
+    /// decides until it ends.
+    #[test]
+    fn a_snapshot_without_a_copy_keeps_the_bound_in_charge() {
+        let manager = Arc::new(TransactionManager::in_memory());
+        let long = manager.begin();
+        let blind = manager.snapshot_now(long);
+        TEST_PRECISE.with(|on| on.set(true));
+        let writer = manager.begin();
+        manager.commit(writer);
+        let deleter = manager.begin();
+        manager.commit(deleter);
+        let horizon = VersionHorizon::sample(&manager);
+        assert!(!horizon.is_precise());
+        assert!(!horizon.is_reclaimable(false, writer, deleter));
+        drop(blind);
+        let seeing = manager.snapshot_now(long);
+        let horizon = VersionHorizon::sample(&manager);
+        assert!(horizon.is_precise());
+        assert!(horizon.is_reclaimable(false, writer, deleter), "a snapshot taken now sees the delete");
+        drop(seeing);
+        manager.commit(long);
+        TEST_PRECISE.with(|on| on.set(false));
+    }
+
+    /// Differential: every version the precise horizon frees is invisible to
+    /// every snapshot alive when it decided, over random interleavings.
+    #[test]
+    fn the_precise_horizon_never_frees_what_a_live_snapshot_sees() {
+        TEST_PRECISE.with(|on| on.set(true));
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _round in 0..200 {
+            let manager = Arc::new(TransactionManager::in_memory());
+            let mut open: Vec<TxId> = Vec::new();
+            let mut ended: Vec<TxId> = Vec::new();
+            let mut snapshots: Vec<crate::core::mvcc::Snapshot> = Vec::new();
+            for _ in 0..40 {
+                match next() % 6 {
+                    0 | 1 => open.push(manager.begin()),
+                    2 if !open.is_empty() => {
+                        let tx = open.remove((next() as usize) % open.len());
+                        if next() % 4 == 0 { manager.abort(tx) } else { manager.commit(tx) }
+                        ended.push(tx);
+                    }
+                    3 if !open.is_empty() => {
+                        let tx = open[(next() as usize) % open.len()];
+                        snapshots.push(manager.snapshot_now(tx));
+                    }
+                    4 if !snapshots.is_empty() => {
+                        let i = (next() as usize) % snapshots.len();
+                        snapshots.swap_remove(i);
+                    }
+                    _ => snapshots.push(manager.snapshot_now(NO_TX)),
+                }
+            }
+            let horizon = VersionHorizon::sample(&manager);
+            let mut ids: Vec<TxId> = open.iter().chain(ended.iter()).copied().collect();
+            ids.push(FROZEN_TX);
+            let outcome = |tx: TxId| manager.outcome(tx);
+            for &xmin in &ids {
+                for &xmax in &ids {
+                    if xmax == FROZEN_TX || !horizon.is_reclaimable(false, xmin, xmax) {
+                        continue;
+                    }
+                    for snapshot in &snapshots {
+                        assert!(
+                            !snapshot.sees(xmin, xmax, &outcome),
+                            "freed ({xmin}, {xmax}) that a live snapshot sees"
+                        );
+                    }
+                    // And a snapshot taken from here on.
+                    assert!(!manager.snapshot_now(NO_TX).sees(xmin, xmax, &outcome));
+                }
+            }
+            for tx in open {
+                manager.commit(tx);
+            }
+        }
+        TEST_PRECISE.with(|on| on.set(false));
     }
 
     #[test]

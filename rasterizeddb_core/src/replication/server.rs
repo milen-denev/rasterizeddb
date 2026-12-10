@@ -427,6 +427,7 @@ async fn handle_frame(
         FrameKind::Push => handle_push(&database, &replication, caller, &payload).await,
         FrameKind::Pull => handle_pull(&replication, caller, &payload),
         FrameKind::Digest => super::check::answer(&database, &payload).await,
+        FrameKind::Repair => super::repair::answer(&database, &payload).await,
         FrameKind::Ping => {
             let mut out = Vec::with_capacity(8);
             out.extend_from_slice(&replication.clock().now().to_le_bytes());

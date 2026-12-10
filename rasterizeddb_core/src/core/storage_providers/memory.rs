@@ -6,7 +6,24 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use crossbeam_utils::sync::{ShardedLock, ShardedLockReadGuard, ShardedLockWriteGuard};
+
+/// A buffer's lock: sharded by reading thread, so the scan workers reading
+/// one statement's relation row by row (`RowWriter::try_write` takes the
+/// lock per row) do not all bounce one reader count between their cores. A
+/// writer takes every shard. TPC-H Q21's probe over its keyed relations
+/// spent a third of its time in that one lock's slow path.
+type Shared = ShardedLock<Vec<u8>>;
+
+#[inline(always)]
+fn shared_read(lock: &Shared) -> ShardedLockReadGuard<'_, Vec<u8>> {
+    lock.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[inline(always)]
+fn shared_write(lock: &Shared) -> ShardedLockWriteGuard<'_, Vec<u8>> {
+    lock.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 use rand::Rng;
 use rclite::Arc;
 
@@ -24,7 +41,7 @@ use super::traits::StorageIO;
 /// `new` starts a fresh one and every handle derived from it shares it, so two
 /// in-memory databases in one process stay isolated even when their tables have
 /// the same names.
-type BufferRegistry = Arc<dashmap::DashMap<String, Arc<RwLock<Vec<u8>>>>>;
+type BufferRegistry = Arc<dashmap::DashMap<String, Arc<Shared>>>;
 
 /// One buffer per file, behind a reader-writer lock.
 ///
@@ -38,7 +55,7 @@ type BufferRegistry = Arc<dashmap::DashMap<String, Arc<RwLock<Vec<u8>>>>>;
 /// every other, so nothing a caller can observe changed except that
 /// concurrent reads no longer wait for each other.
 pub struct MemoryStorageProvider {
-    buf: Arc<RwLock<Vec<u8>>>,
+    buf: Arc<Shared>,
     dropped: Arc<AtomicBool>,
     random_u32: u32,
     name: String,
@@ -196,7 +213,7 @@ impl DefinitionSink {
             let Some(suffix) = definition_suffix(&self.table, entry.key()) else {
                 continue;
             };
-            let bytes = entry.value().read();
+            let bytes = shared_read(entry.value());
             // A sidecar opened and never written: not a file yet.
             if !bytes.is_empty() {
                 files.push((suffix.to_string(), bytes.clone()));
@@ -294,7 +311,7 @@ impl Clone for MemoryStorageProvider {
 
 impl MemoryStorageProvider {
     pub fn new(name: &str) -> MemoryStorageProvider {
-        let buf = Arc::new(RwLock::new(Vec::new()));
+        let buf = Arc::new(Shared::new(Vec::new()));
         let registry: BufferRegistry = Arc::new(dashmap::DashMap::new());
         registry.insert(name.to_string(), buf.clone());
 
@@ -327,7 +344,7 @@ impl MemoryStorageProvider {
                     for (suffix, bytes) in files {
                         provider
                             .registry
-                            .insert(format!("{table}{suffix}"), Arc::new(RwLock::new(bytes)));
+                            .insert(format!("{table}{suffix}"), Arc::new(Shared::new(bytes)));
                     }
                 }
                 Ok(None) => {}
@@ -389,8 +406,8 @@ impl MemoryStorageProvider {
 
     /// Exclusive access, with a pending drop applied first.
     #[inline(always)]
-    fn write_guard(&self) -> RwLockWriteGuard<'_, Vec<u8>> {
-        let mut guard = self.buf.write();
+    fn write_guard(&self) -> ShardedLockWriteGuard<'_, Vec<u8>> {
+        let mut guard = shared_write(&self.buf);
         self.maybe_clear_dropped(&mut guard);
         guard
     }
@@ -400,11 +417,11 @@ impl MemoryStorageProvider {
     /// then is the read lock taken. The flag is almost never set, so the
     /// common path is a single shared acquisition.
     #[inline(always)]
-    fn read_guard(&self) -> RwLockReadGuard<'_, Vec<u8>> {
+    fn read_guard(&self) -> ShardedLockReadGuard<'_, Vec<u8>> {
         if self.dropped.load(Ordering::Acquire) {
             drop(self.write_guard());
         }
-        self.buf.read()
+        shared_read(&self.buf)
     }
 
     /// The length of `name` in this provider's registry, without creating it.
@@ -412,7 +429,7 @@ impl MemoryStorageProvider {
     /// `create_new` registers an empty buffer for a name it has not seen, so
     /// asking that way leaves an entry behind for every file a table never had.
     pub(crate) fn stored_len(&self, name: &str) -> Option<u64> {
-        self.registry.get(name).map(|buf| buf.read().len() as u64)
+        self.registry.get(name).map(|buf| shared_read(&buf).len() as u64)
     }
 }
 
@@ -484,6 +501,60 @@ impl StorageIO for MemoryStorageProvider {
                 "Not enough bytes to fill buffer",
             ))
         }
+    }
+
+    /// Every read under one shared guard. Without these three the scan of a
+    /// statement's relation (`cte::TEMP_TABLE_PREFIX`, memory-backed) took
+    /// the async `read_vectored`, one guard per column read, and the scan's
+    /// workers fought over the lock word: TPC-H Q20 spent 46% of its time
+    /// there. The guard excludes writers, so nothing is torn. `false` when a
+    /// read is out of range: the async path reports it, as before.
+    #[inline]
+    fn try_read_vectored_sync(&self, reads: &mut [(u64, &mut [u8])]) -> bool {
+        let bytes = self.read_guard();
+        let len = bytes.len() as u64;
+        for (pos, buf) in reads.iter() {
+            if !buf.is_empty() && pos.checked_add(buf.len() as u64).is_none_or(|end| end > len) {
+                return false;
+            }
+        }
+        for (pos, buf) in reads.iter_mut() {
+            if !buf.is_empty() {
+                let start = *pos as usize;
+                buf.copy_from_slice(&bytes[start..start + buf.len()]);
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn try_with_resident(&self, read: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        let bytes = self.read_guard();
+        read(&bytes[..])
+    }
+
+    fn try_read_cells_sync(&self, rows: &[(u64, u64)], cells: &[(u32, u32)], out: &mut [&mut Vec<u8>]) -> bool {
+        if cells.len() != out.len() {
+            return false;
+        }
+        let bytes = self.read_guard();
+        let limit = bytes.len() as u64;
+        for &(row, _) in rows {
+            for &(offset, width) in cells {
+                if row.checked_add(offset as u64).and_then(|at| at.checked_add(width as u64)).is_none_or(|end| end > limit) {
+                    return false;
+                }
+            }
+        }
+        for (buf, &(offset, width)) in out.iter_mut().zip(cells) {
+            let (offset, width) = (offset as usize, width as usize);
+            buf.reserve(rows.len() * width);
+            for &(row, _) in rows {
+                let at = row as usize + offset;
+                buf.extend_from_slice(&bytes[at..at + width]);
+            }
+        }
+        true
     }
 
     async fn read_vectored(&self, reads: &mut [(u64, &mut [u8])]) -> Result<(), std::io::Error> {
@@ -576,7 +647,7 @@ impl StorageIO for MemoryStorageProvider {
         // Deliberately unregistered: a scratch buffer is not a named file, and
         // registering it would let a later `create_new("temp")` find it.
         Self {
-            buf: Arc::new(RwLock::new(Vec::new())),
+            buf: Arc::new(Shared::new(Vec::new())),
             dropped: Arc::new(AtomicBool::new(false)),
             random_u32: rand::rng().next_u32(),
             name: "temp".to_string(),
@@ -621,7 +692,7 @@ impl StorageIO for MemoryStorageProvider {
         let buf = self
             .registry
             .entry(name.clone())
-            .or_insert_with(|| Arc::new(RwLock::new(Vec::new())))
+            .or_insert_with(|| Arc::new(Shared::new(Vec::new())))
             .clone();
 
         let defines = self

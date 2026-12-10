@@ -1,5 +1,117 @@
 # Releases
 
+## 1.2.4 (2026-12-10)
+
+A performance, limits and hardening release. The new settings are all off by default except the storage check, which only warns, and the mission-critical profile turns them on. The numbers below are TPC-H at scale factor 1 (8.7 million rows) on one machine, against 1.2.3, timings interleaved, every answer compared with PostgreSQL 18.
+
+### Statements that failed, now answered
+
+All 22 TPC-H queries now answer, and every answer equals PostgreSQL's. 1.2.3 answered 14. Q17 and Q20 were checked against hand-decorrelated forms, since PostgreSQL itself does not finish either within an hour.
+
+- **Joins written with commas** (`FROM a, b, c WHERE a.x = b.x AND …`) are keyed even when a table is tied only to one listed after it, or the first table only to a later one. Such a join used to cross tens of millions of pairs and stop at the join size limit ("out of memory: the join would hold more than … rows"): Q2, Q8, Q9. The reordering covers the inner joins before an outer join, so a correlated subquery's join no longer blocks it.
+- **Terms shared by every branch of an `OR`** are used as conditions of their own: `(a.k = b.k AND x) OR (a.k = b.k AND y)` joins on `a.k = b.k`. Q19 stopped at the join size limit.
+- **A correlated aggregate subquery over many outer rows** (`x > (SELECT 0.2 * avg(q) FROM t WHERE t.k = o.k)`) is answered by one `GROUP BY` over the inner table instead of one run per outer value. It was refused past 100,000 distinct outer values. Integer and `uuid` keys compared with `=`; an outer value with no inner rows gets the aggregate over no rows (`count` 0, the rest NULL). Q17, Q20.
+- **`EXISTS` with one "different from this row" condition** (`EXISTS (SELECT * FROM l2 WHERE l2.k = l1.k AND l2.s <> l1.s)`) is answered from the least and greatest `s` for each key. Q21 ran it once per outer pair.
+- **`HAVING` over a join on an aggregate of an expression** (`sum(a.x * b.y) > …`) was refused. Q11.
+- A correlated subquery over a comma join with a computed key no longer hits the join size limit.
+
+### Speed
+
+- **Arithmetic expressions** were typed in time exponential in their nesting, on every row. `price * (1 - discount) * (1 + tax)` spent 68% of TPC-H Q1 working out its type: Q1 went from 28.2 s to 7.2 s.
+- **A long `IN` list on an integer column** (16 values or more, or the semi-join an `EXISTS` turns into) is looked up once per row instead of compared value by value. Q4 went from 20.8 s to 6.5 s.
+- **MySQL and SQL Server statements inside a transaction** each run under a savepoint, and while any savepoint was open anywhere, every row checked for visibility took a lock shared with every `BEGIN` and `COMMIT`. Bank transfers over MySQL with four clients doubled, from 7,400 to 14,500 in 10 seconds; the same over PostgreSQL with a savepoint per statement went from 8,400 to 14,600. Without savepoints, throughput is unchanged.
+- **A statement's own relations** (a `WITH`, a derived table, a correlated subquery's results) are filled a row at a time instead of being rendered into `INSERT` statements and parsed back. The rows stored are the same: each goes through the same row parser. Materialising 1.5 million rows went from 3.5 s to 2.5 s; TPC-H Q2 from 2.7 s to 2.1 s, Q20 from 15.0 s to 12.1 s, Q17 from 6.7 s to 5.6 s. Integers, doubles and text whose type is the relation column's own are copied as stored rather than written out and read back. While replication is recording statements, the rows are also written into the record as `INSERT` text for the replica to replay; only the local parse is skipped. `RDB_TEMP_DIRECT_FILL=0` turns it off.
+- Scans of a statement's own relations (a `WITH`, a derived table, a correlated subquery's results) read each row under one lock instead of one per column. The lock's share of Q20's time fell from 46% to 20%.
+- **A constant date range written without parentheses** (`l_shipdate < date '1996-01-01' + interval '3' month`) is computed once, before the scan, as the parenthesised form already was. It was evaluated per row. TPC-H Q15 went from 4.2 s to 0.53 s, Q6 from 0.75 s to 0.29 s, Q1 from 7.9 s to 4.2 s, Q5 from 2.3 s to 1.4 s, Q4 from 7.5 s to 6.4 s; the answers are unchanged.
+- **The same correlated subquery written twice is run once**, and aggregates over one `FROM … WHERE` (`(SELECT min(s) …)` and `(SELECT max(s) …)` with the same condition) are read in one pass. Only where every call in the subquery always gives the same answer: one that calls `random()`, `nextval()` or a function of your own still runs each time. A subquery over the same table with the other's conditions and more (`… AND l3.l_receiptdate > l3.l_commitdate`) is read in that pass too, its further conditions a `CASE` inside each aggregate; only for `min`, `max`, `count`, `sum`, `avg` and the boolean aggregates, which leave out the NULLs the `CASE` makes. The `EXISTS … <>` form above made eight passes over lineitem in Q21, now one.
+- **Scans of a statement's own relations by many threads** no longer contend on one lock: each thread takes its own share of it. A third of Q21's join time was threads waiting on each other there. With these changes and the next, Q21 went from 524 s in 1.2.3 to 9.4 s; the answers are unchanged.
+- **A correlated aggregate over many outer rows is one grouped join.** A scalar subquery like `(SELECT max(s) FROM l WHERE l.k = o.k)` (or `min`, `sum`, `avg`, the boolean aggregates, or arithmetic over them with numeric constants, such as `0.5 * sum(l_quantity)`), compared with more than 4,096 distinct outer values, is now computed once as a `GROUP BY` and joined on its key. An outer row with no group reads NULL, as the subquery over no rows does. Before, every outer value was collected as text, matched on text through a copy of the outer table, and checked for duplicates. `count` is 0 over no rows, so a subquery with it still takes the old path, and so do subqueries over fewer outer values, such as a page of rows. TPC-H Q21 went from 35.4 s to 9.3 s, Q20 from 8.6 s to 2.2 s, Q17 from 4.7 s to 2.1 s; the answers are unchanged.
+- **Automatic compaction of a small, busy table** waits after a run in proportion to how long the run took, not a fixed 600 s: by default 50 times the run (`--auto-compact-time-share-pct 2`, `SET CONFIG auto_compact.time_share_pct`), at most `--auto-compact-cooldown-secs`. A 2,000-row table under four minutes of bank transfers from four clients was compacted once and its pointer file grew to 14 MB; it is now compacted about once a minute, the file stays between 0.15 and 3.4 MB, and 19% more transfers commit. `0` restores the fixed wait. A failed compaction still waits the full cooldown.
+- No regression measured elsewhere: the other TPC-H queries, pgbench TPC-B and select-only all ran at 1.2.3's speed, within run-to-run noise.
+
+### Hardening settings
+
+Each costs something, so each is off by default (the storage check warns) and set by the mission-critical profile. All are in `--list-profiles`, `SHOW CONFIG` and `/metrics`.
+
+- **`--data-checksums-verify on`** (`SET CONFIG data_checksums.verify`): a scan compares every row it reads with its checksum and fails with `XX001 data_corrupted`, naming the table and row, instead of serving bytes that changed on disk. A mismatch is read twice more before it is reported. Costs one more read of each row and a CRC.
+- **`--scrub-interval-hours N`** and **`--scrub-rate-mb`** (`SET CONFIG scrub.*`): a background scrub reads every row of every table back every N hours, at most 32 MiB/s by default, and reports damaged and unreadable rows while the backups that hold them still exist.
+- **`--repair-from-peers on`** (`SET CONFIG scrub.repair_from_peers`): with replication, a row the scrub finds damaged is rewritten from a peer's row with the same length and checksum, through the log, and read back. A copy counts only where the peer holds more rows with those exact bytes than this node does intact, so a different row that happens to share the 32-bit checksum is never written over the damaged one. Replication already writes the values of `random()`, the clock functions and defaults into what it ships, so peers hold the same bytes; a row a peer computed again (a volatile function of your own) has no such copy and stays reported.
+- **`--vacuum-precise-horizon on`** (`SET CONFIG vacuum.precise_horizon`): reclamation also frees a deleted version that no live snapshot can see. Before, one long transaction held back every version deleted while it ran, as in PostgreSQL. Costs a copy of each live snapshot while it lives.
+- **`--storage-check warn|refuse|off`** (default `warn`): at start, a data directory on a memory file system or a mount with write barriers off is reported (`refuse` will not start on it), and network or FUSE file systems, ext4 `data=writeback` or `errors=continue` and btrfs `nodatasum` are cautioned.
+- **`--slow-sync-warn-ms`** (default 1000): a log fsync slower than this is logged and counted (`rdb_wal_syncs_slow_total`, `rdb_wal_sync_max_seconds`): a disk failing slowly shows up before it fails.
+
+### Fixed
+
+- **A checkpoint could drop an in-place write.** An in-place update committed while a checkpoint was syncing the data files could be cut from the log before its bytes reached the file, and lost by a crash right after. A checkpoint now declines while such a write is pending.
+- **Enterprise: a restore to a point in time brought purged vault keys back, and its ledger then read as tampered with.** The vault keyrings and the ledger chain ship with the log, but a restore took them as they stood at its target. A restore to before a `VAULT … PURGE` therefore had the destroyed key again, against the purge's promise that the secret can never be decrypted. A key whose shipment failed and went out with a later one was missing. And the restored database gave its next transactions the ids of chain entries written after the target, so `VERIFY LEDGER` reported the new rows as missing. A restore and a standby's promotion now apply every shipment of the database's own generation, so the keyring is the newest one. It holds every key the restored rows need and none a purge destroyed, and a rotation's new wrapping. The audit log keeps what happened after the target. A database opens with its transaction ids above the highest one its chain names. A dropped database's files no longer reach the next database created under its name. Archives from before 1.2.4 restore as they did until their next snapshot.
+- **Backup: a clean stop could leave its last commits off the bucket.** The final log archive at shutdown ran in a task nothing waited for. A server that finished draining first ended under it, logging "Final log archive on shutdown failed: segment compressor panicked: task … was cancelled". The commits stayed staged on disk and went up at the next start, so a host lost while the server was stopped lost them. The server now waits for that archive after its connections drain, for at most 30 s, so a bucket that does not answer cannot hold up the stop.
+- The full test suites failed on every platform after 1.2.3, on two expectations the release had changed: a read with `WITH` over the native protocol is answered, and `BETWEEN` guards each bound on its own.
+
+### Known limits
+
+- TPC-H Q21 takes 9.4 s at scale factor 1, the slowest of the 22 (the next are Q4 and Q9 at 5.5 s).
+
+## 1.2.3 (2026-12-08)
+
+A reliability release: no new features. Every fix below was found by `tools/protocheck`, a new harness that sends the same generated statements over the PostgreSQL, native, MySQL and SQL Server protocols at once and compares the answers with PostgreSQL 18 and MySQL 8.4. It also covers bound parameters against literal text, nested queries, concurrent races, bank transfers under `SIGKILL`, and a wire fuzzer.
+
+### Silent wrong answers fixed
+
+- **A reader could see half of a committed transaction.** `RELEASE SAVEPOINT` took the savepoint out of the set of running transactions. A statement reading under a snapshot taken before the parent committed then saw the savepoint's writes but not the parent's. Every MySQL and SQL Server statement inside a transaction block runs under a released savepoint, and so do ORMs' nested transactions, so a reader could see a transfer's debit without its credit. Under load, a `SUM` over 40 accounts was wrong in 311 of 405 reads.
+- **SQL Server: `WITH (UPDLOCK)` locked nothing.** Every table hint was dropped, so a read-then-write under `UPDLOCK` let concurrent transactions overwrite each other: about 40% of increments were lost with four clients. `UPDLOCK` and `XLOCK` now lock the rows read as `FOR UPDATE` does; `HOLDLOCK`, `REPEATABLEREAD` and `SERIALIZABLE` lock them as `FOR SHARE` does.
+- **SQL Server: a parameter declared a number was compared as text.** `@P2 < @P3` declared `int` and bound to -7 and -9 answered true.
+- **PostgreSQL protocol: `-$1` bound to a negative number commented out the rest of the statement.** It was written into the statement as `--1`, so the conditions after it were ignored.
+- **PostgreSQL protocol: an expression over a parameter was described as text and sent as an integer.** For `$1 AS c` or `ABS(NULLIF($1, $2))`, clients that read results in binary (tokio-postgres, pgjdbc, Npgsql) decoded garbage. A parameter that is a whole select item is now typed by its parameter and named `?column?`, as PostgreSQL does.
+- **MySQL: a connection could fall one answer behind.** A prepared `WITH` whose body held a correlated subquery sent its rows with no column header. The client took the first row for an OK packet, and every later answer on the connection belonged to the statement before it.
+- `WHERE a = (a + g)` read a NULL `g` as zero and matched the row.
+- `GROUP BY` and `SELECT DISTINCT` over a case-insensitive column merged NULL with `''`, on one table and over joins. Every text column created over the SQL Server protocol is case-insensitive.
+
+### Data at risk fixed
+
+- `DROP TABLE t junk` dropped `t`: the words after the name were ignored. Only `CASCADE` or `RESTRICT` may follow the name now.
+- `DROP TABLE` of an unquoted name holding a control byte dropped the table without its exclusive lock, while other statements could still be reading it.
+
+### Statements that failed, now answered
+
+- A correlated `EXISTS`, `IN` or scalar subquery in the second or a later branch of `UNION`, `INTERSECT` or `EXCEPT` failed with "missing FROM-clause entry" or was refused.
+- A scalar subquery correlated with a query nested inside the statement, such as a derived table inside an `EXISTS`, failed with "missing FROM-clause entry".
+- Over the PostgreSQL protocol, these were described with no columns while their rows were still sent: a correlated subquery over a derived table, a set operation whose first branch reads a derived table, and a `WITH` holding a correlated subquery. psql failed with "server sent data without prior row description", other drivers with "DataRow field count does not match", and a comparison with such a subquery with "operator does not exist: integer >= text".
+- **Native protocol:** a read with `WITH` or a derived table (`FROM (SELECT …)`) was refused; it now runs under one snapshot, as over the PostgreSQL protocol. A window over an expression works too. A write with `WITH` is still refused.
+- A `UNION`, `INTERSECT` or `EXCEPT` with a `NUMERIC` column beside a branch whose type or scale could not be read off its text was refused. Such branches include an expression over a derived table, a correlated subquery, and a window.
+- A correlated `EXISTS` or an `IN` whose inner filter overflowed on a row no outer row matched failed with "integer out of range". The filter is now evaluated only on rows whose key an outer row holds, the key tested first. A fault on such a row is still raised.
+- **Case-insensitive columns:** `UNION`, `INTERSECT` and `EXCEPT` of `SELECT *`, and `SELECT DISTINCT` of such a column beside an expression. A product in the select list (`x.id * 2`) was mistaken for `*` and refused over a column the query never selected.
+- `BETWEEN` with anything but a plain column on its left (`a - g BETWEEN …`, `$1 BETWEEN lo AND hi`).
+- `MAX(5) OVER (…)` and `PARTITION BY 1` ("Column '5' not found").
+- `(a - CASE WHEN a < 5 THEN … END)` ("function '' is not supported yet"), and a `WHERE` term of constants calling a function beside a join.
+- A `WHERE` in the first branch of a `UNION` whose next branch had a correlated subquery ("syntax error at or near \">\"").
+- `- -1`, as the MySQL and SQL Server front ends write a bound -1 after a minus.
+- **MySQL:** a number bound where the statement expects text (`ABS(?)`, `COALESCE(?, col)`) was refused. A numeric parameter sent over the binary protocol was compared as a string on some paths (`NULLIF(?, id)`).
+
+### Memory
+
+- **Idle memory no longer grows with each burst of work.** Four passes of the same 300 statements used to leave the server at 85, 174, 208 and 226 MB of anonymous memory when idle. Ten passes of the same 150 statements now leave 15 to 24 MB, level from the fifth pass; with `RDB_IDLE_TRIM=0` the same passes reach 58 MB. Measured per memory mapping and in glibc's own accounting: the live heap stays under 2 MB, so there is no leak. Three allocator effects held the memory:
+  - glibc raised its thresholds after each large free;
+  - `malloc_trim` never trims a thread arena's free top;
+  - transparent huge pages collapsed memory the pool had released back into resident 2 MiB pages.
+- Each worker returns its own memory-pool pages when it goes idle. The allocator frees a thread's pages only on that thread, so the idle trim, which ran on another thread, released none of them.
+
+### Speed
+
+- A transaction that took many savepoints paid for each one again at every conflict check: 2,000 `SAVEPOINT` / `UPDATE` / `RELEASE` took 2.3 times as long as the same updates without savepoints. It is linear now, which MySQL and SQL Server blocks rely on, since each of their statements runs under a savepoint.
+
+### Fixed
+
+- Two inputs from the wire fuzzer ended a worker: a byte that starts no T-SQL token followed by a multi-byte character, and an unclosed quote ending in a multi-byte character in a statement that failed.
+
+### Behaviour changes
+
+- **The server turns transparent huge pages off for its own process.** `RDB_HUGE_PAGES=1` (or mimalloc's `MIMALLOC_ALLOW_THP`) keeps them.
+- **glibc's thresholds are fixed** at 32 MiB for `mmap` and 4 MiB for trimming. `RDB_BOUND_ALLOCATOR=0`, or setting `MALLOC_MMAP_THRESHOLD_` or `MALLOC_TRIM_THRESHOLD_`, leaves glibc's own behaviour. Busy throughput measured the same.
+- **The first statement after a quiet spell of about five seconds takes longer**, because the memory returned to the system faults back in: a 40,000-row range read went from 69 ms to 86 ms, a `GROUP BY` from 26 ms to 40 ms. Later statements run at full speed. `RDB_IDLE_TRIM=0` keeps the memory instead.
+- **SQL Server table hints lock.** A read under `UPDLOCK` or `XLOCK` now waits for, and blocks, other writers of the rows it reads. Under `HOLDLOCK`, `REPEATABLEREAD` or `SERIALIZABLE` it blocks their writes. A hint on a query with aggregates, grouping, `DISTINCT` or a set operation is still ignored. `NOLOCK` and `ROWLOCK` are still ignored.
+- **`DROP TABLE` reads its name as PostgreSQL does.** Words other than `CASCADE` or `RESTRICT` after the name, and an unquoted name that starts with a digit or holds a control byte or a symbol, are refused with `42601`. Quote such a name.
+- The embedded server sets the same glibc thresholds and trims when idle, but leaves huge pages, and its host's runtime threads, alone.
+
 ## 1.2.2 (2026-12-08)
 
 ### Silent wrong answers fixed

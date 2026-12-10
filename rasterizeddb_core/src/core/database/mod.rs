@@ -2104,6 +2104,16 @@ impl Database {
             }
             if table.schema.special.is_special() && !in_memory {
                 crate::core::ledger_hooks::database_opened(location);
+                // Past every id the chain names, before a statement runs: a
+                // restored database's log may end below some (see
+                // `LedgerHooks::highest_chained_tx`).
+                if let Some(highest) = crate::core::ledger_hooks::highest_chained_tx(location) {
+                    if let Err(e) = transactions.skip_through(highest) {
+                        // Ids past the old mark are refused at commit until a
+                        // raise succeeds: closed, not reused.
+                        error!("could not reserve transaction ids through {highest}, which the ledger chain names: {e}");
+                    }
+                }
             }
             // A versioned ledger table keeps every version it ever wrote.
             if crate::core::ledger_hooks::keeps_versions(&table.schema) {

@@ -1215,6 +1215,271 @@ pub(crate) fn batched_body_for_tests(body: &str, alias: &str, column: &str, cons
     batched_body(body, alias, column, constants, cap).map(|(sql, _, _)| sql)
 }
 
+/// The most distinct outer values an aggregate item is answered for at once
+/// ([`grouped_body`]): its one grouped query does the work, whatever their
+/// number, so the bound is the keyed relation's memory.
+pub(crate) const MAX_GROUPED_TUPLES: usize = 20_000_000;
+
+/// The most outer values a grouped query lists (`IN`) to group only theirs.
+const GROUPED_IN_LIST: usize = 4096;
+
+/// A correlated scalar aggregate over the outer item, as one grouped query
+/// for every outer value:
+///
+/// ```text
+/// SELECT 0.2 * avg(l_quantity) AS __v FROM lineitem WHERE l_partkey = p.p_partkey
+/// SELECT 0.2 * avg(l_quantity) AS __v, l_partkey::text AS __lat_g1 FROM lineitem GROUP BY l_partkey
+/// ```
+///
+/// Each group is an outer value's row; a value with no group (and a NULL
+/// outer value, which matches nothing) is the item over no rows, `count`'s 0
+/// and everything else's NULL, as its own run gives (`fill_keyed_relation`).
+/// TPC-H Q17 and Q20 ran the item once a part, and past [`MAX_TUPLES`] were
+/// refused.
+///
+/// `None` unless it is that: one `SELECT` of aggregates with no `DISTINCT`,
+/// window, grouping, ordering, limit, set operation or nested `SELECT`; the
+/// outer item named only in `WHERE` terms of their own, `outer.column =
+/// item.column` (either way round), once for each of `columns`, each over a
+/// table of the item's `FROM`. Also returned: each column's table and
+/// column, whose types the caller checks.
+fn grouped_body(
+    body: &str,
+    alias: &str,
+    columns: &[String],
+    first_in: Option<&[String]>,
+    typed: bool,
+) -> Option<(String, Vec<(String, String)>)> {
+    let body = body.trim().trim_end_matches(';').trim_end();
+    let lead = "SELECT".len();
+    if !word_at(body, 0, "SELECT") || body.as_bytes().get(lead).is_some_and(|b| is_word(*b)) {
+        return None;
+    }
+    if ["GROUP", "HAVING", "WINDOW", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "OFFSET", "LATERAL", "ORDER", "LIMIT"]
+        .iter()
+        .any(|w| find_keyword(body, w, 0).is_some())
+    {
+        return None;
+    }
+    let from = find_keyword(body, "FROM", 0)?;
+    let list = body[lead..from].trim();
+    if ["DISTINCT", "ALL"].iter().any(|w| word_at(list, 0, w) && list.as_bytes().get(w.len()).is_some_and(|b| !is_word(*b)))
+        || find_keyword(list, "OVER", 0).is_some()
+        || !crate::core::rql::distinct_on::calls_an_aggregate(list)
+        || names_word(list, "SELECT")
+        || names_word(list, alias)
+    {
+        return None;
+    }
+    let from_end = clause_end_of_from(body);
+    let where_at = find_keyword(body, "WHERE", 0).filter(|at| *at == from_end)?;
+    let clause = body[where_at + "WHERE".len()..].trim();
+    if names_word(clause, "SELECT") {
+        return None;
+    }
+    let mut terms = conjuncts(clause);
+    let tables = items_before(body, from_end);
+    // A bare name is the item's own column when its FROM is one table
+    // (TPC-H writes `l_partkey = p.p_partkey`): read as that table's.
+    let only = match tables.as_slice() {
+        [(name, _)] => Some(name.clone()),
+        _ => None,
+    };
+    let plain = |text: &str| -> Option<(String, String)> {
+        let word = |t: &str| !t.is_empty() && t.bytes().all(is_word) && !t.as_bytes()[0].is_ascii_digit();
+        match text.trim().split_once('.') {
+            Some((qualifier, name)) => (word(qualifier) && word(name)).then(|| (qualifier.to_string(), name.to_string())),
+            None => {
+                let name = text.trim();
+                (word(name)).then(|| only.clone().map(|q| (q, name.to_string()))).flatten()
+            }
+        }
+    };
+    let mut inner: Vec<Option<(String, String)>> = vec![None; columns.len()];
+    let mut keep: Vec<String> = Vec::with_capacity(terms.len());
+    for term in terms.drain(..) {
+        if !names_word(&term, alias) {
+            keep.push(term);
+            continue;
+        }
+        let (left, right) = term.split_once('=')?;
+        if right.contains('=') || left.ends_with(['<', '>', '!']) {
+            return None;
+        }
+        let (left, right) = (plain(left)?, plain(right)?);
+        let outer_at = |side: &(String, String)| {
+            same_name(&side.0, alias).then(|| columns.iter().position(|c| side.1.eq_ignore_ascii_case(c))).flatten()
+        };
+        let (at, other) = match (outer_at(&left), outer_at(&right)) {
+            (Some(at), None) if !same_name(&right.0, alias) => (at, right),
+            (None, Some(at)) if !same_name(&left.0, alias) => (at, left),
+            _ => return None,
+        };
+        if inner[at].replace(other).is_some() {
+            return None;
+        }
+    }
+    let inner: Vec<(String, String)> = inner.into_iter().collect::<Option<Vec<_>>>()?;
+    for (qualifier, _) in &inner {
+        let (_, relation) = tables.iter().find(|(name, _)| same_name(name, qualifier))?;
+        if relation.trim_start().starts_with('(') {
+            return None;
+        }
+    }
+    let keys: Vec<String> = inner
+        .iter()
+        .enumerate()
+        .map(|(n, (q, c))| format!("{q}.{c}{} AS __lat_g{}", if typed { "" } else { "::text" }, n + 1))
+        .collect();
+    let group: Vec<String> = inner.iter().map(|(q, c)| format!("{q}.{c}")).collect();
+    // A few outer values: only their groups (any others would join nothing).
+    if let Some(values) = first_in {
+        keep.push(format!("{} IN ({})", group[0], values.join(", ")));
+    }
+    let mut sql = format!("SELECT {list}, {} {}", keys.join(", "), body[from..from_end].trim());
+    if !keep.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&keep.join(" AND "));
+    }
+    sql.push_str(" GROUP BY ");
+    sql.push_str(&group.join(", "));
+    let inner = inner
+        .into_iter()
+        .map(|(q, c)| {
+            let relation = tables.iter().find(|(name, _)| same_name(name, &q)).map(|(_, r)| r.clone()).unwrap_or_default();
+            (relation, c)
+        })
+        .collect();
+    Some((sql, inner))
+}
+
+/// [`grouped_body`] for an item over `relation`'s `columns`, when every
+/// outer column and the item's column it equals are integers or UUIDs of one
+/// type, whose text is one value's and no other's (the keys rows are
+/// matched by).
+fn grouped(
+    body: &str,
+    alias: &str,
+    relation: &str,
+    columns: &[String],
+    tuples: &[Vec<Option<String>>],
+    database: &Arc<Database>,
+    // Each key as the column it is, not its text (`grouped_join`).
+    typed: bool,
+) -> Option<String> {
+    use crate::core::db_type::DbType;
+    let type_of = |relation: &str, column: &str| -> Option<DbType> {
+        let view = database.schema_view(relation.trim().trim_matches('"'))?;
+        let fields = &view.schema().fields;
+        let field = fields
+            .iter()
+            .find(|f| !f.is_deleted && f.name == column)
+            .or_else(|| fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)))?;
+        Some(field.db_type.clone())
+    };
+    let (_, inner) = grouped_body(body, alias, columns, None, typed)?;
+    let mut first: Option<DbType> = None;
+    for (column, (inner_relation, inner_column)) in columns.iter().zip(&inner) {
+        let outer = type_of(relation, column)?;
+        if !(is_integer(&outer) || outer == DbType::UUID) || type_of(inner_relation, inner_column)? != outer {
+            return None;
+        }
+        first.get_or_insert(outer);
+    }
+    // The first column's values as a client writes them, when there are few.
+    let values: Option<Vec<String>> = (tuples.len() <= GROUPED_IN_LIST).then(|| {
+        let integer = first.as_ref().is_some_and(is_integer);
+        let mut seen = std::collections::HashSet::new();
+        tuples
+            .iter()
+            .filter_map(|t| t.first()?.as_ref())
+            .filter(|v| seen.insert(v.as_str()))
+            .map(|v| if integer { v.parse::<i128>().ok().map(|n| n.to_string()) } else { Some(quote(v)) })
+            .collect::<Option<Vec<String>>>()
+    })
+    .flatten()
+    .filter(|v| !v.is_empty());
+    grouped_body(body, alias, columns, values.as_deref(), typed).map(|(sql, _)| sql)
+}
+
+/// The statement with the item `LEFT JOIN`ed as `relation`, its grouped
+/// query with typed keys (`grouped_body`) filled, on each key equal to its
+/// outer column: an outer value with no group, or a NULL one, gets NULLs,
+/// which is the item over no rows when `nulls_over_no_rows`. `None` unless
+/// the item is `LEFT JOIN LATERAL … ON c`.
+fn grouped_join(sql: &str, item: &Item, relation: &str, outer_alias: &str, outer_columns: &[String]) -> Option<String> {
+    if item.form != Form::Left {
+        return None;
+    }
+    let (condition, stop) = item.on.as_ref()?;
+    let keys = outer_columns
+        .iter()
+        .enumerate()
+        .map(|(n, c)| format!("{a}.__lat_g{} = {outer_alias}.{c}", n + 1, a = item.alias))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let on = if trivial_condition(condition) { keys } else { format!("{keys} AND ({condition})") };
+    Some(format!("{} LEFT JOIN {relation} {} ON {on} {}", &sql[..item.start], item.alias, &sql[*stop..]))
+}
+
+/// Whether every column of `body`, `SELECT agg(…) [AS name], … FROM …`, is
+/// NULL over no rows: each item calls an aggregate that is (`count` is 0,
+/// and so is not), alone or under arithmetic with numeric constants (TPC-H
+/// Q20's `0.5 * sum(l_quantity)`), which a NULL makes NULL. Nothing else: no
+/// `FILTER`, no other function (`coalesce`), no cast, no column.
+fn nulls_over_no_rows(body: &str) -> bool {
+    const NULL_OVER_NONE: &[&str] = &["min", "max", "sum", "avg", "bool_and", "bool_or", "every"];
+    let body = body.trim();
+    if !word_at(body, 0, "SELECT") {
+        return false;
+    }
+    let Some(from) = find_keyword(body, "FROM", 0) else {
+        return false;
+    };
+    let list = &body["SELECT".len()..from];
+    let items = crate::core::sql_scan::split_top_level(list, b',');
+    !items.is_empty()
+        && items.iter().all(|item| {
+            // Only an `AS` alias is taken off: a bare word after the
+            // expression is refused with the rest, not guessed at.
+            let expr = find_keyword(item, "AS", 0).map_or(*item, |at| &item[..at]);
+            let bytes = expr.as_bytes();
+            let (mut i, mut calls) = (0usize, 0usize);
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b.is_ascii_alphabetic() || b == b'_' {
+                    let end = (i..bytes.len()).find(|&j| !is_word(bytes[j])).unwrap_or(bytes.len());
+                    let open = skip_ws(expr, end);
+                    let aggregate = NULL_OVER_NONE.iter().any(|n| n.eq_ignore_ascii_case(&expr[i..end]));
+                    let Some(close) = (aggregate && bytes.get(open) == Some(&b'(')).then(|| matching_paren(expr, open)).flatten() else {
+                        return false;
+                    };
+                    // `FILTER (…)` or `OVER (…)` after it is a word, refused next.
+                    calls += 1;
+                    i = close + 1;
+                    continue;
+                }
+                if !(b.is_ascii_digit() || b" \t\r\n.+-*/()".contains(&b)) {
+                    return false;
+                }
+                i += 1;
+            }
+            calls > 0
+        })
+}
+
+/// [`nulls_over_no_rows`] for tests.
+#[cfg(test)]
+pub(crate) fn nulls_over_no_rows_for_tests(body: &str) -> bool {
+    nulls_over_no_rows(body)
+}
+
+/// [`grouped_body`] for tests.
+#[cfg(test)]
+pub(crate) fn grouped_body_for_tests(body: &str, alias: &str, columns: &[String]) -> Option<String> {
+    grouped_body(body, alias, columns, None, false).map(|(sql, _)| sql)
+}
+
 /// The probes one statement's items made of its outer item, by their text:
 /// the outer values ([`text_rows`]) and the outer columns' types
 /// ([`column_types`]). Within a statement the outer item's rows are the same
@@ -1532,14 +1797,33 @@ pub(crate) async fn materialize(
                         }
                     }
                 }
+                // A correlated scalar aggregate that is NULL over no rows
+                // (`nulls_over_no_rows`), and one grouped query
+                // (`grouped`): past the values a grouped query lists, it is
+                // joined as that query (`grouped_join`), a value with no
+                // group given its NULLs by the LEFT join. The outer values
+                // are asked only to see whether they are that many. TPC-H
+                // Q21 gathered 1.4 million order keys as text (7.8 s) to
+                // learn there were more than 4,096, then joined a copy of
+                // lineitem to the keyed relation on their text.
+                let direct = (item.alias.starts_with(crate::core::rql::correlated::ALIAS_PREFIX)
+                    && item.columns.is_none()
+                    && item.form == Form::Left
+                    && nulls_over_no_rows(&item.body))
+                .then(|| grouped(&item.body, alias, relation, columns, &[], database, true))
+                .flatten();
+                let lazy = direct.is_some();
+                let few = if lazy { format!(" LIMIT {}", GROUPED_IN_LIST + 1) } else { String::new() };
+                let mut asked_few = false;
                 let tuples = match (known, filter) {
                     (Some(tuples), filter) => {
                         pushed = filter;
                         tuples
                     }
-                    (None, Some(filter)) => match probes.rows(&format!("{key_query} WHERE {filter}"), columns.len(), database, tx).await {
+                    (None, Some(filter)) => match probes.rows(&format!("{key_query} WHERE {filter}{few}"), columns.len(), database, tx).await {
                         Ok(tuples) => {
                             pushed = Some(filter);
+                            asked_few = lazy;
                             tuples
                         }
                         // Read as written it failed; every outer row is
@@ -1548,16 +1832,24 @@ pub(crate) async fn materialize(
                             // Worth a line: the statement then runs its item
                             // for every outer row.
                             log::debug!("LATERAL item {}: the narrowed probe failed ({e}); running for every outer value", item.alias);
-                            probes.rows(&key_query, columns.len(), database, tx).await?
+                            asked_few = lazy;
+                            probes.rows(&format!("{key_query}{few}"), columns.len(), database, tx).await?
                         }
                     },
-                    (None, None) => probes.rows(&key_query, columns.len(), database, tx).await?,
+                    (None, None) => {
+                        asked_few = lazy;
+                        probes.rows(&format!("{key_query}{few}"), columns.len(), database, tx).await?
+                    }
                 };
+                // Only the first of more values than a grouped query lists:
+                // the rest are not known, and the item is joined as its
+                // grouped query below.
+                let incomplete = asked_few && tuples.len() > GROUPED_IN_LIST;
                 // More outer values than the statement's LIMIT keeps rows:
                 // the rows it keeps first, the items for those (the item is
                 // read again, over them).
                 if !limited {
-                    if let Some(first) = cut.take_if(|cut| cut.kept.is_some_and(|kept| tuples.len() > kept)) {
+                    if let Some(first) = cut.take_if(|cut| cut.kept.is_some_and(|kept| incomplete || tuples.len() > kept)) {
                         limited = true;
                         if let Some(cut) = cut_outer(first, &current, alias, relation, database, temps, tx).await? {
                             current = cut;
@@ -1567,7 +1859,35 @@ pub(crate) async fn materialize(
                 }
                 #[cfg(test)]
                 test_hooks::record_runs(relation, tuples.len());
-                if tuples.len() > MAX_TUPLES {
+                if let Some(grouped) = direct.as_deref().filter(|_| incomplete && item.form == Form::Left && item.on.is_some()) {
+                    // A relation, as the join reads relations only here.
+                    let built = crate::core::rql::cte::materialize_query(grouped, &item.alias, &current, database, tx).await?;
+                    temps.push(built.clone());
+                    if let Some(joined) = grouped_join(&current, &item, &built, alias, columns) {
+                        #[cfg(test)]
+                        test_hooks::record_grouped_join(alias);
+                        current = joined;
+                        continue;
+                    }
+                }
+                // Not joined so: every outer value, as before.
+                let tuples = if incomplete {
+                    let every = match &pushed {
+                        Some(filter) => format!("{key_query} WHERE {filter}"),
+                        None => key_query.clone(),
+                    };
+                    probes.rows(&every, columns.len(), database, tx).await?
+                } else {
+                    tuples
+                };
+                // A correlated scalar aggregate keyed on its outer columns:
+                // one grouped query for every value (`grouped_body`).
+                let grouped_batch = (item.alias.starts_with(crate::core::rql::correlated::ALIAS_PREFIX)
+                    && item.columns.is_none()
+                    && (2..=MAX_GROUPED_TUPLES).contains(&tuples.len()))
+                .then(|| grouped(&item.body, alias, relation, columns, &tuples, database, false))
+                .flatten();
+                if tuples.len() > MAX_TUPLES && grouped_batch.is_none() {
                     return Err(format!(
                         "LATERAL item {} would run for {} distinct outer values, more than the {MAX_TUPLES} this \
                          supports",
@@ -1634,8 +1954,15 @@ pub(crate) async fn materialize(
                     && (2..=BATCH_TUPLES).contains(&tuples.len()))
                 .then(|| batched(&item.body, alias, relation, &columns[0], &tuples, database))
                 .flatten();
+                // Past `MAX_TUPLES` the grouped query is the only way: the
+                // runs carry their keys and no body (`fill_keyed_relation`
+                // refuses, if the query fails, rather than run them).
+                let keys_only = tuples.len() > MAX_TUPLES;
                 let mut runs = Vec::with_capacity(tuples.len());
-                for tuple in &tuples {
+                for tuple in tuples.iter().filter(|_| keys_only) {
+                    runs.push((String::new(), tuple.iter().map(|v| key_of(v.as_deref())).collect::<Vec<String>>()));
+                }
+                for tuple in tuples.iter().filter(|_| !keys_only) {
                     let constants: Vec<String> = tuple
                         .iter()
                         .zip(&types)
@@ -1655,6 +1982,7 @@ pub(crate) async fn materialize(
                     labels.as_deref(),
                     &runs,
                     batch.as_ref().map(|(body, cap)| (body.as_str(), *cap)),
+                    grouped_batch.as_deref(),
                     columns.len(),
                     &item.alias,
                     database,
@@ -1670,7 +1998,11 @@ pub(crate) async fn materialize(
                 let _ = batched;
                 // A correlated scalar subquery's item (`rql::correlated`): one
                 // row at most per outer value, or PostgreSQL's 21000.
-                if item.alias.starts_with(crate::core::rql::correlated::ALIAS_PREFIX) {
+                // Asked at once, the relation kept the first row of each key
+                // already (`fill_keyed_relation`): one each by construction,
+                // and the check below was a second pass over it (3 s of
+                // Q21's).
+                if item.alias.starts_with(crate::core::rql::correlated::ALIAS_PREFIX) && !batched {
                     let keys = (1..=columns.len()).map(|n| format!("__lat_k{n}")).collect::<Vec<_>>().join(" || '|' || ");
                     let counts = text_rows(
                         &format!("SELECT count(*), count(DISTINCT {keys}) FROM {temp}"),
@@ -3162,6 +3494,19 @@ pub(crate) mod test_hooks {
 
     pub(crate) fn record_constant(alias: &str) {
         *CONSTANTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(alias.to_string()).or_default() += 1;
+    }
+
+    /// The items joined as their grouped query (`grouped_join`), by outer
+    /// alias.
+    static GROUPED_JOINS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+
+    pub(crate) fn record_grouped_join(alias: &str) {
+        *GROUPED_JOINS.lock().unwrap().get_or_insert_with(HashMap::new).entry(alias.to_string()).or_default() += 1;
+    }
+
+    /// The grouped joins recorded for `alias`, forgotten.
+    pub(crate) fn take_grouped_joins(alias: &str) -> usize {
+        GROUPED_JOINS.lock().unwrap().as_mut().and_then(|m| m.remove(alias)).unwrap_or(0)
     }
 
     /// The constant items recorded for `alias`, forgotten.

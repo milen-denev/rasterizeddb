@@ -478,7 +478,7 @@ pub fn validate(generated: &[GeneratedColumn], columns: &[&str]) -> Result<(), S
 
 /// The identifiers of an expression outside its string literals, each with
 /// whether a `(` follows it, which is what makes it a function call.
-fn words_of(expression: &str) -> Vec<(String, bool)> {
+pub(crate) fn words_of(expression: &str) -> Vec<(String, bool)> {
     let bytes = expression.as_bytes();
     let mut out: Vec<(String, bool)> = Vec::new();
     let mut i = 0usize;

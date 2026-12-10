@@ -37,10 +37,11 @@ A value is returned as it was written; only comparisons change.
 - a `FOREIGN KEY` between two such columns: a child `'abc'` finds its
   parent `'ABC'` (`ON DELETE CASCADE`, `NO ACTION`, `RESTRICT`);
 - `GROUP BY` (each group shows its least spelling under the collation),
-  `SELECT DISTINCT` of plain columns, `min`/`max`, `count(DISTINCT …)` and
+  `SELECT DISTINCT` of columns (beside expressions too, since 1.2.3), `min`/`max`, `count(DISTINCT …)` and
   the other DISTINCT aggregates, over one table or a join;
 - `UNION`, `INTERSECT` and `EXCEPT`, whose rows are told apart and
-  sorted under each column's collation (a branch may be a join);
+  sorted under each column's collation (a branch may be a join or
+  `SELECT *`);
 - `ORDER BY`, and a window's `PARTITION BY` and `ORDER BY`: by the
   collation, then by the value, so values that compare equal still come
   back in one order;
@@ -54,11 +55,10 @@ not the Unicode Collation Algorithm's: `'Zoe'` sorts before `'Ännchen'`.
 
 ## Refused for now (`0A000`), rather than compared by the bytes
 
-A `UNION`/`INTERSECT`/`EXCEPT` of `*` over such a column (name the
-columns), a `HAVING` that
+A `UNION`/`INTERSECT`/`EXCEPT` branch of `*` beside a derived table
+over such a column (name the columns), a `HAVING` that
 compares `min`/`max` of such a column (it compares their bytes),
-`min`/`max` as a window function, a `SELECT DISTINCT` of
-such a column beside an expression, a `CHECK` reading one, a partitioned
+`min`/`max` as a window function, a `CHECK` reading one, a partitioned
 table with one, a foreign key whose action would write the child's key
 (`SET NULL`, `SET DEFAULT`, `ON UPDATE CASCADE`), `ALTER COLUMN TYPE` to a
 type that is not text, and giving an existing column one by `ALTER TABLE`.

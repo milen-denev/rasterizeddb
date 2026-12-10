@@ -170,6 +170,19 @@ pub trait LedgerHooks: Send + Sync + 'static {
     /// read now, before the first stamp.
     fn database_opened(&self, _store: &str) {}
 
+    /// The highest transaction id `store`'s chain names, read by
+    /// [`Self::database_opened`]. The database never hands that id or one
+    /// below it out again: a point-in-time restore or a promoted standby
+    /// rebuilds the chain from shipments that may hold entries of
+    /// transactions past the restore point, whose ids its own log never
+    /// used. Those read as aborted, and so are passed over by `VERIFY`,
+    /// only while no new transaction takes one of their ids; one that did
+    /// would make its stale entry count, and the restored ledger report rows
+    /// "missing" that never existed in it.
+    fn highest_chained_tx(&self, _store: &str) -> Option<TxId> {
+        None
+    }
+
     /// A ledger statement (`VERIFY LEDGER`, `ALTER LEDGER TABLE`, `SHOW
     /// LEDGER`, `ACKNOWLEDGE LEDGER ROLLBACK`), with what core read for it.
     fn statement(&self, store: &str, request: LedgerRequest<'_>) -> Result<LedgerReply, String>;
@@ -246,6 +259,9 @@ impl<T: LedgerHooks> LedgerHooks for &'static T {
     }
     fn database_opened(&self, store: &str) {
         (**self).database_opened(store)
+    }
+    fn highest_chained_tx(&self, store: &str) -> Option<TxId> {
+        (**self).highest_chained_tx(store)
     }
     fn statement(&self, store: &str, request: LedgerRequest<'_>) -> Result<LedgerReply, String> {
         (**self).statement(store, request)
@@ -383,6 +399,11 @@ pub fn database_opened(store: &str) {
     if let Some(h) = HOOKS.get() {
         h.database_opened(store);
     }
+}
+
+/// [`LedgerHooks::highest_chained_tx`]; `None` without installed hooks.
+pub fn highest_chained_tx(store: &str) -> Option<TxId> {
+    HOOKS.get().and_then(|h| h.highest_chained_tx(store))
 }
 
 /// [`LedgerHooks::discard`]; a no-op without installed hooks.

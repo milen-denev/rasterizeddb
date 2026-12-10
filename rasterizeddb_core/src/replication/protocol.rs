@@ -68,6 +68,11 @@ pub enum FrameKind {
     Digest = 9,
     /// The answer to a `Digest`.
     DigestAck = 10,
+    /// "Send me your rows with these lengths and checksums": repairing rows
+    /// whose bytes went bad on the asking node (`replication::repair`).
+    Repair = 11,
+    /// The answer to a `Repair`.
+    RepairAck = 12,
 }
 
 impl FrameKind {
@@ -84,6 +89,8 @@ impl FrameKind {
             8 => FrameKind::Error,
             9 => FrameKind::Digest,
             10 => FrameKind::DigestAck,
+            11 => FrameKind::Repair,
+            12 => FrameKind::RepairAck,
             _ => return None,
         })
     }
@@ -103,6 +110,8 @@ impl fmt::Display for FrameKind {
             FrameKind::Error => "ERROR",
             FrameKind::Digest => "DIGEST",
             FrameKind::DigestAck => "DIGEST-ACK",
+            FrameKind::Repair => "REPAIR",
+            FrameKind::RepairAck => "REPAIR-ACK",
         })
     }
 }
@@ -264,6 +273,12 @@ impl<'a> Reader<'a> {
         let mut array = [0u8; 8];
         array.copy_from_slice(bytes);
         Ok(u64::from_le_bytes(array))
+    }
+
+    /// A length-prefixed run of bytes.
+    pub fn bytes(&mut self) -> Result<&'a [u8], ProtocolError> {
+        let len = self.u32()? as usize;
+        self.take(len)
     }
 
     pub fn str(&mut self) -> Result<String, ProtocolError> {
@@ -791,6 +806,52 @@ pub fn decode_digest_request(reader: &mut Reader<'_>) -> Result<Vec<String>, Pro
         tables.push(reader.str()?);
     }
     Ok(tables)
+}
+
+/// A `Repair` request: a table and the (length, CRC) of each row wanted.
+pub fn encode_repair_request(table: &str, wanted: &[(u32, u32)], out: &mut Vec<u8>) {
+    put_str(out, table);
+    put_u32(out, wanted.len() as u32);
+    for (length, crc) in wanted {
+        put_u32(out, *length);
+        put_u32(out, *crc);
+    }
+}
+
+pub fn decode_repair_request(reader: &mut Reader<'_>) -> Result<(String, Vec<(u32, u32)>), ProtocolError> {
+    let table = reader.str()?;
+    let count = reader.u32()? as usize;
+    let mut wanted = Vec::with_capacity(count.min(reader.remaining() / 8));
+    for _ in 0..count {
+        wanted.push((reader.u32()?, reader.u32()?));
+    }
+    Ok((table, wanted))
+}
+
+/// A `RepairAck`: for each row asked for, in order, the copies found.
+pub fn encode_repair_answer(found: &[Vec<Vec<u8>>], out: &mut Vec<u8>) {
+    put_u32(out, found.len() as u32);
+    for copies in found {
+        put_u32(out, copies.len() as u32);
+        for copy in copies {
+            put_u32(out, copy.len() as u32);
+            out.extend_from_slice(copy);
+        }
+    }
+}
+
+pub fn decode_repair_answer(reader: &mut Reader<'_>) -> Result<Vec<Vec<Vec<u8>>>, ProtocolError> {
+    let count = reader.u32()? as usize;
+    let mut found = Vec::with_capacity(count.min(reader.remaining() / 4));
+    for _ in 0..count {
+        let n = reader.u32()? as usize;
+        let mut copies = Vec::with_capacity(n.min(reader.remaining() / 4));
+        for _ in 0..n {
+            copies.push(reader.bytes()?.to_vec());
+        }
+        found.push(copies);
+    }
+    Ok(found)
 }
 
 /// "Send me everything you have from `origin` after `after_seq`."

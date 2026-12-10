@@ -1251,8 +1251,10 @@ pub(super) fn sidecar_destination(building: &Path, final_store: &Path) -> PathBu
 }
 
 /// Applies `database`'s sidecar shipments from `snapshot`'s first sequence
-/// through the bundle that reaches `ceiling`, onto `into` (the database as
-/// restored so far, `final_store` once published). A shipment that cannot
+/// on, those of the generation `into` ends as ([`super::sidecars::shipments_for`];
+/// through the bundle that reaches `ceiling` for an archive from before
+/// generations), onto `into` (the database as restored so far, `final_store`
+/// once published). A shipment that cannot
 /// be applied whole is reported, not fatal: the rows are restored either
 /// way, and the report says which ledger or vault file is behind.
 pub(super) async fn restore_sidecars(
@@ -1269,7 +1271,11 @@ pub(super) async fn restore_sidecars(
         return Ok(0);
     };
     let segments = manifest.segments_for(database);
-    let shipments = super::sidecars::shipments_for(&manifest.sidecars, database, floor, &segments, ceiling);
+    // The generation the copy ends as: the snapshot's, or the one a
+    // database created again during the replay started.
+    let generation = crate::core::database::generation::read(into).or_else(|| snapshot.generation_of(database).map(str::to_string));
+    let shipments =
+        super::sidecars::shipments_for(&manifest.sidecars, database, floor, generation.as_deref(), &segments, ceiling);
     if shipments.is_empty() {
         return Ok(0);
     }

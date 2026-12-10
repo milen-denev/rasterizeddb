@@ -53,6 +53,33 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+/// `--data-checksums-verify`: whether a scan compares each row it hands
+/// out with its checksum (`Verifier`). Off by default: it reads every row
+/// whole once more and computes its CRC. The mission-critical profile sets it.
+static VERIFY: AtomicBool = AtomicBool::new(false);
+
+pub fn set_verify(on: bool) {
+    VERIFY.store(on, Ordering::Relaxed);
+}
+
+pub fn verify_on() -> bool {
+    VERIFY.load(Ordering::Relaxed)
+}
+
+/// Rows checked on read, and how many failed, since start.
+static VERIFIED_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static VERIFY_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(rows checked on read, rows refused as damaged)` since start.
+pub fn verify_counts() -> (u64, u64) {
+    (VERIFIED_ROWS.load(Ordering::Relaxed), VERIFY_FAILURES.load(Ordering::Relaxed))
+}
+
+/// Tests turn read verification on for their own directory only.
+#[cfg(test)]
+pub(crate) static TEST_VERIFY_DIRS: std::sync::LazyLock<parking_lot::Mutex<Vec<std::path::PathBuf>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(Vec::new()));
+
 /// Tests turn checksums on for their own directory only: the flag is
 /// process-wide, and tests run side by side.
 #[cfg(test)]
@@ -209,6 +236,151 @@ pub async fn record<S: StorageIO>(rows: &S, txn: u64, slot: u64, position: u64, 
     let Some(sidecar) = for_rows(rows) else { return };
     let Ok(length) = u32::try_from(stored.len()) else { return };
     sidecar.write(txn, slot, Entry { position, length, crc: crc(stored) }).await;
+}
+
+/// Checks rows on read for one table: its rows file and its checksum
+/// file. Owned by the table instance (`TableData::row_verifier`), found by a
+/// scan through its pointers file (`verifier_for`).
+pub struct Verifier<S: StorageIO> {
+    rows: rclite::Arc<S>,
+    sidecar: StdArc<Sidecar<S>>,
+    table: String,
+}
+
+/// Verifiers by pointers file, weakly: a dropped table's goes with it.
+static VERIFIERS: std::sync::LazyLock<dashmap::DashMap<String, Box<dyn std::any::Any + Send + Sync>>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// The verifier of the table whose pointers file is `pointers`, built and
+/// registered when it keeps checksums; held by the table.
+pub fn register_verifier<S: StorageIO>(
+    pointers: &S,
+    rows: rclite::Arc<S>,
+    sidecar: StdArc<Sidecar<S>>,
+    table: &str,
+) -> Option<StdArc<Verifier<S>>> {
+    let k = key(pointers)?;
+    let v = StdArc::new(Verifier { rows, sidecar, table: table.to_string() });
+    VERIFIERS.insert(k, Box::new(StdArc::downgrade(&v)));
+    Some(v)
+}
+
+/// The verifier a scan over `pointers` uses: `None` unless
+/// `--data-checksums-verify` is on and the table keeps checksums. One atomic
+/// load when off.
+pub fn verifier_for<S: StorageIO>(pointers: &S) -> Option<StdArc<Verifier<S>>> {
+    #[cfg(test)]
+    let on = verify_on() || !TEST_VERIFY_DIRS.lock().is_empty();
+    #[cfg(not(test))]
+    let on = verify_on();
+    if !on {
+        return None;
+    }
+    #[cfg(test)]
+    if !verify_on() {
+        let location = std::path::PathBuf::from(pointers.get_location()?);
+        if !TEST_VERIFY_DIRS.lock().iter().any(|d| location.starts_with(d)) {
+            return None;
+        }
+    }
+    let k = key(pointers)?;
+    let entry = VERIFIERS.get(&k)?;
+    entry.downcast_ref::<Weak<Verifier<S>>>()?.upgrade()
+}
+
+/// What `check_batch` is handed per row: its slot, position and length.
+#[derive(Clone, Copy, Debug)]
+pub struct RowAt {
+    pub slot: u64,
+    pub position: u64,
+    pub length: u64,
+}
+
+impl<S: StorageIO> Verifier<S> {
+    /// Checks every row of a scan's batch against its entry: the entries in
+    /// one read, each row read whole. A row whose bytes differ from what was
+    /// written fails the scan with `XX001` rather than being served; a row no
+    /// entry describes (written before checksums, in flight) is passed.
+    ///
+    /// A mismatch is read again, entry and row, before it is reported: an
+    /// in-place overwrite outside a transaction writes the row and its entry
+    /// one after the other, and a scan between the two must not call that
+    /// damage.
+    pub async fn check_batch(&self, rows: &[RowAt]) -> std::io::Result<()> {
+        use crate::core::pos_io::FileExt;
+        let (Some(lo), Some(hi)) = (rows.iter().map(|r| r.slot).min(), rows.iter().map(|r| r.slot).max()) else {
+            return Ok(());
+        };
+        let span = ((hi - lo + 1) * ENTRY) as usize;
+        let mut entries = vec![0u8; span];
+        if let Ok(file) = std::fs::File::open(&self.sidecar.path) {
+            // A short file (entries not written yet past its end) leaves
+            // zeros, which are "no entry".
+            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let have = len.saturating_sub(lo * ENTRY).min(span as u64) as usize;
+            if have > 0 && file.read_exact_at(&mut entries[..have], lo * ENTRY).is_err() {
+                entries[..have].fill(0);
+            }
+        }
+        let mut buffer = Vec::new();
+        for r in rows {
+            let at = ((r.slot - lo) * ENTRY) as usize;
+            let Some(entry) = Entry::decode(&entries[at..at + ENTRY as usize]) else { continue };
+            if !entry.covers(r.position, r.length) {
+                continue;
+            }
+            buffer.clear();
+            buffer.resize(r.length as usize, 0);
+            let mut pos = r.position;
+            if self.rows.read_data_into_buffer(&mut pos, &mut buffer).await.is_err() {
+                // The fetch that follows reports an unreadable row itself.
+                continue;
+            }
+            VERIFIED_ROWS.fetch_add(1, Ordering::Relaxed);
+            let found = crc(&buffer);
+            if found == entry.crc {
+                continue;
+            }
+            // Read both again before calling it damage.
+            let mut stored = entry.crc;
+            let mut damaged = true;
+            for _ in 0..2 {
+                tokio::task::yield_now().await;
+                match self.sidecar.read(r.slot) {
+                    Some(e) if e.covers(r.position, r.length) => stored = e.crc,
+                    _ => {
+                        damaged = false;
+                        break;
+                    }
+                }
+                let mut pos = r.position;
+                if self.rows.read_data_into_buffer(&mut pos, &mut buffer).await.is_err() {
+                    damaged = false;
+                    break;
+                }
+                if crc(&buffer) == stored {
+                    damaged = false;
+                    break;
+                }
+            }
+            if damaged {
+                VERIFY_FAILURES.fetch_add(1, Ordering::Relaxed);
+                let message = format!(
+                    "XX001: data_corrupted: table \"{}\", row in slot {} at position {} ({} bytes): checksum {:08x} written, {:08x} read; \
+                     the row is not served. Restore the table from a backup or a replica (rdb_verify_table names every damaged row)",
+                    self.table,
+                    r.slot,
+                    r.position,
+                    r.length,
+                    stored,
+                    crc(&buffer),
+                );
+                log::error!("{message}");
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, message));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A slot's verdict.

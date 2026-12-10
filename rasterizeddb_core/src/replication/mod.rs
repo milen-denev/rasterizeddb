@@ -97,6 +97,7 @@ pub mod log;
 pub mod manager;
 pub mod peer;
 pub mod protocol;
+pub mod repair;
 pub mod server;
 pub mod sql;
 
