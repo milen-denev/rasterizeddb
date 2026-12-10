@@ -545,3 +545,49 @@ async fn a_declining_checkpoint_does_not_hold_the_table() {
     let rows = crate::core::row::row::vec_into_rows(&r[1..]).expect("rows");
     assert_eq!(rows.len(), 2);
 }
+
+/// The 1.2.4 hardening keys are live, as SHOW CONFIG KEYS says: their
+/// sections were missing from the process-wide list, so `SET CONFIG
+/// data_checksums.verify`, `scrub.*` failed with "has no live setter", and
+/// `vacuum.precise_horizon` was applied but never saved. Set here to values
+/// that change nothing for tests running beside this one (verification and
+/// the scrub stay off). Mutation: dropping `data_checksums` and `scrub` from
+/// the list refuses the first four again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hardening_keys_are_live() {
+    let dir = tempfile::tempdir().expect("dir");
+    let database = rclite::Arc::new(Database::new(dir.path().to_str().expect("utf-8")).await);
+    let set = |sql: &'static str| {
+        let database = database.clone();
+        async move {
+            let statement = crate::core::introspect::parse(sql).expect("introspection").expect(sql);
+            let out = crate::core::introspect::execute(&statement, &database).await;
+            (out.first() != Some(&3), String::from_utf8_lossy(&out).into_owned())
+        }
+    };
+    let rate = crate::core::scrub::rate_mb();
+    for sql in [
+        "SET CONFIG data_checksums.verify = off",
+        "SET CONFIG scrub.interval_hours = 0",
+        "SET CONFIG scrub.repair_from_peers = off",
+        "SET CONFIG scrub.rate_mb = 48",
+        "SET CONFIG vacuum.precise_horizon = off",
+    ] {
+        let (ok, out) = set(sql).await;
+        assert!(ok, "{sql}: {out}");
+        assert!(!out.contains("not saved: it acts on this database"), "{sql} is process-wide: {out}");
+    }
+    assert_eq!(crate::core::scrub::rate_mb(), 48);
+    let (ok, out) = set("SET CONFIG scrub.rate_mb = 32").await;
+    assert!(ok, "{out}");
+    assert!(!crate::core::row_checksums::verify_on());
+    assert!(!crate::core::scrub::repair_from_peers());
+    assert_eq!(crate::core::scrub::interval_hours(), 0.0);
+    // Refused, and nothing changed.
+    for bad in ["SET CONFIG data_checksums.verify = maybe", "SET CONFIG scrub.interval_hours = -1"] {
+        let (ok, out) = set(bad).await;
+        assert!(!ok, "{bad} was accepted: {out}");
+    }
+    assert_eq!(crate::core::scrub::interval_hours(), 0.0);
+    crate::core::scrub::set_rate_mb(rate.max(32));
+}

@@ -242,7 +242,7 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
     }
     family(&mut out, "rdb_vacuum_precise_horizon", "gauge", "1 when reclamation frees versions no live snapshot sees (--vacuum-precise-horizon)");
     let _ = writeln!(out, "rdb_vacuum_precise_horizon {}", crate::core::vacuum::precise_horizon() as u8);
-    family(&mut out, "rdb_vacuum_precise_reclaimed_total", "counter", "versions sweeps found reclaimable that the oldest-snapshot bound alone would have held");
+    family(&mut out, "rdb_vacuum_precise_reclaimed_total", "counter", "versions freed that the oldest-snapshot bound alone would have held, each counted once");
     let _ = writeln!(out, "rdb_vacuum_precise_reclaimed_total {}", crate::core::vacuum::precise_freed());
     {
         let (repaired, left) = crate::core::scrub::repair_totals();

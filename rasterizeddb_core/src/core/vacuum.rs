@@ -840,6 +840,7 @@ pub fn precise_freed() -> u64 {
 }
 
 /// What [`TransactionManager::precise_sample`] read under one lock.
+#[derive(Debug)]
 pub struct PreciseSample {
     pub next: TxId,
     pub running: BTreeSet<TxId>,
@@ -930,6 +931,13 @@ impl VersionHorizon {
     /// Whether this horizon can free versions above its bound.
     pub fn is_precise(&self) -> bool {
         self.precise.is_some()
+    }
+
+    /// Whether `sample`, an earlier sweep's live snapshots, already let the
+    /// precise rule free this version. Asked with this horizon's manager:
+    /// outcomes only settle, so the answer is what that sweep would give now.
+    fn precise_earlier(&self, sample: &PreciseSample, xmin: TxId, xmax: TxId) -> bool {
+        self.manager.as_ref().is_some_and(|m| sample.dead(m, xmin, xmax))
     }
 
     #[inline]
@@ -1312,6 +1320,12 @@ pub struct VacuumStats {
     /// they stood when it did. `None` until a sweep of this instance has seen
     /// every pointer.
     swept: Mutex<Option<SweptLive>>,
+    /// The live snapshots the last sweep that saw every pointer judged by,
+    /// while the precise horizon was on: a version it already found free by
+    /// the precise rule is not counted in `rdb_vacuum_precise_reclaimed_total`
+    /// again. A dead pointer stays in the file until compaction, so every
+    /// sweep meets it, and the counter rose by all of them each time.
+    precise_seen: Mutex<Option<Arc<PreciseSample>>>,
 }
 
 /// A complete sweep's live count and the write counters at its end.
@@ -1675,6 +1689,7 @@ async fn scan_pointers<S: StorageIO>(
 ) -> std::io::Result<ScanResult> {
     let horizon = ctx.horizon;
     let previous_bound = ctx.cleared_below.load(Ordering::Acquire);
+    let precise_seen = ctx.stats.and_then(|s| s.precise_seen.lock().clone());
     let mut result = ScanResult {
         slots: 0,
         live_rows: 0,
@@ -1721,7 +1736,11 @@ async fn scan_pointers<S: StorageIO>(
 
         if horizon.is_reclaimable(pointer.deleted, pointer.xmin, pointer.xmax) {
             result.dead_rows += 1;
-            if horizon.is_precise() && pointer.xmax != NO_TX && pointer.xmax >= horizon.oldest_active() {
+            if horizon.is_precise()
+                && pointer.xmax != NO_TX
+                && pointer.xmax >= horizon.oldest_active()
+                && !precise_seen.as_ref().is_some_and(|seen| horizon.precise_earlier(seen, pointer.xmin, pointer.xmax))
+            {
                 PRECISE_FREED.fetch_add(1, Ordering::Relaxed);
             }
             // Whatever retired it (a delete, an update's old version, an
@@ -1777,6 +1796,13 @@ async fn scan_pointers<S: StorageIO>(
     })
     .await?;
 
+    // Kept only from a sweep that met every pointer: one stopped part-way
+    // never judged the rest, and they would go uncounted.
+    if !result.retired
+        && let Some(stats) = ctx.stats
+    {
+        *stats.precise_seen.lock() = horizon.precise.clone();
+    }
     Ok(result)
 }
 
@@ -4168,6 +4194,36 @@ mod tests {
         assert!(!plain.is_reclaimable(false, writer, deleter), "the bound alone holds it");
         drop(held);
         manager.commit(long);
+    }
+
+    /// What an earlier sweep's sample already freed is told apart from what
+    /// only this sweep frees, so `rdb_vacuum_precise_reclaimed_total` counts
+    /// a version once, not at every sweep that meets its dead pointer.
+    #[test]
+    fn an_earlier_sweep_tells_which_versions_it_already_freed() {
+        TEST_PRECISE.with(|on| on.set(true));
+        let manager = Arc::new(TransactionManager::in_memory());
+        let long = manager.begin();
+        let held = manager.snapshot_now(long);
+        let (w1, d1) = (manager.begin(), manager.begin());
+        manager.commit(w1);
+        manager.commit(d1);
+        let first = VersionHorizon::sample(&manager);
+        assert!(first.is_reclaimable(false, w1, d1));
+
+        let (w2, d2) = (manager.begin(), manager.begin());
+        manager.commit(w2);
+        manager.commit(d2);
+        let second = VersionHorizon::sample(&manager);
+        let seen = first.precise.clone().expect("the first sweep was precise");
+        assert!(second.is_reclaimable(false, w1, d1) && second.is_reclaimable(false, w2, d2));
+        assert!(second.precise_earlier(&seen, w1, d1), "freed by the first sweep already");
+        assert!(!second.precise_earlier(&seen, w2, d2), "deleted after the first sweep: new to this one");
+        // Nor what the long snapshot sees, at any sweep.
+        assert!(!second.precise_earlier(&seen, FROZEN_TX, d2));
+        drop(held);
+        manager.commit(long);
+        TEST_PRECISE.with(|on| on.set(false));
     }
 
     /// The deleter must have retired, and both stamps be final.
