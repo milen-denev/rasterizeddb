@@ -295,6 +295,12 @@ where
                 }
             }
             let waiting = dirty().lock().iter().any(|(id, _)| ours(*id));
+            // Nothing of a database is kept while this waits: held through
+            // the minute below, a stopped server's databases, their files
+            // and their log stayed open that long after it ("the stopped
+            // server's log is still held" in eleven compat tests, and a
+            // reopened table sealed by the old one in six more).
+            drop(all_databases);
             if waiting && !again && super::enabled() {
                 tokio::time::sleep(GATHER).await;
                 continue;
