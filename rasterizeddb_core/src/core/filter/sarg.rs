@@ -452,6 +452,9 @@ struct Parser<'a> {
     /// Path indexes, for the secondary-index planner only. See
     /// [`extract_gated_with_paths`].
     paths: Option<&'a PathResolver<'a>>,
+    /// Offered each conjunct nothing above could read. See
+    /// [`extract_gated_with_extra`].
+    extra: Option<&'a ExtraConjunct<'a>>,
     /// Set when the token stream is malformed (unbalanced parens). The caller
     /// declines to filter rather than acting on a structure it misread.
     bad: bool,
@@ -550,7 +553,14 @@ impl<'a> Parser<'a> {
 
         let start = self.pos;
         self.skip_to_separator();
-        conjunct_to_expr(&self.toks[start..self.pos], self.gate, self.scales, self.paths)
+        let conjunct = &self.toks[start..self.pos];
+        match conjunct_to_expr(conjunct, self.gate, self.scales, self.paths) {
+            MaskExpr::All => match self.extra.and_then(|extra| extra(conjunct)) {
+                Some(p) => MaskExpr::Pred(p),
+                None => MaskExpr::All,
+            },
+            read => read,
+        }
     }
 }
 
@@ -587,7 +597,25 @@ pub fn extract_gated(
     gate: &dyn Fn(u32) -> bool,
     scales: &[(u32, u32)],
 ) -> Option<SargProgram> {
-    extract_parsed(tokens, gate, scales, None)
+    extract_parsed(tokens, gate, scales, None, None)
+}
+
+/// A reader of one conjunct [`extract_gated`] left opaque, for a caller that
+/// can decide more than a column against a literal (the scan prefilter: two
+/// columns, text). It answers with a predicate of its own numbering, which
+/// only it can read back, or `None` to leave the conjunct opaque.
+pub type ExtraConjunct<'a> = dyn Fn(&[Token]) -> Option<SargPredicate> + 'a;
+
+/// [`extract_gated`], with every conjunct it would leave opaque offered to
+/// `extra` first. Not for a caller that prunes by the predicates' values:
+/// `extra`'s are not column bounds.
+pub fn extract_gated_with_extra(
+    tokens: &[Token],
+    gate: &dyn Fn(u32) -> bool,
+    scales: &[(u32, u32)],
+    extra: &ExtraConjunct,
+) -> Option<SargProgram> {
+    extract_parsed(tokens, gate, scales, None, Some(extra))
 }
 
 /// [`extract_gated`], also reading `doc->>'k' <op> 'text'` as a comparison of
@@ -600,7 +628,7 @@ pub fn extract_gated_with_paths(
     scales: &[(u32, u32)],
     paths: &PathResolver,
 ) -> Option<SargProgram> {
-    extract_parsed(tokens, gate, scales, Some(paths))
+    extract_parsed(tokens, gate, scales, Some(paths), None)
 }
 
 fn extract_parsed(
@@ -608,6 +636,7 @@ fn extract_parsed(
     gate: &dyn Fn(u32) -> bool,
     scales: &[(u32, u32)],
     paths: Option<&PathResolver>,
+    extra: Option<&ExtraConjunct>,
 ) -> Option<SargProgram> {
     if tokens.is_empty() {
         return None;
@@ -619,6 +648,7 @@ fn extract_parsed(
         gate,
         scales,
         paths,
+        extra,
         bad: false,
     };
     let root = p.parse_or();

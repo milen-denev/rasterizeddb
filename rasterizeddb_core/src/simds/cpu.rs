@@ -353,6 +353,42 @@ pub fn level() -> SimdLevel {
     SimdLevel::from_u8(LEVEL.load(Ordering::Relaxed)).unwrap_or(best)
 }
 
+/// 0: not decided yet (the environment is asked), 1: on, 2: off.
+static KERNELS: cacheguard::CacheGuard<AtomicU8> = cacheguard::CacheGuard::new(AtomicU8::new(0));
+
+/// Whether the engine takes its `rasterizeddb_asm` paths: a column summed,
+/// or its least and greatest found, by a kernel rather than a cell at a
+/// time. On, unless the server was started with `RDB_ASM_KERNELS=0`.
+pub fn kernels_enabled() -> bool {
+    match KERNELS.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var_os("RDB_ASM_KERNELS").is_none_or(|v| v != "0");
+            KERNELS.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Turns the `rasterizeddb_asm` paths on or off for the whole process.
+pub fn set_kernels_enabled(on: bool) {
+    KERNELS.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+}
+
+/// [`level`] as the `rasterizeddb_asm` kernels take it.
+#[inline]
+pub fn kernels() -> rasterizeddb_asm::Simd {
+    let (level, vbmi2) = match level() {
+        SimdLevel::Scalar => (rasterizeddb_asm::Level::Scalar, false),
+        SimdLevel::Avx2 => (rasterizeddb_asm::Level::Avx2, false),
+        SimdLevel::Avx512 => (rasterizeddb_asm::Level::Avx512, features().avx512vbmi2),
+    };
+    // SAFETY: `level` is never above what this CPU and OS run: the default
+    // is the best they support, and `init` refuses any other.
+    unsafe { rasterizeddb_asm::Simd::assume(level, vbmi2) }
+}
+
 /// Every level this CPU can run, lowest first. For tests that must hold each
 /// kernel to the same answers, rather than only the one [`level`] picks.
 pub fn runnable_levels() -> Vec<SimdLevel> {

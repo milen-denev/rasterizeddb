@@ -293,6 +293,15 @@ impl PgNum {
         crate::core::value_codec::decimal_cell_with_scale(self.m, self.s)
     }
 
+    /// [`Self::to_cell`]'s bytes, without the allocation.
+    #[inline]
+    pub(crate) fn to_cell_array(self) -> [u8; 17] {
+        let mut out = [0u8; 17];
+        out[..16].copy_from_slice(&self.m.to_le_bytes());
+        out[16] = self.s.min(u8::MAX as u32) as u8;
+        out
+    }
+
     /// The value at `scale` places (the engine's nine, or a column's own),
     /// rounded half away from zero.
     pub(crate) fn units_at(self, scale: u32) -> Option<i128> {

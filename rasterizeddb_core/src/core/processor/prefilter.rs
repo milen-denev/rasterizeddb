@@ -142,10 +142,10 @@ use crate::core::db_type::DbType;
 use crate::core::filter::sarg::{self, MaskExpr};
 use crate::core::filter::zonemap::SargOp;
 use crate::core::row::row::RowFetch;
-use crate::core::row::row_pointer::RowPointer;
+use crate::core::row::row_pointer::{RowPointer, STRING_HEADER_BYTES, StringCell, string_cell};
 use crate::core::row::schema::SchemaField;
 use crate::core::storage_providers::traits::StorageIO;
-use crate::core::tokenizer::query_tokenizer::Token;
+use crate::core::tokenizer::query_tokenizer::{NumericValue, Token};
 use crate::simds::compare::{self, CmpOp, Lane, words_for};
 
 /// Rows a statement checks before it may decide the prefilter is not paying.
@@ -289,7 +289,214 @@ enum Node {
     In {
         col: usize,
         set: Vec<u128>,
+        /// A short list as blocks of sixteen cells of the column's width
+        /// (the last block filled out with its last value), for
+        /// [`in_blocks`]; empty for a long list or a width with no kernel.
+        blocks: Vec<u8>,
     },
+    /// Two columns of one type compared with each other, a batch at a time
+    /// (`rasterizeddb_asm::cmp`). TPC-H Q12's `l_commitdate < l_receiptdate`
+    /// was otherwise opaque, and every row that passed the other terms was
+    /// fetched and interpreted for it.
+    Cols {
+        left: usize,
+        right: usize,
+        op: rasterizeddb_asm::cmp::Cmp,
+    },
+    /// A text column against a literal, by bytes: equal, ordered, or
+    /// holding it at its start, its end or anywhere. Never exact: a cell
+    /// that is compressed or in its row's tail frame is kept unread (see
+    /// [`TextCells`]).
+    Text {
+        /// Which of the prefilter's text columns.
+        col: usize,
+        test: TextTest,
+        value: Vec<u8>,
+    },
+    /// `a + b > c`: a sum, difference, product or quotient of a column and
+    /// a column or literal, compared with a column or literal, all of one
+    /// type (`INTEGER`, `BIGINT` or `DOUBLE PRECISION`), a batch at a time
+    /// (`rasterizeddb_asm::arith`, then `cmp`). Never exact: a batch in
+    /// which some row's result is not the plain one (an overflow, a zero
+    /// divisor) is kept whole, for the rows' own evaluation to answer or
+    /// raise as it always did.
+    Arith {
+        left: usize,
+        right: Operand<usize>,
+        op: ArithKind,
+        cmp: rasterizeddb_asm::cmp::Cmp,
+        against: Operand<usize>,
+    },
+}
+
+/// The second operand of an arithmetic step, or what its result is
+/// compared with: a column, or a literal's little-endian bytes in the
+/// columns' type.
+#[derive(Clone, Copy, Debug)]
+enum Operand<C> {
+    Col(C),
+    Lit([u8; 8]),
+}
+
+/// The operation of a [`Node::Arith`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArithKind {
+    Add,
+    Sub,
+    Mul,
+    /// Double floats only: an integer quotient is not one this decides.
+    Div,
+}
+
+/// What [`Node::Text`] asks of a cell and its literal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextTest {
+    /// `=`, `<>`, `<`, `<=`, `>`, `>=`: the engine's order of text, its
+    /// bytes'.
+    Compare(rasterizeddb_asm::cmp::Cmp),
+    /// `LIKE 'abc%'` with nothing else to match.
+    StartsWith,
+    /// `LIKE '%abc'`.
+    EndsWith,
+    /// `LIKE '%abc%'`.
+    Contains,
+    /// The three above with ASCII letters' case ignored (`ILIKE`), the
+    /// literal held in small letters. Only for a literal that is all
+    /// ASCII, and only a cell that is all ASCII is decided: there the
+    /// engine's folding is a byte's. Any other cell is kept.
+    StartsWithFolded,
+    EndsWithFolded,
+    ContainsFolded,
+}
+
+impl TextTest {
+    /// The shortest cell whose bytes the test needs to see, for a literal
+    /// of `length` bytes; `None` when only cells of exactly that length
+    /// can pass. A cell shorter than this cannot pass and is not read.
+    fn reads_from(self, length: u32) -> Option<u32> {
+        use rasterizeddb_asm::cmp::Cmp;
+        match self {
+            TextTest::Compare(Cmp::Eq) => None,
+            // Any cell may be unequal to, below or above the literal.
+            TextTest::Compare(_) => Some(0),
+            TextTest::StartsWith
+            | TextTest::EndsWith
+            | TextTest::Contains
+            | TextTest::StartsWithFolded
+            | TextTest::EndsWithFolded
+            | TextTest::ContainsFolded => Some(length),
+        }
+    }
+}
+
+/// A conjunct `sarg` leaves opaque that the kernels can still decide, as
+/// [`BatchPrefilter::build`] hands it back to itself through a predicate
+/// numbered from [`EXTRA_BASE`].
+#[derive(Clone, Debug)]
+enum Extra {
+    Cols { left: u32, right: u32, op: rasterizeddb_asm::cmp::Cmp },
+    Text { column: u32, test: TextTest, value: Vec<u8> },
+    Arith { left: u32, right: Operand<u32>, op: ArithKind, cmp: rasterizeddb_asm::cmp::Cmp, against: Operand<u32> },
+}
+
+/// Where the numbering of [`Extra`] predicates starts: above any column's
+/// `write_order`.
+const EXTRA_BASE: u32 = 0xFFF0_0000;
+
+/// A text column the prefilter reads: where its header is in a row, and
+/// which cells' bytes its tests need: those of the lengths of the literals
+/// it is tested equal to (sorted), and every cell at least `from` bytes
+/// long. Any other cell passes no test and its bytes are not read.
+#[derive(Clone, Debug)]
+struct TextColumn {
+    offset: u32,
+    lengths: SmallVec<[u32; 4]>,
+    from: Option<u32>,
+}
+
+/// One text column of a batch: the candidate cells' bytes end to end
+/// (`rasterizeddb_asm::bytes::Strings`), a cell that is not a candidate
+/// empty.
+#[derive(Default)]
+struct TextCells {
+    headers: Vec<u8>,
+    bytes: Vec<u8>,
+    ends: Vec<u32>,
+    /// Where each candidate's bytes are in the table, for the second read.
+    at: Vec<u64>,
+    /// Rows whose cell has none of the literals' lengths: no match.
+    miss: Vec<u64>,
+    /// Rows whose cell was not read as plain bytes (a compressed value,
+    /// one in the row's tail frame, a header that does not check out):
+    /// kept, for the row's own evaluation to decide or report.
+    unknown: Vec<u64>,
+}
+
+static TEXT_ROWS_SKIPPED_BY_LENGTH: AtomicU64 = AtomicU64::new(0);
+static COLS_NODES_BUILT: AtomicU64 = AtomicU64::new(0);
+static ARITH_NODES_BUILT: AtomicU64 = AtomicU64::new(0);
+
+/// How many arithmetic comparisons ([`Node::Arith`]) were compiled.
+pub fn arith_nodes_built() -> u64 {
+    ARITH_NODES_BUILT.load(Ordering::Relaxed)
+}
+static TEXT_NODES_BUILT: AtomicU64 = AtomicU64::new(0);
+
+/// `(two-column comparisons compiled, text equalities compiled, text cells
+/// told apart by length alone)` since the process started.
+pub fn kernel_stats() -> (u64, u64, u64) {
+    (
+        COLS_NODES_BUILT.load(Ordering::Relaxed),
+        TEXT_NODES_BUILT.load(Ordering::Relaxed),
+        TEXT_ROWS_SKIPPED_BY_LENGTH.load(Ordering::Relaxed),
+    )
+}
+
+/// The most values a list may hold to be matched a block of sixteen at a
+/// time ([`in_blocks`]): four compares a row. Past it the sorted set's
+/// binary search reads fewer cells.
+const BLOCKS_AT_MOST: usize = 64;
+
+/// `set`'s values as blocks of sixteen `width`-byte cells, or nothing when
+/// the list is long or the width has no sixteen-cell kernel.
+fn set_blocks(set: &[u128], width: usize) -> Vec<u8> {
+    if set.is_empty() || set.len() > BLOCKS_AT_MOST || !matches!(width, 1 | 2 | 4 | 8) {
+        return Vec::new();
+    }
+    let padded = set.len().div_ceil(16) * 16;
+    let last = set[set.len() - 1];
+    let mut blocks = Vec::with_capacity(padded * width);
+    for value in set.iter().copied().chain(std::iter::repeat_n(last, padded - set.len())) {
+        blocks.extend_from_slice(&value.to_le_bytes()[..width]);
+    }
+    blocks
+}
+
+/// Sets bit `i` of `out` when cell `i` of `bytes` is one of the list's
+/// values: each cell against sixteen of them at once
+/// (`rasterizeddb_asm::select`), a block after another until one holds it.
+/// `out` is zeroed by the caller.
+fn in_blocks(simd: rasterizeddb_asm::Simd, width: usize, blocks: &[u8], bytes: &[u8], out: &mut [u64]) {
+    use rasterizeddb_asm::select::{Cmp, mask16_u8, mask16_u16, mask16_u32, mask16_u64};
+    macro_rules! sweep {
+        ($ty:ty, $kernel:ident) => {{
+            const BLOCK: usize = 16 * std::mem::size_of::<$ty>();
+            for (i, cell) in bytes.chunks_exact(std::mem::size_of::<$ty>()).enumerate() {
+                let value = <$ty>::from_le_bytes(cell.try_into().expect("one cell"));
+                let hit = blocks
+                    .chunks_exact(BLOCK)
+                    .any(|block| $kernel(simd, block.try_into().expect("one block"), Cmp::Eq, value) != 0);
+                out[i >> 6] |= (hit as u64) << (i & 63);
+            }
+        }};
+    }
+    match width {
+        1 => sweep!(u8, mask16_u8),
+        2 => sweep!(u16, mask16_u16),
+        4 => sweep!(u32, mask16_u32),
+        8 => sweep!(u64, mask16_u64),
+        _ => unreachable!("`set_blocks` makes blocks of these widths only"),
+    }
 }
 
 /// The fewest equalities an `OR` folds into [`Node::In`].
@@ -304,6 +511,8 @@ impl Node {
 #[derive(Debug)]
 pub(crate) struct BatchPrefilter {
     columns: SmallVec<[Column; 4]>,
+    /// The text columns [`Node::Text`] reads.
+    texts: SmallVec<[TextColumn; 2]>,
     root: Node,
     /// Every term of the `WHERE` became a comparison the kernels decide, so
     /// the mask is the clause's answer and not only a superset of it.
@@ -328,6 +537,10 @@ pub(crate) struct Scratch {
     idx: Vec<u32>,
     /// Where each of those rows starts.
     pos: Vec<u64>,
+    /// How long each of those rows is.
+    len: Vec<u64>,
+    /// One per text column.
+    texts: Vec<TextCells>,
     /// One array per column, `u64`-backed so every lane type is aligned.
     cols: Vec<Vec<u64>>,
     /// Masks for evaluating the tree, reused across batches.
@@ -388,24 +601,240 @@ impl BatchPrefilter {
                 },
             ));
         }
-        if usable.is_empty() {
+        // Text columns, for an equality with a literal: stored as text and
+        // declared as text (not `json`, whose equality is not its bytes').
+        let kernels = crate::simds::cpu::kernels_enabled();
+        let mut text_columns: SmallVec<[(u32, u32); 4]> = SmallVec::new();
+        if kernels {
+            for c in fetch.columns_fetching_data.iter() {
+                let Some(field) = schema.iter().find(|f| f.write_order == c.schema_id && !f.is_deleted) else {
+                    continue;
+                };
+                if field.db_type != DbType::STRING || c.column_type != DbType::STRING || field.json_text {
+                    continue;
+                }
+                if let Ok(wo) = u32::try_from(field.write_order) {
+                    text_columns.push((wo, c.column_offset));
+                }
+            }
+        }
+        if usable.is_empty() && text_columns.is_empty() {
             return None;
         }
 
         // A `NUMERIC` literal is encoded where its column stores it, by the
         // scales every other reader of the clause is given.
         let scales = crate::core::value_codec::decimal_scales(schema);
-        let program = sarg::extract_gated(tokens, &|wo| usable.iter().any(|(u, _)| *u == wo), &scales)?;
+
+        // What `sarg` cannot read and the kernels can: two columns of one
+        // type, and a text column equal to a literal. An identifier is a
+        // column only when the schema has it under that name at that place:
+        // a keyword is an identifier too.
+        let extras: std::cell::RefCell<Vec<Extra>> = std::cell::RefCell::new(Vec::new());
+        let column_named = |name: &str, wo: u64| {
+            schema.iter().any(|f| f.write_order == wo && !f.is_deleted && f.name.eq_ignore_ascii_case(name))
+        };
+        let scale_of = |wo: u32| scales.iter().find(|(w, _)| *w == wo).map(|(_, s)| *s);
+        let text = |name: &str, wo: u64, test: TextTest, value: &str| -> Option<Extra> {
+            let column = u32::try_from(wo).ok()?;
+            if !column_named(name, wo) || !text_columns.iter().any(|(t, _)| *t == column) {
+                return None;
+            }
+            Some(Extra::Text { column, test, value: value.as_bytes().to_vec() })
+        };
+        // `a + b > c` and `c < a + b`, every operand a column of one of
+        // three types or a literal that type holds exactly.
+        let arithmetic = |toks: &[Token]| -> Option<Extra> {
+            use rasterizeddb_asm::cmp::Cmp;
+            let [t0, Token::Op(o1), t2, Token::Op(o3), t4] = toks else { return None };
+            let arith = |o: &str| match o {
+                "+" => Some(ArithKind::Add),
+                "-" => Some(ArithKind::Sub),
+                "*" => Some(ArithKind::Mul),
+                "/" => Some(ArithKind::Div),
+                _ => None,
+            };
+            let compare = |o: &str| match o {
+                "=" => Some(Cmp::Eq),
+                "<>" | "!=" => Some(Cmp::Ne),
+                "<" => Some(Cmp::Lt),
+                "<=" => Some(Cmp::Le),
+                ">" => Some(Cmp::Gt),
+                ">=" => Some(Cmp::Ge),
+                _ => None,
+            };
+            // (left, op, right, cmp, against), the comparison turned round
+            // when the arithmetic is on its right.
+            let (left, op, right, cmp, against) = match (arith(o1), compare(o3), compare(o1), arith(o3)) {
+                (Some(op), Some(cmp), _, _) => (t0, op, t2, cmp, t4),
+                (_, _, Some(cmp), Some(op)) => {
+                    let turned = match cmp {
+                        Cmp::Lt => Cmp::Gt,
+                        Cmp::Le => Cmp::Ge,
+                        Cmp::Gt => Cmp::Lt,
+                        Cmp::Ge => Cmp::Le,
+                        same => same,
+                    };
+                    (t2, op, t4, turned, t0)
+                }
+                _ => return None,
+            };
+            let Token::Ident((name, ty, wo)) = left else { return None };
+            if !matches!(ty, DbType::I32 | DbType::I64 | DbType::F64) || !column_named(name, *wo) {
+                return None;
+            }
+            if op == ArithKind::Div && *ty != DbType::F64 {
+                return None;
+            }
+            let column = |wo: u64| {
+                let wo = u32::try_from(wo).ok()?;
+                usable.iter().any(|(u, _)| *u == wo).then_some(wo)
+            };
+            let operand = |t: &Token| -> Option<Operand<u32>> {
+                match t {
+                    Token::Ident((other, other_ty, other_wo)) if other_ty == ty && column_named(other, *other_wo) => {
+                        Some(Operand::Col(column(*other_wo)?))
+                    }
+                    Token::Number(n) => {
+                        let whole: Option<i128> = match n {
+                            NumericValue::I8(v) => Some(*v as i128),
+                            NumericValue::I16(v) => Some(*v as i128),
+                            NumericValue::I32(v) => Some(*v as i128),
+                            NumericValue::I64(v) => Some(*v as i128),
+                            NumericValue::I128(v) => Some(*v),
+                            NumericValue::U8(v) => Some(*v as i128),
+                            NumericValue::U16(v) => Some(*v as i128),
+                            NumericValue::U32(v) => Some(*v as i128),
+                            NumericValue::U64(v) => Some(*v as i128),
+                            _ => None,
+                        };
+                        let mut lit = [0u8; 8];
+                        match (ty, whole, n) {
+                            (DbType::I32, Some(v), _) => lit[..4].copy_from_slice(&i32::try_from(v).ok()?.to_le_bytes()),
+                            (DbType::I64, Some(v), _) => lit.copy_from_slice(&i64::try_from(v).ok()?.to_le_bytes()),
+                            // A whole number a double holds exactly.
+                            (DbType::F64, Some(v), _) if v.unsigned_abs() <= 1u128 << 53 => {
+                                lit.copy_from_slice(&(v as f64).to_le_bytes())
+                            }
+                            (DbType::F64, None, NumericValue::F64(v)) => lit.copy_from_slice(&v.to_le_bytes()),
+                            _ => return None,
+                        }
+                        Some(Operand::Lit(lit))
+                    }
+                    _ => None,
+                }
+            };
+            Some(Extra::Arith { left: column(*wo)?, right: operand(right)?, op, cmp, against: operand(against)? })
+        };
+        let extra = |toks: &[Token]| -> Option<sarg::SargPredicate> {
+            use rasterizeddb_asm::cmp::Cmp;
+            let found = match toks {
+                // The string operators arrive as identifiers, upper-cased
+                // (`LIKE 'abc%'` as `STARTSWITH 'abc'`). Not the ones that
+                // ignore case: their folding is not a byte's.
+                [Token::Ident((name, DbType::STRING, wo)), Token::Ident((operator, _, _)), Token::StringLit(value)] => {
+                    let test = match operator.as_str() {
+                        "STARTSWITH" => TextTest::StartsWith,
+                        "ENDSWITH" => TextTest::EndsWith,
+                        "CONTAINS" => TextTest::Contains,
+                        "ISTARTSWITH" if value.is_ascii() => TextTest::StartsWithFolded,
+                        "IENDSWITH" if value.is_ascii() => TextTest::EndsWithFolded,
+                        "ICONTAINS" if value.is_ascii() => TextTest::ContainsFolded,
+                        _ => return None,
+                    };
+                    let folded = value.to_ascii_lowercase();
+                    let value = if matches!(test, TextTest::StartsWith | TextTest::EndsWith | TextTest::Contains) { value } else { &folded };
+                    Some(text(name, *wo, test, value)?)
+                }
+                _ => None,
+            };
+            let found = match found.or_else(|| arithmetic(toks)) {
+                Some(found) => found,
+                None => {
+                    let [a, Token::Op(op), b] = toks else { return None };
+                    match (a, b) {
+                (Token::Ident((left_name, left_type, left)), Token::Ident((right_name, right_type, right))) => {
+                    if left_type != right_type || !column_named(left_name, *left) || !column_named(right_name, *right) {
+                        return None;
+                    }
+                    let (left, right) = (u32::try_from(*left).ok()?, u32::try_from(*right).ok()?);
+                    let kind = |wo: u32| usable.iter().find(|(u, _)| *u == wo).map(|(_, c)| c.kind);
+                    // One type, one layout, and for a `NUMERIC` one scale:
+                    // the cells are then compared as the integers they are.
+                    if kind(left)? != kind(right)? || scale_of(left) != scale_of(right) {
+                        return None;
+                    }
+                    let op = match op.as_str() {
+                        "=" => Cmp::Eq,
+                        "<" => Cmp::Lt,
+                        "<=" => Cmp::Le,
+                        ">" => Cmp::Gt,
+                        ">=" => Cmp::Ge,
+                        _ => return None,
+                    };
+                    Extra::Cols { left, right, op }
+                }
+                (Token::Ident((name, DbType::STRING, wo)), Token::StringLit(value)) => {
+                    let test = TextTest::Compare(match op.as_str() {
+                        "=" => Cmp::Eq,
+                        "<>" | "!=" => Cmp::Ne,
+                        "<" => Cmp::Lt,
+                        "<=" => Cmp::Le,
+                        ">" => Cmp::Gt,
+                        ">=" => Cmp::Ge,
+                        _ => return None,
+                    });
+                    text(name, *wo, test, value)?
+                }
+                (Token::StringLit(value), Token::Ident((name, DbType::STRING, wo))) => {
+                    // The literal on the left: the comparison the other way.
+                    let test = TextTest::Compare(match op.as_str() {
+                        "=" => Cmp::Eq,
+                        "<>" | "!=" => Cmp::Ne,
+                        "<" => Cmp::Gt,
+                        "<=" => Cmp::Ge,
+                        ">" => Cmp::Lt,
+                        ">=" => Cmp::Le,
+                        _ => return None,
+                    });
+                    text(name, *wo, test, value)?
+                }
+                _ => return None,
+                    }
+                }
+            };
+            let mut extras = extras.borrow_mut();
+            extras.push(found);
+            Some(sarg::SargPredicate {
+                write_order: EXTRA_BASE + (extras.len() - 1) as u32,
+                op: SargOp::Eq,
+                value: Vec::new(),
+            })
+        };
+        let gate = |wo: u32| usable.iter().any(|(u, _)| *u == wo);
+        let program = if kernels {
+            sarg::extract_gated_with_extra(tokens, &gate, &scales, &extra)?
+        } else {
+            sarg::extract_gated(tokens, &gate, &scales)?
+        };
+        let extras = extras.into_inner();
 
         let mut columns: SmallVec<[Column; 4]> = SmallVec::new();
         let mut slot_of: SmallVec<[(u32, usize); 4]> = SmallVec::new();
         let mut exact = true;
-        let root = compile(&program.root, &usable, &mut columns, &mut slot_of, &mut exact);
+        let mut also = Also { extras: &extras, text_columns: &text_columns, texts: SmallVec::new(), text_slot_of: SmallVec::new() };
+        let root = compile(&program.root, &usable, &mut columns, &mut slot_of, &mut exact, &mut also);
         if root.is_all() {
             return None;
         }
+        let mut texts = also.texts;
+        for text in texts.iter_mut() {
+            text.lengths.sort_unstable();
+            text.lengths.dedup();
+        }
         Some(BatchPrefilter {
             columns,
+            texts,
             root,
             exact,
             decisive: false,
@@ -482,6 +911,7 @@ impl BatchPrefilter {
     ) -> bool {
         s.idx.clear();
         s.pos.clear();
+        s.len.clear();
         if self.is_off() {
             return false;
         }
@@ -489,6 +919,7 @@ impl BatchPrefilter {
             if !skip(p) {
                 s.idx.push(i as u32);
                 s.pos.push(p.position);
+                s.len.push(p.length as u64);
             }
         }
         !s.idx.is_empty()
@@ -509,8 +940,49 @@ impl BatchPrefilter {
 
         // Gather: one vectored read for every column of every row.
         s.cols.resize_with(self.columns.len(), Vec::new);
-        {
-            let mut reads: Vec<(u64, &mut [u8])> = Vec::with_capacity(m * self.columns.len());
+        s.texts.resize_with(self.texts.len(), TextCells::default);
+        // Out of the resident mapping when the table is all there: a column
+        // at a time, a load and a store a cell (`rasterizeddb_asm::gather`),
+        // with no list of reads to build and walk.
+        let mut gathered = false;
+        if crate::simds::cpu::kernels_enabled() {
+            let simd = crate::simds::cpu::kernels();
+            for (col, buf) in self.columns.iter().zip(s.cols.iter_mut()) {
+                buf.clear();
+                buf.resize((m * col.kind.width()).div_ceil(8), 0);
+            }
+            for cells in s.texts.iter_mut() {
+                cells.headers.clear();
+                cells.headers.resize(m * STRING_HEADER_BYTES, 0);
+            }
+            let (cols, texts, pos) = (&mut s.cols, &mut s.texts, &s.pos);
+            gathered = io.try_with_resident(&mut |rows: &[u8]| {
+                for (col, buf) in self.columns.iter().zip(cols.iter_mut()) {
+                    let width = col.kind.width();
+                    // SAFETY: a `u64` buffer of at least `m * width` bytes,
+                    // viewed as bytes.
+                    let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, m * width) };
+                    if !rasterizeddb_asm::gather::at_positions(simd, rows, pos, col.offset as u64, width, bytes) {
+                        return false;
+                    }
+                }
+                for (text, cells) in self.texts.iter().zip(texts.iter_mut()) {
+                    if !rasterizeddb_asm::gather::at_positions(simd, rows, pos, text.offset as u64, STRING_HEADER_BYTES, &mut cells.headers) {
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+        if !gathered {
+            let mut reads: Vec<(u64, &mut [u8])> = Vec::with_capacity(m * (self.columns.len() + self.texts.len()));
+            for (text, cells) in self.texts.iter().zip(s.texts.iter_mut()) {
+                cells.headers.clear();
+                cells.headers.resize(m * STRING_HEADER_BYTES, 0);
+                for (chunk, &at) in cells.headers.chunks_exact_mut(STRING_HEADER_BYTES).zip(s.pos.iter()) {
+                    reads.push((at + text.offset as u64, chunk));
+                }
+            }
             for (col, buf) in self.columns.iter().zip(s.cols.iter_mut()) {
                 let width = col.kind.width();
                 buf.clear();
@@ -529,11 +1001,35 @@ impl BatchPrefilter {
             }
         }
 
+        // The text cells that can be a match: the bytes of those with one
+        // of the literals' lengths, in a second read.
+        if !self.texts.is_empty() {
+            let mut skipped = 0u64;
+            let mut reads: Vec<(u64, &mut [u8])> = Vec::new();
+            for (text, cells) in self.texts.iter().zip(s.texts.iter_mut()) {
+                skipped += cells.place(text, &s.pos, &s.len);
+                let mut rest: &mut [u8] = &mut cells.bytes;
+                let mut from = 0u32;
+                for (end, at) in cells.ends.iter().zip(cells.at.iter()) {
+                    let (cell, after) = std::mem::take(&mut rest).split_at_mut((end - from) as usize);
+                    rest = after;
+                    from = *end;
+                    if !cell.is_empty() {
+                        reads.push((*at, cell));
+                    }
+                }
+            }
+            if !reads.is_empty() && io.read_vectored(&mut reads).await.is_err() {
+                return None;
+            }
+            TEXT_ROWS_SKIPPED_BY_LENGTH.fetch_add(skipped, Ordering::Relaxed);
+        }
+
         // Evaluate over the read rows.
         s.compact.clear();
         s.compact.resize(words_for(m), 0);
         let mut compact = std::mem::take(&mut s.compact);
-        self.eval(&self.root, m, &s.cols, &mut s.pool, &mut compact);
+        self.eval(&self.root, m, &s.cols, &s.texts, &mut s.pool, &mut compact);
         s.compact = compact;
 
         // Spread back over the batch; unread rows stay set.
@@ -561,7 +1057,15 @@ impl BatchPrefilter {
         Some(&s.keep)
     }
 
-    fn eval(&self, node: &Node, m: usize, cols: &[Vec<u64>], pool: &mut Vec<Vec<u64>>, out: &mut [u64]) {
+    fn eval(
+        &self,
+        node: &Node,
+        m: usize,
+        cols: &[Vec<u64>],
+        texts: &[TextCells],
+        pool: &mut Vec<Vec<u64>>,
+        out: &mut [u64],
+    ) {
         match node {
             Node::All => {
                 out.iter_mut().for_each(|w| *w = u64::MAX);
@@ -573,13 +1077,17 @@ impl BatchPrefilter {
                 let buf = &cols[*col];
                 compare_column(self.columns[*col].kind, buf, m, *op, lit, out);
             }
-            Node::In { col, set } => {
+            Node::In { col, set, blocks } => {
                 let width = self.columns[*col].kind.width();
                 let buf = &cols[*col];
                 debug_assert!(buf.len() * 8 >= m * width);
                 // SAFETY: `buf` holds at least `m * width` initialised bytes.
                 let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, m * width) };
                 out[..words_for(m)].iter_mut().for_each(|w| *w = 0);
+                if !blocks.is_empty() && crate::simds::cpu::kernels_enabled() {
+                    in_blocks(crate::simds::cpu::kernels(), width, blocks, bytes, out);
+                    return;
+                }
                 for (i, cell) in bytes.chunks_exact(width).enumerate() {
                     let mut wide = [0u8; 16];
                     wide[..width].copy_from_slice(cell);
@@ -588,15 +1096,136 @@ impl BatchPrefilter {
                     }
                 }
             }
+            Node::Cols { left, right, op } => {
+                let kind = self.columns[*left].kind;
+                let bytes = |col: usize| {
+                    let buf = &cols[col];
+                    debug_assert!(buf.len() * 8 >= m * kind.width());
+                    // SAFETY: `buf` holds at least `m * width` initialised bytes.
+                    unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, m * kind.width()) }
+                };
+                compare_columns(kind, bytes(*left), bytes(*right), *op, out);
+            }
+            Node::Text { col, test, value } => {
+                let cells = &texts[*col];
+                let words = words_for(m);
+                match rasterizeddb_asm::bytes::Strings::new(&cells.bytes, &cells.ends) {
+                    Some(column) if column.len() == m => {
+                        let simd = crate::simds::cpu::kernels();
+                        match test {
+                            TextTest::Compare(op) => column.compare(simd, *op, value, out),
+                            TextTest::StartsWith => column.starts_with(simd, value, out),
+                            TextTest::EndsWith => column.ends_with(simd, value, out),
+                            TextTest::Contains => column.contains(simd, value, out),
+                            TextTest::StartsWithFolded | TextTest::EndsWithFolded | TextTest::ContainsFolded => {
+                                use rasterizeddb_asm::bytes;
+                                let small = std::cell::RefCell::new(Vec::<u8>::new());
+                                column.sweep(out, |cell| {
+                                    if !cell.is_ascii() {
+                                        return true;
+                                    }
+                                    let mut small = small.borrow_mut();
+                                    small.resize(cell.len(), 0);
+                                    bytes::lower_ascii(simd, cell, &mut small);
+                                    match test {
+                                        TextTest::StartsWithFolded => bytes::starts_with(simd, &small, value),
+                                        TextTest::EndsWithFolded => bytes::ends_with(simd, &small, value),
+                                        _ => bytes::find(simd, &small, value).is_some(),
+                                    }
+                                });
+                            }
+                        }
+                        for ((o, miss), unknown) in out[..words].iter_mut().zip(&cells.miss).zip(&cells.unknown) {
+                            *o = (*o & !*miss) | *unknown;
+                        }
+                    }
+                    // Not the batch's cells: keep every row.
+                    _ => {
+                        out[..words].iter_mut().for_each(|w| *w = u64::MAX);
+                        if m % 64 != 0 {
+                            out[words - 1] = (1u64 << (m % 64)) - 1;
+                        }
+                    }
+                }
+            }
+            Node::Arith { left, right, op, cmp, against } => {
+                use rasterizeddb_asm::{arith, cmp as kcmp};
+                let simd = crate::simds::cpu::kernels();
+                let kind = self.columns[*left].kind;
+                let width = kind.width();
+                let words = words_for(m);
+                let bytes = |col: usize| {
+                    let buf = &cols[col];
+                    debug_assert!(buf.len() * 8 >= m * width);
+                    // SAFETY: `buf` holds at least `m * width` initialised bytes.
+                    unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, m * width) }
+                };
+                let mut result = pool.pop().unwrap_or_default();
+                result.clear();
+                result.resize((m * width).div_ceil(8), 0);
+                // SAFETY: `result` holds at least `m * width` bytes, and any
+                // byte is a `u8`.
+                let cells = unsafe { std::slice::from_raw_parts_mut(result.as_mut_ptr() as *mut u8, m * width) };
+                let a = bytes(*left);
+                macro_rules! go {
+                    ($ty:ty, $add:ident, $add_value:ident, $sub:ident, $sub_value:ident, $mul:ident, $mul_value:ident,
+                     $div:expr, $div_value:expr, $cols:ident, $value:ident) => {{
+                        const W: usize = std::mem::size_of::<$ty>();
+                        let lit = |l: &[u8; 8]| <$ty>::from_le_bytes(l[..W].try_into().expect("one cell"));
+                        let exact = match (right, op) {
+                            (Operand::Col(b), ArithKind::Add) => arith::$add(simd, a, bytes(*b), cells),
+                            (Operand::Col(b), ArithKind::Sub) => arith::$sub(simd, a, bytes(*b), cells),
+                            (Operand::Col(b), ArithKind::Mul) => arith::$mul(simd, a, bytes(*b), cells),
+                            (Operand::Col(b), ArithKind::Div) => $div(simd, a, bytes(*b), cells),
+                            (Operand::Lit(l), ArithKind::Add) => arith::$add_value(simd, a, lit(l), cells),
+                            (Operand::Lit(l), ArithKind::Sub) => arith::$sub_value(simd, a, lit(l), cells),
+                            (Operand::Lit(l), ArithKind::Mul) => arith::$mul_value(simd, a, lit(l), cells),
+                            (Operand::Lit(l), ArithKind::Div) => $div_value(simd, a, lit(l), cells),
+                        };
+                        if exact {
+                            match against {
+                                Operand::Col(c) => kcmp::$cols(simd, cells, bytes(*c), *cmp, out),
+                                Operand::Lit(l) => kcmp::$value(simd, cells, lit(l), *cmp, out),
+                            }
+                        }
+                        exact
+                    }};
+                }
+                let never = |_: rasterizeddb_asm::Simd, _: &[u8], _: &[u8], _: &mut [u8]| false;
+                let exact = match kind {
+                    Kind::I32 => {
+                        let never_value = |_: rasterizeddb_asm::Simd, _: &[u8], _: i32, _: &mut [u8]| false;
+                        go!(i32, add_i32, add_i32_value, sub_i32, sub_i32_value, mul_i32, mul_i32_value, never, never_value, cols_i32, value_i32)
+                    }
+                    Kind::I64 => {
+                        let never_value = |_: rasterizeddb_asm::Simd, _: &[u8], _: i64, _: &mut [u8]| false;
+                        go!(i64, add_i64, add_i64_value, sub_i64, sub_i64_value, mul_i64, mul_i64_value, never, never_value, cols_i64, value_i64)
+                    }
+                    Kind::F64 => go!(
+                        f64, add_f64, add_f64_value, sub_f64, sub_f64_value, mul_f64, mul_f64_value,
+                        arith::div_f64, arith::div_f64_value, cols_f64, value_f64
+                    ),
+                    _ => false,
+                };
+                pool.push(result);
+                if !exact {
+                    // Some row's result is not the plain one: every row is
+                    // kept for its own evaluation.
+                    out[..words].iter_mut().for_each(|w| *w = u64::MAX);
+                    if m % 64 != 0 {
+                        out[words - 1] = (1u64 << (m % 64)) - 1;
+                    }
+                }
+            }
             Node::And(children) | Node::Or(children) => {
                 let is_and = matches!(node, Node::And(_));
                 let (first, rest) = children.split_first().expect("compiled groups are non-empty");
-                self.eval(first, m, cols, pool, out);
+                self.eval(first, m, cols, texts, pool, out);
                 let mut tmp = pool.pop().unwrap_or_default();
                 tmp.clear();
                 tmp.resize(out.len(), 0);
                 for child in rest {
-                    self.eval(child, m, cols, pool, &mut tmp);
+                    self.eval(child, m, cols, texts, pool, &mut tmp);
                     for (o, t) in out.iter_mut().zip(tmp.iter()) {
                         if is_and {
                             *o &= *t;
@@ -608,6 +1237,79 @@ impl BatchPrefilter {
                 pool.push(tmp);
             }
         }
+    }
+}
+
+/// What [`compile`] needs for the predicates `sarg` did not read itself.
+struct Also<'a> {
+    extras: &'a [Extra],
+    /// `(write_order, offset in a row)` of each text column the scan reads.
+    text_columns: &'a [(u32, u32)],
+    texts: SmallVec<[TextColumn; 2]>,
+    text_slot_of: SmallVec<[(u32, usize); 2]>,
+}
+
+impl TextCells {
+    /// Reads the batch's headers of `text`: which cells can be a match
+    /// and where their bytes are. Leaves `bytes` sized for them and zeroed,
+    /// for the caller to read into. Returns how many cells were told apart
+    /// by their length alone.
+    fn place(&mut self, text: &TextColumn, pos: &[u64], len: &[u64]) -> u64 {
+        let m = pos.len();
+        let words = words_for(m);
+        self.ends.clear();
+        self.at.clear();
+        self.miss.clear();
+        self.miss.resize(words, 0);
+        self.unknown.clear();
+        self.unknown.resize(words, 0);
+        let mut end = 0u32;
+        let mut skipped = 0u64;
+        for (i, header) in self.headers.chunks_exact(STRING_HEADER_BYTES).enumerate() {
+            let mut at = 0u64;
+            match string_cell(pos[i], len[i], header) {
+                Ok(StringCell::Bytes { at: bytes_at, len: cell, frame: false }) => match u32::try_from(cell) {
+                    Ok(cell) => {
+                        let wanted = text.from.is_some_and(|from| cell >= from) || text.lengths.binary_search(&cell).is_ok();
+                        if !wanted {
+                            self.miss[i >> 6] |= 1u64 << (i & 63);
+                            skipped += 1;
+                        } else if end.checked_add(cell).is_some() {
+                            end += cell;
+                            at = bytes_at;
+                        } else {
+                            self.unknown[i >> 6] |= 1u64 << (i & 63);
+                        }
+                    }
+                    Err(_) => self.unknown[i >> 6] |= 1u64 << (i & 63),
+                },
+                _ => self.unknown[i >> 6] |= 1u64 << (i & 63),
+            }
+            self.ends.push(end);
+            self.at.push(at);
+        }
+        self.bytes.clear();
+        self.bytes.resize(end as usize, 0);
+        skipped
+    }
+}
+
+/// Two columns of `kind`'s cells compared row by row.
+fn compare_columns(kind: Kind, a: &[u8], b: &[u8], op: rasterizeddb_asm::cmp::Cmp, out: &mut [u64]) {
+    use rasterizeddb_asm::cmp;
+    let simd = crate::simds::cpu::kernels();
+    match kind {
+        Kind::I8 => cmp::cols_i8(simd, a, b, op, out),
+        Kind::U8 => cmp::cols_u8(simd, a, b, op, out),
+        Kind::I16 => cmp::cols_i16(simd, a, b, op, out),
+        Kind::U16 => cmp::cols_u16(simd, a, b, op, out),
+        Kind::I32 => cmp::cols_i32(simd, a, b, op, out),
+        Kind::U32 => cmp::cols_u32(simd, a, b, op, out),
+        Kind::I64 => cmp::cols_i64(simd, a, b, op, out),
+        Kind::U64 => cmp::cols_u64(simd, a, b, op, out),
+        Kind::F32 => cmp::cols_f32(simd, a, b, op, out),
+        Kind::F64 => cmp::cols_f64(simd, a, b, op, out),
+        Kind::I128 => cmp::cols_i128(simd, a, b, op, out),
     }
 }
 
@@ -624,11 +1326,80 @@ fn compile(
     columns: &mut SmallVec<[Column; 4]>,
     slot_of: &mut SmallVec<[(u32, usize); 4]>,
     exact: &mut bool,
+    also: &mut Also,
 ) -> Node {
     match e {
         MaskExpr::All => {
             *exact = false;
             Node::All
+        }
+        MaskExpr::Pred(p) if p.write_order >= EXTRA_BASE => {
+            let mut slot = |write_order: u32| -> Option<usize> {
+                if let Some((_, slot)) = slot_of.iter().find(|(wo, _)| *wo == write_order) {
+                    return Some(*slot);
+                }
+                let (_, column) = usable.iter().find(|(wo, _)| *wo == write_order)?;
+                columns.push(column.clone());
+                slot_of.push((write_order, columns.len() - 1));
+                Some(columns.len() - 1)
+            };
+            match also.extras.get((p.write_order - EXTRA_BASE) as usize) {
+                Some(Extra::Cols { left, right, op }) => match (slot(*left), slot(*right)) {
+                    (Some(left), Some(right)) => {
+                        COLS_NODES_BUILT.fetch_add(1, Ordering::Relaxed);
+                        Node::Cols { left, right, op: *op }
+                    }
+                    _ => {
+                        *exact = false;
+                        Node::All
+                    }
+                },
+                Some(Extra::Text { column, test, value }) => {
+                    // A superset: a cell not stored as plain bytes is kept.
+                    *exact = false;
+                    let Ok(length) = u32::try_from(value.len()) else { return Node::All };
+                    let col = match also.text_slot_of.iter().find(|(wo, _)| wo == column) {
+                        Some((_, slot)) => *slot,
+                        None => {
+                            let Some((_, offset)) = also.text_columns.iter().find(|(wo, _)| wo == column) else {
+                                return Node::All;
+                            };
+                            also.texts.push(TextColumn { offset: *offset, lengths: SmallVec::new(), from: None });
+                            also.text_slot_of.push((*column, also.texts.len() - 1));
+                            also.texts.len() - 1
+                        }
+                    };
+                    match test.reads_from(length) {
+                        None => also.texts[col].lengths.push(length),
+                        Some(from) => {
+                            let column = &mut also.texts[col];
+                            column.from = Some(column.from.map_or(from, |f| f.min(from)));
+                        }
+                    }
+                    TEXT_NODES_BUILT.fetch_add(1, Ordering::Relaxed);
+                    Node::Text { col, test: *test, value: value.clone() }
+                }
+                Some(Extra::Arith { left, right, op, cmp, against }) => {
+                    // A superset: a batch with a row that overflows is kept.
+                    *exact = false;
+                    let mut place = |operand: &Operand<u32>| match operand {
+                        Operand::Col(wo) => slot(*wo).map(Operand::Col),
+                        Operand::Lit(lit) => Some(Operand::Lit(*lit)),
+                    };
+                    let (right, against) = (place(right), place(against));
+                    match (slot(*left), right, against) {
+                        (Some(left), Some(right), Some(against)) => {
+                            ARITH_NODES_BUILT.fetch_add(1, Ordering::Relaxed);
+                            Node::Arith { left, right, op: *op, cmp: *cmp, against }
+                        }
+                        _ => Node::All,
+                    }
+                }
+                None => {
+                    *exact = false;
+                    Node::All
+                }
+            }
         }
         MaskExpr::Pred(p) => {
             let Some((_, column)) = usable.iter().find(|(wo, _)| *wo == p.write_order) else {
@@ -663,7 +1434,7 @@ fn compile(
         MaskExpr::And(children) => {
             let kids: Vec<Node> = children
                 .iter()
-                .map(|c| compile(c, usable, columns, slot_of, exact))
+                .map(|c| compile(c, usable, columns, slot_of, exact, also))
                 .filter(|n| !n.is_all())
                 .collect();
             match kids.len() {
@@ -678,7 +1449,7 @@ fn compile(
             }
             let kids: Vec<Node> = children
                 .iter()
-                .map(|c| compile(c, usable, columns, slot_of, exact))
+                .map(|c| compile(c, usable, columns, slot_of, exact, also))
                 .collect();
             if kids.is_empty() || kids.iter().any(Node::is_all) {
                 Node::All
@@ -731,7 +1502,8 @@ fn equality_set(
             columns.len() - 1
         }
     };
-    Some(Node::In { col, set })
+    let blocks = set_blocks(&set, width);
+    Some(Node::In { col, set, blocks })
 }
 
 fn compare_column(kind: Kind, buf: &[u64], m: usize, op: CmpOp, lit: &[u8; 16], out: &mut [u64]) {
@@ -771,6 +1543,59 @@ fn compare_column(kind: Kind, buf: &[u64], m: usize, op: CmpOp, lit: &[u8; 16], 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod in_blocks_tests {
+    use super::*;
+
+    /// A short list matched sixteen values at a time keeps the rows the
+    /// sorted set's search keeps: every width, every level this CPU runs,
+    /// lists of one value to the most, cells in the list and out of it.
+    #[test]
+    fn a_short_list_in_blocks_keeps_what_the_sorted_set_keeps() {
+        let mut rng = fastrand::Rng::with_seed(5);
+        let mut kept = 0usize;
+        for round in 0..600 {
+            let width = [1usize, 2, 4, 8][round % 4];
+            let limit = if width == 8 { u64::MAX } else { (1u64 << (width * 8)) - 1 };
+            let mut set: Vec<u128> = (0..rng.usize(1..=BLOCKS_AT_MOST))
+                .map(|_| (if rng.bool() { rng.u64(..) & limit } else { rng.u64(..40) & limit }) as u128)
+                .collect();
+            set.sort_unstable();
+            set.dedup();
+            let blocks = set_blocks(&set, width);
+            assert_eq!(blocks.len(), set.len().div_ceil(16) * 16 * width);
+            let m = rng.usize(..300);
+            let mut bytes = Vec::with_capacity(m * width);
+            for _ in 0..m {
+                let cell = match rng.u8(..3) {
+                    0 => set[rng.usize(..set.len())] as u64,
+                    1 => rng.u64(..40) & limit,
+                    _ => rng.u64(..) & limit,
+                };
+                bytes.extend_from_slice(&cell.to_le_bytes()[..width]);
+            }
+            let mut expected = vec![0u64; words_for(m).max(1)];
+            for (i, cell) in bytes.chunks_exact(width).enumerate() {
+                let mut wide = [0u8; 16];
+                wide[..width].copy_from_slice(cell);
+                if set.binary_search(&u128::from_le_bytes(wide)).is_ok() {
+                    expected[i >> 6] |= 1u64 << (i & 63);
+                    kept += 1;
+                }
+            }
+            for simd in rasterizeddb_asm::Simd::runnable() {
+                let mut out = vec![0u64; expected.len()];
+                in_blocks(simd, width, &blocks, &bytes, &mut out);
+                assert_eq!(out, expected, "{simd:?}, width {width}, {} values, {m} cells", set.len());
+            }
+        }
+        assert!(kept > 5000, "only {kept} cells were in their lists");
+        // A long list, and a width with no kernel, have no blocks.
+        assert!(set_blocks(&vec![1u128; BLOCKS_AT_MOST + 1], 4).is_empty());
+        assert!(set_blocks(&[1, 2, 3], 16).is_empty());
     }
 }
 
@@ -838,7 +1663,9 @@ mod tests {
 
     const COLUMNS: &str = "id BIGINT NOT NULL, i8c TINYINT, u8c UTINYINT, i16c SMALLINT, \
         u16c USMALLINT, i32c INTEGER, u32c UINT, i64c BIGINT, u64c UBIGINT, r REAL, \
-        f DOUBLE PRECISION, flag BOOLEAN, ts TIMESTAMPTZ, s TEXT, n NUMERIC(10,2)";
+        f DOUBLE PRECISION, flag BOOLEAN, ts TIMESTAMPTZ, s TEXT, n NUMERIC(10,2), \
+        i32d INTEGER, i64d BIGINT, f2 DOUBLE PRECISION, r2 REAL, n2 NUMERIC(10,2), s2 TEXT, \
+        c CHAR(6), v VARCHAR(8), n3 NUMERIC(12,4)";
 
     /// One row's values. Mostly a narrow range, so equality and the bounds
     /// get hits; sometimes a type's extreme; about one in eight NULL.
@@ -870,6 +1697,27 @@ mod tests {
             cell(rng, |r| format!("'2024-{:02}-15 12:00:00+00'", r.next() % 12 + 1), &[]),
             cell(rng, |r| format!("'x{}'", r.next() % 10), &["''"]),
             cell(rng, |r| format!("{:.2}", small(r) as f64 / 8.0), &["99999999.99", "-99999999.99"]),
+            // A second column of several types, for comparisons of two
+            // columns: mostly a few values apart, so each order has rows.
+            cell(rng, |r| (small(r) / 8).to_string(), &["-2147483648", "2147483647"]),
+            cell(rng, |r| (small(r) / 8).to_string(), &["-9223372036854775808", "9223372036854775807"]),
+            cell(rng, |r| format!("{}", (small(r) / 10) as f64 / 2.0), FLOATS),
+            cell(rng, |r| format!("{}", (small(r) / 10) as f64 / 4.0), FLOATS),
+            cell(rng, |r| format!("{:.2}", (small(r) / 10) as f64 / 8.0), &["99999999.99", "-99999999.99"]),
+            // Text of several lengths, long enough to be stored compressed
+            // now and then, and padded forms of one value.
+            cell(
+                rng,
+                |r| match r.next() % 12 {
+                    0 => format!("'x5{}'", "y".repeat((r.next() % 300) as usize)),
+                    1 => "'x5 '".to_string(),
+                    _ => format!("'x{}'", r.next() % 10),
+                },
+                &["''"],
+            ),
+            cell(rng, |r| format!("'x{}{}'", r.next() % 4, ["", " ", "  ", "z"][(r.next() % 4) as usize]), &["''"]),
+            cell(rng, |r| format!("'x{}{}'", r.next() % 4, ["", " ", "  ", "z"][(r.next() % 4) as usize]), &["''"]),
+            cell(rng, |r| format!("{:.4}", (small(r) / 10) as f64 / 8.0), &[]),
         ];
         format!("({id}, {})", v.join(", "))
     }
@@ -892,7 +1740,8 @@ mod tests {
         }
     }
 
-    const COLUMN_NAMES: &str = "id, i8c, u8c, i16c, u16c, i32c, u32c, i64c, u64c, r, f, flag, ts, s, n";
+    const COLUMN_NAMES: &str =
+        "id, i8c, u8c, i16c, u16c, i32c, u32c, i64c, u64c, r, f, flag, ts, s, n, i32d, i64d, f2, r2, n2, s2, c, v, n3";
 
     /// Comparisons the prefilter decides, the shapes it must leave alone, and
     /// mixtures, where getting the structure wrong is what drops rows.
@@ -954,6 +1803,82 @@ mod tests {
         "(i32c + 1 > 10 AND i32c < 1000) OR id < 0",
         "(i32c + 1 > 10 OR i32c > 1000) AND id >= 0",
         "10 / i8c > 1 AND i8c > 5",
+        // Two columns of one type (`Node::Cols`), every order, NULLs on
+        // either side, floats with their NaNs and zeros.
+        "i32c < i32d",
+        "i32c = i32d",
+        "i32d <= i32c AND i64c >= i64d",
+        "i64c > i64d OR i32c = i32d",
+        "id > i64c",
+        "i64d >= id",
+        "f < f2",
+        "f = f2",
+        "f >= f2 OR r <= r2",
+        "r > r2",
+        "r = r2 AND f <= f2",
+        "n < n2",
+        "n = n2",
+        "n2 >= n AND i32c > 0",
+        "(i32c < i32d AND f > f2) OR (n <= n2 AND i8c > 0)",
+        // Left to the row: other types on the two sides, another scale,
+        // an inequality, text against text.
+        "i32c < i64c",
+        "n < n3",
+        "i32c <> i32d",
+        // Arithmetic the kernels do a batch at a time (`Node::Arith`).
+        "i32c + i32d > 10",
+        "i32c - i32d <= 0",
+        "i32c * 2 < i32d",
+        "i64c + i64d >= 100 AND i32c - 1 <> i32d",
+        "i64c * i64d < 0 OR i64c - 7 = i64d",
+        "f + f2 > 1",
+        "f - f2 <= 0.5",
+        "f * 2 >= f2",
+        "f / f2 < 1",
+        "f / 4 > f2 OR i32c + 1 = i32d",
+        "10 < i32c + i32d",
+        "i64d >= i64c - 3",
+        "s = s2",
+        "i32c < i32d + 1",
+        // Text equal to a literal (`Node::Text`): cells of other lengths,
+        // empty ones, compressed ones, NULLs, padded forms.
+        "s2 = 'x5'",
+        "'x3' = s2",
+        "s2 = ''",
+        "s2 = 'x5 '",
+        "s2 IN ('x1', 'x22', '', 'x7')",
+        "s2 = 'x5' OR s = 'x5'",
+        "s2 = 'x5' AND s = 'x5'",
+        "s2 = 'x4' AND i32c < i32d",
+        "s2 = 'x4' OR i32c < i32d",
+        "s2 = 'nothing is this'",
+        "s2 > 'x5'",
+        "s2 <> 'x5'",
+        "s2 >= 'x5' AND s2 < 'x7'",
+        "'x5' < s2",
+        "'x5' >= s2 OR i32c > 40",
+        "s2 <= ''",
+        "s2 LIKE 'x5%'",
+        "s2 LIKE '%y'",
+        "s2 LIKE '%5y%'",
+        "s2 LIKE 'x5%' AND s2 <> 'x5'",
+        "s2 LIKE '%yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy%' OR s2 = 'x1'",
+        "s2 NOT LIKE 'x5%'",
+        "s2 ILIKE 'X5%'",
+        "s2 ILIKE '%Y'",
+        "s2 ILIKE '%5Y%' AND i32c > 0",
+        "s2 ILIKE 'x%' OR s ILIKE '%5'",
+        "s2 ILIKE 'é%'",
+        "s2 LIKE 'x_'",
+        "s2 LIKE '%'",
+        "c LIKE 'x1%'",
+        "v LIKE '% '",
+        "c = 'x1'",
+        "c = 'x1 '",
+        "c = 'x1z'",
+        "v = 'x1'",
+        "v = 'x1 '",
+        "v = 'x1  ' OR c = 'x2'",
         // Long IN lists: one sorted set per column (`Node::In`).
         "i32c IN (-40, -37, -34, -31, -28, -25, -22, -19, -16, -13, -10, -7, -4, -1, 2, 5, 8, 11, 14, 17)",
         "i8c IN (-128, 127, -30, -26, -22, -18, -14, -10, -6, -2, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38)",
@@ -1019,6 +1944,11 @@ mod tests {
             }
         }
         assert!(dropped_total > 0, "the prefilter never dropped a row: the test proved nothing");
+        if crate::simds::cpu::kernels_enabled() {
+            let (cols, texts, by_length) = super::kernel_stats();
+            assert!(cols > 0 && texts > 0 && by_length > 0, "{cols} two-column and {texts} text comparisons compiled, {by_length} cells skipped by length");
+            assert!(super::arith_nodes_built() >= 12, "{} arithmetic comparisons compiled", super::arith_nodes_built());
+        }
 
         // And it engages for the shape it is for. A range, not an equality:
         // the filter index's fingerprints answer `= 7` first, so few rows are

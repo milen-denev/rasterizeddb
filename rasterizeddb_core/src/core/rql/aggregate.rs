@@ -701,10 +701,21 @@ pub struct ComputedInput {
 
 impl ComputedInput {
     /// Folds `row` into `acc`, unless this input's FILTER rejects it.
-    fn fold(&self, row: &Row, acc: &mut Acc) -> Result<(), String> {
+    fn fold(
+        &self,
+        row: &Row,
+        program: Option<&crate::core::rql::agg_program::NumericProgram>,
+        positions: &ColumnPositions,
+        acc: &mut Acc,
+    ) -> Result<(), String> {
         if let Some(filter) = &self.filter {
             if !crate::core::rql::expr::eval_cond(&filter.condition, row, &filter.schema)? {
                 return Ok(());
+            }
+        }
+        if let (Some(f), Some(program)) = (&self.arg, program) {
+            if let Some(cell) = program_argument(program, row, positions)? {
+                return fold_value(acc, self.call.as_deref(), row, cell.as_ref().map(|c| &c[..]), Some(&f.db_type));
             }
         }
         let mut held = None;
@@ -1605,6 +1616,16 @@ impl Acc {
             // Plain integers into the exact total: no scale to carry or learn.
             Acc::ExactSum { total, n, overflow, track_dscale: false, own_scale: false, .. } => {
                 let Some(int) = IntCell::of(ty, cells.width) else { return false };
+                // A column with no NULL in this batch is summed by a kernel
+                // (`rasterizeddb_asm::sum`), exactly, and added once.
+                if cells.all_present() {
+                    match total.checked_add(int.sum(cells)) {
+                        Some(sum) => *total = sum,
+                        None => *overflow = true,
+                    }
+                    *n += (cells.values.len() / cells.width) as i64;
+                    return true;
+                }
                 int.for_each(cells, |_, v| {
                     match total.checked_add(v) {
                         Some(sum) => *total = sum,
@@ -1650,6 +1671,14 @@ impl Acc {
             Acc::Extreme { ty: own, want_max, .. } => {
                 let Some(int) = IntCell::of(own, cells.width) else { return false };
                 let want_max = *want_max;
+                // With no NULL in the batch a kernel finds the value
+                // (`rasterizeddb_asm::sum`), and its cell is its bytes.
+                if cells.all_present() {
+                    if let Some(v) = int.extreme(cells, want_max) {
+                        self.accumulate(Some(&(v as u64).to_le_bytes()[..cells.width]), Some(ty));
+                    }
+                    return true;
+                }
                 let mut best: Option<(usize, i128)> = None;
                 int.for_each(cells, |row, v| {
                     if best.is_none_or(|(_, b)| if want_max { v > b } else { v < b }) {
@@ -2968,26 +2997,33 @@ fn fold_with(plan: &AggregatePlan, rows: &[Row], byte_table: bool) -> Result<Vec
 /// collecting functions, which are refused. A computed item is admitted when
 /// each of its inputs would be as an aggregate of its own. A select item of
 /// any other kind than those, a grouping column or a literal is refused.
-fn reads_only_cells(plan: &AggregatePlan) -> bool {
-    let plain = |item: &SelectItem| {
-        matches!(
-            item,
-            SelectItem::Aggregate { func, filter: None, arg_expr: None, .. } if !func.collects()
-        )
+fn reads_only_cells(plan: &AggregatePlan, programs: &Programs) -> bool {
+    // A computed argument is read from cells when it runs as a program,
+    // which reads plain columns and nothing else of the row.
+    let plain = |item: &SelectItem, program: bool| match item {
+        SelectItem::Aggregate { func, filter: None, arg_expr, .. } => !func.collects() && (arg_expr.is_none() || program),
+        _ => false,
     };
     // An expression over finished aggregates (`COUNT(*)::integer`, which
     // every SQL Server `COUNT` becomes, or `SUM(a) / COUNT(*)`) reads no row
     // itself: it runs once per group on the results. Only its inputs read
     // rows, and they read them as an aggregate does.
-    let plain_input = |input: &ComputedInput| input.filter.is_none() && input.arg_expr.is_none() && !input.func.collects();
+    let plain_input = |input: &ComputedInput, program: bool| {
+        input.filter.is_none() && (input.arg_expr.is_none() || program) && !input.func.collects()
+    };
     plan.computed_keys.is_empty()
-        && plan.items.iter().all(|item| match item {
-            SelectItem::Aggregate { .. } => plain(item),
-            SelectItem::Computed { inputs, .. } => inputs.iter().all(plain_input),
+        && plan.items.iter().enumerate().all(|(i, item)| match item {
+            SelectItem::Aggregate { .. } => plain(item, programs.item(i).is_some()),
+            SelectItem::Computed { inputs, .. } => {
+                inputs.iter().enumerate().all(|(j, input)| plain_input(input, programs.input(i, j).is_some()))
+            }
             SelectItem::Column { .. } | SelectItem::Literal { .. } => true,
             SelectItem::Scalar { .. } | SelectItem::Window { .. } | SelectItem::RowExpr { .. } => false,
         })
-        && plan.having.as_ref().is_none_or(|h| h.aggregates.iter().all(plain))
+        && plan
+            .having
+            .as_ref()
+            .is_none_or(|h| h.aggregates.iter().enumerate().all(|(j, item)| plain(item, programs.having(j).is_some())))
 }
 
 /// Where each column a fold reads sits in a cell scan's chunks.
@@ -3072,11 +3108,26 @@ impl FixedCells<'_> {
         &self.values[row * self.width..(row + 1) * self.width]
     }
 
+    /// Whether the kernels may take the column whole: they are on, and no
+    /// row of it is NULL.
+    fn all_present(&self) -> bool {
+        crate::simds::cpu::kernels_enabled()
+            && match self.flags {
+                None => true,
+                Some((flags, 1)) => rasterizeddb_asm::bits::count_nonzero(crate::simds::cpu::kernels(), flags) == 0,
+                Some(_) => false,
+            }
+    }
+
     /// How many rows have a value.
     fn values(&self) -> usize {
         let rows = self.values.len() / self.width;
         match self.flags {
             None => rows,
+            // One byte a flag, set when it is not zero (`flag_is_set`).
+            Some((flags, 1)) if crate::simds::cpu::kernels_enabled() => {
+                rows - rasterizeddb_asm::bits::count_nonzero(crate::simds::cpu::kernels(), flags)
+            }
             Some((flags, width)) => {
                 rows - flags.chunks_exact(width).filter(|flag| crate::core::rql::nullable::flag_is_set(flag)).count()
             }
@@ -3114,6 +3165,43 @@ impl IntCell {
             (DbType::U64, 8) => IntCell::U64,
             _ => return None,
         })
+    }
+
+    /// The sum of every cell, NULL or not.
+    fn sum(self, cells: &FixedCells<'_>) -> i128 {
+        use rasterizeddb_asm::sum::*;
+        let (simd, values) = (crate::simds::cpu::kernels(), cells.values);
+        match self {
+            IntCell::I8 => sum_i8(simd, values),
+            IntCell::I16 => sum_i16(simd, values),
+            IntCell::I32 => sum_i32(simd, values),
+            IntCell::I64 => sum_i64(simd, values),
+            IntCell::U8 => sum_u8(simd, values),
+            IntCell::U16 => sum_u16(simd, values),
+            IntCell::U32 => sum_u32(simd, values),
+            IntCell::U64 => sum_u64(simd, values),
+        }
+    }
+
+    /// The greatest (or least) of every cell, NULL or not; `None` of none.
+    fn extreme(self, cells: &FixedCells<'_>, greatest: bool) -> Option<i128> {
+        use rasterizeddb_asm::sum::*;
+        let (simd, values) = (crate::simds::cpu::kernels(), cells.values);
+        macro_rules! pick {
+            ($kernel:ident) => {
+                $kernel(simd, values).map(|(lo, hi)| if greatest { hi as i128 } else { lo as i128 })
+            };
+        }
+        match self {
+            IntCell::I8 => pick!(min_max_i8),
+            IntCell::I16 => pick!(min_max_i16),
+            IntCell::I32 => pick!(min_max_i32),
+            IntCell::I64 => pick!(min_max_i64),
+            IntCell::U8 => pick!(min_max_u8),
+            IntCell::U16 => pick!(min_max_u16),
+            IntCell::U32 => pick!(min_max_u32),
+            IntCell::U64 => pick!(min_max_u64),
+        }
     }
 
     /// Calls `each` with every value of `cells` that is not NULL, in row
@@ -3164,10 +3252,10 @@ pub fn cell_sources(
     layout: &crate::core::processor::column_scan::CellLayout,
     null_flags: &[(u64, u64)],
 ) -> Option<CellSources> {
-    if !reads_only_cells(plan) {
+    let folder = Folder::new(plan);
+    if !reads_only_cells(plan, &folder.programs) {
         return None;
     }
-    let folder = Folder::new(plan);
     let mut slots = Vec::with_capacity(folder.positions.wanted.len());
     for write_order in folder.positions.wanted.iter() {
         let col = layout.position(*write_order)?;
@@ -3183,7 +3271,90 @@ pub fn cell_sources(
             flag,
         });
     }
-    Some(CellSources { slots })
+    // A program reads its columns as the cells it was made for: a NUMERIC's
+    // sixteen bytes, an integer's own width. Any other and it could meet a
+    // cell it cannot read, which only the row's evaluator answers.
+    use crate::core::rql::agg_program::CellKind;
+    let readable = folder.programs.all().flat_map(|p| p.cells()).all(|(slot, kind)| {
+        let source: &CellSource = &slots[slot];
+        !source.text
+            && match kind {
+                CellKind::Decimal => source.width == 16,
+                CellKind::Int(width) => source.width == width,
+                CellKind::Flag => true,
+            }
+    });
+    readable.then_some(CellSources { slots })
+}
+
+/// A program's value for a row of cells, as the cell the row fold's
+/// [`program_argument`] gives; `None` for a NULL.
+#[inline]
+fn program_cell<'c>(
+    program: &crate::core::rql::agg_program::NumericProgram,
+    cell: impl Fn(usize) -> Option<&'c [u8]>,
+) -> Result<Option<[u8; 17]>, String> {
+    use crate::core::rql::agg_program::Outcome;
+    match program.run(cell)? {
+        Outcome::Value(v) => Ok(Some(v.to_cell_array())),
+        Outcome::Null => Ok(None),
+        Outcome::Unread => Err("an aggregate argument's cell could not be read".to_string()),
+    }
+}
+
+/// Folds one aggregate's computed argument, run as `program` over the cells
+/// of `chunk`, into each row's group: `gids` when the rows have groups, the
+/// one accumulator at `at` otherwise.
+fn fold_program(
+    accs: &mut [Acc],
+    stride: usize,
+    at: usize,
+    gids: Option<&[u32]>,
+    program: &crate::core::rql::agg_program::NumericProgram,
+    ty: &DbType,
+    sources: &CellSources,
+    chunk: &crate::core::processor::column_scan::ColumnChunk,
+) -> Result<(), String> {
+    use crate::core::rql::agg_program::Outcome;
+    // The whole chunk's arguments a column at a time, when every row's
+    // comes out exactly at one scale; a row at a time otherwise, which is
+    // also where a row's own error is raised.
+    let fixed = |slot: usize| sources.fixed(chunk, slot).map(|cells| cells.values);
+    if let Some((values, scale)) = program.run_columns(chunk.rows, fixed) {
+        // A row is NULL when a column it reads is: by the flag the program
+        // names, or by the one the scan keeps beside the column.
+        let flags: smallvec::SmallVec<[(&[u8], usize); 4]> = program
+            .flag_slots()
+            .filter_map(|slot| sources.fixed(chunk, slot).map(|cells| (cells.values, cells.width)))
+            .collect();
+        let columns: smallvec::SmallVec<[FixedCells; 4]> =
+            program.value_slots().filter_map(|slot| sources.fixed(chunk, slot)).collect();
+        // Every one of them was found: a NULL is never read as a value.
+        if flags.len() == program.flag_slots().count() && columns.len() == program.value_slots().count() {
+            for (r, value) in values.chunks_exact(16).enumerate() {
+                let acc = &mut accs[gids.map_or(0, |gids| gids[r] as usize * stride) + at];
+                let null = flags.iter().any(|(cells, width)| crate::core::rql::nullable::flag_is_set(&cells[r * width..(r + 1) * width]))
+                    || columns.iter().any(|cells| cells.is_null(r));
+                if null {
+                    acc.accumulate(None, Some(ty));
+                } else {
+                    let v = crate::core::rql::pg_numeric::PgNum { m: i128::from_le_bytes(value.try_into().expect("one cell")), s: scale };
+                    acc.accumulate(Some(&v.to_cell_array()), Some(ty));
+                }
+            }
+            return Ok(());
+        }
+    }
+    for r in 0..chunk.rows {
+        let acc = &mut accs[gids.map_or(0, |gids| gids[r] as usize * stride) + at];
+        match program.run(|slot| sources.cell(chunk, slot, r))? {
+            Outcome::Value(v) => acc.accumulate(Some(&v.to_cell_array()), Some(ty)),
+            Outcome::Null => acc.accumulate(None, Some(ty)),
+            // `cell_sources` admits only widths the program reads.
+            Outcome::Unread => return Err("an aggregate argument's cell could not be read".to_string()),
+        }
+    }
+    Ok(())
 }
 
 /// Where one grouping key's bytes come from.
@@ -3225,6 +3396,8 @@ pub struct Folder<'p> {
     key_sources: Vec<KeySource<'p>>,
     item_slots: Vec<Option<usize>>,
     having_slots: Vec<Option<usize>>,
+    /// The aggregates whose computed `NUMERIC` argument runs as a program.
+    programs: Programs,
     positions: ColumnPositions,
     /// A single grouping column one byte wide — `BOOL`, `I8`, `U8` — has at
     /// most 257 keys: its 256 values and NULL. Those are found by indexing a
@@ -3271,6 +3444,12 @@ pub struct Folder<'p> {
     /// about a group a row it is a second table as large as the first, a
     /// miss and an insert for nearly every row.
     memo_full: bool,
+    /// Rows folded so far, for how often keys repeat.
+    memo_rows: u64,
+    /// The width of the cells [`Self::push`] remembers: a row's cell of
+    /// another width is not looked up, since the memo keys a cell by its
+    /// bytes filled out to eight.
+    memo_width: usize,
     index: hashbrown::HashTable<u32>,
     /// ahash rather than SipHash: randomly seeded, so a client choosing key
     /// values still cannot aim collisions at it.
@@ -3397,6 +3576,51 @@ impl<'p> Folder<'p> {
                 _ => Vec::new(),
             })
             .collect();
+        // A computed `NUMERIC` argument's program, its columns given slots
+        // like any other the fold reads.
+        let programs = if crate::core::rql::agg_program::enabled() {
+            let mut program = |arg: &Option<SchemaField>, arg_expr: &Option<ArgExpression>| match (arg, arg_expr) {
+                (Some(f), Some(argument)) if f.db_type == DbType::DECIMAL => {
+                    crate::core::rql::agg_program::NumericProgram::compile(&argument.expr, &argument.schema, &mut slot_of)
+                }
+                _ => None,
+            };
+            Programs {
+                items: plan
+                    .items
+                    .iter()
+                    .map(|item| match item {
+                        SelectItem::Aggregate { arg, arg_expr, .. } => program(arg, arg_expr),
+                        _ => None,
+                    })
+                    .collect(),
+                having: plan
+                    .having
+                    .as_ref()
+                    .map(|h| {
+                        h.aggregates
+                            .iter()
+                            .map(|item| match item {
+                                SelectItem::Aggregate { arg, arg_expr, .. } => program(arg, arg_expr),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                computed: plan
+                    .items
+                    .iter()
+                    .map(|item| match item {
+                        SelectItem::Computed { inputs, .. } => {
+                            inputs.iter().map(|input| program(&input.arg, &input.arg_expr)).collect()
+                        }
+                        _ => Vec::new(),
+                    })
+                    .collect(),
+            }
+        } else {
+            Programs::default()
+        };
         let positions = ColumnPositions::new(wanted);
 
         let byte_slot = match (key_sources.as_slice(), plan.group_by.first()) {
@@ -3456,6 +3680,7 @@ impl<'p> Folder<'p> {
             key_sources,
             item_slots,
             having_slots,
+            programs,
             positions,
             byte_slot,
             byte_groups: [u32::MAX; 257],
@@ -3471,6 +3696,8 @@ impl<'p> Folder<'p> {
             memo: hashbrown::HashMap::with_hasher(ahash::RandomState::new()),
             memo_null: u32::MAX,
             memo_full: false,
+            memo_rows: 0,
+            memo_width: 0,
             index: hashbrown::HashTable::new(),
             state: ahash::RandomState::new(),
             cancel: crate::core::cancel::current(),
@@ -3551,6 +3778,23 @@ impl<'p> Folder<'p> {
         let known = byte_cell
             .map(|cell| self.byte_groups[cell])
             .filter(|g| *g != u32::MAX);
+        // One fixed-width key column of at most eight bytes: a cell seen
+        // before is answered from the memo, as `push_chunk_by_groups` does
+        // for cells, without building, hashing and comparing its key.
+        let memo_cell = match (known, byte_cell, self.key_sources.as_slice()) {
+            (None, None, [KeySource::Column(slot)]) if !self.memo_full => match self.positions.get(row, *slot) {
+                Some(cell) if !cell.is_empty() && cell.len() <= 8 && (self.memo_width == 0 || self.memo_width == cell.len()) => {
+                    self.memo_width = cell.len();
+                    let mut raw = [0u8; 8];
+                    raw[..cell.len()].copy_from_slice(cell);
+                    Some(u64::from_le_bytes(raw))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        self.memo_rows += 1;
+        let known = known.or_else(|| memo_cell.and_then(|raw| self.memo.get(&raw).copied()));
         let at = match known {
             Some(at) => at as usize,
             None => {
@@ -3628,7 +3872,15 @@ impl<'p> Folder<'p> {
                         ),
                     }
                 }
-                self.group_for_key(byte_cell)
+                let at = self.group_for_key(byte_cell);
+                if let Some(raw) = memo_cell {
+                    if self.memo.len() < MEMO_CELLS || self.memo_rows >= MEMO_ROWS_A_CELL * self.memo.len() as u64 {
+                        self.memo.insert(raw, at as u32);
+                    } else {
+                        self.memo_full = true;
+                    }
+                }
+                at
             }
         };
         let run = &mut self.accs[at * self.stride..(at + 1) * self.stride];
@@ -3638,6 +3890,7 @@ impl<'p> Folder<'p> {
             &self.positions,
             &self.item_slots,
             &self.having_slots,
+            &self.programs,
             &self.computed_at,
             self.n_items,
             run,
@@ -3691,12 +3944,21 @@ impl<'p> Folder<'p> {
                     }
                 }
             };
+            let programs = &self.programs;
+            let stride = self.stride;
             for (i, item) in plan.items.iter().enumerate() {
                 match item {
-                    SelectItem::Aggregate { arg, .. } => fold(&mut run[i], arg, self.item_slots[i]),
+                    SelectItem::Aggregate { arg, .. } => match (programs.item(i), arg) {
+                        (Some(p), Some(f)) => fold_program(run, stride, i, None, p, &f.db_type, sources, chunk)?,
+                        _ => fold(&mut run[i], arg, self.item_slots[i]),
+                    },
                     SelectItem::Computed { inputs, .. } => {
                         for (j, input) in inputs.iter().enumerate() {
-                            fold(&mut run[self.computed_at[i] + j], &input.arg, self.computed_slots[i][j]);
+                            let at = self.computed_at[i] + j;
+                            match (programs.input(i, j), &input.arg) {
+                                (Some(p), Some(f)) => fold_program(run, stride, at, None, p, &f.db_type, sources, chunk)?,
+                                _ => fold(&mut run[at], &input.arg, self.computed_slots[i][j]),
+                            }
                         }
                     }
                     _ => {}
@@ -3705,8 +3967,13 @@ impl<'p> Folder<'p> {
             if let Some(h) = plan.having.as_ref() {
                 for (j, item) in h.aggregates.iter().enumerate() {
                     let SelectItem::Aggregate { arg, .. } = item else { continue };
-                    let Some(acc) = run.get_mut(self.n_items + j) else { continue };
-                    fold(acc, arg, self.having_slots.get(j).copied().flatten());
+                    if self.n_items + j >= stride {
+                        continue;
+                    }
+                    match (programs.having(j), arg) {
+                        (Some(p), Some(f)) => fold_program(run, stride, self.n_items + j, None, p, &f.db_type, sources, chunk)?,
+                        _ => fold(&mut run[self.n_items + j], arg, self.having_slots.get(j).copied().flatten()),
+                    }
                 }
             }
             return Ok(());
@@ -3725,9 +3992,14 @@ impl<'p> Folder<'p> {
             for (i, item) in plan.items.iter().enumerate() {
                 match item {
                     SelectItem::Aggregate { arg, .. } => {
-                        let (bytes, ty) = match arg {
-                            Some(f) => (self.item_slots[i].and_then(cell), Some(&f.db_type)),
-                            None => (None, None),
+                        let held;
+                        let (bytes, ty) = match (arg, self.programs.item(i)) {
+                            (Some(f), Some(p)) => {
+                                held = program_cell(p, cell)?;
+                                (held.as_ref().map(|c| &c[..]), Some(&f.db_type))
+                            }
+                            (Some(f), None) => (self.item_slots[i].and_then(cell), Some(&f.db_type)),
+                            (None, _) => (None, None),
                         };
                         run[i].accumulate(bytes, ty);
                     }
@@ -3735,9 +4007,14 @@ impl<'p> Folder<'p> {
                     // an input `cell_sources` admits is the same call.
                     SelectItem::Computed { inputs, .. } => {
                         for (j, input) in inputs.iter().enumerate() {
-                            let (bytes, ty) = match &input.arg {
-                                Some(f) => (self.computed_slots[i][j].and_then(cell), Some(&f.db_type)),
-                                None => (None, None),
+                            let held;
+                            let (bytes, ty) = match (&input.arg, self.programs.input(i, j)) {
+                                (Some(f), Some(p)) => {
+                                    held = program_cell(p, cell)?;
+                                    (held.as_ref().map(|c| &c[..]), Some(&f.db_type))
+                                }
+                                (Some(f), None) => (self.computed_slots[i][j].and_then(cell), Some(&f.db_type)),
+                                (None, _) => (None, None),
                             };
                             run[self.computed_at[i] + j].accumulate(bytes, ty);
                         }
@@ -3749,9 +4026,14 @@ impl<'p> Folder<'p> {
                 for (j, item) in h.aggregates.iter().enumerate() {
                     let SelectItem::Aggregate { arg, .. } = item else { continue };
                     let Some(acc) = run.get_mut(self.n_items + j) else { continue };
-                    let (bytes, ty) = match arg {
-                        Some(f) => (self.having_slots.get(j).copied().flatten().and_then(cell), Some(&f.db_type)),
-                        None => (None, None),
+                    let held;
+                    let (bytes, ty) = match (arg, self.programs.having(j)) {
+                        (Some(f), Some(p)) => {
+                            held = program_cell(p, cell)?;
+                            (held.as_ref().map(|c| &c[..]), Some(&f.db_type))
+                        }
+                        (Some(f), None) => (self.having_slots.get(j).copied().flatten().and_then(cell), Some(&f.db_type)),
+                        (None, _) => (None, None),
                     };
                     acc.accumulate(bytes, ty);
                 }
@@ -3848,7 +4130,15 @@ impl<'p> Folder<'p> {
                             Some(at) => *at,
                             None => {
                                 let at = self.group_of_cells(sources, chunk, r)? as u32;
-                                if self.memo.len() < MEMO_CELLS {
+                                // Remembered while it is small, and past
+                                // that while the rows repeat their keys:
+                                // TPC-H Q17 has 200 000 part keys over six
+                                // million rows, and given up at 65 536 it
+                                // hashed and compared a key for nearly
+                                // every one of them.
+                                if self.memo.len() < MEMO_CELLS
+                                    || self.memo_rows + r as u64 >= MEMO_ROWS_A_CELL * self.memo.len() as u64
+                                {
                                     self.memo.insert(raw, at);
                                 } else {
                                     // Too many keys for remembering them to
@@ -3869,15 +4159,24 @@ impl<'p> Folder<'p> {
                 }
             }
         }
+        self.memo_rows += chunk.rows as u64;
         for (i, item) in plan.items.iter().enumerate() {
             match item {
-                SelectItem::Aggregate { arg, .. } => {
-                    fold_by_groups(&mut self.accs, self.stride, i, &gids, arg, self.item_slots[i], sources, chunk)
-                }
+                SelectItem::Aggregate { arg, .. } => match (self.programs.item(i), arg) {
+                    (Some(p), Some(f)) => {
+                        fold_program(&mut self.accs, self.stride, i, Some(&gids), p, &f.db_type, sources, chunk)?
+                    }
+                    _ => fold_by_groups(&mut self.accs, self.stride, i, &gids, arg, self.item_slots[i], sources, chunk),
+                },
                 SelectItem::Computed { inputs, .. } => {
                     for (j, input) in inputs.iter().enumerate() {
                         let at = self.computed_at[i] + j;
-                        fold_by_groups(&mut self.accs, self.stride, at, &gids, &input.arg, self.computed_slots[i][j], sources, chunk);
+                        match (self.programs.input(i, j), &input.arg) {
+                            (Some(p), Some(f)) => {
+                                fold_program(&mut self.accs, self.stride, at, Some(&gids), p, &f.db_type, sources, chunk)?
+                            }
+                            _ => fold_by_groups(&mut self.accs, self.stride, at, &gids, &input.arg, self.computed_slots[i][j], sources, chunk),
+                        }
                     }
                 }
                 _ => {}
@@ -3890,7 +4189,12 @@ impl<'p> Folder<'p> {
                     continue;
                 }
                 let slot = self.having_slots.get(j).copied().flatten();
-                fold_by_groups(&mut self.accs, self.stride, self.n_items + j, &gids, arg, slot, sources, chunk);
+                match (self.programs.having(j), arg) {
+                    (Some(p), Some(f)) => {
+                        fold_program(&mut self.accs, self.stride, self.n_items + j, Some(&gids), p, &f.db_type, sources, chunk)?
+                    }
+                    _ => fold_by_groups(&mut self.accs, self.stride, self.n_items + j, &gids, arg, slot, sources, chunk),
+                }
             }
         }
         self.gids = gids;
@@ -4122,6 +4426,11 @@ impl<'p> Folder<'p> {
 /// up. Measured over a million rows: fifty groups fold about 1.5 times as
 /// fast with it, a group per row no faster and with a second table to fill.
 const MEMO_CELLS: usize = 1 << 16;
+
+/// Past [`MEMO_CELLS`], the memo is kept while the rows folded so far are at
+/// least this many times its cells: each key then comes back often enough
+/// for one lookup by its cell to beat building, hashing and comparing it.
+const MEMO_ROWS_A_CELL: u64 = 4;
 
 /// One aggregate of a grouped chunk: accumulator `at` of each row's group
 /// (`gids`, a row's group; `stride` accumulators a group) fed that row's
@@ -4464,6 +4773,7 @@ fn accumulate_row(
     positions: &ColumnPositions,
     item_slots: &[Option<usize>],
     having_slots: &[Option<usize>],
+    programs: &Programs,
     computed_at: &[usize],
     n_items: usize,
     run: &mut [Acc],
@@ -4471,11 +4781,11 @@ fn accumulate_row(
     for (i, item) in plan.items.iter().enumerate() {
         match item {
             SelectItem::Aggregate { .. } => {
-                accumulate_aggregate(item, item_slots[i], row, positions, &mut run[i])?;
+                accumulate_aggregate(item, item_slots[i], programs.item(i), row, positions, &mut run[i])?;
             }
             SelectItem::Computed { inputs, .. } => {
                 for (j, input) in inputs.iter().enumerate() {
-                    input.fold(row, &mut run[computed_at[i] + j])?;
+                    input.fold(row, programs.input(i, j), positions, &mut run[computed_at[i] + j])?;
                 }
             }
             _ => {}
@@ -4490,11 +4800,56 @@ fn accumulate_row(
         for (j, item) in h.aggregates.iter().enumerate() {
             let slot = having_slots.get(j).copied().flatten();
             if let Some(acc) = run.get_mut(n_items + j) {
-                accumulate_aggregate(item, slot, row, positions, acc)?;
+                accumulate_aggregate(item, slot, programs.having(j), row, positions, acc)?;
             }
         }
     }
     Ok(())
+}
+
+/// The aggregates of a plan whose computed argument runs as a program
+/// ([`crate::core::rql::agg_program`]): by select item, by HAVING aggregate,
+/// and by computed item and input. Empty when there are none.
+#[derive(Default)]
+struct Programs {
+    items: Vec<Option<crate::core::rql::agg_program::NumericProgram>>,
+    having: Vec<Option<crate::core::rql::agg_program::NumericProgram>>,
+    computed: Vec<Vec<Option<crate::core::rql::agg_program::NumericProgram>>>,
+}
+
+impl Programs {
+    fn item(&self, i: usize) -> Option<&crate::core::rql::agg_program::NumericProgram> {
+        self.items.get(i)?.as_ref()
+    }
+
+    fn having(&self, j: usize) -> Option<&crate::core::rql::agg_program::NumericProgram> {
+        self.having.get(j)?.as_ref()
+    }
+
+    fn input(&self, i: usize, j: usize) -> Option<&crate::core::rql::agg_program::NumericProgram> {
+        self.computed.get(i)?.get(j)?.as_ref()
+    }
+
+    fn all(&self) -> impl Iterator<Item = &crate::core::rql::agg_program::NumericProgram> {
+        self.items.iter().chain(&self.having).chain(self.computed.iter().flatten()).flatten()
+    }
+}
+
+/// A program's value for `row` as the cell [`evaluated_argument`] gives:
+/// `Some(None)` for a NULL, and `None` when the program cannot read the row
+/// and the expression has to be evaluated.
+#[inline]
+fn program_argument(
+    program: &crate::core::rql::agg_program::NumericProgram,
+    row: &Row,
+    positions: &ColumnPositions,
+) -> Result<Option<Option<[u8; 17]>>, String> {
+    use crate::core::rql::agg_program::Outcome;
+    Ok(match program.run(|slot| positions.get(row, slot))? {
+        Outcome::Value(v) => Some(Some(v.to_cell_array())),
+        Outcome::Null => Some(None),
+        Outcome::Unread => None,
+    })
 }
 
 /// A computed aggregate argument's bytes for `row`, at `declared`'s type;
@@ -4646,6 +5001,7 @@ fn fold_value(acc: &mut Acc, call: Option<&AggCall>, row: &Row, bytes: Option<&[
 fn accumulate_aggregate(
     item: &SelectItem,
     slot: Option<usize>,
+    program: Option<&crate::core::rql::agg_program::NumericProgram>,
     row: &Row,
     positions: &ColumnPositions,
     acc: &mut Acc,
@@ -4675,11 +5031,18 @@ fn accumulate_aggregate(
         }
     }
     let computed;
+    let cell;
     let (bytes, ty) = match (arg, arg_expr) {
-        (Some(f), Some(argument)) => {
-            computed = evaluated_argument(argument, f, row)?;
-            (computed.as_deref(), Some(&f.db_type))
-        }
+        (Some(f), Some(argument)) => match program.map(|p| program_argument(p, row, positions)).transpose()?.flatten() {
+            Some(value) => {
+                cell = value;
+                (cell.as_ref().map(|c| &c[..]), Some(&f.db_type))
+            }
+            None => {
+                computed = evaluated_argument(argument, f, row)?;
+                (computed.as_deref(), Some(&f.db_type))
+            }
+        },
         // `bytes` is `None` for a NULL or an absent column, and `ty`
         // is `None` only for `COUNT(*)`. Keeping those separate is
         // what lets `COUNT(col)` skip a NULL without also skipping
@@ -5252,7 +5615,7 @@ mod fold_previous {
         for (i, item) in plan.items.iter().enumerate() {
             match item {
                 SelectItem::Aggregate { .. } => {
-                    let _ = accumulate_aggregate(item, item_slots[i], row, positions, &mut entry.1[i]);
+                    let _ = accumulate_aggregate(item, item_slots[i], None, row, positions, &mut entry.1[i]);
                 }
                 SelectItem::Computed { inputs, .. } => {
                     for (j, input) in inputs.iter().enumerate() {
@@ -5279,7 +5642,7 @@ mod fold_previous {
             for (j, item) in h.aggregates.iter().enumerate() {
                 let slot = having_slots.get(j).copied().flatten();
                 if let Some(acc) = entry.2.get_mut(j) {
-                    let _ = accumulate_aggregate(item, slot, row, positions, acc);
+                    let _ = accumulate_aggregate(item, slot, None, row, positions, acc);
                 }
             }
         }

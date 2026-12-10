@@ -940,7 +940,96 @@ fn over_budget(out: &[u32]) -> bool {
     out.len() > join_slots_limit()
 }
 
-fn hash_step<'r, K: std::hash::Hash + Eq>(
+/// A hash join's build side: each key's first row.
+trait Heads<K> {
+    fn with_capacity(rows: usize) -> Self;
+
+    /// `key`'s first row to change, when it has one; otherwise `row`
+    /// becomes it and the answer is `None`. `key_of` gives a row's key.
+    fn head_or_insert(&mut self, key: K, row: u32, key_of: &impl Fn(u32) -> Option<K>) -> Option<&mut u32>;
+
+    /// `key`'s first row.
+    fn head(&self, key: &K, key_of: &impl Fn(u32) -> Option<K>) -> Option<u32>;
+
+    /// Whether [`Self::ahead`] does anything: asking for a key early is
+    /// worth reading it twice only then.
+    const LOOKS_AHEAD: bool = false;
+
+    /// Told the key of a probe a few rows from now.
+    #[inline(always)]
+    fn ahead(&self, _key: &K) {}
+}
+
+/// Row numbers hashed by their keys, each key read from its row to be
+/// compared: for a key of any type.
+struct HeadsByRow {
+    table: hashbrown::HashTable<u32>,
+    state: ahash::RandomState,
+}
+
+impl<K: std::hash::Hash + Eq> Heads<K> for HeadsByRow {
+    fn with_capacity(rows: usize) -> Self {
+        HeadsByRow { table: hashbrown::HashTable::with_capacity(rows), state: ahash::RandomState::new() }
+    }
+
+    #[inline]
+    fn head_or_insert(&mut self, key: K, row: u32, key_of: &impl Fn(u32) -> Option<K>) -> Option<&mut u32> {
+        let state = &self.state;
+        let hash = state.hash_one(&key);
+        match self.table.entry(
+            hash,
+            |at| key_of(*at).is_some_and(|k| k == key),
+            // Only rows that produced a key are ever inserted.
+            |at| key_of(*at).map_or(0, |k| state.hash_one(&k)),
+        ) {
+            hashbrown::hash_table::Entry::Occupied(head) => Some(head.into_mut()),
+            hashbrown::hash_table::Entry::Vacant(free) => {
+                free.insert(row);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn head(&self, key: &K, key_of: &impl Fn(u32) -> Option<K>) -> Option<u32> {
+        let hash = self.state.hash_one(key);
+        self.table.find(hash, |at| key_of(*at).is_some_and(|k| k == *key)).copied()
+    }
+}
+
+/// A packed key beside its first row (`rasterizeddb_asm::table`): a probe
+/// reads one slot and no row's key.
+struct HeadsByKey<K>(rasterizeddb_asm::table::KeyTable<K>);
+
+impl<K: rasterizeddb_asm::table::Key> Heads<K> for HeadsByKey<K> {
+    fn with_capacity(rows: usize) -> Self {
+        HeadsByKey(rasterizeddb_asm::table::KeyTable::with_capacity(rows))
+    }
+
+    #[inline]
+    fn head_or_insert(&mut self, key: K, row: u32, _: &impl Fn(u32) -> Option<K>) -> Option<&mut u32> {
+        self.0.entry(key, row)
+    }
+
+    #[inline]
+    fn head(&self, key: &K, _: &impl Fn(u32) -> Option<K>) -> Option<u32> {
+        self.0.get(*key)
+    }
+
+    const LOOKS_AHEAD: bool = true;
+
+    #[inline(always)]
+    fn ahead(&self, key: &K) {
+        self.0.prefetch(*key);
+    }
+}
+
+/// How many probes ahead a build side is told of a key
+/// ([`Heads::ahead`]): far enough for the line to arrive, near enough
+/// that it is still there.
+const PROBE_AHEAD: usize = 12;
+
+fn hash_step<'r, K: Eq, H: Heads<K>>(
     kind: JoinKind,
     idx: usize,
     left_rel: usize,
@@ -950,11 +1039,10 @@ fn hash_step<'r, K: std::hash::Hash + Eq>(
     eligible: Option<&[bool]>,
     left_ok: Option<&[bool]>,
     anti: bool,
-    left_key: impl Fn(RowRef<'r>) -> Option<K>,
-    right_key: impl Fn(RowRef<'r>) -> Option<K>,
+    left_key: impl Fn(u32) -> Option<K>,
+    right_key: impl Fn(u32) -> Option<K>,
 ) -> Result<Vec<u32>, String> {
     let right = &scanned[idx];
-    let state = ahash::RandomState::new();
 
     // An INNER join is symmetric, so the hash goes on whichever side is
     // smaller: a hundred tuples joined to a million rows built a
@@ -976,33 +1064,27 @@ fn hash_step<'r, K: std::hash::Hash + Eq>(
             if left == NO_ROW {
                 return None;
             }
-            scanned[left_rel].get(left as usize).and_then(&left_key)
+            left_key(left)
         };
-        let mut heads: hashbrown::HashTable<u32> = hashbrown::HashTable::with_capacity(tuples);
+        let key_of = |at: u32| tuple_key(at as usize);
+        let mut heads = H::with_capacity(tuples);
         let mut next: Vec<u32> = vec![NO_ROW; tuples];
         for t in (0..tuples).rev() {
             let Some(key) = tuple_key(t) else { continue };
-            let hash = state.hash_one(&key);
-            match heads.find_mut(hash, |at| tuple_key(*at as usize).is_some_and(|k| k == key)) {
-                Some(head) => {
-                    next[t] = *head;
-                    *head = t as u32;
-                }
-                None => {
-                    heads.insert_unique(hash, t as u32, |at| {
-                        tuple_key(*at as usize).map_or(0, |k| state.hash_one(&k))
-                    });
-                }
+            if let Some(head) = heads.head_or_insert(key, t as u32, &key_of) {
+                next[t] = *head;
+                *head = t as u32;
             }
         }
         let mut out: Vec<u32> = Vec::new();
         for r in 0..right.len() {
-            let Some(key) = right.get(r).and_then(&right_key) else { continue };
-            let hash = state.hash_one(&key);
-            let Some(mut t) = heads
-                .find(hash, |at| tuple_key(*at as usize).is_some_and(|k| k == key))
-                .copied()
-            else {
+            if H::LOOKS_AHEAD && r + PROBE_AHEAD < right.len() {
+                if let Some(key) = right_key((r + PROBE_AHEAD) as u32) {
+                    heads.ahead(&key);
+                }
+            }
+            let Some(key) = right_key(r as u32) else { continue };
+            let Some(mut t) = heads.head(&key, &key_of) else {
                 continue;
             };
             while t != NO_ROW {
@@ -1018,29 +1100,17 @@ fn hash_step<'r, K: std::hash::Hash + Eq>(
         return Ok(out);
     }
 
-    let row = |at: usize| right.get(at).expect("a row index from this relation");
-    let rehash = |at: &u32| -> u64 {
-        // Only rows that produced a key are ever inserted.
-        right_key(row(*at as usize)).map_or(0, |k| state.hash_one(&k))
-    };
-    let mut heads: hashbrown::HashTable<u32> = hashbrown::HashTable::with_capacity(right.len());
+    let mut heads = H::with_capacity(right.len());
     let mut next: Vec<u32> = if anti { Vec::new() } else { vec![NO_ROW; right.len()] };
     for r in (0..right.len()).rev() {
         if eligible.is_some_and(|e| !e[r]) {
             continue;
         }
-        let Some(key) = right_key(row(r)) else { continue };
-        let hash = state.hash_one(&key);
-        let same = |at: &u32| right_key(row(*at as usize)).is_some_and(|k| k == key);
-        match heads.find_mut(hash, same) {
-            Some(head) => {
-                if !anti {
-                    next[r] = *head;
-                    *head = r as u32;
-                }
-            }
-            None => {
-                heads.insert_unique(hash, r as u32, rehash);
+        let Some(key) = right_key(r as u32) else { continue };
+        if let Some(head) = heads.head_or_insert(key, r as u32, &right_key) {
+            if !anti {
+                next[r] = *head;
+                *head = r as u32;
             }
         }
     }
@@ -1055,21 +1125,22 @@ fn hash_step<'r, K: std::hash::Hash + Eq>(
     };
 
     let mut out: Vec<u32> = Vec::with_capacity(combined.len());
+    let tuples = combined.len() / width;
     for (t, tuple) in combined.chunks_exact(width).enumerate() {
+        if H::LOOKS_AHEAD && t + PROBE_AHEAD < tuples {
+            let left = combined[(t + PROBE_AHEAD) * width + left_rel];
+            if left != NO_ROW {
+                if let Some(key) = left_key(left) {
+                    heads.ahead(&key);
+                }
+            }
+        }
         let left = tuple[left_rel];
         let head = if left == NO_ROW || left_ok.is_some_and(|ok| !ok[t]) {
             // An earlier outer join left this side empty: a NULL key.
             None
         } else {
-            scanned[left_rel]
-                .get(left as usize)
-                .and_then(&left_key)
-                .and_then(|k| {
-                    let hash = state.hash_one(&k);
-                    heads
-                        .find(hash, |at| right_key(row(*at as usize)).is_some_and(|rk| rk == k))
-                        .copied()
-                })
+            left_key(left).and_then(|k| heads.head(&k, &right_key))
         };
         match head {
             // Matched: the anti-join's predicate rejects every such tuple.
@@ -1114,6 +1185,247 @@ fn hash_step<'r, K: std::hash::Hash + Eq>(
         return Err(join_too_large(width));
     }
     Ok(out)
+}
+
+/// Whether a join whose keys are fixed-width reads them once into integers
+/// ([`keyed_step`]). On, unless the server was started with
+/// `RDB_JOIN_PACKED_KEYS=0`: every key is then read from its row each time
+/// it is hashed or compared, as before. Read once.
+pub fn packed_keys() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RDB_JOIN_PACKED_KEYS").is_none_or(|v| v != "0"))
+}
+
+/// A join key of at most sixteen bytes as one integer: its columns' bytes
+/// end to end, zero-filled. Two keys of the same column widths are the same
+/// integer exactly when every column's bytes are the same.
+trait PackedKey: Copy + Eq + std::hash::Hash + Default + rasterizeddb_asm::table::Key {
+    fn from_padded(bytes: [u8; 16]) -> Self;
+}
+
+impl PackedKey for u64 {
+    #[inline]
+    fn from_padded(bytes: [u8; 16]) -> Self {
+        u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes"))
+    }
+}
+
+impl PackedKey for u128 {
+    #[inline]
+    fn from_padded(bytes: [u8; 16]) -> Self {
+        u128::from_le_bytes(bytes)
+    }
+}
+
+/// What one row's key packs to ([`pack_row`]).
+enum Packing<T> {
+    Key(T),
+    /// No value: a column absent, typed NULL, or flagged NULL. As
+    /// [`key_bytes`] answers `None`.
+    Null,
+    /// A value whose bytes are not of the width the key was packed at.
+    Odd,
+}
+
+/// One relation's packed keys, by row index.
+struct PackedKeys<T> {
+    keys: Vec<T>,
+    /// One bit a row: whether it has a key.
+    has: Vec<u64>,
+}
+
+impl<T: PackedKey> PackedKeys<T> {
+    #[inline]
+    fn get(&self, row: u32) -> Option<T> {
+        let row = row as usize;
+        (self.has[row >> 6] >> (row & 63) & 1 == 1).then(|| self.keys[row])
+    }
+}
+
+/// Whether the key columns match by their bytes as stored: no number read in
+/// a common type, no document, no legacy `CHAR`, no trailing blanks to drop.
+fn matched_by_stored_bytes(keys: &[KeyColumn]) -> bool {
+    keys.iter().all(|k| k.number.is_none() && !k.document && !k.legacy_char && !k.blank_padded)
+}
+
+/// The byte width of each key column in the relation's first row that has
+/// the whole key, when the key fits sixteen bytes.
+fn packed_widths(rows: &RowSet, keys: &[KeyColumn]) -> Option<SmallVec<[usize; 4]>> {
+    'rows: for at in 0..rows.len() {
+        let row = rows.get(at)?;
+        let mut widths = SmallVec::new();
+        for key in keys {
+            match key_bytes(row, *key) {
+                Some(value) => widths.push(value.bytes.len()),
+                None => continue 'rows,
+            }
+        }
+        return (widths.iter().sum::<usize>() <= 16).then_some(widths);
+    }
+    None
+}
+
+/// One row's key as an integer, the columns at `widths`.
+#[inline]
+fn pack_row<T: PackedKey>(row: RowRef<'_>, keys: &[KeyColumn], widths: &[usize]) -> Packing<T> {
+    let mut padded = [0u8; 16];
+    let mut at = 0usize;
+    for (key, width) in keys.iter().zip(widths) {
+        let Some(value) = key_bytes(row, *key) else {
+            return Packing::Null;
+        };
+        if value.bytes.len() != *width {
+            return Packing::Odd;
+        }
+        padded[at..at + width].copy_from_slice(value.bytes);
+        at += width;
+    }
+    Packing::Key(T::from_padded(padded))
+}
+
+/// Every row's key as an integer. `None` when a row holds a value of another
+/// width and `strict`; such a row has no key otherwise.
+fn pack_rows<T: PackedKey>(
+    rows: &RowSet,
+    keys: &[KeyColumn],
+    widths: &[usize],
+    strict: bool,
+) -> Option<PackedKeys<T>> {
+    let n = rows.len();
+    let mut packed = PackedKeys { keys: vec![T::default(); n], has: vec![0u64; n.div_ceil(64)] };
+    for at in 0..n {
+        match pack_row::<T>(rows.get(at)?, keys, widths) {
+            Packing::Key(key) => {
+                packed.keys[at] = key;
+                packed.has[at >> 6] |= 1 << (at & 63);
+            }
+            Packing::Null => {}
+            Packing::Odd if strict => return None,
+            Packing::Odd => {}
+        }
+    }
+    Some(packed)
+}
+
+/// One keyed join step ([`hash_step`]), with the keys read the cheapest way
+/// that matches the same pairs.
+///
+/// A key is read from its row by walking the row's cells to the key column,
+/// and `hash_step` asks for a row's key each time it hashes it and each time
+/// it compares it with another: a probe that meets one candidate reads three
+/// keys from three rows, wherever in memory those rows are. When the key
+/// columns match by their stored bytes and every key of the joined relation
+/// has the same column widths, sixteen bytes or fewer in all, each row's key
+/// is read once into an integer (`packed`), and the step hashes and compares
+/// integers. The pairs are the same: keys of the same widths are equal as
+/// integers exactly when each column's bytes are equal, and a key of any
+/// other width on the other side equals none of them, so it is read as no
+/// key.
+#[allow(clippy::too_many_arguments)]
+fn keyed_step(
+    kind: JoinKind,
+    idx: usize,
+    left_rel: usize,
+    width: usize,
+    scanned: &[RowSet],
+    combined: &[u32],
+    eligible: Option<&[bool]>,
+    left_ok: Option<&[bool]>,
+    anti: bool,
+    left_keys: &[KeyColumn],
+    right_keys: &[KeyColumn],
+    packed: bool,
+) -> Result<Vec<u32>, String> {
+    if packed && matched_by_stored_bytes(left_keys) && matched_by_stored_bytes(right_keys) {
+        if let Some(widths) = packed_widths(&scanned[idx], right_keys) {
+            let step = if widths.iter().sum::<usize>() <= 8 {
+                packed_step::<u64>(kind, idx, left_rel, width, scanned, combined, eligible, left_ok, anti, left_keys, right_keys, &widths)
+            } else {
+                packed_step::<u128>(kind, idx, left_rel, width, scanned, combined, eligible, left_ok, anti, left_keys, right_keys, &widths)
+            };
+            if let Some(step) = step {
+                return step;
+            }
+        }
+    }
+    let (left_rows, right_rows) = (&scanned[left_rel], &scanned[idx]);
+    if left_keys.len() == 1 {
+        // One key column, hashed as a bare slice.
+        let (l, r) = (left_keys[0], right_keys[0]);
+        hash_step::<_, HeadsByRow>(
+            kind,
+            idx,
+            left_rel,
+            width,
+            scanned,
+            combined,
+            eligible,
+            left_ok,
+            anti,
+            |at| left_rows.get(at as usize).and_then(|row| key_bytes(row, l)),
+            |at| right_rows.get(at as usize).and_then(|row| key_bytes(row, r)),
+        )
+    } else {
+        hash_step::<_, HeadsByRow>(
+            kind,
+            idx,
+            left_rel,
+            width,
+            scanned,
+            combined,
+            eligible,
+            left_ok,
+            anti,
+            |at| left_rows.get(at as usize).and_then(|row| composite_key(row, left_keys)),
+            |at| right_rows.get(at as usize).and_then(|row| composite_key(row, right_keys)),
+        )
+    }
+}
+
+/// [`keyed_step`] over packed keys, or `None` when a key of the joined
+/// relation is of another width than `widths`.
+#[allow(clippy::too_many_arguments)]
+fn packed_step<T: PackedKey>(
+    kind: JoinKind,
+    idx: usize,
+    left_rel: usize,
+    width: usize,
+    scanned: &[RowSet],
+    combined: &[u32],
+    eligible: Option<&[bool]>,
+    left_ok: Option<&[bool]>,
+    anti: bool,
+    left_keys: &[KeyColumn],
+    right_keys: &[KeyColumn],
+    widths: &[usize],
+) -> Option<Result<Vec<u32>, String>> {
+    let right = pack_rows::<T>(&scanned[idx], right_keys, widths, true)?;
+    // The earlier relation's keys are read ahead too, unless the tuples so
+    // far are few beside it: a hundred tuples out of a million rows read a
+    // hundred keys, not a million.
+    let left_rows = &scanned[left_rel];
+    let tuples = combined.len() / width.max(1);
+    let left = if left_rows.len() / 4 <= tuples {
+        pack_rows::<T>(left_rows, left_keys, widths, false)
+    } else {
+        None
+    };
+    let left_key = |at: u32| match &left {
+        Some(left) => left.get(at),
+        None => match pack_row::<T>(left_rows.get(at as usize)?, left_keys, widths) {
+            Packing::Key(key) => Some(key),
+            Packing::Null | Packing::Odd => None,
+        },
+    };
+    let right_key = |at: u32| right.get(at);
+    // The keys beside their rows in the table, and the probes ahead asked
+    // for early, unless the kernels are off or a probe's key would have to
+    // be packed from its row twice to be asked for.
+    Some(if crate::simds::cpu::kernels_enabled() && left.is_some() {
+        hash_step::<T, HeadsByKey<T>>(kind, idx, left_rel, width, scanned, combined, eligible, left_ok, anti, left_key, right_key)
+    } else {
+        hash_step::<T, HeadsByRow>(kind, idx, left_rel, width, scanned, combined, eligible, left_ok, anti, left_key, right_key)
+    })
 }
 
 /// `RDB_JOIN_BUILD_RIGHT=1`: always hash the joined relation, as before the
@@ -1747,23 +2059,8 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                 out
             } else if !resolved {
                 Vec::new()
-            } else if left_keys.len() == 1 {
-                let (l, r) = (left_keys[0], right_keys[0]);
-                hash_step(
-                    JoinKind::Inner,
-                    idx,
-                    join.left_rel,
-                    width,
-                    scanned,
-                    &combined,
-                    eligible.as_deref(),
-                    left_ok.as_deref(),
-                    false,
-                    |row| key_bytes(row, l),
-                    |row| key_bytes(row, r),
-                )?
             } else {
-                hash_step(
+                keyed_step(
                     JoinKind::Inner,
                     idx,
                     join.left_rel,
@@ -1773,8 +2070,9 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                     eligible.as_deref(),
                     left_ok.as_deref(),
                     false,
-                    |row| composite_key(row, &left_keys),
-                    |row| composite_key(row, &right_keys),
+                    &left_keys,
+                    &right_keys,
+                    packed_keys(),
                 )?
             };
             let keep = apply_post_join(plan, pair, &Joined { scanned, width, slots: candidates.clone() })?;
@@ -1812,7 +2110,7 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
             // A join key that was not fetched cannot match anything: an inner
             // join is then empty, a left join keeps its left rows, a right
             // join keeps its right rows, and a full join keeps both.
-            hash_step::<&[u8]>(
+            hash_step::<&[u8], HeadsByRow>(
                 join.kind,
                 idx,
                 join.left_rel,
@@ -1822,27 +2120,11 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                 eligible.as_deref(),
                 left_ok.as_deref(),
                 anti,
-                |_| None,
-                |_| None,
-            )?
-        } else if left_keys.len() == 1 {
-            // The common case: one key column, hashed as a bare slice.
-            let (l, r) = (left_keys[0], right_keys[0]);
-            hash_step(
-                join.kind,
-                idx,
-                join.left_rel,
-                width,
-                scanned,
-                &combined,
-                eligible.as_deref(),
-                left_ok.as_deref(),
-                anti,
-                |row| key_bytes(row, l),
-                |row| key_bytes(row, r),
+                |_: u32| None,
+                |_: u32| None,
             )?
         } else {
-            hash_step(
+            keyed_step(
                 join.kind,
                 idx,
                 join.left_rel,
@@ -1852,8 +2134,9 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                 eligible.as_deref(),
                 left_ok.as_deref(),
                 anti,
-                |row| composite_key(row, &left_keys),
-                |row| composite_key(row, &right_keys),
+                &left_keys,
+                &right_keys,
+                packed_keys(),
             )?
         };
     }
@@ -8340,6 +8623,169 @@ mod join_bench {
                 times[2],
                 (peak_rss_kb().saturating_sub(base)) / 1024
             );
+        }
+    }
+}
+
+/// A join step over packed keys makes the tuples the step over keys read
+/// from their rows makes, in the same order: every join kind, one key column
+/// and several, NULL keys of both kinds, the `ON` terms' row and tuple
+/// masks, few tuples beside a large relation, and cells of another width
+/// than the rest on either side.
+#[cfg(test)]
+mod packed_key_tests {
+    use super::*;
+    use crate::memory_pool::MEMORY_POOL;
+
+    fn mb(bytes: &[u8]) -> crate::memory_pool::MemoryBlock {
+        let mut m = MEMORY_POOL.acquire(bytes.len());
+        if !bytes.is_empty() {
+            m.into_slice_mut().copy_from_slice(bytes);
+        }
+        m
+    }
+
+    /// Rows with one cell per key column (ids 0..), each with a NULL flag
+    /// (ids 10..). Values come from three per column, so keys meet; about a
+    /// fifth of the cells are NULL, by flag or by type; with `odd`, some
+    /// cells are a byte longer or shorter than the column's width.
+    fn relation(rng: &mut fastrand::Rng, n: usize, widths: &[usize], odd: bool) -> Vec<Row> {
+        (0..n)
+            .map(|_| {
+                let mut columns: crate::core::row::row::RowColumns = SmallVec::new();
+                for (c, width) in widths.iter().enumerate() {
+                    let mut width = *width;
+                    if odd && rng.u8(..) < 30 {
+                        width = if rng.bool() { width + 1 } else { width.saturating_sub(1) };
+                    }
+                    let fill = [0u8, 1, 0xfe][rng.usize(..3)];
+                    let mut bytes = vec![fill; width];
+                    if let Some(last) = bytes.last_mut() {
+                        *last = c as u8;
+                    }
+                    let (flagged, typed) = match rng.u8(..10) {
+                        0 => (true, false),
+                        1 => (false, true),
+                        _ => (false, false),
+                    };
+                    columns.push(Column {
+                        schema_id: c as u32,
+                        data: mb(&bytes),
+                        column_type: if typed { DbType::NULL } else { DbType::I64 },
+                    });
+                    columns.push(Column {
+                        schema_id: 10 + c as u32,
+                        data: mb(&[u8::from(flagged)]),
+                        column_type: DbType::BOOL,
+                    });
+                }
+                Row { position: 0, columns, length: 0 }
+            })
+            .collect()
+    }
+
+    fn keys(columns: usize) -> Vec<KeyColumn> {
+        (0..columns as u64)
+            .map(|c| KeyColumn {
+                write_order: c,
+                flag: Some(10 + c),
+                document: false,
+                blank_padded: false,
+                legacy_char: false,
+                number: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn packed_keys_join_the_same_tuples() {
+        let shapes: [&[usize]; 9] = [&[8], &[4], &[1], &[4, 4], &[8, 8], &[4, 8, 2], &[16], &[2, 2, 2, 2], &[9, 8]];
+        let (mut packed_steps, mut refused) = (0, 0);
+        for seed in 0..400u64 {
+            let mut rng = fastrand::Rng::with_seed(seed);
+            let widths = shapes[rng.usize(..shapes.len())];
+            let (left_odd, right_odd) = (rng.u8(..4) == 0, rng.u8(..6) == 0);
+            let rows = rng.usize(..60);
+            let left = relation(&mut rng, rows, widths, left_odd);
+            let rows = rng.usize(..60);
+            let right = relation(&mut rng, rows, widths, right_odd);
+            let (left_n, right_n) = (left.len(), right.len());
+            let scanned = if rng.bool() {
+                vec![RowSet::serialize(&left).unwrap(), RowSet::serialize(&right).unwrap()]
+            } else {
+                vec![RowSet::Rows(left), RowSet::Rows(right)]
+            };
+            // Tuples over the left relation: every row, or a few of them
+            // (some twice, some with no row), so the left keys are read
+            // ahead in one case and as they are asked for in the other.
+            let mut combined: Vec<u32> = Vec::new();
+            let few = rng.bool();
+            for l in 0..left_n as u32 {
+                if few && rng.u8(..8) != 0 {
+                    continue;
+                }
+                for _ in 0..rng.usize(1..3) {
+                    combined.extend_from_slice(&[l, NO_ROW]);
+                }
+            }
+            if rng.u8(..4) == 0 {
+                combined.extend_from_slice(&[NO_ROW, NO_ROW]);
+            }
+            let tuples = combined.len() / 2;
+            let eligible: Option<Vec<bool>> = rng.bool().then(|| (0..right_n).map(|_| rng.u8(..4) != 0).collect());
+            let left_ok: Option<Vec<bool>> = rng.bool().then(|| (0..tuples).map(|_| rng.u8(..4) != 0).collect());
+            let (lk, rk) = (keys(widths.len()), keys(widths.len()));
+            for (kind, anti) in [
+                (JoinKind::Inner, false),
+                (JoinKind::Left, false),
+                (JoinKind::Left, true),
+                (JoinKind::Right, false),
+                (JoinKind::Full, false),
+            ] {
+                let step = |packed: bool| {
+                    keyed_step(kind, 1, 0, 2, &scanned, &combined, eligible.as_deref(), left_ok.as_deref(), anti, &lk, &rk, packed)
+                        .unwrap()
+                };
+                assert_eq!(step(true), step(false), "seed {seed}, {kind:?}, anti {anti}, widths {widths:?}");
+            }
+            // Which of the two the packed call was: every key of the joined
+            // relation at the widths of its first, sixteen bytes or fewer.
+            let Some(found) = packed_widths(&scanned[1], &rk) else {
+                refused += 1;
+                continue;
+            };
+            let fits = found.iter().sum::<usize>() <= 8;
+            let step = if fits {
+                packed_step::<u64>(JoinKind::Inner, 1, 0, 2, &scanned, &combined, None, None, false, &lk, &rk, &found).is_some()
+            } else {
+                packed_step::<u128>(JoinKind::Inner, 1, 0, 2, &scanned, &combined, None, None, false, &lk, &rk, &found).is_some()
+            };
+            if !right_odd {
+                assert!(step, "seed {seed}: keys of widths {widths:?} were not packed");
+                assert_eq!(found.as_slice(), widths, "seed {seed}");
+            }
+            packed_steps += usize::from(step);
+            refused += usize::from(!step);
+        }
+        // Both happened: most steps packed, and some relations refused (a
+        // key past sixteen bytes, a cell of another width, no key at all).
+        assert!(packed_steps > 200 && refused > 20, "{packed_steps} packed, {refused} refused");
+    }
+
+    /// A key that is not matched by its stored bytes is never packed.
+    #[test]
+    fn keys_read_another_way_are_not_packed() {
+        let plain = keys(1);
+        assert!(matched_by_stored_bytes(&plain));
+        for change in 0..4 {
+            let mut key = plain.clone();
+            match change {
+                0 => key[0].document = true,
+                1 => key[0].blank_padded = true,
+                2 => key[0].legacy_char = true,
+                _ => key[0].number = Some(KeyNumber::Exact { scale: 2 }),
+            }
+            assert!(!matched_by_stored_bytes(&key), "change {change}");
         }
     }
 }

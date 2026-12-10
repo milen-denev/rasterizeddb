@@ -16,6 +16,9 @@ encoding_rs = { version = "0.8.44", optional = true }
 # route_v1 (XXH64, key frames, the range map) and the shard map: one copy
 # shared with the client and the gateway.
 rasterizeddb_router = { path = "../rasterizeddb_router", version = "2.0.0" }
+# The lowest-level kernels: specialised loops over column cells, written
+# with vector instructions (which of sixteen cells match, a column's sum).
+rasterizeddb_asm = { path = "../rasterizeddb_asm", version = "0.1.0" }
 # The message broker's batch format and wire protocol (feature `broker`),
 # shared with the client.
 rasterizeddb_mq = { path = "../rasterizeddb_mq", version = "1.0.1", optional = true }
