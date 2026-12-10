@@ -299,9 +299,14 @@ const FROM_ROWS: &[&str] = &[
     "SELECT COUNT(*) FILTER (WHERE i32c > 0) + 1, SUM(i8c) FROM t",
     "SELECT SUM(i8c + 1) * 2, COUNT(*) FROM t",
     // A NUMERIC argument with a part no program computes: integer
-    // arithmetic of its own, a function, a float.
+    // arithmetic of its own, a function, a float. The float product is
+    // counted, not summed: `n * f` is not one of the quarters and halves
+    // `row` writes, so its sum has the last bits of the order the rows
+    // reach it in, and both runs of this statement fold rows off a scan on
+    // several threads. It differed in the full suite on all four CI
+    // platforms (run 177) and not in a run of these tests alone.
     "SELECT SUM(n * (k + 1)), COUNT(*) FROM t",
-    "SELECT SUM(abs(n) * 2), SUM(n * f) FROM t WHERE f IS NOT NULL",
+    "SELECT SUM(abs(n) * 2), COUNT(n * f) FROM t WHERE f IS NOT NULL",
     "SELECT COALESCE(string_agg(s, ',' ORDER BY id), '') FROM t WHERE id < 40",
     "SELECT k + 1 AS g, COUNT(*) FROM t GROUP BY k + 1 ORDER BY g",
     // A computed key the statement does not return, and aggregates only its
