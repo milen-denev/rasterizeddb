@@ -1,6 +1,6 @@
 # Releases
 
-## 1.2.4 (unreleased)
+## 1.2.4 (2026-12-10)
 
 A performance, limits and hardening release. The new settings are all off by default except the storage check, which only warns, and the mission-critical profile turns them on. The numbers below are TPC-H at scale factor 1 (8.7 million rows) on one machine, against 1.2.3, timings interleaved, every answer compared with PostgreSQL 18.
 
