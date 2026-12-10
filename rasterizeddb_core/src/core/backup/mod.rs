@@ -2782,12 +2782,16 @@ impl BackupService {
     /// and without an earlier one.
     /// The directory holding `database`'s ledger and vault sidecars.
     fn sidecar_dir_of(&self, database: &str) -> PathBuf {
-        let store = if database.is_empty() {
-            self.location.clone()
+        crate::core::ledger_hooks::sidecar_dir(&self.database_dir_of(database).to_string_lossy())
+    }
+
+    /// `database`'s own directory.
+    fn database_dir_of(&self, database: &str) -> PathBuf {
+        if database.is_empty() {
+            PathBuf::from(&self.location)
         } else {
-            Path::new(&self.location).join(database).to_string_lossy().into_owned()
-        };
-        crate::core::ledger_hooks::sidecar_dir(&store)
+            Path::new(&self.location).join(database)
+        }
     }
 
     /// Ships what changed in the sidecar directories of `databases` (with
@@ -2826,9 +2830,20 @@ impl BackupService {
     async fn ship_sidecars_of(self: &Arc<Self>, database: &str, dir: &Path, full: bool) -> io::Result<bool> {
         let this = self.clone();
         let (name, at) = (database.to_string(), dir.to_path_buf());
-        let capture = tokio::task::spawn_blocking(move || this.sidecars.capture(&name, &at, full))
-            .await
-            .map_err(|e| io::Error::other(format!("sidecar capture panicked: {e}")))??;
+        let home = self.database_dir_of(database);
+        let capture = tokio::task::spawn_blocking(move || {
+            // Of one generation, or not at all this pass: a database dropped
+            // or replaced under the capture would ship the old one's files
+            // as removed, or the new one's as the old one's.
+            if !home.is_dir() {
+                return Ok(None);
+            }
+            let generation = crate::core::database::generation::read(&home);
+            let capture = this.sidecars.capture(&name, &at, full, generation.as_deref())?;
+            Ok::<_, io::Error>(capture.filter(|_| crate::core::database::generation::read(&home) == generation))
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("sidecar capture panicked: {e}")))??;
         let Some(mut capture) = capture else {
             return Ok(false);
         };
@@ -2861,7 +2876,8 @@ impl BackupService {
             archived_at: timeutil::now_unix(),
             files: capture.files.clone(),
             compressed_bytes,
-            full,
+            full: capture.full,
+            generation: capture.generation.clone(),
         });
         self.sidecars.commit(capture);
         Ok(true)

@@ -1282,3 +1282,47 @@ async fn the_ledger_sidecars_reach_a_restore_and_a_promotion() {
     drop(standby);
     pair.close();
 }
+
+/// A restore to a point before a keyring was rewritten (a purge, by rename)
+/// gets the newest keyring, not the one of its point: the purged key stays
+/// destroyed, which the purge promised ("can never be decrypted again"), and
+/// the chain keeps the entries after the target, which VERIFY passes over.
+/// Stopping at the target brought the destroyed key back, and lost a key
+/// whose shipment went out with a later bundle. Mutation: the stop at the
+/// target restores "k1 k2".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_before_a_purge_keeps_the_key_destroyed() {
+    let mut pair = Pair::new("sidecars-purge").await;
+    let live_shop = pair.base.path().join("live").join("shop");
+    let sidecars = crate::core::ledger_hooks::default_sidecar_dir(&path_str(&live_shop));
+    std::fs::create_dir_all(&sidecars).unwrap();
+    std::fs::write(sidecars.join("chain.log"), b"entry-1;").unwrap();
+    std::fs::write(sidecars.join("vault-1.keys"), b"k1 k2").unwrap();
+    pair.write(3).await;
+    pair.ship().await;
+    tick().await;
+    let at = now();
+    tick().await;
+
+    // The purge: the keyring rewritten without k2, and one more chain entry.
+    std::fs::write(sidecars.join("vault-1.keys.tmp"), b"k1").unwrap();
+    std::fs::rename(sidecars.join("vault-1.keys.tmp"), sidecars.join("vault-1.keys")).unwrap();
+    {
+        use std::io::Write;
+        let mut chain = std::fs::OpenOptions::new().append(true).open(sidecars.join("chain.log")).unwrap();
+        chain.write_all(b"entry-2;").unwrap();
+    }
+    pair.write(3).await;
+    pair.ship().await;
+    let newest = sidecar_files(&sidecars);
+
+    let target = pair.base.path().join("restore-before-purge");
+    super::restore_from(&config(&pair.primary_prefix), &target, super::manifest::RecoveryTarget::Time(at))
+        .await
+        .expect("restore");
+    let restored = crate::core::ledger_hooks::default_sidecar_dir(&path_str(&target.join("shop")));
+    assert_eq!(sidecar_files(&restored), newest, "the restore's sidecars");
+    crate::core::wal::remove_for(&path_str(&target.join("shop")));
+    crate::core::wal::remove_for(&path_str(&target));
+    pair.close();
+}

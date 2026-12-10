@@ -416,6 +416,13 @@ impl LedgerHooks for LedgerGuard {
         statements::run(self, store_key, request)
     }
 
+    fn highest_chained_tx(&self, store_key: &str) -> Option<u64> {
+        // Read at open, so only what the chain held then: every id this run
+        // hands out is past that bound once the core has skipped it.
+        let id = store::chain(store_key).ok()?.lock().max_txid;
+        (id > 0).then_some(id)
+    }
+
     /// Where the chain, the vault keyrings and audit log and the signing key
     /// are: `RDB_LEDGER_DIR`'s directory for the store when one is set, so
     /// a backup ships them from there.
