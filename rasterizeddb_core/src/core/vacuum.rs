@@ -93,17 +93,41 @@ const MAX_FREE_EXTENTS: usize = 1 << 16;
 
 /// Hands every read a ticket so reclamation can tell which queries predate a
 /// batch of freed extents.
+///
+/// A read registers one of two ways. A statement's takes a numbered ticket
+/// and puts it in a set under a lock ([`Self::enter`]). A point read on the
+/// express lane (`core::rql::express`) cannot afford a lock every reader
+/// shares, so it writes the number a ticket would have had in a cell of its
+/// own thread ([`Self::lane_enter`]); the lowest of the set and the cells is
+/// the oldest read running. The same cells are what a compaction waits on:
+/// it closes them ([`Self::lane_close`]), and a lane read that finds them
+/// closed leaves for the statement path, which queues behind the compaction.
 #[derive(Debug, Default)]
 pub struct ReaderRegistry {
     next: AtomicU64,
     active: Mutex<BTreeSet<u64>>,
+    /// Made by the first lane read: a table nobody point-reads has none.
+    lanes: std::sync::OnceLock<Box<[ReadLane]>>,
+    /// How many compactions hold the lanes closed.
+    lanes_closed: AtomicUsize,
 }
+
+/// A lane read's ticket plus one; zero while no read is in the cell. Padded:
+/// one thread writes it on every read.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct ReadLane(AtomicU64);
+
+/// How many cells a thread tries before its read goes the statement's way.
+const READ_LANE_PROBES: usize = 4;
 
 impl ReaderRegistry {
     pub fn new() -> Self {
         Self {
             next: AtomicU64::new(1),
             active: Mutex::new(BTreeSet::new()),
+            lanes: std::sync::OnceLock::new(),
+            lanes_closed: AtomicUsize::new(0),
         }
     }
 
@@ -118,16 +142,78 @@ impl ReaderRegistry {
         }
     }
 
-    /// The value a read entering now would receive.
+    /// Registers a read that waits for nothing, and shields it from a
+    /// compaction as the compaction gate shields a statement. `None` when a
+    /// compaction holds the lanes closed, or every cell this thread may use
+    /// is taken.
+    ///
+    /// The read takes no number of its own: it announces the number the next
+    /// ticket will have, then looks at that number again. Unchanged, no
+    /// barrier was taken in between ([`Self::barrier`] moves it), so one taken
+    /// later finds the cell written. Changed, the read has looked at nothing
+    /// yet, and announces the newer number: a read from after the barrier.
+    #[inline]
+    pub fn lane_enter(&self) -> Option<LaneRead<'_>> {
+        let lanes = self
+            .lanes
+            .get_or_init(|| (0..crate::core::striped::STRIPES).map(|_| ReadLane::default()).collect());
+        let first = crate::core::striped::stripe();
+        let mut ticket = self.next.load(Ordering::SeqCst);
+        let cell = (0..READ_LANE_PROBES).find_map(|probe| {
+            let cell = &lanes[(first + probe) % lanes.len()].0;
+            cell.compare_exchange(0, ticket + 1, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+                .then_some(cell)
+        })?;
+        let read = LaneRead(cell);
+        // After the cell is written: a compaction that closes the lanes
+        // from here on sees it and waits.
+        if self.lanes_closed.load(Ordering::SeqCst) != 0 {
+            return None;
+        }
+        loop {
+            let now = self.next.load(Ordering::SeqCst);
+            if now == ticket {
+                return Some(read);
+            }
+            ticket = now;
+            cell.store(ticket + 1, Ordering::SeqCst);
+        }
+    }
+
+    /// Closes the lanes and waits for the reads in them to leave: none is
+    /// inside while the guard lives. A lane read is over in microseconds and
+    /// waits for nothing, so this yields rather than sleeps.
+    pub async fn lane_close(&self) -> LanesClosed<'_> {
+        self.lanes_closed.fetch_add(1, Ordering::SeqCst);
+        // Made before the wait: dropped with this future, it reopens them.
+        let closed = LanesClosed(self);
+        while self.lanes.get().is_some_and(|lanes| lanes.iter().any(|c| c.0.load(Ordering::SeqCst) != 0)) {
+            tokio::task::yield_now().await;
+        }
+        closed
+    }
+
+    /// A number no read that is running holds, and every read that enters
+    /// from now on holds at least. Taking one moves the number on, which is
+    /// how a lane read learns that one was taken ([`Self::lane_enter`]).
     #[inline]
     pub fn barrier(&self) -> u64 {
-        self.next.load(Ordering::Acquire)
+        self.next.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// Ticket of the oldest read still running, if any.
     #[inline]
     pub fn oldest_active(&self) -> Option<u64> {
-        self.active.lock().iter().next().copied()
+        let ticketed = self.active.lock().iter().next().copied();
+        let lane = self
+            .lanes
+            .get()
+            .and_then(|lanes| lanes.iter().filter_map(|c| c.0.load(Ordering::SeqCst).checked_sub(1)).min());
+        match (ticketed, lane) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Whether every read that was running when `barrier` was taken has ended.
@@ -137,6 +223,26 @@ impl ReaderRegistry {
             Some(oldest) => oldest >= barrier,
             None => true,
         }
+    }
+}
+
+/// A lane read's registration ([`ReaderRegistry::lane_enter`]): its cell is
+/// cleared when it is dropped.
+pub struct LaneRead<'a>(&'a AtomicU64);
+
+impl Drop for LaneRead<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+/// The lanes held closed ([`ReaderRegistry::lane_close`]).
+pub struct LanesClosed<'a>(&'a ReaderRegistry);
+
+impl Drop for LanesClosed<'_> {
+    fn drop(&mut self) {
+        self.0.lanes_closed.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

@@ -172,6 +172,7 @@ pub fn capacity() -> usize {
 pub fn set_capacity(n: usize) {
     let n = n.min(100_000);
     RECENT_CAPACITY.store(n, Ordering::Relaxed);
+    settle();
     let mut dropped = Vec::new();
     let mut log = log().lock();
     while log.recent.len() > n {
@@ -276,6 +277,26 @@ struct Log {
 const MAX_INTERNED: usize = 64;
 
 impl Log {
+    /// Room for the shape `key`, if it is new: a new shape into a full map
+    /// evicts the coldest tenth in one scan, so the scan is paid once per
+    /// `EVICT_BATCH` new shapes rather than once each. What leaves is put in
+    /// `evicted`, for the caller to drop after the lock.
+    fn make_room(&mut self, key: u64, evicted: &mut Vec<Aggregate>) {
+        if self.aggregate.len() < MAX_DISTINCT || self.aggregate.contains_key(&key) {
+            return;
+        }
+        let mut by_age: Vec<(i64, u64)> =
+            self.aggregate.values().map(|a| (a.last_seen_unix_us, shape_key(a.queryid, &a.database))).collect();
+        let batch = EVICT_BATCH.min(by_age.len());
+        if batch > 0 && batch < by_age.len() {
+            by_age.select_nth_unstable(batch - 1);
+        }
+        evicted.reserve(batch);
+        for &(_, coldest) in &by_age[..batch] {
+            evicted.extend(self.aggregate.remove(&coldest));
+        }
+    }
+
     fn intern(&mut self, name: &str) -> Arc<str> {
         if let Some(known) = self.names.iter().find(|n| ***n == *name) {
             return known.clone();
@@ -507,15 +528,6 @@ impl Recording {
     pub fn probe(&self) -> Arc<Probe> {
         self.probe.clone()
     }
-
-    /// What [`note_shape`] and [`note_rows`] record from inside a measured
-    /// statement, for one answered with no task around it
-    /// (`core::rql::express`): the learned statement it is an execution of,
-    /// and the rows it returned.
-    pub(crate) fn served(&self, shape: &Arc<ShapeStats>, rows: u64) {
-        let _ = self.probe.shape.set(shape.clone());
-        self.probe.rows.fetch_add(rows, Ordering::Relaxed);
-    }
 }
 
 /// Starts timing a statement, or returns `None` when this surface is off.
@@ -688,23 +700,7 @@ pub fn finish(
         evicted_records.push(record);
     }
 
-    // A new shape into a full map evicts the coldest tenth in one scan, so the
-    // scan is paid once per `EVICT_BATCH` new shapes rather than once each.
-    if log.aggregate.len() >= MAX_DISTINCT && !log.aggregate.contains_key(&key) {
-        let mut by_age: Vec<(i64, u64)> = log
-            .aggregate
-            .values()
-            .map(|a| (a.last_seen_unix_us, shape_key(a.queryid, &a.database)))
-            .collect();
-        let batch = EVICT_BATCH.min(by_age.len());
-        if batch > 0 && batch < by_age.len() {
-            by_age.select_nth_unstable(batch - 1);
-        }
-        evicted_shapes.reserve(batch);
-        for &(_, coldest) in &by_age[..batch] {
-            evicted_shapes.extend(log.aggregate.remove(&coldest));
-        }
-    }
+    log.make_room(key, &mut evicted_shapes);
 
     let entry = log.aggregate.entry(key).or_insert_with(|| Aggregate {
         queryid,
@@ -744,8 +740,339 @@ pub fn finish(
     drop(normalized);
 }
 
+// ---------------------------------------------------------------------------
+// Statements answered on their caller's thread
+// ---------------------------------------------------------------------------
+//
+// [`finish`] takes the log's lock, which every statement on the server
+// takes, and keeps the statement's text: a copy, a pass over it for
+// secrets, an exact-size allocation. For a statement that takes forty
+// microseconds that is noise. For one answered in under two
+// (`core::rql::express`) it was a tenth of the whole, and with eight threads
+// at it the lock was where they met.
+//
+// Such a statement is recorded on its own thread instead: into that
+// thread's [`Lane`], under a mutex no other thread takes while it runs. Its
+// counts are added to the lane's entry for its shape; its record goes into
+// the lane's own ring as the request's bytes, copied into a buffer the ring
+// already owns, and is made into text only if someone reads it. Every reader
+// of the log ([`recent`], [`aggregated`], [`counts`], [`reset`],
+// [`set_capacity`]) first moves what the lanes hold into it ([`settle`]), so
+// what a reader sees is what it would have seen had each statement taken
+// the lock itself.
+
+/// A learned statement's executions on one thread since the lanes were last
+/// settled.
+struct LaneShape {
+    shape: Arc<ShapeStats>,
+    database: Box<str>,
+    username: Box<str>,
+    /// Whether the statement's text, its values aside, is kept as written
+    /// (`redact::keeps`). When it is not, its executions are recorded by
+    /// [`finish`], which redacts.
+    clean: bool,
+    calls: u64,
+    total_us: u64,
+    min_us: u64,
+    max_us: u64,
+    sum_sq_us: f64,
+    rows: u64,
+    last_seen_unix_us: i64,
+}
+
+/// One execution, as a lane's ring keeps it.
+struct LaneRecord {
+    started_unix_us: i64,
+    duration_us: u64,
+    rows: u64,
+    /// Its [`LaneShape`], by position.
+    shape: u32,
+    /// The request as it arrived (`rastcp::exec`).
+    request: Vec<u8>,
+}
+
+#[derive(Default)]
+struct LaneState {
+    shapes: Vec<LaneShape>,
+    /// Newest first.
+    recent: VecDeque<LaneRecord>,
+}
+
+struct Lane(Mutex<LaneState>);
+
+/// Every thread's lane, for [`settle`].
+static LANES: Mutex<Vec<Arc<Lane>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static LANE: Arc<Lane> = {
+        let lane = Arc::new(Lane(Mutex::new(LaneState::default())));
+        LANES.lock().push(lane.clone());
+        lane
+    };
+    /// A moment on the monotonic clock and the wall clock's reading then,
+    /// so a statement's start is one clock read, not two.
+    static WALL: std::cell::Cell<Option<(Instant, i64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Shapes a lane holds between two settles. Past it a new shape's
+/// executions are recorded by [`finish`].
+const LANE_SHAPES: usize = 128;
+/// Records a lane's ring holds, whatever the log's capacity.
+const LANE_RECENT: usize = 1_024;
+/// How long a thread's reading of the wall clock stands in for the next.
+const WALL_FOR: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A statement answered on its caller's thread, being timed
+/// ([`express_begin`]).
+pub(crate) struct ExpressClock {
+    started: Instant,
+    started_unix_us: i64,
+}
+
+/// Starts timing a statement answered on its caller's thread, or `None`
+/// when this surface is off.
+#[inline]
+pub(crate) fn express_begin() -> Option<ExpressClock> {
+    if !enabled() {
+        return None;
+    }
+    let started = Instant::now();
+    let started_unix_us = WALL
+        .try_with(|wall| match wall.get() {
+            Some((at, unix)) if started.duration_since(at) < WALL_FOR => {
+                unix.saturating_add(started.duration_since(at).as_micros().min(i64::MAX as u128) as i64)
+            }
+            _ => {
+                let unix = now_unix_us();
+                wall.set(Some((started, unix)));
+                unix
+            }
+        })
+        .unwrap_or_else(|_| now_unix_us());
+    Some(ExpressClock { started, started_unix_us })
+}
+
+/// Records an execution of the learned statement `shape`, answered on this
+/// thread with `rows` rows, in this thread's lane. `request` is the request
+/// as it arrived, `sql` and `literals` its text and values (`rastcp::exec`).
+///
+/// `false`, nothing recorded, when it has to be recorded from its text
+/// ([`express_finish`]): the shape's answer is not known yet or is due a
+/// check, the statement is introspection, or keeping it as written is not
+/// certain to be what redaction would keep.
+pub(crate) fn express_record(
+    clock: &ExpressClock,
+    shape: &Arc<ShapeStats>,
+    rows: u64,
+    database: &str,
+    username: &str,
+    request: &[u8],
+    sql: &str,
+    literals: &[&str],
+) -> bool {
+    #[cfg(test)]
+    if EXCLUSIVE_OWNER.lock().is_some_and(|owner| owner != std::thread::current().id()) {
+        return true;
+    }
+    let Some(known) = shape.known(clock.started_unix_us) else {
+        return false;
+    };
+    // Far from the cut, and no value that redaction would act on: a number
+    // holds no keyword, a string is looked at.
+    if known.introspection
+        || request.len() > MAX_SQL_CHARS / 2
+        || literals.iter().any(|l| l.starts_with('\'') && !crate::core::redact::keeps(l))
+    {
+        return false;
+    }
+    let duration_us = clock.started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    let recorded = LANE
+        .try_with(|lane| {
+            let mut state = lane.0.lock();
+            let at = match state
+                .shapes
+                .iter()
+                .position(|s| Arc::ptr_eq(&s.shape, shape) && *s.database == *database && *s.username == *username)
+            {
+                Some(at) => at,
+                None => {
+                    if state.shapes.len() >= LANE_SHAPES {
+                        return false;
+                    }
+                    state.shapes.push(LaneShape {
+                        shape: shape.clone(),
+                        database: database.into(),
+                        username: username.into(),
+                        clean: crate::core::redact::keeps(sql),
+                        calls: 0,
+                        total_us: 0,
+                        min_us: u64::MAX,
+                        max_us: 0,
+                        sum_sq_us: 0.0,
+                        rows: 0,
+                        last_seen_unix_us: 0,
+                    });
+                    state.shapes.len() - 1
+                }
+            };
+            let entry = &mut state.shapes[at];
+            if !entry.clean {
+                return false;
+            }
+            entry.calls += 1;
+            entry.total_us += duration_us;
+            entry.min_us = entry.min_us.min(duration_us);
+            entry.max_us = entry.max_us.max(duration_us);
+            let d = duration_us as f64;
+            entry.sum_sq_us += d * d;
+            entry.rows += rows;
+            entry.last_seen_unix_us = clock.started_unix_us;
+
+            let keep = capacity().min(LANE_RECENT);
+            if keep > 0 {
+                // The oldest record's buffer, when the ring is full.
+                let mut buffer = if state.recent.len() >= keep {
+                    state.recent.pop_back().map(|r| r.request).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                buffer.clear();
+                buffer.extend_from_slice(request);
+                state.recent.push_front(LaneRecord {
+                    started_unix_us: clock.started_unix_us,
+                    duration_us,
+                    rows,
+                    shape: at as u32,
+                    request: buffer,
+                });
+            }
+            true
+        })
+        .unwrap_or(false);
+    #[cfg(test)]
+    if recorded {
+        SHAPES_SERVED.fetch_add(1, Ordering::Relaxed);
+    }
+    recorded
+}
+
+/// Records, from its text, a statement [`express_record`] did not.
+pub(crate) fn express_finish(
+    clock: ExpressClock,
+    shape: &Arc<ShapeStats>,
+    rows: u64,
+    sql: &str,
+    database: &str,
+    username: &str,
+) {
+    let recording =
+        Recording { probe: Arc::new(Probe::default()), started: clock.started, started_unix_us: clock.started_unix_us };
+    let _ = recording.probe.shape.set(shape.clone());
+    recording.probe.rows.fetch_add(rows, Ordering::Relaxed);
+    finish(recording, sql, database, username, None);
+}
+
+/// Moves what every thread's lane holds into the log. Called by every
+/// reader of the log before it reads.
+fn settle() {
+    let lanes: Vec<Arc<Lane>> = LANES.lock().clone();
+    let mut drained: Vec<LaneState> = Vec::new();
+    for lane in &lanes {
+        let mut state = lane.0.lock();
+        if !state.shapes.is_empty() {
+            drained.push(std::mem::take(&mut *state));
+        }
+    }
+    // A lane whose thread is gone is held by the list and by `lanes` alone.
+    LANES.lock().retain(|lane| Arc::strong_count(lane) > 2);
+    drop(lanes);
+    if drained.is_empty() {
+        return;
+    }
+
+    let capacity = capacity();
+    // The records' text, made before the lock: (lane, record, text).
+    let mut texts: Vec<(usize, usize, Box<str>)> = Vec::new();
+    if capacity > 0 {
+        for (l, state) in drained.iter().enumerate() {
+            for (r, record) in state.recent.iter().enumerate() {
+                if let Some(Ok(exec)) = rastcp::exec::decode(&record.request) {
+                    let text = crate::core::redact::statement_bounded(&exec.render(), MAX_SQL_CHARS);
+                    texts.push((l, r, text.into_boxed_str()));
+                }
+            }
+        }
+    }
+
+    let mut evicted_records: Vec<StoredRecord> = Vec::new();
+    let mut evicted_shapes: Vec<Aggregate> = Vec::new();
+    let mut log = log().lock();
+    for state in &drained {
+        for shape in state.shapes.iter().filter(|s| s.calls > 0) {
+            // Recorded only once known (`express_record`).
+            let Some(known) = shape.shape.known.get() else { continue };
+            let key = shape_key(known.queryid, &shape.database);
+            log.make_room(key, &mut evicted_shapes);
+            let entry = log.aggregate.entry(key).or_insert_with(|| Aggregate {
+                queryid: known.queryid,
+                database: shape.database.to_string(),
+                query: known.normalized.to_string(),
+                calls: 0,
+                errors: 0,
+                total_us: 0,
+                min_us: u64::MAX,
+                max_us: 0,
+                sum_sq_us: 0.0,
+                rows: 0,
+                rows_scanned: 0,
+                materialised: 0,
+                materialised_us: 0,
+                last_seen_unix_us: 0,
+            });
+            entry.calls += shape.calls;
+            entry.total_us += shape.total_us;
+            entry.min_us = entry.min_us.min(shape.min_us);
+            entry.max_us = entry.max_us.max(shape.max_us);
+            entry.sum_sq_us += shape.sum_sq_us;
+            entry.rows += shape.rows;
+            entry.last_seen_unix_us = entry.last_seen_unix_us.max(shape.last_seen_unix_us);
+        }
+    }
+    if !texts.is_empty() {
+        for (l, r, text) in texts {
+            let record = &drained[l].recent[r];
+            let shape = &drained[l].shapes[record.shape as usize];
+            let Some(known) = shape.shape.known.get() else { continue };
+            let stored = StoredRecord {
+                started_unix_us: record.started_unix_us,
+                duration_us: record.duration_us,
+                rows: record.rows,
+                rows_scanned: 0,
+                materialised: 0,
+                materialised_us: 0,
+                database: log.intern(&shape.database),
+                username: log.intern(&shape.username),
+                error: None,
+                queryid: known.queryid,
+                sql: text,
+            };
+            log.recent.push_front(stored);
+        }
+        // The lanes' records among the log's, newest first by their start:
+        // a stable sort, so statements that took the lock keep their order.
+        log.recent.make_contiguous().sort_by(|a, b| b.started_unix_us.cmp(&a.started_unix_us));
+        while log.recent.len() > capacity {
+            evicted_records.extend(log.recent.pop_back());
+        }
+    }
+    drop(log);
+    drop(evicted_records);
+    drop(evicted_shapes);
+}
+
 /// The most recent statements, newest first.
 pub fn recent(limit: usize) -> Vec<Record> {
+    settle();
     log()
         .lock()
         .recent
@@ -761,6 +1088,7 @@ pub fn recent(limit: usize) -> Vec<Record> {
 /// want the two sizes and nothing else, and cloning several hundred records to
 /// call `.len()` on them is a strange way to answer that.
 pub fn counts() -> (usize, usize) {
+    settle();
     let log = log().lock();
     (log.recent.len(), log.aggregate.len())
 }
@@ -780,6 +1108,7 @@ pub fn aggregated_in(database: &str) -> Vec<Aggregate> {
 }
 
 pub fn aggregated() -> Vec<Aggregate> {
+    settle();
     let mut out: Vec<Aggregate> = log().lock().aggregate.values().cloned().collect();
     out.sort_by(|a, b| {
         b.total_us
@@ -791,6 +1120,7 @@ pub fn aggregated() -> Vec<Aggregate> {
 
 /// Empties both, and reports what was dropped.
 pub fn reset() -> (usize, usize) {
+    settle();
     let mut log = log().lock();
     let counts = (log.recent.len(), log.aggregate.len());
     log.recent.clear();

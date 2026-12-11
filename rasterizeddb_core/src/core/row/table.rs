@@ -2831,6 +2831,9 @@ impl<S: StorageIO> Table<S> {
         #[cfg(test)]
         compact_test_hooks::gate_point(1);
         let _gate = self.compaction_gate.write().await;
+        // The express lane's reads take no part in the gate: their cells
+        // are closed and waited empty (`ReaderRegistry::lane_close`).
+        let _lanes = d.readers.lane_close().await;
         #[cfg(test)]
         compact_test_hooks::gate_point(2);
         let gated = std::time::Instant::now();
@@ -6796,8 +6799,9 @@ impl<S: StorageIO> Table<S> {
     /// The caller holds what a statement's ACCESS SHARE gives it
     /// (`TableLocks::express_enter`), so the instance is the name's and no
     /// DDL acts on it meanwhile. Everything else a read holds is taken
-    /// here, in a scan's order: the compaction gate (tried, never waited
-    /// for), the read ticket, then the snapshot, then the candidates.
+    /// here, in a scan's order: the compaction gate and the read ticket (one
+    /// cell of this thread's, `ReaderRegistry::lane_enter`, never waited
+    /// for), then the snapshot, then the candidates.
     ///
     /// The snapshot is one taken outside any transaction (`NO_TX`): the
     /// read is a statement of its own that wrote nothing, so no version is
@@ -6839,8 +6843,10 @@ impl<S: StorageIO> Table<S> {
         }
         let key = index.key_of_values(|wo| levels.iter().find(|(w, _, _)| *w == wo).map(|(_, _, bytes)| *bytes))?;
 
-        let _gate = self.compaction_gate.try_read().ok()?;
-        let _read = d.read_guard();
+        // The compaction gate and the read ticket in one: a cell of this
+        // thread's, which a compaction waits on and reclamation reads
+        // (`ReaderRegistry::lane_enter`).
+        let _read = d.readers.lane_enter()?;
         // The snapshot: announced (`TransactionManager::lane_view`), or
         // when that cannot be had, registered as a statement's is.
         let versions = self.versions.load();

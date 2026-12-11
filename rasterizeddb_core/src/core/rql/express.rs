@@ -151,6 +151,10 @@ pub(crate) struct ExpressPlan {
     writer: RowWriter,
     /// The scan's row cap.
     limit: Option<u64>,
+    /// Whether the table declares a column whose cells go out retyped
+    /// (`pgwire::declares_text_typed`), as of the plan's shape epoch. Set by
+    /// the plan's maker.
+    pub(crate) text_typed: bool,
 }
 
 impl ExpressPlan {
@@ -274,6 +278,7 @@ impl ExpressPlan {
             key_fetch: query_row_fetch.clone(),
             writer,
             limit: *limit,
+            text_typed: false,
         })
     }
 

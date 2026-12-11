@@ -7410,21 +7410,20 @@ fn express_native_request(connection: &NativeConnection, request: &[u8]) -> Opti
     }
     let exec = rastcp::exec::decode(request)?.ok()?;
     #[cfg(feature = "query_stats")]
-    let recording = crate::core::query_stats::begin();
+    let clock = crate::core::query_stats::express_begin();
     let answered = session.express(exec.sql, &exec.literals)?;
     crate::idle_trim::express_statement();
     NATIVE_LEARNED_LANE.fetch_add(1, Ordering::Relaxed);
     crate::pgwire::TEXT_RUNS.fetch_add(1, Ordering::Relaxed);
+    // In this thread's lane of the statement log, or, when it has to be
+    // recorded from its text, the way every statement is.
     #[cfg(feature = "query_stats")]
-    if let Some(recording) = recording {
-        recording.served(&answered.stats, rows_of(&answered.answer));
-        crate::core::query_stats::finish(
-            recording,
-            &exec.render(),
-            &session.database().name,
-            &connection.principal().user,
-            None,
-        );
+    if let Some(clock) = clock {
+        let rows = rows_of(&answered.answer);
+        let (database, user) = (&session.database().name, &connection.principal().user);
+        if !crate::core::query_stats::express_record(&clock, &answered.stats, rows, database, user, request, exec.sql, &exec.literals) {
+            crate::core::query_stats::express_finish(clock, &answered.stats, rows, &exec.render(), database, user);
+        }
     }
     Some(answered.answer)
 }

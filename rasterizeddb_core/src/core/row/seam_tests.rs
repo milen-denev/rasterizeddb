@@ -81,6 +81,7 @@ const SCHEMA_ONLY: &[&str] = &[
 /// structural test requires this to cover every data method it finds, so a
 /// new one cannot be added without also being proven to refuse.
 const CALLED_ON_SHELL: &[&str] = &[
+    "express_point",
     "point_of_row",
     "io_rows",
     "io_pointers",
@@ -567,6 +568,17 @@ async fn a_shell_refuses_every_data_method() {
                 .await,
         ),
     );
+    // The express lane's read cannot err: on a shell it declines, and the
+    // statement that then runs in its place is what refuses.
+    {
+        let writer = crate::core::row::row_pointer::RowWriter::new(&fetch(&shell), None);
+        let key = 1i64.to_le_bytes();
+        let levels = [(0u32, crate::core::db_type::DbType::I64, &key[..])];
+        let mut out = Vec::new();
+        assert!(shell.express_point(&levels, &fetch(&shell), &writer, None, &mut out).is_none());
+        assert!(out.is_empty());
+        expect("express_point", unit(shell.data()));
+    }
     expect("delete_rows", unit(shell.delete_rows("id = 1", fetch(&shell), None).await));
     expect(
         "delete_rows_in_txn",

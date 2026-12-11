@@ -773,7 +773,7 @@ impl NativeSession {
         let answer = plan.run(database, literals)?;
         #[cfg(test)]
         crate::core::rql::prepared::test_counters::note_learned_run(plan.table(), true);
-        let answer = if super::native_answer_needs_retag_in(&answer, database, plan.table()) {
+        let answer = if super::native_answer_needs_retag_given(&answer, plan.text_typed) {
             super::native_retag(answer, learned.fields.as_deref(), learned.scales.as_deref())
         } else {
             answer

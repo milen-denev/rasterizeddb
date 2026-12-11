@@ -9346,7 +9346,10 @@ fn express_plan<'p>(
         .express
         .get_or_init(|| {
             crate::core::rql::express::ExpressPlan::derive(database, &l.table_name, &l.query_row, index, l.shape_epoch)
-                .map(StdArc::new)
+                .map(|mut plan| {
+                    plan.text_typed = declares_text_typed(database, &l.table_name);
+                    StdArc::new(plan)
+                })
         })
         .as_deref();
     match plan {
@@ -13038,6 +13041,17 @@ pub(crate) fn native_answer_needs_retag_in(answer: &[u8], database: &Database, t
         Retag::No => false,
         Retag::Yes => true,
         Retag::IfTextTyped => declares_text_typed(database, table),
+    }
+}
+
+/// [`native_answer_needs_retag_in`] for a caller that already knows whether
+/// the table declares a text-typed column (`text_typed`), as of a shape
+/// epoch it has checked.
+pub(crate) fn native_answer_needs_retag_given(answer: &[u8], text_typed: bool) -> bool {
+    match answer_retag(answer) {
+        Retag::No => false,
+        Retag::Yes => true,
+        Retag::IfTextTyped => text_typed,
     }
 }
 

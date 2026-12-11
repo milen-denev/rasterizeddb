@@ -206,6 +206,14 @@ async fn express_points_answer_as_the_statement_path_does() {
     for i in 0..64i64 {
         db.exec("INSERT INTO acct VALUES ($1, $2, $3)", &[&i, &0i64, &0i64]).await.unwrap();
     }
+    let counted = |text: &str| -> u64 {
+        rasterizeddb_core::core::query_stats::aggregated()
+            .iter()
+            .filter(|a| a.query.contains(text))
+            .map(|a| a.calls)
+            .sum()
+    };
+    let calls0 = counted("FROM acct WHERE id");
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut readers = Vec::new();
     for t in 0..4i64 {
@@ -239,6 +247,10 @@ async fn express_points_answer_as_the_statement_path_does() {
             db.run("ALTER TABLE acct DROP COLUMN IF EXISTS pad").await.unwrap();
             db.run("VACUUM acct").await.unwrap();
         }
+        // A compaction moves rows: it closes the lane's cells and waits.
+        if round % 500 == 250 {
+            db.run("VACUUM FULL acct").await.unwrap();
+        }
     }
     stop.store(true, Ordering::Relaxed);
     let mut reads = 0;
@@ -247,4 +259,13 @@ async fn express_points_answer_as_the_statement_path_does() {
     }
     assert!(reads > 0);
     assert!(ANSWERED.load(Ordering::Relaxed) > n0, "no concurrent read took the lane");
+    // Every read is in the statement log, the lane's with the rest.
+    if rasterizeddb_core::core::query_stats::enabled() {
+        let calls = counted("FROM acct WHERE id") - calls0;
+        assert!(calls >= reads, "{reads} reads, {calls} counted for their statement");
+        assert!(
+            rasterizeddb_core::core::query_stats::recent(4096).iter().any(|r| r.rows == 1 && r.sql.contains("FROM acct WHERE id")),
+            "no lane read among the recent statements"
+        );
+    }
 }
