@@ -1017,11 +1017,15 @@ async fn send_own_window(
             let last = records.last().map(|record| record.seq).unwrap_or(next);
             let refs: Vec<&TxnRecord> = records.iter().collect();
             let encoded = encode_batch(replication, peer, link_codec, codec, &refs, frame)?;
+            // Read before the send: the peer can begin applying the batch
+            // before this task is resumed, and a round trip measured from
+            // then came out shorter than the apply inside it.
+            let sent_at = std::time::Instant::now();
             pipeline
                 .send(frame)
                 .await
                 .map_err(|e| format!("sending to {} failed: {}", peer.name, e))?;
-            in_flight.push_back((next, last, encoded, std::time::Instant::now()));
+            in_flight.push_back((next, last, encoded, sent_at));
             next = last;
         }
 
