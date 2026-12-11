@@ -7384,9 +7384,15 @@ async fn serve_native_request(
 /// before a learned statement runs is asked here in a form that waits for
 /// nothing, and whatever is not already settled is `None`: a connection
 /// with no session yet or not yet admitted (its first request does both),
-/// one that asked for notices, a policy that reads statements, a request
-/// that is not an EXEC request or is a malformed one (refused below, with
-/// its message). The session asks the rest ([`NativeSession::express`]).
+/// a policy that reads statements, a request that is not an EXEC request
+/// or is a malformed one (refused below, with its message). The session
+/// asks the rest ([`NativeSession::express`]).
+///
+/// A connection that asked for notices is answered here too, and the
+/// client's own connections all ask: an answer with no notice is the bare
+/// answer (`notices_answer`), and nothing the lane answers raises one (a
+/// notice comes of DDL, a write, a text search or a partition trace, and
+/// the lane's statement is one plain table read by its key).
 ///
 /// What a statement has around it and this has not: a cancel signal and a
 /// statement timeout (it never waits and ends in microseconds), a
@@ -7402,7 +7408,6 @@ fn express_native_request(connection: &NativeConnection, request: &[u8]) -> Opti
     }
     let session = connection.session.get()?;
     if !matches!(connection.admission.get(), Some(Ok(_)))
-        || connection.notices.load(Ordering::Relaxed)
         || !native_learned_lane_on()
         || crate::core::policy_hooks::installed()
     {

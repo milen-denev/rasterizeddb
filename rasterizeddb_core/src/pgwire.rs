@@ -4114,6 +4114,10 @@ struct PreparedRun {
     rows: Box<crate::core::rql::prepared::PreparedRows>,
     fields: Option<LearnedFields>,
     scales: Option<LearnedScales>,
+    /// The statement's express plan (`core::rql::express`) and this
+    /// execution's values as written, when the lane may answer it in the
+    /// executor's place ([`express_for`]).
+    express: Option<(StdArc<crate::core::rql::express::ExpressPlan>, Vec<String>)>,
     /// The learned statement's, for `query_stats::note_shape`.
     #[cfg(feature = "query_stats")]
     stats: StdArc<crate::core::query_stats::ShapeStats>,
@@ -9293,6 +9297,46 @@ enum WatchStep {
     Text,
 }
 
+/// The express plan of the statement `key` names and this execution's
+/// values, for a run [`watch_step`] just chose: what [`execute_prepared`]
+/// asks before the executor. `None` in a transaction block (the lane reads
+/// as a statement of its own), with the lane off, or where
+/// [`express_plan`] gives none.
+///
+/// Every gate a session puts before a learned run (privileges, row-level
+/// security, a temporary table, an encrypted column) was passed to get
+/// here, and the lane answers what the executor would for the same parse.
+fn express_for(
+    state: &mut SessionState,
+    database: &Arc<Database>,
+    key: &Watched<'_>,
+    generation: u64,
+    literals: Option<Vec<String>>,
+) -> Option<(StdArc<crate::core::rql::express::ExpressPlan>, Vec<String>)> {
+    if state.transaction.is_some() || !crate::core::rql::express::enabled() || !pgwire_express_on() {
+        return None;
+    }
+    let literals = literals?;
+    let (prepared, _) = watched_slot(state, database, key, false)?;
+    let plan = {
+        let written: smallvec::SmallVec<[&str; 4]> = literals.iter().map(String::as_str).collect();
+        let (learned, _) = express_plan(prepared, database, generation, &written)?;
+        learned.express.get()?.clone()?
+    };
+    Some((plan, literals))
+}
+
+/// Whether a PostgreSQL-protocol session's learned point reads take the
+/// express lane (and with it a MySQL or SQL Server session's, which run on
+/// one). On unless `RDB_EXPRESS_PGWIRE=0`.
+fn pgwire_express_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("RDB_EXPRESS_PGWIRE").as_deref(), Ok("0" | "false" | "off")))
+}
+
+/// Learned point reads a PostgreSQL-protocol session had the lane answer.
+pub static PGWIRE_EXPRESS: crate::core::striped::Striped = crate::core::striped::Striped::new();
+
 /// The express plan (`core::rql::express`) of a statement whose learned
 /// state is `prepared`, for an execution bringing `literals`, and the
 /// learned statement it belongs to: `Some` only where [`watch_step`] would
@@ -9421,6 +9465,7 @@ fn watch_step(
                     }),
                     fields: l.fields.clone(),
                     scales: l.scales.clone(),
+                    express: None,
                     #[cfg(feature = "query_stats")]
                     stats: l.stats.clone(),
                 })
@@ -9446,6 +9491,7 @@ fn watch_step(
                     }),
                     fields: l.fields.clone(),
                     scales: l.scales.clone(),
+                    express: None,
                     #[cfg(feature = "query_stats")]
                     stats: l.stats.clone(),
                 })
@@ -9538,7 +9584,8 @@ where
     };
 
     match step {
-        WatchStep::Run(run) => {
+        WatchStep::Run(mut run) => {
+            run.express = express_for(state, database, &key, generation, literals);
             state.stale_plan = false;
             let result =
                 execute_recorded(database, state, stream, query, result_formats, omit_description, Some(run)).await;
@@ -10191,9 +10238,24 @@ where
         // on a bare snapshot could observe half of an in-place UPDATE, or an
         // overwrite whose transaction then aborted.
         None => {
-            let purpose = QueryPurpose::PreparedRows(run.rows);
-            crate::core::rql::executor::execute_with_sync(purpose, database.clone(), state.synchronous_commit())
-                .await
+            // The express lane first: the same rows from the same parse,
+            // read on this thread with nothing waited for. It declines
+            // whatever it is not certain of, and the executor answers.
+            let lane = run.express.as_ref().and_then(|(plan, literals)| {
+                let written: smallvec::SmallVec<[&str; 4]> = literals.iter().map(String::as_str).collect();
+                plan.run(database, &written)
+            });
+            match lane {
+                Some(answer) => {
+                    PGWIRE_EXPRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    answer
+                }
+                None => {
+                    let purpose = QueryPurpose::PreparedRows(run.rows);
+                    crate::core::rql::executor::execute_with_sync(purpose, database.clone(), state.synchronous_commit())
+                        .await
+                }
+            }
         }
     };
     // The table changed shape while this execution waited for its lock

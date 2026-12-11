@@ -778,8 +778,10 @@ pub fn set_point_rows(on: bool) {
     point_rows_switch().store(on, AtomicOrdering::Relaxed);
 }
 
-/// Reads answered by `Table::point_rows`.
-pub static POINT_ROWS: AtomicU64 = AtomicU64::new(0);
+/// Reads answered by `Table::point_rows`, and by the express lane
+/// (`Table::express_point`), which reads the same rows the same way. In
+/// cells per thread: a lane read cannot share a counter's cache line.
+pub static POINT_ROWS: crate::core::striped::Striped = crate::core::striped::Striped::new();
 
 /// The most candidates `Table::point_rows` reads itself.
 const POINT_ROWS_MAX: usize = 8;
@@ -6827,7 +6829,9 @@ impl<S: StorageIO> Table<S> {
         let d = self.data().ok()?;
         // A table that checks each row it reads against its checksum reads
         // through its scan, which does.
-        if levels.is_empty() || self.gate.loads().loading() || d.row_verifier.is_some() {
+        // With the scan-less read of a key switched off (`set_point_rows`)
+        // the scan answers, here as in the executor.
+        if levels.is_empty() || !point_rows_on() || self.gate.loads().loading() || d.row_verifier.is_some() {
             return None;
         }
         let indexes = d.indexes.as_ref().filter(|i| i.is_ready())?;
@@ -6947,6 +6951,7 @@ impl<S: StorageIO> Table<S> {
                 }
             }
         }
+        POINT_ROWS.fetch_add(1, AtomicOrdering::Relaxed);
         Some(emitted)
     }
 

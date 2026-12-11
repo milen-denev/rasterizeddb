@@ -268,4 +268,28 @@ async fn express_points_answer_as_the_statement_path_does() {
             "no lane read among the recent statements"
         );
     }
+    a_socket_clients_point_reads_take_the_lane(&engine).await;
+}
+
+/// A client on the engine's socket: its learned point reads are the lane's
+/// too, answered where the request arrives.
+/// (A phase of the one test: a process runs one embedded engine.)
+async fn a_socket_clients_point_reads_take_the_lane(engine: &rasterizeddb_embedded::Embedded) {
+    let client = engine.connect().await.unwrap();
+    client.run("CREATE TABLE sock (id BIGINT, body TEXT, n INTEGER, PRIMARY KEY (id))").await.unwrap();
+    for i in 1..=100i64 {
+        client.exec("INSERT INTO sock VALUES ($1, $2, $3)", &[&i, &format!("body {i}"), &(i as i32 * 2)]).await.unwrap();
+    }
+    set_enabled(true);
+    let before = ANSWERED.load(Ordering::Relaxed);
+    for round in 0..300i64 {
+        let i = (round * 37) % 100 + 1;
+        let rows = client.query_with("SELECT body, n FROM sock WHERE id = $1", &[&i]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = rows.iter().next().unwrap();
+        assert_eq!(row.get_text(0).unwrap(), format!("body {i}"));
+        assert_eq!(row.get_i64(1).unwrap(), i * 2);
+    }
+    let took = ANSWERED.load(Ordering::Relaxed) - before;
+    assert!(took >= 250, "the lane answered {took} of 300 socket reads ({})", left_report());
 }
