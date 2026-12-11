@@ -3532,11 +3532,40 @@ impl<S: StorageIO> Table<S> {
         // (`FileGate::forfeit_snapshot`). Under the statement's ticket,
         // held until `update_rows_locked` commits these writes. Declined if
         // the unlink cannot be made durable: a new version is always safe.
+        // Several columns land as one write: the span from the first to the
+        // last, with the bytes between them as they are (this statement
+        // holds the row, so nothing else changes them). Each write is one
+        // step to a reader of the file (`inplace_seq`), two are not: a read
+        // between them took one column's new value with another's old one,
+        // a row no statement ever wrote. A reader that is not a transaction
+        // (`Self::express_point`) is not held off by the latch above, and
+        // one that began after it was released is not either.
+        let mut span: Vec<u8> = Vec::new();
+        let mut span_at = 0u64;
+        if writes.len() > 1 {
+            let lo = writes.iter().map(|(at, _)| *at).min().expect("more than one");
+            let hi = writes.iter().map(|(at, bytes)| *at + bytes.len() as u64).max().expect("more than one");
+            span.resize((hi - lo) as usize, 0);
+            let mut at = lo;
+            if d.io_rows.read_data_into_buffer(&mut at, &mut span).await.is_err() {
+                return false;
+            }
+            for (position, bytes) in writes.iter() {
+                let from = (*position - lo) as usize;
+                span[from..from + bytes.len()].copy_from_slice(bytes);
+            }
+            span_at = lo;
+        }
+
         if self.gate.forfeit_snapshot().await.is_err() {
             return false;
         }
-        for (position, bytes) in writes {
-            let _ = d.io_rows.write_data_txn(txn, position, bytes).await;
+        if span.is_empty() {
+            for (position, bytes) in writes {
+                let _ = d.io_rows.write_data_txn(txn, position, bytes).await;
+            }
+        } else {
+            let _ = d.io_rows.write_data_txn(txn, span_at, &span).await;
         }
         self.in_place_column_updates
             .fetch_add(1, AtomicOrdering::Relaxed);
