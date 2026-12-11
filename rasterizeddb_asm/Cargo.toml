@@ -1,0 +1,13 @@
+[package]
+name = "rasterizeddb_asm"
+version = "0.1.0"
+edition = "2024"
+repository = "https://github.com/milen-denev/rasterizeddb"
+license = "GPL-3.0-only"
+authors = ["Milen Denev"]
+description = "RasterizedDB's lowest-level kernels: small, specialised loops over column cells, written with vector instructions and held to a plain reference."
+
+[dependencies]
+
+[dev-dependencies]
+fastrand = "2"

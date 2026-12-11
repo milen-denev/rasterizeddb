@@ -167,6 +167,17 @@ pub enum PgFunc {
     /// `rql::vector_sql` adds to a nearest-neighbour query for an
     /// approximate index to answer with candidates (`index::gin`).
     Knn,
+    /// What a `search_text` statement is rewritten into (`search::eval`):
+    /// the companions' values, and the row functions of `search(...)`.
+    SearchTerms,
+    SearchTermsSimple,
+    SearchVector,
+    SearchVectorLater,
+    SearchStore,
+    SearchMatch,
+    SearchScore,
+    SearchHighlight,
+    SearchSnippet,
     /// `array_append(a, e)`, `array_prepend(e, a)`, `array_cat(a, b)`: one
     /// dimension, as `||` concatenates (`value_codec::array_cat`). Not
     /// strict: a NULL array is the empty one.
@@ -330,6 +341,8 @@ fn range_bound_type(range: &DbType) -> DbType {
 pub const NAMES: &[&str] = &[
     "L2_DISTANCE", "COSINE_DISTANCE", "INNER_PRODUCT", "VECTOR_NEGATIVE_INNER_PRODUCT", "L1_DISTANCE", "VECTOR_DIMS",
     "VECTOR_NORM", "L2_NORM", "VECTOR_KNN_CANDIDATE",
+    "__RDB_SEARCH_TERMS", "__RDB_SEARCH_TERMS_SIMPLE", "__RDB_SEARCH_VECTOR", "__RDB_SEARCH_VECTOR_LATER", "__RDB_SEARCH_STORE",
+    "__RDB_SEARCH_MATCH", "__RDB_SEARCH_SCORE", "__RDB_SEARCH_HIGHLIGHT", "__RDB_SEARCH_SNIPPET",
     "LEFT", "RIGHT", "SUBSTR", "SUBSTRING", "STRPOS", "POSITION", "REVERSE", "REPEAT", "CONCAT", "CONCAT_WS",
     "SPLIT_PART", "SUBSTRING_INDEX", "TRANSLATE", "ASCII", "CHR", "STARTS_WITH", "INITCAP", "MD5", "TO_HEX", "RDB_ROUTE_BLOCK", "RDB_ROUTE_POINT", "RDB_SHARD_OF", "QUOTE_LITERAL",
     "FORMAT", "REGEXP_REPLACE", "CEIL", "CEILING", "FLOOR", "SIGN", "POWER", "POW", "SQRT", "CBRT", "EXP", "LN",
@@ -516,6 +529,15 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "VECTOR_DIMS" => (VectorDims, &[1]),
         "VECTOR_NORM" | "L2_NORM" => (VectorNorm, &[1]),
         "VECTOR_KNN_CANDIDATE" => (Knn, &[3, 4]),
+        "__RDB_SEARCH_TERMS" => (SearchTerms, &[1]),
+        "__RDB_SEARCH_TERMS_SIMPLE" => (SearchTermsSimple, &[1]),
+        "__RDB_SEARCH_VECTOR" => (SearchVector, &[1]),
+        "__RDB_SEARCH_VECTOR_LATER" => (SearchVectorLater, &[1]),
+        "__RDB_SEARCH_STORE" => (SearchStore, &[1]),
+        "__RDB_SEARCH_MATCH" => (SearchMatch, &[]),
+        "__RDB_SEARCH_SCORE" => (SearchScore, &[]),
+        "__RDB_SEARCH_HIGHLIGHT" => (SearchHighlight, &[6]),
+        "__RDB_SEARCH_SNIPPET" => (SearchSnippet, &[7]),
         "ARRAY_APPEND" => (ArrayAppend, &[2]),
         "ARRAY_PREPEND" => (ArrayPrepend, &[2]),
         "ARRAY_CAT" => (ArrayCat, &[2]),
@@ -577,6 +599,7 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         JsonBuildObject | JsonBuildObjectText => n % 2 == 0,
         JsonBuildArray | JsonBuildArrayText => true,
         DomainValue => n >= 3 && (n - 3) % 2 == 0,
+        SearchMatch | SearchScore => n >= 4,
         _ => counts.contains(&n),
     };
     if !variadic_ok {
@@ -639,7 +662,11 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
     match func {
         Strpos | Ascii | JsonbArrayLength | NumNonnulls | NumNulls | Cardinality | WidthBucket | VectorDims => DbType::I32,
         L2Distance | CosineDistance | InnerProduct | NegativeInnerProduct | L1Distance | VectorNorm => DbType::F64,
-        Knn => DbType::BOOL,
+        Knn | SearchMatch => DbType::BOOL,
+        SearchScore => DbType::F64,
+        SearchTerms | SearchTermsSimple => DbType::BYTEA,
+        SearchVector | SearchVectorLater | SearchStore => DbType::VECTOR,
+        SearchHighlight | SearchSnippet => DbType::STRING,
         Factorial => DbType::DECIMAL,
         StartsWith | PgInputIsValid => DbType::BOOL,
         TickDigit => DbType::I32,
@@ -1733,6 +1760,20 @@ pub fn shown_at(value: Value, scale: u32) -> Value {
 pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
     use PgFunc::*;
     let non_strict = matches!(func, DomainValue | Int4Range | Int8Range | NumRange | DateRange | TsRange | TstzRange | ArrayCtor | ArraySlice | QuantifiedCmp | Concat | ConcatWs | Format | JsonBuildObject | JsonBuildArray | JsonBuildObjectText | JsonBuildArrayText | NumNonnulls | NumNulls | ToJson | ToJsonText | StringToArray | ArrayToString | ArrayAppend | ArrayPrepend | ArrayCat | ArrayPosition | ArrayRemove | ArrayReplace | ArrayFill | FormatType);
+    // A `search_text` statement's functions read a row whose text, lexemes
+    // or vector may each be NULL.
+    match func {
+        SearchTerms => return crate::core::search::eval::terms(false, args),
+        SearchTermsSimple => return crate::core::search::eval::terms(true, args),
+        SearchVector => return crate::core::search::eval::vector_now(args),
+        SearchVectorLater => return Ok(Value::Null),
+        SearchStore => return crate::core::search::eval::store(args),
+        SearchMatch => return crate::core::search::eval::matches(args),
+        SearchScore => return crate::core::search::eval::score(args),
+        SearchHighlight => return crate::core::search::eval::highlight(args),
+        SearchSnippet => return crate::core::search::eval::snippet(args),
+        _ => {}
+    }
     // An element argument may be NULL (it finds, removes or replaces the
     // array's NULLs, as PostgreSQL's do); a NULL array is a NULL answer.
     if matches!(func, ArrayPosition | ArrayRemove | ArrayReplace) && (args[0].is_null() || args.get(2).is_some_and(|a| func == ArrayPosition && a.is_null())) {
@@ -2873,6 +2914,8 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         | RangeMerge | Int4Range | Int8Range | NumRange | DateRange | TsRange | TstzRange | DomainValue => {
             unreachable!("range functions are answered by range_call")
         }
+        SearchTerms | SearchTermsSimple | SearchVector | SearchVectorLater | SearchStore | SearchMatch | SearchScore
+        | SearchHighlight | SearchSnippet => unreachable!("search functions are answered first"),
     })
 }
 

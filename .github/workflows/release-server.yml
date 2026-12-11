@@ -4,6 +4,7 @@ name: Release - server crates
 # rasterizeddb_core/Cargo.toml; rasterizeddb_embedded has its own, which may
 # differ) publishes, in order:
 #   rastcp (when its version is not on crates.io yet)
+#   rasterizeddb_asm (the engine's SIMD kernels; when its version is not on crates.io yet)
 #   rasterizeddb_core      - the engine and server, as a library
 #   rasterizeddb_embedded  - the SDK for running the database inside an application
 # and creates the GitHub release for the tag.
@@ -93,7 +94,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
         run: >
           cargo package --locked
-          -p rastcp -p rasterizeddb_mq -p rasterizeddb_router -p rasterizeddb_raft
+          -p rastcp -p rasterizeddb_asm -p rasterizeddb_mq -p rasterizeddb_router -p rasterizeddb_raft
           -p rasterizeddb_client_derive -p rasterizeddb_client
           -p rasterizeddb_core -p rasterizeddb_embedded
 
@@ -101,7 +102,7 @@ jobs:
         if: github.event_name == 'push' || !inputs.dry_run
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: bash .github/scripts/publish-crates.sh rastcp rasterizeddb_mq rasterizeddb_router rasterizeddb_raft rasterizeddb_core rasterizeddb_embedded
+        run: bash .github/scripts/publish-crates.sh rastcp rasterizeddb_asm rasterizeddb_mq rasterizeddb_router rasterizeddb_raft rasterizeddb_core rasterizeddb_embedded
 
       - name: GitHub release
         if: github.event_name == 'push'

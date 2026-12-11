@@ -208,8 +208,12 @@ async fn sorting_grouping_and_joins_follow_the_collation() {
     let having: Vec<String> =
         sqlx::query_scalar("SELECT place FROM people GROUP BY place HAVING place = 'CAFE'").fetch_all(&pool).await.unwrap();
     assert_eq!(having, ["Café"]);
+    // DISTINCT beside an expression runs as the GROUP BY of its items (it
+    // was refused until 5baf4dc6): as many rows as that grouping has.
+    let distinct = sqlx::raw_sql("SELECT DISTINCT place, upper(note) FROM people").fetch_all(&pool).await.unwrap().len();
+    let grouped = sqlx::raw_sql("SELECT place, upper(note) FROM people GROUP BY place, upper(note)").fetch_all(&pool).await.unwrap().len();
+    assert!(distinct > 0 && distinct == grouped, "{distinct} distinct rows, {grouped} groups");
     for sql in [
-        "SELECT DISTINCT place, upper(note) FROM people",
         "SELECT id, min(name) OVER () FROM people",
         "SELECT place FROM people GROUP BY place HAVING max(name) = 'BOB'",
     ] {
@@ -319,7 +323,9 @@ async fn set_operations_follow_the_collation() {
     let union = names("SELECT name FROM f UNION SELECT name FROM fv ORDER BY 1").await;
     assert_eq!(union.len(), 3);
     assert_eq!(union[1].to_lowercase(), "q");
-    assert_eq!(code(&pool, "SELECT * FROM f UNION SELECT * FROM f").await, "0A000");
+    // `*` stands for its relation's columns, one position each (it was
+    // refused until 5baf4dc6): a table united with itself is its rows.
+    assert_eq!(ids(&pool, "SELECT * FROM f UNION SELECT * FROM f ORDER BY 1").await, vec![1, 2, 3]);
 }
 
 /// A relation copied from a table (a derived table, a CTE, the outer table

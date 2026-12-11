@@ -8,6 +8,10 @@ Each server release (`v<version>`) pushes images to Docker Hub as `milendenev/ra
 | `<version>-ubuntu26.04`, `<major>.<minor>-ubuntu26.04`, `ubuntu26.04` | Ubuntu 26.04 | glibc, PGO + BOLT |
 | `<version>-alpine`, `<major>.<minor>-alpine`, `alpine` | Alpine 3 | static musl, PGO, mimalloc |
 | `<version>-rustfs`, `<major>.<minor>-rustfs`, `rustfs` | the official RustFS image (Alpine) | static musl, with RustFS beside it; see [RustFS](#rustfs-backups-and-s3-tables-in-one-container) |
+| `<version>-semantic`, `<major>.<minor>-semantic`, `semantic`, and the same three with `ubuntu24.04-semantic` | Ubuntu 24.04 | the default image's, with the model of [semantic search](search.md#meaning) |
+| `<version>-alpine-semantic`, `<major>.<minor>-alpine-semantic`, `alpine-semantic` | Alpine 3 | the Alpine image's, with the same model |
+
+The `-semantic` images are about 220 MB larger: they carry the embedding model a `search_text` column declared `semantic` is searched with, at `/usr/share/rasterizeddb/model`. The other images carry no model. Their `search_text` columns are searched by words, and a semantic column answers by its words until a model is given: mount the model's directory and pass `--semantic-model-dir`, or use a `-semantic` tag.
 
 A pre-release (`v1.0.1-rc.1`) gets only `1.0.1-rc.1` and `1.0.1-rc.1-<variant>`; `latest` and the short tags stay on the last full release.
 
@@ -114,6 +118,14 @@ cp target/release/rasterizeddb_core docker/bin/amd64/rasterizeddb   # glibc buil
 cp README.md LICENSE-GPL docker/
 docker build --platform linux/amd64 -f docker/Dockerfile.ubuntu -t rasterizeddb docker
 bash .github/scripts/docker-smoke.sh rasterizeddb                     # needs psql
+```
+
+The image with the semantic model is the `semantic` stage of the same Dockerfiles, with the model's files in `docker/model`:
+
+```sh
+bash .github/scripts/fetch-semantic-model.sh docker/model
+docker build --platform linux/amd64 -f docker/Dockerfile.ubuntu --target semantic -t rasterizeddb:semantic docker
+SMOKE_SEMANTIC=1 bash .github/scripts/docker-smoke.sh rasterizeddb:semantic
 ```
 
 A binary built on a newer distribution than the image needs a newer glibc than the image has, so build it on Ubuntu 24.04, or take it from a release. `Dockerfile.alpine` reads `bin-musl/<arch>/rasterizeddb`, the `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl` build. That build needs musl's C compiler (`musl-tools`) and `CC_<target>=musl-gcc`.

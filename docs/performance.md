@@ -144,6 +144,38 @@ over 21 minutes in a run without the 5-minute limit.
 
 Loading took 231 s on RasterizedDB and 125 s on PostgreSQL.
 
+### TPC-H in 1.2.5 (2026-12-10)
+
+The table above is 1.2.2's. Since then 1.2.4 made all 22 queries answer, and
+1.2.5 put [SIMD kernels](simd-kernels.md) under scans, aggregates, joins
+and `IN` subqueries. The same data and query files, server-side times, best
+of three, RasterizedDB and PostgreSQL 18.7 run alternately on one machine
+that other work shared, so read a difference under about a fifth as level.
+Seconds.
+
+| Query | RasterizedDB 1.2.5 | PostgreSQL 18 | | Query | RasterizedDB 1.2.5 | PostgreSQL 18 |
+|---|---|---|---|---|---|---|
+| Q1 | 2.56 | 7.29 | | Q12 | 0.66 | 0.78 |
+| Q2 | 4.53 | 0.50 | | Q13 | 0.93 | 0.57 |
+| Q3 | 1.62 | 1.61 | | Q14 | 1.36 | 0.89 |
+| Q4 | 1.51 | 0.56 | | Q15 | 0.45 | 0.58 |
+| Q5 | 1.22 | 0.67 | | Q16 | 0.23 | 0.34 |
+| Q6 | 0.26 | 0.74 | | Q17 | 3.05 | over 60 |
+| Q7 | 2.25 | 0.94 | | Q18 | 1.27 | 5.34 |
+| Q8 | 1.07 | 0.92 | | Q19 | 0.58 | 0.87 |
+| Q9 | 3.37 | 1.98 | | Q20 | 3.53 | over 60 |
+| Q10 | 0.78 | 0.76 | | Q21 | 13.9 | 1.36 |
+| Q11 | 0.25 | 0.16 | | Q22 | 2.91 | 0.37 |
+
+RasterizedDB is ahead or level on 12 of the 22: the scans and aggregates
+(Q1, Q6, Q12, Q15, Q16, Q18, Q19), the two PostgreSQL does not finish in a
+minute (Q17, Q20), and Q3, Q8 and Q10. PostgreSQL is ahead on the joins of
+many tables (Q5, Q7, Q9) and far ahead on Q21, Q22 and Q2, whose
+subqueries RasterizedDB still answers through temporary relations. Q4's
+figure is from a later run than the rest, after its `EXISTS` was given the
+key cut described in [simd-kernels.md](simd-kernels.md); it was 7.7 s in the
+run the other figures come from.
+
 ## Recovery after a crash
 
 `crash.sh`: TPC-B at scale 10 from 16 clients. After 20 s the server is

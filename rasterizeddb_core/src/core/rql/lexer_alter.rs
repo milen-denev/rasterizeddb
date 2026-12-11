@@ -912,6 +912,8 @@ pub fn parse_column_type(tokens: &[&str]) -> Result<(DbType, usize), String> {
         // Postgres treats a bare FLOAT as double precision.
         "FLOAT8" | "FLOAT" | "DOUBLE" => DbType::F64,
         "TEXT" | "VARCHAR" | "STRING" | "NAME" | "CITEXT" => DbType::STRING,
+        // `search_text`, as `search::sql::rewrite_ddl` writes it.
+        "RDB_SEARCH_E" | "RDB_SEARCH_EB" | "RDB_SEARCH_EI" | "RDB_SEARCH_S" | "RDB_SEARCH_SB" | "RDB_SEARCH_SI" => DbType::STRING,
         // `character(n)` — `char`, `char(1)` and `nchar` included — is text
         // held to its length (`type_modifier::TextTypmod`), stored without
         // its trailing spaces. `CHAR(n)` once mapped to the engine's `CHAR`,

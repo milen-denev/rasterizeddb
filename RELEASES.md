@@ -1,5 +1,75 @@
 # Releases
 
+## 1.2.5 (2026-12-10)
+
+Two things: text search as a column type, by words and by meaning, and a set of SIMD kernels under scans, aggregates, joins and subqueries. The kernel numbers below are TPC-H at scale factor 1 on one machine with AVX2, against 1.2.4, timings interleaved and every answer compared.
+
+### Two builds of every server
+
+- **The plain build** (`rasterizeddb-…`, the Docker images without a suffix) searches by words. It carries no model, and a column declared `semantic` answers by its words until a model is given with `--semantic-model-dir`.
+- **The `-semantic` build** (archives and Docker images whose name ends in `-semantic`) also carries the embedding model, about 220 MB more, and searches by meaning out of the box.
+
+Everything else in this release is the same in both.
+
+### New: text search
+
+- **A search box in SQL: the `search_text` column type.** Declare a column `search_text`, write to it as text, and ask it with `WHERE search(title, body, 'dark knigth') ORDER BY search_score() DESC LIMIT 20`. Typos are forgiven, the word being typed is completed, results come ranked, `"a phrase"` and `-excluded` words work, and `search_highlight(col)` and `search_snippet(col, words)` mark what was found. There is no index to create and no service to run. An existing `text` column becomes searchable with `ALTER TABLE t ALTER COLUMN c SET SEARCH`. See [docs/search.md](docs/search.md).
+- **Search by meaning.** A column declared `search_text('english', semantic)` is also found by what its text means; the model is multilingual. One embedding model runs inside the server; there is nothing to choose and no outside service. Rows are embedded in the background by default, or by the writing statement with `embed => 'immediate'`.
+- **The model ships only where asked for.** The server archives and Docker images whose name ends in `-semantic` carry the model (about 220 MB more). The others carry none: their search columns are searched by words, and a semantic column answers by its words until a model is given with `--semantic-model-dir`.
+- **On a cluster**, each shard finds its own best rows and the gateway merges them by score: `ORDER BY search_score() DESC LIMIT k` over a sharded table is one round to every shard, and the score need not be in the select list.
+- **`EXPLAIN`** shows a search as it was written, and says when its best rows come from the index's ranking. `pg_rdb_search_columns.pending` counts the rows a semantic column has yet to embed.
+- **Rust client:** `#[rdb(search)]` or `#[rdb(search = "semantic")]` on a model field, and `Product::query().search(Search::text("dark knigth").on(Product::title))` with `.all()` for the rows best first or `.hits()` for each row with its score. **.NET:** `IsSearchText(...)` on a property and `EF.Functions.Search`, `SearchScore`, `SearchHighlight`, `SearchSnippet`.
+
+### Speed: search
+
+- A ranked page of a search (`ORDER BY search_score() DESC LIMIT k`) is answered from what the column's index keeps for ranking, and only the page's rows are read. On 200,000 rows with two search columns, the top 20 of any search takes 0.6 to 1.4 ms over the PostgreSQL protocol, including a word that 194,000 rows hold and a three-letter prefix. A statement that does nothing takes 0.25 ms there.
+- A search by words and meaning together takes its page the same way, from the word ranking and the nearest vectors: on 36,000 film texts, two common words went from 163 ms to 2.5 ms (both sides' rows are weighed in the indexes, and only those that can reach the page are read), and a search by meaning alone takes 1.0 ms for a page of ten, and the pages compared were the same or better (a row with two of three words, missed before, is now found).
+- The ranking data costs memory: about 55 MB and 65 MB on disk for those 200,000 rows (its lists are held packed, about three bytes a posting; the memory figure is worked out from three real indexes, which came to 45–54% less than unpacked, and was not measured on that table). `--search-rank-index off` keeps none of it, and ranked searches then read every matching row.
+
+### Limits: search
+
+- A search is not an index condition for `OR` and `NOT`: `WHERE search(...) OR other` reads the rows.
+- Renaming a `search_text` column is refused: `DROP SEARCH`, rename, `SET SEARCH`.
+- While a search index is being built again after a restart, searches are answered from the rows: correctly, and more slowly.
+- Background embedding is bound by the model: about 12 texts of 4,800 characters a second on six cores (it was 7). The model's large products are made from eight-bit numbers: a vector is within 0.997 cosine of the exact one, a search's scores move by up to about 0.03 and neighbouring rows can swap places. `--semantic-exact on` (`SET CONFIG semantic.exact`) computes everything in `f32` at the old speed; the eight-bit tables take 29 MB of memory once the model is loaded. Its writes are not synced one by one, so a crash leaves the last few rows to be embedded again.
+- A shard scores against its own rows, so on a cluster two shards with very different texts can score the same text a little differently.
+
+### New: SIMD kernels
+
+- **A kernel crate, `rasterizeddb_asm`.** Small functions that do one thing to a whole column of cells at a time, written with AVX2 and AVX-512 intrinsics and, for 128-bit add and subtract with overflow, in assembly: compare a column with a value or with another column, checked `+ - * /` on integers, `NUMERIC` and floats, equality, order, prefix, suffix and substring over strings, ASCII case folding, pulling one cell out of each of many rows, matching 16 cells against a value, and a hash table that keeps each key beside its row number. Every kernel is tested against a plain Rust reference at each level the machine can run, and the engine picks the level at start: AVX-512 where the processor has it, AVX2 otherwise, plain Rust on anything else.
+- **Scans decide more of a `WHERE` before a row is read.** A batch of rows is now tested as columns for: two columns compared with each other (`l_commitdate < l_receiptdate`), text equal to, ordered against, starting with, ending with or containing a literal (`=`, `<`, `LIKE 'abc%'`, `'%abc'`, `'%abc%'`, and `ILIKE` for an ASCII literal), an `IN` list of up to 64 values, and arithmetic compared with a value or a column (`a + b > c`, `price * 2 < limit`) on `INTEGER`, `BIGINT` and `DOUBLE PRECISION`. Rows that fail are never fetched. A batch in which any row overflows or divides by zero is left for the row evaluator, so errors are raised as before.
+- **Aggregates over an expression** (`sum(l_extendedprice * (1 - l_discount))`) compute the expression for a whole chunk of rows as columns. If any row does not come out exactly, the chunk is done a row at a time, as before.
+- **`GROUP BY` on one integer key** keeps its direct key-to-group lookup past 65,536 groups while keys repeat.
+- **Joins on integer keys** probe a table that holds each key beside its row number, and ask for the memory of the next probes ahead of time.
+- **`IN (SELECT …)` and `EXISTS` with a long answer.** When the subquery gives 20,000 or more integer keys, the keys the outer rows can hold are read first and the subquery's answer is cut to those before it is used. Only where the `IN` is one `AND` term of a `SELECT`'s `WHERE` beside at least one other term; `NOT IN` keeps a NULL in the list, so its answer is unchanged.
+- **`BETWEEN` with computed bounds** (`d BETWEEN date '1994-01-01' AND date '1994-01-01' + interval '1' year`) has its bounds computed once, before the scan, as a comparison's operand already was.
+- **One switch.** `RDB_ASM_KERNELS=0` in the server's environment turns every path above off. It is on by default.
+
+### Speed: kernels
+
+| TPC-H query | 1.2.4 | 1.2.5 | |
+|---|---|---|---|
+| Q1 | 4.3 s | 1.4 s | 3.2× |
+| Q4 | 5.7 s | 1.6 s | 3.6× |
+| Q12 | 1.29 s | 0.63 s | 2.0× |
+| Q7 | 4.2 s | 2.2 s | 1.9× |
+| Q19 | 1.10 s | 0.61 s | 1.8× |
+| Q9 | 6.8 s | 4.0 s | 1.7× |
+| Q10 | 1.13 s | 0.85 s | 1.3× |
+| Q13 | 1.30 s | 1.03 s | 1.3× |
+| Q5 | 1.59 s | 1.30 s | 1.2× |
+| Q11 | 0.33 s | 0.27 s | 1.2× |
+
+- The other twelve queries are within run-to-run noise of 1.2.4. Every answer is the same as 1.2.4's; Q11 returns two rows with equal `value` in the other order, which its `ORDER BY value DESC` leaves open.
+- A per-chunk sort of string reads that Q1 did not need is gone; it was an eighth of that query.
+
+### Limits: kernels
+
+- The arithmetic comparison in a scan covers `INTEGER`, `BIGINT` and `DOUBLE PRECISION`. `NUMERIC` and `REAL` arithmetic in a `WHERE` is still evaluated a row at a time.
+- The `IN (SELECT …)` cut reads integer keys only, and not an `IN` under `OR` or `NOT`, in a join's `ON`, or beside another subquery.
+- TPC-H Q21 is unchanged at about 9.5 s and remains the slowest of the 22. Q22 and Q2, like Q21, spend their time in subquery shapes this release does not touch.
+- On ARM the kernels run as plain Rust.
+
 ## 1.2.4 (2026-12-10)
 
 A performance, limits and hardening release. The new settings are all off by default except the storage check, which only warns, and the mission-critical profile turns them on. The numbers below are TPC-H at scale factor 1 (8.7 million rows) on one machine, against 1.2.3, timings interleaved, every answer compared with PostgreSQL 18.

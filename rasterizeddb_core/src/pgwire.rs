@@ -79,6 +79,8 @@ mod temp_relation_tests;
 mod block_error_tests;
 #[cfg(test)]
 mod feature_round_tests;
+#[cfg(all(test, feature = "search"))]
+mod search_tests;
 #[cfg(all(test, feature = "vector"))]
 mod vector_recall_tests;
 #[cfg(all(test, feature = "vector"))]
@@ -6360,6 +6362,12 @@ pub(crate) async fn describe_query(
         std::borrow::Cow::Borrowed(stmt)
     };
     let flat = crate::core::sql_scan::flatten_whitespace(&uncommented).into_owned();
+    // `search(...)`, its score, highlight and snippet, as the statement
+    // runs (`search::sql::rewrite_query`). Left out, a prepared search with
+    // one of them in its list was described as nothing and sent its rows
+    // anyway.
+    #[cfg(feature = "search")]
+    let flat = crate::core::search::sql::rewrite_query(database, &flat).unwrap_or(flat);
     let mut catalog = crate::core::sql_scan::catalog_syntax(&flat).into_owned();
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::plain_branch_parentheses(&catalog) {
         catalog = text;
@@ -10265,6 +10273,19 @@ pub(crate) fn rewrite_statement_text<'a>(
     // ran.
     if let Cow::Owned(flat) = crate::core::sql_scan::flatten_whitespace(&stmt) {
         stmt = Cow::Owned(flat);
+    }
+    // `search_text` (`core::search`): the type in a table's DDL, and
+    // `search(...)` with its score, highlight and snippet in a query, before
+    // anything below reads the statement.
+    #[cfg(feature = "search")]
+    {
+        match crate::core::search::sql::rewrite_ddl(&stmt) {
+            Some(Ok(text)) => stmt = Cow::Owned(text),
+            Some(Err(reason)) => return Err(("0A000", reason)),
+            None => {}
+        }
+        let searches = crate::core::search::sql::rewrite_query(database, &stmt);
+        take(&mut stmt, searches);
     }
     // pgvector's type and operators (`rql::vector_sql`), first: nothing
     // below reads `<->` or `vector(3)`. Then a nearest-neighbour query over

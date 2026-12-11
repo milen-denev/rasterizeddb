@@ -97,6 +97,7 @@ mod migrate;
 mod projection;
 mod query;
 mod relations;
+mod search;
 pub(crate) mod shard_meta;
 mod upsert;
 
@@ -109,6 +110,7 @@ pub use migrate::{
 };
 pub use projection::{Agg, Aggregate, Columns, Ordered, Projected, Projection, count_rows};
 pub use query::{Column, Expr, Order, Select, Update};
+pub use search::{Search, SearchHit, SearchMode};
 pub use relations::{
     ModelRelations, RELATION_CHUNK, Relation, RelationKind, RelationSlot, Synced, Through, With,
 };

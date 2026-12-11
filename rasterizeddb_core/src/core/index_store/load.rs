@@ -641,7 +641,9 @@ pub fn captures(indexes: &TableIndexes, storage: settings::IndexStorage) -> bool
 
 /// Whether a gin index is one a GIN section can hold (`captures`).
 fn gin_loads(g: &crate::core::index::gin::GinIndex) -> bool {
-    !g.is_paged() && !g.text.as_ref().is_some_and(|t| t.ann)
+    // A `search_text` column's index also keeps a lexicon, in a file of its
+    // own: without that file the lists alone would answer no corrected word.
+    !g.is_paged() && !g.text.as_ref().is_some_and(|t| t.ann) && g.lexicon_restored()
 }
 
 /// The open's decision (module documentation). `proven` is the proof's

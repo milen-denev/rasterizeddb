@@ -150,8 +150,26 @@ fn plan_lines_with(statement: &str, planned: Option<&crate::core::rql::join::Joi
         .unwrap_or("")
         .to_ascii_uppercase();
     let mut lines: Vec<String> = Vec::new();
+    // A search is shown as it is written, not as the engine rewrote it.
+    #[cfg(feature = "search")]
+    let shown = |text: String| crate::core::search::sql::display(&text);
+    #[cfg(not(feature = "search"))]
+    let shown = |text: String| text;
     let mut push =
-        |depth: usize, text: String| lines.push(format!("{}{}", "  ".repeat(depth), text));
+        |depth: usize, text: String| lines.push(format!("{}{}", "  ".repeat(depth), shown(text)));
+    // `ORDER BY search_score() DESC LIMIT k` with the search a condition
+    // every row meets: the search indexes propose the best rows.
+    #[cfg(feature = "search")]
+    let ranked = crate::core::search::ranks::enabled()
+        && clause(sql, "LIMIT", &["OFFSET", "FOR"]).is_some()
+        && clause(sql, "ORDER BY", &["LIMIT", "OFFSET", "FOR"]).is_some_and(|order| {
+            let order = order.trim_start();
+            order.starts_with("__rdb_search_score(") && order.to_ascii_uppercase().contains(") DESC")
+        })
+        && clause(sql, "WHERE", &["GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FOR", "WINDOW"])
+            .is_some_and(|filter| !crate::core::search::sql::has_or_or_not(&filter));
+    #[cfg(not(feature = "search"))]
+    let ranked = false;
     let mut depth = 0usize;
     let target = crate::core::rql::lock_set::relation_references(sql)
         .into_iter()
@@ -364,6 +382,13 @@ fn plan_lines_with(statement: &str, planned: Option<&crate::core::rql::join::Joi
                     "Index use: decided as the scan runs, from the filter and the indexes' state"
                         .to_string(),
                 );
+                if ranked {
+                    push(
+                        depth + 1,
+                        "Search: the best rows are proposed by the search indexes' ranking, then read, matched and scored"
+                            .to_string(),
+                    );
+                }
             }
         }
         _ => {

@@ -211,7 +211,10 @@ async fn a_portal_describe_follows_the_bound_value() {
     assert_eq!(number.len(), 1);
     assert_eq!(word.len(), 1);
     assert_eq!(word[0].1, TEXT, "a bound word describes as text");
-    assert_ne!(number[0].1, word[0].1, "a number and a word are not the same type");
+    // An untyped placeholder that is a whole select item is text whatever
+    // was bound, as PostgreSQL describes it (6812ee46); it was int4 for a
+    // number, which Execute then did not send.
+    assert_eq!(number[0].1, TEXT, "an untyped placeholder describes as text");
     // And back: the earlier answer is not reused for a different value.
     let number_again = described(
         &mut s,

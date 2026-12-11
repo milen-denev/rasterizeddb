@@ -5,7 +5,7 @@ There are three release channels. Each is started by pushing a tag, and each mak
 | Channel | Tag | Workflow | Publishes |
 |---|---|---|---|
 | Client SDK | `client-v<version>` | `release-client.yml` | crates.io: `rastcp`, `rasterizeddb_client_derive`, `rasterizeddb_client` |
-| Server crates | `server-v<version>` | `release-server.yml` | crates.io: `rastcp`, `rasterizeddb_core`, `rasterizeddb_embedded` |
+| Server crates | `server-v<version>` | `release-server.yml` | crates.io: `rastcp`, `rasterizeddb_asm`, `rasterizeddb_core`, `rasterizeddb_embedded` |
 | Server executables | `v<version>` | `release-binaries.yml` | GitHub release assets: the server for 6 targets (4 glibc/MSVC + 2 static musl), Studio for 4, the Arch/CachyOS package and its AUR sources, `SHA256SUMS`; container images on `ghcr.io` (Ubuntu 24.04, Ubuntu 26.04, Alpine) |
 
 `<version>` must equal the version in the crates' `Cargo.toml`. For the client channel that is `rasterizeddb_client` and `rasterizeddb_client_derive`; for the server crates and the executables it is `rasterizeddb_core`. `rasterizeddb_embedded` has its own version, published by the same `server-v` release. The workflow checks this before it builds anything.
@@ -37,6 +37,8 @@ It releases what is on `origin/dev` (`--from` for another branch), working in a 
 6. It tags the merge commit and pushes the tags. `all` waits for the client release first, because the server crates need it on crates.io. Then it waits for the release workflows and prints the release links.
 
 Each channel has its own version: the client channel owns `rasterizeddb_client` and `rasterizeddb_client_derive`, and the server channel owns `rasterizeddb_core` and `rasterizeddb_embedded`. The server tags and the executables carry the core version. The embedded SDK keeps its own version, so it can take a minor bump for new API while the engine and executables take a patch: `--embedded major|minor|patch|current|X.Y.Z`. Without it the SDK gets the same bump as the server, applied to its own version.
+
+`rasterizeddb_asm` (the engine's SIMD kernels) is published by the server crates release when its version is not on crates.io yet. The script does not bump it: change its version by hand, and the `{ path, version }` requirement in `rasterizeddb_core/Cargo.toml` with it, in the same change that edits a kernel, or the engine on crates.io would build against the old kernels.
 
 `rastcp` is shared. When its code changed since the last crate release and its current version is already on crates.io, the script bumps it a patch; `--rastcp keep|minor|major|X.Y.Z` overrides that.
 

@@ -59,6 +59,7 @@ const VIEWS: &[&str] = &[
     "pg_attrdef",
     "pg_constraint",
     "pg_rdb_constraint_keys",
+    "pg_rdb_search_columns",
     "pg_am",
     "pg_roles",
     "pg_authid",

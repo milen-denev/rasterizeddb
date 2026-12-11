@@ -418,8 +418,9 @@ async fn broad_gin_answers_scan_a_bitmap_and_match_the_twin() {
         ("doc ?& array['status', 'tags']".to_string(), false),
         (r#"doc @> '{"tags":[]}'"#.to_string(), false),
         ("doc @> '{}'".to_string(), false),
-        // A union of broad answers is not taken as a bitmap.
-        (r#"(doc @> '{"status":"paid"}' OR doc @> '{"status":"new"}')"#.to_string(), false),
+        // A union of broad answers is the union of their bitmaps (since
+        // f67dcd8a; before it the union was scanned).
+        (r#"(doc @> '{"status":"paid"}' OR doc @> '{"status":"new"}')"#.to_string(), true),
     ]);
 
     async fn check(pool: &sqlx::PgPool, broad: &[(String, bool)], stage: &str) {

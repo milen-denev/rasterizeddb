@@ -267,8 +267,16 @@ fn window_terms(text: &str, refs: &mut Vec<String>) -> Option<String> {
         let lifted = match (call_open, call_close) {
             (Some(o), Some(c)) if o < c && !after_filter => {
                 let argument = text[o + 1..c].trim();
+                // `ntile(3)`: the bucket count is read as a number where
+                // the function is planned, and as a column it was "the
+                // argument of NTILE() must be a constant number, not
+                // '__w0'" (CI run on 5f2ccd66, pg17_differential_findings).
+                let name = text[..o].trim_end();
+                let name = name.rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).next().unwrap_or("");
+                let count = name.eq_ignore_ascii_case("ntile") && is_bare_reference(argument);
                 let plain = argument.is_empty()
                     || argument == "*"
+                    || count
                     || is_column_reference(argument)
                     || argument.get(..9).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT "))
                     || crate::core::sql_scan::split_top_level(argument, b',').len() > 1;
@@ -660,6 +668,9 @@ mod tests {
         let got = rewrite_statement("SELECT x.id, MAX(5) OVER (PARTITION BY x.g) AS m FROM a AS x", &columns).unwrap();
         assert!(got.contains("MAX(__w0) OVER (PARTITION BY __w2)"), "{got}");
         assert!(got.contains("5 AS __w0"), "{got}");
+        // But not the bucket count of `ntile`, which is read where it stands.
+        let got = rewrite_statement("SELECT id, ntile(3) OVER (PARTITION BY 1 ORDER BY id) FROM a", &columns).unwrap();
+        assert!(got.contains("ntile(3) OVER (PARTITION BY __w0"), "{got}");
         let got = rewrite_statement("SELECT id, rank() OVER (PARTITION BY 1 ORDER BY id) FROM a", &columns).unwrap();
         assert!(got.contains("PARTITION BY __w0 ORDER BY"), "{got}");
         assert!(got.contains("1 AS __w0"), "{got}");

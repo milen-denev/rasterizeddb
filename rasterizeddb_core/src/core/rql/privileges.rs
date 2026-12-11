@@ -618,6 +618,16 @@ const NOT_CATALOGUES: &[&str] = &[
     // SQL Server's ROUND, which keeps its argument's type (`expr`).
     "__rdb_round_kept",
     "__rdb_trunc_kept",
+    // What `search::sql` writes a `search_text` statement with.
+    "__rdb_search_terms",
+    "__rdb_search_terms_simple",
+    "__rdb_search_vector",
+    "__rdb_search_vector_later",
+    "__rdb_search_store",
+    "__rdb_search_match",
+    "__rdb_search_score",
+    "__rdb_search_highlight",
+    "__rdb_search_snippet",
 ];
 
 /// The prefix of the tables the MySQL and SQL Server front ends make for a

@@ -18,6 +18,10 @@ native protocol, without compiling the engine.
   keyset pages and streams, optimistic locking, server timestamps, soft
   delete, hooks, partitioned tables, a read-through cache and atomic bulk
   updates, on a client or inside a transaction.
+- **Search**: a field marked `#[rdb(search)]` is a `search_text` column;
+  `Product::query().search(Search::text("dark knigth").on(Product::title))`
+  finds rows as a search box does (typos forgiven, the last word completed,
+  best first), and `#[rdb(search = "semantic")]` also finds them by meaning.
 - **Migrations**: steps, baselines and rollbacks, with tables kept in sync
   with their structs. They can run when the client connects (`auto_migrate`).
 - **Key/value**: the server's Redis-compatible cache, typed, with closure

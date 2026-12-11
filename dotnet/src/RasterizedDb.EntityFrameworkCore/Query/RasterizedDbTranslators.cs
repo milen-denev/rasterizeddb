@@ -275,6 +275,35 @@ public class RasterizedDbMiscMethodTranslator(ISqlExpressionFactory sql, IRelati
             return sql.Like(match, pattern);
         }
 
+        if (method.DeclaringType == typeof(RasterizedDbDbFunctionsExtensions) && method.Name.StartsWith("Search", StringComparison.Ordinal))
+        {
+            // The server's search functions over `search_text` columns; arguments[0] is EF.Functions.
+            var text = typeMappingSource.FindMapping(typeof(string));
+            var given = arguments.Skip(1).Select(a => a.Type == typeof(string) ? sql.ApplyTypeMapping(a, text) : sql.ApplyDefaultTypeMapping(a)).ToList();
+            switch (method.Name)
+            {
+                case nameof(RasterizedDbDbFunctionsExtensions.Search):
+                case nameof(RasterizedDbDbFunctionsExtensions.SearchKeyword):
+                case nameof(RasterizedDbDbFunctionsExtensions.SearchSemantic):
+                    if (method.Name == nameof(RasterizedDbDbFunctionsExtensions.SearchKeyword))
+                    {
+                        given.Add(sql.Fragment("mode => 'keyword'"));
+                    }
+                    else if (method.Name == nameof(RasterizedDbDbFunctionsExtensions.SearchSemantic))
+                    {
+                        given.Add(sql.Fragment("mode => 'semantic'"));
+                    }
+
+                    return sql.Function("search", given, nullable: true, argumentsPropagateNullability: given.Select(_ => false).ToArray(), typeof(bool));
+                case nameof(RasterizedDbDbFunctionsExtensions.SearchScore):
+                    return sql.Function("search_score", [], nullable: true, argumentsPropagateNullability: [], typeof(double), typeMappingSource.FindMapping(typeof(double)));
+                case nameof(RasterizedDbDbFunctionsExtensions.SearchHighlight):
+                    return sql.Function("search_highlight", given, nullable: true, argumentsPropagateNullability: given.Select(_ => false).ToArray(), typeof(string), text);
+                case nameof(RasterizedDbDbFunctionsExtensions.SearchSnippet):
+                    return sql.Function("search_snippet", given, nullable: true, argumentsPropagateNullability: given.Select(_ => false).ToArray(), typeof(string), text);
+            }
+        }
+
         if (method.DeclaringType == typeof(System.Text.RegularExpressions.Regex) && method.Name == nameof(System.Text.RegularExpressions.Regex.IsMatch)
             && instance is null && arguments.Count is 2 or 3 && arguments[0].Type == typeof(string) && arguments[1].Type == typeof(string))
         {

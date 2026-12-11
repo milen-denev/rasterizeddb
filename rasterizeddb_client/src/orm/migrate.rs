@@ -1097,7 +1097,8 @@ fn catalogue_type(sql_type: &str) -> Option<&'static str> {
         "REAL" | "FLOAT4" => "real",
         "DOUBLE PRECISION" | "FLOAT8" | "FLOAT" | "DOUBLE" => "double precision",
         "NUMERIC" | "DECIMAL" | "UBIGINT" | "HUGEINT" | "UHUGEINT" => "numeric",
-        "TEXT" => "text",
+        // A `search_text` column is text with hidden companions.
+        "TEXT" | "SEARCH_TEXT" => "text",
         "VARCHAR" | "CHARACTER VARYING" => "character varying",
         "CHAR" | "CHARACTER" | "BPCHAR" => "character",
         "BYTEA" => "bytea",

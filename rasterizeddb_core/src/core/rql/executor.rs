@@ -1266,6 +1266,209 @@ fn arithmetic_fault(error: &str) -> bool {
     e.contains("out of range") || e.contains("division by zero") || e.contains("overflow")
 }
 
+/// The fewest rows an `IN (SELECT …)` gives before [`semi_join_probe`] is
+/// tried: below it the list is cheap as it is.
+const SEMI_JOIN_AT: usize = 20_000;
+
+static SEMI_JOIN_PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SEMI_JOIN_ROWS_CUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many `IN (SELECT …)` lists [`semi_join_probe`] cut, and how many
+/// rows it took out of them.
+pub fn semi_join_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (SEMI_JOIN_PROBES.load(Relaxed), SEMI_JOIN_ROWS_CUT.load(Relaxed))
+}
+
+/// An integer cell as the eight bytes every integer type widens to; `None`
+/// for a NULL or any other type.
+fn integer_key(column: &crate::core::row::row::Column) -> Option<u64> {
+    use crate::core::db_type::DbType;
+    let b = column.data.into_slice();
+    Some(match (&column.column_type, b.len()) {
+        (DbType::I8, 1) => b[0] as i8 as i64,
+        (DbType::U8, 1) => b[0] as i64,
+        (DbType::I16, 2) => i16::from_le_bytes(b.try_into().ok()?) as i64,
+        (DbType::U16, 2) => u16::from_le_bytes(b.try_into().ok()?) as i64,
+        (DbType::I32, 4) => i32::from_le_bytes(b.try_into().ok()?) as i64,
+        (DbType::U32, 4) => u32::from_le_bytes(b.try_into().ok()?) as i64,
+        (DbType::I64, 8) => i64::from_le_bytes(b.try_into().ok()?),
+        _ => return None,
+    } as u64)
+}
+
+/// The rest of a `WHERE` once the term at `term` (byte range in `filter`)
+/// is taken out of it, when that term is one of the conjuncts the whole
+/// filter is the `AND` of: no `OR` outside parentheses, the term outside
+/// them, and `AND` (or nothing) on each side of it. `None` otherwise, and
+/// when nothing is left.
+pub(crate) fn rest_of_conjunction(filter: &str, term: std::ops::Range<usize>) -> Option<String> {
+    let bytes = filter.as_bytes();
+    let word = |at: usize, w: &[u8]| {
+        bytes.len() >= at + w.len()
+            && bytes[at..at + w.len()].eq_ignore_ascii_case(w)
+            && (at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_'))
+            && bytes.get(at + w.len()).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+    };
+    let (mut depth, mut quote, mut i) = (0i32, 0u8, 0usize);
+    while i < bytes.len() {
+        if i == term.start {
+            if depth != 0 || quote != 0 {
+                return None;
+            }
+            i = term.end;
+            continue;
+        }
+        let c = bytes[i];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else {
+            match c {
+                b'\'' | b'"' => quote = c,
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b'o' | b'O' if depth == 0 && word(i, b"OR") => return None,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if depth != 0 || quote != 0 {
+        return None;
+    }
+    let before = filter[..term.start].trim();
+    let after = filter[term.end..].trim();
+    let before = match before.len().checked_sub(3) {
+        _ if before.is_empty() => "",
+        Some(n) if word(filter[..term.start].trim_end().len() - 3, b"AND") => before[..n].trim_end(),
+        _ => return None,
+    };
+    let after = match after {
+        "" => "",
+        a if a.len() >= 3 && a[..3].eq_ignore_ascii_case("AND") && a[3..].starts_with(|c: char| c.is_whitespace() || c == '(') => {
+            a[3..].trim_start()
+        }
+        _ => return None,
+    };
+    match (before.is_empty(), after.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(before.to_string()),
+        (true, false) => Some(after.to_string()),
+        (false, false) => Some(format!("{before} AND {after}")),
+    }
+}
+
+/// `rows`, the answer of `found`'s inner query, without the rows no outer
+/// row can match: a hash semi-join's probe, the outer side's keys in a
+/// `rasterizeddb_asm::table::KeyTable`.
+///
+/// The list an `IN (SELECT …)` becomes is written into the statement and
+/// read back a value at a time. TPC-H Q4's `EXISTS` listed 1.4 million
+/// order keys to test 57 000 orders against, most of the query. Here the
+/// operand's values are read first, from the statement's own `FROM` under
+/// the rest of its `WHERE`, and a row of the list is kept only when its
+/// key is one of them. Every outer row the `IN` is asked about holds one of
+/// those values (the `IN` is one conjunct of the filter, the others only
+/// take rows away), so `IN` and `NOT IN` answer for it as they did. A NULL
+/// in the list is kept: it is what makes `NOT IN` unknown.
+///
+/// `Err(rows)`, the rows as they came, for a shape this does not read: an
+/// operand that is not a bare column, an `IN` that is not a conjunct of a
+/// `SELECT`'s `WHERE`, another subquery beside it, keys that are not
+/// integers, or outer keys that do not cut the list.
+async fn semi_join_probe(
+    current: &str,
+    found: &crate::core::rql::subquery::InSubquery,
+    rows: Vec<crate::core::row::row::Row>,
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Result<Vec<crate::core::row::row::Row>, Vec<crate::core::row::row::Row>> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::join::find_keyword;
+    // One integer column, or a NULL.
+    if rows.iter().any(|r| r.columns.len() != 1 || (r.columns[0].column_type != DbType::NULL && integer_key(&r.columns[0]).is_none())) {
+        return Err(rows);
+    }
+    let keys_sql = (|| {
+        // `operand [NOT] IN (`.
+        let term_end = found.end;
+        let head = current[..found.negated_start.unwrap_or(found.start)].trim_end();
+        let head = match found.negated_start {
+            Some(_) => head,
+            None => {
+                let n = head.len().checked_sub(2).filter(|&n| head[n..].eq_ignore_ascii_case("IN"))?;
+                current[..n].trim_end()
+            }
+        };
+        let operand_at = head
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '"'))
+            .last()
+            .map(|(i, _)| i)?;
+        let operand = &head[operand_at..];
+        if !operand.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '"') {
+            return None;
+        }
+        // The statement: one `SELECT … FROM … WHERE …`, the `IN` in its
+        // `WHERE`.
+        let branch = set_op_branch_at(current, found.start);
+        if branch.len() != current.len() || !crate::core::sql_scan::starts_with_keyword(current.trim_start(), "SELECT") {
+            return None;
+        }
+        let from = find_keyword(current, "FROM", 0)?;
+        let filter = find_keyword(current, "WHERE", from)?;
+        if filter + 5 > operand_at {
+            return None;
+        }
+        let filter_end = ["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]
+            .iter()
+            .filter_map(|k| find_keyword(current, k, term_end))
+            .min()
+            .unwrap_or(current.len());
+        let body = &current[filter + 5..filter_end];
+        let rest = rest_of_conjunction(body, operand_at - (filter + 5)..term_end - (filter + 5))?;
+        let relations = current[from + 4..filter].trim();
+        let has_select = |text: &str| find_keyword(text, "SELECT", 0).is_some() || text.to_ascii_uppercase().contains("SELECT");
+        if has_select(&rest) || has_select(relations) {
+            return None;
+        }
+        Some(format!("SELECT DISTINCT {operand} FROM {relations} WHERE {rest}"))
+    })();
+    let Some(keys_sql) = keys_sql else { return Err(rows) };
+    let Ok(outer) = run_subquery_for(&keys_sql, database, tx, SubqueryNeed::Membership).await else {
+        return Err(rows);
+    };
+    // Worth it only when the outer side is the smaller one.
+    if outer.len() >= rows.len() / 2 {
+        return Err(rows);
+    }
+    let mut table = rasterizeddb_asm::table::KeyTable::<u64>::with_capacity(outer.len());
+    for row in &outer {
+        match row.columns.as_slice() {
+            [column] if column.column_type == DbType::NULL => {}
+            [column] => match integer_key(column) {
+                Some(key) => {
+                    table.entry(key, 0);
+                }
+                None => return Err(rows),
+            },
+            _ => return Err(rows),
+        }
+    }
+    let before = rows.len();
+    let mut rows = rows;
+    rows.retain(|r| match integer_key(&r.columns[0]) {
+        Some(key) => table.get(key).is_some(),
+        None => true,
+    });
+    SEMI_JOIN_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SEMI_JOIN_ROWS_CUT.fetch_add((before - rows.len()) as u64, std::sync::atomic::Ordering::Relaxed);
+    Ok(rows)
+}
+
 /// The rows of `found`, an `operand IN (SELECT e FROM … WHERE p)` whose
 /// inner query failed with an arithmetic fault, as a semi-join reads them:
 /// `p` is tested only on inner rows whose `e` is one of the operand's values
@@ -2700,6 +2903,15 @@ pub async fn substitute_in_subqueries(
                 None => return Err(e),
             },
             Err(e) => return Err(e),
+        };
+        // A long list of integer keys is cut to the ones an outer row can
+        // hold before it is written out (`semi_join_probe`).
+        let rows = if rows.len() >= SEMI_JOIN_AT && crate::simds::cpu::kernels_enabled() {
+            match Box::pin(semi_join_probe(&current, &found, rows, database, tx)).await {
+                Ok(rows) | Err(rows) => rows,
+            }
+        } else {
+            rows
         };
         // `(a, b) IN (SELECT x, y …)`: the rows as a row list, which the row
         // comparison reads three-valued (a NULL in either is UNKNOWN, `NOT
@@ -10317,6 +10529,11 @@ pub static ROW_RETRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// Nearest-neighbour pages the approximate index left short and the scan
 /// answered exactly instead (`vector_sql::without_candidates`).
 pub static KNN_EXACT_RESCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Searches whose best rows, proposed by their columns' indexes, came out
+/// short and were read from the rows instead.
+pub static SEARCH_TOP_RESCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Those asked of the indexes a second time, for more rows, before that.
+pub static SEARCH_TOP_WIDENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Statements answered from the one row. For tests and diagnostics.
 pub static EXTREMUM_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -12528,10 +12745,17 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
     }
 
     let mut out = String::with_capacity(text.len());
+    // Set by a term that ends in a `BETWEEN`'s lower bound: the term after
+    // the `AND` that follows is its upper bound, not a condition.
+    let mut upper_bound = false;
     for conjunct in split_boolean_terms(text) {
         match conjunct {
             BooleanPiece::Separator(sep) => out.push_str(sep),
             BooleanPiece::Term(term) => {
+                if std::mem::take(&mut upper_bound) && find_comparison(term).is_none() {
+                    out.push_str(&fold_operand(term, refused, per_row));
+                    continue;
+                }
                 // A bare boolean literal is a predicate in its own right, and
                 // the tokenizer reads only comparisons — `WHERE false` reached
                 // the parser as an empty token stream ("Unexpected end of token
@@ -12609,6 +12833,33 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
                         // PostgreSQL's to refuse.
                         if let Some(e) = constant_refusal(term.trim().trim_end_matches(';').trim_end()) {
                             refused.get_or_insert(e);
+                        }
+                        // `x BETWEEN lo AND hi`: each bound is an operand as
+                        // a comparison's is, and the splitter ends this term
+                        // at the `AND` between them. Left as written, a bound
+                        // that is a call or arithmetic over constants
+                        // (`date('1995-01-01')`, `now() - interval '1 day'`)
+                        // was computed again for every row the scan judged,
+                        // where the same bound after `>=` is computed once:
+                        // five times the scan's cost over six million rows.
+                        // And a NUMERIC column refused one (`BETWEEN
+                        // abs(-1000.5) AND 2000 * 2`: "operand size does not
+                        // match") that it takes after `>=`.
+                        if let Some(at) = crate::core::rql::join::find_keyword(term, "BETWEEN", 0) {
+                            let mut lower = at + "BETWEEN".len();
+                            let rest = term[lower..].trim_start();
+                            for word in ["SYMMETRIC", "ASYMMETRIC"] {
+                                if rest.get(..word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word))
+                                    && rest[word.len()..].starts_with(|c: char| c.is_whitespace())
+                                {
+                                    lower = term.len() - rest.len() + word.len();
+                                    break;
+                                }
+                            }
+                            out.push_str(&term[..lower]);
+                            out.push_str(&fold_operand(&term[lower..], refused, per_row));
+                            upper_bound = true;
+                            continue;
                         }
                         // A pattern computed from constants (`c LIKE '%' ||
                         // 'x' || '%'`) is folded as a comparison's operand
@@ -12883,6 +13134,44 @@ mod typed_literal_arithmetic_tests {
         // A column in the operand is never folded.
         let kept = fold_constants_in_predicate("l_shipdate < l_commitdate + interval '3' month");
         assert!(kept.contains("l_commitdate"), "{kept}");
+    }
+
+    /// Each bound of a `BETWEEN` is folded as the operand after `>=` is: to
+    /// the same text.
+    #[test]
+    fn between_bounds_are_folded_as_a_comparisons_operand_is() {
+        let bound = |operand: &str| {
+            let folded = fold_constants_in_predicate(&format!("x >= {operand}"));
+            folded.strip_prefix("x >= ").unwrap_or_else(|| panic!("{folded}")).to_string()
+        };
+        for (lo, hi) in [
+            ("date('1995-01-01')", "date('1996-12-31')"),
+            ("date '1995-01-01' + interval '1' month", "date '1995-06-01'"),
+            ("abs(-1000.5)", "2000 * 2"),
+            ("lower('A')", "upper('c')"),
+            ("1 + 1", "10"),
+            ("'a' || ' '", "'zz'"),
+            ("timestamp '2020-01-01 10:00:00' - interval '1 hour'", "timestamp '2020-01-02 00:00:00'"),
+            ("1.5::float8", "2.5::real"),
+        ] {
+            let (lo_folded, hi_folded) = (bound(lo), bound(hi));
+            for (not, symmetric) in [("", ""), ("NOT ", ""), ("", " SYMMETRIC"), ("NOT ", " ASYMMETRIC")] {
+                let folded = fold_constants_in_predicate(&format!("a = 1 AND x {not}BETWEEN{symmetric} {lo} AND {hi} OR b < 2"));
+                assert_eq!(folded, format!("a = 1 AND x {not}BETWEEN{symmetric} {lo_folded} AND {hi_folded} OR b < 2"), "{lo} .. {hi}");
+            }
+        }
+        // A bound that is arithmetic is the number it comes to.
+        assert_eq!(fold_constants_in_predicate("d BETWEEN 1 + 1 AND 2 * 3"), "d BETWEEN 2 AND 6");
+        // A bound with a column in it stays as written, and so does the
+        // condition after a BETWEEN that had none to fold.
+        let kept = "d BETWEEN lo AND hi + 1 AND e < f";
+        assert_eq!(fold_constants_in_predicate(kept), kept);
+        // Inside parentheses, and twice in one predicate.
+        let folded = fold_constants_in_predicate("(d BETWEEN 1 + 1 AND 2 * 3) AND e BETWEEN 2 * 2 AND 5");
+        assert_eq!(folded, "(d BETWEEN 2 AND 6) AND e BETWEEN 4 AND 5");
+        // A sequence drawn per row is left to the evaluator in a condition.
+        let per_row = "d BETWEEN nextval('s') AND 5";
+        assert_eq!(super::fold_constants_in_predicate_into(per_row, &mut None, true), per_row);
     }
 }
 
@@ -14192,6 +14481,18 @@ fn supply_generated_values(
             computed.push((g.column.clone(), literal));
             continue;
         }
+        // A `search_text` column's companions, the same way: the lexemes of
+        // its text, and its vector (now, or NULL for the embedding task).
+        match crate::core::search::eval::companion_literal(&g.column, &g.expression, &values) {
+            Some(Ok(literal)) => {
+                computed.push((g.column.clone(), literal));
+                continue;
+            }
+            Some(Err(reason)) => {
+                return Some(Err(format!("the search_text column \"{}\" could not be embedded: {}", g.column, reason)));
+            }
+            None => {}
+        }
         let substituted = match substitute_columns(&g.expression, &values) {
             Ok(text) => text,
             Err(reason) => return Some(Err(reason)),
@@ -14242,6 +14543,19 @@ fn supply_generated_values(
             }
         };
         computed.push((g.column.clone(), literal));
+    }
+    // A text stored without its vector is the embedding task's, however the
+    // vector's NULL was reached: the text as one plain literal, or one the
+    // expression had to be evaluated for.
+    if let Some(schema) = schema {
+        for (column, literal) in &computed {
+            if literal == "NULL"
+                && let Some((text, crate::core::search::Kind::Vector(_))) = crate::core::search::companion_of(column)
+                && values.iter().any(|(name, value)| name.eq_ignore_ascii_case(text) && !value.trim().eq_ignore_ascii_case("NULL"))
+            {
+                crate::core::semantic::pending::mark_text(database.id, &schema.name, text);
+            }
+        }
     }
 
     supplied_defaults.extend(computed);
@@ -14504,6 +14818,16 @@ fn generated_update_statement(
         if crate::core::rql::generated::expression_for(name, &schema.generated).is_none() {
             continue;
         }
+        // The embedding task's store of a vector companion
+        // (`semantic::pending`): the one value such a column takes that its
+        // expression did not make.
+        if crate::core::search::eval::is_store_assignment(name, value) {
+            // Checked here, where it can be refused; written as its literal
+            // below.
+            crate::core::search::eval::store_literal(value)?;
+            defaulted = true;
+            continue;
+        }
         if !value.trim().eq_ignore_ascii_case("DEFAULT") {
             return Err(format!(
                 "column \"{}\" can only be updated to DEFAULT: it is a generated column",
@@ -14537,6 +14861,11 @@ fn generated_update_statement(
                 && crate::core::rql::generated::expression_for(&column, &schema.generated).is_some()
             {
                 format!("{} = {}", column, column)
+            } else if crate::core::search::eval::is_store_assignment(&column, value) {
+                match crate::core::search::eval::store_literal(value) {
+                    Ok(literal) => format!("{} = {}", column, literal),
+                    Err(_) => assignment.trim().to_string(),
+                }
             } else {
                 assignment.trim().to_string()
             }
@@ -14598,6 +14927,12 @@ fn recompute_generated_in_update(
     let Some(assignments) = crate::core::rql::lexer_ur::assignments_of_update(sql) else {
         return Ok(());
     };
+    // A vector companion the embedding task stores is kept as assigned.
+    let stored: Vec<String> = assignments
+        .iter()
+        .filter(|(name, value)| crate::core::search::eval::is_stored_literal(name, value))
+        .map(|(name, _)| name.clone())
+        .collect();
     // A generated column's own `g = g` placeholder is not an input of anything.
     // A timestamp assigned as a literal goes in typed as its column, as the
     // INSERT path substitutes it (`generated::as_stored`).
@@ -14632,6 +14967,9 @@ fn recompute_generated_in_update(
     let fields: Vec<crate::core::row::schema::SchemaField> = schema.fields.to_vec();
 
     for g in schema.generated.iter().filter(|g| !g.is_deleted) {
+        if stored.iter().any(|s| s.eq_ignore_ascii_case(&g.column)) {
+            continue;
+        }
         let Some(field) = schema
             .fields
             .iter()
@@ -18436,6 +18774,29 @@ fn retypes_to_text(detail: &str) -> bool {
         .any(|t| ty.starts_with(t) && !ty[t.len()..].trim_start().starts_with("[]"))
 }
 
+/// Runs the statements a `search_text` declaration is made or unmade with
+/// (`search::sql`): `ALTER TABLE`s, and the `CREATE INDEX`/`DROP INDEX` of
+/// the column's own indexes. Each node runs them for itself from the
+/// statement that declared the column, so none is replicated on its own.
+async fn run_search_statements(statements: Vec<String>, database: &Arc<Database>, tx: TxId) -> Vec<u8> {
+    let mut last = ddl_ok(0);
+    for statement in statements {
+        let head = statement.trim_start().get(..12).unwrap_or("").to_ascii_uppercase();
+        last = if head.starts_with("CREATE INDEX") {
+            Box::pin(execute_create_index(&statement, database)).await
+        } else if head.starts_with("DROP INDEX") {
+            Box::pin(execute_drop_index(&statement, database)).await.unwrap_or_else(|| ddl_ok(0))
+        } else {
+            DROPPING_COMPANION.scope((), Box::pin(execute_alter_table(&statement, database, tx))).await
+        };
+        // A status-0 frame is success; anything else ends it.
+        if last.first() != Some(&0) {
+            return last;
+        }
+    }
+    last
+}
+
 /// Applies every action in an `ALTER TABLE`.
 ///
 /// A statement may carry a comma-separated action list, and each action is
@@ -18443,6 +18804,20 @@ fn retypes_to_text(detail: &str) -> bool {
 /// followed by later ones landing on a half-changed table.
 async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> Vec<u8> {
     use crate::core::rql::lexer_alter;
+
+    // A `search_text` column added, declared, undeclared or dropped: the
+    // statements that do it (`search::sql::alter_statements`), each run in
+    // turn; none of them is one again.
+    if crate::core::search::enabled()
+        && let Some(expanded) = crate::core::search::sql::alter_statements(sql, &|table| {
+            database.schema_view(table).map(|view| crate::core::search::sql::TableFacts::of(view.schema()))
+        })
+    {
+        return match expanded {
+            Ok(statements) => Box::pin(run_search_statements(statements, database, tx)).await,
+            Err(e) => ddl_error(&e),
+        };
+    }
 
     // A column given a nondeterministic collation here would compare by its
     // bytes: refused until ALTER can make its key companion.
@@ -19732,8 +20107,12 @@ fn sequences_named_elsewhere(
 async fn compute_generated_column(database: &Arc<Database>, table_name: &str, column: &str, tx: TxId) -> Vec<u8> {
     // A case-insensitive column's key companion is hidden, so no statement
     // names it: writing its column recomputes it.
-    let sql = match crate::core::rql::collation::companion_of(column) {
-        Some((base, _)) => {
+    // The same for a `search_text` column's companions.
+    let base = crate::core::rql::collation::companion_of(column)
+        .map(|(base, _)| base)
+        .or_else(|| crate::core::search::companion_of(column).map(|(base, _)| base));
+    let sql = match base {
+        Some(base) => {
             let base = crate::core::rql::collation::ident(base);
             format!("UPDATE {} SET {base} = {base}", table_name)
         }
@@ -20290,6 +20669,9 @@ async fn execute_alter_table_action(
                         .is_some_and(|e| e.eq_ignore_ascii_case(g.trim()))
                 })
             });
+            // A `search_text` column's companion, as `search::sql` adds it.
+            let companion = companion
+                || generated.as_deref().is_some_and(|g| crate::core::search::is_own_companion(&name, g));
             if nullable::is_hidden(&name)
                 && !companion
                 && !nullable::is_tick_digit(&name)
@@ -20674,7 +21056,8 @@ async fn execute_alter_table_action(
                 Some(field)
                     if !nullable::is_hidden(&name)
                         || (DROPPING_COMPANION.try_with(|_| ()).is_ok()
-                            && crate::core::rql::collation::is_companion(&name)) =>
+                            && (crate::core::rql::collation::is_companion(&name)
+                                || crate::core::search::is_companion(&name))) =>
                 {
                     field.clone()
                 }
@@ -22636,7 +23019,7 @@ fn sort_rows_by_expressions(
             };
             for (index, span) in crate::core::row::row::serialized_rows(rows_bytes).enumerate() {
                 let span = span.map_err(|e| e.to_string())?;
-                match lone.and_then(|expr| crate::core::rql::expr::distance_of_serialized(expr, span, schema)) {
+                match lone.and_then(|expr| crate::core::rql::expr::key_of_serialized(expr, span, schema)) {
                     Some(key) => keyed.push((vec![key?], index)),
                     None => {
                         let row = Row::decode(span).map_err(|e| e.to_string())?;
@@ -25880,7 +26263,24 @@ async fn execute_with_need_inner(
                 }
                 return response;
             }
-            let response = if crate::core::rql::path_index::parse_create(sql).is_some() {
+            // A `search_text` column's own index, written out: what a dump
+            // of the table restores it with (`search::sql::restore_statement`).
+            #[cfg(feature = "search")]
+            let restored = if crate::core::search::enabled() {
+                crate::core::search::sql::restore_statement(sql, &|table| {
+                    database.schema_view(table).map(|view| crate::core::search::sql::TableFacts::of(view.schema()))
+                })
+            } else {
+                None
+            };
+            #[cfg(not(feature = "search"))]
+            let restored: Option<Option<String>> = None;
+            let response = if let Some(declare) = restored {
+                match declare {
+                    Some(alter) => Box::pin(execute_alter_table(&alter, &database, tx)).await,
+                    None => ddl_ok(0),
+                }
+            } else if crate::core::rql::path_index::parse_create(sql).is_some() {
                 Box::pin(execute_create_path_index(sql, &database)).await
             } else {
                 Box::pin(execute_create_index(sql, &database)).await
@@ -26098,8 +26498,15 @@ async fn execute_with_need_inner(
                 {
                     return ddl_error(&e);
                 }
+                // `search_text` columns get their companions
+                // (`search::sql::apply_to_create`) and, once the table is
+                // made, their indexes.
+                let search_indexes = match crate::core::search::sql::apply_to_create(&query_sql(&query), &mut create_table) {
+                    Ok(decls) => crate::core::search::sql::index_statements(&create_table.table_name, &decls),
+                    Err(e) => return ddl_error(&e),
+                };
                 if let Some(clause) = partition {
-                    return Box::pin(execute_create_partitioned(
+                    let created = Box::pin(execute_create_partitioned(
                         &database,
                         create_table,
                         clause,
@@ -26108,6 +26515,11 @@ async fn execute_with_need_inner(
                         &query,
                     ))
                     .await;
+                    if created.first() != Some(&0) || search_indexes.is_empty() {
+                        return created;
+                    }
+                    let indexed = Box::pin(run_search_statements(search_indexes, &database, tx)).await;
+                    return if indexed.first() == Some(&0) { created } else { indexed };
                 }
                 // A JSON column's DEFAULT is a document, and the column holds a
                 // reference. Resolved before the table is registered, so the
@@ -26150,6 +26562,12 @@ async fn execute_with_need_inner(
                     // `CREATE TABLE` dropped as "superseded" would leave every
                     // statement after it with nowhere to go.
                     note_write(&database, tx, depth, &replicated.take().unwrap_or_else(|| query_sql(&query)), None);
+                    if !search_indexes.is_empty() {
+                        let indexed = Box::pin(run_search_statements(search_indexes, &database, tx)).await;
+                        if indexed.first() != Some(&0) {
+                            return indexed;
+                        }
+                    }
                     let mut result: [u8; 1] = [0u8; 1];
                     result[0] = 0;
                     return result.to_vec();
@@ -26683,6 +27101,11 @@ async fn execute_with_need_inner(
             {
                 error!("{}", e);
                 return ddl_error(&e);
+            }
+            // A semantic `search_text` column's text is assigned: its vector
+            // is the embedding task's to make again.
+            if crate::core::search::eval::update_leaves_text_unembedded(&query_sql(&query), &table.schema.generated) {
+                crate::core::semantic::pending::mark(database.id, &table.schema.name);
             }
 
             // Every `CHECK` is judged by the write, against each row as it
@@ -28533,9 +28956,15 @@ async fn execute_query_rows_body(
     // out rows that are not among that many nearest (`vector::NearestKeep`).
     // Under the conditions `expr_sort_cap` (below) cuts the sort by; the
     // sort still runs, over what the workers kept.
+    // `ORDER BY search_score() DESC[, …] LIMIT k` the same way, by the score:
+    // a search for a common word matches a large part of the table, and
+    // every matching row was written out, decoded and scored again to keep
+    // twenty.
     let nearest_keep: Option<std::sync::Arc<crate::core::vector::NearestKeep>> = match order_exprs.as_slice() {
-        [(key, false, None)]
+        [(key, descending, None), rest @ ..]
             if has_order_exprs
+                && if *descending { crate::core::rql::expr::is_search_score(key) } else { rest.is_empty() && crate::core::rql::expr::is_column_distance(key) }
+
                 && crate::core::vector::nearest_scan()
                 && source.is_single()
                 && !distinct
@@ -28544,7 +28973,6 @@ async fn execute_query_rows_body(
                 && row_lock.is_none()
                 && lock_fetch.is_none()
                 && !skip_locked
-                && crate::core::rql::expr::is_column_distance(key)
                 && !crate::core::rql::expr::output_is_wide(key) =>
         {
             written_limit
@@ -28556,6 +28984,17 @@ async fn execute_query_rows_body(
                         key: key.clone(),
                         schema: slot_schema.to_vec(),
                         cap,
+                        ties: !rest.is_empty(),
+                        // The indexes propose rows the search finds: every
+                        // row of the answer is one only while the search is
+                        // a conjunct of the clause, which a clause with no
+                        // `OR` and no `NOT` is known to be.
+                        index_top: *descending
+                            && !crate::core::search::sql::has_or_or_not(&query_row.where_clause),
+                        // Another condition turns some of them away:
+                        // more are asked for at once.
+                        top_factor: if crate::core::search::sql::has_and(&query_row.where_clause) { 16 } else { 4 },
+                        top_cut: std::sync::atomic::AtomicBool::new(false),
                     })
                 })
         }
@@ -28581,7 +29020,12 @@ async fn execute_query_rows_body(
     } else {
         None
     };
-    let knn_retry = knn_exact.as_ref().map(|_| {
+    // A search's best rows proposed by its columns' indexes
+    // (`index::gin::search_top`) and read short of what the statement can
+    // use: a row deleted since, or another condition, dropped some while
+    // other rows match. Scanned again without the proposal.
+    let top_retry = nearest_keep.clone().filter(|keep| keep.index_top && knn_exact.is_none());
+    let knn_retry = (knn_exact.is_some() || top_retry.is_some()).then(|| {
         (
             query_row.query_row_fetch.clone(),
             query_row.requested_row_fetch.clone(),
@@ -28610,29 +29054,73 @@ async fn execute_query_rows_body(
                 tx,
             )))
             .await;
-        if let (Some((exact_where, cap)), Some((query_fetch, requested_fetch, order_by, keep))) = (&knn_exact, knn_retry)
-            && let Ok((rows, _)) = &scanned
-            && crate::core::row::row::serialized_rows(rows).take(*cap).count() < *cap
-        {
-            KNN_EXACT_RESCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let keep = keep.map(|k| {
-                std::sync::Arc::new(crate::core::vector::NearestKeep {
-                    where_clause: exact_where.as_str().into(),
-                    key: k.key.clone(),
-                    schema: k.schema.clone(),
-                    cap: k.cap,
-                })
-            });
-            scanned = crate::core::vector::nearest_scope(keep, source.query_bytes_reporting(
-                exact_where,
-                slot_schema,
-                query_fetch,
-                requested_fetch,
-                query_row.limit,
-                order_by,
-                tx,
-            ))
-            .await;
+        if let Some((query_fetch, requested_fetch, order_by, keep)) = knn_retry {
+            let short = |cap: usize| matches!(&scanned, Ok((rows, _)) if crate::core::row::row::serialized_rows(rows).take(cap).count() < cap);
+            if let Some((exact_where, cap)) = &knn_exact {
+                if short(*cap) {
+                    KNN_EXACT_RESCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let keep = keep.map(|k| {
+                        std::sync::Arc::new(crate::core::vector::NearestKeep {
+                            where_clause: exact_where.as_str().into(),
+                            key: k.key.clone(),
+                            schema: k.schema.clone(),
+                            cap: k.cap,
+                            ties: k.ties,
+                            index_top: false,
+                            top_factor: 0,
+                            top_cut: std::sync::atomic::AtomicBool::new(false),
+                        })
+                    });
+                    scanned = crate::core::vector::nearest_scope(keep, source.query_bytes_reporting(
+                        exact_where,
+                        slot_schema,
+                        query_fetch,
+                        requested_fetch,
+                        query_row.limit,
+                        order_by,
+                        tx,
+                    ))
+                    .await;
+                }
+            } else if let Some(top) = &top_retry
+                && top.top_cut.load(std::sync::atomic::Ordering::Relaxed)
+                && short(top.cap)
+            {
+                // Twelve times as many first: another condition that keeps
+                // one row in twenty still fills the page from them. Then
+                // the rows.
+                for factor in [48usize, 0] {
+                    if factor == 0 {
+                        SEARCH_TOP_RESCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        SEARCH_TOP_WIDENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let keep = std::sync::Arc::new(crate::core::vector::NearestKeep {
+                        where_clause: top.where_clause.clone(),
+                        key: top.key.clone(),
+                        schema: top.schema.clone(),
+                        cap: top.cap,
+                        ties: top.ties,
+                        index_top: factor != 0,
+                        top_factor: factor,
+                        top_cut: std::sync::atomic::AtomicBool::new(false),
+                    });
+                    scanned = crate::core::vector::nearest_scope(Some(keep.clone()), crate::core::row::shaped::scope(shaped_by_scan.clone(), source.query_bytes_reporting(
+                        &query_row.where_clause,
+                        slot_schema,
+                        query_fetch.clone(),
+                        requested_fetch.clone(),
+                        query_row.limit,
+                        order_by.clone(),
+                        tx,
+                    )))
+                    .await;
+                    let short = matches!(&scanned, Ok((rows, _)) if crate::core::row::row::serialized_rows(rows).take(top.cap).count() < top.cap);
+                    if !(keep.top_cut.load(std::sync::atomic::Ordering::Relaxed) && short) {
+                        break;
+                    }
+                }
+            }
         }
         match scanned
         {
