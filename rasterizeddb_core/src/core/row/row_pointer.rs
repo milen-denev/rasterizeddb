@@ -954,6 +954,11 @@ impl RowWriter {
         Self { cells, fixed_bytes, strings, usable }
     }
 
+    /// `false` when no row of this fetch can be written this way.
+    pub fn usable(&self) -> bool {
+        self.usable
+    }
+
     /// Appends `pointer`'s row to `out`; `false`, with `out` as long as it
     /// was, when it cannot be written this way and is to be fetched instead.
     #[inline]

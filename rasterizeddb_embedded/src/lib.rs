@@ -1217,6 +1217,17 @@ impl std::fmt::Debug for EmbeddedDatabase {
 impl EmbeddedDatabase {
     /// Runs `request` on the engine's runtime; the answer as rows.
     async fn send(&self, request: Vec<u8>) -> rasterizeddb_client::Result<rasterizeddb_client::Rows> {
+        // A learned point read by a unique key is answered here, on the
+        // caller's thread, with no hop to the engine's runtime (the engine's
+        // express lane, which waits for nothing). Anything else, and any
+        // request while another of this session is being served, goes the
+        // usual way.
+        if let Some(direct) = self.direct.as_ref()
+            && let Ok(session) = direct.try_lock()
+            && let Some(answer) = session.try_express(&request)
+        {
+            return rasterizeddb_client::__private::decode_answer(answer);
+        }
         let direct = self.direct.clone().expect("held until drop");
         let answer = self
             .handle

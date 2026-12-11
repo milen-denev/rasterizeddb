@@ -507,6 +507,15 @@ impl Recording {
     pub fn probe(&self) -> Arc<Probe> {
         self.probe.clone()
     }
+
+    /// What [`note_shape`] and [`note_rows`] record from inside a measured
+    /// statement, for one answered with no task around it
+    /// (`core::rql::express`): the learned statement it is an execution of,
+    /// and the rows it returned.
+    pub(crate) fn served(&self, shape: &Arc<ShapeStats>, rows: u64) {
+        let _ = self.probe.shape.set(shape.clone());
+        self.probe.rows.fetch_add(rows, Ordering::Relaxed);
+    }
 }
 
 /// Starts timing a statement, or returns `None` when this surface is off.

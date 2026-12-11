@@ -4092,6 +4092,10 @@ struct PreparedLearned {
     /// On a plain table, the full-key point shape's index derivation
     /// ([`LearnedIndex`]).
     index: LearnedIndex,
+    /// The statement's express plan (`core::rql::express`), made from the
+    /// parse and a ready `index` the first time it is asked for
+    /// ([`express_plan`]). Emptied wherever either changes.
+    express: crate::core::rql::express::ExpressSlot,
     /// The shape epoch of the instance both verifying executions read
     /// (§7 `shape_epoch`, Q7). The executor re-checks it after the lock: a
     /// change while a run waited takes the text path in the same `Execute`.
@@ -9289,6 +9293,68 @@ enum WatchStep {
     Text,
 }
 
+/// The express plan (`core::rql::express`) of a statement whose learned
+/// state is `prepared`, for an execution bringing `literals`, and the
+/// learned statement it belongs to: `Some` only where [`watch_step`] would
+/// answer [`WatchStep::Run`] for the same execution, and only for a
+/// statement with nothing listed, whose every value is then a value of the
+/// template and nothing else.
+///
+/// `prepared` is not changed: an execution this turns away (a schema
+/// change since the parse was learned included) is `watch_step`'s, which
+/// decides what the statement does next.
+fn express_plan<'p>(
+    prepared: &'p PreparedSelect,
+    database: &Arc<Database>,
+    generation: u64,
+    literals: &[&str],
+) -> Option<(&'p PreparedLearned, &'p crate::core::rql::express::ExpressPlan)> {
+    use crate::core::rql::express::Why;
+    use crate::core::rql::prepared as pr;
+    let l = match prepared {
+        PreparedSelect::Ready(l) => l,
+        // Learned once and asked the same values again: the parse answers
+        // exactly those (`watch_step`), with the index checked for them.
+        PreparedSelect::Candidate(l)
+            if l.exact && literals.len() == l.literals.len() && literals.iter().zip(&l.literals).all(|(now, first)| *now == first.as_str()) =>
+        {
+            l
+        }
+        _ => return Why::NotReady.left(),
+    };
+    if l.generation != generation {
+        return Why::Stale.left();
+    }
+    // As `watch_step` runs them: a pinned or tied value only as the literal
+    // it was learned with (learned from one key asked twice, a statement
+    // answers that key until another comes and is watched).
+    let moved = |flags: &[bool]| {
+        flags.iter().zip(literals.iter().zip(&l.literals)).any(|(flag, (now, first))| *flag && *now != first.as_str())
+    };
+    if literals.len() != l.classes.len() || moved(&l.pinned) || moved(&l.tied) || l.listed.iter().any(|i| *i) {
+        return Why::Values.left();
+    }
+    // As `watch_step` classes them: a value the text never names arrives
+    // empty and has no class.
+    if literals.iter().zip(&l.classes).any(|(lit, class)| lit.is_empty() || pr::literal_class(lit) != Some(*class)) {
+        return Why::Values.left();
+    }
+    let LearnedIndex::Ready(index) = &l.index else {
+        return Why::NoIndex.left();
+    };
+    let plan = l
+        .express
+        .get_or_init(|| {
+            crate::core::rql::express::ExpressPlan::derive(database, &l.table_name, &l.query_row, index, l.shape_epoch)
+                .map(StdArc::new)
+        })
+        .as_deref();
+    match plan {
+        Some(plan) => Some((l, plan)),
+        None => Why::NoPlan.left(),
+    }
+}
+
 /// Decides [`WatchStep`] for a statement whose learned state is `prepared`
 /// and whose text, values as `$n`, is `sql`; `literals` are this
 /// execution's values as written and `classes` their literal classes.
@@ -9665,6 +9731,7 @@ fn learn_into(
                 exact: false,
                 route: None,
                 index: LearnedIndex::None,
+                express: Default::default(),
                 shape_epoch,
                 #[cfg(feature = "query_stats")]
                 stats: Default::default(),
@@ -9696,6 +9763,7 @@ fn learn_into(
                 // plan is derived and checked again for both.
                 if matches!(l.index, LearnedIndex::None) && l.route.is_none() {
                     l.index = derive_index(database, &l, &columns, &literals);
+                    l.express = Default::default();
                 }
                 PreparedSelect::Candidate(l)
             } else {
@@ -9735,6 +9803,7 @@ fn learn_into(
                 let mut query_row = query_row;
                 query_row.where_clause = String::new();
                 l.query_row = query_row;
+                l.express = Default::default();
                 PreparedSelect::Ready(l)
             } else {
                 // The text path made something the template would not have:
@@ -9941,6 +10010,7 @@ fn settle_index(database: &Arc<Database>, prepared: &mut PreparedSelect, check: 
         return;
     }
     l.index = if ok { LearnedIndex::Ready(check.plan.clone()) } else { LearnedIndex::None };
+    l.express = Default::default();
 }
 
 /// One statement, with what its text says it reads and writes when it runs

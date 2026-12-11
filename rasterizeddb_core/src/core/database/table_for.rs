@@ -304,6 +304,48 @@ impl Database {
         Ok(self.relation(name))
     }
 
+    /// Runs `read` on the plain table `name` owns now, as an express reader
+    /// of it (`core::rql::express`): what [`Database::relation_for`] gives a
+    /// statement under ACCESS SHARE, for a read that is no statement and
+    /// has no owner to hold a lock for. `None`, `read` not run, when it
+    /// cannot be given so without waiting: a strong lock held or pending on
+    /// the name (`TableLocks::express_enter`), no live plain table under it
+    /// exactly as spelled, or an instance at another shape epoch than
+    /// `shape_epoch`, the one the caller's plan was made for.
+    ///
+    /// `lock_slot` is `TableLocks::express_slot` of the name's lock key.
+    /// The reader is inside from before the slot is read until `read`
+    /// returns, so the instance `read` is handed stays the name's for all of
+    /// it: only an ACCESS EXCLUSIVE holder swaps or drops one, and it waits
+    /// for the reader to leave.
+    pub(crate) fn express_table<R>(
+        &self,
+        name: &str,
+        lock_slot: u32,
+        shape_epoch: u64,
+        read: impl FnOnce(&DbTable) -> Option<R>,
+    ) -> Option<R> {
+        if lock_exempt(name) {
+            return None;
+        }
+        // A test that parks this table's readers at their lock means the
+        // statement path, which is where they park.
+        #[cfg(any(test, feature = "test_tokens"))]
+        if test_hooks::parks(name, TableMode::AccessShare) {
+            return None;
+        }
+        let _inside = self.row_locks.table_locks().express_enter(lock_slot)?;
+        if self.is_partitioned_exactly(name) {
+            return None;
+        }
+        let slot = self.slot_exactly(name)?;
+        if !slot.is_live() || slot.shape_epoch() != shape_epoch {
+            return None;
+        }
+        let table = slot.load();
+        read(&table)
+    }
+
     /// [`Database::relation_for`] for a foreign key's check of its other
     /// side: not a read a serializable transaction is held to
     /// (`mvcc::ssi::untracked`), since key and row locks already order a

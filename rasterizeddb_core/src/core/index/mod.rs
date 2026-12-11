@@ -909,6 +909,38 @@ impl LiveIndex {
         Some(out)
     }
 
+    /// [`Self::try_slots_for_key`] for a key expected to list a few slots (a
+    /// unique index's), into `out` with nothing allocated for them: every
+    /// slot that may hold exactly `key`, in no order, a slot possibly twice.
+    /// `false`, `out` unspecified, when the answer is not certain (a paged
+    /// index whose runs could not be read): the caller answers another way.
+    pub(crate) fn point_slots(&self, key: &[u8], out: &mut SmallVec<[u64; 8]>) -> bool {
+        match &self.data {
+            Data::BTree(map) => {
+                if let Some(slots) = map.read().get(key) {
+                    out.extend_from_slice(slots);
+                }
+            }
+            Data::Hash(shards, _) => {
+                if let Some(slots) = shards[self.shard(key)].read().get(key) {
+                    out.extend_from_slice(slots);
+                }
+            }
+            Data::Paged(store) => match store.posting(key) {
+                Ok(listed) => out.extend_from_slice(&listed),
+                Err(e) => {
+                    log::error!("index {}: {e}; answering without it", self.decl.name);
+                    return false;
+                }
+            },
+        }
+        let unkeyed = self.unkeyed.read();
+        if !unkeyed.is_empty() {
+            out.extend_from_slice(&unkeyed);
+        }
+        true
+    }
+
     fn append_unkeyed(&self, out: &mut Vec<u64>) {
         out.extend_from_slice(&self.unkeyed.read());
     }

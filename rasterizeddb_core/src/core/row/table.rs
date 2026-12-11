@@ -784,6 +784,9 @@ pub static POINT_ROWS: AtomicU64 = AtomicU64::new(0);
 /// The most candidates `Table::point_rows` reads itself.
 const POINT_ROWS_MAX: usize = 8;
 
+/// Point reads answered by [`Table::express_point`]. For tests and A/B runs.
+pub static EXPRESS_POINTS: AtomicU64 = AtomicU64::new(0);
+
 /// What [`Table::ordered_window_rows`] made of an ordered, limited read.
 enum Ordered {
     /// Its rows, read from an index in order.
@@ -6783,6 +6786,144 @@ impl<S: StorageIO> Table<S> {
             shape.scan_shaped();
         }
         Ok(Some(out))
+    }
+
+    /// The rows a full-key equality on a unique index finds, written to
+    /// `out` as `writer` writes them: [`Self::point_rows`] for a caller that
+    /// is not a statement (`core::rql::express`), start to end on the
+    /// calling thread, awaiting nothing and holding no lock it could wait
+    /// for. `Some(rows written)`, or `None`, with `out` as long as it was,
+    /// when it cannot answer for certain this way, and the statement path
+    /// answers instead.
+    ///
+    /// The caller holds what a statement's ACCESS SHARE gives it
+    /// (`TableLocks::express_enter`), so the instance is the name's and no
+    /// DDL acts on it meanwhile. Everything else a read holds is taken
+    /// here, in a scan's order: the compaction gate (tried, never waited
+    /// for), the read ticket, then the snapshot, then the candidates.
+    ///
+    /// The snapshot is one taken outside any transaction (`NO_TX`): the
+    /// read is a statement of its own that wrote nothing, so no version is
+    /// its own, and what it sees is what was committed when it was taken.
+    /// It is registered like any other, so reclamation keeps what it sees
+    /// until it is dropped.
+    ///
+    /// The candidates are a scan's for this key: the slots the index lists
+    /// under it, and every slot appended since the table's length was
+    /// sampled before the index was asked. Each is passed over if it is
+    /// deleted or not visible, kept only if its key cells hold the key's
+    /// bytes, and written from where it lies. A candidate that cannot be
+    /// read where it lies (a staged append, a compressed value, an in-place
+    /// write that keeps landing) makes the whole call `None`.
+    pub(crate) fn express_point(
+        &self,
+        levels: &[(u32, DbType, &[u8])],
+        key_fetch: &RowFetch,
+        writer: &crate::core::row::row_pointer::RowWriter,
+        limit: Option<u64>,
+        out: &mut Vec<u8>,
+    ) -> Option<u64> {
+        let d = self.data().ok()?;
+        // A table that checks each row it reads against its checksum reads
+        // through its scan, which does.
+        if levels.is_empty() || self.gate.loads().loading() || d.row_verifier.is_some() {
+            return None;
+        }
+        let indexes = d.indexes.as_ref().filter(|i| i.is_ready())?;
+        let columns: SmallVec<[u32; 3]> = levels.iter().map(|(wo, _, _)| *wo).collect();
+        let index = indexes.exact(&columns)?;
+        if !index.decl.unique || index.decl.is_deleted || index.path.is_some() {
+            return None;
+        }
+        // The key's bytes are compared as the cells' bytes: the index's own
+        // column types say the cells are what the key was bound as.
+        if index.columns.iter().any(|(wo, ty)| !levels.iter().any(|(w, t, _)| w == wo && t == ty)) {
+            return None;
+        }
+        let key = index.key_of_values(|wo| levels.iter().find(|(w, _, _)| *w == wo).map(|(_, _, bytes)| *bytes))?;
+
+        let _gate = self.compaction_gate.try_read().ok()?;
+        let _read = d.read_guard();
+        let visibility = self.visibility_for(crate::core::mvcc::transaction::NO_TX);
+
+        let io_pointers: &S = &d.io_pointers;
+        let io_rows: &S = &d.io_rows;
+        // The length before the index is asked, as `key_candidates` samples
+        // it: a version appended since stays a candidate.
+        let mut sampled = 0usize;
+        if !io_pointers.try_with_resident(&mut |bytes: &[u8]| {
+            sampled = bytes.len() / ROW_POINTER_RECORD_LEN;
+            true
+        }) {
+            return None;
+        }
+        let mut listed: SmallVec<[u64; 8]> = SmallVec::new();
+        if !index.point_slots(&key, &mut listed) || listed.len() > POINT_ROWS_MAX {
+            return None;
+        }
+
+        // The candidates' records, decoded together under the pointers
+        // file's in-place count: the listed slots below the sampled length,
+        // then every slot from it to the length now.
+        let mut pointers: SmallVec<[RowPointer; 2]> = SmallVec::new();
+        let mut certain = true;
+        let read = io_pointers.try_with_resident(&mut |bytes: &[u8]| {
+            pointers.clear();
+            certain = true;
+            let now = bytes.len() / ROW_POINTER_RECORD_LEN;
+            if now < sampled || now - sampled > POINT_ROWS_MAX * 8 {
+                certain = false;
+                return true;
+            }
+            let record = |slot: usize| -> &[u8; ROW_POINTER_RECORD_LEN] {
+                let at = slot * ROW_POINTER_RECORD_LEN;
+                (&bytes[at..at + ROW_POINTER_RECORD_LEN]).try_into().expect("a record's length")
+            };
+            let mut seen: SmallVec<[u64; 8]> = SmallVec::new();
+            for &slot in listed.iter() {
+                if slot as usize >= sampled || seen.contains(&slot) {
+                    continue;
+                }
+                seen.push(slot);
+                let pointer = RowPointer::from_slice(record(slot as usize));
+                if !pointer.deleted && visibility.visible(pointer.deleted, pointer.xmin, pointer.xmax) {
+                    pointers.push(pointer);
+                }
+            }
+            for slot in sampled..now {
+                let pointer = RowPointer::from_slice(record(slot));
+                if !pointer.deleted && visibility.visible(pointer.deleted, pointer.xmin, pointer.xmax) {
+                    pointers.push(pointer);
+                }
+            }
+            true
+        });
+        if !read || !certain {
+            return None;
+        }
+
+        let mark = out.len();
+        let mut emitted = 0u64;
+        for pointer in pointers.iter() {
+            if limit.is_some_and(|l| emitted >= l) {
+                break;
+            }
+            match pointer.try_holds_key(io_rows, key_fetch, levels) {
+                Some(true) => {}
+                Some(false) => continue,
+                None => {
+                    out.truncate(mark);
+                    return None;
+                }
+            }
+            if branches::unlikely(!writer.try_write(pointer, io_rows, out)) {
+                out.truncate(mark);
+                return None;
+            }
+            emitted += 1;
+        }
+        EXPRESS_POINTS.fetch_add(1, AtomicOrdering::Relaxed);
+        Some(emitted)
     }
 
     /// The cells of the rows matching `query` as `reader` sees them, laid out

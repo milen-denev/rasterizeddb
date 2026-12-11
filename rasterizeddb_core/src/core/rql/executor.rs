@@ -10513,7 +10513,7 @@ fn row_retrim_switch() -> &'static std::sync::atomic::AtomicBool {
     })
 }
 
-fn row_retrim_on() -> bool {
+pub(crate) fn row_retrim_on() -> bool {
     row_retrim_switch().load(std::sync::atomic::Ordering::Relaxed)
 }
 

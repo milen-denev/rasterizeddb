@@ -7213,6 +7213,20 @@ pub struct NativeDirect {
 }
 
 impl NativeDirect {
+    /// Answers `request` on the calling thread if the express lane can
+    /// (`core::rql::express`): a learned point `SELECT` by a unique key, on
+    /// a connection that has run it before. `None` is every other request,
+    /// and every one the lane is not certain of: nothing was done for it,
+    /// and [`Self::request`] serves it.
+    ///
+    /// It awaits nothing and needs no runtime, no large stack and no task:
+    /// an embedder calls it from whatever thread it is on. One request at a
+    /// time, as [`Self::request`]: not while another request of this
+    /// connection is being served.
+    pub fn try_express(&self, request: &[u8]) -> Option<Vec<u8>> {
+        express_native_request(&self.connection, request)
+    }
+
     /// Serves one request: what a client would have written to the socket,
     /// answered with what the server would have written back.
     pub async fn request(&self, request: Vec<u8>) -> Vec<u8> {
@@ -7285,6 +7299,12 @@ async fn serve_native_request(
     connection: StdArc<NativeConnection>,
     request_vec: Vec<u8>,
 ) -> Vec<u8> {
+    // A learned point `SELECT` is answered here, before anything is set up
+    // for a statement; whatever the lane is not certain of goes on below
+    // exactly as it did.
+    if let Some(answer) = express_native_request(&connection, &request_vec) {
+        return answer;
+    }
     if let Some(rest) = request_vec.strip_prefix(crate::pgwire::NATIVE_ROLE_PREFIX) {
         return connection.name_role(rest).await;
     }
@@ -7355,6 +7375,58 @@ async fn serve_native_request(
     // answer; any other is answered exactly as before.
     let notices = connection.notices.load(std::sync::atomic::Ordering::Relaxed);
     process_native_request_for(context, principal, Some(session), request_vec, notices).await
+}
+
+/// An EXEC request answered on the express lane (`core::rql::express`), or
+/// `None`: the request is then served as every request is.
+///
+/// Everything [`serve_native_request`] and the dispatch under it settle
+/// before a learned statement runs is asked here in a form that waits for
+/// nothing, and whatever is not already settled is `None`: a connection
+/// with no session yet or not yet admitted (its first request does both),
+/// one that asked for notices, a policy that reads statements, a request
+/// that is not an EXEC request or is a malformed one (refused below, with
+/// its message). The session asks the rest ([`NativeSession::express`]).
+///
+/// What a statement has around it and this has not: a cancel signal and a
+/// statement timeout (it never waits and ends in microseconds), a
+/// statement clock (it calls no function), and the sequence flush (it
+/// draws from none). It is counted as a statement for the idle trimmer and
+/// recorded for `SHOW QUERIES` as the statement path records it.
+///
+/// [`NativeSession::express`]: crate::pgwire::NativeSession::express
+fn express_native_request(connection: &NativeConnection, request: &[u8]) -> Option<Vec<u8>> {
+    use std::sync::atomic::Ordering;
+    if !request.starts_with(rastcp::exec::PREFIX) || !crate::core::rql::express::enabled() {
+        return None;
+    }
+    let session = connection.session.get()?;
+    if !matches!(connection.admission.get(), Some(Ok(_)))
+        || connection.notices.load(Ordering::Relaxed)
+        || !native_learned_lane_on()
+        || crate::core::policy_hooks::installed()
+    {
+        return None;
+    }
+    let exec = rastcp::exec::decode(request)?.ok()?;
+    let _running = crate::idle_trim::statement();
+    #[cfg(feature = "query_stats")]
+    let recording = crate::core::query_stats::begin();
+    let answered = session.express(exec.sql, &exec.literals)?;
+    NATIVE_LEARNED_LANE.fetch_add(1, Ordering::Relaxed);
+    crate::pgwire::TEXT_RUNS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "query_stats")]
+    if let Some(recording) = recording {
+        recording.served(&answered.stats, rows_of(&answered.answer));
+        crate::core::query_stats::finish(
+            recording,
+            &exec.render(),
+            &session.database().name,
+            &connection.principal().user,
+            None,
+        );
+    }
+    Some(answered.answer)
 }
 
 /// Whether a native request's caller administers: an authenticated
