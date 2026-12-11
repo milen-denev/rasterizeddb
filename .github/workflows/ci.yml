@@ -257,7 +257,7 @@ jobs:
             [ -d "$dir" ] || continue
             find "$dir" -maxdepth 1 -regextype posix-extended -type f ! -name 'build_script_*' ! -name 'build-script-*' \
               -regex '.*/[a-z0-9_]+-[0-9a-f]{16}(\.exe|\.pdb)?' \
-              \( -name '*.exe' -o -name '*.pdb' -o -perm -u+x \) -print -delete | wc -l
+              \( -name '*.exe' -o -name '*.pdb' -o -perm -u+x \) -print -delete | wc -l || true
           done
           rm -rf "$debug/incremental"
           df -h . || true
@@ -268,6 +268,9 @@ jobs:
       # of them ran the disk out mid-run (run 47272185551, ENOSPC in
       # insert_update_fairness). A failed batch does not stop the later ones;
       # the step fails at the end if any did.
+      # A sweep that cannot delete does not fail the step: Windows can hold a
+      # test executable for a moment after it exits (run 48716000400, "Device
+      # or resource busy" with every test green).
       - name: Compatibility suite (PostgreSQL / MySQL / SQL Server drivers)
         shell: bash
         run: |
@@ -278,7 +281,8 @@ jobs:
               [ -d "$dir" ] || continue
               find "$dir" -maxdepth 1 -regextype posix-extended -type f ! -name 'build_script_*' ! -name 'build-script-*' \
                 -regex '.*/[a-z0-9_]+-[0-9a-f]{16}(\.exe|\.pdb)?' \
-                \( -name '*.exe' -o -name '*.pdb' -o -perm -u+x \) -delete
+                \( -name '*.exe' -o -name '*.pdb' -o -perm -u+x \) -delete ||
+                echo "a test executable is still held; the next sweep takes it"
             done
             df -h . | tail -1 || true
           }
