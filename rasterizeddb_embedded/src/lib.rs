@@ -21,6 +21,30 @@
 //! # Ok(()) }
 //! ```
 //!
+//! # In-process statements
+//!
+//! [`Embedded::database`] skips the endpoint: an [`EmbeddedDatabase`] hands
+//! each statement to the engine's runtime in memory and reads its answer as
+//! a [`Client`] would, with no socket, framing or connection task between.
+//! It is one session (open one per task that runs statements at once) and
+//! offers the statement calls (`run`, `query`, `query_with`, `execute`,
+//! `exec`); [`Embedded::connect`] has the rest of the client SDK.
+//!
+//! ```no_run
+//! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+//! use rasterizeddb_embedded::Builder;
+//!
+//! let db = Builder::open("./data").start().await?;
+//! let notes = db.database().await?;
+//! notes.run("CREATE TABLE IF NOT EXISTS notes (id BIGINT, body TEXT)").await?;
+//! notes.exec("INSERT INTO notes VALUES ($1, $2)", &[&1i64, &"hello"]).await?;
+//! let rows = notes.query_with("SELECT body FROM notes WHERE id = $1", &[&1i64]).await?;
+//! # let _ = rows;
+//! drop(notes);
+//! db.shutdown().await?;
+//! # Ok(()) }
+//! ```
+//!
 //! # Why a thread and an endpoint of its own
 //!
 //! - **Stacks.** The engine runs every statement on 32 MiB stacks, as the
@@ -144,7 +168,7 @@ use std::time::Duration;
 
 use rasterizeddb_core::auth::AuthMethod;
 use rasterizeddb_core::core::database::catalog::DatabaseCatalog;
-use rasterizeddb_core::core::database::{DEFAULT_DATABASE_NAME, Database, NativeListen};
+use rasterizeddb_core::core::database::{DEFAULT_DATABASE_NAME, Database, DirectEndpoint, NativeDirect, NativeListen};
 use rasterizeddb_core::native_auth::NativeAuthConfig;
 use settings::{Deferred, Settings};
 use tokio::sync::oneshot;
@@ -814,6 +838,8 @@ impl Builder {
                 login,
                 fingerprint: None,
                 catalog: None,
+                direct: None,
+                user: self.credentials.as_ref().map(|(user, _)| user.clone()),
                 stop: Some(stop_tx),
                 done: Some(done_rx),
                 thread: Some(thread),
@@ -854,6 +880,8 @@ impl Drop for EngineSlot {
 
 struct Ready {
     endpoint: String,
+    /// The engine's runtime and its in-memory endpoint ([`Embedded::database`]).
+    direct: (tokio::runtime::Handle, DirectEndpoint),
     catalog: rclite::Arc<DatabaseCatalog>,
     /// The loopback TCP listener's certificate, off unix.
     fingerprint: Option<[u8; 32]>,
@@ -928,9 +956,11 @@ fn engine_thread(
             }
         };
         let handles = server.shutdown_handles();
+        let direct = (tokio::runtime::Handle::current(), server.direct_endpoint());
         let serving = tokio::spawn(server.run());
         let _ = ready_tx.send(Ok(Ready {
             endpoint,
+            direct,
             catalog: catalog.clone(),
             fingerprint,
         }));
@@ -972,6 +1002,11 @@ pub struct Embedded {
     /// [`Embedded::options`] pins.
     fingerprint: Option<[u8; 32]>,
     catalog: Option<rclite::Arc<DatabaseCatalog>>,
+    /// The engine's runtime and its in-memory endpoint, once started.
+    direct: Option<(tokio::runtime::Handle, DirectEndpoint)>,
+    /// The role [`Builder::password`] named: who [`Embedded::database`]
+    /// runs as.
+    user: Option<String>,
     stop: Option<oneshot::Sender<()>>,
     done: Option<oneshot::Receiver<io::Result<()>>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -992,6 +1027,7 @@ impl Embedded {
     fn ready(mut self, ready: Ready) -> Self {
         self.endpoint = ready.endpoint;
         self.catalog = Some(ready.catalog);
+        self.direct = Some(ready.direct);
         self.fingerprint = ready.fingerprint;
         self
     }
@@ -1032,6 +1068,27 @@ impl Embedded {
     /// cheap to clone and share; one usually serves a whole application.
     pub async fn connect(&self) -> Result<Client, rasterizeddb_client::Error> {
         Client::connect(&self.endpoint, self.options()).await
+    }
+
+    /// The database itself, with no socket between: an [`EmbeddedDatabase`]
+    /// runs statements in this process, handing each to the engine's
+    /// runtime in memory. It is one session, as one [`Client`] connection
+    /// is; open one per task that runs statements at the same time. It
+    /// answers as a [`Client`] does, from the same session code, for the
+    /// statements it offers; [`Embedded::connect`] has the rest (the ORM,
+    /// migrations, key/value, a pool).
+    pub async fn database(&self) -> io::Result<EmbeddedDatabase> {
+        let (handle, endpoint) = self
+            .direct
+            .clone()
+            .ok_or_else(|| io::Error::other("the engine is not running"))?;
+        let user = self.user.clone();
+        let opened = handle.spawn(async move { endpoint.connect(user.as_deref()).await });
+        let direct = opened.await.map_err(|_| io::Error::other("the engine stopped"))?;
+        Ok(EmbeddedDatabase {
+            handle,
+            direct: Some(std::sync::Arc::new(tokio::sync::Mutex::new(direct))),
+        })
     }
 
     /// A client with `options` (connections, timeouts, migrations, …).
@@ -1134,5 +1191,84 @@ fn private_socket_dir() -> io::Result<Option<PathBuf>> {
 fn remove_private_dir(dir: &Option<PathBuf>) {
     if let Some(dir) = dir {
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A session of the embedded engine with no socket under it
+/// ([`Embedded::database`]). Its statements are built and its answers read
+/// as a [`Client`]'s are, and run on the engine's own runtime, whose 32 MiB
+/// stacks they need, whatever runtime the caller uses.
+///
+/// One session: its statements run one at a time, in order, and a
+/// `BEGIN … COMMIT` holds it as it would a connection. Open one per task
+/// that runs statements at the same time. Dropping it ends the session (an
+/// open transaction rolls back), as a disconnect does.
+pub struct EmbeddedDatabase {
+    handle: tokio::runtime::Handle,
+    direct: Option<std::sync::Arc<tokio::sync::Mutex<NativeDirect>>>,
+}
+
+impl std::fmt::Debug for EmbeddedDatabase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddedDatabase").finish_non_exhaustive()
+    }
+}
+
+impl EmbeddedDatabase {
+    /// Runs `request` on the engine's runtime; the answer as rows.
+    async fn send(&self, request: Vec<u8>) -> rasterizeddb_client::Result<rasterizeddb_client::Rows> {
+        let direct = self.direct.clone().expect("held until drop");
+        let answer = self
+            .handle
+            .spawn(async move { direct.lock().await.request(request).await })
+            .await
+            .map_err(|_| rasterizeddb_client::Error::Protocol("the engine stopped".to_string()))?;
+        rasterizeddb_client::__private::decode_answer(answer)
+    }
+
+    /// [`Client::run`]: one statement, as written.
+    pub async fn run(&self, sql: &str) -> rasterizeddb_client::Result<rasterizeddb_client::Rows> {
+        self.send(sql.as_bytes().to_vec()).await
+    }
+
+    /// [`Client::query`]: `sql` with `$1`…`$n` taken from `params`.
+    pub async fn query(
+        &self,
+        sql: &str,
+        params: &[rasterizeddb_client::Param<'_>],
+    ) -> rasterizeddb_client::Result<rasterizeddb_client::Rows> {
+        self.send(rasterizeddb_client::__private::request(sql, params)?).await
+    }
+
+    /// [`Client::query_with`]: values given as [`ToSql`](rasterizeddb_client::ToSql).
+    pub async fn query_with(
+        &self,
+        sql: &str,
+        params: &[&dyn rasterizeddb_client::ToSql],
+    ) -> rasterizeddb_client::Result<rasterizeddb_client::Rows> {
+        self.send(rasterizeddb_client::__private::request_with(sql, params)?).await
+    }
+
+    /// [`Client::execute`]: the rows the statement affected.
+    pub async fn execute(&self, sql: &str, params: &[rasterizeddb_client::Param<'_>]) -> rasterizeddb_client::Result<u64> {
+        let rows = self.query(sql, params).await?;
+        Ok(rows.rows_affected().unwrap_or(rows.len() as u64))
+    }
+
+    /// [`Client::exec`]: [`execute`](Self::execute) with values given as
+    /// [`ToSql`](rasterizeddb_client::ToSql).
+    pub async fn exec(&self, sql: &str, params: &[&dyn rasterizeddb_client::ToSql]) -> rasterizeddb_client::Result<u64> {
+        let rows = self.query_with(sql, params).await?;
+        Ok(rows.rows_affected().unwrap_or(rows.len() as u64))
+    }
+}
+
+/// The session ends on the engine's runtime: rolling back an open block
+/// needs one, and the caller's thread may have none.
+impl Drop for EmbeddedDatabase {
+    fn drop(&mut self) {
+        if let Some(direct) = self.direct.take() {
+            let _ = self.handle.spawn(async move { drop(direct) });
+        }
     }
 }

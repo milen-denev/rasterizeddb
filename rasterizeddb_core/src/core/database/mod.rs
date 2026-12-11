@@ -5467,6 +5467,17 @@ impl NativeServer {
         self.socket.as_ref().map(|(s, _)| s.local_endpoint())
     }
 
+    /// Where connections with no socket under them come from
+    /// ([`DirectEndpoint::connect`]): their requests are served as the unix
+    /// socket's (the TCP listener's, without a socket) are, by the same
+    /// session code, but handed over in memory. What an embedding process
+    /// runs its statements through. Taken before [`NativeServer::run`].
+    pub fn direct_endpoint(&self) -> DirectEndpoint {
+        DirectEndpoint {
+            context: self.socket.as_ref().map_or(&self.context, |(_, c)| c).clone(),
+        }
+    }
+
     /// Triggers that stop each listener: it stops accepting, drains the
     /// requests in flight and ends, and [`NativeServer::run`] returns once
     /// all have.
@@ -7149,6 +7160,70 @@ pub(crate) async fn serve_gateway_native(context: NativeContext, connection: Std
     let answer = serve_native_request(context, principal, connection.clone(), request).await;
     let in_block = connection.in_block();
     (answer, in_block)
+}
+
+/// [`NativeServer::direct_endpoint`]: opens [`NativeDirect`] connections.
+#[derive(Clone)]
+pub struct DirectEndpoint {
+    context: NativeContext,
+}
+
+impl DirectEndpoint {
+    /// A connection, as a client's would be once logged in.
+    ///
+    /// `login` is who it runs as on a server that authenticates: the
+    /// embedder's own role, whose password it set. On one that does not, the
+    /// connection is the trust caller a socket connection would be, and
+    /// `login` is unused.
+    pub async fn connect(&self, login: Option<&str>) -> NativeDirect {
+        let context = self.context.clone();
+        let principal = match login {
+            Some(user) if context.authentication_required => {
+                let superuser = crate::auth::lookup_role(&context.database, user)
+                    .await
+                    .is_some_and(|r| r.is_superuser);
+                rastcp::session::Principal::new(user, superuser)
+            }
+            _ => rastcp::session::Principal::anonymous(),
+        };
+        let connection = StdArc::new(NativeConnection {
+            context: context.clone(),
+            principal: StdArc::new(principal),
+            trust_principal: std::sync::OnceLock::new(),
+            // One request at a time, as a `rastcp/1` connection: transaction
+            // control needs that.
+            multiplexed: false,
+            session: std::sync::OnceLock::new(),
+            notices: std::sync::atomic::AtomicBool::new(false),
+            admission: tokio::sync::OnceCell::new(),
+        });
+        NativeDirect { context, connection }
+    }
+}
+
+/// A native connection with no socket ([`DirectEndpoint::connect`]):
+/// one session, its requests and answers in the native protocol's bytes.
+/// Requests are served one at a time, as on a `rastcp/1` connection: the
+/// caller does not send the next before the last is answered. Run them on
+/// the engine's runtime, whose 32 MiB stacks the statements need. Dropping
+/// it closes the session, as a disconnect does.
+pub struct NativeDirect {
+    context: NativeContext,
+    connection: StdArc<NativeConnection>,
+}
+
+impl NativeDirect {
+    /// Serves one request: what a client would have written to the socket,
+    /// answered with what the server would have written back.
+    pub async fn request(&self, request: Vec<u8>) -> Vec<u8> {
+        serve_native_request(
+            self.context.clone(),
+            self.connection.principal.clone(),
+            self.connection.clone(),
+            request,
+        )
+        .await
+    }
 }
 
 /// A native connection, opened once its caller has authenticated: its
