@@ -26,6 +26,22 @@ trap cleanup EXIT
 sql() { PGPASSWORD="$PASSWORD" psql "$CONN" -qAtX -v ON_ERROR_STOP=1 "$@"; }
 rc_in() { docker exec -e RC_CONFIG_DIR=/tmp -e "RC_HOST_s=http://$KEY:$SECRET@127.0.0.1:9000" "$NAME" rc "$@"; }
 
+# listed <bucket suffix> <text>: an object whose key holds the text is in the
+# bucket. The listing is read whole before it is searched: under pipefail a
+# `grep -q` that exits at its first match can fail the pipe that feeds it
+# (release run 48668441979 failed here with the objects written). Tried for
+# 10 s, and what was listed is printed when the text never appears.
+listed() {
+  local out=""
+  for _ in $(seq 1 10); do
+    out="$(rc_in object list --recursive "s/rasterizeddb-$1" 2>&1)" || true
+    grep -q -- "$2" <<<"$out" && return 0
+    sleep 1
+  done
+  echo "the listing of rasterizeddb-$1:"; echo "$out" | tail -40
+  return 1
+}
+
 wait_ready() { # wait_ready <how many "ready" lines>
   for _ in $(seq 1 180); do
     [ "$(docker logs "$NAME" 2>&1 | grep -c 'rasterizeddb-rustfs: ready')" -ge "$1" ] && return 0
@@ -66,16 +82,16 @@ sql -c "STORAGE PLACE TABLE on_s3 AT 'kv:rustfs'" \
 backend() { sql -c 'SHOW TABLES' | awk -F'|' -v t="$1" '$1 == t {print $2}'; }
 [ "$(backend on_s3)" = s3 ] || { echo "::error::on_s3 is on '$(backend on_s3)', not s3"; exit 1; }
 [ "$(backend on_disk)" = file ] || { echo "::error::on_disk is on '$(backend on_disk)', not file"; exit 1; }
-rc_in object list --recursive s/rasterizeddb-tables | grep -q 'on_s3' \
-  || { echo "::error::no on_s3 object in the tables bucket"; exit 1; }
+listed tables on_s3 || { echo "::error::no on_s3 object in the tables bucket"; exit 1; }
 
 echo "--- a backup lands in the backup bucket"
 sql -c 'BACKUP DATABASE' >/dev/null
-sql -c 'SHOW BACKUPS' | grep -q '^snapshot|' || { echo "::error::SHOW BACKUPS lists no snapshot"; exit 1; }
-rc_in object list --recursive s/rasterizeddb-backup | grep -q 'snapshots/' \
-  || { echo "::error::no snapshot object in the backup bucket"; exit 1; }
-if docker logs "$NAME" 2>&1 | grep -q 'snapshot failed'; then
-  echo "::error::a snapshot failed"; docker logs "$NAME" 2>&1 | grep 'snapshot failed' | tail -3; exit 1
+backups="$(sql -c 'SHOW BACKUPS')"
+grep -q '^snapshot|' <<<"$backups" || { echo "::error::SHOW BACKUPS lists no snapshot"; exit 1; }
+listed backup snapshots/ || { echo "::error::no snapshot object in the backup bucket"; exit 1; }
+logs="$(docker logs "$NAME" 2>&1)"
+if grep -q 'snapshot failed' <<<"$logs"; then
+  echo "::error::a snapshot failed"; grep 'snapshot failed' <<<"$logs" | tail -3; exit 1
 fi
 
 echo "--- docker stop exits cleanly"
