@@ -7409,10 +7409,10 @@ fn express_native_request(connection: &NativeConnection, request: &[u8]) -> Opti
         return None;
     }
     let exec = rastcp::exec::decode(request)?.ok()?;
-    let _running = crate::idle_trim::statement();
     #[cfg(feature = "query_stats")]
     let recording = crate::core::query_stats::begin();
     let answered = session.express(exec.sql, &exec.literals)?;
+    crate::idle_trim::express_statement();
     NATIVE_LEARNED_LANE.fetch_add(1, Ordering::Relaxed);
     crate::pgwire::TEXT_RUNS.fetch_add(1, Ordering::Relaxed);
     #[cfg(feature = "query_stats")]
@@ -7914,7 +7914,7 @@ pub fn set_native_learned_lane(on: bool) {
 }
 
 /// Statements that took the learned EXEC lane. For tests and diagnostics.
-pub static NATIVE_LEARNED_LANE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static NATIVE_LEARNED_LANE: crate::core::striped::Striped = crate::core::striped::Striped::new();
 
 /// `f` under the ledger session `reader` names (`ledger_hooks::session`),
 /// or as it is without one.

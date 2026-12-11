@@ -45,6 +45,7 @@ use crate::core::row::row::RowFetch;
 use crate::core::row::row_pointer::RowWriter;
 use crate::core::rql::lexer_query::QueryRows;
 use crate::core::rql::prepared::{IndexPlan, RouteSlot, key_value_bytes};
+use crate::core::striped::Striped;
 
 static ON: OnceLock<AtomicBool> = OnceLock::new();
 
@@ -64,9 +65,9 @@ pub fn set_enabled(on: bool) {
 }
 
 /// Statements the lane answered. For tests and A/B runs.
-pub static ANSWERED: AtomicU64 = AtomicU64::new(0);
+pub static ANSWERED: Striped = Striped::new();
 /// Statements a plan declined at run time, which then ran as statements.
-pub static DECLINED: AtomicU64 = AtomicU64::new(0);
+pub static DECLINED: Striped = Striped::new();
 
 /// Why a request the lane looked at went to the statement path instead,
 /// counted per reason ([`Why`]). For tests, A/B runs and `SHOW`-style
@@ -137,8 +138,8 @@ pub fn left_report() -> String {
 pub(crate) struct ExpressPlan {
     /// The table, by the name the statement path resolves.
     table: Box<str>,
-    /// Its place among the lock manager's strong counters.
-    lock_slot: u32,
+    /// Where an express reader finds it.
+    handle: crate::core::database::table_for::ExpressHandle,
     /// The shape epoch of the instance the parse was learned on.
     shape_epoch: u64,
     /// Per key column, in the index's key order: the parameter it equals,
@@ -267,7 +268,7 @@ impl ExpressPlan {
 
         Some(Self {
             table: table_name.into(),
-            lock_slot: crate::core::mvcc::table_locks::TableLocks::express_slot(&database.lock_key(table_name)),
+            handle: database.express_handle(table_name)?,
             shape_epoch,
             slots: index.slots.clone(),
             key_fetch: query_row_fetch.clone(),
@@ -294,7 +295,7 @@ impl ExpressPlan {
             bound.iter().map(|(wo, ty, bytes)| (*wo, ty.clone(), bytes.as_slice())).collect();
         let mut answer = Vec::with_capacity(96);
         answer.push(2u8);
-        let read = database.express_table(&self.table, self.lock_slot, self.shape_epoch, |table| {
+        let read = database.express_table(&self.handle, self.shape_epoch, |table| {
             table.express_point(&levels, &self.key_fetch, &self.writer, self.limit, &mut answer)
         });
         match read {

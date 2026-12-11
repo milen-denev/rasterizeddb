@@ -963,9 +963,27 @@ impl RowWriter {
     /// was, when it cannot be written this way and is to be fetched instead.
     #[inline]
     pub fn try_write<S: StorageIO>(&self, pointer: &RowPointer, io: &S, out: &mut Vec<u8>) -> bool {
+        self.try_write_keyed(pointer, io, None, out) == Some(true)
+    }
+
+    /// [`Self::try_write`] of a row only if its cells hold `key`
+    /// ([`RowPointer::try_holds_key`], whose arguments `key` is), decided
+    /// and written in one pass over the storage's resident bytes: the key
+    /// compared is the key of the row written. `Some(true)` written,
+    /// `Some(false)` another key's row and nothing written, `None` when
+    /// either cannot be said this way.
+    #[inline]
+    pub fn try_write_keyed<S: StorageIO>(
+        &self,
+        pointer: &RowPointer,
+        io: &S,
+        key: Option<(&RowFetch, &[(u32, DbType, &[u8])])>,
+        out: &mut Vec<u8>,
+    ) -> Option<bool> {
         if unlikely(!self.usable) || unlikely(pointer.deleted) || unlikely(pointer.check_column_range().is_err()) {
-            return false;
+            return None;
         }
+        let mut holds = true;
         let start = out.len();
         let position = pointer.position;
         let row_length = pointer.length as u64;
@@ -982,6 +1000,16 @@ impl RowWriter {
             };
             // A pass repeated after an in-place write starts over.
             out.truncate(start);
+            if let Some((row_fetch, key)) = key {
+                match pointer.holds_key_in(bytes, row_fetch, key) {
+                    Some(true) => holds = true,
+                    Some(false) => {
+                        holds = false;
+                        return true;
+                    }
+                    None => return false,
+                }
+            }
             out.reserve(bound);
             // SAFETY: `reserve` gave `bound` writable bytes past `start`, and
             // by the argument above the header and every cell written lie
@@ -1047,8 +1075,9 @@ impl RowWriter {
         });
         if unlikely(!written) {
             out.truncate(start);
+            return None;
         }
-        written
+        Some(holds)
     }
 }
 
@@ -2849,41 +2878,43 @@ impl RowPointer {
         if unlikely(self.deleted) || unlikely(self.check_column_range().is_err()) {
             return None;
         }
+        let mut holds = None;
+        let read = io.try_with_resident(&mut |bytes: &[u8]| {
+            holds = self.holds_key_in(bytes, row_fetch, key);
+            holds.is_some()
+        });
+        if read { holds } else { None }
+    }
+
+    /// [`Self::try_holds_key`] over `bytes`, the storage's resident bytes,
+    /// for a caller already reading them.
+    #[inline]
+    pub(crate) fn holds_key_in(&self, bytes: &[u8], row_fetch: &RowFetch, key: &[(u32, DbType, &[u8])]) -> Option<bool> {
         let position = self.position;
         let row_length = self.length as u64;
-        let mut holds = false;
-        let read = io.try_with_resident(&mut |bytes: &[u8]| {
-            let cell = |at: u64, len: usize| -> Option<&[u8]> {
-                if len == 0 {
-                    return Some(&[]);
-                }
-                let at = usize::try_from(at).ok()?;
-                bytes.get(at..at.checked_add(len)?)
-            };
-            holds = true;
-            for (write_order, _, value) in key {
-                let Some(column) = row_fetch.columns_fetching_data.iter().find(|c| c.schema_id == u64::from(*write_order)) else {
-                    return false;
-                };
-                let at = position + column.column_offset as u64;
-                let data = if column.column_type == DbType::STRING {
-                    let Some(header) = cell(at, STRING_HEADER_BYTES) else { return false };
-                    match string_cell(position, row_length, header) {
-                        Ok(StringCell::Bytes { at, len, frame: false }) => {
-                            let Some(data) = cell(at, len) else { return false };
-                            data
-                        }
-                        _ => return false,
-                    }
-                } else {
-                    let Some(data) = cell(at, column.size as usize) else { return false };
-                    data
-                };
-                holds &= data == *value;
+        let cell = |at: u64, len: usize| -> Option<&[u8]> {
+            if len == 0 {
+                return Some(&[]);
             }
-            true
-        });
-        read.then_some(holds)
+            let at = usize::try_from(at).ok()?;
+            bytes.get(at..at.checked_add(len)?)
+        };
+        let mut holds = true;
+        for (write_order, _, value) in key {
+            let column = row_fetch.columns_fetching_data.iter().find(|c| c.schema_id == u64::from(*write_order))?;
+            let at = position + column.column_offset as u64;
+            let data = if column.column_type == DbType::STRING {
+                let header = cell(at, STRING_HEADER_BYTES)?;
+                match string_cell(position, row_length, header) {
+                    Ok(StringCell::Bytes { at, len, frame: false }) => cell(at, len)?,
+                    _ => return None,
+                }
+            } else {
+                cell(at, column.size as usize)?
+            };
+            holds &= data == *value;
+        }
+        Some(holds)
     }
 
     /// Appends this row's `row_fetch` columns to `out` in the serialized form

@@ -118,6 +118,35 @@ pub fn statement() -> Running {
     Running(())
 }
 
+/// A statement answered start to end on its caller's thread, in a
+/// microsecond or two (`core::rql::express`): [`statement`] for it. Being
+/// counted in and out of [`RUNNING`] and into [`FINISHED`] is three writes
+/// to a line every thread writes, a good part of what such a statement
+/// costs; so a thread counts one in every [`EXPRESS_EVERY`] as finished,
+/// the first included, and none as running: each is over before a trim
+/// could look. A thread that answers fewer than that between two ticks is
+/// quiet as far as the trimmer is concerned, which is right.
+#[inline]
+pub fn express_statement() {
+    thread_local! {
+        static SINCE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let noted = SINCE
+        .try_with(|since| {
+            let n = since.get();
+            since.set(if n + 1 >= EXPRESS_EVERY { 0 } else { n + 1 });
+            n == 0
+        })
+        .unwrap_or(true);
+    if noted {
+        FINISHED.fetch_add(1, Ordering::AcqRel);
+    }
+    glibc::restore();
+}
+
+/// See [`express_statement`].
+const EXPRESS_EVERY: u32 = 64;
+
 /// The trim threshold while the server is quiet: glibc's own default.
 pub const IDLE_TRIM_THRESHOLD: i32 = 128 * 1024;
 

@@ -145,6 +145,25 @@ async fn express_points_answer_as_the_statement_path_does() {
     db.exec("INSERT INTO notes VALUES ($1, 'back', 1.5, true, 4)", &[&12i64]).await.unwrap();
     assert_eq!(answered(&db, q, &[&12i64]).await.len(), 1);
 
+    // While another session holds a snapshot an update writes a new version
+    // and a new row is appended: both lie past what was mapped of the
+    // table's files when the lane last read them, and both are seen.
+    let holder = engine.database().await.unwrap();
+    holder.run("BEGIN").await.unwrap();
+    holder.run("SELECT COUNT(*) FROM notes").await.unwrap();
+    for round in 0..40i32 {
+        db.exec("UPDATE notes SET n = $1 WHERE id = $2", &[&(round + 1000), &14i64]).await.unwrap();
+        let rows = db.query_with("SELECT n FROM notes WHERE id = $1", &[&14i64]).await.unwrap();
+        assert_eq!(rows.len(), 1, "round {round}: {}", left_report());
+        assert_eq!(rows.iter().next().unwrap().get::<i32>(0).unwrap(), round + 1000);
+        let fresh = 5000 + i64::from(round);
+        db.exec("INSERT INTO notes VALUES ($1, 'new', 0.5, false, 1)", &[&fresh]).await.unwrap();
+        let rows = db.query_with("SELECT body FROM notes WHERE id = $1", &[&fresh]).await.unwrap();
+        assert_eq!(rows.len(), 1, "a row just inserted, round {round}: {}", left_report());
+    }
+    holder.run("ROLLBACK").await.unwrap();
+    drop(holder);
+
     // Inside a block the statement path answers: it reads the block's own
     // writes, which the lane's snapshot would not.
     db.run("BEGIN").await.unwrap();
@@ -198,7 +217,11 @@ async fn express_points_answer_as_the_statement_path_does() {
             while !stop.load(Ordering::Relaxed) {
                 i = (i * 31 + 7) % 64;
                 let rows = db.query_with("SELECT a, b FROM acct WHERE id = $1", &[&i]).await.unwrap();
-                assert_eq!(rows.len(), 1, "id {i}");
+                if rows.len() != 1 {
+                    let again = db.query_with("SELECT a, b FROM acct WHERE id = $1", &[&i]).await.unwrap().len();
+                    let other = db.run(&format!("SELECT a, b FROM acct WHERE id = {i} AND a = a")).await.unwrap().len();
+                    panic!("id {i}: {} rows, then {again}, by another statement {other}; reads {reads}; {}", rows.len(), left_report());
+                }
                 let row = rows.iter().next().unwrap();
                 let (a, b) = (row.get::<i64>(0).unwrap(), row.get::<i64>(1).unwrap());
                 assert_eq!(a, -b, "id {i}: a torn row");

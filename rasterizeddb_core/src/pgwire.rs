@@ -9549,7 +9549,10 @@ where
             } else {
                 match key {
                     Watched::Named(_) => PREPARED_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                    Watched::Text(_) => TEXT_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    Watched::Text(_) => {
+                        TEXT_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        0
+                    }
                 };
             }
             result
@@ -9593,7 +9596,7 @@ pub static PREPARED_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Executions of a simple-query `SELECT` that ran from a parse learned for
 /// its template ([`text_template`]). Counted apart from [`PREPARED_RUNS`], so
 /// a test of either reads only its own.
-pub static TEXT_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static TEXT_RUNS: crate::core::striped::Striped = crate::core::striped::Striped::new();
 
 /// Whether simple-query `SELECT`s learn and use a parse for their template.
 /// On unless `RDB_TEXT_SHAPES=0` at start (for A/B) or a test turns it off,

@@ -784,9 +784,6 @@ pub static POINT_ROWS: AtomicU64 = AtomicU64::new(0);
 /// The most candidates `Table::point_rows` reads itself.
 const POINT_ROWS_MAX: usize = 8;
 
-/// Point reads answered by [`Table::express_point`]. For tests and A/B runs.
-pub static EXPRESS_POINTS: AtomicU64 = AtomicU64::new(0);
-
 /// What [`Table::ordered_window_rows`] made of an ordered, limited read.
 enum Ordered {
     /// Its rows, read from an index in order.
@@ -6844,17 +6841,36 @@ impl<S: StorageIO> Table<S> {
 
         let _gate = self.compaction_gate.try_read().ok()?;
         let _read = d.read_guard();
-        let visibility = self.visibility_for(crate::core::mvcc::transaction::NO_TX);
+        // The snapshot: announced (`TransactionManager::lane_view`), or
+        // when that cannot be had, registered as a statement's is.
+        let versions = self.versions.load();
+        let lane = versions.as_ref().and_then(|manager| manager.lane_view());
+        let registered = match (&lane, versions.as_ref()) {
+            (None, Some(_)) => Some(self.visibility_for(NO_TX)),
+            _ => None,
+        };
+        let visible = |deleted: bool, xmin: TxId, xmax: TxId| match (&lane, &registered) {
+            (Some(lane), _) => lane.visible(deleted, xmin, xmax),
+            (None, Some(visibility)) => visibility.visible(deleted, xmin, xmax),
+            // An unversioned table: every row that is not a tombstone.
+            (None, None) => !deleted,
+        };
 
         let io_pointers: &S = &d.io_pointers;
         let io_rows: &S = &d.io_rows;
         // The length before the index is asked, as `key_candidates` samples
         // it: a version appended since stays a candidate.
+        // Lent whole: the count of what is lent is taken for the table's,
+        // and a mapping that stops short of the file would leave out the
+        // rows appended since it was made.
         let mut sampled = 0usize;
-        if !io_pointers.try_with_resident(&mut |bytes: &[u8]| {
+        let mut sample = |bytes: &[u8]| {
             sampled = bytes.len() / ROW_POINTER_RECORD_LEN;
             true
-        }) {
+        };
+        if !io_pointers.try_with_whole_resident(&mut sample)
+            && !(io_pointers.refresh_resident() && io_pointers.try_with_whole_resident(&mut sample))
+        {
             return None;
         }
         let mut listed: SmallVec<[u64; 8]> = SmallVec::new();
@@ -6867,7 +6883,7 @@ impl<S: StorageIO> Table<S> {
         // then every slot from it to the length now.
         let mut pointers: SmallVec<[RowPointer; 2]> = SmallVec::new();
         let mut certain = true;
-        let read = io_pointers.try_with_resident(&mut |bytes: &[u8]| {
+        let read = io_pointers.try_with_whole_resident(&mut |bytes: &[u8]| {
             pointers.clear();
             certain = true;
             let now = bytes.len() / ROW_POINTER_RECORD_LEN;
@@ -6886,13 +6902,13 @@ impl<S: StorageIO> Table<S> {
                 }
                 seen.push(slot);
                 let pointer = RowPointer::from_slice(record(slot as usize));
-                if !pointer.deleted && visibility.visible(pointer.deleted, pointer.xmin, pointer.xmax) {
+                if !pointer.deleted && visible(pointer.deleted, pointer.xmin, pointer.xmax) {
                     pointers.push(pointer);
                 }
             }
             for slot in sampled..now {
                 let pointer = RowPointer::from_slice(record(slot));
-                if !pointer.deleted && visibility.visible(pointer.deleted, pointer.xmin, pointer.xmax) {
+                if !pointer.deleted && visible(pointer.deleted, pointer.xmin, pointer.xmax) {
                     pointers.push(pointer);
                 }
             }
@@ -6908,21 +6924,23 @@ impl<S: StorageIO> Table<S> {
             if limit.is_some_and(|l| emitted >= l) {
                 break;
             }
-            match pointer.try_holds_key(io_rows, key_fetch, levels) {
-                Some(true) => {}
+            // The key compared and the row written in one pass: the row
+            // written is the one whose key was compared.
+            let mut wrote = writer.try_write_keyed(pointer, io_rows, Some((key_fetch, levels)), out);
+            // A row past the end of the rows file's mapping: once more,
+            // if the mapping could be made again.
+            if wrote.is_none() && io_rows.refresh_resident() {
+                wrote = writer.try_write_keyed(pointer, io_rows, Some((key_fetch, levels)), out);
+            }
+            match wrote {
+                Some(true) => emitted += 1,
                 Some(false) => continue,
                 None => {
                     out.truncate(mark);
                     return None;
                 }
             }
-            if branches::unlikely(!writer.try_write(pointer, io_rows, out)) {
-                out.truncate(mark);
-                return None;
-            }
-            emitted += 1;
         }
-        EXPRESS_POINTS.fetch_add(1, AtomicOrdering::Relaxed);
         Some(emitted)
     }
 
