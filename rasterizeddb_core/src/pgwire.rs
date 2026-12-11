@@ -4092,6 +4092,10 @@ struct PreparedLearned {
     /// On a plain table, the full-key point shape's index derivation
     /// ([`LearnedIndex`]).
     index: LearnedIndex,
+    /// The statement's express plan (`core::rql::express`), made from the
+    /// parse and a ready `index` the first time it is asked for
+    /// ([`express_plan`]). Emptied wherever either changes.
+    express: crate::core::rql::express::ExpressSlot,
     /// The shape epoch of the instance both verifying executions read
     /// (§7 `shape_epoch`, Q7). The executor re-checks it after the lock: a
     /// change while a run waited takes the text path in the same `Execute`.
@@ -4110,6 +4114,10 @@ struct PreparedRun {
     rows: Box<crate::core::rql::prepared::PreparedRows>,
     fields: Option<LearnedFields>,
     scales: Option<LearnedScales>,
+    /// The statement's express plan (`core::rql::express`) and this
+    /// execution's values as written, when the lane may answer it in the
+    /// executor's place ([`express_for`]).
+    express: Option<(StdArc<crate::core::rql::express::ExpressPlan>, Vec<String>)>,
     /// The learned statement's, for `query_stats::note_shape`.
     #[cfg(feature = "query_stats")]
     stats: StdArc<crate::core::query_stats::ShapeStats>,
@@ -9289,6 +9297,159 @@ enum WatchStep {
     Text,
 }
 
+/// The express plan of the statement `key` names and this execution's
+/// values, for a run [`watch_step`] just chose: what [`execute_prepared`]
+/// asks before the executor. `None` in a transaction block (the lane reads
+/// as a statement of its own), with the lane off, or where
+/// [`express_plan`] gives none.
+///
+/// Every gate a session puts before a learned run (privileges, row-level
+/// security, a temporary table, an encrypted column) was passed to get
+/// here, and the lane answers what the executor would for the same parse.
+fn express_for(
+    state: &mut SessionState,
+    database: &Arc<Database>,
+    key: &Watched<'_>,
+    generation: u64,
+    literals: Option<Vec<String>>,
+) -> Option<(StdArc<crate::core::rql::express::ExpressPlan>, Vec<String>)> {
+    if state.transaction.is_some() || !crate::core::rql::express::enabled() || !pgwire_express_on() {
+        return None;
+    }
+    let literals = literals?;
+    let (prepared, _) = watched_slot(state, database, key, false)?;
+    let plan = {
+        let written: smallvec::SmallVec<[&str; 4]> = literals.iter().map(String::as_str).collect();
+        let (learned, _) = express_plan(prepared, database, generation, &written)?;
+        learned.express.get()?.clone()?
+    };
+    Some((plan, literals))
+}
+
+/// The lane's answer to a learned run, taken before the statement is set
+/// up to run ([`execute_recorded`]): `None` when the lane has no plan for
+/// it or declines, and the statement then runs as every statement does.
+///
+/// What a statement is given and this has not: a cancel signal, a deadline
+/// and a lock owner (the lane waits for nothing and ends in microseconds),
+/// a statement clock (it calls no function), a notice collector (it raises
+/// none). What it keeps: the two guards on the statement's text, the
+/// statement's failure flags reset, the idle trimmer's count, and its
+/// record in the statement log under the learned statement's shape.
+fn express_ahead(database: &Arc<Database>, state: &mut SessionState, query: &str, run: &mut PreparedRun) -> Option<Vec<u8>> {
+    let (plan, literals) = run.express.as_ref()?;
+    // A policy that reads statements sees them on the statement's path;
+    // a statement a guard refuses is refused there, with its message.
+    if crate::core::policy_hooks::installed()
+        || state.partition_internal
+        || catalogue_guard(state, query).is_some()
+        || crate::core::column_crypto::guard(database, query).is_err()
+    {
+        return None;
+    }
+    #[cfg(feature = "query_stats")]
+    let clock = crate::core::query_stats::express_begin();
+    let answer = {
+        let written: smallvec::SmallVec<[&str; 4]> = literals.iter().map(String::as_str).collect();
+        plan.run(database, &written)
+    };
+    let Some(answer) = answer else {
+        // Declined once for these values: the executor is not asked to
+        // ask the lane again.
+        run.express = None;
+        return None;
+    };
+    state.statement_failed = false;
+    state.statement_error = None;
+    state.statement_sqlstate = None;
+    state.error_text.clear();
+    state.error_text.push_str(query);
+    crate::idle_trim::express_statement();
+    PGWIRE_EXPRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "query_stats")]
+    if let Some(clock) = clock {
+        let rows = crate::core::row::row::count_serialized_rows(&answer[1..]);
+        crate::core::query_stats::express_finish(clock, &run.stats, rows, query, &state.database_name, &state.principal.name);
+    }
+    Some(answer)
+}
+
+/// Whether a PostgreSQL-protocol session's learned point reads take the
+/// express lane (and with it a MySQL or SQL Server session's, which run on
+/// one). On unless `RDB_EXPRESS_PGWIRE=0`.
+fn pgwire_express_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("RDB_EXPRESS_PGWIRE").as_deref(), Ok("0" | "false" | "off")))
+}
+
+/// Learned point reads a PostgreSQL-protocol session had the lane answer.
+pub static PGWIRE_EXPRESS: crate::core::striped::Striped = crate::core::striped::Striped::new();
+
+/// The express plan (`core::rql::express`) of a statement whose learned
+/// state is `prepared`, for an execution bringing `literals`, and the
+/// learned statement it belongs to: `Some` only where [`watch_step`] would
+/// answer [`WatchStep::Run`] for the same execution, and only for a
+/// statement with nothing listed, whose every value is then a value of the
+/// template and nothing else.
+///
+/// `prepared` is not changed: an execution this turns away (a schema
+/// change since the parse was learned included) is `watch_step`'s, which
+/// decides what the statement does next.
+fn express_plan<'p>(
+    prepared: &'p PreparedSelect,
+    database: &Arc<Database>,
+    generation: u64,
+    literals: &[&str],
+) -> Option<(&'p PreparedLearned, &'p crate::core::rql::express::ExpressPlan)> {
+    use crate::core::rql::express::Why;
+    use crate::core::rql::prepared as pr;
+    let l = match prepared {
+        PreparedSelect::Ready(l) => l,
+        // Learned once and asked the same values again: the parse answers
+        // exactly those (`watch_step`), with the index checked for them.
+        PreparedSelect::Candidate(l)
+            if l.exact && literals.len() == l.literals.len() && literals.iter().zip(&l.literals).all(|(now, first)| *now == first.as_str()) =>
+        {
+            l
+        }
+        _ => return Why::NotReady.left(),
+    };
+    if l.generation != generation {
+        return Why::Stale.left();
+    }
+    // As `watch_step` runs them: a pinned or tied value only as the literal
+    // it was learned with (learned from one key asked twice, a statement
+    // answers that key until another comes and is watched).
+    let moved = |flags: &[bool]| {
+        flags.iter().zip(literals.iter().zip(&l.literals)).any(|(flag, (now, first))| *flag && *now != first.as_str())
+    };
+    if literals.len() != l.classes.len() || moved(&l.pinned) || moved(&l.tied) || l.listed.iter().any(|i| *i) {
+        return Why::Values.left();
+    }
+    // As `watch_step` classes them: a value the text never names arrives
+    // empty and has no class.
+    if literals.iter().zip(&l.classes).any(|(lit, class)| lit.is_empty() || pr::literal_class(lit) != Some(*class)) {
+        return Why::Values.left();
+    }
+    let LearnedIndex::Ready(index) = &l.index else {
+        return Why::NoIndex.left();
+    };
+    let plan = l
+        .express
+        .get_or_init(|| {
+            crate::core::rql::express::ExpressPlan::derive(database, &l.table_name, &l.query_row, index, l.shape_epoch)
+                .map(|mut plan| {
+                    plan.text_typed = declares_text_typed(database, &l.table_name);
+                    StdArc::new(plan)
+                })
+        })
+        .as_deref();
+    match plan {
+        Some(plan) => Some((l, plan)),
+        None => Why::NoPlan.left(),
+    }
+}
+
 /// Decides [`WatchStep`] for a statement whose learned state is `prepared`
 /// and whose text, values as `$n`, is `sql`; `literals` are this
 /// execution's values as written and `classes` their literal classes.
@@ -9352,6 +9513,7 @@ fn watch_step(
                     }),
                     fields: l.fields.clone(),
                     scales: l.scales.clone(),
+                    express: None,
                     #[cfg(feature = "query_stats")]
                     stats: l.stats.clone(),
                 })
@@ -9377,6 +9539,7 @@ fn watch_step(
                     }),
                     fields: l.fields.clone(),
                     scales: l.scales.clone(),
+                    express: None,
                     #[cfg(feature = "query_stats")]
                     stats: l.stats.clone(),
                 })
@@ -9469,7 +9632,31 @@ where
     };
 
     match step {
-        WatchStep::Run(run) => {
+        WatchStep::Run(mut run) => {
+            run.express = express_for(state, database, &key, generation, literals);
+            // Answered by the lane: the rows go out as the executor's
+            // would, with none of what a statement is given to run in.
+            if let Some(answer) = express_ahead(database, state, query, &mut run) {
+                match key {
+                    Watched::Named(_) => PREPARED_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    Watched::Text(_) => {
+                        TEXT_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        0
+                    }
+                };
+                return send_engine_response(
+                    state,
+                    stream,
+                    query,
+                    answer,
+                    PurposeKind::QueryRows,
+                    run.fields.as_deref().map(std::borrow::Cow::Borrowed),
+                    run.scales.as_deref(),
+                    result_formats,
+                    omit_description,
+                )
+                .await;
+            }
             state.stale_plan = false;
             let result =
                 execute_recorded(database, state, stream, query, result_formats, omit_description, Some(run)).await;
@@ -9483,7 +9670,10 @@ where
             } else {
                 match key {
                     Watched::Named(_) => PREPARED_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                    Watched::Text(_) => TEXT_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    Watched::Text(_) => {
+                        TEXT_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        0
+                    }
                 };
             }
             result
@@ -9527,7 +9717,7 @@ pub static PREPARED_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Executions of a simple-query `SELECT` that ran from a parse learned for
 /// its template ([`text_template`]). Counted apart from [`PREPARED_RUNS`], so
 /// a test of either reads only its own.
-pub static TEXT_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static TEXT_RUNS: crate::core::striped::Striped = crate::core::striped::Striped::new();
 
 /// Whether simple-query `SELECT`s learn and use a parse for their template.
 /// On unless `RDB_TEXT_SHAPES=0` at start (for A/B) or a test turns it off,
@@ -9665,6 +9855,7 @@ fn learn_into(
                 exact: false,
                 route: None,
                 index: LearnedIndex::None,
+                express: Default::default(),
                 shape_epoch,
                 #[cfg(feature = "query_stats")]
                 stats: Default::default(),
@@ -9696,6 +9887,7 @@ fn learn_into(
                 // plan is derived and checked again for both.
                 if matches!(l.index, LearnedIndex::None) && l.route.is_none() {
                     l.index = derive_index(database, &l, &columns, &literals);
+                    l.express = Default::default();
                 }
                 PreparedSelect::Candidate(l)
             } else {
@@ -9735,6 +9927,7 @@ fn learn_into(
                 let mut query_row = query_row;
                 query_row.where_clause = String::new();
                 l.query_row = query_row;
+                l.express = Default::default();
                 PreparedSelect::Ready(l)
             } else {
                 // The text path made something the template would not have:
@@ -9941,6 +10134,7 @@ fn settle_index(database: &Arc<Database>, prepared: &mut PreparedSelect, check: 
         return;
     }
     l.index = if ok { LearnedIndex::Ready(check.plan.clone()) } else { LearnedIndex::None };
+    l.express = Default::default();
 }
 
 /// One statement, with what its text says it reads and writes when it runs
@@ -10115,9 +10309,24 @@ where
         // on a bare snapshot could observe half of an in-place UPDATE, or an
         // overwrite whose transaction then aborted.
         None => {
-            let purpose = QueryPurpose::PreparedRows(run.rows);
-            crate::core::rql::executor::execute_with_sync(purpose, database.clone(), state.synchronous_commit())
-                .await
+            // The express lane first: the same rows from the same parse,
+            // read on this thread with nothing waited for. It declines
+            // whatever it is not certain of, and the executor answers.
+            let lane = run.express.as_ref().and_then(|(plan, literals)| {
+                let written: smallvec::SmallVec<[&str; 4]> = literals.iter().map(String::as_str).collect();
+                plan.run(database, &written)
+            });
+            match lane {
+                Some(answer) => {
+                    PGWIRE_EXPRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    answer
+                }
+                None => {
+                    let purpose = QueryPurpose::PreparedRows(run.rows);
+                    crate::core::rql::executor::execute_with_sync(purpose, database.clone(), state.synchronous_commit())
+                        .await
+                }
+            }
         }
     };
     // The table changed shape while this execution waited for its lock
@@ -12965,6 +13174,17 @@ pub(crate) fn native_answer_needs_retag_in(answer: &[u8], database: &Database, t
         Retag::No => false,
         Retag::Yes => true,
         Retag::IfTextTyped => declares_text_typed(database, table),
+    }
+}
+
+/// [`native_answer_needs_retag_in`] for a caller that already knows whether
+/// the table declares a text-typed column (`text_typed`), as of a shape
+/// epoch it has checked.
+pub(crate) fn native_answer_needs_retag_given(answer: &[u8], text_typed: bool) -> bool {
+    match answer_retag(answer) {
+        Retag::No => false,
+        Retag::Yes => true,
+        Retag::IfTextTyped => text_typed,
     }
 }
 

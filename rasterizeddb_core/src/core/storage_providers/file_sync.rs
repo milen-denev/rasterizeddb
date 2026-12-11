@@ -966,6 +966,9 @@ pub struct LocalStorageProvider {
     /// Identifies this provider's mapping in the per-thread cache, for the life
     /// of the process. See [`next_mmap_key`].
     pub(crate) mmap_key: u64,
+    /// When a reader last had the mapping made again for being short
+    /// (`StorageIO::refresh_resident`), in milliseconds of [`refresh_clock`].
+    refreshed_ms: AtomicU64,
     pub(crate) hash: u32,
     _locked: AtomicBool,
     // true when there is data in temp_file waiting to be flushed
@@ -1027,6 +1030,7 @@ impl Clone for LocalStorageProvider {
             mmap_gen: AtomicU64::new(1).into(),
             tls_maps: CachedMaps::default(),
             mmap_key: next_mmap_key(),
+            refreshed_ms: AtomicU64::new(0),
             hash: CRC.checksum(format!("{}+++{}", self.location, self.table_name).as_bytes()),
             _locked: AtomicBool::new(false).into(),
             temp_has_data: AtomicBool::new(self.temp_has_data.load(Ordering::Relaxed)).into(),
@@ -1115,12 +1119,36 @@ unsafe fn map_for_reads(file: &std::fs::File) -> io::Result<Mmap> {
     unsafe { options.map(file) }
 }
 
+/// The least time between two remaps a reader asks for
+/// (`StorageIO::refresh_resident`). A remap is a system call, and every page
+/// of the new mapping faults in again on first touch: a table appended to
+/// steadily gets a few hundred of them a second at most, and its point reads
+/// in between take the statement path.
+const REFRESH_EVERY_MS: u64 = 4;
+
+/// Milliseconds since the process first asked, from 1.
+fn refresh_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + REFRESH_EVERY_MS + 1
+}
+
+/// How many providers' mappings a thread keeps at once. A read of one table
+/// alternates between its pointers file and its rows file, and a join
+/// between those of two tables: with one entry every such switch was a miss,
+/// which loads the provider's holder (a reference count every thread reading
+/// that file shares) and drops the one it replaces (another).
+const TLS_MMAP_ENTRIES: usize = 8;
+
+/// One provider's mapping as a thread caches it: (provider_key, generation,
+/// the holder of the cached mmap, that mmap).
+type TlsMmapEntry = (u64, u64, Option<Arc<CachedMap>>, *const Mmap);
+
 thread_local! {
-    // (provider_key, generation, the holder of the cached mmap, that mmap)
     // IMPORTANT: this must be keyed per provider; otherwise different providers would
     // incorrectly share a cached mmap within the same thread.
-    static TLS_MMAP_CACHE: RefCell<(u64, u64, Option<Arc<CachedMap>>, *const Mmap)> =
-        const { RefCell::new((0, 0, None, std::ptr::null())) };
+    // The entries, and which is replaced next when none holds the provider.
+    static TLS_MMAP_CACHE: RefCell<([TlsMmapEntry; TLS_MMAP_ENTRIES], usize)> =
+        const { RefCell::new(([const { (0, 0, None, std::ptr::null()) }; TLS_MMAP_ENTRIES], 0)) };
 }
 
 /// One generation of a provider's read mapping, as the per-thread cache
@@ -1372,6 +1400,7 @@ impl LocalStorageProvider {
                 mmap_gen: AtomicU64::new(1).into(),
                 tls_maps: CachedMaps::default(),
                 mmap_key: next_mmap_key(),
+                refreshed_ms: AtomicU64::new(0),
                 hash: CRC.checksum(format!("{}+++{}", final_location, table_name).as_bytes()),
                 _locked: AtomicBool::new(false).into(),
                 temp_file_len: AtomicU64::new(temp_len).into(),
@@ -1510,6 +1539,7 @@ impl LocalStorageProvider {
                 mmap_gen: AtomicU64::new(1).into(),
                 tls_maps: CachedMaps::default(),
                 mmap_key: next_mmap_key(),
+                refreshed_ms: AtomicU64::new(0),
                 hash: CRC.checksum(format!("{}+++{}", location_str, "CONFIG_TABLE.db").as_bytes()),
                 _locked: AtomicBool::new(false).into(),
                 temp_file_len: AtomicU64::new(temp_len).into(),
@@ -1793,24 +1823,36 @@ impl LocalStorageProvider {
         let provider_key = self.mmap_key;
         let generation = self.mmap_gen.load(Ordering::Acquire);
         TLS_MMAP_CACHE.with(|cell| {
-            let mut state = cell.borrow_mut();
-            if state.2.is_none() || state.0 != provider_key || state.1 != generation {
-                // Hold this provider's current holder in TLS, and the map it
-                // holds by pointer: the hit path below is the same one load
-                // it was with the `Arc<Mmap>` held directly.
-                let holder = self.tls_maps.current(&self._memory_map);
-                // SAFETY: a holder of a live provider (this one) is never
-                // emptied; see `CachedMap`.
-                let map: *const Mmap = unsafe { (*holder.map.get()).as_deref() }
-                    .expect("a live provider's mapping is held") as *const Mmap;
-                state.0 = provider_key;
-                state.1 = generation;
-                state.2 = Some(holder);
-                state.3 = map;
-            }
-            // SAFETY: `state.2` keeps the holder alive, and the holder keeps
+            let mut cache = cell.borrow_mut();
+            let (entries, next) = &mut *cache;
+            let map = match entries.iter().find(|e| e.0 == provider_key && e.1 == generation && e.2.is_some()) {
+                Some(entry) => entry.3,
+                None => {
+                    // Hold this provider's current holder in TLS, and the map
+                    // it holds by pointer: the hit path above is the same one
+                    // load it was with the `Arc<Mmap>` held directly. In the
+                    // entry of this provider's older generation if there is
+                    // one, else in the next in turn.
+                    let holder = self.tls_maps.current(&self._memory_map);
+                    // SAFETY: a holder of a live provider (this one) is never
+                    // emptied; see `CachedMap`.
+                    let map: *const Mmap = unsafe { (*holder.map.get()).as_deref() }
+                        .expect("a live provider's mapping is held") as *const Mmap;
+                    let at = match entries.iter().position(|e| e.0 == provider_key && e.2.is_some()) {
+                        Some(at) => at,
+                        None => {
+                            let at = *next;
+                            *next = (at + 1) % TLS_MMAP_ENTRIES;
+                            at
+                        }
+                    };
+                    entries[at] = (provider_key, generation, Some(holder), map);
+                    map
+                }
+            };
+            // SAFETY: the entry keeps the holder alive, and the holder keeps
             // the map while this provider (whose `&self` this is) lives.
-            f(unsafe { &*state.3 })
+            f(unsafe { &*map })
         })
     }
 
@@ -2634,6 +2676,42 @@ impl StorageIO for LocalStorageProvider {
         })
     }
 
+    #[inline]
+    fn try_with_whole_resident(&self, read: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        let main_len = self.load_file_len();
+        if self.temp_has_data.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.inplace.read(|| {
+            self.with_cached_mmap(|mmap| {
+                let bytes: &[u8] = &mmap[..];
+                // A mapping made before the file's last appends stops short
+                // of them: not the whole of it.
+                if (bytes.len() as u64) < main_len {
+                    return false;
+                }
+                read(&bytes[..main_len as usize])
+            })
+        })
+    }
+
+    fn refresh_resident(&self) -> bool {
+        if !MAPS_FILES || self._memory_map.load().len() as u64 >= self.load_file_len() {
+            return false;
+        }
+        // One reader in each interval makes it again; the others, and this
+        // one until then, read the way that needs no mapping.
+        let now = refresh_clock();
+        let last = self.refreshed_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < REFRESH_EVERY_MS
+            || self.refreshed_ms.compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed).is_err()
+        {
+            return false;
+        }
+        self.update_memory_map();
+        true
+    }
+
     fn try_read_cells_sync(&self, rows: &[(u64, u64)], cells: &[(u32, u32)], out: &mut [&mut Vec<u8>]) -> bool {
         if cells.len() != out.len() {
             return false;
@@ -2825,6 +2903,7 @@ impl StorageIO for LocalStorageProvider {
             mmap_gen: AtomicU64::new(1).into(),
             tls_maps: CachedMaps::default(),
             mmap_key: next_mmap_key(),
+            refreshed_ms: AtomicU64::new(0),
             hash: CRC.checksum(format!("{}+++{}", final_location, "temp.db").as_bytes()),
             _locked: AtomicBool::new(false).into(),
             temp_has_data: AtomicBool::new(false).into(),
@@ -3003,6 +3082,7 @@ impl StorageIO for LocalStorageProvider {
             mmap_gen: AtomicU64::new(1).into(),
             tls_maps: CachedMaps::default(),
             mmap_key: next_mmap_key(),
+            refreshed_ms: AtomicU64::new(0),
             hash: CRC.checksum(format!("{}+++{}", final_location, name).as_bytes()),
             _locked: AtomicBool::new(false).into(),
             temp_has_data: AtomicBool::new(false).into(),

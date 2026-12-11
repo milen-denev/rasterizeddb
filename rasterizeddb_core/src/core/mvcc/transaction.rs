@@ -94,9 +94,16 @@ pub struct Snapshot {
 /// treats it as in flight — so a version it deleted read as reclaimable to
 /// vacuum and to a scan's skip gate while that snapshot could still see it.
 /// See `VersionHorizon::sample`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SnapshotRegistry {
     live: parking_lot::Mutex<std::collections::BTreeMap<TxId, usize>>,
+    /// Snapshots announced rather than registered ([`LaneView`]): per cell
+    /// the `xmin` of the one a thread is reading under now, plus one, or 0.
+    /// A read that takes a microsecond cannot take `live`'s lock twice.
+    lanes: Box<[LaneCell]>,
+    /// One past the highest cell ever announced in: what a reader of the
+    /// cells has to look at.
+    lanes_used: AtomicUsize,
     /// A copy of every live snapshot, kept while the precise version horizon
     /// is on (`vacuum::set_precise_horizon`), so reclamation can ask each one
     /// whether it sees a version instead of bounding by the oldest `xmin`.
@@ -107,7 +114,53 @@ pub struct SnapshotRegistry {
     blind: std::sync::atomic::AtomicUsize,
 }
 
+/// One announced snapshot's `xmin` plus one, on a line of its own: its
+/// thread writes it on every read.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct LaneCell(AtomicU64);
+
+/// How many cells a thread tries before its read registers the usual way.
+const LANE_PROBES: usize = 4;
+
+impl Default for SnapshotRegistry {
+    fn default() -> Self {
+        SnapshotRegistry {
+            live: Default::default(),
+            lanes: (0..crate::core::striped::STRIPES).map(|_| LaneCell::default()).collect(),
+            lanes_used: AtomicUsize::new(0),
+            views: Default::default(),
+            next_view: Default::default(),
+            blind: Default::default(),
+        }
+    }
+}
+
 impl SnapshotRegistry {
+    /// The cells any thread has announced in.
+    fn lanes(&self) -> &[LaneCell] {
+        &self.lanes[..self.lanes_used.load(Ordering::SeqCst).min(self.lanes.len())]
+    }
+
+    /// Announces a snapshot whose `xmin` is `xmin` in one of this thread's
+    /// cells; `None` when they are all taken (more threads than cells, all
+    /// reading now).
+    fn announce(&self, xmin: TxId) -> Option<&AtomicU64> {
+        let value = xmin.checked_add(1)?;
+        let first = crate::core::striped::stripe();
+        for probe in 0..LANE_PROBES {
+            let at = (first + probe) % self.lanes.len();
+            if self.lanes_used.load(Ordering::Relaxed) <= at {
+                self.lanes_used.fetch_max(at + 1, Ordering::SeqCst);
+            }
+            let cell = &self.lanes[at].0;
+            if cell.compare_exchange(0, value, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                return Some(cell);
+            }
+        }
+        None
+    }
+
     fn register(self: &Arc<Self>, snapshot: &Snapshot) -> Arc<SnapshotRegistration> {
         let xmin = snapshot.xmin;
         *self.live.lock().entry(xmin).or_insert(0) += 1;
@@ -129,7 +182,8 @@ impl SnapshotRegistry {
     /// Every live snapshot, or `None` when some were taken without a copy.
     pub fn views(&self) -> Option<Vec<Snapshot>> {
         let views = self.views.lock();
-        if self.blind.load(Ordering::Acquire) != 0 {
+        // An announced snapshot left no copy either.
+        if self.blind.load(Ordering::Acquire) != 0 || self.lanes().iter().any(|c| c.0.load(Ordering::SeqCst) != 0) {
             return None;
         }
         Some(views.values().cloned().collect())
@@ -137,12 +191,17 @@ impl SnapshotRegistry {
 
     /// The lowest `xmin` of any live snapshot.
     pub fn oldest(&self) -> Option<TxId> {
-        self.live.lock().keys().next().copied()
+        let registered = self.live.lock().keys().next().copied();
+        let announced = self.lanes().iter().filter_map(|c| c.0.load(Ordering::SeqCst).checked_sub(1)).min();
+        match (registered, announced) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Live snapshots. Diagnostic.
     pub fn len(&self) -> usize {
-        self.live.lock().values().sum()
+        self.live.lock().values().sum::<usize>() + self.lanes().iter().filter(|c| c.0.load(Ordering::SeqCst) != 0).count()
     }
 }
 
@@ -171,6 +230,39 @@ impl Drop for SnapshotRegistration {
                 live.remove(&self.xmin);
             }
         }
+    }
+}
+
+/// A snapshot as [`TransactionManager::lane_view`] keeps it: what was seen,
+/// and the epoch it was seen at.
+#[derive(Debug)]
+struct LaneSnapshot {
+    epoch: u64,
+    snapshot: Snapshot,
+}
+
+/// A snapshot taken outside any transaction, announced for as long as this
+/// lives ([`TransactionManager::lane_view`]). Dropping it ends the read.
+pub struct LaneView<'a> {
+    snapshot: arc_swap::Guard<Option<Arc<LaneSnapshot>>>,
+    manager: &'a TransactionManager,
+    cell: &'a AtomicU64,
+}
+
+impl LaneView<'_> {
+    /// [`Visibility::visible`](super::visibility::Visibility::visible)
+    /// under this snapshot.
+    #[inline]
+    pub fn visible(&self, deleted: bool, xmin: TxId, xmax: TxId) -> bool {
+        let snapshot = &self.snapshot.as_ref().expect("held as Some").snapshot;
+        super::visibility::visible_as_of(snapshot, self.manager, deleted, xmin, xmax)
+    }
+}
+
+impl Drop for LaneView<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.cell.store(0, Ordering::SeqCst);
     }
 }
 
@@ -379,6 +471,14 @@ pub struct TransactionManager {
     /// lock-free read paid a coherence miss caused by exactly the lock it was
     /// added to avoid.
     next_id: CacheGuard<AtomicU64>,
+    /// Raised by every writer of `inner`, once it holds the lock and before
+    /// it changes anything ([`Self::inner_write`]): while it stands, a
+    /// snapshot taken at it is the snapshot that would be taken now
+    /// ([`Self::lane_view`]).
+    lane_epoch: CacheGuard<AtomicU64>,
+    /// The last snapshot taken for [`Self::lane_view`], and the epoch it was
+    /// taken at.
+    lane_snapshot: arc_swap::ArcSwapOption<LaneSnapshot>,
     status: StatusLog,
     /// In-flight in-place overwrites, and the parking spot [`begin`] waits on
     /// while any are outstanding. See [`TransactionManager::try_begin_in_place`].
@@ -809,6 +909,8 @@ impl TransactionManager {
         TransactionManager {
             cert_points: parking_lot::Mutex::new(std::collections::HashMap::new()),
             opened_at: next_id,
+            lane_epoch: AtomicU64::new(0).into(),
+            lane_snapshot: arc_swap::ArcSwapOption::const_empty(),
             inner: RwLock::new(Inner {
                 next_id,
                 running,
@@ -978,7 +1080,7 @@ impl TransactionManager {
         let covered = reservation.cover_via(to, |r, mark| self.write_reservation(r, mark));
         let failed = covered.as_ref().err().map(|e| std::io::Error::new(e.kind(), e.to_string()));
         self.note_reservation(&reservation, covered);
-        let mut inner = self.inner.write();
+        let mut inner = self.inner_write();
         let from = inner.next_id;
         if from < to {
             self.status.record_unfinished_as_aborted(from, to);
@@ -1118,7 +1220,7 @@ impl TransactionManager {
     /// new values after an `UPDATE … FROM` reported 23514. A new version is
     /// what the abort makes invisible.
     pub fn forbid_in_place(&self, tx: TxId) {
-        self.inner.write().statement_scoped.remove(&tx);
+        self.inner_write().statement_scoped.remove(&tx);
     }
 
     /// Starts a transaction that ends with the statement that opened it.
@@ -1250,7 +1352,7 @@ impl TransactionManager {
     /// parent, whose outcome was just written.
     fn retire_family(&self, tx: TxId) {
         self.cert_points_forget(tx);
-        let mut inner = self.inner.write();
+        let mut inner = self.inner_write();
         // The usual transaction opened no savepoint: its family is itself,
         // with no sub-transaction outcome to write down. Retired here without
         // building the family set, which allocated twice under this write
@@ -1313,7 +1415,7 @@ impl TransactionManager {
     /// can be *discarded*, never what can be *seen*.
     pub fn begin_savepoint(&self, parent: TxId) -> TxId {
         let id = self.begin();
-        let mut inner = self.inner.write();
+        let mut inner = self.inner_write();
         inner.parent.insert(id, parent);
         inner.children.entry(parent).or_default().push(id);
         // Share the parent's pinned snapshot, if it has one, so a repeatable-read
@@ -1335,7 +1437,7 @@ impl TransactionManager {
     /// invisible, and reclamation removes them once no snapshot can reach them —
     /// the same mechanism as a whole-transaction abort.
     pub fn rollback_savepoint(&self, tx: TxId) {
-        let mut inner = self.inner.write();
+        let mut inner = self.inner_write();
         // Everything opened after `tx` inside the same family goes with it: a
         // savepoint nested inside the one being discarded cannot outlive it.
         let doomed: Vec<TxId> = inner
@@ -1503,7 +1605,7 @@ impl TransactionManager {
             && !self.reservation_raising.swap(true, Ordering::AcqRel))
         .then(|| reservation.clone());
 
-        let mut inner = self.inner.write();
+        let mut inner = self.inner_write();
         let id = inner.next_id;
         debug_assert_eq!(id, next, "an id was handed out outside the reservation lock");
         inner.next_id += 1;
@@ -1544,7 +1646,7 @@ impl TransactionManager {
     #[cfg(test)]
     fn begin_autocommit_two_locks(&self) -> TxId {
         let id = self.begin();
-        self.inner.write().statement_scoped.insert(id);
+        self.inner_write().statement_scoped.insert(id);
         id
     }
 
@@ -1566,7 +1668,7 @@ impl TransactionManager {
         if self.last_writer.load(Ordering::Acquire) == tx {
             return;
         }
-        self.inner.write().wrote.insert(tx);
+        self.inner_write().wrote.insert(tx);
         // Stored after the insert and with release ordering, so a thread that
         // takes the fast path above also sees the entry the hint stands for.
         self.last_writer.store(tx, Ordering::Release);
@@ -1828,6 +1930,72 @@ impl TransactionManager {
         }
     }
 
+    /// `inner`, to change: every writer takes it here, so that the epoch a
+    /// [`LaneView`] is checked against moves before anything a snapshot is
+    /// made of does.
+    #[inline]
+    fn inner_write(&self) -> parking_lot::RwLockWriteGuard<'_, Inner> {
+        let inner = self.inner.write();
+        self.lane_epoch.fetch_add(1, Ordering::SeqCst);
+        inner
+    }
+
+    /// A snapshot taken now outside any transaction, for a read that begins
+    /// and ends on the calling thread within microseconds
+    /// (`Table::express_point`): what [`Self::snapshot`]`(NO_TX)` sees, held
+    /// against reclamation as that one is, without the lock, the set and the
+    /// registration that one costs.
+    ///
+    /// Two things make it cheap. The snapshot itself is kept from one read
+    /// to the next, by every thread: a snapshot is the next id and the
+    /// running set, both of `inner`, and every writer of `inner` raises
+    /// [`Self::lane_epoch`] under its lock before it changes either. So
+    /// while the epoch a snapshot was taken at stands, taking another would
+    /// give the same one. And it is held against reclamation by announcing
+    /// its `xmin` in a cell of the calling thread's
+    /// (`SnapshotRegistry::announce`), not by an entry in the registry's map.
+    ///
+    /// The order is announce, then check the epoch again. A horizon is read
+    /// as the oldest running transaction and then the oldest snapshot
+    /// (`VersionHorizon::sample`, [`Self::settle_bound`]). One that reads
+    /// the cells after the announcement is bounded by it. One that read them
+    /// before read the oldest running transaction earlier still, and this
+    /// snapshot, the one that would be taken at the later check, has an
+    /// `xmin` no lower than that: the same argument that covers a snapshot
+    /// registered after a horizon was read.
+    ///
+    /// `None` when it cannot be had this way (the epoch keeps moving, every
+    /// cell of this thread's is taken): the caller reads another way.
+    pub fn lane_view(&self) -> Option<LaneView<'_>> {
+        for _ in 0..3 {
+            let epoch = self.lane_epoch.load(Ordering::SeqCst);
+            let kept = self.lane_snapshot.load();
+            let current = match kept.as_ref() {
+                Some(snapshot) if snapshot.epoch == epoch => kept,
+                _ => {
+                    let fresh = {
+                        let inner = self.inner.read();
+                        // Under the lock no writer is between raising the
+                        // epoch and its change: this is the epoch of what
+                        // is read here.
+                        let epoch = self.lane_epoch.load(Ordering::SeqCst);
+                        Arc::new(LaneSnapshot { epoch, snapshot: Self::unregistered_snapshot_locked(&inner, NO_TX) })
+                    };
+                    self.lane_snapshot.store(Some(fresh));
+                    continue;
+                }
+            };
+            let xmin = current.as_ref().expect("matched as Some").snapshot.xmin;
+            let cell = self.snapshots.announce(xmin)?;
+            if self.lane_epoch.load(Ordering::SeqCst) != epoch {
+                cell.store(0, Ordering::SeqCst);
+                continue;
+            }
+            return Some(LaneView { snapshot: current, manager: self, cell });
+        }
+        None
+    }
+
     /// A snapshot for a statement running under `own`, or outside any
     /// transaction if `own` is [`NO_TX`].
     pub fn snapshot(&self, own: TxId) -> Snapshot {
@@ -1936,7 +2104,7 @@ impl TransactionManager {
     /// the database's view at the pause.
     pub fn pin_snapshot(&self, tx: TxId) {
         let snapshot = self.snapshot(tx);
-        self.inner.write().pinned.insert(tx, snapshot);
+        self.inner_write().pinned.insert(tx, snapshot);
     }
 
     /// Whether `tx` holds a pinned snapshot.

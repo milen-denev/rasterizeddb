@@ -94,6 +94,15 @@ pub fn for_log(sql: &str) -> String {
     if log_values() { statement(sql) } else { statement(&blank_literals(sql)) }
 }
 
+/// Whether [`statement`] keeps `text` as it is: nothing in it is a secret's
+/// keyword, a store command or the name of a table with an encrypted
+/// column. For a caller that keeps a statement in pieces (its text and its
+/// values apart) and has to know, piece by piece, that putting them together
+/// later gives text this module would not have changed.
+pub(crate) fn keeps(text: &str) -> bool {
+    kv_command(text).is_none() && !crate::core::column_crypto::names_any(text) && earliest_secret(text.as_bytes()).is_none()
+}
+
 /// What `statement(sql)` would be after keeping only its first `max_chars`
 /// characters (with `…` appended when anything was cut), without copying or
 /// scanning the whole of a large statement first.

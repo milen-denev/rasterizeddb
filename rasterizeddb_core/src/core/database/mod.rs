@@ -7213,6 +7213,20 @@ pub struct NativeDirect {
 }
 
 impl NativeDirect {
+    /// Answers `request` on the calling thread if the express lane can
+    /// (`core::rql::express`): a learned point `SELECT` by a unique key, on
+    /// a connection that has run it before. `None` is every other request,
+    /// and every one the lane is not certain of: nothing was done for it,
+    /// and [`Self::request`] serves it.
+    ///
+    /// It awaits nothing and needs no runtime, no large stack and no task:
+    /// an embedder calls it from whatever thread it is on. One request at a
+    /// time, as [`Self::request`]: not while another request of this
+    /// connection is being served.
+    pub fn try_express(&self, request: &[u8]) -> Option<Vec<u8>> {
+        express_native_request(&self.connection, request)
+    }
+
     /// Serves one request: what a client would have written to the socket,
     /// answered with what the server would have written back.
     pub async fn request(&self, request: Vec<u8>) -> Vec<u8> {
@@ -7285,6 +7299,12 @@ async fn serve_native_request(
     connection: StdArc<NativeConnection>,
     request_vec: Vec<u8>,
 ) -> Vec<u8> {
+    // A learned point `SELECT` is answered here, before anything is set up
+    // for a statement; whatever the lane is not certain of goes on below
+    // exactly as it did.
+    if let Some(answer) = express_native_request(&connection, &request_vec) {
+        return answer;
+    }
     if let Some(rest) = request_vec.strip_prefix(crate::pgwire::NATIVE_ROLE_PREFIX) {
         return connection.name_role(rest).await;
     }
@@ -7355,6 +7375,62 @@ async fn serve_native_request(
     // answer; any other is answered exactly as before.
     let notices = connection.notices.load(std::sync::atomic::Ordering::Relaxed);
     process_native_request_for(context, principal, Some(session), request_vec, notices).await
+}
+
+/// An EXEC request answered on the express lane (`core::rql::express`), or
+/// `None`: the request is then served as every request is.
+///
+/// Everything [`serve_native_request`] and the dispatch under it settle
+/// before a learned statement runs is asked here in a form that waits for
+/// nothing, and whatever is not already settled is `None`: a connection
+/// with no session yet or not yet admitted (its first request does both),
+/// a policy that reads statements, a request that is not an EXEC request
+/// or is a malformed one (refused below, with its message). The session
+/// asks the rest ([`NativeSession::express`]).
+///
+/// A connection that asked for notices is answered here too, and the
+/// client's own connections all ask: an answer with no notice is the bare
+/// answer (`notices_answer`), and nothing the lane answers raises one (a
+/// notice comes of DDL, a write, a text search or a partition trace, and
+/// the lane's statement is one plain table read by its key).
+///
+/// What a statement has around it and this has not: a cancel signal and a
+/// statement timeout (it never waits and ends in microseconds), a
+/// statement clock (it calls no function), and the sequence flush (it
+/// draws from none). It is counted as a statement for the idle trimmer and
+/// recorded for `SHOW QUERIES` as the statement path records it.
+///
+/// [`NativeSession::express`]: crate::pgwire::NativeSession::express
+fn express_native_request(connection: &NativeConnection, request: &[u8]) -> Option<Vec<u8>> {
+    use std::sync::atomic::Ordering;
+    if !request.starts_with(rastcp::exec::PREFIX) || !crate::core::rql::express::enabled() {
+        return None;
+    }
+    let session = connection.session.get()?;
+    if !matches!(connection.admission.get(), Some(Ok(_)))
+        || !native_learned_lane_on()
+        || crate::core::policy_hooks::installed()
+    {
+        return None;
+    }
+    let exec = rastcp::exec::decode(request)?.ok()?;
+    #[cfg(feature = "query_stats")]
+    let clock = crate::core::query_stats::express_begin();
+    let answered = session.express(exec.sql, &exec.literals)?;
+    crate::idle_trim::express_statement();
+    NATIVE_LEARNED_LANE.fetch_add(1, Ordering::Relaxed);
+    crate::pgwire::TEXT_RUNS.fetch_add(1, Ordering::Relaxed);
+    // In this thread's lane of the statement log, or, when it has to be
+    // recorded from its text, the way every statement is.
+    #[cfg(feature = "query_stats")]
+    if let Some(clock) = clock {
+        let rows = rows_of(&answered.answer);
+        let (database, user) = (&session.database().name, &connection.principal().user);
+        if !crate::core::query_stats::express_record(&clock, &answered.stats, rows, database, user, request, exec.sql, &exec.literals) {
+            crate::core::query_stats::express_finish(clock, &answered.stats, rows, &exec.render(), database, user);
+        }
+    }
+    Some(answered.answer)
 }
 
 /// Whether a native request's caller administers: an authenticated
@@ -7842,7 +7918,7 @@ pub fn set_native_learned_lane(on: bool) {
 }
 
 /// Statements that took the learned EXEC lane. For tests and diagnostics.
-pub static NATIVE_LEARNED_LANE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static NATIVE_LEARNED_LANE: crate::core::striped::Striped = crate::core::striped::Striped::new();
 
 /// `f` under the ledger session `reader` names (`ledger_hooks::session`),
 /// or as it is without one.

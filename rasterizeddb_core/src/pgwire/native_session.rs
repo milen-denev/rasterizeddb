@@ -558,6 +558,15 @@ pub(crate) struct NativeTemplate {
     pub(crate) literals: Vec<String>,
 }
 
+/// What [`NativeSession::express`] answered.
+pub(crate) struct ExpressAnswer {
+    /// The statement's answer, as the native path sends it.
+    pub(crate) answer: Vec<u8>,
+    /// The learned statement's, for `SHOW QUERY STATS`.
+    #[cfg(feature = "query_stats")]
+    pub(crate) stats: StdArc<crate::core::query_stats::ShapeStats>,
+}
+
 pub(crate) struct NativeWatch {
     /// The statement itself, described while it is learned.
     query: String,
@@ -711,6 +720,69 @@ impl NativeSession {
             }),
             _ => Err(NativeTemplate { sql: template, literals: literals.unwrap_or_default() }),
         }
+    }
+
+    /// Answers an EXEC request's statement on the express lane
+    /// (`core::rql::express`), on the calling thread, or `None`: the
+    /// request then runs as it always did, and nothing was made, changed or
+    /// read for it here.
+    ///
+    /// `sql` is the request's text with `$n` for its values and `literals`
+    /// the values as written, by parameter number. `Some` is the statement's
+    /// whole answer, retagged as a learned run's is, and what `SHOW QUERY
+    /// STATS` records it under.
+    ///
+    /// What makes a learned run the native path's own is asked here too,
+    /// each in a form that reads no catalogue and waits for nothing, and
+    /// any of them not certain is `None`:
+    ///
+    /// * [`Self::idle`]: no block open, the session refusing nothing;
+    /// * [`Self::learned_needs_session_path`]'s parts. A database with any
+    ///   encrypted column, a session holding any temporary table, a role
+    ///   that does not administer (whose privileges are checked per
+    ///   statement) are all the statement path's. A view, a routine or a
+    ///   partitioned parent the text may name is too; they are judged by
+    ///   the text with `$n` for its values, since no value names a relation.
+    pub(crate) fn express(&self, sql: &str, literals: &[&str]) -> Option<ExpressAnswer> {
+        use crate::core::rql::express::Why;
+        if !self.idle() || !super::text_shapes_on().load(Ordering::Relaxed) || !self.effective_superuser() {
+            return Why::Session.left();
+        }
+        let database = &self.database;
+        if crate::core::column_crypto::active(database)
+            || crate::core::column_crypto::declares(sql)
+            || !self.temp_tables.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        {
+            return Why::Database.left();
+        }
+        if !crate::core::rql::views::names_no_view(database, sql)
+            || !crate::core::rql::functions::calls_no_routine(database, sql)
+            || !crate::core::rql::declared_partitions::names_no_parent(database, sql)
+        {
+            return Why::Names.left();
+        }
+        let generation = database.schema_generation.load(Ordering::Acquire);
+        let shapes = self.text_shapes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(shape) = shapes.get(sql) else {
+            return Why::Unlearned.left();
+        };
+        if !std::ptr::eq(shape.generations.as_ptr(), StdArc::as_ptr(&database.schema_generation)) {
+            return Why::Unlearned.left();
+        }
+        let (learned, plan) = super::express_plan(&shape.prepared, database, generation, literals)?;
+        let answer = plan.run(database, literals)?;
+        #[cfg(test)]
+        crate::core::rql::prepared::test_counters::note_learned_run(plan.table(), true);
+        let answer = if super::native_answer_needs_retag_given(&answer, plan.text_typed) {
+            super::native_retag(answer, learned.fields.as_deref(), learned.scales.as_deref())
+        } else {
+            answer
+        };
+        Some(ExpressAnswer {
+            answer,
+            #[cfg(feature = "query_stats")]
+            stats: learned.stats.clone(),
+        })
     }
 
     /// No block is open and the session refuses nothing: an autocommit

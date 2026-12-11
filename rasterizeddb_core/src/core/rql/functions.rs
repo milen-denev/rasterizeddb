@@ -509,6 +509,22 @@ pub async fn remove(database: &Arc<Database>, routine: &Routine, tx: Option<TxId
     run(database, &sql, tx).await.map(|_| ())
 }
 
+/// [`may_call_a_routine`] for a caller that cannot read the catalogue or
+/// wait (`core::rql::express`): `true` only when `sql` certainly calls no
+/// routine, by names read within the reload interval. When the names are
+/// due to be read again it is `false`, and the statement that then runs in
+/// its place reads them.
+pub fn calls_no_routine(database: &Database, sql: &str) -> bool {
+    if !database.has_table(FUNCTION_TABLE) {
+        return true;
+    }
+    let registry = &database.functions;
+    let loaded_at = registry.loaded_at.load(Ordering::Acquire);
+    loaded_at != 0
+        && now_ms().saturating_sub(loaded_at) < RELOAD_AFTER_MS
+        && !registry.names.iter().any(|e| crate::core::sql_scan::contains_ignore_ascii_case(sql, e.key().as_bytes()))
+}
+
 /// Whether `sql` may call a routine of `database`, by name: the check that
 /// keeps [`inline_calls`] off every statement that calls none.
 pub async fn may_call_a_routine(database: &Arc<Database>, sql: &str) -> bool {

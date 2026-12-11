@@ -778,8 +778,10 @@ pub fn set_point_rows(on: bool) {
     point_rows_switch().store(on, AtomicOrdering::Relaxed);
 }
 
-/// Reads answered by `Table::point_rows`.
-pub static POINT_ROWS: AtomicU64 = AtomicU64::new(0);
+/// Reads answered by `Table::point_rows`, and by the express lane
+/// (`Table::express_point`), which reads the same rows the same way. In
+/// cells per thread: a lane read cannot share a counter's cache line.
+pub static POINT_ROWS: crate::core::striped::Striped = crate::core::striped::Striped::new();
 
 /// The most candidates `Table::point_rows` reads itself.
 const POINT_ROWS_MAX: usize = 8;
@@ -2831,6 +2833,9 @@ impl<S: StorageIO> Table<S> {
         #[cfg(test)]
         compact_test_hooks::gate_point(1);
         let _gate = self.compaction_gate.write().await;
+        // The express lane's reads take no part in the gate: their cells
+        // are closed and waited empty (`ReaderRegistry::lane_close`).
+        let _lanes = d.readers.lane_close().await;
         #[cfg(test)]
         compact_test_hooks::gate_point(2);
         let gated = std::time::Instant::now();
@@ -3532,11 +3537,40 @@ impl<S: StorageIO> Table<S> {
         // (`FileGate::forfeit_snapshot`). Under the statement's ticket,
         // held until `update_rows_locked` commits these writes. Declined if
         // the unlink cannot be made durable: a new version is always safe.
+        // Several columns land as one write: the span from the first to the
+        // last, with the bytes between them as they are (this statement
+        // holds the row, so nothing else changes them). Each write is one
+        // step to a reader of the file (`inplace_seq`), two are not: a read
+        // between them took one column's new value with another's old one,
+        // a row no statement ever wrote. A reader that is not a transaction
+        // (`Self::express_point`) is not held off by the latch above, and
+        // one that began after it was released is not either.
+        let mut span: Vec<u8> = Vec::new();
+        let mut span_at = 0u64;
+        if writes.len() > 1 {
+            let lo = writes.iter().map(|(at, _)| *at).min().expect("more than one");
+            let hi = writes.iter().map(|(at, bytes)| *at + bytes.len() as u64).max().expect("more than one");
+            span.resize((hi - lo) as usize, 0);
+            let mut at = lo;
+            if d.io_rows.read_data_into_buffer(&mut at, &mut span).await.is_err() {
+                return false;
+            }
+            for (position, bytes) in writes.iter() {
+                let from = (*position - lo) as usize;
+                span[from..from + bytes.len()].copy_from_slice(bytes);
+            }
+            span_at = lo;
+        }
+
         if self.gate.forfeit_snapshot().await.is_err() {
             return false;
         }
-        for (position, bytes) in writes {
-            let _ = d.io_rows.write_data_txn(txn, position, bytes).await;
+        if span.is_empty() {
+            for (position, bytes) in writes {
+                let _ = d.io_rows.write_data_txn(txn, position, bytes).await;
+            }
+        } else {
+            let _ = d.io_rows.write_data_txn(txn, span_at, &span).await;
         }
         self.in_place_column_updates
             .fetch_add(1, AtomicOrdering::Relaxed);
@@ -6754,6 +6788,171 @@ impl<S: StorageIO> Table<S> {
             shape.scan_shaped();
         }
         Ok(Some(out))
+    }
+
+    /// The rows a full-key equality on a unique index finds, written to
+    /// `out` as `writer` writes them: [`Self::point_rows`] for a caller that
+    /// is not a statement (`core::rql::express`), start to end on the
+    /// calling thread, awaiting nothing and holding no lock it could wait
+    /// for. `Some(rows written)`, or `None`, with `out` as long as it was,
+    /// when it cannot answer for certain this way, and the statement path
+    /// answers instead.
+    ///
+    /// The caller holds what a statement's ACCESS SHARE gives it
+    /// (`TableLocks::express_enter`), so the instance is the name's and no
+    /// DDL acts on it meanwhile. Everything else a read holds is taken
+    /// here, in a scan's order: the compaction gate and the read ticket (one
+    /// cell of this thread's, `ReaderRegistry::lane_enter`, never waited
+    /// for), then the snapshot, then the candidates.
+    ///
+    /// The snapshot is one taken outside any transaction (`NO_TX`): the
+    /// read is a statement of its own that wrote nothing, so no version is
+    /// its own, and what it sees is what was committed when it was taken.
+    /// It is registered like any other, so reclamation keeps what it sees
+    /// until it is dropped.
+    ///
+    /// The candidates are a scan's for this key: the slots the index lists
+    /// under it, and every slot appended since the table's length was
+    /// sampled before the index was asked. Each is passed over if it is
+    /// deleted or not visible, kept only if its key cells hold the key's
+    /// bytes, and written from where it lies. A candidate that cannot be
+    /// read where it lies (a staged append, a compressed value, an in-place
+    /// write that keeps landing) makes the whole call `None`.
+    pub(crate) fn express_point(
+        &self,
+        levels: &[(u32, DbType, &[u8])],
+        key_fetch: &RowFetch,
+        writer: &crate::core::row::row_pointer::RowWriter,
+        limit: Option<u64>,
+        out: &mut Vec<u8>,
+    ) -> Option<u64> {
+        let d = self.data().ok()?;
+        // A table that checks each row it reads against its checksum reads
+        // through its scan, which does.
+        // With the scan-less read of a key switched off (`set_point_rows`)
+        // the scan answers, here as in the executor.
+        if levels.is_empty() || !point_rows_on() || self.gate.loads().loading() || d.row_verifier.is_some() {
+            return None;
+        }
+        let indexes = d.indexes.as_ref().filter(|i| i.is_ready())?;
+        let columns: SmallVec<[u32; 3]> = levels.iter().map(|(wo, _, _)| *wo).collect();
+        let index = indexes.exact(&columns)?;
+        if !index.decl.unique || index.decl.is_deleted || index.path.is_some() {
+            return None;
+        }
+        // The key's bytes are compared as the cells' bytes: the index's own
+        // column types say the cells are what the key was bound as.
+        if index.columns.iter().any(|(wo, ty)| !levels.iter().any(|(w, t, _)| w == wo && t == ty)) {
+            return None;
+        }
+        let key = index.key_of_values(|wo| levels.iter().find(|(w, _, _)| *w == wo).map(|(_, _, bytes)| *bytes))?;
+
+        // The compaction gate and the read ticket in one: a cell of this
+        // thread's, which a compaction waits on and reclamation reads
+        // (`ReaderRegistry::lane_enter`).
+        let _read = d.readers.lane_enter()?;
+        // The snapshot: announced (`TransactionManager::lane_view`), or
+        // when that cannot be had, registered as a statement's is.
+        let versions = self.versions.load();
+        let lane = versions.as_ref().and_then(|manager| manager.lane_view());
+        let registered = match (&lane, versions.as_ref()) {
+            (None, Some(_)) => Some(self.visibility_for(NO_TX)),
+            _ => None,
+        };
+        let visible = |deleted: bool, xmin: TxId, xmax: TxId| match (&lane, &registered) {
+            (Some(lane), _) => lane.visible(deleted, xmin, xmax),
+            (None, Some(visibility)) => visibility.visible(deleted, xmin, xmax),
+            // An unversioned table: every row that is not a tombstone.
+            (None, None) => !deleted,
+        };
+
+        let io_pointers: &S = &d.io_pointers;
+        let io_rows: &S = &d.io_rows;
+        // The length before the index is asked, as `key_candidates` samples
+        // it: a version appended since stays a candidate.
+        // Lent whole: the count of what is lent is taken for the table's,
+        // and a mapping that stops short of the file would leave out the
+        // rows appended since it was made.
+        let mut sampled = 0usize;
+        let mut sample = |bytes: &[u8]| {
+            sampled = bytes.len() / ROW_POINTER_RECORD_LEN;
+            true
+        };
+        if !io_pointers.try_with_whole_resident(&mut sample)
+            && !(io_pointers.refresh_resident() && io_pointers.try_with_whole_resident(&mut sample))
+        {
+            return None;
+        }
+        let mut listed: SmallVec<[u64; 8]> = SmallVec::new();
+        if !index.point_slots(&key, &mut listed) || listed.len() > POINT_ROWS_MAX {
+            return None;
+        }
+
+        // The candidates' records, decoded together under the pointers
+        // file's in-place count: the listed slots below the sampled length,
+        // then every slot from it to the length now.
+        let mut pointers: SmallVec<[RowPointer; 2]> = SmallVec::new();
+        let mut certain = true;
+        let read = io_pointers.try_with_whole_resident(&mut |bytes: &[u8]| {
+            pointers.clear();
+            certain = true;
+            let now = bytes.len() / ROW_POINTER_RECORD_LEN;
+            if now < sampled || now - sampled > POINT_ROWS_MAX * 8 {
+                certain = false;
+                return true;
+            }
+            let record = |slot: usize| -> &[u8; ROW_POINTER_RECORD_LEN] {
+                let at = slot * ROW_POINTER_RECORD_LEN;
+                (&bytes[at..at + ROW_POINTER_RECORD_LEN]).try_into().expect("a record's length")
+            };
+            let mut seen: SmallVec<[u64; 8]> = SmallVec::new();
+            for &slot in listed.iter() {
+                if slot as usize >= sampled || seen.contains(&slot) {
+                    continue;
+                }
+                seen.push(slot);
+                let pointer = RowPointer::from_slice(record(slot as usize));
+                if !pointer.deleted && visible(pointer.deleted, pointer.xmin, pointer.xmax) {
+                    pointers.push(pointer);
+                }
+            }
+            for slot in sampled..now {
+                let pointer = RowPointer::from_slice(record(slot));
+                if !pointer.deleted && visible(pointer.deleted, pointer.xmin, pointer.xmax) {
+                    pointers.push(pointer);
+                }
+            }
+            true
+        });
+        if !read || !certain {
+            return None;
+        }
+
+        let mark = out.len();
+        let mut emitted = 0u64;
+        for pointer in pointers.iter() {
+            if limit.is_some_and(|l| emitted >= l) {
+                break;
+            }
+            // The key compared and the row written in one pass: the row
+            // written is the one whose key was compared.
+            let mut wrote = writer.try_write_keyed(pointer, io_rows, Some((key_fetch, levels)), out);
+            // A row past the end of the rows file's mapping: once more,
+            // if the mapping could be made again.
+            if wrote.is_none() && io_rows.refresh_resident() {
+                wrote = writer.try_write_keyed(pointer, io_rows, Some((key_fetch, levels)), out);
+            }
+            match wrote {
+                Some(true) => emitted += 1,
+                Some(false) => continue,
+                None => {
+                    out.truncate(mark);
+                    return None;
+                }
+            }
+        }
+        POINT_ROWS.fetch_add(1, AtomicOrdering::Relaxed);
+        Some(emitted)
     }
 
     /// The cells of the rows matching `query` as `reader` sees them, laid out
