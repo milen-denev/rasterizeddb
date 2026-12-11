@@ -9326,6 +9326,54 @@ fn express_for(
     Some((plan, literals))
 }
 
+/// The lane's answer to a learned run, taken before the statement is set
+/// up to run ([`execute_recorded`]): `None` when the lane has no plan for
+/// it or declines, and the statement then runs as every statement does.
+///
+/// What a statement is given and this has not: a cancel signal, a deadline
+/// and a lock owner (the lane waits for nothing and ends in microseconds),
+/// a statement clock (it calls no function), a notice collector (it raises
+/// none). What it keeps: the two guards on the statement's text, the
+/// statement's failure flags reset, the idle trimmer's count, and its
+/// record in the statement log under the learned statement's shape.
+fn express_ahead(database: &Arc<Database>, state: &mut SessionState, query: &str, run: &mut PreparedRun) -> Option<Vec<u8>> {
+    let (plan, literals) = run.express.as_ref()?;
+    // A policy that reads statements sees them on the statement's path;
+    // a statement a guard refuses is refused there, with its message.
+    if crate::core::policy_hooks::installed()
+        || state.partition_internal
+        || catalogue_guard(state, query).is_some()
+        || crate::core::column_crypto::guard(database, query).is_err()
+    {
+        return None;
+    }
+    #[cfg(feature = "query_stats")]
+    let clock = crate::core::query_stats::express_begin();
+    let answer = {
+        let written: smallvec::SmallVec<[&str; 4]> = literals.iter().map(String::as_str).collect();
+        plan.run(database, &written)
+    };
+    let Some(answer) = answer else {
+        // Declined once for these values: the executor is not asked to
+        // ask the lane again.
+        run.express = None;
+        return None;
+    };
+    state.statement_failed = false;
+    state.statement_error = None;
+    state.statement_sqlstate = None;
+    state.error_text.clear();
+    state.error_text.push_str(query);
+    crate::idle_trim::express_statement();
+    PGWIRE_EXPRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "query_stats")]
+    if let Some(clock) = clock {
+        let rows = crate::core::row::row::count_serialized_rows(&answer[1..]);
+        crate::core::query_stats::express_finish(clock, &run.stats, rows, query, &state.database_name, &state.principal.name);
+    }
+    Some(answer)
+}
+
 /// Whether a PostgreSQL-protocol session's learned point reads take the
 /// express lane (and with it a MySQL or SQL Server session's, which run on
 /// one). On unless `RDB_EXPRESS_PGWIRE=0`.
@@ -9586,6 +9634,29 @@ where
     match step {
         WatchStep::Run(mut run) => {
             run.express = express_for(state, database, &key, generation, literals);
+            // Answered by the lane: the rows go out as the executor's
+            // would, with none of what a statement is given to run in.
+            if let Some(answer) = express_ahead(database, state, query, &mut run) {
+                match key {
+                    Watched::Named(_) => PREPARED_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    Watched::Text(_) => {
+                        TEXT_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        0
+                    }
+                };
+                return send_engine_response(
+                    state,
+                    stream,
+                    query,
+                    answer,
+                    PurposeKind::QueryRows,
+                    run.fields.as_deref().map(std::borrow::Cow::Borrowed),
+                    run.scales.as_deref(),
+                    result_formats,
+                    omit_description,
+                )
+                .await;
+            }
             state.stale_plan = false;
             let result =
                 execute_recorded(database, state, stream, query, result_formats, omit_description, Some(run)).await;
