@@ -132,6 +132,28 @@ pub trait StorageIO: Clone + Sync + Send + 'static {
         false
     }
 
+    /// [`Self::try_with_resident`] only when the bytes lent are the whole
+    /// of the storage, to its length now: `false`, `read` not run, when the
+    /// resident bytes stop short of it. A file's mapping does until it is
+    /// made again, which appends alone bring about only every few megabytes
+    /// ([`Self::refresh_resident`]).
+    ///
+    /// For a reader that takes the length of what it is lent as the length
+    /// of the storage: a table's pointer records, whose count is where the
+    /// rows appended since begin.
+    #[inline(always)]
+    fn try_with_whole_resident(&self, _read: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        false
+    }
+
+    /// Brings the resident bytes up to the storage's length, when they stop
+    /// short of it and were not brought up within the last few milliseconds.
+    /// `true` when it did, and a read that was refused for their being short
+    /// is worth trying again.
+    fn refresh_resident(&self) -> bool {
+        false
+    }
+
     /// [`Self::try_read_vectored_sync`] for a batch of rows' fixed-width
     /// cells. `rows` is each row's start (and its length, which this does
     /// not read); `cells` is each cell's offset within a row and its width.

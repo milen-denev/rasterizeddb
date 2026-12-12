@@ -34,6 +34,33 @@ pub enum Visibility {
 }
 
 
+/// Whether a version that is not a tombstone is visible under `snapshot`.
+#[inline(always)]
+fn as_of(snapshot: &Snapshot, manager: &TransactionManager, xmin: TxId, xmax: TxId) -> bool {
+    // The fast path is per row, not per scan: a row that no
+    // transaction has ever touched is visible to everyone, and
+    // saying so costs two integer compares and no lock. Rows that
+    // *have* been touched pay for the full check, which is the
+    // right place for the cost to fall.
+    if xmin == FROZEN_TX && xmax == NO_TX {
+        return true;
+    }
+    // A per-worker one-entry `(xid, final outcome)` cache was tried
+    // here and measured: no gain for bulk-loaded runs sharing an
+    // xmin (2.9 vs 2.9 ns/row) and +2.4 ns/row when consecutive
+    // rows have different writers. `Snapshot::xmin` is what pays
+    // (4.6 -> 2.9 ns/row); see `per_row_visibility_cost`.
+    snapshot.sees(xmin, xmax, &|id| manager.outcome(id))
+}
+
+/// [`Visibility::visible`] for a reader that holds its snapshot by
+/// reference (`transaction::LaneView`): the same rule, `deleted` first for
+/// the same reasons.
+#[inline]
+pub(crate) fn visible_as_of(snapshot: &Snapshot, manager: &TransactionManager, deleted: bool, xmin: TxId, xmax: TxId) -> bool {
+    !deleted && as_of(snapshot, manager, xmin, xmax)
+}
+
 impl Visibility {
     /// The rule for a statement running under `snapshot`.
     pub fn for_snapshot(snapshot: Snapshot, manager: Arc<TransactionManager>) -> Self {
@@ -89,22 +116,7 @@ impl Visibility {
 
         match self {
             Visibility::All => true,
-            Visibility::AsOf { snapshot, manager } => {
-                // The fast path is per row, not per scan: a row that no
-                // transaction has ever touched is visible to everyone, and
-                // saying so costs two integer compares and no lock. Rows that
-                // *have* been touched pay for the full check, which is the
-                // right place for the cost to fall.
-                if xmin == FROZEN_TX && xmax == NO_TX {
-                    return true;
-                }
-                // A per-worker one-entry `(xid, final outcome)` cache was tried
-                // here and measured: no gain for bulk-loaded runs sharing an
-                // xmin (2.9 vs 2.9 ns/row) and +2.4 ns/row when consecutive
-                // rows have different writers. `Snapshot::xmin` is what pays
-                // (4.6 -> 2.9 ns/row); see `per_row_visibility_cost`.
-                snapshot.sees(xmin, xmax, &|id| manager.outcome(id))
-            }
+            Visibility::AsOf { snapshot, manager } => as_of(snapshot, manager, xmin, xmax),
         }
     }
 

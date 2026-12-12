@@ -533,6 +533,12 @@ impl StorageIO for MemoryStorageProvider {
         read(&bytes[..])
     }
 
+    // Memory is always all of itself.
+    #[inline]
+    fn try_with_whole_resident(&self, read: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        self.try_with_resident(read)
+    }
+
     fn try_read_cells_sync(&self, rows: &[(u64, u64)], cells: &[(u32, u32)], out: &mut [&mut Vec<u8>]) -> bool {
         if cells.len() != out.len() {
             return false;

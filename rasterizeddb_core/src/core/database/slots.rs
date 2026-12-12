@@ -210,6 +210,16 @@ impl Slot {
         self.table.load().0.clone()
     }
 
+    /// Runs `read` on the current instance without taking a reference to
+    /// it: for a reader the instance cannot be swapped under (an express
+    /// reader, `Database::express_table`), which then touches no count the
+    /// table's other readers share.
+    #[inline]
+    pub(crate) fn with_table<R>(&self, read: impl FnOnce(&DbTable) -> R) -> R {
+        let current = self.table.load();
+        read(&current.0)
+    }
+
     /// Stores `table` as the current instance and returns the previous one.
     /// A reader sees the old instance or the new one, never neither, and one
     /// that already loaded the old keeps it.

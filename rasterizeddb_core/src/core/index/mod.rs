@@ -54,6 +54,7 @@ pub mod estimate;
 pub mod key;
 pub mod ordered;
 pub mod paged;
+pub(crate) mod point_accel;
 pub mod sorted;
 
 use std::collections::{BTreeMap, HashMap};
@@ -115,11 +116,141 @@ pub fn dense_cap(n_slots: u64) -> usize {
 }
 
 enum Data {
-    BTree(RwLock<Ranged>),
+    BTree(Tree),
     Hash(Box<[RwLock<HashMap<KeyBuf, Slots, RandomState>>]>, RandomState),
     /// On disk, under `hybrid` or `disk` residency (docs/disk-indexes.md).
     /// May list a slot under a key it no longer holds, never the reverse.
     Paged(paged::PagedStore),
+}
+
+/// A B-tree index's map and the point lookup kept beside it
+/// ([`point_accel`]). The map is reached only through [`Tree::read`] and
+/// [`Tree::write`], so no change to it can pass the lookup by: a writer that
+/// does not say its changes were made to both ([`TreeWrite::applied`]) costs
+/// the lookup its table when it lets go.
+struct Tree {
+    map: RwLock<Ranged>,
+    accel: point_accel::PointAccel,
+}
+
+impl Tree {
+    fn new() -> Tree {
+        Tree { map: RwLock::new(Ranged::new()), accel: point_accel::PointAccel::new() }
+    }
+
+    #[inline]
+    fn read(&self) -> parking_lot::RwLockReadGuard<'_, Ranged> {
+        self.map.read()
+    }
+
+    #[inline]
+    fn write(&self) -> TreeWrite<'_> {
+        let guard = self.map.write();
+        self.accel.enter();
+        TreeWrite { guard, accel: &self.accel, applied: false }
+    }
+
+    /// Every slot listed under `key`, appended to `out`: from the lookup's
+    /// table with no lock when it can say, else from the map, where a table
+    /// is built once the index has been asked for points often enough.
+    fn point(&self, key: &[u8], out: &mut SmallVec<[u64; 8]>) {
+        let tag = self.accel.tag(key);
+        if self.accel.lookup(tag, out) {
+            return;
+        }
+        let map = self.map.read();
+        if let Some(slots) = map.get(key) {
+            out.extend_from_slice(slots);
+        }
+        // Under the read lock, so of the map as it stands and stays: the
+        // one read that builds pays for a walk of the whole index.
+        if self.accel.wants_build(map.len()) {
+            let slots = map.values().map(|s| s.len()).sum();
+            self.accel.build(slots, map.pairs().map(|(key, slots)| (key.as_slice(), slots.as_slice())));
+        }
+    }
+}
+
+/// [`Tree::write`]'s guard: the map, to change.
+struct TreeWrite<'a> {
+    guard: parking_lot::RwLockWriteGuard<'a, Ranged>,
+    accel: &'a point_accel::PointAccel,
+    /// Set by a writer whose every change to the map it also made to the
+    /// lookup's table.
+    applied: bool,
+}
+
+impl std::ops::Deref for TreeWrite<'_> {
+    type Target = Ranged;
+    fn deref(&self) -> &Ranged {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for TreeWrite<'_> {
+    fn deref_mut(&mut self) -> &mut Ranged {
+        &mut self.guard
+    }
+}
+
+impl Drop for TreeWrite<'_> {
+    fn drop(&mut self) {
+        // Before the lock is released (the fields drop after this).
+        self.accel.leave(self.applied);
+    }
+}
+
+/// The slots an index holds under no key, and how many, readable without
+/// the lock: nearly every index has none, and a point read asks each time.
+struct Unkeyed {
+    list: RwLock<Vec<u64>>,
+    held: std::sync::atomic::AtomicUsize,
+}
+
+impl Unkeyed {
+    fn new() -> Unkeyed {
+        Unkeyed { list: RwLock::new(Vec::new()), held: std::sync::atomic::AtomicUsize::new(0) }
+    }
+
+    #[inline]
+    fn read(&self) -> parking_lot::RwLockReadGuard<'_, Vec<u64>> {
+        self.list.read()
+    }
+
+    #[inline]
+    fn write(&self) -> UnkeyedWrite<'_> {
+        UnkeyedWrite { guard: self.list.write(), held: &self.held }
+    }
+
+    /// Whether the list is empty, as of some moment during the call.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.held.load(Ordering::Acquire) == 0
+    }
+}
+
+struct UnkeyedWrite<'a> {
+    guard: parking_lot::RwLockWriteGuard<'a, Vec<u64>>,
+    held: &'a std::sync::atomic::AtomicUsize,
+}
+
+impl std::ops::Deref for UnkeyedWrite<'_> {
+    type Target = Vec<u64>;
+    fn deref(&self) -> &Vec<u64> {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for UnkeyedWrite<'_> {
+    fn deref_mut(&mut self) -> &mut Vec<u64> {
+        &mut self.guard
+    }
+}
+
+impl Drop for UnkeyedWrite<'_> {
+    fn drop(&mut self) {
+        self.held.store(self.guard.len(), Ordering::Release);
+    }
 }
 
 /// One index, live.
@@ -135,7 +266,7 @@ pub struct LiveIndex {
     /// Shared with a paged store, whose merges drop the slots it clears.
     present: Arc<RwLock<Vec<u64>>>,
     /// Slots whose key could not be built. Returned with every lookup.
-    unkeyed: RwLock<Vec<u64>>,
+    unkeyed: Unkeyed,
     /// For an index over a path into a document (`((doc->>'k'))`): the
     /// document column and the path. Its one key column is then a virtual
     /// one (see [`TableIndexes::path_column`]), whose value is the path's
@@ -203,7 +334,7 @@ impl LiveIndex {
             implicit,
             data,
             present,
-            unkeyed: RwLock::new(Vec::new()),
+            unkeyed: Unkeyed::new(),
             path: None,
             stats: estimate::Stats::default(),
         }
@@ -284,7 +415,7 @@ impl LiveIndex {
 
     fn memory_data(method: Method) -> Data {
         match method {
-            Method::BTree => Data::BTree(RwLock::new(Ranged::new())),
+            Method::BTree => Data::BTree(Tree::new()),
             // An inverted index is a `gin::GinIndex`, never one of these;
             // `for_schema` routes it there. A hash is the harmless reading.
             Method::Hash | Method::GinOps | Method::GinPathOps | Method::GinTsvector { .. } | Method::GinTrgm | Method::Ann { .. } => Data::Hash(
@@ -417,11 +548,17 @@ impl LiveIndex {
                 }
             }
             Some(key) => match &self.data {
-                Data::BTree(map) => {
-                    add_sorted(map.write().entry(key), slot);
+                Data::BTree(tree) => {
+                    let tag = tree.accel.tag(&key);
+                    let mut map = tree.write();
+                    let added = add_sorted(map.entry(key), slot);
+                    map.applied = !added || tree.accel.listed(tag, slot);
+                    drop(map);
                     self.stats.inserted();
                 }
-                Data::Hash(shards, _) => add_sorted(shards[self.shard(&key)].write().entry(key).or_default(), slot),
+                Data::Hash(shards, _) => {
+                    add_sorted(shards[self.shard(&key)].write().entry(key).or_default(), slot);
+                }
                 Data::Paged(store) => {
                     // The bit before the entry, the reverse of the maps: a
                     // merge drops the slots whose bit it reads clear, so an
@@ -439,26 +576,39 @@ impl LiveIndex {
     /// no-op, which is what makes a late or repeated removal harmless.
     pub fn remove(&self, _proof: Proof<'_>, slot: u64, key: &[u8]) {
         crate::core::index_store::census::mutation(_proof, self as *const Self as usize, "LiveIndex::remove");
-        fn drop_slot<M: MapLike>(map: &mut M, key: &[u8], slot: u64) {
-            let empty = match map.slots_mut(key) {
+        /// Whether the pair was there.
+        fn drop_slot<M: MapLike>(map: &mut M, key: &[u8], slot: u64) -> bool {
+            let (removed, empty) = match map.slots_mut(key) {
                 Some(slots) => {
-                    if let Ok(at) = slots.binary_search(&slot) {
-                        slots.remove(at);
-                    }
-                    slots.is_empty()
+                    let removed = match slots.binary_search(&slot) {
+                        Ok(at) => {
+                            slots.remove(at);
+                            true
+                        }
+                        Err(_) => false,
+                    };
+                    (removed, slots.is_empty())
                 }
-                None => false,
+                None => (false, false),
             };
             if empty {
                 map.drop_key(key);
             }
+            removed
         }
         match &self.data {
-            Data::BTree(map) => {
-                drop_slot(&mut *map.write(), key, slot);
+            Data::BTree(tree) => {
+                let mut map = tree.write();
+                if drop_slot(&mut *map, key, slot) {
+                    tree.accel.unlisted(tree.accel.tag(key), slot);
+                }
+                map.applied = true;
+                drop(map);
                 self.stats.removed();
             }
-            Data::Hash(shards, _) => drop_slot(&mut *shards[self.shard(key)].write(), key, slot),
+            Data::Hash(shards, _) => {
+                drop_slot(&mut *shards[self.shard(key)].write(), key, slot);
+            }
             Data::Paged(store) => store.remove(slot, key),
         }
     }
@@ -909,6 +1059,33 @@ impl LiveIndex {
         Some(out)
     }
 
+    /// [`Self::try_slots_for_key`] for a key expected to list a few slots (a
+    /// unique index's), into `out` with nothing allocated for them: every
+    /// slot that may hold exactly `key`, in no order, a slot possibly twice.
+    /// `false`, `out` unspecified, when the answer is not certain (a paged
+    /// index whose runs could not be read): the caller answers another way.
+    pub(crate) fn point_slots(&self, key: &[u8], out: &mut SmallVec<[u64; 8]>) -> bool {
+        match &self.data {
+            Data::BTree(tree) => tree.point(key, out),
+            Data::Hash(shards, _) => {
+                if let Some(slots) = shards[self.shard(key)].read().get(key) {
+                    out.extend_from_slice(slots);
+                }
+            }
+            Data::Paged(store) => match store.posting(key) {
+                Ok(listed) => out.extend_from_slice(&listed),
+                Err(e) => {
+                    log::error!("index {}: {e}; answering without it", self.decl.name);
+                    return false;
+                }
+            },
+        }
+        if !self.unkeyed.is_empty() {
+            out.extend_from_slice(&self.unkeyed.read());
+        }
+        true
+    }
+
     fn append_unkeyed(&self, out: &mut Vec<u64>) {
         out.extend_from_slice(&self.unkeyed.read());
     }
@@ -995,16 +1172,17 @@ pub(crate) fn gallop_to(sorted: &[u64], from: usize, target: u64) -> usize {
 /// every later insert into it read 1.6 MB. Slots almost always arrive in
 /// ascending order, a new version being appended, so the common case is a
 /// push.
-fn add_sorted(slots: &mut Slots, slot: u64) {
+fn add_sorted(slots: &mut Slots, slot: u64) -> bool {
     match slots.last() {
         None => slots.push(slot),
         Some(&last) if last < slot => slots.push(slot),
-        Some(_) => {
-            if let Err(at) = slots.binary_search(&slot) {
-                slots.insert(at, slot);
-            }
-        }
+        Some(_) => match slots.binary_search(&slot) {
+            Err(at) => slots.insert(at, slot),
+            // Listed already.
+            Ok(_) => return false,
+        },
     }
+    true
 }
 
 /// Adds a loaded posting list, sorted and distinct, to the one already held
@@ -1095,6 +1273,11 @@ impl Ranged {
 
     fn get(&self, key: &[u8]) -> Option<&Slots> {
         self.maps[self.at(key)].get(key)
+    }
+
+    /// Every key and its slots, in key order.
+    fn pairs(&self) -> impl Iterator<Item = (&KeyBuf, &Slots)> {
+        self.maps.iter().flat_map(BTreeMap::iter)
     }
 
     /// The slots under `key`, an empty list put there first if it has none.

@@ -1,5 +1,54 @@
 # Releases
 
+## 1.2.6 (2026-12-12)
+
+A release about the smallest statement there is: one row read by its key. Such a read now takes an express lane on every protocol, the embedded engine can run statements with no socket at all, and the gateway can run one statement for a service that proves a role's password, which is what the cloud's AI Enabled databases (its MCP service) are built on. The numbers below are prepared point reads by primary key on a table of one million rows, client and server on the same machine, runs interleaved.
+
+### New: the express lane for point reads
+
+- **A point read by a unique key is answered on the caller's thread.** A statement that has run before (a prepared statement, or the same text again), whose `WHERE` is the equalities of one unique index and whose select list is stored columns, was one index lookup and one row copied out, wrapped in a transaction, a table lock, a snapshot scope and eight nested futures. The lane answers it with none of that. It never waits, and it never answers when it is not certain: anything the plan was not made for goes down the ordinary statement path, and the answer is the same either way.
+- **On every protocol.** The native protocol (over a socket and embedded), PostgreSQL, MySQL and SQL Server sessions all take the lane, for a statement outside a transaction block.
+- **A hash table beside the unique index.** After 512 lookups answered by the B-tree, the index builds a hash table that is read without a lock; a write the table did not apply drops it, and it is built again. It is bounded by `RDB_POINT_ACCEL_MB` (512 by default; `0` turns it off).
+- **Readers no longer share a lock.** A point read took three locks every reader of the table shares: the statement log's, the reader registry's and the compaction gate's. Eight readers ran no faster than one. A lane read announces itself in a cell of its own thread, its snapshot is kept from one read to the next while no writer has moved on, and the counters every read adds to are striped.
+- **Switches.** `RDB_EXPRESS_POINT=0` turns the lane off everywhere; `RDB_EXPRESS_PGWIRE=0` turns it off for PostgreSQL, MySQL and SQL Server sessions only. `RDB_POINT_ROWS=0`, which already turned the scan-less key read off, turns the lane off with it. All are on by default.
+
+### New: embedded statements with no socket
+
+- **`Embedded::database()`** returns an `EmbeddedDatabase`: one session whose statements are handed to the engine in memory and served by the same session code a socket connection uses, with no socket, framing or connection task between. `connect()` and `Client` are unchanged, and the change is additive.
+- Statements run on the engine's own runtime, never the caller's, and the session is dropped there too, so an open transaction block rolls back when the handle goes.
+- A point read the express lane answers is answered without the hop to the engine's runtime.
+
+### New: SQL over the gateway's API
+
+- **`POST /v1/sql`** on the gateway's configuration API runs one statement as a database role, for a service that stands in front of the gateway and holds a role's password. It is off unless `api_sql = on`; off, the path answers 404.
+- It is authenticated by the role, not by the API token: the gateway checks the password against the role's SCRAM keys as a PostgreSQL login would, applies the database's firewall rule to the `client_ip` the caller passes, routes the role to its shard, takes the database's session and in-flight limits, and runs the statement in a session of that role. The shard's grants decide what it may do.
+- Each request is bounded: rows (1,000 by default, 10,000 at most), bytes of cells (1 MiB, 8 MiB at most), time (30 s, 300 s at most), and optionally read-only. Past a bound the statement is cancelled and the answer says it was cut.
+- A refusal that came before the statement reached a shard says `"ran": false`, so the caller may send it to another gateway. See [docs/gateway.md](docs/gateway.md).
+
+### Speed
+
+| Point read by primary key | 1 connection | 8 connections |
+|---|---|---|
+| Embedded, in-process | 730,000 /s | 1,190,000 /s |
+| Native protocol over a socket | 60,000 → 104,000 /s | 79,000 → 152,000 /s |
+| PostgreSQL protocol | 31,000 → 46,900 /s | 43,000 → 62,600 /s |
+| MySQL protocol | 21,500 → 29,200 /s | 30,000 → 40,200 /s |
+| SQL Server protocol | 13,900 → 17,200 /s | 18,800 → 21,900 /s |
+
+- Embedded, the same read through in-process SQLite on the same machine, interleaved, came to 550,000 a second on one connection and 600,000 on eight.
+- Over a wire the read itself is about a microsecond of a round trip of 8 to 60: what is left is the transport and the session's own work per statement, which this release does not change.
+
+### Fixed
+
+- **An in-place update of several columns could be read half done.** Each column was its own write, applied at commit one after the other. A read between two of them took one column's new value with another's old one: a row no statement wrote. The latch that lets an update overwrite in place holds transactions off, so only a reader that began after it was released could meet this; the express lane, whose reads are not transactions, met it within a few thousand updates. The columns are now written as one span.
+
+### Limits
+
+- The lane answers a read by every column of one unique index with `=`, selecting stored columns, outside a transaction block. A range, an expression in the select list, a join or a statement inside `BEGIN … COMMIT` runs as before.
+- A server with a policy hook that reads statements keeps those sessions on the statement path.
+- On Windows the lane answers nothing for a table on disk: it reads a table's files through their memory mappings, and Windows maps no table file. Those reads run as before, with the same answers.
+- The hash table costs memory up to `RDB_POINT_ACCEL_MB`. While it is not built, or after a write dropped it, reads are answered by the B-tree.
+
 ## 1.2.5 (2026-12-10)
 
 Two things: text search as a column type, by words and by meaning, and a set of SIMD kernels under scans, aggregates, joins and subqueries. The kernel numbers below are TPC-H at scale factor 1 on one machine with AVX2, against 1.2.4, timings interleaved and every answer compared.

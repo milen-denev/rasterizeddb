@@ -44,6 +44,22 @@ type DbTable = Table<DbStorageProvider>;
 /// (`catalog_views::temp_name`).
 const CATALOG_TEMP_PREFIX: &str = "__cat_";
 
+/// A plain table as an express reader finds it ([`Database::express_handle`]):
+/// its name, its place among the lock manager's strong counters, and the
+/// slot the name owned when the handle was made.
+pub(crate) struct ExpressHandle {
+    #[cfg_attr(not(any(test, feature = "test_tokens")), allow(dead_code))]
+    name: Box<str>,
+    lock_slot: u32,
+    slot: Arc<super::slots::Slot>,
+}
+
+impl std::fmt::Debug for ExpressHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExpressHandle").field("name", &self.name).field("lock_slot", &self.lock_slot).finish()
+    }
+}
+
 /// Whether `name` is an engine-private relation that takes no table lock:
 /// a statement's own temporary (a CTE's, a derived table's, a catalog
 /// view's), which no other owner can name, or a JSON column's shadow table,
@@ -302,6 +318,57 @@ impl Database {
             return Ok(Some(Relation::Plain(slot.load())));
         }
         Ok(self.relation(name))
+    }
+
+    /// `name`'s place as an express reader reads it ([`Self::express_table`]):
+    /// its slot, found once, so a read looks nothing up by name. `None`
+    /// when no plain table is registered under `name` exactly as spelled,
+    /// or it is one that takes no table lock.
+    pub(crate) fn express_handle(&self, name: &str) -> Option<ExpressHandle> {
+        if lock_exempt(name) || self.is_partitioned_exactly(name) {
+            return None;
+        }
+        Some(ExpressHandle {
+            name: name.into(),
+            lock_slot: crate::core::mvcc::table_locks::TableLocks::express_slot(&self.lock_key(name)),
+            slot: self.slot_exactly(name)?,
+        })
+    }
+
+    /// Runs `read` on the plain table `handle`'s name owns now, as an
+    /// express reader of it (`core::rql::express`): what
+    /// [`Database::relation_for`] gives a statement under ACCESS SHARE, for
+    /// a read that is no statement and has no owner to hold a lock for.
+    /// `None`, `read` not run, when it cannot be given so without waiting:
+    /// a strong lock held or pending on the name
+    /// (`TableLocks::express_enter`), the name no longer owning the slot
+    /// the handle was made from (a DROP, a RENAME), or an instance at
+    /// another shape epoch than `shape_epoch`, the one the caller's plan
+    /// was made for.
+    ///
+    /// The reader is inside from before the slot is read until `read`
+    /// returns, so the instance `read` is handed stays the name's for all of
+    /// it: only an ACCESS EXCLUSIVE holder swaps or drops one, and it waits
+    /// for the reader to leave. That is also why the instance is lent, not
+    /// counted: nothing can let go of it meanwhile.
+    pub(crate) fn express_table<R>(
+        &self,
+        handle: &ExpressHandle,
+        shape_epoch: u64,
+        read: impl FnOnce(&DbTable) -> Option<R>,
+    ) -> Option<R> {
+        // A test that parks this table's readers at their lock means the
+        // statement path, which is where they park.
+        #[cfg(any(test, feature = "test_tokens"))]
+        if test_hooks::parks(&handle.name, TableMode::AccessShare) {
+            return None;
+        }
+        let _inside = self.row_locks.table_locks().express_enter(handle.lock_slot)?;
+        let slot = &handle.slot;
+        if !slot.is_live() || slot.shape_epoch() != shape_epoch {
+            return None;
+        }
+        slot.with_table(read)
     }
 
     /// [`Database::relation_for`] for a foreign key's check of its other

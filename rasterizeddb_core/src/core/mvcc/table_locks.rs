@@ -719,6 +719,10 @@ pub struct TableLocks {
     /// shard lock while it publishes; the release takes that shard lock
     /// first, so it always sees a count that includes them.
     main_busy: AtomicUsize,
+    /// The express readers in flight (see [`TableLocks::express_enter`]): per
+    /// cell, zero, or one more than the strong slot of the table its reader
+    /// is inside.
+    express: Box<[ExpressCell]>,
     /// Whether an owner's transaction can still be holding (see
     /// [`TableLocks::set_liveness`]); unset, every owner is live.
     liveness: std::sync::OnceLock<Box<dyn Fn(TxId) -> bool + Send + Sync>>,
@@ -751,6 +755,7 @@ impl TableLocks {
             shards: (0..FAST_PATH_SHARDS).map(|_| Mutex::new(Shard::default())).collect(),
             strong_pending: (0..STRONG_SLOTS).map(|_| AtomicU32::new(0)).collect(),
             main_busy: AtomicUsize::new(0),
+            express: (0..EXPRESS_CELLS).map(|_| ExpressCell(AtomicU32::new(0))).collect(),
             liveness: std::sync::OnceLock::new(),
             config,
         }
@@ -837,7 +842,77 @@ impl TableLocks {
         for shard in 0..FAST_PATH_SHARDS {
             self.migrate_shard(shard, table);
         }
-        self.strong_finish(owner, table, mode, role)
+        let request = self.strong_finish(owner, table, mode, role);
+        if mode == TableMode::AccessExclusive && request.is_granted() {
+            self.express_drain(table);
+        }
+        request
+    }
+
+    /// The strong slot `table`'s counter lives in: what an express reader
+    /// of that table enters with ([`TableLocks::express_enter`]). Computed
+    /// once for a table name and kept; it depends on nothing but the name.
+    pub fn express_slot(table: &str) -> u32 {
+        slot_of(&crate::core::mvcc::fold_lock_name(table)) as u32
+    }
+
+    /// Enters a table as an express reader: a read that holds ACCESS SHARE
+    /// in effect, for as long as the guard lives, without being an owner.
+    /// `None` while a strong request is held or pending on the table (or on
+    /// one sharing its slot): the caller then reads as a statement does,
+    /// through a lock.
+    ///
+    /// For a read that cannot wait and does not outlive the call it is made
+    /// in: it never queues, holds nothing a deadlock check can see, and an
+    /// ACCESS EXCLUSIVE granted meanwhile waits for it to leave
+    /// ([`TableLocks::express_drain`]). The rule is the weak fast path's,
+    /// with a cell of this thread's in place of the owner's shard entry:
+    /// the reader publishes its cell and then reads the strong counter; a
+    /// strong request raises the counter and then, once granted, looks at
+    /// every cell. Whichever came second sees the other, so no ACCESS
+    /// EXCLUSIVE holder acts beside an express reader. SHARE is a strong
+    /// mode an ACCESS SHARE reader does not conflict with; it turns express
+    /// readers away all the same, which costs them a lock and nothing else.
+    #[inline]
+    pub fn express_enter(&self, slot: u32) -> Option<ExpressGuard<'_>> {
+        let tag = slot + 1;
+        let first = express_cell_of_thread();
+        // The thread's own cell, or one of the next few when another thread
+        // was dealt the same number and is inside right now.
+        for probe in 0..EXPRESS_PROBES {
+            let cell = &self.express[(first + probe) % EXPRESS_CELLS].0;
+            if cell.compare_exchange(0, tag, Ordering::SeqCst, Ordering::Relaxed).is_err() {
+                continue;
+            }
+            if self.strong_pending[slot as usize].load(Ordering::SeqCst) != 0 {
+                cell.store(0, Ordering::Release);
+                return None;
+            }
+            return Some(ExpressGuard { cell });
+        }
+        None
+    }
+
+    /// Waits until no express reader is inside `table`: called by a request
+    /// that was just granted ACCESS EXCLUSIVE on it, before it returns to
+    /// its caller. The table's strong counter is raised (the request raised
+    /// it before it was decided), so a reader that publishes from here on
+    /// leaves at once without reading; the ones this waits for are in the
+    /// middle of a read that takes no lock and awaits nothing.
+    fn express_drain(&self, table: &str) {
+        let tag = slot_of(table) as u32 + 1;
+        for cell in self.express.iter() {
+            let mut spins = 0u32;
+            while cell.0.load(Ordering::SeqCst) == tag {
+                spins += 1;
+                if spins < 64 {
+                    std::hint::spin_loop();
+                } else {
+                    // Its thread was descheduled inside the read.
+                    std::thread::yield_now();
+                }
+            }
+        }
     }
 
     /// The weak request's fast path: under the owner's shard lock, already
@@ -951,7 +1026,11 @@ impl TableLocks {
             Request::Granted => true,
             Request::Queued(wait) => {
                 // Granted in between is still granted.
-                self.abandon(&wait) == WaitOutcome::Granted
+                let granted = self.abandon(&wait) == WaitOutcome::Granted;
+                if granted && mode == TableMode::AccessExclusive {
+                    self.express_drain(table);
+                }
+                granted
             }
         }
     }
@@ -1321,7 +1400,10 @@ impl TableLocks {
             // released now (see `set_liveness`), which may grant this wait.
             self.prune_for(wait);
             match wait.outcome() {
-                WaitOutcome::Granted => return Ok(()),
+                WaitOutcome::Granted => {
+                    self.express_drain_for(wait);
+                    return Ok(());
+                }
                 WaitOutcome::Deadlock => return Err(LockError::Deadlock),
                 WaitOutcome::Abandoned => return Err(LockError::Cancelled),
                 WaitOutcome::Waiting => {}
@@ -1367,10 +1449,58 @@ impl TableLocks {
     /// Ends a wait with `error` unless it was settled first.
     fn give_up(&self, wait: &Wait, error: LockError) -> Result<(), LockError> {
         match self.abandon(wait) {
-            WaitOutcome::Granted => Ok(()),
+            WaitOutcome::Granted => {
+                self.express_drain_for(wait);
+                Ok(())
+            }
             WaitOutcome::Deadlock => Err(LockError::Deadlock),
             WaitOutcome::Waiting | WaitOutcome::Abandoned => Err(error),
         }
+    }
+
+    /// [`TableLocks::express_drain`] for a queued request that was granted:
+    /// where its waiter learns of the grant, before it acts on it.
+    fn express_drain_for(&self, wait: &Wait) {
+        if wait.mode == TableMode::AccessExclusive {
+            self.express_drain(&wait.table);
+        }
+    }
+}
+
+/// Cells express readers publish themselves in ([`TableLocks::express_enter`]).
+/// A thread is dealt one for its life, so a cell is written by one thread
+/// unless more threads than cells read at once.
+pub const EXPRESS_CELLS: usize = 256;
+/// Cells a reader tries, from its own, before it reads through a lock.
+const EXPRESS_PROBES: usize = 4;
+
+/// One express cell, on a cache line of its own: every express read writes
+/// its thread's cell twice, and two threads' cells on one line would trade
+/// it on every read.
+#[repr(align(128))]
+struct ExpressCell(AtomicU32);
+
+/// This thread's first express cell.
+#[inline]
+fn express_cell_of_thread() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static CELL: usize = NEXT.fetch_add(1, Ordering::Relaxed) % EXPRESS_CELLS;
+    }
+    CELL.with(|c| *c)
+}
+
+/// An express reader's place in its table ([`TableLocks::express_enter`]);
+/// dropping it leaves.
+pub struct ExpressGuard<'a> {
+    cell: &'a AtomicU32,
+}
+
+impl Drop for ExpressGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // A plain store: the drain only has to see it sooner or later.
+        self.cell.store(0, Ordering::Release);
     }
 }
 

@@ -77,6 +77,8 @@ pub mod similar_to;
 /// The transaction's and the statement's start, which `now()` and
 /// `statement_timestamp()` read.
 pub mod statement_clock;
+/// A counter many threads add to without sharing a cache line.
+pub mod striped;
 /// The shared quote-aware scanner, and escape/dollar-string normalisation.
 pub mod sql_scan;
 pub mod index;

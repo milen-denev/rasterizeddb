@@ -22,6 +22,8 @@ pub mod admin;
 #[cfg(feature = "config_api")]
 pub mod api;
 #[cfg(feature = "config_api")]
+pub mod api_sql;
+#[cfg(feature = "config_api")]
 pub mod forward;
 pub mod config;
 pub mod conn;

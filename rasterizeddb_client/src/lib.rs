@@ -239,6 +239,35 @@ pub mod __private {
     pub use crate::params::{push_ident, push_param};
     pub use crate::row::check_width;
 
+    /// The request [`Client::query_with`](crate::Client::query_with) sends
+    /// for `sql` and `params`: the EXEC form, or the rendered text when the
+    /// statement would render too long for it. For an embedder that hands
+    /// requests to the engine itself (`rasterizeddb_embedded`).
+    pub fn request_with(sql: &str, params: &[&dyn crate::ToSql]) -> crate::Result<Vec<u8>> {
+        let exec = crate::params::exec_request_with(sql, params.len(), |i, out| {
+            push_param(out, &params[i].to_param())
+        })?;
+        match exec {
+            Some(request) => Ok(request),
+            None => Ok(crate::params::render_dyn(sql, params)?.into_bytes()),
+        }
+    }
+
+    /// [`request_with`] for values given as [`Param`](crate::Param)s.
+    pub fn request(sql: &str, params: &[crate::Param<'_>]) -> crate::Result<Vec<u8>> {
+        let exec = crate::params::exec_request_with(sql, params.len(), |i, out| push_param(out, &params[i]))?;
+        match exec {
+            Some(request) => Ok(request),
+            None => Ok(crate::params::render(sql, params)?.into_bytes()),
+        }
+    }
+
+    /// An answer's bytes as the [`Rows`](crate::Rows) a client returns, with
+    /// its notices on them (there is no handler to hand them to).
+    pub fn decode_answer(answer: Vec<u8>) -> crate::Result<crate::Rows> {
+        crate::client::decode_response(answer, &crate::notice::NoticeHook::default())
+    }
+
     #[cfg(feature = "serde_json")]
     pub fn json_param<T: serde::Serialize + ?Sized>(
         value: &T,

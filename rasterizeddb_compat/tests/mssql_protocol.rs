@@ -4553,3 +4553,76 @@ async fn tiberius_binary_conversions_and_hashbytes() {
     let r = batch(&mut c, "SELECT HASHBYTES('MD5', CAST(0x1E AS binary(4)))").await.unwrap();
     assert_eq!(hex(bytes(&r)).as_deref(), Some("8A4125781C9514D730499F0DC44B660C"));
 }
+
+/// A point read by primary key over the SQL Server protocol runs on a
+/// PostgreSQL-protocol session, whose learned parse the express lane
+/// answers (`core::rql::express`): the rows are the table's, a write is
+/// seen by the next read, and the engine's count says the lane answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_point_reads_take_the_express_lane() {
+    use rasterizeddb_core::pgwire::PGWIRE_EXPRESS;
+    use std::sync::atomic::Ordering;
+    let s = start();
+    let mut c = connect(&s).await;
+    c.simple_query("CREATE TABLE [dbo].[LaneMs] ([Id] int NOT NULL, [V] nvarchar(40) NOT NULL, [N] int NOT NULL, CONSTRAINT [PK_LaneMs] PRIMARY KEY ([Id]))")
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    let values: Vec<String> = (1..=300).map(|i| format!("({i}, N'value {i}', {})", i * 3)).collect();
+    c.simple_query(format!("INSERT INTO [dbo].[LaneMs] ([Id], [V], [N]) VALUES {}", values.join(",")))
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+
+    let before = PGWIRE_EXPRESS.load(Ordering::Relaxed);
+    for i in (1..=300).map(|i| (i * 37) % 300 + 1) {
+        let row = c
+            .query("SELECT [V], [N] FROM [dbo].[LaneMs] WHERE [Id] = @P1", &[&i])
+            .await
+            .unwrap()
+            .into_row()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.get::<&str, _>(0), Some(format!("value {i}").as_str()));
+        assert_eq!(row.get::<i32, _>(1), Some(i * 3));
+    }
+    let prepared = PGWIRE_EXPRESS.load(Ordering::Relaxed);
+    assert!(prepared > before, "no parameterised point read over TDS took the lane");
+    for i in (1..=300).map(|i| (i * 41) % 300 + 1) {
+        let row = c
+            .simple_query(format!("SELECT [V], [N] FROM [dbo].[LaneMs] WHERE [Id] = {i}"))
+            .await
+            .unwrap()
+            .into_row()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.get::<&str, _>(0), Some(format!("value {i}").as_str()));
+        assert_eq!(row.get::<i32, _>(1), Some(i * 3));
+    }
+    assert!(PGWIRE_EXPRESS.load(Ordering::Relaxed) > prepared, "no batch point read over TDS took the lane");
+
+    for i in 1..=40 {
+        c.simple_query(format!("UPDATE [dbo].[LaneMs] SET [V] = N'moved {i}', [N] = {i} WHERE [Id] = {i}"))
+            .await
+            .unwrap()
+            .into_results()
+            .await
+            .unwrap();
+        let row = c
+            .query("SELECT [V], [N] FROM [dbo].[LaneMs] WHERE [Id] = @P1", &[&i])
+            .await
+            .unwrap()
+            .into_row()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.get::<&str, _>(0), Some(format!("moved {i}").as_str()));
+        assert_eq!(row.get::<i32, _>(1), Some(i));
+    }
+}

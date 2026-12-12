@@ -2191,3 +2191,53 @@ async fn mysql_information_schema_columns_star_in_capitals() {
     // Named and typed (CHAR(36) reads varchar here, a separate gap).
     assert!(matches!(user.get::<String, _>("DATA_TYPE").as_str(), "char" | "varchar"));
 }
+
+/// A point read by primary key over MySQL runs on a PostgreSQL-protocol
+/// session, whose learned parse the express lane answers
+/// (`core::rql::express`): the rows are the table's, a write is seen by
+/// the next read, and the engine's count says the lane answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_point_reads_take_the_express_lane() {
+    use rasterizeddb_core::pgwire::PGWIRE_EXPRESS;
+    use std::sync::atomic::Ordering;
+    let s = start(MyAuth::Trust);
+    let mut my = sqlx::MySqlConnection::connect(&format!(
+        "mysql://rasterized@127.0.0.1:{}/postgres?ssl-mode=disabled",
+        s.mysql_port
+    ))
+    .await
+    .unwrap();
+    my.execute("CREATE TABLE lane_my (id INT PRIMARY KEY, v VARCHAR(40), n INT)").await.unwrap();
+    let values: Vec<String> = (1..=300).map(|i| format!("({i}, 'value {i}', {})", i * 3)).collect();
+    my.execute(sqlx::AssertSqlSafe(format!("INSERT INTO lane_my VALUES {}", values.join(","))))
+        .await
+        .unwrap();
+
+    let before = PGWIRE_EXPRESS.load(Ordering::Relaxed);
+    for i in (1..=300).map(|i| (i * 37) % 300 + 1) {
+        let row = sqlx::query("SELECT v, n FROM lane_my WHERE id = ?").bind(i).fetch_one(&mut my).await.unwrap();
+        assert_eq!(row.get::<String, _>(0), format!("value {i}"));
+        assert_eq!(row.get::<i32, _>(1), i * 3);
+    }
+    let prepared = PGWIRE_EXPRESS.load(Ordering::Relaxed);
+    assert!(prepared > before, "no prepared point read over MySQL took the lane");
+    for i in (1..=300).map(|i| (i * 41) % 300 + 1) {
+        let q = format!("SELECT v, n FROM lane_my WHERE id = {i}");
+        let row = my.fetch_one(sqlx::AssertSqlSafe(q)).await.unwrap();
+        assert_eq!(row.get::<String, _>(0), format!("value {i}"));
+        assert_eq!(row.get::<i32, _>(1), i * 3);
+    }
+    assert!(PGWIRE_EXPRESS.load(Ordering::Relaxed) > prepared, "no text point read over MySQL took the lane");
+
+    for i in 1..=40 {
+        my.execute(sqlx::AssertSqlSafe(format!("UPDATE lane_my SET v = 'moved {i}', n = {i} WHERE id = {i}")))
+            .await
+            .unwrap();
+        let row = sqlx::query("SELECT v, n FROM lane_my WHERE id = ?").bind(i).fetch_one(&mut my).await.unwrap();
+        assert_eq!(row.get::<String, _>(0), format!("moved {i}"));
+        assert_eq!(row.get::<i32, _>(1), i);
+        my.execute(sqlx::AssertSqlSafe(format!("DELETE FROM lane_my WHERE id = {}", i + 100))).await.unwrap();
+        let gone = sqlx::query("SELECT v, n FROM lane_my WHERE id = ?").bind(i + 100).fetch_optional(&mut my).await.unwrap();
+        assert!(gone.is_none());
+    }
+}

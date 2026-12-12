@@ -133,6 +133,20 @@ pub async fn may_name_a_parent(database: &Arc<Database>, sql: &str) -> bool {
     registry.mentioned_in(sql)
 }
 
+/// [`may_name_a_parent`] for a caller that cannot read the catalogue or
+/// wait (`core::rql::express`): `true` only when `sql` certainly names no
+/// partitioned parent, by names read within the reload interval. When the
+/// names are due to be read again it is `false`, and the statement that
+/// then runs in its place reads them.
+pub fn names_no_parent(database: &Database, sql: &str) -> bool {
+    if !database.has_table(PART_TABLE) {
+        return true;
+    }
+    let registry = &database.declared_partitions;
+    let loaded_at = registry.loaded_at.load(Ordering::Acquire);
+    loaded_at != 0 && now_ms().saturating_sub(loaded_at) < RELOAD_AFTER_MS && !registry.mentioned_in(sql)
+}
+
 /// Whether `sql` names a parent this process has seen: the check of a path
 /// that cannot wait for the catalogue.
 pub fn names_a_known_parent(database: &Database, sql: &str) -> bool {

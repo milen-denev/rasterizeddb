@@ -809,6 +809,19 @@ pub async fn may_name_a_view(database: &Arc<Database>, sql: &str) -> bool {
     database.views.mentioned_in(sql)
 }
 
+/// [`may_name_a_view`] for a caller that cannot read the catalogue or wait
+/// (`core::rql::express`): `true` only when `sql` certainly names no view,
+/// by names read within the reload interval. When the names are due to be
+/// read again it is `false`, and the statement that then runs in its place
+/// reads them.
+pub fn names_no_view(database: &Database, sql: &str) -> bool {
+    if !database.has_table(VIEW_TABLE) {
+        return true;
+    }
+    let loaded_at = database.views.loaded_at.load(Ordering::Acquire);
+    loaded_at != 0 && now_ms().saturating_sub(loaded_at) < RELOAD_AFTER_MS && !database.views.mentioned_in(sql)
+}
+
 /// Whether `sql` reads or writes a relation this process knows as a view,
 /// without reading the catalogue: for the native protocol, which cannot
 /// read one yet.

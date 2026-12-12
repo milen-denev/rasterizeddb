@@ -111,7 +111,7 @@ fn hooks() -> Option<&'static dyn ColumnCrypto> {
 
 /// Whether the text could declare an encrypted column: what a build
 /// without the hooks refuses.
-fn declares(sql: &str) -> bool {
+pub(crate) fn declares(sql: &str) -> bool {
     let up = sql.to_ascii_uppercase();
     up.contains("ENCRYPTED") && up.contains("VAULT")
 }

@@ -73,6 +73,7 @@ pub mod join;
 pub mod lock_set;
 pub mod json_map;
 pub mod path_index;
+pub mod express;
 pub mod prepared;
 pub mod replicated_values;
 
