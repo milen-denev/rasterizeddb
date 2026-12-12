@@ -115,7 +115,7 @@ fn from_model(view: &str) -> bool {
 pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
     #[cfg(feature = "query_stats")]
     use DbType::F64;
-    use DbType::{BOOL, I64, STRING};
+    use DbType::{BOOL, DATETIME, I64, STRING};
     if from_model(view) {
         return crate::core::rql::catalog_model::columns_of(view);
     }
@@ -150,11 +150,6 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("materialised", I64),
             ("materialised_ms", F64),
         ],
-        // `pg_tables`' two columns a client asks "does this table exist" by.
-        // The rest (`tableowner`, `tablespace`, `hasindexes`, `hasrules`,
-        // `hastriggers`, `rowsecurity`) are omitted, as `tables` omits the
-        // standard's, rather than filled with plausible constants.
-        "pg_tables" => &[("schemaname", STRING), ("tablename", STRING)],
         "columns" => &[
             ("table_catalog", STRING),
             ("table_schema", STRING),
@@ -195,6 +190,24 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("relname", STRING),
             ("n_live_tup", I64),
             ("n_dead_tup", I64),
+            ("seq_scan", I64),
+            ("seq_tup_read", I64),
+            ("idx_scan", I64),
+            ("idx_tup_fetch", I64),
+            ("n_tup_ins", I64),
+            ("n_tup_upd", I64),
+            ("n_tup_del", I64),
+            ("n_tup_hot_upd", I64),
+            ("n_mod_since_analyze", I64),
+            ("n_ins_since_vacuum", I64),
+            ("last_vacuum", DATETIME),
+            ("last_autovacuum", DATETIME),
+            ("last_analyze", DATETIME),
+            ("last_autoanalyze", DATETIME),
+            ("vacuum_count", I64),
+            ("autovacuum_count", I64),
+            ("analyze_count", I64),
+            ("autoanalyze_count", I64),
         ],
         "pg_replication_slots" => &[
             ("slot_name", STRING),
@@ -434,8 +447,24 @@ pub async fn materialize(
             wanted.push(view.to_string());
         }
     }
+    // The size functions read the model (`catalog_model::relation_bytes`):
+    // a statement calling one on its own (`SELECT pg_table_size('t'::
+    // regclass)`) builds it as `pg_class` would, or it would read whichever
+    // model an earlier statement left, or none.
+    if wanted.is_empty()
+        && ["pg_table_size", "pg_relation_size", "pg_total_relation_size", "pg_indexes_size", "pg_database_size"]
+            .iter()
+            .any(|f| crate::core::sql_scan::contains_ignore_ascii_case(sql, f.as_bytes()))
+    {
+        wanted.push("pg_class".to_string());
+    }
     if wanted.is_empty() {
         return Ok(None);
+    }
+    // `pg_database_size`: every database's files measured here, where the
+    // storage layer is, for the function to read (`database_bytes`).
+    if crate::core::sql_scan::contains_ignore_ascii_case(sql, b"pg_database_size") {
+        measure_databases(database, catalog).await?;
     }
     crate::owner_probe!(crate::core::mvcc::owner::probe::Site::Catalog, tx, database);
 
@@ -445,7 +474,7 @@ pub async fn materialize(
     // `pg_total_relation_size(c.oid)` becomes `c.relsize`: the figure is read
     // when `pg_class` is built, where the storage layer is reachable, rather
     // than by a function the row evaluator has no way to answer.
-    if wanted.iter().any(|v| v == "pg_class") {
+    if names_relation(sql, "pg_class") {
         rewritten = rewrite_size_calls(&rewritten);
     }
 
@@ -1560,6 +1589,7 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
         DbType::VECTOR => info("USER-DEFINED", "vector"),
         DbType::HALFVEC => info("USER-DEFINED", "halfvec"),
         DbType::SPARSEVEC => info("USER-DEFINED", "sparsevec"),
+        DbType::TSVECTOR => info("tsvector", "tsvector"),
         DbType::POLYGON => info("polygon", "polygon"),
         DbType::CIRCLE => info("circle", "circle"),
         DbType::INT4RANGE => info("int4range", "int4range"),
@@ -1632,8 +1662,8 @@ pub(crate) async fn model_for(
         .collect();
     let mut sizes = std::collections::HashMap::new();
     for name in tables.iter().chain(materialized.iter()) {
-        let (bytes, tuples) = relation_size(database, name).await?;
-        sizes.insert(name.clone(), (bytes as i64, tuples));
+        let (bytes, tuples, index_bytes) = relation_size(database, name).await?;
+        sizes.insert(name.clone(), (bytes as i64, tuples, index_bytes as i64));
     }
     let sequences = sequence_rows(database, view_tx).await?.into_iter().map(|s| s.name).collect();
     let gathered = crate::core::rql::catalog_model::Gathered { tables, views, sequences };
@@ -1696,20 +1726,6 @@ async fn build(
     };
 
     let (create, inserts) = match view {
-        "pg_tables" => (
-            format!("CREATE TABLE {} (schemaname TEXT, tablename TEXT)", temp),
-            tables
-                .iter()
-                .map(|name| {
-                    format!(
-                        "INSERT INTO {} (schemaname, tablename) VALUES ('{}', '{}')",
-                        temp,
-                        SCHEMA,
-                        escape(name)
-                    )
-                })
-                .collect(),
-        ),
         // Built from the statement's model (`catalog_model`), which
         // `materialize` makes once for every relation of it that needs one.
         v if from_model(v) => {
@@ -2083,22 +2099,34 @@ async fn build(
         "pg_stat_user_tables" => {
             let mut rows = Vec::with_capacity(tables.len());
             for name in &tables {
-                let (live, dead) = tuple_counts(database, name).await?;
+                let (live, dead, totals) = tuple_counts(database, name).await?;
+                // Inserts and deletes this server counted since the table
+                // opened, as PostgreSQL's count since its last stats reset.
                 rows.push(format!(
-                    "INSERT INTO {} (relid, schemaname, relname, n_live_tup, n_dead_tup) \
-                     VALUES ({}, '{}', '{}', {}, {})",
+                    "INSERT INTO {} (relid, schemaname, relname, n_live_tup, n_dead_tup, n_tup_ins, n_tup_del) \
+                     VALUES ({}, '{}', '{}', {}, {}, {}, {})",
                     temp,
                     oid_of(name),
                     SCHEMA,
                     escape(name),
                     live,
-                    dead
+                    dead,
+                    totals.inserted_rows,
+                    totals.deleted_rows
                 ));
             }
             (
                 format!(
+                    // PostgreSQL's columns after the tuple counts are
+                    // counters this engine does not keep: NULL, not a zero
+                    // that reads as "never scanned".
                     "CREATE TABLE {} (relid BIGINT, schemaname TEXT, relname TEXT, \
-                     n_live_tup BIGINT, n_dead_tup BIGINT)",
+                     n_live_tup BIGINT, n_dead_tup BIGINT, seq_scan BIGINT, seq_tup_read BIGINT, \
+                     idx_scan BIGINT, idx_tup_fetch BIGINT, n_tup_ins BIGINT, n_tup_upd BIGINT, \
+                     n_tup_del BIGINT, n_tup_hot_upd BIGINT, n_mod_since_analyze BIGINT, \
+                     n_ins_since_vacuum BIGINT, last_vacuum TIMESTAMPTZ, last_autovacuum TIMESTAMPTZ, \
+                     last_analyze TIMESTAMPTZ, last_autoanalyze TIMESTAMPTZ, vacuum_count BIGINT, \
+                     autovacuum_count BIGINT, analyze_count BIGINT, autoanalyze_count BIGINT)",
                     temp
                 ),
                 rows,
@@ -2402,9 +2430,39 @@ async fn build(
 /// per file, never a scan. A table that cannot serve data (a broken
 /// partitioned table, or a shell with no partitioned entry) errs rather than
 /// reporting itself empty.
-async fn relation_size(database: &Arc<Database>, name: &str) -> Result<(u64, i64), String> {
+/// Measures the databases `pg_database_size` may be asked about: every one
+/// the catalogue holds for a superuser, the current one for anyone else
+/// (`catalog_model::database_bytes` refuses the others to them). A
+/// database's size is every file of every relation it has, its internal
+/// catalogue tables too: what it holds on disk.
+async fn measure_databases(
+    database: &Arc<Database>,
+    catalog: Option<&Arc<crate::core::database::catalog::DatabaseCatalog>>,
+) -> Result<(), String> {
+    let everyone = crate::core::cancel::viewer().is_some_and(|v| v.superuser);
+    let mut databases = vec![database.clone()];
+    if everyone && let Some(catalog) = catalog {
+        for name in catalog.names() {
+            if name != database.name && let Some(other) = catalog.get(&name) {
+                databases.push(other);
+            }
+        }
+    }
+    let mut sizes = Vec::with_capacity(databases.len());
+    for db in &databases {
+        let mut bytes = 0u64;
+        for name in db.relation_names() {
+            bytes += totals_of(db, &name).await.map(|t| t.bytes).unwrap_or(0);
+        }
+        sizes.push((db.name.clone(), bytes as i64));
+    }
+    crate::core::rql::catalog_model::set_database_sizes(sizes);
+    Ok(())
+}
+
+async fn relation_size(database: &Arc<Database>, name: &str) -> Result<(u64, i64, u64), String> {
     let totals = totals_of(database, name).await?;
-    Ok((totals.bytes, live_and_dead(&totals).0))
+    Ok((totals.bytes, live_and_dead(&totals).0, totals.index_bytes))
 }
 
 /// One relation's figures through its [`SchemaView`]'s stats accessor: no
@@ -2504,9 +2562,14 @@ async fn totals_of(database: &Arc<Database>, name: &str) -> Result<crate::core::
 /// over the materialized partitions, and the ids its one shared sequence has
 /// handed out, so it reports what a plain table with the same writes would.
 /// Errs on a table that cannot serve data, never `(0, 0)`.
-async fn tuple_counts(database: &Arc<Database>, name: &str) -> Result<(i64, i64), String> {
+/// The totals it read come back with them, for the write counters.
+async fn tuple_counts(
+    database: &Arc<Database>,
+    name: &str,
+) -> Result<(i64, i64, crate::core::database::RelationTotals), String> {
     let totals = totals_of(database, name).await?;
-    Ok(live_and_dead(&totals))
+    let (live, dead) = live_and_dead(&totals);
+    Ok((live, dead, totals))
 }
 
 /// `live` as measured or bounded, at most `slots`, and `dead = slots - live`;

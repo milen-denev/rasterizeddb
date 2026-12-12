@@ -611,7 +611,7 @@ impl NativeSession {
     /// statement past it fails with 57014, and in a block fails the block.
     /// `None` is no bound.
     pub(crate) fn with_statement_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
-        self.statement_timeout_ms = timeout.map(|t| (t.as_millis() as u64).max(1));
+        self.statement_timeout_ms = super::native_statement_limit(timeout).map(|t| (t.as_millis() as u64).max(1));
         self
     }
 
@@ -1475,10 +1475,14 @@ impl NativeSession {
         let timeout = match timeout {
             Some(0) => None,
             Some(ms) => Some(std::time::Duration::from_millis(ms)),
-            None => listener,
+            None => super::native_statement_limit(listener),
         };
         let mut signal = crate::core::cancel::StatementCancel::new(timeout.map(|t| std::time::Instant::now() + t))
             .with_lock_timeout(lock_timeout.unwrap_or(0));
+        // A client that has gone stops its statement, as a pgwire one does.
+        if let Some(gone) = super::native_peer_watch() {
+            signal = signal.watching(gone);
+        }
         if let Some(bytes) = memory {
             signal = signal.with_memory_budget(bytes);
         }

@@ -37,6 +37,9 @@ use crate::theme;
 use super::{framed, small_button};
 
 pub fn view(studio: &Studio) -> Element<'_, Message> {
+    if studio.operator_refused && studio.config.is_empty() {
+        return framed("CONFIGURATION", None, super::restricted());
+    }
     let needle = studio.config_filter.to_ascii_lowercase();
     let mut matching: Vec<&ConfigEntry> = studio
         .config

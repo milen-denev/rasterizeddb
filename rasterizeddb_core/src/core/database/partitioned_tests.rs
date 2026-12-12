@@ -670,8 +670,9 @@ async fn partitioned_names_are_guarded() {
     nullable
         .columns
         .push(col(&crate::core::rql::nullable::flag_column_name("tenant_id"), DbType::U8));
-    let e = db.create_partitioned_table(nullable, &["tenant_id"], 4).await.unwrap_err();
-    assert!(e.to_string().contains("nullable"), "{e}");
+    // A nullable key is taken, as PostgreSQL takes one: its NULLs hash to
+    // one partition.
+    db.create_partitioned_table(nullable, &["tenant_id"], 4).await.unwrap();
 
     let mut generated = acct("generated");
     generated.generated.push(crate::core::rql::generated::GeneratedColumn {
@@ -721,7 +722,9 @@ async fn partitioned_names_are_guarded() {
     assert!(db.table_for_tests("acct").is_some_and(|s| s.is_shell()), "a reload removed the shell");
     assert_eq!(logical_files(root, "acct_"), Vec::<String>::new(), "a reload made files under the logical name");
 
-    let partitioned_rows: Vec<_> = catalogue(&db).await.into_iter().filter(|(_, c)| *c != 0).collect();
+    // `nullable` was created, as PostgreSQL creates it; every other was refused.
+    let partitioned_rows: Vec<_> =
+        catalogue(&db).await.into_iter().filter(|(name, c)| *c != 0 && name != "nullable").collect();
     assert_eq!(partitioned_rows, rows_before, "a refused CREATE wrote a partitioned row");
     close(db, root);
 }

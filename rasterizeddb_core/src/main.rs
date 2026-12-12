@@ -1986,6 +1986,8 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
 }
 
 fn main() -> std::io::Result<()> {
+    // `pg_postmaster_start_time()` answers this moment.
+    rasterizeddb_core::core::rql::pg_functions::server_started();
     // First, before anything compiled for x86-64-v3 has a chance to run: on a
     // CPU without AVX2 the alternative is a SIGILL with no explanation.
     rasterizeddb_core::simds::cpu::ensure_baseline_or_exit();

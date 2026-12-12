@@ -1542,10 +1542,32 @@ async fn column_types(
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("LATERAL: the columns {} of {alias} cannot be typed", columns.join(", ")))?;
+    // An array column's element type, where its declaration keeps one
+    // (`smallint[]`, a copy of `pg_constraint.conkey`): as `TEXT[]` the
+    // item's `unnest(c.conkey)` was typed text, and a join of its elements
+    // with `pg_attribute.attnum` failed "text = smallint".
+    let element = |column: &str| {
+        use crate::core::rql::type_modifier::TextTypmod;
+        let view = database.schema_view(relation)?;
+        let name = column.trim_matches('"');
+        let field = view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name))?.clone();
+        match field.text_typmod() {
+            Some(TextTypmod::Element(code)) => crate::core::rql::type_modifier::element_db_type(code),
+            _ => None,
+        }
+    };
     described
         .0
         .iter()
-        .map(|(_, ty)| cast_type_name(ty).ok_or_else(|| format!("LATERAL: a {ty:?} outer column is not supported yet")))
+        .zip(columns)
+        .map(|((_, ty), column)| {
+            if *ty == crate::core::db_type::DbType::ARRAY
+                && let Some(name) = element(column).as_ref().and_then(cast_type_name)
+            {
+                return Ok(format!("{name}[]"));
+            }
+            cast_type_name(ty).ok_or_else(|| format!("LATERAL: a {ty:?} outer column is not supported yet"))
+        })
         .collect()
 }
 

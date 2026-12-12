@@ -633,6 +633,7 @@ fn constant_cast(t: &DbType) -> Option<String> {
             DbType::INET => "inet",
             DbType::JSON | DbType::JSONB => "jsonb",
             DbType::JSONTEXT => "json",
+            DbType::TSVECTOR => "tsvector",
             DbType::ARRAY => "text[]",
             // An array of a declared element type, when the element has a
             // name here.

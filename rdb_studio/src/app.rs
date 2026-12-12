@@ -2508,8 +2508,15 @@ impl Studio {
                 Task::none()
             }
             Message::ConfigLoaded(result) => {
+                // Refused to this login (a cloud database's): the page says
+                // so, as the other server-wide pages do. Not a failure of
+                // whatever the person just ran, which a reload after it
+                // would otherwise put on the status line.
                 if result.as_ref().is_err_and(|e| dialect::refused_to_login(e)) {
                     self.operator_refused = true;
+                    self.config.clear();
+                    self.config_edits.clear();
+                    return Task::none();
                 }
                 self.absorb(result, |studio, config| {
                     studio.config = config;

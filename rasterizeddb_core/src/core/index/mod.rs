@@ -1072,8 +1072,8 @@ impl LiveIndex {
                     out.extend_from_slice(slots);
                 }
             }
-            Data::Paged(store) => match store.posting(key) {
-                Ok(listed) => out.extend_from_slice(&listed),
+            Data::Paged(store) => match store.point(key, out) {
+                Ok(()) => {}
                 Err(e) => {
                     log::error!("index {}: {e}; answering without it", self.decl.name);
                     return false;
@@ -1734,13 +1734,20 @@ impl TableIndexes {
                 GinOpclass::Ops => 1,
                 GinOpclass::PathOps => 2,
             });
-            if let Some(gin::TextSource { simple, columns, trigram, ann }) = text {
+            if let Some(gin::TextSource { simple, columns, trigram, ann, stored_vector, elements }) = text {
                 // How a row became lexemes is part of what the entries are:
                 // a stemmer that moved one would leave a persisted index
                 // missing rows, so its version is in the shape. A trigram
                 // index is tagged apart and carries its own version; a
                 // full-text index hashes as it did before there was one.
-                h.u8(if *ann {
+                // A stored-vector index is tagged apart, so every other
+                // full-text index still hashes as it did before there was one.
+                // An array index is tagged apart too.
+                h.u8(if *elements {
+                    7
+                } else if *stored_vector {
+                    6
+                } else if *ann {
                     5
                 } else if *trigram {
                     4
@@ -1748,7 +1755,9 @@ impl TableIndexes {
                     3
                 });
                 h.u8(*simple as u8);
-                h.u64_le(if *ann {
+                h.u64_le(if *elements {
+                    crate::core::jsonb::ELEMENT_DERIVE_VERSION as u64
+                } else if *ann {
                     crate::core::vector::ANN_DERIVE_VERSION as u64
                 } else if *trigram {
                     crate::core::jsonb::TRIGRAM_DERIVE_VERSION as u64
@@ -2664,15 +2673,22 @@ pub fn for_schema_in(schema: &crate::core::row::schema::TableSchema, placement: 
         if let Method::GinTsvector { simple } = decl.method {
             // Every column a live text column, or the index is not built: a
             // dropped or retyped column leaves a declaration this cannot key.
+            // Or one `tsvector` column (`USING gin (v)`), keyed by the
+            // lexemes it stores.
+            let stored_vector = matches!(decl.columns.as_slice(), [wo] if live(*wo).is_some_and(|f| f.db_type == DbType::TSVECTOR));
             let columns: Option<Vec<u32>> = decl
                 .columns
                 .iter()
-                .map(|wo| live(*wo).filter(|f| f.db_type == DbType::STRING && !f.json_text).map(|f| f.write_order as u32))
+                .map(|wo| {
+                    live(*wo)
+                        .filter(|f| (f.db_type == DbType::STRING && !f.json_text) || stored_vector)
+                        .map(|f| f.write_order as u32)
+                })
                 .collect();
             match columns.filter(|c| !c.is_empty()) {
                 Some(columns) => gins.push(Arc::new(gin::GinIndex::new_text_in(
                     decl.clone(),
-                    gin::TextSource { simple, columns, trigram: false, ann: false },
+                    gin::TextSource { simple, columns, trigram: false, ann: false, stored_vector, elements: false },
                     placement,
                 ))),
                 None => log::warn!(
@@ -2692,7 +2708,7 @@ pub fn for_schema_in(schema: &crate::core::row::schema::TableSchema, placement: 
             match column {
                 Some(column) => gins.push(Arc::new(gin::GinIndex::new_text_in(
                     decl.clone(),
-                    gin::TextSource { simple: false, columns: vec![column], trigram: false, ann: true },
+                    gin::TextSource { simple: false, columns: vec![column], trigram: false, ann: true, stored_vector: false, elements: false },
                     placement,
                 ))),
                 None => log::warn!("vector index {} on {} no longer names a vector column; not built", decl.name, schema.name),
@@ -2708,7 +2724,7 @@ pub fn for_schema_in(schema: &crate::core::row::schema::TableSchema, placement: 
             match column {
                 Some(column) => gins.push(Arc::new(gin::GinIndex::new_text_in(
                     decl.clone(),
-                    gin::TextSource { simple: false, columns: vec![column], trigram: true, ann: false },
+                    gin::TextSource { simple: false, columns: vec![column], trigram: true, ann: false, stored_vector: false, elements: false },
                     placement,
                 ))),
                 None => log::warn!("trigram index {} on {} no longer names a text column; not built", decl.name, schema.name),
@@ -2721,8 +2737,23 @@ pub fn for_schema_in(schema: &crate::core::row::schema::TableSchema, placement: 
                 Some(f) if decl.columns.len() == 1 && f.db_type == DbType::JSONB => {
                     gins.push(Arc::new(gin::GinIndex::new_in(decl.clone(), f.write_order as u32, opclass, placement)));
                 }
+                // `USING gin (tags)` over an array: keyed by its elements.
+                Some(f) if decl.columns.len() == 1 && f.db_type == DbType::ARRAY && opclass == crate::core::jsonb::GinOpclass::Ops => {
+                    gins.push(Arc::new(gin::GinIndex::new_text_in(
+                        decl.clone(),
+                        gin::TextSource {
+                            simple: false,
+                            columns: vec![f.write_order as u32],
+                            trigram: false,
+                            ann: false,
+                            stored_vector: false,
+                            elements: true,
+                        },
+                        placement,
+                    )));
+                }
                 _ => log::warn!(
-                    "gin index {} on {} no longer names one jsonb column; not built",
+                    "gin index {} on {} no longer names one jsonb or array column; not built",
                     decl.name,
                     schema.name
                 ),
@@ -2811,6 +2842,9 @@ pub fn choose_method(requested: Option<Method>, types: &[DbType]) -> Result<Meth
     let all = |f: fn(&DbType) -> bool| types.iter().all(f);
     match requested {
         Some(m @ Method::GinTsvector { .. }) => {
+            if types == [DbType::TSVECTOR] {
+                return Ok(m);
+            }
             if let Some(t) = types.iter().find(|t| **t != DbType::STRING) {
                 return Err(format!(
                     "a full-text index is not supported over a {t:?} column: to_tsvector reads text columns"
@@ -2831,6 +2865,12 @@ pub fn choose_method(requested: Option<Method>, types: &[DbType]) -> Result<Meth
             [t] => Err(format!("gin_trgm_ops is not supported on a {t:?} column: a trigram index covers one text column")),
             _ => Err("gin_trgm_ops is not supported over several columns: a trigram index covers one text column".to_string()),
         },
+        // `USING gin (v)` over a `tsvector` column: a full-text index keyed
+        // by the lexemes it stores (`gin::TextSource::stored_vector`).
+        Some(Method::GinOps) if types == [DbType::TSVECTOR] => Ok(Method::GinTsvector { simple: false }),
+        // `USING gin (tags)` over an array: PostgreSQL's `array_ops`, keyed
+        // by its elements (`gin::TextSource::elements`).
+        Some(Method::GinOps) if types == [DbType::ARRAY] => Ok(Method::GinOps),
         Some(m @ (Method::GinOps | Method::GinPathOps)) => {
             if types.len() == 1 && types[0] == DbType::JSONB {
                 Ok(m)
@@ -2838,9 +2878,14 @@ pub fn choose_method(requested: Option<Method>, types: &[DbType]) -> Result<Meth
                 // "not supported" is what makes it 0A000 rather than an
                 // internal error: the statement asked for a feature, it did
                 // not trip a fault.
-                Err(match types {
-                    [t] => format!("USING gin is not supported on a {t:?} column: a gin index covers exactly one jsonb column"),
-                    _ => "USING gin is not supported over several columns: a gin index covers exactly one jsonb column"
+                Err(match (m, types) {
+                    (Method::GinPathOps, [t]) => format!(
+                        "USING gin (… jsonb_path_ops) is not supported on a {t:?} column: jsonb_path_ops covers one jsonb column"
+                    ),
+                    (_, [t]) => format!(
+                        "USING gin is not supported on a {t:?} column: a gin index covers one jsonb, array or tsvector column"
+                    ),
+                    _ => "USING gin is not supported over several columns: a gin index covers one jsonb, array or tsvector column"
                         .to_string(),
                 })
             }

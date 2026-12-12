@@ -353,7 +353,13 @@ async fn handle(conn: &Conn, data: &[u8]) -> Response {
         Request::CloseSession { session } => {
             // A native one ends with its last reference: its open block, if
             // any, rolls back as a dropped direct connection's does.
-            if conn.natives.lock().unwrap().remove(&session).is_some() {
+            let native = conn.natives.lock().unwrap().remove(&session);
+            if let Some(n) = native {
+                // A statement still running in it stops: the gateway gave up
+                // on it (`shard_statement_timeout_secs`) or its client left.
+                if n.connection.stop_running() {
+                    log::warn!("native session {session} closed by its gateway while a statement ran: stopped");
+                }
                 return Response::Closed { session };
             }
             let gone = conn.sessions.lock().unwrap().remove(&session);

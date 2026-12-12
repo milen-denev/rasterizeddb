@@ -139,7 +139,9 @@ const READ_ONLY: [(&str, &str); 89] = [
     ("LiveIndex", "is_paged"),
     ("LiveIndex", "paged_disk"),
     ("LiveIndex", "try_slots_for_key"),
-    // The express lane's lookup: fills the caller's buffer, changes nothing.
+    // The express lane's lookup: fills the caller's buffer, changes nothing
+    // the index lists (on a paged store it may build the lock-free table
+    // beside it, `paged::PagedStore::point`).
     ("LiveIndex", "point_slots"),
     ("LiveIndex", "leading"),
     ("LiveIndex", "key_of"),

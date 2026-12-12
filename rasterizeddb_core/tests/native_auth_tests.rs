@@ -748,3 +748,59 @@ mod unix_socket {
         }
     }
 }
+
+/// A listener that opened with no role to check (a trust server's native
+/// port before its first `CREATE ROLE … PASSWORD`) admits a caller who
+/// presents nothing; it stopped doing so only at a restart, so the role
+/// that was meant to close it did not. Now the first role with a password
+/// closes it for the next connection, with no restart.
+#[tokio::test]
+async fn an_open_listener_closes_at_its_first_role_with_a_password() {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let location = std::env::temp_dir().join(format!(
+        "rdb_auth_open_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let database = Arc::new(
+        Database::new_with_backend(location.to_str().expect("a UTF-8 temp path"), true).await,
+    );
+
+    let (listener, port) = loopback();
+    let authenticator = StdArc::new(
+        RoleAuthenticator::new(database.clone(), AuthMethod::ScramSha256).open_until_credential(),
+    ) as StdArc<dyn ServerAuthenticator>;
+    let server = TcpServerBuilder::from_listener(listener)
+        .expect("a bound listener")
+        .authenticator(authenticator)
+        .build()
+        .await
+        .expect("the server should build");
+    tokio::spawn(async move {
+        let _ = server
+            .run_with_principal(|principal, _request| async move {
+                format!("{}:{}", principal, principal.superuser).into_bytes()
+            })
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // No role yet: open, as it was.
+    assert!(login(port, None).await.is_ok(), "no role to check: the listener is open");
+
+    // A role that cannot log in does not close it: nobody could get in.
+    for sql in ["CREATE ROLE reader NOLOGIN PASSWORD 'x'"] {
+        let statement = parse_role_statement(sql).unwrap().unwrap();
+        execute_role_statement(&database, statement, AuthMethod::ScramSha256).await.unwrap();
+    }
+    assert!(login(port, None).await.is_ok(), "a NOLOGIN role keeps it open");
+
+    let statement = parse_role_statement("CREATE ROLE bob LOGIN SUPERUSER PASSWORD 'hunter2'")
+        .unwrap()
+        .unwrap();
+    execute_role_statement(&database, statement, AuthMethod::ScramSha256).await.unwrap();
+
+    assert!(login(port, None).await.is_err(), "a caller presenting nothing is refused from here on");
+    assert!(login(port, Some(("bob", "wrong"))).await.is_err(), "a wrong password is refused");
+    assert_eq!(login(port, Some(("bob", "hunter2"))).await.unwrap(), "bob:true");
+}

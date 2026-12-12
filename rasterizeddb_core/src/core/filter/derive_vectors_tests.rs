@@ -113,6 +113,7 @@ fn class(t: &DbType) -> Class {
         | DbType::VECTOR
         | DbType::HALFVEC
         | DbType::SPARSEVEC
+        | DbType::TSVECTOR
         | DbType::UNKNOWN
         | DbType::NULL
         | DbType::START
@@ -120,7 +121,8 @@ fn class(t: &DbType) -> Class {
     }
 }
 
-const ALL: [DbType; 54] = [
+const ALL: [DbType; 55] = [
+    DbType::TSVECTOR,
     DbType::I8,
     DbType::I16,
     DbType::I32,
@@ -794,7 +796,8 @@ fn every_type_is_classified_and_covered() {
     let count = |c| ALL.iter().filter(|t| class(t) == c).count();
     assert_eq!(
         (count(Class::Fingerprinted), count(Class::BoundsOnly), count(Class::Excluded)),
-        (18, 1, 35)
+        // TSVECTOR (1.2.7) is excluded: its cells are a document's lexemes.
+        (18, 1, 36)
     );
 
     let rendered = render();
@@ -1520,6 +1523,7 @@ probe f16 gffff -> 0:0000000000000004,1:0000000000000004,2:0000000000000004,3:00
 /// Lines `render` added since [`GOLDEN_V1`] was frozen. Only appended to; a
 /// change to one is a derivation change like any other.
 const GOLDEN_ADDED: &str = r#"excluded BPCHAR(0) zonemap=false
+excluded TSVECTOR zonemap=false
 numeric s2 z0 [125, 5000, -1] -> ffffffffffffffffffffffffffffffff88130000000000000000000000000000
 numeric s2 `amt = 1.25` -> eq 7d000000000000000000000000000000 zone=1
 numeric default `amt = 1.25` -> eq 807c814a000000000000000000000000 zone=0

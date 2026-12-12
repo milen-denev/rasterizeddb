@@ -23,7 +23,12 @@
 //! set: what the role holds and the body does not list is revoked, what it
 //! lists and the role lacks is granted, in one transaction. The role's
 //! memberships in other roles are revoked too (it would hold their
-//! privileges besides its own).
+//! privileges besides its own), except, with `"owner_member": true` (or
+//! unsaid, for a role that is one already), its membership in the
+//! database's owner: granted `WITH INHERIT TRUE, SET FALSE`, it may alter,
+//! index and drop the owner's tables as the owner may, and cannot `SET
+//! ROLE` to the owner, so it takes neither its `CREATEROLE` nor its
+//! password.
 //!
 //! **`"table": "*"`** is every table and view the database has at the call,
 //! and, through the engine's default privileges (`ALTER DEFAULT PRIVILEGES
@@ -220,15 +225,22 @@ pub struct RoleRequest {
     pub connection_limit: Option<Option<u64>>,
     /// `None`: not in the body; `Some(None)`: never expires.
     pub valid_until: Option<Option<String>>,
+    /// `"owner_member"`: the role is made a member of the database's owner
+    /// (`GRANT owner TO role WITH INHERIT TRUE, SET FALSE`), so it acts as
+    /// the owner of the owner's tables (ALTER, DROP, CREATE INDEX, GRANT)
+    /// but cannot `SET ROLE` to it, and so takes none of the owner's role
+    /// attributes or its password. `None`: not in the body: a role that is
+    /// a member keeps it, one that is not stays out.
+    pub owner_member: Option<bool>,
 }
 
-const BODY: &str = "the body is {\"password\"?, \"login\"?: bool, \"grants\": [{\"table\": \"t\" | \"*\", \"privileges\": [\"SELECT\", …]}], \"connection_limit\"?: N | null, \"valid_until\"?: RFC 3339 | null}";
+const BODY: &str = "the body is {\"password\"?, \"login\"?: bool, \"grants\": [{\"table\": \"t\" | \"*\", \"privileges\": [\"SELECT\", …]}], \"connection_limit\"?: N | null, \"valid_until\"?: RFC 3339 | null, \"owner_member\"?: bool}";
 
 /// Reads a PUT's body. Every key is known and every value of its type, or
 /// it is refused: a body that says `"superuser": true` is not half obeyed.
 pub fn parse_request(body: &Value) -> Result<RoleRequest, String> {
     let Value::Object(m) = body else { return Err(BODY.to_string()) };
-    if let Some(k) = m.keys().find(|k| !matches!(k.as_str(), "password" | "login" | "grants" | "connection_limit" | "valid_until")) {
+    if let Some(k) = m.keys().find(|k| !matches!(k.as_str(), "password" | "login" | "grants" | "connection_limit" | "valid_until" | "owner_member")) {
         return Err(format!("unknown key {k:?}: {BODY}"));
     }
     let mut req = RoleRequest::default();
@@ -244,6 +256,11 @@ pub fn parse_request(body: &Value) -> Result<RoleRequest, String> {
         None => {}
         Some(Value::Bool(b)) => req.login = Some(*b),
         Some(_) => return Err("login is true or false".to_string()),
+    }
+    match m.get("owner_member") {
+        None => {}
+        Some(Value::Bool(b)) => req.owner_member = Some(*b),
+        Some(_) => return Err("owner_member is true or false".to_string()),
     }
     match m.get("connection_limit") {
         None => {}
@@ -608,13 +625,21 @@ pub fn grant_statements(role: &str, owner: &str, cat: &Catalogue, req: &RoleRequ
     let list = |set: Privs| privilege_names(set).join(", ");
     let me = quoted(role);
     let mut out = Vec::new();
+    let mut was_owner_member = false;
     if let Some(row) = cat.role(role) {
         for group in cat.member_of(row) {
             if !plain_name(group) {
                 return Err((409, format!("role {role} is a member of role {group:?}, a name this API does not write: revoke it in the database first")));
             }
+            was_owner_member |= group == owner;
             out.push(format!("REVOKE {} FROM {me}", quoted(group)));
         }
+    }
+    // Granted afresh, so its options are always these: the owner's tables
+    // are the member's to change, but SET ROLE cannot reach the owner (its
+    // CREATEROLE, its password).
+    if req.owner_member.unwrap_or(was_owner_member) {
+        out.push(format!("GRANT {} TO {me} WITH INHERIT TRUE, SET FALSE", quoted(owner)));
     }
     let tables: BTreeSet<&str> = wanted.keys().chain(held.keys()).copied().collect();
     for t in tables {
@@ -941,6 +966,8 @@ mod tests {
         let r = request(json!({ "grants": [{ "table": "t", "privileges": ["ALL"] }], "connection_limit": null, "valid_until": null }));
         assert_eq!((r.tables["t"], r.connection_limit, r.valid_until, r.password, r.login, r.star), (0xff, Some(None), Some(None), None, None, None));
         assert_eq!(request(json!({ "grants": [] })), RoleRequest::default());
+        assert_eq!(request(json!({ "grants": [], "owner_member": true })).owner_member, Some(true));
+        assert!(parse_request(&json!({ "grants": [], "owner_member": "yes" })).is_err());
 
         for (bad, why) in [
             (json!({}), "grants is missing"),
@@ -1142,11 +1169,16 @@ mod tests {
         let mut cat = catalogue();
         cat.memberships = vec![("2".into(), "3".into()), ("4".into(), "3".into()), ("4".into(), "2".into())];
         let same = request(json!({ "grants": [{ "table": "notes", "privileges": ["INSERT", "SELECT"] }, { "table": "orders", "privileges": ["SELECT"] }] }));
-        assert_eq!(
-            grant_statements("app", "acme_owner", &cat, &same).unwrap(),
-            ["REVOKE \"acme_owner\" FROM \"app\"", "REVOKE \"readers\" FROM \"app\""],
-            "a member of the owner holds everything the owner does"
-        );
+        let revoked = ["REVOKE \"acme_owner\" FROM \"app\"", "REVOKE \"readers\" FROM \"app\""];
+        let regrant = "GRANT \"acme_owner\" TO \"app\" WITH INHERIT TRUE, SET FALSE";
+        let out = |body: Value| grant_statements("app", "acme_owner", &cat, &request(body)).unwrap();
+        let grants = json!([{ "table": "notes", "privileges": ["INSERT", "SELECT"] }, { "table": "orders", "privileges": ["SELECT"] }]);
+        assert_eq!(out(json!({ "grants": grants })), [revoked[0], revoked[1], regrant], "unsaid: the owner's membership is kept, without SET");
+        assert_eq!(out(json!({ "grants": grants, "owner_member": false })), revoked, "a member of the owner holds everything the owner does");
+        assert_eq!(out(json!({ "grants": grants, "owner_member": true })), [revoked[0], revoked[1], regrant]);
+        // A role that is no member: unsaid leaves it out, true makes it one.
+        assert_eq!(grant_statements("fresh", "acme_owner", &cat, &request(json!({ "grants": [], "owner_member": true }))).unwrap(), ["GRANT \"acme_owner\" TO \"fresh\" WITH INHERIT TRUE, SET FALSE"]);
+        assert_eq!(grant_statements("fresh", "acme_owner", &cat, &request(json!({ "grants": [] }))).unwrap(), Vec::<String>::new());
         // Through a role whose name would have to be trusted to quoting:
         // refused whole, nothing written.
         cat.roles.push(RoleRow { name: "odd\" GRANT ALL ON TABLES TO app --".into(), oid: "9".into(), ..Default::default() });

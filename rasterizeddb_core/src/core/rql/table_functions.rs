@@ -559,7 +559,11 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
     // array's header carries; text when it has none.
     let value = constant(trimmed, "unnest")?;
     let (text, ty) = match &value {
-        Value::Null => (None, DbType::STRING),
+        // A typed NULL (`CAST(NULL AS smallint[])`, what a `LATERAL` item is
+        // described with): no elements, of the type the cast names. As text
+        // the item's columns were described text, and its real rows'
+        // integers then compared as text with an integer column.
+        Value::Null => (None, null_array_element(trimmed).unwrap_or(DbType::STRING)),
         Value::Data { bytes, db_type: DbType::ARRAY } => (
             Some(crate::core::value_codec::format_array(bytes).unwrap_or_default()),
             crate::core::value_codec::array_element_type(bytes).unwrap_or(DbType::STRING),
@@ -578,6 +582,34 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
         .map(|e| e.map(|v| element_literal(&ty, v)))
         .collect();
     Ok((elements, ty, sql))
+}
+
+/// The element type a NULL array cast names: `CAST(NULL AS int2[])`,
+/// `NULL::bigint[]`. `None` for any other text.
+fn null_array_element(text: &str) -> Option<DbType> {
+    let text = text.trim();
+    let target = if let Some(rest) = text.strip_prefix("NULL::").or_else(|| text.strip_prefix("null::")) {
+        rest
+    } else {
+        let inner = text
+            .get(..4)
+            .filter(|w| w.eq_ignore_ascii_case("CAST"))
+            .and_then(|_| text[4..].trim_start().strip_prefix('('))?
+            .strip_suffix(')')?;
+        let (null, target) = inner.trim().split_once(char::is_whitespace)?;
+        if !null.eq_ignore_ascii_case("NULL") {
+            return None;
+        }
+        let target = target.trim_start();
+        target.get(..2).filter(|w| w.eq_ignore_ascii_case("AS"))?;
+        &target[2..]
+    };
+    let element = target.trim().strip_suffix("[]")?;
+    let tokens: Vec<&str> = element.split_whitespace().collect();
+    match crate::core::rql::lexer_alter::parse_column_type(&tokens).ok()? {
+        (ty, used) if used == tokens.len() && !matches!(ty, DbType::ARRAY | DbType::ARRAYOF(_)) => Some(ty),
+        _ => None,
+    }
 }
 
 /// An element's text as the SQL constant its relation's row is written
