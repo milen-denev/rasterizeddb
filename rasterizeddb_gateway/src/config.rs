@@ -92,6 +92,9 @@ pub struct Config {
     /// configuration in.
     pub api_listen: Option<SocketAddr>,
     pub api_token_file: Option<std::path::PathBuf>,
+    /// `POST /v1/sql` on the API's port (api_sql.rs): statements run for a
+    /// database role that proves itself with its password. Off unless set.
+    pub api_sql: bool,
     pub config_dir: Option<std::path::PathBuf>,
     /// Rebalancing from a client (`crate::rebalance`): the `rdb-shard`
     /// binary, the roles that may plan and run it, its login on the shards
@@ -207,6 +210,7 @@ impl Default for Config {
             admin: None,
             api_listen: None,
             api_token_file: None,
+            api_sql: false,
             config_dir: None,
             rebalance_tool: None,
             rebalance_roles: Vec::new(),
@@ -450,6 +454,13 @@ impl Config {
             "shard_compression_min_bytes" => self.shard_compression_min_bytes = num(v)?.clamp(64, u32::MAX as u64) as u32,
             "api_listen" => self.api_listen = opt(v).map(|a| a.parse()).transpose().map_err(|_| "not host:port")?,
             "api_token_file" => self.api_token_file = opt(v).map(std::path::PathBuf::from),
+            "api_sql" => {
+                self.api_sql = match v.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => return Err("on or off".into()),
+                }
+            }
             "config_dir" => self.config_dir = opt(v).map(std::path::PathBuf::from),
             "rebalance_tool" => self.rebalance_tool = opt(v),
             "rebalance_roles" => self.rebalance_roles = list(v),
