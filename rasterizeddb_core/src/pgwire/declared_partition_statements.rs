@@ -565,8 +565,9 @@ fn not_partitioned(database: &Database, name: &str) -> Failure {
         return refuse(
             "0A000",
             format!(
-                "PARTITION OF, ATTACH PARTITION and DETACH PARTITION are not supported on \"{name}\": \
-                 it is partitioned by HASH, whose partitions the engine keeps; they apply to RANGE and LIST partitioning"
+                "PARTITION OF, ATTACH PARTITION and DETACH PARTITION are not supported on \"{name}\": it is \
+                 partitioned by HASH, whose partitions RasterizedDB creates and places itself, with no names; set \
+                 their number with PARTITIONS n on its CREATE TABLE. Named partitions are RANGE and LIST partitioning's"
             ),
         );
     }

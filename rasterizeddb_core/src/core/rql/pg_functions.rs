@@ -250,6 +250,8 @@ pub enum PgFunc {
     Acos,
     Atan,
     Atan2,
+    /// `point(x, y)`: the point at those coordinates, as `'(x,y)'::point`.
+    Point,
     Sinh,
     Cosh,
     Tanh,
@@ -356,7 +358,7 @@ pub const NAMES: &[&str] = &[
     "PG_ENCODING_TO_CHAR", "OBJ_DESCRIPTION", "COL_DESCRIPTION", "SHOBJ_DESCRIPTION", "PG_RELATION_IS_PUBLISHABLE",
     "PG_COLUMN_IS_UPDATABLE", "__REGCLASS_NAME", "__REGTYPE_NAME", "PG_GET_STATISTICSOBJDEF_COLUMNS", "PG_GET_TRIGGERDEF",
     "PG_GET_RULEDEF", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "CONVERT_TO", "CONVERT_FROM",
-    "SIN", "COS", "TAN", "COT", "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH", "ASINH", "ACOSH", "ATANH",
+    "SIN", "COS", "TAN", "COT", "ASIN", "ACOS", "ATAN", "ATAN2", "POINT", "SINH", "COSH", "TANH", "ASINH", "ACOSH", "ATANH",
     "ISFINITE", "GET_BYTE", "REGEXP_COUNT", "REGEXP_SUBSTR", "REGEXP_SPLIT_TO_ARRAY", "ARRAY_POSITION",
     "ARRAY_REMOVE", "ARRAY_REPLACE", "ARRAY_UPPER", "ARRAY_LOWER", "ARRAY_DIMS", "TRIM_ARRAY", "ARRAY_FILL",
     "SCALE", "MIN_SCALE", "TRIM_SCALE", "OVERLAY", "JSONB_PRETTY", "JSONB_INSERT",
@@ -460,6 +462,7 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "ACOS" => (Acos, &[1]),
         "ATAN" => (Atan, &[1]),
         "ATAN2" => (Atan2, &[2]),
+        "POINT" => (Point, &[2]),
         "SINH" => (Sinh, &[1]),
         "COSH" => (Cosh, &[1]),
         "TANH" => (Tanh, &[1]),
@@ -690,6 +693,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         }
         Power | Cbrt | Exp | Ln | Log | Log10 | Pi | Degrees | Radians | Random => DbType::F64,
         Sin | Cos | Tan | Cot | Asin | Acos | Atan | Atan2 | Sinh | Cosh | Tanh | Asinh | Acosh | Atanh => DbType::F64,
+        Point => DbType::POINT,
         IsFinite => DbType::BOOL,
         GetByte | RegexpCount | ArrayPosition | ArrayUpper | ArrayLower => DbType::I32,
         RegexpSplitToArray | ArrayRemove | ArrayReplace | TrimArray | ArrayFill => DbType::ARRAY,
@@ -2038,6 +2042,7 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             })
         }
         Atan2 => float_value(float_of(&args[0])?.atan2(float_of(&args[1])?)),
+        Point => data(crate::core::pg_types::encode_point(float_of(&args[0])?, float_of(&args[1])?), DbType::POINT),
         // Finite unless it is `infinity` or `-infinity`, as a date, a
         // timestamp or an interval can be.
         IsFinite => {
@@ -2950,14 +2955,37 @@ fn quote_literal(text: &str) -> String {
 }
 
 /// `format(fmt, …)`: `%s` (NULL as nothing), `%I` (an identifier, quoted
-/// as needed), `%L` (a literal, NULL as `NULL`), `%%`, and `%n$` to take
-/// the n-th argument.
+/// as needed), `%L` (a literal, NULL as `NULL`) and `%%`, each as
+/// PostgreSQL's `text_format` reads it: `%[position$][flags][width]type`.
+/// `position` is `n$`; the only flag is `-` (left-justify); the width is
+/// digits (`%04s` is a width of 4: `0` is no flag there, so the pad is
+/// spaces), `*` (the next argument) or `*n$` (the n-th), and a negative
+/// width taken from an argument left-justifies.
 fn format_text(args: &[Value]) -> Result<String, String> {
     if args[0].is_null() {
         return Ok(String::new());
     }
     let fmt: Vec<char> = text_of(&args[0]).chars().collect();
+    let unterminated = || "unterminated format() type specifier".to_string();
+    // Digits at `fmt[*i..]`, if any, as PostgreSQL's
+    // `text_format_parse_digits`: leading zeros are allowed.
+    let digits = |i: &mut usize| -> Result<Option<usize>, String> {
+        let start = *i;
+        let mut n: usize = 0;
+        while let Some(d) = fmt.get(*i).and_then(|c| c.to_digit(10)) {
+            n = n
+                .checked_mul(10)
+                .and_then(|n| n.checked_add(d as usize))
+                .filter(|&n| n <= i32::MAX as usize)
+                .ok_or("number is out of range")?;
+            *i += 1;
+        }
+        Ok((*i > start).then_some(n))
+    };
+    let zero_position = || "format specifies argument 0, but arguments are numbered from 1".to_string();
     let mut out = String::new();
+    // The argument the next unnumbered specifier takes (`args[0]` is the
+    // format itself).
     let mut next = 1usize;
     let mut i = 0;
     while i < fmt.len() {
@@ -2967,34 +2995,83 @@ fn format_text(args: &[Value]) -> Result<String, String> {
             continue;
         }
         i += 1;
-        let Some(&c) = fmt.get(i) else {
-            return Err("unterminated format() type specifier".to_string());
-        };
-        if c == '%' {
+        if *fmt.get(i).ok_or_else(unterminated)? == '%' {
             out.push('%');
             i += 1;
             continue;
         }
         let mut position = None;
-        let start = i;
-        while i < fmt.len() && fmt[i].is_ascii_digit() {
-            i += 1;
+        let mut left = false;
+        let mut width: usize = 0;
+        // `Some(None)`: `*`, the next argument; `Some(Some(n))`: `*n$`.
+        let mut width_arg: Option<Option<usize>> = None;
+        let first = digits(&mut i)?;
+        let plain_width = match first {
+            Some(n) if fmt.get(i) == Some(&'$') => {
+                if n == 0 {
+                    return Err(zero_position());
+                }
+                position = Some(n);
+                i += 1;
+                false
+            }
+            // Digits with no `$`: a width straight before the type.
+            Some(n) => {
+                width = n;
+                true
+            }
+            None => false,
+        };
+        if !plain_width {
+            while fmt.get(i) == Some(&'-') {
+                left = true;
+                i += 1;
+            }
+            if fmt.get(i) == Some(&'*') {
+                i += 1;
+                match digits(&mut i)? {
+                    Some(_) if fmt.get(i) != Some(&'$') => {
+                        return Err("width argument position must be ended by \"$\"".to_string());
+                    }
+                    Some(0) => return Err(zero_position()),
+                    Some(n) => {
+                        i += 1;
+                        width_arg = Some(Some(n));
+                    }
+                    None => width_arg = Some(None),
+                }
+            } else if let Some(n) = digits(&mut i)? {
+                width = n;
+            }
         }
-        if i > start && fmt.get(i) == Some(&'$') {
-            position = Some(fmt[start..i].iter().collect::<String>().parse::<usize>().map_err(|e| e.to_string())?);
-            i += 1;
-        } else {
-            i = start;
+        let kind = *fmt.get(i).ok_or_else(unterminated)?;
+        if !matches!(kind, 's' | 'I' | 'L') {
+            return Err(format!("unrecognized format() type specifier \"{kind}\""));
         }
-        let kind = *fmt.get(i).ok_or("unterminated format() type specifier")?;
         i += 1;
+        if let Some(at) = width_arg {
+            let at = at.unwrap_or(next);
+            let arg = args.get(at).ok_or("too few arguments for format()")?;
+            next = at + 1;
+            // A NULL width is no width.
+            if !arg.is_null() {
+                let w = int_of(arg, "the format() width")?;
+                let w = i32::try_from(w).map_err(|_| "integer out of range".to_string())?;
+                if w < 0 {
+                    left = true;
+                }
+                width = w.checked_abs().ok_or("number is out of range")? as usize;
+            }
+        }
         let at = position.unwrap_or(next);
         next = at + 1;
         let arg = args.get(at).ok_or("too few arguments for format()")?;
-        match kind {
+        let text = match kind {
             's' => {
-                if !arg.is_null() {
-                    out.push_str(&text_of(arg));
+                if arg.is_null() {
+                    String::new()
+                } else {
+                    text_of(arg)
                 }
             }
             'I' => {
@@ -3004,10 +3081,24 @@ fn format_text(args: &[Value]) -> Result<String, String> {
                 let name = text_of(arg);
                 let bare = name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
                     && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-                out.push_str(&if bare { name } else { format!("\"{}\"", name.replace('"', "\"\"")) });
+                if bare { name } else { format!("\"{}\"", name.replace('"', "\"\"")) }
             }
-            'L' => out.push_str(&if arg.is_null() { "NULL".to_string() } else { quote_literal(&text_of(arg)) }),
-            other => return Err(format!("unrecognized format() type specifier \"{other}\"")),
+            _ => {
+                if arg.is_null() {
+                    "NULL".to_string()
+                } else {
+                    quote_literal(&text_of(arg))
+                }
+            }
+        };
+        // The pad counts characters, as PostgreSQL's `pg_mbstrlen`.
+        let pad = width.saturating_sub(text.chars().count());
+        if !left {
+            out.extend(std::iter::repeat_n(' ', pad));
+        }
+        out.push_str(&text);
+        if left {
+            out.extend(std::iter::repeat_n(' ', pad));
         }
     }
     Ok(out)

@@ -819,13 +819,39 @@ fn bound_at(
         return Ok((WrittenBound::List(values), past));
     }
     if kw(at + 2, "WITH") {
-        return Err(refusal(
-            "0A000",
-            "FOR VALUES WITH (MODULUS …) is not supported: a hash-partitioned table is made with PARTITION BY HASH \
-             (columns) [PARTITIONS n] and has no named partitions",
-        ));
+        let modulus = inside(sql, toks, spans, at + 3).and_then(|(group, _)| hash_modulus(group));
+        return Err(hash_bound_refusal(None, modulus));
     }
     Err(refusal("42601", "syntax error: expected FROM, IN or WITH after FOR VALUES"))
+}
+
+/// The `m` of `MODULUS m, REMAINDER r`, when it is a plain number.
+fn hash_modulus(group: &str) -> Option<u32> {
+    let mut words = group.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty());
+    while let Some(w) = words.next() {
+        if w.eq_ignore_ascii_case("MODULUS") {
+            return words.next()?.parse().ok();
+        }
+    }
+    None
+}
+
+/// Why `… FOR VALUES WITH (MODULUS m, REMAINDER r)` is refused, and what
+/// to write instead: the engine's hash partitioning takes its count on the
+/// parent (`PARTITIONS n`) and places rows itself, so a hash partition has
+/// no table, name or bound of its own to create.
+fn hash_bound_refusal(parent: Option<&str>, modulus: Option<u32>) -> Refusal {
+    let parent = parent.unwrap_or("<parent>");
+    let count = modulus.map_or_else(|| "n".to_string(), |m| m.to_string());
+    refusal(
+        "0A000",
+        format!(
+            "hash partitions created one by one (PARTITION OF … FOR VALUES WITH (MODULUS …, REMAINDER …)) are not \
+             supported: RasterizedDB creates a hash-partitioned table's partitions itself and they have no names. \
+             Declare the count on the parent instead: CREATE TABLE {parent} (…) PARTITION BY HASH (<key columns>) \
+             PARTITIONS {count}; then insert into and index {parent} as one table"
+        ),
+    )
 }
 
 /// A stored bound's printed form (`FOR VALUES …` or `DEFAULT`) read back.
@@ -867,6 +893,14 @@ pub fn parse_statement(sql: &str) -> Option<Result<Statement, Refusal>> {
                 return Some(Err(refusal("42601", "syntax error: expected the parent's name after PARTITION OF")));
             };
             let mut at = after;
+            // A hash partition (`FOR VALUES WITH (MODULUS m, REMAINDER r)`):
+            // refused before anything else, naming the parent, since the
+            // statement to write instead is the parent's.
+            let bound_from = if toks.get(at) == Some(&Tok::Punct('(')) { lock_set::past_parens(&toks, at) } else { at };
+            if kw(bound_from, "FOR") && kw(bound_from + 1, "VALUES") && kw(bound_from + 2, "WITH") {
+                let modulus = inside(sql, &toks, &spans, bound_from + 3).and_then(|(group, _)| hash_modulus(group));
+                return Some(Err(hash_bound_refusal(Some(&parent), modulus)));
+            }
             if toks.get(at) == Some(&Tok::Punct('(')) {
                 return Some(Err(refusal(
                     "0A000",

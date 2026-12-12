@@ -926,6 +926,13 @@ pub(super) fn parse_do(stmt: &str) -> Option<Result<String, Failure>> {
     let (body, end) = if bytes.first() == Some(&b'$') {
         let tag = crate::core::sql_scan::dollar_tag_len(bytes, 0)?;
         let end = crate::core::sql_scan::dollar_quote_end(bytes, 0)?;
+        // An unterminated quote (`DO $$`, or a body with no closing tag)
+        // has no closing tag to cut off: `dollar_quote_end` says the end of
+        // the text for it.
+        let closed = end >= 2 * tag && bytes[end - tag..end] == bytes[..tag];
+        if !closed {
+            return Some(Err(("42601".into(), "unterminated dollar-quoted string in DO".into())));
+        }
         (rest[tag..end - tag].to_string(), end)
     } else if bytes.first() == Some(&b'\'') {
         let end = crate::core::sql_scan::string_literal_end(bytes, 0, false);
