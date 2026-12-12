@@ -406,6 +406,7 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
         | DbType::VECTOR
         | DbType::HALFVEC
         | DbType::SPARSEVEC
+        | DbType::TSVECTOR
         | DbType::POLYGON
         | DbType::CIRCLE
         | DbType::INT4RANGE
@@ -1819,17 +1820,17 @@ pub(crate) fn insert_row_parts(
         }
         let default_owned;
         let value: &str = if value.trim().eq_ignore_ascii_case("DEFAULT") {
-            default_owned =
-                crate::core::rql::column_default::expression_for(col_name, defaults)
-                    .and_then(|e| {
-                        crate::core::rql::column_default::evaluate(
-                            e,
-                            &schema_field.db_type,
-                            database,
-                        )
-                        .ok()
-                    })
-                    .unwrap_or_else(|| "NULL".to_string());
+            let evaluated = match crate::core::rql::column_default::expression_for(col_name, defaults) {
+                Some(e) => crate::core::rql::column_default::evaluate_for_row(e, &schema_field.db_type, database),
+                None => Ok(None),
+            };
+            default_owned = match evaluated {
+                Ok(literal) => literal.unwrap_or_else(|| "NULL".to_string()),
+                Err(e) => {
+                    REFUSAL.with(|r| *r.borrow_mut() = Some(e));
+                    return None;
+                }
+            };
             &default_owned
         } else {
             value
@@ -1902,11 +1903,17 @@ pub(crate) fn insert_row_parts(
             mb.into_slice_mut().copy_from_slice(&bytes);
             mb
         } else if let Some(data) =
-            match crate::core::rql::column_default::expression_for(&field.name, defaults)
-                .and_then(|e| {
-                    crate::core::rql::column_default::evaluate(e, &field.db_type, database).ok()
-                })
-                .filter(|literal| literal != "NULL")
+            match match crate::core::rql::column_default::expression_for(&field.name, defaults) {
+                Some(e) => match crate::core::rql::column_default::evaluate_for_row(e, &field.db_type, database) {
+                    Ok(literal) => literal,
+                    Err(e) => {
+                        REFUSAL.with(|r| *r.borrow_mut() = Some(e));
+                        return None;
+                    }
+                },
+                None => None,
+            }
+            .filter(|literal| literal != "NULL")
             {
                 None => None,
                 // A default the column cannot hold refuses the row, as the

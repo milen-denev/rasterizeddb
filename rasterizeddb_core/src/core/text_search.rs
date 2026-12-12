@@ -311,6 +311,9 @@ pub const INDEX_DERIVE_VERSION: u32 = 1;
 /// [`matches`] and the index, keeps each quoted lexeme as written, as
 /// PostgreSQL's `::tsquery` input does.)
 pub fn to_tsquery(configuration: &str, query: &str) -> Result<String, String> {
+    if configuration == TSQUERY_INPUT {
+        return tsquery_input(query);
+    }
     let node = parse_query_as(configuration, query, true)?;
     Ok(node.map(|n| render(&n)).unwrap_or_default())
 }
@@ -460,21 +463,9 @@ pub fn matches(vector: &str, query: &str) -> bool {
     // occurs: the positions a phrase (`<->`) is tested against.
     let mut found: smallvec::SmallVec<[smallvec::SmallVec<[u32; 4]>; 16]> =
         smallvec::smallvec![smallvec::SmallVec::new(); compiled.terms.len()];
-    for entry in vector.split_whitespace() {
-        let entry = entry.trim();
-        let Some(body) = entry.strip_prefix('\'') else {
-            continue;
-        };
-        let Some(close) = body.rfind('\'') else {
-            continue;
-        };
-        let lexeme = &body[..close];
-        // `:1,3` (a weight letter after a position is ignored here).
-        let positions: smallvec::SmallVec<[u32; 4]> = body[close + 1..]
-            .strip_prefix(':')
-            .map(|p| p.split(',').filter_map(|n| n.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().ok()).collect())
-            .unwrap_or_default();
-        let lexeme = if lexeme.contains("''") { std::borrow::Cow::Owned(lexeme.replace("''", "'")) } else { std::borrow::Cow::Borrowed(lexeme) };
+    for (lexeme, entry_positions) in vector_entries(vector) {
+        // A weight class says nothing to a match: a query here has none.
+        let positions: smallvec::SmallVec<[u32; 4]> = entry_positions.iter().map(|&(p, _)| p).collect();
         compiled.mark(&lexeme, &positions, &mut found);
     }
     compiled.evaluate(&compiled.root, &found)
@@ -486,20 +477,12 @@ pub const DEFAULT_RANK_WEIGHTS: [f32; 4] = [0.1, 0.2, 0.4, 1.0];
 /// `ts_rank([weights,] vector, query [, normalization])`, as PostgreSQL's
 /// `calc_rank` computes it (`tsrank.c`), in the same single- and
 /// double-precision steps, so the `real` it returns prints the same digits.
-/// A position here carries no weight class, so each is class D.
+/// Each position weighs its class's weight (`weights` is D, C, B, A);
+/// `to_tsvector`'s are all class D.
 pub fn ts_rank(weights: [f32; 4], vector: &str, query: &str, method: i32) -> f32 {
-    // The vector's lexemes, in order, with their positions.
-    let mut lexemes: Vec<(String, Vec<i32>)> = Vec::new();
-    for entry in vector.split_whitespace() {
-        let Some(body) = entry.strip_prefix('\'') else { continue };
-        let Some(close) = body.rfind('\'') else { continue };
-        let lexeme = body[..close].replace("''", "'");
-        let positions = body[close + 1..]
-            .strip_prefix(':')
-            .map(|p| p.split(',').filter_map(|n| n.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().ok()).collect())
-            .unwrap_or_default();
-        lexemes.push((lexeme, positions));
-    }
+    // The vector's lexemes, in order, with their positions and classes.
+    let lexemes: Vec<(String, Vec<(i32, u8)>)> =
+        vector_entries(vector).map(|(l, p)| (l.into_owned(), p.iter().map(|&(p, w)| (p as i32, w)).collect())).collect();
     let Ok(Some(root)) = parse_query("simple", query) else { return 0.0 };
     if lexemes.is_empty() {
         return 0.0;
@@ -522,15 +505,15 @@ pub fn ts_rank(weights: [f32; 4], vector: &str, query: &str, method: i32) -> f32
     items.dedup_by(|a, b| a.0 == b.0);
     // The vector's entries an operand finds: the one equal to it, or for a
     // prefix every one it begins.
-    let found = |item: &(String, bool)| -> Vec<&Vec<i32>> {
+    let found = |item: &(String, bool)| -> Vec<&Vec<(i32, u8)>> {
         lexemes
             .iter()
             .filter(|(l, _)| if item.1 { l.starts_with(item.0.as_str()) } else { *l == item.0 })
             .map(|(_, p)| p)
             .collect()
     };
-    // Every position is class D.
-    let wpos = weights[0];
+    // A position's weight: its class's (`wpos` in `tsrank.c`).
+    let wpos = |w: u8| weights[usize::from(w.min(3))];
 
     let and = matches!(root, Node::And(..) | Node::Followed(..));
     let mut res: f32 = if and && items.len() >= 2 {
@@ -542,17 +525,17 @@ pub fn ts_rank(weights: [f32; 4], vector: &str, query: &str, method: i32) -> f32
             (1.0f64 / (1.005 + 0.05 * ((w as f32) as f64 / 1.5 - 2.0).exp())) as f32
         }
         let mut res: f32 = -1.0;
-        let mut pos: Vec<Option<&Vec<i32>>> = vec![None; items.len()];
+        let mut pos: Vec<Option<&Vec<(i32, u8)>>> = vec![None; items.len()];
         for i in 0..items.len() {
             for entry in found(&items[i]) {
                 pos[i] = Some(entry);
                 for k in 0..i {
                     let Some(ct) = pos[k] else { continue };
-                    for &l in entry {
-                        for &p in ct {
+                    for &(l, lw) in entry {
+                        for &(p, pw) in ct {
                             let dist = (l - p).abs();
                             if dist != 0 {
-                                let curw = ((wpos * wpos * word_distance(dist)) as f64).sqrt() as f32;
+                                let curw = ((wpos(lw) * wpos(pw) * word_distance(dist)) as f64).sqrt() as f32;
                                 res = if res < 0.0 { curw } else { (1.0 - (1.0 - res as f64) * (1.0 - curw as f64)) as f32 };
                             }
                         }
@@ -567,10 +550,11 @@ pub fn ts_rank(weights: [f32; 4], vector: &str, query: &str, method: i32) -> f32
         for item in &items {
             for entry in found(item) {
                 let (mut resj, mut wjm, mut jm): (f32, f32, i32) = (0.0, -1.0, 0);
-                for j in 0..entry.len() as i32 {
-                    resj += wpos / ((j + 1) * (j + 1)) as f32;
-                    if wpos > wjm {
-                        wjm = wpos;
+                for (j, &(_, w)) in entry.iter().enumerate() {
+                    let j = j as i32;
+                    resj += wpos(w) / ((j + 1) * (j + 1)) as f32;
+                    if wpos(w) > wjm {
+                        wjm = wpos(w);
                         jm = j;
                     }
                 }
@@ -834,6 +818,24 @@ struct Parser<'a> {
     /// `to_tsquery`'s reading: a quoted operand is text to normalise. Off,
     /// it is a lexeme as written (a query's own text form, read back).
     normalise_quoted: bool,
+    /// The type's input (`x::tsquery`): every lexeme as written.
+    verbatim: bool,
+}
+
+/// The configuration name `x::tsquery` is read under: no configuration, the
+/// type's own input, which keeps every word as written (its case too, as
+/// PostgreSQL's `'Fat & Rat'::tsquery` is `'Fat' & 'Rat'`). Not a name SQL
+/// can spell.
+pub const TSQUERY_INPUT: &str = "\u{1}tsquery";
+
+/// `text::tsquery`: query syntax, each word a lexeme exactly as written.
+pub fn tsquery_input(query: &str) -> Result<String, String> {
+    let mut parser = Parser { tokens: tokenize_query(query), at: 0, configuration: "simple", normalise_quoted: false, verbatim: true };
+    let node = parser.parse_or()?;
+    if parser.at != parser.tokens.len() {
+        return Err(format!("syntax error in tsquery: '{}'", query));
+    }
+    Ok(simplify(node).node.map(|n| render(&n)).unwrap_or_default())
 }
 
 /// A parsed query with its stop words taken out (`Ok(None)` when nothing is
@@ -850,6 +852,7 @@ fn parse_query_as(configuration: &str, query: &str, normalise_quoted: bool) -> R
         at: 0,
         configuration,
         normalise_quoted,
+        verbatim: false,
     };
     let node = parser.parse_or()?;
     if parser.at != parser.tokens.len() {
@@ -1069,8 +1072,10 @@ impl Parser<'_> {
                     return Ok(node.unwrap_or_else(|| Node::Term(STOP.to_string())));
                 }
                 let lower = raw.to_lowercase();
-                let text = if quoted {
-                    lower
+                // A quoted lexeme of a query's text form, read back, is the
+                // lexeme as written: `'Paid'::tsquery` asks for `Paid`.
+                let text = if self.verbatim || quoted {
+                    raw
                 } else if !stems(self.configuration) {
                     lower
                 } else if is_stop_word(&lower) {
@@ -1369,6 +1374,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn tsquery_input_keeps_each_word_as_written() {
+        // PostgreSQL: `'Fat & Rat'::tsquery` is `'Fat' & 'Rat'`, no stemming.
+        assert_eq!(tsquery_input("Fat & Rat").unwrap(), "'Fat' & 'Rat'");
+        assert_eq!(to_tsquery(TSQUERY_INPUT, "Running | cats").unwrap(), "'Running' | 'cats'");
+        assert!(tsquery_input("fat &").is_err());
+        // Read back, a quoted lexeme keeps its case, so it meets a vector's.
+        assert!(matches("'Paid':1 'invoice':2", "'Paid'"));
+        assert!(!matches("'paid':1", "'Paid'"));
+    }
 
     #[test]
     fn a_document_becomes_its_sorted_lexemes_with_positions() {
@@ -1796,4 +1812,323 @@ mod differential {
             );
         }
     }
+}
+
+// ----------------------------------------------------------------- tsvector
+//
+// A `tsvector` column stores its value's canonical text, as `to_tsvector`
+// prints it: lexemes sorted bytewise, each once, quoted with `'` and `\`
+// doubled, each with its positions sorted and once (`:1,3A`; weight `D`
+// unprinted). [`parse_tsvector`] reads any input PostgreSQL's `tsvector_in`
+// reads and [`format_tsvector`] prints it, so a stored value compares,
+// prints and matches as PostgreSQL's does.
+
+/// The highest position PostgreSQL keeps (`MAXENTRYPOS - 1`); a higher one
+/// is clamped to it.
+pub const MAX_TSVECTOR_POSITION: u32 = 16383;
+
+/// The longest lexeme PostgreSQL accepts, in bytes (`MAXSTRLEN`).
+const MAX_LEXEME_BYTES: usize = 2047;
+
+/// One lexeme of a parsed `tsvector`, with its positions and their weight
+/// classes (`3` A, `2` B, `1` C, `0` D).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorEntry {
+    pub lexeme: String,
+    pub positions: Vec<(u32, u8)>,
+}
+
+/// Reads `text` as PostgreSQL's `tsvector_in` does, into its canonical
+/// entries: sorted, merged and with positions deduplicated (the stronger
+/// weight kept). The message of an `Err` is PostgreSQL's.
+pub fn parse_tsvector(text: &str) -> Result<Vec<VectorEntry>, String> {
+    let syntax = || format!("syntax error in tsvector: \"{text}\"");
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    let mut out: Vec<VectorEntry> = Vec::new();
+    loop {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        // The word: quoted (`'…'`, `''` a quote) only when a quote begins
+        // it; otherwise up to a space or a `:` that is not its first
+        // character. `\` escapes the next character in either.
+        let mut word = String::new();
+        let quoted = chars[i] == '\'';
+        if quoted {
+            i += 1;
+            loop {
+                match chars.get(i) {
+                    None => return Err(syntax()),
+                    Some('\\') => {
+                        let c = chars.get(i + 1).ok_or_else(|| format!("there is no escaped character: \"{text}\""))?;
+                        word.push(*c);
+                        i += 2;
+                    }
+                    Some('\'') if chars.get(i + 1) == Some(&'\'') => {
+                        word.push('\'');
+                        i += 2;
+                    }
+                    Some('\'') => {
+                        i += 1;
+                        break;
+                    }
+                    Some(c) => {
+                        word.push(*c);
+                        i += 1;
+                    }
+                }
+            }
+            if word.is_empty() {
+                return Err(syntax());
+            }
+        } else {
+            let start = i;
+            while let Some(&c) = chars.get(i) {
+                if c.is_whitespace() || (c == ':' && i > start) {
+                    break;
+                }
+                if c == '\\' {
+                    let e = chars.get(i + 1).ok_or_else(|| format!("there is no escaped character: \"{text}\""))?;
+                    word.push(*e);
+                    i += 2;
+                    continue;
+                }
+                word.push(c);
+                i += 1;
+            }
+        }
+        if word.len() > MAX_LEXEME_BYTES {
+            return Err(format!("word is too long ({} bytes, max {MAX_LEXEME_BYTES} bytes)", word.len()));
+        }
+        let mut positions: Vec<(u32, u8)> = Vec::new();
+        if chars.get(i) == Some(&':') {
+            i += 1;
+            loop {
+                // A position: digits, then weight letters (the last one
+                // counts, `*` is A) and digits PostgreSQL skips, then `,` for
+                // another or a space or the end.
+                let digits = chars[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+                if digits == 0 {
+                    return Err(syntax());
+                }
+                let number: String = chars[i..i + digits].iter().collect();
+                i += digits;
+                let position = number.parse::<u64>().unwrap_or(u64::MAX);
+                if position == 0 {
+                    return Err(format!("wrong position info in tsvector: \"{text}\""));
+                }
+                let mut weight = 0u8;
+                loop {
+                    match chars.get(i) {
+                        Some('a' | 'A' | '*') => weight = 3,
+                        Some('b' | 'B') => weight = 2,
+                        Some('c' | 'C') => weight = 1,
+                        Some('d' | 'D') => weight = 0,
+                        Some(c) if c.is_ascii_digit() => {}
+                        _ => break,
+                    }
+                    i += 1;
+                }
+                positions.push((position.min(u64::from(MAX_TSVECTOR_POSITION)) as u32, weight));
+                match chars.get(i) {
+                    Some(',') => i += 1,
+                    None => break,
+                    Some(c) if c.is_whitespace() => break,
+                    Some(_) => return Err(syntax()),
+                }
+            }
+        }
+        out.push(VectorEntry { lexeme: word, positions });
+    }
+    Ok(canonical_entries(out))
+}
+
+/// Sorts and merges entries as PostgreSQL's `uniqueentry` and `uniquePos`
+/// do.
+fn canonical_entries(mut entries: Vec<VectorEntry>) -> Vec<VectorEntry> {
+    entries.sort_by(|a, b| a.lexeme.as_bytes().cmp(b.lexeme.as_bytes()));
+    let mut merged: Vec<VectorEntry> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match merged.last_mut() {
+            Some(last) if last.lexeme == entry.lexeme => last.positions.extend(entry.positions),
+            _ => merged.push(entry),
+        }
+    }
+    for entry in &mut merged {
+        entry.positions.sort_by_key(|&(p, _)| p);
+        let mut unique: Vec<(u32, u8)> = Vec::with_capacity(entry.positions.len());
+        for (p, w) in entry.positions.drain(..) {
+            match unique.last_mut() {
+                Some(last) if last.0 == p => last.1 = last.1.max(w),
+                _ => unique.push((p, w)),
+            }
+        }
+        // PostgreSQL keeps at most 256 positions a lexeme (`MAXNUMPOS`).
+        unique.truncate(256);
+        entry.positions = unique;
+    }
+    merged
+}
+
+/// The canonical text of `entries` (already canonical), as PostgreSQL's
+/// `tsvectorout` prints it.
+pub fn format_tsvector(entries: &[VectorEntry]) -> String {
+    let mut out = String::new();
+    for (n, entry) in entries.iter().enumerate() {
+        if n > 0 {
+            out.push(' ');
+        }
+        out.push('\'');
+        for c in entry.lexeme.chars() {
+            if c == '\'' || c == '\\' {
+                out.push(c);
+            }
+            out.push(c);
+        }
+        out.push('\'');
+        for (k, &(p, w)) in entry.positions.iter().enumerate() {
+            out.push(if k == 0 { ':' } else { ',' });
+            out.push_str(&p.to_string());
+            match w {
+                3 => out.push('A'),
+                2 => out.push('B'),
+                1 => out.push('C'),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// `text::tsvector`: its canonical text, or PostgreSQL's error.
+pub fn canonical_tsvector(text: &str) -> Result<String, String> {
+    parse_tsvector(text).map(|entries| format_tsvector(&entries))
+}
+
+/// The entries of a vector in its canonical text (what a `tsvector` column
+/// and `to_tsvector` hold): each lexeme, unquoted, and its positions with
+/// their weight classes. Reads the quoting properly, so a lexeme with a
+/// space or a quote in it is one entry.
+pub fn vector_entries(vector: &str) -> impl Iterator<Item = (std::borrow::Cow<'_, str>, smallvec::SmallVec<[(u32, u8); 4]>)> + '_ {
+    let bytes = vector.as_bytes();
+    let mut i = 0usize;
+    std::iter::from_fn(move || {
+        while i < bytes.len() && bytes[i] != b'\'' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let start = i + 1;
+        let mut j = start;
+        let mut escaped = false;
+        // The closing quote: a single `'`; `''` and `\\` are doubled.
+        while j < bytes.len() {
+            match bytes[j] {
+                b'\'' if bytes.get(j + 1) == Some(&b'\'') => {
+                    escaped = true;
+                    j += 2;
+                }
+                b'\\' => {
+                    escaped = true;
+                    j += 2;
+                }
+                b'\'' => break,
+                _ => j += 1,
+            }
+        }
+        let raw = &vector[start..j.min(bytes.len())];
+        let lexeme = if escaped {
+            let mut s = String::with_capacity(raw.len());
+            let mut chars = raw.chars();
+            while let Some(c) = chars.next() {
+                if c == '\'' || c == '\\' {
+                    chars.next();
+                }
+                s.push(c);
+            }
+            std::borrow::Cow::Owned(s)
+        } else {
+            std::borrow::Cow::Borrowed(raw)
+        };
+        i = j + 1;
+        let mut positions = smallvec::SmallVec::new();
+        if bytes.get(i) == Some(&b':') {
+            i += 1;
+            loop {
+                let d = bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+                let p: u32 = vector[i..i + d].parse().unwrap_or(0);
+                i += d;
+                let w = match bytes.get(i) {
+                    Some(b'A') => 3,
+                    Some(b'B') => 2,
+                    Some(b'C') => 1,
+                    _ => 0,
+                };
+                if w > 0 {
+                    i += 1;
+                }
+                positions.push((p, w));
+                if bytes.get(i) == Some(&b',') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        Some((lexeme, positions))
+    })
+}
+
+/// A vector's binary wire form, PostgreSQL's `tsvectorsend`: the number of
+/// lexemes (`int4`), then each lexeme's bytes and a NUL, its number of
+/// positions (`int2`) and each position as `weight << 14 | position`.
+pub fn tsvector_to_wire(vector: &str) -> Vec<u8> {
+    let entries: Vec<_> = vector_entries(vector).collect();
+    let mut out = Vec::with_capacity(4 + vector.len() + entries.len() * 4);
+    out.extend_from_slice(&(entries.len() as i32).to_be_bytes());
+    for (lexeme, positions) in &entries {
+        out.extend_from_slice(lexeme.as_bytes());
+        out.push(0);
+        out.extend_from_slice(&(positions.len() as u16).to_be_bytes());
+        for &(p, w) in positions {
+            let packed = (u16::from(w.min(3)) << 14) | (p.min(MAX_TSVECTOR_POSITION) as u16);
+            out.extend_from_slice(&packed.to_be_bytes());
+        }
+    }
+    out
+}
+
+/// A binary `tsvector` parameter (`tsvectorrecv`) as its canonical text;
+/// `None` when the bytes are not one.
+pub fn tsvector_from_wire(raw: &[u8]) -> Option<String> {
+    let count = i32::from_be_bytes(raw.get(..4)?.try_into().ok()?);
+    let mut at = 4usize;
+    let mut entries = Vec::with_capacity(usize::try_from(count).ok()?.min(4096));
+    for _ in 0..count {
+        let len = raw.get(at..)?.iter().position(|&b| b == 0)?;
+        let lexeme = std::str::from_utf8(&raw[at..at + len]).ok()?.to_string();
+        if lexeme.is_empty() {
+            return None;
+        }
+        at += len + 1;
+        let npos = u16::from_be_bytes(raw.get(at..at + 2)?.try_into().ok()?);
+        at += 2;
+        let mut positions = Vec::with_capacity(usize::from(npos));
+        for _ in 0..npos {
+            let packed = u16::from_be_bytes(raw.get(at..at + 2)?.try_into().ok()?);
+            at += 2;
+            let p = u32::from(packed & 0x3fff);
+            if p == 0 {
+                return None;
+            }
+            positions.push((p, (packed >> 14) as u8));
+        }
+        entries.push(VectorEntry { lexeme, positions });
+    }
+    (at == raw.len()).then(|| format_tsvector(&canonical_entries(entries)))
 }

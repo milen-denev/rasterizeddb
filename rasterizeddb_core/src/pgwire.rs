@@ -559,7 +559,10 @@ pub async fn start_pgwire_on(
     }
 
     let tcp = match listen.tcp {
-        Some((addr, port)) => Some(TcpListener::bind(format!("{}:{}", addr, port)).await?),
+        Some((addr, port)) => {
+            LISTEN_PORT.store(port, Ordering::Relaxed);
+            Some(TcpListener::bind(format!("{}:{}", addr, port)).await?)
+        }
         None => None,
     };
 
@@ -727,6 +730,8 @@ struct Accepted {
     sock: PgSock,
     peer: String,
     peer_uid: Option<u32>,
+    /// The client's address over TCP, for `pg_stat_activity`.
+    peer_addr: Option<std::net::SocketAddr>,
 }
 
 /// The next connection on the TCP listener, or never if there is none.
@@ -739,6 +744,7 @@ async fn accept_tcp(listener: Option<&TcpListener>) -> io::Result<Accepted> {
         sock: PgSock::Tcp(stream),
         peer: peer.to_string(),
         peer_uid: None,
+        peer_addr: Some(peer),
     })
 }
 
@@ -759,6 +765,7 @@ async fn accept_unix(side: Option<&UnixSide>) -> io::Result<Accepted> {
         sock: PgSock::Unix(stream),
         peer,
         peer_uid: Some(credentials.uid()),
+        peer_addr: None,
     })
 }
 
@@ -911,6 +918,7 @@ async fn serve_pgwire(
             sock: stream,
             peer,
             peer_uid,
+            peer_addr,
         } = match accepted {
             Ok(accepted) => {
                 if failed_accepts > 0 {
@@ -1037,6 +1045,7 @@ async fn serve_pgwire(
                 handshake_finished: StdArc::new(AtomicBool::new(false)),
                 limits,
                 peer_uid,
+                peer_addr,
             };
             if let Err(e) =
                 handle_connection(catalog, stream, acceptor, tls_mode, auth, &context).await
@@ -1451,6 +1460,8 @@ struct ConnectionContext {
     /// The operating-system user of a caller on the unix socket, as the
     /// kernel reports it. `None` over TCP. What peer authentication checks.
     peer_uid: Option<u32>,
+    /// The client's address over TCP (`pg_stat_activity.client_addr`).
+    peer_addr: Option<std::net::SocketAddr>,
 }
 
 /// A stream that fails with `TimedOut` once the handshake deadline passes,
@@ -2422,6 +2433,15 @@ where
     let mut key = [0u8; 4];
     crate::auth::fill_random(&mut key);
     let registration = crate::core::cancel::register_session(key);
+    {
+        let mut a = registration.session.activity.lock().unwrap_or_else(|e| e.into_inner());
+        a.user = principal.name.clone();
+        a.database = database.name.clone();
+        a.application_name = parameters.get("application_name").cloned().unwrap_or_default();
+        a.client_addr = context.peer_addr.map(|p| p.ip());
+        a.client_port = context.peer_addr.map(|p| p.port());
+        a.state = "idle";
+    }
     send_startup_responses(stream, registration.pid, registration.key).await?;
     // The session is established; from here a quiet client is an idle
     // session, bounded (if at all) by the idle timeouts instead.
@@ -2436,7 +2456,8 @@ where
         startup_shape_change(parameters),
         startup_statement_memory(parameters),
     );
-    SESSION_CANCEL
+    let viewer = crate::core::cancel::Viewer { user: principal.name.clone(), superuser: principal.superuser };
+    crate::core::cancel::VIEWER.scope(viewer, SESSION_CANCEL
         .scope(
             registration.session.clone(),
             run_message_loop(
@@ -2449,7 +2470,7 @@ where
                 startup_timeout,
                 registration.pid,
             ),
-        )
+        ))
         .await
 }
 
@@ -2527,6 +2548,27 @@ static DEFAULT_STATEMENT_TIMEOUT_MS: std::sync::atomic::AtomicU64 = std::sync::a
 
 pub fn set_default_statement_timeout_ms(ms: u64) {
     DEFAULT_STATEMENT_TIMEOUT_MS.store(ms, Ordering::Relaxed);
+}
+
+/// A native statement's bound: its listener's (the request timeout, or
+/// none for a gateway's connection) and the server's `statement_timeout`
+/// (`--statement-timeout-ms`), whichever is shorter. Native statements ran
+/// under the listener's alone: a server started with a 30 s statement
+/// timeout let a gateway's native statement wait on a lock for ever, and
+/// every statement on its table queued behind it.
+pub(crate) fn native_statement_limit(listener: Option<std::time::Duration>) -> Option<std::time::Duration> {
+    let server = default_statement_timeout().map(std::time::Duration::from_millis);
+    match (listener, server) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The client of the running native request has gone, as rastcp's probe of
+/// its connection sees it (`rastcp::peer`); `None` outside a native request.
+fn native_peer_watch() -> Option<Box<dyn Fn() -> bool + Send + Sync>> {
+    let probe = rastcp::peer::current()?;
+    Some(Box::new(move || probe.gone()))
 }
 
 fn default_statement_timeout() -> Option<u64> {
@@ -8731,7 +8773,11 @@ where
             Some(watch) => {
                 std::sync::Arc::new(base.watching(Box::new(move || watch.gone())))
             }
-            None => std::sync::Arc::new(base),
+            // A native session's statement: its rastcp connection's probe.
+            None => match native_peer_watch() {
+                Some(gone) => std::sync::Arc::new(base.watching(gone)),
+                None => std::sync::Arc::new(base),
+            },
         }
     };
 
@@ -8742,7 +8788,10 @@ where
     // signal no one reads instead of stopping the next statement. Set here,
     // above the query-stats paths, for the reason the scope below is.
     let _published = SESSION_CANCEL
-        .try_with(|session| session.publish(cancel.clone()))
+        .try_with(|session| {
+            session.statement_started(stmt);
+            session.publish(cancel.clone())
+        })
         .ok();
 
     // The statement is **not** dropped when the client goes: it is asked to
@@ -9498,7 +9547,11 @@ fn watch_step(
                 let mut query_row = l.query_row.clone();
                 query_row.where_clause = l.template.render(lits);
                 let point = match &l.index {
-                    LearnedIndex::Ready(plan) => plan.bind(lits, query_row.where_clause.as_str().into()),
+                    // A partitioned table's derivation is the express lane's:
+                    // the executor routes by `key` and reads the partition.
+                    LearnedIndex::Ready(plan) if l.route.is_none() => {
+                        plan.bind(lits, query_row.where_clause.as_str().into())
+                    }
                     _ => None,
                 };
                 WatchStep::Run(PreparedRun {
@@ -9526,7 +9579,11 @@ fn watch_step(
                 query_row.where_clause = l.template.render(lits);
                 // Checked for exactly these literals (`settle_index`).
                 let point = match &l.index {
-                    LearnedIndex::Ready(plan) => plan.bind(lits, query_row.where_clause.as_str().into()),
+                    // A partitioned table's derivation is the express lane's:
+                    // the executor routes by `key` and reads the partition.
+                    LearnedIndex::Ready(plan) if l.route.is_none() => {
+                        plan.bind(lits, query_row.where_clause.as_str().into())
+                    }
                     _ => None,
                 };
                 WatchStep::Run(PreparedRun {
@@ -9920,10 +9977,9 @@ fn learn_into(
                 let same: Vec<bool> = literals.iter().zip(&l.literals).map(|(a, b)| a == b).collect();
                 l.pinned = if same.iter().any(|s| *s) { same } else { Vec::new() };
                 l.route = learn_route(database, &l, &columns, &literals);
-                l.index = match &l.route {
-                    Some(_) => LearnedIndex::None,
-                    None => derive_index(database, &l, &columns, &literals),
-                };
+                // On a partitioned table only where its key routes, and then
+                // only for the express lane (`point` below stays unset).
+                l.index = derive_index(database, &l, &columns, &literals);
                 let mut query_row = query_row;
                 query_row.where_clause = String::new();
                 l.query_row = query_row;
@@ -10023,8 +10079,37 @@ fn derive_index(
     columns: &[String],
     literals: &[String],
 ) -> LearnedIndex {
-    let Some(crate::core::database::Relation::Plain(table)) = database.relation(&l.table_name) else {
-        return LearnedIndex::None;
+    let table = match database.relation(&l.table_name) {
+        Some(crate::core::database::Relation::Plain(table)) => table,
+        // A partitioned table whose key this statement routes (`l.route`):
+        // a unique index every partition has, holding the partition key, so
+        // one key is one partition's. Read from a partition open now; the
+        // check (`check_index`) reads the one each verifying key routes to.
+        Some(crate::core::database::Relation::Partitioned(pt)) if l.route.is_some() => {
+            let Some((_, part)) = pt.open_partitions_now().into_iter().next() else {
+                return LearnedIndex::None;
+            };
+            let Ok(spec) = pt.spec() else {
+                return LearnedIndex::None;
+            };
+            let name: StdArc<str> = pt.shell().schema.name.as_str().into();
+            let holds_the_partition_key = |key: &Vec<(u32, DbType, StdArc<str>)>| {
+                spec.levels().iter().all(|level| key.iter().any(|(wo, ty, _)| *wo == level.write_order && *ty == level.db_type))
+            };
+            return part
+                .point_indexes()
+                .unwrap_or_default()
+                .iter()
+                .filter(|key| holds_the_partition_key(key))
+                .find_map(|key| crate::core::rql::prepared::IndexPlan::derive(name.clone(), key, columns))
+                .map_or(LearnedIndex::None, |mut plan| {
+                    let pins: Vec<(usize, &str)> =
+                        plan.slots.iter().zip(&plan.names).map(|(slot, name)| (slot.param, &**name)).collect();
+                    plan.exact = l.template.pins_exactly(&pins);
+                    LearnedIndex::Pending { plan, second: literals.to_vec() }
+                });
+        }
+        _ => return LearnedIndex::None,
     };
     let name: StdArc<str> = table.schema.name.as_str().into();
     // A table that cannot answer (a shell) has no index to derive from.
@@ -10080,9 +10165,7 @@ fn pending_index(prepared: &PreparedSelect) -> Option<IndexCheck> {
 /// candidates by index either way (an index not ready, loading) keeps
 /// nothing.
 async fn check_index(database: &Arc<Database>, check: &IndexCheck) -> bool {
-    let Some(crate::core::database::Relation::Plain(table)) = database.relation(&check.table_name) else {
-        return false;
-    };
+    let relation = database.relation(&check.table_name);
     if database.slot_shape_epoch(&check.table_name) != Some(check.shape_epoch) {
         return false;
     }
@@ -10092,6 +10175,45 @@ async fn check_index(database: &Arc<Database>, check: &IndexCheck) -> bool {
             return false;
         };
         let levels: Vec<(u32, DbType, &[u8])> = key.levels.iter().map(|(w, t, b)| (*w, t.clone(), &b[..])).collect();
+        // The table the key's rows are in: a plain table's own, or the one
+        // partition a partitioned table's key routes to, materialized and
+        // opened. Both verifying keys must reach one.
+        let table = match &relation {
+            Some(crate::core::database::Relation::Plain(table)) => table.clone(),
+            Some(crate::core::database::Relation::Partitioned(pt)) => {
+                let Ok(spec) = pt.spec() else {
+                    return false;
+                };
+                let Some(routed) = spec
+                    .levels()
+                    .iter()
+                    .map(|level| levels.iter().find(|(wo, ty, _)| *wo == level.write_order && *ty == level.db_type).cloned())
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                let Some(range) = pt.keyed_range(pt.uid(), &routed) else {
+                    return false;
+                };
+                let Ok(epoch) = pt.epoch() else {
+                    return false;
+                };
+                let Ok(planned) = pt.materialized_in(&epoch, range) else {
+                    return false;
+                };
+                let [(pid, open)] = planned.as_slice() else {
+                    return false;
+                };
+                match open {
+                    Some(table) => table.clone(),
+                    None => match pt.open_part(*pid).await {
+                        Ok(table) => table,
+                        Err(_) => return false,
+                    },
+                }
+            }
+            _ => return false,
+        };
         let names: Vec<&str> = key.names.iter().map(|n| &**n).collect();
         // The clause itself must pin the key, column by column, by equality
         // (`Table::pins_key_by_equality`). The comparison of candidates
@@ -12302,8 +12424,13 @@ where
                 // In a block, the catalogue write is the block's: a
                 // ROLLBACK takes the role back, as PostgreSQL's does.
                 let tx = state.current_tx();
-                match crate::auth::execute_role_statement_in(database, statement, state.auth.method, tx)
-                    .await
+                let session_user = state.session_user.as_ref().map_or(&state.principal.name, |s| &s.name).clone();
+                let kept = crate::auth::keep_session_user_on_first_role(database, &statement, &session_user, state.auth.method, tx).await;
+                let done = match kept {
+                    Ok(()) => crate::auth::execute_role_statement_in(database, statement, state.auth.method, tx).await,
+                    Err(e) => Err(e),
+                };
+                match done
                 {
                     Ok(()) => send_command_complete(stream, tag).await?,
                     Err(e) => fail_statement(state, stream, crate::auth::role_statement_sqlstate(&e), &e).await?,
@@ -17765,6 +17892,10 @@ where
     send_command_complete(stream, "SELECT 1").await
 }
 
+/// The TCP port this server's pgwire listener took (`SHOW port`); 5432
+/// until one is bound, as PostgreSQL's default.
+static LISTEN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(5432);
+
 /// The value of a run-time parameter as `SHOW` reports it, or `None` for one
 /// this server does not have.
 ///
@@ -17868,6 +17999,27 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
         ShapeChangeMode::SETTING => state.shape_change.name().to_string(),
         "max_connections" => state.limits.max_connections.to_string(),
         "authentication_timeout" => format_time_setting(state.limits.handshake_timeout),
+        // The server-wide parameters a monitor reads (Studio's PostgreSQL
+        // panels, pgAdmin's dashboard), as this engine has them: no WAL
+        // archiving (backups go through `BACKUP`), no PostgreSQL standbys
+        // (replication is between this engine's own peers), no tablespaces
+        // beyond `pg_default`. Unknown, they failed the whole statement.
+        "archive_mode" => "off".to_string(),
+        "archive_command" | "cluster_name" | "default_tablespace" | "synchronous_standby_names"
+        | "temp_tablespaces" => String::new(),
+        "archive_timeout" | "max_wal_senders" | "max_replication_slots" | "wal_keep_size" => "0".to_string(),
+        "checkpoint_timeout" => "5min".to_string(),
+        "autovacuum" => "on".to_string(),
+        "shared_buffers" => "128MB".to_string(),
+        "listen_addresses" => "*".to_string(),
+        "port" => LISTEN_PORT.load(Ordering::Relaxed).to_string(),
+        // The data directory is a superuser's to read, as in PostgreSQL
+        // (pg_read_all_settings): it says where on the host the data is.
+        "data_directory" if state.principal.may_administer() => state
+            .catalog
+            .root_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
         _ => return None,
     };
     Some(value)
@@ -18761,6 +18913,8 @@ fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Op
         | DbType::TSRANGE
         | DbType::TSTZRANGE
         | DbType::DATERANGE => Some(bytes.to_vec()),
+        // `tsvectorsend`'s layout, from the canonical text it is stored as.
+        DbType::TSVECTOR => Some(crate::core::text_search::tsvector_to_wire(std::str::from_utf8(bytes).ok()?)),
         _ => format_column_text(db_type, bytes).map(|s| s.into_bytes()),
     }
 }
@@ -18994,7 +19148,8 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
         // has already been rebuilt from its shadow table, so the bytes are the
         // JSON itself. The type exists to change what the column is *called* on
         // the wire, not how it is written.
-        DbType::STRING | DbType::UNKNOWN | DbType::JSON | DbType::JSONTEXT => {
+        // A `tsvector` is stored as its canonical text.
+        DbType::STRING | DbType::UNKNOWN | DbType::JSON | DbType::JSONTEXT | DbType::TSVECTOR => {
             // Treat as UTF-8 text. Valid text — nearly always — is one
             // validating pass and one copy; only invalid bytes take the lossy
             // path and its replacement characters.
@@ -19661,6 +19816,7 @@ async fn send_ready_for_query<S>(stream: &mut S, status: u8) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
+    let _ = SESSION_CANCEL.try_with(|session| session.became_idle(status));
     send_message(stream, b'Z', &[status]).await?;
     // The end of a statement or batch: the client is waiting for all of it.
     stream.flush().await
@@ -20580,6 +20736,7 @@ mod session_end_tests {
                 ..ConnectionLimits::default()
             },
             peer_uid: None,
+            peer_addr: None,
         };
         let parameters = HashMap::from([("user".to_string(), "rasterized".to_string())]);
 

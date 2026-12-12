@@ -1412,6 +1412,10 @@ pub struct VacuumStats {
     /// statement's tombstones are durable. An `UPDATE` moves neither counter:
     /// its row is still one row. Monotonic.
     pub deleted_rows: AtomicU64,
+    /// Rows inserted by a transaction that then rolled back: their ids were
+    /// handed out, and the unswept live estimate (`ids handed out − rows
+    /// gone`) takes them off as it takes deleted ones. Monotonic.
+    pub aborted_inserted_rows: AtomicU64,
     /// The transaction system of a versioned table, which settles
     /// [`Self::pending`] (`attach`).
     resolver: Resolver,
@@ -1501,7 +1505,10 @@ impl VacuumStats {
                 self.deleted_rows.fetch_add(deleted, Ordering::AcqRel);
                 false
             }
-            TxOutcome::Aborted => false,
+            TxOutcome::Aborted => {
+                self.aborted_inserted_rows.fetch_add(inserted, Ordering::AcqRel);
+                false
+            }
             TxOutcome::InProgress => true,
         });
     }
@@ -4907,6 +4914,31 @@ mod tests {
             assert!(now >= last, "horizon went from {} back to {}", last, now);
             last = now;
         }
+    }
+}
+
+#[cfg(test)]
+mod aborted_insert_tests {
+    use super::*;
+
+    /// An insert that rolls back handed out its ids: the unswept live
+    /// estimate (`pg_stat_user_tables.n_live_tup`) takes its rows off, as it
+    /// does a delete's. Was 1,698 live for 1,100 rows after rolled-back
+    /// batches.
+    #[test]
+    fn rolled_back_inserts_are_counted_apart() {
+        let manager = std::sync::Arc::new(TransactionManager::new(crate::core::mvcc::status::StatusLog::in_memory_with(true)));
+        let stats = VacuumStats::default();
+        stats.attach(manager.clone());
+        let (kept, undone) = (manager.begin(), manager.begin());
+        stats.note_inserted(kept, 5);
+        stats.note_inserted(undone, 3);
+        manager.commit(kept);
+        manager.abort(undone);
+        stats.settle();
+        assert_eq!(stats.inserted_rows.load(Ordering::Acquire), 5);
+        assert_eq!(stats.aborted_inserted_rows.load(Ordering::Acquire), 3);
+        assert_eq!(stats.deleted_rows.load(Ordering::Acquire), 0);
     }
 }
 

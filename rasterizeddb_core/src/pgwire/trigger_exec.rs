@@ -880,6 +880,18 @@ async fn run_statements(
                         Err(e) => return Ok(Err(e)),
                     }
                 }
+                // A hash partition made one by one, as a `DO` loop over
+                // `EXECUTE format('CREATE TABLE … PARTITION OF … FOR VALUES
+                // WITH (MODULUS …)')` makes them: checked and taken as said,
+                // as at the top level (`declared_partition_statements`).
+                if let Some(parsed) = crate::core::rql::declared_partitions::parse_statement(&text)
+                    && let Some(answer) = Box::pin(super::declared_partition_statements::hash_partition_in_body(database, state, parsed)).await
+                {
+                    if let Err(e) = answer {
+                        return Ok(Err(e));
+                    }
+                    continue;
+                }
                 if let Err(e) = Box::pin(super::view_statements::run_internal(database, state, &text)).await? {
                     return Ok(Err(failure(e)));
                 }

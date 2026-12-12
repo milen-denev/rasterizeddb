@@ -307,6 +307,21 @@ pub enum PgFunc {
     /// anywhere else it is refused ([`call`]): a synchronous evaluator could
     /// only wait by blocking its runtime worker.
     PgSleep,
+    /// `pg_wal_lsn_diff(a, b)`: bytes from `b` to `a`, two `X/Y` positions.
+    PgWalLsnDiff,
+    /// `pg_tablespace_location(oid)`: the empty string, as PostgreSQL
+    /// answers for `pg_default` and `pg_global`, the only tablespaces here.
+    PgTablespaceLocation,
+    /// `pg_postmaster_start_time()`: when this server process started.
+    PgPostmasterStartTime,
+    /// `pg_table_size(rel)` and `pg_relation_size(rel)`: the relation's files.
+    PgTableSize,
+    /// `pg_indexes_size(rel)`: zero. An index here lives in memory or in the
+    /// shared index store, not in files of its table's, and
+    /// `pg_table_size` already counts every file the table owns.
+    PgIndexesSize,
+    /// `pg_database_size(db)`: the current database's relations' files.
+    PgDatabaseSize,
     PgSleepFor,
     PgSleepUntil,
 }
@@ -365,6 +380,8 @@ pub const NAMES: &[&str] = &[
     "ISEMPTY", "LOWER_INC", "UPPER_INC", "LOWER_INF", "UPPER_INF", "RANGE_MERGE", "INT4RANGE", "INT8RANGE",
     "NUMRANGE", "DATERANGE", "TSRANGE", "TSTZRANGE", "__RDB_DOMAIN_VALUE",
     "PG_SLEEP", "PG_SLEEP_FOR", "PG_SLEEP_UNTIL",
+    "PG_WAL_LSN_DIFF", "PG_TABLESPACE_LOCATION", "PG_POSTMASTER_START_TIME",
+    "PG_TABLE_SIZE", "PG_RELATION_SIZE", "PG_INDEXES_SIZE", "PG_DATABASE_SIZE",
 ];
 
 /// `a ~ b`, `a ~* b`, `a !~ b`, `a !~* b` (one, at the top level) as the
@@ -592,6 +609,13 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "TSTZRANGE" => (TstzRange, &[2, 3]),
         "__RDB_DOMAIN_VALUE" => (DomainValue, &[]),
         "PG_SLEEP" => (PgSleep, &[1]),
+        "PG_WAL_LSN_DIFF" => (PgWalLsnDiff, &[2]),
+        "PG_TABLESPACE_LOCATION" => (PgTablespaceLocation, &[1]),
+        "PG_POSTMASTER_START_TIME" => (PgPostmasterStartTime, &[0]),
+        "PG_TABLE_SIZE" => (PgTableSize, &[1]),
+        "PG_RELATION_SIZE" => (PgTableSize, &[1, 2]),
+        "PG_INDEXES_SIZE" => (PgIndexesSize, &[1]),
+        "PG_DATABASE_SIZE" => (PgDatabaseSize, &[1]),
         "PG_SLEEP_FOR" => (PgSleepFor, &[1]),
         "PG_SLEEP_UNTIL" => (PgSleepUntil, &[1]),
         _ => return None,
@@ -713,6 +737,10 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         },
         MakeDate | ToDate => DbType::DATE,
         MakeTimestamp | ToTimestamp | TimezoneToLocal | TimezoneToUtc => DbType::DATETIME,
+        PgWalLsnDiff => DbType::DECIMAL,
+        PgTablespaceLocation => DbType::STRING,
+        PgPostmasterStartTime => DbType::DATETIME,
+        PgTableSize | PgIndexesSize | PgDatabaseSize => DbType::I64,
         Age | JustifyHours | JustifyDays | JustifyInterval => DbType::INTERVAL,
         Decode => DbType::BYTEA,
         JsonBuildObject | JsonBuildArray | ToJson | JsonbSet | JsonbStripNulls | JsonbInsert => DbType::JSONB,
@@ -1696,6 +1724,21 @@ fn numeric_of(v: &Value) -> Result<PgNum, String> {
     }
 }
 
+/// A `pg_lsn`'s text, `X/Y` with each half in hex, as the 64-bit position
+/// it names.
+fn parse_lsn(text: &str) -> Option<u64> {
+    let (hi, lo) = text.trim().split_once('/')?;
+    let half = |h: &str| (!h.is_empty() && h.len() <= 8).then(|| u32::from_str_radix(h, 16).ok()).flatten();
+    Some((u64::from(half(hi)?) << 32) | u64::from(half(lo)?))
+}
+
+/// When this process started, for `pg_postmaster_start_time()`: fixed the
+/// first time anything asks, which the server's `main` does first thing.
+pub fn server_started() -> std::time::SystemTime {
+    static STARTED: std::sync::OnceLock<std::time::SystemTime> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(std::time::SystemTime::now)
+}
+
 fn numeric_value(v: PgNum) -> Value {
     data(v.to_cell(), DbType::DECIMAL)
 }
@@ -1981,6 +2024,47 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 }
             }
             text_value(out)
+        }
+        PgWalLsnDiff => {
+            let at = |v: &Value| {
+                let text = text_of(v);
+                parse_lsn(&text).ok_or_else(|| format!("invalid input syntax for type pg_lsn: \"{text}\""))
+            };
+            let diff = i128::from(at(&args[0])?) - i128::from(at(&args[1])?);
+            numeric_value(pgn::parse_text(&diff.to_string()).ok_or("numeric out of range")?)
+        }
+        PgTablespaceLocation => text_value(String::new()),
+        PgTableSize | PgIndexesSize | PgDatabaseSize => {
+            // An oid, or a name (`'t'::regclass` left as text, `'db'`).
+            let (oid, name) = match &args[0] {
+                Value::Data { db_type: DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U32 | DbType::U64, .. } => {
+                    (Some(int_of(&args[0], "the oid")?), None)
+                }
+                other => {
+                    let text = text_of(other);
+                    match text.trim().parse::<i64>() {
+                        Ok(oid) => (Some(oid), None),
+                        Err(_) => (None, Some(text.trim().trim_matches('"').to_string())),
+                    }
+                }
+            };
+            let bytes = match func {
+                PgDatabaseSize => crate::core::rql::catalog_model::database_bytes(oid, name.as_deref())?,
+                // `pg_table_size`: the table without its indexes, as
+                // PostgreSQL's; `pg_total_relation_size` is both.
+                PgTableSize => crate::core::rql::catalog_model::relation_sizes(oid, name.as_deref()).map(|(all, ix)| all - ix),
+                _ => crate::core::rql::catalog_model::relation_sizes(oid, name.as_deref()).map(|(_, ix)| ix),
+            };
+            match bytes {
+                Some(b) => data(b.to_le_bytes().to_vec(), DbType::I64),
+                None => Value::Null,
+            }
+        }
+        PgPostmasterStartTime => {
+            let micros = server_started()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_micros() as i64);
+            data(micros.to_le_bytes().to_vec(), DbType::DATETIME)
         }
         Md5 => {
             use md5::Digest;

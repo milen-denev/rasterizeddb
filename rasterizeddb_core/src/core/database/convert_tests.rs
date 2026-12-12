@@ -241,7 +241,8 @@ async fn an_intent_before_the_commit_point_is_abandoned() {
 
 /// Refused as a `CREATE … PARTITION BY` over the same definition is, and
 /// the plain table left as it was, still writable: a key outside the
-/// primary key, a nullable key, a table already partitioned.
+/// primary key (a nullable key is taken, as PostgreSQL takes one), a table
+/// already partitioned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_conversion_leaves_the_plain_table() {
     let tmp = tempfile::tempdir().unwrap();
@@ -252,7 +253,7 @@ async fn a_refused_conversion_leaves_the_plain_table() {
     let before = exec(&db, "SELECT * FROM pt ORDER BY tenant_id, id").await;
     for (sql, why) in [
         ("ALTER TABLE pt PARTITION BY HASH (n)", "does not contain partition key column"),
-        ("ALTER TABLE nk PARTITION BY HASH (t)", "nullable"),
+        ("ALTER TABLE nk PARTITION BY HASH (t)", "does not contain partition key column \"t\""),
     ] {
         let e = try_exec(&db, sql).await.unwrap_err();
         assert!(e.contains(why), "{sql}: {e}");

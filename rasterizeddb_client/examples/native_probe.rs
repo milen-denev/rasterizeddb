@@ -7,6 +7,8 @@
 //!   cargo run --example native_probe -- "SELECT 1" "TX:INSERT INTO t VALUES (1) ;; sleep=2000 ;; SELECT count(*) FROM t"
 //! ```
 //!
+//! An argument `SIMPLE:a; b` is sent as one simple query on a session of
+//! its own, as rdb_studio's editor sends a script.
 //! An argument `TX:a ;; b ;; …` runs its parts in one transaction (a
 //! `sleep=MS` part waits inside it) and commits; `sleep=MS` alone waits.
 //! Without `RDB_USER` the login is trust.
@@ -51,6 +53,22 @@ async fn main() {
     for arg in std::env::args().skip(1) {
         if let Some(ms) = sleep_of(&arg) {
             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            continue;
+        }
+        // `SIMPLE:a; b; …`: one simple-query request on a session of its
+        // own, as rdb_studio's editor sends a script.
+        if let Some(script) = arg.strip_prefix("SIMPLE:") {
+            match client.simple_session().await {
+                Ok(session) => match session.query_with(script, &rasterizeddb_client::SimpleOptions::default()).await {
+                    Ok(answer) => {
+                        for r in &answer.results {
+                            println!("{r:?}");
+                        }
+                    }
+                    Err(e) => println!("ERR {e}"),
+                },
+                Err(e) => println!("ERR {e}"),
+            }
             continue;
         }
         let Some(body) = arg.strip_prefix("TX:") else {

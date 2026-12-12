@@ -746,6 +746,15 @@ pub enum Statement {
     },
     /// `CREATE TABLE name PARTITION OF parent FOR VALUES … | DEFAULT`.
     CreatePartition { name: String, if_not_exists: bool, parent: String, bound: WrittenBound },
+    /// `CREATE TABLE name PARTITION OF parent FOR VALUES WITH (MODULUS m,
+    /// REMAINDER r)`: a partition of a table the engine partitions by hash,
+    /// which places its rows itself. Nothing is created: the statement is
+    /// checked (a hash-partitioned parent, its owner, a valid bound) and
+    /// answered with a notice, and rows go in through the parent as they
+    /// would have. The name is not made a table: one reading the parent's
+    /// rows by a different hash than PostgreSQL's would be a silent wrong
+    /// answer, and its absence is a loud one.
+    HashPartition { name: String, if_not_exists: bool, parent: String, modulus: u32, remainder: u32 },
     /// `ALTER TABLE parent ATTACH PARTITION name FOR VALUES … | DEFAULT`.
     Attach { parent: String, name: String, bound: WrittenBound },
     /// `ALTER TABLE parent DETACH PARTITION name`.
@@ -836,6 +845,51 @@ fn hash_modulus(group: &str) -> Option<u32> {
     None
 }
 
+/// `MODULUS m, REMAINDER r` (in either order) read and checked as
+/// PostgreSQL's `transformPartitionBound` does: both given, once each, a
+/// modulus above zero and a remainder from zero to below it (42P16).
+fn hash_bound(group: &str) -> Result<(u32, u32), Refusal> {
+    let mut modulus = None;
+    let mut remainder = None;
+    let parts: Vec<&str> = group.split(',').map(str::trim).collect();
+    for part in &parts {
+        let mut words = part.split_whitespace();
+        let (Some(word), Some(value), None) = (words.next(), words.next(), words.next()) else {
+            return Err(refusal("42601", format!("syntax error in hash partition bound: \"{part}\"")));
+        };
+        let slot = if word.eq_ignore_ascii_case("MODULUS") {
+            &mut modulus
+        } else if word.eq_ignore_ascii_case("REMAINDER") {
+            &mut remainder
+        } else {
+            return Err(refusal("42601", format!("unrecognized hash partition bound specification \"{word}\"")));
+        };
+        if slot.is_some() {
+            return Err(refusal("42601", format!("hash partition bound has {} more than once", word.to_ascii_lowercase())));
+        }
+        let Ok(n) = value.parse::<i64>() else {
+            return Err(refusal("42601", format!("{} for hash partition must be an integer", word.to_ascii_lowercase())));
+        };
+        *slot = Some(n);
+    }
+    let Some(modulus) = modulus else {
+        return Err(refusal("42P16", "modulus for hash partition must be specified"));
+    };
+    let Some(remainder) = remainder else {
+        return Err(refusal("42P16", "remainder for hash partition must be specified"));
+    };
+    if modulus <= 0 || modulus > u32::MAX as i64 {
+        return Err(refusal("42P16", "modulus for hash partition must be an integer value greater than zero"));
+    }
+    if remainder < 0 {
+        return Err(refusal("42P16", "remainder for hash partition must be an integer value greater than or equal to zero"));
+    }
+    if remainder >= modulus {
+        return Err(refusal("42P16", "remainder for hash partition must be less than modulus"));
+    }
+    Ok((modulus as u32, remainder as u32))
+}
+
 /// Why `… FOR VALUES WITH (MODULUS m, REMAINDER r)` is refused, and what
 /// to write instead: the engine's hash partitioning takes its count on the
 /// parent (`PARTITIONS n`) and places rows itself, so a hash partition has
@@ -893,13 +947,27 @@ pub fn parse_statement(sql: &str) -> Option<Result<Statement, Refusal>> {
                 return Some(Err(refusal("42601", "syntax error: expected the parent's name after PARTITION OF")));
             };
             let mut at = after;
-            // A hash partition (`FOR VALUES WITH (MODULUS m, REMAINDER r)`):
-            // refused before anything else, naming the parent, since the
-            // statement to write instead is the parent's.
-            let bound_from = if toks.get(at) == Some(&Tok::Punct('(')) { lock_set::past_parens(&toks, at) } else { at };
-            if kw(bound_from, "FOR") && kw(bound_from + 1, "VALUES") && kw(bound_from + 2, "WITH") {
-                let modulus = inside(sql, &toks, &spans, bound_from + 3).and_then(|(group, _)| hash_modulus(group));
-                return Some(Err(hash_bound_refusal(Some(&parent), modulus)));
+            // A hash partition (`FOR VALUES WITH (MODULUS m, REMAINDER r)`),
+            // as a `DO` loop or a `pg_dump` makes them one by one: the
+            // engine places a hash-partitioned table's rows itself, so there
+            // is nothing to create; checked, and taken as said
+            // ([`Statement::HashPartition`]). With column or constraint
+            // definitions it is refused as below: a CHECK would have limited
+            // the partition's rows.
+            if kw(at, "FOR") && kw(at + 1, "VALUES") && kw(at + 2, "WITH") {
+                let Some((group, past)) = inside(sql, &toks, &spans, at + 3) else {
+                    return Some(Err(refusal("42601", "syntax error: expected (MODULUS m, REMAINDER r) after FOR VALUES WITH")));
+                };
+                if !end_of(past) {
+                    return Some(Err(hash_bound_refusal(Some(&parent), hash_modulus(group))));
+                }
+                return Some(hash_bound(group).map(|(modulus, remainder)| Statement::HashPartition {
+                    name,
+                    if_not_exists,
+                    parent,
+                    modulus,
+                    remainder,
+                }));
             }
             if toks.get(at) == Some(&Tok::Punct('(')) {
                 return Some(Err(refusal(
@@ -1600,7 +1668,31 @@ mod tests {
             Statement::Attach { bound: WrittenBound::Range { .. }, .. }
         ));
         assert_eq!(ok("ALTER TABLE t DETACH PARTITION old CONCURRENTLY"), Statement::Detach { parent: "t".into(), name: "old".into() });
-        assert!(matches!(parse_statement("CREATE TABLE h PARTITION OF t FOR VALUES WITH (MODULUS 4, REMAINDER 0)"), Some(Err(_))));
+        assert_eq!(
+            ok("CREATE TABLE h PARTITION OF t FOR VALUES WITH (MODULUS 4, REMAINDER 0)"),
+            Statement::HashPartition { name: "h".into(), if_not_exists: false, parent: "t".into(), modulus: 4, remainder: 0 }
+        );
+        assert!(matches!(
+            ok("CREATE TABLE IF NOT EXISTS h PARTITION OF t FOR VALUES WITH (remainder 3, modulus 1024);"),
+            Statement::HashPartition { if_not_exists: true, modulus: 1024, remainder: 3, .. }
+        ));
+        for (bad, code) in [
+            ("(MODULUS 4, REMAINDER 4)", "42P16"),
+            ("(MODULUS 0, REMAINDER 0)", "42P16"),
+            ("(MODULUS 4)", "42P16"),
+            ("(MODULUS 4, REMAINDER -1)", "42P16"),
+            ("(MODULUS 4, MODULUS 4, REMAINDER 0)", "42601"),
+            ("(MODULUS x, REMAINDER 0)", "42601"),
+        ] {
+            let sql = format!("CREATE TABLE h PARTITION OF t FOR VALUES WITH {bad}");
+            match parse_statement(&sql) {
+                Some(Err(e)) => assert_eq!(e.0, code, "{sql}: {}", e.1),
+                other => panic!("{sql}: {other:?}"),
+            }
+        }
+        // Sub-partitioned, or with definitions: still refused.
+        assert!(matches!(parse_statement("CREATE TABLE h PARTITION OF t FOR VALUES WITH (MODULUS 2, REMAINDER 0) PARTITION BY HASH (k)"), Some(Err(_))));
+        assert!(matches!(parse_statement("CREATE TABLE h PARTITION OF t (CHECK (k > 0)) FOR VALUES WITH (MODULUS 2, REMAINDER 0)"), Some(Err(_))));
         assert!(parse_statement("ALTER TABLE t SPLIT PARTITION 3").is_none());
     }
 

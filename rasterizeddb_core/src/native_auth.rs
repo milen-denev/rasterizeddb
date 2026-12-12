@@ -224,6 +224,11 @@ pub struct RoleAuthenticator {
     /// `None` for a listener serving `database` alone: a hello may then name
     /// only that database.
     catalog: Option<Arc<crate::core::database::catalog::DatabaseCatalog>>,
+    /// Set for a listener that started with no credential to check: it
+    /// admits callers as it did, until a role has a password, and from then
+    /// on asks every new connection for one (latched, so the catalogue is
+    /// read only until then). `None`: always asks.
+    open_until_credential: Option<std::sync::atomic::AtomicBool>,
 }
 
 impl fmt::Debug for RoleAuthenticator {
@@ -240,7 +245,16 @@ impl RoleAuthenticator {
             database,
             method,
             catalog: None,
+            open_until_credential: None,
         }
+    }
+
+    /// For a listener with no credential to check yet: callers are admitted
+    /// unauthenticated until a role has a password, and asked for one from
+    /// then on ([`ServerAuthenticator::required`]).
+    pub fn open_until_credential(mut self) -> Self {
+        self.open_until_credential = Some(std::sync::atomic::AtomicBool::new(false));
+        self
     }
 
     /// Resolves a hello that names a database against `catalog`, and checks
@@ -405,6 +419,35 @@ impl RoleAuthenticator {
 impl ServerAuthenticator for RoleAuthenticator {
     fn authenticate<'a>(&'a self, channel: &'a mut AuthChannel<'_>) -> AuthFuture<'a, Principal> {
         Box::pin(self.run(channel))
+    }
+
+    fn required<'a>(&'a self) -> AuthFuture<'a, bool> {
+        Box::pin(async move {
+            use std::sync::atomic::Ordering;
+            let Some(latch) = &self.open_until_credential else { return Ok(true) };
+            if latch.load(Ordering::Acquire) {
+                return Ok(true);
+            }
+            // A role with a password in the listener's database, or (with a
+            // catalogue) in any database a hello may name: the first is
+            // enough to stop admitting callers who prove nothing.
+            let mut found = crate::auth::has_login_role(&self.database).await;
+            if !found && let Some(catalog) = &self.catalog {
+                for name in catalog.names() {
+                    if let Some(database) = catalog.get(&name)
+                        && crate::auth::has_login_role(&database).await
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if found {
+                latch.store(true, Ordering::Release);
+                log::info!("A role now has a password: native connections authenticate from here on");
+            }
+            Ok(found)
+        })
     }
 }
 

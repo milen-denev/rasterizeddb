@@ -3290,6 +3290,7 @@ pub fn pg_input_type_name(db_type: &crate::core::db_type::DbType) -> &'static st
         DbType::VECTOR => "vector",
         DbType::HALFVEC => "halfvec",
         DbType::SPARSEVEC => "sparsevec",
+        DbType::TSVECTOR => "tsvector",
         DbType::POLYGON => "polygon",
         DbType::CIRCLE => "circle",
         DbType::INT4RANGE => "int4range",
@@ -3327,6 +3328,8 @@ pub fn refusal_message(db_type: &crate::core::db_type::DbType, literal: &str) ->
         // pgvector's own words: an element past a half's range, the empty
         // vector, too many dimensions; anything else is its syntax error.
         DbType::SPARSEVEC => crate::core::vector::Sparse::parse(text).err().unwrap_or_else(syntax),
+        // `tsvector_in`'s own words.
+        DbType::TSVECTOR => crate::core::text_search::parse_tsvector(text).err().unwrap_or_else(syntax),
         DbType::VECTOR | DbType::HALFVEC => match crate::core::vector::parse_text(text) {
             Err(e) if e.starts_with("invalid input syntax") && *db_type == DbType::HALFVEC => syntax(),
             Err(e) => e.replace("type vector", &format!("type {name}")).replace("vector ", &format!("{name} ")),
@@ -3465,6 +3468,14 @@ pub fn encode_literal(db_type: &crate::core::db_type::DbType, literal: &str) -> 
         DbType::VECTOR => crate::core::vector::encode_text(text),
         DbType::HALFVEC => crate::core::vector::encode_half_text(text),
         DbType::SPARSEVEC => crate::core::vector::encode_sparse_text(text),
+        // Its canonical text. A literal as written, in quotes with each of
+        // its own quotes doubled, is read with them collapsed; a value that
+        // reached here as its own text (quoted as a vector prints, which a
+        // collapse would cut) parses only as written.
+        DbType::TSVECTOR => crate::core::text_search::canonical_tsvector(&unquote_sql(literal))
+            .or_else(|_| crate::core::text_search::canonical_tsvector(literal.trim()))
+            .ok()
+            .map(String::into_bytes),
         DbType::POLYGON => crate::core::pg_types::parse_polygon(text),
         DbType::CIRCLE => crate::core::pg_types::parse_circle(text),
         DbType::INT4RANGE
@@ -3503,6 +3514,7 @@ pub fn has_text_literal(db_type: &crate::core::db_type::DbType) -> bool {
             | DbType::VECTOR
             | DbType::HALFVEC
             | DbType::SPARSEVEC
+            | DbType::TSVECTOR
             | DbType::POLYGON
             | DbType::CIRCLE
             | DbType::INT4RANGE

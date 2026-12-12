@@ -468,6 +468,10 @@ pub struct Totals {
     pub swept_live: Option<u64>,
     /// Rows the open partitions' `DELETE`s removed since each opened.
     pub deleted_since_open: u64,
+    /// The open partitions' committed inserts and deletes since each opened
+    /// (`pg_stat_user_tables.n_tup_ins`, `n_tup_del`).
+    pub inserted_rows: u64,
+    pub deleted_rows: u64,
 }
 
 /// One partition, as introspection shows it.
@@ -2226,7 +2230,11 @@ impl PartitionedTable {
                     Some(table) => Some(table.vacuum_stats()?),
                     None => None,
                 };
-                t.deleted_since_open += stats.map_or(0, |s| s.deleted_rows.load(Ordering::Relaxed));
+                t.deleted_since_open += stats.map_or(0, |s| {
+                    s.deleted_rows.load(Ordering::Relaxed) + s.aborted_inserted_rows.load(Ordering::Relaxed)
+                });
+                t.inserted_rows += stats.map_or(0, |s| s.inserted_rows.load(Ordering::Relaxed));
+                t.deleted_rows += stats.map_or(0, |s| s.deleted_rows.load(Ordering::Relaxed));
                 swept_live = match (swept_live, stats.and_then(|s| s.live_rows())) {
                     (Some(sum), Some(live)) => Some(sum + live.min(slots)),
                     _ => None,

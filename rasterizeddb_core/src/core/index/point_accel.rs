@@ -274,6 +274,20 @@ impl PointAccel {
     /// whether a table should be built now, by this caller
     /// ([`Self::build`]), which is then the only one told so until it has.
     pub(crate) fn wants_build(&self, slots: usize) -> bool {
+        self.wants_build_within(slots, budget_bytes())
+    }
+
+    /// [`Self::wants_build`] for a table that may also hold no more than
+    /// `cap` bytes with every other table (an on-disk index's, kept to its
+    /// block cache's size: `paged`).
+    pub(crate) fn wants_build_within(&self, slots: usize, cap: usize) -> bool {
+        self.miss_due() && self.claim(slots, cap)
+    }
+
+    /// Counts a lookup the tree answered: whether enough have been, with no
+    /// table and no recent build, for a build to be weighed ([`Self::claim`]).
+    /// Cheap, for a caller whose count of slots costs a walk.
+    pub(crate) fn miss_due(&self) -> bool {
         if budget_bytes() == 0 || self.table.load().is_some() {
             return false;
         }
@@ -287,7 +301,14 @@ impl PointAccel {
                 return false;
             }
         }
-        if HELD_BYTES.load(Ordering::Relaxed) + Table::bytes_for(slots) > budget_bytes() {
+        true
+    }
+
+    /// After [`Self::miss_due`]: whether a table for `slots` fits `cap` (and
+    /// the process's budget), and this caller is to build it.
+    pub(crate) fn claim(&self, slots: usize, cap: usize) -> bool {
+        let cap = cap.min(budget_bytes());
+        if HELD_BYTES.load(Ordering::Relaxed) + Table::bytes_for(slots) > cap {
             return false;
         }
         !self.building.swap(true, Ordering::AcqRel)
@@ -312,6 +333,42 @@ impl PointAccel {
         self.table.store(Some(Arc::new(table)));
         BUILT.fetch_add(1, Ordering::Relaxed);
         self.misses.store(0, Ordering::Relaxed);
+        self.last_build_took_ms.store(started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32, Ordering::Relaxed);
+        self.last_build_ms.store(clock(), Ordering::Relaxed);
+        self.building.store(false, Ordering::Release);
+    }
+
+    /// A table built away from the tree's lock, for the caller
+    /// [`Self::wants_build`] said yes to: filled by [`Detached::add`] from a
+    /// walk taken while writers carried on, brought up to date with what
+    /// they did meanwhile, then [`Self::publish`]ed with writers kept out.
+    pub(crate) fn detached(&self, slots: usize) -> Detached {
+        Detached { table: Table::with_buckets(Table::buckets_for(slots)), started: std::time::Instant::now() }
+    }
+
+    /// Makes `built` the table. The caller keeps every writer out (holds
+    /// what their [`Self::enter`] is taken under), so the sequence is even.
+    pub(crate) fn publish(&self, built: Detached) {
+        debug_assert_eq!(self.seq.0.load(Ordering::Acquire) & 1, 0);
+        self.table.store(Some(Arc::new(built.table)));
+        BUILT.fetch_add(1, Ordering::Relaxed);
+        self.misses.store(0, Ordering::Relaxed);
+        self.ended(built.started);
+    }
+
+    /// A detached build that will not be published: the next is no sooner
+    /// than a backoff from now, as after a dropped table.
+    pub(crate) fn abandon(&self, built: Detached) {
+        self.abandon_since(built.started);
+    }
+
+    /// [`Self::abandon`] for a build that never got a table.
+    pub(crate) fn abandon_since(&self, started: std::time::Instant) {
+        self.misses.store(0, Ordering::Relaxed);
+        self.ended(started);
+    }
+
+    fn ended(&self, started: std::time::Instant) {
         self.last_build_took_ms.store(started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32, Ordering::Relaxed);
         self.last_build_ms.store(clock(), Ordering::Relaxed);
         self.building.store(false, Ordering::Release);
@@ -363,6 +420,35 @@ impl PointAccel {
     #[cfg(test)]
     pub(crate) fn built(&self) -> bool {
         self.table.load().is_some()
+    }
+}
+
+/// See [`PointAccel::detached`]. Not yet seen by any reader: filled with no
+/// lock and no sequence.
+pub(crate) struct Detached {
+    table: Table,
+    started: std::time::Instant,
+}
+
+impl Detached {
+    /// Lists every slot of `listed` under `key`. `false` when the table
+    /// cannot take them all, and is to be abandoned.
+    pub(crate) fn add(&self, accel: &PointAccel, key: &[u8], listed: &[u64]) -> bool {
+        let tag = accel.tag(key);
+        listed.iter().all(|&slot| self.listed(tag, slot))
+    }
+
+    /// One pair, by tag. `false` as for [`Self::add`].
+    pub(crate) fn listed(&self, tag: u64, slot: u64) -> bool {
+        if !self.table.has_room() {
+            return false;
+        }
+        self.table.put(tag, slot);
+        true
+    }
+
+    pub(crate) fn unlisted(&self, tag: u64, slot: u64) {
+        self.table.take(tag, slot);
     }
 }
 

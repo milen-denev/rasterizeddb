@@ -123,7 +123,7 @@ const CONSTRUCTORS: [(&str, &str); 17] = [
 
 /// Fns that change nothing: lookups, planning, sizes, keys, readiness and
 /// epochs read, and the read-only view.
-const READ_ONLY: [(&str, &str); 88] = [
+const READ_ONLY: [(&str, &str); 89] = [
     ("GinIndex", "is_paged"),
     ("GinIndex", "metric"),
     // A `search_text` index's lexicon, and whether its file was read.
@@ -152,6 +152,9 @@ const READ_ONLY: [(&str, &str); 88] = [
     ("LiveIndex", "append_unkeyed"),
     ("LiveIndex", "listed_under"),
     ("LiveIndex", "retain_under"),
+    // A point lookup; on a paged store it may build the lock-free table
+    // beside it (`paged::PagedStore::point`), which lists nothing new.
+    ("LiveIndex", "point_slots"),
     // The sorted stream a snapshot captures (hook C3, B16).
     ("LiveIndex", "for_each_sorted"),
     ("GinIndex", "shape"),

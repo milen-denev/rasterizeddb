@@ -1197,7 +1197,10 @@ fn hash_partition_clause(sql: &str) -> Result<Option<(PartitionClause, usize, St
     };
     // Inheritance or a partition of a parent, wherever they sit, keep their
     // own reasons.
-    if let Some(reason) = partitioning_refusal(sql).filter(|r| !r.contains("PARTITION BY")) {
+    // (The refusal of a PARTITION OF names PARTITION BY HASH as what to
+    // write instead: only a refusal of the PARTITION BY clause itself is
+    // this parser's to word.)
+    if let Some(reason) = partitioning_refusal(sql).filter(|r| !r.starts_with("CREATE TABLE ... PARTITION BY")) {
         return Err(reason);
     }
     if !(word(0, "CREATE") && word(1, "TABLE")) {

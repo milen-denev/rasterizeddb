@@ -2406,6 +2406,69 @@ const ITEM_LEXEME: u8 = 4;
 /// ASCII letters lowered.
 const ITEM_TRIGRAM: u8 = 5;
 
+/// An array element (`gin (tags)`, PostgreSQL's `array_ops`): one element's
+/// text, in the form [`gin_element_item`] gives it.
+const ITEM_ELEMENT: u8 = 6;
+
+/// The version of how an array element becomes an item
+/// ([`gin_element_item`]): raise it with any change that moves one, and
+/// persisted array indexes rebuild.
+pub const ELEMENT_DERIVE_VERSION: u32 = 1;
+
+/// The element types whose equal values [`gin_element_item`] always gives
+/// one item: text, `varchar` and `name` compare their bytes; integers,
+/// `numeric` and `float8` compare as numbers, which read as one `f64` when
+/// they are equal; a `uuid` compares its 128 bits. Every other element type
+/// (a `bool` spelled `t` or `true`, a `real` that a query spells with more
+/// digits, a `char(n)` that ignores trailing blanks) leaves an array
+/// unkeyed: a candidate of every lookup, never a missed row.
+pub const ELEMENT_ITEM_OIDS: [i32; 9] = [0, 25, 1043, 19, 20, 21, 23, 1700, 701];
+
+/// The `uuid` element type, whose text a query may spell in upper case or
+/// without hyphens.
+const UUID_OID: i32 = 2950;
+
+/// Whether an array of element type `oid` is keyed by its elements.
+pub fn element_items_cover(oid: i32) -> bool {
+    ELEMENT_ITEM_OIDS.contains(&oid) || oid == UUID_OID
+}
+
+/// The item an array index keys an element by, and a query asks for. Two
+/// elements its types compare equal ([`element_items_cover`]) give one item:
+/// a value that reads as a number is keyed by that number's `f64` (`1`,
+/// `1.0` and `01` alike), thirty-two hex digits (hyphens and braces aside)
+/// by those digits in lower case, anything else by its bytes. Text that
+/// happens to look like a number or a uuid only meets other text on an
+/// item, which costs a candidate the scan rechecks.
+pub fn gin_element_item(element: &[u8]) -> u64 {
+    let mut h = item_hasher();
+    h.u8(ITEM_ELEMENT);
+    if let Ok(text) = std::str::from_utf8(element) {
+        let t = text.trim();
+        if let Ok(f) = t.parse::<f64>() {
+            if f.is_nan() {
+                h.u8(3);
+            } else if f.is_infinite() {
+                h.u8(if f > 0.0 { 4 } else { 5 });
+            } else {
+                h.u8(1);
+                h.u64_le(if f == 0.0 { 0 } else { f.to_bits() });
+            }
+            return h.finish();
+        }
+        let hex: Vec<u8> = t.bytes().filter(|b| !matches!(b, b'-' | b'{' | b'}')).collect();
+        if hex.len() == 32 && hex.iter().all(u8::is_ascii_hexdigit) && t.len() <= 38 {
+            h.u8(2);
+            h.bytes(&hex.to_ascii_lowercase());
+            return h.finish();
+        }
+    }
+    h.u8(0);
+    h.bytes(element);
+    h.u64_le(element.len() as u64);
+    h.finish()
+}
+
 /// The version of how a text value becomes trigram items
 /// ([`gin_trigram_items`]): raise it with any change that moves one, and
 /// persisted trigram indexes rebuild.

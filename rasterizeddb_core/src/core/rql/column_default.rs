@@ -394,6 +394,20 @@ fn typed_text_literal(text: &str) -> Option<&str> {
 /// database: this is the point at which a row consumes from it. Anything that
 /// only wants to know whether an expression is acceptable calls [`validate`],
 /// which consumes nothing.
+/// [`evaluate`] for a row being written: `Ok(None)` for a default that
+/// cannot be evaluated here (the caller's NULL), but the error of a
+/// `SERIAL`'s or identity's (`nextval`), which must refuse the row. Read as
+/// NULL, a counter that could not give a value (an `INTEGER` serial on a
+/// shard, a counter past its bound) wrote the column's zero filler into a
+/// `NOT NULL` key: every row's id was 0.
+pub fn evaluate_for_row(expression: &str, db_type: &DbType, database: u64) -> Result<Option<String>, String> {
+    match evaluate(expression, db_type, database) {
+        Ok(literal) => Ok(Some(literal)),
+        Err(e) if crate::core::rql::sequence::parse_nextval(expression.trim()).is_some() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 pub fn evaluate(expression: &str, db_type: &DbType, database: u64) -> Result<String, String> {
     evaluate_in(expression, db_type, Some(database))
 }

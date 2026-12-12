@@ -238,6 +238,15 @@ pub type AuthFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, RastcpError>>
 ///   the exchange has anything to sign.
 pub trait ServerAuthenticator: Send + Sync + fmt::Debug {
     fn authenticate<'a>(&'a self, channel: &'a mut AuthChannel<'_>) -> AuthFuture<'a, Principal>;
+
+    /// Whether the connection now opening must run the exchange. `false`
+    /// admits it as [`Principal::anonymous`], as a server with no
+    /// authenticator would: for a server that asks for credentials only
+    /// once there are some to check, and asks from then on without a
+    /// restart. Asked once per connection, before anything is read from it.
+    fn required<'a>(&'a self) -> AuthFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
 }
 
 /// The client half of the same exchange.
