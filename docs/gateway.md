@@ -61,6 +61,7 @@ the file. A dash in a key means the same as an underscore.
 | `database_max_sessions` | `0` (unlimited) | Per-database fair use: the client sessions one database may hold on this gateway. Over it, a login is refused with `53300` "too many connections for database". A database's own value (configuration API, `PUT /v1/databases/{db}/limits`) takes precedence. |
 | `database_max_in_flight` | `0` (unlimited) | The statements of one database in flight at once on this gateway. One over the cap waits its turn, in arrival order; statements inside an open transaction are not held. |
 | `database_in_flight_wait_ms` | `5000` | How long a statement waits for its turn before it is refused with `53400` (it had no effect, and is safe to retry). |
+| `api_sql` | `off` | `on`: the configuration API also serves `POST /v1/sql`, one statement as a database role that proves its password (below). Off, the path is 404. |
 | `api_shard_role`, `api_shard_database` | `rasterized`, `postgres` | Who the configuration API runs its shard statements as (`SHARD MAP INSTALL` for `/v1/shards` edits): a superuser of the shards' operator database. |
 
 ### Upgrading without downtime
@@ -246,6 +247,56 @@ are managed with `/v1/firewall[/{database}]` (see `src/api.rs`).
   everyone to its database. Without `config_dir` no rule can be set.
 - **The client address** is the TCP peer: a NAT or proxy in front of the
   gateway (Docker's userland proxy included) must keep it.
+
+## SQL over the API (`api_sql`)
+
+`POST /v1/sql` on the configuration API's listener runs one statement as a
+database role, for services that stand in front of the gateway and hold a
+role's password (the cloud's MCP service). It is **off** unless
+`api_sql = on`; off, the path answers 404.
+
+It is authenticated by the role, not by the API token: the request names
+the role and its password, and the gateway checks the password against the
+role's SCRAM keys exactly as a PostgreSQL login would. Keep the listener
+on a private address all the same.
+
+```json
+{"database": "acme", "role": "mcp_1f0c", "password": "…", "sql": "SELECT …",
+ "client_ip": "203.0.113.7", "max_rows": 1000, "max_bytes": 1048576,
+ "timeout_ms": 30000, "read_only": true}
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `database`, `role`, `password`, `sql` | required | One statement (simple query protocol), as that role |
+| `client_ip` | the API peer | The address the firewall rule is applied to: the end client's, as the calling service saw it |
+| `max_rows` | 1000 (≤ 10000) | Rows kept; past it the statement is cancelled and `truncated` is true |
+| `max_bytes` | 1 MiB (≤ 8 MiB) | Bytes of cells kept, likewise |
+| `timeout_ms` | 30000 (≤ 300000) | `statement_timeout` for the statement, and the gateway's own wait |
+| `read_only` | false | Runs with `default_transaction_read_only = on` |
+
+Unknown keys are refused. The answer is
+`{"columns": […], "types": […], "rows": [[…]], "tags": […], "truncated": false}`,
+cells as text or `null`.
+
+| Status | When |
+|---|---|
+| 400 | The statement failed: `{"error", "sqlstate"}`; or the request did not parse |
+| 401 | Unknown role or wrong password (`28P01`, indistinguishable) |
+| 403 | The database's firewall rule refuses `client_ip` |
+| 429 | The database's session or in-flight limit |
+| 502 | The shard link failed |
+| 503 | The gateway is draining |
+
+A refusal that came before the statement reached a shard carries
+`"ran": false`: the caller may send it to another gateway. Without it the
+statement may have run.
+
+The session is the role's: routing, the shard's grants, the tenant
+deny-list, per-database limits and `database_max_in_flight` apply as for a
+PostgreSQL client. These requests are not written to the API's audit trail
+(they are data-plane traffic); statement statistics count them under
+application name `rdb-sql-api`.
 
 ## Refusals and errors
 

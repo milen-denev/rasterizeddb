@@ -34,6 +34,7 @@
 //! | GET | `/v1/forwards` | the port forwards open now ([`crate::forward`]): `{"forwards": [{"port", "target", "label", "tls"}]}` |
 //! | PUT | `/v1/forwards/{port}` | `{"target": "[addr]:port", "label"?, "tls"?: "passthrough" \| "terminate"}`: gateway port `{port}` (20000 to 39999) carried to that shard listener (3306, 1433, 6379, 7171, 9092, 5672 or 1883 of a shard of the map); `label` is the deployment's database, whose firewall rule applies. `tls`: `passthrough` (the default: bytes as they are, the shard's certificate) or `terminate` (the gateway's public certificate to the client, the shard's verified against the cluster CA; not for 3306 and 1433, `400`; `409` when the gateway has no `tls_cert` or no `shard_trust = ca:`). Stored, then open at once; the same again changes nothing, another target or mode re-opens the port |
 //! | DELETE | `/v1/forwards/{port}` | the forward closed (its connections with it) and forgotten |
+//! | POST | `/v1/sql` | (setting `api_sql`) statements run as a database role that proves itself with its password, not with the bearer token: [`crate::api_sql`] |
 //! | GET | `/v1/audit?limit=N` | the latest changes: when, method, path, status, `actor` (the caller's `X-Rdb-Actor` header, when it sent one), `from` (its address), and the error of a refused one |
 //!
 //! A map edit is published one epoch up on every shard, then here and in
@@ -191,7 +192,7 @@ pub async fn serve(
             let reply = match read_request(&mut s).await {
                 Ok(req) => {
                     let r = answer(&ctx, ext.as_deref(), &token_hash, &req).await;
-                    if req.method != "GET" && r.0 != 401 {
+                    if req.method != "GET" && r.0 != 401 && !is_sql_path(&req.path) {
                         let detail = if r.0 < 300 { String::new() } else { r.1.to_string() };
                         // `actor @ peer: detail`, read apart again by GET /v1/audit.
                         let who = match &req.actor {
@@ -221,6 +222,10 @@ pub async fn serve(
                 204 => "No Content",
                 400 => "Bad Request",
                 401 => "Unauthorized",
+                403 => "Forbidden",
+                429 => "Too Many Requests",
+                502 => "Bad Gateway",
+                503 => "Service Unavailable",
                 404 => "Not Found",
                 405 => "Method Not Allowed",
                 409 => "Conflict",
@@ -309,8 +314,24 @@ async fn read_request(s: &mut tokio::net::TcpStream) -> Result<Request, (u16, St
     tokio::time::timeout(std::time::Duration::from_secs(10), read).await.map_err(|_| (400, "the request took too long".to_string()))?
 }
 
+/// Whether `path` is the SQL endpoint's (`/v1/sql`, a trailing slash or not).
+fn is_sql_path(path: &str) -> bool {
+    path.trim_end_matches('/') == "/v1/sql"
+}
+
 async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[u8; 32], req: &Request) -> Reply {
     use subtle_eq::eq;
+    // `POST /v1/sql` (api_sql.rs) is a database role's own login, checked
+    // against that role's password: the operator's token is not its key.
+    if is_sql_path(&req.path) {
+        if req.method != "POST" {
+            return (405, json!({ "error": "POST a JSON body here" }));
+        }
+        return match serde_json::from_slice::<Value>(&req.body) {
+            Ok(body) => crate::api_sql::handle(ctx, &body).await,
+            Err(e) => (400, json!({ "error": format!("the body is not JSON: {e}") })),
+        };
+    }
     let given = req.token.as_deref().map(|t| sha256(t.as_bytes()));
     if !given.is_some_and(|g| eq(&g, token_hash)) {
         return (401, json!({ "error": "a bearer token is required (Authorization: Bearer <token>)" }));
