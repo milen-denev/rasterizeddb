@@ -46,6 +46,7 @@ A release about the smallest statement there is: one row read by its key. Such a
 
 - The lane answers a read by every column of one unique index with `=`, selecting stored columns, outside a transaction block. A range, an expression in the select list, a join or a statement inside `BEGIN … COMMIT` runs as before.
 - A server with a policy hook that reads statements keeps those sessions on the statement path.
+- On Windows the lane answers nothing for a table on disk: it reads a table's files through their memory mappings, and Windows maps no table file. Those reads run as before, with the same answers.
 - The hash table costs memory up to `RDB_POINT_ACCEL_MB`. While it is not built, or after a write dropped it, reads are answered by the B-tree.
 
 ## 1.2.5 (2026-12-10)

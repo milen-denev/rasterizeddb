@@ -14,6 +14,12 @@ fn builder(dir: &std::path::Path) -> Builder {
     if cfg!(unix) { b } else { b.password("app", "embedded-test-password") }
 }
 
+/// Whether the lane can answer here. It reads a table's files through
+/// their mappings, and Windows maps no table file (`file_sync::MAPS_FILES`):
+/// there every read is the statement path's, and what is checked is that
+/// its answers are the same with the lane's knob on.
+const LANE_SERVES: bool = cfg!(not(windows));
+
 /// Every cell of every row, as tag and raw bytes.
 type Cells = Vec<Vec<(Option<u8>, Option<Vec<u8>>)>>;
 
@@ -44,7 +50,7 @@ async fn both_ways(db: &EmbeddedDatabase, sql: &str, params: &[&dyn ToSql]) -> (
 
 async fn answered(db: &EmbeddedDatabase, sql: &str, params: &[&dyn ToSql]) -> Cells {
     let (cells, n) = both_ways(db, sql, params).await;
-    assert!(n >= 4, "{sql}: the lane answered {n} of 4 runs ({})", left_report());
+    assert!(n >= 4 || !LANE_SERVES, "{sql}: the lane answered {n} of 4 runs ({})", left_report());
     cells
 }
 
@@ -258,7 +264,7 @@ async fn express_points_answer_as_the_statement_path_does() {
         reads += r.await.unwrap();
     }
     assert!(reads > 0);
-    assert!(ANSWERED.load(Ordering::Relaxed) > n0, "no concurrent read took the lane");
+    assert!(ANSWERED.load(Ordering::Relaxed) > n0 || !LANE_SERVES, "no concurrent read took the lane");
     // Every read is in the statement log, the lane's with the rest.
     if rasterizeddb_core::core::query_stats::enabled() {
         let calls = counted("FROM acct WHERE id") - calls0;
@@ -291,5 +297,5 @@ async fn a_socket_clients_point_reads_take_the_lane(engine: &rasterizeddb_embedd
         assert_eq!(row.get_i64(1).unwrap(), i * 2);
     }
     let took = ANSWERED.load(Ordering::Relaxed) - before;
-    assert!(took >= 250, "the lane answered {took} of 300 socket reads ({})", left_report());
+    assert!(took >= 250 || !LANE_SERVES, "the lane answered {took} of 300 socket reads ({})", left_report());
 }
