@@ -123,7 +123,7 @@ const CONSTRUCTORS: [(&str, &str); 17] = [
 
 /// Fns that change nothing: lookups, planning, sizes, keys, readiness and
 /// epochs read, and the read-only view.
-const READ_ONLY: [(&str, &str); 88] = [
+const READ_ONLY: [(&str, &str); 89] = [
     ("GinIndex", "is_paged"),
     ("GinIndex", "metric"),
     // A `search_text` index's lexicon, and whether its file was read.
@@ -139,6 +139,8 @@ const READ_ONLY: [(&str, &str); 88] = [
     ("LiveIndex", "is_paged"),
     ("LiveIndex", "paged_disk"),
     ("LiveIndex", "try_slots_for_key"),
+    // The express lane's lookup: fills the caller's buffer, changes nothing.
+    ("LiveIndex", "point_slots"),
     ("LiveIndex", "leading"),
     ("LiveIndex", "key_of"),
     ("LiveIndex", "key_of_values"),

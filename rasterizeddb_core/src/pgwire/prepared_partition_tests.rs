@@ -691,7 +691,16 @@ async fn only_a_learned_read_without_a_lock_is_scoped() {
                 w.simple("COMMIT").await;
             }
             let scoped = take_learned_runs(table);
-            assert_eq!(scoped.len(), keys.len() - 2, "{sql}: the parse was not learned in two executions");
+            // A plain table's lock-free point read by its key is the express
+            // lane's (1.2.6, `core::rql::express`) when the lane is on: it is
+            // answered beside the statement path, which then runs none of
+            // it. Every other read here is the statement path's.
+            let lane = table == "pr_lock" && lock.is_empty() && crate::core::rql::express::enabled();
+            if lane {
+                assert!(scoped.len() <= keys.len() - 2, "{sql}: more learned runs than executions");
+            } else {
+                assert_eq!(scoped.len(), keys.len() - 2, "{sql}: the parse was not learned in two executions");
+            }
             let want = lock.is_empty();
             assert!(
                 scoped.iter().all(|s| *s == want),
