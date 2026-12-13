@@ -86,6 +86,41 @@ pub fn is_storage_statement(sql: &str) -> bool {
         || upper.starts_with("SHOW STORAGE ")
 }
 
+/// A STORAGE statement's `FOR DATABASE <name>` tail: the statement without
+/// it, and the database named (an unquoted name folded to lower case, as
+/// `CREATE DATABASE` folds it). Locations and stores are per database
+/// (docs/storage-pools.md); the tail lets the operator, connected to the
+/// default database, give another database its own.
+pub fn for_database(sql: &str) -> Option<(&str, String)> {
+    let s = sql.trim().trim_end_matches(';').trim_end();
+    if !is_storage_statement(s) {
+        return None;
+    }
+    let (head, name) = if s.len() >= 2 && s.ends_with('"') {
+        let open = s[..s.len() - 1].rfind('"')?;
+        (&s[..open], s[open + 1..s.len() - 1].to_string())
+    } else {
+        let at = s.rfind(char::is_whitespace)?;
+        (&s[..at], s[at + 1..].to_ascii_lowercase())
+    };
+    if name.is_empty() {
+        return None;
+    }
+    // ASCII upper-casing keeps byte offsets, so they index `head` too.
+    let upper = head.trim_end().to_ascii_uppercase();
+    let before = upper.strip_suffix("DATABASE")?;
+    let spaced = before.trim_end();
+    if spaced.len() == before.len() {
+        return None;
+    }
+    let before_for = spaced.strip_suffix("FOR")?;
+    let rest = before_for.trim_end();
+    if rest.len() == before_for.len() || rest.is_empty() {
+        return None;
+    }
+    Some((&head[..rest.len()], name))
+}
+
 /// Strips one layer of `'` or `"` quoting.
 fn unquote(value: &str) -> &str {
     let value = value.trim();
@@ -892,6 +927,7 @@ enum Structured {
 }
 
 fn structured_kind(sql: &str) -> Option<Structured> {
+    let sql = for_database(sql).map_or(sql, |(rest, _)| rest);
     let upper = sql
         .trim()
         .trim_end_matches(';')

@@ -15707,6 +15707,28 @@ async fn insert_values_tuples(
 /// see the note on the `CREATE TABLE` arm.
 #[cfg(feature = "storage_pools")]
 async fn execute_storage(sql: &str, database: &Arc<Database>) -> Vec<u8> {
+    // `… FOR DATABASE <name>`: the operator, on the default database, acting
+    // on another database's locations and stores. The privilege check reads
+    // the tail too (`pgwire::privileged_statement`): it needs a superuser of
+    // the default database whatever the verb.
+    let named;
+    let (sql, database) = match crate::core::storage::sql::for_database(sql) {
+        None => (sql, database),
+        Some((rest, name)) => {
+            let Some(found) = crate::core::database::catalog::beside_default(database, &name) else {
+                return ddl_error(
+                    "42501: FOR DATABASE is issued on the server's default database, by its superuser",
+                );
+            };
+            match found {
+                Some(found) => {
+                    named = found;
+                    (rest, &named)
+                }
+                None => return ddl_error(&format!("3D000: database \"{name}\" does not exist")),
+            }
+        }
+    };
     // `STORAGE MOVE PARTITION`: a reshape (docs/partitioning.md §6.2), local
     // to this node like every STORAGE statement.
     if let Some(parsed) = crate::core::partition::reshape::parse_move(sql) {

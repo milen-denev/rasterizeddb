@@ -2823,6 +2823,9 @@ pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
         // or store already registered is this database's business; adding
         // a location (a path the server writes to) or a store is the
         // server's.
+        // Any of them, `SHOW STORAGE` included, for another database (`…
+        // FOR DATABASE <name>`) is the operator's.
+        ("STORAGE", _) | ("SHOW", "STORAGE") if crate::core::storage::sql::for_database(trimmed).is_some() => Some("STORAGE"),
         ("STORAGE", "PLACE") | ("STORAGE", "MOVE") | ("STORAGE", "SET") | ("STORAGE", "REBALANCE") => Some("STORAGE PLACE"),
         ("STORAGE", _) => Some("STORAGE"),
         ("REPLICATION", _) => Some("REPLICATION"),
@@ -14078,7 +14081,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     for code in [
         "RDB02", "RDB03", "57P03", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
-        "53100",
+        "53100", "3D000",
     ] {
         if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
             && message[code.len()..].starts_with(':')

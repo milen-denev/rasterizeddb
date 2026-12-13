@@ -295,6 +295,7 @@ impl DatabaseCatalog {
         if let Some(root) = root {
             sweep_dropped(std::path::Path::new(root));
         }
+        remember_open(&catalogue);
         #[cfg(feature = "tde")]
         catalogue.watch_keys();
         #[cfg(feature = "db_branching")]
@@ -1067,6 +1068,38 @@ pub(crate) fn served_by_default(database: &Arc<Database>) -> Option<Arc<Database
     let catalog = SERVED.get()?;
     let default = catalog.get(&catalog.default_name)?;
     Arc::ptr_eq(&default, database).then(|| catalog.clone())
+}
+
+type Databases = DashMap<String, Entry, ahash::RandomState>;
+
+/// The database map of every catalogue `open` made that is still alive,
+/// with its default database's name: a test process or an embedding may
+/// hold several, and only `main` registers the served one. Weak, so a
+/// catalogue still ends (and lets go of its directory) when dropped.
+static OPEN: std::sync::Mutex<Vec<(std::sync::Weak<Databases>, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn remember_open(catalog: &DatabaseCatalog) {
+    let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    open.retain(|(weak, _)| weak.strong_count() > 0);
+    open.push((StdArc::downgrade(&catalog.databases), catalog.default_name.clone()));
+}
+
+/// For a statement on a catalogue's default database, `database`: that
+/// catalogue's database `name` (`Some(None)` when it has none). `None` when
+/// `database` is no open catalogue's default database. What `STORAGE … FOR
+/// DATABASE` reaches another database through.
+pub(crate) fn beside_default(database: &Arc<Database>, name: &str) -> Option<Option<Arc<Database>>> {
+    if let Some(served) = served_by_default(database) {
+        return Some(served.get(name));
+    }
+    let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    for (weak, default) in open.iter() {
+        let Some(map) = weak.upgrade() else { continue };
+        if map.get(default).is_some_and(|e| Arc::ptr_eq(&e.database, database)) {
+            return Some(map.get(name).map(|e| e.database.clone()));
+        }
+    }
+    None
 }
 
 /// In a database's directory: its `CREATE` is not yet recorded for the

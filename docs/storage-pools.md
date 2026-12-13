@@ -297,3 +297,21 @@ Locations are used verbatim: a non-default database does *not* get an implicit
 subdirectory of its own under an added location, because guessing one would put
 files somewhere the operator did not name. Give `analytics` its own
 `/mnt/nvme2/analytics` if that is what you want.
+
+Adding a location or a key/value store is the operator's: a superuser of the
+server's default database. To give another database one, end the statement
+with `FOR DATABASE <name>` while connected to the default database:
+
+```sql
+STORAGE ADD STORE IF NOT EXISTS archive DIRECTORY
+    WITH (PATH = '/mnt/cold/kv', PREFIX = 'analytics') FOR DATABASE analytics;
+SHOW STORAGE STORES FOR DATABASE analytics;
+```
+
+Every STORAGE statement, `SHOW STORAGE` included, takes the tail; with it,
+the statement acts on the named database exactly as if it had been run there,
+and it needs the default database's superuser whatever the verb. Two databases
+can use one bucket or directory; give each its own `PREFIX`, as a store's
+objects are named under it. The named database then places and moves its own
+tables onto the store (`STORAGE PLACE|MOVE TABLE`), declared partitions
+included: each is an ordinary table, read through its parent wherever it is.
