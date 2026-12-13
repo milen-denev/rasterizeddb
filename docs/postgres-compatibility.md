@@ -1723,6 +1723,29 @@ Refused by name rather than run in part:
 
 ## Added surfaces
 
+- **Full-text search (1.2.7)**: a `tsvector` column; `to_tsvector`,
+  `to_tsquery`, `plainto_tsquery`, `'…'::tsquery` (keeping each word's case, as
+  PostgreSQL's input does) and `@@`, including a `tsvector` column against
+  text (`search_vector @@ 'paid & invoice'`). `CREATE INDEX … USING gin
+  (search_vector)` serves `@@`, and `USING gin (to_tsvector('english', col))`
+  over a text column. A `search_text` column (`docs/search.md`) is this
+  engine's own higher-level search; the two do not mix.
+- **Arrays in a `WHERE` (1.2.7)**: `@>`, `<@`, `&&`, `=` and `x = ANY(col)` on
+  a `text[]` or other array column, with `ARRAY[…]` or `'{…}'` on the other
+  side. `CREATE INDEX … USING gin (tags)` serves `@>` and `&&`; `=` and `<@`
+  read the rows.
+- **Hash partitions written PostgreSQL's way (1.2.7)**: `CREATE TABLE c
+  PARTITION OF t FOR VALUES WITH (MODULUS m, REMAINDER r)` over a table
+  partitioned `BY HASH` is checked and answered with a NOTICE, since the
+  engine places rows itself (`docs/partitioning.md`). A partition key column
+  may be nullable.
+- **Catalogue answers (1.2.7)**: `pg_tables.tableowner`, `pg_indexes_size`,
+  `pg_database_size` (never 0, and for another database to a superuser),
+  `pg_stat_user_tables.n_tup_ins` / `n_tup_del`, `pg_stat_database.
+  xact_commit` / `xact_rollback` / `stats_reset`, and a `pg_control_system()`
+  identifier that stays the same across restarts. `seq_scan`, `idx_scan`,
+  `n_tup_upd`, the vacuum columns and `pg_stat_database`'s `tup_*` are still
+  NULL. `n_live_tup` leaves out rows of rolled-back inserts.
 - **Logical replication**: publications, logical replication slots and a
   `pgoutput` / `test_decoding` walsender; slots live in memory
   (`docs/logical-replication.md`).

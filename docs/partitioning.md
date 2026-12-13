@@ -3429,11 +3429,17 @@ PostgreSQL importer decides from the source's `pg_type` (`citext`, `bpchar`,
 
 ### 1.5 NULL
 
-Key columns must be `NOT NULL`; `ALTER … DROP NOT NULL` on one is refused. A
-NULL is zero bytes plus a `__null_` companion (`core/rql/nullable.rs:48`), so it
-would hash like `0` or `''`, and `IS NULL` names the companion, so it could
-never route. On a NOT NULL column the rewriter makes `x IS NULL` into `1 = 0`
-(`sarg.rs:506`), routing to zero partitions by proof. Key columns cannot be
+Since 1.2.7 a key column may be nullable, as PostgreSQL allows: `CREATE TABLE
+t (k INT) PARTITION BY HASH (k)` is taken. A NULL is zero bytes plus a
+`__null_` companion (`core/rql/nullable.rs:48`), and the router hashes the
+bytes it is stored as, so every NULL key lands in one partition, as in
+PostgreSQL. `k IS NULL` names the companion, which the router cannot narrow,
+so it reads every partition. On a NOT NULL column the rewriter makes `x IS
+NULL` into `1 = 0` (`sarg.rs:506`), routing to zero partitions by proof.
+
+`ALTER … DROP NOT NULL` on a key column of an existing table stays refused:
+its rows were placed when no NULL could be among them, and the change is a
+rewrite (§11). Key columns cannot be
 generated, retyped or dropped; `RENAME COLUMN` is fine, as the hash never sees
 names.
 
@@ -3565,7 +3571,16 @@ built.
 | Refused | Reason |
 |---|---|
 | `PARTITION BY RANGE` or `LIST`; `DEFAULT` partitions | built above the engine, as named tables: `docs/declarative-partitioning.md` |
-| `PARTITION OF … FOR VALUES WITH (MODULUS m, REMAINDER r)`, `ATTACH`, `DETACH` | the child would hold different rows than in PostgreSQL. A later phase may accept `PARTITION OF` as a **write-only alias** (`INSERT` and `COPY` route through the parent, as a `pg_dump` restore needs; `SELECT`, `UPDATE`, `DELETE` stay refused). |
+| `ATTACH`, `DETACH`; `PARTITION OF` with a column list, a `CHECK`, or a `PARTITION BY` of its own | the child would hold different rows than in PostgreSQL |
+
+**Taken with a notice (1.2.7):** `CREATE TABLE [IF NOT EXISTS] c PARTITION OF
+t FOR VALUES WITH (MODULUS m, REMAINDER r)` over a table partitioned `BY HASH`.
+The bounds are checked as PostgreSQL checks them (a modulus above zero, a
+remainder below it, also inside a `DO` block), nothing is created, and the
+answer is a NOTICE that rows go in and are read through `t`, which places
+them itself. A script that creates its partitions in a loop (`FOR i IN
+0..1023 LOOP EXECUTE format('CREATE TABLE t_p%s PARTITION OF t …', i, i)`)
+runs as written. Naming `c` afterwards finds no table.
 | A key breaking §1.4 or §1.5, or over three columns; a unique key without every key column (0A000, PostgreSQL's code for its "unique constraint on partitioned table must include all partitioning columns") | §1.4, §1.5, §1b |
 | A key column dropped, retyped or made nullable (42P16, PostgreSQL's "cannot drop column … because it is part of the partition key"); a partition count out of range (22023) | §1.5 |
 | Naming a partition; `CREATE TABLE` or `RENAME` to a `__pt_` name | `add_table` checks only `contains_key` (`core/database/mod.rs:2100`); rename refuses only the JSON shadow prefix (`database/mod.rs:1408`) |
