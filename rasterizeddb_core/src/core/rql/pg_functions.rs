@@ -1601,6 +1601,18 @@ fn float_value(v: f64) -> Value {
 }
 
 /// A value as the text PostgreSQL prints it.
+/// The characters `from..to` of `text` (clamped to its length), as a slice.
+fn char_span(text: &str, from: usize, to: usize) -> &str {
+    let at = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+    if from >= to {
+        return "";
+    }
+    let start = at(from);
+    let rest = &text[start..];
+    let end = rest.char_indices().nth(to - from).map_or(rest.len(), |(i, _)| i);
+    &rest[..end]
+}
+
 fn text_of(v: &Value) -> String {
     match v {
         // `boolout`: what `concat` and `format` show (JSON writes `true`).
@@ -1856,15 +1868,12 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             return Err(format!("0A000: {name}() is supported only as an item of a SELECT with no FROM"));
         }
         Left | Right => {
-            let chars: Vec<char> = s(0).chars().collect();
+            let text = s(0);
             let n = int_of(&args[1], "the length")?;
-            let len = chars.len() as i64;
+            let len = text.chars().count() as i64;
             let take = if n >= 0 { n.min(len) } else { (len + n).max(0) } as usize;
-            text_value(if func == Left {
-                chars[..take].iter().collect()
-            } else {
-                chars[chars.len() - take..].iter().collect()
-            })
+            let (from, to) = if func == Left { (0, take) } else { (len as usize - take, len as usize) };
+            text_value(char_span(&text, from, to).to_string())
         }
         Substr => {
             let start = int_of(&args[1], "the start")?;
@@ -1887,9 +1896,12 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 let to = (end.max(1) - 1).min(bytes.len() as i64) as usize;
                 return Ok(data(if from >= to { Vec::new() } else { bytes[from..to].to_vec() }, DbType::BYTEA));
             }
-            let chars: Vec<char> = s(0).chars().collect();
-            let to = (end.max(1) - 1).min(chars.len() as i64) as usize;
-            text_value(if from >= to { String::new() } else { chars[from..to].iter().collect() })
+            // Cut by characters without a char per element: `substring(c_phone
+            // from 1 for 2)` on every row of a scan collected the whole phone
+            // into a Vec<char> (TPC-H Q22).
+            let text = s(0);
+            let to = (end.max(1) - 1).max(0) as usize;
+            text_value(if from >= to { String::new() } else { char_span(&text, from, to).to_string() })
         }
         Strpos => {
             let (hay, needle) = (s(0), s(1));
@@ -3941,6 +3953,18 @@ fn parse_with_template(text: &str, fmt: &str) -> Result<Parsed, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn char_span_cuts_by_characters_and_clamps() {
+        use super::char_span;
+        assert_eq!(char_span("héllo", 0, 2), "hé");
+        assert_eq!(char_span("héllo", 1, 3), "él");
+        assert_eq!(char_span("héllo", 3, 99), "lo");
+        assert_eq!(char_span("héllo", 9, 12), "");
+        assert_eq!(char_span("héllo", 2, 2), "");
+        assert_eq!(char_span("", 0, 2), "");
+        assert_eq!(char_span("日本語", 1, 2), "本");
+    }
+
     use super::*;
 
     fn t(s: &str) -> Value {
