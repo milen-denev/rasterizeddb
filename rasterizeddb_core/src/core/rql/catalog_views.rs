@@ -85,6 +85,8 @@ const VIEWS: &[&str] = &[
     "referential_constraints",
     "table_privileges",
     "role_table_grants",
+    "column_privileges",
+    "role_column_grants",
     "usage_privileges",
     "routine_privileges",
     "schemata",
@@ -374,7 +376,7 @@ const SCHEMA: &str = "public";
 /// COLUMNS FROM "rdb_roles"` became `SHOW __cat_columns_… FROM "rdb_roles"`,
 /// which returned one empty column and left every client that asks a table for
 /// its columns believing it had none.
-const QUALIFIED_ONLY: [&str; 12] = [
+const QUALIFIED_ONLY: [&str; 14] = [
     "schemata",
     "columns",
     "tables",
@@ -385,6 +387,8 @@ const QUALIFIED_ONLY: [&str; 12] = [
     "referential_constraints",
     "table_privileges",
     "role_table_grants",
+    "column_privileges",
+    "role_column_grants",
     "usage_privileges",
     "routine_privileges",
 ];

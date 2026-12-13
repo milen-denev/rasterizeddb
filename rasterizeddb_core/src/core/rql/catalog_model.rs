@@ -600,6 +600,42 @@ fn grants(acl: &[crate::core::rql::privileges::AclRow], rels: &[Rel]) -> Vec<Gra
     out
 }
 
+/// The column privileges: a table-wide SELECT, INSERT, UPDATE or REFERENCES
+/// is one on each of the table's columns, as PostgreSQL lists it, and a
+/// column grant (`GRANT UPDATE (a) ON t`) is one on its column.
+fn column_grants(acl: &[crate::core::rql::privileges::AclRow], rels: &[Rel], grants: &[GrantRow]) -> Vec<(GrantRow, String)> {
+    const COLUMN_WIDE: [&str; 4] = ["SELECT", "INSERT", "UPDATE", "REFERENCES"];
+    let mut out: Vec<(GrantRow, String)> = Vec::new();
+    for g in grants.iter().filter(|g| g.kind == "TABLE" && COLUMN_WIDE.contains(&g.privilege.as_str())) {
+        let Some(rel) = rels.iter().find(|r| r.name == g.object) else { continue };
+        for column in &rel.columns {
+            out.push((g.clone(), column.name.clone()));
+        }
+    }
+    for a in acl {
+        let Some((privilege, column)) = a.privilege.split_once(':') else { continue };
+        if !COLUMN_WIDE.contains(&privilege) {
+            continue;
+        }
+        let Some(rel) = rels.iter().find(|r| r.name == a.relation && r.kind != "S") else { continue };
+        if !rel.columns.iter().any(|c| c.name == column) {
+            continue;
+        }
+        out.push((
+            GrantRow {
+                grantor: a.grantor.clone(),
+                grantee: if a.grantee == "public" { "PUBLIC".to_string() } else { a.grantee.clone() },
+                object: rel.name.clone(),
+                kind: "TABLE",
+                privilege: privilege.to_string(),
+                grantable: a.grantable,
+            },
+            column.to_string(),
+        ));
+    }
+    out
+}
+
 /// Each role's default privileges per kind (`@default:role[:kind]`), as
 /// aclitems, PUBLIC's EXECUTE taken away where a marker says so.
 fn default_acls(acl: &[crate::core::rql::privileges::AclRow], roles: &[RoleRow]) -> Vec<(i64, &'static str, Vec<String>)> {
@@ -695,6 +731,10 @@ pub(crate) struct Model {
     /// Every privilege held on a table, view, sequence or routine, the
     /// owners' own included: the `information_schema` privilege views.
     pub grants: Vec<GrantRow>,
+    /// Each column a role may read or write, with the column's name: every
+    /// column of a table it holds the privilege on, and the columns of a
+    /// column grant (`information_schema.column_privileges`).
+    pub column_grants: Vec<(GrantRow, String)>,
     /// Row-level security policies, as `pg_policy` lists them.
     pub policies: Vec<crate::core::rql::policies::Policy>,
     /// Default privileges, as `pg_default_acl` lists them: (owner oid,
@@ -1564,6 +1604,7 @@ pub(crate) async fn build_model(
     }
     let memberships = memberships(&acl, &roles);
     let grants = grants(&acl, &rels);
+    let column_grants = column_grants(&acl, &rels, &grants);
     let default_acls = default_acls(&acl, &roles);
     // Partial and expression indexes accepted without being built
     // (`declared_indexes`), each with its relation.
@@ -1598,7 +1639,7 @@ pub(crate) async fn build_model(
     let comments = Box::pin(crate::core::rql::comments::load(database, tx)).await;
     let descriptions = crate::core::rql::comments::description_rows(database, &comments);
     let publications = Box::pin(crate::core::rql::publications::load(database, tx)).await.unwrap_or_default();
-    Model { database: database.name.clone(), rels, roles, memberships, grants, default_acls, policies, procs, enums, descriptions, publications }
+    Model { database: database.name.clone(), rels, roles, memberships, grants, column_grants, default_acls, policies, procs, enums, descriptions, publications }
 }
 
 /// PostgreSQL's letter for a privilege in an aclitem.
@@ -2079,6 +2120,8 @@ pub(crate) const NEW_VIEWS: &[&str] = &[
     "table_constraints",
     "table_privileges",
     "role_table_grants",
+    "column_privileges",
+    "role_column_grants",
     "usage_privileges",
     "routine_privileges",
     "key_column_usage",
@@ -2204,6 +2247,16 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("privilege_type", STRING),
             ("is_grantable", STRING),
             ("with_hierarchy", STRING),
+        ],
+        "column_privileges" | "role_column_grants" => &[
+            ("grantor", STRING),
+            ("grantee", STRING),
+            ("table_catalog", STRING),
+            ("table_schema", STRING),
+            ("table_name", STRING),
+            ("column_name", STRING),
+            ("privilege_type", STRING),
+            ("is_grantable", STRING),
         ],
         "usage_privileges" => &[
             ("grantor", STRING),
@@ -2732,6 +2785,22 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     t(&g.privilege),
                     t(if g.grantable { "YES" } else { "NO" }),
                     t(if g.privilege == "SELECT" { "YES" } else { "NO" }),
+                ]
+            })
+            .collect(),
+        "column_privileges" | "role_column_grants" => model
+            .column_grants
+            .iter()
+            .map(|(g, column)| {
+                vec![
+                    t(&g.grantor),
+                    t(&g.grantee),
+                    t(&model.database),
+                    t("public"),
+                    t(&g.object),
+                    t(column),
+                    t(&g.privilege),
+                    t(if g.grantable { "YES" } else { "NO" }),
                 ]
             })
             .collect(),

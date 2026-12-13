@@ -11513,6 +11513,11 @@ where
     // Views (`core::rql::views`): their own statements are answered here,
     // table DDL is checked against them, and a statement reading one is
     // given its query as a derived table, before anything else plans it.
+    // A view and a sequence are answered here, before the privilege check
+    // a table's CREATE passes: making one needs CREATE on the schema too.
+    if let Some((code, message)) = privilege_statements::schema_create_gate(database, state, stmt).await {
+        return fail_statement(state, stream, code, &message).await;
+    }
     if let Some(parsed) = crate::core::rql::views::parse_view_statement(stmt) {
         return view_statements::handle_view_statement(database, state, stream, parsed).await;
     }

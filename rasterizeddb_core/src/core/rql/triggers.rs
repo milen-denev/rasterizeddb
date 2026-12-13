@@ -592,6 +592,7 @@ fn statement(item: String, items: &[String], at: &mut usize) -> Result<PlStmt, R
     let unsupported = |what: &str| ("0A000", format!("PL/pgSQL {what} is not supported yet"));
     match head(&item).as_str() {
         "IF" => if_statement(item, items, at),
+        "CASE" => case_statement(item, items, at),
         "BEGIN" => nested_block(item, items, at),
         "FOR" => for_loop(item, items, at),
         "WHILE" => {
@@ -821,6 +822,56 @@ fn if_statement(first: String, items: &[String], at: &mut usize) -> Result<PlStm
     }
 }
 
+/// `CASE [operand] WHEN … THEN … [ELSE …] END CASE`, the statement: read as
+/// the `IF` it is. `CASE x WHEN a, b THEN` tests `x IN (a, b)`; with no
+/// `ELSE`, a value no branch takes raises `case_not_found` (20000), as
+/// PostgreSQL does.
+fn case_statement(first: String, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
+    let mut branches: Vec<(String, Vec<PlStmt>)> = Vec::new();
+    let mut otherwise: Option<Vec<PlStmt>> = None;
+    // `CASE operand WHEN …` or `CASE WHEN …`: the operand, if any.
+    let when = keyword_at(&first, "WHEN").ok_or_else(|| ("42601", format!("CASE without WHEN: {first}")))?;
+    let operand = first[4..when].trim().to_string();
+    let mut piece = first[when..].to_string();
+    loop {
+        let mut stmts = Vec::new();
+        match head(&piece).as_str() {
+            "WHEN" => {
+                let then = keyword_at(&piece, "THEN").ok_or_else(|| ("42601", format!("WHEN without THEN: {piece}")))?;
+                let tested = piece[4..then].trim();
+                let cond = if operand.is_empty() { tested.to_string() } else { format!("({operand}) IN ({tested})") };
+                let tail = piece[then + 4..].trim();
+                if !tail.is_empty() {
+                    stmts.push(statement(tail.to_string(), items, at)?);
+                }
+                stmts.extend(block(items, at, &["WHEN", "ELSE", "END CASE"])?);
+                branches.push((cond, stmts));
+            }
+            "ELSE" => {
+                let tail = piece[4..].trim();
+                if !tail.is_empty() {
+                    stmts.push(statement(tail.to_string(), items, at)?);
+                }
+                stmts.extend(block(items, at, &["END CASE"])?);
+                otherwise = Some(stmts);
+            }
+            _ => return Err(("42601", format!("unexpected {piece} in CASE"))),
+        }
+        let Some(next) = items.get(*at).cloned() else {
+            return Err(("42601", "CASE without END CASE".to_string()));
+        };
+        *at += 1;
+        if next.to_ascii_uppercase().starts_with("END CASE") {
+            let otherwise = match otherwise {
+                Some(stmts) => stmts,
+                None => vec![simple("RAISE EXCEPTION 'case not found' USING ERRCODE = '20000'")?],
+            };
+            return Ok(PlStmt::If { branches, otherwise });
+        }
+        piece = next;
+    }
+}
+
 fn simple(item: &str) -> Result<PlStmt, Refusal> {
     let unsupported = |what: &str| ("0A000", format!("PL/pgSQL {what} is not supported yet"));
     let first = head(item);
@@ -875,7 +926,7 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
             };
             PlStmt::Leave { exit: first == "EXIT", when }
         }
-        "FOREACH" | "CASE" | "GET" | "OPEN" | "FETCH" | "CLOSE" | "COMMIT" | "ROLLBACK" | "CALL" | "ASSERT" => {
+        "FOREACH" | "GET" | "OPEN" | "FETCH" | "CLOSE" | "COMMIT" | "ROLLBACK" | "CALL" | "ASSERT" => {
             return Err(unsupported(&first));
         }
         _ => {
@@ -983,7 +1034,6 @@ mod tests {
         assert_eq!(block.body[2], PlStmt::Return(Some("NEW".into())));
         // What is still refused, by name.
         for body in [
-            "BEGIN CASE WHEN true THEN NULL; END CASE; END",
             "DECLARE x t.c%TYPE; BEGIN NULL; END",
             "BEGIN <<outer>> LOOP EXIT outer; END LOOP; END",
             "BEGIN FOREACH x IN ARRAY a LOOP NULL; END LOOP; END",
@@ -991,6 +1041,17 @@ mod tests {
             assert_eq!(parse_plpgsql(body).unwrap_err().0, "0A000", "{body}");
         }
         assert_eq!(parse_plpgsql("BEGIN LOOP NULL; END").unwrap_err().0, "42601");
+        // `CASE`, the statement, is the IF it reads as.
+        let block = parse_plpgsql("BEGIN CASE k WHEN 'v', 'm' THEN n := 1; n := 2; WHEN 'r' THEN n := 3; ELSE n := 4; END CASE; END").unwrap();
+        let PlStmt::If { branches, otherwise } = &block.body[0] else { panic!() };
+        assert_eq!(branches.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), vec!["(k) IN ('v', 'm')", "(k) IN ('r')"]);
+        assert_eq!(branches[0].1.len(), 2);
+        assert_eq!(otherwise, &vec![PlStmt::Assign { target: "n".into(), expr: "4".into() }]);
+        let block = parse_plpgsql("BEGIN CASE WHEN n > 1 THEN NULL; END CASE; END").unwrap();
+        let PlStmt::If { branches, otherwise } = &block.body[0] else { panic!() };
+        assert_eq!(branches[0].0, "n > 1");
+        assert_eq!(otherwise.len(), 1, "no ELSE raises case_not_found");
+        assert_eq!(parse_plpgsql("BEGIN CASE WHEN true THEN NULL; END").unwrap_err().0, "42601");
     }
 
     /// Nested blocks with handlers, the loops, and `INTO`: a migration's

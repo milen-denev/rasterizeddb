@@ -59,6 +59,8 @@ const PRIVILEGE_FUNCTIONS: &[&str] = &[
     "has_function_privilege",
     "has_column_privilege",
     "has_database_privilege",
+    "has_schema_privilege",
+    "has_any_column_privilege",
     "pg_has_role",
 ];
 
@@ -69,9 +71,28 @@ pub(crate) fn names_privilege_function(sql: &str) -> bool {
         && PRIVILEGE_FUNCTIONS.iter().any(|f| contains_ignore_ascii_case(sql, f.as_bytes()))
 }
 
-/// A privilege function's answer from its literal arguments: `TRUE` or
-/// `FALSE`, or `None` (left as written) for a non-literal argument, such
-/// as an oid column of a catalogue query.
+/// A name argument: a quoted constant (under a cast or not), or one of the
+/// session's own names (`current_user`, `session_user`, `current_database()`).
+/// `None` for anything else, such as an oid column of a catalogue query.
+fn name_argument(argument: &str, session: &Session) -> Option<String> {
+    let a = argument.split("::").next().unwrap_or(argument).trim();
+    match a.to_ascii_lowercase().as_str() {
+        "current_user" | "current_role" | "user" => return Some(session.user.to_string()),
+        "session_user" => return Some(session.session_user.to_string()),
+        "current_catalog" => return Some(session.database.to_string()),
+        call if call.strip_prefix("current_database").is_some_and(|r| r.trim_start().strip_prefix('(').is_some_and(|r| r.trim() == ")")) => {
+            return Some(session.database.to_string());
+        }
+        _ => {}
+    }
+    a.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).map(|x| x.replace("''", "'"))
+}
+
+/// A privilege function's answer: `TRUE` or `FALSE` when its object is
+/// named, a test of the expression against the objects the role holds the
+/// privilege on when it is an oid (`has_table_privilege(current_user, c.oid,
+/// 'SELECT')` over `pg_class`), or `None` (left as written) for a form this
+/// does not read.
 fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<String> {
     use crate::core::rql::privileges as p;
     let acl = session.acl?;
@@ -80,23 +101,15 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
     {
         return Some(answer);
     }
-    let parts: Vec<String> = crate::core::sql_scan::split_top_level(args, b',')
-        .into_iter()
-        .map(|a| {
-            let a = a.trim();
-            let a = a.split("::").next().unwrap_or(a).trim();
-            a.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).map(|x| x.replace("''", "'"))
-        })
-        .collect::<Option<Vec<String>>>()?;
+    let raw: Vec<&str> = crate::core::sql_scan::split_top_level(args, b',').into_iter().map(str::trim).collect();
     // An optional role first: two arguments (three for a column) without.
     let base = if function == "has_column_privilege" { 3 } else { 2 };
-    let (role, rest) = match parts.len() {
-        n if n == base => (session.user.to_string(), &parts[..]),
-        n if n == base + 1 => (parts[0].clone(), &parts[1..]),
+    let (role, rest) = match raw.len() {
+        n if n == base => (session.user.to_string(), &raw[..]),
+        n if n == base + 1 => (name_argument(raw[0], session)?, &raw[1..]),
         _ => return None,
     };
-    let object = crate::core::rql::sequence::sequence_name_of(rest[0].split('(').next().unwrap_or(&rest[0]).trim());
-    let wanted: Vec<String> = rest[rest.len() - 1]
+    let wanted: Vec<String> = name_argument(rest[rest.len() - 1], session)?
         .split(',')
         .map(|w| w.trim().to_ascii_uppercase())
         .filter(|w| !w.is_empty())
@@ -105,7 +118,7 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
         return None;
     }
     let superuser = session.superuser && role == session.user;
-    let holds = |privilege: &str| -> bool {
+    let holds = |object: &str, privilege: &str| -> bool {
         let (privilege, with_grant) = match privilege.strip_suffix(" WITH GRANT OPTION") {
             Some(base) => (base.trim(), true),
             None => (privilege, false),
@@ -116,24 +129,69 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
         match function {
             "has_table_privilege" | "has_sequence_privilege" | "has_column_privilege" => {
                 if with_grant {
-                    p::may_grant(acl, &role, &object, privilege)
+                    p::may_grant(acl, &role, object, privilege)
                 } else {
-                    p::allows(acl, &role, &object, privilege)
+                    p::allows(acl, &role, object, privilege)
                 }
+            }
+            "has_any_column_privilege" => {
+                p::allows(acl, &role, object, privilege) || !p::granted_columns(acl, &role, object, privilege).is_empty()
             }
             "has_function_privilege" => privilege == "EXECUTE" && p::may_execute(acl, &role, &format!("@function:{object}")),
             // The database a session is in: anyone connected may connect
-            // and make temporary tables; CREATE (schemas) is not modelled.
+            // and make temporary tables; CREATE (schemas) is a superuser's.
             "has_database_privilege" => object == session.database && matches!(privilege, "CONNECT" | "TEMPORARY" | "TEMP"),
+            // Schemas are one namespace: every role may name its objects,
+            // and may create one unless CREATE was revoked from PUBLIC.
+            "has_schema_privilege" => match privilege {
+                "USAGE" => true,
+                "CREATE" => p::may_create(acl, &role),
+                _ => false,
+            },
             "pg_has_role" => match privilege {
-                "MEMBER" | "SET" => p::settable_roles(acl, &role).contains(&object) || p::roles_of(acl, &role).contains(&object),
-                "USAGE" => p::roles_of(acl, &role).contains(&object),
+                "MEMBER" | "SET" => p::settable_roles(acl, &role).iter().any(|r| r == object) || p::roles_of(acl, &role).iter().any(|r| r == object),
+                "USAGE" => p::roles_of(acl, &role).iter().any(|r| r == object),
                 _ => false,
             },
             _ => false,
         }
     };
-    Some(if wanted.iter().any(|w| holds(w)) { "TRUE" } else { "FALSE" }.to_string())
+    let answer = |yes: bool| Some(if yes { "TRUE" } else { "FALSE" }.to_string());
+    if let Some(named) = name_argument(rest[0], session) {
+        let object = crate::core::rql::sequence::sequence_name_of(named.split('(').next().unwrap_or(&named).trim());
+        return answer(wanted.iter().any(|w| holds(&object, w)));
+    }
+    // The object is an expression: an oid of a catalogue row.
+    let expression = rest[0];
+    if expression.is_empty() || base == 3 {
+        return None;
+    }
+    match function {
+        // The one namespace, and the database the session is in.
+        "has_schema_privilege" => answer(wanted.iter().any(|w| holds("public", w))),
+        "has_database_privilege" => answer(wanted.iter().any(|w| holds(session.database, w))),
+        "has_table_privilege" | "has_sequence_privilege" | "has_any_column_privilege" => {
+            if superuser {
+                return answer(true);
+            }
+            // Every owned relation the role holds one of the privileges on,
+            // by the oid the catalogue gives its name.
+            let mut oids: Vec<i64> = acl
+                .iter()
+                .filter(|r| r.privilege == "OWNER" && !r.relation.starts_with('@'))
+                .filter(|r| wanted.iter().any(|w| holds(&r.relation, w)))
+                .map(|r| crate::core::rql::catalog_model::oid_of(&r.relation))
+                .collect();
+            oids.sort_unstable();
+            oids.dedup();
+            if oids.is_empty() {
+                return answer(false);
+            }
+            let list: Vec<String> = oids.iter().map(i64::to_string).collect();
+            Some(format!("(({expression}) IN ({}))", list.join(", ")))
+        }
+        _ => None,
+    }
 }
 
 /// `pg_has_role([role,] <expression>, 'privilege')` with a non-literal
@@ -151,10 +209,10 @@ fn has_role_over_column(args: &str, session: &Session, acl: &[crate::core::rql::
     };
     let (role, expr, privilege) = match parts.as_slice() {
         [expr, privilege] => (session.user.to_string(), *expr, text(privilege)?),
-        [role, expr, privilege] => (text(role)?, *expr, text(privilege)?),
+        [role, expr, privilege] => (name_argument(role, session)?, *expr, text(privilege)?),
         _ => return None,
     };
-    if text(expr).is_some() || expr.is_empty() {
+    if name_argument(expr, session).is_some() || expr.is_empty() {
         return None;
     }
     if session.superuser && role == session.user {

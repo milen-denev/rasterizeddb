@@ -1409,12 +1409,29 @@ the native protocol, and the MySQL and SQL Server front ends.
     `relrowsecurity`, `pg_policy` and `pg_default_acl`, so psql's `\du`,
     `\dp`, `\z` and `\ddp` work.
   - `information_schema.table_privileges`, `role_table_grants`,
-    `usage_privileges` and `routine_privileges` list every grant in the
-    database, not only the current role's.
-  - `has_table_privilege`, `has_sequence_privilege`,
-    `has_function_privilege`, `has_column_privilege` (answered at table
-    level), `has_database_privilege` and `pg_has_role`, with literal
-    arguments.
+    `column_privileges`, `role_column_grants`, `usage_privileges` and
+    `routine_privileges` list every grant in the database, not only the
+    current role's.
+  - `has_table_privilege`, `has_any_column_privilege`,
+    `has_sequence_privilege`, `has_function_privilege`,
+    `has_column_privilege` (answered at table level),
+    `has_schema_privilege`, `has_database_privilege` and `pg_has_role`.
+    The role may be a constant or `current_user`; the object a name, or
+    for a table, a schema or a role the oid column of a catalogue query
+    (`has_table_privilege(current_user, c.oid, 'SELECT')` over `pg_class`).
+- **CREATE on the schema:**
+  - Every role may create tables, views, sequences, functions and types
+    until `REVOKE CREATE ON SCHEMA public FROM PUBLIC`. After it, only a
+    superuser, the schema's owner (`ALTER SCHEMA public OWNER TO role`), a
+    role granted `CREATE ON SCHEMA`, and their members may; anyone else
+    gets `permission denied for schema public` (42501). Temporary tables
+    are not affected.
+  - Schemas are one namespace, so the privilege is one for the database
+    whatever schema name the statement gives. `USAGE` is accepted and
+    changes nothing: every role may name the objects.
+  - `pg_namespace.nspacl` does not show it, so `pg_dump` does not carry
+    it: run the `REVOKE` again after restoring a dump.
+  - `GRANT`/`REVOKE … ON DATABASE` are accepted and change nothing.
 
 There is no `pg_hba.conf` equivalent: one authentication method covers the
 whole listener.

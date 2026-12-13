@@ -1,0 +1,205 @@
+//! What a deployment's least-privilege script and its start-up posture check
+//! ask of the server: `REVOKE CREATE ON SCHEMA public FROM PUBLIC` takes
+//! effect, the privilege functions answer for `current_user` and for the
+//! oids of a catalogue query, `information_schema.column_privileges` lists
+//! the column grants, and a `DO` block may use the `CASE` statement.
+//! Expectations are PostgreSQL's.
+
+use rasterizeddb_compat::TestServer;
+use rasterizeddb_core::auth::AuthMethod;
+use rasterizeddb_core::pgwire::TlsMode;
+use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
+
+async fn rows(c: &Client, sql: &str) -> Vec<String> {
+    c.simple_query(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+        .into_iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => {
+                Some((0..r.len()).map(|i| r.get(i).unwrap_or("NULL").to_string()).collect::<Vec<_>>().join("|"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+async fn run(c: &Client, sql: &str) {
+    c.simple_query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+async fn refused(c: &Client, sql: &str) -> String {
+    match c.simple_query(sql).await {
+        Ok(_) => panic!("accepted: {sql}"),
+        Err(e) => e.code().map(|c| c.code().to_string()).unwrap_or_else(|| format!("no code: {e}")),
+    }
+}
+
+async fn connect(url: &str) -> Client {
+    let (c, conn) = tokio_postgres::connect(url, NoTls).await.unwrap_or_else(|e| panic!("connect {url}: {e}"));
+    tokio::spawn(conn);
+    c
+}
+
+const POSTURE: &str = "SELECT current_user::text AS role, r.rolsuper AS superuser, r.rolcreaterole AS create_role,
+       has_schema_privilege(current_user, n.oid, 'CREATE') AS create_in_schema,
+       has_database_privilege(current_user, current_database(), 'CREATE') AS create_in_database,
+       pg_has_role(current_user, n.nspowner, 'MEMBER') AS owns_schema,
+       (SELECT count(*) FROM pg_class c WHERE c.relnamespace = n.oid AND pg_has_role(current_user, c.relowner, 'MEMBER'))::bigint AS owned_relations,
+       (SELECT count(*) FROM pg_class c WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p')
+           AND (has_table_privilege(current_user, c.oid, 'TRUNCATE') OR has_table_privilege(current_user, c.oid, 'TRIGGER')))::bigint AS truncate_or_trigger_tables
+  FROM pg_roles r, pg_namespace n WHERE r.rolname = current_user AND n.nspname = 'public'";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_narrow_role_is_narrow_and_can_prove_it() {
+    let server = TestServer::start_with(TlsMode::Disable, AuthMethod::ScramSha256, Some("s3cret")).await.expect("server");
+    let admin = connect(&server.url_as("rasterized", Some("s3cret"))).await;
+
+    run(&admin, "CREATE TABLE acct (id INT PRIMARY KEY, name TEXT, secret TEXT)").await;
+    run(&admin, "CREATE VIEW acct_v AS SELECT id, name FROM acct").await;
+    run(&admin, "CREATE ROLE app_owner NOLOGIN").await;
+    run(&admin, "CREATE ROLE app_client LOGIN PASSWORD 'pw'").await;
+    let client = connect(&server.url_as("app_client", Some("pw"))).await;
+
+    // Until it is revoked, every role may create (as before the privilege existed).
+    assert_eq!(rows(&client, "SELECT has_schema_privilege(current_user, 'public', 'CREATE')").await, vec!["t"]);
+    run(&client, "CREATE TABLE early (id INT)").await;
+    run(&admin, "DROP TABLE early").await;
+
+    // The role script. The words of a target may be any number of spaces apart.
+    run(&admin, "ALTER SCHEMA public OWNER TO app_owner").await;
+    run(&admin, "REVOKE CREATE ON SCHEMA public FROM PUBLIC").await;
+    run(&admin, "REVOKE ALL ON ALL TABLES    IN SCHEMA public FROM app_client").await;
+    run(&admin, "REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM app_client").await;
+    run(&admin, "REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM app_client").await;
+    run(
+        &admin,
+        "DO $$ DECLARE obj record; BEGIN
+           FOR obj IN SELECT c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                      WHERE n.nspname = 'public' AND c.relkind IN ('r', 'v') LOOP
+             CASE obj.relkind
+               WHEN 'v' THEN EXECUTE format('ALTER VIEW %I OWNER TO app_owner', obj.relname);
+               ELSE EXECUTE format('ALTER TABLE %I OWNER TO app_owner', obj.relname);
+             END CASE;
+           END LOOP;
+         END $$",
+    )
+    .await;
+    assert_eq!(
+        rows(&admin, "SELECT tablename, tableowner FROM pg_tables WHERE tablename = 'acct'").await,
+        vec!["acct|app_owner"]
+    );
+    run(&admin, "GRANT SELECT ON acct TO app_client").await;
+    run(&admin, "GRANT UPDATE (name) ON acct TO app_client").await;
+    run(&admin, "GRANT INSERT (id, name) ON acct TO app_client").await;
+
+    // The column grants are listed, and enforced.
+    assert_eq!(
+        rows(
+            &admin,
+            "SELECT column_name, privilege_type FROM information_schema.column_privileges \
+             WHERE grantee = 'app_client' AND table_name = 'acct' ORDER BY 1, 2"
+        )
+        .await,
+        vec!["id|INSERT", "id|SELECT", "name|INSERT", "name|SELECT", "name|UPDATE", "secret|SELECT"]
+    );
+    run(&client, "INSERT INTO acct (id, name) VALUES (1, 'a')").await;
+    assert_eq!(refused(&client, "INSERT INTO acct (id, name, secret) VALUES (2, 'b', 's')").await, "42501");
+    run(&client, "UPDATE acct SET name = 'z' WHERE id = 1").await;
+    assert_eq!(refused(&client, "UPDATE acct SET secret = 'z' WHERE id = 1").await, "42501");
+    assert_eq!(refused(&client, "DELETE FROM acct WHERE id = 1").await, "42501");
+
+    // The posture check, as the narrow role and as a superuser.
+    assert_eq!(rows(&client, POSTURE).await, vec!["app_client|f|f|f|f|f|0|0"]);
+    let seen = rows(&admin, POSTURE).await;
+    assert!(seen[0].starts_with("rasterized|t|"), "{seen:?}");
+    assert!(seen[0].contains("|t|t|t|"), "a superuser may do all of it: {seen:?}");
+
+    // The script's closing verification: what the role can read.
+    assert_eq!(
+        rows(
+            &admin,
+            "SELECT 'table' AS kind, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+              WHERE n.nspname = 'public' AND c.relkind = 'r' AND has_table_privilege('app_client', c.oid, 'SELECT') \
+             UNION ALL \
+             SELECT 'view', c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+              WHERE n.nspname = 'public' AND c.relkind = 'v' AND has_table_privilege('app_client', c.oid, 'SELECT')"
+        )
+        .await,
+        vec!["table|acct"]
+    );
+    assert_eq!(
+        rows(
+            &admin,
+            "SELECT has_table_privilege('app_client', 'acct', 'SELECT'), has_table_privilege('app_client', 'acct', 'TRUNCATE'), \
+                    has_any_column_privilege('app_client', 'acct', 'UPDATE'), pg_has_role('app_client', 'app_owner', 'MEMBER')"
+        )
+        .await,
+        vec!["t|f|t|f"]
+    );
+
+    // CREATE on the schema is gone for every kind of object; a temporary table is not one.
+    for sql in [
+        "CREATE TABLE mine (id INT)",
+        "CREATE TABLE mine AS SELECT 1 AS a",
+        "CREATE VIEW mine_v AS SELECT 1 AS a",
+        "CREATE SEQUENCE mine_s",
+        "CREATE FUNCTION mine_f() RETURNS INT LANGUAGE sql AS 'SELECT 1'",
+        "CREATE TYPE mine_t AS ENUM ('a')",
+    ] {
+        assert_eq!(refused(&client, sql).await, "42501", "{sql}");
+    }
+    run(&client, "CREATE TEMP TABLE scratch (id INT)").await;
+    // Only the schema's owner or a superuser changes that.
+    // PostgreSQL answers this with a warning and grants nothing; so does
+    // RDB: the statement passes and the role still may not create.
+    run(&client, "GRANT CREATE ON SCHEMA public TO app_client").await;
+    assert_eq!(refused(&client, "CREATE TABLE still_not (id INT)").await, "42501");
+
+    // A grantee of CREATE, and a member of one, may create again.
+    run(&admin, "GRANT CREATE ON SCHEMA public TO app_client").await;
+    assert_eq!(rows(&client, "SELECT has_schema_privilege(current_user, 'public', 'CREATE')").await, vec!["t"]);
+    run(&client, "CREATE TABLE mine (id INT)").await;
+    run(&admin, "REVOKE CREATE ON SCHEMA public FROM app_client").await;
+    assert_eq!(refused(&client, "CREATE TABLE mine2 (id INT)").await, "42501");
+    run(&admin, "GRANT app_owner TO app_client").await;
+    run(&client, "CREATE TABLE mine2 (id INT)").await;
+    run(&admin, "REVOKE app_owner FROM app_client").await;
+
+    // Granted back to PUBLIC, it is as it was.
+    run(&admin, "GRANT CREATE ON SCHEMA public TO PUBLIC").await;
+    run(&client, "CREATE TABLE mine3 (id INT)").await;
+}
+
+/// `CASE`, the PL/pgSQL statement: the first branch that matches, `ELSE`
+/// otherwise, and `case_not_found` (20000) with neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn plpgsql_case_statement() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server.url()).await;
+    run(&c, "CREATE TABLE seen (k TEXT, what TEXT)").await;
+    run(&c, "CREATE TABLE keys (k TEXT)").await;
+    run(&c, "INSERT INTO keys VALUES ('a'), ('b'), ('z'), ('m'), ('zz')").await;
+    run(
+        &c,
+        "DO $$
+         DECLARE r record; out TEXT;
+         BEGIN
+           FOR r IN SELECT k FROM keys LOOP
+             CASE r.k
+               WHEN 'a', 'b' THEN out := 'early'; out := out || '!';
+               WHEN 'z' THEN out := 'late';
+               ELSE out := 'middle';
+             END CASE;
+             CASE WHEN length(r.k) > 1 THEN out := out || '+long'; ELSE NULL; END CASE;
+             INSERT INTO seen VALUES (r.k, out);
+           END LOOP;
+         END $$",
+    )
+    .await;
+    assert_eq!(
+        rows(&c, "SELECT k, what FROM seen ORDER BY 1").await,
+        vec!["a|early!", "b|early!", "m|middle", "z|late", "zz|middle+long"]
+    );
+    assert_eq!(refused(&c, "DO $$ BEGIN CASE 3 WHEN 1 THEN NULL; WHEN 2 THEN NULL; END CASE; END $$").await, "20000");
+}

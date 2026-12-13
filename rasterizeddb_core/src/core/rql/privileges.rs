@@ -55,6 +55,8 @@ pub struct AclRow {
 pub enum Target {
     Tables(Vec<String>),
     AllTablesInSchema,
+    /// `SCHEMA name`: CREATE (enforced) and USAGE ([`SCHEMA_KEY`]).
+    Schema,
     /// `SEQUENCE a, b` (R2): USAGE, SELECT, UPDATE.
     Sequences(Vec<String>),
     AllSequencesInSchema,
@@ -134,6 +136,29 @@ pub const ROUTINE_PRIVILEGES: &[&str] = &["EXECUTE"];
 /// PUBLIC EXECUTE on every function it creates, so the default is no row,
 /// and routines made before privileges existed keep it.
 pub const NOEXECUTE: &str = "NOEXECUTE";
+/// The ACL key of the schema. Schemas are one namespace here, so every
+/// schema name is this one object.
+pub const SCHEMA_KEY: &str = "@schema:public";
+/// The privileges a schema takes. Only CREATE is enforced: every role may
+/// use (name) the objects of the one namespace.
+pub const SCHEMA_PRIVILEGES: &[&str] = &["CREATE", "USAGE"];
+/// The marker row that PUBLIC may not create objects: the default is no
+/// row, every role may create (as before privileges on the schema existed),
+/// and `REVOKE CREATE ON SCHEMA public FROM PUBLIC` writes it.
+pub const NOCREATE: &str = "NOCREATE";
+
+/// Whether `role` may create an object (a table, view, sequence, function,
+/// type): PUBLIC may unless a [`NOCREATE`] marker says otherwise, and then
+/// the schema's owner and a grantee of CREATE may.
+pub fn may_create(rows: &[AclRow], role: &str) -> bool {
+    if !rows.iter().any(|r| r.relation == SCHEMA_KEY && r.grantee == "public" && r.privilege == NOCREATE) {
+        return true;
+    }
+    let acting = roles_of(rows, role);
+    rows.iter().any(|r| {
+        r.relation == SCHEMA_KEY && (r.privilege == "CREATE" || r.privilege == "OWNER") && acting.iter().any(|a| *a == r.grantee)
+    })
+}
 
 /// `privs` for an object taking `valid`: `ALL` (read as every table
 /// privilege) becomes `valid`; `Err` with the first one it does not take.
@@ -357,10 +382,16 @@ fn kw(text: &str, word: &str) -> Option<usize> {
 
 /// The target after `ON`, up to `end`.
 fn target_of(text: &str) -> Target {
-    let t = text.trim();
+    // Its words a space apart: `ALL TABLES    IN SCHEMA public`, aligned in
+    // a script, was read as a table of that name.
+    let spaced = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let t = spaced.as_str();
     let upper = t.to_ascii_uppercase();
     if upper.starts_with("ALL TABLES IN SCHEMA") {
         return Target::AllTablesInSchema;
+    }
+    if upper.starts_with("SCHEMA ") {
+        return Target::Schema;
     }
     if upper.starts_with("ALL SEQUENCES IN SCHEMA") {
         return Target::AllSequencesInSchema;
@@ -586,6 +617,7 @@ pub fn parse_privilege_statement(sql: &str) -> Option<Result<PrivilegeStatement,
         let owner_at = upper.find(" OWNER TO ")?;
         let head = text[..owner_at].split_whitespace().collect::<Vec<_>>();
         let relation = match head.get(1).map(|w| w.to_ascii_uppercase()).as_deref() {
+            Some("SCHEMA") if head.len() == 3 => SCHEMA_KEY.to_string(),
             Some("TOPIC" | "QUEUE") if head.len() == 3 => topic_key(&broker_name(head[2])),
             Some("EXCHANGE") if head.len() == 3 => exchange_key(&broker_name(head[2])),
             _ => name_of(head.last()?),
@@ -1387,7 +1419,7 @@ mod tests {
         );
         assert_eq!(
             parse_privilege_statement("GRANT USAGE ON SCHEMA public TO app").unwrap().unwrap(),
-            PrivilegeStatement::Grant { privileges: vec!["USAGE".into()], target: Target::Other("SCHEMA".into()), grantees: vec!["app".into()], grantable: false }
+            PrivilegeStatement::Grant { privileges: vec!["USAGE".into()], target: Target::Schema, grantees: vec!["app".into()], grantable: false }
         );
         assert_eq!(
             parse_privilege_statement("ALTER TABLE t OWNER TO app").unwrap().unwrap(),
