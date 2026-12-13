@@ -1733,6 +1733,8 @@ impl<S: StorageIO> Table<S> {
                 }
                 Err(why) => {
                     open_proof::note_rejected(stem, &why);
+                    #[cfg(test)]
+                    open_proof::note_rejected_at(gate.ixm_path(), &why);
                     // This open's structures are not the snapshot's, whatever
                     // a live word said of the instance before it (§3 rule 2).
                     gate.set_vouched(false);

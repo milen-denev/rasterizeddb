@@ -161,6 +161,31 @@ pub fn note_rejected(stem: &str, why: &Reject) {
     }
 }
 
+/// Test builds: the last refusal of the snapshot at each `.ixm` path, so a
+/// test that expected a load can say which check refused it (the counters
+/// above are process-wide and the log is not kept).
+#[cfg(test)]
+static LAST_REJECTED: std::sync::Mutex<Vec<(std::path::PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes `why` for the snapshot whose log is `ixm` ([`last_rejected_at`]).
+#[cfg(test)]
+pub fn note_rejected_at(ixm: Option<std::path::PathBuf>, why: &Reject) {
+    let Some(ixm) = ixm else { return };
+    let mut last = LAST_REJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    last.retain(|(p, _)| *p != ixm);
+    if last.len() >= 4096 {
+        last.remove(0);
+    }
+    last.push((ixm, format!("{}: {why:?}", why.name())));
+}
+
+/// The last refusal noted for the snapshot whose log is `ixm`.
+#[cfg(test)]
+pub fn last_rejected_at(ixm: &std::path::Path) -> Option<String> {
+    let last = LAST_REJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    last.iter().rev().find(|(p, _)| p == ixm).map(|(_, why)| why.clone())
+}
+
 /// Counts a load.
 pub fn note_loaded() {
     LOADED.fetch_add(1, Ordering::Relaxed);

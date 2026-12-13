@@ -560,7 +560,16 @@ pub(super) async fn check_opened(
         }
     }
     match (expect, loaded) {
-        (Expect::Load, false) => problems.push(format!("{label}: expected the snapshot to load, the open rebuilt")),
+        (Expect::Load, false) => {
+            // Which check refused it: without it a failure on one CI runner
+            // (windows-x86_64, ReFS) said only that it rebuilt.
+            let why = t
+                .gate()
+                .ixm_path()
+                .and_then(|ixm| crate::core::index_store::open_proof::last_rejected_at(&ixm))
+                .unwrap_or_else(|| "no refusal noted: the proof never ran".to_string());
+            problems.push(format!("{label}: expected the snapshot to load, the open rebuilt ({why})"))
+        }
         (Expect::Rebuild, true) => problems.push(format!("{label}: expected a rebuild, the open loaded the snapshot")),
         _ => {}
     }
