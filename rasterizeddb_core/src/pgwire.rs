@@ -8336,7 +8336,21 @@ where
             {
                 return fail_statement(state, stream, "42704", &format!("role \"{owner}\" does not exist")).await;
             }
+            // An anonymous trust caller (a native or in-process session that
+            // named no role: an embedding with no password) administers a
+            // database with no roles, and only one. A database it makes from
+            // one stays without roles too: seeded with the bootstrap role, it
+            // would leave its own creator only what PUBLIC is granted, which
+            // under PostgreSQL 15's default cannot even create a table.
+            let roleless = encryption.is_none()
+                && !state.principal.authenticated
+                && state.principal.name.is_empty()
+                && match &session_db {
+                    Some(db) => crate::auth::all_roles(db).await.is_empty(),
+                    None => false,
+                };
             let roles = match session_db {
+                _ if roleless => None,
                 Some(db) if encryption.is_some() => Some((db, owner.clone().into_iter().collect())),
                 Some(db) if crate::auth::create_database_roles() == "owner" => {
                     let mut keep = vec![state.principal.name.clone()];
@@ -8385,7 +8399,9 @@ where
                     }
                     // No bootstrap role in a customer-controlled database: only its
                     // relations' owner is settled.
-                    let seeded = if encryption.is_some() {
+                    let seeded = if roleless {
+                        Ok(())
+                    } else if encryption.is_some() {
                         crate::auth::prepare_owners(&database, owner.as_deref().unwrap_or("")).await;
                         Ok(())
                     } else {

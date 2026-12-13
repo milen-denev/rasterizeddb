@@ -7261,6 +7261,26 @@ impl DirectEndpoint {
         });
         NativeDirect { context, connection }
     }
+
+    /// [`Self::connect`] in the catalogue's database `name` rather than the
+    /// endpoint's own: what a client that named `name` in its login gets. On
+    /// a server that authenticates, `login` must be a role of that database,
+    /// since roles are per database. `Err` is `"<SQLSTATE>: <message>"`.
+    pub async fn connect_to(&self, login: Option<&str>, name: &str) -> Result<NativeDirect, String> {
+        let database = resolve_native_database(self.context.catalog.as_deref(), &self.context.database, name)
+            .map_err(|(code, message)| format!("{code}: {message}"))?;
+        if let Some(user) = login
+            && self.context.authentication_required
+            && crate::auth::lookup_role(&database, user).await.is_none()
+        {
+            return Err(format!(
+                "28000: role \"{user}\" does not exist in database \"{name}\": roles are per database"
+            ));
+        }
+        let mut context = self.context.clone();
+        context.database = database;
+        Ok(DirectEndpoint { context }.connect(login).await)
+    }
 }
 
 /// A native connection with no socket ([`DirectEndpoint::connect`]):

@@ -996,6 +996,9 @@ impl NativeSession {
         // first word: an eighth of a native point query.
         let schema_object = || {
             crate::core::rql::views::parse_view_statement(stmt).is_some()
+                // `CREATE | DROP | ALTER DATABASE`: pgwire's path makes the
+                // database in the server's catalogue (`attach`), with its roles.
+                || crate::core::database::catalog::parse_database_statement(stmt).is_some()
                 || crate::core::rql::sequence_catalog::parse_sequence_statement(stmt).is_some()
                 || crate::core::rql::functions::parse_routine_statement(stmt).is_some()
                 || crate::core::rql::triggers::parse_trigger_statement(stmt).is_some()
