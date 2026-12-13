@@ -83,6 +83,7 @@ pub mod check;
 pub mod collation;
 pub mod pg_regex;
 pub mod executor;
+pub mod expression_key;
 pub mod generated;
 pub mod lexer_alter;
 pub mod nullable;

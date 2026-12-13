@@ -58,10 +58,19 @@ Refused, with the reason:
   `ALTER TABLE … ADD CONSTRAINT … UNIQUE (…) AS INDEX`, which an older peer
   cannot parse.
 - A **partial** index (`WHERE …`) or an **expression** index (`(lower(email))`)
-  is accepted and *not* built, as all index DDL was before this feature. An
-  index built without its predicate or expression would answer different
-  questions from the ones it was declared for. An index over a document path,
-  `((doc->>'k'))`, is built: see [Documents](#documents).
+  that is not unique is accepted and *not* built, as all index DDL was before
+  this feature. An index built without its predicate or expression would
+  answer different questions from the ones it was declared for. An index over
+  a document path, `((doc->>'k'))`, is built: see [Documents](#documents).
+- A **unique** index over expressions, `CREATE UNIQUE INDEX … ON t (org,
+  lower(name))`, is built and enforced, with or without a `WHERE`. Each
+  expression is kept in a hidden stored column the engine computes on every
+  write (`__ux_…`, never listed by `SELECT *`, the catalogue or a dump), and
+  the index is the ordinary unique key over it. Rows already in the table are
+  checked when the index is made (23505 when two collide). The expression
+  must give the same value every time: `random()` or `now()` in one is
+  refused (42P17). `DROP INDEX` removes the key and leaves the hidden column,
+  which the same expression's next index reuses.
 - `DROP INDEX` of a name never built (a partial index, or one declared before
   indexes existed) succeeds, so existing migrations keep running.
 

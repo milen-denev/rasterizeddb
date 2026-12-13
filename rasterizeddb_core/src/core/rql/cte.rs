@@ -150,6 +150,12 @@ pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
         if body.is_empty() {
             return Err(format!("the WITH clause '{}' has an empty body", name));
         }
+        // `WITH m(o, n) AS (VALUES ('x', 'y'))`: the SELECT it means, its
+        // columns `column1`… until the column list renames them. Every
+        // reader of a body takes a query; a bare `VALUES` was run as a
+        // statement ("cannot parse 'values (…)'"). A recursive body starts
+        // with its anchor and is not one (`recursive_split` reads that).
+        let body = values_as_select(&body).unwrap_or(body);
         defs.push(CteDef { name, body, columns, recursive });
 
         let after_body = rest[close + 1..].trim_start();

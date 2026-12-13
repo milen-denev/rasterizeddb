@@ -4820,7 +4820,9 @@ pub fn plan(
             // constant was kept as bytes with no NULL of its own, so `NULL`
             // went out as an empty string.
             let (expr, alias) = select_entry(item);
-            if !is_column_reference(&expr) {
+            // `current_timestamp` is spelled like a column and is a value: resolved
+            // as one it was "Column 'current_timestamp' not found in schema".
+            if !is_column_reference(&expr) || crate::core::rql::expr::is_value_keyword(&expr) {
                 expression_items.push((items.len(), expr, alias));
                 continue;
             }

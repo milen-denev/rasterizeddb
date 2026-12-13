@@ -834,7 +834,9 @@ fn partition_index(dm: &DumpModel, rel: &Rel) -> Option<(i64, String, String)> {
 type Cell = Option<String>;
 
 fn s(v: impl ToString) -> Cell {
-    Some(v.to_string())
+    // A name stored with its spaces stood in for (`sql_scan::spaced_identifiers`)
+    // is dumped as it was written, so the dump restores it.
+    Some(crate::core::sql_scan::shown_spaces(&v.to_string()).into_owned())
 }
 
 fn flag(v: bool) -> Cell {

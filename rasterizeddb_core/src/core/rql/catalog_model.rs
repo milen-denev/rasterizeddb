@@ -61,7 +61,8 @@ impl V {
     fn literal(&self) -> String {
         match self {
             V::I(n) => n.to_string(),
-            V::T(s) => crate::auth::quote(s),
+            // A name stored with its spaces stood in for, as it was written.
+            V::T(s) => crate::auth::quote(&crate::core::sql_scan::shown_spaces(s)),
             V::B(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
             V::A(items) => format!(
                 "'{{{}}}'",
@@ -1106,8 +1107,16 @@ fn table_indexes(
             .fields
             .iter()
             .find(|f| !f.is_deleted && f.write_order as u32 == wo)
-            .and_then(|f| columns.iter().find(|c| c.name == f.name))
-            .map(|c| (c.attnum, c.name.clone()))
+            .and_then(|f| match columns.iter().find(|c| c.name == f.name) {
+                Some(c) => Some((c.attnum, c.name.clone())),
+                // An expression of a unique index (`rql::expression_key`):
+                // no attribute of the table, which PostgreSQL's `indkey`
+                // writes as 0, and the expression is what a definition shows.
+                None if crate::core::rql::expression_key::is_column(&f.name) => {
+                    Some((0, crate::core::rql::expression_key::shown(&f.name, &schema.generated)))
+                }
+                None => None,
+            })
     };
     let attnum_of = |column: &str| {
         columns
@@ -1140,7 +1149,7 @@ fn table_indexes(
             .map_or("btree", |d| d.method.name());
         let column_list = resolved
             .iter()
-            .map(|(_, n)| quote_ident(n))
+            .map(|(attnum, n)| if *attnum == 0 { n.clone() } else { quote_ident(n) })
             .collect::<Vec<_>>()
             .join(", ");
         let oid = index_oid(name, &index_name);

@@ -984,6 +984,11 @@ impl NativeSession {
         if crate::core::column_crypto::touches(database, stmt) {
             return true;
         }
+        // A unique index on an expression: the session path adds the
+        // hidden columns it is kept in (`rql::expression_key`).
+        if crate::core::rql::expression_key::is_statement(stmt) {
+            return true;
+        }
         // The schema-object statements below each begin with CREATE, DROP,
         // ALTER, CALL, MERGE, GRANT, REVOKE or COMMENT, so a statement that begins
         // with a reading or writing verb is none of them. Each parser

@@ -733,8 +733,24 @@ fn replace_qualified(body: &str, drop: &str, keep: &str, mapping: &[(String, Str
 }
 
 /// The outer item the body reads, and the columns it reads of it: `None`
-/// when it reads none. Refused when it reads two.
+/// when it reads none. Refused when it reads two: the callers that ask this
+/// answer an item over one; [`materialize`] asks [`every_outer_reference`]
+/// and runs an item over several itself.
 pub(crate) fn outer_references(sql: &str, item: &Item) -> Result<Option<(String, String, Vec<String>)>, String> {
+    let mut every = every_outer_reference(sql, item)?;
+    if let [first, second, ..] = every.as_slice() {
+        return Err(format!(
+            "a LATERAL item reading two of the items before it ({} and {}) is not supported yet",
+            first.0, second.0
+        ));
+    }
+    Ok(every.pop())
+}
+
+/// Each outer item the body reads (its alias and relation) with the columns
+/// it reads of it, in the order the body first names them. Empty when it
+/// reads none.
+pub(crate) fn every_outer_reference(sql: &str, item: &Item) -> Result<Vec<(String, String, Vec<String>)>, String> {
     let outer = items_before(sql, item.start);
     // The body's own items shadow an outer alias, as names resolve inside it
     // first.
@@ -753,7 +769,7 @@ pub(crate) fn outer_references(sql: &str, item: &Item) -> Result<Option<(String,
             ));
         }
     }
-    let mut found: Option<(String, String, Vec<String>)> = None;
+    let mut found: Vec<(String, String, Vec<String>)> = Vec::new();
     // An outer alias the body names as a bare word may be bound again in a
     // nested subquery (`(SELECT … FROM u c WHERE c.n …)`), where `c.n` is
     // that subquery's own column: substituting the outer value there would
@@ -776,9 +792,9 @@ pub(crate) fn outer_references(sql: &str, item: &Item) -> Result<Option<(String,
                  inner relation another alias"
             ));
         }
-        match &mut found {
-            None => found = Some((alias.clone(), relation.clone(), vec![column])),
-            Some((a, _, columns)) if a.eq_ignore_ascii_case(alias) => {
+        match found.iter_mut().find(|(a, _, _)| a.eq_ignore_ascii_case(alias)) {
+            None => found.push((alias.clone(), relation.clone(), vec![column])),
+            Some((_, _, columns)) => {
                 // Two columns that differ only in case (`d."Date"` beside
                 // `d.date`) are two columns, and everything from here on
                 // tells an outer column from another without regard to case:
@@ -792,11 +808,6 @@ pub(crate) fn outer_references(sql: &str, item: &Item) -> Result<Option<(String,
                 if !columns.iter().any(|c| c.eq_ignore_ascii_case(&column)) {
                     columns.push(column);
                 }
-            }
-            Some((a, _, _)) => {
-                return Err(format!(
-                    "a LATERAL item reading two of the items before it ({a} and {alias}) is not supported yet"
-                ))
             }
         }
     }
@@ -1594,21 +1605,37 @@ pub(crate) async fn null_body(database: &Arc<Database>, item: &Item, outer: &(St
     Ok(substitute(&item.body, alias, columns, &nulls))
 }
 
+/// The body with each outer reference a NULL of its type, for an item
+/// that reads several outer items ([`every_outer_reference`]).
+pub(crate) async fn null_body_over(
+    database: &Arc<Database>,
+    item: &Item,
+    outers: &[(String, String, Vec<String>)],
+) -> Result<String, String> {
+    let mut body = item.body.clone();
+    for (alias, relation, columns) in outers {
+        let types = column_types(database, alias, relation, columns).await?;
+        let nulls: Vec<String> = types.iter().map(|t| format!("CAST(NULL AS {t})")).collect();
+        body = substitute(&body, alias, columns, &nulls);
+    }
+    Ok(body)
+}
+
 /// The statement with the item replaced by `relation` under its alias, joined
 /// as it was: on the keys for a materialised one (`keys` > 0), on its own
 /// condition alone when it reads nothing outside.
 pub(crate) fn rewrite(sql: &str, item: &Item, relation: &str, outer_alias: Option<&str>, outer_columns: &[String]) -> String {
-    let keys: Vec<String> = outer_columns
+    let keyed: Vec<(&str, &str)> = outer_columns.iter().map(|c| (outer_alias.unwrap_or_default(), c.as_str())).collect();
+    rewrite_keyed(sql, item, relation, &keyed)
+}
+
+/// [`rewrite`] with each key's outer item named beside its column: the keys
+/// of an item that reads several outer items are columns of each.
+fn rewrite_keyed(sql: &str, item: &Item, relation: &str, keyed: &[(&str, &str)]) -> String {
+    let keys: Vec<String> = keyed
         .iter()
         .enumerate()
-        .map(|(n, c)| {
-            format!(
-                "{a}.__lat_k{} = coalesce('v' || {o}.{c}::text, 'n')",
-                n + 1,
-                a = item.alias,
-                o = outer_alias.unwrap_or_default()
-            )
-        })
+        .map(|(n, (o, c))| format!("{a}.__lat_k{} = coalesce('v' || {o}.{c}::text, 'n')", n + 1, a = item.alias))
         .collect();
     let keys = keys.join(" AND ");
     let (end, joined) = match (&item.form, &item.on) {
@@ -1721,7 +1748,18 @@ pub(crate) async fn materialize(
         let item = qualify_outer_columns(&current, &item?, database).await?;
         let item = fold_inner_join_keys(&current, item, database);
         found = true;
-        let outer = outer_references(&current, &item)?;
+        let mut every = every_outer_reference(&current, &item)?;
+        if every.len() > 1 {
+            if selects_star(&current, &item) {
+                return Err(format!(
+                    "SELECT * over the LATERAL item {} is not supported yet; name the columns",
+                    item.alias
+                ));
+            }
+            current = over_several(&current, &item, &every, index, &mut probes, database, temps, tx).await?;
+            continue;
+        }
+        let outer = every.pop();
         if outer.is_some() && selects_star(&current, &item) {
             return Err(format!(
                 "SELECT * over the LATERAL item {} is not supported yet; name the columns",
@@ -2089,6 +2127,121 @@ pub(crate) async fn materialize(
         }
     }
     Ok(found.then_some(current))
+}
+
+/// An item that reads columns of two or more of the items before it
+/// (`WHERE NOT EXISTS (… x.id = a.id AND x.org = b.id + 5)` under `a JOIN b`,
+/// a select-list subquery over both): it was refused ("a LATERAL item
+/// reading two of the items before it").
+///
+/// Run as an item over one outer item is, with the outer rows the join of
+/// the items before it: once for each distinct tuple of the values it reads
+/// of them, its rows tagged with those values as keys, and joined back on
+/// every key. None of the shortcuts an item over one outer item has (the
+/// grouped query, the batch, the cut to a LIMIT): each distinct tuple is one
+/// run, up to [`MAX_TUPLES`].
+#[allow(clippy::too_many_arguments)]
+async fn over_several(
+    current: &str,
+    item: &Item,
+    outers: &[(String, String, Vec<String>)],
+    index: usize,
+    probes: &mut Probes,
+    database: &Arc<Database>,
+    temps: &mut Vec<String>,
+    tx: TxId,
+) -> Result<String, String> {
+    // The items before it, as they are joined: the tuples the statement can
+    // pair the item's rows with are the tuples that join produces.
+    let from = find_keyword(&current[..item.start], "FROM", 0)
+        .ok_or_else(|| format!("the LATERAL item {} has no FROM item before it", item.alias))?;
+    let source = current[from + "FROM".len()..item.start].trim();
+    let keyed: Vec<(&str, &str)> =
+        outers.iter().flat_map(|(alias, _, columns)| columns.iter().map(move |c| (alias.as_str(), c.as_str()))).collect();
+    let key_query = format!(
+        "SELECT DISTINCT {} FROM {source}",
+        keyed.iter().map(|(alias, column)| format!("{alias}.{column}::text")).collect::<Vec<_>>().join(", ")
+    );
+    let tuples = probes.rows(&key_query, keyed.len(), database, tx).await?;
+    if tuples.len() > MAX_TUPLES {
+        return Err(format!(
+            "LATERAL item {} would run for {} distinct outer values, more than the {MAX_TUPLES} this supports",
+            item.alias,
+            tuples.len()
+        ));
+    }
+    let mut types: Vec<String> = Vec::with_capacity(keyed.len());
+    for (alias, relation, columns) in outers {
+        types.extend(probes.types(database, alias, relation, columns).await?);
+    }
+    // The body with each outer item's columns replaced in turn. A constant
+    // is a quoted literal under a cast, which a later turn reads past.
+    let with = |constants: &[String]| {
+        let mut body = item.body.clone();
+        let mut at = 0;
+        for (alias, _, columns) in outers {
+            body = substitute(&body, alias, columns, &constants[at..at + columns.len()]);
+            at += columns.len();
+        }
+        body
+    };
+    let nulls: Vec<String> = types.iter().map(|t| format!("CAST(NULL AS {t})")).collect();
+    let described = with(&nulls);
+    let mut runs = Vec::with_capacity(tuples.len());
+    for tuple in &tuples {
+        let constants: Vec<String> = tuple
+            .iter()
+            .zip(&types)
+            .map(|(v, t)| match v {
+                Some(v) => format!("CAST({} AS {t})", quote(v)),
+                None => format!("CAST(NULL AS {t})"),
+            })
+            .collect();
+        runs.push((with(&constants), tuple.iter().map(|v| key_of(v.as_deref())).collect::<Vec<String>>()));
+    }
+    let temp = crate::core::rql::cte::temp_name_for(&item.alias, current, 200 + index);
+    crate::core::rql::cte::build_keyed_relation(
+        &described,
+        &temp,
+        item.columns.as_deref(),
+        &runs,
+        None,
+        None,
+        keyed.len(),
+        &item.alias,
+        database,
+        tx,
+        temps,
+    )
+    .await?;
+    // A correlated scalar subquery's item: one row at most per outer tuple,
+    // or PostgreSQL's 21000.
+    if item.alias.starts_with(crate::core::rql::correlated::ALIAS_PREFIX) {
+        let keys = (1..=keyed.len()).map(|n| format!("__lat_k{n}")).collect::<Vec<_>>().join(" || '|' || ");
+        let counts = text_rows(&format!("SELECT count(*), count(DISTINCT {keys}) FROM {temp}"), 2, database, tx).await?;
+        if let Some([Some(all), Some(distinct)]) = counts.first().map(|r| [r[0].clone(), r[1].clone()])
+            && all != distinct
+        {
+            return Err("more than one row returned by a subquery used as an expression".to_string());
+        }
+    }
+    let mut current = rewrite_keyed(current, item, &temp, &keyed);
+    // The keys are expressions over the outer items, which a join takes as
+    // derived columns (`join_on`), each materialised as the join reads
+    // relations only.
+    let columns_of = |name: &str| crate::core::rql::cte::relation_labels_carried(name, database);
+    if let Some(joined) = crate::core::rql::join_on::rewrite_statement(&current, &columns_of) {
+        current = joined;
+    }
+    for _ in 0..16usize {
+        let Some((start, end, inner, derived)) = crate::core::rql::cte::next_derived_table(&current) else {
+            break;
+        };
+        let built = crate::core::rql::cte::materialize_query(&inner, &derived, &current, database, tx).await?;
+        temps.push(built.clone());
+        current = format!("{}{} {}{}", &current[..start], built, derived, &current[end..]);
+    }
+    Ok(current)
 }
 
 /// The statement `current` with its outer item replaced by a copy of the

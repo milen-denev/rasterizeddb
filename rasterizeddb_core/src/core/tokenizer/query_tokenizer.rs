@@ -632,6 +632,18 @@ fn tokenize_inner<'a>(
                 // Handle identifiers with SIMD optimization
                 let start = i;
                 i = unsafe { scan_identifier_simd(bytes, i) };
+                // A name with a letter outside ASCII (`"naïve"`): every byte of
+                // it belongs to the name. The classes above read one byte as
+                // one Latin-1 character, so the scan stopped inside the
+                // letter's encoding, and the slice below, which is not UTF-8
+                // then, was lowered as if it were: a panic, or the server's
+                // end, from a statement any client can send.
+                while i < bytes.len() && bytes[i] >= 0x80 {
+                    while i < bytes.len() && bytes[i] >= 0x80 {
+                        i += 1;
+                    }
+                    i = unsafe { scan_identifier_simd(bytes, i) };
+                }
 
                 let id = unsafe { std::str::from_utf8_unchecked(&bytes[start..i]) };
 
