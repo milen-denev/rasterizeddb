@@ -7388,6 +7388,8 @@ mod tests {
 
     /// Env var carrying the database directory to the child process.
     const CRASH_DIR_ENV: &str = "RASTDB_CRASH_DIR";
+    /// Written by the writer child once its first inserts are acknowledged.
+    const CRASH_READY_FILE: &str = "child-ready.marker";
 
     fn payload_for(id: u64) -> String {
         // Length varies with id, so a row that picked up a neighbour's bytes is
@@ -7426,6 +7428,11 @@ mod tests {
                 payload_for(id)
             );
             let _ = exec_sql(&db, &sql).await;
+            // Tells the parent that inserts have been acknowledged, so its
+            // kill lands mid-stream however slowly the box starts the child.
+            if id == 200 {
+                let _ = std::fs::write(std::path::Path::new(&dir).join(CRASH_READY_FILE), b"");
+            }
         }
     }
 
@@ -7864,8 +7871,20 @@ mod tests {
             .spawn()
             .expect("spawn writer child");
 
-        // Let it get well past the first checkpoint-free burst of inserts.
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        // Let it get well past the first checkpoint-free burst of inserts. A
+        // fixed sleep was not enough under a loaded full lib run: the child
+        // could be killed before it had committed one row. Wait for its
+        // marker (bounded), then let it run on so the kill lands mid-stream.
+        let ready = dir.path().join(CRASH_READY_FILE);
+        let started = std::time::Instant::now();
+        while !ready.exists() && started.elapsed() < std::time::Duration::from_secs(120) {
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("writer child exited early: {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(ready.exists(), "writer child acknowledged no insert within 120 s");
+        std::thread::sleep(std::time::Duration::from_millis(500));
 
         // SIGKILL: no unwinding, no destructors, no checkpoint. Whatever is on
         // disk is exactly what a power loss would have left.
