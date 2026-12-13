@@ -139,6 +139,14 @@ In a row, integers and floats are numbers (an integer past ±2^53 and a
 numeric of more than 15 digits are strings), booleans are booleans,
 `json`/`jsonb` columns are parsed, and everything else is a string.
 
+## Only through CREATE FUNCTION
+
+JavaScript runs only as the body of a function in the catalogue. The
+server rewrites a call to an internal function, `__rdb_js`; that function
+written by hand in a statement is refused unless the source it carries is
+exactly a catalogue function's, so no client runs JavaScript that
+`CREATE FUNCTION` did not check.
+
 ## Not yet
 
 - A function cannot run SQL.

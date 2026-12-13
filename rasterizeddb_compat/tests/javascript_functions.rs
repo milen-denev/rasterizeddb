@@ -229,6 +229,18 @@ async fn javascript_functions_run_over_rows() {
     c.batch_execute("DROP FUNCTION add2(int, int)").await.expect("drop");
     assert!(c.simple_query("SELECT add2(3, 4)").await.is_err());
 
+    // The internal call written by hand runs nothing: only a source that a
+    // function in the catalogue has is run. (`f`, no parameters,
+    // `return 42`.)
+    let (_, message) = error(&c, "SELECT __rdb_js('i:', '660a0a72657475726e203432')").await;
+    assert!(message.contains("internal"), "{message}");
+    let (_, message) = error(&c, "SELECT id FROM jt WHERE __RDB_JS('b:', '660a0a72657475726e2074727565')").await;
+    assert!(message.contains("internal"), "{message}");
+
+    // A view over a function reads through it.
+    c.batch_execute("CREATE VIEW halves AS SELECT id, half(qty) AS h FROM jt").await.expect("view");
+    assert_eq!(rows(&c, "SELECT h FROM halves WHERE id = 1").await, ["1.5"]);
+
     // Turned off, a function that exists is refused, not run.
     c.batch_execute("SET CONFIG js.enabled = off").await.expect("disable");
     let (code, message) = error(&c, "SELECT half(4)").await;

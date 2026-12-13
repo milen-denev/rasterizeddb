@@ -600,6 +600,11 @@ pub async fn may_call_a_routine(database: &Arc<Database>, sql: &str) -> bool {
     {
         if let Ok(all) = load(database, None, None).await {
             for routine in all {
+                // A call stored as it was rewritten (a view's text) runs
+                // after a restart while its function is still this one.
+                if routine.language == crate::core::js::LANGUAGE {
+                    crate::core::js::register(&crate::core::js::encode_source(&routine.name, &routine.arg_names, &routine.body));
+                }
                 registry.names.insert(routine.name, ());
             }
             if first {
@@ -866,11 +871,13 @@ struct FromCall {
 /// arguments, each cast to its parameter's type.
 fn js_call(routine: &Routine, args: &[String], rows: bool) -> String {
     let attributes = crate::core::js::Attributes { strict: routine.strict, immutable: routine.volatility == 'i', rows };
+    let source = crate::core::js::encode_source(&routine.name, &routine.arg_names, &routine.body);
+    crate::core::js::register(&source);
     let mut call = format!(
         "{}('{}', '{}'",
         crate::core::js::CALL_FUNCTION,
         crate::core::js::shape(&routine.return_type, &routine.arg_types, attributes),
-        crate::core::js::encode_source(&routine.name, &routine.arg_names, &routine.body)
+        source
     );
     for (arg, ty) in args.iter().zip(&routine.arg_types) {
         call.push_str(&format!(", CAST(({arg}) AS {ty})"));

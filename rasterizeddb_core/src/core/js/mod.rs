@@ -73,6 +73,25 @@ static TIMEOUT_MS: AtomicU64 = AtomicU64::new(5_000);
 pub static CALLS: AtomicU64 = AtomicU64::new(0);
 pub static RUNTIMES: AtomicU64 = AtomicU64::new(0);
 
+/// The sources this server may run, by SHA-256 of their hex: those of the
+/// functions in a catalogue, noted as a call of one is written
+/// ([`register`]). A call that carries any other source was written by a
+/// client by hand and is refused, so JavaScript runs only through
+/// `CREATE FUNCTION` and what it checks.
+static REGISTERED: std::sync::LazyLock<dashmap::DashSet<[u8; 32]>> = std::sync::LazyLock::new(dashmap::DashSet::new);
+
+/// Notes `source` ([`encode_source`]) as a catalogue function's.
+pub fn register(source: &str) {
+    let key = crate::core::fips::sha256(source.as_bytes());
+    if !REGISTERED.contains(&key) {
+        REGISTERED.insert(key);
+    }
+}
+
+fn registered(source: &[u8]) -> bool {
+    REGISTERED.contains(&crate::core::fips::sha256(source))
+}
+
 /// Whether this build has the engine (feature `js_functions`).
 pub const fn built() -> bool {
     cfg!(feature = "js_functions")
@@ -236,7 +255,7 @@ pub fn call_trigger(call: &TriggerCall<'_>) -> Result<Option<String>, String> {
         text(call.level),
         text(&argv),
     ];
-    match self::call(&args)? {
+    match call_as(&args, true)? {
         Value::Null => Ok(None),
         Value::Data { bytes, .. } => String::from_utf8(bytes).map(Some).map_err(|e| e.to_string()),
     }
@@ -325,8 +344,15 @@ pub fn check(name: &str, arg_names: &[String], body: &str) -> Result<(), String>
 }
 
 /// [`CALL_FUNCTION`] over its evaluated arguments: the shape, the source,
-/// then the function's own arguments.
+/// then the function's own arguments. The source must be a catalogue
+/// function's ([`register`]).
 pub fn call(args: &[crate::core::rql::expr::Value]) -> Result<crate::core::rql::expr::Value, String> {
+    call_as(args, false)
+}
+
+/// [`call`]; `trusted` when the engine wrote the source itself (a trigger),
+/// which is then not looked up among the registered ones.
+fn call_as(args: &[crate::core::rql::expr::Value], trusted: bool) -> Result<crate::core::rql::expr::Value, String> {
     use crate::core::rql::expr::Value;
     if let Some((_, message)) = refusal() {
         return Err(message);
@@ -348,11 +374,11 @@ pub fn call(args: &[crate::core::rql::expr::Value]) -> Result<crate::core::rql::
             arguments: shape.get(colon + 1..).unwrap_or_default(),
             immutable: flags.contains(&b'i'),
         };
-        engine::call(how, source, args)
+        engine::call(how, source, args, trusted)
     }
     #[cfg(not(feature = "js_functions"))]
     {
-        let _ = (shape, source, args, flags);
+        let _ = (shape, source, args, flags, trusted);
         Err("JavaScript functions are not built into this server (feature js_functions)".to_string())
     }
 }
@@ -693,7 +719,7 @@ mod engine {
         })
     }
 
-    pub(super) fn call(how: How<'_>, source: &[u8], args: &[Value]) -> Result<Value, String> {
+    pub(super) fn call(how: How<'_>, source: &[u8], args: &[Value], trusted: bool) -> Result<Value, String> {
         THREAD.with(|slot| {
             let mut slot = slot.try_borrow_mut().map_err(|_| "a JavaScript function cannot call into SQL".to_string())?;
             if slot.is_none() {
@@ -702,6 +728,13 @@ mod engine {
             let thread = slot.as_mut().expect("made above");
             let known = thread.last.as_deref() == Some(source) || thread.functions.contains_key(source);
             if !known {
+                // Checked once, as it is compiled: a kept function passed.
+                if !trusted && !super::registered(source) {
+                    return Err(format!(
+                        "{} is internal: call a JavaScript function by its name",
+                        super::CALL_FUNCTION
+                    ));
+                }
                 if thread.functions.len() >= KEPT_FUNCTIONS {
                     thread.functions.clear();
                     thread.runtime.run_gc();
@@ -798,7 +831,9 @@ mod tests {
     fn run_as(ret: &str, params: &[(&str, &str)], body: &str, args: &[Value], attributes: Attributes) -> Result<String, String> {
         let names: Vec<String> = params.iter().map(|(n, _)| n.to_string()).collect();
         let types: Vec<String> = params.iter().map(|(_, t)| t.to_string()).collect();
-        let mut all = vec![text(&shape(ret, &types, attributes)), text(&encode_source("f", &names, body))];
+        let source = encode_source("f", &names, body);
+        register(&source);
+        let mut all = vec![text(&shape(ret, &types, attributes)), text(&source)];
         all.extend_from_slice(args);
         call(&all).map(|v| shown(&v))
     }
@@ -890,6 +925,16 @@ mod tests {
         let e = run("integer", &[], "return 1", &[]).unwrap_err();
         assert!(e.contains("js.enabled"), "{e}");
         set_enabled(true);
+    }
+
+    #[test]
+    fn a_source_no_function_has_is_refused() {
+        set_enabled(true);
+        let source = encode_source("f", &[], "return 'never registered ' + 1");
+        let err = call(&[text("t:"), text(&source)]).unwrap_err();
+        assert!(err.contains("internal"), "{err}");
+        register(&source);
+        assert_eq!(shown(&call(&[text("t:"), text(&source)]).unwrap()), "never registered 1");
     }
 
     #[test]
