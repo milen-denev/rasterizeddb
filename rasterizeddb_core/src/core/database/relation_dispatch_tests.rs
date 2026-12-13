@@ -230,6 +230,7 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("note_catalogue_change", "has_table's catalogue bit upkeep after a slot comes or goes; reads the slot map for an engine catalogue name only"),
     ("slot_exactly", "a slot primitive: relation_for's exact-spelling slot lookup, before it locks and dispatches"),
     ("is_partitioned_exactly", "a slot primitive: relation_for's exact-spelling probe of the partitioned map"),
+    ("partitioned_exactly", "a slot primitive: the express lane's exact-spelling fetch of a partitioned table a learned statement already resolved"),
     ("has_table", "a slot primitive: what tables.contains_key answered; its callers dispatch"),
     ("swap_instance", "a slot primitive: a reload's or a MOVE's swap; its callers dispatch"),
     ("slot_shape_epoch", "a slot primitive: the shape epoch of the slot a name resolves to, a partitioned table's shell's included (B7, Q7)"),

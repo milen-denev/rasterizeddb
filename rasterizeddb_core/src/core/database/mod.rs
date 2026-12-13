@@ -8018,25 +8018,6 @@ async fn as_reader<F: std::future::Future>(reader: Option<(String, bool)>, f: F)
     }
 }
 
-/// The signal one autocommit statement runs under: the listener's statement
-/// timeout as its deadline, as pgwire's `execute_recorded` builds one from
-/// `statement_timeout`. The scan and the waits a statement makes check it,
-/// and a statement past its deadline stops and fails with 57014, its
-/// cleanup done on the way out as for any error ([`timed_out_answer`]).
-///
-/// With `notices`, it also keeps the notices the statement raises
-/// (`StatementCancel::collecting_notices`), for a connection that asked for
-/// them: no scope of their own is opened around the statement.
-fn statement_signal(
-    timeout: Option<std::time::Duration>,
-    notices: bool,
-) -> StdArc<crate::core::cancel::StatementCancel> {
-    let signal = crate::core::cancel::StatementCancel::new(
-        timeout.map(|t| std::time::Instant::now() + t),
-    );
-    StdArc::new(if notices { signal.collecting_notices() } else { signal })
-}
-
 /// `response` saying it was stopped at the statement timeout, or by a
 /// `CANCEL`, with the SQLSTATE a native error otherwise lacks, when it was.
 fn timed_out_answer(
