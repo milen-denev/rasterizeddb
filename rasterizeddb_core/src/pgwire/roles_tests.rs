@@ -81,6 +81,7 @@ async fn r2r3_drop_role_refuses_while_it_owns_a_function() {
     let db = db().await;
     let mut s = session(&db);
     roles(&db, &mut s, &["fowner"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO fowner").await;
     act_as(&mut s, Some("fowner"));
     ok(&db, &mut s, "CREATE FUNCTION one() RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
     act_as(&mut s, None);
@@ -191,6 +192,7 @@ async fn r2r3_security_definer_reads_with_its_owners_rights() {
     ok(&db, &mut s, "CREATE TABLE vault (id INT PRIMARY KEY, v INT)").await;
     ok(&db, &mut s, "INSERT INTO vault (id, v) VALUES (1, 42)").await;
     ok(&db, &mut s, "GRANT SELECT ON vault TO downer").await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO downer").await;
     act_as(&mut s, Some("downer"));
     ok(&db, &mut s, "CREATE FUNCTION peek() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT v FROM vault WHERE id = 1'").await;
     ok(&db, &mut s, "CREATE FUNCTION peek_invoker() RETURNS int LANGUAGE sql AS 'SELECT v FROM vault WHERE id = 1'").await;
