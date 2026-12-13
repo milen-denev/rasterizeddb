@@ -39,6 +39,7 @@ mod param_infer;
 mod view_statements;
 mod sequence_statements;
 mod column_origins;
+mod type_resolver;
 mod error_position;
 mod undefined_names;
 mod type_statements;
@@ -11058,6 +11059,14 @@ where
     // the passes below make its `VALUES` list a derived table.
     if let Some(pairs) = column_origins::sqlx_origin_pairs(stmt) {
         return column_origins::answer(database, stream, &pairs, omit_description).await;
+    }
+    // sqlx's query for a type it does not know by OID (a `tsvector`, an
+    // enum), whose record array the engine cannot make (`type_resolver`).
+    if let Some(query) = type_resolver::sqlx_type_lookup(stmt) {
+        return match type_resolver::lookup(database, state, &query).await? {
+            Ok(rows) => type_resolver::send(stream, &rows, omit_description).await,
+            Err(e) => fail_statement(state, stream, sqlstate_for(&e), &e).await,
+        };
     }
     // `pg_dump`'s catalogue queries, answered from the catalogue model
     // (`pg_dump`): only in its session, which turned `synchronize_seqscans`

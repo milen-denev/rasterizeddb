@@ -7,7 +7,7 @@
 //! nothing would still match the words that need no stemming.
 
 use rasterizeddb_compat::{TestServer, wide_types};
-use sqlx::{AssertSqlSafe, Row};
+use sqlx::{AssertSqlSafe, Column, Row};
 
 async fn seeded() -> (TestServer, sqlx::PgPool) {
     let server = TestServer::start().await.expect("server should start");
@@ -16,6 +16,10 @@ async fn seeded() -> (TestServer, sqlx::PgPool) {
     (server, pool)
 }
 
+/// Rows of two text columns. A `tsvector` is read as `::text`, as it must
+/// be from PostgreSQL: since 1.2.7 `to_tsvector` answers a `tsvector`, which
+/// sqlx resolves by asking the server (`pgwire::type_resolver`) and will not
+/// decode as a `String`.
 async fn rows(pool: &sqlx::PgPool, sql: &str) -> Vec<(String, String)> {
     sqlx::query(AssertSqlSafe(sql.to_string()))
         .fetch_all(pool)
@@ -56,7 +60,7 @@ async fn a_document_becomes_its_stemmed_lexemes() {
 
     let mut out = rows(
         &pool,
-        "SELECT order_number, to_tsvector('english', order_notes) \
+        "SELECT order_number, to_tsvector('english', order_notes)::text \
          FROM test_ecommerce_orders WHERE order_notes IS NOT NULL ORDER BY order_number",
     )
     .await;
@@ -79,7 +83,7 @@ async fn the_simple_configuration_does_not_stem() {
     let (_s, pool) = seeded().await;
     let out = rows(
         &pool,
-        "SELECT order_number, to_tsvector('simple', order_notes) \
+        "SELECT order_number, to_tsvector('simple', order_notes)::text \
          FROM test_ecommerce_orders WHERE order_number = 'ORD-0001'",
     )
     .await;
@@ -116,4 +120,19 @@ async fn array_ndims_counts_the_value_dimensions() {
     assert_eq!(out.len(), 2);
     assert_eq!(out[0].1, "2");
     assert_eq!(out[1].1, "2");
+}
+
+/// A `tsvector` result reaches sqlx: it does not know the type by OID and
+/// asks the server with a query whose record array the engine answers
+/// itself (`pgwire::type_resolver`). Before, that query failed ("Column
+/// '(attname, atttypid)' not found") and with it the statement.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tsvector_result_reaches_sqlx() {
+    let (_s, pool) = seeded().await;
+    let rows = sqlx::query("SELECT to_tsvector('english', order_notes) FROM test_ecommerce_orders WHERE order_notes IS NOT NULL")
+        .fetch_all(&pool)
+        .await
+        .expect("sqlx resolves the tsvector type");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].column(0).type_info().to_string(), "tsvector");
 }
