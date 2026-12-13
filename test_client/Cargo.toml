@@ -11,7 +11,6 @@ rasterizeddb_core = { path = "../rasterizeddb_core" }
 # The native protocol's client, for everything that talks to a server.
 rasterizeddb_client = { path = "../rasterizeddb_client", default-features = false }
 tokio = { version = "1", features = ["full"] }
-stopwatch = "0.0.7"
 env_logger = "0.11"
 log = "0.4"
 rand = "0.10"
