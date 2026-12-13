@@ -772,6 +772,15 @@ mod engine {
                         let said = thrown(&ctx, e);
                         Err(match STOPPED.get() {
                             Some(why) => format!("javascript function {name} {why}"),
+                            // Past its memory limit QuickJS throws an
+                            // "out of memory" error when it can still make
+                            // one and a bare `null` when it cannot: both are
+                            // said as what they are, and the runtime is not
+                            // kept (below). A body's own `throw null` reads
+                            // the same; it costs that thread one runtime.
+                            None if said == "null" || said.contains("out of memory") => {
+                                format!("javascript function {name} ran out of memory (js.memory_limit_mb)")
+                            }
                             None => format!("javascript function {name}: {said}"),
                         })
                     }

@@ -147,6 +147,12 @@ written by hand in a statement is refused unless the source it carries is
 exactly a catalogue function's, so no client runs JavaScript that
 `CREATE FUNCTION` did not check.
 
+## Errors
+
+An exception a function throws, and a value it returns that its return
+type cannot hold, reach the client as SQLSTATE `38000` with the function's
+name in the message, whether it ran in a query, a procedure or a trigger.
+
 ## Not yet
 
 - A function cannot run SQL.
