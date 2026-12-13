@@ -299,6 +299,9 @@ pub enum PgFunc {
     /// to a domain with constraints (`domains::checked_cast`): the value,
     /// or the error of the first constraint it violates.
     DomainValue,
+    /// `__rdb_js(shape, source, …)`: a call of a `LANGUAGE javascript`
+    /// function (`core::js`), as `functions::inline_calls` writes it.
+    JsCall,
     /// `pg_sleep(seconds)`, `pg_sleep_for(interval)`, `pg_sleep_until(timestamptz)`:
     /// a wait, made by the async caller of a `SELECT` with no `FROM`
     /// (`no_from::NoFrom::wait`) before it evaluates the row. Evaluated
@@ -343,6 +346,7 @@ pub const NAMES: &[&str] = &[
     "VECTOR_NORM", "L2_NORM", "VECTOR_KNN_CANDIDATE",
     "__RDB_SEARCH_TERMS", "__RDB_SEARCH_TERMS_SIMPLE", "__RDB_SEARCH_VECTOR", "__RDB_SEARCH_VECTOR_LATER", "__RDB_SEARCH_STORE",
     "__RDB_SEARCH_MATCH", "__RDB_SEARCH_SCORE", "__RDB_SEARCH_HIGHLIGHT", "__RDB_SEARCH_SNIPPET",
+    "__RDB_JS",
     "LEFT", "RIGHT", "SUBSTR", "SUBSTRING", "STRPOS", "POSITION", "REVERSE", "REPEAT", "CONCAT", "CONCAT_WS",
     "SPLIT_PART", "SUBSTRING_INDEX", "TRANSLATE", "ASCII", "CHR", "STARTS_WITH", "INITCAP", "MD5", "TO_HEX", "RDB_ROUTE_BLOCK", "RDB_ROUTE_POINT", "RDB_SHARD_OF", "QUOTE_LITERAL",
     "FORMAT", "REGEXP_REPLACE", "CEIL", "CEILING", "FLOOR", "SIGN", "POWER", "POW", "SQRT", "CBRT", "EXP", "LN",
@@ -588,6 +592,7 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "TSRANGE" => (TsRange, &[2, 3]),
         "TSTZRANGE" => (TstzRange, &[2, 3]),
         "__RDB_DOMAIN_VALUE" => (DomainValue, &[]),
+        "__RDB_JS" => (JsCall, &[]),
         "PG_SLEEP" => (PgSleep, &[1]),
         "PG_SLEEP_FOR" => (PgSleepFor, &[1]),
         "PG_SLEEP_UNTIL" => (PgSleepUntil, &[1]),
@@ -599,6 +604,7 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         JsonBuildObject | JsonBuildObjectText => n % 2 == 0,
         JsonBuildArray | JsonBuildArrayText => true,
         DomainValue => n >= 3 && (n - 3) % 2 == 0,
+        JsCall => n >= 2,
         SearchMatch | SearchScore => n >= 4,
         _ => counts.contains(&n),
     };
@@ -723,6 +729,17 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         RangeLower | RangeUpper => range_bound_type(&first()),
         RangeIsEmpty | RangeLowerInc | RangeUpperInc | RangeLowerInf | RangeUpperInf => DbType::BOOL,
         RangeMerge | DomainValue => first(),
+        // The shape's first letter: how the result is read (`js::shape`).
+        JsCall => match args.first() {
+            Some(Expr::Literal { bytes, .. }) => match bytes.first() {
+                Some(b'b') => DbType::BOOL,
+                Some(b'i') => DbType::I32,
+                Some(b'l') => DbType::I64,
+                Some(b'd') => DbType::F64,
+                _ => DbType::STRING,
+            },
+            _ => DbType::STRING,
+        },
         Int4Range | Int8Range | NumRange | DateRange | TsRange | TstzRange => constructed_range(func).expect("a constructor"),
         _ => DbType::STRING,
     }
@@ -1569,7 +1586,7 @@ fn float_value(v: f64) -> Value {
 }
 
 /// A value as the text PostgreSQL prints it.
-fn text_of(v: &Value) -> String {
+pub(crate) fn text_of(v: &Value) -> String {
     match v {
         // `boolout`: what `concat` and `format` show (JSON writes `true`).
         Value::Data { bytes, db_type: DbType::BOOL } => {
@@ -1772,6 +1789,8 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         SearchScore => return crate::core::search::eval::score(args),
         SearchHighlight => return crate::core::search::eval::highlight(args),
         SearchSnippet => return crate::core::search::eval::snippet(args),
+        // Not strict: a NULL argument is `null` in the function.
+        JsCall => return crate::core::js::call(args),
         _ => {}
     }
     // An element argument may be NULL (it finds, removes or replaces the
@@ -2915,7 +2934,7 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             unreachable!("range functions are answered by range_call")
         }
         SearchTerms | SearchTermsSimple | SearchVector | SearchVectorLater | SearchStore | SearchMatch | SearchScore
-        | SearchHighlight | SearchSnippet => unreachable!("search functions are answered first"),
+        | SearchHighlight | SearchSnippet | JsCall => unreachable!("search functions and a JavaScript call are answered first"),
     })
 }
 
@@ -3185,7 +3204,7 @@ fn array_call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
 }
 
 /// A JSON value's text for `v`, as `to_json` writes it.
-fn json_of(v: &Value) -> Result<String, String> {
+pub(crate) fn json_of(v: &Value) -> Result<String, String> {
     Ok(match v {
         Value::Null => "null".to_string(),
         Value::Data { bytes, db_type } => match db_type {

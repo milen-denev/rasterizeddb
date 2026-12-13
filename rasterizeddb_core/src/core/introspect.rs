@@ -3142,6 +3142,30 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         help: "the model's products in f32 as it was published; off, the large ones are made from eight-bit numbers, nearly twice as fast, a vector moving by about a thousandth of its length",
     },
     ConfigKey {
+        section: "js",
+        key: "enabled",
+        hot: true,
+        set_with: "SET CONFIG js.enabled = on",
+        options: "on|off",
+        help: "PREVIEW: functions written in JavaScript (CREATE FUNCTION ... LANGUAGE javascript); off, one can be neither created nor called",
+    },
+    ConfigKey {
+        section: "js",
+        key: "memory_limit_mb",
+        hot: true,
+        set_with: "SET CONFIG js.memory_limit_mb = 16",
+        options: "",
+        help: "PREVIEW: megabytes the JavaScript runtime of one thread may hold; 0 is no limit; a runtime already made keeps its limit until a call of it is stopped",
+    },
+    ConfigKey {
+        section: "js",
+        key: "timeout_ms",
+        hot: true,
+        set_with: "SET CONFIG js.timeout_ms = 5000",
+        options: "",
+        help: "PREVIEW: milliseconds one call of a JavaScript function may run; 0 leaves it to statement_timeout",
+    },
+    ConfigKey {
         section: "vacuum",
         key: "precise_horizon",
         hot: true,
@@ -3480,6 +3504,9 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("semantic", "enabled") => if crate::core::semantic::enabled() { "on" } else { "off" }.to_string(),
             ("semantic", "threads") => crate::core::semantic::threads().to_string(),
             ("semantic", "exact") => if crate::core::semantic::exact() { "on" } else { "off" }.to_string(),
+            ("js", "enabled") => if !crate::core::js::built() { "not built" } else if crate::core::js::enabled() { "on" } else { "off" }.to_string(),
+            ("js", "memory_limit_mb") => crate::core::js::memory_limit_mb().to_string(),
+            ("js", "timeout_ms") => crate::core::js::timeout_ms().to_string(),
             ("data_checksums", "verify") => if crate::core::row_checksums::verify_on() { "on" } else { "off" }.to_string(),
             ("scrub", "interval_hours") => crate::core::scrub::interval_hours().to_string(),
             ("scrub", "rate_mb") => crate::core::scrub::rate_mb().to_string(),
@@ -3833,7 +3860,7 @@ async fn set_config_in(database: Option<&Arc<Database>>, key: &str, value: &str)
 /// `vacuum.enabled` act on an open database and are neither.
 const PROCESS_WIDE_SECTIONS: &[&str] = &[
     "wal", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles", "foreign_keys", "mssql",
-    "data_checksums", "scrub", "semantic",
+    "data_checksums", "scrub", "semantic", "js",
 ];
 
 /// Whether `section.name` is process-wide: its section's, or one key of a
@@ -3996,6 +4023,30 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                     let on = parse_bool(v)?;
                     crate::core::semantic::set_exact(on);
                     Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
+                }
+                _ => Err(format!("`{}` has no live setter", key)),
+            }
+        }
+        "js" => {
+            let v = value.trim().trim_matches('\'');
+            match name {
+                "enabled" => {
+                    let on = parse_bool(v)?;
+                    if on && !crate::core::js::built() {
+                        return Err("JavaScript functions are not built into this server (feature js_functions)".to_string());
+                    }
+                    crate::core::js::set_enabled(on);
+                    Ok(format!("JavaScript functions (preview) are now {}", if on { "on" } else { "off" }))
+                }
+                "memory_limit_mb" => {
+                    let n: u64 = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
+                    crate::core::js::set_memory_limit_mb(n);
+                    Ok(format!("{key} is now {n}"))
+                }
+                "timeout_ms" => {
+                    let n: u64 = v.parse().map_err(|_| format!("`{}` is not a number of milliseconds", value))?;
+                    crate::core::js::set_timeout_ms(n);
+                    Ok(format!("{key} is now {n}"))
                 }
                 _ => Err(format!("`{}` has no live setter", key)),
             }

@@ -353,10 +353,23 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         }
     }
     let language = language.ok_or_else(|| ("42P13", "no language specified".to_string()))?;
-    if !matches!(language.as_str(), "sql" | "plpgsql") {
+    // PREVIEW: `javascript` (or `js`), a scalar function run by `core::js`.
+    let language = if crate::core::js::is_language(&language) { crate::core::js::LANGUAGE.to_string() } else { language };
+    if !matches!(language.as_str(), "sql" | "plpgsql" | crate::core::js::LANGUAGE) {
         return Err(("42704", format!("language \"{language}\" does not exist")));
     }
     let body = body.ok_or_else(|| ("42P13", format!("no function body specified")))?;
+    if language == crate::core::js::LANGUAGE {
+        if kind == RoutineKind::Procedure {
+            return Err(("0A000", "procedures in JavaScript are not supported yet".to_string()));
+        }
+        if returns_set {
+            return Err(("0A000", "set-returning functions in JavaScript are not supported yet".to_string()));
+        }
+        if return_type == "trigger" {
+            return Err(("0A000", "trigger functions in JavaScript are not supported yet".to_string()));
+        }
+    }
     if kind == RoutineKind::Function && return_type.is_empty() {
         return Err(("42P13", "function result type must be specified".to_string()));
     }
@@ -729,6 +742,9 @@ fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str) -> 
             format!("function {}({} arguments) does not exist", routine.name, args.len()),
         ));
     }
+    if routine.language == crate::core::js::LANGUAGE {
+        return js_call_text(routine, args, in_from);
+    }
     let body = match routine.language.as_str() {
         "sql" => routine.body.trim().trim_end_matches(';').trim().to_string(),
         _ => match plpgsql_return_expression(&routine.body) {
@@ -788,6 +804,32 @@ fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str) -> 
         return Ok(format!("(({value}) IS NULL AND NULL)"));
     }
     Ok(format!("CAST(({value}) AS {})", routine.return_type))
+}
+
+/// A call of a `LANGUAGE javascript` function: `core::js::CALL_FUNCTION`
+/// over the function's shape, its source and the arguments, each cast to
+/// its parameter's type, the whole cast to the return type.
+fn js_call_text(routine: &Routine, args: &[String], in_from: bool) -> Result<String, Refusal> {
+    if let Some(refusal) = crate::core::js::refusal() {
+        return Err(refusal);
+    }
+    if in_from {
+        return Err(("0A000", format!("javascript function {} cannot be called in a FROM list yet", routine.name)));
+    }
+    let mut call = format!(
+        "{}('{}', '{}'",
+        crate::core::js::CALL_FUNCTION,
+        crate::core::js::shape(&routine.return_type, &routine.arg_types),
+        crate::core::js::encode_source(&routine.name, &routine.arg_names, &routine.body)
+    );
+    for (arg, ty) in args.iter().zip(&routine.arg_types) {
+        call.push_str(&format!(", CAST(({arg}) AS {ty})"));
+    }
+    call.push(')');
+    if routine.return_type == "void" {
+        return Ok(format!("(({call}) IS NULL AND NULL)"));
+    }
+    Ok(format!("CAST(({call}) AS {})", routine.return_type))
 }
 
 /// `sql` with every call of a routine of `database` inlined, recursively;
