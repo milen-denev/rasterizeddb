@@ -2761,7 +2761,15 @@ fn declared_fields_among(
             .enumerate()
             .map(|(k, label)| {
                 let named = |n: &str| fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(n)).cloned();
-                named(label).or_else(|| {
+                // An item under an alias is what its expression is, not the
+                // source's column of the alias's name: `array_to_string(
+                // answers::text[], ' ') AS answers` over an `inet[]` column
+                // was typed inet[] and its text refused (22P02).
+                let aliased = items
+                    .get(k)
+                    .filter(|_| items.len() == labels.len())
+                    .is_some_and(|item| crate::core::rql::join::split_expr_alias(item).1.is_some());
+                (if aliased { None } else { named(label) }).or_else(|| {
                     let item = items.get(k).filter(|_| items.len() == labels.len())?;
                     let (expr, alias) = crate::core::rql::join::split_expr_alias(item);
                     alias?;

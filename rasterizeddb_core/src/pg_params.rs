@@ -1329,6 +1329,14 @@ fn binary_array_literal(element_oid: i32, raw: &[u8]) -> Result<String, String> 
         }
         let decoded = binary_param_literal(element_oid, &raw[at..at + len])?;
         at += len;
+        // A float is rendered typed (`'1.5'::float8`), which is for a value
+        // standing alone: inside an array literal the cast would be part of
+        // the element's text, and `'0'::float8` is not a number.
+        let decoded = match element_oid {
+            OID_FLOAT4 => decoded.strip_suffix("::real").map(str::to_string).unwrap_or(decoded),
+            OID_FLOAT8 => decoded.strip_suffix("::float8").map(str::to_string).unwrap_or(decoded),
+            _ => decoded,
+        };
 
         // The element decoders return SQL literals; an array literal quotes its
         // own elements, so the outer quoting is unwound first.
@@ -2089,6 +2097,18 @@ mod binary_array_tests {
             out
         };
         assert_eq!(binary_param_literal(1009, &raw).unwrap(), "'{}'");
+        // float8[] {0, 1.5, NULL}: the elements are the numbers, not the
+        // typed literal a lone float parameter is.
+        let mut raw = Vec::new();
+        for word in [1i32, 1, 701, 3, 1] {
+            raw.extend_from_slice(&word.to_be_bytes());
+        }
+        for value in [0f64, 1.5] {
+            raw.extend_from_slice(&8i32.to_be_bytes());
+            raw.extend_from_slice(&value.to_bits().to_be_bytes());
+        }
+        raw.extend_from_slice(&(-1i32).to_be_bytes());
+        assert_eq!(binary_param_literal(1022, &raw).unwrap(), "'{\"0\",\"1.5\",NULL}'");
     }
 
     #[test]

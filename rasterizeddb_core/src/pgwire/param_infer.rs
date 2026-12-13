@@ -677,6 +677,36 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
             set(n, Some(oid), &mut oids);
             continue;
         }
+        // `col <op> ANY($n)` (`ALL`, `SOME`): an array of the column's type,
+        // as PostgreSQL resolves it. Told `text`, a client that types its
+        // binds (tokio-postgres) refused to send the array.
+        if prev(1) == Some(&Tok::Open)
+            && toks.get(i + 1) == Some(&Tok::Close)
+            && prev(2).is_some_and(|p| p.keyword("ANY") || p.keyword("ALL") || p.keyword("SOME"))
+            && prev(3).is_some_and(is_comparison)
+        {
+            let element = column_at(database, &rel, scratch, &toks, i.checked_sub(4));
+            let array = element.and_then(|oid| match oid {
+                23 => Some(1007),
+                20 => Some(1016),
+                21 => Some(1005),
+                25 | 1043 => Some(1009),
+                16 => Some(1000),
+                2950 => Some(2951),
+                1700 => Some(1231),
+                701 => Some(1022),
+                700 => Some(1021),
+                869 => Some(1041),
+                1184 => Some(1185),
+                1114 => Some(1115),
+                1082 => Some(1182),
+                _ => None,
+            });
+            if array.is_some() {
+                set(n, array, &mut oids);
+                continue;
+            }
+        }
         // A parameter alone in parentheses stands where they do:
         // `SET v = ($1)`, `WHERE v = (($1))` (not a call's argument, `f($1)`).
         let (mut lo, mut hi) = (i, i);

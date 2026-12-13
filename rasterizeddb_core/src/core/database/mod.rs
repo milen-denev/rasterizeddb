@@ -8238,6 +8238,21 @@ async fn run_native_learned(
     Some(response)
 }
 
+/// An error answer (status 3, then its message) with each quoted name that
+/// holds a space as the client wrote it: the statement text stores a
+/// stand-in for the space (`sql_scan::spaced_identifiers`), and pgwire's
+/// error writer turns it back the same way. Over native a duplicate key was
+/// reported for `Total_0x20_Amount_0x20_x`.
+fn error_names_as_written(response: Vec<u8>) -> Vec<u8> {
+    if response.first() != Some(&3) {
+        return response;
+    }
+    match std::str::from_utf8(&response[1..]).map(crate::core::sql_scan::shown_spaces) {
+        Ok(std::borrow::Cow::Owned(message)) => error_response(&message),
+        _ => response,
+    }
+}
+
 async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
     // An autocommit statement is its own transaction: `now()` is its start,
     // one instant for every call and row of it, as pgwire's
@@ -8257,7 +8272,8 @@ async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
         && !crate::core::rql::statement_snapshot::in_scope();
     let body = Box::pin(run_native_query_body(query, database));
     let body = async move {
-        if scoped { crate::core::rql::statement_snapshot::scope(body).await } else { body.await }
+        let response = if scoped { crate::core::rql::statement_snapshot::scope(body).await } else { body.await };
+        error_names_as_written(response)
     };
     if crate::core::statement_clock::current().is_some() {
         return body.await;

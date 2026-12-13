@@ -4770,6 +4770,215 @@ pub(crate) fn shown_spaces(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 
+/// Two things an array bound as a parameter is written with, spelled the way
+/// the `WHERE` readers take them. `None` when the statement has neither.
+///
+/// * `'{…}'::text[]::inet[]`: a literal cast through one array type to
+///   another is the literal cast to the last (`'{…}'::inet[]`). The chain was
+///   "a `::` cast in a WHERE clause is not supported yet".
+/// * `x <<= ANY('{a,b}'::inet[])`, and the same under `>>=`, `<<`, `>>`,
+///   `<`, `<=`, `>`, `>=`: the `OR` of one comparison per element, as
+///   PostgreSQL means it (`= ANY` and `LIKE ANY` are read elsewhere). An
+///   empty array is false. It was "unknown identifier 'ANY'". Only over a
+///   column name on the left and an array literal on the right; anything
+///   else is left as written.
+pub(crate) fn quantified_array_operators(sql: &str) -> Option<String> {
+    if !(sql.contains("[]") || contains_ignore_ascii_case(sql, b"ARRAY")) {
+        return None;
+    }
+    let mut text = sql.to_string();
+    let mut changed = false;
+    // `x = ANY(ARRAY(SELECT …))` is `x = ANY(SELECT …)`: the array a query's
+    // rows make, compared element by element, is the query compared row by
+    // row. It was "function 'ANY' is not supported yet".
+    let mut i = 0usize;
+    while i < text.len() {
+        let bytes = text.as_bytes();
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let quantifier = [&b"ANY"[..], b"SOME", b"ALL"].into_iter().find(|w| {
+            bytes.len() - i >= w.len()
+                && bytes[i..i + w.len()].eq_ignore_ascii_case(w)
+                && (i == 0 || !is_identifier_byte(bytes[i - 1]))
+        });
+        let Some(word) = quantifier else {
+            i += 1;
+            continue;
+        };
+        let mut open = i + word.len();
+        while bytes.get(open) == Some(&b' ') {
+            open += 1;
+        }
+        let mut array = open + 1;
+        while bytes.get(array) == Some(&b' ') {
+            array += 1;
+        }
+        let is_array = bytes.get(open) == Some(&b'(')
+            && bytes.len() - array >= 5
+            && bytes[array..array + 5].eq_ignore_ascii_case(b"ARRAY");
+        let mut inner = array + 5;
+        while bytes.get(inner) == Some(&b' ') {
+            inner += 1;
+        }
+        let spelled = is_array
+            && bytes.get(inner) == Some(&b'(')
+            && starts_with_keyword(text[inner + 1..].trim_start(), "SELECT");
+        let closes = if spelled { matching_paren_at(bytes, inner).zip(matching_paren_at(bytes, open)) } else { None };
+        match closes {
+            // The array's parentheses are the argument's whole.
+            Some((inner_close, outer_close)) if text[inner_close + 1..outer_close].trim().is_empty() => {
+                text.replace_range(inner_close + 1..outer_close + 1, "");
+                text.replace_range(open + 1..inner + 1, "");
+                changed = true;
+                i = open + 1;
+            }
+            _ => i += word.len(),
+        }
+    }
+    // The chain of array casts after a literal.
+    let mut i = 0usize;
+    while i < text.len() {
+        let bytes = text.as_bytes();
+        if bytes[i] == b'\'' {
+            let end = string_literal_end(bytes, i, is_escape_string_quote(bytes, i)).max(i + 1);
+            let mut casts: Vec<(usize, usize)> = Vec::new();
+            let mut at = end;
+            while let Some(past) = array_cast_end(&text, at) {
+                casts.push((at, past));
+                at = past;
+            }
+            if casts.len() > 1 {
+                let last = casts[casts.len() - 1];
+                let kept = text[last.0..last.1].to_string();
+                text.replace_range(end..last.1, &kept);
+                changed = true;
+                i = end + kept.len();
+            } else {
+                i = at.max(end);
+            }
+            continue;
+        }
+        match skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            Some(end) => i = end.max(i + 1),
+            None => i += 1,
+        }
+    }
+    // `x op ANY('{…}'[::type[]])`.
+    const OPERATORS: &[&str] = &["<<=", ">>=", "<<", ">>", "<=", ">=", "<", ">"];
+    let mut from = 0usize;
+    loop {
+        let bytes = text.as_bytes();
+        let mut found: Option<(usize, usize, String)> = None;
+        let mut i = from;
+        while i < bytes.len() {
+            if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+                i = end.max(i + 1);
+                continue;
+            }
+            let word = (bytes.len() - i >= 3 && bytes[i..i + 3].eq_ignore_ascii_case(b"ANY"))
+                || (bytes.len() - i >= 4 && bytes[i..i + 4].eq_ignore_ascii_case(b"SOME"));
+            if !word || (i > 0 && is_identifier_byte(bytes[i - 1])) {
+                i += 1;
+                continue;
+            }
+            let word_len = if bytes[i..].len() >= 4 && bytes[i..i + 4].eq_ignore_ascii_case(b"SOME") { 4 } else { 3 };
+            if let Some(hit) = quantified_at(&text, i, i + word_len, OPERATORS) {
+                found = Some(hit);
+                break;
+            }
+            i += word_len;
+        }
+        let Some((start, end, replacement)) = found else { break };
+        from = start + replacement.len();
+        text.replace_range(start..end, &replacement);
+        changed = true;
+    }
+    changed.then_some(text)
+}
+
+/// `::name[]` at `at` (blanks allowed around the `::`): the index just past it.
+fn array_cast_end(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = at;
+    while bytes.get(i).is_some_and(|b| *b == b' ') {
+        i += 1;
+    }
+    if bytes.get(i..i + 2) != Some(b"::") {
+        return None;
+    }
+    i += 2;
+    while bytes.get(i).is_some_and(|b| *b == b' ') {
+        i += 1;
+    }
+    let name = i;
+    while bytes.get(i).is_some_and(|b| is_identifier_byte(*b)) {
+        i += 1;
+    }
+    (i > name && bytes.get(i..i + 2) == Some(b"[]")).then_some(i + 2)
+}
+
+/// `x op ANY ('{…}'[::type[]])` whose quantifier word spans
+/// `word..after_word`: the whole comparison's span and its spelled-out form.
+fn quantified_at(text: &str, word: usize, after_word: usize, operators: &[&str]) -> Option<(usize, usize, String)> {
+    let bytes = text.as_bytes();
+    // The array: `( 'literal' [::type[]] )`.
+    let mut i = after_word;
+    while bytes.get(i).is_some_and(|b| *b == b' ') {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'(') {
+        return None;
+    }
+    i += 1;
+    while bytes.get(i).is_some_and(|b| *b == b' ') {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'\'') {
+        return None;
+    }
+    let literal_end = string_literal_end(bytes, i, false);
+    let literal = &text[i..literal_end];
+    let (element_cast, mut j) = match array_cast_end(text, literal_end) {
+        Some(past) => {
+            let cast = text[literal_end..past].trim();
+            (format!("::{}", cast.trim_start_matches(':').trim().trim_end_matches("[]")), past)
+        }
+        None => (String::new(), literal_end),
+    };
+    while bytes.get(j).is_some_and(|b| *b == b' ') {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b')') {
+        return None;
+    }
+    let end = j + 1;
+    // The operator, then the column before it.
+    let before = text[..word].trim_end();
+    let operator = operators.iter().find(|op| before.ends_with(*op))?;
+    let operand_end = before.len() - operator.len();
+    // `a <= ANY` is not `a < = ANY`; and `=`-ended operators that are longer
+    // (`!=`, `<>`) are another reader's.
+    if before[..operand_end].ends_with(['<', '>', '=', '!']) {
+        return None;
+    }
+    let operand_text = before[..operand_end].trim_end();
+    let start = operand_text
+        .rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '"')))
+        .map_or(0, |p| p + operand_text[p..].chars().next().map_or(1, char::len_utf8));
+    let operand = &operand_text[start..];
+    if operand.is_empty() || operand.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    let elements = crate::core::tokenizer::predicate_rewrite::pg_array_elements(literal)?;
+    if elements.is_empty() {
+        return Some((start, end, "(1 = 0)".to_string()));
+    }
+    let terms: Vec<String> = elements.iter().map(|e| format!("{operand} {operator} {e}{element_cast}")).collect();
+    Some((start, end, format!("({})", terms.join(" OR "))))
+}
+
 /// `timezone(zone, value)` as the `((value) AT TIME ZONE zone)` it is in
 /// PostgreSQL, outside quoted text and comments: the function was "function
 /// 'timezone' is not supported yet", and ORMs write it as a column default
@@ -6596,6 +6805,29 @@ mod spaced_identifier_tests {
         assert_eq!(spaced_identifiers(r#"SELECT "a", 'b c' FROM t"#), None);
         assert_eq!(shown_spaces("Report_0x20_Id"), "Report Id");
         assert_eq!(shown_spaces("plain"), "plain");
+    }
+
+    #[test]
+    fn an_operator_over_any_of_an_array_is_spelled_out() {
+        assert_eq!(
+            quantified_array_operators("SELECT 1 FROM t WHERE ip <<= ANY('{10.0.0.0/8,192.168.0.0/16}'::inet[]) AND a = 1").as_deref(),
+            Some("SELECT 1 FROM t WHERE (ip <<= '10.0.0.0/8'::inet OR ip <<= '192.168.0.0/16'::inet) AND a = 1"),
+        );
+        assert_eq!(
+            quantified_array_operators("SELECT 1 FROM t WHERE t.n >= ANY('{}'::int[])").as_deref(),
+            Some("SELECT 1 FROM t WHERE (1 = 0)"),
+        );
+        assert_eq!(
+            quantified_array_operators("SELECT 1 FROM t WHERE ip = ANY('{10.0.0.9}'::text[]::inet[])").as_deref(),
+            Some("SELECT 1 FROM t WHERE ip = ANY('{10.0.0.9}'::inet[])"),
+        );
+        assert_eq!(quantified_array_operators("SELECT 1 FROM t WHERE ip = ANY('{10.0.0.9}'::inet[])"), None);
+        assert_eq!(
+            quantified_array_operators("SELECT 1 FROM t WHERE id = ANY(ARRAY(SELECT id FROM u WHERE (a) = 1 LIMIT 3)) AND b").as_deref(),
+            Some("SELECT 1 FROM t WHERE id = ANY(SELECT id FROM u WHERE (a) = 1 LIMIT 3) AND b"),
+        );
+        assert_eq!(quantified_array_operators("SELECT ARRAY(SELECT id FROM u) FROM t"), None);
+        assert_eq!(quantified_array_operators("SELECT 'x <<= ANY(''{a}''::inet[])' FROM t WHERE a[] IS NULL"), None);
     }
 
     #[test]

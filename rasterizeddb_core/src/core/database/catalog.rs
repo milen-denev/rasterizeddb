@@ -898,6 +898,17 @@ impl DatabaseCatalog {
             return Err("cannot drop the currently open database".to_string());
         }
 
+        // A client that has just closed its connections is still being
+        // detached for a moment: as PostgreSQL does, the DROP waits up to
+        // five seconds for the other sessions to leave before it refuses.
+        for _ in 0..50 {
+            let attached = self.databases.get(name).map(|e| e.sessions.load(Ordering::Acquire)).unwrap_or(0);
+            if attached == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
         let Some(entry) = self.databases.get(name) else {
             // A customer-controlled database whose key is gone is not served
             // but can still be dropped: removing files needs no key.
@@ -909,10 +920,6 @@ impl DatabaseCatalog {
         };
 
         let database_id = entry.database.id;
-        // Its replication slots go with it: one left behind would keep
-        // the change stream on for a database that is gone.
-        #[cfg(feature = "logical_replication")]
-        crate::core::cdc::drop_database(database_id);
         let attached = entry.sessions.load(Ordering::Acquire);
         if attached > 0 {
             return Err(format!(
@@ -920,6 +927,11 @@ impl DatabaseCatalog {
                 name, attached
             ));
         }
+        // Its replication slots go with it: one left behind would keep
+        // the change stream on for a database that is gone. Only once the
+        // DROP is going ahead: a refused one leaves them.
+        #[cfg(feature = "logical_replication")]
+        crate::core::cdc::drop_database(database_id);
         let database = entry.database.clone();
         drop(entry);
 

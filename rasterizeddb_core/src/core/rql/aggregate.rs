@@ -697,6 +697,9 @@ pub struct ComputedInput {
     /// A delimiter or an `ORDER BY` written in the call ([`AggCall`]):
     /// `COALESCE(string_agg(s, ',' ORDER BY s), '')`.
     pub call: Option<Box<AggCall>>,
+    /// `(array_agg(DISTINCT x))[1:3]`, `count(DISTINCT x) * 2`: each value
+    /// once, as on [`SelectItem::Aggregate`].
+    pub distinct: bool,
 }
 
 impl ComputedInput {
@@ -3543,7 +3546,7 @@ impl<'p> Folder<'p> {
         for (i, item) in plan.items.iter().enumerate() {
             if let SelectItem::Computed { inputs, .. } = item {
                 computed_at[i] = template.len();
-                template.extend(inputs.iter().map(|input| Acc::for_call(input.func, input.arg.as_ref(), false, input.call.as_deref())));
+                template.extend(inputs.iter().map(|input| Acc::for_call(input.func, input.arg.as_ref(), input.distinct, input.call.as_deref())));
             }
         }
         let stride = template.len();
@@ -5301,7 +5304,7 @@ mod fold_previous {
             .map(|item| match item {
                 SelectItem::Computed { inputs, .. } => inputs
                     .iter()
-                    .map(|i| Acc::for_call(i.func, i.arg.as_ref(), false, i.call.as_deref()))
+                    .map(|i| Acc::for_call(i.func, i.arg.as_ref(), i.distinct, i.call.as_deref()))
                     .collect(),
                 _ => Vec::new(),
             })
@@ -6127,6 +6130,7 @@ mod tests {
                 arg_expr: None,
                 filter: None,
                 call: None,
+                distinct: false,
             }],
             db_type: DbType::I64,
             label: "next".to_string(),
@@ -6151,7 +6155,7 @@ mod tests {
     }
 
     fn count_input(arg: Option<SchemaField>) -> ComputedInput {
-        ComputedInput { func: AggFunc::Count, arg, arg_expr: None, filter: None, call: None }
+        ComputedInput { func: AggFunc::Count, arg, arg_expr: None, filter: None, call: None, distinct: false }
     }
 
     /// An expression over bare counts takes the counting scan, and answers
@@ -6174,7 +6178,7 @@ mod tests {
         // An input that reads a column, or is not a count, needs the rows.
         let f = field("v", DbType::I64, 0);
         assert!(!is_row_count_only(&plan(vec![input_plus_one(count_input(Some(f.clone())))], vec![])));
-        let max = ComputedInput { func: AggFunc::Max, arg: Some(f), arg_expr: None, filter: None, call: None };
+        let max = ComputedInput { func: AggFunc::Max, arg: Some(f), arg_expr: None, filter: None, call: None, distinct: false };
         assert!(!is_row_count_only(&plan(vec![input_plus_one(max)], vec![])));
     }
 
@@ -6268,6 +6272,7 @@ mod tests {
                 arg_expr: None,
                 filter: None,
                 call: None,
+                distinct: false,
             }],
             db_type: DbType::I64,
             label: "x".to_string(),
@@ -6953,7 +6958,7 @@ mod fold_reference {
                     .map(|item| match item {
                         SelectItem::Computed { inputs, .. } => inputs
                             .iter()
-                            .map(|i| Acc::for_call(i.func, i.arg.as_ref(), false, i.call.as_deref()))
+                            .map(|i| Acc::for_call(i.func, i.arg.as_ref(), i.distinct, i.call.as_deref()))
                             .collect(),
                         _ => Vec::new(),
                     })
@@ -7077,7 +7082,7 @@ mod fold_reference {
                 .map(|item| match item {
                     SelectItem::Computed { inputs, .. } => inputs
                         .iter()
-                        .map(|i| Acc::for_call(i.func, i.arg.as_ref(), false, i.call.as_deref()))
+                        .map(|i| Acc::for_call(i.func, i.arg.as_ref(), i.distinct, i.call.as_deref()))
                         .collect(),
                     _ => Vec::new(),
                 })
