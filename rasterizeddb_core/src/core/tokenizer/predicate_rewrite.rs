@@ -4807,7 +4807,9 @@ fn distinct_from_expression(body: &str, schema: &SmallVec<[SchemaField; 20]>) ->
     let from = if at(is + 1, "NOT") { is + 3 } else { is + 2 };
     let left = body[..words[is].0].trim();
     let right = body[words[from].1..].trim();
-    let one_word = |side: &str| top_level_words(side).len() == 1 && !side.starts_with('(');
+    // A call is no one word (`CAST(1 AS int)`, `lower(x)`): the token rewrite
+    // below would take its name as the value and stop at its parenthesis.
+    let one_word = |side: &str| top_level_words(side).len() == 1 && !side.contains('(');
     let column_left = one_word(left) && resolve_column(left, schema).is_some();
     let simple_right = one_word(right) || right.starts_with('-') && one_word(right[1..].trim_start());
     !(column_left && simple_right)

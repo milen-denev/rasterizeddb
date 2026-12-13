@@ -61,7 +61,8 @@ fn split_name(text: &str) -> Option<Vec<String>> {
             if end < i + 2 || bytes.get(end - 1) != Some(&b'"') {
                 return None;
             }
-            parts.push(text[i + 1..end - 1].replace("\"\"", "\""));
+            // A space as the name is stored (`sql_scan::SPACE_IN_NAME`).
+            parts.push(text[i + 1..end - 1].replace("\"\"", "\"").replace(' ', crate::core::sql_scan::SPACE_IN_NAME));
             i = end;
         } else {
             let end = i + bytes[i..].iter().take_while(|b| is_identifier_byte(**b)).count();
@@ -81,6 +82,8 @@ fn split_name(text: &str) -> Option<Vec<String>> {
 
 /// A name as `regclass` prints it: bare when it needs no quotes.
 pub fn regclass_text(name: &str) -> String {
+    // A stored space (`sql_scan::SPACE_IN_NAME`) prints as the space it is.
+    let name = &*crate::core::sql_scan::shown_spaces(name);
     let plain = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
     if plain { name.to_string() } else { crate::core::rql::views::quote_ident(name) }

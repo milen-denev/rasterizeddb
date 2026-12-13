@@ -4734,13 +4734,23 @@ pub(crate) fn spaced_identifiers(sql: &str) -> Option<String> {
     if !bytes.contains(&b'"') {
         return None;
     }
+    // A setting's value is no name (`SET default_transaction_isolation =
+    // "repeatable read"`): SET, RESET and SHOW are left as written.
+    let first = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+    if ["SET", "RESET", "SHOW"].iter().any(|w| first.eq_ignore_ascii_case(w)) {
+        return None;
+    }
     let mut out: Option<String> = None;
     let mut copied = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'"' {
             let end = quoted_end(bytes, i, b'"').max(i + 1).min(bytes.len());
-            if bytes[i..end].contains(&b' ') {
+            // Nor is a collation's (`COLLATE "en US"`): it is looked up as written.
+            let before = sql[..i].trim_end();
+            let collation = before.len() >= 7 && before[before.len() - 7..].eq_ignore_ascii_case("COLLATE")
+                && !before[..before.len() - 7].bytes().last().is_some_and(is_identifier_byte);
+            if !collation && bytes[i..end].contains(&b' ') {
                 let text = out.get_or_insert_with(|| String::with_capacity(sql.len() + 16));
                 text.push_str(&sql[copied..i]);
                 text.push_str(&sql[i..end].replace(' ', SPACE_IN_NAME));
@@ -6594,6 +6604,11 @@ mod spaced_identifier_tests {
             Some(r#"SELECT "Report_0x20_Id", 'a "b c" d', $$ "e f" $$ FROM "t" -- "g h""#),
         );
         assert_eq!(spaced_identifiers(r#"SELECT "a", 'b c' FROM t"#), None);
+        assert_eq!(spaced_identifiers(r#"SET default_transaction_isolation = "repeatable read""#), None);
+        assert_eq!(
+            spaced_identifiers(r#"CREATE TABLE "a b" (c text COLLATE "no such")"#).as_deref(),
+            Some(r#"CREATE TABLE "a_0x20_b" (c text COLLATE "no such")"#),
+        );
         assert_eq!(shown_spaces("Report_0x20_Id"), "Report Id");
         assert_eq!(shown_spaces("plain"), "plain");
     }

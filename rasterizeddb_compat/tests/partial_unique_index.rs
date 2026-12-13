@@ -747,8 +747,7 @@ async fn a_rewrite_does_not_revive_an_unenforced_key() {
 
 /// What `pg_dump` writes for unique indexes. Ordering and operator-class words
 /// change nothing about which values are equal, so those indexes are enforced.
-/// An expression index is refused as unsupported (0A000); it used to fail as
-/// an unknown column (42703), as though the dump were mistyped.
+/// An expression index is built and enforced too (1.2.7; it was refused 0A000).
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_dump_index_items() {
     let server = TestServer::start().await.expect("server");
@@ -759,13 +758,9 @@ async fn pg_dump_index_items() {
     exec(&pool, "INSERT INTO acct (id, email) VALUES (1, 'a@x')").await;
     refused(&pool, "INSERT INTO acct (id, email) VALUES (2, 'a@x')").await;
 
-    for sql in [
-        "CREATE UNIQUE INDEX acct_lower ON public.acct USING btree (lower(email))",
-        "CREATE UNIQUE INDEX acct_lower_live ON public.acct USING btree (lower(email)) WHERE (deleted_at IS NULL)",
-    ] {
-        let error = sqlx::query(AssertSqlSafe(sql)).execute(&pool).await.expect_err(sql);
-        assert_eq!(sqlstate(&error).as_deref(), Some("0A000"), "{sql}: {error}");
-    }
-    // Nothing was half-created: a duplicate by a different case still goes in.
-    exec(&pool, "INSERT INTO acct (id, email) VALUES (3, 'A@x')").await;
+    exec(&pool, "CREATE UNIQUE INDEX acct_lower ON public.acct USING btree (lower(email))").await;
+    exec(&pool, "CREATE UNIQUE INDEX acct_lower_live ON public.acct USING btree (lower(email)) WHERE (deleted_at IS NULL)").await;
+    // A duplicate by a different case is a duplicate of lower(email).
+    refused(&pool, "INSERT INTO acct (id, email) VALUES (3, 'A@x')").await;
+    exec(&pool, "INSERT INTO acct (id, email) VALUES (4, 'b@x')").await;
 }

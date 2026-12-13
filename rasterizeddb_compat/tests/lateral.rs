@@ -175,14 +175,16 @@ async fn refusals_and_errors() {
     for (sql, sqlstate) in [
         ("SELECT * FROM lc c CROSS JOIN LATERAL (SELECT total FROM lo WHERE lo.cid = c.id) o", "0A000"),
         ("SELECT c.name FROM lc c RIGHT JOIN LATERAL (SELECT 1 AS x) s ON true", "0A000"),
-        (
-            "SELECT 1 FROM lc c, lo l, LATERAL (SELECT 1 AS x FROM ln2 WHERE ln2.cid = c.id AND ln2.id = l.id) s",
-            "0A000",
-        ),
         ("SELECT c.name, o.v FROM lc c CROSS JOIN LATERAL (SELECT 1 / (c.id - 2) AS v) o", "22012"),
     ] {
         assert_eq!(code(&c, sql).await, sqlstate, "{sql}");
     }
+    // An item reading two outer items is run for each pair: once refused.
+    // ln2's row 2 is customer 1's, and order 2 is the one with its id.
+    assert_eq!(
+        rows(&c, "SELECT c.id, l.id, s.x FROM lc c, lo l, LATERAL (SELECT 1 AS x FROM ln2 WHERE ln2.cid = c.id AND ln2.id = l.id) s").await,
+        ["1|2|1"]
+    );
     assert!(rows(&c, "SHOW TABLES").await.iter().all(|t| !t.contains("__cte_")));
 }
 
