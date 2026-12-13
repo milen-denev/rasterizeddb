@@ -1713,7 +1713,8 @@ async fn star_as_columns(
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0
-                && lowered[i..].starts_with(&wanted)
+                // By bytes: `i` may be inside a letter outside ASCII.
+                && lowered.as_bytes()[i..].starts_with(wanted.as_bytes())
                 && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'.' | b'"'))) =>
             {
                 spans.push((i, i + wanted.len()));
