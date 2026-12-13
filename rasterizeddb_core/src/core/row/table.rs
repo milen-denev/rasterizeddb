@@ -628,6 +628,28 @@ impl<S: StorageIO> Table<S> {
     /// filter (and, from B17, the indexes) costs on disk, for size
     /// reporting (docs/persistent-indexes.md §10, RV21). 0 for a table with
     /// no directory.
+    /// What the table's indexes take, for `pg_indexes_size`: their files
+    /// once a snapshot has written them, else an estimate of their memory
+    /// (per key its bytes' share and the map's overhead, per listed slot 8
+    /// bytes). An index held in memory with no file yet read as 0, which
+    /// says "no index" to whoever asks.
+    pub fn index_bytes(&self) -> std::io::Result<u64> {
+        self.data()?;
+        let on_disk = self.index_store_bytes()?;
+        if on_disk > 0 {
+            return Ok(on_disk);
+        }
+        let Some(view) = self.indexes()? else { return Ok(0) };
+        Ok(view
+            .list()
+            .iter()
+            .map(|index| {
+                let (keys, slots) = index.sizes();
+                (keys as u64) * 48 + (slots as u64) * 8
+            })
+            .sum())
+    }
+
     pub fn index_store_bytes(&self) -> std::io::Result<u64> {
         let _ = self.data()?;
         let len = |p: Option<std::path::PathBuf>| p.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
@@ -1587,9 +1609,19 @@ impl<S: StorageIO> Table<S> {
             load_if_proven,
         } = a;
 
+        // Here, before the row verifier and the backfill's task: both tell a
+        // reclaimed old version from damage by its transactions' outcomes.
+        let versions: StdArc<ArcSwapOption<TransactionManager>> =
+            StdArc::new(ArcSwapOption::empty());
         let checksums = crate::core::row_checksums::attach(&*io_rows).await;
         let row_verifier = checksums.as_ref().and_then(|sidecar| {
-            crate::core::row_checksums::register_verifier(&*io_pointers, io_rows.clone(), sidecar.clone(), &table_name)
+            crate::core::row_checksums::register_verifier(
+                &*io_pointers,
+                io_rows.clone(),
+                sidecar.clone(),
+                &table_name,
+                versions.clone(),
+            )
         });
         let existing_slots = io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
         // Before anything is built from rows: a revocation after this point
@@ -1906,10 +1938,6 @@ impl<S: StorageIO> Table<S> {
         if filters.is_some() {
             filters_ready.store(!needs_backfill, AtomicOrdering::Release);
         }
-        // Here, before the backfill's task: it tells a reclaimed old version
-        // from an unreadable row by its deleter's outcome.
-        let versions: StdArc<ArcSwapOption<TransactionManager>> =
-            StdArc::new(ArcSwapOption::empty());
         if let Some(filters) = filters.clone().filter(|_| needs_backfill) {
             let versions_task = versions.clone();
             let ready = filters_ready.clone();

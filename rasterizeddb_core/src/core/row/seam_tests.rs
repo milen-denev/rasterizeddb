@@ -86,6 +86,7 @@ const CALLED_ON_SHELL: &[&str] = &[
     "io_rows",
     "io_pointers",
     "index_store_bytes",
+    "index_bytes",
     "io_sequence",
     "filters",
     "indexes",
@@ -463,6 +464,7 @@ async fn a_shell_refuses_every_data_method() {
     expect("io_rows", unit(shell.io_rows()));
     expect("io_pointers", unit(shell.io_pointers()));
     expect("index_store_bytes", unit(shell.index_store_bytes()));
+    expect("index_bytes", unit(shell.index_bytes()));
     expect("io_sequence", unit(shell.io_sequence()));
     expect("filters", unit(shell.filters()));
     expect("indexes", unit(shell.indexes()));

@@ -113,6 +113,9 @@ pub struct StatementCancel {
     /// Past this many charged bytes the statement ends with 53200; 0 is no
     /// budget (`statement_memory`, `--statement-memory`).
     budget: u64,
+    /// The overrun watch has logged this statement ([`overrun_lines`]):
+    /// once each, however long it goes on.
+    overrun_logged: std::sync::atomic::AtomicBool,
 }
 
 /// What a statement over its `statement_memory` budget fails with.
@@ -171,6 +174,7 @@ impl StatementCancel {
             started: Instant::now(),
             charged: AtomicU64::new(0),
             budget: DEFAULT_BUDGET.load(Ordering::Relaxed),
+            overrun_logged: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -352,6 +356,28 @@ tokio::task_local! {
     pub static STATEMENT_CANCEL: Arc<StatementCancel>;
 }
 
+tokio::task_local! {
+    /// Who the running session is: what the statement-history reads
+    /// (`SHOW QUERIES`, `SHOW QUERY STATS`) filter by. Set by each front
+    /// end around a session (pgwire, the proxied MySQL and SQL Server ones)
+    /// or a request (native).
+    pub static VIEWER: Viewer;
+}
+
+/// The role a session runs as, for what it may read of others' work.
+#[derive(Debug, Clone)]
+pub struct Viewer {
+    pub user: String,
+    pub superuser: bool,
+}
+
+/// The running session's [`Viewer`], or `None` outside one (an internal
+/// statement, a test): readers then show only the statement's own
+/// database's, never another's.
+pub fn viewer() -> Option<Viewer> {
+    VIEWER.try_with(Clone::clone).ok()
+}
+
 /// This statement's cancel signal, or `None` outside a statement.
 pub fn current() -> Option<Arc<StatementCancel>> {
     STATEMENT_CANCEL.try_with(Arc::clone).ok()
@@ -428,6 +454,8 @@ pub fn lock_timeout() -> crate::core::mvcc::table_locks::LockTimeout {
 pub struct SessionCancel {
     key: [u8; 4],
     current: std::sync::Mutex<Option<Arc<StatementCancel>>>,
+    /// What `pg_stat_activity` reports for this session.
+    pub activity: std::sync::Mutex<Activity>,
     /// How this session's next aggregate fold ends, for a shard taking part
     /// in a cluster fan-out (sharding-plan.md B1c). Set by the shard's
     /// rshard endpoint between statements, read by the fold.
@@ -445,6 +473,187 @@ pub struct SessionCancel {
     /// so every shard's part of one fan-out answers for one epoch's ranges.
     #[cfg(feature = "sharding")]
     pub part_owned: std::sync::Mutex<Option<std::sync::Arc<crate::core::shard::ownership::Ownership>>>,
+}
+
+/// One session as `pg_stat_activity` lists it: who it is, where from, and
+/// what it is doing. The statement text is kept redacted
+/// (`core::redact::statement`), as every other place statement text reaches.
+#[derive(Debug, Clone)]
+pub struct Activity {
+    pub user: String,
+    pub database: String,
+    pub application_name: String,
+    pub client_addr: Option<std::net::IpAddr>,
+    pub client_port: Option<u16>,
+    pub backend_start: std::time::SystemTime,
+    pub xact_start: Option<std::time::SystemTime>,
+    pub query_start: Option<std::time::SystemTime>,
+    pub state_change: std::time::SystemTime,
+    /// `active`, `idle`, `idle in transaction` or `idle in transaction
+    /// (aborted)`; `starting` until the session is established.
+    pub state: &'static str,
+    pub query: String,
+    /// The protocol the client speaks: `postgres`, `native`, or `proxied`
+    /// (MySQL or SQL Server, run through a pgwire session).
+    pub protocol: &'static str,
+}
+
+impl Activity {
+    fn started() -> Self {
+        let now = std::time::SystemTime::now();
+        Activity {
+            user: String::new(),
+            database: String::new(),
+            application_name: String::new(),
+            client_addr: None,
+            client_port: None,
+            backend_start: now,
+            xact_start: None,
+            query_start: None,
+            state_change: now,
+            state: "starting",
+            query: String::new(),
+            protocol: "postgres",
+        }
+    }
+}
+
+impl SessionCancel {
+    /// Records the statement this session starts running, for
+    /// `pg_stat_activity`.
+    pub fn statement_started(&self, text: &str) {
+        let now = std::time::SystemTime::now();
+        let mut a = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        a.query = crate::core::redact::statement(text);
+        a.query_start = Some(now);
+        a.state = "active";
+        a.state_change = now;
+        if a.xact_start.is_none() {
+            a.xact_start = Some(now);
+        }
+    }
+
+    /// Records the session waiting for its client again, with the
+    /// transaction status its `ReadyForQuery` carries (`I`, `T` or `E`).
+    pub fn became_idle(&self, status: u8) {
+        let now = std::time::SystemTime::now();
+        let mut a = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        a.state = match status {
+            b'T' => "idle in transaction",
+            b'E' => "idle in transaction (aborted)",
+            _ => "idle",
+        };
+        if status == b'I' {
+            a.xact_start = None;
+        }
+        a.state_change = now;
+    }
+}
+
+/// Every live pgwire session's process id and activity, for
+/// `pg_stat_activity`.
+/// How far past its deadline a statement runs before the watch logs it: its
+/// cancel was not seen (a wait or a loop that does not ask), or it is
+/// finishing work it cannot leave half done.
+pub const OVERRUN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a statement with no deadline runs before the watch logs it.
+pub const UNBOUNDED_LOG_AFTER: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// One line per running statement: who runs it, where, for how long, and
+/// its text with its literals blanked (`redact::blank_literals`), so the
+/// log never holds a customer's values.
+fn describe(pid: i32, s: &SessionCancel, statement: &StatementCancel, now: Instant) -> String {
+    let a = s.activity.lock().unwrap_or_else(|e| e.into_inner());
+    let mut text = crate::core::redact::blank_literals(&a.query);
+    if text.len() > 300 {
+        let mut cut = 300;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push('…');
+    }
+    let ran = now.saturating_duration_since(statement.started).as_secs();
+    let limit = match statement.deadline {
+        Some(at) => format!("{} s", at.saturating_duration_since(statement.started).as_secs()),
+        None => "none".to_string(),
+    };
+    format!(
+        "pid {pid}, {} {}@{}: running {ran} s (limit {limit}), {}: {text}",
+        a.protocol, a.user, a.database, a.state
+    )
+}
+
+/// Statements that should have ended and have not, each once: past their
+/// deadline by [`OVERRUN_GRACE`], or with no deadline past
+/// [`UNBOUNDED_LOG_AFTER`]. A statement that never sees its cancel holds its
+/// locks for ever, and everything behind them waits: on 2026-12-12 a hosted
+/// database refused every statement for an hour, and nothing in its log
+/// said why.
+pub fn overrun_lines() -> Vec<String> {
+    let now = Instant::now();
+    let sessions: Vec<(i32, Arc<SessionCancel>)> =
+        registry().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(pid, s)| (*pid, s.clone())).collect();
+    let mut out = Vec::new();
+    for (pid, s) in sessions {
+        let Some(statement) = s.current.lock().unwrap_or_else(|e| e.into_inner()).clone() else { continue };
+        let over = match statement.deadline {
+            Some(at) => now >= at + OVERRUN_GRACE,
+            None => now.saturating_duration_since(statement.started) >= UNBOUNDED_LOG_AFTER,
+        };
+        if over && !statement.overrun_logged.swap(true, Ordering::AcqRel) {
+            out.push(describe(pid, &s, &statement, now));
+        }
+    }
+    out
+}
+
+/// Every statement running now, described as [`overrun_lines`] does: what
+/// a shutdown that cannot drain logs, so a stuck one is named before the
+/// process is killed.
+pub fn running_lines() -> Vec<String> {
+    let now = Instant::now();
+    let sessions: Vec<(i32, Arc<SessionCancel>)> =
+        registry().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(pid, s)| (*pid, s.clone())).collect();
+    let mut out = Vec::new();
+    for (pid, s) in sessions {
+        if let Some(statement) = s.current.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            out.push(describe(pid, &s, &statement, now));
+        }
+    }
+    out
+}
+
+/// Starts the overrun watch, once per process, on the running runtime:
+/// every 5 s, [`overrun_lines`] go to the log at warn, which every
+/// deployment keeps.
+pub fn start_overrun_watch() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+    STARTED.call_once(|| {
+        runtime.spawn(async {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                for line in overrun_lines() {
+                    log::warn!("statement past its limit and still running: {line}");
+                }
+            }
+        });
+    });
+}
+
+pub fn activities() -> Vec<(i32, Activity)> {
+    let sessions: Vec<(i32, Arc<SessionCancel>)> =
+        registry().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(pid, s)| (*pid, s.clone())).collect();
+    let mut out: Vec<(i32, Activity)> = sessions
+        .into_iter()
+        .map(|(pid, s)| (pid, s.activity.lock().unwrap_or_else(|e| e.into_inner()).clone()))
+        .collect();
+    out.sort_by_key(|(pid, _)| *pid);
+    out
 }
 
 /// See [`SessionCancel::fold`].
@@ -561,10 +770,12 @@ fn registry() -> &'static std::sync::Mutex<std::collections::HashMap<i32, Arc<Se
 /// cryptographic generator: it is all that stands between any client able to
 /// open a connection and every other session's running statement.
 pub fn register_session(key: [u8; 4]) -> CancelRegistration {
+    start_overrun_watch();
     static NEXT_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
     let session = Arc::new(SessionCancel {
         key,
         current: std::sync::Mutex::new(None),
+        activity: std::sync::Mutex::new(Activity::started()),
         #[cfg(feature = "sharding")]
         fold: std::sync::Mutex::new(Fold::Normal),
         #[cfg(feature = "sharding")]
@@ -685,6 +896,7 @@ pub fn register_token(user: &str, token: &str) -> Option<TokenRegistration> {
     let session = Arc::new(SessionCancel {
         key: [0; 4],
         current: std::sync::Mutex::new(None),
+        activity: std::sync::Mutex::new(Activity::started()),
         #[cfg(feature = "sharding")]
         fold: std::sync::Mutex::new(Fold::Normal),
         #[cfg(feature = "sharding")]
@@ -845,5 +1057,38 @@ mod memory_budget_tests {
         let err = CancelReason::MemoryBudget.eval_error();
         assert_eq!(EvalError::from_code(err.to_code()), Some(err));
         assert!(err.as_str().starts_with("out of memory: this statement held more than"));
+    }
+}
+
+#[cfg(test)]
+mod overrun_tests {
+    use super::*;
+
+    /// A statement past its deadline that has not ended is named once, its
+    /// literals blanked; one inside its deadline is not.
+    #[tokio::test]
+    async fn an_overrunning_statement_is_named_once_without_its_values() {
+        let registration = register_session(*b"ovr1");
+        {
+            let mut a = registration.session.activity.lock().unwrap();
+            a.user = "alice".into();
+            a.database = "shop".into();
+            a.protocol = "native";
+            a.query = "UPDATE cards SET pan = '4111111111111111' WHERE id = 7".into();
+        }
+        let past = Instant::now() - OVERRUN_GRACE - std::time::Duration::from_secs(1);
+        let statement = Arc::new(StatementCancel::new(Some(past)));
+        let _published = registration.session.publish(statement);
+        let lines: Vec<String> = overrun_lines().into_iter().filter(|l| l.contains("alice@shop")).collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(!lines[0].contains("4111111111111111"), "a value reached the log: {}", lines[0]);
+        assert!(lines[0].contains("UPDATE cards"), "{}", lines[0]);
+        assert!(overrun_lines().iter().all(|l| !l.contains("alice@shop")), "logged twice");
+        assert!(running_lines().iter().any(|l| l.contains("alice@shop")));
+
+        let fresh = register_session(*b"ovr2");
+        fresh.session.activity.lock().unwrap().user = "bob".into();
+        let _p = fresh.session.publish(Arc::new(StatementCancel::new(Some(Instant::now() + std::time::Duration::from_secs(60)))));
+        assert!(overrun_lines().iter().all(|l| !l.contains("bob@")));
     }
 }

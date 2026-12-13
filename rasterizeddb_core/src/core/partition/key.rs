@@ -72,6 +72,7 @@ pub fn family_of(t: &DbType) -> Result<KeyFamily, String> {
         | DbType::VECTOR
         | DbType::HALFVEC
         | DbType::SPARSEVEC
+        | DbType::TSVECTOR
         | DbType::POLYGON
         | DbType::CIRCLE
         | DbType::INT4RANGE

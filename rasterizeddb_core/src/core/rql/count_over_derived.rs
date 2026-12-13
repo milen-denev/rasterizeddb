@@ -127,6 +127,13 @@ pub fn rewrite(sql: &str) -> Option<String> {
     if order_at < from_at {
         return None;
     }
+    // The inner FROM is itself a derived table or VALUES list (a session
+    // relation such as pg_stat_activity is one): the passes after this one
+    // expect it inside a SELECT, and as a bare `FROM (VALUES …)` it was
+    // read as a table named "(values". It is materialised either way.
+    if inner[from_at + "FROM".len()..].trim_start().starts_with('(') {
+        return None;
+    }
     Some(format!("{}{}", head, inner[from_at..order_at].trim_end()))
 }
 
@@ -182,5 +189,12 @@ mod tests {
             rewrite("SELECT count(*) FROM (SELECT a FROM t WHERE b = 'LIMIT 1' AND c IN (SELECT c FROM u LIMIT 3) ORDER BY a) s").as_deref(),
             Some("SELECT count(*) FROM t WHERE b = 'LIMIT 1' AND c IN (SELECT c FROM u LIMIT 3)")
         );
+    }
+
+    #[test]
+    fn a_derived_table_inside_is_left_whole() {
+        // `count(*)` over pg_stat_activity was "relation '(VALUES' does not exist".
+        assert_eq!(rewrite("SELECT count(*) FROM (SELECT * FROM (VALUES (1),(2)) AS v(x)) s"), None);
+        assert_eq!(rewrite("SELECT count(*) FROM (SELECT x FROM ( SELECT 1 AS x ) q) s"), None);
     }
 }

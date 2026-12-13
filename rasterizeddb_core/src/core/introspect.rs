@@ -724,11 +724,11 @@ pub async fn execute(statement: &Introspect, database: &Arc<Database>) -> Vec<u8
             Err(e) => failure(&e),
         },
         Introspect::Checks => rows(checks(database)),
-        Introspect::RecentQueries(limit) => match recent_queries(*limit) {
+        Introspect::RecentQueries(limit) => match recent_queries(*limit, &database.name) {
             Ok(r) => rows(r),
             Err(e) => failure(&e),
         },
-        Introspect::QueryStats => match query_stats() {
+        Introspect::QueryStats => match query_stats(&database.name) {
             Ok(r) => rows(r),
             Err(e) => failure(&e),
         },
@@ -4284,6 +4284,7 @@ pub fn sql_type_name(db_type: &DbType) -> &'static str {
     match db_type {
         DbType::JSONB => "JSONB",
         DbType::JSONTEXT => "JSON",
+        DbType::TSVECTOR => "TSVECTOR",
         DbType::I8 => "TINYINT",
         DbType::I16 => "SMALLINT",
         DbType::I32 => "INTEGER",
@@ -4348,12 +4349,12 @@ const NO_QUERY_STATS: &str = "this server was built without the `query_stats` fe
      what it runs; rebuild with `--features query_stats`";
 
 #[cfg(not(feature = "query_stats"))]
-fn recent_queries(_limit: Option<u64>) -> Result<Vec<Row>, String> {
+fn recent_queries(_limit: Option<u64>, _database: &str) -> Result<Vec<Row>, String> {
     Err(NO_QUERY_STATS.to_string())
 }
 
 #[cfg(not(feature = "query_stats"))]
-fn query_stats() -> Result<Vec<Row>, String> {
+fn query_stats(_database: &str) -> Result<Vec<Row>, String> {
     Err(NO_QUERY_STATS.to_string())
 }
 
@@ -4362,19 +4363,34 @@ fn reset_query_stats() -> Result<String, String> {
     Err(NO_QUERY_STATS.to_string())
 }
 
-/// The last statements this server answered, newest first.
+/// Whether the running session may see a statement `username` ran in
+/// `in_database`, asked from `database`: a superuser sees every one; any
+/// other role its own, in its own database, as `pg_stat_activity` and
+/// `pg_stat_statements` show another role's work to it as nothing. Outside
+/// a session (an internal statement), the database's own alone.
+#[cfg(feature = "query_stats")]
+fn may_see(database: &str, in_database: &str, username: Option<&str>) -> bool {
+    match crate::core::cancel::viewer() {
+        Some(v) if v.superuser => true,
+        Some(v) => in_database == database && username.is_none_or(|u| u == v.user),
+        None => in_database == database,
+    }
+}
+
+/// The last statements this server answered, newest first: those the
+/// asking session may see ([`may_see`]).
 ///
 /// The text is what the client sent, minus comments and minus anything after a
-/// `PASSWORD` keyword. It is **not** filtered by who is asking: any session
-/// that can run this sees every session's statements, which is the same
-/// exposure `SHOW CONFIG` already carries and the reason
-/// [`crate::core::query_stats`] redacts before storing rather than before
-/// printing.
+/// `PASSWORD` keyword ([`crate::core::query_stats`] redacts before storing
+/// rather than before printing). It was shown to any session whatever it
+/// was: another role's statements, in another tenant's database too.
 #[cfg(feature = "query_stats")]
-fn recent_queries(limit: Option<u64>) -> Result<Vec<Row>, String> {
+fn recent_queries(limit: Option<u64>, database: &str) -> Result<Vec<Row>, String> {
     let limit = limit.map(|n| n as usize).unwrap_or(usize::MAX);
-    Ok(crate::core::query_stats::recent(limit)
+    Ok(crate::core::query_stats::recent(usize::MAX)
         .into_iter()
+        .filter(|record| may_see(database, &record.database, Some(&record.username)))
+        .take(limit)
         .map(|record| {
             let status = if record.error.is_some() {
                 "error"
@@ -4402,9 +4418,12 @@ fn recent_queries(limit: Option<u64>) -> Result<Vec<Row>, String> {
 
 /// One row per statement shape, the most expensive in total first.
 #[cfg(feature = "query_stats")]
-fn query_stats() -> Result<Vec<Row>, String> {
+fn query_stats(database: &str) -> Result<Vec<Row>, String> {
+    // Shapes are kept per database, not per role: a role that is not a
+    // superuser sees its database's, as `pg_stat_statements` lists them.
     Ok(crate::core::query_stats::aggregated()
         .into_iter()
+        .filter(|agg| may_see(database, &agg.database, None))
         .map(|agg| {
             row(&[
                 // The hash uses the whole 64-bit range, so it is reported
@@ -4523,6 +4542,34 @@ pub(crate) fn failure(message: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `SHOW QUERIES` and `SHOW QUERY STATS` showed every role's statements,
+    /// in every database, to any session. A role now sees its own in its
+    /// own database; a superuser every one; an internal statement (no
+    /// session) its database's alone.
+    #[cfg(feature = "query_stats")]
+    #[tokio::test]
+    async fn statement_history_shows_a_role_its_own() {
+        use crate::core::cancel::{VIEWER, Viewer};
+        let alice = Viewer { user: "alice".into(), superuser: false };
+        VIEWER
+            .scope(alice, async {
+                assert!(may_see("shop", "shop", Some("alice")));
+                assert!(!may_see("shop", "shop", Some("bob")), "another role's statement");
+                assert!(!may_see("shop", "other", Some("alice")), "another database's");
+                assert!(may_see("shop", "shop", None), "a statement with no role recorded, in its own database");
+                assert!(!may_see("shop", "other", None));
+            })
+            .await;
+        let root = Viewer { user: "root".into(), superuser: true };
+        VIEWER
+            .scope(root, async {
+                assert!(may_see("shop", "other", Some("bob")), "a superuser sees every one");
+            })
+            .await;
+        assert!(may_see("shop", "shop", Some("bob")));
+        assert!(!may_see("shop", "other", Some("bob")), "no session: its own database only");
+    }
 
     fn ok(sql: &str) -> Introspect {
         parse(sql).expect("recognised").expect("parsed")

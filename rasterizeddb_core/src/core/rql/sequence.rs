@@ -535,6 +535,21 @@ fn shard_prefix() -> Option<u32> {
     None
 }
 
+/// The refusal of a `SERIAL`/`SMALLSERIAL` or int4/int2 identity column on a
+/// shard, named as SQL spells the type, not the engine's `I32`.
+fn narrow_serial_on_a_shard(db_type: &crate::core::db_type::DbType) -> String {
+    use crate::core::db_type::DbType;
+    let (column, serial) = match db_type {
+        DbType::I16 | DbType::U8 | DbType::I8 => ("a smallint", "SMALLSERIAL"),
+        _ => ("an integer", "SERIAL"),
+    };
+    format!(
+        "0A000: {column} {serial} or identity column cannot draw values on a shard: each shard counts on its \
+         own, so values need the shard id in them; use bigint (BIGSERIAL, or bigint GENERATED … AS IDENTITY) or a \
+         UUID key"
+    )
+}
+
 /// A `SERIAL`-family default's value for a column of `db_type`, from its
 /// counter's `next`. On a plain node, the counter itself. On a shard, every
 /// shard draws from its own counter, so values must not collide across
@@ -548,10 +563,7 @@ pub fn shard_serial(next: i64, db_type: &crate::core::db_type::DbType) -> Result
         return Ok(next);
     };
     if *db_type != DbType::I64 {
-        return Err(format!(
-            "0A000: a {db_type} SERIAL column cannot draw values on a shard: each shard counts on its own, \
-             so values need the shard id in them; use BIGSERIAL or a UUID key"
-        ));
+        return Err(narrow_serial_on_a_shard(db_type));
     }
     if !(0..=SHARD_SERIAL_MASK).contains(&next) || shard >= (1 << 23) {
         return Err(format!(
@@ -1008,6 +1020,19 @@ impl WordReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_narrow_serial_on_a_shard_is_named_as_sql_spells_it() {
+        use crate::core::db_type::DbType;
+        let int = narrow_serial_on_a_shard(&DbType::I32);
+        assert!(int.starts_with("0A000: an integer SERIAL or identity column"), "{int}");
+        let small = narrow_serial_on_a_shard(&DbType::I16);
+        assert!(small.starts_with("0A000: a smallint SMALLSERIAL or identity column"), "{small}");
+        for text in [&int, &small] {
+            assert!(!text.contains("I32") && !text.contains("I16") && !text.contains(" a I"), "{text}");
+            assert!(text.contains("BIGSERIAL") && text.contains("UUID"), "{text}");
+        }
+    }
 
     #[test]
     fn a_nextval_expression_yields_its_sequence_name() {

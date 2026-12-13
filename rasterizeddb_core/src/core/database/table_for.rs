@@ -52,6 +52,16 @@ pub(crate) struct ExpressHandle {
     name: Box<str>,
     lock_slot: u32,
     slot: Arc<super::slots::Slot>,
+    /// For a partitioned table: the one registered under the name when the
+    /// handle was made. Its slot (`slot`) is its shell's.
+    part: Option<Arc<crate::core::partition::table::PartitionedTable>>,
+}
+
+impl ExpressHandle {
+    /// The partitioned table a partitioned table's handle was made for.
+    pub(crate) fn part(&self) -> Option<&Arc<crate::core::partition::table::PartitionedTable>> {
+        self.part.as_ref()
+    }
 }
 
 impl std::fmt::Debug for ExpressHandle {
@@ -332,7 +342,54 @@ impl Database {
             name: name.into(),
             lock_slot: crate::core::mvcc::table_locks::TableLocks::express_slot(&self.lock_key(name)),
             slot: self.slot_exactly(name)?,
+            part: None,
         })
+    }
+
+    /// [`Self::express_handle`] for a partitioned table registered under
+    /// `name` exactly as spelled: locked by that logical name, as every
+    /// statement on it is, never by its partitions'.
+    pub(crate) fn express_handle_partitioned(&self, name: &str) -> Option<ExpressHandle> {
+        if lock_exempt(name) {
+            return None;
+        }
+        let part = self.partitioned_exactly(name)?;
+        Some(ExpressHandle {
+            name: name.into(),
+            lock_slot: crate::core::mvcc::table_locks::TableLocks::express_slot(&self.lock_key(name)),
+            slot: self.slot_exactly(name)?,
+            part: Some(part),
+        })
+    }
+
+    /// [`Self::express_table`] for a partitioned table's handle: `read` is
+    /// handed the partitioned table, as an express reader of its logical
+    /// name, while that name still owns it and its shell is at
+    /// `shape_epoch`. Which partition holds a key is `read`'s to find, and
+    /// it must take its snapshot before the map it routes by (§4.4), or
+    /// check the map is unchanged after it read.
+    pub(crate) fn express_partitioned<R>(
+        &self,
+        handle: &ExpressHandle,
+        shape_epoch: u64,
+        read: impl FnOnce(&crate::core::partition::table::PartitionedTable) -> Option<R>,
+    ) -> Option<R> {
+        #[cfg(any(test, feature = "test_tokens"))]
+        if test_hooks::parks(&handle.name, TableMode::AccessShare) {
+            return None;
+        }
+        let part = handle.part.as_ref()?;
+        let _inside = self.row_locks.table_locks().express_enter(handle.lock_slot)?;
+        let slot = &handle.slot;
+        if !slot.is_live() || slot.shape_epoch() != shape_epoch {
+            return None;
+        }
+        // A DROP and CREATE under the name made another; this one is gone.
+        let current = self.partitioned_exactly(&handle.name)?;
+        if !Arc::ptr_eq(&current, part) {
+            return None;
+        }
+        read(part)
     }
 
     /// Runs `read` on the plain table `handle`'s name owns now, as an
@@ -361,6 +418,10 @@ impl Database {
         // statement path, which is where they park.
         #[cfg(any(test, feature = "test_tokens"))]
         if test_hooks::parks(&handle.name, TableMode::AccessShare) {
+            return None;
+        }
+        // A partitioned table's slot holds its shell, which has no rows.
+        if handle.part.is_some() {
             return None;
         }
         let _inside = self.row_locks.table_locks().express_enter(handle.lock_slot)?;

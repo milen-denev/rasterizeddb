@@ -638,6 +638,26 @@ fn scalar_subquery_label(sql: &str, start: usize, end: usize, inner: &str) -> Op
     if find_keyword(sql, "FROM", 0).is_some_and(|from| from < start) {
         return None;
     }
+    // At the select list's own level: between the commas of a call
+    // (`coalesce(a, (SELECT …), b)`) it is an argument, and naming it there
+    // wrote `coalesce(a, 'v' AS "v", b)`.
+    let bytes = sql.as_bytes();
+    let (mut depth, mut i) = (0i32, 0usize);
+    while i < start {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
     let before = sql[..start].trim_end();
     let upper_before = before.to_ascii_uppercase();
     let opens_item = before.ends_with(',')
@@ -752,8 +772,11 @@ async fn run_subquery_scaled(
     // read. Without it `EXISTS (SELECT 1 FROM (SELECT id FROM mt) t WHERE
     // t.id = s.id)` — and an uncorrelated `IN (SELECT … FROM (SELECT …) t)`
     // — failed as "Table not found": nothing below reads `FROM (SELECT`.
+    // A `LATERAL` item too (`CROSS JOIN LATERAL unnest(c.conkey) AS k(n)`):
+    // without it the scalar subquery read `lateral` as a relation's name.
     if crate::core::rql::cte::next_derived_table(sql).is_some()
         || crate::core::rql::table_functions::next_item(sql).is_some()
+        || crate::core::rql::lateral::next_item(sql).is_some()
         || crate::core::rql::subquery::find_correlated_scalar_subquery(sql).is_some()
     {
         if let Some(materialized) = Box::pin(crate::core::rql::cte::materialize_derived(sql, database, tx)).await? {
@@ -1114,6 +1137,22 @@ async fn run_subquery_serialized(
 ) -> Result<Vec<u8>, String> {
     let folded = fold_where_constants_checked(sql)?;
     let sql = folded.as_str();
+    // Its own subqueries resolved first, as [`run_subquery_scaled_body`]
+    // does: a `UNION` branch runs here, and one with no FROM holding
+    // `(SELECT count(*) FROM t)` reached the no-FROM parser with the
+    // subquery's text as a column name, inside a derived table or CTE (the
+    // top level substitutes before it splits the branches).
+    let substituted;
+    let sql = if crate::core::rql::join::split_union(sql).is_none()
+        && (crate::core::rql::subquery::find_in_subquery(sql).is_some()
+            || crate::core::rql::subquery::find_exists(sql).is_some()
+            || crate::core::rql::subquery::find_scalar_subquery(sql).is_some())
+    {
+        substituted = Box::pin(substitute_in_subqueries(sql, database, tx)).await?;
+        substituted.as_str()
+    } else {
+        sql
+    };
     // A subquery with no FROM, as [`run_subquery_scaled`] answers it.
     if recognize_query_purpose(sql).is_none() {
         if let Some(parsed) = crate::core::rql::no_from::parse(sql) {
@@ -15375,6 +15414,12 @@ async fn insert_values_tuples(
     // leaves the statement as replayable as a skipped count of zero does.
     let mut returned_a_row = false;
     for stmt in statements {
+        // A statement deadline or a cancel ends a long `INSERT … SELECT`
+        // between rows: only scans checked it, so a 100,000-row insert from
+        // `generate_series` ran four minutes past a 30 s statement_timeout.
+        if let Some(reason) = crate::core::cancel::tripped() {
+            return Some(ddl_error(reason.eval_error().as_str()));
+        }
         // A tuple that loses a uniqueness race is replayed *here*, rather than
         // by re-running the whole statement upstream, because only here is
         // "applied nothing" actually true: by the time tuple 200 conflicts,

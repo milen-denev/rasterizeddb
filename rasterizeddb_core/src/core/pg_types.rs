@@ -852,6 +852,11 @@ fn parse_coordinates(text: &str) -> Option<Vec<f64>> {
     Some(out)
 }
 
+/// `point(x, y)`'s value: as `parse_point` stores `'(x,y)'`.
+pub fn encode_point(x: f64, y: f64) -> Vec<u8> {
+    encode_f64s(&[x, y])
+}
+
 fn encode_f64s(values: &[f64]) -> Vec<u8> {
     let mut out = Vec::with_capacity(values.len() * 8);
     for v in values {

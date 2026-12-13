@@ -347,10 +347,18 @@ pub struct RelationTotals {
     /// at most `slots`. `None` until one has run; for a partitioned table,
     /// until every materialized partition is open and has been swept.
     pub swept_live: Option<u64>,
-    /// Rows `DELETE` removed since the instance opened (a partitioned
-    /// table's open partitions', summed): what the unswept estimate takes
-    /// off `ids_handed_out`.
+    /// Rows `DELETE` removed since the instance opened, and rows whose
+    /// inserting transaction rolled back (a partitioned table's open
+    /// partitions', summed): what the unswept estimate takes off
+    /// `ids_handed_out`.
     pub deleted_since_open: u64,
+    /// The part of `bytes` that is the table's indexes on disk
+    /// (`pg_indexes_size`; `pg_table_size` is the rest).
+    pub index_bytes: u64,
+    /// Committed inserts and deletes since the instance opened
+    /// (`pg_stat_user_tables.n_tup_ins`, `n_tup_del`).
+    pub inserted_rows: u64,
+    pub deleted_rows: u64,
 }
 
 /// The stats accessor of a [`SchemaView`].
@@ -372,6 +380,9 @@ impl SchemaStats<'_> {
                     slots: t.slots,
                     swept_live: t.swept_live,
                     deleted_since_open: t.deleted_since_open,
+                    index_bytes: t.filters,
+                    inserted_rows: t.inserted_rows,
+                    deleted_rows: t.deleted_rows,
                 })
             }
             ViewOf::Plain(table) => {
@@ -380,10 +391,11 @@ impl SchemaStats<'_> {
                 // always read them.
                 let ids_handed_out = data.ids.last_row_id.load(Ordering::Relaxed);
                 let pointers = data.io_pointers.get_len().await;
+                let index_bytes = table.index_bytes()?;
                 let bytes = data.io_rows.get_len().await
                     + pointers
                     + table.io_schema.get_len().await
-                    + table.index_store_bytes()?
+                    + index_bytes
                     + data.ids.io.get_len().await;
                 let slots = pointers / crate::core::row::row_pointer::ROW_POINTER_RECORD_LEN as u64;
                 Ok(RelationTotals {
@@ -391,7 +403,11 @@ impl SchemaStats<'_> {
                     ids_handed_out,
                     slots,
                     swept_live: data.vacuum_stats.live_rows().map(|live| live.min(slots)),
-                    deleted_since_open: data.vacuum_stats.deleted_rows.load(Ordering::Relaxed),
+                    deleted_since_open: data.vacuum_stats.deleted_rows.load(Ordering::Relaxed)
+                        + data.vacuum_stats.aborted_inserted_rows.load(Ordering::Relaxed),
+                    index_bytes,
+                    inserted_rows: data.vacuum_stats.inserted_rows.load(Ordering::Relaxed),
+                    deleted_rows: data.vacuum_stats.deleted_rows.load(Ordering::Relaxed),
                 })
             }
         }
@@ -568,6 +584,11 @@ impl Database {
     #[inline]
     pub(crate) fn slot_exactly(&self, name: &str) -> Option<Arc<Slot>> {
         self.table_slots.get(name).map(|slot| slot.value().clone())
+    }
+
+    /// The partitioned table registered under `name` exactly as spelled.
+    pub(crate) fn partitioned_exactly(&self, name: &str) -> Option<Arc<PartitionedTable>> {
+        self.partitioned_tables.get(name).map(|t| t.value().clone())
     }
 
     /// Whether a partitioned table is registered under `name` exactly as

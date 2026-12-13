@@ -462,6 +462,8 @@ pub(crate) struct Rel {
     pub indexes: Vec<Index>,
     pub constraints: Vec<Constraint>,
     pub bytes: i64,
+    /// The part of `bytes` its indexes take.
+    pub index_bytes: i64,
     pub tuples: i64,
     /// A partitioned table's key columns, outermost first, by `attnum`
     /// (`pg_partitioned_table.partattrs`); empty for any other relation.
@@ -1315,7 +1317,7 @@ pub(crate) async fn build_model(
     gathered: Gathered,
     shared: &(dyn Fn(&TableSchema) -> Vec<(String, bool, Vec<u32>, Option<String>)> + Sync),
     ready_of: &(dyn Fn(&Relation) -> bool + Sync),
-    sizes: &HashMap<String, (i64, i64)>,
+    sizes: &HashMap<String, (i64, i64, i64)>,
 ) -> Model {
     let acl = if database.has_table(crate::core::rql::privileges::ACL_TABLE) {
         crate::core::rql::privileges::load(database, tx)
@@ -1360,7 +1362,7 @@ pub(crate) async fn build_model(
             shared(&schema),
             ready_of(&relation),
         );
-        let (bytes, tuples) = sizes.get(name).copied().unwrap_or((0, 0));
+        let (bytes, tuples, index_bytes) = sizes.get(name).copied().unwrap_or((0, 0, 0));
         // A partitioned table is PostgreSQL's partitioned parent, relkind
         // 'p' with its `pg_partitioned_table` row. Its partitions are not
         // relations a client can name, so nothing lists them as children
@@ -1396,6 +1398,7 @@ pub(crate) async fn build_model(
             indexes,
             constraints,
             bytes,
+            index_bytes,
             tuples,
         });
     }
@@ -1510,6 +1513,7 @@ pub(crate) async fn build_model(
             indexes: Vec::new(),
             constraints: Vec::new(),
             bytes: 0,
+            index_bytes: 0,
             tuples: 0,
         });
     }
@@ -1528,6 +1532,7 @@ pub(crate) async fn build_model(
             indexes: Vec::new(),
             constraints: Vec::new(),
             bytes: 0,
+            index_bytes: 0,
             tuples: 1,
         });
     }
@@ -1875,6 +1880,72 @@ fn lookup() -> Option<StdArc<Model>> {
     }
 }
 
+/// `pg_table_size(rel)` / `pg_relation_size(rel)`: every file the relation
+/// owns, as `pg_class.relpages` reads it, for an oid or a name. `None`
+/// (NULL, as PostgreSQL answers an oid that names nothing) for neither, and
+/// when no model has been built for this database.
+pub fn relation_bytes(oid: Option<i64>, name: Option<&str>) -> Option<i64> {
+    relation_sizes(oid, name).map(|(all, _)| all)
+}
+
+/// A relation's (every file, its indexes' files), by oid or name.
+pub fn relation_sizes(oid: Option<i64>, name: Option<&str>) -> Option<(i64, i64)> {
+    let model = lookup()?;
+    model
+        .rels
+        .iter()
+        .find(|r| oid.is_some_and(|o| r.oid == o) || name.is_some_and(|n| r.name.eq_ignore_ascii_case(n)))
+        .map(|r| (r.bytes, r.index_bytes))
+}
+
+/// `pg_database_size(db)`: the files of every relation of the current
+/// database, for its name or oid. `Err` for another database, whose model
+/// this session does not have: PostgreSQL measures any, so a figure for the
+/// wrong one would be the silent kind of wrong.
+pub fn database_bytes(oid: Option<i64>, name: Option<&str>) -> Result<Option<i64>, String> {
+    let Some(model) = lookup() else { return Ok(None) };
+    let current = oid.is_some_and(|o| o == oid_of(&model.database)) || name.is_some_and(|n| n == model.database);
+    // Another database: a superuser's to measure, as PostgreSQL's needs
+    // CONNECT on it; on a server of tenants anyone else would learn of
+    // theirs.
+    if !current && !crate::core::cancel::viewer().is_some_and(|v| v.superuser) {
+        return Err(match name {
+            Some(n) => format!("permission denied for database {n}"),
+            None => "permission denied for that database".to_string(),
+        });
+    }
+    let sizes = DATABASE_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    let found = sizes
+        .iter()
+        .find(|(n, _)| oid.is_some_and(|o| o == oid_of(n)) || name.is_some_and(|w| w == n))
+        .map(|(_, b)| *b);
+    match found {
+        Some(b) => Ok(Some(b)),
+        None if current => Ok(Some(model.rels.iter().filter(|r| matches!(r.kind, "r" | "p" | "m")).map(|r| r.bytes).sum())),
+        None => Err(match name {
+            Some(n) => format!("database \"{n}\" does not exist"),
+            None => format!("database with OID {} does not exist", oid.unwrap_or_default()),
+        }),
+    }
+}
+
+/// What the statement's `pg_database_size` reads: each database's bytes, as
+/// `catalog_views::measure_databases` measured them for it.
+static DATABASE_SIZES: std::sync::Mutex<Vec<(String, i64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Records the databases just measured (`catalog_views::measure_databases`).
+/// Each is replaced by name, never the list: a statement measuring only its
+/// own database leaves the others a concurrent superuser's measured.
+pub fn set_database_sizes(sizes: Vec<(String, i64)>) {
+    let mut held = DATABASE_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    for (name, bytes) in sizes {
+        match held.iter_mut().find(|(n, _)| *n == name) {
+            Some(entry) => entry.1 = bytes,
+            None => held.push((name, bytes)),
+        }
+    }
+}
+
 /// `pg_get_userbyid(oid)`: the role's name, or PostgreSQL's
 /// `unknown (OID=n)`.
 pub fn user_by_id(oid: i64) -> String {
@@ -1964,6 +2035,7 @@ pub fn relation_is_publishable(oid: i64) -> bool {
 // ------------------------------------------------------------------ relations
 
 pub(crate) const NEW_VIEWS: &[&str] = &[
+    "pg_tables",
     "pg_partitioned_table",
     "pg_type",
     "pg_proc",
@@ -2011,6 +2083,19 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
     // `int2[]`: `DbType::I16` is element code 2.
     const INT2_ARRAY: DbType = DbType::ARRAYOF(2);
     Some(match view {
+        // PostgreSQL's eight columns, read off `pg_class`'s rows: a table or
+        // partitioned table, its owner's name, its indexes and row-level
+        // security; no tablespace and no rules, as `pg_class` says.
+        "pg_tables" => &[
+            ("schemaname", STRING),
+            ("tablename", STRING),
+            ("tableowner", STRING),
+            ("tablespace", STRING),
+            ("hasindexes", BOOL),
+            ("hasrules", BOOL),
+            ("hastriggers", BOOL),
+            ("rowsecurity", BOOL),
+        ],
         "pg_type" => &[
             ("oid", I64),
             ("typname", STRING),
@@ -2974,6 +3059,23 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 V::N,
             ],
         ],
+        "pg_tables" => model
+            .rels
+            .iter()
+            .filter(|rel| matches!(rel.kind, "r" | "p"))
+            .map(|rel| {
+                vec![
+                    t("public"),
+                    t(&rel.name),
+                    model.role_name(rel.owner).map_or(V::N, |name| t(&name)),
+                    V::N,
+                    V::B(!rel.indexes.is_empty()),
+                    V::B(false),
+                    V::B(false),
+                    V::B(rel.rls.0),
+                ]
+            })
+            .collect(),
         "pg_class" => {
             let mut rows = Vec::new();
             for rel in &model.rels {

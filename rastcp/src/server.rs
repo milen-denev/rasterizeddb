@@ -1187,6 +1187,9 @@ impl TcpServer {
         let Some(authenticator) = authenticator else {
             return Ok(Principal::anonymous());
         };
+        if !authenticator.required().await? {
+            return Ok(Principal::anonymous());
+        }
 
         // Derived before the stream is borrowed mutably, and derived at all
         // because an exchange that cannot bind itself to this connection must
@@ -1826,6 +1829,19 @@ impl TcpServer {
         H: Fn(Vec<u8>) -> Fut + Send + Sync + Clone + 'static,
         Fut: Future<Output = Vec<u8>> + Send + 'static,
     {
+        // Before TLS takes the stream: a second handle on the socket, for a
+        // handler to ask whether its client is still there (`peer`).
+        #[cfg(unix)]
+        let probe = {
+            use std::os::fd::AsFd;
+            match &stream {
+                Accepted::Tcp(s) => crate::peer::PeerProbe::of(s.as_fd()),
+                Accepted::Unix(s) => crate::peer::PeerProbe::of(s.as_fd()),
+            }
+            .map(Arc::new)
+        };
+        #[cfg(not(unix))]
+        let probe: Option<Arc<crate::peer::PeerProbe>> = None;
         let Some((mut tls_stream, version)) =
             Self::open_connection(stream, peer_addr, acceptor, handshake_timeout).await
         else {
@@ -1867,7 +1883,10 @@ impl TcpServer {
         };
         let own = crate::interrupt::StopSignal::new();
         let closer = ConnectionCloser(own.clone());
-        let handler = open(principal, &connection, &closer);
+        let handler = {
+            let handler = open(principal, &connection, &closer);
+            move |data: Vec<u8>| crate::peer::scope(probe.clone(), handler(data))
+        };
 
         // One stop listener and one timer for the life of the connection, in
         // place of a timer per read, per handler call and per write.

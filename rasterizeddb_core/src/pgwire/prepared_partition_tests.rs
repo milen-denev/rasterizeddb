@@ -270,6 +270,8 @@ fn two_tenants_apart(pt: &PartitionedTable) -> (i64, i64) {
 /// (`note_rewritten`): every execution parses.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_execution_routes_its_own_values() {
+    // What the statement path reads; the express lane would answer first.
+    crate::core::rql::express::test_counters::keep_off("pr_i11");
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path(), "prep_i11").await;
     let ddl = "(tenant_id BIGINT NOT NULL, grp BIGINT NOT NULL, n BIGINT, PRIMARY KEY (tenant_id, grp))";
@@ -664,6 +666,9 @@ fn every_locking_clause_is_recorded_in_row_lock() {
 /// Mutation: scope every learned parse: the locking read's runs are scoped.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_learned_read_without_a_lock_is_scoped() {
+    // What the statement path reads; the express lane would answer first.
+    crate::core::rql::express::test_counters::keep_off("pr_lock");
+    crate::core::rql::express::test_counters::keep_off("pr_lockp");
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path(), "prep_scope").await;
     exec_ok(&db, "CREATE TABLE pr_lock (k BIGINT NOT NULL PRIMARY KEY, v BIGINT)").await;
@@ -691,6 +696,8 @@ async fn only_a_learned_read_without_a_lock_is_scoped() {
                 w.simple("COMMIT").await;
             }
             let scoped = take_learned_runs(table);
+            // The express lane is kept off these tables (above): every read
+            // here is the statement path's.
             assert_eq!(scoped.len(), keys.len() - 2, "{sql}: the parse was not learned in two executions");
             let want = lock.is_empty();
             assert!(
@@ -876,6 +883,8 @@ fn pid_at(pt: &PartitionedTable, point: u64) -> u32 {
 /// partition and gets nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_cached_route_binds_each_executions_own_values() {
+    // What the statement path reads; the express lane would answer first.
+    crate::core::rql::express::test_counters::keep_off("pr_ck");
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path(), "prep_s16b_i11").await;
     exec_ok(
@@ -1370,5 +1379,66 @@ async fn a_cached_parse_is_recorded_from_its_learned_shape() {
         crate::core::query_stats::SHAPES_SERVED.load(Ordering::Relaxed) > served,
         "no cached-parse execution was recorded from its learned shape"
     );
+    close(db, dir.path());
+}
+
+/// The express lane on a partitioned table: a learned point read by its
+/// whole unique key, which holds the partition key, is answered by the one
+/// partition the key routes to, and answers exactly what the same read of
+/// a plain table holding the same rows answers: hits, misses, a row deleted
+/// since, a row inserted since, and a key in a partition nothing was ever
+/// written to.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_express_lane_answers_a_partitioned_table_as_the_statement_path_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), "prep_express").await;
+    let ddl = "(tenant_id BIGINT NOT NULL, id BIGINT NOT NULL, n TEXT, PRIMARY KEY (tenant_id, id))";
+    exec_ok(&db, &format!("CREATE TABLE pr_xp {ddl} PARTITION BY HASH (tenant_id) PARTITIONS 16")).await;
+    exec_ok(&db, &format!("CREATE TABLE pr_xp_plain {ddl}")).await;
+    let id = |t: i64| 5000 + 7 * t;
+    let values: Vec<String> = (1..=40i64).map(|t| format!("({t}, {}, 'n{t}')", id(t))).collect();
+    for table in ["pr_xp", "pr_xp_plain"] {
+        exec_ok(&db, &format!("INSERT INTO {table} (tenant_id, id, n) VALUES {}", values.join(", "))).await;
+    }
+    let read = async |w: &mut Wire, table: &str, tenant: i64, key: i64| {
+        let got = w.run(table, &[t(tenant), t(key)]).await;
+        got.rows
+    };
+    with_session(&db, async |w: &mut Wire| {
+        for table in ["pr_xp", "pr_xp_plain"] {
+            w.prepare(table, &format!("SELECT tenant_id, id, n FROM {table} WHERE tenant_id = $1 AND id = $2"), &[])
+                .await;
+        }
+        let both = async |w: &mut Wire, tenant: i64, key: i64, what: &str| {
+            let plain = read(w, "pr_xp_plain", tenant, key).await;
+            let parted = read(w, "pr_xp", tenant, key).await;
+            assert_eq!(parted, plain, "{what}: tenant {tenant}, id {key}");
+            parted
+        };
+        for round in 0..3 {
+            for tenant in 1..=40i64 {
+                let got = both(w, tenant, id(tenant), "a hit").await;
+                assert_eq!(got.len(), 1, "round {round}: tenant {tenant}");
+            }
+        }
+        assert!(
+            crate::core::rql::express::test_counters::answered_on("pr_xp") > 0,
+            "the lane never answered the partitioned table"
+        );
+        let answered = crate::core::rql::express::test_counters::answered_on("pr_xp");
+        assert!(both(w, 3, id(4), "a key with another tenant's id").await.is_empty());
+        assert!(both(w, 900, id(900), "a tenant never written").await.is_empty());
+        w.simple("DELETE FROM pr_xp WHERE tenant_id = 5").await;
+        w.simple("DELETE FROM pr_xp_plain WHERE tenant_id = 5").await;
+        assert!(both(w, 5, id(5), "a deleted row").await.is_empty());
+        w.simple("INSERT INTO pr_xp (tenant_id, id, n) VALUES (41, 5287, 'late')").await;
+        w.simple("INSERT INTO pr_xp_plain (tenant_id, id, n) VALUES (41, 5287, 'late')").await;
+        assert_eq!(both(w, 41, id(41), "a row inserted since").await.len(), 1);
+        assert!(
+            crate::core::rql::express::test_counters::answered_on("pr_xp") > answered,
+            "the lane stopped answering after the writes"
+        );
+    })
+    .await;
     close(db, dir.path());
 }
