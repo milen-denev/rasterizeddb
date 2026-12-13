@@ -35,7 +35,8 @@
 //! - `js.timeout_ms`: how long one call may run; the statement's own cancel
 //!   signal (`statement_timeout`, a `CancelRequest`) stops it too.
 //! - No file, socket, timer or module: a function computes over its
-//!   arguments and nothing else.
+//!   arguments and nothing else. An `async` function's promise is run to
+//!   its end by its own microtasks.
 //!
 //! A runtime that hit a limit is dropped and made again by the next call.
 //!
@@ -133,17 +134,22 @@ pub fn refusal() -> Option<(&'static str, String)> {
 /// it) is read, then how each argument of `arg_types` is bound: the first
 /// argument of [`CALL_FUNCTION`].
 ///
-/// Result: `b` boolean, `i` integer of 32 bits or fewer, `l` bigint, `d` a
-/// float, `j` JSON, `t` text for the return type to read. Argument: `j`
-/// parsed as JSON, `-` by the value's own type.
-pub fn shape(return_type: &str, arg_types: &[String]) -> String {
+/// `<result><flags>:<arguments>`. Result: `b` boolean, `i` integer of 32
+/// bits or fewer, `l` bigint, `d` a float, `j` JSON, `a` an array as JSON (a
+/// set-returning function's rows), `t` text for the return type to read.
+/// Flags: `s` strict (a NULL argument answers NULL, uncalled), `i` immutable
+/// (a call with the arguments of the one before it answers as it did).
+/// Argument: `j` parsed as JSON, `-` by the value's own type.
+pub fn shape(return_type: &str, arg_types: &[String], attributes: Attributes) -> String {
     let base = |t: &str| {
         let t = t.trim();
         t.split(['(', '[']).next().unwrap_or(t).trim().to_string()
     };
     let is_array = |t: &str| t.contains('[');
-    let mut out = String::with_capacity(1 + arg_types.len());
-    out.push(if is_array(return_type) {
+    let mut out = String::with_capacity(4 + arg_types.len());
+    out.push(if attributes.rows {
+        'a'
+    } else if is_array(return_type) {
         't'
     } else {
         match base(return_type).as_str() {
@@ -155,10 +161,91 @@ pub fn shape(return_type: &str, arg_types: &[String]) -> String {
             _ => 't',
         }
     });
+    if attributes.strict {
+        out.push('s');
+    }
+    if attributes.immutable {
+        out.push('i');
+    }
+    out.push(':');
     for t in arg_types {
         out.push(if !is_array(t) && matches!(base(t).as_str(), "json" | "jsonb") { 'j' } else { '-' });
     }
     out
+}
+
+/// What of a function's declaration a call acts on ([`shape`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Attributes {
+    /// `STRICT` / `RETURNS NULL ON NULL INPUT`.
+    pub strict: bool,
+    /// `IMMUTABLE`.
+    pub immutable: bool,
+    /// A set-returning function: the result is an array, a row an element.
+    pub rows: bool,
+}
+
+/// The parameters a trigger function's body sees, in order.
+pub const TRIGGER_PARAMETERS: &[&str] =
+    &["NEW", "OLD", "TG_OP", "TG_NAME", "TG_TABLE_NAME", "TG_WHEN", "TG_LEVEL", "TG_ARGV"];
+
+/// What a trigger sees of the write it was fired by.
+pub struct TriggerCall<'a> {
+    /// The trigger function's name and body.
+    pub function: &'a str,
+    pub body: &'a str,
+    /// The rows as JSON objects, `None` where there is none.
+    pub new: Option<String>,
+    pub old: Option<String>,
+    /// `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`.
+    pub op: &'a str,
+    pub name: &'a str,
+    pub table: &'a str,
+    /// `BEFORE`, `AFTER`, `INSTEAD OF`.
+    pub when: &'a str,
+    /// `ROW`, `STATEMENT`.
+    pub level: &'a str,
+    pub args: &'a [String],
+}
+
+/// Runs a trigger function: `Ok(None)` when it returned `null` (the row is
+/// skipped), otherwise the row it returned as a JSON object. A body that
+/// returns nothing answers `NEW` as the body left it (`OLD` for a delete).
+pub fn call_trigger(call: &TriggerCall<'_>) -> Result<Option<String>, String> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::expr::Value;
+    let text = |s: &str| Value::Data { bytes: s.as_bytes().to_vec(), db_type: DbType::STRING };
+    let document = |d: &Option<String>| d.as_deref().map_or(Value::Null, text);
+    // The body in a function of its own, so `return` with nothing and no
+    // `return` are told from `return null`.
+    let body = format!(
+        "const __row = (function(){{\n{}\n}})();\nreturn __row === undefined ? (NEW === null ? OLD : NEW) : __row;",
+        call.body
+    );
+    let names: Vec<String> = TRIGGER_PARAMETERS.iter().map(|p| p.to_string()).collect();
+    let argv = serde_json::to_string(call.args).unwrap_or_else(|_| "[]".to_string());
+    let args = [
+        text("j:jj-----j"),
+        text(&encode_source(call.function, &names, &body)),
+        document(&call.new),
+        document(&call.old),
+        text(call.op),
+        text(call.name),
+        text(call.table),
+        text(call.when),
+        text(call.level),
+        text(&argv),
+    ];
+    match self::call(&args)? {
+        Value::Null => Ok(None),
+        Value::Data { bytes, .. } => String::from_utf8(bytes).map(Some).map_err(|e| e.to_string()),
+    }
+}
+
+/// [`check`] for a trigger function's body.
+pub fn check_trigger(name: &str, body: &str) -> Result<(), String> {
+    let names: Vec<String> = TRIGGER_PARAMETERS.iter().map(|p| p.to_string()).collect();
+    check(name, &names, body)
 }
 
 /// The function as the second argument of [`CALL_FUNCTION`] carries it: hex
@@ -247,14 +334,25 @@ pub fn call(args: &[crate::core::rql::expr::Value]) -> Result<crate::core::rql::
     let (Some(Value::Data { bytes: shape, .. }), Some(Value::Data { bytes: source, .. })) = (args.first(), args.get(1)) else {
         return Err("a JavaScript call's source could not be read".to_string());
     };
+    let args = &args[2..];
+    let colon = shape.iter().position(|b| *b == b':').unwrap_or(shape.len());
+    let flags = shape.get(1..colon).unwrap_or_default();
+    if flags.contains(&b's') && args.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
     #[cfg(feature = "js_functions")]
     {
         CALLS.fetch_add(1, Ordering::Relaxed);
-        engine::call(shape, source, &args[2..])
+        let how = engine::How {
+            result: shape.first().copied().unwrap_or(b't'),
+            arguments: shape.get(colon + 1..).unwrap_or_default(),
+            immutable: flags.contains(&b'i'),
+        };
+        engine::call(how, source, args)
     }
     #[cfg(not(feature = "js_functions"))]
     {
-        let _ = (shape, source);
+        let _ = (shape, source, args, flags);
         Err("JavaScript functions are not built into this server (feature js_functions)".to_string())
     }
 }
@@ -284,8 +382,9 @@ mod engine {
     const MAX_SAFE: i64 = (1 << 53) - 1;
 
     /// What a function's context is made with: the language's own objects
-    /// and nothing that reaches outside (no `Performance`, no `Promise`:
-    /// a function answers when it returns).
+    /// and nothing that reaches outside. `Promise` is there for `async`
+    /// functions; with no timer and no I/O one settles from its own
+    /// microtasks or never.
     type Intrinsics = (
         intrinsic::Date,
         intrinsic::Eval,
@@ -294,11 +393,21 @@ mod engine {
         intrinsic::Json,
         intrinsic::MapSet,
         intrinsic::TypedArrays,
+        intrinsic::Promise,
     );
+
+    /// A call's shape, read (`super::shape`).
+    pub(super) struct How<'a> {
+        pub(super) result: u8,
+        pub(super) arguments: &'a [u8],
+        pub(super) immutable: bool,
+    }
 
     struct Compiled {
         name: String,
         function: Persistent<Function<'static>>,
+        /// An immutable function's last call: its arguments and its answer.
+        last_call: Option<(Vec<Value>, Value)>,
         context: Context,
     }
 
@@ -384,13 +493,22 @@ mod engine {
         let function = context.with(|ctx| {
             // The body is a function's: `return` answers. Strict, so a
             // misspelt name is an error and not a global.
-            let source = format!("(function({params}){{\"use strict\";\n{body}\n}})");
-            match ctx.eval::<Function, _>(source) {
+            let source = |kind: &str| format!("({kind}({params}){{\"use strict\";\n{body}\n}})");
+            match ctx.eval::<Function, _>(source("function")) {
                 Ok(f) => Ok(Persistent::save(&ctx, f)),
-                Err(e) => Err(format!("javascript function {name}: {}", thrown(&ctx, e))),
+                Err(e) => {
+                    let said = thrown(&ctx, e);
+                    // A body that awaits is an async function's.
+                    if body.contains("await")
+                        && let Ok(f) = ctx.eval::<Function, _>(source("async function"))
+                    {
+                        return Ok(Persistent::save(&ctx, f));
+                    }
+                    Err(format!("javascript function {name}: {said}"))
+                }
             }
         })?;
-        Ok(Compiled { name: name.to_string(), function, context })
+        Ok(Compiled { name: name.to_string(), function, last_call: None, context })
     }
 
     pub(super) fn check(name: &str, params: &str, body: &str) -> Result<(), String> {
@@ -481,13 +599,22 @@ mod engine {
     }
 
     fn result<'js>(ctx: &Ctx<'js>, name: &str, value: rquickjs::Value<'js>, how: u8) -> Result<Value, String> {
+        let fail = |e: rquickjs::Error| format!("javascript function {name}: {}", thrown(ctx, e));
+        // An `async` function's promise: its jobs are run until it settles.
+        // Nothing outside can settle it, so one still pending then never will.
+        let value = match value.as_promise() {
+            Some(promise) => match promise.finish::<rquickjs::Value>() {
+                Ok(settled) => settled,
+                Err(rquickjs::Error::WouldBlock) => {
+                    return Err(format!("javascript function {name} returned a promise that never settles"));
+                }
+                Err(e) => return Err(fail(e)),
+            },
+            None => value,
+        };
         if value.is_null() || value.is_undefined() {
             return Ok(Value::Null);
         }
-        if value.is_promise() {
-            return Err(format!("javascript function {name} returned a promise: async functions are not supported"));
-        }
-        let fail = |e: rquickjs::Error| format!("javascript function {name}: {}", thrown(ctx, e));
         let data = |bytes: Vec<u8>, db_type: DbType| Value::Data { bytes, db_type };
         let stringified = |value: rquickjs::Value<'js>| -> Result<Option<String>, String> {
             match ctx.json_stringify(value).map_err(fail)? {
@@ -514,7 +641,13 @@ mod engine {
                 };
                 data(v.to_le_bytes().to_vec(), DbType::F64)
             }
-            b'j' => match stringified(value)? {
+            b'a' if !value.is_array() => {
+                return Err(format!(
+                    "javascript function {name} returns a set: it must return an array, not a {}",
+                    value.type_name()
+                ));
+            }
+            b'j' | b'a' => match stringified(value)? {
                 Some(text) => data(text.into_bytes(), DbType::STRING),
                 None => Value::Null,
             },
@@ -542,7 +675,7 @@ mod engine {
         })
     }
 
-    pub(super) fn call(shape: &[u8], source: &[u8], args: &[Value]) -> Result<Value, String> {
+    pub(super) fn call(how: How<'_>, source: &[u8], args: &[Value]) -> Result<Value, String> {
         THREAD.with(|slot| {
             let mut slot = slot.try_borrow_mut().map_err(|_| "a JavaScript function cannot call into SQL".to_string())?;
             if slot.is_none() {
@@ -562,7 +695,10 @@ mod engine {
             if thread.last.as_deref() != Some(source) {
                 thread.last = Some(source.into());
             }
-            let compiled = thread.functions.get(source).expect("compiled above");
+            let compiled = thread.functions.get_mut(source).expect("compiled above");
+            if how.immutable && compiled.last_call.as_ref().is_some_and(|(last, _)| last.as_slice() == args) {
+                return Ok(compiled.last_call.as_ref().expect("checked").1.clone());
+            }
             let name = compiled.name.as_str();
 
             let limit = super::timeout_ms();
@@ -572,12 +708,12 @@ mod engine {
                 let function = compiled.function.clone().restore(&ctx).map_err(|e| format!("javascript function {name}: {e}"))?;
                 let mut bound = Args::new(ctx.clone(), args.len());
                 for (i, arg) in args.iter().enumerate() {
-                    let how = shape.get(i + 1).copied().unwrap_or(b'-');
-                    let value = bind(&ctx, arg, how).map_err(|e| format!("javascript function {name}: {e}"))?;
+                    let kind = how.arguments.get(i).copied().unwrap_or(b'-');
+                    let value = bind(&ctx, arg, kind).map_err(|e| format!("javascript function {name}: {e}"))?;
                     bound.push_arg(value).map_err(|e| format!("javascript function {name}: {e}"))?;
                 }
                 match bound.apply::<rquickjs::Value>(&function) {
-                    Ok(value) => result(&ctx, name, value, shape.first().copied().unwrap_or(b't')),
+                    Ok(value) => result(&ctx, name, value, how.result),
                     Err(e) => {
                         let said = thrown(&ctx, e);
                         Err(match STOPPED.get() {
@@ -593,6 +729,8 @@ mod engine {
             let spent = STOPPED.take().is_some() || answer.as_ref().is_err_and(|e| e.contains("out of memory"));
             if spent {
                 *slot = None;
+            } else if how.immutable && let Ok(value) = &answer {
+                compiled.last_call = Some((args.to_vec(), value.clone()));
             }
             answer
         })
@@ -635,9 +773,13 @@ mod tests {
 
     /// Runs `body` as a function of `params` returning `ret`.
     fn run(ret: &str, params: &[(&str, &str)], body: &str, args: &[Value]) -> Result<String, String> {
+        run_as(ret, params, body, args, Attributes::default())
+    }
+
+    fn run_as(ret: &str, params: &[(&str, &str)], body: &str, args: &[Value], attributes: Attributes) -> Result<String, String> {
         let names: Vec<String> = params.iter().map(|(n, _)| n.to_string()).collect();
         let types: Vec<String> = params.iter().map(|(_, t)| t.to_string()).collect();
-        let mut all = vec![text(&shape(ret, &types)), text(&encode_source("f", &names, body))];
+        let mut all = vec![text(&shape(ret, &types, attributes)), text(&encode_source("f", &names, body))];
         all.extend_from_slice(args);
         call(&all).map(|v| shown(&v))
     }
@@ -738,8 +880,68 @@ mod tests {
         assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
         let (name, params, back) = decode_source(hex.as_bytes()).unwrap();
         assert_eq!((name.as_str(), params.as_str(), back.as_str()), ("f", "a,$2,$3", body));
-        assert_eq!(shape("jsonb", &["json".into(), "integer".into(), "text[]".into()]), "jj--");
-        assert_eq!(shape("varchar(10)", &[]), "t");
-        assert_eq!(shape("integer[]", &[]), "t");
+        let plain = Attributes::default();
+        assert_eq!(shape("jsonb", &["json".into(), "integer".into(), "text[]".into()], plain), "j:j--");
+        assert_eq!(shape("varchar(10)", &[], plain), "t:");
+        assert_eq!(shape("integer[]", &[], plain), "t:");
+        assert_eq!(shape("integer", &["integer".into()], Attributes { strict: true, immutable: true, rows: false }), "isi:-");
+        assert_eq!(shape("integer", &[], Attributes { rows: true, ..plain }), "a:");
+    }
+
+    #[test]
+    fn attributes_are_acted_on() {
+        let _knobs = KNOBS.lock();
+        set_enabled(true);
+        let strict = Attributes { strict: true, ..Attributes::default() };
+        // Strict: a NULL argument answers NULL and the body is not run.
+        assert_eq!(run_as("text", &[("a", "text")], "throw new Error('ran')", &[Value::Null], strict).unwrap(), "NULL");
+        assert!(run_as("text", &[("a", "text")], "throw new Error('ran')", &[text("x")], strict).is_err());
+        // Immutable: the same arguments again answer as before, uncalled; a
+        // counter kept in the function's own scope shows it.
+        let immutable = Attributes { immutable: true, ..Attributes::default() };
+        let body = "globalThis.n = (globalThis.n || 0) + 1; return a + ':' + globalThis.n";
+        let first = run_as("text", &[("a", "text")], body, &[text("x")], immutable).unwrap();
+        assert_eq!(run_as("text", &[("a", "text")], body, &[text("x")], immutable).unwrap(), first);
+        assert_ne!(run_as("text", &[("a", "text")], body, &[text("y")], immutable).unwrap(), first.replace('x', "y"));
+        // An async function's value is what its promise settles to.
+        assert_eq!(run("integer", &[("a", "integer")], "return (async () => (await a) + 1)()", &[int(1)]).unwrap(), "2");
+        assert_eq!(run("text", &[], "return Promise.resolve('p').then(v => v + 'q')", &[]).unwrap(), "pq");
+        assert_eq!(run("integer", &[("a", "integer")], "const b = await Promise.resolve(a); return b * 3", &[int(2)]).unwrap(), "6");
+        let e = run("text", &[], "return Promise.reject(new Error('nope'))", &[]).unwrap_err();
+        assert!(e.contains("nope"), "{e}");
+        let e = run("text", &[], "return new Promise(() => {})", &[]).unwrap_err();
+        assert!(e.contains("never settles"), "{e}");
+        // A set's rows are an array.
+        let rows = Attributes { rows: true, ..Attributes::default() };
+        assert_eq!(run_as("integer", &[], "return [1, 2]", &[], rows).unwrap(), "[1,2]");
+        assert!(run_as("integer", &[], "return 1", &[], rows).unwrap_err().contains("must return an array"));
+    }
+
+    #[test]
+    fn a_trigger_function_sees_and_answers_rows() {
+        let _knobs = KNOBS.lock();
+        set_enabled(true);
+        let call = |body: &'static str, new: Option<&str>, old: Option<&str>| {
+            call_trigger(&TriggerCall {
+                function: "trg",
+                body,
+                new: new.map(str::to_string),
+                old: old.map(str::to_string),
+                op: "UPDATE",
+                name: "t1",
+                table: "items",
+                when: "BEFORE",
+                level: "ROW",
+                args: &["x".to_string()],
+            })
+        };
+        let new = Some(r#"{"id":1,"v":"a"}"#);
+        assert_eq!(call("NEW.v = NEW.v + TG_ARGV[0] + TG_OP; return NEW", new, None).unwrap().unwrap(), r#"{"id":1,"v":"axUPDATE"}"#);
+        // No return: NEW as the body left it.
+        assert_eq!(call("NEW.id += 1", new, None).unwrap().unwrap(), r#"{"id":2,"v":"a"}"#);
+        assert_eq!(call("return null", new, None).unwrap(), None);
+        assert_eq!(call("", None, Some(r#"{"id":9}"#)).unwrap().unwrap(), r#"{"id":9}"#);
+        assert!(call("throw new Error(TG_TABLE_NAME + ' is closed')", new, None).unwrap_err().contains("items is closed"));
+        assert!(check_trigger("trg", "return NEW +").is_err());
     }
 }

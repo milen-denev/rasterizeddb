@@ -119,13 +119,106 @@ async fn javascript_functions_run_over_rows() {
     // What is refused at CREATE.
     for (sql, expected) in [
         ("CREATE FUNCTION bad() RETURNS int LANGUAGE javascript AS 'return 1 +'", "42601"),
-        ("CREATE FUNCTION many() RETURNS SETOF int LANGUAGE javascript AS 'return 1'", "0A000"),
-        ("CREATE PROCEDURE proc() LANGUAGE javascript AS 'return 1'", "0A000"),
-        ("CREATE FUNCTION trg() RETURNS trigger LANGUAGE javascript AS 'return 1'", "0A000"),
+        ("CREATE FUNCTION badtrg() RETURNS trigger LANGUAGE javascript AS 'return NEW +'", "42601"),
         ("CREATE FUNCTION add2(int, int) RETURNS int LANGUAGE javascript AS 'return 0'", "42723"),
     ] {
         assert_eq!(error(&c, sql).await.0, expected, "{sql}");
     }
+
+    // STRICT, IMMUTABLE and async bodies.
+    c.batch_execute(
+        "CREATE FUNCTION sfn(a text) RETURNS text LANGUAGE javascript STRICT AS 'return a === null ? \"called\" : a + \"!\"'; \
+         CREATE FUNCTION nfn(a text) RETURNS text LANGUAGE javascript AS 'return a === null ? \"called\" : a + \"!\"'; \
+         CREATE FUNCTION rfn(a text) RETURNS text LANGUAGE javascript RETURNS NULL ON NULL INPUT AS 'return \"called\"'; \
+         CREATE FUNCTION imm(a int) RETURNS int LANGUAGE javascript IMMUTABLE AS 'return a + 1'; \
+         CREATE FUNCTION asy(a int) RETURNS int LANGUAGE javascript AS 'const b = await Promise.resolve(a); return b * 2'; \
+         CREATE FUNCTION asy2(a int) RETURNS int LANGUAGE javascript AS 'return (async () => a + 100)()'",
+    )
+    .await
+    .expect("attributes");
+    for (sql, expected) in [
+        ("SELECT sfn(NULL), sfn('x'), nfn(NULL), rfn(NULL)", &["NULL|x!|called|NULL"][..]),
+        ("SELECT sfn(name) FROM jt ORDER BY id", &["WIDGET!", "GADGET x0!", "NULL"]),
+        ("SELECT imm(qty), imm(1) FROM jt ORDER BY id", &["4|2", "1|2", "NULL|2"]),
+        ("SELECT asy(21), asy2(qty) FROM jt WHERE id = 1", &["42|103"]),
+    ] {
+        assert_eq!(rows(&c, sql).await, expected, "{sql}");
+    }
+
+    // Set-returning functions and calls in a FROM list.
+    c.batch_execute(
+        "CREATE TABLE st (id INT PRIMARY KEY, v TEXT); \
+         CREATE FUNCTION nums(n int) RETURNS SETOF int LANGUAGE javascript AS \
+           'return Array.from({length: n}, (_, i) => i + 1)'; \
+         CREATE FUNCTION pairs(n int) RETURNS TABLE(k int, label text, extra jsonb) LANGUAGE javascript AS $$ \
+           return [{k: 1, label: 'a', extra: {deep: [1]}}, {k: n, label: null}] $$; \
+         CREATE FUNCTION mk(base int) RETURNS SETOF st LANGUAGE javascript AS $$ \
+           return [{id: base, v: 'q'}, {id: base + 1, v: \"it's\"}] $$; \
+         CREATE FUNCTION notarray() RETURNS SETOF int LANGUAGE javascript AS 'return 5'",
+    )
+    .await
+    .expect("sets");
+    for (sql, expected) in [
+        ("SELECT * FROM nums(3)", &["1", "2", "3"][..]),
+        ("SELECT nums FROM nums(2) ORDER BY 1 DESC", &["2", "1"]),
+        ("SELECT sum(x) FROM nums(4) AS x", &["10"]),
+        ("SELECT k, label, extra->'deep' FROM pairs(5) ORDER BY k", &["1|a|[1]", "5|NULL|NULL"]),
+        ("SELECT id, v FROM mk(7) ORDER BY id", &["7|q", "8|it's"]),
+        ("SELECT jt.id, p.label FROM jt JOIN pairs(2) p ON p.k = jt.id ORDER BY jt.id", &["1|a", "2|NULL"]),
+        ("SELECT count(*) FROM nums(0)", &["0"]),
+        // A function that returns a value is one row.
+        ("SELECT * FROM half(8)", &["4"]),
+    ] {
+        assert_eq!(rows(&c, sql).await, expected, "{sql}");
+    }
+    c.batch_execute("INSERT INTO st SELECT id, v FROM mk(1)").await.expect("insert from a set");
+    assert_eq!(rows(&c, "SELECT id, v FROM st ORDER BY id").await, ["1|q", "2|it's"]);
+    let (_, message) = error(&c, "SELECT * FROM notarray()").await;
+    assert!(message.contains("must return an array"), "{message}");
+    let (code, _) = error(&c, "SELECT nums(2)").await;
+    assert_eq!(code, "0A000");
+
+    // Procedures.
+    c.batch_execute("CREATE PROCEDURE jp(a int) LANGUAGE javascript AS 'if (a < 0) throw new Error(\"negative\")'")
+        .await
+        .expect("procedure");
+    c.batch_execute("CALL jp(1)").await.expect("call");
+    let (_, message) = error(&c, "CALL jp(-1)").await;
+    assert!(message.contains("javascript function jp: Error: negative"), "{message}");
+
+    // Trigger functions.
+    c.batch_execute(
+        "CREATE TABLE tt (id INT PRIMARY KEY, v TEXT, n INT, op TEXT, ok BOOLEAN, doc JSONB); \
+         CREATE FUNCTION stamp() RETURNS trigger LANGUAGE javascript AS $$ \
+           if (NEW.n < 0) return null; \
+           NEW.v = NEW.v.toUpperCase(); \
+           NEW.op = TG_OP + ':' + TG_WHEN + ':' + TG_LEVEL + ':' + TG_TABLE_NAME + ':' + TG_ARGV.length; \
+           NEW.ok = NEW.n > 5; \
+           NEW.doc = {n: NEW.n, was: OLD === null ? null : OLD.v}; \
+           return NEW $$; \
+         CREATE FUNCTION bump_n() RETURNS trigger LANGUAGE javascript AS 'NEW.n += 1'; \
+         CREATE FUNCTION guard() RETURNS trigger LANGUAGE javascript AS \
+           'if (OLD.id === 1) throw new Error(\"keep \" + OLD.id)'; \
+         CREATE TABLE seen (what TEXT); \
+         CREATE TRIGGER a_bump BEFORE INSERT ON tt FOR EACH ROW EXECUTE FUNCTION bump_n(); \
+         CREATE TRIGGER b_stamp BEFORE INSERT OR UPDATE ON tt FOR EACH ROW EXECUTE FUNCTION stamp(); \
+         CREATE TRIGGER c_guard BEFORE DELETE ON tt FOR EACH ROW EXECUTE FUNCTION guard()",
+    )
+    .await
+    .expect("triggers");
+    c.batch_execute("INSERT INTO tt (id, v, n) VALUES (1, 'a', 9), (2, 'b', -5), (3, 'c', 1)").await.expect("triggered insert");
+    assert_eq!(
+        rows(&c, "SELECT id, v, n, op, ok, doc->>'n', doc->>'was' FROM tt ORDER BY id").await,
+        ["1|A|10|INSERT:BEFORE:ROW:tt:0|t|10|NULL", "3|C|2|INSERT:BEFORE:ROW:tt:0|f|2|NULL"]
+    );
+    c.batch_execute("UPDATE tt SET v = 'zed' WHERE id = 3").await.expect("triggered update");
+    assert_eq!(rows(&c, "SELECT v, n, op, doc->>'was' FROM tt WHERE id = 3").await, ["ZED|2|UPDATE:BEFORE:ROW:tt:0|C"]);
+    let (_, message) = error(&c, "DELETE FROM tt WHERE id = 1").await;
+    assert!(message.contains("javascript function guard: Error: keep 1"), "{message}");
+    c.batch_execute("DELETE FROM tt WHERE id = 3").await.expect("triggered delete");
+    assert_eq!(rows(&c, "SELECT id FROM tt ORDER BY id").await, ["1"]);
+    let (code, _) = error(&c, "SELECT stamp()").await;
+    assert_eq!(code, "0A000");
 
     // Replaced and dropped as any function is.
     c.batch_execute("CREATE OR REPLACE FUNCTION add2(int, int) RETURNS int LANGUAGE javascript AS 'return $1 * $2'")

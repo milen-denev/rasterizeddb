@@ -530,6 +530,10 @@ async fn run_statements(
     for stmt in stmts {
         match stmt {
             PlStmt::Null => {}
+            // Run whole by `fire_one`; it is no statement of a PL/pgSQL body.
+            PlStmt::JavaScript { function, .. } => {
+                return Ok(Err(("0A000".into(), format!("javascript function {function}() can only run as a trigger"))));
+            }
             PlStmt::Assign { target, expr } => {
                 let text = match substitute(expr, ctx, new.as_ref(), old.as_ref(), vars) {
                     Ok(text) => text,
@@ -1007,6 +1011,9 @@ async fn fire_one(
     new: Option<Values>,
     old: Option<Values>,
 ) -> io::Result<Result<Option<Values>, Failure>> {
+    if let [PlStmt::JavaScript { function, body }] = block.body.as_slice() {
+        return Ok(fire_javascript(trigger, function, body, event, fields, new, old));
+    }
     let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields };
     let mut vars: Vec<(String, String, Option<String>)> = Vec::new();
     for (name, ty, init) in &block.declarations {
@@ -1040,6 +1047,97 @@ async fn fire_one(
         }
         _ => new_row.or(old),
     }))
+}
+
+/// A row as the JSON object a JavaScript trigger function sees: a column
+/// a member, its value a boolean, a number (one a double holds exactly; a
+/// longer one stays a string), a document, or the value's text.
+fn javascript_row(row: &Values, fields: &[crate::core::row::schema::SchemaField]) -> String {
+    use crate::core::db_type::DbType;
+    use serde_json::Value as J;
+    let mut object = serde_json::Map::with_capacity(row.len());
+    for (name, value) in row {
+        let Some(text) = value else {
+            object.insert(name.clone(), J::Null);
+            continue;
+        };
+        let string = || J::String(text.clone());
+        let json = match field(fields, name).map(|f| (&f.db_type, f.json_text)) {
+            Some((DbType::BOOL, _)) => J::Bool(matches!(text.as_str(), "t" | "true")),
+            Some((DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32, _)) => {
+                match text.parse::<i64>() {
+                    Ok(v) if v.unsigned_abs() < 1 << 53 => J::from(v),
+                    _ => string(),
+                }
+            }
+            Some((DbType::F32 | DbType::F64, _)) => {
+                text.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or_else(string, J::Number)
+            }
+            Some((DbType::DECIMAL, _)) if text.bytes().filter(u8::is_ascii_digit).count() <= 15 => {
+                text.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or_else(string, J::Number)
+            }
+            Some((DbType::JSONB, _)) | Some((DbType::STRING, true)) => serde_json::from_str(text).unwrap_or_else(|_| string()),
+            _ => string(),
+        };
+        object.insert(name.clone(), json);
+    }
+    J::Object(object).to_string()
+}
+
+/// Runs a `LANGUAGE javascript` trigger function over the row, as
+/// [`fire_one`] runs a PL/pgSQL one. What it returns is the row: a member
+/// for a column gives the column's value, a column it does not name keeps
+/// the one it had. `null` skips the row of a `BEFORE … FOR EACH ROW` trigger.
+fn fire_javascript(
+    trigger: &TriggerDef,
+    function: &str,
+    body: &str,
+    event: Event,
+    fields: &[crate::core::row::schema::SchemaField],
+    new: Option<Values>,
+    old: Option<Values>,
+) -> Result<Option<Values>, Failure> {
+    let call = crate::core::js::TriggerCall {
+        function,
+        body,
+        new: new.as_ref().map(|row| javascript_row(row, fields)),
+        old: old.as_ref().map(|row| javascript_row(row, fields)),
+        op: event.word(),
+        name: &trigger.name,
+        table: &trigger.table,
+        when: if trigger.timing == Timing::Before { "BEFORE" } else { "AFTER" },
+        level: if trigger.row_level { "ROW" } else { "STATEMENT" },
+        args: &trigger.args,
+    };
+    let returned = crate::core::js::call_trigger(&call).map_err(|message| ("38000".to_string(), message))?;
+    let base = new.or(old);
+    if !(trigger.timing == Timing::Before && trigger.row_level) {
+        return Ok(base);
+    }
+    let Some(text) = returned else {
+        return Ok(None);
+    };
+    let Some(mut row) = base else {
+        return Ok(None);
+    };
+    let serde_json::Value::Object(object) = serde_json::from_str::<serde_json::Value>(&text).map_err(|e| failure(e.to_string()))? else {
+        return Err((
+            "39P01".to_string(),
+            format!("javascript trigger function {function}() must return a row (an object) or null"),
+        ));
+    };
+    for (name, value) in &mut row {
+        let Some(member) = object.get(name.as_str()) else {
+            continue;
+        };
+        *value = match member {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Bool(b) => Some(if *b { "t" } else { "f" }.to_string()),
+            other => Some(other.to_string()),
+        };
+    }
+    Ok(Some(row))
 }
 
 /// Whether `trigger` fires for this row: its `UPDATE OF` columns and its
@@ -1092,8 +1190,13 @@ async fn triggers_for(
             .into_iter()
             .find(|r| r.arg_types.is_empty() && r.return_type == "trigger")
             .ok_or_else(|| ("42883".to_string(), format!("function {}() does not exist", trigger.function)))?;
+        if routine.language == crate::core::js::LANGUAGE {
+            let body = vec![PlStmt::JavaScript { function: routine.name, body: routine.body }];
+            out.push((trigger, PlBlock { declarations: Vec::new(), body }));
+            continue;
+        }
         if routine.language != "plpgsql" {
-            return Err(("0A000".into(), format!("trigger function {}() must be LANGUAGE plpgsql", routine.name)));
+            return Err(("0A000".into(), format!("trigger function {}() must be LANGUAGE plpgsql or javascript", routine.name)));
         }
         let block = triggers::parse_plpgsql(&routine.body).map_err(|(c, m)| (c.to_string(), m))?;
         out.push((trigger, block));
@@ -1739,10 +1842,13 @@ where
             }
             // Read now, so a body this cannot run is refused here rather than
             // at the first write.
-            if routine.language != "plpgsql" {
-                return fail_statement(state, stream, "0A000", "a trigger function must be LANGUAGE plpgsql").await;
-            }
-            if let Err((code, message)) = triggers::parse_plpgsql(&routine.body) {
+            if routine.language == crate::core::js::LANGUAGE {
+                if let Some((code, message)) = crate::core::js::refusal() {
+                    return fail_statement(state, stream, code, &message).await;
+                }
+            } else if routine.language != "plpgsql" {
+                return fail_statement(state, stream, "0A000", "a trigger function must be LANGUAGE plpgsql or javascript").await;
+            } else if let Err((code, message)) = triggers::parse_plpgsql(&routine.body) {
                 return fail_statement(state, stream, code, &format!("trigger function {}(): {message}", routine.name)).await;
             }
             let existing = triggers::load(database, Some(&trigger.table), tx).await.unwrap_or_default();

@@ -82,9 +82,32 @@ pub struct Routine {
     pub returns_set: bool,
     pub language: String,
     pub body: String,
+    /// `STRICT` / `RETURNS NULL ON NULL INPUT`. Acted on by a JavaScript
+    /// function (`core::js`); an inlined SQL body is not held to it yet.
+    pub strict: bool,
+    /// `i` immutable, `s` stable, `v` volatile (the default).
+    pub volatility: char,
 }
 
 impl Routine {
+    /// The kind and the attributes as the `kind` column keeps them: `f` or
+    /// `p`, then `s` for strict and the volatility when it is not the
+    /// default. A row written before the attributes were kept reads as a
+    /// plain `f` or `p`, and a release from before them reads these as it
+    /// read those: by the first letter.
+    fn kind_code(&self) -> String {
+        let mut code = self.kind.code().to_string();
+        if self.strict {
+            code.push('s');
+        }
+        match self.volatility {
+            'i' => code.push('i'),
+            's' => code.push('t'),
+            _ => {}
+        }
+        code
+    }
+
     /// The key a routine is stored under: its name and argument count.
     fn id(&self) -> String {
         format!("{}/{}", self.name, self.arg_types.len())
@@ -272,6 +295,8 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
     let mut return_type = String::new();
     let mut returns_set = false;
     let mut security_definer = false;
+    let mut strict = false;
+    let mut volatility = 'v';
     let mut language: Option<String> = None;
     let mut body: Option<String> = None;
     while !tail.is_empty() {
@@ -279,6 +304,10 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         let word_end = upper.find(char::is_whitespace).unwrap_or(upper.len());
         let word = &upper[..word_end];
         match word {
+            "RETURNS" if upper.starts_with("RETURNS NULL ON NULL INPUT") => {
+                strict = true;
+                tail = tail["RETURNS NULL ON NULL INPUT".len()..].trim_start();
+            }
             "RETURNS" => {
                 tail = tail[word_end..].trim_start();
                 let upper = tail.to_ascii_uppercase();
@@ -334,9 +363,24 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
                 language.get_or_insert_with(|| "sql".to_string());
                 tail = "";
             }
-            "IMMUTABLE" | "STABLE" | "VOLATILE" | "STRICT" | "LEAKPROOF" => tail = tail[word_end..].trim_start(),
+            "IMMUTABLE" | "STABLE" | "VOLATILE" => {
+                volatility = match word {
+                    "IMMUTABLE" => 'i',
+                    "STABLE" => 's',
+                    _ => 'v',
+                };
+                tail = tail[word_end..].trim_start();
+            }
+            "STRICT" => {
+                strict = true;
+                tail = tail[word_end..].trim_start();
+            }
+            "LEAKPROOF" => tail = tail[word_end..].trim_start(),
             "NOT" if upper.starts_with("NOT LEAKPROOF") => tail = tail["NOT LEAKPROOF".len()..].trim_start(),
-            "CALLED" if upper.starts_with("CALLED ON NULL INPUT") => tail = tail["CALLED ON NULL INPUT".len()..].trim_start(),
+            "CALLED" if upper.starts_with("CALLED ON NULL INPUT") => {
+                strict = false;
+                tail = tail["CALLED ON NULL INPUT".len()..].trim_start();
+            }
             "SECURITY" => {
                 security_definer = upper.starts_with("SECURITY DEFINER");
                 let skip = if security_definer { "SECURITY DEFINER" } else { "SECURITY INVOKER" };
@@ -359,17 +403,6 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         return Err(("42704", format!("language \"{language}\" does not exist")));
     }
     let body = body.ok_or_else(|| ("42P13", format!("no function body specified")))?;
-    if language == crate::core::js::LANGUAGE {
-        if kind == RoutineKind::Procedure {
-            return Err(("0A000", "procedures in JavaScript are not supported yet".to_string()));
-        }
-        if returns_set {
-            return Err(("0A000", "set-returning functions in JavaScript are not supported yet".to_string()));
-        }
-        if return_type == "trigger" {
-            return Err(("0A000", "trigger functions in JavaScript are not supported yet".to_string()));
-        }
-    }
     if kind == RoutineKind::Function && return_type.is_empty() {
         return Err(("42P13", "function result type must be specified".to_string()));
     }
@@ -382,6 +415,8 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         returns_set,
         language,
         body: body.trim().to_string(),
+        strict,
+        volatility,
     };
     Ok(RoutineStatement::Create { routine, or_replace, security_definer })
 }
@@ -475,9 +510,20 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
                 row.columns.get(i).map(|c| String::from_utf8_lossy(c.data.into_slice()).into_owned()).unwrap_or_default()
             };
             let flag = |i: usize| row.columns.get(i).is_some_and(|c| c.data.into_slice().first().copied().unwrap_or(0) != 0);
+            // `Routine::kind_code`.
+            let code = text(1);
+            let attributes = code.get(1..).unwrap_or_default();
             Routine {
+                strict: attributes.contains('s'),
+                volatility: if attributes.contains('i') {
+                    'i'
+                } else if attributes.contains('t') {
+                    's'
+                } else {
+                    'v'
+                },
                 name: text(0),
-                kind: if text(1) == "p" { RoutineKind::Procedure } else { RoutineKind::Function },
+                kind: if code.starts_with('p') { RoutineKind::Procedure } else { RoutineKind::Function },
                 arg_names: split_joined(&text(2)),
                 arg_types: split_joined(&text(3)),
                 return_type: text(4),
@@ -503,7 +549,7 @@ pub async fn store(database: &Arc<Database>, routine: &Routine, replace: bool, t
          VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {})",
         quote(&routine.id()),
         quote(&routine.name),
-        quote(routine.kind.code()),
+        quote(&routine.kind_code()),
         quote(&joined(&routine.arg_names)),
         quote(&joined(&routine.arg_types)),
         quote(&routine.return_type),
@@ -735,7 +781,7 @@ fn plpgsql_return_expression(body: &str) -> Option<String> {
 }
 
 /// What a call of `routine` with `args` is written as in a statement.
-fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str) -> Result<String, Refusal> {
+fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, from: &FromCall) -> Result<String, Refusal> {
     if args.len() != routine.arg_types.len() {
         return Err((
             "42883",
@@ -743,7 +789,7 @@ fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str) -> 
         ));
     }
     if routine.language == crate::core::js::LANGUAGE {
-        return js_call_text(routine, args, in_from);
+        return js_call_text(routine, args, in_from, alias, from);
     }
     let body = match routine.language.as_str() {
         "sql" => routine.body.trim().trim_end_matches(';').trim().to_string(),
@@ -806,30 +852,122 @@ fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str) -> 
     Ok(format!("CAST(({value}) AS {})", routine.return_type))
 }
 
-/// A call of a `LANGUAGE javascript` function: `core::js::CALL_FUNCTION`
-/// over the function's shape, its source and the arguments, each cast to
-/// its parameter's type, the whole cast to the return type.
-fn js_call_text(routine: &Routine, args: &[String], in_from: bool) -> Result<String, Refusal> {
-    if let Some(refusal) = crate::core::js::refusal() {
-        return Err(refusal);
-    }
-    if in_from {
-        return Err(("0A000", format!("javascript function {} cannot be called in a FROM list yet", routine.name)));
-    }
+/// What a call in a `FROM` list is written with, beyond the call: the name
+/// its rows go by (the alias written after it, or the function's), and the
+/// columns of the table a `RETURNS SETOF <table>` function answers rows of.
+/// Only a JavaScript function reads it: an SQL body names its own columns.
+#[derive(Default)]
+struct FromCall {
+    name: String,
+    table_columns: Option<Vec<(String, String)>>,
+}
+
+/// `core::js::CALL_FUNCTION` over the function's shape, its source and the
+/// arguments, each cast to its parameter's type.
+fn js_call(routine: &Routine, args: &[String], rows: bool) -> String {
+    let attributes = crate::core::js::Attributes { strict: routine.strict, immutable: routine.volatility == 'i', rows };
     let mut call = format!(
         "{}('{}', '{}'",
         crate::core::js::CALL_FUNCTION,
-        crate::core::js::shape(&routine.return_type, &routine.arg_types),
+        crate::core::js::shape(&routine.return_type, &routine.arg_types, attributes),
         crate::core::js::encode_source(&routine.name, &routine.arg_names, &routine.body)
     );
     for (arg, ty) in args.iter().zip(&routine.arg_types) {
         call.push_str(&format!(", CAST(({arg}) AS {ty})"));
     }
     call.push(')');
-    if routine.return_type == "void" {
-        return Ok(format!("(({call}) IS NULL AND NULL)"));
+    call
+}
+
+/// A call of a `LANGUAGE javascript` function. As a value: the call, cast
+/// to the return type. In a `FROM` list: the elements of the array it
+/// returns as rows, `(SELECT … FROM jsonb_array_elements(…) AS e(value))`,
+/// a `RETURNS TABLE (…)` or `SETOF <table>` row read from an object by its
+/// columns' names, a `SETOF <type>` row the element itself.
+fn js_call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, from: &FromCall) -> Result<String, Refusal> {
+    use crate::core::rql::views::quote_ident;
+    if let Some(refusal) = crate::core::js::refusal() {
+        return Err(refusal);
     }
-    Ok(format!("CAST(({call}) AS {})", routine.return_type))
+    if routine.return_type == "trigger" {
+        return Err(("0A000", format!("trigger functions can only be called as triggers: {}()", routine.name)));
+    }
+    if !in_from {
+        if routine.returns_set {
+            return Err(("0A000", format!("set-returning function {} must be called in a FROM list here", routine.name)));
+        }
+        let call = js_call(routine, args, false);
+        if routine.return_type == "void" {
+            return Ok(format!("(({call}) IS NULL AND NULL)"));
+        }
+        return Ok(format!("CAST(({call}) AS {})", routine.return_type));
+    }
+    // One row of one column for a function that returns a value, as
+    // PostgreSQL reads a scalar function in a FROM list.
+    let call = if routine.returns_set {
+        js_call(routine, args, true)
+    } else {
+        format!("jsonb_build_array(CAST(({}) AS {}))", js_call(routine, args, false), routine.return_type)
+    };
+    let columns: Option<Vec<(String, String)>> = match routine.return_type.strip_prefix("table(") {
+        Some(list) if routine.returns_set => {
+            let (names, types) = parameters(list.strip_suffix(')').unwrap_or(list))?;
+            Some(names.into_iter().zip(types).collect())
+        }
+        _ if routine.returns_set => from.table_columns.clone(),
+        _ => None,
+    };
+    let relation = match columns {
+        Some(columns) => {
+            let list: Vec<String> = columns
+                .iter()
+                .map(|(name, ty)| {
+                    let path = crate::auth::quote(&format!("{{{}}}", name.replace('\\', "\\\\").replace('"', "\\\"")));
+                    // A document column keeps its document; any other is
+                    // read from the member's text.
+                    if matches!(ty.as_str(), "json" | "jsonb") {
+                        format!("CAST(e.value #> {path} AS {ty}) AS {}", quote_ident(name))
+                    } else {
+                        format!("CAST(e.value #>> {path} AS {ty}) AS {}", quote_ident(name))
+                    }
+                })
+                .collect();
+            format!("(SELECT {} FROM jsonb_array_elements(CAST(({call}) AS jsonb)) AS e(value))", list.join(", "))
+        }
+        None => {
+            let column = quote_ident(if from.name.is_empty() { &routine.name } else { &from.name });
+            if matches!(routine.return_type.as_str(), "json" | "jsonb") {
+                format!(
+                    "(SELECT CAST(e.value AS {}) AS {column} FROM jsonb_array_elements(CAST(({call}) AS jsonb)) AS e(value))",
+                    routine.return_type
+                )
+            } else {
+                format!(
+                    "(SELECT CAST(e.value AS {}) AS {column} FROM jsonb_array_elements_text(CAST(({call}) AS jsonb)) AS e(value))",
+                    routine.return_type
+                )
+            }
+        }
+    };
+    Ok(if alias.is_empty() { relation } else { format!("{relation} AS {}", quote_ident(alias)) })
+}
+
+/// The alias written after a `FROM` item that ends at `end`: `f(1) AS x`,
+/// `f(1) x`. "" when the next word is not one.
+fn alias_after(text: &str, end: usize) -> String {
+    let rest = text[end..].trim_start();
+    let rest = match rest.get(..3) {
+        Some(word) if word.eq_ignore_ascii_case("AS ") || word.eq_ignore_ascii_case("AS\n") || word.eq_ignore_ascii_case("AS\t") => {
+            rest[3..].trim_start()
+        }
+        _ => rest,
+    };
+    if rest.starts_with('"') {
+        let close = crate::core::sql_scan::quoted_end(rest.as_bytes(), 0, b'"');
+        return ident(&rest[..close]);
+    }
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+    ident(&rest[..end])
 }
 
 /// `sql` with every call of a routine of `database` inlined, recursively;
@@ -909,9 +1047,40 @@ pub async fn inline_calls(
             let text_for = match from {
                 Some((_, aliased)) => {
                     let alias = if *aliased { "" } else { call.name.as_str() };
-                    call_text(routine, &call.args, true, alias)?
+                    let mut written = FromCall::default();
+                    if routine.language == crate::core::js::LANGUAGE {
+                        if *aliased {
+                            written.name = alias_after(&text, call.span.end);
+                        }
+                        // `RETURNS SETOF <table>`: a row has the table's columns.
+                        if routine.returns_set
+                            && let Some(view) = database.schema_view(&routine.return_type)
+                        {
+                            let mut fields: Vec<_> = view
+                                .schema()
+                                .fields
+                                .iter()
+                                .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
+                                .collect();
+                            fields.sort_by_key(|f| f.write_order);
+                            written.table_columns = Some(
+                                fields
+                                    .iter()
+                                    .map(|f| {
+                                        let ty = if f.db_type == crate::core::db_type::DbType::JSONB {
+                                            "jsonb"
+                                        } else {
+                                            crate::core::value_codec::pg_input_type_name(&f.db_type)
+                                        };
+                                        (f.name.clone(), ty.to_string())
+                                    })
+                                    .collect(),
+                            );
+                        }
+                    }
+                    call_text(routine, &call.args, true, alias, &written)?
                 }
-                None => call_text(routine, &call.args, false, "")?,
+                None => call_text(routine, &call.args, false, "", &FromCall::default())?,
             };
             replaced.push((call.span.clone(), text_for));
         }
@@ -930,11 +1099,18 @@ pub async fn inline_calls(
 /// A procedure's statements with `args` put in for its parameters, for
 /// `CALL`.
 pub fn procedure_statements(routine: &Routine, args: &[String]) -> Result<Vec<String>, Refusal> {
-    if routine.language != "sql" {
-        return Err(("0A000", format!("procedure {}: only LANGUAGE sql procedures can be called yet", routine.name)));
-    }
     if args.len() != routine.arg_types.len() {
         return Err(("42883", format!("procedure {}({} arguments) does not exist", routine.name, args.len())));
+    }
+    // A JavaScript procedure: its body run once, what it returns dropped.
+    if routine.language == crate::core::js::LANGUAGE {
+        if let Some(refusal) = crate::core::js::refusal() {
+            return Err(refusal);
+        }
+        return Ok(vec![format!("SELECT ({}) IS NULL", js_call(routine, args, false))]);
+    }
+    if routine.language != "sql" {
+        return Err(("0A000", format!("procedure {}: only LANGUAGE sql and javascript procedures can be called yet", routine.name)));
     }
     Ok(crate::pgwire::split_statements(&substitute(&routine.body, routine, args)))
 }
@@ -977,14 +1153,14 @@ mod tests {
     fn a_call_is_its_body_with_its_arguments() {
         let r = create("CREATE FUNCTION add(a integer, b integer) RETURNS integer LANGUAGE sql AS $$ SELECT a + b + $1 $$");
         assert_eq!(
-            call_text(&r, &["x.a".into(), "2".into()], false, "").unwrap(),
+            call_text(&r, &["x.a".into(), "2".into()], false, "", &FromCall::default()).unwrap(),
             "CAST((CAST((x.a) AS integer) + CAST((2) AS integer) + CAST((x.a) AS integer)) AS integer)"
         );
         let r = create("CREATE FUNCTION n() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM t'");
-        assert_eq!(call_text(&r, &[], false, "").unwrap(), "CAST((SELECT count(*) FROM t) AS bigint)");
+        assert_eq!(call_text(&r, &[], false, "", &FromCall::default()).unwrap(), "CAST((SELECT count(*) FROM t) AS bigint)");
         let r = create("CREATE FUNCTION d(v text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN upper(v); END $$");
-        assert_eq!(call_text(&r, &["'q'".into()], false, "").unwrap(), "CAST((upper(CAST(('q') AS text))) AS text)");
-        assert!(call_text(&r, &[], false, "").is_err());
+        assert_eq!(call_text(&r, &["'q'".into()], false, "", &FromCall::default()).unwrap(), "CAST((upper(CAST(('q') AS text))) AS text)");
+        assert!(call_text(&r, &[], false, "", &FromCall::default()).is_err());
     }
 
     #[test]

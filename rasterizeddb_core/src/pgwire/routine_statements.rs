@@ -58,7 +58,12 @@ where
                 if let Some((code, message)) = crate::core::js::refusal() {
                     return fail_statement(state, stream, code, &message).await;
                 }
-                if let Err(e) = crate::core::js::check(&routine.name, &routine.arg_names, &routine.body) {
+                let checked = if routine.return_type == "trigger" {
+                    crate::core::js::check_trigger(&routine.name, &routine.body)
+                } else {
+                    crate::core::js::check(&routine.name, &routine.arg_names, &routine.body)
+                };
+                if let Err(e) = checked {
                     return fail_statement(state, stream, "42601", &e).await;
                 }
                 crate::core::notice::push("NOTICE", "00000", crate::core::js::PREVIEW_NOTICE.to_string());
