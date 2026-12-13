@@ -628,6 +628,8 @@ const NOT_CATALOGUES: &[&str] = &[
     "__rdb_search_score",
     "__rdb_search_highlight",
     "__rdb_search_snippet",
+    // A call of a `LANGUAGE javascript` function, as `functions` writes it.
+    "__rdb_js",
 ];
 
 /// The prefix of the tables the MySQL and SQL Server front ends make for a

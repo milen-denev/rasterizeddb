@@ -45,6 +45,8 @@ pub mod vector_graph;
 pub mod search;
 /// The embedding model a semantic `search_text` column is searched with.
 pub mod semantic;
+/// PREVIEW: `LANGUAGE javascript` scalar functions, run by QuickJS-ng.
+pub mod js;
 #[cfg(feature = "logical_replication")]
 pub mod cdc;
 #[cfg(feature = "logical_replication")]
