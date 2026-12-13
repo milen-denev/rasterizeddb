@@ -143,6 +143,23 @@ is refused with `22023`.
 A client asks once whether the server knows the form (`\x01CANCELABLE:<token>;SELECT 1` answers 2);
 a server without it refuses the request as it refuses any marked request it does not know.
 
+### Limits on a running statement (1.2.7)
+
+A native statement is held to the same limits a PostgreSQL one is:
+
+- **`--statement-timeout-ms`** (and a role's or session's `statement_timeout`) ends a native
+  statement past its deadline, with answer 3 and `57014`, as over the PostgreSQL protocol. It holds
+  on sessions a gateway opens to a shard too. Before 1.2.7 a native statement ran to the end.
+- **A client that goes away stops its statement.** The server notices the connection close while
+  the statement runs and cancels it, as PostgreSQL does at its next check: a `CREATE INDEX` or a
+  scan left behind by a killed client no longer holds its table's lock until it finishes. A shard
+  told by the gateway that a session closed (`CloseSession`) stops that session's statement the
+  same way.
+- **The log says what overran.** A statement still running 10 s past its deadline, or 30 minutes
+  into one with no deadline, is logged once at `warn`: its pid, protocol, role, database, how long
+  it has run and its limit, and the first 300 characters of its text with every literal blanked. A
+  shutdown that cannot drain logs every statement still running the same way.
+
 ### `\x01DESCRIBE;` — column names for a native answer
 
 Native rows carry no names, so a client that needs them (reading by name, a schema table) asks:
