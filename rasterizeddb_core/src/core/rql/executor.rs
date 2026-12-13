@@ -9367,6 +9367,11 @@ async fn delete_using_join(
         .unwrap_or_default();
     let mut projection: Vec<String> = key.names().map(|k| format!("{}.{}", target_alias, k)).collect();
     projection.extend(recheck_refs.iter().cloned());
+    let joined_returning = returning.and_then(|r| JoinedReturning::of(r.trim(), source_clause, database));
+    let returning_at = projection.len();
+    if let Some(joined) = &joined_returning {
+        projection.extend(joined.projection());
+    }
     let select = format!(
         "SELECT {} FROM {} WHERE {}",
         projection.join(", "),
@@ -9427,7 +9432,11 @@ async fn delete_using_join(
             }
             None => None,
         };
-        prepared.push(JoinedWrite { named, key_literals, values: Vec::new(), recheck });
+        let returning = match &joined_returning {
+            Some(joined) => Some(joined.text_for(row, returning_at, scales.as_deref(), target_alias)?),
+            None => None,
+        };
+        prepared.push(JoinedWrite { named, key_literals, values: Vec::new(), recheck, returning });
     }
     let returning_text = match &returning_unqualified {
         Some(r) => format!(" {}", r),
@@ -9629,6 +9638,11 @@ async fn update_from_join(
         .map(|t| qualified_refs(t, &source_aliases(source_clause)))
         .unwrap_or_default();
     projection.extend(recheck_refs.iter().cloned());
+    let joined_returning = returning.and_then(|r| JoinedReturning::of(r.trim(), source_clause, database));
+    let returning_at = projection.len();
+    if let Some(joined) = &joined_returning {
+        projection.extend(joined.projection());
+    }
     let select = format!(
         "SELECT {} FROM {} WHERE {}",
         projection.join(", "),
@@ -9813,7 +9827,11 @@ async fn update_from_join(
             }
             None => None,
         };
-        prepared.push(JoinedWrite { named, key_literals, values, recheck });
+        let returning = match &joined_returning {
+            Some(joined) => Some(joined.text_for(row, returning_at, scales.as_deref(), target_alias)?),
+            None => None,
+        };
+        prepared.push(JoinedWrite { named, key_literals, values, recheck, returning });
     }
 
     let columns: Vec<String> = assignments.iter().map(|(column, _)| column.clone()).collect();
@@ -9967,6 +9985,148 @@ struct JoinedWrite {
     values: Vec<String>,
     /// The join condition's recheck with this row's source values in it.
     recheck: Option<String>,
+    /// This row's own ` RETURNING …`, when the list reads the source: each
+    /// source column in it is this row's joined value ([`JoinedReturning`]).
+    returning: Option<String>,
+}
+
+/// A `RETURNING` list that reads columns of the joined source (`DELETE FROM
+/// ur USING r … RETURNING ur.user_id, r.name`). Each row is written through a
+/// single-relation statement that knows no source, so the source's columns
+/// are carried out of the join and written into that row's list as typed
+/// constants, each under the column's name.
+struct JoinedReturning {
+    /// The list, with each bare source item labelled by its column.
+    list: String,
+    /// Each source reference as written, with the SQL type of its column.
+    refs: Vec<(String, String)>,
+}
+
+impl JoinedReturning {
+    /// `None` when the list reads no source column, or reads one this cannot
+    /// carry (a derived source's, an array): the statement is then answered
+    /// as before.
+    fn of(returning: &str, source_clause: &str, database: &Database) -> Option<Self> {
+        let refs = joined_returning_types(returning, source_clause, database)?;
+        if refs.is_empty() {
+            return None;
+        }
+        let items: Vec<String> = crate::core::sql_scan::split_top_level(returning, b',')
+            .iter()
+            .map(|item| {
+                let item = item.trim();
+                match refs.iter().find(|(reference, _)| reference == item) {
+                    Some(_) => match qualified_ref_spans(item).into_iter().next() {
+                        Some(span) => format!("{} AS \"{}\"", item, span.column.replace('"', "\"\"")),
+                        None => item.to_string(),
+                    },
+                    None => item.to_string(),
+                }
+            })
+            .collect();
+        Some(Self { list: items.join(", "), refs })
+    }
+
+    /// The projection items the join carries for it.
+    fn projection(&self) -> impl Iterator<Item = String> + '_ {
+        self.refs.iter().map(|(reference, _)| reference.clone())
+    }
+
+    /// One row's ` RETURNING …`: `row`'s values from `at` on in the list.
+    fn text_for(
+        &self,
+        row: &crate::core::row::row::Row,
+        at: usize,
+        scales: Option<&[u32]>,
+        target_alias: &str,
+    ) -> Result<String, String> {
+        let mut bindings: Vec<(String, String)> = Vec::with_capacity(self.refs.len());
+        for (offset, (reference, sql_type)) in self.refs.iter().enumerate() {
+            let cell = row
+                .columns
+                .get(at + offset)
+                .ok_or_else(|| "the join returned fewer values than RETURNING reads".to_string())?;
+            let literal = if cell.column_type == crate::core::db_type::DbType::NULL {
+                "NULL".to_string()
+            } else {
+                joined_literal(cell, scales, at + offset).ok_or_else(|| "a joined value cannot be returned".to_string())?
+            };
+            bindings.push((reference.clone(), format!("CAST({literal} AS {sql_type})")));
+        }
+        Ok(format!(" RETURNING {}", strip_qualifier(&substitute_outer_refs(&self.list, &bindings), target_alias)))
+    }
+}
+
+/// `sql`, a joined `UPDATE … FROM` or `DELETE … USING`, with each source
+/// column its `RETURNING` reads written as a NULL of the column's type, under
+/// the column's name: what the statement's result is described from, since
+/// the list is otherwise resolved against the target alone. `None` when the
+/// list reads no source column this can type.
+pub(crate) fn returning_described_over_join(sql: &str, database: &Database) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let (body, returning) = crate::core::rql::lexer_ir::returning_split(sql)?;
+    let update = sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("UPDATE"));
+    let keyword = if update { "FROM" } else { "USING" };
+    let start = find_keyword(body, keyword, 0)? + keyword.len();
+    let end = find_keyword(body, "WHERE", start).unwrap_or(body.len());
+    let joined = JoinedReturning::of(returning.trim(), body[start..end].trim(), database)?;
+    let bindings: Vec<(String, String)> =
+        joined.refs.iter().map(|(reference, sql_type)| (reference.clone(), format!("CAST(NULL AS {sql_type})"))).collect();
+    Some(format!("{} RETURNING {}", body.trim_end(), substitute_outer_refs(&joined.list, &bindings)))
+}
+
+/// Each source column a `RETURNING` list reads, as written, with the SQL
+/// type it is declared as. `None` when one cannot be typed here: its
+/// relation is not a plain table of the source list, or its type is not one
+/// a constant can be cast to.
+pub(crate) fn joined_returning_types(
+    returning: &str,
+    source_clause: &str,
+    database: &Database,
+) -> Option<Vec<(String, String)>> {
+    use crate::core::db_type::DbType;
+    // Each relation of the list as `name [AS] alias`.
+    let mut relations: Vec<(String, String)> = Vec::new();
+    for item in crate::core::rql::lexer_ct::split_definitions(source_clause) {
+        let words: Vec<&str> = item.split_whitespace().collect();
+        let (name, alias) = match words.as_slice() {
+            [name] => (*name, *name),
+            [name, alias] => (*name, *alias),
+            [name, as_word, alias] if as_word.eq_ignore_ascii_case("AS") => (*name, *alias),
+            _ => continue,
+        };
+        if name.starts_with('(') {
+            continue;
+        }
+        let name = name.trim_matches('"');
+        let name = name.strip_prefix("public.").unwrap_or(name);
+        relations.push((alias.trim_matches('"').to_string(), name.to_string()));
+    }
+    let aliases = source_aliases(source_clause);
+    let mut typed = Vec::new();
+    for reference in qualified_refs(returning, &aliases) {
+        let span = qualified_ref_spans(&reference).into_iter().next()?;
+        let (_, relation) = relations.iter().find(|(alias, _)| alias.eq_ignore_ascii_case(&span.qualifier))?;
+        let table = database.schema_view(relation)?;
+        let field = table
+            .schema()
+            .fields
+            .iter()
+            .find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&span.column))?;
+        let sql_type = match &field.db_type {
+            DbType::STRING => "TEXT".to_string(),
+            DbType::DECIMAL => "NUMERIC".to_string(),
+            other => {
+                let named = crate::core::rql::table_functions::sql_type(other, None, field.without_time_zone);
+                if named == "TEXT" {
+                    return None;
+                }
+                named
+            }
+        };
+        typed.push((reference, sql_type));
+    }
+    Some(typed)
 }
 
 /// Rows a joined write writes back per statement. A statement's storage
@@ -10017,6 +10177,7 @@ async fn update_each(
     for write in chunk {
         let sets: Vec<String> =
             columns.iter().zip(&write.values).map(|(column, value)| format!("{} = {}", column, value)).collect();
+        let returning_text = write.returning.as_deref().unwrap_or(returning_text);
         let key_only = format!("UPDATE {} SET {} WHERE {}{}", table, sets.join(", "), write.named, returning_text);
         let with_recheck = match &write.recheck {
             Some(recheck) => format!(
@@ -10060,6 +10221,7 @@ async fn delete_each(
 ) -> Result<u64, String> {
     let mut deleted = 0u64;
     for write in chunk {
+        let returning_text = write.returning.as_deref().unwrap_or(returning_text);
         let key_only = format!("DELETE FROM {} WHERE {}{}", table, write.named, returning_text);
         let with_recheck = match &write.recheck {
             Some(recheck) => format!("DELETE FROM {} WHERE {} AND ({}){}", table, write.named, recheck, returning_text),

@@ -311,7 +311,7 @@ fn literal_of(value: &Value) -> Result<String, String> {
 }
 
 /// The SQL type a column of `db_type` is declared with in the temporary.
-fn sql_type(db_type: &DbType, scale: Option<u32>, timestamp: bool) -> String {
+pub(crate) fn sql_type(db_type: &DbType, scale: Option<u32>, timestamp: bool) -> String {
     match db_type {
         DbType::I16 => "SMALLINT".into(),
         DbType::F32 => "REAL".into(),
@@ -330,6 +330,8 @@ fn sql_type(db_type: &DbType, scale: Option<u32>, timestamp: bool) -> String {
         DbType::INTERVAL => "INTERVAL".into(),
         DbType::UUID => "UUID".into(),
         DbType::JSONB => "JSONB".into(),
+        // `unnest(answers)` over an `inet[]`: addresses, so `x <<= net` reads.
+        DbType::INET => "INET".into(),
         _ => "TEXT".into(),
     }
 }
@@ -571,9 +573,16 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
         // the item's columns were described text, and its real rows'
         // integers then compared as text with an integer column.
         Value::Null => (None, null_array_element(trimmed).unwrap_or(DbType::STRING)),
+        // An array with no elements carries no element type: the cast names
+        // it (`'{}'::inet[]`). As text, `unnest('{}'::inet[]) AS x WHERE x <<=
+        // net` was refused ("operator <<= does not apply to a STRING value"),
+        // and so was a correlated `unnest(t.xs)` at the first row whose
+        // array is empty.
         Value::Data { bytes, db_type: DbType::ARRAY } => (
             Some(crate::core::value_codec::format_array(bytes).unwrap_or_default()),
-            crate::core::value_codec::array_element_type(bytes).unwrap_or(DbType::STRING),
+            crate::core::value_codec::array_element_type(bytes)
+                .or_else(|| cast_array_element(trimmed))
+                .unwrap_or(DbType::STRING),
         ),
         other => (Some(crate::core::rql::expr::as_text(other)), DbType::STRING),
     };
@@ -589,6 +598,30 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
         .map(|e| e.map(|v| element_literal(&ty, v)))
         .collect();
     Ok((elements, ty, sql))
+}
+
+/// The element type the cast an array value ends with names: `'{}'::inet[]`,
+/// `CAST('{}' AS bigint[])`. `None` for any other text.
+fn cast_array_element(text: &str) -> Option<DbType> {
+    let text = text.trim();
+    let target = match text.rfind("::") {
+        Some(at) if text.ends_with("[]") && !text[at..].contains(['\'', ')']) => &text[at + 2..],
+        _ => {
+            let inner = text
+                .get(..4)
+                .filter(|w| w.eq_ignore_ascii_case("CAST"))
+                .and_then(|_| text[4..].trim_start().strip_prefix('('))?
+                .strip_suffix(')')?;
+            let at = crate::core::rql::join::find_keyword(inner, "AS", 0)?;
+            &inner[at + 2..]
+        }
+    };
+    let element = target.trim().strip_suffix("[]")?;
+    let tokens: Vec<&str> = element.split_whitespace().collect();
+    match crate::core::rql::lexer_alter::parse_column_type(&tokens).ok()? {
+        (ty, used) if used == tokens.len() && !matches!(ty, DbType::ARRAY | DbType::ARRAYOF(_)) => Some(ty),
+        _ => None,
+    }
 }
 
 /// The element type a NULL array cast names: `CAST(NULL AS int2[])`,

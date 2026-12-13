@@ -6060,7 +6060,28 @@ fn substitute_placeholders(sql: &str, stand_in: &str) -> String {
                     }
                     // `i` and `j` sit on ASCII bytes, so both are boundaries.
                     out.push_str(&sql[copied..i]);
-                    out.push_str(stand_in);
+                    // An array's place takes an array: `$1::text[]`, and the
+                    // whole argument of `ANY`/`ALL`/`SOME`. With a scalar
+                    // there, `… = ANY($1) GROUP BY …` and `unnest($1::int[])`
+                    // described as nothing under every stand-in, and sqlx
+                    // read the rows without column names.
+                    let after = sql[j..].trim_start();
+                    let array_cast = after.strip_prefix("::").is_some_and(|rest| {
+                        let name_end = rest
+                            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ' '))
+                            .unwrap_or(rest.len());
+                        rest[name_end..].starts_with("[]")
+                    });
+                    let before = sql[..i].trim_end();
+                    let quantified = after.starts_with(')')
+                        && before.strip_suffix('(').is_some_and(|head| {
+                            let head = head.trim_end().to_ascii_uppercase();
+                            ["ANY", "ALL", "SOME"].iter().any(|w| {
+                                head.strip_suffix(w)
+                                    .is_some_and(|h| !h.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+                            })
+                        });
+                    out.push_str(if array_cast || quantified { "'{}'" } else { stand_in });
                     i = j;
                     copied = j;
                 } else {
@@ -6433,6 +6454,11 @@ pub(crate) async fn describe_query(
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::like_quantified_arrays(&catalog) {
         catalog = text;
     }
+    // As it runs: `x = ANY(ARRAY(SELECT …))` is `x = ANY(SELECT …)`. Left
+    // out, a grouped statement filtered by one ran but described as NoData.
+    if let Some(text) = crate::core::sql_scan::quantified_array_operators(&catalog) {
+        catalog = text;
+    }
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::within_group(&catalog) {
         catalog = text;
     }
@@ -6712,6 +6738,18 @@ pub(crate) async fn describe_query(
             relations.push((name, scratch_fields(&columns)));
         }
         if described_all {
+            // A computed item beside the LATERAL ones (`… CROSS JOIN LATERAL
+            // (…) s JOIN unnest($2::text[]) AS ind(name) ON ind.name =
+            // s.suffix`): named as the relation it is materialised as, or
+            // neither resolver below knows it and a prepared statement sent
+            // its rows with no column names.
+            for index in 0..16usize {
+                let Some(item) = crate::core::rql::table_functions::next_item(&text) else { break };
+                let Ok(columns) = crate::core::rql::table_functions::columns_of(&item) else { break };
+                let name = format!("__described_fn_{index}");
+                text = format!("{}{} {}{}", &text[..item.start], name, item.alias, &text[item.end..]);
+                relations.push((name, scratch_fields(&columns)));
+            }
             if let Some(described) = Box::pin(describe_resolved(database, &text, &relations)).await? {
                 return Ok(Some(described));
             }
@@ -6757,6 +6795,12 @@ pub(crate) async fn describe_query(
     // …) v(x)`), and a select list that is only such a call: described as
     // the relation the executor materialises for it, from its constant
     // arguments, without creating anything.
+    //
+    // What that pass named is kept for the derived tables' pass below: a
+    // statement with both (`FROM (SELECT …) q JOIN unnest($1::text[]) AS
+    // n(name) ON …`) was described by neither, and a prepared one sent its
+    // rows with no column names.
+    let mut computed_named: Option<(String, Vec<(String, ScratchFields)>)> = None;
     {
         let mut text = crate::core::rql::table_functions::select_list_form(stmt).unwrap_or_else(|| stmt.to_string());
         let mut relations: Vec<(String, ScratchFields)> = Vec::new();
@@ -6781,6 +6825,7 @@ pub(crate) async fn describe_query(
             if let Some(described) = Box::pin(describe_resolved(database, &text, &relations)).await? {
                 return Ok(Some(described));
             }
+            computed_named = Some((text, relations));
         }
     }
     //
@@ -6790,8 +6835,8 @@ pub(crate) async fn describe_query(
     // or beside one (`FROM (…) a JOIN (…) b`) was described as `NoData` and
     // its rows then sent anyway ("DataRow field count does not match").
     {
-        let mut rewritten = stmt.to_string();
-        let mut relations: Vec<(String, ScratchFields)> = Vec::new();
+        let (mut rewritten, mut relations) = computed_named.unwrap_or_else(|| (stmt.to_string(), Vec::new()));
+        let computed = relations.len();
         for _ in 0..16usize {
             let Some((start, end, inner, alias)) = crate::core::rql::cte::next_derived_table(&rewritten) else {
                 break;
@@ -6806,7 +6851,7 @@ pub(crate) async fn describe_query(
             let columns = with_collation_companions(database, &inner, columns);
             relations.push((scratch, scratch_fields(&columns)));
         }
-        if !relations.is_empty() {
+        if relations.len() > computed {
             if let Some((fields, is_select)) = Box::pin(describe_resolved(database, &rewritten, &relations)).await? {
                 return Ok(Some((widen_union_fields(database, stmt, &[], fields).await?, is_select)));
             }
@@ -6992,6 +7037,16 @@ async fn cte_relations(
                 Some(described) => Some(described),
                 None => Box::pin(describe_over_derived(database, &typed, &relations)).await?,
             };
+        }
+        // A body reading no earlier CTE is a statement of its own, described
+        // through every pass (`describe_query`): one the two resolvers above
+        // do not take (a grouped body filtered by `x = ANY(SELECT … FROM t,
+        // unnest(t.xs) …)`) left the statement described as NoData, its rows
+        // sent with no column names.
+        if described.is_none()
+            && !relations.iter().any(|(name, _)| crate::core::sql_scan::contains_ignore_ascii_case(body, name.as_bytes()))
+        {
+            described = Box::pin(describe_query(database, body)).await.ok().flatten();
         }
         match described {
             // A body that is itself a `UNION` is materialised with its rows
@@ -7721,6 +7776,9 @@ async fn describe_resolved(
             let Some(table) = database.schema_view(&name) else {
                 return Ok(Some((Vec::new(), false)));
             };
+            // As the statement's own description reads it (`result_description`).
+            let over_join = crate::core::rql::executor::returning_described_over_join(sql, database);
+            let sql = over_join.as_deref().unwrap_or(sql);
             match crate::core::rql::lexer_ir::returning_columns(sql, &table.schema().fields) {
                 Some(Ok(cols)) => {
                     let fields = cols
@@ -10735,6 +10793,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Cow::Owned(text) = crate::core::sql_scan::like_quantified_arrays(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `x <<= ANY('{…}'::inet[])` and `'{…}'::text[]::inet[]`
+    // (`sql_scan::quantified_array_operators`).
+    if let Some(text) = crate::core::sql_scan::quantified_array_operators(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `percentile_cont(f) WITHIN GROUP (ORDER BY x)` as the ordered call
     // (`sql_scan::within_group`).
     if let Cow::Owned(text) = crate::core::sql_scan::within_group(&stmt) {
@@ -13030,6 +13093,11 @@ pub(crate) fn result_description(
             match fields {
                 None => None,
                 Some((fields, json_columns)) => {
+                    // A list reading the FROM (USING) list's relations is
+                    // described with each of those columns a NULL of its
+                    // type (`executor::returning_described_over_join`).
+                    let over_join = crate::core::rql::executor::returning_described_over_join(sql, database);
+                    let sql = over_join.as_deref().unwrap_or(sql);
                     match crate::core::rql::lexer_ir::returning_columns(sql, &fields) {
                         Some(Ok(cols)) => Some(
                             cols.iter()

@@ -154,7 +154,7 @@ fn parse_computed_item(
         }
         rewritten.push_str(&expr[cursor..*start]);
         let call = &expr[*start..*end];
-        let (func, arg, arg_expr, call) = parse_aggregate_call(call, schema)?;
+        let (func, arg, arg_expr, call, distinct) = parse_aggregate_call(call, schema)?;
         // `COUNT(*) FILTER (WHERE x) * 100.0 / COUNT(*)`: the clause is this
         // call's, and the synthetic column replaces both.
         let (filter, end) = match trailing_filter(expr, *end) {
@@ -186,6 +186,21 @@ fn parse_computed_item(
         if matches!(ty, crate::core::db_type::DbType::DECIMAL) {
             synth_field.scale = func.synthetic_scale(arg.as_ref());
         }
+        // `array_agg(n)` is an array of its argument's type, so an element
+        // of it is one: `(array_agg(n ORDER BY ts DESC))[1]` over a bigint
+        // was described (and sent) as text, and a driver reading an integer
+        // refused the column.
+        if matches!(func, crate::core::rql::aggregate::AggFunc::ArrayAgg) && arg_expr.is_none() {
+            if let Some(element) = arg.as_ref().map(|f| &f.db_type) {
+                use crate::core::db_type::DbType;
+                if matches!(
+                    element,
+                    DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::BOOL | DbType::INET | DbType::UUID
+                ) {
+                    synth_field.set_text_typmod(crate::core::rql::type_modifier::element_typmod(element.to_byte(), None));
+                }
+            }
+        }
         // MIN and MAX of a `timestamp` (without time zone) column are one
         // too, so `max(a)::text` has no offset (`expr::yields_timestamp`).
         if matches!(
@@ -199,11 +214,51 @@ fn parse_computed_item(
             };
         }
         synth_schema.push(synth_field);
-        inputs.push(crate::core::rql::aggregate::ComputedInput { func, arg, arg_expr, filter, call });
+        inputs.push(crate::core::rql::aggregate::ComputedInput { func, arg, arg_expr, filter, call, distinct });
         rewritten.push_str(&name);
         cursor = end;
     }
     rewritten.push_str(&expr[cursor..]);
+
+    // A column beside the aggregates, `coalesce(max(name), grp)` with `GROUP
+    // BY grp`: one value in each group, so it is read as the group's smallest
+    // (its only) value, under its own name. The planner refuses one that is
+    // no grouping key (`computed_reads_only_keys`). It was "'grp' is neither
+    // a column nor a value".
+    for (word, call) in crate::core::rql::generated::words_of(&rewritten) {
+        if call || word.starts_with(crate::core::rql::aggregate::COMPUTED_INPUT_PREFIX) {
+            continue;
+        }
+        if synth_schema.iter().any(|f| f.name.eq_ignore_ascii_case(&word)) {
+            continue;
+        }
+        let Some(field) = schema
+            .iter()
+            .find(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name) && f.name.eq_ignore_ascii_case(&word))
+        else {
+            continue;
+        };
+        let func = crate::core::rql::aggregate::AggFunc::Min;
+        if func.check_argument(Some(field)).is_err() {
+            continue;
+        }
+        let slot = inputs.len();
+        let ty = func.result_type(Some(&field.db_type));
+        let mut synth_field = SchemaField::new(field.name.clone(), ty.clone(), ty.get_size(), 0, slot as u64, false);
+        if matches!(ty, crate::core::db_type::DbType::DECIMAL) {
+            synth_field.scale = func.synthetic_scale(Some(field));
+        }
+        synth_field.without_time_zone = field.without_time_zone;
+        synth_schema.push(synth_field);
+        inputs.push(crate::core::rql::aggregate::ComputedInput {
+            func,
+            arg: Some(field.clone()),
+            arg_expr: None,
+            filter: None,
+            call: None,
+            distinct: false,
+        });
+    }
 
     let (parsed, db_type, _) = parse_over_aggregates(&rewritten, &synth_schema)?;
 
@@ -337,6 +392,7 @@ type AggregateCallParts = (
     Option<SchemaField>,
     Option<crate::core::rql::aggregate::ArgExpression>,
     Option<Box<crate::core::rql::aggregate::AggCall>>,
+    bool,
 );
 
 fn parse_aggregate_call(call: &str, schema: &SmallVec<[SchemaField; 20]>) -> Result<AggregateCallParts, String> {
@@ -350,23 +406,29 @@ fn parse_aggregate_call(call: &str, schema: &SmallVec<[SchemaField; 20]>) -> Res
     let func =
         AggFunc::parse(name).ok_or_else(|| format!("function '{}' is not supported yet", name))?;
     let arg_text = call[open + 1..close].trim();
-    if leading_word(arg_text, "DISTINCT").is_some() {
-        return Err("an aggregate over DISTINCT values inside an expression is not supported".to_string());
-    }
+    // `(array_agg(DISTINCT x))[1:3]`: each value once, as the call alone
+    // folds it. It was refused inside an expression.
+    let (distinct, arg_text) = match leading_word(arg_text, "DISTINCT") {
+        Some(rest) => (true, rest),
+        None => (false, leading_word(arg_text, "ALL").unwrap_or(arg_text)),
+    };
     let (arg_text, second, order) = crate::core::rql::aggregate::split_call_arguments(arg_text)?;
+    if distinct && arg_text == "*" {
+        return Err(format!("{}(DISTINCT *) is not valid", name.to_uppercase()));
+    }
 
     if arg_text == "*" {
         if func != AggFunc::Count {
             return Err(format!("{}(*) is not valid", name.to_uppercase()));
         }
-        return Ok((func, None, None, None));
+        return Ok((func, None, None, None, false));
     }
     let (field, computed) = aggregate_argument(arg_text, schema)?;
     func.check_argument(Some(&field))?;
-    let extras = crate::core::rql::aggregate::build_call(func, arg_text, second, order, false, &mut |key| {
+    let extras = crate::core::rql::aggregate::build_call(func, arg_text, second, order, distinct, &mut |key| {
         aggregate_order_key(key, schema)
     })?;
-    Ok((func, Some(field), computed, extras))
+    Ok((func, Some(field), computed, extras, distinct))
 }
 
 /// Whether `expr` is exactly one aggregate call, nothing around it.
@@ -2805,6 +2867,23 @@ fn parse_select_query(
         })
         .any(|g| determines_its_relation(g, schema));
     if is_grouped {
+        // A column read beside aggregates inside one item (`parse_computed_item`)
+        // has one value in a group only when it is a grouping key.
+        for item in &select_items {
+            let SelectItem::Computed { expr, .. } = item else { continue };
+            for field in crate::core::rql::expr::columns_of(expr) {
+                if field.name.starts_with(crate::core::rql::aggregate::COMPUTED_INPUT_PREFIX)
+                    || determined_by_key
+                    || group_by.iter().any(|g| g.name.eq_ignore_ascii_case(&field.name))
+                {
+                    continue;
+                }
+                return Err(format!(
+                    "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
+                    field.name
+                ));
+            }
+        }
         // A row expression that reads no column (`upper('x')`, `now()::date`,
         // `1 + 2`) is the same for every group, as PostgreSQL allows it
         // beside an aggregate: evaluated once into a constant. It was refused

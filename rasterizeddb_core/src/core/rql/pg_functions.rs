@@ -132,6 +132,10 @@ pub enum PgFunc {
     MakeDate,
     MakeTimestamp,
     ToTimestamp,
+    /// `host(inet)`: the address as text, without its netmask.
+    Host,
+    /// `abbrev(inet)`: the address as it is displayed.
+    Abbrev,
     ToDate,
     ToChar,
     Age,
@@ -367,7 +371,7 @@ pub const NAMES: &[&str] = &[
     "LEFT", "RIGHT", "SUBSTR", "SUBSTRING", "STRPOS", "POSITION", "REVERSE", "REPEAT", "CONCAT", "CONCAT_WS",
     "SPLIT_PART", "SUBSTRING_INDEX", "TRANSLATE", "ASCII", "CHR", "STARTS_WITH", "INITCAP", "MD5", "TO_HEX", "RDB_ROUTE_BLOCK", "RDB_ROUTE_POINT", "RDB_SHARD_OF", "QUOTE_LITERAL",
     "FORMAT", "REGEXP_REPLACE", "CEIL", "CEILING", "FLOOR", "SIGN", "POWER", "POW", "SQRT", "CBRT", "EXP", "LN",
-    "LOG", "LOG10", "PI", "DEGREES", "RADIANS", "RANDOM", "DIV", "GCD", "LCM", "WIDTH_BUCKET", "FACTORIAL", "JUSTIFY_HOURS", "JUSTIFY_DAYS", "JUSTIFY_INTERVAL", "MAKE_DATE", "MAKE_TIMESTAMP",
+    "LOG", "LOG10", "PI", "DEGREES", "RADIANS", "RANDOM", "DIV", "GCD", "LCM", "WIDTH_BUCKET", "FACTORIAL", "JUSTIFY_HOURS", "JUSTIFY_DAYS", "JUSTIFY_INTERVAL", "MAKE_DATE", "MAKE_TIMESTAMP", "HOST", "ABBREV",
     "TO_TIMESTAMP", "TO_DATE", "TO_CHAR", "AGE", "ENCODE", "DECODE", "JSON_BUILD_OBJECT", "JSONB_BUILD_OBJECT",
     "JSON_BUILD_ARRAY", "JSONB_BUILD_ARRAY", "TO_JSON", "TO_JSONB", "JSONB_ARRAY_LENGTH", "JSON_ARRAY_LENGTH",
     "NUM_NONNULLS", "NUM_NULLS", "STRING_TO_ARRAY", "ARRAY_TO_STRING", "CARDINALITY", "TRIM", "PG_TYPEOF", "PG_INPUT_IS_VALID", "__RDB_T7_DIGIT", "RDB_MYSQL_NUMBER", "RDB_REGCLASS", "RDB_REGTYPE", "__RDB_T7_TEXT", "__RDB_T7_FLOOR",
@@ -528,6 +532,8 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "MAKE_DATE" => (MakeDate, &[3]),
         "MAKE_TIMESTAMP" => (MakeTimestamp, &[6]),
         "TO_TIMESTAMP" => (ToTimestamp, &[1, 2]),
+        "HOST" => (Host, &[1]),
+        "ABBREV" => (Abbrev, &[1]),
         "TO_DATE" => (ToDate, &[2]),
         "TO_CHAR" => (ToChar, &[2]),
         "AGE" => (Age, &[1, 2]),
@@ -734,7 +740,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         | PgGetFunctionArguments | PgGetExpr | PgEncodingToChar | Description | RegclassName | RegtypeName => DbType::STRING,
         RelationIsPublishable | ColumnIsUpdatable => DbType::BOOL,
         Sha1 | Sha224 | Sha256 | Sha384 | Sha512 | ConvertTo => DbType::BYTEA,
-        ConvertFrom => DbType::STRING,
+        ConvertFrom | Host | Abbrev => DbType::STRING,
         Div => DbType::DECIMAL,
         Gcd | Lcm => match first() {
             DbType::I64 => DbType::I64,
@@ -2427,6 +2433,23 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             let days = days_of(y, mo, d)?;
             let us = days * 86_400_000_000 + (h * 3600 + mi * 60) * 1_000_000 + (sec * 1e6).round() as i64;
             data(us.to_le_bytes().to_vec(), DbType::DATETIME)
+        }
+        Host | Abbrev => {
+            if matches!(args[0], Value::Null) {
+                return Ok(Value::Null);
+            }
+            // A stored address is its bytes; one written as text is read first.
+            let shown = match &args[0] {
+                Value::Data { bytes, db_type: DbType::INET } => crate::core::value_codec::format_inet(bytes)
+                    .ok_or_else(|| "invalid inet value".to_string())?,
+                _ => {
+                    let written = s(0);
+                    crate::core::value_codec::parse_inet(written.trim())
+                        .and_then(|raw| crate::core::value_codec::format_inet(&raw))
+                        .ok_or_else(|| format!("invalid input syntax for type inet: \"{}\"", written))?
+                }
+            };
+            text_value(if func == Host { shown.split('/').next().unwrap_or_default().to_string() } else { shown })
         }
         ToTimestamp if args.len() == 1 => {
             let secs = float_of(&args[0])?;

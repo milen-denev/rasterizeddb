@@ -1688,6 +1688,74 @@ pub(crate) fn rewrite_for_describe(sql: &str, item: &Item, relation: &str) -> St
     }
 }
 
+/// The statement with each `alias.*` of its select list as the item's
+/// columns by name (`s.a, s.b`); `None` when the list has no `alias.*` (a
+/// bare `*` shows other items' columns too and is left to the refusal).
+async fn star_as_columns(
+    sql: &str,
+    item: &Item,
+    outers: &[(String, String, Vec<String>)],
+    database: &Arc<Database>,
+) -> Result<Option<String>, String> {
+    let Some(from) = find_keyword(&sql[..item.start], "FROM", 0) else { return Ok(None) };
+    let list = &sql[..from];
+    let wanted = format!("{}.*", item.alias.to_ascii_lowercase());
+    let lowered = list.to_ascii_lowercase();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let bytes = list.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, b'\'');
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if depth == 0
+                && lowered[i..].starts_with(&wanted)
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'.' | b'"'))) =>
+            {
+                spans.push((i, i + wanted.len()));
+                i += wanted.len();
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    let names: Vec<String> = match &item.columns {
+        Some(columns) => columns.iter().map(|c| c.to_string()).collect(),
+        None => {
+            let body = null_body_over(database, item, outers).await?;
+            Box::pin(crate::pgwire::describe_query(database, &body))
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("LATERAL: the columns of {} cannot be listed", item.alias))?
+                .0
+                .into_iter()
+                .map(|(name, _)| name.to_string())
+                .collect()
+        }
+    };
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let shown = names
+        .iter()
+        .map(|n| format!("{}.\"{}\"", item.alias, n.trim_matches('"').replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = sql.to_string();
+    for (start, end) in spans.into_iter().rev() {
+        out.replace_range(start..end, &shown);
+    }
+    Ok(Some(out))
+}
+
 /// Whether the statement's select list shows every column with `*`: over a
 /// materialised item it would show the keys too.
 fn selects_star(sql: &str, item: &Item) -> bool {
@@ -1749,6 +1817,15 @@ pub(crate) async fn materialize(
         let item = fold_inner_join_keys(&current, item, database);
         found = true;
         let mut every = every_outer_reference(&current, &item)?;
+        // `SELECT s.*` over the item: its columns by name, so the keys it
+        // is joined back on are not shown with them.
+        if !every.is_empty()
+            && selects_star(&current, &item)
+            && let Some(named) = star_as_columns(&current, &item, &every, database).await?
+        {
+            current = named;
+            continue;
+        }
         if every.len() > 1 {
             if selects_star(&current, &item) {
                 return Err(format!(
