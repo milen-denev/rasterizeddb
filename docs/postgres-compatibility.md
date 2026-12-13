@@ -1420,18 +1420,31 @@ the native protocol, and the MySQL and SQL Server front ends.
     for a table, a schema or a role the oid column of a catalogue query
     (`has_table_privilege(current_user, c.oid, 'SELECT')` over `pg_class`).
 - **CREATE on the schema:**
-  - Every role may create tables, views, sequences, functions and types
-    until `REVOKE CREATE ON SCHEMA public FROM PUBLIC`. After it, only a
-    superuser, the schema's owner (`ALTER SCHEMA public OWNER TO role`), a
-    role granted `CREATE ON SCHEMA`, and their members may; anyone else
-    gets `permission denied for schema public` (42501). Temporary tables
-    are not affected.
+  - A database made from 1.2.7 on starts as PostgreSQL 15 makes one:
+    PUBLIC may not create in `public`. A superuser, the role that ran
+    `CREATE DATABASE` and its `OWNER`, the schema's owner (`ALTER SCHEMA
+    public OWNER TO role`), a role granted `CREATE ON SCHEMA`, and their
+    members may create tables, views, sequences, functions and types;
+    anyone else gets `permission denied for schema public` (42501).
+    Temporary tables are not affected.
+  - A database made before 1.2.7 keeps its old default, every role may
+    create, until `REVOKE CREATE ON SCHEMA public FROM PUBLIC`.
+    `GRANT CREATE ON SCHEMA public TO PUBLIC` gives that default back.
   - Schemas are one namespace, so the privilege is one for the database
     whatever schema name the statement gives. `USAGE` is accepted and
     changes nothing: every role may name the objects.
-  - `pg_namespace.nspacl` does not show it, so `pg_dump` does not carry
-    it: run the `REVOKE` again after restoring a dump.
-  - `GRANT`/`REVOKE … ON DATABASE` are accepted and change nothing.
+  - `pg_namespace.nspacl` shows the privileges, so `pg_dump` carries them
+    (it writes what differs from PostgreSQL 15's default).
+- **Privileges on the database:**
+  - `GRANT`/`REVOKE CONNECT, TEMPORARY, CREATE ON DATABASE` act on the
+    database the session is in. PUBLIC holds CONNECT and TEMPORARY until
+    they are revoked from it; then a role needs a grant (to it, to a role
+    it is a member of) to log in (42501 otherwise) or to create a
+    temporary table. A superuser needs none. CREATE is recorded and shown
+    (`has_database_privilege`, `pg_database.datacl`); schemas are one
+    namespace, so there is no `CREATE SCHEMA` for it to allow.
+  - A grant naming another database is accepted and changes nothing here:
+    roles are per database, so run it connected to that database.
 
 There is no `pg_hba.conf` equivalent: one authentication method covers the
 whole listener.

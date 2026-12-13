@@ -821,7 +821,10 @@ fn rewrite_reg_casts(sql: &str) -> String {
                         let name = text.rsplit('.').next().unwrap_or(&text);
                         let name =
                             if name.starts_with('"') { name.trim_matches('"').to_string() } else { name.to_ascii_lowercase() };
-                        crate::core::rql::catalog_model::oid_of(&name)
+                        // A system catalogue is its fixed oid, the one
+                        // `pg_depend.classid` and `pg_description.classoid`
+                        // hold: `classid = 'pg_class'::regclass` found none.
+                        crate::core::rql::catalog_model::regclass_oid(&name)
                     }
                     Err(_) => crate::core::rql::catalog_model::type_oid_by_name(&text),
                 };
@@ -870,8 +873,8 @@ const ALWAYS_EMPTY: &[&str] = &[
     "pg_publication_rel",
     "pg_publication_namespace",
     "pg_rewrite",
-    "pg_depend",
     "pg_extension",
+    // Not `pg_depend`: it lists the sequences columns own.
     // Not `pg_description`: it holds the stored comments (`rql::comments`).
     // Not `pg_enum`: it holds the enum types' labels (`user_types`).
 ];
@@ -2371,21 +2374,41 @@ async fn build(
                 Some(catalog) if !crate::core::policy_hooks::installed() => catalog.names(),
                 _ => vec![database.name.clone()],
             };
-            let rows = names
-                .iter()
-                .map(|name| {
+            // Each database's ACL is its own: its `datacl` is read from it.
+            let mut rows = Vec::with_capacity(names.len());
+            for name in &names {
+                let held = if *name == database.name {
+                    Some(database.clone())
+                } else {
+                    catalog.and_then(|c| c.get(name))
+                };
+                let acl = match held {
+                    Some(db) => {
+                        let rows = crate::core::rql::privileges::load_shared(&db, None).await.unwrap_or_default();
+                        let owner = crate::auth::database_owner(&db, "postgres").await;
+                        crate::core::rql::privileges::database_acl(&rows, &owner)
+                    }
+                    None => Vec::new(),
+                };
+                let datacl = if acl.is_empty() {
+                    "NULL".to_string()
+                } else {
                     format!(
-                        "INSERT INTO {} (oid, datname, datdba, encoding, datcollate, \
-                         datctype, datistemplate, datallowconn, datconnlimit, datlocprovider, \
-                         datlocale, daticulocale, daticurules, datacl, dattablespace) \
-                         VALUES ({}, '{}', 10, 6, 'en_US.UTF-8', 'en_US.UTF-8', 'f', 't', -1, 'c', \
-                         NULL, NULL, NULL, NULL, 1663)",
-                        temp,
-                        oid_of(name),
-                        escape(name)
+                        "ARRAY[{}]",
+                        acl.iter().map(|item| format!("'{}'", escape(item))).collect::<Vec<_>>().join(", ")
                     )
-                })
-                .collect();
+                };
+                rows.push(format!(
+                    "INSERT INTO {} (oid, datname, datdba, encoding, datcollate, \
+                     datctype, datistemplate, datallowconn, datconnlimit, datlocprovider, \
+                     datlocale, daticulocale, daticurules, datacl, dattablespace) \
+                     VALUES ({}, '{}', 10, 6, 'en_US.UTF-8', 'en_US.UTF-8', 'f', 't', -1, 'c', \
+                     NULL, NULL, NULL, {datacl}, 1663)",
+                    temp,
+                    oid_of(name),
+                    escape(name)
+                ));
+            }
             (
                 format!(
                     "CREATE TABLE {} (oid BIGINT, datname TEXT, datdba BIGINT, \

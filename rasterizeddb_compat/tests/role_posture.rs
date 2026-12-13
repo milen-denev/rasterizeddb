@@ -61,7 +61,10 @@ async fn a_narrow_role_is_narrow_and_can_prove_it() {
     run(&admin, "CREATE ROLE app_client LOGIN PASSWORD 'pw'").await;
     let client = connect(&server.url_as("app_client", Some("pw"))).await;
 
-    // Until it is revoked, every role may create (as before the privilege existed).
+    // A new database's `public` is PostgreSQL 15's: PUBLIC may not create.
+    // `GRANT CREATE … TO PUBLIC` gives the old default back, every role may.
+    assert_eq!(rows(&client, "SELECT has_schema_privilege(current_user, 'public', 'CREATE')").await, vec!["f"]);
+    run(&admin, "GRANT CREATE ON SCHEMA public TO PUBLIC").await;
     assert_eq!(rows(&client, "SELECT has_schema_privilege(current_user, 'public', 'CREATE')").await, vec!["t"]);
     run(&client, "CREATE TABLE early (id INT)").await;
     run(&admin, "DROP TABLE early").await;

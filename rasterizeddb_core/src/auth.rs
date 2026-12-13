@@ -755,6 +755,20 @@ pub async fn ensure_role_catalogue(
         is_superuser: true,
     };
     crate::replication::Replication::local_only(run(database, &role.insert_statement())).await?;
+    // A database whose first role this is starts as PostgreSQL 15 makes
+    // one: PUBLIC may not create in `public` (the bootstrap role is a
+    // superuser and needs no grant). Each node's own, as the role is.
+    if let Err(e) = crate::replication::Replication::local_only(
+        crate::core::rql::privileges::start_public_schema_closed(database, &[], bootstrap_user),
+    )
+    .await
+    {
+        log::warn!(
+            "Database \"{}\": its public schema could not be closed to PUBLIC's CREATE ({e}); every role may create in \
+             it until REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+            database.name
+        );
+    }
 
     log::info!(
         "Created role catalogue with bootstrap role \"{}\"",
@@ -1743,6 +1757,19 @@ pub async fn admit_role_login(
     if superuser {
         return Ok(RoleSlot(None));
     }
+    // CONNECT on the database, PUBLIC's until `REVOKE CONNECT ON DATABASE …
+    // FROM PUBLIC`. An ACL that cannot be read refuses, as every privilege
+    // check here fails closed.
+    match crate::core::rql::privileges::load_shared(database, None).await {
+        Ok(rows) if crate::core::rql::privileges::may_use_database(&rows, role, "CONNECT") => {}
+        Ok(_) => {
+            return Err((
+                "42501",
+                format!("permission denied for database \"{}\": role \"{role}\" does not have CONNECT privilege", database.name),
+            ));
+        }
+        Err(e) => return Err(("42501", format!("permission denied for database \"{}\": {e}", database.name))),
+    }
     let attrs = role_attrs(database, role, None).await;
     if by_password
         && let Some(until) = attrs.valid_until_us
@@ -1948,7 +1975,24 @@ pub async fn execute_role_statement_in(
     // The catalogue table itself is made as a statement of its own: an
     // empty catalogue outliving a rolled-back block grants nothing.
     if !database.has_table(ROLE_TABLE) {
+        // A `trust` database's first role. Until now every login was a
+        // superuser, so no role made anything; a database with nothing in
+        // it yet starts as PostgreSQL 15's (PUBLIC may not create in
+        // `public`), one that holds relations keeps the old default.
+        let fresh = !database
+            .relation_names()
+            .iter()
+            .any(|n| !n.starts_with("__") && !n.starts_with("rdb_") && !n.starts_with("pg_"));
         run(database, ROLE_TABLE_DDL, None).await?;
+        if fresh
+            && let Err(e) = crate::core::rql::privileges::start_public_schema_closed(database, &[], "").await
+        {
+            log::warn!(
+                "Database \"{}\": its public schema could not be closed to PUBLIC's CREATE ({e}); every role may \
+                 create in it until REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+                database.name
+            );
+        }
     }
 
     // The verifier format follows the configured method, as

@@ -763,7 +763,7 @@ fn rewrite_literals(
             } else if shown {
                 sql_literal(&regclass_text(&name))
             } else {
-                crate::core::rql::catalog_model::oid_of(&name).to_string()
+                crate::core::rql::catalog_model::regclass_oid(&name).to_string()
             }
         } else {
             let oid = match text.trim().parse::<i64>() {
@@ -879,7 +879,7 @@ pub(crate) fn partition_tree(
             let Some(name) = name else {
                 return Err(("42P01", format!("relation \"{text}\" does not exist")));
             };
-            crate::core::rql::catalog_model::oid_of(&name)
+            crate::core::rql::catalog_model::regclass_oid(&name)
         } else {
             i = close + 1;
             continue;

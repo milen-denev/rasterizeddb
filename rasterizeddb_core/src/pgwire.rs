@@ -11426,6 +11426,13 @@ where
 
     // Temporary tables (`temp_tables`): created here, and every reference to
     // one written as its real name before anything else reads the text.
+    // TEMPORARY on the database, PUBLIC's until revoked from it.
+    if !state.view_internal
+        && let Some((code, message)) = privilege_statements::schema_create_gate(database, state, stmt).await
+    {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(());
+    }
     if temp_tables::handle_create(database, state, stream, stmt).await? {
         return Ok(());
     }
@@ -11589,6 +11596,21 @@ where
     if !state.view_internal && catalog_guards(database, state, stream, stmt).await? {
         return Ok(());
     }
+    // A PL/pgSQL function with more to its body than a RETURN, called with
+    // constant arguments: run first, its value in the call's place.
+    let plpgsql_ran;
+    let stmt = match trigger_exec::run_plpgsql_calls(database, state, stmt).await? {
+        Ok(None) => stmt,
+        Ok(Some(text)) => {
+            crate::core::rql::prepared::note_rewritten();
+            plpgsql_ran = text;
+            plpgsql_ran.as_str()
+        }
+        Err((code, message)) => {
+            fail_statement(state, stream, &code, &message).await?;
+            return Ok(());
+        }
+    };
     let prepared_sequences;
     // Checked as the session's role, unless it administers or this is the
     // engine's own statement (a view's or a routine's expansion).

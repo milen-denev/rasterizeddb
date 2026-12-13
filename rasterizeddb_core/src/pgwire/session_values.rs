@@ -138,9 +138,9 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
                 p::allows(acl, &role, object, privilege) || !p::granted_columns(acl, &role, object, privilege).is_empty()
             }
             "has_function_privilege" => privilege == "EXECUTE" && p::may_execute(acl, &role, &format!("@function:{object}")),
-            // The database a session is in: anyone connected may connect
-            // and make temporary tables; CREATE (schemas) is a superuser's.
-            "has_database_privilege" => object == session.database && matches!(privilege, "CONNECT" | "TEMPORARY" | "TEMP"),
+            // The database a session is in, by its ACL: CONNECT and
+            // TEMPORARY are PUBLIC's until revoked, CREATE a grantee's.
+            "has_database_privilege" => object == session.database && p::may_use_database(acl, &role, privilege),
             // Schemas are one namespace: every role may name its objects,
             // and may create one unless CREATE was revoked from PUBLIC.
             "has_schema_privilege" => match privilege {

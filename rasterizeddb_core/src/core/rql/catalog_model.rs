@@ -39,6 +39,8 @@ pub const NS_INFORMATION_SCHEMA: i64 = 13178;
 pub const BOOTSTRAP_ROLE: i64 = 10;
 /// `pg_database_owner`, the role standing for whoever owns the database.
 pub const DATABASE_OWNER_ROLE: i64 = 6171;
+/// `pg_class`'s own oid, the `classid` of a relation in `pg_depend`.
+const PG_CLASS_OID: i64 = 1259;
 
 /// A value of a catalogue row.
 #[derive(Debug, Clone)]
@@ -747,6 +749,12 @@ pub(crate) struct Model {
     pub descriptions: Vec<(i64, i64, i32, String)>,
     /// Publications, as `pg_publication` lists them.
     pub publications: Vec<crate::core::rql::publications::Publication>,
+    /// `public`'s owner (an oid) and `nspacl`
+    /// (`privileges::public_schema_acl`).
+    pub public_schema: (i64, Vec<String>),
+    /// Each sequence a column owns, as `pg_depend` lists it: (sequence oid,
+    /// table oid, column attnum, by an identity column).
+    pub owned_sequences: Vec<(i64, i64, i64, bool)>,
 }
 
 impl Model {
@@ -783,6 +791,49 @@ impl Model {
 /// A publication's oid.
 pub fn publication_oid(name: &str) -> i64 {
     oid_of(&format!("publication:{name}"))
+}
+
+/// The fixed oid of a PostgreSQL system catalogue that a row elsewhere
+/// names as a class (`classid`, `classoid`, `refclassid`).
+pub fn catalogue_relation_oid(name: &str) -> Option<i64> {
+    Some(match name {
+        "pg_class" => 1259,
+        "pg_type" => 1247,
+        "pg_attribute" => 1249,
+        "pg_proc" => 1255,
+        "pg_namespace" => 2615,
+        "pg_constraint" => 2606,
+        "pg_index" => 2610,
+        "pg_database" => 1262,
+        "pg_authid" => 1260,
+        "pg_description" => 2609,
+        "pg_depend" => 2608,
+        "pg_trigger" => 2620,
+        "pg_extension" => 3079,
+        "pg_collation" => 3456,
+        "pg_am" => 2601,
+        "pg_attrdef" => 2604,
+        "pg_rewrite" => 2618,
+        "pg_language" => 2612,
+        "pg_operator" => 2617,
+        "pg_cast" => 2605,
+        "pg_enum" => 3501,
+        "pg_sequence" => 2224,
+        "pg_policy" => 3256,
+        "pg_publication" => 6104,
+        "pg_tablespace" => 1213,
+        "pg_default_acl" => 826,
+        "pg_init_privs" => 3394,
+        "pg_foreign_table" => 3118,
+        "pg_event_trigger" => 3466,
+        _ => return None,
+    })
+}
+
+/// The oid `'name'::regclass` gives: a system catalogue's fixed oid, any
+/// other relation's [`oid_of`].
+pub fn regclass_oid(name: &str) -> i64 {
+    catalogue_relation_oid(name).unwrap_or_else(|| oid_of(name))
 }
 
 pub fn oid_of(name: &str) -> i64 {
@@ -1636,10 +1687,59 @@ pub(crate) async fn build_model(
             predicate: d.predicate.as_ref().map(|p| format!("({p})")),
         });
     }
+    let owned_sequences = {
+        use crate::core::rql::sequence_catalog;
+        let column_of = |table: &str, column: &str| -> Option<(i64, i64, bool)> {
+            let table = table.rsplit('.').next().unwrap_or(table).trim_matches('"');
+            let rel = rels.iter().find(|r| r.name.eq_ignore_ascii_case(table))?;
+            let col = rel.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))?;
+            Some((rel.oid, col.attnum, !col.identity.is_empty()))
+        };
+        let explicit = Box::pin(sequence_catalog::load(database, None, tx)).await.unwrap_or_default();
+        let mut out: Vec<(i64, i64, i64, bool)> = Vec::new();
+        for def in &explicit {
+            if let Some((table, column)) = def.owned_by.rsplit_once('.')
+                && let Some((rel, attnum, identity)) = column_of(table, column)
+            {
+                out.push((oid_of(&def.name), rel, attnum, identity));
+            }
+        }
+        for (sequence, table, column) in sequence_catalog::implicit_sequences(database) {
+            if explicit.iter().any(|d| d.name == sequence) {
+                continue;
+            }
+            if let Some((rel, attnum, identity)) = column_of(&table, &column) {
+                out.push((oid_of(&sequence), rel, attnum, identity));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    };
     let comments = Box::pin(crate::core::rql::comments::load(database, tx)).await;
     let descriptions = crate::core::rql::comments::description_rows(database, &comments);
     let publications = Box::pin(crate::core::rql::publications::load(database, tx)).await.unwrap_or_default();
-    Model { database: database.name.clone(), rels, roles, memberships, grants, column_grants, default_acls, policies, procs, enums, descriptions, publications }
+    let public_schema = {
+        let (owner, items) = crate::core::rql::privileges::public_schema_acl(&acl);
+        let oid = roles.iter().find(|r| r.name == owner).map_or(DATABASE_OWNER_ROLE, |r| r.oid);
+        (oid, items)
+    };
+    Model {
+        database: database.name.clone(),
+        rels,
+        roles,
+        memberships,
+        grants,
+        column_grants,
+        default_acls,
+        policies,
+        procs,
+        enums,
+        descriptions,
+        publications,
+        public_schema,
+        owned_sequences,
+    }
 }
 
 /// PostgreSQL's letter for a privilege in an aclitem.
@@ -3123,12 +3223,14 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 V::I(BOOTSTRAP_ROLE),
                 V::N,
             ],
-            // Owned by `pg_database_owner`, as PostgreSQL 15 on creates it.
+            // Owned by `pg_database_owner`, as PostgreSQL 15 on creates it,
+            // until `ALTER SCHEMA public OWNER TO`; its ACL says whether
+            // PUBLIC may create in it.
             vec![
                 V::I(NS_PUBLIC),
                 t("public"),
-                V::I(DATABASE_OWNER_ROLE),
-                V::N,
+                V::I(model.public_schema.0),
+                V::TA(model.public_schema.1.clone()),
             ],
             vec![
                 V::I(NS_INFORMATION_SCHEMA),
@@ -3371,8 +3473,24 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
         | "pg_publication_namespace"
         | "pg_trigger"
         | "pg_rewrite"
-        | "pg_depend"
         | "pg_extension" => Vec::new(),
+        // A column's sequence depends on its column: `a` for a SERIAL's
+        // (`OWNED BY`), `i` for an identity's. Nothing else is recorded.
+        "pg_depend" => model
+            .owned_sequences
+            .iter()
+            .map(|(sequence, table, attnum, identity)| {
+                vec![
+                    V::I(PG_CLASS_OID),
+                    V::I(*sequence),
+                    V::I(0),
+                    V::I(PG_CLASS_OID),
+                    V::I(*table),
+                    V::I(*attnum),
+                    t(if *identity { "i" } else { "a" }),
+                ]
+            })
+            .collect(),
         _ => return None,
     })
 }

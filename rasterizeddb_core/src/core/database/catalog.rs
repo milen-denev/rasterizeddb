@@ -802,6 +802,11 @@ impl DatabaseCatalog {
         // database exists and holds data either way, and reporting the create
         // as failed would be a worse description of what happened than saying
         // its accounts did not come across.
+        // Its creator and OWNER, who may create in its `public` schema
+        // (PostgreSQL 15's default); `None` when every role was copied
+        // (`roles.create_database_roles = all`), which keeps the default
+        // from before, every role may create.
+        let creators = roles.as_ref().map(|(_, names)| names.clone());
         if let Some((from, names)) = roles {
             if let Err(e) = crate::auth::copy_roles(&from, &database, Some(&names)).await {
                 log::error!(
@@ -835,6 +840,16 @@ impl DatabaseCatalog {
         let owner = crate::auth::database_owner(&database, "").await;
         if let Err(e) = crate::core::rql::privileges::mark_current(&database, &owner).await {
             log::warn!("Database \"{}\" was created but could not be marked as having owners: {}", name, e);
+        }
+        if let Some(creators) = &creators
+            && let Err(e) = crate::core::rql::privileges::start_public_schema_closed(&database, creators, &owner).await
+        {
+            log::warn!(
+                "Database \"{}\" was created but its public schema could not be closed to PUBLIC's CREATE: {}; \
+                 every role may create in it until REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+                name,
+                e
+            );
         }
 
         self.databases

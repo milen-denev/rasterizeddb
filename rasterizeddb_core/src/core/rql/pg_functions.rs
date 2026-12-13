@@ -2033,7 +2033,7 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         MysqlNumber => float_value(mysql_leading_number(&s(0))),
         // `('"' || schema || '"."' || name || '"')::regclass`: the oid the
         // catalogue gives that relation (TypeORM).
-        RdbRegclass => int_value(crate::core::rql::catalog_model::oid_of(&reg_name(&s(0)))),
+        RdbRegclass => int_value(crate::core::rql::catalog_model::regclass_oid(&reg_name(&s(0)))),
         // `…::regtype` of a computed type name: as `format_type` prints it.
         RdbRegtype => text_value(regtype_display(&reg_name(&s(0)))),
         TickFloor => {

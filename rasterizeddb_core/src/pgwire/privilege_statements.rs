@@ -34,6 +34,19 @@ async fn resolve_target(database: &Arc<Database>, target: Target, tx: Option<TxI
             valid: privileges::SCHEMA_PRIVILEGES,
             label: "schema",
         },
+        // The session's own database is kept in its own ACL; another one's
+        // roles and ACL are that database's, so a grant on it is accepted
+        // and changes nothing here (run it connected to that database).
+        Target::Databases(names) => {
+            if names.iter().any(|n| *n != database.name) {
+                return Ok(None);
+            }
+            Resolved {
+                keys: vec![(privileges::DATABASE_KEY.to_string(), database.name.clone())],
+                valid: privileges::DATABASE_PRIVILEGES,
+                label: "database",
+            }
+        }
         Target::Topics(names) => broker_target(database, false, Some(names))?,
         Target::AllTopics => broker_target(database, false, None)?,
         Target::Exchanges(names) => broker_target(database, true, Some(names))?,
@@ -371,7 +384,10 @@ where
                 }
                 // PostgreSQL answers a role that holds no grant option on the
                 // schema with a warning and changes nothing; so does this.
-                if label == "schema" && !admin && privs.iter().any(|p| !privileges::may_grant(&rows, &me, privileges::SCHEMA_KEY, p)) {
+                if matches!(label, "schema" | "database")
+                    && !admin
+                    && tables.iter().any(|(key, _)| privs.iter().any(|p| !privileges::may_grant(&rows, &me, key, p)))
+                {
                     return Ok("GRANT");
                 }
                 for (table, shown) in &tables {
@@ -412,6 +428,14 @@ where
                                 }
                                 continue;
                             }
+                            // PUBLIC's CONNECT and TEMPORARY on the database
+                            // are its default: granting one back takes its
+                            // marker away.
+                            if label == "database" && grantee == "public" && p != "CREATE" {
+                                let marker = if p == "CONNECT" { privileges::NOCONNECT } else { privileges::NOTEMP };
+                                set_companion(database, table, "public", marker, false, &me, tx).await?;
+                                continue;
+                            }
                             let row = AclRow { relation: table.clone(), grantee: grantee.clone(), privilege: p.clone(), grantor: me.clone(), grantable };
                             privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
                         }
@@ -427,7 +451,10 @@ where
                     .map_err(|p| fail("0LP01", format!("invalid privilege type {p} for {label}")))?;
                 // PostgreSQL answers a role that holds no grant option on the
                 // schema with a warning and changes nothing; so does this.
-                if label == "schema" && !admin && privs.iter().any(|p| !privileges::may_grant(&rows, &me, privileges::SCHEMA_KEY, p)) {
+                if matches!(label, "schema" | "database")
+                    && !admin
+                    && tables.iter().any(|(key, _)| privs.iter().any(|p| !privileges::may_grant(&rows, &me, key, p)))
+                {
                     return Ok("REVOKE");
                 }
                 for (table, shown) in &tables {
@@ -457,6 +484,13 @@ where
                             if label == "schema" && grantee == "public" {
                                 if p == "CREATE" && !grant_option_only {
                                     set_companion(database, table, "public", privileges::NOCREATE, true, &me, tx).await?;
+                                }
+                                continue;
+                            }
+                            if label == "database" && grantee == "public" && p != "CREATE" {
+                                if !grant_option_only {
+                                    let marker = if p == "CONNECT" { privileges::NOCONNECT } else { privileges::NOTEMP };
+                                    set_companion(database, table, "public", marker, true, &me, tx).await?;
                                 }
                                 continue;
                             }
@@ -725,14 +759,43 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
 /// The refusal of a `CREATE` of a schema object by a role that may not
 /// create one ([`privileges::may_create`]); `None` for any other statement.
 pub(super) async fn schema_create_gate(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
-    if state.principal.may_administer() || state.view_internal || !creates_schema_object(stmt) {
+    if state.principal.may_administer() || state.view_internal || !(creates_schema_object(stmt) || creates_temp_object(stmt)) {
         return None;
     }
     let rows = match privileges::load_shared(database, state.current_tx()).await {
         Ok(rows) => rows,
         Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
     };
-    (!privileges::may_create(&rows, &state.principal.name)).then(|| ("42501", "permission denied for schema public".to_string()))
+    create_refusal(database, &rows, &state.principal.name, stmt)
+}
+
+/// The refusal of `stmt` when it creates what `me` may not: a schema object
+/// without CREATE on `public` ([`privileges::may_create`]), a temporary one
+/// without TEMPORARY on the database ([`privileges::may_use_database`]).
+fn create_refusal(database: &Arc<Database>, rows: &[AclRow], me: &str, stmt: &str) -> Option<(&'static str, String)> {
+    if creates_schema_object(stmt) && !privileges::may_create(rows, me) {
+        return Some(("42501", "permission denied for schema public".to_string()));
+    }
+    if creates_temp_object(stmt) && !privileges::may_use_database(rows, me, "TEMPORARY") {
+        return Some(("42501", format!("permission denied to create temporary tables in database \"{}\"", database.name)));
+    }
+    None
+}
+
+/// Whether `stmt` creates a temporary table, view or sequence.
+fn creates_temp_object(stmt: &str) -> bool {
+    let words: Vec<String> = stmt.split_whitespace().take(6).map(str::to_ascii_uppercase).collect();
+    if words.first().map(String::as_str) != Some("CREATE") {
+        return false;
+    }
+    let mut rest = &words[1..];
+    if rest.first().map(String::as_str) == Some("OR") {
+        rest = rest.get(2..).unwrap_or(&[]);
+    }
+    if matches!(rest.first().map(String::as_str), Some("GLOBAL" | "LOCAL")) {
+        rest = &rest[1..];
+    }
+    matches!(rest.first().map(String::as_str), Some("TEMP" | "TEMPORARY"))
 }
 
 /// Whether `stmt` creates an object of the schema: a table (not a temporary
@@ -788,8 +851,8 @@ pub(crate) async fn check_role(
     }
     // Creating an object needs CREATE on the schema, which every role has
     // until it is revoked from PUBLIC (`privileges::may_create`).
-    if creates_schema_object(stmt) && !privileges::may_create(&rows, me) {
-        return Some(("42501", "permission denied for schema public".to_string()));
+    if let Some(refusal) = create_refusal(database, &rows, me, stmt) {
+        return Some(refusal);
     }
     // Table DDL: the owner's alone. A `CREATE TABLE … AS` reads its query,
     // which is checked below as any read.
@@ -1032,10 +1095,7 @@ pub(super) async fn object_ddl_gate(database: &Arc<Database>, state: &SessionSta
         return None;
     }
     // Making one needs CREATE on the schema (`privileges::may_create`).
-    refusal.or_else(|| {
-        (creates_schema_object(stmt) && !privileges::may_create(&rows, &state.principal.name))
-            .then(|| ("42501", "permission denied for schema public".to_string()))
-    })
+    refusal.or_else(|| create_refusal(database, &rows, &state.principal.name, stmt))
 }
 
 async fn object_ddl_refusal(
