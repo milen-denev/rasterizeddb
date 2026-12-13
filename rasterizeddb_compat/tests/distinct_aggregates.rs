@@ -103,12 +103,11 @@ async fn distinct_and_plain_aggregates_mix() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn shapes_it_cannot_answer_are_refused_as_unsupported() {
+async fn a_distinct_aggregate_inside_an_expression() {
+    // Refused (0A000) before 1.2.7. x holds 10, 20 and 30 besides NULLs.
     let (_server, pool) = setup().await;
-    for sql in ["SELECT COUNT(DISTINCT x) + 1 FROM t"] {
-        let e = sqlx::query(sql).fetch_all(&pool).await.expect_err(sql);
-        assert_eq!(e.as_database_error().and_then(|d| d.code()).as_deref(), Some("0A000"), "{sql}: {e}");
-    }
+    let n: i64 = sqlx::query("SELECT COUNT(DISTINCT x) + 1 FROM t").fetch_one(&pool).await.expect("answered").get(0);
+    assert_eq!(n, 4);
 }
 
 /// A column is described under its alias, which the rewrite above depends on

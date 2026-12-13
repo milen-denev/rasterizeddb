@@ -61,14 +61,26 @@ async fn returning_over_the_from_list_is_unsupported_not_undefined() {
     run(&c, "CREATE TABLE u2 (id INT PRIMARY KEY, z INT)").await;
     run(&c, "INSERT INTO u1 VALUES (1, 10), (2, 20)").await;
     run(&c, "INSERT INTO u2 VALUES (1, 0), (2, 1)").await;
-    for sql in [
-        "UPDATE u1 SET v = 5 FROM u2 WHERE u1.id = u2.id RETURNING u1.v / u2.z",
-        "UPDATE u1 SET v = 5 FROM u2 WHERE u1.id = u2.id RETURNING u2.z",
-        "UPDATE u1 SET v = 5 FROM u2 WHERE u1.id = u2.id RETURNING v / z",
-        "DELETE FROM u1 USING u2 WHERE u1.id = u2.id RETURNING u2.z",
-    ] {
-        assert_eq!(refusal(&c, sql).await.0, "0A000", "{sql}");
-    }
+    // A joined relation's qualified columns are returned (1.2.7); a value
+    // they compute that fails is the statement's error, and its rows are
+    // left as they were.
+    let rows = |messages: Vec<tokio_postgres::SimpleQueryMessage>| -> Vec<String> {
+        messages
+            .iter()
+            .filter_map(|m| match m {
+                tokio_postgres::SimpleQueryMessage::Row(r) => Some(r.get(0).unwrap_or("NULL").to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(refusal(&c, "UPDATE u1 SET v = 5 FROM u2 WHERE u1.id = u2.id RETURNING u1.v / u2.z").await.0, "22012");
+    assert_eq!(rows(c.simple_query("SELECT v FROM u1 ORDER BY id").await.unwrap()), ["10", "20"]);
+    let returned = c.simple_query("UPDATE u1 SET v = 5 FROM u2 WHERE u1.id = u2.id RETURNING u2.z").await.unwrap();
+    let mut returned = rows(returned);
+    returned.sort();
+    assert_eq!(returned, ["0", "1"]);
+    // Unqualified, a joined relation's column is still refused.
+    assert_eq!(refusal(&c, "UPDATE u1 SET v = 5 FROM u2 WHERE u1.id = u2.id RETURNING v / z").await.0, "0A000");
     // A name no relation has is still an undefined column, qualified or not.
     for sql in [
         "UPDATE u1 SET v = 5 FROM u2 WHERE u1.id = u2.id RETURNING nosuch",
@@ -79,6 +91,8 @@ async fn returning_over_the_from_list_is_unsupported_not_undefined() {
     // The target's own columns are returned as before.
     let rows = c.simple_query("UPDATE u1 SET v = 5 FROM u2 WHERE u1.id = u2.id RETURNING v * 2").await.unwrap();
     assert_eq!(rows.iter().filter(|m| matches!(m, tokio_postgres::SimpleQueryMessage::Row(_))).count(), 2);
+    let deleted = c.simple_query("DELETE FROM u1 USING u2 WHERE u1.id = u2.id RETURNING u2.z").await.unwrap();
+    assert_eq!(deleted.iter().filter(|m| matches!(m, tokio_postgres::SimpleQueryMessage::Row(_))).count(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

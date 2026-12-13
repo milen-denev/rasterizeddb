@@ -4747,9 +4747,12 @@ pub(crate) fn spaced_identifiers(sql: &str) -> Option<String> {
         if bytes[i] == b'"' {
             let end = quoted_end(bytes, i, b'"').max(i + 1).min(bytes.len());
             // Nor is a collation's (`COLLATE "en US"`): it is looked up as written.
-            let before = sql[..i].trim_end();
-            let collation = before.len() >= 7 && before[before.len() - 7..].eq_ignore_ascii_case("COLLATE")
-                && !before[..before.len() - 7].bytes().last().is_some_and(is_identifier_byte);
+            // By bytes: the text before may end in a letter outside ASCII,
+            // and a string slice inside one panics.
+            let before = sql[..i].trim_end().as_bytes();
+            let collation = before.len() >= 7
+                && before[before.len() - 7..].eq_ignore_ascii_case(b"COLLATE")
+                && !before[..before.len() - 7].last().is_some_and(|b| is_identifier_byte(*b));
             if !collation && bytes[i..end].contains(&b' ') {
                 let text = out.get_or_insert_with(|| String::with_capacity(sql.len() + 16));
                 text.push_str(&sql[copied..i]);
@@ -4859,7 +4862,18 @@ pub(crate) fn quantified_array_operators(sql: &str) -> Option<String> {
                 casts.push((at, past));
                 at = past;
             }
-            if casts.len() > 1 {
+            // Only through text: each element is then read as written by the
+            // last cast. Through any other type the elements are converted on
+            // the way (`'{1.5,2.5}'::numeric[]::int[]` is {2,3}), and the
+            // literal read as the last type alone was 22P02 on "1.5".
+            let through_text = casts[..casts.len().saturating_sub(1)].iter().all(|&(from, to)| {
+                let ty: String = text[from..to].chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+                let ty = ty.trim_start_matches("::");
+                matches!(ty, "text[]" | "varchar[]" | "charactervarying[]" | "name[]")
+                    || ty.starts_with("varchar(") && ty.ends_with("[]")
+                    || ty.starts_with("charactervarying(") && ty.ends_with("[]")
+            });
+            if casts.len() > 1 && through_text {
                 let last = casts[casts.len() - 1];
                 let kept = text[last.0..last.1].to_string();
                 text.replace_range(end..last.1, &kept);
@@ -6815,11 +6829,24 @@ mod spaced_identifier_tests {
         assert_eq!(spaced_identifiers(r#"SELECT "a", 'b c' FROM t"#), None);
         assert_eq!(spaced_identifiers(r#"SET default_transaction_isolation = "repeatable read""#), None);
         assert_eq!(
+            spaced_identifiers(r#"SELECT "日本", "a b" FROM "tëst""#).as_deref(),
+            Some(r#"SELECT "日本", "a_0x20_b" FROM "tëst""#),
+        );
+        assert_eq!(
             spaced_identifiers(r#"CREATE TABLE "a b" (c text COLLATE "no such")"#).as_deref(),
             Some(r#"CREATE TABLE "a_0x20_b" (c text COLLATE "no such")"#),
         );
         assert_eq!(shown_spaces("Report_0x20_Id"), "Report Id");
         assert_eq!(shown_spaces("plain"), "plain");
+    }
+
+    #[test]
+    fn a_cast_chain_through_another_type_than_text_is_kept() {
+        assert_eq!(quantified_array_operators("SELECT '{1.5,2.5}'::numeric[]::int[]"), None);
+        assert_eq!(
+            quantified_array_operators("SELECT '{10.0.0.9}'::text[]::inet[]").as_deref(),
+            Some("SELECT '{10.0.0.9}'::inet[]"),
+        );
     }
 
     #[test]
