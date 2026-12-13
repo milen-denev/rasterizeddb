@@ -1,5 +1,76 @@
 # Releases
 
+## 1.2.7 (unreleased)
+
+A release made of the things a PostgreSQL script found on a hosted database: statements that should have run and were refused, answers that looked right and were not, a statement that would not stop, and a role that could see more than it should. TPC-H timings below are scale factor 1 on one machine, against the previous build, runs interleaved and every answer compared with PostgreSQL's.
+
+### Preview: functions in JavaScript
+
+- **`CREATE FUNCTION … LANGUAGE javascript`**, also `CREATE PROCEDURE`, run by an embedded QuickJS-ng. Covered: scalar functions anywhere an expression stands; set-returning functions in `FROM` (`SETOF`, `RETURNS TABLE`); trigger functions (`NEW`, `OLD`, `TG_OP`); async bodies; `STRICT` and `IMMUTABLE`. Answers are the same over the PostgreSQL and native protocols.
+- **Off by default.** Turn it on with `SET CONFIG js.enabled = on` or `--js on`. Limits: `js.memory_limit_mb` (16) and `js.timeout_ms` (5000); `statement_timeout` and a cancel also stop a call. A function sees only its arguments: no SQL, files, network or timers. JavaScript runs only through `CREATE FUNCTION`: a hand-written internal call is refused. A function's error reaches the client as SQLSTATE `38000`. The Cargo feature is `js_functions`. See `docs/javascript-functions.md`.
+
+### PostgreSQL compatibility
+
+- **Hash partitions written PostgreSQL's way.** `CREATE TABLE c PARTITION OF t FOR VALUES WITH (MODULUS m, REMAINDER r)` over a table partitioned `BY HASH` is checked as PostgreSQL checks it and answered with a NOTICE: the engine places rows itself, and they go in and are read through `t`. A script that creates its 1,024 partitions in a `DO` loop runs as written. A partition key column may be nullable, as in PostgreSQL; every NULL key lands in one partition.
+- **Full-text search columns.** A `tsvector` column, `@@` between it and a query or plain text, and `'…'::tsquery`, which keeps each word's case as PostgreSQL's input does. `CREATE INDEX … USING gin` over a `tsvector` column serves `@@`.
+- **Arrays in a `WHERE`.** `@>`, `<@`, `&&`, `=` and `x = ANY(col)` over an array column, with `ARRAY[…]` or `'{…}'`. `CREATE INDEX … USING gin (tags)` on a `text[]` column serves `@>` and `&&`.
+- **Catalogue answers.** `pg_tables.tableowner`; `pg_indexes_size`, which was always 0; `pg_database_size`, which was 0 for a database with no tables, and now answers for another database to a superuser (and refuses an ordinary role, as one tenant's size is not another's to read); `n_tup_ins` and `n_tup_del` in `pg_stat_user_tables`; `xact_commit`, `xact_rollback` and `stats_reset` in `pg_stat_database`; and a `pg_control_system()` identifier that no longer changes at every restart.
+- **`count(*)` over a nested derived table** (`SELECT count(*) FROM pg_stat_activity`, `FROM pg_settings`, `FROM (SELECT * FROM (VALUES …) v) s`) failed with "relation '(VALUES' does not exist". It counts.
+- **An integer `SERIAL` or identity column on a shard is refused** in words that say what to use (`BIGSERIAL` or a UUID). It wrote 0 into every row: a shard's sequence carries its shard id in the high bits, and an `integer` has no room for them.
+
+### New: who is connected
+
+- **`SHOW SESSIONS`** and the relation **`rdb_sessions`**: every connection on every protocol, one row each, with its protocol, role, client, state, and how long it has been connected, in its transaction, in its statement and idle. It answers alike over the native protocol and PostgreSQL. A role sees its own database's sessions and the details of its own. See [docs/introspection.md](docs/introspection.md).
+
+### Native protocol: statements that stop
+
+- **`--statement-timeout-ms` holds over the native protocol**, and on the sessions a gateway opens to a shard. A native statement ran to the end whatever the limit: a 100,000-row `INSERT … SELECT` ran four minutes under a 30-second limit.
+- **A statement whose client has gone is stopped.** A `CREATE INDEX` left behind by a killed client held its table's lock until it finished, and every other statement on the table waited behind it. The server now notices the closed connection and cancels the statement; a gateway closing a session on a shard does the same.
+- **What overran is named in the log.** A statement 10 s past its deadline, or 30 minutes into one with no deadline, is logged once with its session, role, run time and text (literals blanked); a shutdown that cannot drain logs what is still running.
+
+### Security
+
+- **An open native listener closes at the first role with a password.** A native listener started with no credential to check kept admitting callers who proved nothing after a role had been given a password; it now asks every new connection for one from then on, as the PostgreSQL listener does.
+- **The first role keeps the login it was made from.** On a `trust` server every name logs in as a superuser until the first role exists, and only roles from then on, so after the first `CREATE ROLE` the `postgres` login it ran from was refused with "role postgres does not exist". That first statement now also makes the login's name a `SUPERUSER LOGIN` role, as PostgreSQL has one from `initdb` on.
+- **Statement history shows a role only its own statements.** `SHOW QUERIES` and `pg_stat_statements` showed every role's statements' text (literals blanked) to any role.
+
+### Point reads
+
+- **The lock-free point table on on-disk indexes.** An index kept on disk or hybrid (low-memory mode) gets the hash table beside it that in-memory indexes got in 1.2.6, built in the background, writes during the build replayed, and held to the index cache's size.
+- **The express lane answers a partitioned table.** A point read by a unique key that holds the partition key goes to the one partition holding it, under the parent's lock. It steps aside when that partition is not open, when a reshape moved rows during the read, or when the partition is another shard's.
+
+### Speed
+
+| | Before | 1.2.7 |
+|---|---|---|
+| TPC-H Q21 | 17.0 s | 13.1 s |
+| TPC-H Q2 | 1.46 s | 1.18 s |
+| TPC-H Q22 | 1.63 s | 1.07 s |
+| `substring(c_phone from 1 for 2) IN (7 values)` over 150,000 rows | 386 ms | 78 ms |
+
+- **Grouping** keeps each group's minimum and maximum inline and its keys in one arena, and the intermediate tables a statement builds skip the filter index nobody reads.
+- **A computed value tested against an IN list** (`substring(…) IN ('13', …)`, `n % 7 IN (1, 2, 3)`) is computed once a row and looked up in a hashed set. It was computed again for every item of the list.
+- **`substring`, `left` and `right`** cut by characters without copying the whole string into an array of characters first.
+
+### Fixed
+
+- **A row read on Windows could mix two versions.** Windows maps no table file, so every read takes the path that reads with `pread`. It read a row's columns one at a time, each checked on its own against in-place updates, so an `UPDATE` between two of them gave a row no statement wrote. The columns are read again as one step until no update came between.
+- **A false checksum alarm (`XX001`) after a failed insert.** A failed `INSERT … SELECT` left its rows behind as aborted versions; the next insert was written into their space, and the scan's checksum check, which also walks versions no reader is served, read the new bytes against the old row's checksum. Every scan of the table then failed with `XX001` on a server with `--data-checksums-verify` (on in mission-critical). A version reclamation may already have freed is no longer checked.
+- **`n_live_tup` counted rows of rolled-back inserts** until the table was vacuumed.
+- **A view whose query called a function made with `CREATE FUNCTION`** (SQL or JavaScript) could not be read: "function … is not supported yet".
+- **sqlx could not read an enum, a domain or a `tsvector` it did not know by type.** sqlx 0.9 asks the server about such a type with a query that aggregates records, which the engine could not answer, and the statement failed. That query is now answered, as PostgreSQL answers it.
+
+### Gateway
+
+- **A role may act as the database's owner on the owner's tables.** The roles API takes `"owner_member": true`: the role is granted the owner `WITH INHERIT TRUE, SET FALSE`, so it may `ALTER`, index and drop the owner's tables, and cannot `SET ROLE` to the owner, so it takes neither the owner's right to make roles nor its password. A save that leaves the key out keeps the role's membership as it is.
+
+### Limits
+
+- `PARTITION OF` makes no table of its own: naming `c` afterwards finds nothing, and `ATTACH`, `DETACH`, and `PARTITION OF` with a column list, a `CHECK` or a `PARTITION BY` of its own are refused.
+- `seq_scan`, `idx_scan`, `n_tup_upd`, the vacuum columns and `pg_stat_database`'s `tup_*` are still NULL.
+- A GIN index on an array serves `@>` and `&&`; `=` and `<@` read the rows, with the same answers.
+- On Windows the express lane still answers nothing for a table on disk.
+
 ## 1.2.6 (2026-12-12)
 
 A release about the smallest statement there is: one row read by its key. Such a read now takes an express lane on every protocol, the embedded engine can run statements with no socket at all, and the gateway can run one statement for a service that proves a role's password, which is what the cloud's AI Enabled databases (its MCP service) are built on. The numbers below are prepared point reads by primary key on a table of one million rows, client and server on the same machine, runs interleaved.
