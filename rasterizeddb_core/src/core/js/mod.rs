@@ -487,9 +487,27 @@ mod engine {
         }
     }
 
+    /// Marks where the native stack is now as the point QuickJS measures a
+    /// call's depth from.
+    ///
+    /// QuickJS takes that mark once, where the runtime is made, and refuses
+    /// a call whose stack is `STACK_BYTES` past it. A thread's runtime is
+    /// made by whichever statement calls JavaScript first and is used by
+    /// every later one, each from its own depth: the executor's frames are
+    /// large, so a call from a statement path a megabyte deeper than the
+    /// first was refused as "Maximum call stack size exceeded" with no
+    /// JavaScript frame on the stack at all. (`rquickjs` moves the mark
+    /// itself only under its `parallel` feature.)
+    fn mark_stack(context: &Context) {
+        // SAFETY: the pointer is this context's live runtime, used on the
+        // thread that owns it; the call only stores the stack pointer.
+        unsafe { rquickjs::qjs::JS_UpdateStackTop(context.get_runtime_ptr()) }
+    }
+
     fn compile(runtime: &Runtime, name: &str, params: &str, body: &str) -> Result<Compiled, String> {
         let context =
             Context::custom::<Intrinsics>(runtime).map_err(|e| format!("javascript function {name}: no context: {e}"))?;
+        mark_stack(&context);
         let function = context.with(|ctx| {
             // The body is a function's: `return` answers. Strict, so a
             // misspelt name is an error and not a global.
@@ -704,6 +722,7 @@ mod engine {
             let limit = super::timeout_ms();
             DEADLINE.set((limit > 0).then(|| Instant::now() + Duration::from_millis(limit)));
             STOPPED.set(None);
+            mark_stack(&compiled.context);
             let answer = compiled.context.with(|ctx| {
                 let function = compiled.function.clone().restore(&ctx).map_err(|e| format!("javascript function {name}: {e}"))?;
                 let mut bound = Args::new(ctx.clone(), args.len());

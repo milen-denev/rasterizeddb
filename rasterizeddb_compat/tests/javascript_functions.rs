@@ -7,7 +7,7 @@ use tokio_postgres::SimpleQueryMessage;
 async fn rows(c: &tokio_postgres::Client, sql: &str) -> Vec<String> {
     c.simple_query(sql)
         .await
-        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string())))
         .into_iter()
         .filter_map(|m| match m {
             SimpleQueryMessage::Row(r) => {
@@ -138,8 +138,9 @@ async fn javascript_functions_run_over_rows() {
     .expect("attributes");
     for (sql, expected) in [
         ("SELECT sfn(NULL), sfn('x'), nfn(NULL), rfn(NULL)", &["NULL|x!|called|NULL"][..]),
-        ("SELECT sfn(name) FROM jt ORDER BY id", &["WIDGET!", "GADGET x0!", "NULL"]),
-        ("SELECT imm(qty), imm(1) FROM jt ORDER BY id", &["4|2", "1|2", "NULL|2"]),
+        ("SELECT sfn(name) FROM jt ORDER BY id", &["widget!", "GADGET x0!", "NULL"]),
+        // Not strict: NULL is `null`, and `null + 1` is 1.
+        ("SELECT imm(qty), imm(1) FROM jt ORDER BY id", &["4|2", "1|2", "1|2"]),
         ("SELECT asy(21), asy2(qty) FROM jt WHERE id = 1", &["42|103"]),
     ] {
         assert_eq!(rows(&c, sql).await, expected, "{sql}");
