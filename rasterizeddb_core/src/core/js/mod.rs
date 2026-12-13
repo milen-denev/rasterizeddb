@@ -88,6 +88,7 @@ pub fn register(source: &str) {
     }
 }
 
+#[cfg(feature = "js_functions")]
 fn registered(source: &[u8]) -> bool {
     REGISTERED.contains(&crate::core::fips::sha256(source))
 }
@@ -307,6 +308,7 @@ const RESERVED: &[&str] = &[
 ];
 
 /// The name, parameters and body [`encode_source`] wrote.
+#[cfg(any(feature = "js_functions", test))]
 fn decode_source(hex: &[u8]) -> Result<(String, String, String), String> {
     let bad = || "a JavaScript call's source could not be read".to_string();
     if hex.len() % 2 != 0 {

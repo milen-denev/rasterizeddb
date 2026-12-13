@@ -6517,7 +6517,11 @@ pub(crate) async fn describe_query(
     let expanded_views;
     let stmt = match crate::core::rql::views::expand(database, stmt, None, Default::default()).await {
         Ok(Some(text)) => {
-            expanded_views = text;
+            // A function a view's query calls, as the execute path puts it in.
+            expanded_views = match crate::core::rql::functions::inline_calls(database, &text, None, None, false).await {
+                Ok(Some(inlined)) => inlined,
+                _ => text,
+            };
             expanded_views.as_str()
         }
         _ => stmt,
@@ -11589,6 +11593,18 @@ where
             Ok(None) => stmt,
             Ok(Some(text)) => {
                 crate::core::rql::prepared::note_rewritten();
+                // A function a view's query calls is put in here: the view's
+                // text is new to this statement, and its calls were not there
+                // when the statement's own were put in. As the view's, not
+                // the reader's: EXECUTE is not asked of who reads the view.
+                let text = match crate::core::rql::functions::inline_calls(database, &text, state.current_tx(), None, false).await {
+                    Ok(Some(inlined)) => inlined,
+                    Ok(None) => text,
+                    Err((code, message)) => {
+                        fail_statement(state, stream, code, &message).await?;
+                        return Ok(());
+                    }
+                };
                 // Through the rewrites again: the derived tables are new text.
                 match rewrite_statement_text(database, &text) {
                     Ok(again) => {
@@ -13929,6 +13945,16 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         {
             return code;
         }
+    }
+    // A `LANGUAGE javascript` function that threw or answered what its
+    // return type is not (`core::js`): external_routine_exception, whether
+    // it ran as a call, a procedure or a trigger. The internal call written
+    // by hand is no function a client may call.
+    if has("__rdb_js is internal") {
+        return "42883";
+    }
+    if m.starts_with("javascript function ") || has(": javascript function ") {
+        return "38000";
     }
     // Strict replication's refusal and shortfall, wrapped by a commit's
     // "could not commit: …".
