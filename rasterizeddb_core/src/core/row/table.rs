@@ -1662,9 +1662,14 @@ impl<S: StorageIO> Table<S> {
 
         let filter_settings = crate::core::filter::settings::settings();
         // The filter a rebuild starts from, and what a loaded one must match.
-        let template = filter_settings
-            .table_enabled(table_name)
-            .then(|| TableFilters::for_table(table_name, &schema.fields))
+        // None for a statement's own temporary (a CTE's or derived
+        // table's rows): it is written once and read about once, and
+        // keeping a filter over it cost its every insert a hash per column
+        // (TPC-H Q21's two grouped reads, 1.5 million rows each, spent a
+        // tenth of their time there) for a scan or two.
+        let template = (filter_settings.table_enabled(table_name)
+            && !table_name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX))
+        .then(|| TableFilters::for_table(table_name, &schema.fields))
             .filter(|f| !f.is_empty());
         // Only a file set that can be sealed pays for it: a statement's
         // temporary relation is memory-backed and opens per statement.

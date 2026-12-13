@@ -254,7 +254,7 @@ pub(crate) fn decode_acc(template: &Acc, r: &mut Reader<'_>) -> Result<Acc, Stri
             if their_ty != ty.to_byte() || their_max != *want_max {
                 return Err(mismatch("a MIN/MAX is over another type or direction"));
             }
-            *best = r.opt_bytes()?;
+            *best = r.opt_bytes()?.map(|b| crate::core::rql::aggregate::ExtremeValue::from_vec(b));
         }
         Acc::Distinct { seen, template: _, ty, null, collation, keys, numeric_text: _ } => {
             expect(tag, T_DISTINCT)?;
