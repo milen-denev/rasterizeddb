@@ -100,8 +100,13 @@ pub fn next_item(sql: &str) -> Option<Item> {
     let mut search = 0usize;
     while let Some(from) = find_keyword(sql, "FROM", search) {
         let list_start = from + 4;
+        // The list runs past each join's `ON`: stopping at the first one saw
+        // only the first `JOIN`, so `a JOIN b ON … JOIN (VALUES …) m(x) ON …`
+        // left its `VALUES` item unread ("missing FROM-clause entry for
+        // table m").
         let list_end = CLAUSE_ENDS
             .iter()
+            .filter(|k| **k != "ON")
             .filter_map(|k| find_keyword(sql, k, list_start))
             .filter(|p| *p > list_start)
             .min()
@@ -131,7 +136,9 @@ pub fn next_item(sql: &str) -> Option<Item> {
         starts.sort_unstable();
         for start in starts {
             let lead = sql[start..].len() - sql[start..].trim_start().len();
-            if let Some(item) = item_at(sql, start + lead, list_end) {
+            // One item ends where its own `ON` begins.
+            let item_end = find_keyword(sql, "ON", start).filter(|p| *p < list_end).unwrap_or(list_end);
+            if let Some(item) = item_at(sql, start + lead, item_end) {
                 return Some(item);
             }
         }

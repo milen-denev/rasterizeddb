@@ -3944,7 +3944,13 @@ impl<S: StorageIO> Table<S> {
                     .map(|(field, value)| {
                         let rendered = crate::core::rql::subquery::stored_value_literal(field, value)
                             .unwrap_or_else(|| format!("{:02x?}", value));
-                        format!("{} = {}", field.name, rendered)
+                        // An expression of a unique index is kept in a hidden
+                        // column: the client reads the expression it wrote.
+                        format!(
+                            "{} = {}",
+                            crate::core::rql::expression_key::shown(&field.name, &self.schema.generated),
+                            rendered
+                        )
                     })
                     .collect();
                 // An update names the row it moves; an insert's row has no id

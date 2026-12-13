@@ -1486,6 +1486,8 @@ struct ColumnInfo {
 /// and `_` (not first a digit) and no reserved word, quoted otherwise. Left
 /// bare, `IDX_ed_obs_parent` re-ran as `idx_ed_obs_parent`.
 pub(crate) fn pg_ident(name: &str) -> String {
+    let name = crate::core::sql_scan::shown_spaces(name);
+    let name: &str = &name;
     let bare = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         && !crate::core::sql_scan::RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name));
@@ -2184,6 +2186,11 @@ async fn build(
                         .find(|f| f.write_order as u32 == wo && !f.is_deleted)
                         .map(|f| match crate::core::rql::collation::companion_of(&f.name) {
                             Some((base, _)) => pg_ident(base),
+                            // An expression of a unique index, as it was
+                            // written (`rql::expression_key`).
+                            None if crate::core::rql::expression_key::is_column(&f.name) => {
+                                crate::core::rql::expression_key::shown(&f.name, &schema.generated)
+                            }
                             None => pg_ident(&f.name),
                         })
                 };
@@ -2776,7 +2783,9 @@ fn ms(micros: f64) -> String {
 }
 
 fn escape(text: &str) -> String {
-    text.replace('\'', "''")
+    // A name stored with its spaces stood in for (`sql_scan::spaced_identifiers`)
+    // is listed as it was written.
+    crate::core::sql_scan::shown_spaces(text).replace('\'', "''")
 }
 
 #[cfg(test)]

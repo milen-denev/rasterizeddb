@@ -2736,6 +2736,13 @@ fn clock_keyword_type(name: &str) -> Option<&'static str> {
 /// Quoted and qualified names are left alone. PostgreSQL reserves these words,
 /// so a column may only be named one of them by quoting it, and `t.x` is always
 /// a column of `t` — folding either would replace stored data with the clock.
+/// Whether `text` is one of the value keywords written without parentheses
+/// (`current_timestamp`, `localtimestamp`, `current_date`, …): a value, never
+/// a column, wherever a select list sorts its items into the two.
+pub(crate) fn is_value_keyword(text: &str) -> bool {
+    keyword_constant(text).is_some()
+}
+
 fn keyword_constant(text: &str) -> Option<Expr> {
     let trimmed = text.trim();
     if trimmed.contains('"') || trimmed.contains('.') {

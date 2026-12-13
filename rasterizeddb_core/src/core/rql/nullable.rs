@@ -58,6 +58,7 @@ pub fn is_hidden(name: &str) -> bool {
         || crate::core::search::is_companion(name)
         || is_tick_digit(name)
         || name == crate::core::rql::row_version::COLUMN
+        || crate::core::rql::expression_key::is_column(name)
 }
 
 /// The prefix of a time column's 100 ns digit (`__t7_<column>`): the

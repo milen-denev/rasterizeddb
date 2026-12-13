@@ -4720,6 +4720,111 @@ pub(crate) fn keyword_spellings(sql: &str) -> Option<String> {
     out.push_str(&sql[copied..]);
     Some(out)
 }
+/// What a space inside a quoted identifier is stored as. A name holding one,
+/// `"Report Id"`, is kept under this spelling (`Report_0x20_Id`), which every
+/// reader of a statement takes whole where it would have cut the name at the
+/// space, and is shown with its space again ([`shown_spaces`]).
+pub(crate) const SPACE_IN_NAME: &str = "_0x20_";
+
+/// `sql` with the spaces of its quoted identifiers as [`SPACE_IN_NAME`];
+/// `None` when no quoted identifier holds one. Strings, dollar-quoted text
+/// and comments are left as written.
+pub(crate) fn spaced_identifiers(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    if !bytes.contains(&b'"') {
+        return None;
+    }
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let end = quoted_end(bytes, i, b'"').max(i + 1).min(bytes.len());
+            if bytes[i..end].contains(&b' ') {
+                let text = out.get_or_insert_with(|| String::with_capacity(sql.len() + 16));
+                text.push_str(&sql[copied..i]);
+                text.push_str(&sql[i..end].replace(' ', SPACE_IN_NAME));
+                copied = end;
+            }
+            i = end;
+            continue;
+        }
+        match skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            Some(end) => i = end.max(i + 1),
+            None => i += 1,
+        }
+    }
+    let mut text = out?;
+    text.push_str(&sql[copied..]);
+    Some(text)
+}
+
+/// A name, or a text holding names, as the client wrote them: each
+/// [`SPACE_IN_NAME`] a space again.
+pub(crate) fn shown_spaces(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(SPACE_IN_NAME) {
+        std::borrow::Cow::Owned(text.replace(SPACE_IN_NAME, " "))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+
+/// `timezone(zone, value)` as the `((value) AT TIME ZONE zone)` it is in
+/// PostgreSQL, outside quoted text and comments: the function was "function
+/// 'timezone' is not supported yet", and ORMs write it as a column default
+/// (`DEFAULT timezone('UTC', now())`), so a table could not be made. Calls
+/// inside a call's arguments are read too. Only a call with two arguments,
+/// and not a relation named `timezone` followed by its column list
+/// (`INSERT INTO timezone (a, b)`, `CREATE TABLE timezone (…)`). `None` when
+/// there is none.
+pub(crate) fn timezone_calls(sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b"timezone") {
+        return None;
+    }
+    // After these a name is a relation's (or an index's), never a call.
+    const RELATION_WORDS: &[&str] =
+        &["INTO", "TABLE", "FROM", "JOIN", "UPDATE", "ON", "REFERENCES", "EXISTS", "ONLY", "COPY", "INDEX"];
+    let bytes = sql.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let named = bytes.len() - i >= 8
+            && bytes[i..i + 8].eq_ignore_ascii_case(b"timezone")
+            && (i == 0 || !(word(bytes[i - 1]) || matches!(bytes[i - 1], b'.' | b'"')));
+        if !named {
+            i += 1;
+            continue;
+        }
+        let mut open = i + 8;
+        while open < bytes.len() && bytes[open].is_ascii_whitespace() {
+            open += 1;
+        }
+        let before = sql[..i].trim_end();
+        let previous = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+        let call = bytes.get(open) == Some(&b'(') && !RELATION_WORDS.iter().any(|w| previous.eq_ignore_ascii_case(w));
+        let Some(close) = call.then(|| matching_paren_at(bytes, open)).flatten() else {
+            i += 8;
+            continue;
+        };
+        let arguments = split_top_level(&sql[open + 1..close], b',');
+        if arguments.len() != 2 || arguments.iter().any(|a| a.trim().is_empty()) {
+            i += 8;
+            continue;
+        }
+        let zone = arguments[0].trim();
+        let value = arguments[1].trim();
+        let rewritten = format!("{}(({}) AT TIME ZONE {}){}", &sql[..i], value, zone, &sql[close + 1..]);
+        // What is left to read starts where this call did: its arguments
+        // may hold another, and so may the text after it.
+        return Some(timezone_calls(&rewritten).unwrap_or(rewritten));
+    }
+    None
+}
 
 /// `SELECT <constants> FROM t [WHERE w] HAVING h` (or that SELECT under an
 /// `INSERT … SELECT`), with no GROUP BY: the filtered table is one group,
@@ -6475,5 +6580,31 @@ mod from_less_exists_tests {
         ] {
             assert_eq!(from_less_exists(sql), None, "{sql}");
         }
+    }
+}
+
+#[cfg(test)]
+mod spaced_identifier_tests {
+    use super::*;
+
+    #[test]
+    fn a_quoted_names_spaces_are_stood_in_for_and_nothing_else() {
+        assert_eq!(
+            spaced_identifiers(r#"SELECT "Report Id", 'a "b c" d', $$ "e f" $$ FROM "t" -- "g h""#).as_deref(),
+            Some(r#"SELECT "Report_0x20_Id", 'a "b c" d', $$ "e f" $$ FROM "t" -- "g h""#),
+        );
+        assert_eq!(spaced_identifiers(r#"SELECT "a", 'b c' FROM t"#), None);
+        assert_eq!(shown_spaces("Report_0x20_Id"), "Report Id");
+        assert_eq!(shown_spaces("plain"), "plain");
+    }
+
+    #[test]
+    fn timezone_is_read_as_at_time_zone() {
+        assert_eq!(
+            timezone_calls("SELECT timezone('UTC', now())").as_deref(),
+            Some("SELECT ((now()) AT TIME ZONE 'UTC')"),
+        );
+        assert_eq!(timezone_calls("SELECT 'timezone(1, 2)', a.timezone FROM a"), None);
+        assert_eq!(timezone_calls("INSERT INTO timezone (a, b) VALUES (1, 2)"), None);
     }
 }

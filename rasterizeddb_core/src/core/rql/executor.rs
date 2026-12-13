@@ -20149,13 +20149,41 @@ fn sequences_named_elsewhere(
 /// Fills a generated column just added to a table that already holds rows:
 /// `UPDATE t SET g = DEFAULT`, which recomputes it from each row exactly as an
 /// UPDATE of its inputs would.
-async fn compute_generated_column(database: &Arc<Database>, table_name: &str, column: &str, tx: TxId) -> Vec<u8> {
+async fn compute_generated_column(
+    database: &Arc<Database>,
+    table_name: &str,
+    column: &str,
+    expression: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+    tx: TxId,
+) -> Vec<u8> {
     // A case-insensitive column's key companion is hidden, so no statement
     // names it: writing its column recomputes it.
     // The same for a `search_text` column's companions.
     let base = crate::core::rql::collation::companion_of(column)
         .map(|(base, _)| base)
         .or_else(|| crate::core::search::companion_of(column).map(|(base, _)| base));
+    // An expression's unique-index key (`expression_key`) is hidden too:
+    // writing a column its expression reads recomputes it.
+    let read;
+    let base = match base {
+        None if crate::core::rql::expression_key::is_column(column) => {
+            read = crate::core::rql::generated::words_of(expression)
+                .into_iter()
+                .filter(|(_, call)| !call)
+                .find_map(|(word, _)| {
+                    fields
+                        .iter()
+                        .find(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name) && f.name.eq_ignore_ascii_case(&word))
+                        .map(|f| f.name.clone())
+                });
+            match read.as_deref() {
+                Some(base) => Some(base),
+                None => return ddl_error("an index expression has to read a column of its table"),
+            }
+        }
+        base => base,
+    };
     let sql = match base {
         Some(base) => {
             let base = crate::core::rql::collation::ident(base);
@@ -20717,6 +20745,10 @@ async fn execute_alter_table_action(
             // A `search_text` column's companion, as `search::sql` adds it.
             let companion = companion
                 || generated.as_deref().is_some_and(|g| crate::core::search::is_own_companion(&name, g));
+            // The column an expression's unique index keeps its key in, as
+            // `expression_key::plan` adds it: named after the expression it holds.
+            let companion = companion
+                || generated.as_deref().is_some_and(|g| crate::core::rql::expression_key::column_name(g) == name);
             if nullable::is_hidden(&name)
                 && !companion
                 && !nullable::is_tick_digit(&name)
@@ -20947,7 +20979,22 @@ async fn execute_alter_table_action(
                 // The rows already there get the column's value the way an
                 // UPDATE gives one: computed from each row.
                 return match generated {
-                    Some(_) => compute_generated_column(&database, &plan.table_name, &name, tx).await,
+                    Some(expression) => {
+                        let filled =
+                            compute_generated_column(&database, &plan.table_name, &name, &expression, &schema.fields, tx).await;
+                        // An index's key column that could not be filled is
+                        // taken back: left in place, empty, the next attempt
+                        // would have built the index over nothing.
+                        if filled.first() != Some(&0) && crate::core::rql::expression_key::is_column(&name) {
+                            let drop = format!(
+                                "ALTER TABLE \"{}\" DROP COLUMN \"{}\"",
+                                plan.table_name.replace('"', "\"\""),
+                                name
+                            );
+                            let _ = DROPPING_COMPANION.scope((), Box::pin(execute_alter_table(&drop, &database, tx))).await;
+                        }
+                        filled
+                    }
                     None => ddl_ok(0),
                 };
             }
@@ -21102,7 +21149,8 @@ async fn execute_alter_table_action(
                     if !nullable::is_hidden(&name)
                         || (DROPPING_COMPANION.try_with(|_| ()).is_ok()
                             && (crate::core::rql::collation::is_companion(&name)
-                                || crate::core::search::is_companion(&name))) =>
+                                || crate::core::search::is_companion(&name)
+                                || crate::core::rql::expression_key::is_column(&name))) =>
                 {
                     field.clone()
                 }
@@ -21652,10 +21700,9 @@ async fn execute_alter_table_action(
                     match existing_rows_break_unique(database, &plan.table_name, &key).await {
                         Err(e) => return ddl_error(&e),
                         Ok(Some(conflict)) => {
-                            return ddl_error(&format!(
-                                "could not add UNIQUE constraint {}: {}",
-                                key.describe(),
-                                conflict
+                            return ddl_error(&crate::core::rql::expression_key::shown_in(
+                                &format!("could not add UNIQUE constraint {}: {}", key.describe(), conflict),
+                                &schema.generated,
                             ));
                         }
                         Ok(None) => {}

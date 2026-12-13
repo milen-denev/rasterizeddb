@@ -6413,6 +6413,8 @@ pub(crate) async fn describe_query(
         std::borrow::Cow::Borrowed(stmt)
     };
     let flat = crate::core::sql_scan::flatten_whitespace(&uncommented).into_owned();
+    // A quoted name's spaces, as `rewrite_statement_text` stores them.
+    let flat = crate::core::sql_scan::spaced_identifiers(&flat).unwrap_or(flat);
     // `search(...)`, its score, highlight and snippet, as the statement
     // runs (`search::sql::rewrite_query`). Left out, a prepared search with
     // one of them in its list was described as nothing and sent its rows
@@ -6448,6 +6450,7 @@ pub(crate) async fn describe_query(
         crate::core::sql_scan::having_without_group as fn(&str) -> Option<String>,
         crate::core::sql_scan::scalar_subqueries_in_join_conditions,
         crate::core::sql_scan::keyword_spellings,
+        crate::core::sql_scan::timezone_calls,
         crate::core::sql_scan::computed_reg_casts,
         crate::core::sql_scan::bare_select_aliases,
         crate::core::sql_scan::constant_order_terms,
@@ -6686,9 +6689,9 @@ pub(crate) async fn describe_query(
             };
             // As it runs (`lateral::materialize`).
             let item = crate::core::rql::lateral::fold_inner_join_keys(&text, item, database);
-            let body = match crate::core::rql::lateral::outer_references(&text, &item) {
-                Ok(Some(outer)) => crate::core::rql::lateral::null_body(database, &item, &outer).await.ok(),
-                Ok(None) => Some(item.body.clone()),
+            let body = match crate::core::rql::lateral::every_outer_reference(&text, &item) {
+                Ok(outers) if outers.is_empty() => Some(item.body.clone()),
+                Ok(outers) => crate::core::rql::lateral::null_body_over(database, &item, &outers).await.ok(),
                 Err(_) => None,
             };
             let columns = match body {
@@ -10610,6 +10613,12 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Cow::Owned(flat) = crate::core::sql_scan::flatten_whitespace(&stmt) {
         stmt = Cow::Owned(flat);
     }
+    // `"Report Id"`: a quoted name's spaces as the stand-in every reader
+    // downstream takes whole (`sql_scan::spaced_identifiers`). Such a column
+    // was refused at CREATE TABLE, because those readers cut it at the space.
+    if let Some(text) = crate::core::sql_scan::spaced_identifiers(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `search_text` (`core::search`): the type in a table's DDL, and
     // `search(...)` with its score, highlight and snippet in a query, before
     // anything below reads the statement.
@@ -10666,6 +10675,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // `COUNT(DISTINCT(x))` and `pg_stat_all_tables` (`sql_scan::keyword_spellings`).
     if let Some(text) = crate::core::sql_scan::keyword_spellings(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `timezone(zone, value)` is `value AT TIME ZONE zone` (`sql_scan::timezone_calls`).
+    if let Some(text) = crate::core::sql_scan::timezone_calls(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `(…)::regclass` of a computed name (`sql_scan::computed_reg_casts`).
@@ -11789,6 +11802,29 @@ where
     // A unique index is a constraint; rewritten into the ALTER TABLE the engine
     // enforces before anything else looks at the statement. It is still tagged
     // and refused in a read-only block as the CREATE INDEX the client sent.
+    // A unique index on an expression (`rql::expression_key`): each
+    // expression gets its hidden generated column first, added by this
+    // session so that a block which rolls back takes it too, and the index
+    // is then the ordinary key over those columns.
+    let expression_keyed;
+    let stmt = match crate::core::rql::expression_key::plan(database, stmt) {
+        Ok(None) => stmt,
+        Ok(Some(plan)) => {
+            for add in &plan.adds {
+                if let Err(e) = Box::pin(view_statements::run_internal_ddl(database, state, add)).await? {
+                    return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+                }
+            }
+            expression_keyed = plan.statement;
+            expression_keyed.as_str()
+        }
+        // PostgreSQL's code for a volatile index expression; anything else
+        // refused here is a kind of expression not indexed yet.
+        Err(e) if e.starts_with("functions in index expression") => {
+            return fail_statement(state, stream, "42P17", &e).await;
+        }
+        Err(e) => return fail_statement(state, stream, "0A000", &e).await,
+    };
     let rewritten_unique;
     let (stmt, unique_index) = match crate::core::rql::lexer_alter::unique_index_as_constraint(stmt) {
         Some(altered) => {
@@ -19961,6 +19997,9 @@ where
     for notice in crate::core::notice::drain() {
         send_engine_notice(stream, &notice).await?;
     }
+    // A name stored with its spaces stood in for, as the client wrote it.
+    let message = crate::core::sql_scan::shown_spaces(message);
+    let message: &str = &message;
     // ErrorResponse fields: (type_byte, cstring)..., terminated by 0.
     // Minimal set: Severity (S), SQLSTATE (C), Message (M)
     let mut payload = Vec::new();
@@ -20104,8 +20143,8 @@ where
         .filter(|o| o.len() == fields.len());
 
     for (i, (name, db_type)) in fields.iter().enumerate() {
-        // field name
-        payload.extend_from_slice(name.as_ref().as_bytes());
+        // field name, a quoted name's spaces as the client wrote them
+        payload.extend_from_slice(crate::core::sql_scan::shown_spaces(name.as_ref()).as_bytes());
         payload.push(0);
 
         let oid = db_type.pg_oid();
