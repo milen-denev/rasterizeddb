@@ -293,7 +293,8 @@ pub enum PrivilegeStatement {
     /// [`DefaultKind::Other`] for types and schemas (accepted, unenforced).
     DefaultPrivileges { for_role: Option<String>, grant: bool, privileges: Vec<String>, grantees: Vec<String>, kind: DefaultKind },
     /// `ALTER TABLE | VIEW | SEQUENCE … OWNER TO role`.
-    OwnerTo { relation: String, owner: String },
+    /// `tag` is the command tag PostgreSQL answers for the form written.
+    OwnerTo { relation: String, owner: String, tag: &'static str },
     /// `REASSIGN OWNED BY a [, …] TO b` (roles plan R2).
     ReassignOwned { from: Vec<String>, to: String },
     /// `DROP OWNED BY a [, …]`: the roles' grants and default privileges
@@ -623,7 +624,14 @@ pub fn parse_privilege_statement(sql: &str) -> Option<Result<PrivilegeStatement,
             _ => name_of(head.last()?),
         };
         let owner = ident(text[owner_at + 10..].trim());
-        return Some(Ok(PrivilegeStatement::OwnerTo { relation, owner }));
+        let tag = match head.get(1).map(|w| w.to_ascii_uppercase()).as_deref() {
+            Some("SEQUENCE") => "ALTER SEQUENCE",
+            Some("VIEW") => "ALTER VIEW",
+            Some("MATERIALIZED") => "ALTER MATERIALIZED VIEW",
+            Some("FOREIGN") => "ALTER FOREIGN TABLE",
+            _ => "ALTER TABLE",
+        };
+        return Some(Ok(PrivilegeStatement::OwnerTo { relation, owner, tag }));
     }
     None
 }
@@ -1367,7 +1375,7 @@ mod tests {
         assert_eq!(privileges_for(grant("GRANT ALL ON TOPIC t TO app").0, TOPIC_PRIVILEGES).unwrap(), vec!["PRODUCE", "CONSUME"]);
         assert_eq!(privileges_for(vec!["SELECT".into()], TOPIC_PRIVILEGES).unwrap_err(), "SELECT");
         let owner = |sql: &str| match parse_privilege_statement(sql).unwrap().unwrap() {
-            PrivilegeStatement::OwnerTo { relation, owner } => (relation, owner),
+            PrivilegeStatement::OwnerTo { relation, owner, .. } => (relation, owner),
             other => panic!("{other:?}"),
         };
         assert_eq!(owner("ALTER TOPIC Orders.v1 OWNER TO Billing"), ("@topic:Orders.v1".into(), "billing".into()));
@@ -1423,7 +1431,7 @@ mod tests {
         );
         assert_eq!(
             parse_privilege_statement("ALTER TABLE t OWNER TO app").unwrap().unwrap(),
-            PrivilegeStatement::OwnerTo { relation: "t".into(), owner: "app".into() }
+            PrivilegeStatement::OwnerTo { relation: "t".into(), owner: "app".into(), tag: "ALTER TABLE" }
         );
         assert!(parse_privilege_statement("ALTER TABLE t ADD COLUMN x INT").is_none());
         // Column privileges are read now (R2), not refused.

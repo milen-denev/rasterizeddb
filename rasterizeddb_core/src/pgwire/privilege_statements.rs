@@ -9,7 +9,9 @@ use crate::core::rql::privileges::{self, AclRow, PrivilegeStatement, Target};
 async fn relation_exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
     database.has_table(name)
         || matches!(crate::core::rql::views::lookup(database, name, tx).await, Ok(Some(_)))
-        || matches!(crate::core::rql::sequence_catalog::load(database, Some(&[name.to_string()]), tx).await, Ok(v) if !v.is_empty())
+        // A SERIAL or identity column's sequence is a relation too: `pg_class`
+        // lists it, so an ownership loop over `pg_class` names it.
+        || crate::core::rql::sequence_catalog::exists(database, name, tx).await
 }
 
 /// What a GRANT or REVOKE acts on: each object's ACL key with the name to
@@ -597,7 +599,7 @@ where
                 }
                 Ok("ALTER DEFAULT PRIVILEGES")
             }
-            PrivilegeStatement::OwnerTo { relation, owner } => {
+            PrivilegeStatement::OwnerTo { relation, owner, tag } => {
                 let broker_object = broker_object_exists(database, &relation);
                 // `topic orders`, `exchange events`, or `table t`.
                 let schema = relation == privileges::SCHEMA_KEY;
@@ -633,7 +635,7 @@ where
                     None if schema => "ALTER SCHEMA",
                     Some(_) if shown.starts_with("exchange") => "ALTER EXCHANGE",
                     Some(_) => "ALTER TOPIC",
-                    None => "ALTER TABLE",
+                    None => tag,
                 })
             }
             PrivilegeStatement::ReassignOwned { from, to } => {

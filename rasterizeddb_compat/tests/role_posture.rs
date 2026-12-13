@@ -173,6 +173,53 @@ async fn a_narrow_role_is_narrow_and_can_prove_it() {
 
 /// `CASE`, the PL/pgSQL statement: the first branch that matches, `ELSE`
 /// otherwise, and `case_not_found` (20000) with neither.
+/// A roles script moves every relation `pg_class` lists to an owner role:
+/// a SERIAL column's sequence is one of them, and `ALTER SEQUENCE s OWNER TO`
+/// answered 42P01 for it, which rolled the whole script back.
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_to_reaches_every_relation_pg_class_lists() {
+    let server = TestServer::start_with(TlsMode::Disable, AuthMethod::ScramSha256, Some("s3cret")).await.expect("server");
+    let admin = connect(&server.url_as("rasterized", Some("s3cret"))).await;
+    run(&admin, "CREATE ROLE own1").await;
+    run(&admin, "CREATE SEQUENCE standalone_seq").await;
+    run(&admin, "CREATE TABLE task (id INT PRIMARY KEY, number BIGSERIAL NOT NULL UNIQUE)").await;
+    run(&admin, "CREATE VIEW task_v AS SELECT id FROM task").await;
+    run(&admin, "CREATE MATERIALIZED VIEW task_mv AS SELECT id FROM task").await;
+    for sql in [
+        "ALTER SEQUENCE task_number_seq OWNER TO own1",
+        "ALTER TABLE task_number_seq OWNER TO own1",
+        "ALTER SEQUENCE public.standalone_seq OWNER TO own1",
+        "ALTER VIEW task_v OWNER TO own1",
+        "ALTER MATERIALIZED VIEW task_mv OWNER TO own1",
+    ] {
+        run(&admin, sql).await;
+    }
+    assert_eq!(refused(&admin, "ALTER SEQUENCE no_such_seq OWNER TO own1").await, "42P01");
+    run(
+        &admin,
+        "DO $$ DECLARE obj record; BEGIN \
+           FOR obj IN SELECT c.oid::regclass AS name, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                       WHERE n.nspname = 'public' AND c.relkind IN ('r', 'v', 'm', 'S') LOOP \
+             CASE obj.relkind \
+               WHEN 'v' THEN EXECUTE format('ALTER VIEW %s OWNER TO own1', obj.name); \
+               WHEN 'm' THEN EXECUTE format('ALTER MATERIALIZED VIEW %s OWNER TO own1', obj.name); \
+               WHEN 'S' THEN EXECUTE format('ALTER SEQUENCE %s OWNER TO own1', obj.name); \
+               ELSE EXECUTE format('ALTER TABLE %s OWNER TO own1', obj.name); \
+             END CASE; \
+           END LOOP; END $$",
+    )
+    .await;
+    assert_eq!(
+        rows(
+            &admin,
+            "SELECT c.relname, pg_get_userbyid(c.relowner) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+              WHERE n.nspname = 'public' AND c.relkind IN ('r', 'v', 'm', 'S') ORDER BY 1"
+        )
+        .await,
+        vec!["standalone_seq|own1", "task|own1", "task_mv|own1", "task_number_seq|own1", "task_v|own1"]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn plpgsql_case_statement() {
     let server = TestServer::start().await.expect("server");
