@@ -47,6 +47,39 @@ pub fn file_identity(file: &std::fs::File) -> std::io::Result<u64> {
     unsafe extern "system" {
         fn GetFileInformationByHandle(file: *mut std::ffi::c_void, info: *mut ByHandleFileInformation) -> i32;
     }
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct FileIdInfo {
+        VolumeSerialNumber: u64,
+        FileId: [u8; 16],
+    }
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(file: *mut std::ffi::c_void, class: i32, info: *mut std::ffi::c_void, size: u32) -> i32;
+    }
+    const FILE_ID_INFO: i32 = 18;
+    // The 128-bit id first. ReFS (a Dev Drive, as CI's D: may be) has
+    // 128-bit file ids, and the 64-bit file index below is not unique
+    // there: two files of one image took one identity, the recorder kept
+    // one's bytes for the other, and nearly every image rebuilt its
+    // snapshot (CI windows-x86_64, whose temp directory is D:). Folded to
+    // the u64 the recorder keys by; NTFS ids, which fit in 64 bits, keep
+    // their value.
+    let mut id: FileIdInfo = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for the call and `id` is a plain struct of
+    // the size given, which the call fills.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle().cast(),
+            FILE_ID_INFO,
+            (&mut id as *mut FileIdInfo).cast(),
+            std::mem::size_of::<FileIdInfo>() as u32,
+        )
+    } != 0
+    {
+        let low = u64::from_le_bytes(id.FileId[..8].try_into().expect("8 bytes"));
+        let high = u64::from_le_bytes(id.FileId[8..].try_into().expect("8 bytes"));
+        return Ok(low ^ high.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    }
     // SAFETY: the handle is open for the call and `info` is a plain struct
     // the call fills.
     let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };

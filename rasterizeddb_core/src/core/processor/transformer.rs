@@ -1341,8 +1341,11 @@ enum InSetOperand<'a> {
 /// comparison's left bytes, and float keys are canonicalised as the
 /// comparison compares them, so one evaluation and one probe answer what the
 /// chain would; a NULL it yields fails the comparison before the set is
-/// asked. Only floats: an evaluated NUMERIC is compared at a scale the set's
-/// bytes are not lifted to.
+/// asked. Also text and the integers, whose comparison here is on the bytes
+/// the set keys (`substring(c_phone from 1 for 2) IN ('13', …)`, TPC-H Q22,
+/// evaluated the substring once per item, seven times a row). Not an
+/// evaluated NUMERIC: it is compared at a scale the set's bytes are not
+/// lifted to.
 fn in_set_member(t: &ColumnTransformer) -> Option<(bool, InSetOperand<'_>, &DbType)> {
     let ColumnTransformerType::ComparerOperation(op) = &t.transformer_type else {
         return None;
@@ -1376,7 +1379,21 @@ fn in_set_member(t: &ColumnTransformer) -> Option<(bool, InSetOperand<'_>, &DbTy
     let operand = match &t.column_1_eval {
         Some((operand, as_type))
             if t.column_1_index.is_none()
-                && matches!(as_type, DbType::F32 | DbType::F64)
+                && t.compare_at.is_none()
+                && matches!(
+                    as_type,
+                    DbType::F32
+                        | DbType::F64
+                        | DbType::STRING
+                        | DbType::I8
+                        | DbType::I16
+                        | DbType::I32
+                        | DbType::I64
+                        | DbType::U8
+                        | DbType::U16
+                        | DbType::U32
+                        | DbType::U64
+                )
                 && *as_type == t.column_type =>
         {
             InSetOperand::Evaluated(operand)
@@ -3000,8 +3017,8 @@ mod in_set_differential {
         }
     }
 
-    /// A run over one evaluated operand yielding a float folds too; a run
-    /// mixing operands, or over an operand that is not a float, does not.
+    /// A run over one evaluated operand yielding a float, a text or an
+    /// integer folds too; a run mixing operands does not.
     /// (This harness's bare rows give an evaluated operand nothing to read,
     /// so the answers through it are compared end to end instead:
     /// `float_text_format::a_large_in_list_mixing_single_values_and_runs`.)
@@ -3015,7 +3032,10 @@ mod in_set_differential {
             ("b::float8 NOT IN (1, 2, 3, 7)", true),
             ("d::float8 IN (1.5, 2.25, 100, 0.01, 7)", true),
             ("(b::float8 = 1 OR a::float8 = 2 OR b::float8 = 3 OR b::float8 = 7)", false),
-            ("b % 5 IN (1, 2, 3, 4)", false),
+            ("b % 5 IN (1, 2, 3, 4)", true),
+            ("substring(s from 1 for 2) IN ('13', '31', '23', '29', '30', '18', '17')", true),
+            ("substring(s from 1 for 2) NOT IN ('13', '31', '23', '29')", true),
+            ("(substring(s from 1 for 2) = '13' OR substring(s from 2 for 2) = '31' OR substring(s from 1 for 2) = '23' OR substring(s from 1 for 2) = '29')", false),
         ] {
             let rewritten =
                 crate::core::tokenizer::predicate_rewrite::rewrite_scan_where(clause, &schema).unwrap();

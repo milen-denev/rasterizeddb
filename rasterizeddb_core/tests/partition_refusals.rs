@@ -118,12 +118,8 @@ async fn partitioning_syntax_is_refused_and_writes_no_catalogue_row_body() {
     }
 
     for (table, sql) in [
-        // Failed only by accident, on the type `INT)`; now on the key being
-        // nullable.
-        (
-            "pt_hash_bare",
-            "CREATE TABLE pt_hash_bare (id INT, k INT) PARTITION BY HASH (k)",
-        ),
+        // `pt_hash_bare (id INT, k INT)`, a nullable key, was here: taken
+        // since 1.2.7, as PostgreSQL takes it.
         (
             "pt_hash_pk",
             "CREATE TABLE pt_hash_pk (id INT, k INT NOT NULL, PRIMARY KEY (id)) \

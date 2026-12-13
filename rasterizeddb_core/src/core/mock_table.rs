@@ -4,7 +4,6 @@ use cacheguard::CacheGuard;
 use rclite::Arc;
 
 use smallvec::SmallVec;
-use stopwatch::Stopwatch;
 
 use crate::{
     core::{
@@ -95,7 +94,7 @@ pub async fn consolidated_read_data_function(schema: TableSchema, _id: u64) {
     let io_pointers = io_pointers.clone();
     let io_rows = io_rows.clone();
 
-    let mut stopwatch = Stopwatch::start_new();
+    let stopwatch = std::time::Instant::now();
 
     // let schema_fields = schema.fields.clone();
     // let row_fetch = create_row_fetch(&schema_fields);
@@ -159,8 +158,6 @@ pub async fn consolidated_read_data_function(schema: TableSchema, _id: u64) {
         )
         .await
         .expect("mock table query failed");
-
-    stopwatch.stop();
 
     println!("Total rows collected: {}", all_rows.len());
     println!("Row fetch took: {:?}", stopwatch.elapsed());

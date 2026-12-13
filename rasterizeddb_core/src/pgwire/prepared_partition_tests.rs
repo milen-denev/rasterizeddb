@@ -1421,8 +1421,11 @@ async fn the_express_lane_answers_a_partitioned_table_as_the_statement_path_does
                 assert_eq!(got.len(), 1, "round {round}: tenant {tenant}");
             }
         }
+        // Windows maps no table file (`file_sync::MAPS_FILES`): there the
+        // lane steps aside every time, and what is checked is the answers.
+        let serves = crate::core::storage_providers::file_sync::MAPS_FILES;
         assert!(
-            crate::core::rql::express::test_counters::answered_on("pr_xp") > 0,
+            !serves || crate::core::rql::express::test_counters::answered_on("pr_xp") > 0,
             "the lane never answered the partitioned table"
         );
         let answered = crate::core::rql::express::test_counters::answered_on("pr_xp");
@@ -1435,7 +1438,7 @@ async fn the_express_lane_answers_a_partitioned_table_as_the_statement_path_does
         w.simple("INSERT INTO pr_xp_plain (tenant_id, id, n) VALUES (41, 5287, 'late')").await;
         assert_eq!(both(w, 41, id(41), "a row inserted since").await.len(), 1);
         assert!(
-            crate::core::rql::express::test_counters::answered_on("pr_xp") > answered,
+            !serves || crate::core::rql::express::test_counters::answered_on("pr_xp") > answered,
             "the lane stopped answering after the writes"
         );
     })
