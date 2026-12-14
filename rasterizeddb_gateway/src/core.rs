@@ -63,7 +63,69 @@ impl Link {
     /// Sends `req` and decodes the reply. Hello goes first on a new
     /// connection. A reply carrying a newer map epoch is reported to the
     /// caller through [`Core::observe_epoch`].
+    ///
+    /// With `shard_down_wait_secs` set, a call that found the shard down
+    /// (nothing sent) waits for it and tries again until that long has
+    /// passed: a restart of the shard is a pause for its callers. A
+    /// transaction that was open on the shard is gone with it; its next
+    /// statement gets the shard's "session is gone", as without the wait.
     pub async fn call(&self, core: &Core, req: &[u8]) -> Result<Response, CallError> {
+        let wait = core.shared.cfg.shard_down_wait;
+        if wait.is_zero() {
+            return self.call_once(core, req).await;
+        }
+        let mut waiting: Option<Instant> = None;
+        loop {
+            let down = match self.call_once(core, req).await {
+                Err(CallError::Down(e)) => e,
+                other => {
+                    if let Some(since) = waiting {
+                        let mut c = core.counters.borrow_mut();
+                        c.shard_waits_ended += 1;
+                        c.shard_wait_micros += since.elapsed().as_micros() as u64;
+                        if other.is_ok() {
+                            log::info!("shard {} answers again: a call waited {} ms for it", self.shard, since.elapsed().as_millis());
+                        }
+                    }
+                    return other;
+                }
+            };
+            let since = *waiting.get_or_insert_with(|| {
+                core.counters.borrow_mut().shard_waits += 1;
+                Instant::now()
+            });
+            // A gateway that is stopping answers now: its drain is short.
+            if since.elapsed() >= wait || core.shared.draining.load(std::sync::atomic::Ordering::Acquire) {
+                core.counters.borrow_mut().shard_waits_ended += 1;
+                return Err(CallError::Down(format!("{down} (waited {} ms)", since.elapsed().as_millis())));
+            }
+            // The circuit's own probe time, never past the wait's end and
+            // never longer than a quarter second: the shard is expected back.
+            let probe = match self.circuit.get() {
+                Circuit::Down { until, .. } => until.saturating_duration_since(Instant::now()),
+                Circuit::Up => Duration::ZERO,
+            };
+            let left = wait.saturating_sub(since.elapsed());
+            tokio::time::sleep(probe.clamp(Duration::from_millis(20), Duration::from_millis(250)).min(left.max(Duration::from_millis(1)))).await;
+            if let Circuit::Down { backoff, .. } = self.circuit.get() {
+                self.circuit.set(Circuit::Down { until: Instant::now(), backoff });
+            }
+        }
+    }
+
+    async fn call_once(&self, core: &Core, req: &[u8]) -> Result<Response, CallError> {
+        match self.call_inner(core, req).await {
+            // The shard is stopping and took nothing of this request: down,
+            // for as long as its restart takes.
+            Ok(Response::Refused(r)) if r.before_effect && r.sqlstate == rshard::STOPPING => {
+                self.mark_down();
+                Err(CallError::Down(format!("shard {} at {} is restarting", self.shard, self.addr)))
+            }
+            other => other,
+        }
+    }
+
+    async fn call_inner(&self, core: &Core, req: &[u8]) -> Result<Response, CallError> {
         if let Circuit::Down { until, .. } = self.circuit.get()
             && Instant::now() < until
         {
