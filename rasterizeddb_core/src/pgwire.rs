@@ -57,7 +57,7 @@ mod session_values;
 mod advisory;
 mod pg_dump;
 mod sql_prepare;
-mod privilege_statements;
+pub(crate) mod privilege_statements;
 mod ssi_hint;
 #[cfg(test)]
 mod prepared_partition_tests;
@@ -12421,7 +12421,8 @@ where
             // operator gave it; adding or changing one stays the operator's.
             || (!state.principal.may_administer()
                 && verb == "STORAGE PLACE"
-                && crate::auth::role_attrs(database, &state.principal.name, state.current_tx()).await.create_role);
+                && (crate::auth::role_attrs(database, &state.principal.name, state.current_tx()).await.create_role
+                    || privilege_statements::owns_placed_table(database, &state.principal.name, state.current_tx(), stmt).await));
         if !delegated && !state.principal.may_administer() {
             log::info!(
                 "permission denied: {} attempted {} without superuser",

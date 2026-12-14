@@ -827,6 +827,24 @@ fn creates_schema_object(stmt: &str) -> bool {
 /// refusal its privileges give `stmt`, or `None` when they allow it. What a
 /// native connection asks before it runs a non-superuser's statement on its
 /// own path (`NativeSession::checked_on_native_path`).
+/// Whether `me` owns the table a `STORAGE MOVE|PLACE TABLE` statement names:
+/// a table's owner moves it between the locations and stores its database
+/// was given, as a CREATEROLE role does any table.
+pub(crate) async fn owns_placed_table(
+    database: &Arc<Database>,
+    me: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    stmt: &str,
+) -> bool {
+    let Some(table) = crate::core::storage::sql::placed_table(stmt) else {
+        return false;
+    };
+    match privileges::load_shared(database, tx).await {
+        Ok(rows) => privileges::owns(&rows, me, &table),
+        Err(_) => false,
+    }
+}
+
 pub(crate) async fn check_role(
     database: &Arc<Database>,
     me: &str,

@@ -104,3 +104,42 @@ async fn the_default_database_gives_another_a_store_and_its_partitions_move_ther
     drop(server);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A table's owner moves it onto its database's store without CREATEROLE;
+/// a table it does not own stays the superuser's (or a CREATEROLE role's).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tables_owner_moves_it_onto_a_store() {
+    let root = std::env::temp_dir().join(format!("storage_owner_moves_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("kv")).unwrap();
+    let server = TestServer::start_file_backed(&root.join("data").to_string_lossy()).await.expect("server");
+    let admin = connect(&server.url()).await;
+    run(&admin, "CREATE ROLE appo LOGIN").await;
+    run(&admin, "CREATE DATABASE q2 OWNER appo").await;
+    let kv = root.join("kv").to_string_lossy().to_string();
+    run(&admin, &format!("STORAGE ADD STORE cold DIRECTORY WITH (PATH = '{kv}', PREFIX = 'q2') FOR DATABASE q2")).await;
+
+    let q2_admin = connect(&server.url_for("q2", "rasterized", None)).await;
+    run(&q2_admin, "CREATE TABLE theirs (id INT PRIMARY KEY)").await;
+    let appo = connect(&server.url_for("q2", "appo", None)).await;
+    assert_eq!(
+        rows(&appo, "SELECT rolsuper::text || rolcreaterole::text FROM pg_roles WHERE rolname = current_user").await,
+        vec!["falsefalse"]
+    );
+    run(&appo, "CREATE TABLE ev (id INT, ts TIMESTAMP, PRIMARY KEY (id, ts)) PARTITION BY RANGE (ts)").await;
+    run(&appo, "CREATE TABLE ev_p1 PARTITION OF ev FOR VALUES FROM ('2026-11-01') TO ('2026-12-01')").await;
+    run(&appo, "INSERT INTO ev VALUES (1, '2026-11-02')").await;
+    assert!(!rows(&appo, "SHOW STORAGE TABLES").await.is_empty());
+    run(&appo, "STORAGE MOVE TABLE ev_p1 TO 'kv:cold'").await;
+    assert_eq!(rows(&appo, "SELECT count(*) FROM ev").await, vec!["1"]);
+    assert_eq!(refused(&appo, "STORAGE MOVE TABLE theirs TO 'kv:cold'").await, "42501");
+    // Adding a store stays the operator's.
+    assert_eq!(
+        refused(&appo, &format!("STORAGE ADD STORE x DIRECTORY WITH (PATH = '{kv}', PREFIX = 'x')")).await,
+        "42501"
+    );
+
+    drop((admin, q2_admin, appo));
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}

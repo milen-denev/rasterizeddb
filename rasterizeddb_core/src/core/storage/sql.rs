@@ -121,6 +121,25 @@ pub fn for_database(sql: &str) -> Option<(&str, String)> {
     Some((&head[..rest.len()], name))
 }
 
+/// The table `STORAGE MOVE TABLE <t> TO …` or `STORAGE PLACE TABLE <t> AT
+/// …` names, read as those statements read it: what its owner may move.
+pub fn placed_table(sql: &str) -> Option<String> {
+    let statement = sql.trim().trim_end_matches(';').trim_end();
+    let tokens = words(without_options(statement));
+    if !tokens.first()?.eq_ignore_ascii_case("STORAGE") {
+        return None;
+    }
+    let keyword = match tokens.get(1)?.to_ascii_uppercase().as_str() {
+        "MOVE" => "TO",
+        "PLACE" => "AT",
+        _ => return None,
+    };
+    if tokens.get(2).is_some_and(|w| w.eq_ignore_ascii_case("PARTITION")) {
+        return None;
+    }
+    table_and_path(&tokens, keyword).ok().map(|(table, _)| table)
+}
+
 /// Strips one layer of `'` or `"` quoting.
 fn unquote(value: &str) -> &str {
     let value = value.trim();

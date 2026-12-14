@@ -7856,7 +7856,9 @@ async fn process_native_request_plain(
     let privileged = crate::pgwire::privileged_statement(&query);
     // A database's own owner (CREATEROLE) places and moves its tables, as
     // on pgwire.
-    let owner_places = privileged == Some("STORAGE PLACE") && crate::auth::role_attrs(&context.database, &principal.user, None).await.create_role;
+    let owner_places = privileged == Some("STORAGE PLACE")
+        && (crate::auth::role_attrs(&context.database, &principal.user, None).await.create_role
+            || crate::pgwire::privilege_statements::owns_placed_table(&context.database, &principal.user, None, &query).await);
     if let Some(verb) = privileged
         && !owner_places
         && !native_admin(&context, &principal, session).await
