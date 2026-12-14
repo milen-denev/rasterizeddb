@@ -87,6 +87,7 @@ pub fn family_of(t: &DbType) -> Result<KeyFamily, String> {
         | DbType::DATETIME
         | DbType::TIMESTAMP
         | DbType::INET
+        | DbType::CIDR
         | DbType::MACADDR
         | DbType::MACADDR8 => "it is not supported as a partition key yet",
         DbType::BYTEA | DbType::ARRAY | DbType::BIT | DbType::VARBIT => "it is not on the partition-key allowlist",

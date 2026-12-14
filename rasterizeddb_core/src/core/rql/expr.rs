@@ -785,7 +785,8 @@ pub(crate) fn cast_target(name: &str) -> Option<DbType> {
             "JSON" => DbType::JSONTEXT,
             "JSONB" => DbType::JSONB,
             "BYTEA" => DbType::BYTEA,
-            "INET" | "CIDR" => DbType::INET,
+            "INET" => DbType::INET,
+            "CIDR" => DbType::CIDR,
             "INTERVAL" => DbType::INTERVAL,
             "MACADDR" => DbType::MACADDR,
             "MACADDR8" => DbType::MACADDR8,
@@ -4112,6 +4113,7 @@ pub fn static_type(expr: &Expr) -> DbType {
         Expr::Truth(_) => DbType::BOOL,
         Expr::Null => DbType::STRING,
         Expr::Literal { db_type, .. } => db_type.clone(),
+        Expr::Column(field) if field.cidr => DbType::CIDR,
         Expr::Column(field) => field.db_type.clone(),
         // `->>` is text by definition; `->` stays a document.
         // Of a `json` column, `->` is the member's text too, typed `json`
@@ -9040,6 +9042,12 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             bytes: bytes.clone(),
             db_type: db_type.clone(),
         },
+        // A `cidr` column's value is tagged as one (`DbType::CIDR`): stored,
+        // it is the bytes an `inet` would be.
+        Expr::Column(field) if field.cidr => match column_value(field, row, schema) {
+            Value::Data { bytes, db_type: DbType::INET } => Value::Data { bytes, db_type: DbType::CIDR },
+            other => other,
+        },
         Expr::Column(field) => to_engine_scale(column_value(field, row, schema), field)?,
         Expr::JsonPath {
             column,
@@ -9831,6 +9839,36 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
     let Value::Data { bytes, db_type } = value else {
         return Ok(Value::Null);
     };
+    // To `cidr`: an address as its network, the bits right of the netmask
+    // cleared (`inet::cidr`); text read as `cidr_in` reads it, refused with
+    // such bits set. A `cidr` value is tagged `CIDR` and holds the bytes an
+    // `inet` would (`value_codec::cidr_of_inet`).
+    if *target == DbType::CIDR && db_type != DbType::CIDR {
+        return match db_type {
+            DbType::INET => crate::core::value_codec::cidr_of_inet(&bytes)
+                .map(|b| Value::Data { bytes: b.to_vec(), db_type: DbType::CIDR })
+                .ok_or_else(|| "invalid inet value".to_string()),
+            DbType::STRING | DbType::CHAR | DbType::UNKNOWN => {
+                let text = String::from_utf8_lossy(&bytes);
+                crate::core::value_codec::parse_cidr(&text).map(|b| Value::Data { bytes: b.to_vec(), db_type: DbType::CIDR })
+            }
+            other => Err(format!(
+                "cannot cast type {} to cidr",
+                crate::core::value_codec::pg_input_type_name(&other)
+            )),
+        };
+    }
+    // From `cidr`: to `inet` the same bytes; to text with its netmask.
+    if db_type == DbType::CIDR {
+        match target {
+            DbType::INET => return Ok(Value::Data { bytes, db_type: DbType::INET }),
+            DbType::STRING => {
+                let text = crate::core::value_codec::format_cidr(&bytes).ok_or_else(|| "invalid cidr value".to_string())?;
+                return Ok(Value::Data { bytes: text.into_bytes(), db_type: DbType::STRING });
+            }
+            _ => {}
+        }
+    }
     if db_type == *target {
         return Ok(Value::Data { bytes, db_type });
     }

@@ -255,12 +255,7 @@ pub fn map_column(column: &SourceColumn, json: JsonMapping) -> Mapping {
 
         "uuid" => Mapping::plain(DbType::UUID, "UUID", Conversion::Uuid),
         "inet" => Mapping::plain(DbType::INET, "INET", Conversion::Inet),
-        "cidr" => Mapping::noted(
-            DbType::INET,
-            "INET",
-            Conversion::Inet,
-            "cidr became INET, which stores the same address and netmask".to_string(),
-        ),
+        "cidr" => Mapping::plain(DbType::CIDR, "CIDR", Conversion::Inet),
 
         "bytea" => Mapping::plain(DbType::BYTEA, "BYTEA", Conversion::Bytea),
 

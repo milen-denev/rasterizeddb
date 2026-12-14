@@ -75,7 +75,8 @@ fn class(t: &DbType) -> Class {
         | DbType::CHAR
         | DbType::DECIMAL
         | DbType::UUID
-        | DbType::INET => Fingerprinted,
+        | DbType::INET
+        | DbType::CIDR => Fingerprinted,
         DbType::BOOL => BoundsOnly,
         DbType::BYTEA
         | DbType::ARRAY

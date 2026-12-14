@@ -14622,6 +14622,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         // `byteain`'s hex errors are `invalid_parameter_value`.
         "22023"
     } else if has("invalid input syntax")
+        || has("invalid cidr value")
         || has("could not parse")
         || has("cannot parse")
         || has("malformed array literal")
@@ -19056,17 +19057,19 @@ fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Op
         // the catch-all below, which sent the *text* rendering to a client
         // that asked for binary, and tokio-postgres failed to deserialise it.
         // Stored as family (4/6), sixteen address bytes, prefix.
-        DbType::INET => {
+        // A `cidr`'s is the same with the flag set.
+        DbType::INET | DbType::CIDR => {
             if bytes.len() != crate::core::value_codec::INET_LEN {
                 return None;
             }
+            let cidr = db_type == DbType::CIDR;
             let (family, len) = match bytes[0] {
                 4 => (2u8, 4usize),
                 6 => (3u8, 16usize),
                 _ => return None,
             };
             let mut out = Vec::with_capacity(4 + len);
-            out.extend_from_slice(&[family, bytes[17], 0, len as u8]);
+            out.extend_from_slice(&[family, bytes[17], cidr as u8, len as u8]);
             out.extend_from_slice(&bytes[1..1 + len]);
             Some(out)
         }
@@ -19385,6 +19388,10 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
             crate::core::value_codec::format_uuid(bytes)
         }
 
+        DbType::CIDR => match crate::core::value_codec::format_cidr(bytes) {
+            Some(s) => s,
+            None => return None,
+        },
         DbType::INET => match crate::core::value_codec::format_inet(bytes) {
             Some(s) => s,
             None => return None,

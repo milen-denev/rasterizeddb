@@ -554,7 +554,7 @@ fn type_family(t: &DbType, stored: bool) -> Option<u8> {
         DbType::TIME | DbType::TIMETZ => 6,
         DbType::UUID => 7,
         DbType::INTERVAL => 10,
-        DbType::INET => 11,
+        DbType::INET | DbType::CIDR => 11,
         DbType::MACADDR | DbType::MACADDR8 => 12,
         DbType::BYTEA => if stored { 2 } else { 8 },
         DbType::ARRAY | DbType::ARRAYOF(_) => if stored { 2 } else { 9 },
@@ -641,6 +641,7 @@ fn constant_cast(t: &DbType) -> Option<String> {
             DbType::BYTEA => "bytea",
             DbType::INTERVAL => "interval",
             DbType::INET => "inet",
+            DbType::CIDR => "cidr",
             DbType::JSON | DbType::JSONB => "jsonb",
             DbType::JSONTEXT => "json",
             DbType::TSVECTOR => "tsvector",
@@ -1259,7 +1260,9 @@ fn compare_values(a: &(DbType, &[u8]), b: &(DbType, &[u8]), document: bool) -> O
             };
         }
     }
-    if ta == tb {
+    // A `cidr` is an `inet`'s bytes: the two compare as one type.
+    let network = |t: &DbType| matches!(t, DbType::INET | DbType::CIDR);
+    if ta == tb || (network(ta) && network(tb)) {
         if va.is_empty() || vb.is_empty() {
             // Only text has an empty value, and it sorts first, as its bytes do.
             return va.len().cmp(&vb.len());

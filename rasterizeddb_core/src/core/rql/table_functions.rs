@@ -332,6 +332,7 @@ pub(crate) fn sql_type(db_type: &DbType, scale: Option<u32>, timestamp: bool) ->
         DbType::JSONB => "JSONB".into(),
         // `unnest(answers)` over an `inet[]`: addresses, so `x <<= net` reads.
         DbType::INET => "INET".into(),
+        DbType::CIDR => "CIDR".into(),
         _ => "TEXT".into(),
     }
 }

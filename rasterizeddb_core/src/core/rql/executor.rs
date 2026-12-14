@@ -7427,6 +7427,8 @@ async fn retype_using(
         // timestamptz, Miniflux's inet).
         DbType::DATETIME => (RetypeTarget::Raw(DbType::DATETIME), "timestamptz"),
         DbType::INET => (RetypeTarget::Raw(DbType::INET), "inet"),
+        // Stored as `inet` bytes with the cidr flag (`expr::cast`).
+        DbType::CIDR => (RetypeTarget::Raw(DbType::CIDR), "cidr"),
         // n8n's json and jsonb: the document as the cast gives it, jsonb
         // encoded, json as its text.
         DbType::JSONB => (RetypeTarget::Raw(DbType::JSONB), "jsonb"),
@@ -17363,6 +17365,7 @@ fn json_value_of(
             i64::from_le_bytes(le::<8>(bytes)?),
         )),
         DbType::INET => Value::String(crate::core::value_codec::format_inet(bytes)?),
+        DbType::CIDR => Value::String(crate::core::value_codec::format_cidr(bytes)?),
         DbType::ARRAY => {
             // The stored form is Postgres' binary array; its elements come back
             // as the JSON array they were written from.

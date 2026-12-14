@@ -3823,7 +3823,7 @@ pub(crate) fn compare_bytes_as_type(
         DbType::JSONB => crate::core::jsonb::order(a, b),
         // Fixed-width and big-endian by construction, so a plain byte compare
         // already yields canonical UUID order and address order.
-        DbType::UUID | DbType::INET => a.cmp(b),
+        DbType::UUID | DbType::INET | DbType::CIDR => a.cmp(b),
         // A legacy `CHAR` by its text (`value_codec::legacy_char_text`), so
         // `'a '`, a cut `'aé€'` and the blank's two cells sort where the
         // values they show do.

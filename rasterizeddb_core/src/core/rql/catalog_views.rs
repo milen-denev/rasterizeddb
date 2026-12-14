@@ -1581,6 +1581,7 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
         DbType::INTERVAL => ColumnInfo { datetime_precision: precision(6), ..info("interval", "interval") },
         DbType::UUID => info("uuid", "uuid"),
         DbType::INET => info("inet", "inet"),
+        DbType::CIDR => info("cidr", "cidr"),
         DbType::BYTEA => info("bytea", "bytea"),
         DbType::JSON | DbType::JSONB => info("jsonb", "jsonb"),
         // `json`: stored as the text it was written as (`literal_type`).
