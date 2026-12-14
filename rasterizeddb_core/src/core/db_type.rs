@@ -236,7 +236,7 @@ impl DbType {
             DbType::TIMESTAMP => DbType::DATETIME,
             // The text it was written as.
             DbType::JSONTEXT => DbType::STRING,
-            // The inet bytes, with the cidr flag in the family byte.
+            // The inet bytes exactly; only the tag differs.
             DbType::CIDR => DbType::INET,
             other => other.clone(),
         }

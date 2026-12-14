@@ -664,7 +664,50 @@ where
                 let filter = format!("relation = {} AND privilege = 'OWNER'", crate::auth::quote(&relation));
                 privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
                 let row = AclRow { relation, grantee: owner, privilege: "OWNER".into(), grantor: me.clone(), grantable: false };
+                let moved = row.relation.clone();
                 privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
+                // A table's owned sequences go with it, as in PostgreSQL: a
+                // serial column's, and any `OWNED BY` one of its columns.
+                if broker_object.is_none() && !schema && tag == "ALTER TABLE" {
+                    use crate::core::rql::sequence_catalog;
+                    let of_table = |t: &str| t.rsplit('.').next().unwrap_or(t).trim_matches('"').eq_ignore_ascii_case(&moved);
+                    let explicit = Box::pin(sequence_catalog::load(database, None, tx)).await.unwrap_or_default();
+                    let mut sequences: Vec<String> = explicit
+                        .iter()
+                        .filter(|d| d.owned_by.rsplit_once('.').is_some_and(|(t, _)| of_table(t)))
+                        .map(|d| d.name.clone())
+                        .collect();
+                    // A serial column's has no catalogue row: it is known by
+                    // its name, `<table>_<column>_seq`. One a default merely
+                    // names (`DEFAULT nextval('s')`) is not owned and stays.
+                    let prefix = format!("{}_", moved.to_lowercase());
+                    sequences.extend(
+                        sequence_catalog::implicit_sequences(database)
+                            .into_iter()
+                            .filter(|(s, t, _)| {
+                                of_table(t)
+                                    && s.starts_with(&prefix)
+                                    && s.ends_with("_seq")
+                                    && !explicit.iter().any(|d| d.name.eq_ignore_ascii_case(s))
+                            })
+                            .map(|(s, _, _)| s),
+                    );
+                    sequences.sort();
+                    sequences.dedup();
+                    for sequence in sequences {
+                        let sequence = sequence.to_lowercase();
+                        let filter = format!("relation = {} AND privilege = 'OWNER'", crate::auth::quote(&sequence));
+                        privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                        let row = AclRow {
+                            relation: sequence,
+                            grantee: row.grantee.clone(),
+                            privilege: "OWNER".into(),
+                            grantor: me.clone(),
+                            grantable: false,
+                        };
+                        privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
+                    }
+                }
                 Ok(match broker_object {
                     None if schema => "ALTER SCHEMA",
                     Some(_) if shown.starts_with("exchange") => "ALTER EXCHANGE",

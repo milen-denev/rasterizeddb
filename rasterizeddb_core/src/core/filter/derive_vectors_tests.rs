@@ -784,6 +784,9 @@ fn every_type_is_classified_and_covered() {
     // type it decodes has to be in `ALL`, or the checks below skip it.
     let decoded: Vec<u8> = (0..=255u8)
         .filter(|b| std::panic::catch_unwind(|| DbType::from_byte(*b)).is_ok())
+        // CIDR tags a value at run time; a schema keeps such a column as INET
+        // with a flag, so no filter is ever built over the tag itself.
+        .filter(|b| DbType::from_byte(*b) != DbType::CIDR)
         .collect();
     for b in &decoded {
         let t = DbType::from_byte(*b);

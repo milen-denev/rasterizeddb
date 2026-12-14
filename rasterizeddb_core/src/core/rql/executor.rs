@@ -2867,6 +2867,9 @@ pub async fn substitute_in_subqueries(
             match width {
                 Some(crate::core::db_type::DbType::I16) if literal != "NULL" => format!("{literal}::smallint"),
                 Some(crate::core::db_type::DbType::I32) if literal != "NULL" => format!("{literal}::integer"),
+                // And its bigint: a list with no FROM types a bare `7` integer,
+                // so `SELECT (SELECT count(*) FROM t) AS n` was described int4.
+                Some(crate::core::db_type::DbType::I64) if literal != "NULL" => format!("{literal}::bigint"),
                 _ => literal,
             }
         };

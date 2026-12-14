@@ -223,6 +223,94 @@ async fn owner_to_reaches_every_relation_pg_class_lists() {
     );
 }
 
+/// `ALTER TABLE t OWNER TO` takes the table's owned sequences with it, as in
+/// PostgreSQL: a serial column's, and one made `OWNED BY` a column. A
+/// sequence a default only names stays whose it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_to_moves_a_tables_owned_sequences() {
+    let server = TestServer::start_with(TlsMode::Disable, AuthMethod::ScramSha256, Some("s3cret")).await.expect("server");
+    let admin = connect(&server.url_as("rasterized", Some("s3cret"))).await;
+    run(&admin, "CREATE ROLE seq_owner LOGIN PASSWORD 'pw'").await;
+    run(&admin, "CREATE SEQUENCE named_seq").await;
+    run(&admin, "CREATE SEQUENCE linked_seq").await;
+    run(&admin, "CREATE TABLE t (id BIGSERIAL PRIMARY KEY, n BIGINT DEFAULT nextval('named_seq'), m BIGINT, v TEXT)").await;
+    run(&admin, "ALTER SEQUENCE linked_seq OWNED BY t.m").await;
+    run(&admin, "CREATE TABLE other (id BIGSERIAL PRIMARY KEY)").await;
+    run(&admin, "ALTER TABLE t OWNER TO seq_owner").await;
+    assert_eq!(
+        rows(
+            &admin,
+            "SELECT relname, pg_get_userbyid(relowner) FROM pg_class \
+              WHERE relname IN ('t', 't_id_seq', 'linked_seq', 'named_seq', 'other', 'other_id_seq') ORDER BY 1"
+        )
+        .await,
+        vec![
+            "linked_seq|seq_owner",
+            "named_seq|rasterized",
+            "other|rasterized",
+            "other_id_seq|rasterized",
+            "t|seq_owner",
+            "t_id_seq|seq_owner"
+        ]
+    );
+    assert_eq!(rows(&admin, "SELECT has_sequence_privilege('seq_owner', 't_id_seq', 'USAGE')").await, vec!["t"]);
+    let owner = connect(&server.url_as("seq_owner", Some("pw"))).await;
+    run(&owner, "INSERT INTO t (v) VALUES ('a')").await;
+    assert_eq!(rows(&owner, "SELECT nextval('t_id_seq') > 1").await, vec!["t"]);
+}
+
+/// A roles script creates its roles in one block. On a `trust` server the
+/// first of them keeps the session's name as a superuser; the second tried
+/// to keep it again and failed with a duplicate of a role nobody named.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_roles_in_one_block() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server.url()).await;
+    let me = rows(&c, "SELECT current_user").await.remove(0);
+    run(&c, "BEGIN").await;
+    run(&c, "CREATE ROLE blk_a LOGIN").await;
+    run(&c, "CREATE ROLE blk_b LOGIN").await;
+    run(&c, "ROLLBACK").await;
+    assert_eq!(rows(&c, "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'blk_%'").await, vec!["0"]);
+    run(&c, "BEGIN").await;
+    run(&c, "CREATE ROLE blk_a LOGIN").await;
+    run(&c, "CREATE ROLE blk_b LOGIN").await;
+    run(&c, "CREATE ROLE blk_c").await;
+    run(&c, "COMMIT").await;
+    run(&c, "DO $$ BEGIN CREATE ROLE blk_d LOGIN; CREATE ROLE blk_e LOGIN; END $$").await;
+    let mut want = vec!["blk_a".to_string(), "blk_b".into(), "blk_c".into(), "blk_d".into(), "blk_e".into(), me.clone()];
+    want.sort();
+    assert_eq!(rows(&c, "SELECT rolname FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%' ORDER BY 1").await, want);
+    assert_eq!(rows(&c, &format!("SELECT rolsuper FROM pg_roles WHERE rolname = '{me}'")).await, vec!["t"]);
+}
+
+/// A start-up check asks, prepared: `SELECT (SELECT rolsuper FROM pg_roles
+/// WHERE rolname = current_user), has_schema_privilege(…)`. With no FROM of
+/// its own and a subquery over a catalogue relation it was described as
+/// nothing, and its row came with no description (sqlx: a row of no columns).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_catalogue_subquery_in_a_bare_list_is_described() {
+    let server = TestServer::start_with(TlsMode::Disable, AuthMethod::ScramSha256, Some("s3cret")).await.expect("server");
+    let c = connect(&server.url_as("rasterized", Some("s3cret"))).await;
+    let one = c.query("SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)", &[]).await.expect("one");
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].columns().len(), 1);
+    assert!(one[0].get::<_, bool>(0));
+    let two = c
+        .query(
+            "SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS su, \
+                    has_schema_privilege(current_user, 'public', 'CREATE') AS may_create",
+            &[],
+        )
+        .await
+        .expect("two");
+    assert_eq!(two[0].columns().iter().map(|c| c.name()).collect::<Vec<_>>(), vec!["su", "may_create"]);
+    assert!(two[0].get::<_, bool>("su"));
+    assert!(two[0].get::<_, bool>("may_create"));
+    let n = c.query("SELECT 1 AS k, (SELECT count(*) FROM pg_roles WHERE rolname = $1) AS n", &[&"rasterized"]).await.expect("count");
+    assert_eq!((n[0].get::<_, i32>("k"), n[0].get::<_, i64>("n")), (1, 1));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn plpgsql_case_statement() {
     let server = TestServer::start().await.expect("server");

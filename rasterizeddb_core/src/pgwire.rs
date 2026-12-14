@@ -7483,7 +7483,33 @@ async fn describe_resolved(
 
     let purpose = match recognize_query_purpose(stmt) {
         Some(p) => p,
-        None => return Ok(None),
+        None => {
+            // A FROM-less list whose scalar subquery reads a catalogue
+            // relation (`SELECT (SELECT rolsuper FROM pg_roles WHERE …)`):
+            // no statement the engine knows until that relation is built
+            // and the subquery answered. It was described as nothing, and
+            // the row that followed had no description.
+            if crate::core::rql::catalog_views::view_of_statement(stmt).is_some()
+                && let Ok(Some(built)) = crate::core::rql::catalog_views::materialize(
+                    stmt,
+                    database,
+                    crate::core::mvcc::transaction::FROZEN_TX,
+                    None,
+                )
+                .await
+            {
+                let described = if crate::core::rql::catalog_views::view_of_statement(&built.rewritten).is_some() {
+                    Ok(None)
+                } else {
+                    Box::pin(describe_query(database, &built.rewritten)).await
+                };
+                crate::core::rql::cte::drop_temps(database, &built.temps, crate::core::mvcc::transaction::FROZEN_TX).await;
+                if let Ok(Some(described)) = described {
+                    return Ok(Some(described));
+                }
+            }
+            return Ok(None);
+        }
     };
 
     // A catalogue view does not exist until the statement runs, so the arms

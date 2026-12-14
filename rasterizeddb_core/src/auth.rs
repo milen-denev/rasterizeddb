@@ -912,6 +912,12 @@ pub async fn keep_session_user_on_first_role(
     if !all_roles(database).await.is_empty() {
         return Ok(());
     }
+    // An open block's earlier CREATE ROLE has kept it already, in rows only
+    // the block sees: the second one answered "role \"postgres\" already
+    // exists" for a role nobody was creating.
+    if tx.is_some() && lookup_role_in(database, session_user, tx).await.is_some() {
+        return Ok(());
+    }
     let sql = format!("CREATE ROLE {} SUPERUSER LOGIN", crate::core::rql::views::quote_ident(session_user));
     let Some(Ok(create)) = parse_role_statement(&sql) else {
         return Err(format!("role \"{session_user}\" cannot be kept as the first superuser: its name does not parse"));
