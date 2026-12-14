@@ -759,6 +759,7 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
 /// The refusal of a `CREATE` of a schema object by a role that may not
 /// create one ([`privileges::may_create`]); `None` for any other statement.
 pub(super) async fn schema_create_gate(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
     if state.principal.may_administer() || state.view_internal || !(creates_schema_object(stmt) || creates_temp_object(stmt)) {
         return None;
     }
@@ -851,6 +852,9 @@ pub(crate) async fn check_role(
     tx: Option<crate::core::mvcc::transaction::TxId>,
     stmt: &str,
 ) -> Option<(&'static str, String)> {
+    // Its first words decide what is checked below, so a leading note must
+    // not hide them.
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
     // `pg_authid`, as in PostgreSQL, is a superuser's to read.
     if crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"pg_authid")
         && crate::core::rql::lock_set::named_words(stmt)
@@ -1096,6 +1100,7 @@ fn object_name(word: &str) -> String {
 /// skipped the check entirely: any role could replace or drop any function,
 /// and no function had an owner (so none could be SECURITY DEFINER).
 pub(super) async fn object_ddl_gate(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
     let head: Vec<String> = stmt.split_whitespace().take(4).map(str::to_ascii_uppercase).collect();
     let kind_at = if head.get(1).is_some_and(|w| w == "OR") { 3 } else { 1 };
     let names_one = matches!(head.first().map(String::as_str), Some("CREATE" | "ALTER" | "DROP"))
@@ -1417,6 +1422,9 @@ pub(super) async fn require_view_owner(database: &Arc<Database>, state: &Session
 /// The relation a `CREATE` statement makes, when it does not exist yet: a
 /// table (not a temporary one), a view, a materialized view or a sequence.
 pub(super) async fn about_to_create(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<String> {
+    // Read past a leading note: behind one, the CREATE went unseen and its
+    // creator was not recorded as the owner.
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
     let upper = stmt.trim_start().to_ascii_uppercase();
     if !upper.starts_with("CREATE") || upper.contains(" TEMP ") || upper.contains(" TEMPORARY ") {
         return None;

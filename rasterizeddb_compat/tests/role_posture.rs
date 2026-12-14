@@ -282,3 +282,50 @@ async fn all_privileges_on_a_column() {
     assert!(rows(&admin, held).await.is_empty());
     assert_eq!(refused(&admin, "GRANT DELETE (a) ON zz_colpriv TO colr").await, "0LP01");
 }
+
+/// A statement that begins with a note is read from its first word: a
+/// CREATE behind a `--` or `/* */` comment is its creator's, and the public
+/// schema's CREATE privilege is asked of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leading_comment_hides_nothing_from_the_privilege_checks() {
+    let server = TestServer::start_with(TlsMode::Disable, AuthMethod::ScramSha256, Some("s3cret")).await.expect("server");
+    let admin = connect(&server.url_as("rasterized", Some("s3cret"))).await;
+    run(&admin, "CREATE ROLE ldb_store LOGIN PASSWORD 'pw-store'").await;
+    run(&admin, "CREATE ROLE ldb_none LOGIN PASSWORD 'pw-none'").await;
+    run(&admin, "GRANT CREATE ON SCHEMA public TO ldb_store").await;
+    let store = connect(&server.url_as("ldb_store", Some("pw-store"))).await;
+    run(&store, "-- a note first\nCREATE TABLE owner_probe (k TEXT PRIMARY KEY)").await;
+    run(&store, "/* a block note */ CREATE TABLE owner_probe2 (k TEXT PRIMARY KEY)").await;
+    assert_eq!(
+        rows(&admin, "SELECT relname || ':' || pg_get_userbyid(relowner) FROM pg_class WHERE relname IN ('owner_probe', 'owner_probe2') ORDER BY 1").await,
+        vec!["owner_probe2:ldb_store", "owner_probe:ldb_store"]
+    );
+    run(&store, "INSERT INTO owner_probe VALUES ('x')").await;
+    let none = connect(&server.url_as("ldb_none", Some("pw-none"))).await;
+    assert_eq!(refused(&none, "-- a note\nCREATE TABLE sneaked (k INT)").await, "42501");
+}
+
+/// A branch with no FROM and a constant WHERE, first in a set operation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_from_less_branch_with_a_where_leads_a_union() {
+    let server = TestServer::start_with(TlsMode::Disable, AuthMethod::ScramSha256, Some("s3cret")).await.expect("server");
+    let admin = connect(&server.url_as("rasterized", Some("s3cret"))).await;
+    assert_eq!(rows(&admin, "SELECT 'a' WHERE true UNION ALL SELECT 'b'").await, vec!["a", "b"]);
+    assert_eq!(rows(&admin, "SELECT 'a' WHERE false UNION ALL SELECT 'b'").await, vec!["b"]);
+    run(&admin, "CREATE TABLE zz_union (n TEXT)").await;
+    assert_eq!(
+        rows(&admin, "SELECT 'a' WHERE true UNION ALL SELECT relname FROM pg_class WHERE relname = 'zz_union'").await,
+        vec!["a", "zz_union"]
+    );
+    assert_eq!(rows(&admin, "SELECT 2 WHERE 1 = 1 UNION SELECT 1 ORDER BY 1").await, vec!["1", "2"]);
+    // The verify step's shape: a problem row only when a check fails.
+    assert!(
+        rows(
+            &admin,
+            "SELECT 'problem' WHERE has_schema_privilege('public', 'USAGE') = false \
+             UNION ALL SELECT relname FROM pg_class WHERE relname = 'no_such_relation'"
+        )
+        .await
+        .is_empty()
+    );
+}

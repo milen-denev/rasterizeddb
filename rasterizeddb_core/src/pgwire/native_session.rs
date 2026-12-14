@@ -967,7 +967,9 @@ impl NativeSession {
     /// [`Self::run_alone`].
     pub(crate) async fn needs_session_path(&self, query: &str) -> bool {
         let database = &self.database;
-        let stmt = query.trim();
+        // From its first word: the checks below read the leading words, and a
+        // note before a CREATE hid it (its creator was not made the owner).
+        let stmt = crate::core::sql_scan::after_leading_comments(query.trim());
         // Certified replication: a schema change runs in a block of its own
         // (`run_alone`), so a certification it fails is undone.
         if super::certified_ddl(stmt) {
