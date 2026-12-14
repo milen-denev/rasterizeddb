@@ -325,9 +325,16 @@ SET abalance = abalance + 1 WHERE aid = :aid`:
 - **Two log syncs per UPDATE or DELETE**, where an INSERT has one: the old
   version's pointer is stamped in place, and that stamp is synced before the
   transaction's own commit record. Together the two account for about 37% of
-  the UPDATE's server time here. A design that merges them into one sync is
-  written down; it changes crash ordering across four layers and is waiting
-  on review.
+  the UPDATE's server time here. Since 1.2.7 an autocommit UPDATE or DELETE
+  with no `RETURNING` and no foreign-key work takes one sync (see `mvcc.md`
+  §8). Measured on 14 December 2026 with pgbench (`-M prepared`, scale 10,
+  15 s, four interleaved rounds, the same binary with `RDB_COMMIT_AHEAD=0`
+  and without): an autocommit UPDATE by primary key about 2,400 → 3,200 tps
+  on one client and 9,500 → 13,200 on eight; an INSERT and DELETE pair 1,660
+  → 2,000 and 6,600 → 9,000. Runs spread by about 15%, so read these as "about
+  a third". pgbench's TPC-B runs in a `BEGIN` block and is not affected; the
+  other figures on this page were measured before the change and have not
+  been taken again.
 - The rest is row lookup through the filter tier, version stamping and
   statement handling.
 
