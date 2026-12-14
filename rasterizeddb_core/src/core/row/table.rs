@@ -7657,7 +7657,7 @@ impl<S: StorageIO> Table<S> {
         //
         // The statement's last commit, when its caller has nothing left to
         // fail on either (`mvcc::commit_ahead`).
-        let last_commit = (collect.is_none() && d.guard.is_none())
+        let last_commit = collect.is_none()
             .then(|| crate::core::mvcc::commit_ahead::at_last_commit(deleted_by))
             .flatten();
         d.io_pointers.commit_durable(txn).await?;
@@ -8694,7 +8694,7 @@ impl<S: StorageIO> Table<S> {
         // The statement's last commit, when its caller has nothing left to
         // fail on either: its outcome record may go into the log ahead of
         // this commit's sync (`mvcc::commit_ahead`).
-        let last_commit = (collect.is_none() && moves.is_none() && d.guard.is_none())
+        let last_commit = (collect.is_none() && moves.is_none())
             .then(|| crate::core::mvcc::commit_ahead::at_last_commit(written_by))
             .flatten();
         d.io_pointers.commit_durable(txn).await?;

@@ -28482,6 +28482,9 @@ async fn execute_partitioned_update(
         tx,
         statement_visibility,
         (returning_wanted || !keys_after_write.is_empty()).then_some(&mut before),
+        // Nothing after a lone partition's write can fail this statement
+        // (no moved rows to insert, no RETURNING, no foreign-key work).
+        depth == 0 && !moving && !returning_wanted && keys_after_write.is_empty() && key_changes.is_none(),
         |part, visibility, collecting| {
             // A payload is not `Clone`; each partition consumes its own copy.
             let updates: smallvec::SmallVec<[crate::core::row::row::ColumnWritePayload; 32]> = updates
@@ -28701,6 +28704,8 @@ async fn execute_partitioned_delete(
         tx,
         statement_visibility,
         returning_wanted.then_some(&mut before),
+        // As for an UPDATE: nothing after a lone partition's write.
+        depth == 0 && !referenced && !returning_wanted && self_references.is_empty(),
         |part, visibility, collecting| {
             let (fetch, where_clause) = (query_row_fetch.clone(), &where_clause);
             async move {

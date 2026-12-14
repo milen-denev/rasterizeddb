@@ -22,9 +22,18 @@ const STATEMENTS: &[&str] = &[
     "UPDATE os SET n = n WHERE id = 10",
 ];
 
+const PLAIN: &str = "CREATE TABLE os (id BIGINT PRIMARY KEY, n BIGINT, s TEXT)";
+/// The same rows over hash partitions: a statement keyed on `id` writes one
+/// partition and takes the one sync; one that visits several does not.
+const PARTITIONED: &str = "CREATE TABLE os (id BIGINT PRIMARY KEY, n BIGINT, s TEXT) PARTITION BY HASH (id) PARTITIONS 4";
+
 async fn seeded(dir: &Path, name: &str) -> Arc<Database> {
+    seeded_as(dir, name, PLAIN).await
+}
+
+async fn seeded_as(dir: &Path, name: &str, ddl: &str) -> Arc<Database> {
     let db = open(dir, name).await.unwrap();
-    exec(&db, "CREATE TABLE os (id BIGINT PRIMARY KEY, n BIGINT, s TEXT)").await.unwrap();
+    exec(&db, ddl).await.unwrap();
     let values: Vec<String> = (0..20).map(|i| format!("({i}, {}, 'w{i}')", i % 7)).collect();
     exec(&db, &format!("INSERT INTO os (id, n, s) VALUES {}", values.join(", "))).await.unwrap();
     db.sync_durable().unwrap();
@@ -76,10 +85,51 @@ async fn an_update_or_a_delete_takes_one_sync_of_the_log() {
 /// missing or a row twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cut_inside_the_one_sync_keeps_the_statement_whole() {
+    cut_inside(PLAIN).await;
+}
+
+/// The same over hash partitions, where a keyed statement's one partition
+/// takes the one sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_inside_a_partitions_one_sync_keeps_the_statement_whole() {
+    cut_inside(PARTITIONED).await;
+}
+
+/// A keyed `UPDATE` or `DELETE` of a partitioned table is one sync of the
+/// log, as a plain table's is; one that visits several partitions keeps a
+/// sync for each.
+///
+/// Mutation: `write_partitions_as_of` never arms; the keyed ones take two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keyed_write_of_a_partitioned_table_takes_one_sync() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("db");
+    let db = seeded_as(&dir, "one_sync_part", PARTITIONED).await;
+    let watch = crate::core::sync_audit::watch(&dir);
+    for sql in ["UPDATE os SET n = 100 WHERE id = 3", "UPDATE os SET s = 'a text a good deal longer than the one it replaces' WHERE id = 4", "DELETE FROM os WHERE id = 5"] {
+        let _ = log_syncs(&watch);
+        exec(&db, sql).await.unwrap();
+        assert_eq!(log_syncs(&watch), 1, "{sql}");
+    }
+    let _ = log_syncs(&watch);
+    exec(&db, "UPDATE os SET n = 9 WHERE id = 7 RETURNING n").await.unwrap();
+    assert_eq!(log_syncs(&watch), 2, "RETURNING keeps the two-step commit");
+    exec(&db, "UPDATE os SET n = n + 1000 WHERE id < 3").await.unwrap();
+    assert!(log_syncs(&watch) >= 2, "several partitions are not one sync");
+    drop(watch);
+    let live = rows(&db, "SELECT id, n, s FROM os").await.unwrap();
+    close(&dir, db);
+    let db = open(&dir, "one_sync_part").await.unwrap();
+    assert_eq!(rows(&db, "SELECT id, n, s FROM os").await.unwrap(), live);
+    exec(&db, "UPDATE os SET n = 1 WHERE id = 0").await.unwrap();
+    close(&dir, db);
+}
+
+async fn cut_inside(ddl: &str) {
     let seeds = env_count("RDB_POWER_LOSS_SEEDS", 5, 1024);
     let base = tempfile::tempdir().unwrap();
     let dir = base.path().join("db");
-    let db = seeded(&dir, "one_sync_cut").await;
+    let db = seeded_as(&dir, "one_sync_cut", ddl).await;
     let mut states = vec![rows(&db, "SELECT id, n, s FROM os").await.unwrap()];
 
     let rec = Recorder::start(&dir);
