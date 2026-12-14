@@ -5175,6 +5175,7 @@ dependencies = [
  "rasterizeddb_embedded",
  "rasterizeddb_router",
  "rcgen",
+ "rustix 1.1.6",
  "rustls",
  "serde_json",
  "socket2",

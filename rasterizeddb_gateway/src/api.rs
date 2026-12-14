@@ -97,6 +97,18 @@ pub trait ApiExtension: Send + Sync {
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
+    /// At a handover (`crate::handover`), in the process that drained:
+    /// what was counted since [`ApiExtension::shutdown`] wrote the store,
+    /// which is the new process's now. Opaque bytes, read back by
+    /// [`ApiExtension::handover_import`] of the same build or a later one.
+    fn handover_export(&self) -> BoxFuture<'_, Vec<u8>> {
+        Box::pin(async { Vec::new() })
+    }
+    /// In the process that took over: the drained one's last counts, to
+    /// add to its own.
+    fn handover_import(&self, _state: Vec<u8>) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// A string as an SQL literal.
@@ -175,7 +187,7 @@ pub async fn serve(
 ) {
     // The forwards kept, opened again (they need the map: it is loaded).
     crate::forward::restore(&store, &shared).await;
-    let listener = match tokio::net::TcpListener::bind(addr).await {
+    let listener = match crate::bind_side(addr).await {
         Ok(l) => l,
         Err(e) => {
             log::error!("configuration API {addr}: {e}");

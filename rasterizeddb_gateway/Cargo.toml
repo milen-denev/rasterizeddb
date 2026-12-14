@@ -41,6 +41,11 @@ rasterizeddb_embedded = { path = "../rasterizeddb_embedded", optional = true }
 rasterizeddb_client = { path = "../rasterizeddb_client", optional = true, default-features = false }
 serde_json = { version = "1", optional = true }
 
+# Passing listening sockets to the next process at an update (`handover`):
+# already in the tree (tokio's own dependency's), nothing new in the build.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["net"] }
+
 [dev-dependencies]
 # Test certificates (a CA and what it signs) for the forwards' TLS: rastcp's
 # own dependency, so nothing new in the build.
