@@ -477,3 +477,36 @@ async fn a_trust_connection_is_the_role_it_names() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_created_behind_a_comment_is_its_creators() {
+    bounded(async {
+        let server = Harness::start().await;
+        let admin = server.trust_as("rasterized", None).await.unwrap();
+        admin.execute("CREATE USER store PASSWORD 'shelf'", &[]).await.unwrap();
+        admin.execute("GRANT CREATE ON SCHEMA public TO store", &[]).await.unwrap();
+
+        // A non-superuser over the SCRAM listener, both statement forms. A
+        // leading comment once hid the CREATE from the owner bookkeeping, and
+        // the table went to the superuser.
+        let store = server.password("store", "shelf", None).await.expect("store logs in");
+        store.execute("-- a note first\nCREATE TABLE owned_a (k TEXT PRIMARY KEY)", &[]).await.unwrap();
+        store.simple_query("/* a block note */ CREATE TABLE owned_b (k TEXT PRIMARY KEY)").await.unwrap();
+
+        let answer = admin
+            .simple_query(
+                "SELECT relname || ':' || pg_get_userbyid(relowner) FROM pg_class \
+                 WHERE relname IN ('owned_a', 'owned_b') ORDER BY 1",
+            )
+            .await
+            .expect("pg_class answers");
+        let owners: Vec<String> = match &answer.results[0] {
+            rasterizeddb_client::SimpleResult::Rows { rows, .. } => rows.iter().map(|r| r[0].clone().expect("a name")).collect(),
+            other => panic!("pg_class answered {other:?}"),
+        };
+        assert_eq!(owners, ["owned_a:store", "owned_b:store"]);
+        // And the owner writes to it without a grant.
+        store.execute("INSERT INTO owned_a VALUES ('x')", &[]).await.unwrap();
+    })
+    .await;
+}
