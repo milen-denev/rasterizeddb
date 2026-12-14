@@ -58,6 +58,8 @@ the file. A dash in a key means the same as an underscore.
 | `session_pool` | `0` (off) | How many idle shard sessions each core keeps for its next clients (below). |
 | `session_pool_idle_secs` | `30` | How long an idle shard session is kept before it is closed. |
 | `route_pause_wait_secs` | `30` | Per-user shards: how long a login of a paused route (`PUT /v1/shards/{id}/routes/…` `{"state": "paused"}`) waits for it to open before it gets `57P03`. Only that route's logins wait. |
+| `shard_down_wait_secs` | `0` (off) | How long a statement whose shard cannot be reached waits for it to come back before it fails with `08006`. Set it above the time a shard takes to restart, and a restart is a pause for its clients, not an error: sessions stay connected, statements outside a transaction wait and then run. Only a request of which nothing was sent waits; a shard that is stopping refuses new requests before they take effect and answers the ones it was running (`shard_down_waits`, `shard_down_waiting` and `shard_down_wait_ms` on the admin endpoint). A transaction that was open on the shard is lost with it, and its next statement says so. The PostgreSQL and native front ends and `POST /v1/sql` all wait. |
+| `shard_hold` | `off` | `on`: a shard can be held for a planned restart (`PUT /v1/shards/{id}/hold`, below). Each session then counts itself while it runs a statement or a transaction; off, nothing is counted and a hold is refused (409). |
 | `database_max_sessions` | `0` (unlimited) | Per-database fair use: the client sessions one database may hold on this gateway. Over it, a login is refused with `53300` "too many connections for database". A database's own value (configuration API, `PUT /v1/databases/{db}/limits`) takes precedence. |
 | `database_max_in_flight` | `0` (unlimited) | The statements of one database in flight at once on this gateway. One over the cap waits its turn, in arrival order; statements inside an open transaction are not held. |
 | `database_in_flight_wait_ms` | `5000` | How long a statement waits for its turn before it is refused with `53400` (it had no effect, and is safe to retry). |
@@ -71,6 +73,90 @@ When the old process gets SIGTERM it stops accepting connections. Each
 session that is idle then closes with `57P01`, and each session inside a
 transaction closes when its transaction ends. Whatever is still open after
 `drain_secs` is closed.
+
+#### Handing over to a new binary (`SIGUSR2`, Unix)
+
+Two processes next to each other need a second copy of everything the
+gateway owns alone: its configuration store (`config_dir`, one process at
+a time) and its side listeners. A handover does the same upgrade with one
+command and no second configuration:
+
+```
+install -m 0755 rasterizeddb_gateway.new /usr/local/bin/rasterizeddb_gateway   # replace the file (a rename, not a write in place)
+kill -USR2 <gateway pid>                                                       # or: systemctl kill -s SIGUSR2 --kill-whom=main rdb-gateway.service
+```
+
+The running gateway starts the program it was started as, with its own
+arguments, and passes it the listening sockets of every `listen` address. They
+are the same kernel sockets, so a connection that arrives during the
+handover waits in the queue and is accepted by the new process: none is
+refused or reset. Once the new process serves, the old one stops accepting
+and drains as it does on SIGTERM (`drain_secs`), then exits 0.
+
+- **The configuration store** is closed by the old process and opened by
+  the new one during the handover. The configuration API takes no
+  connections for that moment; SQL sessions are not affected.
+- **The traffic ledger** (enterprise) crosses with its unflushed counts.
+- **Under systemd** the old process names the new one as the unit's main
+  process. The unit needs `NotifyAccess=main`; with a service manager and
+  without it the handover is refused and the old process keeps serving. The
+  cloud unit (`deploy/cloud/systemd/rdb-gateway.service`) has it.
+- **If the new binary does not come up**, the old process keeps serving
+  and logs why. If it fails after the store was passed, the old process
+  drains and exits with an error, and the service manager restarts it.
+- **Not passed:** the admin, API, KV and native listeners and the
+  forwarded ports are bound again by the new process once the old one let
+  them go, so those refuse connections for a moment, and forwarded
+  connections end as at a restart. A relay gateway takes no handover.
+- `rasterizeddb_gateway --supports handover` exits 0 on a build that has
+  this. Ask the *running* binary before signalling: an older one is killed
+  by SIGUSR2. The cloud update agent does, and restarts the unit otherwise.
+
+#### Restarting a shard under its clients
+
+Two settings turn a shard's restart (an engine upgrade, a configuration
+change) from dropped statements into a pause:
+
+- **`shard_down_wait_secs`**: a statement whose shard cannot be reached
+  waits for it. This alone covers a restart nobody announced: sessions stay
+  connected and statements outside a transaction wait, then run. A
+  transaction that was open on the shard is lost.
+- **`shard_hold = on`** and the hold, for a planned restart that breaks no
+  transaction:
+
+  ```
+  PUT    /v1/shards/{id}/hold   {"secs": 30}    # work that would start on the shard waits (120 s at most)
+  GET    /v1/shards/{id}/hold                   # {"held", "ms_left", "busy", "waiting"}
+  DELETE /v1/shards/{id}/hold                   # release
+  ```
+
+  1. `PUT` the hold. Statements and transactions that would start now
+     wait; those running go on.
+  2. Poll `GET` until `busy` is 0: nothing of this gateway runs on the
+     shard and nothing will start. If it does not get there in the time you
+     allow (a long transaction), `DELETE` the hold and try later: nothing
+     was interrupted.
+  3. Restart the shard and wait until it answers.
+  4. `DELETE` the hold. The waiting statements run.
+
+  A hold ends by itself after its `secs`, so a restart that went wrong does
+  not hold clients for ever; with `shard_down_wait_secs` set they then wait
+  for the shard itself. With several gateways, hold the shard on each.
+  `busy` counts the sessions locked to the shard (per-user shards,
+  `fixed_shard`) and every session routed by statement.
+
+Measured on one machine (a debug build, one shard, four sessions writing
+every 50 ms and one transaction open across the hold): no error in any
+session, every row present, a pause of 1.7 s of which 1.1 s was the wait
+for the open transaction. The native front end and `POST /v1/sql` wait and
+are held the same way; a native session is counted on every shard, and an
+open native block stays counted until it ends.
+
+A shard that stops tells each gateway connection before it closes it
+(the refusal above), waits for the connections to fall silent, and only
+then closes them. A gateway connection that had sent nothing for the
+whole stop is closed after 0.4 s; a request that crosses that close is
+reported as `08007`, outcome unknown, though nothing of it ran.
 
 The only state the gateway keeps on disk is the highest map epoch it has
 seen. A gateway restarted with an older map refuses to start.

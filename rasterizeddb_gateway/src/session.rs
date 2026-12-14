@@ -236,6 +236,9 @@ pub struct Session {
     pub(crate) discard_until_sync: bool,
     /// Counted in the route's `in_transaction` (`RouteWatch`).
     route_busy: bool,
+    /// With `shard_hold`: the count of busy sessions this one belongs to
+    /// (`state::Holds`), and whether it is in it now.
+    hold_busy: std::cell::RefCell<Option<crate::state::Busy>>,
     /// The channels this session listens on, once it has (B4.3).
     pub(crate) listener: Option<crate::notify::Listener>,
     /// Set by `decide_extended` when the batch's statement fans out: how it
@@ -411,6 +414,7 @@ impl Session {
             copy_shard: None,
             discard_until_sync: false,
             route_busy: false,
+            hold_busy: std::cell::RefCell::new(None),
             listener: None,
             pending_fanout: None,
             pending_gather: None,
@@ -457,6 +461,13 @@ impl Session {
     async fn turn(&self) -> Result<Option<crate::limits::InFlight>, crate::limits::Refused> {
         if self.txn.status != b'I' {
             return Ok(None);
+        }
+        // A shard held for its restart: work that would start now waits
+        // for the hold to end. Counted busy first, then the hold is read
+        // (`state::Holds`): the operator's count never misses this session.
+        if self.core.shared.cfg.shard_hold && self.hold_busy.borrow().is_none() {
+            let busy = self.core.shared.holds.enter(self.login.pinned.or(self.core.shared.cfg.fixed_shard)).await;
+            *self.hold_busy.borrow_mut() = Some(busy);
         }
         self.login.slot.limit().statement().await
     }
@@ -521,9 +532,11 @@ impl Session {
         if let Some(w) = &watch {
             w.opened();
         }
+
         // However the loop ends, a failed write to the client included, the
         // shards' sessions are closed and the observer is told.
         let result = self.serve_loop(conn, reader, shutdown).await;
+        self.hold_busy.borrow_mut().take();
         if let Some(w) = &watch {
             if self.route_busy {
                 w.transaction(false);
@@ -577,6 +590,10 @@ impl Session {
             {
                 self.route_busy = !idle;
                 w.transaction(!idle);
+            }
+            // Back to idle: no longer what a held shard waits for.
+            if idle {
+                self.hold_busy.get_mut().take();
             }
             let listening = self.listener.is_some();
             // What the session watches, checked here (each a load of a

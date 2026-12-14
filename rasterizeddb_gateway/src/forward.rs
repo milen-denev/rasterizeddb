@@ -413,6 +413,14 @@ pub fn stop(port: u16) -> bool {
     }
 }
 
+/// Closes every forward, at a handover: the process taking over opens
+/// them again from the store. Their open connections end, as at a restart.
+pub fn close_all() {
+    for (_, o) in open().lock().unwrap_or_else(|e| e.into_inner()).drain() {
+        o.task.abort();
+    }
+}
+
 /// The forwards open now: `(port, target, label, mode)`.
 pub fn list() -> Vec<(u16, String, String, TlsMode)> {
     let mut v: Vec<(u16, String, String, TlsMode)> =

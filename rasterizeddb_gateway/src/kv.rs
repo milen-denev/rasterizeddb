@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use rasterizeddb_router::key::{KeyFamily, level_hash};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 use crate::state::Shared;
 
@@ -140,7 +140,7 @@ fn args_of(bytes: &[u8]) -> Option<Vec<&[u8]>> {
 }
 
 pub async fn serve(shared: Arc<Shared>, addr: SocketAddr, shards: BTreeMap<u32, String>) {
-    let listener = match TcpListener::bind(addr).await {
+    let listener = match crate::bind_side(addr).await {
         Ok(l) => l,
         Err(e) => {
             log::error!("kv: cannot listen on {addr}: {e}");

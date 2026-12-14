@@ -16,6 +16,12 @@ EnvironmentFile=/etc/rasterizeddb/gateway.env
 ExecStart=/usr/local/lib/rasterizeddb-cloud/gateway.sh
 Restart=on-failure
 RestartSec=2
+# An update hands over to the new binary on SIGUSR2 (docs/gateway.md):
+# the old process names its successor as the unit's main process, and
+# passes it the listening sockets over a socket in the runtime directory.
+NotifyAccess=main
+RuntimeDirectory=rdb-gateway
+RuntimeDirectoryMode=0700
 # A stop lets sessions finish and the log reach its last checkpoint.
 KillSignal=SIGTERM
 TimeoutStopSec=40
