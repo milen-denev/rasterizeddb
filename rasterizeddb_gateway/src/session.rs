@@ -236,6 +236,10 @@ pub struct Session {
     pub(crate) discard_until_sync: bool,
     /// Counted in the route's `in_transaction` (`RouteWatch`).
     route_busy: bool,
+    /// With `shard_hold`: the count of busy sessions this one belongs to
+    /// (`state::Holds`), and whether it is in it now.
+    hold_busy: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    hold_counted: std::cell::Cell<bool>,
     /// The channels this session listens on, once it has (B4.3).
     pub(crate) listener: Option<crate::notify::Listener>,
     /// Set by `decide_extended` when the batch's statement fans out: how it
@@ -411,6 +415,8 @@ impl Session {
             copy_shard: None,
             discard_until_sync: false,
             route_busy: false,
+            hold_busy: None,
+            hold_counted: std::cell::Cell::new(false),
             listener: None,
             pending_fanout: None,
             pending_gather: None,
@@ -457,6 +463,24 @@ impl Session {
     async fn turn(&self) -> Result<Option<crate::limits::InFlight>, crate::limits::Refused> {
         if self.txn.status != b'I' {
             return Ok(None);
+        }
+        // A shard held for its restart: work that would start now waits
+        // for the hold to end. Counted busy first, then the hold is read
+        // (`state::Holds`): the operator's count never misses this session.
+        if let Some(busy) = &self.hold_busy
+            && !self.hold_counted.get()
+        {
+            let holds = &self.core.shared.holds;
+            let key = self.login.pinned.or(self.core.shared.cfg.fixed_shard);
+            loop {
+                busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if holds.until(key).is_none() {
+                    break;
+                }
+                busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                holds.pass(key).await;
+            }
+            self.hold_counted.set(true);
         }
         self.login.slot.limit().statement().await
     }
@@ -521,9 +545,17 @@ impl Session {
         if let Some(w) = &watch {
             w.opened();
         }
+        if self.core.shared.cfg.shard_hold {
+            self.hold_busy = Some(self.core.shared.holds.counter(self.login.pinned.or(self.core.shared.cfg.fixed_shard)));
+        }
         // However the loop ends, a failed write to the client included, the
         // shards' sessions are closed and the observer is told.
         let result = self.serve_loop(conn, reader, shutdown).await;
+        if let Some(busy) = &self.hold_busy
+            && self.hold_counted.replace(false)
+        {
+            busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
         if let Some(w) = &watch {
             if self.route_busy {
                 w.transaction(false);
@@ -577,6 +609,14 @@ impl Session {
             {
                 self.route_busy = !idle;
                 w.transaction(!idle);
+            }
+            // Back to idle: no longer what a held shard waits for.
+            if idle
+                && self.hold_counted.get()
+                && let Some(busy) = &self.hold_busy
+            {
+                busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                self.hold_counted.set(false);
             }
             let listening = self.listener.is_some();
             // What the session watches, checked here (each a load of a

@@ -416,6 +416,34 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
             edit_map(ctx, |m| m.without_shard(id), None).await
         }
         ("GET", ["v1", "overview"]) => overview(ctx).await,
+        // A shard held for a planned restart (`state::Holds`).
+        (m @ ("GET" | "PUT" | "DELETE"), ["v1", "shards", id, "hold"]) => match shard_addr(ctx, id) {
+            Ok((id, _)) => {
+                let holds = &ctx.shared.holds;
+                if m != "GET" && !ctx.shared.cfg.shard_hold {
+                    return (409, json!({ "error": "shard_hold is off in this gateway's configuration" }));
+                }
+                match m {
+                    "PUT" => {
+                        let secs = body.get("secs").and_then(Value::as_u64).unwrap_or(30);
+                        if secs == 0 || secs > crate::state::Holds::MAX.as_secs() {
+                            return (400, json!({ "error": format!("secs is 1 to {}", crate::state::Holds::MAX.as_secs()) }));
+                        }
+                        holds.hold(id, std::time::Duration::from_secs(secs));
+                        log::info!("shard {id} is held for {secs} s: statements that would start on it wait");
+                    }
+                    "DELETE" => {
+                        if holds.release(id) {
+                            log::info!("shard {id} is released");
+                        }
+                    }
+                    _ => {}
+                }
+                let (left, busy, waiting) = holds.status(id);
+                (200, json!({ "shard": id, "held": left.is_some(), "ms_left": left.map_or(0, |d| d.as_millis() as u64), "busy": busy, "waiting": waiting, "counted": ctx.shared.cfg.shard_hold }))
+            }
+            Err(r) => r,
+        },
         ("GET", ["v1", "shards", id, "status"]) => match shard_addr(ctx, id) {
             Ok((id, addr)) => (200, shard_status(ctx, id, &addr).await),
             Err(r) => r,

@@ -59,6 +59,7 @@ the file. A dash in a key means the same as an underscore.
 | `session_pool_idle_secs` | `30` | How long an idle shard session is kept before it is closed. |
 | `route_pause_wait_secs` | `30` | Per-user shards: how long a login of a paused route (`PUT /v1/shards/{id}/routes/…` `{"state": "paused"}`) waits for it to open before it gets `57P03`. Only that route's logins wait. |
 | `shard_down_wait_secs` | `0` (off) | How long a statement whose shard cannot be reached waits for it to come back before it fails with `08006`. Set it above the time a shard takes to restart, and a restart is a pause for its clients, not an error: sessions stay connected, statements outside a transaction wait and then run. Only a request of which nothing was sent waits; a shard that is stopping refuses new requests before they take effect and answers the ones it was running (`shard_down_waits`, `shard_down_waiting` and `shard_down_wait_ms` on the admin endpoint). A transaction that was open on the shard is lost with it, and its next statement says so. The native front end does not wait yet. |
+| `shard_hold` | `off` | `on`: a shard can be held for a planned restart (`PUT /v1/shards/{id}/hold`, below). Each session then counts itself while it runs a statement or a transaction; off, nothing is counted and a hold is refused (409). |
 | `database_max_sessions` | `0` (unlimited) | Per-database fair use: the client sessions one database may hold on this gateway. Over it, a login is refused with `53300` "too many connections for database". A database's own value (configuration API, `PUT /v1/databases/{db}/limits`) takes precedence. |
 | `database_max_in_flight` | `0` (unlimited) | The statements of one database in flight at once on this gateway. One over the cap waits its turn, in arrival order; statements inside an open transaction are not held. |
 | `database_in_flight_wait_ms` | `5000` | How long a statement waits for its turn before it is refused with `53400` (it had no effect, and is safe to retry). |
@@ -110,6 +111,45 @@ and drains as it does on SIGTERM (`drain_secs`), then exits 0.
 - `rasterizeddb_gateway --supports handover` exits 0 on a build that has
   this. Ask the *running* binary before signalling: an older one is killed
   by SIGUSR2. The cloud update agent does, and restarts the unit otherwise.
+
+#### Restarting a shard under its clients
+
+Two settings turn a shard's restart (an engine upgrade, a configuration
+change) from dropped statements into a pause:
+
+- **`shard_down_wait_secs`**: a statement whose shard cannot be reached
+  waits for it. This alone covers a restart nobody announced: sessions stay
+  connected and statements outside a transaction wait, then run. A
+  transaction that was open on the shard is lost.
+- **`shard_hold = on`** and the hold, for a planned restart that breaks no
+  transaction:
+
+  ```
+  PUT    /v1/shards/{id}/hold   {"secs": 30}    # work that would start on the shard waits (120 s at most)
+  GET    /v1/shards/{id}/hold                   # {"held", "ms_left", "busy", "waiting"}
+  DELETE /v1/shards/{id}/hold                   # release
+  ```
+
+  1. `PUT` the hold. Statements and transactions that would start now
+     wait; those running go on.
+  2. Poll `GET` until `busy` is 0: nothing of this gateway runs on the
+     shard and nothing will start. If it does not get there in the time you
+     allow (a long transaction), `DELETE` the hold and try later: nothing
+     was interrupted.
+  3. Restart the shard and wait until it answers.
+  4. `DELETE` the hold. The waiting statements run.
+
+  A hold ends by itself after its `secs`, so a restart that went wrong does
+  not hold clients for ever; with `shard_down_wait_secs` set they then wait
+  for the shard itself. With several gateways, hold the shard on each.
+  `busy` counts the sessions locked to the shard (per-user shards,
+  `fixed_shard`) and every session routed by statement.
+
+Measured on one machine (a debug build, one shard, four sessions writing
+every 50 ms and one transaction open across the hold): no error in any
+session, every row present, a pause of 1.7 s of which 1.1 s was the wait
+for the open transaction. The native front end and `POST /v1/sql` take
+neither the wait nor the hold yet.
 
 The only state the gateway keeps on disk is the highest map epoch it has
 seen. A gateway restarted with an older map refuses to start.
