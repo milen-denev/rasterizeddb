@@ -33,6 +33,11 @@ const TIMESTAMP_WITHOUT_TIME_ZONE: u8 = 0x01;
 /// as the text it holds.
 const JSON_TEXT: u8 = 0x02;
 
+/// Bit 2 of the spare type byte: the column is `cidr`, an `INET` whose
+/// values carry the cidr flag. See [`SchemaField::cidr`]. A build that
+/// predates it reads the column as `inet`.
+const CIDR_COLUMN: u8 = 0x04;
+
 const TABLE_SIZE: usize = 129 * 2 + 1; // 128 chars for name  + null terminator and primary key + null terminator
 
 /// Opens the incarnation record that follows the header in `_schema.db`.
@@ -113,6 +118,11 @@ pub struct SchemaField {
     /// Bit 1 of the spare type byte, which an earlier build reads past and so
     /// reads the column as text.
     pub json_text: bool,
+    /// An `INET` column declared `cidr` ([`DbType::CIDR`]): described as
+    /// `cidr` (OID 650), and a literal for it is read as a network, refused
+    /// with host bits set. Always `false` for any other type. Bit 2 of the
+    /// spare type byte.
+    pub cidr: bool,
     pub size: u32,
     pub offset: u64,
     pub write_order: u64,
@@ -181,10 +191,14 @@ impl SchemaField {
         let without_time_zone = db_type == DbType::TIMESTAMP;
         // And `DbType::JSONTEXT` a `json` one, stored as the `STRING` it is.
         let json_text = db_type == DbType::JSONTEXT;
+        // And `DbType::CIDR` a `cidr` one, stored as the `INET` it is.
+        let cidr = db_type == DbType::CIDR;
         let db_type = if without_time_zone {
             DbType::DATETIME
         } else if json_text {
             DbType::STRING
+        } else if cidr {
+            DbType::INET
         } else {
             db_type
         };
@@ -193,6 +207,7 @@ impl SchemaField {
             db_type,
             without_time_zone,
             json_text,
+            cidr,
             size,
             offset,
             write_order,
@@ -212,6 +227,8 @@ impl SchemaField {
             DbType::TIMESTAMP
         } else if self.json_text && self.db_type == DbType::STRING {
             DbType::JSONTEXT
+        } else if self.cidr && self.db_type == DbType::INET {
+            DbType::CIDR
         } else {
             self.db_type.clone()
         }
@@ -250,6 +267,9 @@ impl SchemaField {
         }
         if self.json_text && self.db_type == DbType::STRING {
             vec[130] |= JSON_TEXT;
+        }
+        if self.cidr && self.db_type == DbType::INET {
+            vec[130] |= CIDR_COLUMN;
         }
 
         // Add size at position 131
@@ -295,6 +315,7 @@ impl SchemaField {
         let without_time_zone =
             db_type == DbType::DATETIME && vec[130] & TIMESTAMP_WITHOUT_TIME_ZONE != 0;
         let json_text = db_type == DbType::STRING && vec[130] & JSON_TEXT != 0;
+        let cidr = db_type == DbType::INET && vec[130] & CIDR_COLUMN != 0;
 
         // Extract size from position 131
         let size = u32::from_le_bytes([vec[131], vec[132], vec[133], vec[134]]);
@@ -318,6 +339,7 @@ impl SchemaField {
             db_type,
             without_time_zone,
             json_text,
+            cidr,
             size,
             offset,
             write_order,

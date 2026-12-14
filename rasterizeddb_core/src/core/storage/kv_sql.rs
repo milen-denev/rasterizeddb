@@ -166,6 +166,8 @@ pub fn add_store(
 
     let registry = registry(database)?;
     let carries_credentials = credentials.is_some();
+    // A directory store signs nothing: the credential lines are an S3 store's.
+    let signs = !matches!(definition, StoreDefinition::Directory { .. });
 
     if if_not_exists && registry.has(&name) {
         // Idempotent only when it is genuinely the same store. A definition
@@ -222,7 +224,7 @@ pub fn add_store(
              database is as sensitive as the key in it"
                 .to_string(),
         );
-    } else {
+    } else if signs {
         lines.push(
             "it signs with AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY from the server's \
              environment; give it ACCESS_KEY_ID and SECRET_ACCESS_KEY to use its own"
@@ -238,11 +240,13 @@ pub fn add_store(
     // failing to open.
     lines.push(format!(
         "nothing has been written to it yet; the first table placed there is what proves \
-         the address and {}",
-        if carries_credentials {
-            "these credentials"
+         the address{}",
+        if !signs {
+            ""
+        } else if carries_credentials {
+            " and these credentials"
         } else {
-            "the environment's credentials"
+            " and the environment's credentials"
         }
     ));
     Ok(lines)

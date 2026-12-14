@@ -4304,6 +4304,7 @@ pub fn sql_type_name(db_type: &DbType) -> &'static str {
         DbType::TIMESTAMP => "TIMESTAMP",
         DbType::UUID => "UUID",
         DbType::INET => "INET",
+        DbType::CIDR => "CIDR",
         DbType::BYTEA => "BYTEA",
         DbType::ARRAY => "ARRAY",
         DbType::DECIMAL => "NUMERIC",

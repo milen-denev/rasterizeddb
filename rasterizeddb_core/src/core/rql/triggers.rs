@@ -909,6 +909,24 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
                 }
                 return Ok(PlStmt::SelectInto { targets, query: format!("{} {}", item[..into].trim_end(), &after[end..]) });
             }
+            // `INSERT … RETURNING a, b INTO x, y`: the write without its
+            // `INTO`, whose targets end the statement.
+            if matches!(first.as_str(), "INSERT" | "UPDATE" | "DELETE")
+                && let Some(returning) = keyword_at(item, "RETURNING")
+                && let Some(into) = keyword_at(&item[returning..], "INTO").map(|at| at + returning)
+            {
+                let after = item[into + 4..].trim_start();
+                let after = match head(after).as_str() {
+                    "STRICT" => after[6..].trim_start(),
+                    _ => after,
+                };
+                let targets: Vec<String> =
+                    after.split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
+                if targets.is_empty() || targets.iter().any(|t| t.contains(char::is_whitespace)) {
+                    return Err(("42601", format!("RETURNING … INTO names no variable: {item}")));
+                }
+                return Ok(PlStmt::SelectInto { targets, query: item[..into].trim_end().to_string() });
+            }
             PlStmt::Sql(item.to_string())
         }
         // DDL and the other utility statements run as they are; `EXECUTE

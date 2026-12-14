@@ -9,7 +9,9 @@ use crate::core::rql::privileges::{self, AclRow, PrivilegeStatement, Target};
 async fn relation_exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
     database.has_table(name)
         || matches!(crate::core::rql::views::lookup(database, name, tx).await, Ok(Some(_)))
-        || matches!(crate::core::rql::sequence_catalog::load(database, Some(&[name.to_string()]), tx).await, Ok(v) if !v.is_empty())
+        // A SERIAL or identity column's sequence is a relation too: `pg_class`
+        // lists it, so an ownership loop over `pg_class` names it.
+        || crate::core::rql::sequence_catalog::exists(database, name, tx).await
 }
 
 /// What a GRANT or REVOKE acts on: each object's ACL key with the name to
@@ -32,6 +34,19 @@ async fn resolve_target(database: &Arc<Database>, target: Target, tx: Option<TxI
             valid: privileges::SCHEMA_PRIVILEGES,
             label: "schema",
         },
+        // The session's own database is kept in its own ACL; another one's
+        // roles and ACL are that database's, so a grant on it is accepted
+        // and changes nothing here (run it connected to that database).
+        Target::Databases(names) => {
+            if names.iter().any(|n| *n != database.name) {
+                return Ok(None);
+            }
+            Resolved {
+                keys: vec![(privileges::DATABASE_KEY.to_string(), database.name.clone())],
+                valid: privileges::DATABASE_PRIVILEGES,
+                label: "database",
+            }
+        }
         Target::Topics(names) => broker_target(database, false, Some(names))?,
         Target::AllTopics => broker_target(database, false, None)?,
         Target::Exchanges(names) => broker_target(database, true, Some(names))?,
@@ -369,7 +384,10 @@ where
                 }
                 // PostgreSQL answers a role that holds no grant option on the
                 // schema with a warning and changes nothing; so does this.
-                if label == "schema" && !admin && privs.iter().any(|p| !privileges::may_grant(&rows, &me, privileges::SCHEMA_KEY, p)) {
+                if matches!(label, "schema" | "database")
+                    && !admin
+                    && tables.iter().any(|(key, _)| privs.iter().any(|p| !privileges::may_grant(&rows, &me, key, p)))
+                {
                     return Ok("GRANT");
                 }
                 for (table, shown) in &tables {
@@ -410,6 +428,14 @@ where
                                 }
                                 continue;
                             }
+                            // PUBLIC's CONNECT and TEMPORARY on the database
+                            // are its default: granting one back takes its
+                            // marker away.
+                            if label == "database" && grantee == "public" && p != "CREATE" {
+                                let marker = if p == "CONNECT" { privileges::NOCONNECT } else { privileges::NOTEMP };
+                                set_companion(database, table, "public", marker, false, &me, tx).await?;
+                                continue;
+                            }
                             let row = AclRow { relation: table.clone(), grantee: grantee.clone(), privilege: p.clone(), grantor: me.clone(), grantable };
                             privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
                         }
@@ -425,7 +451,10 @@ where
                     .map_err(|p| fail("0LP01", format!("invalid privilege type {p} for {label}")))?;
                 // PostgreSQL answers a role that holds no grant option on the
                 // schema with a warning and changes nothing; so does this.
-                if label == "schema" && !admin && privs.iter().any(|p| !privileges::may_grant(&rows, &me, privileges::SCHEMA_KEY, p)) {
+                if matches!(label, "schema" | "database")
+                    && !admin
+                    && tables.iter().any(|(key, _)| privs.iter().any(|p| !privileges::may_grant(&rows, &me, key, p)))
+                {
                     return Ok("REVOKE");
                 }
                 for (table, shown) in &tables {
@@ -455,6 +484,13 @@ where
                             if label == "schema" && grantee == "public" {
                                 if p == "CREATE" && !grant_option_only {
                                     set_companion(database, table, "public", privileges::NOCREATE, true, &me, tx).await?;
+                                }
+                                continue;
+                            }
+                            if label == "database" && grantee == "public" && p != "CREATE" {
+                                if !grant_option_only {
+                                    let marker = if p == "CONNECT" { privileges::NOCONNECT } else { privileges::NOTEMP };
+                                    set_companion(database, table, "public", marker, true, &me, tx).await?;
                                 }
                                 continue;
                             }
@@ -597,7 +633,7 @@ where
                 }
                 Ok("ALTER DEFAULT PRIVILEGES")
             }
-            PrivilegeStatement::OwnerTo { relation, owner } => {
+            PrivilegeStatement::OwnerTo { relation, owner, tag } => {
                 let broker_object = broker_object_exists(database, &relation);
                 // `topic orders`, `exchange events`, or `table t`.
                 let schema = relation == privileges::SCHEMA_KEY;
@@ -628,12 +664,55 @@ where
                 let filter = format!("relation = {} AND privilege = 'OWNER'", crate::auth::quote(&relation));
                 privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
                 let row = AclRow { relation, grantee: owner, privilege: "OWNER".into(), grantor: me.clone(), grantable: false };
+                let moved = row.relation.clone();
                 privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
+                // A table's owned sequences go with it, as in PostgreSQL: a
+                // serial column's, and any `OWNED BY` one of its columns.
+                if broker_object.is_none() && !schema && tag == "ALTER TABLE" {
+                    use crate::core::rql::sequence_catalog;
+                    let of_table = |t: &str| t.rsplit('.').next().unwrap_or(t).trim_matches('"').eq_ignore_ascii_case(&moved);
+                    let explicit = Box::pin(sequence_catalog::load(database, None, tx)).await.unwrap_or_default();
+                    let mut sequences: Vec<String> = explicit
+                        .iter()
+                        .filter(|d| d.owned_by.rsplit_once('.').is_some_and(|(t, _)| of_table(t)))
+                        .map(|d| d.name.clone())
+                        .collect();
+                    // A serial column's has no catalogue row: it is known by
+                    // its name, `<table>_<column>_seq`. One a default merely
+                    // names (`DEFAULT nextval('s')`) is not owned and stays.
+                    let prefix = format!("{}_", moved.to_lowercase());
+                    sequences.extend(
+                        sequence_catalog::implicit_sequences(database)
+                            .into_iter()
+                            .filter(|(s, t, _)| {
+                                of_table(t)
+                                    && s.starts_with(&prefix)
+                                    && s.ends_with("_seq")
+                                    && !explicit.iter().any(|d| d.name.eq_ignore_ascii_case(s))
+                            })
+                            .map(|(s, _, _)| s),
+                    );
+                    sequences.sort();
+                    sequences.dedup();
+                    for sequence in sequences {
+                        let sequence = sequence.to_lowercase();
+                        let filter = format!("relation = {} AND privilege = 'OWNER'", crate::auth::quote(&sequence));
+                        privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                        let row = AclRow {
+                            relation: sequence,
+                            grantee: row.grantee.clone(),
+                            privilege: "OWNER".into(),
+                            grantor: me.clone(),
+                            grantable: false,
+                        };
+                        privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
+                    }
+                }
                 Ok(match broker_object {
                     None if schema => "ALTER SCHEMA",
                     Some(_) if shown.starts_with("exchange") => "ALTER EXCHANGE",
                     Some(_) => "ALTER TOPIC",
-                    None => "ALTER TABLE",
+                    None => tag,
                 })
             }
             PrivilegeStatement::ReassignOwned { from, to } => {
@@ -723,14 +802,44 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
 /// The refusal of a `CREATE` of a schema object by a role that may not
 /// create one ([`privileges::may_create`]); `None` for any other statement.
 pub(super) async fn schema_create_gate(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
-    if state.principal.may_administer() || state.view_internal || !creates_schema_object(stmt) {
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
+    if state.principal.may_administer() || state.view_internal || !(creates_schema_object(stmt) || creates_temp_object(stmt)) {
         return None;
     }
     let rows = match privileges::load_shared(database, state.current_tx()).await {
         Ok(rows) => rows,
         Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
     };
-    (!privileges::may_create(&rows, &state.principal.name)).then(|| ("42501", "permission denied for schema public".to_string()))
+    create_refusal(database, &rows, &state.principal.name, stmt)
+}
+
+/// The refusal of `stmt` when it creates what `me` may not: a schema object
+/// without CREATE on `public` ([`privileges::may_create`]), a temporary one
+/// without TEMPORARY on the database ([`privileges::may_use_database`]).
+fn create_refusal(database: &Arc<Database>, rows: &[AclRow], me: &str, stmt: &str) -> Option<(&'static str, String)> {
+    if creates_schema_object(stmt) && !privileges::may_create(rows, me) {
+        return Some(("42501", "permission denied for schema public".to_string()));
+    }
+    if creates_temp_object(stmt) && !privileges::may_use_database(rows, me, "TEMPORARY") {
+        return Some(("42501", format!("permission denied to create temporary tables in database \"{}\"", database.name)));
+    }
+    None
+}
+
+/// Whether `stmt` creates a temporary table, view or sequence.
+fn creates_temp_object(stmt: &str) -> bool {
+    let words: Vec<String> = stmt.split_whitespace().take(6).map(str::to_ascii_uppercase).collect();
+    if words.first().map(String::as_str) != Some("CREATE") {
+        return false;
+    }
+    let mut rest = &words[1..];
+    if rest.first().map(String::as_str) == Some("OR") {
+        rest = rest.get(2..).unwrap_or(&[]);
+    }
+    if matches!(rest.first().map(String::as_str), Some("GLOBAL" | "LOCAL")) {
+        rest = &rest[1..];
+    }
+    matches!(rest.first().map(String::as_str), Some("TEMP" | "TEMPORARY"))
 }
 
 /// Whether `stmt` creates an object of the schema: a table (not a temporary
@@ -762,12 +871,33 @@ fn creates_schema_object(stmt: &str) -> bool {
 /// refusal its privileges give `stmt`, or `None` when they allow it. What a
 /// native connection asks before it runs a non-superuser's statement on its
 /// own path (`NativeSession::checked_on_native_path`).
+/// Whether `me` owns the table a `STORAGE MOVE|PLACE TABLE` statement names:
+/// a table's owner moves it between the locations and stores its database
+/// was given, as a CREATEROLE role does any table.
+pub(crate) async fn owns_placed_table(
+    database: &Arc<Database>,
+    me: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    stmt: &str,
+) -> bool {
+    let Some(table) = crate::core::storage::sql::placed_table(stmt) else {
+        return false;
+    };
+    match privileges::load_shared(database, tx).await {
+        Ok(rows) => privileges::owns(&rows, me, &table),
+        Err(_) => false,
+    }
+}
+
 pub(crate) async fn check_role(
     database: &Arc<Database>,
     me: &str,
     tx: Option<crate::core::mvcc::transaction::TxId>,
     stmt: &str,
 ) -> Option<(&'static str, String)> {
+    // Its first words decide what is checked below, so a leading note must
+    // not hide them.
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
     // `pg_authid`, as in PostgreSQL, is a superuser's to read.
     if crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"pg_authid")
         && crate::core::rql::lock_set::named_words(stmt)
@@ -786,8 +916,8 @@ pub(crate) async fn check_role(
     }
     // Creating an object needs CREATE on the schema, which every role has
     // until it is revoked from PUBLIC (`privileges::may_create`).
-    if creates_schema_object(stmt) && !privileges::may_create(&rows, me) {
-        return Some(("42501", "permission denied for schema public".to_string()));
+    if let Some(refusal) = create_refusal(database, &rows, me, stmt) {
+        return Some(refusal);
     }
     // Table DDL: the owner's alone. A `CREATE TABLE … AS` reads its query,
     // which is checked below as any read.
@@ -1013,6 +1143,7 @@ fn object_name(word: &str) -> String {
 /// skipped the check entirely: any role could replace or drop any function,
 /// and no function had an owner (so none could be SECURITY DEFINER).
 pub(super) async fn object_ddl_gate(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
     let head: Vec<String> = stmt.split_whitespace().take(4).map(str::to_ascii_uppercase).collect();
     let kind_at = if head.get(1).is_some_and(|w| w == "OR") { 3 } else { 1 };
     let names_one = matches!(head.first().map(String::as_str), Some("CREATE" | "ALTER" | "DROP"))
@@ -1030,10 +1161,7 @@ pub(super) async fn object_ddl_gate(database: &Arc<Database>, state: &SessionSta
         return None;
     }
     // Making one needs CREATE on the schema (`privileges::may_create`).
-    refusal.or_else(|| {
-        (creates_schema_object(stmt) && !privileges::may_create(&rows, &state.principal.name))
-            .then(|| ("42501", "permission denied for schema public".to_string()))
-    })
+    refusal.or_else(|| create_refusal(database, &rows, &state.principal.name, stmt))
 }
 
 async fn object_ddl_refusal(
@@ -1337,6 +1465,9 @@ pub(super) async fn require_view_owner(database: &Arc<Database>, state: &Session
 /// The relation a `CREATE` statement makes, when it does not exist yet: a
 /// table (not a temporary one), a view, a materialized view or a sequence.
 pub(super) async fn about_to_create(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<String> {
+    // Read past a leading note: behind one, the CREATE went unseen and its
+    // creator was not recorded as the owner.
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
     let upper = stmt.trim_start().to_ascii_uppercase();
     if !upper.starts_with("CREATE") || upper.contains(" TEMP ") || upper.contains(" TEMPORARY ") {
         return None;

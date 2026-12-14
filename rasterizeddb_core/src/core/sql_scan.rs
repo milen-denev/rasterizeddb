@@ -1817,6 +1817,26 @@ pub fn contains_ignore_ascii_case(text: &str, needle: &[u8]) -> bool {
         .any(|i| b.len() - i >= needle.len() && b[i..i + needle.len()].eq_ignore_ascii_case(needle))
 }
 
+/// `sql` from its first word on: leading whitespace and `--` / `/* */`
+/// comments skipped. What a check that reads a statement's first words
+/// must look at: a script's statement often begins with a note.
+pub fn after_leading_comments(sql: &str) -> &str {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len()
+            && let Some(end) = skip_comment(bytes, i)
+        {
+            i = end;
+            continue;
+        }
+        return &sql[i..];
+    }
+}
+
 /// If a comment opens at `i`, the index just past it (a line comment ends
 /// before its newline).
 #[inline]

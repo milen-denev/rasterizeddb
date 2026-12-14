@@ -45,7 +45,7 @@ async fn grants_decide_what_a_role_may_do_with_a_relation_it_does_not_own() {
         .batch_execute(
             "CREATE TABLE legacy_free (a INT); \
              CREATE USER owner_role PASSWORD 'o'; CREATE USER app PASSWORD 'a'; CREATE USER other PASSWORD 'x'; \
-             CREATE ROLE readers",
+             CREATE ROLE readers; GRANT CREATE ON SCHEMA public TO owner_role",
         )
         .await
         .expect("roles");
@@ -111,7 +111,10 @@ async fn grants_decide_what_a_role_may_do_with_a_relation_it_does_not_own() {
 async fn default_privileges_apply_to_what_their_role_creates() {
     let server = TestServer::start_with(TlsMode::Disable, AuthMethod::ScramSha256, Some("boot")).await.expect("server");
     let admin = as_user(&server, "rasterized", "boot").await;
-    admin.batch_execute("CREATE USER migrator PASSWORD 'm'; CREATE USER app PASSWORD 'a'").await.expect("roles");
+    admin
+        .batch_execute("CREATE USER migrator PASSWORD 'm'; CREATE USER app PASSWORD 'a'; GRANT CREATE ON SCHEMA public TO migrator")
+        .await
+        .expect("roles");
     let migrator = as_user(&server, "migrator", "m").await;
     let app = as_user(&server, "app", "a").await;
     migrator
@@ -133,7 +136,7 @@ async fn default_privileges_apply_to_what_their_role_creates() {
 async fn a_dropped_relations_grants_go_with_it() {
     let server = TestServer::start_with(TlsMode::Disable, AuthMethod::ScramSha256, Some("boot")).await.expect("server");
     let admin = as_user(&server, "rasterized", "boot").await;
-    admin.batch_execute("CREATE USER o PASSWORD 'o'; CREATE USER app PASSWORD 'a'").await.expect("roles");
+    admin.batch_execute("CREATE USER o PASSWORD 'o'; CREATE USER app PASSWORD 'a'; GRANT CREATE ON SCHEMA public TO o").await.expect("roles");
     let o = as_user(&server, "o", "o").await;
     let app = as_user(&server, "app", "a").await;
     o.batch_execute("CREATE TABLE t (a INT); GRANT SELECT ON t TO app; DROP TABLE t; CREATE TABLE t (a INT)").await.expect("recreate");
@@ -150,7 +153,10 @@ async fn a_dropped_relations_grants_go_with_it() {
 async fn a_revoke_reaches_a_learned_statement() {
     let server = TestServer::start_with(TlsMode::Disable, AuthMethod::ScramSha256, Some("boot")).await.expect("server");
     let admin = as_user(&server, "rasterized", "boot").await;
-    admin.batch_execute("CREATE USER owner_role PASSWORD 'o'; CREATE USER app PASSWORD 'a'").await.expect("roles");
+    admin
+        .batch_execute("CREATE USER owner_role PASSWORD 'o'; CREATE USER app PASSWORD 'a'; GRANT CREATE ON SCHEMA public TO owner_role")
+        .await
+        .expect("roles");
     let owner = as_user(&server, "owner_role", "o").await;
     let app = as_user(&server, "app", "a").await;
     owner

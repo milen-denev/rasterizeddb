@@ -632,6 +632,7 @@ fn sql_type_of(db_type: &DbType) -> Option<&'static str> {
         // whole statement rather than just that column.
         DbType::JSONB | DbType::JSON => "JSONB",
         DbType::INET => "INET",
+        DbType::CIDR => "CIDR",
         DbType::BYTEA => "BYTEA",
         // A catalogue array keeps its element type through the copy, as a
         // declared `smallint[]` column does: as a plain `ARRAY`

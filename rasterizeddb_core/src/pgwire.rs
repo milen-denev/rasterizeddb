@@ -57,7 +57,7 @@ mod session_values;
 mod advisory;
 mod pg_dump;
 mod sql_prepare;
-mod privilege_statements;
+pub(crate) mod privilege_statements;
 mod ssi_hint;
 #[cfg(test)]
 mod prepared_partition_tests;
@@ -2823,6 +2823,9 @@ pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
         // or store already registered is this database's business; adding
         // a location (a path the server writes to) or a store is the
         // server's.
+        // Any of them, `SHOW STORAGE` included, for another database (`…
+        // FOR DATABASE <name>`) is the operator's.
+        ("STORAGE", _) | ("SHOW", "STORAGE") if crate::core::storage::sql::for_database(trimmed).is_some() => Some("STORAGE"),
         ("STORAGE", "PLACE") | ("STORAGE", "MOVE") | ("STORAGE", "SET") | ("STORAGE", "REBALANCE") => Some("STORAGE PLACE"),
         ("STORAGE", _) => Some("STORAGE"),
         ("REPLICATION", _) => Some("REPLICATION"),
@@ -7480,7 +7483,33 @@ async fn describe_resolved(
 
     let purpose = match recognize_query_purpose(stmt) {
         Some(p) => p,
-        None => return Ok(None),
+        None => {
+            // A FROM-less list whose scalar subquery reads a catalogue
+            // relation (`SELECT (SELECT rolsuper FROM pg_roles WHERE …)`):
+            // no statement the engine knows until that relation is built
+            // and the subquery answered. It was described as nothing, and
+            // the row that followed had no description.
+            if crate::core::rql::catalog_views::view_of_statement(stmt).is_some()
+                && let Ok(Some(built)) = crate::core::rql::catalog_views::materialize(
+                    stmt,
+                    database,
+                    crate::core::mvcc::transaction::FROZEN_TX,
+                    None,
+                )
+                .await
+            {
+                let described = if crate::core::rql::catalog_views::view_of_statement(&built.rewritten).is_some() {
+                    Ok(None)
+                } else {
+                    Box::pin(describe_query(database, &built.rewritten)).await
+                };
+                crate::core::rql::cte::drop_temps(database, &built.temps, crate::core::mvcc::transaction::FROZEN_TX).await;
+                if let Ok(Some(described)) = described {
+                    return Ok(Some(described));
+                }
+            }
+            return Ok(None);
+        }
     };
 
     // A catalogue view does not exist until the statement runs, so the arms
@@ -8333,7 +8362,21 @@ where
             {
                 return fail_statement(state, stream, "42704", &format!("role \"{owner}\" does not exist")).await;
             }
+            // An anonymous trust caller (a native or in-process session that
+            // named no role: an embedding with no password) administers a
+            // database with no roles, and only one. A database it makes from
+            // one stays without roles too: seeded with the bootstrap role, it
+            // would leave its own creator only what PUBLIC is granted, which
+            // under PostgreSQL 15's default cannot even create a table.
+            let roleless = encryption.is_none()
+                && !state.principal.authenticated
+                && state.principal.name.is_empty()
+                && match &session_db {
+                    Some(db) => crate::auth::all_roles(db).await.is_empty(),
+                    None => false,
+                };
             let roles = match session_db {
+                _ if roleless => None,
                 Some(db) if encryption.is_some() => Some((db, owner.clone().into_iter().collect())),
                 Some(db) if crate::auth::create_database_roles() == "owner" => {
                     let mut keep = vec![state.principal.name.clone()];
@@ -8382,7 +8425,9 @@ where
                     }
                     // No bootstrap role in a customer-controlled database: only its
                     // relations' owner is settled.
-                    let seeded = if encryption.is_some() {
+                    let seeded = if roleless {
+                        Ok(())
+                    } else if encryption.is_some() {
                         crate::auth::prepare_owners(&database, owner.as_deref().unwrap_or("")).await;
                         Ok(())
                     } else {
@@ -11426,6 +11471,13 @@ where
 
     // Temporary tables (`temp_tables`): created here, and every reference to
     // one written as its real name before anything else reads the text.
+    // TEMPORARY on the database, PUBLIC's until revoked from it.
+    if !state.view_internal
+        && let Some((code, message)) = privilege_statements::schema_create_gate(database, state, stmt).await
+    {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(());
+    }
     if temp_tables::handle_create(database, state, stream, stmt).await? {
         return Ok(());
     }
@@ -11589,6 +11641,21 @@ where
     if !state.view_internal && catalog_guards(database, state, stream, stmt).await? {
         return Ok(());
     }
+    // A PL/pgSQL function with more to its body than a RETURN, called with
+    // constant arguments: run first, its value in the call's place.
+    let plpgsql_ran;
+    let stmt = match trigger_exec::run_plpgsql_calls(database, state, stmt).await? {
+        Ok(None) => stmt,
+        Ok(Some(text)) => {
+            crate::core::rql::prepared::note_rewritten();
+            plpgsql_ran = text;
+            plpgsql_ran.as_str()
+        }
+        Err((code, message)) => {
+            fail_statement(state, stream, &code, &message).await?;
+            return Ok(());
+        }
+    };
     let prepared_sequences;
     // Checked as the session's role, unless it administers or this is the
     // engine's own statement (a view's or a routine's expansion).
@@ -12380,7 +12447,8 @@ where
             // operator gave it; adding or changing one stays the operator's.
             || (!state.principal.may_administer()
                 && verb == "STORAGE PLACE"
-                && crate::auth::role_attrs(database, &state.principal.name, state.current_tx()).await.create_role);
+                && (crate::auth::role_attrs(database, &state.principal.name, state.current_tx()).await.create_role
+                    || privilege_statements::owns_placed_table(database, &state.principal.name, state.current_tx(), stmt).await));
         if !delegated && !state.principal.may_administer() {
             log::info!(
                 "permission denied: {} attempted {} without superuser",
@@ -14056,7 +14124,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     for code in [
         "RDB02", "RDB03", "57P03", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
-        "53100",
+        "53100", "3D000",
     ] {
         if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
             && message[code.len()..].starts_with(':')
@@ -14580,6 +14648,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         // `byteain`'s hex errors are `invalid_parameter_value`.
         "22023"
     } else if has("invalid input syntax")
+        || has("invalid cidr value")
         || has("could not parse")
         || has("cannot parse")
         || has("malformed array literal")
@@ -19014,17 +19083,19 @@ fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Op
         // the catch-all below, which sent the *text* rendering to a client
         // that asked for binary, and tokio-postgres failed to deserialise it.
         // Stored as family (4/6), sixteen address bytes, prefix.
-        DbType::INET => {
+        // A `cidr`'s is the same with the flag set.
+        DbType::INET | DbType::CIDR => {
             if bytes.len() != crate::core::value_codec::INET_LEN {
                 return None;
             }
+            let cidr = db_type == DbType::CIDR;
             let (family, len) = match bytes[0] {
                 4 => (2u8, 4usize),
                 6 => (3u8, 16usize),
                 _ => return None,
             };
             let mut out = Vec::with_capacity(4 + len);
-            out.extend_from_slice(&[family, bytes[17], 0, len as u8]);
+            out.extend_from_slice(&[family, bytes[17], cidr as u8, len as u8]);
             out.extend_from_slice(&bytes[1..1 + len]);
             Some(out)
         }
@@ -19343,6 +19414,10 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
             crate::core::value_codec::format_uuid(bytes)
         }
 
+        DbType::CIDR => match crate::core::value_codec::format_cidr(bytes) {
+            Some(s) => s,
+            None => return None,
+        },
         DbType::INET => match crate::core::value_codec::format_inet(bytes) {
             Some(s) => s,
             None => return None,

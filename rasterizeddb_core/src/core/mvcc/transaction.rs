@@ -2262,6 +2262,16 @@ impl TransactionManager {
         self.status.flush_deferred()
     }
 
+    /// `tx`'s committed record, into the log ahead of its commit in memory
+    /// and unsynced; the sequence the caller's sync must reach. See
+    /// [`StatusLog::log_commit_ahead`] and [`crate::core::mvcc::commit_ahead`].
+    pub fn log_commit_ahead(&self, tx: TxId) -> std::io::Result<Option<u64>> {
+        if !self.inner.read().running.contains(&tx) {
+            return Ok(None);
+        }
+        Ok(self.status.log_commit_ahead(tx)?.map(|(_, seq)| seq))
+    }
+
     /// The log every transaction outcome is recorded in: the database's own
     /// (root) log, or `None` when outcomes go straight to a synced file.
     pub fn outcome_log(&self) -> Option<std::sync::Arc<crate::core::wal::Wal>> {

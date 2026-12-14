@@ -373,6 +373,14 @@ async fn owner_refusal(database: &Arc<Database>, state: &SessionState, table: &s
     privilege_statements::check(database, state, &probe).await.map(|(code, message)| (code.to_string(), message))
 }
 
+/// Whether a parent's statement is `ALTER TABLE … OWNER TO …`.
+fn changes_owner(statement: &str) -> bool {
+    matches!(
+        crate::core::rql::privileges::parse_privilege_statement(statement),
+        Some(Ok(crate::core::rql::privileges::PrivilegeStatement::OwnerTo { .. }))
+    )
+}
+
 /// `CREATE TABLE … PARTITION BY`, `… PARTITION OF`, `ATTACH` and `DETACH
 /// PARTITION`.
 pub(super) async fn handle_statement<S>(
@@ -479,6 +487,14 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             let (bound, stored, text) = step!(bound_of(database, state, &loaded, &name, &bound).await?);
             step!(admit(database, state, &loaded, &name, &bound, &text).await?);
             for statement in &loaded.parent.recipe {
+                // Not the parent's owner: a new partition is its creator's,
+                // as in PostgreSQL. Replayed, `ALTER TABLE parent OWNER TO r`
+                // was refused for r itself ("must be owner of table
+                // <partition>": the partition had no owner yet), so no role
+                // a parent was handed to could add a partition to it.
+                if changes_owner(statement) {
+                    continue;
+                }
                 step!(run_plain(database, state, &dp::retarget(statement, &loaded.parent.name, &name), true).await?);
             }
             // The parent's sequences number every partition's rows: a
@@ -1007,7 +1023,10 @@ async fn carry_ddl(
         }
     }
     let mut recipe = parent.recipe.clone();
-    recipe.push(stmt.to_string());
+    // An owner is not part of what a partition is made from.
+    if !changes_owner(stmt) {
+        recipe.push(stmt.to_string());
+    }
     if let Err(e) = dp::store_recipe(database, &parent.name, &recipe, state.current_tx()).await {
         return Ok(Err(engine(e)));
     }

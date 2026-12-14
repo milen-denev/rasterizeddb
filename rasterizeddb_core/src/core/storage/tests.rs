@@ -333,6 +333,19 @@ fn free_space_is_readable_for_a_directory_that_exists() {
 #[test]
 fn statement_recognition_claims_the_whole_phrase_and_no_more() {
     use super::sql::is_storage_statement;
+    use super::sql::for_database;
+    assert_eq!(
+        for_database("STORAGE ADD STORE a DIRECTORY WITH (PATH = '/x') FOR DATABASE Sde;"),
+        Some(("STORAGE ADD STORE a DIRECTORY WITH (PATH = '/x')", "sde".to_string()))
+    );
+    assert_eq!(
+        for_database("show storage stores for  database \"My Db\""),
+        Some(("show storage stores", "My Db".to_string()))
+    );
+    assert_eq!(for_database("STORAGE MOVE TABLE t TO 'kv:a'"), None);
+    assert_eq!(for_database("SELECT 1 FOR DATABASE x"), None);
+    assert_eq!(for_database("STORAGE PLACE TABLE fordatabase AT 'kv:a'"), None);
+    assert_eq!(for_database("STORAGE FOR DATABASE x"), Some(("STORAGE", "x".to_string())));
     assert!(is_storage_statement("STORAGE ADD LOCATION '/mnt/b'"));
     assert!(is_storage_statement("  show storage locations;  "));
     assert!(is_storage_statement("SHOW STORAGE"));

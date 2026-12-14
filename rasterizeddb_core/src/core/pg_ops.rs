@@ -122,9 +122,9 @@ impl PgOp {
         match self {
             // `<<` and `>>` are also a range's strictly left and right of.
             PgOp::NetContainedBy | PgOp::NetContains => {
-                matches!(db_type, DbType::INET) || pg_types::range_element(db_type).is_some()
+                matches!(db_type, DbType::INET | DbType::CIDR) || pg_types::range_element(db_type).is_some()
             }
-            PgOp::NetContainedByOrEq | PgOp::NetContainsOrEq => matches!(db_type, DbType::INET),
+            PgOp::NetContainedByOrEq | PgOp::NetContainsOrEq => matches!(db_type, DbType::INET | DbType::CIDR),
             PgOp::RangeOverLeft | PgOp::RangeOverRight | PgOp::RangeAdjacent => {
                 pg_types::range_element(db_type).is_some()
             }

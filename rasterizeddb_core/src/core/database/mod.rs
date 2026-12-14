@@ -2632,6 +2632,34 @@ impl Database {
         crate::core::ledger_hooks::prepare_commit(&self.ledger_store(), &members).map_err(std::io::Error::other)
     }
 
+    /// Whether `tx`'s outcome may be logged ahead of its commit in memory
+    /// ([`crate::core::mvcc::commit_ahead`]): only when every step
+    /// [`Database::commit_written_transaction`] takes before the commit is
+    /// known to do nothing here, since a transaction logged ahead can no
+    /// longer be refused. One storage location, no ledger, no replication of
+    /// any kind, no change stream, no savepoints, and ids the reservation
+    /// covers.
+    pub(crate) fn may_commit_ahead(&self, tx: crate::core::mvcc::TxId) -> bool {
+        let Some(location) = self.location.as_deref() else {
+            return false;
+        };
+        if pool_paths(&self.storage).iter().any(|path| path != location) {
+            return false;
+        }
+        if crate::core::ledger_hooks::installed() || self.replication.is_active() {
+            return false;
+        }
+        #[cfg(feature = "sharding_raft")]
+        if crate::core::shard::capture::active() || crate::core::shard::certified::enabled() {
+            return false;
+        }
+        #[cfg(feature = "logical_replication")]
+        if crate::core::cdc::active() {
+            return false;
+        }
+        self.transactions.family_of(tx).len() <= 1 && self.transactions.check_ids_reserved(tx).is_ok()
+    }
+
     /// Commits a transaction with nothing to make durable first.
     ///
     /// Infallible, so a replication record that cannot be written is not a
@@ -7261,6 +7289,26 @@ impl DirectEndpoint {
         });
         NativeDirect { context, connection }
     }
+
+    /// [`Self::connect`] in the catalogue's database `name` rather than the
+    /// endpoint's own: what a client that named `name` in its login gets. On
+    /// a server that authenticates, `login` must be a role of that database,
+    /// since roles are per database. `Err` is `"<SQLSTATE>: <message>"`.
+    pub async fn connect_to(&self, login: Option<&str>, name: &str) -> Result<NativeDirect, String> {
+        let database = resolve_native_database(self.context.catalog.as_deref(), &self.context.database, name)
+            .map_err(|(code, message)| format!("{code}: {message}"))?;
+        if let Some(user) = login
+            && self.context.authentication_required
+            && crate::auth::lookup_role(&database, user).await.is_none()
+        {
+            return Err(format!(
+                "28000: role \"{user}\" does not exist in database \"{name}\": roles are per database"
+            ));
+        }
+        let mut context = self.context.clone();
+        context.database = database;
+        Ok(DirectEndpoint { context }.connect(login).await)
+    }
 }
 
 /// A native connection with no socket ([`DirectEndpoint::connect`]):
@@ -7836,7 +7884,9 @@ async fn process_native_request_plain(
     let privileged = crate::pgwire::privileged_statement(&query);
     // A database's own owner (CREATEROLE) places and moves its tables, as
     // on pgwire.
-    let owner_places = privileged == Some("STORAGE PLACE") && crate::auth::role_attrs(&context.database, &principal.user, None).await.create_role;
+    let owner_places = privileged == Some("STORAGE PLACE")
+        && (crate::auth::role_attrs(&context.database, &principal.user, None).await.create_role
+            || crate::pgwire::privilege_statements::owns_placed_table(&context.database, &principal.user, None, &query).await);
     if let Some(verb) = privileged
         && !owner_places
         && !native_admin(&context, &principal, session).await

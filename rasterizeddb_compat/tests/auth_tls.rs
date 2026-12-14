@@ -292,6 +292,11 @@ async fn a_non_superuser_cannot_administer_the_server() {
         .execute(&admin)
         .await
         .expect("the bootstrap role is a superuser and may create roles");
+    // A new database's `public` is PostgreSQL 15's: CREATE is granted.
+    sqlx::query("GRANT CREATE ON SCHEMA public TO app")
+        .execute(&admin)
+        .await
+        .expect("grant CREATE on the schema");
 
     let app = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)

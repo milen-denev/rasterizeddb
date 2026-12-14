@@ -72,7 +72,10 @@ pub enum Target {
     Exchanges(Vec<String>),
     /// `ALL EXCHANGES`.
     AllExchanges,
-    /// A schema, database or type: accepted, nothing enforced for it here.
+    /// `DATABASE a, b`: CONNECT, TEMPORARY (enforced, under
+    /// [`DATABASE_KEY`]) and CREATE, for the database the session is in.
+    Databases(Vec<String>),
+    /// A type, or anything else: accepted, nothing enforced for it here.
     Other(String),
 }
 
@@ -146,6 +149,107 @@ pub const SCHEMA_PRIVILEGES: &[&str] = &["CREATE", "USAGE"];
 /// row, every role may create (as before privileges on the schema existed),
 /// and `REVOKE CREATE ON SCHEMA public FROM PUBLIC` writes it.
 pub const NOCREATE: &str = "NOCREATE";
+
+/// The ACL key of the database the ACL belongs to (each database keeps its
+/// own roles and ACL).
+pub const DATABASE_KEY: &str = "@database";
+/// The privileges a database takes.
+pub const DATABASE_PRIVILEGES: &[&str] = &["CREATE", "CONNECT", "TEMPORARY"];
+/// The marker rows that PUBLIC lost a database's CONNECT or TEMPORARY,
+/// which it holds by default as in PostgreSQL: `REVOKE CONNECT ON DATABASE
+/// d FROM PUBLIC` writes the first.
+pub const NOCONNECT: &str = "NOCONNECT";
+pub const NOTEMP: &str = "NOTEMP";
+
+/// Whether `role` (not a superuser, who is not asked) may use `privilege`
+/// (CONNECT, TEMPORARY or CREATE) on the database: CONNECT and TEMPORARY
+/// are PUBLIC's unless their marker is there; then, as CREATE always, a
+/// grant to the role, a role it acts as, or PUBLIC.
+pub fn may_use_database(rows: &[AclRow], role: &str, privilege: &str) -> bool {
+    let marker = match privilege {
+        "CONNECT" => Some(NOCONNECT),
+        "TEMPORARY" | "TEMP" => Some(NOTEMP),
+        _ => None,
+    };
+    let privilege = if privilege == "TEMP" { "TEMPORARY" } else { privilege };
+    if let Some(marker) = marker
+        && !rows.iter().any(|r| r.relation == DATABASE_KEY && r.grantee == "public" && r.privilege == marker)
+    {
+        return true;
+    }
+    let acting = roles_of(rows, role);
+    rows.iter().any(|r| {
+        r.relation == DATABASE_KEY
+            && ((r.privilege == privilege && (r.grantee == "public" || acting.iter().any(|a| *a == r.grantee)))
+                || (r.privilege == "OWNER" && acting.iter().any(|a| *a == r.grantee)))
+    })
+}
+
+/// `pg_database.datacl` for the database, with `owner` its owner's name:
+/// empty (NULL, PostgreSQL's default `=Tc/owner,owner=CTc/owner`) while no
+/// grant or revocation was made on it.
+pub fn database_acl(rows: &[AclRow], owner: &str) -> Vec<String> {
+    let mine: Vec<&AclRow> = rows.iter().filter(|r| r.relation == DATABASE_KEY && r.privilege != "OWNER").collect();
+    if mine.is_empty() {
+        return Vec::new();
+    }
+    let name = |n: &str| {
+        if !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+            n.to_string()
+        } else {
+            format!("\"{}\"", n.replace('"', "\"\""))
+        }
+    };
+    let letter = |p: &str| match p {
+        "CREATE" => Some('C'),
+        "TEMPORARY" => Some('T'),
+        "CONNECT" => Some('c'),
+        _ => None,
+    };
+    let mut public = String::new();
+    if mine.iter().any(|r| r.grantee == "public" && r.privilege == "CREATE") {
+        public.push('C');
+    }
+    if !mine.iter().any(|r| r.grantee == "public" && r.privilege == NOTEMP) {
+        public.push('T');
+    }
+    if !mine.iter().any(|r| r.grantee == "public" && r.privilege == NOCONNECT) {
+        public.push('c');
+    }
+    let mut items = Vec::new();
+    if !public.is_empty() {
+        items.push(format!("={public}/{}", name(owner)));
+    }
+    items.push(format!("{0}=CTc/{0}", name(owner)));
+    let mut grants: Vec<(String, String, String)> = Vec::new();
+    for r in mine.iter().filter(|r| r.grantee != "public" && r.grantee != owner) {
+        let Some(l) = letter(&r.privilege) else { continue };
+        let entry = match grants.iter_mut().find(|(g, by, _)| *g == r.grantee && *by == r.grantor) {
+            Some(entry) => entry,
+            None => {
+                grants.push((r.grantee.clone(), r.grantor.clone(), String::new()));
+                grants.last_mut().expect("pushed just above")
+            }
+        };
+        entry.2.push(l);
+        if r.grantable {
+            entry.2.push('*');
+        }
+    }
+    for (grantee, grantor, mut letters) in grants {
+        // PostgreSQL's order: C, T, c.
+        let mut chars: Vec<char> = letters.chars().collect();
+        chars.sort_by_key(|c| match c {
+            'C' => 0,
+            'T' => 1,
+            'c' => 2,
+            _ => 3,
+        });
+        letters = chars.into_iter().collect();
+        items.push(format!("{}={letters}/{}", name(&grantee), name(&grantor)));
+    }
+    items
+}
 
 /// Whether `role` may create an object (a table, view, sequence, function,
 /// type): PUBLIC may unless a [`NOCREATE`] marker says otherwise, and then
@@ -293,7 +397,8 @@ pub enum PrivilegeStatement {
     /// [`DefaultKind::Other`] for types and schemas (accepted, unenforced).
     DefaultPrivileges { for_role: Option<String>, grant: bool, privileges: Vec<String>, grantees: Vec<String>, kind: DefaultKind },
     /// `ALTER TABLE | VIEW | SEQUENCE … OWNER TO role`.
-    OwnerTo { relation: String, owner: String },
+    /// `tag` is the command tag PostgreSQL answers for the form written.
+    OwnerTo { relation: String, owner: String, tag: &'static str },
     /// `REASSIGN OWNED BY a [, …] TO b` (roles plan R2).
     ReassignOwned { from: Vec<String>, to: String },
     /// `DROP OWNED BY a [, …]`: the roles' grants and default privileges
@@ -344,21 +449,31 @@ fn privilege_list(text: &str) -> Result<Vec<String>, Refusal> {
         // `SELECT (a, b)`: a column privilege, kept as `SELECT(a,b)` with
         // its names folded as identifiers are (R2).
         if let Some(open) = piece.find('(') {
-            let base = piece[..open].trim().to_ascii_uppercase();
+            let base = piece[..open].split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
             let Some(inner) = piece[open + 1..].trim_end().strip_suffix(')') else {
                 return Err(("42601", format!("syntax error in the column list of {base}")));
             };
-            if !matches!(base.as_str(), "SELECT" | "INSERT" | "UPDATE" | "REFERENCES") {
-                return Err(("0LP01", format!("invalid privilege type {base} for column")));
-            }
+            // `ALL [PRIVILEGES] (a)`: every privilege a column has, as
+            // PostgreSQL reads it.
+            let bases: &[&str] = match base.as_str() {
+                "ALL" | "ALL PRIVILEGES" => &["SELECT", "INSERT", "UPDATE", "REFERENCES"],
+                "SELECT" => &["SELECT"],
+                "INSERT" => &["INSERT"],
+                "UPDATE" => &["UPDATE"],
+                "REFERENCES" => &["REFERENCES"],
+                _ => return Err(("0LP01", format!("invalid privilege type {base} for column"))),
+            };
             let columns: Vec<String> = crate::core::sql_scan::split_top_level(inner, b',').into_iter().map(ident).collect();
             if columns.iter().any(|c| c.is_empty()) {
                 return Err(("42601", format!("an empty name in the column list of {base}")));
             }
-            out.push(format!("{base}({})", columns.join(",")));
+            for base in bases {
+                out.push(format!("{base}({})", columns.join(",")));
+            }
             continue;
         }
-        out.push(piece.to_ascii_uppercase());
+        let word = piece.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+        out.push(if word == "TEMP" { "TEMPORARY".to_string() } else { word });
     }
     Ok(out)
 }
@@ -392,6 +507,15 @@ fn target_of(text: &str) -> Target {
     }
     if upper.starts_with("SCHEMA ") {
         return Target::Schema;
+    }
+    if upper.starts_with("DATABASE ") {
+        return Target::Databases(
+            crate::core::sql_scan::split_top_level(&t[9..], b',')
+                .into_iter()
+                .map(|n| ident(n.trim()))
+                .filter(|n| !n.is_empty())
+                .collect(),
+        );
     }
     if upper.starts_with("ALL SEQUENCES IN SCHEMA") {
         return Target::AllSequencesInSchema;
@@ -623,7 +747,14 @@ pub fn parse_privilege_statement(sql: &str) -> Option<Result<PrivilegeStatement,
             _ => name_of(head.last()?),
         };
         let owner = ident(text[owner_at + 10..].trim());
-        return Some(Ok(PrivilegeStatement::OwnerTo { relation, owner }));
+        let tag = match head.get(1).map(|w| w.to_ascii_uppercase()).as_deref() {
+            Some("SEQUENCE") => "ALTER SEQUENCE",
+            Some("VIEW") => "ALTER VIEW",
+            Some("MATERIALIZED") => "ALTER MATERIALIZED VIEW",
+            Some("FOREIGN") => "ALTER FOREIGN TABLE",
+            _ => "ALTER TABLE",
+        };
+        return Some(Ok(PrivilegeStatement::OwnerTo { relation, owner, tag }));
     }
     None
 }
@@ -1167,6 +1298,91 @@ async fn owned_relation_names(database: &Arc<Database>) -> Vec<String> {
     names
 }
 
+/// Starts a database made from here on with PostgreSQL 15's `public`
+/// schema: PUBLIC may use it but not create in it (the [`NOCREATE`] marker),
+/// and each of `creators` (its creator and `OWNER`, the roles PostgreSQL
+/// gives the schema through `pg_database_owner`) may. A superuser needs no
+/// grant and gets none. A database from before this keeps PUBLIC's CREATE:
+/// nothing writes the marker for it, so its roles may create as they did.
+///
+/// `pg_dump` 15 and later assumes exactly this ACL for `public` and writes
+/// only what differs from it, so a database whose PUBLIC may create dumps a
+/// `GRANT CREATE … TO PUBLIC` and one whose PUBLIC may not dumps nothing,
+/// which a restore into a database made here reproduces.
+pub async fn start_public_schema_closed(database: &Arc<Database>, creators: &[String], grantor: &str) -> Result<(), String> {
+    let marker = AclRow {
+        relation: SCHEMA_KEY.to_string(),
+        grantee: "public".to_string(),
+        privilege: NOCREATE.to_string(),
+        grantor: grantor.to_string(),
+        grantable: false,
+    };
+    put(database, &marker, None).await?;
+    let superusers: Vec<String> =
+        crate::auth::all_roles(database).await.into_iter().filter(|r| r.is_superuser).map(|r| r.name).collect();
+    for creator in creators {
+        if creator.is_empty() || creator == "public" || superusers.contains(creator) {
+            continue;
+        }
+        let grant = AclRow {
+            relation: SCHEMA_KEY.to_string(),
+            grantee: creator.clone(),
+            privilege: "CREATE".to_string(),
+            grantor: grantor.to_string(),
+            grantable: false,
+        };
+        put(database, &grant, None).await?;
+    }
+    Ok(())
+}
+
+/// The aclitems `pg_namespace.nspacl` lists for `public`, with its owner's
+/// name: the owner's own item, PUBLIC's (`=U` or, while PUBLIC may create,
+/// `=UC`), then each role's grant.
+pub fn public_schema_acl(rows: &[AclRow]) -> (String, Vec<String>) {
+    let owner = owner_of(rows, SCHEMA_KEY).unwrap_or("pg_database_owner").to_string();
+    let name = |n: &str| {
+        if !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+            n.to_string()
+        } else {
+            format!("\"{}\"", n.replace('"', "\"\""))
+        }
+    };
+    let closed = rows.iter().any(|r| r.relation == SCHEMA_KEY && r.grantee == "public" && r.privilege == NOCREATE);
+    let mut items = vec![
+        format!("{0}=UC/{0}", name(&owner)),
+        format!("={}/{}", if closed { "U" } else { "UC" }, name(&owner)),
+    ];
+    let mut grants: Vec<(String, String, String)> = Vec::new();
+    for r in rows.iter().filter(|r| r.relation == SCHEMA_KEY && r.grantee != "public" && r.grantee != owner) {
+        let letter = match r.privilege.as_str() {
+            "USAGE" => 'U',
+            "CREATE" => 'C',
+            _ => continue,
+        };
+        let entry = match grants.iter_mut().find(|(g, by, _)| *g == r.grantee && *by == r.grantor) {
+            Some(entry) => entry,
+            None => {
+                grants.push((r.grantee.clone(), r.grantor.clone(), String::new()));
+                grants.last_mut().expect("pushed just above")
+            }
+        };
+        // PostgreSQL's order: U before C.
+        if letter == 'U' {
+            entry.2.insert(0, 'U');
+        } else {
+            entry.2.push('C');
+        }
+        if r.grantable {
+            entry.2.push('*');
+        }
+    }
+    for (grantee, grantor, letters) in grants {
+        items.push(format!("{}={letters}/{}", name(&grantee), name(&grantor)));
+    }
+    (owner, items)
+}
+
 /// Records that `database` needs no legacy upgrade: one made from here on
 /// (`CREATE DATABASE`, an import's target), whose relations are owned as
 /// they are made.
@@ -1367,7 +1583,7 @@ mod tests {
         assert_eq!(privileges_for(grant("GRANT ALL ON TOPIC t TO app").0, TOPIC_PRIVILEGES).unwrap(), vec!["PRODUCE", "CONSUME"]);
         assert_eq!(privileges_for(vec!["SELECT".into()], TOPIC_PRIVILEGES).unwrap_err(), "SELECT");
         let owner = |sql: &str| match parse_privilege_statement(sql).unwrap().unwrap() {
-            PrivilegeStatement::OwnerTo { relation, owner } => (relation, owner),
+            PrivilegeStatement::OwnerTo { relation, owner, .. } => (relation, owner),
             other => panic!("{other:?}"),
         };
         assert_eq!(owner("ALTER TOPIC Orders.v1 OWNER TO Billing"), ("@topic:Orders.v1".into(), "billing".into()));
@@ -1423,7 +1639,7 @@ mod tests {
         );
         assert_eq!(
             parse_privilege_statement("ALTER TABLE t OWNER TO app").unwrap().unwrap(),
-            PrivilegeStatement::OwnerTo { relation: "t".into(), owner: "app".into() }
+            PrivilegeStatement::OwnerTo { relation: "t".into(), owner: "app".into(), tag: "ALTER TABLE" }
         );
         assert!(parse_privilege_statement("ALTER TABLE t ADD COLUMN x INT").is_none());
         // Column privileges are read now (R2), not refused.

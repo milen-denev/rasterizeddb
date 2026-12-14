@@ -2867,6 +2867,9 @@ pub async fn substitute_in_subqueries(
             match width {
                 Some(crate::core::db_type::DbType::I16) if literal != "NULL" => format!("{literal}::smallint"),
                 Some(crate::core::db_type::DbType::I32) if literal != "NULL" => format!("{literal}::integer"),
+                // And its bigint: a list with no FROM types a bare `7` integer,
+                // so `SELECT (SELECT count(*) FROM t) AS n` was described int4.
+                Some(crate::core::db_type::DbType::I64) if literal != "NULL" => format!("{literal}::bigint"),
                 _ => literal,
             }
         };
@@ -7427,6 +7430,8 @@ async fn retype_using(
         // timestamptz, Miniflux's inet).
         DbType::DATETIME => (RetypeTarget::Raw(DbType::DATETIME), "timestamptz"),
         DbType::INET => (RetypeTarget::Raw(DbType::INET), "inet"),
+        // Stored as `inet` bytes with the cidr flag (`expr::cast`).
+        DbType::CIDR => (RetypeTarget::Raw(DbType::CIDR), "cidr"),
         // n8n's json and jsonb: the document as the cast gives it, jsonb
         // encoded, json as its text.
         DbType::JSONB => (RetypeTarget::Raw(DbType::JSONB), "jsonb"),
@@ -15707,6 +15712,28 @@ async fn insert_values_tuples(
 /// see the note on the `CREATE TABLE` arm.
 #[cfg(feature = "storage_pools")]
 async fn execute_storage(sql: &str, database: &Arc<Database>) -> Vec<u8> {
+    // `… FOR DATABASE <name>`: the operator, on the default database, acting
+    // on another database's locations and stores. The privilege check reads
+    // the tail too (`pgwire::privileged_statement`): it needs a superuser of
+    // the default database whatever the verb.
+    let named;
+    let (sql, database) = match crate::core::storage::sql::for_database(sql) {
+        None => (sql, database),
+        Some((rest, name)) => {
+            let Some(found) = crate::core::database::catalog::beside_default(database, &name) else {
+                return ddl_error(
+                    "42501: FOR DATABASE is issued on the server's default database, by its superuser",
+                );
+            };
+            match found {
+                Some(found) => {
+                    named = found;
+                    (rest, &named)
+                }
+                None => return ddl_error(&format!("3D000: database \"{name}\" does not exist")),
+            }
+        }
+    };
     // `STORAGE MOVE PARTITION`: a reshape (docs/partitioning.md §6.2), local
     // to this node like every STORAGE statement.
     if let Some(parsed) = crate::core::partition::reshape::parse_move(sql) {
@@ -17341,6 +17368,7 @@ fn json_value_of(
             i64::from_le_bytes(le::<8>(bytes)?),
         )),
         DbType::INET => Value::String(crate::core::value_codec::format_inet(bytes)?),
+        DbType::CIDR => Value::String(crate::core::value_codec::format_cidr(bytes)?),
         DbType::ARRAY => {
             // The stored form is Postgres' binary array; its elements come back
             // as the JSON array they were written from.
@@ -24847,6 +24875,9 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
     // Each conflict waits on the transaction it met, with a wait-for edge
     // from O (slice B6, finding L1): see `conflict_wait`.
     let mut pacing = crate::core::rql::conflict_wait::Pacing::new(crate::core::rql::conflict_wait::Site::Autocommit);
+    // Set when an attempt's outcome record went into the log ahead of its
+    // commit (`mvcc::commit_ahead`): that attempt has to commit.
+    let mut logged_ahead = false;
     let (tx, response) = loop {
         let tx = match first.take() {
             Some(o) => o,
@@ -24916,11 +24947,33 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
                     None,
                 ),
                 purpose => {
-                    crate::core::rql::conflict_wait::capture(
-                        std::panic::AssertUnwindSafe(execute_attempt(purpose, database.clone(), tx))
-                            .catch_unwind(),
-                    )
-                    .await
+                    // An UPDATE or DELETE that waits for its sync may log
+                    // its outcome ahead of it and take one sync, not two.
+                    let ahead = (wait && matches!(purpose, QueryPurpose::UpdateRow(_) | QueryPurpose::DeleteRow(_))).then(|| {
+                        let database = database.clone();
+                        crate::core::mvcc::commit_ahead::Ahead::new(
+                            tx,
+                            Box::new(move |wal: &crate::core::wal::Wal| {
+                                let own = database.transactions.outcome_log();
+                                if !own.is_some_and(|own| std::ptr::eq(std::sync::Arc::as_ptr(&own), wal))
+                                    || !database.may_commit_ahead(tx)
+                                {
+                                    return Ok(None);
+                                }
+                                database.transactions.log_commit_ahead(tx)
+                            }),
+                        )
+                    });
+                    let attempt = std::panic::AssertUnwindSafe(execute_attempt(purpose, database.clone(), tx)).catch_unwind();
+                    let answered = crate::core::rql::conflict_wait::capture(async {
+                        match &ahead {
+                            Some(ahead) => crate::core::mvcc::commit_ahead::scope(ahead.clone(), attempt).await,
+                            None => attempt.await,
+                        }
+                    })
+                    .await;
+                    logged_ahead = ahead.is_some_and(|ahead| ahead.logged());
+                    answered
                 }
             };
             let response = match caught {
@@ -24934,7 +24987,7 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
         };
         let conflicted = is_retryable_conflict(&response);
 
-        if !conflicted || !retryable {
+        if !conflicted || !retryable || logged_ahead {
             // A replay that matches nothing answers that: the row the first
             // attempt met was changed by the transaction it waited for so the
             // statement's condition no longer holds, or was deleted, and under
@@ -24993,6 +25046,31 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
             let _ = database.transactions.flush();
         }
         return strip_conflict_marker(response);
+    }
+
+    // A statement that failed never reaches this: the branch above aborted
+    // it, logged ahead or not. A sync that fails after the outcome record was
+    // written leaves the statement aborted in memory, as the two-step commit
+    // did (its held overwrites were not applied, so readers see the table as
+    // it was), and the log poisoned; a restart then finds the statement whole
+    // or absent, whichever the disk kept
+    // (`one_sync_crash_tests::a_failed_sync_leaves_the_statement_aborted_in_memory`).
+    //
+    // Its outcome record is already durable with its rows, under the table's
+    // one sync (`mvcc::commit_ahead`): what is left is the commit in memory.
+    // `may_commit_ahead` established that nothing `commit_written_transaction`
+    // does ahead of it applies here.
+    if logged_ahead {
+        let family = database.commit_transaction(tx);
+        // Its outcome bytes go to the status file now that the log holds
+        // them. No flush and no sync here: this transaction's record is
+        // durable, and other transactions' outcomes are theirs to sync.
+        let _ = database.apply_staged_outcomes();
+        fold_outcomes_if_large(&database);
+        if let Err(e) = database.publish_transaction(family).await {
+            return replication_shortfall(e);
+        }
+        return response;
     }
 
     if database.certified_doomed(tx) {
@@ -27482,6 +27560,15 @@ async fn execute_with_need_inner(
                 });
             let mut before: Vec<crate::core::row::row::Row> = Vec::new();
 
+            // Nothing after the write can fail this statement: its outcome
+            // may be logged ahead of the write's sync (`mvcc::commit_ahead`).
+            let _ahead = (depth == 0
+                && !foreign_keys_read
+                && !returning_wanted
+                && keys_after_write.is_empty()
+                && key_changes.is_none())
+            .then(|| crate::core::mvcc::commit_ahead::arm(tx))
+            .flatten();
             match table
                 .update_rows_as_of(
                     &update_plan.where_clause,
@@ -27945,6 +28032,10 @@ async fn execute_with_need_inner(
             };
             let mut before: Vec<crate::core::row::row::Row> = Vec::new();
 
+            // As for an UPDATE: nothing after the write can fail it.
+            let _ahead = (depth == 0 && !referenced && !returning_wanted && self_references.is_empty())
+                .then(|| crate::core::mvcc::commit_ahead::arm(tx))
+                .flatten();
             match table
                 .delete_rows_as_of(
                     &delete_plan.where_clause,

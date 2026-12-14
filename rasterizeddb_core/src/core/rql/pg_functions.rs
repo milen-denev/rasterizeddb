@@ -1052,7 +1052,7 @@ fn integer_width(t: &DbType) -> u8 {
 fn bitwise_type(func: PgFunc, args: &[Expr]) -> DbType {
     let types: Vec<DbType> = args.iter().map(crate::core::rql::expr::static_type).collect();
     // `<<` / `>>` between networks: containment; between ranges, position.
-    if types.iter().any(|t| *t == DbType::INET || is_range(t)) {
+    if types.iter().any(|t| matches!(t, DbType::INET | DbType::CIDR) || is_range(t)) {
         return DbType::BOOL;
     }
     if types.iter().any(|t| matches!(t, DbType::BIT | DbType::VARBIT)) {
@@ -1316,7 +1316,7 @@ fn bitwise(func: PgFunc, args: &[Value]) -> Result<Value, String> {
     // `<<` / `>>` between networks are containment, the operators PostgreSQL
     // spells the same (a `WHERE` reads them as such between a column and a
     // value; a group reaches them here).
-    if let (Value::Data { bytes: l, db_type: DbType::INET }, Value::Data { bytes: r, db_type: DbType::INET }) = (a, b)
+    if let (Value::Data { bytes: l, db_type: DbType::INET | DbType::CIDR }, Value::Data { bytes: r, db_type: DbType::INET | DbType::CIDR }) = (a, b)
         && matches!(func, ShiftLeft | ShiftRight)
     {
         let op = if func == ShiftLeft {
@@ -2033,7 +2033,7 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         MysqlNumber => float_value(mysql_leading_number(&s(0))),
         // `('"' || schema || '"."' || name || '"')::regclass`: the oid the
         // catalogue gives that relation (TypeORM).
-        RdbRegclass => int_value(crate::core::rql::catalog_model::oid_of(&reg_name(&s(0)))),
+        RdbRegclass => int_value(crate::core::rql::catalog_model::regclass_oid(&reg_name(&s(0)))),
         // `…::regtype` of a computed type name: as `format_type` prints it.
         RdbRegtype => text_value(regtype_display(&reg_name(&s(0)))),
         TickFloor => {
@@ -2440,7 +2440,12 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             }
             // A stored address is its bytes; one written as text is read first.
             let shown = match &args[0] {
-                Value::Data { bytes, db_type: DbType::INET } => crate::core::value_codec::format_inet(bytes)
+                // A `cidr` network abbreviates as one (`10.1/16`).
+                Value::Data { bytes, db_type: t @ (DbType::INET | DbType::CIDR) } if func == Abbrev => {
+                    crate::core::value_codec::abbrev_inet(bytes, *t == DbType::CIDR)
+                        .ok_or_else(|| "invalid inet value".to_string())?
+                }
+                Value::Data { bytes, db_type: DbType::INET | DbType::CIDR } => crate::core::value_codec::format_inet(bytes)
                     .ok_or_else(|| "invalid inet value".to_string())?,
                 _ => {
                     let written = s(0);

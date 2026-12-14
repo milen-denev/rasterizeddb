@@ -563,7 +563,9 @@ impl LocalStorageProvider {
         // The log is borrowed rather than cloned out: see `wal::with_wal_for`.
         let committed = crate::core::wal::with_wal_for(&self.location, |w| {
             w.map(|w| {
-                w.commit_txn_deferred(token)
+                // With the statement's outcome record ahead of the sync, when
+                // this is its last commit (`mvcc::commit_ahead`).
+                w.commit_txn_deferred_with(token, &crate::core::mvcc::commit_ahead::log_before_sync)
                     // Whether this commit carried the log past its checkpoint
                     // threshold, so the rare path below is the only one that
                     // needs the log as an owned `Arc`.

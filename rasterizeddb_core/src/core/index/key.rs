@@ -488,6 +488,8 @@ mod tests {
                     DbType::BPCHAR(_) => {}
                     // Reporting-only too: stored, it is an `ARRAY`.
                     DbType::ARRAYOF(_) => {}
+                    // Reporting-only: stored, it is an `INET`.
+                    DbType::CIDR => {}
                 }
             }
             let _ = exhaustive;
