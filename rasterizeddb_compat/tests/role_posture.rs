@@ -25,7 +25,7 @@ async fn rows(c: &Client, sql: &str) -> Vec<String> {
 }
 
 async fn run(c: &Client, sql: &str) {
-    c.simple_query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    c.simple_query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
 }
 
 async fn refused(c: &Client, sql: &str) -> String {
@@ -441,4 +441,31 @@ async fn a_from_less_branch_with_a_where_leads_a_union() {
         .await
         .is_empty()
     );
+}
+
+/// How a script asks whether a table is there before it grants on it:
+/// `IF to_regclass('public.' || name) IS NOT NULL THEN` in a DO block. The
+/// name is put together from a loop variable; only a single literal was read
+/// ("function 'to_regclass' is not supported yet").
+#[tokio::test(flavor = "multi_thread")]
+async fn to_regclass_of_a_built_name_in_a_block() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server.url()).await;
+    run(&c, "CREATE TABLE reg_there (id INT PRIMARY KEY)").await;
+    run(&c, "CREATE TABLE reg_seen (name TEXT PRIMARY KEY)").await;
+    run(&c, "CREATE TABLE reg_want (name TEXT PRIMARY KEY)").await;
+    run(&c, "INSERT INTO reg_want VALUES ('reg_there'), ('reg_absent')").await;
+    run(
+        &c,
+        "DO $$ DECLARE g RECORD; BEGIN \
+           FOR g IN SELECT name AS tbl FROM reg_want ORDER BY 1 LOOP \
+             IF to_regclass('public.' || g.tbl) IS NOT NULL THEN \
+               INSERT INTO reg_seen VALUES (g.tbl); \
+             END IF; \
+           END LOOP; \
+         END $$",
+    )
+    .await;
+    assert_eq!(rows(&c, "SELECT name FROM reg_seen ORDER BY 1").await, vec!["reg_there"]);
+    assert_eq!(rows(&c, "SELECT to_regclass('public.' || 'reg_there') IS NOT NULL, to_regclass('reg_' || 'absent') IS NULL").await, vec!["t|t"]);
 }

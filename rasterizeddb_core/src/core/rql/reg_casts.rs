@@ -50,6 +50,42 @@ fn relation_name(text: &str) -> Option<String> {
     }
 }
 
+/// The text of `'a'`, `'a' || 'b'`, `('a' || 'b')::text`: string literals
+/// joined by `||` and nothing else. `None` for anything computed.
+fn joined_literals(expr: &str) -> Option<String> {
+    let mut rest = expr.trim();
+    for cast in ["::text", "::name", "::varchar"] {
+        if rest.len() > cast.len() && rest[rest.len() - cast.len()..].eq_ignore_ascii_case(cast) {
+            rest = rest[..rest.len() - cast.len()].trim_end();
+        }
+    }
+    if rest.starts_with('(') && matching_close(rest, 0) == Some(rest.len() - 1) {
+        return joined_literals(&rest[1..rest.len() - 1]);
+    }
+    let mut out = String::new();
+    loop {
+        let bytes = rest.as_bytes();
+        if bytes.first() != Some(&b'\'') {
+            return None;
+        }
+        let end = quoted_end(bytes, 0, b'\'');
+        if end < 2 || end > rest.len() || bytes[end - 1] != b'\'' {
+            return None;
+        }
+        out.push_str(&rest[1..end - 1].replace("''", "'"));
+        rest = rest[end..].trim_start();
+        for cast in ["::text", "::name", "::varchar"] {
+            if rest.len() >= cast.len() && rest[..cast.len()].eq_ignore_ascii_case(cast) && !rest.as_bytes().get(cast.len()).is_some_and(|b| is_identifier_byte(*b)) {
+                rest = rest[cast.len()..].trim_start();
+            }
+        }
+        if rest.is_empty() {
+            return Some(out);
+        }
+        rest = rest.strip_prefix("||")?.trim_start();
+    }
+}
+
 /// `a.b` and `"A"."b"` into their parts, folded as PostgreSQL folds them.
 fn split_name(text: &str) -> Option<Vec<String>> {
     let bytes = text.as_bytes();
@@ -690,10 +726,10 @@ fn rewrite_literals(
             if bytes.get(open) == Some(&b'(')
                 && let Some(close) = matching_close(sql, open)
             {
-                let inner = sql[open + 1..close].trim();
-                let inner_at = open + 1 + (sql[open + 1..close].len() - sql[open + 1..close].trim_start().len());
-                if inner.starts_with('\'') && quoted_end(bytes, inner_at, b'\'') == inner_at + inner.len() {
-                    let text = inner[1..inner.len() - 1].replace("''", "'");
+                // One literal, or literals joined by `||`: a PL/pgSQL block's
+                // `to_regclass('public.' || name)` arrives with its
+                // variable written as a literal.
+                if let Some(text) = joined_literals(&sql[open + 1..close]) {
                     let value = match relation_name(&text) {
                         Some(name) if relation_exists(&name) => sql_literal(&regclass_text(&name)),
                         _ => "NULL".to_string(),
@@ -1144,6 +1180,12 @@ mod tests {
     #[test]
     fn to_regclass_is_the_name_or_null() {
         assert_eq!(r("SELECT to_regclass('items'), to_regclass('nosuch')").as_deref(), Some("SELECT 'items', NULL"));
+        // A name put together from literals, as a PL/pgSQL block sends it.
+        assert_eq!(r("SELECT to_regclass('public.' || 'items') IS NOT NULL").as_deref(), Some("SELECT 'items' IS NOT NULL"));
+        assert_eq!(r("SELECT to_regclass(('public.' || 'no' || 'such')::text)").as_deref(), Some("SELECT NULL"));
+        assert_eq!(r("SELECT to_regclass('pub' || 'lic.it''ems')").as_deref(), Some("SELECT NULL"));
+        // Computed from a column: left for the executor.
+        assert_eq!(r("SELECT to_regclass('public.' || n) FROM t"), None);
     }
 
     #[test]
