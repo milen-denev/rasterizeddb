@@ -47,11 +47,21 @@ pub fn constant_branch(branch: &str) -> Option<Vec<(Option<DbType>, u32)>> {
         return None;
     }
     let list = &text[7..];
-    for keyword in ["FROM", "WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET"] {
+    for keyword in ["FROM", "GROUP", "HAVING"] {
         if crate::core::rql::join::find_keyword(list, keyword, 0).is_some() {
             return None;
         }
     }
+    // A constant `WHERE`, `ORDER BY`, `LIMIT` or `OFFSET` keeps it a branch
+    // of constants (`no_from` runs them): `SELECT 'a' WHERE true UNION ALL
+    // …` was described as a read of a relation named "", and refused. The
+    // select list ends where the first of them begins.
+    let end = ["WHERE", "ORDER", "LIMIT", "OFFSET"]
+        .iter()
+        .filter_map(|k| crate::core::rql::join::find_keyword(list, k, 0))
+        .min()
+        .unwrap_or(list.len());
+    let list = &list[..end];
     let list = crate::core::rql::cte::without_set_quantifier(list);
     let mut items: Vec<(Option<DbType>, u32)> =
         crate::core::rql::lexer_ct::split_definitions(list)
@@ -1465,6 +1475,11 @@ mod tests {
         assert_eq!(computed[2].0, Some(DbType::STRING));
         // A branch that reads a relation is not one.
         assert_eq!(constant_branch("SELECT id, round(v, 1) FROM t"), None);
+        // Constant clauses keep a branch with no FROM one of constants.
+        assert_eq!(constant_branch("SELECT 'a' WHERE true"), Some(vec![(Some(DbType::STRING), 0)]));
+        assert_eq!(constant_branch("SELECT 1, 'x' WHERE 1 = 1 LIMIT 1").map(|c| c.len()), Some(2));
+        assert_eq!(constant_branch("SELECT 1 FROM t WHERE true"), None);
+        assert_eq!(constant_branch("SELECT 1 GROUP BY 1"), None);
     }
     use crate::core::row::row::{Column, Row};
 
