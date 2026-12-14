@@ -311,6 +311,31 @@ async fn a_catalogue_subquery_in_a_bare_list_is_described() {
     assert_eq!((n[0].get::<_, i32>("k"), n[0].get::<_, i64>("n")), (1, 1));
 }
 
+/// A partitioned parent handed to a role: that role adds partitions to it,
+/// and each new partition is its creator's (PostgreSQL's rule), whoever
+/// owns the parent. The parent's `OWNER TO` was replayed on the new
+/// partition and refused: "must be owner of table <partition>".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_handed_over_takes_partitions_from_its_new_owner() {
+    let server = TestServer::start_with(TlsMode::Disable, AuthMethod::ScramSha256, Some("s3cret")).await.expect("server");
+    let admin = connect(&server.url_as("rasterized", Some("s3cret"))).await;
+    run(&admin, "CREATE ROLE part_owner LOGIN PASSWORD 'pw'").await;
+    run(&admin, "ALTER SCHEMA public OWNER TO part_owner").await;
+    run(&admin, "CREATE TABLE ev (ts timestamptz NOT NULL, v int) PARTITION BY RANGE (ts)").await;
+    run(&admin, "CREATE TABLE ev_p12 PARTITION OF ev FOR VALUES FROM ('2026-12-01 00:00:00+00') TO ('2027-01-01 00:00:00+00')").await;
+    run(&admin, "ALTER TABLE ev OWNER TO part_owner").await;
+    let owner = connect(&server.url_as("part_owner", Some("pw"))).await;
+    run(&owner, "CREATE TABLE ev_p11 PARTITION OF ev FOR VALUES FROM ('2026-11-01 00:00:00+00') TO ('2026-12-01 00:00:00+00')").await;
+    run(&owner, "INSERT INTO ev VALUES ('2026-11-15 00:00:00+00', 1), ('2026-12-15 00:00:00+00', 2)").await;
+    assert_eq!(rows(&owner, "SELECT count(*) FROM ev_p11").await, vec!["1"]);
+    // A superuser's new partition is the superuser's.
+    run(&admin, "CREATE TABLE ev_p01 PARTITION OF ev FOR VALUES FROM ('2027-01-01 00:00:00+00') TO ('2027-02-01 00:00:00+00')").await;
+    assert_eq!(
+        rows(&admin, "SELECT relname, pg_get_userbyid(relowner) FROM pg_class WHERE relname LIKE 'ev%' AND relkind IN ('r', 'p') ORDER BY 1").await,
+        vec!["ev|part_owner", "ev_p01|rasterized", "ev_p11|part_owner", "ev_p12|part_owner"]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn plpgsql_case_statement() {
     let server = TestServer::start().await.expect("server");
