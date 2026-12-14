@@ -272,6 +272,51 @@ impl Ledger {
         Ok(written)
     }
 
+    /// What is in memory, as bytes for the process that takes over from
+    /// this one at a handover (`rasterizeddb_gateway::handover`): the store
+    /// is that process's by then, so this one cannot write it. One line a
+    /// row: the hour, the five counts, then the database (which may hold
+    /// spaces, so it is last).
+    pub fn export(&self) -> Vec<u8> {
+        if self.take_unmetered {
+            let t = rasterizeddb_gateway::meter::take_unmetered();
+            self.add(now_secs(), GATEWAY_TRAFFIC, &Counts::of(&t));
+        }
+        let mut rows: Vec<(Key, Counts)> = self.pending().into_iter().collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut out = String::new();
+        for ((hour, database), c) in rows {
+            if database.contains('\n') {
+                continue;
+            }
+            out.push_str(&format!("T {hour} {} {} {} {} {} {database}\n", c.in_wire, c.in_plain, c.out_wire, c.out_plain, c.statements));
+        }
+        out.into_bytes()
+    }
+
+    /// Adds what [`Ledger::export`] of the process this one took over from
+    /// wrote; the next flush stores it. A line that does not read is
+    /// skipped. Returns the rows taken.
+    pub fn import(&self, state: &[u8]) -> usize {
+        let mut taken = 0;
+        for line in String::from_utf8_lossy(state).lines() {
+            let mut w = line.splitn(8, ' ');
+            if w.next() != Some("T") {
+                continue;
+            }
+            let hour = match w.next().and_then(|x| x.parse::<i64>().ok()) {
+                Some(h) => h,
+                None => continue,
+            };
+            let mut n = || w.next().and_then(|x| x.parse::<u64>().ok());
+            let (Some(in_wire), Some(in_plain), Some(out_wire), Some(out_plain), Some(statements)) = (n(), n(), n(), n(), n()) else { continue };
+            let Some(database) = w.next() else { continue };
+            self.add(hour, database, &Counts { in_wire, in_plain, out_wire, out_plain, statements });
+            taken += 1;
+        }
+        taken
+    }
+
     /// [`Ledger::flush_with`] on the store, once it is open.
     pub async fn flush(&self) -> Result<usize, String> {
         let Some(store) = self.store.get().cloned() else { return Ok(0) };
@@ -522,6 +567,21 @@ mod tests {
         assert!(sql.contains("(3600, 'o''brien', 1, 2, 10, 20, 1)"), "{sql}");
         assert!(sql.contains("ON CONFLICT (hour, database) DO UPDATE SET in_wire = traffic.in_wire + EXCLUDED.in_wire"), "{sql}");
         assert!(sql.contains("statements = traffic.statements + EXCLUDED.statements"), "{sql}");
+    }
+
+    #[test]
+    fn ledger_counts_cross_a_handover() {
+        let old = Ledger::with_bound(std::time::Duration::from_secs(60), 100, false);
+        old.add(7200 + 5, "acme", &Counts { in_wire: 1, in_plain: 2, out_wire: 3, out_plain: 4, statements: 5 });
+        old.add(3600, "two words", &Counts { in_wire: 9, ..Counts::default() });
+        let state = old.export();
+        let new = Ledger::with_bound(std::time::Duration::from_secs(60), 100, false);
+        new.add(7200, "acme", &Counts { statements: 1, ..Counts::default() });
+        assert_eq!(new.import(&state), 2);
+        assert_eq!(new.import(b"T x\nnoise\n"), 0);
+        let p = new.pending();
+        assert_eq!(p[&(7200, "acme".to_string())], Counts { in_wire: 1, in_plain: 2, out_wire: 3, out_plain: 4, statements: 6 });
+        assert_eq!(p[&(3600, "two words".to_string())].in_wire, 9);
     }
 
     #[tokio::test]

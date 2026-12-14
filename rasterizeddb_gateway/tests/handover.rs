@@ -32,7 +32,18 @@ fn admin(addr: SocketAddr) -> Option<String> {
 
 #[test]
 fn a_handover_refuses_no_connection() {
-    let dir = std::env::temp_dir().join(format!("rdb-gw-handover-it-{}", std::process::id()));
+    hand_over(false);
+}
+
+/// With a configuration store, which only one process can open: the old
+/// one closes it for the new one before that one starts serving.
+#[test]
+fn a_handover_passes_the_configuration_store() {
+    hand_over(true);
+}
+
+fn hand_over(with_store: bool) {
+    let dir = std::env::temp_dir().join(format!("rdb-gw-handover-it-{}-{with_store}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let map = ShardMap::initial(7, vec![ShardInfo { id: 0, addr: "127.0.0.1:1".into(), standbys: Vec::new() }]).unwrap();
@@ -45,6 +56,7 @@ fn a_handover_refuses_no_connection() {
     let mut old = Command::new(env!("CARGO_BIN_EXE_rasterizeddb_gateway"))
         .args(["--listen", &listen.to_string(), "--map", map_file.to_str().unwrap(), "--workers", "2"])
         .args(["--admin", &admin_addr.to_string(), "--drain-secs", "5"])
+        .args(if with_store { vec!["--config-dir".to_string(), dir.join("store").to_str().unwrap().to_string()] } else { Vec::new() })
         // As a unit with a private runtime directory has it.
         .env("RUNTIME_DIRECTORY", &dir)
         .env_remove("NOTIFY_SOCKET")
@@ -107,6 +119,13 @@ fn a_handover_refuses_no_connection() {
     }
     signal(new_pid, "-TERM");
     let _ = std::fs::remove_dir_all(&dir);
+    if with_store {
+        assert!(
+            lines.iter().any(|l| l.contains("setting(s) applied") || l.contains("taken over")),
+            "the new process's start is not in the log: {lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("configuration store") && l.contains("ERROR")), "{lines:?}");
+    }
     assert!(answered.is_some(), "the new gateway's admin endpoint does not answer");
     assert!(made.load(Ordering::Relaxed) > 100, "too few connections to judge: {}", made.load(Ordering::Relaxed));
     assert_eq!(failed.load(Ordering::Relaxed), 0, "connections refused or reset during the handover ({} made)", made.load(Ordering::Relaxed));

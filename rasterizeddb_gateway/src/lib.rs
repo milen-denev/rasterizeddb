@@ -64,6 +64,22 @@ use crate::counters::Board;
 use crate::hooks::Hooks;
 use crate::state::{AuthCache, CancelRegistry, MapHolder, Shared, SharedTemplates};
 
+/// `--supports <feature>` as a process's only arguments: the exit code, 0
+/// when this build has the feature. `None` for any other arguments.
+pub fn supports(mut args: impl Iterator<Item = String>) -> Option<i32> {
+    if args.next().as_deref() != Some("--supports") {
+        return None;
+    }
+    let feature = args.next()?;
+    if args.next().is_some() {
+        return None;
+    }
+    Some(match feature.as_str() {
+        "handover" if cfg!(unix) => 0,
+        _ => 1,
+    })
+}
+
 /// Runs the gateway with no hooks installed.
 pub fn run(cfg: Config) -> Result<(), String> {
     run_with(cfg, Hooks::default())
