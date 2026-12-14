@@ -449,18 +449,27 @@ fn privilege_list(text: &str) -> Result<Vec<String>, Refusal> {
         // `SELECT (a, b)`: a column privilege, kept as `SELECT(a,b)` with
         // its names folded as identifiers are (R2).
         if let Some(open) = piece.find('(') {
-            let base = piece[..open].trim().to_ascii_uppercase();
+            let base = piece[..open].split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
             let Some(inner) = piece[open + 1..].trim_end().strip_suffix(')') else {
                 return Err(("42601", format!("syntax error in the column list of {base}")));
             };
-            if !matches!(base.as_str(), "SELECT" | "INSERT" | "UPDATE" | "REFERENCES") {
-                return Err(("0LP01", format!("invalid privilege type {base} for column")));
-            }
+            // `ALL [PRIVILEGES] (a)`: every privilege a column has, as
+            // PostgreSQL reads it.
+            let bases: &[&str] = match base.as_str() {
+                "ALL" | "ALL PRIVILEGES" => &["SELECT", "INSERT", "UPDATE", "REFERENCES"],
+                "SELECT" => &["SELECT"],
+                "INSERT" => &["INSERT"],
+                "UPDATE" => &["UPDATE"],
+                "REFERENCES" => &["REFERENCES"],
+                _ => return Err(("0LP01", format!("invalid privilege type {base} for column"))),
+            };
             let columns: Vec<String> = crate::core::sql_scan::split_top_level(inner, b',').into_iter().map(ident).collect();
             if columns.iter().any(|c| c.is_empty()) {
                 return Err(("42601", format!("an empty name in the column list of {base}")));
             }
-            out.push(format!("{base}({})", columns.join(",")));
+            for base in bases {
+                out.push(format!("{base}({})", columns.join(",")));
+            }
             continue;
         }
         let word = piece.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();

@@ -253,3 +253,32 @@ async fn plpgsql_case_statement() {
     );
     assert_eq!(refused(&c, "DO $$ BEGIN CASE 3 WHEN 1 THEN NULL; WHEN 2 THEN NULL; END CASE; END $$").await, "20000");
 }
+
+/// `ALL [PRIVILEGES] (col)`: every column privilege, granted and revoked as
+/// PostgreSQL does, a script's per-column clean-up loop included.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_privileges_on_a_column() {
+    let server = TestServer::start_with(TlsMode::Disable, AuthMethod::ScramSha256, Some("s3cret")).await.expect("server");
+    let admin = connect(&server.url_as("rasterized", Some("s3cret"))).await;
+    run(&admin, "CREATE ROLE colr").await;
+    run(&admin, "CREATE TABLE zz_colpriv (a int, b int)").await;
+    run(&admin, "GRANT UPDATE (b) ON zz_colpriv TO colr").await;
+    let held = "SELECT privilege_type FROM information_schema.column_privileges \
+                WHERE grantee = 'colr' AND table_name = 'zz_colpriv' ORDER BY 1";
+    assert_eq!(rows(&admin, held).await, vec!["UPDATE"]);
+    run(&admin, "REVOKE ALL (b) ON public.zz_colpriv FROM colr").await;
+    assert!(rows(&admin, held).await.is_empty());
+    run(&admin, "GRANT ALL PRIVILEGES (a) ON zz_colpriv TO colr").await;
+    assert_eq!(rows(&admin, held).await, vec!["INSERT", "REFERENCES", "SELECT", "UPDATE"]);
+    run(
+        &admin,
+        "DO $$ DECLARE col record; BEGIN \
+           FOR col IN SELECT table_name, column_name FROM information_schema.column_privileges \
+                       WHERE grantee = 'colr' AND table_schema = 'public' LOOP \
+             EXECUTE format('REVOKE ALL (%I) ON public.%I FROM colr', col.column_name, col.table_name); \
+           END LOOP; END $$",
+    )
+    .await;
+    assert!(rows(&admin, held).await.is_empty());
+    assert_eq!(refused(&admin, "GRANT DELETE (a) ON zz_colpriv TO colr").await, "0LP01");
+}
