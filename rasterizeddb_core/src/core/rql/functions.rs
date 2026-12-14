@@ -975,6 +975,95 @@ fn plpgsql_return_expression(body: &str) -> Option<String> {
     Some(inner[7..].trim().to_string())
 }
 
+/// `call`'s arguments with each bare column of the statement's relation
+/// qualified by it, when `routine`'s body reads a relation of its own: put
+/// into that body's query, `k` in `cat_name(cat)` was read as the body's
+/// own `cats.cat` rather than the calling row's value, and every row got the
+/// first one's answer. A call is passed values, as in PostgreSQL. With more
+/// than one relation in the statement, an argument naming a column of one
+/// of them bare is refused rather than guessed at.
+fn outer_qualified_args(database: &Arc<Database>, text: &str, call: &Call, routine: &Routine) -> Result<Vec<String>, Refusal> {
+    if !routine.body.to_ascii_lowercase().contains("from") || routine.language == crate::core::js::LANGUAGE {
+        return Ok(call.args.clone());
+    }
+    let refs: Vec<_> = crate::core::rql::lock_set::relation_references(text)
+        .into_iter()
+        .filter(|r| !(call.span.start <= r.span.start && r.span.end <= call.span.end))
+        .collect();
+    let columns_of = |name: &str| -> Vec<String> {
+        database
+            .schema_view(name)
+            .map(|v| v.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.to_ascii_lowercase()).collect())
+            .unwrap_or_default()
+    };
+    if refs.len() == 1 {
+        let r = &refs[0];
+        let qualifier = if r.aliased { alias_after(text, r.span.end) } else { r.name.clone() };
+        let columns = columns_of(&r.name);
+        if qualifier.is_empty() || columns.is_empty() {
+            return Ok(call.args.clone());
+        }
+        let quoted = crate::core::rql::views::quote_ident(&qualifier);
+        return Ok(call.args.iter().map(|a| qualify_bare(a, &columns, &quoted)).collect());
+    }
+    let columns: Vec<String> = refs.iter().flat_map(|r| columns_of(&r.name)).collect();
+    if call.args.iter().any(|a| qualify_bare(a, &columns, "\u{0}") != *a) {
+        return Err((
+            "0A000",
+            format!(
+                "function {}: an argument names a column without its table, and the function's body reads a \
+                 table of its own; qualify the column (t.col)",
+                routine.name
+            ),
+        ));
+    }
+    Ok(call.args.clone())
+}
+
+/// `arg` with each bare word in `columns` (outside literals and quoted
+/// names, not a part of a qualified name, not a call) written `q.word`.
+fn qualify_bare(arg: &str, columns: &[String], q: &str) -> String {
+    let bytes = arg.as_bytes();
+    let mut out = String::with_capacity(arg.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            let end = crate::core::sql_scan::string_literal_end(bytes, i, false);
+            out.push_str(&arg[i..end]);
+            i = end;
+            continue;
+        }
+        if b == b'"' {
+            let end = crate::core::sql_scan::quoted_end(bytes, i, b'"');
+            out.push_str(&arg[i..end]);
+            i = end;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'$') {
+                j += 1;
+            }
+            let word = arg[i..j].to_ascii_lowercase();
+            let after_dot = i > 0 && bytes[i - 1] == b'.';
+            let before = arg[j..].trim_start();
+            let cast_type = i >= 2 && &bytes[i - 2..i] == b"::";
+            if !after_dot && !before.starts_with('.') && !before.starts_with('(') && !cast_type && columns.contains(&word) {
+                out.push_str(q);
+                out.push('.');
+            }
+            out.push_str(&arg[i..j]);
+            i = j;
+            continue;
+        }
+        let ch = arg[i..].chars().next().expect("in bounds");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// What a call of `routine` with `args` is written as in a statement.
 fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, from: &FromCall) -> Result<String, Refusal> {
     if args.len() != routine.arg_types.len() {
@@ -988,7 +1077,9 @@ fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, fro
     }
     let body = match routine.language.as_str() {
         "sql" => routine.body.trim().trim_end_matches(';').trim().to_string(),
-        _ => match plpgsql_return_expression(&routine.body) {
+        _ => match plpgsql_return_expression(&routine.body)
+            .or_else(|| crate::core::rql::plpgsql_inline::as_expression(&routine.body, &routine.return_type))
+        {
             Some(expression) => format!("SELECT {expression}"),
             None if routine.return_type == "trigger" => {
                 return Err((
@@ -1000,8 +1091,10 @@ fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, fro
                 return Err((
                     "0A000",
                     format!(
-                        "PL/pgSQL function {}: a call whose arguments read a column is not supported yet; \
-                         one with constant arguments is (a body of BEGIN RETURN <expression>; END is with any)",
+                        "PL/pgSQL function {}: a call whose arguments read a column is not supported for this \
+                         body; one with constant arguments is. A body of assignments, IF/CASE, SELECT … INTO \
+                         and RETURN is evaluated row by row; loops, writes, EXECUTE, PERFORM, exception \
+                         handlers and RAISE EXCEPTION are not",
                         routine.name
                     ),
                 ));
@@ -1278,7 +1371,10 @@ pub async fn inline_calls(
                     }
                     call_text(routine, &call.args, true, alias, &written)?
                 }
-                None => call_text(routine, &call.args, false, "", &FromCall::default())?,
+                None => {
+                    let args = outer_qualified_args(database, &text, call, routine)?;
+                    call_text(routine, &args, false, "", &FromCall::default())?
+                }
             };
             // A whole select-list item is named after the function, as
             // PostgreSQL names it; the inlined body would be named after its

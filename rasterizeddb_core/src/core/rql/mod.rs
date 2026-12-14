@@ -107,6 +107,7 @@ pub mod declared_partitions;
 pub mod publications;
 pub mod sequence_catalog;
 pub mod functions;
+pub(crate) mod plpgsql_inline;
 pub mod triggers;
 pub mod merge;
 pub mod policies;

@@ -183,3 +183,70 @@ async fn a_plpgsql_function_with_a_full_body_is_called() {
     // Over a column: not yet, and said so.
     assert_eq!(refused(&c, "SELECT fact(id) FROM audit").await, "0A000");
 }
+
+/// A PL/pgSQL function called with a column for an argument, row by row:
+/// in the select list, in WHERE, in ORDER BY and in an UPDATE, with a
+/// lookup (`SELECT … INTO`) per row. Answers as PostgreSQL's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plpgsql_function_is_called_row_by_row() {
+    let server = TestServer::start_with(TlsMode::Disable, AuthMethod::ScramSha256, Some(ADMIN_PW)).await.expect("server");
+    let c = connect(&server.url_as("rasterized", Some(ADMIN_PW))).await;
+    run(&c, "CREATE TABLE items (id INT PRIMARY KEY, price NUMERIC(10,2), cat TEXT, label TEXT)").await;
+    run(&c, "INSERT INTO items VALUES (1, 5.00, 'a', NULL), (2, 50.00, 'b', NULL), (3, 500.00, 'a', NULL), (4, NULL, 'z', NULL)").await;
+    run(&c, "CREATE TABLE cats (cat TEXT PRIMARY KEY, name TEXT)").await;
+    run(&c, "INSERT INTO cats VALUES ('a', 'Apples'), ('b', 'Bread')").await;
+    run(
+        &c,
+        "CREATE FUNCTION band(p numeric) RETURNS text LANGUAGE plpgsql AS $$ \
+         DECLARE b text; \
+         BEGIN \
+           IF p IS NULL THEN RETURN 'unknown'; END IF; \
+           IF p < 10 THEN b := 'low'; ELSIF p < 100 THEN b := 'mid'; ELSE b := 'high'; END IF; \
+           RETURN b || ':' || p::text; \
+         END $$",
+    )
+    .await;
+    run(
+        &c,
+        "CREATE FUNCTION cat_name(k text) RETURNS text LANGUAGE plpgsql AS $$ \
+         DECLARE n text; \
+         BEGIN \
+           SELECT name INTO n FROM cats WHERE cat = k; \
+           IF n IS NULL THEN n := 'other'; END IF; \
+           RETURN upper(n); \
+         END $$",
+    )
+    .await;
+    assert_eq!(
+        rows(&c, "SELECT id, band(price), cat_name(cat) FROM items ORDER BY id").await,
+        vec!["1|low:5.00|APPLES", "2|mid:50.00|BREAD", "3|high:500.00|APPLES", "4|unknown|OTHER"]
+    );
+    assert_eq!(rows(&c, "SELECT id FROM items WHERE band(price) LIKE 'mid%' OR cat_name(cat) = 'OTHER' ORDER BY id").await, vec!["2", "4"]);
+    assert_eq!(rows(&c, "SELECT id FROM items ORDER BY band(price) DESC, id").await, vec!["4", "2", "1", "3"]);
+    run(&c, "UPDATE items SET label = band(price) WHERE cat = 'a'").await;
+    assert_eq!(
+        rows(&c, "SELECT id, coalesce(label, '-') FROM items ORDER BY id").await,
+        vec!["1|low:5.00", "2|-", "3|high:500.00", "4|-"]
+    );
+    // An SQL body reading a table of its own is passed the row's value too.
+    run(&c, "CREATE FUNCTION cat_sql(k text) RETURNS text LANGUAGE sql AS 'SELECT name FROM cats WHERE cat = k'").await;
+    assert_eq!(
+        rows(&c, "SELECT id, coalesce(cat_sql(cat), '-') FROM items ORDER BY id").await,
+        vec!["1|Apples", "2|Bread", "3|Apples", "4|-"]
+    );
+    assert_eq!(
+        rows(&c, "SELECT i.id FROM items i WHERE cat_sql(i.cat) = 'Bread'").await,
+        vec!["2"]
+    );
+    // Constant arguments still run through the interpreter.
+    assert_eq!(rows(&c, "SELECT band(42)").await, vec!["mid:42"]);
+    // A body this cannot write as one expression is refused, not guessed.
+    run(
+        &c,
+        "CREATE FUNCTION looped(p int) RETURNS int LANGUAGE plpgsql AS $$ \
+         DECLARE s int := 0; BEGIN FOR i IN 1..p LOOP s := s + i; END LOOP; RETURN s; END $$",
+    )
+    .await;
+    assert_eq!(rows(&c, "SELECT looped(4)").await, vec!["10"]);
+    assert_eq!(refused(&c, "SELECT looped(id) FROM items").await, "0A000");
+}
