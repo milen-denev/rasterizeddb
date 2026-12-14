@@ -72,6 +72,44 @@ session that is idle then closes with `57P01`, and each session inside a
 transaction closes when its transaction ends. Whatever is still open after
 `drain_secs` is closed.
 
+#### Handing over to a new binary (`SIGUSR2`, Unix)
+
+Two processes next to each other need a second copy of everything the
+gateway owns alone: its configuration store (`config_dir`, one process at
+a time) and its side listeners. A handover does the same upgrade with one
+command and no second configuration:
+
+```
+install -m 0755 rasterizeddb_gateway.new /usr/local/bin/rasterizeddb_gateway   # replace the file (a rename, not a write in place)
+kill -USR2 <gateway pid>                                                       # or: systemctl kill -s SIGUSR2 --kill-whom=main rdb-gateway.service
+```
+
+The running gateway starts the program it was started as, with its own
+arguments, and passes it the listening sockets of every `listen` address. They
+are the same kernel sockets, so a connection that arrives during the
+handover waits in the queue and is accepted by the new process: none is
+refused or reset. Once the new process serves, the old one stops accepting
+and drains as it does on SIGTERM (`drain_secs`), then exits 0.
+
+- **The configuration store** is closed by the old process and opened by
+  the new one during the handover. The configuration API takes no
+  connections for that moment; SQL sessions are not affected.
+- **The traffic ledger** (enterprise) crosses with its unflushed counts.
+- **Under systemd** the old process names the new one as the unit's main
+  process. The unit needs `NotifyAccess=main`; with a service manager and
+  without it the handover is refused and the old process keeps serving. The
+  cloud unit (`deploy/cloud/systemd/rdb-gateway.service`) has it.
+- **If the new binary does not come up**, the old process keeps serving
+  and logs why. If it fails after the store was passed, the old process
+  drains and exits with an error, and the service manager restarts it.
+- **Not passed:** the admin, API, KV and native listeners and the
+  forwarded ports are bound again by the new process once the old one let
+  them go, so those refuse connections for a moment, and forwarded
+  connections end as at a restart. A relay gateway takes no handover.
+- `rasterizeddb_gateway --supports handover` exits 0 on a build that has
+  this. Ask the *running* binary before signalling: an older one is killed
+  by SIGUSR2. The cloud update agent does, and restarts the unit otherwise.
+
 The only state the gateway keeps on disk is the highest map epoch it has
 seen. A gateway restarted with an older map refuses to start.
 
