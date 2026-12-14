@@ -25048,6 +25048,14 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
         return strip_conflict_marker(response);
     }
 
+    // A statement that failed never reaches this: the branch above aborted
+    // it, logged ahead or not. A sync that fails after the outcome record was
+    // written leaves the statement aborted in memory, as the two-step commit
+    // did (its held overwrites were not applied, so readers see the table as
+    // it was), and the log poisoned; a restart then finds the statement whole
+    // or absent, whichever the disk kept
+    // (`one_sync_crash_tests::a_failed_sync_leaves_the_statement_aborted_in_memory`).
+    //
     // Its outcome record is already durable with its rows, under the table's
     // one sync (`mvcc::commit_ahead`): what is left is the commit in memory.
     // `may_commit_ahead` established that nothing `commit_written_transaction`

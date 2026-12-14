@@ -911,8 +911,11 @@ impl StatusLog {
     /// fail any more: one sync through the returned sequence then makes the
     /// rows and the outcome durable together, where the rows' sync and the
     /// outcome's were two. Until [`StatusLog::record`] commits it in memory
-    /// `tx` reads as in progress, exactly as before. The caller must commit
-    /// it: a transaction logged ahead and then aborted is a commit revoked.
+    /// `tx` reads as in progress, exactly as before. The caller commits it
+    /// once that sync returned. If the sync fails the caller aborts it in
+    /// memory instead: every sync error poisons the log, so nothing is
+    /// logged after the record, and a restart reads the outcome off the
+    /// disk, with the statement's rows, whole or absent.
     pub fn log_commit_ahead(&self, tx: TxId) -> io::Result<Option<(std::sync::Arc<Wal>, u64)>> {
         let mut inner = self.inner.lock();
         if inner.file.is_none() {

@@ -149,3 +149,39 @@ async fn a_cut_inside_the_one_sync_keeps_the_statement_whole() {
     assert!(before > 0 && after > 0, "every image fell on one side (before {before}, after {after}); the cuts test nothing");
     eprintln!("one sync cut: {} points, {before} images before, {after} after", points.len());
 }
+
+/// The one sync fails (a writeback error) after the outcome record went into
+/// the log. The client is told the statement failed, so until a restart the
+/// table must read as it did before it: the transaction aborted in memory,
+/// not committed with the old version left unmarked (the row read twice).
+/// After a restart the statement is whole either way: the record may or may
+/// not have reached the disk.
+#[tokio::test]
+async fn a_failed_sync_leaves_the_statement_aborted_in_memory() {
+    for sql in [
+        "UPDATE os SET n = 100 WHERE id = 3",
+        "UPDATE os SET s = 'a text a good deal longer than the one it replaces' WHERE id = 4",
+        "DELETE FROM os WHERE id = 5",
+        "UPDATE os SET n = n + 1000 WHERE id < 3",
+    ] {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("db");
+        let db = seeded(&dir, "one_sync_fail").await;
+        let before = rows(&db, "SELECT id, n, s FROM os").await.unwrap();
+        crate::core::wal::test_hooks::FAIL_LOG_SYNC.with(|f| f.set(Some(5)));
+        let failed = exec(&db, sql).await;
+        let armed = crate::core::wal::test_hooks::FAIL_LOG_SYNC.with(|f| f.take());
+        assert!(armed.is_none(), "{sql}: the sync ran on another thread, so nothing was failed");
+        assert!(failed.is_err(), "{sql}: reported success over a failed sync");
+        assert_eq!(rows(&db, "SELECT id, n, s FROM os").await.unwrap(), before, "{sql}: read after the failed sync");
+        close(&dir, db);
+        let db = open(&dir, "one_sync_fail").await.unwrap();
+        let after = rows(&db, "SELECT id, n, s FROM os").await.unwrap();
+        let mut ids: Vec<_> = after.iter().map(|r| r[0].clone()).collect();
+        let listed = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), listed, "{sql}: a row twice after the restart: {after:?}");
+        close(&dir, db);
+    }
+}
