@@ -7,7 +7,7 @@ How to upgrade a deployment, change its configuration or restart part of it with
 | Setup | Planned upgrade or restart |
 |---|---|
 | A gateway | **No connection refused.** The running gateway hands its listening sockets to the new binary; sessions inside a transaction finish on the old process. |
-| A shard behind a gateway | **A pause, no error.** Statements for the shard wait while it restarts, then run. With a hold, no open transaction is broken either. |
+| A shard behind a gateway | **A pause.** Statements for the shard wait while it restarts, then run. With a hold, no open transaction is broken either. Unannounced, a transaction open on the shard is lost, and a request can still cross the close of an idle connection (`08007`). |
 | A replicating or certified cluster | **No downtime for the cluster.** One node restarts at a time while the others serve; clients of that node reconnect. |
 | One server, clients connected to it directly | **A few seconds offline.** A server process does not hand over to a new one. Put a gateway in front of it, or replicate, to remove the gap. |
 
@@ -55,7 +55,20 @@ DELETE /v1/shards/{id}/hold                   # release
 
 A hold ends by itself, 120 s at most, so a forgotten one cannot keep a shard's clients waiting.
 
-Measured on one machine, one shard, four sessions each writing every 50 ms, with a hold and one transaction left open across it, no error and a pause of 1.7 s, 1.1 s of it the wait for that transaction to end.
+Both settings cover SQL over the PostgreSQL protocol, the gateway's native front end and `POST /v1/sql`. Only the PostgreSQL protocol path is tested end to end across a restart; a native session counts as busy on every shard, and an open native block stays counted until it ends.
+
+Measured on one machine with one shard:
+
+- **Unannounced, `shard_down_wait_secs` alone:** four sessions writing every 10 ms across two `SIGTERM` restarts of the shard saw no error and every acknowledged row was there, in 20 runs of the in-tree test. By hand, with a write every 50 ms and three restarts, the longest statement took 0.75 s.
+- **With a hold** and one transaction left open across it: no error and a pause of 1.7 s, 1.1 s of it the wait for that transaction to end.
+
+What is left without a hold: a gateway connection that sent nothing during the whole stop is closed after 0.4 s, and a request that crosses that close comes back as `08007` (outcome unknown) though nothing of it ran.
+
+A stopping shard waits for its gateways to learn of the stop, so its stop takes up to about 0.4 s longer than before.
+
+**Upgrade the gateways before the shards.** A 1.2.6 gateway in front of a 1.2.7 shard passes the shard's `57P01` refusal to the client as an error during a stop, where it reported a lost connection before.
+
+Counters: `shard_down_waits`, `shard_down_waiting` and `shard_down_wait_ms`.
 
 ## A replicating or certified cluster
 
@@ -74,6 +87,8 @@ A server is upgraded by a clean restart. `SIGTERM` lets statements finish, write
 - A server process does not hand over to a new one: only the gateway does.
 - The handover is for Unix. On Windows a gateway is upgraded by a restart.
 - The handover passes the SQL listeners only; the gateway's other listeners refuse connections for a moment.
+- Sessions open on the old gateway process still close at their next idle point, and their clients reconnect to the new one.
+- Under systemd the unit needs `NotifyAccess=main`. A host installed before 1.2.7 gets it when its unit file is installed again; until then its gateway update is a restart.
 - A hold lasts 120 s at most, and is set on each gateway separately.
 - A transaction open on a shard is kept across its restart only with a hold placed before it; `shard_down_wait_secs` alone loses it.
 - Tables kept in memory are empty after their server restarts.
